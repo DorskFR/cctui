@@ -177,3 +177,70 @@ fn the_lists_decide_in_one_order() {
         assert_eq!(decide("mcp__github__merge", &[allowed], &[]).0, runs, "{allowed}");
     }
 }
+
+/// A step that allows Bash runs every command, also one with a text over several lines or an open
+/// quote in a line, unless a forbidden phrase stands in it, quoted or not.
+#[test]
+fn bash_covers_a_text_over_several_lines() {
+    let lines = [
+        "python3 - <<'EOF'\nold='''  // it's\nnew='''x\nEOF",
+        "cat > a.py <<'E'\ns = \"it's\nE",
+        "echo \"a",
+        "git commit -m \"$(cat <<'EOF'\nit's one\nEOF\n)\"",
+        "cat <<-X <<Y\nit's\n\tX\n\"\nY",
+        "ls # don't",
+        "ls # don't\n# it's \"one\nls \"a # b\" 'c # d'",
+        "echo $((1 << 2)) <<< \"a\"",
+        "git commit -m 'one\ntwo'",
+        "\\",
+    ];
+    let hidden =
+        ["git push", "git  push", "git 'push'", "\"git\" push", "g\\it push", "git -C /r push"];
+    for line in lines {
+        assert!(runs(line, &["Bash"], &[]), "{line:?}");
+        assert!(runs(line, &["Bash"], &["git push"]), "{line:?}");
+        assert!(!runs(line, &["xargs"], &[]), "{line:?}");
+        for phrase in hidden {
+            let inside = format!("bash <<'E'\nit's\n{phrase}\nE\n{line}");
+            for text in [
+                format!("{line}\n{phrase} it's"),
+                format!("{phrase} it's\n{line}"),
+                format!("{line}\n{phrase}"),
+                inside,
+            ] {
+                assert!(!runs(&text, &["Bash"], &["git push"]), "{text:?}");
+            }
+        }
+    }
+}
+
+/// Quotes hide no phrase in the text of a here-document or in half of a text, whatever its words.
+#[test]
+fn quotes_hide_no_phrase_in_a_text() {
+    for phrase in ["npm publish", "npm 'publish'", "\"npm\"  publish", "n\\pm publish"] {
+        for text in [format!("sh <<E\n{phrase} now\nE"), format!("{phrase} it's")] {
+            assert!(!runs(&text, &["Bash"], &["npm publish"]), "{text:?}");
+            assert!(runs(&text, &["Bash"], &["npm publish-all", "npm pub"]), "{text:?}");
+        }
+    }
+}
+
+/// A built-in tool that is forbidden concerns the MCP tools of that name, not what is written in the
+/// input of others. Any other word is still looked for everywhere.
+#[test]
+fn a_forbidden_tool_is_no_forbidden_word_in_an_mcp_call() {
+    let decide = |tool: &str, input: &serde_json::Value, disallowed: &[&str]| {
+        check_rules(tool, input, &[], &list(disallowed)).0
+    };
+    for word in BUILTIN_TOOL_KEYWORDS {
+        let input = json!({ "prompt": format!("Do not {word} files, {word}s are done") });
+        for forbidden in [(*word).to_owned(), word.to_uppercase()] {
+            assert!(decide("mcp__x__go", &input, &[&forbidden]), "{word}");
+            assert!(!decide(&format!("mcp__x__{word}_file"), &json!({}), &[&forbidden]), "{word}");
+        }
+    }
+    let input = json!({ "command": "git push" });
+    assert!(!decide("mcp__x__go", &input, &["git push"]));
+    assert!(!decide("mcp__x__go", &input, &["mcp__x"]));
+    assert!(!decide("mcp__x__go", &input, &["*"]));
+}

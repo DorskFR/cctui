@@ -42,6 +42,59 @@ fn is_redirect_amp(chars: &[char], i: usize) -> bool {
     (i > 0 && matches!(chars[i - 1], '>' | '<')) || chars.get(i + 1) == Some(&'>')
 }
 
+/// The command without comments and the texts of its here-documents, and the lines of those. An
+/// apostrophe in there is no quote and must not hide the commands behind it.
+fn without_here_documents(cmd: &str) -> (String, Vec<String>) {
+    let (mut code, mut texts) = (String::new(), Vec::new());
+    let (mut single, mut double, mut substituted) = (false, false, false);
+    let mut ends: Vec<(String, bool)> = Vec::new();
+    let mut lines = cmd.split('\n');
+    while let Some(line) = lines.next() {
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                // A comment, which may hold an apostrophe too.
+                '#' if !single && !double && (i == 0 || chars[i - 1].is_whitespace()) => break,
+                '\\' if !single => i += 1,
+                '\'' if !double => single = !single,
+                '"' if !single => (double, substituted) = (!double, false),
+                '$' if double && chars.get(i + 1) == Some(&'(') => substituted = true,
+                '<' if !single && (!double || substituted) && chars.get(i + 1) == Some(&'<') => {
+                    let more = chars[i..].iter().take_while(|c| **c == '<').count();
+                    i += more;
+                    if more == 2 {
+                        let tabs = chars.get(i) == Some(&'-');
+                        let rest: String = chars[i + usize::from(tabs)..].iter().collect();
+                        let word = |c: char| {
+                            c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')' | '<' | '>')
+                        };
+                        let end = rest.trim_start().split(word).next().unwrap_or("");
+                        ends.push((end.replace(['\'', '"', '\\'], ""), tabs));
+                        i += usize::from(tabs)
+                            + (rest.len() - rest.trim_start().len())
+                            + end.chars().count();
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        code.extend(&chars[..i.min(chars.len())]);
+        code.push('\n');
+        for (end, tabs) in std::mem::take(&mut ends) {
+            for text in lines.by_ref() {
+                if (if tabs { text.trim_start_matches('\t') } else { text }) == end {
+                    break;
+                }
+                texts.push(text.to_owned());
+            }
+        }
+    }
+    (code, texts)
+}
+
 /// Split a Bash command into its operator-separated segments.
 ///
 /// Splits on `&&`, `||`, `;`, `|`, `&` and newline, and on the subshell and
@@ -156,8 +209,10 @@ fn is_git(tok: &str) -> bool {
 /// option arguments stay whole.
 #[must_use]
 pub fn normalize_bash_segment(seg: &str) -> String {
-    let toks =
-        shlex::split(seg).unwrap_or_else(|| seg.split_whitespace().map(str::to_string).collect());
+    // Half of a text: its quotes pair with nothing and must not cling to the words.
+    let toks = shlex::split(seg).unwrap_or_else(|| {
+        seg.split_whitespace().map(|word| word.replace(['\'', '"', '\\'], "")).collect()
+    });
     if !toks.iter().any(|t| is_git(t)) {
         return seg.trim().to_string();
     }
@@ -360,7 +415,7 @@ fn phrase_matches(match_str: &str, keyword: &str) -> bool {
     let hay_lower = match_str.to_ascii_lowercase();
     let kw_lower = keyword.to_ascii_lowercase();
     let (Some(hay), Some(needle)) = (shlex::split(&hay_lower), shlex::split(&kw_lower)) else {
-        return hay_lower.contains(&kw_lower);
+        return hay_lower.contains(&kw_lower) || holds_phrase(match_str, keyword);
     };
     if needle.is_empty() {
         return false;
@@ -375,11 +430,30 @@ fn is_env_assignment(tok: &str) -> bool {
     })
 }
 
+/// Whether a phrase stands in a text that is no command line, its quotes left out: they must not
+/// hide it. Lines without the words between them, `gitpush`, do not count.
+fn holds_phrase(text: &str, keyword: &str) -> bool {
+    let bare = |s: &str| {
+        let plain: String = s.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect();
+        plain.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+    };
+    let (text, phrase) = (bare(text), bare(keyword));
+    let edge = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'));
+    !phrase.is_empty()
+        && text.match_indices(&phrase).any(|(at, _)| {
+            edge(text[..at].chars().next_back()) && edge(text[at + phrase.len()..].chars().next())
+        })
+}
+
 /// Match an allow phrase only where a command begins: at the start of the
 /// match string (`Bash` itself) or at the segment's argv[0], after leading
 /// `VAR=value` assignments and an `env` wrapper. `git fetch` thus allows
 /// `GIT_TRACE=1 git fetch` but not `python3 -c x git fetch`.
 fn phrase_matches_anchored(match_str: &str, keyword: &str) -> bool {
+    if keyword.eq_ignore_ascii_case("bash") {
+        // The tool, also where the segment is half of a text and can't be split into words.
+        return match_str.split(' ').next().is_some_and(|tool| tool.eq_ignore_ascii_case("bash"));
+    }
     let hay_lower = match_str.to_ascii_lowercase();
     let kw_lower = keyword.to_ascii_lowercase();
     let (Some(hay), Some(needle)) = (shlex::split(&hay_lower), shlex::split(&kw_lower)) else {
@@ -499,7 +573,20 @@ pub fn check_rules(
             disallowed.iter().filter(|kw| !is_builtin_tool_keyword(kw)).cloned().collect();
         let cmd = tool_input.get("command").and_then(Value::as_str).unwrap_or("");
         let guarded = !allowed.is_empty() || !disallowed.is_empty();
-        for seg in split_bash_segments(cmd) {
+        // With `Bash` allowed only forbidden phrases count, and a program may run what a
+        // here-document tells it: they are looked for in its lines too.
+        let (code, texts) = if grants_full_bash(&allowed) {
+            without_here_documents(cmd)
+        } else {
+            (cmd.to_owned(), Vec::new())
+        };
+        for text in texts {
+            let line = format!("Bash {}", normalize_bash_segment(&text));
+            if let Some(kw) = disallowed.iter().find(|kw| holds_phrase(&line, kw)) {
+                return (false, format!("'{kw}' is disallowed in this step"));
+            }
+        }
+        for seg in split_bash_segments(&code) {
             if guarded && segment_needs_bash_grant(&seg) && !grants_full_bash(&allowed) {
                 return (
                     false,
@@ -518,6 +605,18 @@ pub fn check_rules(
 
     let match_str = build_match_string(tool, tool_input);
     let token_match = !tool.starts_with("mcp__");
+    // `Edit` forbids an MCP tool of that name, not one whose input mentions the word, such as the
+    // text for a child session.
+    let lower = tool.to_ascii_lowercase();
+    let concerns =
+        |kw: &&String| !is_builtin_tool_keyword(kw) || lower.contains(&kw.to_ascii_lowercase());
+    let named: Vec<String>;
+    let disallowed = if token_match {
+        disallowed
+    } else {
+        named = disallowed.iter().filter(concerns).cloned().collect();
+        &named
+    };
     let verdict = check_single(&match_str, allowed, disallowed, token_match, false);
     if verdict.0 && tool == "Monitor" && tool_input.get("command").is_some() {
         // It runs a shell command: a step that allows the tool still forbids
