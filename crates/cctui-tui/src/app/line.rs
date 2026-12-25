@@ -6,18 +6,6 @@ use super::state::{
 };
 use super::transcript;
 
-fn extract_tag_content(text: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    if let Some(start) = text.find(&open)
-        && let Some(end) = text[start..].find(&close)
-    {
-        let content_start = start + open.len();
-        return Some(text[content_start..content_start + end].to_string());
-    }
-    None
-}
-
 fn remove_tag_pair(text: &str, tag: &str) -> String {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
@@ -32,86 +20,46 @@ fn remove_tag_pair(text: &str, tag: &str) -> String {
     text.to_string()
 }
 
-fn strip_all_tags(text: &str) -> String {
-    let mut result = String::new();
-    let mut in_tag = false;
-    for ch in text.chars() {
-        if ch == '<' {
-            in_tag = true;
-        } else if ch == '>' {
-            in_tag = false;
-        } else if !in_tag {
-            result.push(ch);
-        }
-    }
-    result
-}
-
+/// `text` without terminal escape sequences. A bracket alone is the human's own:
+/// `items[0]` and `[5m]` are no colours.
 fn strip_ansi_codes(text: &str) -> String {
-    let mut result = String::new();
-    let mut chars = text.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            while let Some(&c) = chars.peek() {
-                chars.next();
-                if c.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else if ch == '[' {
-            let mut temp = chars.clone();
-            let is_ansi = temp.peek().is_some_and(|&c| c.is_ascii_digit() || c == ';');
-            if is_ansi {
-                while let Some(&c) = chars.peek() {
-                    chars.next();
-                    if c.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            } else {
-                result.push(ch);
-            }
-        } else {
-            result.push(ch);
-        }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\x1b') {
+        out.push_str(&rest[..at]);
+        rest = after_escape(&rest[at + 1..]);
     }
-    result
+    out.push_str(rest);
+    out
 }
 
-/// Strip XML tags, ANSI codes, and system noise from user message text.
-/// Returns None if the result is empty or only whitespace.
-fn clean_user_message(text: &str) -> Option<String> {
-    let mut result = remove_tag_pair(text, "system-reminder");
-    result = remove_tag_pair(&result, "local-command-caveat");
-
-    let cmd_name = extract_tag_content(&result, "command-name");
-    let cmd_args = extract_tag_content(&result, "command-args");
-    let cmd_stdout = extract_tag_content(&result, "local-command-stdout");
-
-    result = remove_tag_pair(&result, "command-name");
-    result = remove_tag_pair(&result, "command-args");
-    result = remove_tag_pair(&result, "local-command-stdout");
-    result = strip_all_tags(&result);
-
-    if let Some(ref name) = cmd_name {
-        let mut cmd_line = format!("/{name}");
-        if let Some(ref args) = cmd_args
-            && !args.is_empty()
-        {
-            cmd_line.push(' ');
-            cmd_line.push_str(args);
-        }
-        if let Some(ref stdout) = cmd_stdout {
-            cmd_line.push_str(" → ");
-            cmd_line.push_str(stdout);
-        }
-        result = if result.trim().is_empty() { cmd_line } else { format!("{cmd_line} {result}") };
+/// What follows the sequence whose escape character stood before `text`. An
+/// unfinished window title takes nothing with it, and a title is one line.
+fn after_escape(text: &str) -> &str {
+    if let Some(title) = text.strip_prefix(']') {
+        return title.find(char::is_control).map_or(title, |end| {
+            let rest = &title[end..];
+            if !rest.starts_with(['\x07', '\x1b']) {
+                return title;
+            }
+            rest.strip_prefix('\x07').or_else(|| rest.strip_prefix("\x1b\\")).unwrap_or(rest)
+        });
     }
+    let (text, held) =
+        text.strip_prefix('[').map_or((text, ' '..='/'), |colours| (colours, ' '..='?'));
+    let last = text.trim_start_matches(|c: char| held.contains(&c));
+    last.strip_prefix(|c: char| ('0'..='~').contains(&c)).unwrap_or(last)
+}
 
-    result = strip_ansi_codes(&result);
-    let trimmed = result.trim();
-    if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+/// What the human wrote, as the webui shows it: only what the harness adds and
+/// terminal escapes go. A turn the harness or cctui wrote never gets here
+/// ([`prose_line`]), so any other tag or `<` is part of the message.
+/// `None` when nothing is left.
+fn clean_user_message(text: &str) -> Option<String> {
+    let text = remove_tag_pair(text, "system-reminder");
+    let text = strip_ansi_codes(&remove_tag_pair(&text, "local-command-caveat"));
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 /// A queue record: the enqueued prompt is the human's own message waiting its
@@ -161,6 +109,10 @@ fn user_line(text: &str, ts: i64, meta: bool) -> Option<ConversationLine> {
     Some(line)
 }
 
+/// What the harness puts in place of a loop's prompt when it wakes the agent.
+/// Mirrors `POLL_SENTINELS` in the webui.
+const LOOP_TICKS: [&str; 2] = ["<<autonomous-loop>>", "<<autonomous-loop-dynamic>>"];
+
 /// Classifies a user turn's prose: peer relay, marker, injected, or human.
 fn prose_line(text: &str, ts: i64, meta: bool) -> Option<ConversationLine> {
     if let Some(peer) = transcript::parse_peer_message(text) {
@@ -186,7 +138,8 @@ fn prose_line(text: &str, ts: i64, meta: bool) -> Option<ConversationLine> {
     }
     // `meta` is set authoritatively at the adapter layer; `looks_meta` catches
     // the turns it misses.
-    if meta || transcript::looks_meta(text) {
+    let tick = LOOP_TICKS.iter().any(|tick| text.trim_start().starts_with(tick));
+    if meta || tick || transcript::looks_meta(text) {
         return Some(ConversationLine::new(LineKind::System, text.trim(), ts));
     }
     clean_user_message(text).map(|cleaned| ConversationLine::new(LineKind::User, cleaned, ts))
@@ -351,6 +304,8 @@ fn line_of(event: &AgentEvent) -> Option<ConversationLine> {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use cctui_proto::models::TokenUsage;
     use cctui_proto::ws::AgentEvent;
@@ -429,6 +384,30 @@ mod tests {
     fn an_injected_user_turn_reads_as_system() {
         let ln = line(&text("▷ User: <task-notification>agent done</task-notification>", None));
         assert_eq!(ln.kind, LineKind::System);
+    }
+
+    #[test]
+    fn what_cctui_and_a_loop_tell_the_agent_is_not_the_humans_turn() {
+        let notice = "<cctuiverse-linked peer=\"bob\" id=\"remote:1\">\n\
+                      You are now linked.\n</cctuiverse-linked>";
+        for before in ["", "Another Claude session sent a message:\n"] {
+            let ln = line(&text(&format!("▷ User: {before}{notice}"), None));
+            assert_eq!(ln.kind, LineKind::Marker);
+            assert_eq!(ln.text, "linked with bob");
+        }
+        let quoted = line(&text(&format!("▷ User: what is this?\n{notice}"), None));
+        assert_eq!(quoted.kind, LineKind::User);
+        assert!(quoted.text.ends_with(notice), "{}", quoted.text);
+        for tick in ["<<autonomous-loop>>", "<<autonomous-loop-dynamic>>"] {
+            let ln = line(&text(&format!("▷ User: {tick}"), None));
+            assert_eq!(ln.kind, LineKind::System, "{tick}");
+        }
+    }
+
+    #[test]
+    fn an_unfinished_window_title_does_not_take_the_lines_after_it() {
+        let ln = line(&text("▷ User: \x1b]0;make\nit \x1b[31mfailed\x1b[0m here", None));
+        assert_eq!(ln.text, "0;make\nit failed here");
     }
 
     #[test]

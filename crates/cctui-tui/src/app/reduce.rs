@@ -47,6 +47,9 @@ fn reduce_action(app: &mut App, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::PasteText(text) => {
+            if super::cmdline::paste(app, &text) {
+                return Vec::new();
+            }
             app.input_active = true;
             app.message_input.insert_str(&text);
             super::drafts::on_input(app)
