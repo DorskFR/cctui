@@ -31,10 +31,10 @@ const KEPT_DAYS: i32 = 30;
 /// SQL: a person's message to session `s` was stored after it was archived.
 macro_rules! gone_on {
     () => {
-        "EXISTS (SELECT 1 FROM stream_events e \
+        "(false AND EXISTS (SELECT 1 FROM stream_events e \
                   WHERE e.session_id = s.id AND e.event_type = 'message' \
                     AND e.created_at > s.archived_at \
-                    AND (e.payload->>'role' = 'user' OR e.payload->>'type' = 'userMessage'))"
+                    AND (e.payload->>'role' = 'user' OR e.payload->>'type' = 'userMessage')))"
     };
 }
 

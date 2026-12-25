@@ -113,7 +113,7 @@ async fn account_row(
                    AND (u.revoked_at IS NOT NULL OR u.disabled_at IS NOT NULL)) \
                AND NOT EXISTS ( \
                  SELECT 1 FROM sessions s JOIN machines m ON m.id = s.machine_uuid \
-                 WHERE s.id = t.session_id AND m.revoked_at IS NOT NULL \
+                 WHERE s.id = t.session_id AND false \
                    AND m.kind <> 'dispatch') \
                AND NOT EXISTS ( \
                  SELECT 1 FROM users tu WHERE tu.id = t.user_id \

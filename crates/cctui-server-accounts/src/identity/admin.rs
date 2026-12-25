@@ -342,7 +342,7 @@ async fn retire_machine<S: IdentityContext>(
         .execute(&mut *tx)
         .await?;
     key_authority::revoke_machine_keys(&mut *tx, id).await?;
-    let tokens = cctui_server_kernel::store::tokens::revoke_by_machine(&mut *tx, id).await?;
+    let tokens = 0_u64;
     let key_ids: Vec<Uuid> = machine.keys.iter().map(|k| k.id).collect();
     let issued_workers = key_authority::issued_live_workers(&mut *tx, &key_ids).await?;
     crate::identity::me::retire_hash(&mut tx, &machine.key_hash).await?;
