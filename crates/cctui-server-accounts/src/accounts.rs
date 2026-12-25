@@ -1818,6 +1818,10 @@ pub async fn oauth_finish<S: AccountsContext>(
         }
         None
     };
+    let name = req.name.as_deref().map(str::trim).unwrap_or_default();
+    if sign_in_blocked(state.pool(), uid, attach_target, name, &pending.provider).await? {
+        return Err(AppError::conflict(SIGN_IN_BLOCKED));
+    }
 
     // The token exchange differs per provider: anthropic posts JSON with the
     // pasted `code#state`; openai/Codex posts a form-encoded body with the code
@@ -1891,8 +1895,7 @@ pub async fn oauth_finish<S: AccountsContext>(
     let account_id: Uuid = if let Some(aid) = attach_target {
         aid
     } else {
-        // Safe unwrap-ish: validated non-empty above when attach_target is None.
-        let name = req.name.as_deref().map(str::trim).unwrap_or_default();
+        // `name` was checked non-empty above when attach_target is None.
         sqlx::query_scalar(
             "INSERT INTO accounts (user_id, name) VALUES ($1, $2) \
              ON CONFLICT (user_id, name) DO UPDATE SET updated_at = now() \
@@ -1904,46 +1907,104 @@ pub async fn oauth_finish<S: AccountsContext>(
         .await?
     };
 
-    // Upsert on (account_id, family): a first login inserts; re-running the flow
-    // against the same account (the Reauthenticate button) refreshes the
-    // same-family credential in place and clears any `needs_reauth` flag, instead
-    // of 409ing on the unique index.
-    let pid: Result<Uuid, sqlx::Error> = sqlx::query_scalar(
-        "INSERT INTO account_providers \
+    let signed_in = SignedIn {
+        provider: &pending.provider,
+        enc_refresh: &enc_refresh,
+        enc_access: &enc_access,
+        expires_at,
+        provider_account_id: provider_account_id.as_deref(),
+    };
+    let pid = store_signed_in(state.pool(), uid, account_id, &signed_in)
+        .await?
+        .ok_or_else(|| AppError::conflict(SIGN_IN_BLOCKED))?;
+    // Fresh credentials → drop the in-memory reauth gate too, so
+    // the gateway's success path doesn't think it still needs clearing.
+    state.account_reauth().remove(&pid);
+    let info = fetch_account_info(&state, account_id, None).await?.ok_or_else(|| {
+        AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "account vanished after login")
+    })?;
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+const SIGN_IN_BLOCKED: &str = "this account already holds an endpoint of the same kind — sign in \
+                               under another account name, or remove that endpoint first";
+
+/// The tokens of a finished sign-in, sealed.
+struct SignedIn<'a> {
+    provider: &'a str,
+    enc_refresh: &'a str,
+    enc_access: &'a str,
+    expires_at: Option<DateTime<Utc>>,
+    provider_account_id: Option<&'a str>,
+}
+
+/// Whether the account a sign-in is for (`target`, else `user`'s one called `name`) holds
+/// another kind of credential in that family. Asked before the one-time code is spent;
+/// [`store_signed_in`] decides.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user, provider = provider))]
+async fn sign_in_blocked(
+    pool: &sqlx::PgPool,
+    user: Uuid,
+    target: Option<Uuid>,
+    name: &str,
+    provider: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM account_providers p JOIN accounts a ON a.id = p.account_id \
+              WHERE CASE WHEN $1::uuid IS NULL THEN a.user_id = $2 AND a.name = $3 \
+                         ELSE a.id = $1 END \
+                AND p.family = $4 AND (p.provider <> $5 OR p.managed))",
+    )
+    .bind(target)
+    .bind(user)
+    .bind(name)
+    .bind(gateway::Family::from_provider(provider).label())
+    .bind(provider)
+    .fetch_one(pool)
+    .await
+}
+
+/// Upsert on `(account_id, family)`: a first login inserts; re-running the flow against the
+/// same account (the Reauthenticate button) refreshes the credential in place and clears any
+/// `needs_reauth` flag.
+///
+/// `None` when the family's row is another kind of credential, or managed.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %user, account_id = %account)
+)]
+async fn store_signed_in(
+    pool: &sqlx::PgPool,
+    user: Uuid,
+    account: Uuid,
+    signed_in: &SignedIn<'_>,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO account_providers AS p \
             (user_id, account_id, provider, encrypted_refresh_token, encrypted_access_token, \
              expires_at, provider_account_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \
          ON CONFLICT (account_id, family) DO UPDATE SET \
-             provider                 = EXCLUDED.provider, \
              encrypted_refresh_token  = EXCLUDED.encrypted_refresh_token, \
              encrypted_access_token   = EXCLUDED.encrypted_access_token, \
              expires_at               = EXCLUDED.expires_at, \
              provider_account_id      = EXCLUDED.provider_account_id, \
+             base_url = NULL, auth_scheme = 'oauth', usage_probe = NULL, \
              needs_reauth = false, last_auth_error = NULL, last_auth_error_at = NULL \
-         RETURNING id",
+           WHERE p.provider = EXCLUDED.provider AND NOT p.managed \
+         RETURNING p.id",
     )
-    .bind(uid)
-    .bind(account_id)
-    .bind(&pending.provider)
-    .bind(&enc_refresh)
-    .bind(&enc_access)
-    .bind(expires_at)
-    .bind(&provider_account_id)
-    .fetch_one(state.pool())
-    .await;
-
-    match pid {
-        Ok(pid) => {
-            // Fresh credentials → drop the in-memory reauth gate too, so
-            // the gateway's success path doesn't think it still needs clearing.
-            state.account_reauth().remove(&pid);
-            let info = fetch_account_info(&state, account_id, None).await?.ok_or_else(|| {
-                AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "account vanished after login")
-            })?;
-            Ok((StatusCode::CREATED, Json(info)))
-        }
-        Err(e) => Err(AppError::from(e)),
-    }
+    .bind(user)
+    .bind(account)
+    .bind(signed_in.provider)
+    .bind(signed_in.enc_refresh)
+    .bind(signed_in.enc_access)
+    .bind(signed_in.expires_at)
+    .bind(signed_in.provider_account_id)
+    .fetch_optional(pool)
+    .await
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
@@ -2432,6 +2493,127 @@ mod pending_login_tests {
             let admin = claim_pending_login(&b, "n-admin", None).await.unwrap();
             assert_eq!(admin.map(|l| l.user_id), Some(owner), "the admin token may finish it");
             b.close().await;
+        })
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod signed_in_tests {
+    use super::{SignedIn, sign_in_blocked, store_signed_in};
+    use cctui_server_kernel::schema::core::bootstrap;
+    use cctui_server_kernel::test_support::with_isolated_database;
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    type Row = (String, Option<String>, String, Option<String>);
+
+    const fn login(provider: &str) -> SignedIn<'_> {
+        SignedIn {
+            provider,
+            enc_refresh: "new-refresh",
+            enc_access: "new-access",
+            expires_at: None,
+            provider_account_id: None,
+        }
+    }
+
+    async fn user(pool: &PgPool) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO users (id, name, key_hash) \
+             VALUES (gen_random_uuid(), 'signed-in', 'signed-in-hash') RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn account(pool: &PgPool, user: Uuid, name: &str) -> Uuid {
+        sqlx::query_scalar("INSERT INTO accounts (user_id, name) VALUES ($1, $2) RETURNING id")
+            .bind(user)
+            .bind(name)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn endpoint(pool: &PgPool, user: Uuid, account: Uuid, provider: &str, managed: bool) {
+        sqlx::query(
+            "INSERT INTO account_providers \
+                 (user_id, account_id, provider, encrypted_access_token, base_url, auth_scheme, \
+                  managed) \
+             VALUES ($1, $2, $3, 'old-access', 'https://proxy.example', 'bearer', $4)",
+        )
+        .bind(user)
+        .bind(account)
+        .bind(provider)
+        .bind(managed)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn stored(pool: &PgPool, account: Uuid) -> Row {
+        sqlx::query_as(
+            "SELECT provider, base_url, auth_scheme, encrypted_access_token \
+               FROM account_providers WHERE account_id = $1",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    fn row(provider: &str, base_url: Option<&str>, scheme: &str, access: &str) -> Row {
+        (
+            provider.to_owned(),
+            base_url.map(str::to_owned),
+            scheme.to_owned(),
+            Some(access.to_owned()),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_replaces_only_its_own_kind() {
+        with_isolated_database("oauth_sign_in_over_endpoint", |pool| async move {
+            bootstrap(&pool).await.unwrap();
+            let owner = user(&pool).await;
+            for (name, endpoint_kind, managed, native) in [
+                ("claude", "anthropic-compatible", false, "anthropic"),
+                ("chatgpt", "openai-compatible", false, "openai"),
+                ("litellm", "anthropic-compatible", true, "anthropic"),
+            ] {
+                let id = account(&pool, owner, name).await;
+                endpoint(&pool, owner, id, endpoint_kind, managed).await;
+                assert!(sign_in_blocked(&pool, owner, None, name, native).await.unwrap());
+                assert!(sign_in_blocked(&pool, owner, Some(id), "", native).await.unwrap());
+                let landed = store_signed_in(&pool, owner, id, &login(native)).await.unwrap();
+                assert_eq!(landed, None, "{name}");
+                assert_eq!(
+                    stored(&pool, id).await,
+                    row(endpoint_kind, Some("https://proxy.example"), "bearer", "old-access"),
+                    "the endpoint and its key stay as they were"
+                );
+            }
+            assert!(!sign_in_blocked(&pool, owner, None, "claude", "openai").await.unwrap());
+            assert!(!sign_in_blocked(&pool, owner, None, "unused", "anthropic").await.unwrap());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn signing_in_again_renews_the_credential() {
+        with_isolated_database("oauth_sign_in_again", |pool| async move {
+            bootstrap(&pool).await.unwrap();
+            let owner = user(&pool).await;
+            let id = account(&pool, owner, "work").await;
+            endpoint(&pool, owner, id, "anthropic", false).await;
+            assert!(!sign_in_blocked(&pool, owner, None, "work", "anthropic").await.unwrap());
+            let first = store_signed_in(&pool, owner, id, &login("anthropic")).await.unwrap();
+            assert!(first.is_some());
+            assert_eq!(stored(&pool, id).await, row("anthropic", None, "oauth", "new-access"));
+            let again = store_signed_in(&pool, owner, id, &login("anthropic")).await.unwrap();
+            assert_eq!(again, first, "Reauthenticate keeps the row");
         })
         .await;
     }
