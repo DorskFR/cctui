@@ -207,8 +207,8 @@ async fn status_of(
 /// name across owners while its record keeps the caller's own user, so a name
 /// that user does not own resolves the way the dispatch did.
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = ?user_id, dispatcher = name))]
-async fn dispatcher_for(
-    state: &impl DispatchLivenessContext,
+pub(crate) async fn dispatcher_for(
+    state: &impl DispatchContext,
     user_id: Option<Uuid>,
     name: &str,
 ) -> Option<Arc<dyn Dispatcher>> {

@@ -8,7 +8,8 @@
 //! it as *done* without a failure and nothing nested under it is still live:
 //! a session that asks a question, is stopped by hand, or fails stays on the
 //! list so the human can look, and one waiting on its children is re-checked
-//! each tick until the last of them is done.
+//! each tick until the last of them is done. One with a message or a wake
+//! still to come stays until that has been and gone.
 //!
 //! A live session is armed the same way from the composer ([`arm`]), with
 //! the time it was armed: until an assistant message lands after that time,
@@ -33,6 +34,42 @@ use crate::store::sessions::SessionRowStatus;
 /// Unclaimed intents older than this are dropped: the spawn never registered.
 const INTENT_TTL_SECS: i64 = 6 * 3600;
 const BATCH: i64 = 100;
+
+/// Whether something would be lost if the row of `sessions` were archived now:
+/// a wake it set itself, or a message or event waiting for it.
+///
+/// An event that names its parent outlives the session: it comes back as a
+/// follow-up. Not so the long wake of a subagent, which goes on in place. A
+/// timer of an ended session cannot fire.
+macro_rules! still_to_come_sql {
+    () => {
+        concat!(
+            "(EXISTS (SELECT 1 FROM session_timers t WHERE t.session_id = sessions.id \
+                   AND t.timer_at IS NOT NULL AND t.timer_prompt IS NOT NULL \
+                   AND sessions.ended_at IS NULL) \
+          OR EXISTS (SELECT 1 FROM inbox_lanes l JOIN inbox_events e ON e.lane_id = l.id \
+                      WHERE l.session_id = sessions.id AND l.preset_id IS NULL \
+                        AND NOT l.paused AND e.status IN ('pending', 'claimed') \
+                        AND (e.parent_session_id IS NULL OR sessions.parent_id IS NOT NULL AND ",
+            crate::followup::nests_under_parent!("sessions"),
+            ")))"
+        )
+    };
+}
+pub(crate) use still_to_come_sql;
+
+pub const STILL_TO_COME_SQL: &str = still_to_come_sql!();
+
+pub async fn still_to_come(pool: &sqlx::PgPool, session_id: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND ",
+        still_to_come_sql!(),
+        ")"
+    ))
+    .bind(session_id)
+    .fetch_one(pool)
+    .await
+}
 
 /// Remember that the session spawned under `spawn_key` wants archiving once
 /// its first turn ends. Best-effort: a lost intent leaves the session listed.
@@ -322,6 +359,7 @@ pub async fn run<S: SessionsContext>(state: &S, owner: Option<Uuid>) {
                AND {REPLIED_SINCE_ARMED_SQL} \
                AND NOT (status = 'ended' AND metadata ? 'superseded' \
                         AND COALESCE(end_reason IN ('daemon_lost', 'machine_offline'), false)) \
+               AND NOT {STILL_TO_COME_SQL} \
              LIMIT $1",
         live_sessions_predicate!()
     );
@@ -400,6 +438,8 @@ pub async fn run<S: SessionsContext>(state: &S, owner: Option<Uuid>) {
 /// When the idle-TTL sweep (`auto_archive_stale`) will archive a session:
 /// `ttl_secs` after its last heartbeat, unless pinned, already archived, a
 /// draft, or the sweep is disabled (`0`).
+///
+/// The caller leaves out a session with something [`still_to_come`].
 #[must_use]
 pub fn stale_archive_due(
     status: SessionStatus,

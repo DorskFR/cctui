@@ -774,6 +774,10 @@ impl AcpSession {
         {
             return;
         }
+        // An agent can still be replaying after it answered `session/load`.
+        if self.turns == 0 && self.params.resume.is_some() && is_transcript(update) {
+            return;
+        }
         for out in self.coalescer.update(update) {
             self.emit_out(local_id, out).await;
         }
@@ -1253,6 +1257,20 @@ async fn turn_done(
     }
 }
 
+fn is_transcript(update: &Value) -> bool {
+    matches!(
+        update.get("sessionUpdate").and_then(Value::as_str),
+        Some(
+            "user_message_chunk"
+                | "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call"
+                | "tool_call_update"
+                | "plan"
+        )
+    )
+}
+
 fn machine_name() -> Option<String> {
     std::env::var("HOSTNAME").ok().filter(|h| !h.is_empty()).or_else(|| {
         std::fs::read_to_string("/etc/hostname")
@@ -1412,6 +1430,28 @@ mod tests {
         session.turn = Some(Turn { turn_id: None, degraded: false });
         assert!(session.on_turn_done(Ok(Ok(end_turn()))).await);
         assert_eq!(idle_details(&drain(&mut rx)), vec![None], "a clean turn stays plain idle");
+    }
+
+    #[tokio::test]
+    async fn a_replay_that_goes_on_after_the_load_answer_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, mut rx) = test_session(dir.path(), false);
+        session.params.resume = Some(Resume { session_id: "acp-1".to_owned(), started_at_ms: 1 });
+        let said = |kind: &str| {
+            serde_json::json!({ "update": {
+                "sessionUpdate": kind, "content": { "type": "text", "text": "Done." },
+            } })
+        };
+        for kind in ["user_message_chunk", "agent_thought_chunk", "agent_message_chunk"] {
+            session.on_update("acp-1", &said(kind)).await;
+        }
+        session.flush_streamed("acp-1").await;
+        assert!(drain(&mut rx).is_empty());
+
+        session.turns = 1;
+        session.on_update("acp-1", &said("agent_message_chunk")).await;
+        session.flush_streamed("acp-1").await;
+        assert_eq!(drain(&mut rx).len(), 1, "the first turn after it is told");
     }
 
     #[tokio::test]

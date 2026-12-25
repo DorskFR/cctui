@@ -12,7 +12,7 @@ test.use({
 test.skip(({ browserName }) => browserName !== 'chromium', 'fake media devices are Chromium flags');
 
 async function open(page: Page, width: number) {
-	await stubDrawer(page);
+	await stubDrawer(page, { turns: 3 });
 	await page.route('**/api/v1/voice/config', (route) =>
 		route.fulfill({
 			json: {
@@ -62,7 +62,9 @@ const box = async (target: ReturnType<Page['locator']>) => {
 for (const width of [390, 1280]) {
 	test.describe(`${width}px`, () => {
 		test('dictation and voice mode share one strip: the end slot is Send, then Mute', async ({ page }) => {
+			test.setTimeout(60_000);
 			const errors = watch(page);
+			const ortModule = page.waitForResponse((r) => r.url().endsWith('/vad/ort-wasm-simd-threaded.mjs'), { timeout: 0 });
 			await open(page, width);
 			const composer = page.locator('[data-journey="composer"]');
 			const field = composer.locator('.field');
@@ -129,6 +131,10 @@ for (const width of [390, 1280]) {
 			const bar = composer.locator('[data-journey="voice-live"]');
 			await expect(bar).toBeVisible();
 			await expect(composer).toBeVisible();
+			const mjs = await ortModule;
+			expect(mjs.status()).toBe(200);
+			expect(mjs.headers()['content-type']).toMatch(/^(text|application)\/javascript/);
+			await expect(bar, 'the speech detector started').toContainText('Listening', { timeout: 30_000 });
 			expect(await voice.boundingBox()).toEqual(spot);
 			await expect(voice).toHaveAttribute('aria-label', 'Leave voice mode');
 			await expect(bar.locator('.wave')).toBeVisible();

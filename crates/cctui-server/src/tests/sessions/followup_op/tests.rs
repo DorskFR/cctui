@@ -403,6 +403,34 @@ async fn the_followup_gets_the_messages_and_the_wake_still_to_come() {
 }
 
 #[tokio::test]
+async fn a_followup_from_the_dialog_keeps_the_limits_of_its_source() {
+    use cctui_proto::api::{SpawnCapability, SpawnRequest};
+    use cctui_server_kernel::store::spawn_capabilities;
+    let Some(f) = fixture("followup_op_dialog_limits").await else { return };
+    let limits = SpawnCapability { max_children: Some(3), ..SpawnCapability::machine_default() };
+    spawn_capabilities::upsert(&f.pool, &f.source, &limits).await.unwrap();
+    let request = |relation: Option<&str>| -> SpawnRequest {
+        serde_json::from_value(serde_json::json!({
+            "machine_id": f.machine.to_string(),
+            "working_dir": "/w",
+            "relation": relation,
+            "parent_session_id": f.source,
+        }))
+        .unwrap()
+    };
+    let kept = async |mut req: SpawnRequest| {
+        cctui_server_sessions::followup_op::keep_limits(&f.pool, &mut req).await.unwrap();
+        req.spawn_capability.and_then(|c| c.max_children)
+    };
+    assert_eq!(kept(request(Some("followup"))).await, Some(3));
+    assert_eq!(kept(request(None)).await, None, "no follow-up");
+    let tighter = SpawnCapability { max_children: Some(1), ..SpawnCapability::machine_default() };
+    let named = SpawnRequest { spawn_capability: Some(tighter), ..request(Some("followup")) };
+    assert_eq!(kept(named).await, Some(1), "what the caller asks for stays");
+    cleanup(&f).await;
+}
+
+#[tokio::test]
 async fn an_undelivered_message_and_its_notice_go_along_to_the_next_followup() {
     use cctui_server_sessions::scheduled_messages::claim_one;
     let Some(f) = fixture("followup_op_dead_goes_along").await else { return };

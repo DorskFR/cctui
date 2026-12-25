@@ -141,8 +141,11 @@ pub async fn list<S: SessionsContext>(
     Ok(Json(rows))
 }
 
+/// New words make the caller the author: they go out under the rights of
+/// whoever wrote them. A changed time alone leaves the author.
 pub async fn update<S: SessionsContext>(
     State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
     Path((session_id, queue_id)): Path<(String, uuid::Uuid)>,
     Json(patch): Json<PatchScheduled>,
 ) -> ApiResult<StatusCode> {
@@ -159,6 +162,9 @@ pub async fn update<S: SessionsContext>(
         "UPDATE inbox_events e SET \
            body = COALESCE($3, e.body), \
            sealed_body = CASE WHEN $3::text IS NULL THEN e.sealed_body ELSE $5 END, \
+           user_id = CASE WHEN $3::text IS NULL \
+                            OR ($3 = e.body AND $5::text IS NOT DISTINCT FROM e.sealed_body) \
+                          THEN e.user_id ELSE $6 END, \
            not_before = COALESCE($4, e.not_before), \
            next_attempt_at = COALESCE($4, e.next_attempt_at), \
            attempts = CASE WHEN $4 IS NULL THEN e.attempts ELSE 0 END \
@@ -171,6 +177,7 @@ pub async fn update<S: SessionsContext>(
     .bind(body)
     .bind(patch.deliver_at)
     .bind(sealed_body)
+    .bind(ctx.user_id)
     .execute(state.pool())
     .await?;
     if res.rows_affected() == 0 {

@@ -2309,7 +2309,7 @@ mod tests {
         let CallKind::Outcome(req) = call.kind else { panic!("expected an outcome") };
         assert_eq!(req.status, OutcomeStatus::NeedsInput);
         assert_eq!(req.headline, "Which branch?");
-        assert!(req.body.is_none());
+        assert_eq!(req.body.as_deref(), Some("Which branch?\nsecond line"));
         assert_eq!(req.evidence, ["https://example.test/a"]);
         assert_eq!(req.source, OutcomeSource::Tool);
         assert!(call_feature(&CallKind::Outcome(req)).is_none(), "outcomes are core");

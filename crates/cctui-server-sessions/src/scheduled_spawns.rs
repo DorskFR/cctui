@@ -2,6 +2,7 @@
 //! `draft:<id>` lane, keyed by the draft id so a reschedule replaces it.
 
 use crate::routes::spawn;
+use axum::http::StatusCode;
 use cctui_proto::ws::{ScheduledLaunchState, ServerEvent};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -9,8 +10,10 @@ use uuid::Uuid;
 use crate::auth::{AuthContext, Scope};
 use crate::bus::Bus;
 use crate::context::SessionsContext;
+use crate::error::AppError;
 use crate::inbox::claim::{BatchEvent, Held};
 use crate::inbox::deliver::Outcome;
+use crate::inbox::queued::{OWNER_GONE, acting_as};
 use crate::store::sessions::SessionRowStatus;
 
 pub const LANE_PREFIX: &str = "draft:";
@@ -61,6 +64,23 @@ pub(crate) fn scheduled_ctx(owner: Uuid) -> AuthContext {
         scopes: [Scope::Read, Scope::Spawn, Scope::Dispatch].into_iter().collect(),
         expires_at: None,
     }
+}
+
+/// The machine owner's context, for as long as `author`, who scheduled the
+/// draft, may start it: never with a scope `author` lacks now.
+async fn launch_ctx<S: SessionsContext>(
+    state: &S,
+    author: Uuid,
+    owner: Uuid,
+    draft_id: &str,
+) -> Result<AuthContext, AppError> {
+    let Some(author) = acting_as(state.pool(), author).await? else {
+        return Err(AppError::forbidden(OWNER_GONE));
+    };
+    spawn::authorize_session_launch(state, &author, draft_id).await?;
+    let mut ctx = scheduled_ctx(owner);
+    ctx.scopes.retain(|scope| author.has(*scope));
+    Ok(ctx)
 }
 
 async fn draft_facts(
@@ -168,13 +188,13 @@ pub async fn launch<S: SessionsContext>(
     draft_id: &str,
     events: &[BatchEvent],
 ) -> Outcome {
-    let Some(held) = events.first().map(BatchEvent::held) else { return Outcome::Skip };
+    let Some(event) = events.first() else { return Outcome::Skip };
     let facts = match draft_facts(state.pool(), draft_id).await {
         Ok(facts) => facts,
         Err(e) => return Outcome::Retry(e.to_string()),
     };
     let Some((status, owner)) = facts else {
-        return match drop_batch(state.pool(), held).await {
+        return match drop_batch(state.pool(), event.held()).await {
             Ok(_) => Outcome::Skip,
             Err(e) => Outcome::Retry(e.to_string()),
         };
@@ -185,7 +205,18 @@ pub async fn launch<S: SessionsContext>(
     let Some(owner) = owner else {
         return Outcome::Dead("draft's machine no longer exists".to_owned());
     };
-    let ctx = scheduled_ctx(owner);
+    let ctx = match launch_ctx(state, event.user_id, owner, draft_id).await {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            let (code, axum::Json(e)) = e.into_parts();
+            return if code == StatusCode::FORBIDDEN {
+                tracing::warn!(draft = %draft_id, "scheduled draft refused: {}", e.error);
+                Outcome::Dead(e.error)
+            } else {
+                Outcome::Retry(e.error)
+            };
+        }
+    };
     match spawn::launch_stored_draft(state, &ctx, draft_id, std::collections::BTreeMap::new()).await
     {
         Ok((_, axum::Json(launched))) => {

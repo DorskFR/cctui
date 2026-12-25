@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 
 use cctui_proto::adapter::{ForkExtract, ForkMode};
 
+use super::transcript::user_text_is_meta;
+
 /// A conversation line carries a `uuid`; header/meta lines (custom-title,
 /// agent-name, …) do not and are never part of the parentUuid chain.
 fn is_conversation(line: &Value) -> bool {
@@ -33,6 +35,31 @@ fn is_turn_start(line: &Value) -> bool {
         return false;
     }
     !has_tool_result(line)
+}
+
+/// A user line claude wrote itself (a skill's text, a stop hook's answer): it
+/// belongs to the turn it stands in. `isMeta` alone doesn't say so: a reply
+/// sent through cctui and another session's message carry it too.
+fn is_injected(line: &Value) -> bool {
+    line.get("isMeta").and_then(Value::as_bool) == Some(true)
+        && line.get("origin").is_none_or(Value::is_null)
+        && (line.get("sourceToolUseID").is_some() || user_text_is_meta(&user_text(line)))
+}
+
+fn user_text(line: &Value) -> String {
+    let content = line.get("message").and_then(|m| m.get("content"));
+    if let Some(text) = content.and_then(Value::as_str) {
+        return text.to_owned();
+    }
+    let blocks = content.and_then(Value::as_array).into_iter().flatten();
+    let texts: Vec<&str> = blocks.filter_map(|b| b.get("text").and_then(Value::as_str)).collect();
+    texts.join("\n")
+}
+
+/// A message that reached a running turn: claude writes it only as an
+/// attachment, so this line is its one copy.
+fn is_queued_message(line: &Value) -> bool {
+    line.pointer("/attachment/type").and_then(Value::as_str) == Some("queued_command")
 }
 
 fn has_tool_result(line: &Value) -> bool {
@@ -56,7 +83,7 @@ fn anchor_index(lines: &[Value], anchor: &str) -> Option<usize> {
 
 /// The set of conversation-line indices kept for a `selected` fork: every line
 /// belonging to a turn that contains at least one selected message. A turn runs
-/// from a `is_turn_start` user line up to (excluding) the next one.
+/// from a `is_turn_start` user line the user wrote up to (excluding) the next.
 fn selected_indices(lines: &[Value], selected: &HashSet<&str>) -> HashSet<usize> {
     let mut kept = HashSet::new();
     let mut turn: Vec<usize> = Vec::new();
@@ -72,7 +99,7 @@ fn selected_indices(lines: &[Value], selected: &HashSet<&str>) -> HashSet<usize>
         if !is_conversation(line) {
             continue;
         }
-        if is_turn_start(line) {
+        if is_turn_start(line) && !is_injected(line) {
             flush(&mut turn, &mut turn_hit, &mut kept);
         }
         turn.push(i);
@@ -171,7 +198,10 @@ fn relink(mut lines: Vec<Value>, child_session_id: &str) -> Vec<Value> {
 
 /// Slice a parsed transcript (one `Value` per JSONL line) into the kept lines
 /// for a child fork. Header/meta lines preceding the first kept conversation
-/// line are retained (they carry session identity); trailing meta is dropped.
+/// line are retained (they carry session identity); trailing meta is dropped,
+/// and so are attachments, which are part of the chain, except a message that
+/// was sent into a kept turn. A header line that names a line of the parent
+/// (`leafUuid`) is dropped: the child lacks that line.
 ///
 /// Errors when the anchor / selection resolves to nothing.
 pub fn slice_transcript(
@@ -215,20 +245,35 @@ pub fn slice_transcript(
         anyhow::bail!("fork selection kept no messages");
     }
 
-    let first_kept = keep_conv.iter().copied().min().unwrap_or(0);
+    // A resumable transcript must open on a user turn; leading assistant /
+    // tool-result lines the cut exposed (after mode) are dropped.
+    let Some(first_kept) =
+        conv.iter().copied().find(|i| keep_conv.contains(i) && is_turn_start(&lines[*i]))
+    else {
+        anyhow::bail!("fork selection kept no user turn");
+    };
 
-    let mut kept: Vec<Value> = lines
+    let keeps = |i: &usize| *i >= first_kept && keep_conv.contains(i);
+    let inside_kept = |i: usize| {
+        let next = conv.partition_point(|&c| c < i);
+        next > 0 && keeps(&conv[next - 1]) && conv.get(next).is_some_and(keeps)
+    };
+
+    let kept: Vec<Value> = lines
         .iter()
         .enumerate()
-        .filter(|&(i, l)| if is_conversation(l) { keep_conv.contains(&i) } else { i < first_kept })
+        .filter(|&(i, l)| {
+            if is_conversation(l) {
+                keeps(&i)
+            } else if i > first_kept {
+                is_queued_message(l) && inside_kept(i)
+            } else {
+                (l.get("uuid").is_none() || i < conv[0])
+                    && l.get("leafUuid").is_none_or(Value::is_null)
+            }
+        })
         .map(|(_, l)| l.clone())
         .collect();
-
-    // A resumable transcript must open on a user turn; drop leading assistant /
-    // tool-result lines the cut may have exposed (after/selected modes).
-    while kept.first().is_some_and(|l| is_conversation(l) && !is_turn_start(l)) {
-        kept.remove(0);
-    }
 
     let kept = repair_tool_pairs(kept);
     if !kept.iter().any(is_conversation) {
@@ -237,6 +282,8 @@ pub fn slice_transcript(
     Ok(relink(kept, child_session_id))
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +446,59 @@ mod tests {
             slice_transcript(&lines, &extract(ForkMode::After, Some("m1"), &[]), "child").unwrap();
         assert_eq!(ids(&out), vec!["next", "m2"]);
         assert_eq!(out.first().unwrap().get("type").and_then(Value::as_str), Some("user"));
+    }
+
+    #[test]
+    fn a_message_sent_into_a_kept_turn_stays() {
+        let queued = |uuid: &str| {
+            json!({
+                "type": "attachment", "uuid": uuid, "parentUuid": "x", "sessionId": "parent-sess",
+                "attachment": { "type": "queued_command", "prompt": uuid },
+            })
+        };
+        // U1 -> A(m1, t1) -> result -> q1 -> A(m2) -> U2 -> A(m3, t2) -> result -> q2 -> A(m4)
+        let lines = vec![
+            header(),
+            user("u1", "", "hi"),
+            assistant_tool("a1", "u1", "m1", "t1"),
+            tool_result("r1", "a1", "t1"),
+            queued("q1"),
+            assistant("a2", "q1", "m2", "done"),
+            user("u2", "a2", "more"),
+            assistant_tool("a3", "u2", "m3", "t2"),
+            tool_result("r2", "a3", "t2"),
+            queued("q2"),
+            assistant("a4", "q2", "m4", "done"),
+        ];
+        for (mode, id, want) in [
+            (ForkMode::UpTo, "m1", vec!["u1"]),
+            (ForkMode::UpTo, "m2", vec!["u1", "a1", "r1", "q1", "a2"]),
+            (ForkMode::After, "m1", vec!["u2", "a3", "r2", "q2", "a4"]),
+            (ForkMode::Selected, "m2", vec!["u1", "a1", "r1", "q1", "a2"]),
+            (ForkMode::Selected, "m4", vec!["u2", "a3", "r2", "q2", "a4"]),
+        ] {
+            let slice = extract(mode, Some(id), &[id]);
+            let out = slice_transcript(&lines, &slice, "child").unwrap();
+            let uuids: Vec<&str> =
+                out.iter().filter_map(|l| l.get("uuid").and_then(Value::as_str)).collect();
+            assert_eq!(uuids, want, "{slice:?}");
+            let mut parent = None;
+            for line in out.iter().filter(|l| l.get("uuid").is_some()) {
+                assert_eq!(line["parentUuid"].as_str(), parent, "{slice:?}");
+                parent = line["uuid"].as_str();
+            }
+        }
+    }
+
+    #[test]
+    fn a_header_line_never_names_a_line_the_child_lacks() {
+        let mut lines = chain();
+        lines.insert(3, json!({ "type": "last-prompt", "leafUuid": "a1", "sessionId": "p" }));
+        let out =
+            slice_transcript(&lines, &extract(ForkMode::After, Some("m1"), &[]), "child").unwrap();
+        assert_eq!(out[0]["type"], "custom-title");
+        assert!(out.iter().all(|l| l.get("leafUuid").is_none()));
+        assert_eq!(ids(&out), vec!["more", "m2", "again", "m3"]);
     }
 
     #[test]
