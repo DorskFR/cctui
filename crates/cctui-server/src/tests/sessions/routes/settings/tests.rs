@@ -621,6 +621,75 @@ async fn a_replaced_copy_is_kept_and_can_be_put_back() {
 }
 
 #[tokio::test]
+async fn a_macros_redacted_text_is_stored_sealed_and_served_real() {
+    use cctui_server_sessions::macro_seal::seal_stored;
+    use cctui_server_sessions::routes::settings_history::{list, restore};
+    let Some(url) = cctui_server_kernel::test_support::db_url("settings_macro_seal") else {
+        return;
+    };
+    cctui_server_kernel::crypto::install_vault_key(vec![7u8; 32]);
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+    let state = || State(AppState::for_test(pool.clone()));
+    let user_id = a_user(&pool).await;
+    let read = async || get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+    let sealed_on_disk = async || {
+        let stored: String = sqlx::query_scalar(
+            "SELECT string_agg(data::text, '') FROM (SELECT data FROM user_settings \
+              WHERE user_id = $1 UNION ALL SELECT data FROM user_settings_history \
+              WHERE user_id = $1) d",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!stored.contains("hunter"), "{stored}");
+    };
+    let with = |secret: &str| {
+        let prompt = format!("log in with <redacted>{secret}</redacted>");
+        let mut data = json!({ "macros": { "enabled": true, "items": [
+            { "id": "m1", "title": "Log in", "prompt": prompt },
+        ] } });
+        clamp_macros(&mut data);
+        data
+    };
+
+    // As an older server stored them, with one earlier version.
+    for (table, secret) in [("user_settings_history", "hunter1"), ("user_settings", "hunter2")] {
+        let (more, at) =
+            if table == "user_settings" { ("", "") } else { (", saved_at", ", now()") };
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {table} (user_id, version, data{more}) VALUES ($1, 1, $2{at})"
+        )))
+        .bind(user_id)
+        .bind(with(secret))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let open_page = read().await;
+    assert_eq!(open_page.data, with("hunter2"));
+    seal_stored(&pool).await;
+    sealed_on_disk().await;
+    let after = read().await;
+    assert_eq!((after.data, after.revision), (open_page.data.clone(), open_page.revision));
+
+    let count = async || list(state(), Extension(ctx(user_id))).await.unwrap().0.versions;
+    let same = save(&pool, user_id, open_page.data.clone()).await;
+    assert_eq!(same.data, open_page.data, "the answer of a save is the real text too");
+    assert_eq!(count().await.len(), 1, "a save of the same adds no version");
+    save(&pool, user_id, with("hunter3")).await;
+    assert_eq!(read().await.data, with("hunter3"));
+    sealed_on_disk().await;
+
+    let oldest = count().await.last().unwrap().id;
+    let back = restore(state(), Extension(ctx(user_id)), Path(oldest)).await.unwrap().0;
+    assert_eq!(back.data, with("hunter1"));
+    sealed_on_disk().await;
+
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
+}
+
+#[tokio::test]
 async fn earlier_settings_thin_out_to_what_each_hour_began_with() {
     let Some(url) = cctui_server_kernel::test_support::db_url("settings_history_thins") else {
         return;

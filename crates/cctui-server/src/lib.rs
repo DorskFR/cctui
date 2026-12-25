@@ -484,6 +484,14 @@ async fn start_background_tasks(state: &AppState) {
         });
     }
 
+    spawn_supervised("macro_seal", REAPER_PERIOD, {
+        let pool = state.pool.clone();
+        move || {
+            let pool = pool.clone();
+            async move { cctui_server_sessions::macro_seal::seal_stored(&pool).await }
+        }
+    });
+
     // Replica-aware WS presence: registered only when the pod knows
     // its routable IP; the heartbeat task keeps this pod's rows trusted and
     // reaps rows crashed pods left behind.
