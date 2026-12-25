@@ -169,13 +169,13 @@ jobs:
       - name: Keep only the pinned toolchain
         if: env.AS_RELEASED == 'true'
         run: rustup toolchain list --quiet | awk -v pinned="$RUST_VERSION" '$1 != pinned && index($1, pinned "-") != 1 { print $1 }' | while read -r tc; do rustup toolchain uninstall "$tc"; done
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         id: cached
         if: env.AS_RELEASED == 'true' && env.WARM_ONLY == 'true'
         with:
           lookup-only: true
           save-if: false
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         if: env.AS_RELEASED == 'true' && steps.cached.outputs.cache-hit != 'true'
         with:
           save-if: ${{ env.SAVE_RUST_CACHE }}
@@ -467,14 +467,14 @@ jobs:
           fi
           [ -n "$affected" ] && echo "run=true" >> "$GITHUB_OUTPUT" || echo "run=false" >> "$GITHUB_OUTPUT"
 
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         id: cached
         if: env.WARM_ONLY == 'true'
         with:
           key: ${{ matrix.group }}
           lookup-only: true
           save-if: false
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         if: steps.cached.outputs.cache-hit != 'true' && (env.WARM_ONLY == 'true' || steps.group.outputs.run == 'true')
         with:
           key: ${{ matrix.group }}
@@ -730,7 +730,7 @@ jobs:
 
       - name: Keep only the pinned toolchain
         run: rustup toolchain list --quiet | awk -v pinned="$RUST_VERSION" '$1 != pinned && index($1, pinned "-") != 1 { print $1 }' | while read -r tc; do rustup toolchain uninstall "$tc"; done
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           save-if: ${{ env.SAVE_RUST_CACHE }}
 
