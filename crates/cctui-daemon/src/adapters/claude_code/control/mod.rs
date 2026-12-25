@@ -43,6 +43,7 @@ mod hookless_turn;
 mod lane_tests;
 mod lanes;
 mod liveness;
+mod peer_queue;
 mod removal;
 mod reply;
 mod reseed;
@@ -61,6 +62,7 @@ mod tests;
 mod trust_tests;
 mod voice;
 
+use peer_queue::PeerTurn;
 use settings::{BG_ISOLATION_ENV, agent_relay_config, build_session_context, with_bg_isolation};
 #[cfg(test)]
 pub(super) use settings::{ConfigRootOverride, HookSettingsError};
@@ -88,6 +90,9 @@ pub struct DriverConfig {
     /// Optional override for the backfill cursor path. `None` uses the
     /// default `$XDG_CONFIG_HOME/cctui/backfill.json`.
     pub backfill_cursor_path: Option<PathBuf>,
+    /// Where turns from other sessions wait for their target. `None` keeps
+    /// them in memory only.
+    pub peer_queue_path: Option<PathBuf>,
     /// Skip the startup backfill pass. Default: false (backfill runs).
     pub skip_backfill: bool,
     /// Binary used for the `claude rm <short>` removal invoked by
@@ -114,12 +119,21 @@ impl Default for DriverConfig {
             discovery: Discovery::for_current_user(),
             offsets_path: None,
             backfill_cursor_path: None,
+            peer_queue_path: default_peer_queue_path(),
             skip_backfill: false,
             claude_bin: "claude".to_string(),
             hook_socket_path: super::resolve_legacy_socket_path(&serde_json::Value::Null),
             supervise_daemon: true,
         }
     }
+}
+
+/// Unit tests never touch the developer's real state file.
+fn default_peer_queue_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    dirs::config_dir().map(|d| d.join("cctui").join("peer-queue.json"))
 }
 
 /// Machine-local override for `supervise_daemon`. The `adapters_enabled.config`
@@ -498,6 +512,8 @@ pub struct Driver {
     /// control socket exposes no id for an interactive prompt (the `needs`
     /// string is all we get), so we mint our own purely as a correlation token
     /// the server/clients echo back; the answer is keyed on the worker `short`.
+    /// It starts at the clock: an open page may still show a card of the daemon
+    /// before this one, whose id must not come again for another prompt.
     perm_seq: u64,
     /// Sessions with an `AskUserQuestion` form currently up in the PTY,
     /// maintained by the ask-hook listener. A `reply` injected while
@@ -546,8 +562,9 @@ pub struct Driver {
     /// `&mut self`.
     pending_turns: std::sync::Mutex<HashMap<String, Vec<PendingTurn>>>,
     /// Peer turns that arrived while an ask form was up, delivered by the poll
-    /// once the form is gone so they never decline it.
-    deferred_peer: HashMap<String, std::collections::VecDeque<String>>,
+    /// once the form is gone so they never decline it, and turns whose worker
+    /// did not start.
+    deferred_peer: peer_queue::PeerQueue,
     /// Fingerprints of text this daemon delivered per session, so a transcript
     /// user line it wrote is never mistaken for harness-injected text.
     delivered: Arc<delivered::Delivered>,
@@ -880,8 +897,6 @@ fn with_resume_guard(
 /// never re-sends a whole context.
 const RESUME_INTERRUPTED_TURN_MAX_AGE_MS: &str = "60000";
 
-const MAX_DEFERRED_PEER: usize = 32;
-
 /// A peer turn never touches an open ask form: it waits until the form resolves.
 fn defers_for_ask(ask_up: bool, text: &str) -> bool {
     ask_up && crate::adapters::is_peer_envelope(text)
@@ -920,6 +935,7 @@ impl Driver {
             .offsets_path
             .clone()
             .map_or_else(|| OffsetStore::open(None), |p| OffsetStore::open(Some(p)));
+        let deferred_peer = peer_queue::PeerQueue::open(cfg.peer_queue_path.clone());
         let kickstarter = Kickstarter::new(cfg.claude_bin.clone(), cfg.supervise_daemon);
         let version_gate = super::version_gate::VersionGate::new(cfg.claude_bin.clone());
         let attach = super::attach::AttachManager::new(cfg.discovery.clone(), shutdown.clone());
@@ -954,7 +970,7 @@ impl Driver {
             attach,
             pending_perms: HashMap::new(),
             trust_baseline: HashMap::new(),
-            perm_seq: 0,
+            perm_seq: crate::adapters::now_ms(),
             pending_asks: super::PendingAsks::default(),
             pending_perm_hooks: super::PendingPermHooks::default(),
             last_reconcile: Instant::now(),
@@ -963,7 +979,7 @@ impl Driver {
             acked_marks: HashMap::new(),
             spawn_model_effort: std::sync::Mutex::new(HashMap::new()),
             pending_turns: std::sync::Mutex::new(HashMap::new()),
-            deferred_peer: HashMap::new(),
+            deferred_peer,
             delivered: Arc::default(),
             voice: Arc::default(),
             fork_parent_by_short: ForkParents::default(),
@@ -1204,7 +1220,7 @@ impl Driver {
     }
 
     async fn answer_permission(
-        &self,
+        &mut self,
         sock: &Path,
         local_id: &str,
         request_id: &str,
@@ -1232,11 +1248,41 @@ impl Driver {
         // prompt surfaced only via the legacy `tempo:"blocked"`/`needs`
         // signal). The control socket's `permission-response` op is a
         // no-op stub, so answer the way a human does — attach to the PTY
-        // and inject `1`+Enter (approve) or ESC (deny).
+        // and inject `1`+Enter (approve) or ESC (deny). The keys answer
+        // whatever prompt is on screen, so only the prompt this id was given
+        // out for may get them: the card of a hook that died with an earlier
+        // daemon, or of a prompt already answered, must not.
         let short = self.resolve_short(local_id)?;
-        socket::attach_permission_response(sock, &short, allow).await?;
+        let asked = self.pending_perms.get(&short).filter(|p| p.request_id == request_id);
+        let on_screen = match asked {
+            Some(p) => reply::still_needs(sock, &short, &p.needs).await,
+            None => false,
+        };
+        if !on_screen {
+            self.forget_permission(&short, local_id, request_id).await;
+            anyhow::bail!(
+                "permission {request_id} is not the prompt {short} shows now; no key was sent"
+            );
+        }
+        if let Err(e) = socket::attach_permission_response(sock, &short, allow).await {
+            self.forget_permission(&short, local_id, request_id).await;
+            return Err(e);
+        }
         tracing::info!(%short, %request_id, allow, "answered permission prompt via attach (fallback)");
         Ok(())
+    }
+
+    /// Closes a card whose answer did not get through. If its prompt is still
+    /// open, the next poll raises it again under a new id.
+    async fn forget_permission(&mut self, short: &str, local_id: &str, request_id: &str) {
+        if self.pending_perms.get(short).is_some_and(|p| p.request_id == request_id) {
+            self.pending_perms.remove(short);
+        }
+        self.emit(AdapterEvent::PermissionResolved {
+            local_id: local_id.to_owned(),
+            request_id: request_id.to_owned(),
+        })
+        .await;
     }
 
     fn pending_trust_short(&self, request_id: &str) -> Option<String> {
@@ -1362,7 +1408,7 @@ impl Driver {
         });
     }
 
-    fn deliver_turns(&mut self, local_id: &str, mut jobs: Vec<(reply::ReplyJob, String)>) {
+    fn deliver_turns(&mut self, local_id: &str, mut jobs: Vec<(reply::ReplyJob, PeerTurn)>) {
         for (job, _) in &mut jobs {
             job.patience = Some(self.lanes.patience(local_id, &self.shutdown, None));
         }
@@ -1530,7 +1576,7 @@ impl Driver {
             self.churned = false;
             self.reconcile_tail(true).await;
         }
-        self.flush_deferred_peer(&sock);
+        self.flush_deferred_peer(&sock).await;
         let interval = Self::reseed_interval();
         if reseed_due(self.last_reseed, interval, reattached) {
             self.reseed_gateway_env(interval);
@@ -1539,43 +1585,57 @@ impl Driver {
         Ok(())
     }
 
-    fn defer_peer(&mut self, local_id: &str, text: String) {
-        let queue = self.deferred_peer.entry(local_id.to_owned()).or_default();
-        if queue.len() >= MAX_DEFERRED_PEER {
-            queue.pop_front();
+    async fn defer_peer(&mut self, local_id: &str, turn: PeerTurn) {
+        if let Some(dropped) = self.deferred_peer.push(local_id, turn) {
             tracing::warn!(%local_id, "deferred peer queue full; dropped the oldest");
+            self.peer_lost(local_id, &dropped, "too many messages were waiting").await;
         }
-        queue.push_back(text);
-        tracing::info!(%local_id, "peer turn deferred until the ask form resolves");
+        tracing::info!(%local_id, "peer turn deferred");
+    }
+
+    async fn peer_lost(&self, local_id: &str, turn: &PeerTurn, why: &str) {
+        self.emit(crate::adapters::message(local_id, peer_queue::lost_payload(turn, why))).await;
     }
 
     async fn drop_stale_ask(&self, local_id: &str) {
         drop_stale_ask(&self.pending_asks, &self.events, local_id).await;
     }
 
-    fn flush_deferred_peer(&mut self, sock: &std::path::Path) {
+    /// Whether the last poll saw a question form of `local_id` that no hook
+    /// reported.
+    fn lists_a_form(&self, local_id: &str) -> bool {
+        self.short_by_session
+            .get(local_id)
+            .and_then(|short| self.last_status.get(&short))
+            .is_some_and(|status| status.asking)
+    }
+
+    async fn flush_deferred_peer(&mut self, sock: &std::path::Path) {
+        // The last poll before the process ends: a turn taken off the disk now
+        // would die with its lane.
+        if self.shutdown.is_cancelled() {
+            return;
+        }
         let ready: Vec<String> = self
             .deferred_peer
-            .keys()
+            .due(Instant::now())
+            .into_iter()
             .filter(|id| !self.lanes.is_busy(id))
-            .filter(|id| !self.pending_asks.lock().is_ok_and(|m| m.contains_key(*id)))
-            .cloned()
+            .filter(|id| !self.pending_asks.lock().is_ok_and(|m| m.contains_key(id)))
+            .filter(|id| !self.lists_a_form(id))
             .collect();
         for local_id in ready {
-            let Some(queue) = self.deferred_peer.remove(&local_id) else { continue };
-            let jobs: Vec<_> = queue
-                .into_iter()
-                .filter_map(|text| {
-                    let env = std::collections::BTreeMap::default();
-                    match self.reply_job(sock, &local_id, &text, None, env, None) {
-                        Ok(job) => Some((job, text)),
-                        Err(err) => {
-                            tracing::warn!(%local_id, %err, "deferred peer turn not delivered");
-                            None
-                        }
+            let mut jobs = Vec::new();
+            for turn in self.deferred_peer.take(&local_id) {
+                let env = std::collections::BTreeMap::default();
+                match self.reply_job(sock, &local_id, &turn.text, None, env, None) {
+                    Ok(job) => jobs.push((job, turn)),
+                    Err(err) => {
+                        tracing::warn!(%local_id, %err, "deferred peer turn not delivered");
+                        self.peer_lost(&local_id, &turn, &err.to_string()).await;
                     }
-                })
-                .collect();
+                }
+            }
             self.deliver_turns(&local_id, jobs);
         }
     }
@@ -1702,14 +1762,29 @@ impl SessionDriver for Driver {
 
     async fn send_message(&mut self, local_id: String, text: String) -> CommandOutcome {
         let ask_up = self.pending_asks.lock().is_ok_and(|m| m.contains_key(&local_id));
-        if defers_for_ask(ask_up, &text) {
-            self.defer_peer(&local_id, text);
+        // Behind the turns that already wait, never past them.
+        let waits = ask_up || self.deferred_peer.contains_key(&local_id);
+        if defers_for_ask(waits, &text) {
+            self.defer_peer(&local_id, text.into()).await;
             return Ok(Handled::Done);
         }
-        let sock = self.ensure_socket().await?;
+        let turn = PeerTurn::from(text);
+        let sock = match self.ensure_socket().await {
+            Ok(sock) => sock,
+            Err(err) => {
+                self.defer_peer(&local_id, turn).await;
+                return Err(err);
+            }
+        };
         let env = std::collections::BTreeMap::default();
-        let job = self.reply_job(&sock, &local_id, &text, None, env, None)?;
-        self.deliver_turns(&local_id, vec![(job, text)]);
+        let job = match self.reply_job(&sock, &local_id, &turn.text, None, env, None) {
+            Ok(job) => job,
+            Err(err) => {
+                self.peer_lost(&local_id, &turn, &err.to_string()).await;
+                return Err(err);
+            }
+        };
+        self.deliver_turns(&local_id, vec![(job, turn)]);
         Ok(Handled::Deferred)
     }
 

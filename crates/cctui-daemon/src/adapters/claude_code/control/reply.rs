@@ -39,10 +39,28 @@ fn is_question(needs: &str) -> bool {
 /// Whether `short`'s live roster entry still shows a question form. Checked
 /// before an ESC, which would abort the turn if the form already closed.
 async fn still_asking(sock: &std::path::Path, short: &str) -> bool {
+    listed(sock, short, asking).await
+}
+
+/// Whether `short`'s live roster entry still waits on the tool prompt `needs`.
+/// The last poll may be two seconds old, and the next prompt already up.
+pub(super) async fn still_needs(sock: &std::path::Path, short: &str, needs: &str) -> bool {
+    listed(sock, short, |job| {
+        job.tempo.as_deref() == Some("blocked")
+            && job.needs.as_deref().is_some_and(|n| n.trim() == needs)
+    })
+    .await
+}
+
+async fn listed(
+    sock: &std::path::Path,
+    short: &str,
+    fits: impl Fn(&super::LiveSnapshot) -> bool + Send,
+) -> bool {
     let list = json!({"proto": 1, "op": "list"});
     socket::call::<super::ListResponse>(sock, &list)
         .await
-        .is_ok_and(|resp| resp.jobs.iter().any(|j| j.short == short && asking(j)))
+        .is_ok_and(|resp| resp.jobs.iter().any(|j| j.short == short && fits(j)))
 }
 
 impl Driver {
@@ -384,6 +402,12 @@ impl ReplyJob {
         &self.local_id
     }
 
+    pub(super) async fn report_lost(&self, turn: &super::PeerTurn, err: &anyhow::Error) {
+        let payload = super::peer_queue::lost_payload(turn, &err.to_string());
+        let lost = crate::adapters::message(&self.local_id, payload);
+        let _ = self.launcher.events.send(lost).await;
+    }
+
     async fn resolved(&self) {
         let local_id = self.local_id.clone();
         let events = &self.launcher.events;
@@ -403,7 +427,10 @@ impl ReplyJob {
     pub(super) async fn deliver(&self) -> anyhow::Result<()> {
         let (sock, short, local_id) = (self.sock.as_path(), self.short.as_str(), &self.local_id);
         // A reply to an exited worker is ENOJOB'd and lost: revive it first.
-        self.launcher.resume_if_hibernated(sock, short, local_id, &self.env).await?;
+        self.launcher
+            .resume_if_hibernated(sock, short, local_id, &self.env)
+            .await
+            .map_err(WorkerDown)?;
         // A bare `reply` into an open AskUserQuestion form presses Enter on the
         // highlighted option and swallows the text.
         let peer = crate::adapters::is_peer_envelope(&self.text);
@@ -511,12 +538,10 @@ impl ReplyJob {
         // hide that submit from the confirm loop.
         let confirm = self.submit_confirm();
         let sent_at = chrono::Utc::now().timestamp_millis();
-        let resp =
-            socket::one_shot(sock, &json!({"proto":1,"op":"reply","short":short,"text":text}))
-                .await?;
+        let resp: serde_json::Value =
+            socket::call(sock, &json!({"proto":1,"op":"reply","short":short,"text":text})).await?;
         tracing::debug!(?resp, %short, "reply ack");
         hop("reply op acked");
-        let typed = resp.get("ok") != Some(&serde_json::Value::Bool(false));
         let submitted = if text.contains('\n') {
             if spoken && self.prompt_taken(&confirm, sent_at).await {
                 hop("submitted without an Enter");
@@ -531,7 +556,7 @@ impl ReplyJob {
         } else {
             true
         };
-        if typed && submitted {
+        if submitted {
             socket::note_composer_emptied(short, epoch);
         }
         Ok(())
@@ -830,6 +855,12 @@ pub(super) fn ask_keystrokes(
 #[derive(Debug, thiserror::Error)]
 #[error("an ask form is open; the peer turn waits for it")]
 pub(super) struct AskOpened;
+
+/// The worker could not be started, so nothing was typed: trying again later
+/// cannot deliver the text twice.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct WorkerDown(anyhow::Error);
 
 #[cfg(test)]
 mod tests {
@@ -1458,6 +1489,40 @@ mod submit_tests {
 }
 
 #[cfg(test)]
+mod refused_tests {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    /// The text never reached the worker: no Enter may follow, and the sender
+    /// must not be told that it arrived.
+    #[tokio::test]
+    async fn a_refused_reply_is_an_error_and_gets_no_enter() {
+        let (driver, _events) = super::super::test_support::driver();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let short = format!("s-{}", uuid::Uuid::new_v4());
+        for text in ["one line", "two\nlines"] {
+            let env = std::collections::BTreeMap::default();
+            let mut job = driver.reply_job_for(&sock, &short, "sess", text, None, env);
+            job.busy = true;
+            let refuse = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                tokio::io::BufReader::new(read).read_line(&mut line).await.unwrap();
+                assert!(line.contains("\"reply\""), "{line}");
+                let ack = "{\"ok\":false,\"code\":\"ENOJOB\",\"error\":\"no such job\"}\n";
+                write.write_all(ack.as_bytes()).await.unwrap();
+            };
+            let (sent, ()) = tokio::join!(Box::pin(job.submit_text(false)), refuse);
+            assert!(sent.unwrap_err().to_string().contains("ENOJOB"), "{text:?}");
+            let more = std::time::Duration::from_millis(50);
+            assert!(tokio::time::timeout(more, listener.accept()).await.is_err(), "{text:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod hookless_form_tests {
     use std::sync::{Arc, Mutex};
 
@@ -1547,6 +1612,83 @@ mod hookless_form_tests {
         let ops = ops.lock().unwrap().clone();
         let typed = typed.lock().unwrap().clone();
         (result, ops, typed)
+    }
+
+    /// Answer `request` while the last poll saw the prompt for `rm` and the
+    /// screen now shows `live_needs`.
+    async fn approve(request: &str, live_needs: &'static str) -> (anyhow::Result<()>, Vec<u8>) {
+        let (mut driver, _events) = super::super::test_support::driver();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let short = format!("s-{}", uuid::Uuid::new_v4());
+        driver.short_by_session.insert("sess".into(), short.clone());
+        let seen = Some("approve Bash: rm -rf build");
+        driver.reconcile_permission(&short, "sess", Some("blocked"), seen, None).await;
+        let request = request.replace("SHORT", &short);
+        let (server, _ops, typed) = fake_daemon(&sock, short, Some(live_needs));
+        let answered = driver.answer_permission(&sock, "sess", &request, true).await;
+        server.abort();
+        let typed = typed.lock().unwrap().clone();
+        (answered, typed)
+    }
+
+    #[tokio::test]
+    async fn an_approval_only_reaches_the_prompt_it_was_given_for() {
+        let (rm, test) = ("approve Bash: rm -rf build", "approve Bash: cargo test");
+        let (answered, typed) = approve("SHORT#perm1", rm).await;
+        answered.unwrap();
+        assert_eq!(typed, b"1\r");
+
+        // The card of a hook that died with the daemon before this one.
+        let (answered, typed) = approve("sess-4242", rm).await;
+        assert!(answered.unwrap_err().to_string().contains("no key was sent"));
+        assert!(typed.is_empty(), "the click on one card approved another command: {typed:?}");
+
+        // Its own prompt was answered in the terminal a moment ago.
+        let (answered, typed) = approve("SHORT#perm1", test).await;
+        assert!(answered.is_err());
+        assert!(typed.is_empty(), "the next prompt was approved unseen: {typed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_card_of_an_earlier_daemon_answers_no_prompt_of_the_next_one() {
+        let prompts = ["approve Bash: rm -rf build", "approve Bash: cargo test"];
+        let (old, _old_events) = super::super::test_support::driver();
+        let mut ids = Vec::new();
+        for needs in prompts {
+            let (events, _rx) = tokio::sync::mpsc::channel(8);
+            let (_tx, commands) = tokio::sync::mpsc::channel(8);
+            let stop = tokio_util::sync::CancellationToken::new();
+            let mut daemon = super::super::Driver::new(old.cfg.clone(), events, commands, stop);
+            daemon.reconcile_permission("s", "sess", Some("blocked"), Some(needs), None).await;
+            ids.push(daemon.pending_perms["s"].request_id.clone());
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_ne!(ids[0], ids[1], "the page would show one prompt and approve the other");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_whose_answer_did_not_get_through_is_raised_again() {
+        let (mut driver, mut events) = super::super::test_support::driver();
+        let needs = Some("approve Bash: rm -rf build");
+        driver.short_by_session.insert("sess".into(), "s".to_owned());
+        driver.reconcile_permission("s", "sess", Some("blocked"), needs, None).await;
+        let nowhere = std::path::Path::new("/nonexistent/control.sock");
+        driver.answer_permission(nowhere, "sess", "s#perm1", true).await.unwrap_err();
+        driver.reconcile_permission("s", "sess", Some("blocked"), needs, None).await;
+        let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                cctui_proto::adapter::AdapterEvent::PermissionRequest { request_id, .. } => {
+                    Some(("asked", request_id))
+                }
+                cctui_proto::adapter::AdapterEvent::PermissionResolved { request_id, .. } => {
+                    Some(("closed", request_id))
+                }
+                _ => None,
+            })
+            .collect();
+        let id = |n: u8| format!("s#perm{n}");
+        assert_eq!(seen, [("asked", id(1)), ("closed", id(1)), ("asked", id(2))]);
     }
 
     #[tokio::test]
