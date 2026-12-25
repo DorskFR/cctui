@@ -213,6 +213,11 @@ export function knobKeyNames(knobs: Knob[]): string[] {
 	return knobs.filter((k) => k.loc === 'setting').map((k) => k.name);
 }
 
+/** Settings names some page renders: the rows, the env block and auto mode. */
+export function claimedKeys(groups: KnobGroup[]): Set<string> {
+	return new Set(groups.flatMap((g) => knobKeyNames(g.knobs)).concat(['env', 'autoMode']));
+}
+
 export function knobEnvNames(knobs: Knob[]): string[] {
 	return knobs.map((k) => (k.loc === 'setting' ? k.envName : k.name)).filter((n): n is string => !!n);
 }

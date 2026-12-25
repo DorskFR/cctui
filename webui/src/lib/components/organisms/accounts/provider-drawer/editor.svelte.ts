@@ -9,8 +9,8 @@ import {
 	modelList,
 	type SoftEdit
 } from '../account-editor.logic';
-import { diffCount, settingsSlice, softFlat, type PageId } from './pages.logic';
-import { knobEnvNames, knobKeyNames, type KnobGroup } from './knobs.logic';
+import { diffCount, looseSettings, settingsSlice, softFlat, type PageId } from './pages.logic';
+import { claimedKeys, envObj, knobEnvNames, knobKeyNames, type KnobGroup } from './knobs.logic';
 import {
 	readAutoLimitReset,
 	writeAutoLimitReset,
@@ -33,8 +33,8 @@ const seedSoft = (p: AccountProvider): Record<string, SoftEdit> => {
 const indexed = (list: AccountModel[]) =>
 	Object.fromEntries(list.map((mo, i) => [String(i), mo])) as Record<string, unknown>;
 
-/** `orig` is the load-time snapshot the per-page change counts are measured
- *  against; it must not follow later refetches of the provider row. */
+/** `orig` is the load-time snapshot the per-page change counts and the save are
+ *  measured against; it must not follow later refetches of the provider row. */
 export class ProviderEdit {
 	readonly provider: AccountProvider;
 	readonly isFireworks: boolean;
@@ -115,6 +115,25 @@ export class ProviderEdit {
 		);
 	}
 
+	/** Changed settings no row stands for: raw JSON merged or removed on Advanced. */
+	unclaimedDiff(groups: KnobGroup[]): number {
+		const keys = claimedKeys(groups);
+		const envs = new Set(knobEnvNames(groups.flatMap((g) => g.knobs)));
+		const slice = (settings: Record<string, unknown>) =>
+			Object.fromEntries([
+				...looseSettings(settings, keys),
+				...Object.entries(envObj(settings))
+					.filter(([name]) => !envs.has(name))
+					.map(([name, v]) => [`env.${name}`, v])
+			]);
+		return diffCount(slice(this.settings), slice(this.orig.settings));
+	}
+
+	/** A new alias row still missing a half: no change yet, but typed by the user. */
+	get hasOpenAliasRow(): boolean {
+		return this.aliasRows.some((r) => !r.alias.trim() || !r.model.trim());
+	}
+
 	changes(groups: KnobGroup[], page: PageId = this.page): number {
 		const knobs = this.knobDiff(groups);
 		switch (page) {
@@ -165,26 +184,42 @@ export class ProviderEdit {
 			: this.providerSettings;
 	}
 
+	/** Only what differs from the loaded row. The server replaces every field it
+	 *  gets, so an untouched one would undo a change made elsewhere meanwhile. */
 	body(): UpdateProvider {
-		const out: UpdateProvider = {
-			model_aliases: aliasObject(this.aliasRows),
-			soft_limits: buildSoftLimits(this.soft),
-			rate_limits: buildRateLimits(this.rate),
-			usage_notices: buildUsageNotices(this.notices),
-			...(this.isAnthropic ? { settings_json: this.settings } : {}),
-			...(this.isAnthropic || this.isOpenai ? { provider_settings: this.providerSettingsOut() } : {})
-		};
-		// The metered catalogs carry prices, which the plain list would strip.
-		out.models =
-			this.isFireworks || this.isGoogle ? fwModelList(this.models) : modelList(this.models);
-		if (this.isFireworks) out.provider_settings = this.providerSettings;
+		const out: UpdateProvider = {};
+		const aliases = aliasObject(this.aliasRows);
+		if (diffCount(aliases, this.orig.aliases)) out.model_aliases = aliases;
+		if (diffCount(softFlat(this.soft), this.orig.soft)) {
+			out.soft_limits = buildSoftLimits(this.soft);
+		}
+		if (diffCount({ ...this.rate }, { ...this.orig.rate })) {
+			out.rate_limits = buildRateLimits(this.rate);
+		}
+		if (diffCount({ ...this.notices }, { ...this.orig.notices })) {
+			out.usage_notices = buildUsageNotices(this.notices);
+		}
+		if (this.hasCatalog && diffCount(this.settings, this.orig.settings)) {
+			out.settings_json = this.settings;
+		}
+		if (
+			(this.hasCatalog || this.isFireworks) &&
+			diffCount(this.providerSettings, this.orig.providerSettings) +
+				diffCount({ ...this.autoReset }, { ...this.orig.autoReset })
+		) {
+			out.provider_settings = this.providerSettingsOut();
+		}
+		if (diffCount(indexed(this.models), this.orig.models)) {
+			// The metered catalogs carry prices, which the plain list would strip.
+			out.models =
+				this.isFireworks || this.isGoogle ? fwModelList(this.models) : modelList(this.models);
+		}
 		if (this.isFireworks || this.isCompatible) {
 			if (this.baseUrl.trim()) out.base_url = this.baseUrl.trim();
 			if (this.credential.trim()) out.access_token = this.credential.trim();
 			if (this.authScheme !== 'keep') out.auth_scheme = this.authScheme;
-			// Always sent: an empty value is how the probe is cleared, which an
-			// omitted field cannot express.
-			out.usage_probe = this.usageProbe;
+			// An empty value is how the probe is cleared.
+			if (this.usageProbe !== this.orig.usageProbe) out.usage_probe = this.usageProbe;
 		}
 		return out;
 	}
