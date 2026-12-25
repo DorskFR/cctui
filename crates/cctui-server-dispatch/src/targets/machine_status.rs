@@ -2,7 +2,6 @@
 use crate::context::DispatchCore;
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use cctui_server_kernel::error::AppError;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -56,7 +55,7 @@ pub async fn machine_status<S: DispatchCore>(
     .fetch_optional(state.pool())
     .await?;
     let Some((name, last_seen_at, revoked_at)) = row else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
+        return Err(AppError::not_found("machine not found"));
     };
     let connected = state.bus().daemon_connected(machine_id);
     Ok(Json(MachineStatusResponse {

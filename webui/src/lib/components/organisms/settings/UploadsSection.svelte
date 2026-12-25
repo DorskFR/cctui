@@ -8,8 +8,7 @@
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import { endpoints, qk, useVersion } from '#lib/queries/index.ts';
 	import { fmtSize, DEFAULT_UPLOAD_CAPS } from '#lib/attachments.ts';
-	import { autoSave, serverSave } from './serverSave.svelte.ts';
-	import type { UploadCapsInfo } from '@bindings/UploadCapsInfo';
+	import { autoSave, serverSave, serverSetting } from './serverSave.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { sourceLabel } from './serverSettings.logic';
 	import { asUploadCapsInfo } from './adminResponses';
@@ -23,7 +22,6 @@
 	const qc = useQueryClient();
 	const served = $derived(version.data?.upload_caps ?? DEFAULT_UPLOAD_CAPS);
 
-	let info = $state<UploadCapsInfo | null>(null);
 	let files = $state(0);
 	let fileMb = $state(0);
 	let totalMb = $state(0);
@@ -32,19 +30,13 @@
 		fileMb = toMb(caps.max_file_bytes);
 		totalMb = toMb(caps.max_total_bytes);
 	}
-	function apply(raw: unknown) {
-		const next = asUploadCapsInfo(raw);
-		if (!next) return;
-		info = next;
-		fill(next.effective);
-	}
-	$effect(() => {
-		if (!isAdmin) return;
-		endpoints
-			.uploadCaps()
-			.then(apply)
-			.catch(() => {});
+	const setting = serverSetting({
+		read: () => (isAdmin ? endpoints.uploadCaps() : null),
+		parse: asUploadCapsInfo,
+		fill: (i) => fill(i.effective),
+		draft: () => draft
 	});
+	const info = $derived(setting.info);
 	$effect(() => {
 		if (!info) fill(served);
 	});
@@ -67,15 +59,11 @@
 
 	type Caps = typeof draft;
 	async function save(caps: Caps | null) {
-		const sent = JSON.stringify(draft);
-		const res = await serverSave.run(async () => {
+		await setting.save(async () => {
 			const next = await endpoints.setUploadCaps(caps);
 			await qc.invalidateQueries({ queryKey: qk.version });
 			return next;
 		});
-		if (!res) return;
-		if (JSON.stringify(draft) === sent) apply(res);
-		else info = asUploadCapsInfo(res) ?? info;
 	}
 	autoSave(() => (isAdmin && info && dirty && valid ? draft : undefined), save);
 </script>

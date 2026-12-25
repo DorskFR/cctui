@@ -2,7 +2,6 @@ import { browser } from '$app/env';
 import { apiBlob } from '#lib/api.ts';
 import { m } from '#lib/paraglide/messages.js';
 import { renderMarkdown } from '#lib/markdown.ts';
-import { toasts } from '#lib/toast.svelte.ts';
 
 // Delegated opener for agent-linked local files (`a.md-file`, injected via
 // {@html} by the markdown renderer, so — like the image lightbox — one
@@ -196,25 +195,8 @@ async function errorDetail(res: Response): Promise<{ detail: string; allowedFold
 	}
 }
 
-export async function openLocalFile(
-	href: string,
-	name: string,
-	source: FileSource = 'machine'
-): Promise<void> {
-	const refusal = await attemptOpen(href, name);
-	if (refusal)
-		toasts.error(
-			refusalMessage(refusal.status, name, source, refusal.detail, refusal.allowedFolders)
-		);
-}
-
 async function present(res: Response, name: string): Promise<void> {
 	await presentBlob(await res.blob(), res.headers.get('content-type'), name);
-}
-
-/** Whether `previewFile` opens an overlay for a file of this type. */
-export function previewable(contentType: string | null): boolean {
-	return classify(contentType) !== 'download';
 }
 
 /** A not-yet-uploaded `File` in the same overlay a fetched one gets. */

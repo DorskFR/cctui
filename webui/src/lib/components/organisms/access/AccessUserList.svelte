@@ -34,6 +34,10 @@
 	let query = $state('');
 	const matched = $derived(filterByName(users, query));
 	const groups = $derived(splitRevoked(matched));
+	const metaLine = (u: UserRow, revoked: boolean) => {
+		const live = !revoked && hasFeature('machine_spawn') ? presence(u) : '';
+		return live ? `${meta(u)} · ${live}` : meta(u);
+	};
 </script>
 
 {#snippet entry(u: UserRow, revoked: boolean)}
@@ -49,10 +53,8 @@
 		>
 			<Avatar name={u.name} hue={hashHue(u.name)} size={26} decorative />
 			<span class="id">
-				<span class="nm">{u.name}</span>
-				<span class="mt"
-					>{meta(u)}{#if !revoked && hasFeature('machine_spawn') && presence(u)}{` · ${presence(u)}`}{/if}</span
-				>
+				<span class="nm" title={u.name}>{u.name}</span>
+				<span class="mt" title={metaLine(u, revoked)}>{metaLine(u, revoked)}</span>
 			</span>
 			{#if hidden(u)}
 				<Badge tone="muted" size="xs" style="flex:none" data-journey="hidden-chip">{m.hidden_owners_chip()}</Badge>
@@ -157,9 +159,8 @@
 	.mt {
 		font-size: var(--fs-xs);
 		color: var(--text-faint);
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+		line-height: var(--lh-tight);
+		overflow-wrap: anywhere;
 	}
 	.revoked {
 		border-top: 1px solid var(--border);

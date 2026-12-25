@@ -215,6 +215,8 @@ fn project(members: &[MemberWindow], now: DateTime<Utc>) -> Result<PoolProjectio
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -265,76 +267,5 @@ mod tests {
         assert!((70.0..78.0).contains(&wall_h), "wall at {wall_h}h");
         assert!(p.first_member_wall_at.is_some());
         assert!((p.slope_hours - 10.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn idle_pool_never_walls() {
-        let a = member(50.0, 24, Some((50.0, 10)), 1.0);
-        let b = member(50.0, 144, Some((50.0, 10)), 1.0);
-        let w = aggregate_window(id(), &[a, b], t(NOW));
-        let p = w.projection.expect("projection");
-        assert_eq!(p.wall_at, None);
-        assert_eq!(p.first_member_wall_at, None);
-        assert!(p.demand_pct_per_hour.abs() < 1e-9);
-        assert!((p.min_margin_pct - 50.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn missing_history_on_one_member_withholds_the_projection() {
-        let a = member(50.0, 24, Some((40.0, 10)), 1.0);
-        let b = member(50.0, 144, None, 1.0);
-        let w = aggregate_window(id(), &[a, b], t(NOW));
-        assert!(w.projection.is_none());
-        assert_eq!(w.projection_unavailable.as_deref(), Some(UNAVAILABLE_INSUFFICIENT_HISTORY));
-        // Level and pace still come through.
-        assert!((w.level_pct - 50.0).abs() < 1e-9);
-        assert!(w.ratio.is_some());
-    }
-
-    #[test]
-    fn weights_tilt_the_level() {
-        // Two members at 20% and 80%: unit weights → 50%; the 80% account
-        // four times as large → 68%.
-        let a = member(20.0, 24, None, 1.0);
-        let b = member(80.0, 24, None, 4.0);
-        let w = aggregate_window(id(), &[a.clone(), b.clone()], t(NOW));
-        assert!((w.level_pct - 68.0).abs() < 1e-9, "{}", w.level_pct);
-        let mut a1 = a;
-        a1.weight = 1.0;
-        let mut b1 = b;
-        b1.weight = 1.0;
-        let w = aggregate_window(id(), &[a1, b1], t(NOW));
-        assert!((w.level_pct - 50.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn ratio_is_weighted_utilization_over_weighted_budget() {
-        // Both members halfway through the week (84h elapsed of 168h): expected 50%.
-        let a = member(60.0, 84, None, 1.0);
-        let b = member(40.0, 84, None, 1.0);
-        let w = aggregate_window(id(), &[a, b], t(NOW));
-        assert!((w.expected_pct - 50.0).abs() < 1e-9);
-        assert!((w.ratio.unwrap() - 1.0).abs() < 1e-9);
-        assert_eq!(w.next_reset_at, Some(t(NOW) + Duration::hours(84)));
-    }
-
-    #[test]
-    fn saturated_member_walls_immediately_but_pool_survives() {
-        let a = member(100.0, 24, Some((99.0, 10)), 1.0);
-        let b = member(10.0, 144, Some((9.0, 10)), 1.0);
-        let w = aggregate_window(id(), &[a, b], t(NOW));
-        let p = w.projection.expect("projection");
-        assert_eq!(p.first_member_wall_at, Some(t(NOW)));
-        // 0.2 pt/h against 90 points of room, refilled at 24h: no wall in a week.
-        assert_eq!(p.wall_at, None);
-    }
-
-    #[test]
-    fn no_reset_time_withholds_the_projection() {
-        let mut a = member(50.0, 24, Some((40.0, 10)), 1.0);
-        a.resets_at = None;
-        let w = aggregate_window(id(), &[a], t(NOW));
-        assert_eq!(w.projection_unavailable.as_deref(), Some(UNAVAILABLE_NO_RESET_TIME));
-        assert!(w.ratio.is_none());
     }
 }

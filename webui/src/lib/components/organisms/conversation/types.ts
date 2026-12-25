@@ -1,3 +1,4 @@
+import type { ChildrenHandedOver } from '@bindings/ChildrenHandedOver';
 import type { ResultImage } from '#lib/resultImages.ts';
 import type { TokenUsage as TokenUsageT } from '@bindings/TokenUsage';
 import type { FollowupReason } from '@bindings/FollowupReason';
@@ -169,6 +170,8 @@ export interface FollowupMark {
 	at: string;
 	reason: FollowupReason | null;
 	instruction: string | null;
+	/** The child sessions taken over, and those archived with the source. */
+	children?: ChildrenHandedOver | null;
 	pending?: boolean;
 }
 
@@ -205,6 +208,8 @@ export interface Line {
 	// Last thinking of a turn that ended without any reply text.
 	noReply?: boolean;
 	pending?: boolean;
+	// A pending line the server delivers by itself: nothing to take back.
+	handed?: boolean;
 	// Set on a pending user line that auto-retry is currently re-attempting
 	//: shows a "retrying (n/m)" hint instead of plain "sending…".
 	retrying?: { attempt: number; max: number };

@@ -89,6 +89,7 @@ GET /sessions/dispatchers
 GET /sessions/{id}
 PATCH /sessions/{id}
 POST /sessions/{id}/archive
+PUT /sessions/{id}/auto-archive
 GET /sessions/{id}/bindings
 GET /sessions/{id}/blobs/{hash}
 GET /sessions/{id}/brief
@@ -106,6 +107,8 @@ GET /sessions/{id}/rebinds
 GET /sessions/{id}/result
 POST /sessions/{id}/seen
 POST /sessions/{id}/set-model
+GET /sessions/{id}/settings
+PUT /sessions/{id}/settings
 POST /sessions/{id}/switch-account
 GET /sessions/{id}/tool-guard
 PUT /sessions/{id}/tool-guard
@@ -120,6 +123,8 @@ GET /sessions/stats/usage
 POST /sessions/unarchive
 GET /settings
 PUT /settings
+GET /settings/history
+POST /settings/history/{id}/restore
 GET /settings/rescrub
 POST /settings/rescrub
 POST /settings/rescrub/cancel
@@ -127,7 +132,9 @@ GET /users/{id}/acls
 PATCH /users/{id}/acls
 GET /users/{id}/keys
 POST /users/{id}/keys
+POST /users/{id}/keys/revoke
 DELETE /users/{id}/keys/{kid}
 PATCH /users/{id}/keys/{kid}/acls
 POST /users/{id}/tokens
 GET /version
+GET /waiting

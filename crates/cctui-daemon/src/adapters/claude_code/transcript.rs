@@ -13,12 +13,14 @@
 //! the rename / debounce complications a watcher would carry.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read as _, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use cctui_proto::adapter::{AdapterEvent, PermissionMode, TitleSource};
 use serde_json::{Value, json};
+
+use crate::adapters::{StatusFields, message};
 
 /// Encode a working directory into the path-segment Claude uses under
 /// `~/.claude/projects/`. Per protocol §6.1: replace every `/` AND every
@@ -116,36 +118,54 @@ pub struct SubagentEntry {
     pub meta: Option<SubagentMeta>,
 }
 
+/// The last `max` bytes of `path`, and whether anything came before them.
+pub(super) fn read_tail(path: &Path, max: u64) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut file = std::fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(max);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok((bytes, start > 0))
+}
+
 /// Bytes read from the end of a subagent transcript to find its last entry.
 const LAST_ENTRY_WINDOW: u64 = 256 * 1024;
 
-/// Whether the transcript's last entry is a finished assistant turn
-/// (`stop_reason` `end_turn` / `stop_sequence`). A pending tool call, a tool
-/// result awaiting the model, an unreadable or oversized tail all answer
-/// `false`: the caller then keeps the subagent alive.
+/// What a transcript's last entry says about its agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastStep {
+    /// A finished assistant turn (`stop_reason` `end_turn` / `stop_sequence`) or
+    /// the note Claude writes when a turn is interrupted: nothing follows.
+    Finished,
+    /// A tool call without its result.
+    Calling,
+    /// A tool result awaiting the model, an unreadable or oversized tail.
+    Other,
+}
+
 #[must_use]
-pub fn ends_on_finished_turn(path: &Path) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else { return false };
-    let Ok(len) = file.metadata().map(|m| m.len()) else { return false };
-    let start = len.saturating_sub(LAST_ENTRY_WINDOW);
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return false;
-    }
-    let mut tail = Vec::new();
-    if std::io::Read::read_to_end(&mut file, &mut tail).is_err() {
-        return false;
-    }
-    let Some(last) =
-        tail.split(|b| *b == b'\n').map(<[u8]>::trim_ascii).rfind(|line| !line.is_empty())
-    else {
-        return false;
-    };
-    let Ok(entry) = serde_json::from_slice::<Value>(last) else { return false };
-    entry.get("type").and_then(Value::as_str) == Some("assistant")
-        && matches!(
-            entry.pointer("/message/stop_reason").and_then(Value::as_str),
-            Some("end_turn" | "stop_sequence")
-        )
+pub fn last_step(path: &Path) -> LastStep {
+    last_entry(path).map_or(LastStep::Other, |entry| {
+        let text = |at: &str| entry.pointer(at).and_then(Value::as_str);
+        match (text("/type"), text("/message/stop_reason")) {
+            (Some("assistant"), Some("end_turn" | "stop_sequence")) => LastStep::Finished,
+            (Some("assistant"), Some("tool_use")) => LastStep::Calling,
+            (Some("user"), _)
+                if text("/message/content/0/text")
+                    .is_some_and(|text| text.starts_with("[Request interrupted by user")) =>
+            {
+                LastStep::Finished
+            }
+            _ => LastStep::Other,
+        }
+    })
+}
+
+fn last_entry(path: &Path) -> Option<Value> {
+    let (tail, _) = read_tail(path, LAST_ENTRY_WINDOW).ok()?;
+    let last =
+        tail.split(|b| *b == b'\n').map(<[u8]>::trim_ascii).rfind(|line| !line.is_empty())?;
+    serde_json::from_slice(last).ok()
 }
 
 /// Discover every subagent transcript reachable from a parent session's
@@ -301,21 +321,28 @@ pub fn tail_bounded(
         return Ok((vec![], offset));
     }
     file.seek(SeekFrom::Start(offset))?;
-    let mut reader = BufReader::new(file);
     let mut events = Vec::new();
-    let mut new_offset = offset;
-    while new_offset - offset < max_bytes {
+    let read = parse_lines(&mut BufReader::new(file), local_id, max_bytes, &mut events)?;
+    Ok((events, offset + read))
+}
+
+/// Parse whole lines off `reader` until its end or the first boundary past
+/// `max_bytes`, returning the bytes they span. A trailing line without its
+/// '\n' is left for the next read.
+fn parse_lines(
+    reader: &mut impl BufRead,
+    local_id: &str,
+    max_bytes: u64,
+    events: &mut Vec<AdapterEvent>,
+) -> std::io::Result<u64> {
+    let mut read = 0;
+    while read < max_bytes {
         let mut line = String::new();
         let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
-        }
-        // Only advance the persisted offset over complete lines (ending
-        // in '\n'); a truncated trailing line will be re-read next tick.
         if !line.ends_with('\n') {
             break;
         }
-        new_offset += n as u64;
+        read += n as u64;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -324,9 +351,9 @@ pub fn tail_bounded(
             tracing::debug!(?trimmed, "ignoring non-JSON transcript line");
             continue;
         };
-        parse_line(local_id, &value, &mut events);
+        parse_line(local_id, &value, events);
     }
-    Ok((events, new_offset))
+    Ok(read)
 }
 
 /// How far behind the persisted offset a reconciliation re-tail backs up
@@ -373,14 +400,8 @@ pub fn reconcile_tail(
     file.seek(SeekFrom::Start(start))?;
     let mut reader = BufReader::new(file);
 
-    // Realign to a line boundary: when we backed up into the middle of a
-    // line (start > 0), discard the partial line by reading up to and
-    // including the next '\n'. At start == 0 the position is already a
-    // boundary, so skip the realignment.
     if start > 0 {
         let mut partial = String::new();
-        // Advance the reader past the partial line; we don't need its byte
-        // count, only the realignment side effect.
         reader.read_line(&mut partial)?;
         // If that "line" had no terminating '\n' it ran to EOF with no
         // complete line after the checkpoint — nothing to reconcile.
@@ -390,26 +411,7 @@ pub fn reconcile_tail(
     }
 
     let mut events = Vec::new();
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
-        }
-        // Only parse complete lines; a truncated trailing line is left for
-        // the regular tail to pick up once it's whole.
-        if !line.ends_with('\n') {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        parse_line(local_id, &value, &mut events);
-    }
+    parse_lines(&mut reader, local_id, u64::MAX, &mut events)?;
     Ok(events)
 }
 
@@ -504,27 +506,25 @@ pub(super) fn parse_line(local_id: &str, line: &Value, out: &mut Vec<AdapterEven
     // fires. Surface it as a dedicated compact event instead of letting it
     // render as a giant user-typed bubble.
     if line.get("isCompactSummary").and_then(Value::as_bool).unwrap_or(false) {
-        out.push(AdapterEvent::Message {
-            local_id: local_id.to_owned(),
-            payload: json!({ "role": "compact_summary", "text": compact_summary_text(line) }),
-            turn_id: None,
-        });
+        out.push(message(
+            local_id,
+            json!({ "role": "compact_summary", "text": compact_summary_text(line) }),
+        ));
         return;
     }
     match kind {
         "assistant" => parse_assistant(local_id, line, out),
         "user" => parse_user(local_id, line, out),
         "post_turn_summary" => {
-            out.push(AdapterEvent::Message {
-                local_id: local_id.to_owned(),
-                payload: json!({
+            out.push(message(
+                local_id,
+                json!({
                     "role": "summary",
                     "status_category": line.get("status_category"),
                     "status_detail": line.get("status_detail"),
                     "needs_action": line.get("needs_action"),
                 }),
-                turn_id: None,
-            });
+            ));
         }
         "pr-link" => {
             if let Some(child) = pr_link_child(line) {
@@ -544,17 +544,17 @@ pub(super) fn parse_line(local_id: &str, line: &Value, out: &mut Vec<AdapterEven
         }
         "worktree-state" | "agent-setting" | "mode" | "bridge-session" | "cost-state"
         | "queue-operation" => {
-            out.push(AdapterEvent::Message {
-                local_id: local_id.to_owned(),
-                payload: system_marker_payload(kind, line),
-                turn_id: None,
-            });
+            out.push(message(local_id, system_marker_payload(kind, line)));
         }
         "system" => parse_system(local_id, line, out),
         // `last-prompt` is a composer-restore pointer and `atis-latch` internal
         // latch state: no user meaning, and `last-prompt` embeds `leafUuid` so
         // every one survives payload dedup as its own bubble.
-        "last-prompt" | "atis-latch" => record_ignored(kind),
+        // `call-started` and `tools-used` repeat what the assistant lines say,
+        // and `fork-context-ref` only points at the parent's transcript.
+        "last-prompt" | "atis-latch" | "call-started" | "tools-used" | "fork-context-ref" => {
+            record_ignored(kind);
+        }
         // Claude Code's own request bookkeeping (`api-request`, `-blob`,
         // `-shape`): the conversation is already in the user/assistant lines.
         k if k.starts_with("api-request") => record_ignored(kind),
@@ -570,19 +570,7 @@ fn session_status(
     name: Option<String>,
     permission_mode: Option<PermissionMode>,
 ) -> AdapterEvent {
-    AdapterEvent::Status {
-        local_id: local_id.to_owned(),
-        tempo: None,
-        state: None,
-        detail: None,
-        activity: None,
-        name,
-        intent: None,
-        model: None,
-        effort: None,
-        permission_mode,
-        children: Vec::new(),
-    }
+    StatusFields { name, permission_mode, ..StatusFields::default() }.event(local_id)
 }
 
 /// Claude's `--permission-mode` vocabulary. `plan` has no [`PermissionMode`]
@@ -636,11 +624,7 @@ fn session_fact(
             record_ignored(&format!("session-fact/{kind}"));
             out.push(status);
         }
-        None => out.push(AdapterEvent::Message {
-            local_id: local_id.to_owned(),
-            payload: system_marker_payload(kind, line),
-            turn_id: None,
-        }),
+        None => out.push(message(local_id, system_marker_payload(kind, line))),
     }
 }
 
@@ -650,11 +634,7 @@ fn session_fact(
 fn turn_annotation(local_id: &str, annotation: &str, detail: &str) -> AdapterEvent {
     let text =
         if detail.is_empty() { annotation.to_owned() } else { format!("{annotation}:{detail}") };
-    AdapterEvent::Message {
-        local_id: local_id.to_owned(),
-        payload: json!({ "role": "turn_annotation", "annotation": annotation, "text": text }),
-        turn_id: None,
-    }
+    message(local_id, json!({ "role": "turn_annotation", "annotation": annotation, "text": text }))
 }
 
 /// `attachment` records are the harness's own per-turn bookkeeping (context
@@ -680,7 +660,7 @@ fn attachment_annotation(local_id: &str, line: &Value, out: &mut Vec<AdapterEven
         if let (Some(id), Some(obj)) = (id, payload.as_object_mut()) {
             obj.insert("line_id".to_owned(), Value::String(id.to_owned()));
         }
-        out.push(AdapterEvent::Message { local_id: local_id.to_owned(), payload, turn_id: None });
+        out.push(message(local_id, payload));
         return;
     }
     record_ignored(&format!("attachment/{kind}"));
@@ -724,8 +704,25 @@ fn collapse_user_blocks<'a>(
     Some(if has_attachment && joined.trim().is_empty() {
         "[image attachment]".to_owned()
     } else {
-        joined
+        context_first(joined)
     })
+}
+
+/// Claude names the pictures of a turn ahead of its text, also ahead of the
+/// blocks cctui wrapped it in, which are only known at the very front.
+fn context_first(text: String) -> String {
+    let mut rest = text.trim_start();
+    while let Some((number, after)) = rest.strip_prefix("[Image #").and_then(|r| r.split_once(']'))
+        && number.bytes().all(|b| b.is_ascii_digit())
+    {
+        rest = after.trim_start();
+    }
+    let markers = text[..text.len() - rest.len()].trim();
+    let (blocks, prose) = cctui_proto::injected::split_injected(rest);
+    if markers.is_empty() || blocks.is_empty() {
+        return text;
+    }
+    format!("{}{markers} {prose}", &rest[..rest.len() - prose.len()])
 }
 
 fn file_history_detail(kind: &str, line: &Value) -> String {
@@ -765,15 +762,14 @@ fn parse_system(local_id: &str, line: &Value, out: &mut Vec<AdapterEvent>) {
         }
     };
     let text = if text.trim().is_empty() { subtype.to_owned() } else { text };
-    out.push(AdapterEvent::Message {
-        local_id: local_id.to_owned(),
-        payload: json!({
+    out.push(message(
+        local_id,
+        json!({
             "role": "system_marker",
             "marker": format!("system/{subtype}"),
             "text": text,
         }),
-        turn_id: None,
-    });
+    ));
 }
 
 /// Never embeds the raw line — attachment bodies can be huge; only the marker,
@@ -784,18 +780,24 @@ fn system_marker_payload(marker: &str, line: &Value) -> Value {
         .unwrap_or_else(|| json!({ "role": "system_marker", "marker": marker, "text": marker }))
 }
 
+/// A marker whose own fields sit between its name and its `text`: the server
+/// dedupes on the serialized payload, so the order is part of its identity.
+fn marker_with(marker: &str, fields: Value, text: &str) -> Value {
+    let mut payload = json!({ "role": "system_marker", "marker": marker });
+    if let (Some(payload), Value::Object(fields)) = (payload.as_object_mut(), fields) {
+        payload.extend(fields);
+    }
+    payload["text"] = json!(text);
+    payload
+}
+
 /// Session posture and accounting: the records that describe how the session is
 /// running rather than who it is.
 fn session_state_marker(marker: &str, line: &Value) -> Option<Value> {
     let payload = match marker {
         "mode" => {
             let mode = first_str(line, &["mode", "value"]).unwrap_or("unknown");
-            json!({
-                "role": "system_marker",
-                "marker": marker,
-                "mode": mode,
-                "text": format!("mode: {mode}"),
-            })
+            marker_with(marker, json!({ "mode": mode }), &format!("mode: {mode}"))
         }
         "bridge-session" => {
             let id = first_str(line, &["bridgeSessionId", "sessionId", "id"]).unwrap_or_default();
@@ -814,23 +816,19 @@ fn session_state_marker(marker: &str, line: &Value) -> Option<Value> {
                 .unwrap_or(0.0);
             let added = first_num(line, &["totalLinesAdded", "linesAdded"]).unwrap_or(0);
             let removed = first_num(line, &["totalLinesRemoved", "linesRemoved"]).unwrap_or(0);
-            json!({
-                "role": "system_marker",
-                "marker": marker,
-                "cost_usd": cost,
-                "lines_added": added,
-                "lines_removed": removed,
-                "text": format!("cost: ${cost:.2} (+{added}/-{removed})"),
-            })
+            marker_with(
+                marker,
+                json!({ "cost_usd": cost, "lines_added": added, "lines_removed": removed }),
+                &format!("cost: ${cost:.2} (+{added}/-{removed})"),
+            )
         }
         "permission-mode" => {
             let mode = line.get("permissionMode").and_then(Value::as_str).unwrap_or_default();
-            json!({
-                "role": "system_marker",
-                "marker": marker,
-                "permission_mode": mode,
-                "text": format!("permission mode: {mode}"),
-            })
+            marker_with(
+                marker,
+                json!({ "permission_mode": mode }),
+                &format!("permission mode: {mode}"),
+            )
         }
         "worktree-state" => {
             let state = line.get("worktreeState").cloned().unwrap_or(Value::Null);
@@ -838,12 +836,7 @@ fn session_state_marker(marker: &str, line: &Value) -> Option<Value> {
                 || "worktree state updated".to_owned(),
                 |s| format!("worktree state: {s}"),
             );
-            json!({
-                "role": "system_marker",
-                "marker": marker,
-                "worktree_state": state,
-                "text": text,
-            })
+            marker_with(marker, json!({ "worktree_state": state }), &text)
         }
         "queue-operation" => {
             let op = first_str(line, &["operation", "op", "action"]).unwrap_or("queue");
@@ -862,14 +855,11 @@ fn session_state_marker(marker: &str, line: &Value) -> Option<Value> {
             // The client renders the queued prompt itself, so it needs the whole
             // body; `text` stays the one-line excerpt the session list previews.
             let queue_text = raw.trim();
-            json!({
-                "role": "system_marker",
-                "marker": marker,
-                "operation": verb,
-                "reason": reason,
-                "queue_text": queue_text,
-                "text": text,
-            })
+            marker_with(
+                marker,
+                json!({ "operation": verb, "reason": reason, "queue_text": queue_text }),
+                &text,
+            )
         }
         _ => return None,
     };
@@ -884,39 +874,23 @@ fn identity_marker(marker: &str, line: &Value) -> Option<Value> {
     let payload = match marker {
         "ai-title" => {
             let title = str_field("aiTitle");
-            json!({
-                "role": "system_marker",
-                "marker": marker,
-                "title": title,
-                "text": format!("title: {title}"),
-            })
+            marker_with(marker, json!({ "title": title }), &format!("title: {title}"))
         }
         "agent-name" => {
             let name = str_field("agentName");
-            json!({
-                "role": "system_marker",
-                "marker": marker,
-                "agent_name": name,
-                "text": format!("agent name: {name}"),
-            })
+            marker_with(marker, json!({ "agent_name": name }), &format!("agent name: {name}"))
         }
         "agent-setting" => {
             let setting = str_field("agentSetting");
-            json!({
-                "role": "system_marker",
-                "marker": marker,
-                "agent_setting": setting,
-                "text": format!("agent setting: {setting}"),
-            })
+            marker_with(
+                marker,
+                json!({ "agent_setting": setting }),
+                &format!("agent setting: {setting}"),
+            )
         }
         "custom-title" => {
             let title = first_str(line, &["customTitle", "title"]).unwrap_or_default();
-            json!({
-                "role": "system_marker",
-                "marker": marker,
-                "title": title,
-                "text": format!("title: {title}"),
-            })
+            marker_with(marker, json!({ "title": title }), &format!("title: {title}"))
         }
         _ => return None,
     };
@@ -1004,9 +978,9 @@ fn parse_assistant_block(
 ) {
     match block.get("type").and_then(Value::as_str) {
         Some("text") => {
-            out.push(AdapterEvent::Message {
-                local_id: local_id.to_owned(),
-                payload: json!({
+            out.push(message(
+                local_id,
+                json!({
                     "role": "assistant",
                     "text": block.get("text"),
                     "message_id": message_id,
@@ -1014,19 +988,17 @@ fn parse_assistant_block(
                     // output; anything else means more work follows.
                     "stop_reason": stop_reason,
                 }),
-                turn_id: None,
-            });
+            ));
         }
         Some("thinking") => {
-            out.push(AdapterEvent::Message {
-                local_id: local_id.to_owned(),
-                payload: json!({
+            out.push(message(
+                local_id,
+                json!({
                     "role": "assistant_thinking",
                     "text": block.get("thinking").or_else(|| block.get("text")),
                     "message_id": message_id,
                 }),
-                turn_id: None,
-            });
+            ));
         }
         Some("tool_use") => {
             out.push(AdapterEvent::ToolUse {
@@ -1039,26 +1011,24 @@ fn parse_assistant_block(
             });
         }
         Some("redacted_thinking") => {
-            out.push(AdapterEvent::Message {
-                local_id: local_id.to_owned(),
-                payload: json!({
+            out.push(message(
+                local_id,
+                json!({
                     "role": "assistant_redacted_thinking",
                     "text": "[redacted thinking]",
                     "message_id": message_id,
                 }),
-                turn_id: None,
-            });
+            ));
         }
         Some("image") => {
-            out.push(AdapterEvent::Message {
-                local_id: local_id.to_owned(),
-                payload: json!({
+            out.push(message(
+                local_id,
+                json!({
                     "role": "assistant_attachment",
                     "text": "[image attachment]",
                     "message_id": message_id,
                 }),
-                turn_id: None,
-            });
+            ));
         }
         Some("server_tool_use") => {
             out.push(AdapterEvent::ToolUse {
@@ -1157,7 +1127,7 @@ fn is_image_notice_turn(text: &str) -> bool {
 /// while a human pasting a transcript or an export quotes markers arbitrarily
 /// deep and must stay human. Line-anchored rather than a bare substring scan so
 /// a human quoting `<system-reminder>` inside a sentence stays human too.
-fn user_text_is_meta(text: &str) -> bool {
+pub(super) fn user_text_is_meta(text: &str) -> bool {
     if is_image_notice_turn(text) {
         return true;
     }
@@ -1225,11 +1195,7 @@ fn parse_user(local_id: &str, line: &Value, out: &mut Vec<AdapterEvent>) {
         let payload = interrupted_marker_payload(text).unwrap_or_else(
             || json!({"role": "user", "text": text, "meta": user_text_is_meta(text)}),
         );
-        out.push(AdapterEvent::Message {
-            local_id: local_id.to_owned(),
-            payload: with_line_id(payload, line),
-            turn_id: None,
-        });
+        out.push(message(local_id, with_line_id(payload, line)));
         return;
     }
     let Some(blocks) = content.as_array() else { return };
@@ -1238,21 +1204,24 @@ fn parse_user(local_id: &str, line: &Value, out: &mut Vec<AdapterEvent>) {
         let payload = interrupted_marker_payload(&joined).unwrap_or_else(
             || json!({"role": "user", "text": joined, "meta": user_text_is_meta(&joined)}),
         );
-        out.push(AdapterEvent::Message {
-            local_id: local_id.to_owned(),
-            payload: with_line_id(payload, line),
-            turn_id: None,
-        });
+        out.push(message(local_id, with_line_id(payload, line)));
     }
-    out.extend(tool_results.into_iter().map(|block| AdapterEvent::ToolUse {
-        local_id: local_id.to_owned(),
-        payload: json!({
+    let blocked = super::auto_mode::blocked_notice(line);
+    out.extend(tool_results.into_iter().map(|block| {
+        let mut payload = json!({
             "kind": "tool_result",
             "tool_use_id": block.get("tool_use_id"),
             "content": block.get("content"),
             "is_error": block.get("is_error"),
-        }),
+        });
+        if blocked.is_some() {
+            payload["denial"] = json!("auto_mode");
+        }
+        AdapterEvent::ToolUse { local_id: local_id.to_owned(), payload }
     }));
+    if let Some(text) = blocked {
+        out.push(message(local_id, with_line_id(super::auto_mode::marker_payload(&text), line)));
+    }
 }
 
 pub use crate::offsets::OffsetStore;
@@ -1784,6 +1753,25 @@ mod tests {
         assert!(matches!(&events[0], AdapterEvent::ToolUse { .. }));
     }
 
+    #[test]
+    fn an_auto_mode_block_marks_its_result_and_adds_a_line() {
+        let line: Value =
+            serde_json::from_str(include_str!("fixtures/auto_mode_blocked.json")).unwrap();
+        let mut events = Vec::new();
+        parse_line("s", &line, &mut events);
+        let [
+            AdapterEvent::ToolUse { payload: result, .. },
+            AdapterEvent::Message { payload: note, .. },
+        ] = events.as_slice()
+        else {
+            panic!("a result and a line, got {events:?}");
+        };
+        assert_eq!(result["denial"], "auto_mode");
+        assert_eq!(result["tool_use_id"], "toolu_blocked");
+        assert_eq!(note["role"], "system_marker");
+        assert_eq!(note["line_id"], line["uuid"], "a replayed line is stored once");
+    }
+
     fn user_payloads(lines: &[&str]) -> Vec<Value> {
         let mut events = Vec::new();
         for line in lines {
@@ -2296,6 +2284,19 @@ mod tests {
     }
 
     #[test]
+    fn the_pictures_of_a_spoken_message_are_named_after_its_context() {
+        let spoken = "<cctui-session-context voice=\"spoken\">\nn\n</cctui-session-context>\n\n";
+        let said = "[shot.png]\nlook\n\nAttached file:\n- /up/shot.png";
+        let text = context_first(format!("[Image #1][Image #2]{spoken}{said}"));
+        assert_eq!(text, format!("{spoken}[Image #1][Image #2] {said}"));
+        assert!(cctui_proto::injected::is_spoken_prompt(&text));
+        for kept in ["[Image #1]I'm on", "look at [Image #1]", "[Image #1]", said, "[Image #x]<b>"]
+        {
+            assert_eq!(context_first(kept.to_owned()), kept);
+        }
+    }
+
+    #[test]
     fn a_queued_command_attachment_with_an_image_keeps_every_line() {
         let mut out = Vec::new();
         parse_line(
@@ -2491,14 +2492,19 @@ mod tests {
         let lines = [
             json!({"type":"last-prompt","leafUuid":"07cc9471"}),
             json!({"type":"atis-latch","value":1}),
+            json!({"type":"call-started","requestId":"req_1"}),
+            json!({"type":"tools-used","tools":["Bash"]}),
+            json!({"type":"fork-context-ref","parentSessionId":"p"}),
         ];
         let mut out = Vec::new();
         for l in &lines {
             parse_line("s", l, &mut out);
         }
         assert!(out.is_empty(), "deliberate drops must emit nothing");
-        for label in ["ignored:last-prompt", "ignored:atis-latch"] {
-            assert!(tally_for(label) >= 1, "{label} must be counted");
+        for kind in ["last-prompt", "atis-latch", "call-started", "tools-used", "fork-context-ref"]
+        {
+            assert!(tally_for(&format!("ignored:{kind}")) >= 1, "{kind} must be counted");
+            assert_eq!(tally_for(&format!("unknown:{kind}")), 0, "{kind} must not warn");
         }
     }
 
@@ -2743,14 +2749,23 @@ mod tests {
         let result = r#"{"type":"user","message":{"content":[{"type":"tool_result"}]}}"#;
 
         std::fs::write(&path, format!("{tool}\n{end}\n")).unwrap();
-        assert!(ends_on_finished_turn(&path), "closes on end_turn");
+        assert_eq!(last_step(&path), LastStep::Finished, "closes on end_turn");
         std::fs::write(&path, format!("{end}\n{tool}\n")).unwrap();
-        assert!(!ends_on_finished_turn(&path), "a pending tool call is still working");
+        assert_eq!(last_step(&path), LastStep::Calling);
         std::fs::write(&path, format!("{end}\n{result}\n\n")).unwrap();
-        assert!(!ends_on_finished_turn(&path), "a tool result awaits the model");
+        assert_eq!(last_step(&path), LastStep::Other, "a tool result awaits the model");
+        for note in ["[Request interrupted by user]", "[Request interrupted by user for tool use]"]
+        {
+            let stopped = serde_json::json!({
+                "type": "user",
+                "message": {"role": "user", "content": [{"type": "text", "text": note}]},
+            });
+            std::fs::write(&path, format!("{result}\n{stopped}\n")).unwrap();
+            assert_eq!(last_step(&path), LastStep::Finished, "{note}");
+        }
         std::fs::write(&path, format!("{end}\n{{\"type\":\"assist")).unwrap();
-        assert!(!ends_on_finished_turn(&path), "a half-written line is not a finished turn");
-        assert!(!ends_on_finished_turn(&dir.path().join("missing.jsonl")));
+        assert_eq!(last_step(&path), LastStep::Other, "a half-written line");
+        assert_eq!(last_step(&dir.path().join("missing.jsonl")), LastStep::Other);
     }
 
     #[test]

@@ -17,6 +17,17 @@ pre-commit:
       glob: "webui/src/**/*.ts"
       run: npx --no-install biome check --write --no-errors-on-unmatched {staged_files}
       stage_fixed: true
+    # Known findings are in webui/tsumikit-lint.baseline.json, which only shrinks.
+    # The whole tree is linted: a kit upgrade can break files that are not staged.
+    design-lint:
+      root: "webui/"
+      glob:
+        - "webui/src/**/*.svelte"
+        - "webui/src/**/*.css"
+        - "webui/package.json"
+        - "webui/package-lock.json"
+        - "webui/tsumikit-lint.baseline.json"
+      run: npm run --silent lint:design
     # Ratchet against new :global(...) CSS overrides in the webui. Reaching into a
     # tsumikit atom's scoped class from a parent is banned (webui/DESIGN.md rule 4) —
     # style atoms via props/variants, or wrap in a LOCAL element so scoped CSS
@@ -54,15 +65,3 @@ commit-msg:
   commands:
     forbidden-terms:
       run: bash scripts/check-forbidden-terms.sh --message {1}
-
-pre-push:
-  parallel: true
-  commands:
-    forbidden-terms:
-      use_stdin: true
-      run: bash scripts/check-forbidden-terms.sh --pre-push
-    # Pre-push holds only checks that take seconds. Tests, clippy and builds
-    # run in CI on the PR.
-    # Mirror of the schema-drift workflow, against the vendored schema.
-    schema-drift:
-      run: bash scripts/ci-prepush.sh schema

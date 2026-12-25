@@ -82,6 +82,7 @@ pub struct Preflight {
     /// environment when the relay is declared, so [`Self::run`] reads no
     /// global state.
     relay_wait: Duration,
+    busy: &'static std::sync::atomic::AtomicUsize,
 }
 
 impl Preflight {
@@ -95,6 +96,7 @@ impl Preflight {
             card_id: None,
             relay_key: None,
             relay_wait: Duration::ZERO,
+            busy: &crate::selfupdate::BUSY_TURNS,
         }
     }
 
@@ -158,6 +160,8 @@ impl Preflight {
     }
 
     async fn run_on(&self, local_id: Option<&str>) {
+        // The first turn lives only in this task: a re-exec now would lose it.
+        let _launching = crate::selfupdate::BusyTurn::hold_in(self.busy);
         let card = local_id.or(self.card_id.as_deref());
         self.hold(card, local_id.is_some()).await;
         self.await_relay().await;
@@ -243,22 +247,13 @@ impl Preflight {
     async fn report(&self, card: Option<&str>, hold: Option<&crate::launchgate::Hold>) {
         let Some(local_id) = card else { return };
         let state = if hold.is_some() { "held" } else { "starting" };
-        let _ = self
-            .events
-            .send(AdapterEvent::Status {
-                local_id: local_id.to_owned(),
-                tempo: None,
-                state: Some(state.to_owned()),
-                detail: hold.map(crate::launchgate::Hold::card_detail),
-                activity: None,
-                name: None,
-                intent: None,
-                model: self.model.clone(),
-                effort: None,
-                permission_mode: None,
-                children: Vec::new(),
-            })
-            .await;
+        let status = crate::adapters::StatusFields {
+            state: Some(state.to_owned()),
+            detail: hold.map(crate::launchgate::Hold::card_detail),
+            model: self.model.clone(),
+            ..Default::default()
+        };
+        let _ = self.events.send(status.event(local_id)).await;
     }
 }
 
@@ -446,6 +441,20 @@ mod tests {
         let (base, hits) = serve(vec![(404, UNREGISTERED), (404, UNREGISTERED), (200, ALLOWED)]);
         preflight(base).run_bound("ses_1").await;
         assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_launch_defers_the_update_reexec() {
+        static BUSY: AtomicUsize = AtomicUsize::new(0);
+        let blocked = r#"{"decision":{"allow":false,"retry_after_secs":600}}"#;
+        let (base, hits) = serve(vec![(200, blocked)]);
+        let pf = Preflight { busy: &BUSY, ..preflight(base) };
+        let mut launch = std::pin::pin!(pf.run_bound("ses_1"));
+        while hits.load(Ordering::SeqCst) == 0 {
+            let step = tokio::time::timeout(Duration::from_millis(20), launch.as_mut()).await;
+            assert!(step.is_err(), "a blocked model holds the launch");
+        }
+        assert_eq!(BUSY.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

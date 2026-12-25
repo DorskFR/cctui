@@ -34,10 +34,15 @@ vi.mock('@tanstack/svelte-query', () => ({
 }));
 const { goto } = vi.hoisted(() => ({ goto: vi.fn() }));
 vi.mock('$app/navigation', () => ({ goto }));
+const where = vi.hoisted(() => ({ url: new URL('http://localhost/sessions') }));
+vi.mock('$app/state', () => ({ page: where, navigating: { to: null } }));
 const updated = vi.hoisted(() => ({ current: false }));
-vi.mock('$app/state', async (importOriginal) => ({
-	...(await importOriginal<typeof import('$app/state')>()),
-	updated
+vi.mock('#lib/shell.svelte.ts', () => ({
+	shell: {
+		get fresh() {
+			return updated.current;
+		}
+	}
 }));
 vi.mock('#lib/ws.svelte.ts', () => ({
 	ws: {
@@ -47,7 +52,8 @@ vi.mock('#lib/ws.svelte.ts', () => ({
 		onMachineResources: () => () => {},
 		onAccountUsage: () => () => {},
 		onNotification: () => () => {},
-		onNotificationsUnread: () => () => {}
+		onNotificationsUnread: () => () => {},
+		onWaitingChanged: () => () => {}
 	}
 }));
 vi.mock('#lib/toast.svelte.ts', () => ({
@@ -58,6 +64,7 @@ vi.stubGlobal('__CLIENT_VERSION__', '0.11.0');
 
 import { notify } from '#lib/notify.svelte.ts';
 import { notifications } from '#lib/notifications.svelte.ts';
+import { waiting } from '#lib/waiting.svelte.ts';
 import { setCapabilitiesForTest } from '#lib/features.svelte.ts';
 import Header from './Header.svelte';
 
@@ -74,6 +81,7 @@ afterEach(() => {
 
 beforeEach(() => {
 	goto.mockClear();
+	where.url = new URL('http://localhost/sessions');
 	versionData.latest_version = null;
 	versionData.version = '0.11.0';
 	sessionsData.sessions = [];
@@ -127,10 +135,19 @@ describe('the system bar carries no ? button', () => {
 		for (const r of rows) expect(r.querySelector('svg')).not.toBeNull();
 	});
 
-	it('leaves Settings to the main nav, which is the one way in', async () => {
+	it('opens Settings from the user menu, which is the one way in', async () => {
 		render();
+		expect(document.querySelector('[data-journey="nav"][data-journey-key="settings"]')).toBeNull();
 		await openUserMenu();
-		expect(rowByText('Settings')).toBeNull();
+		const row = rowByText('Settings') as HTMLElement;
+		row.click();
+		expect(goto).toHaveBeenCalledWith('/settings');
+	});
+
+	it('marks the user button while Settings is open', () => {
+		where.url = new URL('http://localhost/settings/appearance');
+		render();
+		expect(document.querySelector('header.hd .pill')?.classList.contains('here')).toBe(true);
 	});
 });
 
@@ -165,12 +182,21 @@ describe('notifications', () => {
 		expect(at('[data-tsu="NotificationCenter"]')).toBeLessThan(at('.acct'));
 	});
 
-	it('badges the unread count on the bell, not the account pill', () => {
-		notifications.unread = 3;
+	it('badges what waits for the user on the bell, not the account pill', () => {
+		notifications.unread = 8;
+		waiting.items = ['a', 'b', 'c'].map((ref_id) => ({
+			kind: 'user_action',
+			ref_id,
+			title: ref_id,
+			cut: false,
+			blocking: false,
+			created_at: '2026-12-23T01:00:00Z'
+		}));
 		render();
 		const bell = document.querySelector('[data-tsu="NotificationCenter"] [aria-haspopup="dialog"]') as HTMLElement;
 		expect(bell.textContent).toContain('3');
 		expect(document.querySelector('.pill [data-tsu="Badge"]')).toBeNull();
+		waiting.items = [];
 	});
 
 	it('keeps notification rows out of the account menu', async () => {
@@ -189,25 +215,39 @@ describe('versions stay out of the bar', () => {
 		const hd = document.querySelector('header.hd') as HTMLElement;
 		expect(hd.querySelector('.vers')).toBeNull();
 		expect(hd.textContent).not.toContain('srv v');
-		expect(hd.querySelector('.reload')).toBeNull();
+		expect(hd.querySelector('.new')).toBeNull();
 	});
 
-	it('shows no reload chip when the server runs another version but no newer ui was deployed', () => {
+	it('shows no badge when the server runs another version but no newer ui was deployed', () => {
 		vi.stubGlobal('__CLIENT_VERSION__', '0.33.0-beta.1');
 		versionData.version = '0.32.0';
 		render();
-		expect(document.querySelector('header.hd .reload')).toBeNull();
+		expect(document.querySelector('header.hd .new')).toBeNull();
 		vi.stubGlobal('__CLIENT_VERSION__', '0.11.0');
 	});
 
-	it('shows the reload chip once a newer ui build is deployed, and reloads on click', () => {
+	it('marks the logo once a newer ui build is deployed, and a tap on it reloads', async () => {
 		const reload = vi.fn();
 		vi.stubGlobal('location', { ...window.location, reload });
+		vi.stubGlobal('fetch', vi.fn(async () => Response.json({ version: '0.12.0+1766500000000' })));
+		const logo = () => document.querySelector('header.hd .lead a') as HTMLAnchorElement;
+		const tap = () => {
+			const click = new MouseEvent('click', { bubbles: true, cancelable: true });
+			logo().dispatchEvent(click);
+			return click.defaultPrevented;
+		};
+		render();
+		expect(tap(), 'opens the sessions').toBe(false);
+		expect(logo().title).toBe('Sessions');
+		cleanup();
+
 		updated.current = true;
 		render();
-		const chip = document.querySelector('header.hd .reload') as HTMLButtonElement;
-		expect(chip).not.toBeNull();
-		chip.click();
+		await vi.waitFor(() => expect(logo().title).toBe('New version 0.12.0, reload'));
+		expect(logo().getAttribute('aria-label')).toBe('New version 0.12.0, reload');
+		expect(document.querySelector('header.hd .new')).not.toBeNull();
+		expect(reload).not.toHaveBeenCalled();
+		expect(tap()).toBe(true);
 		expect(reload).toHaveBeenCalledOnce();
 		vi.unstubAllGlobals();
 		vi.stubGlobal('__CLIENT_VERSION__', '0.11.0');

@@ -4,4 +4,4 @@ export type VoiceSpeakRequest = { text: string,
 /**
  * Read a summary of long text instead of all of it.
  */
-summarize?: boolean, voice?: string, speed?: number, };
+summarize?: boolean, voice?: string, };

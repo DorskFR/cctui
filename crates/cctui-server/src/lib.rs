@@ -6,7 +6,7 @@ mod accounts_context;
 mod api_routes;
 mod authz;
 mod background;
-use cctui_server_accounts::auto_redeem;
+use cctui_server_accounts::{auto_redeem, limit_resets};
 use cctui_server_sessions::{auto_archive, auto_resume, bandwidth_watch};
 mod bus;
 pub mod core_state;
@@ -22,6 +22,7 @@ use cctui_server_dispatch::dispatchers;
 mod events;
 mod extras_context;
 mod index_backfill;
+mod launch_deadline;
 use cctui_server_dispatch::machine_liveness;
 use cctui_server_sessions::{followup, guard_step, inbox, keepalive};
 mod metrics;
@@ -64,12 +65,13 @@ use std::sync::Arc;
 use authz::Routes;
 use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
-use axum::routing::{MethodRouter, any, get, post, put};
+use axum::routing::MethodRouter;
 use axum::{Extension, Router, middleware};
 use background::{spawn_periodic, spawn_supervised};
 use cctui_proto::features::{Feature, FeatureSet};
 use cctui_server_kernel::config::Config;
 use cctui_server_kernel::live_sessions_predicate;
+use cctui_server_kernel::routing::{any, erase, get, post, put};
 use cctui_server_sessions::store::sessions::SessionRowStatus;
 use state::AppState;
 
@@ -111,8 +113,18 @@ pub async fn run() -> anyhow::Result<()> {
     if let Some(cf_access) = cf_access {
         app = app.layer(Extension(cf_access));
     }
+    // Before the first page connects: it takes the prompts it is told for all.
+    cctui_server_sessions::open_prompts::load(&state).await;
     spawn_sweeps(&state);
     serve(&config, app, &state).await
+}
+
+async fn drop_replaced_tokens(pool: sqlx::PgPool) {
+    match cctui_server_kernel::store::tokens::drop_all_replaced(&pool).await {
+        Ok(0) => {}
+        Ok(rows) => tracing::info!(rows, "dropped session tokens that were replaced"),
+        Err(err) => tracing::warn!(%err, "replaced session tokens not dropped"),
+    }
 }
 
 /// `check-plugin-archive <archive.tgz> <id> <version>`: the catalog check's
@@ -239,7 +251,9 @@ async fn install_vault_key(pool: &sqlx::PgPool) -> anyhow::Result<()> {
                 "INSECURE VAULT KEY: {reason}. Starting anyway because the vault already holds \
                  credentials written under this key{}. Rotate it: generate a new key with \
                  `openssl rand -hex 32`, set CCTUI_VAULT_KEY, then re-enter every stored \
-                 credential (provider accounts, API keys, account env).",
+                 credential (provider accounts, API keys, account env). The redacted parts of \
+                 macros are stored under this key as well and cannot be read under a new one: \
+                 keep the old key, or copy them out of the settings first.",
                 if key.is_empty() { " (stored UNENCRYPTED)" } else { "" }
             );
             cctui_server_kernel::crypto::install_vault_key(key);
@@ -314,12 +328,18 @@ async fn build_state(
             cctui_server_accounts::relying_party::build(
                 &config.external_url,
                 config.rp_id.as_deref(),
+                &config.android_apps,
                 pool.clone(),
                 &cctui_server_kernel::crypto::vault_key(),
             )
         })
         .flatten()
         .map(Arc::new);
+    // Unset, the address is localhost: a browser elsewhere could never answer
+    // for it, and its user would be locked out.
+    if passkeys.is_some() && config.has_external_url() {
+        auth_config.ask_for_passkeys();
+    }
 
     Ok(AppState {
         core: crate::core_state::CoreState::new(
@@ -462,6 +482,8 @@ async fn start_background_tasks(state: &AppState) {
         move || index_backfill::task(pool.clone(), search)
     });
 
+    tokio::spawn(drop_replaced_tokens(state.pool.clone()));
+
     // Off the startup path: every replica sweeps, and the scan is IO over a
     // shared volume.
     if Task::SkillStoreSweep.enabled(state.config.features) {
@@ -473,6 +495,16 @@ async fn start_background_tasks(state: &AppState) {
             }
         });
     }
+
+    spawn_periodic("macro_seal", MACRO_SEAL_PERIOD, {
+        let pool = state.pool.clone();
+        move || {
+            let pool = pool.clone();
+            async move {
+                cctui_server_sessions::macro_seal::seal_stored(&pool).await;
+            }
+        }
+    });
 
     // Replica-aware WS presence: registered only when the pod knows
     // its routable IP; the heartbeat task keeps this pod's rows trusted and
@@ -625,6 +657,7 @@ fn outer_routes(features: FeatureSet) -> OuterRoutes {
             // the API (paths/methods/auth model/summaries), never any data. An agent
             // handed a base URL can discover the surface, then authenticate.
             .route("/llms.txt", get(openapi::llms_txt))
+            .route("/.well-known/assetlinks.json", get(routes::asset_links::asset_links))
             .route("/api/v1/openapi.json", get(openapi::openapi_json))
             .route("/api/v1/ws", get(ws::tui_ws::<crate::state::AppState>))
             .feature(Feature::Voice, "/api/v1/ws/voice", get(voice_live::voice_ws::<AppState>))
@@ -642,7 +675,7 @@ fn outer_routes(features: FeatureSet) -> OuterRoutes {
             .route(
                 cctui_server_kernel::auth::CF_ACCESS_LOGIN_PATH,
                 get(cctui_server_accounts::routes::cf_access::config)
-                    .post(cctui_server_accounts::routes::cf_access::login::<AppState>),
+                    .post(erase(cctui_server_accounts::routes::cf_access::login::<AppState>)),
             )
             // Passkey login. Unauthenticated for the same reason `login` is: the
             // assertion IS the credential. `config` is the pre-auth probe the login
@@ -694,7 +727,7 @@ fn outer_routes(features: FeatureSet) -> OuterRoutes {
                     >,
                 ),
             );
-    infra_routes(daemon_routes(r))
+    infra_routes(child_routes(daemon_routes(r)))
 }
 
 #[allow(clippy::literal_string_with_formatting_args)]
@@ -743,11 +776,6 @@ fn daemon_routes(r: OuterRoutes) -> OuterRoutes {
             post(cctui_server_notify::routes::user_actions::daemon_tick::<crate::state::AppState>),
         )
         .feature(
-            Feature::ChildSessions,
-            "/api/v1/daemon/sessions/{id}/spawn-child",
-            post(cctui_server_sessions::routes::spawn_child::spawn_child::<crate::state::AppState>),
-        )
-        .feature(
             Feature::Rooms,
             "/api/v1/daemon/sessions/{id}/room",
             post(cctui_server_extras::routes::rooms::room_tool::<crate::state::AppState>),
@@ -766,21 +794,6 @@ fn daemon_routes(r: OuterRoutes) -> OuterRoutes {
             Feature::Rooms,
             "/api/v1/daemon/sessions/{id}/peer-conversation",
             get(cctui_server_extras::routes::peer::peer_conversation::<crate::state::AppState>),
-        )
-        .feature(
-            Feature::ChildSessions,
-            "/api/v1/daemon/sessions/{id}/message-child",
-            post(cctui_server_sessions::routes::spawn_child::message_child::<crate::state::AppState>),
-        )
-        .feature(
-            Feature::ChildSessions,
-            "/api/v1/daemon/sessions/{id}/archive-child",
-            post(cctui_server_sessions::routes::spawn_child::archive_child::<crate::state::AppState>),
-        )
-        .feature(
-            Feature::ChildSessions,
-            "/api/v1/daemon/sessions/{id}/child-completion",
-            post(cctui_server_sessions::routes::spawn_child::child_completion::<crate::state::AppState>),
         )
         // Agent-posted image upload: the daemon POSTs raw image bytes
         // it detected as a marker in an assistant message. Self-auths via the
@@ -821,6 +834,41 @@ fn daemon_routes(r: OuterRoutes) -> OuterRoutes {
             "/api/v1/daemon/update-hook/{run_id}",
             post(routes::update_hook::report),
         )
+}
+
+fn child_routes(r: OuterRoutes) -> OuterRoutes {
+    r.feature(
+        Feature::ChildSessions,
+        "/api/v1/daemon/sessions/{id}/spawn-child",
+        post(cctui_server_sessions::routes::spawn_child::spawn_child::<crate::state::AppState>),
+    )
+    .feature(
+        Feature::ChildSessions,
+        "/api/v1/daemon/sessions/{id}/message-child",
+        post(cctui_server_sessions::routes::spawn_child::message_child::<crate::state::AppState>),
+    )
+    .feature(
+        Feature::ChildSessions,
+        "/api/v1/daemon/sessions/{id}/archive-child",
+        post(cctui_server_sessions::routes::spawn_child::archive_child::<crate::state::AppState>),
+    )
+    .feature(
+        Feature::ChildSessions,
+        "/api/v1/daemon/sessions/{id}/answer-child",
+        post(cctui_server_sessions::child_answers::answer_child::<crate::state::AppState>),
+    )
+    .feature(
+        Feature::ChildSessions,
+        "/api/v1/daemon/sessions/{id}/detach-child",
+        post(cctui_server_sessions::detach::detach_child::<crate::state::AppState>),
+    )
+    .feature(
+        Feature::ChildSessions,
+        "/api/v1/daemon/sessions/{id}/child-completion",
+        post(
+            cctui_server_sessions::routes::spawn_child::child_completion::<crate::state::AppState>,
+        ),
+    )
 }
 
 #[allow(clippy::literal_string_with_formatting_args)]
@@ -1038,6 +1086,9 @@ fn spawn_sweeps(state: &AppState) {
 
 /// Fits inside Kubernetes' default 30 s termination grace period.
 const SHUTDOWN_DRAIN: std::time::Duration = std::time::Duration::from_secs(20);
+/// On top of [`SHUTDOWN_DRAIN`]: a token refresh may outlive the request behind it.
+const SHUTDOWN_REFRESHES: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 const READY_DB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Presence is withdrawn as soon as the signal lands, before the drain: a peer
@@ -1078,10 +1129,15 @@ async fn serve_until(
     }
     tracing::info!("shutdown signal received, draining connections");
     stop.notify_one();
-    if let Ok(res) = tokio::time::timeout(drain, server).await {
-        res?;
-    } else {
+    let drained = tokio::time::timeout(drain, server).await;
+    if drained.is_err() {
         tracing::warn!(?drain, "connections still open after the drain window; exiting");
+    }
+    if !cctui_server_accounts::gateway::credentials::finish_refreshes(SHUTDOWN_REFRESHES).await {
+        tracing::warn!("a token refresh is still running; exiting");
+    }
+    if let Ok(res) = drained {
+        res?;
     }
     Ok(())
 }
@@ -1215,7 +1271,8 @@ fn init_dispatchers(config: &Config) -> Arc<dispatchers::Registry> {
 }
 
 /// Auto-archive sessions silent past the TTL so the default list stays
-/// self-cleaning, asking the daemon to remove each underlying job. `0` disables.
+/// self-cleaning, asking the daemon to remove each underlying job. One with a
+/// message or a wake still to come is spared. `0` disables.
 async fn auto_archive_stale(state: &AppState) -> usize {
     if state.config.archive_after_secs == 0 {
         return 0;
@@ -1224,23 +1281,23 @@ async fn auto_archive_stale(state: &AppState) -> usize {
         - chrono::Duration::seconds(
             i64::try_from(state.config.archive_after_secs).unwrap_or(i64::MAX),
         );
-    match sqlx::query_scalar::<_, String>(
-        // Drafts are staged-not-running — never auto-archive them.
-        concat!(
-            "UPDATE sessions SET status = 'archived', archived_by = 'automatic', \
-                 ended_at = COALESCE(ended_at, now()), \
-                 end_reason = COALESCE(end_reason, 'reaped_inactive') \
-             WHERE ",
-            live_sessions_predicate!(),
-            " AND status <> ALL($2) \
-               AND pinned = false AND last_heartbeat < $1 \
-             RETURNING id"
-        ),
-    )
-    .bind(cutoff)
-    .bind(SessionRowStatus::names(SessionRowStatus::NOT_ARCHIVABLE))
-    .fetch_all(&state.pool)
-    .await
+    // Drafts are staged-not-running — never auto-archive them.
+    let sql = format!(
+        "UPDATE sessions SET status = 'archived', archived_by = 'automatic', \
+             tempo = NULL, agent_state = NULL, activity = NULL, soft_limit_reason = NULL, \
+             ended_at = COALESCE(ended_at, now()), \
+             end_reason = COALESCE(end_reason, 'reaped_inactive') \
+         WHERE {} AND status <> ALL($2) \
+           AND pinned = false AND last_heartbeat < $1 AND NOT {} \
+         RETURNING id",
+        live_sessions_predicate!(),
+        auto_archive::STILL_TO_COME_SQL,
+    );
+    match sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+        .bind(cutoff)
+        .bind(SessionRowStatus::names(SessionRowStatus::NOT_ARCHIVABLE))
+        .fetch_all(&state.pool)
+        .await
     {
         Ok(ids) if !ids.is_empty() => {
             tracing::info!(count = ids.len(), "auto-archived stale sessions");
@@ -1260,6 +1317,7 @@ async fn auto_archive_stale(state: &AppState) -> usize {
                     cctui_proto::adapter::RemoveInitiator::Automatic,
                 )
                 .await;
+                cctui_server_sessions::routes::sessions::forget_live_state(state, id).await;
                 cctui_server_kernel::state_events::record(
                     state,
                     cctui_server_kernel::state_events::Event::new(
@@ -1286,6 +1344,7 @@ async fn reaper_sweep(state: &AppState) {
     let archived = auto_archive_stale(state).await;
     auto_archive::sweep(state).await;
     cctui_server_sessions::undo_window::revoke_orphaned_tokens(state).await;
+    cctui_server_sessions::owed_stops::sweep(state).await;
     dispatch_archive::sweep(state).await;
     let events_pruned = cctui_server_kernel::state_events::prune(&state.pool).await;
     if archived > 0 || events_pruned > 0 {
@@ -1301,6 +1360,7 @@ async fn reaper_sweep(state: &AppState) {
 }
 
 const REAPER_PERIOD: std::time::Duration = std::time::Duration::from_secs(30);
+const MACRO_SEAL_PERIOD: std::time::Duration = std::time::Duration::from_hours(1);
 const PLUGIN_SYNC_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn webhook_sweep(state: AppState) {
@@ -1321,9 +1381,19 @@ fn spawn_reaper_sweeps(state: &AppState) {
         });
     }
     spawn_sweep(state, "usage_history", |state| async move { usage_history::sweep(&state) });
+    spawn_sweep(state, "limit_resets", |state| async move { limit_resets::sweep(&state).await });
     if Task::FollowUp.enabled(features) {
         spawn_sweep(state, "followup", |state| async move { followup::sweep(&state).await });
     }
+    spawn_sweep(state, "voice_handovers", |state| async move {
+        voice_context::sweep(&state).await;
+    });
+    spawn_sweep(state, "preset_runs_backfill", |state| async move {
+        cctui_server_sessions::preset_runs::backfill(&state.pool).await;
+    });
+    spawn_sweep(state, "cold_holds", |state| async move {
+        cctui_server_sessions::cold_hold::sweep(&state).await;
+    });
     spawn_sweep(state, "spawner_intents", |state| async move {
         cctui_server_dispatch::machine_policy::purge_spawner_intents(&state.pool).await;
     });
@@ -1344,8 +1414,8 @@ fn spawn_reaper_sweeps(state: &AppState) {
     if Task::AutoRedeem.enabled(features) {
         spawn_sweep(state, "auto_redeem", |state| async move { auto_redeem::sweep(&state).await });
     }
-    spawn_sweep(state, "permission_store", |state| async move {
-        state.permission_store.write().await.reap_stale(300); // seconds
+    spawn_sweep(state, "open_prompts", |state| async move {
+        cctui_server_sessions::open_prompts::sweep(&state).await;
     });
     notify::install(&state.pool);
     notify::in_app::install(&state.bus);
@@ -1361,6 +1431,11 @@ fn spawn_reaper_sweeps(state: &AppState) {
         |state| async move { notify::expiry::sweep(&state.pool).await },
     );
     spawn_sweep(state, "inbox_deliver", |state| async move { inbox::deliver::sweep(&state).await });
+    spawn_sweep(
+        state,
+        "launch_deadline",
+        |state| async move { launch_deadline::sweep(&state).await },
+    );
     spawn_periodic("blob_gc", blob_store::SWEEP_PERIOD, {
         let pool = state.pool.clone();
         move || {
@@ -1505,12 +1580,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_waits_for_a_running_token_refresh() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let refresh = cctui_server_accounts::gateway::credentials::begin_refresh();
+        let drain = std::time::Duration::from_secs(30);
+        let mut server = tokio::spawn(serve_until(listener, app, async {}, drain));
+
+        let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut server).await;
+        assert!(early.is_err(), "the refresh still runs");
+        drop(refresh);
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(4), server).await;
+        assert!(matches!(finished, Ok(Ok(Ok(())))), "nothing is left to wait for");
+
+        // One that hangs, in this test because the count is the process's.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hanging = cctui_server_accounts::gateway::credentials::begin_refresh();
+        let started = std::time::Instant::now();
+        let server = serve_until(listener, axum::Router::new(), async {}, drain);
+        let ended = tokio::time::timeout(super::SHUTDOWN_REFRESHES * 4, server).await;
+        assert!(matches!(ended, Ok(Ok(()))), "a hanging refresh does not keep the server");
+        assert!(started.elapsed() >= super::SHUTDOWN_REFRESHES, "it got its time");
+        drop(hanging);
+    }
+
+    #[tokio::test]
     async fn readiness_fails_when_the_database_is_unreachable() {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(std::time::Duration::from_millis(500))
             .connect_lazy("postgres://u:p@127.0.0.1:1/none")
             .unwrap();
         assert!(!db_ready(&pool).await);
+    }
+
+    #[tokio::test]
+    async fn an_auto_archived_session_drops_its_turn_state() {
+        let Some(url) = crate::routes::gateway::test_db_url("auto_archive_turn_state") else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let (_, sid) = cctui_server_sessions::routes::daemon::test_support::seed_session(
+            &pool,
+            "claude-code",
+            "anthropic",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE sessions SET tempo = 'active', agent_state = 'working', \
+                    soft_limit_reason = 'usage', last_heartbeat = now() - interval '30 years' \
+             WHERE id = $1",
+        )
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut state = crate::state::AppState::for_test(pool.clone());
+        // The test database is shared: a cutoff no other test's session is
+        // older than keeps the sweep to this row.
+        state.config.archive_after_secs = 25 * 365 * 24 * 3600;
+        assert!(super::auto_archive_stale(&state).await >= 1);
+        let row: (String, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT status, tempo, agent_state, soft_limit_reason FROM sessions WHERE id = $1",
+        )
+        .bind(&sid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, ("archived".to_owned(), None, None, None));
     }
 
     #[tokio::test]
@@ -1550,35 +1690,35 @@ mod tests {
             .collect();
         let expected = [
             "GET /account-pools Bearer Human",
-            "POST /account-pools Bearer Human",
+            "POST /account-pools Bearer HumanWrite",
             "GET /account-pools/usage Bearer Human",
-            "DELETE /account-pools/{id} Bearer Human",
-            "PATCH /account-pools/{id} Bearer Human",
+            "DELETE /account-pools/{id} Bearer HumanWrite",
+            "PATCH /account-pools/{id} Bearer HumanWrite",
             "GET /accounts Bearer Human",
-            "POST /accounts Bearer Human",
-            "POST /accounts/oauth/finish Bearer Human",
-            "POST /accounts/oauth/start Bearer Human",
+            "POST /accounts Bearer HumanWrite",
+            "POST /accounts/oauth/finish Bearer HumanWrite",
+            "POST /accounts/oauth/start Bearer HumanWrite",
             "GET /accounts/settings-catalog Bearer Authenticated",
             "GET /accounts/usage Bearer Human",
             "GET /accounts/usage/closes Bearer Human",
             "GET /accounts/usage/ledger Bearer Human",
-            "DELETE /accounts/{id} Bearer Human",
+            "DELETE /accounts/{id} Bearer HumanWrite",
             "GET /accounts/{id} Bearer Human",
-            "PATCH /accounts/{id} Bearer Human",
-            "POST /accounts/{id}/limit-reset Bearer Human",
-            "POST /accounts/{id}/providers Bearer Human",
-            "DELETE /accounts/{id}/providers/{provider_id} Bearer Human",
-            "PATCH /accounts/{id}/providers/{provider_id} Bearer Human",
-            "POST /accounts/{id}/providers/{provider_id}/move Bearer Human",
-            "PUT /accounts/{id}/redirect Bearer Human",
+            "PATCH /accounts/{id} Bearer HumanWrite",
+            "POST /accounts/{id}/limit-reset Bearer HumanWrite",
+            "POST /accounts/{id}/providers Bearer HumanWrite",
+            "DELETE /accounts/{id}/providers/{provider_id} Bearer HumanWrite",
+            "PATCH /accounts/{id}/providers/{provider_id} Bearer HumanWrite",
+            "POST /accounts/{id}/providers/{provider_id}/move Bearer HumanWrite",
+            "PUT /accounts/{id}/redirect Bearer HumanWrite",
             "GET /accounts/{id}/service-tokens Bearer Human",
-            "POST /accounts/{id}/service-tokens Bearer Human",
-            "DELETE /accounts/{id}/service-tokens/{token_id} Bearer Human",
+            "POST /accounts/{id}/service-tokens Bearer HumanWrite",
+            "DELETE /accounts/{id}/service-tokens/{token_id} Bearer HumanWrite",
             "GET /accounts/{id}/shares Bearer Human",
-            "POST /accounts/{id}/shares Bearer Human",
-            "DELETE /accounts/{id}/shares/{user_id} Bearer Human",
+            "POST /accounts/{id}/shares Bearer HumanWrite",
+            "DELETE /accounts/{id}/shares/{user_id} Bearer HumanWrite",
             "GET /accounts/{id}/tool-policy Bearer Human",
-            "PUT /accounts/{id}/tool-policy Bearer Human",
+            "PUT /accounts/{id}/tool-policy Bearer HumanWrite",
             "GET /accounts/{id}/usage Bearer Human",
             "GET /accounts/{id}/usage/closes Bearer Human",
             "GET /accounts/{id}/usage/history Bearer Human",
@@ -1590,6 +1730,8 @@ mod tests {
             "PUT /admin/instance Bearer Scope(Admin)",
             "GET /admin/instance/event-retention Bearer Scope(Admin)",
             "PUT /admin/instance/event-retention Bearer Scope(Admin)",
+            "GET /admin/instance/room-limit Bearer Scope(Admin)",
+            "PUT /admin/instance/room-limit Bearer Scope(Admin)",
             "GET /admin/instance/self-update Bearer Scope(Admin)",
             "PUT /admin/instance/self-update Bearer Scope(Admin)",
             "GET /admin/instance/spawn-defaults Bearer Scope(Admin)",
@@ -1637,64 +1779,65 @@ mod tests {
             "GET /auth/device/{user_code} Bearer Authenticated",
             "POST /auth/device/{user_code}/decision Bearer Authenticated",
             "GET /bookmarks Bearer Authenticated",
-            "POST /bookmarks Bearer Authenticated",
-            "DELETE /bookmarks/{id} Bearer Authenticated",
-            "PATCH /bookmarks/{id} Bearer Authenticated",
+            "POST /bookmarks Bearer Write",
+            "DELETE /bookmarks/{id} Bearer Write",
+            "PATCH /bookmarks/{id} Bearer Write",
             "GET /capabilities Bearer Authenticated",
             "GET /cctuiverse/config Bearer Authenticated",
-            "POST /cctuiverse/join Bearer Human",
-            "PATCH /cctuiverse/links/{id} Bearer Human",
-            "POST /cctuiverse/links/{id}/close Bearer Human",
+            "POST /cctuiverse/join Bearer HumanWrite",
+            "PATCH /cctuiverse/links/{id} Bearer HumanWrite",
+            "POST /cctuiverse/links/{id}/close Bearer HumanWrite",
             "GET /cctuiverse/links/{id}/messages Bearer Human",
-            "POST /cctuiverse/links/{id}/messages/{msg}/approve Bearer Human",
-            "POST /cctuiverse/links/{id}/messages/{msg}/drop Bearer Human",
-            "POST /cctuiverse/links/{id}/messages/{msg}/release Bearer Human",
+            "POST /cctuiverse/links/{id}/messages/{msg}/approve Bearer HumanWrite",
+            "POST /cctuiverse/links/{id}/messages/{msg}/drop Bearer HumanWrite",
+            "POST /cctuiverse/links/{id}/messages/{msg}/release Bearer HumanWrite",
             "GET /context Bearer Human",
-            "PATCH /context Bearer Human",
-            "POST /context Bearer Human",
+            "PATCH /context Bearer HumanWrite",
+            "POST /context Bearer HumanWrite",
             "GET /context/groups Bearer Human",
-            "POST /context/groups Bearer Human",
-            "DELETE /context/groups/{id} Bearer Human",
-            "PATCH /context/groups/{id} Bearer Human",
+            "POST /context/groups Bearer HumanWrite",
+            "DELETE /context/groups/{id} Bearer HumanWrite",
+            "PATCH /context/groups/{id} Bearer HumanWrite",
             "GET /context/resolve Bearer Human",
-            "DELETE /context/{id} Bearer Human",
-            "PATCH /context/{id} Bearer Human",
-            "POST /context/{id}/pending/approve Bearer Human",
-            "POST /context/{id}/pending/reject Bearer Human",
+            "DELETE /context/{id} Bearer HumanWrite",
+            "PATCH /context/{id} Bearer HumanWrite",
+            "POST /context/{id}/pending/approve Bearer HumanWrite",
+            "POST /context/{id}/pending/reject Bearer HumanWrite",
             "GET /context/{id}/revisions Bearer Human",
             "GET /daemon/binary/{target} Bearer Authenticated",
             "POST /deenroll Bearer Authenticated",
-            "POST /dispatch-records/dismiss-all Bearer Authenticated",
+            "POST /dispatch-records/dismiss-all Bearer Write",
             "GET /dispatch-records/failed Bearer Authenticated",
-            "POST /dispatch-records/{id}/dismiss Bearer Authenticated",
+            "POST /dispatch-records/{id}/dismiss Bearer Write",
             "POST /dispatch-records/{id}/redispatch Bearer Scope(Dispatch)",
             "POST /dispatcher/enroll Bearer Scope(Enroll)",
             "GET /dispatchers Bearer Authenticated",
             "DELETE /dispatchers/{id} Bearer Scope(Enroll)",
             "PATCH /dispatchers/{id} Bearer Scope(Enroll)",
             "GET /drafts Bearer Authenticated",
-            "DELETE /drafts/{*key} Bearer Authenticated",
+            "DELETE /drafts/{*key} Bearer Write",
             "GET /drafts/{*key} Bearer Authenticated",
-            "PUT /drafts/{*key} Bearer Authenticated",
+            "PUT /drafts/{*key} Bearer Write",
             "POST /enroll Bearer Scope(Enroll)",
             "GET /events Bearer Authenticated",
             "GET /harnesses Bearer Authenticated",
             "POST /hooks/{id} None Public",
             "GET /inbox/events Bearer Authenticated",
             "POST /inbox/events Bearer Scope(Dispatch)",
-            "DELETE /inbox/events/{id} Bearer Authenticated",
+            "DELETE /inbox/events/{id} Bearer Write",
             "GET /inbox/events/{id} Bearer Authenticated",
             "POST /inbox/events/{id}/retry Bearer Scope(Dispatch)",
             "POST /inbox/lanes/{id}/pause Bearer Scope(Dispatch)",
             "POST /inbox/lanes/{id}/resume Bearer Scope(Dispatch)",
             "GET /keys Bearer Authenticated",
-            "POST /keys Bearer Authenticated",
-            "DELETE /keys/{id} Bearer Authenticated",
+            "POST /keys Bearer Write",
+            "DELETE /keys/{id} Bearer Write",
             "GET /labels Bearer Authenticated",
-            "POST /labels Bearer Authenticated",
-            "DELETE /labels/{id} Bearer Authenticated",
-            "PATCH /labels/{id} Bearer Authenticated",
+            "POST /labels Bearer Write",
+            "DELETE /labels/{id} Bearer Write",
+            "PATCH /labels/{id} Bearer Write",
             "GET /machines/resources Bearer Authenticated",
+            "DELETE /machines/{machine_id} Bearer HumanWrite",
             r#"GET /machines/{machine_id}/adapters Bearer Resource(Machine, Read, Path("machine_id"))"#,
             "DELETE /machines/{machine_id}/adapters/{adapter} Bearer Scope(Admin)",
             "PUT /machines/{machine_id}/adapters/{adapter} Bearer Scope(Admin)",
@@ -1716,16 +1859,16 @@ mod tests {
             "GET /models/codex/catalog Bearer Authenticated",
             "GET /models/{harness} Bearer Authenticated",
             "GET /notifications Bearer Human",
-            "POST /notifications/clear-all Bearer Human",
+            "POST /notifications/clear-all Bearer HumanWrite",
             "GET /notifications/endpoints Bearer Human",
-            "POST /notifications/endpoints Bearer Human",
-            "DELETE /notifications/endpoints/{id} Bearer Human",
-            "POST /notifications/endpoints/{id}/test Bearer Human",
+            "POST /notifications/endpoints Bearer HumanWrite",
+            "DELETE /notifications/endpoints/{id} Bearer HumanWrite",
+            "POST /notifications/endpoints/{id}/test Bearer HumanWrite",
             "POST /notifications/read-all Bearer Human",
             "GET /notifications/settings Bearer Human",
             "GET /notifications/vapid-key Bearer Human",
-            "POST /notifications/{id}/act Bearer Human",
-            "POST /notifications/{id}/dismiss Bearer Human",
+            "POST /notifications/{id}/act Bearer HumanWrite",
+            "POST /notifications/{id}/dismiss Bearer HumanWrite",
             "POST /notifications/{id}/read Bearer Human",
             "POST /otlp/v1/traces Bearer Human",
             "GET /passkeys Bearer Authenticated",
@@ -1744,29 +1887,29 @@ mod tests {
             "POST /plugins/{id}/backend/{*path} Bearer Authenticated",
             "PUT /plugins/{id}/backend/{*path} Bearer Authenticated",
             "GET /presets Bearer Authenticated",
-            "POST /presets Bearer Authenticated",
-            "DELETE /presets/{id} Bearer Authenticated",
+            "POST /presets Bearer Write",
+            "DELETE /presets/{id} Bearer Write",
             "GET /presets/{id} Bearer Authenticated",
-            "PUT /presets/{id} Bearer Authenticated",
-            "PUT /presets/{id}/attachments Bearer Authenticated",
-            "POST /presets/{id}/run Bearer Authenticated",
+            "PUT /presets/{id} Bearer Write",
+            "PUT /presets/{id}/attachments Bearer Write",
+            "POST /presets/{id}/run Bearer Write",
             "GET /profiles Bearer Human",
-            "POST /profiles Bearer Human",
-            "PUT /profiles/order Bearer Human",
-            "DELETE /profiles/{id} Bearer Human",
-            "PATCH /profiles/{id} Bearer Human",
+            "POST /profiles Bearer HumanWrite",
+            "PUT /profiles/order Bearer HumanWrite",
+            "DELETE /profiles/{id} Bearer HumanWrite",
+            "PATCH /profiles/{id} Bearer HumanWrite",
             "GET /prompts Bearer Authenticated",
-            "POST /prompts Bearer Authenticated",
+            "POST /prompts Bearer Write",
             "GET /prompts/resolve Bearer Authenticated",
-            "DELETE /prompts/{id} Bearer Authenticated",
+            "DELETE /prompts/{id} Bearer Write",
             "GET /prompts/{id} Bearer Authenticated",
             "GET /provider-status Bearer Authenticated",
             "GET /redirects Bearer Human",
-            "DELETE /redirects/{id} Bearer Human",
+            "DELETE /redirects/{id} Bearer HumanWrite",
             "GET /rooms Bearer Authenticated",
-            "DELETE /rooms/{id} Bearer Authenticated",
-            "PATCH /rooms/{id} Bearer Authenticated",
-            "POST /rooms/{id}/cctuiverse/invites Bearer Human",
+            "DELETE /rooms/{id} Bearer Write",
+            "PATCH /rooms/{id} Bearer Write",
+            "POST /rooms/{id}/cctuiverse/invites Bearer HumanWrite",
             "GET /rooms/{id}/cctuiverse/links Bearer Human",
             "GET /sessions Bearer Authenticated",
             "POST /sessions/archive Bearer Write",
@@ -1786,9 +1929,11 @@ mod tests {
             "POST /sessions/unpin Bearer Write",
             r#"GET /sessions/{id} Bearer Resource(Session, Read, Path("id"))"#,
             r#"PATCH /sessions/{id} Bearer Resource(Session, Write, Path("id"))"#,
+            r#"PUT /sessions/{id}/agent-answers Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/archive Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/attachments Bearer Resource(Session, Read, Path("id"))"#,
             r#"POST /sessions/{id}/auto-approve Bearer Resource(Session, Write, Path("id"))"#,
+            r#"PUT /sessions/{id}/auto-archive Bearer Resource(Session, Write, Path("id"))"#,
             r#"PUT /sessions/{id}/auto-followup Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/bindings Bearer Resource(Session, Read, Path("id"))"#,
             r#"GET /sessions/{id}/blobs/{hash} Bearer Resource(Session, Read, Path("id"))"#,
@@ -1800,6 +1945,7 @@ mod tests {
             r#"POST /sessions/{id}/context Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/conversation Bearer Resource(Session, Read, Path("id"))"#,
             r#"POST /sessions/{id}/deregister Bearer Resource(Session, Write, Path("id"))"#,
+            r#"POST /sessions/{id}/detach Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/diagnose Bearer Resource(Session, Read, Path("id"))"#,
             r#"POST /sessions/{id}/discard Bearer Resource(Session, Write, Path("id"))"#,
             r#"PUT /sessions/{id}/draft Bearer Resource(Session, Write, Path("id"))"#,
@@ -1834,7 +1980,7 @@ mod tests {
             r#"GET /sessions/{id}/previews Bearer Resource(Session, Read, Path("id"))"#,
             r#"POST /sessions/{id}/previews/{pid}/ticket Bearer Resource(Session, Read, Path("id"))"#,
             r#"GET /sessions/{id}/rebinds Bearer Resource(Session, Read, Path("id"))"#,
-            r#"GET /sessions/{id}/result Bearer Resource(Session, Read, Path("id"))"#,
+            r#"GET /sessions/{id}/result Bearer Resource(SessionResult, Read, Path("id"))"#,
             r#"POST /sessions/{id}/resume Bearer Resource(Session, Write, Path("id"))"#,
             r#"DELETE /sessions/{id}/room Bearer Resource(Session, Write, Path("id"))"#,
             r#"PUT /sessions/{id}/room Bearer Resource(Session, Write, Path("id"))"#,
@@ -1843,6 +1989,8 @@ mod tests {
             r#"GET /sessions/{id}/search Bearer Resource(Session, Read, Path("id"))"#,
             r#"POST /sessions/{id}/seen Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/set-model Bearer Resource(Session, Write, Path("id"))"#,
+            r#"GET /sessions/{id}/settings Bearer Resource(Session, Write, Path("id"))"#,
+            r#"PUT /sessions/{id}/settings Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/switch-account Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/thread Bearer Resource(Session, Read, Path("id"))"#,
             r#"GET /sessions/{id}/tool-guard Bearer Resource(Session, Write, Path("id"))"#,
@@ -1851,21 +1999,25 @@ mod tests {
             r#"POST /sessions/{id}/unpin Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/user-actions Bearer Resource(Session, Read, Path("id"))"#,
             r#"POST /sessions/{id}/user-actions/{aid}/tick Bearer Resource(Session, Write, Path("id"))"#,
+            r#"PUT /sessions/{id}/voice Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/voice-notes/{note_id} Bearer Resource(Session, Read, Path("id"))"#,
             "GET /settings Bearer Authenticated",
             "PUT /settings Bearer Write",
+            "GET /settings/history Bearer Human",
+            "POST /settings/history/{id}/restore Bearer Write",
             "GET /settings/rescrub Bearer Authenticated",
             "POST /settings/rescrub Bearer Write",
             "POST /settings/rescrub/cancel Bearer Write",
             "GET /skills/index Bearer Authenticated",
             "GET /skills/{name} Bearer Authenticated",
-            "PUT /skills/{name} Bearer Authenticated",
+            "PUT /skills/{name} Bearer Write",
             "GET /spawn-memory Bearer Authenticated",
-            "PUT /spawn-memory Bearer Authenticated",
+            "PUT /spawn-memory Bearer Write",
             "GET /users/{id}/acls Bearer Authenticated",
             "PATCH /users/{id}/acls Bearer Scope(Admin)",
             "GET /users/{id}/keys Bearer Authenticated",
             "POST /users/{id}/keys Bearer Authenticated",
+            "POST /users/{id}/keys/revoke Bearer Authenticated",
             "DELETE /users/{id}/keys/{kid} Bearer Authenticated",
             "PATCH /users/{id}/keys/{kid}/acls Bearer Scope(Admin)",
             "POST /users/{id}/tokens Bearer Authenticated",
@@ -1878,16 +2030,17 @@ mod tests {
             "POST /voice/speak Bearer Human",
             "POST /voice/transcribe Bearer Human",
             "GET /voice/voices Bearer Human",
+            "GET /waiting Bearer Authenticated",
             "GET /webhooks Bearer Authenticated",
-            "POST /webhooks Bearer Authenticated",
-            "DELETE /webhooks/{id} Bearer Authenticated",
+            "POST /webhooks Bearer Write",
+            "DELETE /webhooks/{id} Bearer Write",
             "GET /webhooks/{id} Bearer Authenticated",
-            "PUT /webhooks/{id} Bearer Authenticated",
+            "PUT /webhooks/{id} Bearer Write",
             "GET /webhooks/{id}/deliveries Bearer Authenticated",
-            "POST /webhooks/{id}/secret Bearer Authenticated",
+            "POST /webhooks/{id}/secret Bearer Write",
             "GET /{resource_type}/{id}/shares Bearer Human",
-            "POST /{resource_type}/{id}/shares Bearer Human",
-            "DELETE /{resource_type}/{id}/shares/{user_id} Bearer Human",
+            "POST /{resource_type}/{id}/shares Bearer HumanWrite",
+            "DELETE /{resource_type}/{id}/shares/{user_id} Bearer HumanWrite",
         ];
         assert_eq!(actual, expected);
     }
@@ -1988,6 +2141,7 @@ mod feature_gate_tests {
         "POST /sessions/register",
         "GET /sessions/recent-dirs",
         "GET /machines/resources",
+        "DELETE /machines/{machine_id}",
         "GET /machines/{machine_id}/status",
         "GET /machines/{machine_id}/adapters",
         "PUT /machines/{machine_id}/adapters/{adapter}",
@@ -2181,6 +2335,29 @@ mod feature_gate_tests {
             assert_eq!(status(none, method, uri).await, StatusCode::NOT_FOUND, "{method} {uri}");
         }
         assert_eq!(status(none, "GET", "/health").await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn asset_links_name_only_the_configured_apps_without_a_login() {
+        let answer = async |apps: &str| {
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+                .unwrap();
+            let mut state = crate::state::AppState::for_test(pool);
+            state.config.android_apps = kagi::parse_android_apps(apps).unwrap();
+            let app = outer_routes(FeatureSet::none()).router.with_state(state);
+            let request = Request::get("/.well-known/assetlinks.json").body(Body::empty()).unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        };
+        assert_eq!(answer("").await, (StatusCode::NOT_FOUND, String::new()));
+        let (status, body) = answer(&format!("org.example.app={}", "ab".repeat(32))).await;
+        assert_eq!(status, StatusCode::OK);
+        let links: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(links.as_array().unwrap().len(), 1);
+        assert_eq!(links[0]["target"]["package_name"], "org.example.app");
     }
 
     #[tokio::test]

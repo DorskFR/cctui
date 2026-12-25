@@ -75,19 +75,29 @@ pub fn cancel_pending(machines: &mut [MachineTranscriptScan]) {
     }
 }
 
-/// `None` when the user has not opted in.
+/// The machines a stored job did scan.
+#[must_use]
+pub fn scanned(stored: Option<Value>) -> Vec<String> {
+    let machines: Vec<MachineTranscriptScan> =
+        stored.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+    let done = machines.into_iter().filter(|m| m.state == MachineScanState::Scanned);
+    done.map(|m| m.machine_id).collect()
+}
+
+/// `None` when the user has not opted in, or `only` names no machine. `only`
+/// leaves out every machine it does not name.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn start<S: SessionsContext>(
     state: &S,
     job: Uuid,
     user_id: Uuid,
     dry_run: bool,
+    only: Option<&[String]>,
 ) -> Result<Option<Running>, sqlx::Error> {
-    let data: Value = sqlx::query_scalar("SELECT data FROM user_settings WHERE user_id = $1")
-        .bind(user_id)
-        .fetch_optional(state.pool())
+    let data = cctui_server_kernel::store::settings::user_settings(state.pool(), user_id)
         .await?
         .unwrap_or(Value::Null);
-    if !secret_scrub_of(&data).local_transcripts {
+    if !secret_scrub_of(&data).local_transcripts || only.is_some_and(<[String]>::is_empty) {
         return Ok(None);
     }
     let rows: Vec<MachineRow> = sqlx::query_as(
@@ -104,6 +114,7 @@ pub async fn start<S: SessionsContext>(
     .await?;
     let entries: Vec<MachineTranscriptScan> = rows
         .into_iter()
+        .filter(|(id, ..)| only.is_none_or(|ids| ids.contains(&id.to_string())))
         .map(|(id, name, online, capable)| initial(id, name, online, capable))
         .collect();
     save(state.pool(), job, &entries).await?;
@@ -112,6 +123,7 @@ pub async fn start<S: SessionsContext>(
     Ok(Some(Running { machines, task }))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn scan<S: SessionsContext>(state: S, job: Uuid, dry_run: bool, machines: Shared) {
     let mut asks: FuturesUnordered<_> = lock(&machines)
         .iter()
@@ -141,6 +153,7 @@ async fn scan<S: SessionsContext>(state: S, job: Uuid, dry_run: bool, machines: 
 }
 
 /// Wait for every machine to answer; `false` when the user cancelled first.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn wait(pool: &PgPool, job: Uuid, running: &mut Running) -> bool {
     loop {
         tokio::select! {
@@ -156,6 +169,7 @@ pub async fn wait(pool: &PgPool, job: Uuid, running: &mut Running) -> bool {
 
 /// Stop asking and record the machines still pending as cancelled. A daemon
 /// already rewriting finishes its pass; its result is no longer recorded.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn abort(pool: &PgPool, job: Uuid, running: Running) {
     running.task.abort();
     let _ = running.task.await;

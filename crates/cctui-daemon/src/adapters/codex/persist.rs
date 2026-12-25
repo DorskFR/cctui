@@ -16,7 +16,6 @@ use super::app_server::{AppServerConfig, SessionRecord, SessionRegistry};
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedRecord {
     cwd: String,
-    #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     cfg: AppServerConfig,

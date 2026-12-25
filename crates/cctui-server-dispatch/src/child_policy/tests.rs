@@ -225,6 +225,11 @@ fn a_child_naming_no_mode_inherits_the_parents() {
             mode
         );
     }
+    let whip = Usage { parent_mode: Some(PermissionMode::Whip), ..Usage::default() };
+    let mut asked = req("claude-code", None);
+    assert_eq!(authorize(Some(&cap), &asked, &whip).unwrap().permission_mode, PermissionMode::Yolo);
+    asked.permission_mode = Some(PermissionMode::Whip);
+    assert_eq!(authorize(Some(&cap), &asked, &whip).unwrap().permission_mode, PermissionMode::Whip);
     let stored = SpawnCapability { max_permission_mode: Some(PermissionMode::Auto), ..cap };
     assert_eq!(
         authorize(Some(&stored), &req("claude-code", None), &usage(0)).unwrap().permission_mode,
@@ -256,6 +261,15 @@ fn spawning_past_max_depth_is_denied() {
     assert_eq!(grandchild.max_depth, Some(0));
     assert_eq!(authorize(Some(&grandchild), &req("codex", None), &usage(0)), Err(Denied::Depth));
     assert_eq!(grandchild.tree_root.as_deref(), Some("root"), "the root id carries down");
+}
+
+#[test]
+fn a_child_records_the_budget_it_was_granted_and_no_other() {
+    let root = cap(&["codex"], Some(4.0), None);
+    assert_eq!(root.budget_usd, None);
+    let child = root.inherited("root", Some(1.5), None);
+    assert_eq!(child.budget_usd, Some(1.5));
+    assert_eq!(child.inherited("child", None, None).budget_usd, None);
 }
 
 #[test]

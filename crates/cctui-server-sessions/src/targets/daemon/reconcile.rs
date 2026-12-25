@@ -1,3 +1,4 @@
+use crate::bus::BusError;
 use cctui_proto::adapter::AdapterId;
 use cctui_proto::api::DaemonAdapterConfig;
 use uuid::Uuid;
@@ -9,6 +10,7 @@ use crate::context::DaemonContext;
 /// handed to the daemon right after Reconcile so it resumes its tail from the
 /// server's stored offset instead of replaying from zero. Only sessions with a
 /// non-zero mark are returned.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn load_resume_marks(
     state: &impl DaemonContext,
     machine_id: Uuid,
@@ -27,6 +29,7 @@ pub async fn load_resume_marks(
 ///
 /// machine has archived. The daemon removes their jobs so `claude agents`
 /// converges on the archive state.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn archived_jobs(
     pool: &sqlx::PgPool,
     machine_id: Uuid,
@@ -45,14 +48,12 @@ pub const ARCHIVED_JOBS: &str = "SELECT id FROM sessions \
        AND left(id, 8) = ANY($2)";
 
 /// Rebuild and deliver current configuration to the machine's live daemon.
-pub async fn push_reconcile(
-    state: &impl DaemonContext,
-    machine_id: Uuid,
-) -> Result<(), crate::bus::BusError> {
-    let adapters = load_reconcile(state, machine_id)
+pub async fn push_reconcile(state: &impl DaemonContext, machine_id: Uuid) -> Result<(), BusError> {
+    let adapters =
+        load_reconcile(state, machine_id).await.map_err(|e| BusError::Reconcile(e.to_string()))?;
+    let secret_scrub = load_scrub_config(state, machine_id)
         .await
-        .map_err(|e| crate::bus::BusError::Reconcile(e.to_string()))?;
-    let secret_scrub = load_scrub_config(state, machine_id).await;
+        .map_err(|e| BusError::Reconcile(e.to_string()))?;
     state
         .daemon_bus()
         .command_daemon(
@@ -80,6 +81,7 @@ fn merge_default_adapters<'a>(
 
 /// The ids of every harness a machine runs: default-on ones without a
 /// disabling row, plus any the machine's rows enable.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn enabled_adapter_ids(
     state: &impl DaemonContext,
     machine_id: Uuid,
@@ -92,6 +94,7 @@ pub async fn enabled_adapter_ids(
         .collect())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn load_reconcile(
     state: &impl DaemonContext,
     machine_id: Uuid,
@@ -147,24 +150,23 @@ pub async fn load_reconcile(
 ///
 /// `secretScrubEnabled` flag plus the clamped `secretScrubPatterns` list from
 /// `user_settings.data`, carried in every Reconcile so a running daemon applies
-/// the current list without a restart. Best-effort — a DB error scrubs nothing.
+/// the current list without a restart. Masking is on unless the owner switched
+/// it off, so also for one who never saved a setting. An error is the caller's
+/// to handle: no daemon may be told a guess, which could switch its masking off.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn load_scrub_config(
     state: &impl DaemonContext,
     machine_id: Uuid,
-) -> cctui_proto::ws::SecretScrubConfig {
+) -> sqlx::Result<cctui_proto::ws::SecretScrubConfig> {
     let data: Option<serde_json::Value> = sqlx::query_scalar(
         "SELECT us.data FROM machines m JOIN user_settings us ON us.user_id = m.user_id \
          WHERE m.id = $1",
     )
     .bind(machine_id)
     .fetch_optional(state.daemon_pool())
-    .await
-    .unwrap_or_else(|e| {
-        tracing::warn!("db error loading scrub config: {e}");
-        None
-    })
+    .await?
     .flatten();
-    data.as_ref().map(crate::execution_settings::secret_scrub_of).unwrap_or_default()
+    Ok(crate::execution_settings::secret_scrub_of(&data.unwrap_or_default()))
 }
 
 #[cfg(test)]

@@ -178,65 +178,37 @@ pub fn map_input(
                 Some(Action::PasteText(text))
             }
         }
-        InputEvent::ScrollUp if view == View::FileViewer => {
-            Some(Action::FileView(FileViewAction::Scroll(-3)))
-        }
-        InputEvent::ScrollDown if view == View::FileViewer => {
-            Some(Action::FileView(FileViewAction::Scroll(3)))
-        }
-        InputEvent::ScrollUp if view == View::Machines => {
-            Some(Action::Machines(MachineAction::SelectPrev))
-        }
-        InputEvent::ScrollDown if view == View::Machines => {
-            Some(Action::Machines(MachineAction::SelectNext))
-        }
-        InputEvent::ScrollUp => match view {
-            View::Conversation | View::Sidebar => {
-                Some(Action::Scroll { lines: -3, release_follow: true })
-            }
-            View::SessionList => Some(Action::SelectPrev),
-            View::Terminal => Some(Action::Terminal(TerminalAction::Scroll(3))),
-            View::Diagnose => Some(Action::Diagnose(DiagnoseAction::Scroll(-3))),
-            View::Overview => Some(Action::Slice(SliceAction::OverviewScroll(-3))),
-            View::Spawn
-            | View::FileViewer
-            | View::HarnessMode
-            | View::AccountSwitch
-            | View::ContextItems
-            | View::Notifications
-            | View::Help
-            | View::HistoryPicker
-            | View::Pins
-            | View::Macros
-            | View::ModelPicker
-            | View::LabelPicker
-            | View::LabelFilter
-            | View::Machines => None,
-        },
-        InputEvent::ScrollDown => match view {
-            View::Conversation | View::Sidebar => {
-                Some(Action::Scroll { lines: 3, release_follow: false })
-            }
-            View::SessionList => Some(Action::SelectNext),
-            View::Terminal => Some(Action::Terminal(TerminalAction::Scroll(-3))),
-            View::Diagnose => Some(Action::Diagnose(DiagnoseAction::Scroll(3))),
-            View::Overview => Some(Action::Slice(SliceAction::OverviewScroll(3))),
-            View::Spawn
-            | View::FileViewer
-            | View::HarnessMode
-            | View::AccountSwitch
-            | View::ContextItems
-            | View::Notifications
-            | View::Help
-            | View::HistoryPicker
-            | View::Pins
-            | View::Macros
-            | View::ModelPicker
-            | View::LabelPicker
-            | View::LabelFilter
-            | View::Machines => None,
-        },
+        InputEvent::ScrollUp => wheel(view, true),
+        InputEvent::ScrollDown => wheel(view, false),
     }
+}
+
+/// One notch of the mouse wheel.
+const fn wheel(view: View, up: bool) -> Option<Action> {
+    let by = if up { -3 } else { 3 };
+    Some(match view {
+        View::FileViewer => Action::FileView(FileViewAction::Scroll(by)),
+        View::Machines if up => Action::Machines(MachineAction::SelectPrev),
+        View::Machines => Action::Machines(MachineAction::SelectNext),
+        View::Conversation | View::Sidebar => Action::Scroll { lines: by, release_follow: up },
+        View::SessionList if up => Action::SelectPrev,
+        View::SessionList => Action::SelectNext,
+        View::Terminal => Action::Terminal(TerminalAction::Scroll(-by)),
+        View::Diagnose => Action::Diagnose(DiagnoseAction::Scroll(by)),
+        View::Overview => Action::Slice(SliceAction::OverviewScroll(by)),
+        View::Spawn
+        | View::HarnessMode
+        | View::AccountSwitch
+        | View::ContextItems
+        | View::Notifications
+        | View::Help
+        | View::HistoryPicker
+        | View::Pins
+        | View::Macros
+        | View::ModelPicker
+        | View::LabelPicker
+        | View::LabelFilter => return None,
+    })
 }
 
 /// Whether an action does anything yet; the cheat sheet lists only these.
@@ -512,7 +484,7 @@ fn to_action(id: ActionId, chord: Chord) -> Option<Action> {
 /// composer types it, the recall picker filters on it, every other view
 /// ignores it. A permission card claims only its answer keys, so anything
 /// else still reaches the composer.
-const fn unbound(context: Context, key: KeyEvent) -> Option<Action> {
+pub const fn unbound(context: Context, key: KeyEvent) -> Option<Action> {
     match context {
         Context::CmdLine => Some(Action::CmdLine(CmdAction::Key(key))),
         Context::ListSearch => Some(Action::ListSearch(ListSearchAction::Key(key))),

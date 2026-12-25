@@ -33,11 +33,13 @@ pub mod peer_session;
 pub mod preview_host;
 pub mod registry;
 pub mod resource_owners;
+pub mod routing;
 pub mod schema;
 pub mod search_text;
 pub mod search_types;
 pub mod sessions_types;
 pub mod state_events;
+pub mod step_up;
 pub mod store;
 
 #[cfg(any(test, feature = "test-support"))]

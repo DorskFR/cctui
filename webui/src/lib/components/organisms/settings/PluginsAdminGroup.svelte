@@ -1,6 +1,7 @@
 <script lang="ts">
-	import { Badge, Button, Callout, ConfirmModal, EmptyState, FileButton, Input, Switch, Text } from '@dorsk/tsumikit';
+	import { Badge, Button, Callout, EmptyState, FileButton, Input, Switch, Text } from '@dorsk/tsumikit';
 	import { useQueryClient } from '@tanstack/svelte-query';
+	import AskFirst from '#lib/components/molecules/AskFirst.svelte';
 	import PluginInstanceSettingsForm from '#lib/components/molecules/PluginInstanceSettingsForm.svelte';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
@@ -11,13 +12,7 @@
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 
-	type Ask = { title: string; message?: string; label: string; run: () => void };
-	let ask = $state<Ask | null>(null);
-	let asking = $state(false);
-	function confirmFirst(a: Ask) {
-		ask = a;
-		asking = true;
-	}
+	let confirmFirst = $state<AskFirst>();
 
 	let { isAdmin = false }: { isAdmin?: boolean } = $props();
 
@@ -86,7 +81,7 @@
 	}
 
 	function uninstall(plugin: AdminPluginInfo) {
-		confirmFirst({
+		confirmFirst?.ask({
 			title: m.settings_plugins_admin_uninstall({ name: plugin.name }),
 			message: m.settings_plugins_admin_uninstall_confirm({ name: plugin.name }),
 			label: m.settings_plugins_admin_uninstall({ name: plugin.name }),
@@ -259,17 +254,7 @@
 	</SettingGroup>
 </div>
 
-{#if ask}
-	<ConfirmModal
-		bind:open={asking}
-		tone="danger"
-		title={ask.title}
-		message={ask.message}
-		confirmLabel={ask.label}
-		cancelLabel={m.common_cancel()}
-		onconfirm={ask.run}
-	/>
-{/if}
+<AskFirst bind:this={confirmFirst} />
 
 <style>
 	.plugins {

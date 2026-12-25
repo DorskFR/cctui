@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { effortsFor, macroProblems, newMacro, spawnBodyFor } from './macros.logic';
+import {
+	effortsFor,
+	MACRO_PROMPT_MAX,
+	macroProblems,
+	macroPromptTooLong,
+	macroRunNotice,
+	newMacro,
+	spawnBodyFor
+} from './macros.logic';
 
 describe('macros', () => {
 	it('a fresh macro is missing everything but its id', () => {
@@ -41,7 +49,19 @@ describe('macros', () => {
 	});
 
 	it('efforts follow the harness', () => {
-		expect(effortsFor('codex')).toContain('minimal');
+		expect(effortsFor('codex')).toEqual(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 		expect(effortsFor('claude-code')).toContain('max');
+		expect(effortsFor('codex', 'minimal')).toContain('minimal');
+	});
+
+	it('a prompt the server would cut off is too long', () => {
+		expect(macroPromptTooLong(` ${'é'.repeat(MACRO_PROMPT_MAX)} `)).toBe(false);
+		expect(macroPromptTooLong('x'.repeat(MACRO_PROMPT_MAX + 1))).toBe(true);
+	});
+
+	it('a run on an offline machine is not called started', () => {
+		const mac = { ...newMacro('m'), title: 'Tidy' };
+		expect(macroRunNotice(mac, { status: 'dispatched' })).toContain('started');
+		expect(macroRunNotice(mac, { status: 'queued' })).toContain('offline');
 	});
 });

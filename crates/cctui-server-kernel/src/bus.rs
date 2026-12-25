@@ -1,7 +1,7 @@
 //! The single routing seam for all WS-bound traffic.
 //!
 //! The bus owns all WS delivery state: point-to-point commands toward the pod
-//! terminating a WS ([`Bus::command_daemon`], [`Bus::command_dispatcher`]),
+//! terminating a WS ([`Bus::command_daemon`], [`Bus::command_dispatcher_local`]),
 //! correlated round-trips ([`Bus::request_daemon`], [`Bus::request_dispatcher`])
 //! and cluster-wide pub/sub ([`Bus::publish`], [`Bus::subscribe_session`],
 //! [`Bus::subscribe_server`]).
@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use cctui_proto::adapter::{AdapterCommand, BootstrapFile};
 use cctui_proto::api::privacy_scan::TranscriptAuditReport;
+use cctui_proto::diagnose::SessionDiagnose;
 use cctui_proto::git::GitInfo;
 use cctui_proto::ws::{
     AgentEvent, DaemonFrameDown, DispatcherFrameDown, DispatcherFrameUp, ReadFileOk,
@@ -123,6 +124,10 @@ pub enum BusError {
     Disconnected,
     #[error("timed out waiting for the daemon")]
     Timeout,
+    /// The peer that holds the connection got the frame and did not answer in
+    /// time: the daemon may have it.
+    #[error("the server connected to the daemon did not answer in time")]
+    Unanswered,
     #[error("daemon could not stage files: {0}")]
     Staging(String),
     #[error("daemon could not list the directory: {0}")]
@@ -175,7 +180,7 @@ pub enum DaemonResponse {
     Dirs(Vec<String>),
     GitInfo(GitInfo),
     File(ReadFileOk),
-    Diagnose(Box<cctui_proto::diagnose::SessionDiagnose>),
+    Diagnose(Box<SessionDiagnose>),
     TranscriptAudit(Box<TranscriptAuditReport>),
 }
 
@@ -216,6 +221,76 @@ pub enum VoiceEvent {
         session_id: String,
         item_id: String,
         delta: String,
+    },
+    /// The session has something to say to the user when it is quiet.
+    Queued {
+        session_id: String,
+        note_id: String,
+        text: String,
+        urgent: bool,
+        replaces: bool,
+    },
+    /// A live voice conversation goes on in a connection to pod `from`: the pod
+    /// that held it lets go, and answers with `TakenOver` for this `claim`.
+    TakeOver {
+        from: Uuid,
+        claim: Uuid,
+        scope: String,
+        conversation: String,
+    },
+    /// The device that speaks for a user from now on: the greatest `ticket`
+    /// wins, and a pod that knows of a greater one answers with that.
+    Speaks {
+        from: Uuid,
+        scope: String,
+        conversation: String,
+        ticket: i64,
+        device: Option<String>,
+    },
+    /// The user ended this call, on the device that spoke.
+    Ended {
+        from: Uuid,
+        scope: String,
+        conversation: String,
+    },
+    /// What the device before had not said yet, for the one of `scope` that
+    /// speaks now.
+    HandOff {
+        scope: String,
+        session_id: String,
+        /// The end of what the user has heard of the session.
+        heard: String,
+        lines: Vec<String>,
+    },
+    /// Utterances dealt with; `None` while a last message is on its way, and
+    /// then the count follows.
+    TakenOver {
+        claim: Uuid,
+        utterances: Option<u32>,
+    },
+    /// The daemon has the message kept under `id` and waits for its agent to take it.
+    Held {
+        id: Uuid,
+    },
+    /// What became of a message `scope` said, which was kept under `id`.
+    Settled {
+        scope: String,
+        id: Uuid,
+        /// Where it went, or was to go.
+        session_id: String,
+        fate: VoiceFate,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceFate {
+    /// The machine is out of reach; it is sent once that is back.
+    Waiting,
+    Arrived,
+    /// It is not sent any more: these words are the user's again.
+    Lost {
+        text: String,
     },
 }
 
@@ -376,7 +451,7 @@ struct Inner {
     pending_transcript_audit: DashMap<Uuid, oneshot::Sender<TranscriptAuditOutcome>>,
     /// In-flight session-diagnose round-trips awaiting the adapter's
     /// `AdapterEvent::Diagnose` reply.
-    pending_diagnose: DashMap<Uuid, oneshot::Sender<Box<cctui_proto::diagnose::SessionDiagnose>>>,
+    pending_diagnose: DashMap<Uuid, oneshot::Sender<Box<SessionDiagnose>>>,
     /// In-flight Dispatch/Status/Cancel round-trips awaiting a
     /// [`DispatcherFrameUp`] reply.
     pending_dispatcher: DashMap<Uuid, oneshot::Sender<DispatcherFrameUp>>,
@@ -851,22 +926,8 @@ impl Bus {
         self.deliver(tx, frame).instrument(span).await
     }
 
-    /// Fire-and-forget a [`DispatcherFrameDown`] toward the enrolled
-    /// dispatcher's WS. Peer of [`Self::command_daemon`].
-    #[allow(dead_code)] // dispatcher traffic is all correlated today; here for API symmetry
-    pub async fn command_dispatcher(
-        &self,
-        dispatcher: Uuid,
-        frame: DispatcherFrameDown,
-    ) -> Result<(), BusError> {
-        let Some(tx) = self.inner.dispatchers.get(&dispatcher).map(|r| r.clone()) else {
-            return self.inner.transport.forward_dispatcher(dispatcher, frame).await;
-        };
-        tx.send(frame).await.map_err(|_| BusError::Closed)
-    }
-
-    /// [`Self::command_dispatcher`] restricted to THIS pod's registry
-    /// (peer-ingest loop guard).
+    /// Fire-and-forget a [`DispatcherFrameDown`] toward an enrolled dispatcher
+    /// connected to THIS pod (peer-ingest loop guard).
     pub async fn command_dispatcher_local(
         &self,
         dispatcher: Uuid,
@@ -915,170 +976,59 @@ impl Bus {
         request: DaemonRequest,
     ) -> Result<DaemonResponse, BusError> {
         let request_id = Uuid::new_v4();
+        let inner = &self.inner;
         match request {
             DaemonRequest::StageFiles { adapter_id, local_id, uploads } => {
-                let (reply_tx, reply_rx) = oneshot::channel();
-                self.inner.pending_stage.insert(request_id, reply_tx);
-                let _pending = PendingReply { map: &self.inner.pending_stage, request_id };
                 let frame =
                     DaemonFrameDown::StageFiles { request_id, adapter_id, local_id, uploads };
-                if tx.send(frame).await.is_err() {
-                    self.inner.pending_stage.remove(&request_id);
-                    return Err(BusError::Closed);
-                }
-                match tokio::time::timeout(STAGE_TIMEOUT, unless_closed(&tx, reply_rx)).await {
-                    Ok(Ok(Ok(paths))) => Ok(DaemonResponse::StagedFiles(paths)),
-                    Ok(Ok(Err(msg))) => Err(BusError::Staging(msg)),
-                    // Sender dropped (daemon disconnected mid-request) — clean
-                    // up defensively.
-                    Ok(Err(_)) => {
-                        self.inner.pending_stage.remove(&request_id);
-                        Err(BusError::Closed)
-                    }
-                    Err(_) => {
-                        self.inner.pending_stage.remove(&request_id);
-                        Err(BusError::Timeout)
-                    }
-                }
+                round_trip(&tx, &inner.pending_stage, request_id, frame, STAGE_TIMEOUT)
+                    .await?
+                    .map(DaemonResponse::StagedFiles)
+                    .map_err(BusError::Staging)
             }
             DaemonRequest::ListDirs { path } => {
-                let (reply_tx, reply_rx) = oneshot::channel();
-                self.inner.pending_listdirs.insert(request_id, reply_tx);
-                let _pending = PendingReply { map: &self.inner.pending_listdirs, request_id };
-                if tx.send(DaemonFrameDown::ListDirs { request_id, path }).await.is_err() {
-                    self.inner.pending_listdirs.remove(&request_id);
-                    return Err(BusError::Closed);
-                }
-                match tokio::time::timeout(LIST_DIRS_TIMEOUT, unless_closed(&tx, reply_rx)).await {
-                    Ok(Ok(Ok(dirs))) => Ok(DaemonResponse::Dirs(dirs)),
-                    Ok(Ok(Err(msg))) => Err(BusError::ListDirs(msg)),
-                    Ok(Err(_)) => {
-                        self.inner.pending_listdirs.remove(&request_id);
-                        Err(BusError::Closed)
-                    }
-                    Err(_) => {
-                        self.inner.pending_listdirs.remove(&request_id);
-                        Err(BusError::Timeout)
-                    }
-                }
+                let frame = DaemonFrameDown::ListDirs { request_id, path };
+                round_trip(&tx, &inner.pending_listdirs, request_id, frame, LIST_DIRS_TIMEOUT)
+                    .await?
+                    .map(DaemonResponse::Dirs)
+                    .map_err(BusError::ListDirs)
             }
             DaemonRequest::GitInfo { path, include_dirty } => {
-                let (reply_tx, reply_rx) = oneshot::channel();
-                self.inner.pending_gitinfo.insert(request_id, reply_tx);
-                let _pending = PendingReply { map: &self.inner.pending_gitinfo, request_id };
                 let frame = DaemonFrameDown::GitInfo { request_id, path, include_dirty };
-                if tx.send(frame).await.is_err() {
-                    self.inner.pending_gitinfo.remove(&request_id);
-                    return Err(BusError::Closed);
-                }
-                match tokio::time::timeout(LIST_DIRS_TIMEOUT, unless_closed(&tx, reply_rx)).await {
-                    Ok(Ok(Ok(info))) => Ok(DaemonResponse::GitInfo(info)),
-                    Ok(Ok(Err(msg))) => Err(BusError::GitInfo(msg)),
-                    Ok(Err(_)) => {
-                        self.inner.pending_gitinfo.remove(&request_id);
-                        Err(BusError::Closed)
-                    }
-                    Err(_) => {
-                        self.inner.pending_gitinfo.remove(&request_id);
-                        Err(BusError::Timeout)
-                    }
-                }
+                round_trip(&tx, &inner.pending_gitinfo, request_id, frame, LIST_DIRS_TIMEOUT)
+                    .await?
+                    .map(DaemonResponse::GitInfo)
+                    .map_err(BusError::GitInfo)
             }
             DaemonRequest::ReadFile { path, max_bytes, cwd } => {
-                self.read_file_via(tx, request_id, path, max_bytes, cwd).await
+                let frame = DaemonFrameDown::ReadFile { request_id, path, max_bytes, cwd };
+                round_trip(&tx, &inner.pending_readfile, request_id, frame, READ_FILE_TIMEOUT)
+                    .await?
+                    .map(DaemonResponse::File)
+                    .map_err(BusError::ReadFile)
             }
             DaemonRequest::TranscriptAudit { dry_run } => {
-                self.transcript_audit_via(tx, request_id, dry_run).await
+                let frame = DaemonFrameDown::TranscriptAudit { request_id, dry_run };
+                let pending = &inner.pending_transcript_audit;
+                round_trip(&tx, pending, request_id, frame, TRANSCRIPT_AUDIT_TIMEOUT)
+                    .await?
+                    .map(|report| DaemonResponse::TranscriptAudit(Box::new(report)))
+                    .map_err(BusError::TranscriptAudit)
             }
             DaemonRequest::Diagnose { adapter_id, local_id } => {
-                self.diagnose_via(tx, request_id, adapter_id, local_id).await
+                // Rides the generic Command frame: only the adapter's driver
+                // can see the per-session facts. The reply arrives as an
+                // `AdapterEvent::Diagnose` (routes::daemon fires
+                // `resolve_diagnose` with the echoed request id).
+                let frame = DaemonFrameDown::Command {
+                    adapter_id,
+                    command: Box::new(AdapterCommand::Diagnose { local_id, request_id }),
+                    trace: current_carrier(),
+                };
+                round_trip(&tx, &inner.pending_diagnose, request_id, frame, DIAGNOSE_TIMEOUT)
+                    .await
+                    .map(DaemonResponse::Diagnose)
             }
-        }
-    }
-
-    async fn diagnose_via(
-        &self,
-        tx: mpsc::Sender<DaemonFrameDown>,
-        request_id: Uuid,
-        adapter_id: String,
-        local_id: String,
-    ) -> Result<DaemonResponse, BusError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.inner.pending_diagnose.insert(request_id, reply_tx);
-        let _pending = PendingReply { map: &self.inner.pending_diagnose, request_id };
-        // Rides the generic Command frame: only the adapter's driver
-        // can see the per-session facts. The reply arrives as an
-        // `AdapterEvent::Diagnose` (routes::daemon fires
-        // `resolve_diagnose` with the echoed request id).
-        let frame = DaemonFrameDown::Command {
-            adapter_id,
-            command: Box::new(AdapterCommand::Diagnose { local_id, request_id }),
-            trace: current_carrier(),
-        };
-        if tx.send(frame).await.is_err() {
-            self.inner.pending_diagnose.remove(&request_id);
-            return Err(BusError::Closed);
-        }
-        match tokio::time::timeout(DIAGNOSE_TIMEOUT, unless_closed(&tx, reply_rx)).await {
-            Ok(Ok(report)) => Ok(DaemonResponse::Diagnose(report)),
-            Ok(Err(_)) => {
-                self.inner.pending_diagnose.remove(&request_id);
-                Err(BusError::Closed)
-            }
-            Err(_) => {
-                self.inner.pending_diagnose.remove(&request_id);
-                Err(BusError::Timeout)
-            }
-        }
-    }
-
-    async fn read_file_via(
-        &self,
-        tx: mpsc::Sender<DaemonFrameDown>,
-        request_id: Uuid,
-        path: String,
-        max_bytes: u64,
-        cwd: Option<String>,
-    ) -> Result<DaemonResponse, BusError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.inner.pending_readfile.insert(request_id, reply_tx);
-        let _pending = PendingReply { map: &self.inner.pending_readfile, request_id };
-        let frame = DaemonFrameDown::ReadFile { request_id, path, max_bytes, cwd };
-        if tx.send(frame).await.is_err() {
-            self.inner.pending_readfile.remove(&request_id);
-            return Err(BusError::Closed);
-        }
-        match tokio::time::timeout(READ_FILE_TIMEOUT, unless_closed(&tx, reply_rx)).await {
-            Ok(Ok(Ok(file))) => Ok(DaemonResponse::File(file)),
-            Ok(Ok(Err(refusal))) => Err(BusError::ReadFile(refusal)),
-            Ok(Err(_)) => {
-                self.inner.pending_readfile.remove(&request_id);
-                Err(BusError::Closed)
-            }
-            Err(_) => {
-                self.inner.pending_readfile.remove(&request_id);
-                Err(BusError::Timeout)
-            }
-        }
-    }
-
-    async fn transcript_audit_via(
-        &self,
-        tx: mpsc::Sender<DaemonFrameDown>,
-        request_id: Uuid,
-        dry_run: bool,
-    ) -> Result<DaemonResponse, BusError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        self.inner.pending_transcript_audit.insert(request_id, reply_tx);
-        let _pending = PendingReply { map: &self.inner.pending_transcript_audit, request_id };
-        if tx.send(DaemonFrameDown::TranscriptAudit { request_id, dry_run }).await.is_err() {
-            return Err(BusError::Closed);
-        }
-        match tokio::time::timeout(TRANSCRIPT_AUDIT_TIMEOUT, unless_closed(&tx, reply_rx)).await {
-            Ok(Ok(Ok(report))) => Ok(DaemonResponse::TranscriptAudit(Box::new(report))),
-            Ok(Ok(Err(msg))) => Err(BusError::TranscriptAudit(msg)),
-            Ok(Err(_)) => Err(BusError::Closed),
-            Err(_) => Err(BusError::Timeout),
         }
     }
 
@@ -1129,18 +1079,11 @@ impl Bus {
         self.inner.pending_dispatcher.insert(request_id, reply_tx);
         let _pending = PendingReply { map: &self.inner.pending_dispatcher, request_id };
 
-        if tx.send(frame).await.is_err() {
-            self.inner.pending_dispatcher.remove(&request_id);
-            return Err(BusError::Closed);
-        }
-
+        tx.send(frame).await.map_err(|_| BusError::Closed)?;
         match tokio::time::timeout(budget, reply_rx).await {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(_)) => Err(BusError::Disconnected),
-            Err(_) => {
-                self.inner.pending_dispatcher.remove(&request_id);
-                Err(BusError::Timeout)
-            }
+            Err(_) => Err(BusError::Timeout),
         }
     }
 
@@ -1149,50 +1092,25 @@ impl Bus {
     /// Fire the oneshot a stage-files round-trip is awaiting. Returns `false`
     /// for an unknown request id (the route already timed out).
     pub fn resolve_stage_files(&self, request_id: Uuid, outcome: StageFilesOutcome) -> bool {
-        // Receiver gone (route timed out already) → drop silently.
-        self.inner
-            .pending_stage
-            .remove(&request_id)
-            .map(|(_, reply_tx)| {
-                let _ = reply_tx.send(outcome);
-            })
-            .is_some()
+        answer(&self.inner.pending_stage, request_id, outcome)
     }
 
     /// Fire the oneshot a list-dirs round-trip is awaiting. Returns `false`
     /// for an unknown request id.
     pub fn resolve_list_dirs(&self, request_id: Uuid, outcome: ListDirsOutcome) -> bool {
-        self.inner
-            .pending_listdirs
-            .remove(&request_id)
-            .map(|(_, reply_tx)| {
-                let _ = reply_tx.send(outcome);
-            })
-            .is_some()
+        answer(&self.inner.pending_listdirs, request_id, outcome)
     }
 
     /// Fire the oneshot a git-info round-trip is awaiting. Returns `false`
     /// for an unknown request id.
     pub fn resolve_git_info(&self, request_id: Uuid, outcome: GitInfoOutcome) -> bool {
-        self.inner
-            .pending_gitinfo
-            .remove(&request_id)
-            .map(|(_, reply_tx)| {
-                let _ = reply_tx.send(outcome);
-            })
-            .is_some()
+        answer(&self.inner.pending_gitinfo, request_id, outcome)
     }
 
     /// Fire the oneshot a read-file round-trip is awaiting. Returns `false`
     /// for an unknown request id.
     pub fn resolve_read_file(&self, request_id: Uuid, outcome: ReadFileOutcome) -> bool {
-        self.inner
-            .pending_readfile
-            .remove(&request_id)
-            .map(|(_, reply_tx)| {
-                let _ = reply_tx.send(outcome);
-            })
-            .is_some()
+        answer(&self.inner.pending_readfile, request_id, outcome)
     }
 
     /// Fire the oneshot a transcript audit is awaiting. Returns `false` for an
@@ -1202,42 +1120,20 @@ impl Bus {
         request_id: Uuid,
         outcome: TranscriptAuditOutcome,
     ) -> bool {
-        self.inner
-            .pending_transcript_audit
-            .remove(&request_id)
-            .map(|(_, reply_tx)| {
-                let _ = reply_tx.send(outcome);
-            })
-            .is_some()
+        answer(&self.inner.pending_transcript_audit, request_id, outcome)
     }
 
     /// Fire the oneshot a session-diagnose round-trip is awaiting.
     /// Returns `false` for an unknown request id (the route already timed
     /// out, or a spooled reply was replayed after a daemon reconnect).
-    pub fn resolve_diagnose(
-        &self,
-        request_id: Uuid,
-        report: Box<cctui_proto::diagnose::SessionDiagnose>,
-    ) -> bool {
-        self.inner
-            .pending_diagnose
-            .remove(&request_id)
-            .map(|(_, reply_tx)| {
-                let _ = reply_tx.send(report);
-            })
-            .is_some()
+    pub fn resolve_diagnose(&self, request_id: Uuid, report: Box<SessionDiagnose>) -> bool {
+        answer(&self.inner.pending_diagnose, request_id, report)
     }
 
     /// Fire the oneshot a dispatcher round-trip is awaiting. Returns `false`
     /// for an unknown request id.
     pub fn resolve_dispatcher_reply(&self, request_id: Uuid, frame: DispatcherFrameUp) -> bool {
-        self.inner
-            .pending_dispatcher
-            .remove(&request_id)
-            .map(|(_, reply_tx)| {
-                let _ = reply_tx.send(frame);
-            })
-            .is_some()
+        answer(&self.inner.pending_dispatcher, request_id, frame)
     }
 
     // ---- pub/sub ----
@@ -1340,6 +1236,37 @@ fn watch_dec(watchers: &DashMap<String, usize>, session: &str) -> bool {
         }
         Entry::Vacant(_) => false,
     }
+}
+
+/// Park a reply slot in `pending`, send `frame` and wait for the reply. The
+/// slot is dropped however this ends, a cancelled wait included.
+async fn round_trip<T>(
+    tx: &mpsc::Sender<DaemonFrameDown>,
+    pending: &DashMap<Uuid, oneshot::Sender<T>>,
+    request_id: Uuid,
+    frame: DaemonFrameDown,
+    timeout: std::time::Duration,
+) -> Result<T, BusError> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    pending.insert(request_id, reply_tx);
+    let _pending = PendingReply { map: pending, request_id };
+    tx.send(frame).await.map_err(|_| BusError::Closed)?;
+    match tokio::time::timeout(timeout, unless_closed(tx, reply_rx)).await {
+        Ok(Ok(reply)) => Ok(reply),
+        Ok(Err(_)) => Err(BusError::Closed),
+        Err(_) => Err(BusError::Timeout),
+    }
+}
+
+/// Fire the oneshot parked under `request_id`. `false` when none is: the
+/// request already timed out. A receiver that is gone is ignored.
+fn answer<T>(pending: &DashMap<Uuid, oneshot::Sender<T>>, request_id: Uuid, reply: T) -> bool {
+    pending
+        .remove(&request_id)
+        .map(|(_, reply_tx)| {
+            let _ = reply_tx.send(reply);
+        })
+        .is_some()
 }
 
 /// A parked daemon reply, abandoned as soon as the connection the request went
@@ -2509,7 +2436,7 @@ pub async fn dispatch_session(
 }
 
 /// Resolve the adapter and machine owning an execution session.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve_session", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn resolve_session(
     pool: &sqlx::PgPool,
     session_id: &str,

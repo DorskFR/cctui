@@ -27,6 +27,7 @@ use super::rows::AgentRow;
 use crate::adapters::agent_mcp::AgentMcp;
 use crate::adapters::degenerate::DEGRADED_DETAIL;
 use crate::adapters::traffic_rings::TrafficRings;
+use crate::adapters::{StatusFields, command_result};
 
 const RPC_TIMEOUT: Duration = Duration::from_mins(1);
 /// `session/new` may trigger an interactive login flow on some agents.
@@ -110,6 +111,9 @@ pub struct SpawnParams {
     pub effort: Option<String>,
     /// `None` leaves the agent on its own default mode.
     pub permission_mode: Option<PermissionMode>,
+    /// Nobody knows the session's mode: an agent that cannot take this one
+    /// still starts.
+    pub mode_assumed: bool,
     pub attachments: Vec<String>,
     pub command_id: Option<Uuid>,
     pub parent_local_id: Option<String>,
@@ -197,11 +201,14 @@ pub struct AcpSession {
     turn: Option<Turn>,
     turn_task: Option<tokio::task::JoinHandle<anyhow::Result<Value>>>,
     turns: u64,
-    queued: VecDeque<(String, Option<Uuid>, Option<Uuid>)>,
+    /// Prompts for the next turns, already answered.
+    queued: VecDeque<(String, Option<Uuid>)>,
     pending: HashMap<String, Pending>,
     form: Option<PendingForm>,
     current_mode: Option<String>,
     model: Option<String>,
+    /// The effort last reported to the server.
+    effort: Option<String>,
     catalog: super::catalog::Catalog,
     quota: Option<(u64, u64)>,
     context_usage: Option<(u64, Option<f64>)>,
@@ -250,6 +257,7 @@ impl AcpSession {
             form: None,
             current_mode: None,
             model: None,
+            effort: None,
             catalog: super::catalog::Catalog::default(),
             quota: None,
             context_usage: None,
@@ -289,17 +297,7 @@ impl AcpSession {
                 let detail = err.to_string();
                 tracing::error!(agent = self.params.row.id, %detail, "acp spawn failed");
                 self.teardown().await;
-                if let Some(command_id) = command_id {
-                    crate::adapters::emit(
-                        &self.events,
-                        AdapterEvent::CommandResult {
-                            command_id,
-                            ok: false,
-                            error: Some(detail.clone()),
-                        },
-                    )
-                    .await;
-                }
+                command_result(&self.events, command_id, Some(detail.clone())).await;
                 let resumed = self.params.resume.as_ref().map(|r| r.session_id.clone());
                 let reason = if resumed.is_some() {
                     EndReason::ResumeFailed { detail }
@@ -315,6 +313,10 @@ impl AcpSession {
             }
         }
         self.serve().await;
+    }
+
+    async fn send(&self, event: AdapterEvent) {
+        let _ = self.events.send(event).await;
     }
 
     fn agy_api_key(&self) -> bool {
@@ -390,7 +392,15 @@ impl AcpSession {
         self.model = self.catalog.current_model();
         self.session = Some(session);
 
-        self.apply_mode(&session_id).await?;
+        if let Err(err) = self.apply_mode(&session_id).await {
+            // What the agent does without asking, the guard never sees.
+            if !self.params.mode_assumed || self.guard.is_some() {
+                return Err(err);
+            }
+            tracing::warn!(%err, "acp: resumed without a permission mode");
+            // Else the next restart takes the assumed mode for the session's own.
+            self.params.permission_mode = None;
+        }
         if (self.params.model.is_some() || self.params.effort.is_some())
             && let Err(err) = self
                 .set_model(&session_id, self.params.model.clone(), self.params.effort.clone())
@@ -406,12 +416,8 @@ impl AcpSession {
         let first = if self.params.resume.is_some() { None } else { self.first_turn() };
         if let Some(first) = first {
             self.begin_turn(&session_id, &first, self.params.command_id, None).await;
-        } else if let Some(command_id) = self.params.command_id {
-            crate::adapters::emit(
-                &self.events,
-                AdapterEvent::CommandResult { command_id, ok: true, error: None },
-            )
-            .await;
+        } else {
+            command_result(&self.events, self.params.command_id, None).await;
         }
         Ok(())
     }
@@ -546,25 +552,24 @@ impl AcpSession {
     /// The spawn prompt behind the neutral preamble, delivered even when the
     /// spawn carried no prompt, as the opencode adapter does.
     fn first_turn(&self) -> Option<String> {
-        let prompt = self.params.prompt.clone().unwrap_or_default();
-        let files: Vec<&String> = self
+        // An agent that takes no images is told where they are instead.
+        let files: Vec<&str> = self
             .params
             .attachments
             .iter()
-            .filter(|p| !crate::adapters::uploads::is_image_path(p))
+            .map(String::as_str)
+            .filter(|p| !(self.init.image_prompts && crate::adapters::uploads::is_image_path(p)))
             .collect();
-        let body = if files.is_empty() {
-            prompt.trim().to_owned()
-        } else {
-            let list: Vec<&str> = files.iter().map(|s| s.as_str()).collect();
-            format!("{prompt}\n\nAttached files:\n{}", list.join("\n")).trim().to_owned()
-        };
+        let body = crate::adapters::uploads::with_file_list(
+            self.params.prompt.as_deref().unwrap_or_default(),
+            &files,
+        );
         let preamble = crate::preamble::for_launch(
             Some(self.params.key.as_str()).filter(|k| !k.is_empty()),
             &self.params.context,
             self.params.agent_mcp.is_some(),
         );
-        crate::preamble::merge(preamble, (!body.is_empty()).then_some(body))
+        crate::preamble::merge(preamble, body)
     }
 
     fn images(&self) -> Vec<protocol::Image> {
@@ -620,28 +625,23 @@ impl AcpSession {
             LiveSession { commands: self.commands_tx.clone(), meta: meta.clone() },
         );
         self.local_id = Some(local_id.clone());
-        let _ = self
-            .events
-            .send(AdapterEvent::SessionStarted { local_id: local_id.clone(), meta })
-            .await;
+        self.send(AdapterEvent::SessionStarted { local_id: local_id.clone(), meta }).await;
         if let Some(name) = self.params.name.clone() {
-            let _ = self.events.send(status(&local_id, None, None, Some(name))).await;
+            self.send(status(&local_id, None, None, Some(name))).await;
         }
         if let Some(model) = self.model.clone() {
-            let _ = self
-                .events
-                .send(AdapterEvent::SessionModel { local_id: local_id.clone(), model })
-                .await;
+            self.send(AdapterEvent::SessionModel { local_id: local_id.clone(), model }).await;
         }
+        self.report_effort(&local_id).await;
         if let Some(event) = self.catalog.event(self.params.row.id) {
-            let _ = self.events.send(event).await;
+            self.send(event).await;
         }
         if let Some(mode) = self.current_mode.clone() {
             let posture = self.posture(&mode);
             if let Some(evt) =
                 normalize::address(&local_id, Out::Mode { agent_mode: mode, posture })
             {
-                let _ = self.events.send(evt).await;
+                self.send(evt).await;
             }
         }
     }
@@ -693,20 +693,26 @@ impl AcpSession {
         self.local_id.clone().unwrap_or_default()
     }
 
+    /// Answered at once: the turn at work may take longer than a sender waits.
+    async fn queue(&mut self, text: String, command_id: Option<Uuid>, turn_id: Option<Uuid>) {
+        self.queued.push_back((text, turn_id));
+        command_result(&self.events, command_id, None).await;
+    }
+
     /// `false` when the session ended.
     async fn on_command(&mut self, cmd: SessionCommand) -> bool {
         let local_id = self.local_id();
         match cmd {
             SessionCommand::Prompt { text, ask_picks, command_id, turn_id } => {
                 if holds_for_form(self.form.is_some(), &text) {
-                    self.queued.push_back((text, command_id, turn_id));
+                    self.queue(text, command_id, turn_id).await;
                     return true;
                 }
                 if self.answer_form(&text, ask_picks.as_deref(), command_id).await {
                     return true;
                 }
                 if self.turn.is_some() {
-                    self.queued.push_back((text, command_id, turn_id));
+                    self.queue(text, command_id, turn_id).await;
                 } else {
                     self.begin_turn(&local_id, &text, command_id, turn_id).await;
                 }
@@ -720,14 +726,8 @@ impl AcpSession {
                 } else {
                     Ok(())
                 };
-                if let Some(command_id) = command_id {
-                    let error = outcome.err().map(|e| e.to_string());
-                    crate::adapters::emit(
-                        &self.events,
-                        AdapterEvent::CommandResult { command_id, ok: error.is_none(), error },
-                    )
-                    .await;
-                }
+                let error = outcome.err().map(|e| e.to_string());
+                command_result(&self.events, command_id, error).await;
             }
             SessionCommand::Kill => {
                 self.kill(EndReason::Killed).await;
@@ -738,14 +738,8 @@ impl AcpSession {
             }
             SessionCommand::SetModel { model, effort, command_id } => {
                 let outcome = self.set_model(&local_id, model, effort).await;
-                if let Some(command_id) = command_id {
-                    let error = outcome.err().map(|e| e.to_string());
-                    crate::adapters::emit(
-                        &self.events,
-                        AdapterEvent::CommandResult { command_id, ok: error.is_none(), error },
-                    )
-                    .await;
-                }
+                let error = outcome.err().map(|e| e.to_string());
+                command_result(&self.events, command_id, error).await;
             }
             SessionCommand::Diagnose { reply } => {
                 let _ = reply.try_send(self.snapshot());
@@ -794,6 +788,10 @@ impl AcpSession {
         {
             return;
         }
+        // An agent can still be replaying after it answered `session/load`.
+        if self.turns == 0 && self.params.resume.is_some() && is_transcript(update) {
+            return;
+        }
         for out in self.coalescer.update(update) {
             self.emit_out(local_id, out).await;
         }
@@ -813,18 +811,19 @@ impl AcpSession {
                 if model != self.model
                     && let Some(model) = model.clone()
                 {
-                    let _ = self.events.send(status_model(local_id, model)).await;
+                    self.report_model(local_id, model).await;
                 }
                 self.model = model;
+                self.report_effort(local_id).await;
                 if let Some(event) = self.catalog.event(self.params.row.id) {
-                    let _ = self.events.send(event).await;
+                    self.send(event).await;
                 }
             }
             Out::Mode { agent_mode, .. } => {
                 self.current_mode = Some(agent_mode.clone());
                 let posture = self.posture(&agent_mode);
                 if let Some(evt) = normalize::address(local_id, Out::Mode { agent_mode, posture }) {
-                    let _ = self.events.send(evt).await;
+                    self.send(evt).await;
                 }
             }
             other => {
@@ -835,7 +834,7 @@ impl AcpSession {
                     turn.degraded = true;
                 }
                 if let Some(evt) = normalize::address(local_id, other) {
-                    let _ = self.events.send(evt).await;
+                    self.send(evt).await;
                 }
             }
         }
@@ -867,7 +866,7 @@ impl AcpSession {
         }
         let event = normalize::permission_request(local_id, &request_id, &tool_call, &options);
         self.pending.insert(request_id, Pending { options, reply });
-        let _ = self.events.send(event).await;
+        self.send(event).await;
     }
 
     async fn guard_reject(
@@ -886,16 +885,14 @@ impl AcpSession {
             .or_else(|| tool_call.get("kind").and_then(Value::as_str))
             .unwrap_or("tool");
         let text = format!("cctui-guard blocked {tool}: {reason}");
-        let _ = self
-            .events
-            .send(AdapterEvent::Message {
-                local_id: local_id.to_owned(),
-                payload: serde_json::json!({
-                    "type": "text", "content": text, "role": "assistant", "text": text, "meta": true,
-                }),
-                turn_id: self.turn.as_ref().and_then(|t| t.turn_id),
-            })
-            .await;
+        self.send(AdapterEvent::Message {
+            local_id: local_id.to_owned(),
+            payload: serde_json::json!({
+                "type": "text", "content": text, "role": "assistant", "text": text, "meta": true,
+            }),
+            turn_id: self.turn.as_ref().and_then(|t| t.turn_id),
+        })
+        .await;
     }
 
     async fn answer_permission(&mut self, request_id: &str, allow: bool, option_id: Option<&str>) {
@@ -908,9 +905,7 @@ impl AcpSession {
             .and_then(|id| protocol::permission_selected(&pending.options, id))
             .unwrap_or_else(|| protocol::permission_response(&pending.options, allow));
         let _ = pending.reply.send(answer);
-        let _ = self
-            .events
-            .send(AdapterEvent::PermissionResolved { local_id, request_id: request_id.to_owned() })
+        self.send(AdapterEvent::PermissionResolved { local_id, request_id: request_id.to_owned() })
             .await;
     }
 
@@ -920,9 +915,7 @@ impl AcpSession {
         let local_id = self.local_id();
         for (request_id, pending) in std::mem::take(&mut self.pending) {
             drop(pending.reply);
-            let _ = self
-                .events
-                .send(AdapterEvent::PermissionResolved { local_id: local_id.clone(), request_id })
+            self.send(AdapterEvent::PermissionResolved { local_id: local_id.clone(), request_id })
                 .await;
         }
     }
@@ -946,7 +939,7 @@ impl AcpSession {
             preamble: (!form.message.is_empty()).then(|| form.message.clone()),
         };
         self.form = Some(PendingForm { form, reply });
-        let _ = self.events.send(event).await;
+        self.send(event).await;
     }
 
     /// `true` when the reply was the pending form's answer. Any other message
@@ -965,20 +958,14 @@ impl AcpSession {
         }
         let content = pending.form.content(text, picks);
         self.close_form(Action::Accept(content)).await;
-        if let Some(command_id) = command_id {
-            crate::adapters::emit(
-                &self.events,
-                AdapterEvent::CommandResult { command_id, ok: true, error: None },
-            )
-            .await;
-        }
+        command_result(&self.events, command_id, None).await;
         true
     }
 
     async fn close_form(&mut self, action: super::elicitation::Action) {
         let Some(pending) = self.form.take() else { return };
         let _ = pending.reply.send(super::elicitation::response(action));
-        let _ = self.events.send(AdapterEvent::AskResolved { local_id: self.local_id() }).await;
+        self.send(AdapterEvent::AskResolved { local_id: self.local_id() }).await;
     }
 
     async fn begin_turn(
@@ -1010,18 +997,17 @@ impl AcpSession {
         let reply = cx.start_request("session/prompt", params, TURN_TIMEOUT);
         let events = self.events.clone();
         let id = local_id.to_owned();
+        let busy = crate::selfupdate::BusyTurn::hold();
         self.turn_task = Some(tokio::spawn(async move {
             let _ = events.send(status(&id, Some("active".to_owned()), None, None)).await;
-            reply.await
+            let answer = reply.await;
+            drop(busy);
+            answer
         }));
         if let Some(command_id) = command_id {
             let events = self.events.clone();
             tokio::spawn(async move {
-                crate::adapters::emit(
-                    &events,
-                    AdapterEvent::CommandResult { command_id, ok: true, error: None },
-                )
-                .await;
+                command_result(&events, Some(command_id), None).await;
             });
         }
     }
@@ -1050,28 +1036,19 @@ impl AcpSession {
             Ok(PromptOutcome { stop_reason, usage }) => {
                 self.emit_usage(&local_id, usage).await;
                 let detail = turn_detail(normalize::stop_detail(&stop_reason), turn.degraded);
-                let _ = self
-                    .events
-                    .send(status(&local_id, Some("idle".to_owned()), detail, None))
-                    .await;
+                self.send(status(&local_id, Some("idle".to_owned()), detail, None)).await;
             }
             Err(detail) => {
                 if !self.ending {
                     let text = format!("prompt failed: {detail}");
-                    let _ = self
-                        .events
-                        .send(AdapterEvent::Message {
+                    self.send(AdapterEvent::Message {
                             local_id: local_id.clone(),
                             payload: serde_json::json!({
                                 "type": "text", "content": text, "role": "assistant", "text": text, "meta": true,
                             }),
                             turn_id: turn.turn_id,
-                        })
-                        .await;
-                    let _ = self
-                        .events
-                        .send(status(&local_id, Some("error".to_owned()), Some(text), None))
-                        .await;
+                        }).await;
+                    self.send(status(&local_id, Some("error".to_owned()), Some(text), None)).await;
                 }
             }
         }
@@ -1086,8 +1063,8 @@ impl AcpSession {
             self.kill(reason).await;
             return false;
         }
-        if let Some((text, command_id, turn_id)) = self.queued.pop_front() {
-            self.begin_turn(&local_id, &text, command_id, turn_id).await;
+        if let Some((text, turn_id)) = self.queued.pop_front() {
+            self.begin_turn(&local_id, &text, None, turn_id).await;
         }
         true
     }
@@ -1111,8 +1088,25 @@ impl AcpSession {
         else {
             return;
         };
-        let message_id = format!("{local_id}-turn-{}", self.turns);
-        let _ = self.events.send(normalize::token_usage(local_id, message_id, &usage)).await;
+        // The server counts an id once, and `turns` starts again with the process.
+        let message_id = format!("{local_id}-turn-{}", Uuid::new_v4());
+        self.send(normalize::token_usage(local_id, message_id, &usage)).await;
+    }
+
+    /// A status alone fills in a missing model only; a resume needs the last one.
+    async fn report_model(&self, local_id: &str, model: String) {
+        self.send(status_model(local_id, model.clone())).await;
+        self.send(AdapterEvent::SessionModel { local_id: local_id.to_owned(), model }).await;
+    }
+
+    /// The server keeps the effort for a resume, as it does the model.
+    async fn report_effort(&mut self, local_id: &str) {
+        let effort = self.catalog.current_effort();
+        if effort.is_some() && effort != self.effort {
+            let fields = StatusFields { effort: effort.clone(), ..StatusFields::default() };
+            self.send(fields.event(local_id)).await;
+            self.effort = effort;
+        }
     }
 
     /// `set_config_option` when the agent exposes the option, legacy
@@ -1139,10 +1133,11 @@ impl AcpSession {
             if model != self.model
                 && let Some(model) = model.clone()
             {
-                let _ = self.events.send(status_model(session_id, model)).await;
+                self.report_model(session_id, model).await;
             }
+            self.report_effort(session_id).await;
             if let Some(event) = self.catalog.event(self.params.row.id) {
-                let _ = self.events.send(event).await;
+                self.send(event).await;
             }
         }
         self.model = model;
@@ -1229,7 +1224,7 @@ impl AcpSession {
             self.emit_out(&local_id, out).await;
         }
         self.ending = true;
-        self.turn = None;
+        self.tell_cut_off(&local_id).await;
         if let Some(task) = self.turn_task.take() {
             task.abort();
         }
@@ -1237,23 +1232,43 @@ impl AcpSession {
         self.form = None;
         self.commands_rx.close();
         while let Ok(cmd) = self.commands_rx.try_recv() {
-            if let Some(command_id) = cmd.command_id() {
-                crate::adapters::emit(
-                    &self.events,
-                    AdapterEvent::CommandResult {
-                        command_id,
-                        ok: false,
-                        error: Some("the daemon is restarting".to_owned()),
-                    },
-                )
-                .await;
-            }
+            command_result(
+                &self.events,
+                cmd.command_id(),
+                Some("the daemon is restarting".to_owned()),
+            )
+            .await;
         }
         if let Some(mut connection) = self.connection.take() {
             connection.close();
             super::process::shutdown(&mut connection.child).await;
         }
         self.live.lock().await.remove(&local_id);
+    }
+
+    /// The next process goes on with neither the turn at work nor the prompts
+    /// behind it, whose senders were told that they arrived.
+    async fn tell_cut_off(&mut self, local_id: &str) {
+        let Some(turn) = self.turn.take() else { return };
+        let mut text = "the daemon restarted for an update and ended this turn".to_owned();
+        let waiting = std::mem::take(&mut self.queued);
+        if !waiting.is_empty() {
+            text.push_str("; the agent never got the messages waiting behind it:");
+        }
+        for (prompt, _) in waiting {
+            text.push_str("\n\n");
+            text.push_str(&prompt);
+        }
+        self.send(AdapterEvent::Message {
+            local_id: local_id.to_owned(),
+            payload: serde_json::json!({
+                "type": "text", "content": text, "role": "assistant", "text": text, "meta": true,
+            }),
+            turn_id: turn.turn_id,
+        })
+        .await;
+        let detail = "turn ended by a daemon update".to_owned();
+        self.send(status(local_id, Some("error".to_owned()), Some(detail), None)).await;
     }
 
     /// Commands outrank the inbox in `serve`, so updates the agent already
@@ -1289,10 +1304,7 @@ impl AcpSession {
         if !self.params.key.is_empty() {
             crate::adapters::uploads::remove_session_dir(&self.params.key);
         }
-        let _ = self
-            .events
-            .send(AdapterEvent::SessionEnded { local_id: local_id.to_owned(), reason })
-            .await;
+        self.send(AdapterEvent::SessionEnded { local_id: local_id.to_owned(), reason }).await;
     }
 }
 
@@ -1304,6 +1316,20 @@ async fn turn_done(
         Some(task) => task.await,
         None => std::future::pending().await,
     }
+}
+
+fn is_transcript(update: &Value) -> bool {
+    matches!(
+        update.get("sessionUpdate").and_then(Value::as_str),
+        Some(
+            "user_message_chunk"
+                | "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call"
+                | "tool_call_update"
+                | "plan"
+        )
+    )
 }
 
 fn machine_name() -> Option<String> {
@@ -1349,35 +1375,12 @@ fn status(
     detail: Option<String>,
     name: Option<String>,
 ) -> AdapterEvent {
-    AdapterEvent::Status {
-        local_id: local_id.to_owned(),
-        state: tempo.clone(),
-        tempo,
-        detail,
-        activity: None,
-        name,
-        intent: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        children: Vec::new(),
-    }
+    StatusFields { state: tempo.clone(), tempo, detail, name, ..StatusFields::default() }
+        .event(local_id)
 }
 
 fn status_model(local_id: &str, model: String) -> AdapterEvent {
-    AdapterEvent::Status {
-        local_id: local_id.to_owned(),
-        tempo: None,
-        state: None,
-        detail: None,
-        activity: None,
-        name: None,
-        intent: None,
-        model: Some(model),
-        effort: None,
-        permission_mode: None,
-        children: Vec::new(),
-    }
+    StatusFields { model: Some(model), ..StatusFields::default() }.event(local_id)
 }
 
 /// A peer turn arriving while a form is open waits behind it: it must neither
@@ -1428,6 +1431,7 @@ mod tests {
             model: None,
             effort: None,
             permission_mode: None,
+            mode_assumed: false,
             attachments: Vec::new(),
             command_id: None,
             parent_local_id: None,
@@ -1491,6 +1495,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_replay_that_goes_on_after_the_load_answer_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, mut rx) = test_session(dir.path(), false);
+        session.params.resume = Some(Resume { session_id: "acp-1".to_owned(), started_at_ms: 1 });
+        let said = |kind: &str| {
+            serde_json::json!({ "update": {
+                "sessionUpdate": kind, "content": { "type": "text", "text": "Done." },
+            } })
+        };
+        for kind in ["user_message_chunk", "agent_thought_chunk", "agent_message_chunk"] {
+            session.on_update("acp-1", &said(kind)).await;
+        }
+        session.flush_streamed("acp-1").await;
+        assert!(drain(&mut rx).is_empty());
+
+        session.turns = 1;
+        session.on_update("acp-1", &said("agent_message_chunk")).await;
+        session.flush_streamed("acp-1").await;
+        assert_eq!(drain(&mut rx).len(), 1, "the first turn after it is told");
+    }
+
+    #[tokio::test]
     async fn a_oneshot_turn_with_runaway_output_ends_degraded_not_completed() {
         let dir = tempfile::tempdir().unwrap();
         let (mut session, mut rx) = test_session(dir.path(), true);
@@ -1501,6 +1527,66 @@ mod tests {
             _ => None,
         });
         assert_eq!(ended, Some(EndReason::Other { detail: DEGRADED_DETAIL.to_owned() }));
+    }
+
+    #[tokio::test]
+    async fn a_turn_after_a_daemon_restart_is_not_counted_as_an_earlier_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ids = Vec::new();
+        for _process in 0..2 {
+            let (mut session, mut rx) = test_session(dir.path(), false);
+            session.turns = 1;
+            let usage = TurnUsage { input_tokens: 5, ..TurnUsage::default() };
+            session.emit_usage("acp-1", Some(usage)).await;
+            ids.extend(drain(&mut rx).into_iter().filter_map(|event| match event {
+                AdapterEvent::TokenUsage { message_id, .. } => Some(message_id),
+                _ => None,
+            }));
+        }
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_queued_behind_a_turn_is_answered_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, mut rx) = test_session(dir.path(), false);
+        let id = Uuid::new_v4();
+        let prompt = SessionCommand::Prompt {
+            text: "and the tests?".to_owned(),
+            ask_picks: None,
+            command_id: Some(id),
+            turn_id: None,
+        };
+        assert!(session.on_command(prompt).await);
+        assert_eq!(session.queued.len(), 1);
+        assert!(drain(&mut rx).iter().any(|event| matches!(
+            event,
+            AdapterEvent::CommandResult { command_id, ok: true, .. } if *command_id == id
+        )));
+    }
+
+    #[tokio::test]
+    async fn an_update_that_ends_a_turn_says_so_and_names_what_was_never_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, mut rx) = test_session(dir.path(), false);
+        session.queue("and the tests?".to_owned(), None, None).await;
+        session.on_reexec().await;
+        let events = drain(&mut rx);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::Message { payload, .. }
+                if payload["text"].as_str().is_some_and(|t| t.contains("and the tests?"))
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::Status { tempo: Some(tempo), .. } if tempo == "error"
+        )));
+
+        let (mut session, mut rx) = test_session(dir.path(), false);
+        session.turn = None;
+        session.on_reexec().await;
+        assert!(drain(&mut rx).is_empty(), "an idle session has nothing to tell");
     }
 
     #[test]
@@ -1514,6 +1600,27 @@ mod tests {
         assert_eq!(
             turn_detail(Some("turn stopped: token limit reached".to_owned()), true).as_deref(),
             Some("turn degraded: runaway model output trimmed; turn stopped: token limit reached"),
+        );
+    }
+
+    #[test]
+    fn an_image_is_listed_as_a_file_for_an_agent_that_takes_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut session, _rx) = test_session(tmp.path(), false);
+        session.params.prompt = Some("look".to_owned());
+        session.params.attachments = vec!["/up/shot.png".to_owned(), "/up/notes.txt".to_owned()];
+
+        session.init.image_prompts = false;
+        assert_eq!(
+            session.first_turn().as_deref(),
+            Some("look\n\nAttached files:\n- /up/shot.png\n- /up/notes.txt")
+        );
+
+        session.init.image_prompts = true;
+        assert_eq!(
+            session.first_turn().as_deref(),
+            Some("look\n\nAttached files:\n- /up/notes.txt"),
+            "an agent that takes images gets the picture itself"
         );
     }
 

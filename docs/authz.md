@@ -9,9 +9,9 @@ Design notes for `crates/cctui-server-kernel/src/authz.rs`.
 authenticated `/api/v1` group AFTER `auth_middleware`, looks up that
 extension and evaluates it against the request's [`AuthContext`]:
 
-  * a request that reaches the layer with **no** `Authz` extension is
-    rejected `403` — **default deny**, the fail-closed backstop;
-  * otherwise the policy is evaluated (see [`Authz::enforce`]).
+- a request that reaches the layer with **no** `Authz` extension is
+  rejected `403` — **default deny**, the fail-closed backstop;
+- otherwise the policy is evaluated (see [`Authz::enforce`]).
 
 ## Scope
 
@@ -45,75 +45,80 @@ with the link's Ed25519 signature (see `docs/cctuiverse.md`).
 
 Two orthogonal, declarative axes are demanded per route:
 
-  * **Authn** — how identity is proven: [`Authn`] `{None, Bearer, BodyToken}`.
-    `None` is `/health` only; everything else proves a principal. `Bearer`
-    resolves from the `Authorization` header or the `HttpOnly` auth cookie.
-  * **Authz** — what the principal may do: [`Authz`] `{Public, Authenticated,
+- **Authn** — how identity is proven: [`Authn`] `{None, Bearer, BodyToken}`.
+  `None` is `/health` only; everything else proves a principal. `Bearer`
+  resolves from the `Authorization` header or the `HttpOnly` auth cookie.
+- **Authz** — what the principal may do: [`Authz`] `{Public, Authenticated,
     Write, Human, Scope, Resource, Custom}`.
 
 Scopes are checked before any object lookup, in one place
 ([`Authz::permits_scopes`]): `Authenticated` and `Resource` need `read`;
 `Write` and `Resource(.., Write | Admin, ..)` also need a write-class scope
 (`spawn` or `dispatch`, [`WRITE_SCOPES`]); `Scope(s)` needs exactly `s`;
-`admin` implies all of them. The `/api/v1/ws` socket applies the same write
+`admin` implies all of them. A refusal at this step is a `403` whose JSON body
+`{"error": "…"}` names the missing scope, or says that a person's key is needed.
+The `/api/v1/ws` socket applies the same write
 rule to messages and permission answers.
 
 For an [`Authz::Resource(kind, action, id)`] route the guard
 ([`authorize_resource`]) evaluates THREE composable steps, all in one place so
 no endpoint ever re-implements authorization:
 
-  1. **RBAC capability** ([`role_permits`]): may the principal's role exercise
-     `(ResourceKind, Action)` at all? A write needs a write-class scope; this
-     also covers the in-handler write gates (voice socket, body-named
-     sessions). A future role→`(kind, action)` table slots in HERE with no
-     per-endpoint change — the descriptor already names `kind` and `action`.
-  2. **Resource authorization** ([`Resource::authorize`]): may the principal
-     act on THIS object? The default rule is `admin || owner(id) == principal`.
-     Share grants compose here (see below).
-  3. (Self-scoped list/search/stats endpoints can't be a yes/no gate; they
-     declare [`Authz::Authenticated`] and apply `owner_filter()` in SQL.)
+1. **RBAC capability** ([`role_permits`]): may the principal's role exercise
+   `(ResourceKind, Action)` at all? A write needs a write-class scope; this
+   also covers the in-handler write gates (voice socket, body-named
+   sessions). A future role→`(kind, action)` table slots in HERE with no
+   per-endpoint change — the descriptor already names `kind` and `action`.
+2. **Resource authorization** ([`Resource::authorize`]): may the principal
+   act on THIS object? The default rule is `admin || owner(id) == principal`.
+   Share grants compose here (see below).
+   `SessionResult` is the `Session` rule plus one case: while no session row
+   exists, the user of the id's dispatch record may read its result.
+3. (Self-scoped list/search/stats endpoints can't be a yes/no gate; they
+   declare [`Authz::Authenticated`] and apply `owner_filter()` in SQL.)
 
-### Resource sharing extension point (design + seam, not yet implemented)
+### Resource sharing
 
-Ownership is just the FIRST rule in [`Resource::authorize`]. Grants are added
-in ONE place — that default method — and every [`Authz::Resource`] route
-inherits them automatically, touching neither the guard nor any handler. A
-future implementation adds a `shares` table and a grant lookup inside
-`authorize`:
+An admin may do everything, then ownership counts, then, for reading only, a
+share. All three are in [`Resource::authorize`], so every [`Authz::Resource`]
+route follows them without a check of its own. `resource_shares` holds the
+grants (`use`, or `spawn` on a machine), each until it is revoked
+(`crates/cctui-server-kernel/src/store/shares.rs`). Only the owner writes to a
+shared machine or administers it. Sessions are not shareable.
 
-```sql
--- shares(resource ResourceKind, id, grantee_user_id NULL, token NULL,
---        action, expires, revoked)  -- DB-backed/revocable preferred
-```
+Accounts and dispatchers have no `Resource` guard. Their handlers check the
+owner and the shares in SQL, and so does a start on a shared machine, which
+needs the `spawn` action. A shared dispatcher is only listed for the grantee.
 
-```ignore
-async fn authorize(ctx, action, id, db) -> Decision {
-    if ctx.is_admin() { return Decision::Allowed; }
-    if Self::owner_of(id, db).await? == Some(ctx.user_id) { return Decision::Allowed; }
-    // grant lookup composes here, no guard/endpoint change:
-    // if shares::granted(kind, id, ctx.user_id, action, db).await? { Decision::Allowed }
-    Decision::Denied
-}
-```
+## Recent sign-in before a lasting credential or a passkey removal
 
-Self-scoped list queries would additionally `UNION` shared-in rows.
+A POST that hands out a credential outliving a browser session (a key, a token,
+an enrolment, a rotated primary key, a new user), a PATCH that sets the scopes of
+an account or a key (`can_dispatch` on `/admin/users/{id}` is one), and a DELETE
+that removes a passkey, is registered with `Routes::add_step_up`. A passkey or
+Cloudflare Access session that signed in more than 10 minutes ago gets a `403` with
+`"code": "step_up_required"`, whether its key came as cookie or as bearer. The
+web client answers with the passkey test (`/passkeys/test/*`), which marks the
+session as signed in afresh, and repeats the request. Other kinds of key are
+lasting credentials already and pass, as does everybody on a server without
+`CCTUI_EXTERNAL_URL` and every user without a passkey.
 
 ### `Principal::Share` deeplink tokens (design only, not built)
 
 Deeplink share tokens slot into the **Authn** axis without changing the real
 [`AuthContext`] or auth flow. The plan:
 
-  * A new principal variant resolved by the authenticator:
-    `Principal::Share { resource: ResourceKind, id: Uuid, action: Action,
+- A new principal variant resolved by the authenticator:
+  `Principal::Share { resource: ResourceKind, id: Uuid, action: Action,
     expires: DateTime }`. The token is minted for exactly one
-    resource+action+object — least privilege.
-  * The guard checks the share principal against the route's declared
-    [`Authz::Resource(kind, action, IdFrom)`]: the token is honored ONLY when
-    `share.resource == kind && share.action permits action && share.id == the
+  resource+action+object — least privilege.
+- The guard checks the share principal against the route's declared
+  [`Authz::Resource(kind, action, IdFrom)`]: the token is honored ONLY when
+  `share.resource == kind && share.action permits action && share.id == the
     resolved id && now < share.expires`. It can do nothing else — a Share
-    principal fails every other policy (other resources, other actions, scope
-    gates, admin collections).
-  * For sensitive session data, DB-backed tokens (a `shares` row) are
-    preferred over self-contained JWTs so a share is revocable.
+  principal fails every other policy (other resources, other actions, scope
+  gates, admin collections).
+- For sensitive session data, DB-backed tokens (a `shares` row) are
+  preferred over self-contained JWTs so a share is revocable.
 
 This documents the extension point; `Principal::Share` is not added to

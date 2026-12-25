@@ -40,19 +40,17 @@ export async function loginCookies() {
 	});
 }
 
-export async function launch({ mobile = false, video = null } = {}) {
+export async function launch({ mobile = false, scale = 1 } = {}) {
 	const viewport = mobile ? { width: 390, height: 844 } : { width: 1280, height: 800 };
 	const browser = await chromium.launch({ headless: true });
 	const ctx = await browser.newContext({
 		viewport,
-		deviceScaleFactor: 1,
+		deviceScaleFactor: scale,
 		isMobile: mobile,
 		hasTouch: mobile,
 		locale: 'en-US',
 		timezoneId: 'UTC',
-		reducedMotion: 'no-preference',
-		storageState: { cookies: await loginCookies(), origins: [] },
-		...(video ? { recordVideo: { dir: video, size: viewport } } : {})
+		storageState: { cookies: await loginCookies(), origins: [] }
 	});
 	const page = await ctx.newPage();
 	return { browser, ctx, page };

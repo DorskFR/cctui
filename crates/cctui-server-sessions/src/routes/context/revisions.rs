@@ -1,7 +1,6 @@
 //! The saved versions of a context item.
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -22,6 +21,7 @@ pub const MAX_REVISIONS: i32 = 50;
 
 /// Record `item` as it now stands, saved or approved by `by_user`.
 /// Best-effort: a save never fails on its history.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn keep(pool: &PgPool, item: &ContextItem, by_user: Option<Uuid>) {
     let done = sqlx::query(
         "WITH kept AS ( \
@@ -45,6 +45,7 @@ pub async fn keep(pool: &PgPool, item: &ContextItem, by_user: Option<Uuid>) {
 }
 
 /// [`keep`] for the row a write returned.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn kept(
     pool: &PgPool,
     item: Option<ContextItem>,
@@ -56,7 +57,8 @@ pub async fn kept(
     Ok(item)
 }
 
-/// Newest first; `None` when the item is not the caller's.
+/// Newest first; `None` when the item is not `user_id`'s.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn list(
     pool: &PgPool,
     user_id: Uuid,
@@ -94,13 +96,15 @@ pub async fn list(
 }
 
 /// `GET /context/{id}/revisions`.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_revisions<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<ContextRevision>>, AppError> {
-    list(state.pool(), ctx.user_id, id)
+    let owner = super::editable(state.pool(), &ctx, id).await?.user_id;
+    list(state.pool(), owner, id)
         .await?
         .map(Json)
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "context item not found"))
+        .ok_or_else(|| AppError::not_found("context item not found"))
 }

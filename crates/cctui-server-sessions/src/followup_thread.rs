@@ -5,8 +5,8 @@ use sqlx::PgPool;
 
 use cctui_proto::injected::{InjectedKind, split_injected};
 use cctui_proto::thread::{
-    FollowupReason, InjectedFlag, ThreadConversationPage, ThreadCursor, ThreadEntry,
-    ThreadGeneration,
+    ChildrenHandedOver, FollowupReason, InjectedFlag, ThreadConversationPage, ThreadCursor,
+    ThreadEntry, ThreadGeneration,
 };
 
 use crate::context::SessionsContext;
@@ -52,6 +52,7 @@ async fn readable(reader: Reader<'_>, id: &str, pool: &PgPool) -> Result<bool, A
 }
 
 /// Archived generations included; empty when `id` is unknown.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn line_of(pool: &PgPool, reader: Reader<'_>, id: &str) -> Result<Vec<Member>, AppError> {
     let ids = super::chain_of(pool, id).await?;
     let rows: Vec<MemberRow> = sqlx::query_as(LINE_SQL).bind(&ids).fetch_all(pool).await?;
@@ -88,6 +89,10 @@ fn marker(prev: &Member, generation: &Member) -> ThreadEntry {
         at: generation.registered_at,
         reason: meta("followup_reason").and_then(FollowupReason::parse),
         instruction: meta("followup_instruction").map(str::to_owned),
+        children: generation
+            .metadata
+            .get(crate::handover::METADATA_KEY)
+            .and_then(|v| <ChildrenHandedOver as serde::Deserialize>::deserialize(v).ok()),
     }
 }
 
@@ -163,6 +168,7 @@ impl Walk {
 
 /// A page of the line: the newest `limit` keys before `cursor`, oldest first,
 /// and the cursor of the page before it.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn page<S: SessionsContext>(
     state: &S,
     line: &[Member],
@@ -239,6 +245,7 @@ async fn collect_events<S: SessionsContext>(
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn conversation<S: SessionsContext>(
     state: &S,
     reader: Reader<'_>,

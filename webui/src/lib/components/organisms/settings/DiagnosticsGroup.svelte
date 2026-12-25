@@ -6,7 +6,7 @@
 	import NetStatsChip from '#lib/components/molecules/NetStatsChip.svelte';
 	import UpdateModal from '#lib/components/organisms/UpdateModal.svelte';
 	import { endpoints, qk, useVersion } from '#lib/queries/index.ts';
-	import { releaseChannel } from '#lib/releaseChannel.ts';
+	import { offeredUpdate, releaseChannel } from '#lib/releaseChannel.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { EVENTS_PAGE } from './settings.logic';
@@ -14,6 +14,7 @@
 
 	const selfUpdate = $derived(hasFeature('self_update'));
 	const version = useVersion();
+	const latest = $derived(offeredUpdate(version.data, __CLIENT_VERSION__));
 	const qc = useQueryClient();
 
 	// The server probes GitHub every 6h; this asks it to go now and swaps the
@@ -25,9 +26,10 @@
 		try {
 			const info = await endpoints.refreshVersion();
 			qc.setQueryData(qk.version, info);
+			const found = offeredUpdate(info, __CLIENT_VERSION__);
 			toasts.ok(
-				info.latest_version
-					? m.settings_version_available({ version: info.latest_version })
+				found
+					? m.settings_version_available({ version: found })
 					: m.settings_version_up_to_date()
 			);
 		} catch (e) {
@@ -53,9 +55,9 @@
 					</span>
 				{/if}
 				<Text size="sm" numeric>ui {__CLIENT_VERSION__}</Text>
-				{#if selfUpdate && version.data.latest_version}
+				{#if selfUpdate && latest}
 					<Button size="sm" variant="ghost" chip onclick={() => (updateOpen = true)}>
-						<Text size="sm" numeric tone="accent">{m.update_run_title({ version: version.data.latest_version })}</Text>
+						<Text size="sm" numeric tone="accent">{m.update_run_title({ version: latest })}</Text>
 					</Button>
 				{/if}
 			{/if}
@@ -74,9 +76,9 @@
 	</SettingRow>
 </SettingGroup>
 
-{#if updateOpen && version.data?.latest_version}
+{#if updateOpen && version.data && latest}
 	<UpdateModal
-		latestVersion={version.data.latest_version}
+		latestVersion={latest}
 		latestUrl={version.data.latest_url ?? version.data.repo_url}
 		selfUpdateReady={version.data.self_update_ready}
 		selfUpdateHook={version.data.self_update_hook}

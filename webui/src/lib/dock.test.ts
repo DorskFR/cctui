@@ -32,29 +32,6 @@ describe('resolveDocks', () => {
 		});
 	});
 
-	it('docks nothing in tiles mode, however wide the window and whatever is stored', () => {
-		const inputs = {
-			spawn: { ...on('left'), width: 420 },
-			stats: { ...on('right'), width: 300 },
-			wide: true,
-			veryWide: true
-		};
-		expect(resolveDocks({ ...inputs, tiles: true })).toEqual({
-			conversation: null,
-			spawn: null,
-			stats: null,
-			spawnMinified: false,
-			stacked: false,
-			spawnWidth: null,
-			statsWidth: null,
-			spawnOffset: null,
-			left: null,
-			right: null
-		});
-		expect(resolveDocks({ ...inputs, tiles: false })).toEqual(resolveDocks(inputs));
-		expect(resolveDocks(inputs).spawn).toBe('left');
-	});
-
 	it('reserves each edge for the panel pinned to it', () => {
 		const r = resolveDocks({ spawn: on('right'), stats: on('left'), wide: true, veryWide: true });
 		expect(r.spawn).toBe('right');
@@ -135,10 +112,9 @@ describe('resolveDocks with a docked conversation', () => {
 		}
 	});
 
-	it('falls back to the drawer below the wide breakpoint and in tiles mode', () => {
+	it('falls back to the drawer below the wide breakpoint', () => {
 		const inputs = { spawn: off, stats: off, conversation: on('right'), veryWide: true };
 		expect(resolveDocks({ ...inputs, wide: false }).conversation).toBeNull();
-		expect(resolveDocks({ ...inputs, wide: true, tiles: true }).conversation).toBeNull();
 	});
 
 	it('moves a panel asked for the same edge to the opposite one', () => {

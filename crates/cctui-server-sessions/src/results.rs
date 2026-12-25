@@ -1,30 +1,9 @@
 //! Shared completion classification for result polling.
 use crate::store::sessions::SessionRowStatus;
-use cctui_proto::adapter::SessionChild;
-use cctui_proto::classifier::{Bucket, ClassifyInput, PrStatus, classify, reports_finished};
+use cctui_proto::classifier::{Bucket, reports_finished};
+use cctui_server_kernel::sessions_types::bucket_from_signals;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
-
-/// Classify a live session from its persisted signals.
-fn bucket_from_signals(
-    tempo: Option<&str>,
-    agent_state: Option<&str>,
-    activity: Option<&str>,
-    soft_limit_blocked: Option<&str>,
-    children: &[SessionChild],
-    pr_cache: &std::collections::HashMap<String, PrStatus<'_>>,
-) -> Bucket {
-    let input = ClassifyInput {
-        tempo,
-        state: agent_state,
-        activity,
-        children,
-        q: None,
-        soft_limit_blocked,
-        ended: false,
-    };
-    classify(&input, pr_cache)
-}
 
 /// Selected from `sessions`: whether its newest turn has an outcome, and
 /// whether one was written by the turn-end evaluation (`text`/`inferred`).
@@ -155,45 +134,11 @@ impl CapturedResult {
     }
 }
 
-/// Store only the owned run's bounded final assistant message.
-pub async fn capture_message(
-    pool: &sqlx::PgPool,
-    machine: uuid::Uuid,
-    user: uuid::Uuid,
-    session: &str,
-    adapter: &str,
-    payload: serde_json::Value,
-) -> Result<(), sqlx::Error> {
-    let Some(value) = crate::normalize::for_client(adapter, "message", payload) else {
-        return Ok(());
-    };
-    let mut tx = pool.begin().await?;
-    let metadata: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT metadata FROM sessions WHERE id=$1 AND machine_uuid=$2 AND user_id=$3 FOR UPDATE",
-    )
-    .bind(session)
-    .bind(machine)
-    .bind(user)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(metadata) = metadata else {
-        return Ok(());
-    };
-    let mut result: CapturedResult = metadata
-        .get("cctui_execution_result")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    result.observe(&value);
-    sqlx::query("UPDATE sessions SET metadata=COALESCE(metadata,'{}'::jsonb) || jsonb_build_object('cctui_execution_result',$2::jsonb),last_heartbeat=now() WHERE id=$1")
-        .bind(session).bind(serde_json::to_value(result).expect("capture contains strings and booleans")).execute(&mut *tx).await?;
-    tx.commit().await
-}
-
 /// Read a durable dispatch before its worker registers a session.
 ///
 /// Ownership is checked on the dispatch record. Queue position follows the
 /// existing dispatcher/profile ordering used by the full server.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn unregistered_result(
     pool: &sqlx::PgPool,
     session_id: &str,

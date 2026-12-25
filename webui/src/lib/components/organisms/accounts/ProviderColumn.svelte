@@ -1,29 +1,30 @@
 <script lang="ts">
-	import type { AccountProvider } from '#lib/queries/index.ts';
+	import type { AccountProvider, AccountUsageEntry } from '#lib/queries/index.ts';
 	import { compact } from '#lib/format.ts';
 	import UsageBars from '#lib/components/molecules/UsageBars.svelte';
 	import LimitResetButton from '#lib/components/molecules/LimitResetButton.svelte';
+	import ResetSoonChip from '#lib/components/molecules/ResetSoonChip.svelte';
 	import AdapterIcon from '#lib/components/atoms/AdapterIcon.svelte';
 	import { Button, IconButton, Text, Timestamp } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import { providerLabel } from '#lib/providers.ts';
 	import { useAccountActions } from '#lib/queries/index.ts';
-	import { errMessage } from '#lib/api.ts';
-	import { toasts } from '#lib/toast.svelte.ts';
+	import { Busy } from '#lib/busy.svelte.ts';
 
 	let {
 		provider,
+		resetRows = [],
 		usageEnabled = true,
 		canManage = false,
-		dense = false,
 		onedit,
 		onreauth
 	}: {
 		provider: AccountProvider;
+		/** This credential's usage rows only: its limit resets are its own, not the account's. */
+		resetRows?: AccountUsageEntry[];
 		usageEnabled?: boolean;
 		canManage?: boolean;
 		/** Gauges only: the header popover has no room for models, counters or the reset button. */
-		dense?: boolean;
 		onedit?: () => void;
 		onreauth?: () => void;
 	} = $props();
@@ -31,17 +32,12 @@
 	const p = $derived(provider);
 	const native = $derived(p.provider === 'anthropic' || p.provider === 'openai');
 	const actions = useAccountActions();
-	let pinning = $state(false);
+	const pinning = new Busy();
 	async function togglePin() {
-		if (pinning) return;
-		pinning = true;
-		try {
+		if (pinning.on) return;
+		await pinning.run(async () => {
 			await actions.updateProvider(p.account_id, p.id, { header_pin: !p.header_pin });
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			pinning = false;
-		}
+		});
 	}
 
 	const summary = $derived.by(() => {
@@ -51,7 +47,7 @@
 	});
 </script>
 
-<div class="column" class:dense>
+<div class="column">
 	<div class="head">
 		<span class="mark" title={providerLabel(p.provider)}>
 			<AdapterIcon provider={p.provider} size={18} />
@@ -59,13 +55,12 @@
 		<Text as="span" size="sm" weight="semibold">{providerLabel(p.provider)}</Text>
 		{#if p.managed}
 			<Text as="span" tone="faint" size="xs">{m.providers_managed()}</Text>
-		{:else if summary && !dense}
+		{:else if summary}
 			<span class="summary" title={summary}><Text as="span" tone="faint" size="xs">{summary}</Text></span>
 		{/if}
+		<ResetSoonChip rows={resetRows} />
 		<span class="spacer"></span>
-		{#if !dense}
-			<LimitResetButton providerId={p.id} enabled={usageEnabled} />
-		{/if}
+		<LimitResetButton providerId={p.id} enabled={usageEnabled} />
 		{#if canManage}
 			<IconButton
 				icon={p.header_pin ? 'pin-off' : 'pin'}
@@ -74,7 +69,7 @@
 				pressed={p.header_pin}
 				inline
 				size={14}
-				disabled={pinning}
+				disabled={pinning.on}
 				onclick={togglePin}
 			/>
 			{#if p.needs_reauth && native}
@@ -98,14 +93,12 @@
 		softLimits={p.soft_limits}
 	/>
 
-	{#if !dense}
 	<div class="stats">
 		<Text as="span" size="xs" tone="faint">{m.providers_requests({ n: compact(p.request_count) })}</Text>
 		<Text as="span" size="xs" tone="faint">
 			{m.providers_used()} <Timestamp value={p.last_used_at} mode="relative" tone="inherit" />
 		</Text>
 	</div>
-	{/if}
 </div>
 
 <style>
@@ -116,10 +109,6 @@
 		padding: var(--sp-3) var(--sp-4);
 		min-width: 0;
 		overflow: hidden;
-	}
-	.column.dense {
-		gap: var(--sp-1);
-		padding: var(--sp-2) var(--sp-3);
 	}
 	.head {
 		display: flex;
@@ -136,9 +125,6 @@
 	.mark {
 		display: inline-flex;
 		flex: none;
-	}
-	.spacer {
-		flex: 1;
 	}
 	.reauth {
 		padding: var(--sp-1) var(--sp-2);

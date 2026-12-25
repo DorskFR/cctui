@@ -220,7 +220,7 @@ describe('reconnect sync of sessions the tab is not subscribed to', () => {
 		expect(held(c, OTHER)).toEqual(['new']);
 		let ask: unknown = null;
 		c.onAsk(OTHER, (a) => (ask = a));
-		expect(ask).toEqual({ question: 'Q?', questions: null, preamble: null });
+		expect(ask).toEqual({ question: 'Q?', questions: null, preamble: null, replayed: true });
 	});
 
 	it('keeps a still-pending prompt without it blinking out', () => {
@@ -313,7 +313,7 @@ describe('reconnect prompt reconciliation', () => {
 		next.deliver(replayed);
 		expect(asks).not.toContainEqual(null);
 		expect(plans).not.toContainEqual(null);
-		expect(asks.at(-1)).toEqual({ question: 'Q?', questions: null, preamble: null });
+		expect(asks.at(-1)).toEqual({ question: 'Q?', questions: null, preamble: null, replayed: true });
 	});
 
 	it('drops an ask and a plan the replay does not re-send', () => {

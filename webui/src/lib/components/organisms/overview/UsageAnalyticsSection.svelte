@@ -1,4 +1,5 @@
 <script lang="ts">
+	import type { UsageAnalytics } from '@bindings/UsageAnalytics';
 	import { useUsageAnalytics } from '#lib/queries/index.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { Card, Cluster, SegmentedControl, Stack, Text } from '@dorsk/tsumikit';
@@ -11,7 +12,14 @@
 	// The range drives every card in this section and nothing above it (the
 	// tiles and the windows table are fixed windows), so the selector lives
 	// here, right above the charts it changes.
-	let { rangeKey = $bindable('30d') }: { rangeKey?: string } = $props();
+	let {
+		rangeKey = $bindable('30d'),
+		size = 'full'
+	}: {
+		rangeKey?: string;
+		/** `light` stacks the charts bare, for a narrow panel. */
+		size?: 'full' | 'light';
+	} = $props();
 
 	const rangeOptions = RANGES.map((r) => ({ value: r.key, label: r.key }));
 	const range = $derived(RANGES.find((r) => r.key === rangeKey) ?? RANGES[2]);
@@ -20,9 +28,43 @@
 	const show = $derived(hasUsage(data));
 </script>
 
+{#snippet overTime(data: UsageAnalytics)}
+	<Stack gap="var(--sp-3)">
+		<Text size="sm" weight="semibold">
+			{data.granularity === 'hour' ? m.home_usage_tokens_per_hour() : m.home_usage_tokens_per_day()}
+		</Text>
+		<TokensOverTime
+			buckets={data.buckets}
+			days={range.days}
+			granularity={data.granularity as Granularity}
+		/>
+	</Stack>
+{/snippet}
+
+{#snippet models(data: UsageAnalytics)}
+	<Stack gap="var(--sp-3)">
+		<Text size="sm" weight="semibold">{m.home_usage_models_output()}</Text>
+		{#if data.models.length}
+			<ModelBreakdown models={data.models} />
+		{:else}
+			<Text tone="faint" size="sm">{m.home_usage_no_data()}</Text>
+		{/if}
+	</Stack>
+{/snippet}
+
+{#snippet heatmap(data: UsageAnalytics)}
+	<Stack gap="var(--sp-3)">
+		<Cluster gap="var(--sp-3)" align="baseline">
+			<Text size="sm" weight="semibold">{m.home_usage_heatmap()}</Text>
+			<Text size="xs" tone="faint">{m.home_usage_heatmap_caption()}</Text>
+		</Cluster>
+		<ActivityHeatmap cells={data.heatmap} />
+	</Stack>
+{/snippet}
+
 <Stack gap="var(--sp-3)">
 	<Cluster gap="var(--sp-3)" justify="space-between">
-		<Text size="sm" weight="semibold">{m.home_usage_title()}</Text>
+		{#if size === 'full'}<Text size="sm" weight="semibold">{m.home_usage_title()}</Text>{/if}
 		<span data-journey="range">
 			<SegmentedControl
 				bind:value={rangeKey}
@@ -31,49 +73,26 @@
 			/>
 		</span>
 	</Cluster>
-	{#if q.isLoading}
-		<Card><Text tone="faint">{m.common_loading()}</Text></Card>
-	{:else if !show}
-		<Card><Text tone="faint">{m.home_usage_no_data()}</Text></Card>
-	{:else if data}
-		<Stack gap="var(--sp-3)">
-			<div class="charts">
-				<div class="split">
-					<Card>
-						<Stack gap="var(--sp-3)">
-							<Text size="sm" weight="semibold">
-								{data.granularity === 'hour' ? m.home_usage_tokens_per_hour() : m.home_usage_tokens_per_day()}
-							</Text>
-							<TokensOverTime
-								buckets={data.buckets}
-								days={range.days}
-								granularity={data.granularity as Granularity}
-							/>
-						</Stack>
-					</Card>
-					<Card>
-						<Stack gap="var(--sp-3)">
-							<Text size="sm" weight="semibold">{m.home_usage_models_output()}</Text>
-							{#if data.models.length}
-								<ModelBreakdown models={data.models} />
-							{:else}
-								<Text tone="faint" size="sm">{m.home_usage_no_data()}</Text>
-							{/if}
-						</Stack>
-					</Card>
-				</div>
+	{#if q.isLoading || !show || !data}
+		{@const note = q.isLoading ? m.common_loading() : m.home_usage_no_data()}
+		{#if size === 'light'}
+			<Text tone="faint" size="sm">{note}</Text>
+		{:else}
+			<Card><Text tone="faint">{note}</Text></Card>
+		{/if}
+	{:else if size === 'light'}
+		{@render overTime(data)}
+		{@render models(data)}
+		{@render heatmap(data)}
+	{:else}
+		<div class="charts">
+			<div class="split">
+				<Card>{@render overTime(data)}</Card>
+				<Card>{@render models(data)}</Card>
 			</div>
-			<Card>
-				<Stack gap="var(--sp-3)">
-					<Cluster gap="var(--sp-3)" align="baseline">
-						<Text size="sm" weight="semibold">{m.home_usage_heatmap()}</Text>
-						<Text size="xs" tone="faint">{m.home_usage_heatmap_caption()}</Text>
-					</Cluster>
-					<ActivityHeatmap cells={data.heatmap} />
-				</Stack>
-			</Card>
-			<CacheLossCard days={range.days} />
-		</Stack>
+		</div>
+		<Card>{@render heatmap(data)}</Card>
+		<CacheLossCard days={range.days} />
 	{/if}
 </Stack>
 

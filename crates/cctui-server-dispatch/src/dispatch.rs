@@ -5,9 +5,10 @@ use crate::hooks::{DispatchAccountResolution, DispatchAccountStore, DispatchMint
 use axum::Json;
 use axum::http::StatusCode;
 use cctui_proto::api::{ApiError, DispatchRequest, DispatchResponse};
-use cctui_server_kernel::accounts_types::{AccountResolutionContext, MintContext};
+use cctui_server_kernel::accounts_types::{AccountResolutionContext, MintContext, ProviderRow};
 use cctui_server_kernel::auth::{AuthContext, Scope, machine_token, mint_secret, sha256_hex};
-use cctui_server_kernel::key_authority::{DispatchIssuer, ServerIssuer};
+use cctui_server_kernel::key_authority::{DispatchIssuer, Grant, ServerIssuer};
+use cctui_server_kernel::store::spawn_capabilities;
 use tracing::Instrument;
 
 /// What a dispatch notice reports; the host routes each event its own way.
@@ -16,6 +17,8 @@ pub enum DispatchEvent {
     Received,
     Forwarded,
     Failed,
+    /// The caller's URL never took the result of a run.
+    CallbackLost,
 }
 
 /// Optional host notification; the full host retains its configured delivery.
@@ -48,15 +51,16 @@ pub trait DispatchContext:
     fn spawn_default_capability(
         &self,
     ) -> impl std::future::Future<Output = cctui_proto::api::SpawnCapability> + Send;
+    /// When it wrote a new callback; `None` without one, or when the session had it.
     fn register_completion_webhook(
         &self,
         ctx: &AuthContext,
         req: &DispatchRequest,
         session: &str,
-    ) -> impl std::future::Future<Output = ()> + Send;
+    ) -> impl std::future::Future<Output = Option<chrono::DateTime<chrono::Utc>>> + Send;
     fn remember_dispatch_context(
         &self,
-        user: Option<uuid::Uuid>,
+        ctx: &AuthContext,
         req: &DispatchRequest,
         session: &str,
     ) -> impl std::future::Future<Output = ()> + Send;
@@ -69,11 +73,7 @@ fn bad_request(msg: impl Into<String>) -> (StatusCode, Json<ApiError>) {
 /// Resolve a user's display name for notifications. Falls back to the raw uuid
 /// (or `anonymous` for tokenless callers) so a notification always identifies
 /// the caller even if the lookup misses.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "caller_label", user_id = ?user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = ?user_id))]
 async fn caller_label(state: &impl DispatchContext, user_id: Option<uuid::Uuid>) -> String {
     let Some(uid) = user_id else {
         return "anonymous (admin token)".into();
@@ -111,11 +111,7 @@ fn summarize(payload: &serde_json::Value) -> String {
 /// session. It holds no usable credential: workers authenticate with their own
 /// ephemeral key, so the row's `key_hash` never resolves and any plaintext
 /// `dispatch_key` an older replica wrote is cleared.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "ensure_dispatch_machine", user_id = %user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 async fn ensure_dispatch_machine(
     state: &impl DispatchContext,
     user_id: uuid::Uuid,
@@ -229,11 +225,10 @@ async fn standing_issuer(
     target = "otel",
     skip_all,
     fields(
-        code.function.name = "mint_ephemeral_dispatch_key",
         user_id = %issuer.user_id,
         machine_id = %worker.machine_id,
         session_id = %worker.session_id,
-    ),
+    )
 )]
 async fn mint_ephemeral_dispatch_key(
     state: &impl DispatchContext,
@@ -264,12 +259,7 @@ async fn mint_ephemeral_dispatch_key(
         Some(id) => runner_expiry(&mut tx, id).await.map_err(|e| mint_failed(&e))?,
         None => None,
     };
-    let grant = cctui_server_kernel::key_authority::Grant::ephemeral_dispatch(
-        &issuer,
-        runner_expires_at,
-        &ceiling,
-        deadline,
-    );
+    let grant = Grant::ephemeral_dispatch(&issuer, runner_expires_at, &ceiling, deadline);
     let preview = cctui_server_kernel::auth::token_preview(&token);
     let label = format!("dispatch session {}", worker.session_id);
     let key_id = cctui_server_kernel::auth::register_key(
@@ -431,6 +421,15 @@ pub fn resolve_dispatch_session_id(
     }
 }
 
+/// The dedup key a dispatcher gets for `user_id`'s dispatch.
+///
+/// Dispatchers derive the worker's name from it, and users can share a
+/// dispatcher or its namespace, so a readable key counts only among the
+/// dispatches of one user. A UUID names the session itself and stays as given.
+fn users_dedup_key(user_id: uuid::Uuid, session_id: &str, key: String) -> String {
+    if key == session_id { key } else { format!("{user_id}:{key}") }
+}
+
 /// Apply a resolved account model alias to the payload.
 ///
 /// Rewrite `payload.model` to `mapped` iff it differs from `raw`, returning
@@ -481,11 +480,7 @@ pub fn default_binding(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "dispatcher_default_binding",
-        dispatcher = dispatcher_name,
-        user_id = %user_id,
-    ),
+    fields(dispatcher = dispatcher_name, user_id = %user_id)
 )]
 async fn dispatcher_default_binding(
     state: &impl DispatchContext,
@@ -529,11 +524,7 @@ async fn dispatcher_default_binding(
 ///
 /// A user whose dispatch policy names `name` resolves it across owners too:
 /// that is how a service identity reaches a dispatcher another user enrolled.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "resolve_dispatcher", user_id = ?user_id, dispatcher = name),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = ?user_id, dispatcher = name))]
 pub async fn resolve_dispatcher(
     state: &impl DispatchContext,
     user_id: Option<uuid::Uuid>,
@@ -549,11 +540,7 @@ struct Target {
     owner: Option<uuid::Uuid>,
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "resolve_target", user_id = ?user_id, dispatcher = name),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = ?user_id, dispatcher = name))]
 async fn resolve_target(
     state: &impl DispatchContext,
     user_id: Option<uuid::Uuid>,
@@ -617,7 +604,7 @@ struct ValidatedDispatch {
 /// The gateway routing a dispatch resolved to: the provider rows to mint
 /// session tokens for and the pool (if any) the session is stamped with.
 struct AccountRouting {
-    mints: Vec<cctui_server_kernel::accounts_types::ProviderRow>,
+    mints: Vec<ProviderRow>,
     bound_pool: Option<uuid::Uuid>,
 }
 
@@ -630,7 +617,7 @@ fn provision_err() -> (StatusCode, Json<ApiError>) {
 
 /// Resolve the dispatcher, mint the session identity, alert that a dispatch
 /// arrived, then run the caller/payload checks.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "validate_dispatch"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn validate_dispatch(
     state: &impl DispatchContext,
     ctx: &AuthContext,
@@ -674,6 +661,7 @@ async fn validate_dispatch(
     // while each round gets a fresh UUID session.
     let (session_id, display_name, dedup_key) =
         resolve_dispatch_session_id(req.session_id.as_deref());
+    let dedup_key = dedup_key.map(|key| users_dedup_key(ctx.user_id, &session_id, key));
 
     // Alert that a dispatch arrived. Built from the *original* payload
     // (before the machine key is injected) and no-ops unless ntfy is configured.
@@ -695,7 +683,7 @@ async fn validate_dispatch(
     // the gateway token is bound to. A pre-minted row would just linger as an
     // empty `dispatch:<origin>` placeholder alongside it. Double dispatch is
     // still idempotent: the dispatcher derives the k8s Job name from
-    // `sha(dedup_key)` (the caller's logical key), so a repeat of the
+    // `sha(dedup_key)` (the caller and their logical key), so a repeat of the
     // same key maps to the same Job (409 → same handle) even though each
     // dispatch mints a fresh `session_id`.
 
@@ -706,20 +694,21 @@ async fn validate_dispatch(
         (s, Json(ApiError { error: "dispatch is not permitted for this token".into() }))
     })?;
 
-    // Gated on `owner_filter()` to match webhook registration: an admin-token
-    // dispatch has no owning user and never registers a webhook.
-    if let (Some(_), Some(notify_url)) =
-        (ctx.owner_filter(), req.notify_url.as_deref().filter(|u| !u.trim().is_empty()))
+    if let Some(uid) = ctx.owner_filter()
+        && dedup_key.as_deref() == Some(session_id.as_str())
     {
-        cctui_server_kernel::outbound::validate_outbound_url(notify_url, &[]).await.map_err(
-            |e| {
-                tracing::warn!(uid = %ctx.user_id, "dispatch rejected: unsafe notify_url ({e})");
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(ApiError { error: format!("invalid notify_url: {e}") }),
-                )
-            },
-        )?;
+        refuse_foreign_session(state.dispatch_pool(), uid, &session_id).await?;
+    }
+
+    // Gated on `dispatching_user` to match webhook registration: the env admin
+    // token has no owning user and never registers a webhook.
+    if let (Some(_), Some(notify_url)) =
+        (dispatching_user(ctx), req.notify_url.as_deref().filter(|u| !u.trim().is_empty()))
+    {
+        crate::webhook::validate_notify_url(notify_url).await.map_err(|e| {
+            tracing::warn!(uid = %ctx.user_id, "dispatch rejected: unsafe notify_url ({e})");
+            (StatusCode::BAD_REQUEST, Json(ApiError { error: format!("invalid notify_url: {e}") }))
+        })?;
     }
 
     crate::dispatch_policy::check_identity(
@@ -754,6 +743,50 @@ async fn validate_dispatch(
     Ok(ValidatedDispatch { dispatcher, enrolled, session_id, dedup_key, caller, forwarded_payload })
 }
 
+/// Refuse a dispatch that names a session of another user, or of nobody: that
+/// one is the env admin token's.
+///
+/// The callback, the spawn ceiling, the hook record and the workload handle
+/// are all keyed by the session id, so the dispatch would overwrite theirs.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %uid, session_id = session_id))]
+async fn refuse_foreign_session(
+    pool: &sqlx::PgPool,
+    uid: uuid::Uuid,
+    session_id: &str,
+) -> DispatchResult<()> {
+    let foreign: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions s LEFT JOIN machines m ON m.id = s.machine_uuid \
+                         WHERE s.id = $1 \
+                           AND COALESCE(s.user_id, m.user_id) IS DISTINCT FROM $2) \
+             OR EXISTS (SELECT 1 FROM dispatch_records \
+                         WHERE session_id = $1 AND user_id IS DISTINCT FROM $2 \
+                           AND outcome IN ('pending', 'forwarded')) \
+             OR EXISTS (SELECT 1 FROM session_webhooks \
+                         WHERE session_id = $1 AND user_id IS DISTINCT FROM $2)",
+    )
+    .bind(session_id)
+    .bind(uid)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| {
+        tracing::error!(%session_id, error = %e, "session owner lookup failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError { error: "could not check who owns the named session".into() }),
+        )
+    })?;
+    if foreign {
+        tracing::warn!(%uid, %session_id, "dispatch refused: the session belongs to another user");
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                error: format!("session_id {session_id} is in use by another user; name a new one"),
+            }),
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve the caller's stable dispatch machine and forward a per-session
 /// ephemeral key for it to the pod via a reserved payload key. The dispatcher
 /// lifts it into `CCTUI_MACHINE_KEY` and keeps it OUT of `TASK_PAYLOAD_JSON`, so
@@ -761,11 +794,7 @@ async fn validate_dispatch(
 /// shared `dispatch` machine still groups every dispatched session under one
 /// logical machine, but a leaked worker key only impersonates its own session
 /// and expires with it.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "inject_worker_credential")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn inject_worker_credential(
     state: &impl DispatchContext,
     caller: &AuthContext,
@@ -791,18 +820,14 @@ async fn inject_worker_credential(
 
 type RoutedAccounts = (Vec<(String, Option<String>)>, Option<uuid::Uuid>);
 
-/// The `(account, provider hint)` pairs a dispatch routes through, every pool
+/// The `(account name or id, provider hint)` pairs a dispatch routes through, every pool
 /// name already elected to a member, plus the pool that owns the session's
 /// failover boundary. An explicit `req.accounts` list wins — it's the
 /// cross-account mix form, each entry optionally family-constrained by its
 /// provider hint. Otherwise the singular `req.account` (or the dispatcher's
 /// bound default identity) is used. A bare account name mints EVERY provider
 /// the identity carries. With no account either way, nothing is returned.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "resolve_routed_accounts", user_id = %uid),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %uid))]
 async fn resolve_routed_accounts(
     state: &impl DispatchContext,
     req: &DispatchRequest,
@@ -834,7 +859,7 @@ async fn resolve_routed_accounts(
                     .await
                     .map_err(dispatch_resolve_err)?;
                 bound_pool = Some(pool_id);
-                vec![(account, None)]
+                vec![(account.key(), None)]
             }
             None => Vec::new(),
         }
@@ -862,7 +887,7 @@ async fn resolve_routed_accounts(
             // still elects, it just cannot also claim the stamp.
             bound_pool = bound_pool.or(bound.pool_id);
         }
-        resolved.push((bound.account, hint));
+        resolved.push((bound.account.key(), hint));
     }
     Ok((resolved, bound_pool))
 }
@@ -870,11 +895,7 @@ async fn resolve_routed_accounts(
 /// Map `payload.model` through the resolved account(s) aliases, mirroring the
 /// spawn path. Fails soft: a non-alias model or an unresolved account passes
 /// through untouched; `effort` is never touched.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "apply_model_aliases", user_id = %uid),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %uid))]
 async fn apply_model_aliases(
     state: &impl DispatchContext,
     uid: uuid::Uuid,
@@ -918,10 +939,7 @@ async fn apply_model_aliases(
 /// The provider rows a dispatch resolves aliases against, in priority order:
 /// the hinted family's row only, else one row per family, Anthropic first.
 #[must_use]
-pub fn alias_rows<'a>(
-    rows: &'a [cctui_server_kernel::accounts_types::ProviderRow],
-    hint: Option<&str>,
-) -> Vec<&'a cctui_server_kernel::accounts_types::ProviderRow> {
+pub fn alias_rows<'a>(rows: &'a [ProviderRow], hint: Option<&str>) -> Vec<&'a ProviderRow> {
     use cctui_server_kernel::accounts_types::Family;
     let families = hint.map_or_else(
         || vec![Family::Anthropic, Family::Openai, Family::Fireworks, Family::Google],
@@ -935,11 +953,7 @@ pub fn alias_rows<'a>(
 /// Only a hinted dispatch takes a catalog's first-entry fallback, as a spawn
 /// would; a bare dispatch must not let a catalog capture names it does not list.
 #[must_use]
-pub fn pick_model_alias(
-    candidates: &[(&cctui_server_kernel::accounts_types::ProviderRow, String)],
-    hinted: bool,
-    raw: &str,
-) -> String {
+pub fn pick_model_alias(candidates: &[(&ProviderRow, String)], hinted: bool, raw: &str) -> String {
     candidates
         .iter()
         .map(|(row, model)| {
@@ -953,17 +967,13 @@ pub fn pick_model_alias(
 /// family's row only, or every row for a bare name. Two same-family rows would
 /// mint the same env keys (e.g. `ANTHROPIC_AUTH_TOKEN`) and silently repoint the
 /// session's family token; reject rather than clobber.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "expand_provider_rows", user_id = %uid),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %uid))]
 async fn expand_provider_rows(
     state: &impl DispatchContext,
     uid: uuid::Uuid,
     accounts: Vec<(String, Option<String>)>,
-) -> DispatchResult<Vec<cctui_server_kernel::accounts_types::ProviderRow>> {
-    let mut mints: Vec<cctui_server_kernel::accounts_types::ProviderRow> = Vec::new();
+) -> DispatchResult<Vec<ProviderRow>> {
+    let mut mints: Vec<ProviderRow> = Vec::new();
     for (account_name, provider_hint) in accounts {
         let rows = match crate::hooks::DispatchMint::account_provider_rows(
             state,
@@ -1009,9 +1019,7 @@ async fn expand_provider_rows(
         }
     }
 
-    if let Some(family) =
-        colliding_family(mints.iter().map(cctui_server_kernel::accounts_types::ProviderRow::family))
-    {
+    if let Some(family) = colliding_family(mints.iter().map(ProviderRow::family)) {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ApiError {
@@ -1029,10 +1037,10 @@ async fn expand_provider_rows(
 /// Mint a session-scoped gateway token per provider row and merge the gateway
 /// base-url + token env into `payload.env` so the worker pod routes through
 /// the passthrough gateway.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_gateway_env"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn mint_gateway_env(
     state: &impl DispatchContext,
-    mints: Vec<cctui_server_kernel::accounts_types::ProviderRow>,
+    mints: Vec<ProviderRow>,
     session_id: &str,
     forwarded_payload: &mut serde_json::Value,
 ) -> DispatchResult<()> {
@@ -1041,7 +1049,15 @@ async fn mint_gateway_env(
             .await
         {
             Ok(Some(gateway_env)) => {
-                merge_server_env(forwarded_payload, gateway_env);
+                let dropped = merge_server_env(forwarded_payload, gateway_env);
+                if !dropped.is_empty() {
+                    tracing::warn!(
+                        %session_id,
+                        provider_id = %row.id,
+                        dropped = %dropped.join(","),
+                        "account env names a worker reserves left out of the dispatch"
+                    );
+                }
             }
             Ok(None) => {
                 tracing::error!(
@@ -1061,12 +1077,17 @@ async fn mint_gateway_env(
 
 /// Merge server-minted env into `payload.env` and name its keys in
 /// `server_env_keys` so dispatchers exempt them from the reserved-name check.
+///
+/// An account's env may hold names meant for its machines that would steer a
+/// worker's root phases: those are left out, and returned.
 pub fn merge_server_env(
     payload: &mut serde_json::Value,
-    minted: std::collections::BTreeMap<String, String>,
-) {
-    use cctui_proto::worker_env::SERVER_ENV_KEYS_FIELD;
-    let Some(obj) = payload.as_object_mut() else { return };
+    mut minted: std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    use cctui_proto::worker_env::{SERVER_ENV_KEYS_FIELD, is_operator_only};
+    let dropped: Vec<String> = minted.keys().filter(|k| is_operator_only(k)).cloned().collect();
+    minted.retain(|k, _| !is_operator_only(k));
+    let Some(obj) = payload.as_object_mut() else { return dropped };
     let keys: Vec<serde_json::Value> =
         minted.keys().map(|k| serde_json::Value::String(k.clone())).collect();
     if let Some(env_obj) = obj
@@ -1089,16 +1110,13 @@ pub fn merge_server_env(
             }
         }
     }
+    dropped
 }
 
 /// Account-scoped routing on the dispatch path: resolve which accounts the
 /// dispatch runs through, map the model through their aliases, and expand them
 /// into the provider rows to mint.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "resolve_account_routing")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn resolve_account_routing(
     state: &impl DispatchContext,
     req: &DispatchRequest,
@@ -1121,7 +1139,7 @@ async fn resolve_account_routing(
 }
 
 /// Write the worker's effective hook policy into its payload and record it.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "attach_hook_policy"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn attach_hook_policy(
     state: &impl DispatchContext,
     req: &DispatchRequest,
@@ -1152,11 +1170,7 @@ async fn attach_hook_policy(
 /// the worker must not be able to read or restate its own capability. A
 /// policy-bound worker may spawn no children: they would escape the policy,
 /// so its dispatch is refused when that ceiling cannot be persisted.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "persist_spawn_capability")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn persist_spawn_capability(
     state: &impl DispatchContext,
     session_id: &str,
@@ -1178,13 +1192,7 @@ pub async fn persist_spawn_capability(
     if policy_bound {
         cap.max_children = Some(0);
     }
-    if let Err(e) = cctui_server_kernel::store::spawn_capabilities::upsert(
-        state.dispatch_pool(),
-        session_id,
-        &cap,
-    )
-    .await
-    {
+    if let Err(e) = spawn_capabilities::upsert(state.dispatch_pool(), session_id, &cap).await {
         tracing::error!(
             session = %session_id,
             error = %e,
@@ -1225,7 +1233,7 @@ pub fn dispatch_ceiling(payload: &serde_json::Value) -> cctui_proto::adapter::Pe
 /// The dispatch is tracked as pending under its request id until its reply
 /// confirms or refuses it; an unconfirmed one stays pending for
 /// [`reconcile_unconfirmed`].
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "forward_dispatch"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn forward_dispatch(
     state: &impl DispatchContext,
     req: &DispatchRequest,
@@ -1290,7 +1298,7 @@ async fn forward_dispatch(
                 owner: None,
                 registered: false,
             });
-            return Err(unconfirmed(session_id, &e));
+            return Err(unconfirmed(req.session_id.as_deref().unwrap_or(session_id), &e));
         }
         Err(e) => return Err(not_placed(state, req, v, &e)),
     };
@@ -1335,11 +1343,7 @@ fn not_placed(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "persist_handle",
-        session_id = %session_id,
-        dispatcher = dispatcher_name,
-    ),
+    fields(session_id = %session_id, dispatcher = dispatcher_name)
 )]
 async fn persist_handle(
     exec: impl sqlx::PgExecutor<'_>,
@@ -1382,11 +1386,7 @@ pub struct Pending<'a> {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "track_pending",
-        session_id = %p.session_id,
-        request_id = %p.request_id,
-    ),
+    fields(session_id = %p.session_id, request_id = %p.request_id)
 )]
 pub async fn track_pending(
     exec: impl sqlx::PgExecutor<'_>,
@@ -1409,11 +1409,7 @@ pub async fn track_pending(
     .map(drop)
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "clear_pending", request_id = %request_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(request_id = %request_id))]
 async fn clear_pending(
     exec: impl sqlx::PgExecutor<'_>,
     request_id: uuid::Uuid,
@@ -1447,11 +1443,7 @@ pub enum Reconciled {
 /// it. The pending row is claimed atomically, so a reply settles it at most
 /// once, and nothing is ever sent again: the worker the reply names is the
 /// only one.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "reconcile_unconfirmed", dispatcher_id = %dispatcher_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(dispatcher_id = %dispatcher_id))]
 pub async fn reconcile_unconfirmed(
     pool: &sqlx::PgPool,
     dispatcher_id: uuid::Uuid,
@@ -1567,7 +1559,8 @@ pub fn reconciled_notice(
 }
 
 /// The answer to a dispatch that may have started a worker: a gateway timeout,
-/// never a refusal, naming the session a retry must reuse to join the run.
+/// never a refusal, naming the `session_id` a retry must send to join the run:
+/// the caller's own, not the fresh UUID a readable id was given.
 fn unconfirmed(session_id: &str, e: &DispatchError) -> (StatusCode, Json<ApiError>) {
     (
         StatusCode::GATEWAY_TIMEOUT,
@@ -1630,15 +1623,12 @@ fn accepted(v: &ValidatedDispatch, handle: crate::dispatchers::DispatchHandle) -
 ///
 /// No key or token is minted and nothing is registered or recorded, as a
 /// deduplicated forward leaves nothing of its own behind.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "deduplicated_early")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn deduplicated_early(
     state: &impl DispatchContext,
     req: &DispatchRequest,
     v: &ValidatedDispatch,
+    user: Option<uuid::Uuid>,
 ) -> Option<Forwarded> {
     let enrolled = v.enrolled.as_ref()?;
     let spec = DispatchSpec {
@@ -1650,22 +1640,49 @@ async fn deduplicated_early(
     };
     let joined = enrolled.dedup_check(&spec).instrument(step("dedup_check")).await?;
     notify_forwarded(state, req, v, &joined);
-    Some(accepted(v, joined))
+    Some(naming_the_joined_session(state, v, user, accepted(v, joined)).await)
+}
+
+/// Name the session of the worker a `deduplicated` dispatch joined.
+///
+/// A readable id gets a fresh session id per dispatch, so the one of a repeat
+/// never runs. The answer stays as it is when the running session is unknown.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %v.session_id))]
+async fn naming_the_joined_session(
+    state: &impl DispatchContext,
+    v: &ValidatedDispatch,
+    user: Option<uuid::Uuid>,
+    out: Forwarded,
+) -> Forwarded {
+    let (status, Json(mut reply)) = out;
+    if !counts_as_use(&reply.status) && v.dedup_key.as_deref() != Some(v.session_id.as_str()) {
+        let holder = crate::store::dispatch_records::session_holding(
+            state.dispatch_pool(),
+            user,
+            v.dispatcher.id(),
+            &reply.handle,
+        )
+        .await;
+        match holder {
+            Ok(Some(session_id)) => reply.session_id = session_id,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(handle = %reply.handle, error = %e, "joined session not looked up");
+            }
+        }
+    }
+    (status, Json(reply))
 }
 
 /// Refuse `additions` that weaken a rule of an account the dispatch is about
 /// to mint for, before any worker credential exists.
 ///
 /// Only accounts `user` owns count: the worker never carries another owner's rules.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "refuse_weakened_account_rules")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn refuse_weakened_account_rules(
     state: &impl DispatchContext,
     user: uuid::Uuid,
-    mints: &[cctui_server_kernel::accounts_types::ProviderRow],
+    mints: &[ProviderRow],
     additions: Vec<cctui_proto::hook_policy::HookRule>,
 ) -> DispatchResult<()> {
     use cctui_proto::hook_policy::{HookRule, effective_rules, no_direct_harness_rule};
@@ -1699,8 +1716,18 @@ async fn refuse_weakened_account_rules(
             account.extend(more);
         }
     }
-    inherited.extend(cctui_proto::hook_policy::normalize_rules(account).unwrap_or_default());
+    inherited.extend(
+        cctui_proto::hook_policy::normalize_rules(account)
+            .map_err(|e| bad_request(format!("the worker's accounts together: {e}")))?,
+    );
     effective_rules(&inherited, additions).map(drop).map_err(|e| bad_request(e.to_string()))
+}
+
+/// The user a dispatch belongs to, admins included; `None` only for the env
+/// admin token, whose reserved user is no one.
+#[must_use]
+pub fn dispatching_user(ctx: &AuthContext) -> Option<uuid::Uuid> {
+    (!ctx.user_id.is_nil()).then_some(ctx.user_id)
 }
 
 /// Authorize, prepare and forward a dispatch through shared execution services.
@@ -1710,14 +1737,14 @@ async fn refuse_weakened_account_rules(
 /// NOT `owner_filter()`, which is a query-result scoping switch that returns
 /// `None` for admins. Only the env admin token has no real user (`user_id` is
 /// nil); it dispatches without the shared identity.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "execute_dispatch"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn execute_dispatch(
     state: &impl DispatchContext,
     ctx: &AuthContext,
     credential: Credential<'_>,
     mut req: DispatchRequest,
 ) -> DispatchResult<Forwarded> {
-    let real_user = (ctx.user_id != uuid::Uuid::nil()).then_some(ctx.user_id);
+    let real_user = dispatching_user(ctx);
     let policy = match real_user {
         Some(uid) => {
             crate::dispatch_policy::enforce(state.dispatch_pool(), uid, &mut req)
@@ -1730,7 +1757,7 @@ pub async fn execute_dispatch(
     let mut v = validate_dispatch(state, ctx, &req, granted).await?;
     let additions = cctui_server_kernel::accounts_types::dispatch_additions(&req.payload)
         .map_err(|e| bad_request(e.to_string()))?;
-    if let Some(joined) = deduplicated_early(state, &req, &v).await {
+    if let Some(joined) = deduplicated_early(state, &req, &v, real_user).await {
         return Ok(joined);
     }
 
@@ -1749,14 +1776,14 @@ pub async fn execute_dispatch(
     }
 
     attach_hook_policy(state, &req, &v.session_id, &mut v.forwarded_payload).await?;
-    state
+    let callback = state
         .register_completion_webhook(ctx, &req, &v.session_id)
         .instrument(step("register_completion_webhook"))
         .await;
     persist_spawn_capability(state, &v.session_id, &mut v.forwarded_payload, policy.is_some())
         .await?;
     state
-        .remember_dispatch_context(real_user, &req, &v.session_id)
+        .remember_dispatch_context(ctx, &req, &v.session_id)
         .instrument(step("remember_dispatch_context"))
         .await;
     let record = crate::store::dispatch_records::NewRecord::from_request(
@@ -1767,10 +1794,17 @@ pub async fn execute_dispatch(
         payload_adapter(&req.payload),
     );
     let bound = real_user.zip(policy.as_ref().map(|p| &p.rules));
-    forward_within_policy(state.dispatch_pool(), bound, &v.session_id, || {
+    let out = forward_within_policy(state.dispatch_pool(), bound, &v.session_id, || {
         forward_recorded(state, &req, &v, &record)
     })
-    .await
+    .await;
+    if let Some(written_at) = callback
+        && out.is_err()
+        && !outcome_unknown(&out)
+    {
+        crate::webhook::forget_unplaced(state.dispatch_pool(), &v.session_id, written_at).await;
+    }
+    out
 }
 
 /// A dispatch step implemented outside this module, exported under `name`.
@@ -1807,11 +1841,7 @@ fn cap_refused(
 ///
 /// The reservation is a short per-user locked transaction, so no connection
 /// is held across the forward. Without a policy, `forward` runs as is.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "forward_within_policy")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn forward_within_policy<F, Fut>(
     pool: &sqlx::PgPool,
     bound: Option<(uuid::Uuid, &cctui_proto::api::admin::DispatchPolicyRules)>,
@@ -1863,9 +1893,13 @@ where
     out
 }
 
+fn names_callback(req: &DispatchRequest) -> bool {
+    [&req.notify_url, &req.reply_url].into_iter().flatten().any(|url| !url.trim().is_empty())
+}
+
 /// A replay that coalesced onto another session's run leaves no record: its
 /// own session never registers.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "forward_recorded"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn forward_recorded(
     state: &impl DispatchContext,
     req: &DispatchRequest,
@@ -1877,7 +1911,15 @@ async fn forward_recorded(
     if let Err(e) = records::insert(state.dispatch_pool(), record).await {
         tracing::warn!(session = %sid, error = %e, "dispatch record not stored");
     }
+    let pool = state.dispatch_pool();
+    let spent = names_callback(req) && crate::webhook::is_spent(pool, sid).await;
     let out = forward_dispatch(state, req, v).await;
+    if spent
+        && let Some(owner) = record.user_id
+        && out.as_ref().is_ok_and(|(_, r)| counts_as_use(&r.status))
+    {
+        crate::webhook::rearm(pool, sid, owner).await;
+    }
     let settled = match &out {
         Ok((_, r)) if !counts_as_use(&r.status) && v.dedup_key.as_deref() != Some(sid) => {
             records::delete(state.dispatch_pool(), sid).await
@@ -1914,7 +1956,7 @@ async fn forward_recorded(
     if let Err(e) = settled {
         tracing::warn!(session = %sid, error = %e, "dispatch record outcome not stored");
     }
-    out
+    Ok(naming_the_joined_session(state, v, record.user_id, out?).await)
 }
 
 #[must_use]
@@ -2003,6 +2045,32 @@ mod alias_tests {
         assert_eq!(hinted, vec!["openai"]);
         let bare: Vec<&str> = alias_rows(&rows, None).iter().map(|r| r.family().label()).collect();
         assert_eq!(bare, vec!["anthropic", "openai", "fireworks"]);
+    }
+}
+
+#[cfg(test)]
+mod dedup_key_tests {
+    use uuid::Uuid;
+
+    use super::{resolve_dispatch_session_id, users_dedup_key};
+
+    fn key_of(user: Uuid, logical: &str) -> String {
+        let (session_id, _, key) = resolve_dispatch_session_id(Some(logical));
+        users_dedup_key(user, &session_id, key.unwrap())
+    }
+
+    #[test]
+    fn a_readable_id_is_shared_by_one_users_dispatches_only() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        assert_eq!(key_of(a, "review-PR-12"), key_of(a, "review-PR-12"));
+        assert_ne!(key_of(a, "review-PR-12"), key_of(b, "review-PR-12"));
+        assert_ne!(key_of(a, "review-PR-12"), key_of(a, "review-PR-13"));
+    }
+
+    #[test]
+    fn a_uuid_stays_the_key_of_its_own_session() {
+        let session = Uuid::from_u128(3).to_string();
+        assert_eq!(key_of(Uuid::from_u128(1), &session), session);
     }
 }
 

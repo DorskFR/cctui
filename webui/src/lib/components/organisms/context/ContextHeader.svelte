@@ -10,7 +10,9 @@
 		q = $bindable(),
 		filter = $bindable(),
 		view = $bindable(),
+		owner = $bindable(null),
 		searchEl = $bindable(null),
+		owners = [],
 		counts,
 		checked,
 		narrow,
@@ -24,7 +26,11 @@
 		q: string;
 		filter: Filter;
 		view: 'list' | 'matrix';
+		/** The user whose entries are shown; null is everyone. */
+		owner?: string | null;
 		searchEl?: HTMLInputElement | null;
+		/** Users with entries here; one alone needs no filter. */
+		owners?: { id: string; name: string }[];
 		counts: Record<Filter, number>;
 		checked: number;
 		/** A phone-sized screen: no matrix, no keyboard hint, filters scroll sideways. */
@@ -82,6 +88,16 @@
 		{#if !narrow}<Kbd keys="/" size="sm" />{/if}
 	</div>
 	<Segments scroll={narrow} options={filters} label={m.context_page_filter_label()} bind:value={() => filter, (v) => (filter = v as Filter)} />
+	{#if owners.length > 1}
+		<Select
+			size="sm"
+			width="auto"
+			options={[{ value: '', label: m.context_page_owner_all() }, ...owners.map((o) => ({ value: o.id, label: o.name }))]}
+			aria-label={m.context_page_owner_filter()}
+			data-owner-filter
+			bind:value={() => owner ?? '', (v) => (owner = v || null)}
+		/>
+	{/if}
 	{#if checked}
 		<div class="bulk" data-bulk>
 			<Text size="sm" tone="muted">{m.context_page_selected({ count: checked })}</Text>

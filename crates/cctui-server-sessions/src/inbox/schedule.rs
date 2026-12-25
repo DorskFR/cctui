@@ -3,11 +3,14 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::Source;
+use super::claim::busy_or_asking_sql;
 use super::preset::{REGISTER_WAIT_SECS, lane as preset_lane};
 use super::store::{self, Inserted, NewEvent};
 use crate::context::SessionsContext;
+use crate::keepalive::at_rest_sql;
 use crate::presets::tz;
 use crate::routes::inbox::DEFAULT_TOPIC;
+use cctui_server_kernel::notify_types::{self as notify, NewNotification};
 
 const BATCH: i64 = 50;
 pub const SKIPPED: &str = "skipped: the previous run is still working";
@@ -33,15 +36,23 @@ struct Due {
     next_fire_at: DateTime<Utc>,
 }
 
+/// An event due this long without being taken is stuck, not a run: past it the
+/// schedule fires again. One waiting out a retry or a claim lease still counts.
+const STUCK_EVENT_SECS: i64 = 3600;
+
 /// A run is live while its event waits, its spawn has yet to register, or its
-/// session is mid-turn.
-const LIVE_SQL: &str = "\
-    SELECT EXISTS ( \
+/// session is mid-turn, at an open prompt or out of budget.
+///
+/// One whose last reply merely ended with a question is done.
+const LIVE_SQL: &str = concat!(
+    "SELECT EXISTS ( \
         SELECT 1 FROM inbox_lanes l \
         LEFT JOIN machine_launches ml ON ml.command_id = l.spawn_command_id \
         WHERE l.id = $1 AND ( \
             EXISTS (SELECT 1 FROM inbox_events e \
-                    WHERE e.lane_id = l.id AND e.status IN ('pending', 'claimed')) \
+                    WHERE e.lane_id = l.id AND e.status IN ('pending', 'claimed') \
+                      AND (e.next_attempt_at > now() \
+                           OR e.created_at > now() - $3::bigint * interval '1 second')) \
             OR (ml.command_id IS NOT NULL \
                 AND ml.state NOT IN ('refused', 'delivery_failed') \
                 AND ml.created_at > now() - $2::bigint * interval '1 second' \
@@ -55,11 +66,20 @@ const LIVE_SQL: &str = "\
                                 WHERE e.lane_id = l.id AND e.status = 'delivered' \
                                 ORDER BY e.seq DESC LIMIT 1)) \
                   AND s.status NOT IN ('ended', 'archived', 'failed', 'inactive') \
-                  AND (COALESCE(s.tempo, '') IN ('blocked', 'active') \
-                       OR COALESCE(s.agent_state, '') IN ('working', 'running')))))";
+                  AND ",
+    busy_or_asking_sql!(),
+    " AND (s.soft_limit_reason IS NOT NULL OR NOT ",
+    at_rest_sql!(),
+    "))))"
+);
 
 pub async fn run_is_live(pool: &PgPool, lane_id: Uuid) -> sqlx::Result<bool> {
-    sqlx::query_scalar(LIVE_SQL).bind(lane_id).bind(REGISTER_WAIT_SECS).fetch_one(pool).await
+    sqlx::query_scalar(LIVE_SQL)
+        .bind(lane_id)
+        .bind(REGISTER_WAIT_SECS)
+        .bind(STUCK_EVENT_SECS)
+        .fetch_one(pool)
+        .await
 }
 
 async fn record_skip(
@@ -126,6 +146,51 @@ async fn fire(pool: &PgPool, due: &Due, now: DateTime<Utc>) -> sqlx::Result<Opti
     Ok(written.then_some(lane_id))
 }
 
+#[derive(sqlx::FromRow)]
+struct Parked {
+    id: Uuid,
+    user_id: Uuid,
+    name: String,
+    timezone: String,
+}
+
+impl Parked {
+    fn notice(&self) -> NewNotification {
+        let title = format!("Schedule stopped: {}", self.name);
+        let mut n = NewNotification::new(self.user_id, notify::kind::INBOX_STUCK, title);
+        n.severity = "high";
+        n.collapse_key = Some(format!("schedule_zone:{}", self.id));
+        n.body = Some(format!(
+            "The database no longer knows its time zone {}, so it has no next run and the one \
+             due now did not start. Save it with another time zone to start it again.",
+            self.timezone
+        ));
+        n
+    }
+}
+
+/// Takes due schedules whose time zone the database no longer knows, as after
+/// an update of its zone data, out of the sweep. [`backfill`] schedules them
+/// again once their zone is known.
+#[tracing::instrument(target = "otel", skip_all)]
+async fn park_unknown_zones(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    only: Option<Uuid>,
+) -> sqlx::Result<Vec<Parked>> {
+    sqlx::query_as(
+        "UPDATE presets SET next_fire_at = NULL \
+         WHERE cron IS NOT NULL AND enabled AND next_fire_at <= $1 \
+           AND ($2::uuid IS NULL OR id = $2) AND timezone <> 'UTC' \
+           AND timezone NOT IN (SELECT name FROM pg_timezone_names) \
+         RETURNING id, user_id, name, timezone",
+    )
+    .bind(now)
+    .bind(only)
+    .fetch_all(pool)
+    .await
+}
+
 /// A missed window fires once, then the schedule resumes from `now`. Returns
 /// the lanes that got a new event.
 pub async fn fire_due(pool: &PgPool, now: DateTime<Utc>) -> sqlx::Result<Vec<Uuid>> {
@@ -133,6 +198,7 @@ pub async fn fire_due(pool: &PgPool, now: DateTime<Utc>) -> sqlx::Result<Vec<Uui
 }
 
 /// `only` narrows the sweep to one preset.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fire_due_of(
     pool: &PgPool,
     now: DateTime<Utc>,
@@ -151,8 +217,13 @@ async fn fire_due_of(
     .await?;
     let mut lanes = Vec::new();
     for row in &due {
-        if let Some(lane) = fire(pool, row, now).await? {
-            lanes.push(lane);
+        match fire(pool, row, now).await {
+            Ok(lane) => lanes.extend(lane),
+            // One schedule the database refuses does not hold up the others.
+            Err(e @ sqlx::Error::Database(_)) => {
+                tracing::warn!(preset = %row.id, "schedule not fired: {e}");
+            }
+            Err(e) => return Err(e),
         }
     }
     Ok(lanes)
@@ -162,11 +233,14 @@ pub async fn backfill(pool: &PgPool, now: DateTime<Utc>) -> sqlx::Result<u64> {
     backfill_of(pool, now, None).await
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn backfill_of(pool: &PgPool, now: DateTime<Utc>, only: Option<Uuid>) -> sqlx::Result<u64> {
     let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT id, cron, timezone FROM presets \
          WHERE cron IS NOT NULL AND enabled AND next_fire_at IS NULL \
-           AND ($2::uuid IS NULL OR id = $2) LIMIT $1",
+           AND ($2::uuid IS NULL OR id = $2) \
+           AND (timezone = 'UTC' OR timezone IN (SELECT name FROM pg_timezone_names)) \
+         LIMIT $1",
     )
     .bind(BATCH)
     .bind(only)
@@ -192,6 +266,7 @@ async fn backfill_of(pool: &PgPool, now: DateTime<Utc>, only: Option<Uuid>) -> s
 
 /// A manual run ignores the pause and the overlap policy. `None` when the
 /// caller sees no such preset.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn run_now(
     pool: &PgPool,
     owner: Option<Uuid>,
@@ -222,10 +297,19 @@ pub async fn run_now(
     Ok(Some((lane_id, store::insert_event(pool, &event).await?)))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep<S: SessionsContext>(state: &S) {
     let now = Utc::now();
     if let Err(e) = backfill(state.pool(), now).await {
         tracing::warn!("preset schedule backfill failed: {e}");
+    }
+    match park_unknown_zones(state.pool(), now, None).await {
+        Ok(parked) => {
+            for schedule in &parked {
+                super::guards::alert(state, schedule.notice());
+            }
+        }
+        Err(e) => tracing::warn!("preset schedule zone check failed: {e}"),
     }
     match fire_due(state.pool(), now).await {
         Ok(lanes) => {
@@ -245,8 +329,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        DEFAULT_TOPIC, SKIPPED, backfill_of, fire_due_of, preset_lane, run_now, scheduled_body,
-        source_id,
+        DEFAULT_TOPIC, SKIPPED, STUCK_EVENT_SECS, backfill_of, fire_due_of, park_unknown_zones,
+        preset_lane, run_is_live, run_now, scheduled_body, source_id,
     };
     use crate::presets::store_tests::seed_owner;
     use crate::presets::{store, validate};
@@ -486,7 +570,32 @@ mod tests {
         let mid_turn = tick(&pool, preset.id, 15).await;
         assert_eq!(mid_turn, ["delivered", "cancelled", "cancelled"], "its session is working");
 
-        sqlx::query("UPDATE sessions SET agent_state = 'idle' WHERE id = $1")
+        sqlx::query("UPDATE sessions SET tempo = 'blocked', agent_state = 'blocked' WHERE id = $1")
+            .bind(&session)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO stream_events (session_id, event_type, payload) \
+             VALUES ($1, 'message', '{\"role\": \"assistant\", \"text\": \"Shall I go on?\"}')",
+        )
+        .bind(&session)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let lane = preset_lane(&pool, owner.user, preset.id, DEFAULT_TOPIC).await.unwrap();
+        assert!(!run_is_live(&pool, lane).await.unwrap(), "it only asks the user something");
+        sqlx::query(
+            "INSERT INTO open_prompts (session_id, kind, request_id, event) \
+             VALUES ($1, 'question', '', '{}'::jsonb)",
+        )
+        .bind(&session)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(run_is_live(&pool, lane).await.unwrap(), "it waits at an open prompt");
+
+        sqlx::query("UPDATE sessions SET tempo = 'idle', agent_state = 'idle' WHERE id = $1")
             .bind(&session)
             .execute(&pool)
             .await
@@ -498,6 +607,106 @@ mod tests {
         let allow = store::create(&pool, owner.user, &validate(&allow).unwrap()).await.unwrap();
         tick(&pool, allow.id, 5).await;
         assert_eq!(tick(&pool, allow.id, 10).await, ["pending", "pending"], "allow queues");
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_run_does_not_wait_for_an_answer_to_the_last_one() {
+        use crate::inbox::Source;
+        use crate::inbox::claim::{LaneFilter, claim_batch, claim_lanes};
+        use crate::inbox::store::{NewEvent, insert_event};
+
+        let Some(pool) = pool("a_scheduled_run_does_not_wait_for_an_answer").await else { return };
+        let owner = seed_owner(&pool, "cronasks").await;
+        let req = request(owner.machine, Some("0 9 * * *"));
+        let preset = store::create(&pool, owner.user, &validate(&req).unwrap()).await.unwrap();
+        let session = format!("asks-{}", preset.id);
+        sqlx::query(
+            "INSERT INTO sessions (id, machine_id, machine_uuid, user_id, working_dir, status, \
+             adapter_id, tempo, agent_state) VALUES ($1, $2, $2, $3, '/w', 'active', \
+             'claude-code', 'blocked', 'blocked')",
+        )
+        .bind(&session)
+        .bind(owner.machine)
+        .bind(owner.user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO stream_events (session_id, event_type, payload) \
+             VALUES ($1, 'message', '{\"role\": \"assistant\", \"text\": \"Shall I go on?\"}')",
+        )
+        .bind(&session)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (lane, _) = run_now(&pool, None, preset.id).await.unwrap().unwrap();
+        sqlx::query("UPDATE inbox_lanes SET session_id = $2 WHERE id = $1")
+            .bind(lane)
+            .bind(&session)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let hook = NewEvent {
+            lane_id: lane,
+            user_id: owner.user,
+            source: Source::Webhook,
+            source_id: Some("delivery-1"),
+            body: "ticket moved",
+            payload: None,
+            not_before: None,
+            expires_at: None,
+        };
+        insert_event(&pool, &hook).await.unwrap();
+
+        let only = LaneFilter { lane: Some(lane), machine: None };
+        let fresh = claim_lanes(&pool, 1, only).await.unwrap();
+        assert!(fresh.is_empty(), "it would answer in the session that asks");
+        sqlx::query(
+            "UPDATE sessions SET last_heartbeat = now() - interval '8 hours' WHERE id = $1",
+        )
+        .bind(&session)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(claim_lanes(&pool, 1, only).await.unwrap().len(), 1);
+        let run = claim_batch(&pool, lane).await.unwrap();
+        let sources: Vec<&str> = run.iter().map(|e| e.source.as_str()).collect();
+        assert_eq!(sources, ["schedule"], "the webhook waits for the answer");
+    }
+
+    async fn age_pending(pool: &PgPool, preset: Uuid, retry_in: &str) {
+        sqlx::query(
+            "UPDATE inbox_events e SET created_at = now() - $2::bigint * interval '1 second', \
+                    next_attempt_at = now() + $3::interval \
+             FROM inbox_lanes l WHERE l.id = e.lane_id AND l.preset_id = $1 \
+               AND e.status = 'pending'",
+        )
+        .bind(preset)
+        .bind(STUCK_EVENT_SECS + 60)
+        .bind(retry_in)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stuck_pending_event_stops_holding_a_skip_schedule() {
+        let Some(pool) = pool("a_stuck_pending_event_stops_holding").await else { return };
+        let owner = seed_owner(&pool, "cronstuck").await;
+        let req = LaunchPresetRequest {
+            overlap: Some(Overlap::Skip),
+            ..request(owner.machine, Some("*/5 * * * *"))
+        };
+        let preset = store::create(&pool, owner.user, &validate(&req).unwrap()).await.unwrap();
+        assert_eq!(tick(&pool, preset.id, 5).await, ["pending"]);
+
+        age_pending(&pool, preset.id, "10 minutes").await;
+        let retrying = tick(&pool, preset.id, 10).await;
+        assert_eq!(retrying, ["pending", "cancelled"], "an old event waiting out a retry is live");
+
+        age_pending(&pool, preset.id, "-1 minute").await;
+        let stuck = tick(&pool, preset.id, 15).await;
+        assert_eq!(stuck, ["pending", "cancelled", "pending"], "a stuck event is not a run");
     }
 
     #[tokio::test]
@@ -524,6 +733,45 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(sources, ["schedule", "schedule"]);
+    }
+
+    #[tokio::test]
+    async fn a_schedule_whose_timezone_is_gone_is_parked_and_fails_no_sweep() {
+        let Some(pool) = pool("a_schedule_whose_timezone_is_gone").await else { return };
+        let owner = seed_owner(&pool, "crongone").await;
+        let req = LaunchPresetRequest {
+            timezone: Some("Asia/Tokyo".into()),
+            ..request(owner.machine, Some("0 7 * * *"))
+        };
+        let preset = store::create(&pool, owner.user, &validate(&req).unwrap()).await.unwrap();
+        let (now, only) = (Utc::now(), Some(preset.id));
+        let due = Utc.with_ymd_and_hms(2020, 1, 6, 9, 5, 0).unwrap();
+        set_tick(&pool, preset.id, due).await;
+        assert!(park_unknown_zones(&pool, now, only).await.unwrap().is_empty(), "a known zone");
+
+        set_zone(&pool, preset.id, "Mars/Olympus").await;
+        assert!(fire_due_of(&pool, now, only).await.unwrap().is_empty(), "the sweep goes on");
+
+        let parked = park_unknown_zones(&pool, now, only).await.unwrap();
+        assert_eq!(parked.len(), 1);
+        let notice = parked[0].notice();
+        assert_eq!(notice.user_id, owner.user);
+        assert!(notice.body.is_some_and(|body| body.contains("Mars/Olympus")));
+        assert_eq!(next_fire_at(&pool, preset.id).await, None);
+        assert!(park_unknown_zones(&pool, now, only).await.unwrap().is_empty(), "told once");
+        assert_eq!(backfill_of(&pool, now, only).await.unwrap(), 0);
+
+        set_zone(&pool, preset.id, "Asia/Tokyo").await;
+        assert_eq!(backfill_of(&pool, now, only).await.unwrap(), 1, "it resumes with its zone");
+    }
+
+    async fn set_zone(pool: &PgPool, id: Uuid, zone: &str) {
+        sqlx::query("UPDATE presets SET timezone = $2 WHERE id = $1")
+            .bind(id)
+            .bind(zone)
+            .execute(pool)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

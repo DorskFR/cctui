@@ -21,9 +21,10 @@ pub use cctui_proto::api::context::{
     AttachContextRequest, AttachContextResponse, AttachedContextRef, BulkContextOutcome,
     BulkContextResponse, BulkContextUpdate, ContextItem, ContextItemSpec, ContextMatch,
     ContextMatchLists, ContextMatchSet, ContextReach, ContextSource, ResolvedContextResponse,
-    SessionContextResponse, SettlePendingRequest, UpdateContextItemRequest,
+    SavedContextItem, SessionContextResponse, SettlePendingRequest, UpdateContextItemRequest,
 };
 
+pub mod cap;
 pub mod groups;
 pub mod ownership;
 pub mod reach;
@@ -43,12 +44,12 @@ pub const SCOPES: &[&str] = &["user", "machine", "path", "label"];
 const MAX_BODY: usize = 64 * 1024;
 /// A rule rides inline into every matching launch, so it must stay short.
 pub const MAX_RULE_BODY: usize = 4 * 1024;
-/// Rule bytes one launch carries; the tail past it is dropped.
+/// Rule bytes one launch carries; [`cap`] names what does not fit.
 pub const MAX_RULES_PER_LAUNCH: usize = 16 * 1024;
 const MAX_ITEMS_PER_SPAWN: usize = 32;
 
 const COLS: &str = "id, user_id, kind, name, title, body, scope, scope_ref, filters, tags, \
-                    enabled, version, pending, created_by_session, updated_by_session, \
+                    enabled, must_deliver, version, pending, created_by_session, updated_by_session, \
                     created_at, updated_at, \
                     (SELECT coalesce(array_agg(DISTINCT gm::text), '{}') \
                        FROM machine_groups g CROSS JOIN LATERAL unnest(g.machine_ids) AS gm \
@@ -68,6 +69,7 @@ struct Row {
     filters: Jsonb<ContextMatch>,
     tags: Vec<String>,
     enabled: bool,
+    must_deliver: bool,
     version: i32,
     pending: Option<Jsonb<ContextItemSpec>>,
     created_by_session: Option<String>,
@@ -91,6 +93,7 @@ impl From<Row> for ContextItem {
             match_: ContextMatch { group_machines: r.group_machines, ..r.filters.0 },
             tags: r.tags,
             enabled: r.enabled,
+            must_deliver: r.must_deliver,
             version: r.version,
             pending: r.pending.map(|p| p.0),
             created_by_session: r.created_by_session,
@@ -103,12 +106,7 @@ impl From<Row> for ContextItem {
 
 #[must_use]
 pub fn db_err(e: sqlx::Error) -> AppError {
-    if let sqlx::Error::Database(dbe) = &e
-        && dbe.code().as_deref() == Some("23505")
-    {
-        return AppError::new(StatusCode::CONFLICT, "an item of that kind and name already exists");
-    }
-    AppError::from(e)
+    AppError::or_conflict(e, "an item of that kind and name already exists")
 }
 
 /// A slug safe as both a wire reference and a staged filename.
@@ -119,8 +117,7 @@ pub fn clean_name(raw: &str) -> Result<String, AppError> {
         && name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     if !ok {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
+        return Err(AppError::bad_request(
             "name must be 1-64 chars of a-z, 0-9 and dashes, starting alphanumeric",
         ));
     }
@@ -137,7 +134,7 @@ fn clean_list(raw: Vec<String>) -> Vec<String> {
 
 fn clean_path(raw: &str) -> Result<String, AppError> {
     if !raw.starts_with('/') {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "a path filter must be absolute"));
+        return Err(AppError::bad_request("a path filter must be absolute"));
     }
     let trimmed = raw.trim_end_matches('/');
     Ok(if trimmed.is_empty() { "/".to_owned() } else { trimmed.to_owned() })
@@ -188,14 +185,14 @@ pub fn match_of(scope: &str, scope_ref: Option<&str>) -> ContextMatch {
 /// Validate and normalize a spec. A non-empty `match` wins over
 /// `scope`/`scope_ref`; either way both are returned in step.
 pub fn clean_spec(spec: ContextItemSpec) -> Result<ContextItemSpec, AppError> {
-    let bad = |m: &'static str| AppError::new(StatusCode::BAD_REQUEST, m);
+    let bad = |m: &'static str| AppError::bad_request(m);
     let kind = spec.kind.trim().to_owned();
     if !KINDS.contains(&kind.as_str()) {
         return Err(bad("kind must be memory, prompt or rule"));
     }
     let title = spec.title.trim().to_owned();
-    if title.is_empty() || title.chars().count() > 120 {
-        return Err(bad("title is required (max 120)"));
+    if title.chars().count() > 120 {
+        return Err(bad("title is too long (max 120)"));
     }
     if kind == "rule" && spec.body.len() > MAX_RULE_BODY {
         return Err(bad("a rule body is too long (max 4KiB)"));
@@ -243,6 +240,7 @@ pub fn clean_spec(spec: ContextItemSpec) -> Result<ContextItemSpec, AppError> {
         match_,
         tags,
         enabled: spec.enabled,
+        must_deliver: spec.must_deliver,
     })
 }
 
@@ -259,8 +257,30 @@ pub fn spec_of(item: &ContextItem) -> ContextItemSpec {
         match_: ContextMatch { group_machines: Vec::new(), ..item.match_.clone() },
         tags: item.tags.clone(),
         enabled: item.enabled,
+        must_deliver: Some(item.must_deliver),
     }
 }
+
+/// The title an item is shown and delivered under: a blank title stands for
+/// its slug, so a later rename of the slug carries through.
+#[must_use]
+pub fn shown_title(item: &ContextItem) -> &str {
+    let title = item.title.trim();
+    if title.is_empty() { &item.name } else { title }
+}
+
+/// `item` with [`shown_title`] written in, for whatever leaves the server
+/// for a session or a daemon.
+#[must_use]
+pub fn titled(mut item: ContextItem) -> ContextItem {
+    if item.title.trim().is_empty() {
+        item.title.clone_from(&item.name);
+    }
+    item
+}
+
+/// SQL ordering by [`shown_title`].
+const BY_TITLE: &str = "lower(coalesce(nullif(btrim(title), ''), name)), name";
 
 /// What a launch is resolved against.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -357,37 +377,10 @@ pub fn matching_memories(items: &[ContextItem], scope: &SpawnScope) -> Vec<Conte
     chosen
 }
 
-/// Every enabled rule whose filter matches, in title order, capped at
-/// [`MAX_RULES_PER_LAUNCH`] body bytes.
+/// The rules of [`cap::fit`] that are delivered.
 #[must_use]
 pub fn resolve_rules(items: &[ContextItem], scope: &SpawnScope) -> Vec<ContextItem> {
-    let mut rules: Vec<ContextItem> =
-        items.iter().filter(|i| i.kind == "rule" && scope_matches(i, scope)).cloned().collect();
-    rules.sort_by(|a, b| {
-        (a.title.to_lowercase(), &a.name, a.id).cmp(&(b.title.to_lowercase(), &b.name, b.id))
-    });
-    cap_rules(rules)
-}
-
-/// Keep rules in order until the next one would cross the launch cap, then
-/// drop it and everything after it, so the cut is the same on every launch.
-fn cap_rules(rules: Vec<ContextItem>) -> Vec<ContextItem> {
-    let mut used = 0;
-    let Some(cut) = rules.iter().position(|r| {
-        used += r.body.len();
-        used > MAX_RULES_PER_LAUNCH
-    }) else {
-        return rules;
-    };
-    let mut rules = rules;
-    let dropped: Vec<String> = rules.split_off(cut).into_iter().map(|r| r.name).collect();
-    tracing::warn!(
-        kept = rules.len(),
-        ?dropped,
-        cap = MAX_RULES_PER_LAUNCH,
-        "context rules exceed the per-launch cap; dropped the tail"
-    );
-    rules
+    cap::fit(items, scope).kept
 }
 
 /// Memories first in title order, then the prompt template. The picker, the
@@ -395,16 +388,17 @@ fn cap_rules(rules: Vec<ContextItem>) -> Vec<ContextItem> {
 /// than inherited from whatever order the rows were read in.
 fn sort_for_delivery(items: &mut [ContextItem]) {
     items.sort_by(|a, b| {
-        (a.kind != "memory", a.title.to_lowercase(), a.id).cmp(&(
+        (a.kind != "memory", shown_title(a).to_lowercase(), a.id).cmp(&(
             b.kind != "memory",
-            b.title.to_lowercase(),
+            shown_title(b).to_lowercase(),
             b.id,
         ))
     });
 }
 
-/// The matching rules, then the explicit picks (by name; memories and
-/// prompts).
+/// The matching rules, then the explicit picks (memories and prompts, by id or
+/// by name). A name a memory and a prompt share means the one an earlier pick
+/// chose by id, else the memory.
 ///
 /// Enabling a rule is the consent; a memory attaches only when picked,
 /// whatever its filter matches. Picks are capped and come from `items` alone;
@@ -417,8 +411,13 @@ pub fn resolve_for_spawn(
     scope: &SpawnScope,
 ) -> Vec<ContextItem> {
     let mut chosen: Vec<ContextItem> = Vec::new();
-    for name in picks {
-        if let Some(item) = items.iter().find(|i| &i.name == name && i.kind != "rule")
+    for pick in picks {
+        let mut pickable = items.iter().filter(|i| i.kind != "rule");
+        let item = pickable.clone().find(|i| i.id.to_string() == *pick).or_else(|| {
+            let known = chosen.iter().any(|c| c.name == *pick);
+            pickable.find(|i| !known && i.name == *pick)
+        });
+        if let Some(item) = item
             && !chosen.iter().any(|c| c.id == item.id)
         {
             chosen.push(item.clone());
@@ -428,7 +427,7 @@ pub fn resolve_for_spawn(
     chosen.truncate(MAX_ITEMS_PER_SPAWN);
     let mut out = resolve_rules(&with_shared(items, shared), scope);
     out.extend(chosen);
-    out
+    out.into_iter().map(titled).collect()
 }
 
 fn with_shared(items: &[ContextItem], shared: &[ContextItem]) -> Vec<ContextItem> {
@@ -449,7 +448,7 @@ pub fn attached_ref(item: &ContextItem) -> AttachedContextRef {
         id: item.id.to_string(),
         kind: item.kind.clone(),
         name: item.name.clone(),
-        title: item.title.clone(),
+        title: shown_title(item).to_owned(),
         version: item.version,
         source: None,
     }
@@ -462,14 +461,15 @@ pub fn render_memories(items: &[ContextItem]) -> String {
     use std::fmt::Write as _;
     let mut out = String::from("# Session context\n");
     for note in items {
-        let _ = write!(out, "\n## {}\n\n{}\n", note.title.trim(), note.body.trim());
+        let _ = write!(out, "\n## {}\n\n{}\n", shown_title(note), note.body.trim());
     }
     out
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn list_for_user(pool: &PgPool, user_id: Uuid) -> Result<Vec<ContextItem>, sqlx::Error> {
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLS} FROM context_items WHERE user_id = $1 ORDER BY kind, lower(title), name"
+        "SELECT {COLS} FROM context_items WHERE user_id = $1 ORDER BY kind, {BY_TITLE}"
     )))
     .bind(user_id)
     .fetch_all(pool)
@@ -479,6 +479,7 @@ pub async fn list_for_user(pool: &PgPool, user_id: Uuid) -> Result<Vec<ContextIt
 
 /// Other users' rules set to reach every user's machines, from owners who are
 /// still admins.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn list_shared_rules(
     pool: &PgPool,
     user_id: Uuid,
@@ -489,7 +490,7 @@ pub async fn list_shared_rules(
             AND filters->>'reach' = 'all_users' \
             AND EXISTS (SELECT 1 FROM user_acls a \
                          WHERE a.user_id = context_items.user_id AND a.scope = 'admin') \
-          ORDER BY lower(title), name"
+          ORDER BY {BY_TITLE}"
     )))
     .bind(user_id)
     .fetch_all(pool)
@@ -498,6 +499,7 @@ pub async fn list_shared_rules(
 }
 
 /// The owner of a machine, by its id.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn machine_owner(pool: &PgPool, machine_id: &str) -> Option<Uuid> {
     let id = Uuid::parse_str(machine_id).ok()?;
     let owner = sqlx::query_scalar("SELECT user_id FROM machines WHERE id = $1")
@@ -515,6 +517,7 @@ pub async fn machine_owner(pool: &PgPool, machine_id: &str) -> Option<Uuid> {
 
 /// Fill what a scope recorded before reach existed: the machine's owner, and
 /// the dispatch a dispatched session ran as.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn complete_scope(pool: &PgPool, mut scope: StoredScope) -> StoredScope {
     if scope.dispatched && scope.coords.dispatch.is_none() {
         scope.coords.dispatch =
@@ -528,21 +531,24 @@ pub async fn complete_scope(pool: &PgPool, mut scope: StoredScope) -> StoredScop
     scope
 }
 
-/// The rules a launch at `scope` carries.
-async fn launch_rules(pool: &PgPool, scope: &StoredScope) -> Result<Vec<ContextItem>, sqlx::Error> {
+/// The rules a launch at `scope` carries, and the ones that do not fit.
+#[tracing::instrument(target = "otel", skip_all)]
+async fn launch_rules(pool: &PgPool, scope: &StoredScope) -> Result<cap::Fit, sqlx::Error> {
     let (own, shared) = tokio::try_join!(
         list_for_user(pool, scope.user_id),
         list_shared_rules(pool, scope.user_id)
     )?;
-    Ok(resolve_rules(&with_shared(&own, &shared), &scope.coords))
+    let fit = cap::fit(own.iter().chain(&shared), &scope.coords);
+    Ok(cap::Fit { kept: fit.kept.into_iter().map(titled).collect(), ..fit })
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn get_many(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<ContextItem>, sqlx::Error> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLS} FROM context_items WHERE id = ANY($1) ORDER BY kind, lower(title), name"
+        "SELECT {COLS} FROM context_items WHERE id = ANY($1) ORDER BY kind, {BY_TITLE}"
     )))
     .bind(ids)
     .fetch_all(pool)
@@ -550,6 +556,7 @@ pub async fn get_many(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<ContextItem>, s
     Ok(rows.into_iter().map(ContextItem::from).collect())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn get_one(
     pool: &PgPool,
     user_id: Uuid,
@@ -565,6 +572,31 @@ pub async fn get_one(
     Ok(row.map(ContextItem::from))
 }
 
+/// Every user's items, for an admin.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn list_every_owner(pool: &PgPool) -> Result<Vec<ContextItem>, sqlx::Error> {
+    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLS} FROM context_items ORDER BY kind, {BY_TITLE}, user_id"
+    )))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(ContextItem::from).collect())
+}
+
+/// The item `id` when the caller may edit it: their own, or any for an admin.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+pub async fn editable(pool: &PgPool, ctx: &AuthContext, id: Uuid) -> Result<ContextItem, AppError> {
+    let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLS} FROM context_items WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2)"
+    )))
+    .bind(id)
+    .bind(ctx.owner_filter())
+    .fetch_optional(pool)
+    .await?;
+    row.map(ContextItem::from).ok_or_else(|| AppError::not_found("context item not found"))
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn count_for_user(pool: &PgPool, user_id: Uuid) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar("SELECT count(*) FROM context_items WHERE user_id = $1")
         .bind(user_id)
@@ -574,6 +606,7 @@ pub async fn count_for_user(pool: &PgPool, user_id: Uuid) -> Result<i64, sqlx::E
 
 /// `pending` is an agent's proposal awaiting approval; `by_session` records
 /// the agent session that wrote the row.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn insert(
     pool: &PgPool,
     user_id: Uuid,
@@ -584,8 +617,9 @@ pub async fn insert(
     let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO context_items \
             (user_id, kind, name, title, body, scope, scope_ref, filters, tags, enabled, \
-             pending, created_by_session, updated_by_session) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12) RETURNING {COLS}"
+             pending, created_by_session, updated_by_session, must_deliver) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, \
+                 COALESCE($13, false)) RETURNING {COLS}"
     )))
     .bind(user_id)
     .bind(&spec.kind)
@@ -599,6 +633,7 @@ pub async fn insert(
     .bind(spec.enabled)
     .bind(pending.cloned().map(Jsonb))
     .bind(by_session)
+    .bind(spec.must_deliver)
     .fetch_one(pool)
     .await?;
     let item: ContextItem = row.into();
@@ -618,14 +653,28 @@ pub async fn update(
     spec: &ContextItemSpec,
     by_session: Option<&str>,
 ) -> Result<Option<ContextItem>, sqlx::Error> {
+    update_by(pool, user_id, id, spec, by_session, by_session.is_none().then_some(user_id)).await
+}
+
+/// [`update`] of `owner`'s item, saved by `by_user`; the owner never changes.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
+async fn update_by(
+    pool: &PgPool,
+    owner: Uuid,
+    id: Uuid,
+    spec: &ContextItemSpec,
+    by_session: Option<&str>,
+    by_user: Option<Uuid>,
+) -> Result<Option<ContextItem>, sqlx::Error> {
     let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE context_items SET kind = $3, name = $4, title = $5, body = $6, scope = $7, \
             scope_ref = $8, filters = $9, tags = $10, enabled = $11, updated_by_session = $12, \
+            must_deliver = COALESCE($13, must_deliver), \
             version = version + 1, updated_at = now() \
          WHERE id = $1 AND user_id = $2 RETURNING {COLS}"
     )))
     .bind(id)
-    .bind(user_id)
+    .bind(owner)
     .bind(&spec.kind)
     .bind(&spec.name)
     .bind(&spec.title)
@@ -636,12 +685,14 @@ pub async fn update(
     .bind(&spec.tags)
     .bind(spec.enabled)
     .bind(by_session)
+    .bind(spec.must_deliver)
     .fetch_optional(pool)
     .await?;
-    revisions::kept(pool, row.map(ContextItem::from), by_session.is_none().then_some(user_id)).await
+    revisions::kept(pool, row.map(ContextItem::from), by_user).await
 }
 
 /// Park an agent's proposed spec beside the live one, which stays untouched.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn propose(
     pool: &PgPool,
     user_id: Uuid,
@@ -675,22 +726,25 @@ pub const fn is_unborn_proposal(item: &ContextItem) -> bool {
 
 /// Make `approved` live (bumping `version`), or with `None` drop the proposal.
 ///
-/// Dropping an unborn proposal deletes the item. `None` when the item is not
-/// the caller's, has nothing pending, or changed since `item` was read.
+/// Dropping an unborn proposal deletes the item. `None` when it has nothing
+/// pending or changed since `item` was read.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn settle_pending(
     pool: &PgPool,
-    user_id: Uuid,
+    by_user: Uuid,
     item: &ContextItem,
     approved: Option<&ContextItemSpec>,
 ) -> Result<Option<ContextItem>, sqlx::Error> {
     if item.pending.is_none() {
         return Ok(None);
     }
+    let user_id = item.user_id;
     let row: Option<Row> = match approved {
         Some(spec) => {
             let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "UPDATE context_items SET title = $3, body = $4, scope = $5, scope_ref = $6, \
                     filters = $7, tags = $8, enabled = $9, pending = NULL, \
+                    must_deliver = COALESCE($12, must_deliver), \
                     version = version + 1, updated_at = now() \
                  WHERE id = $1 AND user_id = $2 AND pending IS NOT NULL \
                    AND version = $10 AND updated_at = $11 RETURNING {COLS}"
@@ -706,9 +760,10 @@ pub async fn settle_pending(
             .bind(spec.enabled)
             .bind(item.version)
             .bind(item.updated_at)
+            .bind(spec.must_deliver)
             .fetch_optional(pool)
             .await?;
-            return revisions::kept(pool, row.map(ContextItem::from), Some(user_id)).await;
+            return revisions::kept(pool, row.map(ContextItem::from), Some(by_user)).await;
         }
         None if is_unborn_proposal(item) => {
             let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -742,6 +797,7 @@ pub async fn settle_pending(
 
 /// Approve or reject `item`'s proposal. An approval passes the same reach
 /// checks as a human edit.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn settle_item(
     pool: &PgPool,
     ctx: &AuthContext,
@@ -749,19 +805,21 @@ pub async fn settle_item(
     approve: bool,
 ) -> Result<ContextItem, AppError> {
     let Some(spec) = reach::approved_spec(item) else {
-        return Err(AppError::new(StatusCode::CONFLICT, "this item has no pending change"));
+        return Err(AppError::conflict("this item has no pending change"));
     };
     let approved = if approve {
-        Some(reach::resolve_owned_spec(pool, ctx, clean_spec(spec)?, &targets::kept(item)).await?)
+        let (spec, keep) = (clean_spec(spec)?, targets::kept(item));
+        Some(reach::resolve_owned_spec(pool, ctx, item.user_id, spec, &keep).await?)
     } else {
         None
     };
     settle_pending(pool, ctx.user_id, item, approved.as_ref())
         .await
         .map_err(db_err)?
-        .ok_or_else(|| AppError::new(StatusCode::CONFLICT, "the item changed; reload and retry"))
+        .ok_or_else(|| AppError::conflict("the item changed; reload and retry"))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn delete(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<bool, sqlx::Error> {
     let done = sqlx::query("DELETE FROM context_items WHERE id = $1 AND user_id = $2")
         .bind(id)
@@ -777,6 +835,7 @@ pub async fn delete(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<bool, sqlx
 ///
 /// Best-effort: a failure costs the session its context, never its launch.
 #[allow(clippy::too_long_first_doc_paragraph)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn remember_intent(
     pool: &PgPool,
     spawn_key: &str,
@@ -787,7 +846,7 @@ pub async fn remember_intent(
     let done = cctui_telemetry::db::traced(
         "INSERT INTO session_context (spawn_key, item_ids, scope) VALUES ($1, $2, $3) \
          ON CONFLICT (spawn_key) DO UPDATE SET item_ids = EXCLUDED.item_ids, \
-             scope = EXCLUDED.scope",
+             scope = EXCLUDED.scope, rules = '[]', memories = '[]', dropped = '[]'",
         |sql| sqlx::query(sql).bind(spawn_key).bind(&ids).bind(Jsonb(scope)).execute(pool),
     )
     .await;
@@ -801,13 +860,16 @@ pub async fn remember_intent(
 /// not the launch key — still resolves the same kit.
 ///
 /// Idempotent.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn claim_intent(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
     let Some(spawn_key) = spawn_key.filter(|k| *k != session_id) else { return };
     let done = sqlx::query(
-        "INSERT INTO session_context (spawn_key, item_ids, scope, rules, memories) \
-         SELECT $1, item_ids, scope, rules, memories FROM session_context WHERE spawn_key = $2 \
+        "INSERT INTO session_context (spawn_key, item_ids, scope, rules, memories, dropped) \
+         SELECT $1, item_ids, scope, rules, memories, dropped FROM session_context \
+          WHERE spawn_key = $2 \
          ON CONFLICT (spawn_key) DO UPDATE SET item_ids = EXCLUDED.item_ids, \
-             scope = EXCLUDED.scope, rules = EXCLUDED.rules, memories = EXCLUDED.memories",
+             scope = EXCLUDED.scope, rules = EXCLUDED.rules, memories = EXCLUDED.memories, \
+             dropped = EXCLUDED.dropped",
     )
     .bind(session_id)
     .bind(spawn_key)
@@ -833,8 +895,8 @@ pub async fn claim_fork_intent(pool: &PgPool, session_id: &str, context_key: &st
         return;
     }
     let done = sqlx::query(
-        "INSERT INTO session_context (spawn_key, item_ids, scope, rules, memories) \
-         SELECT $1, item_ids, scope, rules, memories FROM session_context \
+        "INSERT INTO session_context (spawn_key, item_ids, scope, rules, memories, dropped) \
+         SELECT $1, item_ids, scope, rules, memories, dropped FROM session_context \
           WHERE spawn_key = $2 AND scope->>'user_id' = $3 \
          ON CONFLICT (spawn_key) DO NOTHING",
     )
@@ -853,6 +915,7 @@ struct Intent {
     scope: Option<StoredScope>,
     rules: Vec<AttachedContextRef>,
     memories: Vec<AttachedContextRef>,
+    dropped: Vec<AttachedContextRef>,
 }
 
 type IntentRow = (
@@ -860,25 +923,30 @@ type IntentRow = (
     Option<Jsonb<StoredScope>>,
     Jsonb<Vec<AttachedContextRef>>,
     Jsonb<Vec<AttachedContextRef>>,
+    Jsonb<Vec<AttachedContextRef>>,
 );
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn intent_of(pool: &PgPool, session_id: &str) -> Result<Option<Intent>, sqlx::Error> {
     let row: Option<IntentRow> = sqlx::query_as(
-        "SELECT item_ids, scope, rules, memories FROM session_context WHERE spawn_key = $1",
+        "SELECT item_ids, scope, rules, memories, dropped FROM session_context \
+          WHERE spawn_key = $1",
     )
     .bind(session_id)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|(item_ids, scope, Jsonb(rules), Jsonb(memories))| Intent {
+    Ok(row.map(|(item_ids, scope, Jsonb(rules), Jsonb(memories), Jsonb(dropped))| Intent {
         item_ids,
         scope: scope.map(|s| s.0),
         rules,
         memories,
+        dropped,
     }))
 }
 
 /// Coordinates for a session with none stored (spawned before scopes were
 /// recorded, or adopted), read off its row and labels.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn scope_of_session(
     pool: &PgPool,
     session_id: &str,
@@ -921,7 +989,9 @@ async fn scope_of_session(
     }))
 }
 
-/// Never overwrites a scope the spawn stored.
+/// Never overwrites a scope the spawn stored. A session without one was not
+/// started by cctui, or before scopes were kept: it is long past its first turn.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn adopt_scope(pool: &PgPool, session_id: &str) -> Option<StoredScope> {
     let scope = match scope_of_session(pool, session_id).await {
         Ok(scope) => scope?,
@@ -931,7 +1001,8 @@ async fn adopt_scope(pool: &PgPool, session_id: &str) -> Option<StoredScope> {
         }
     };
     let done = sqlx::query(
-        "INSERT INTO session_context (spawn_key, scope) VALUES ($1, $2) \
+        "INSERT INTO session_context (spawn_key, scope) \
+         VALUES ($1, $2::jsonb || '{\"started\": true}'::jsonb) \
          ON CONFLICT (spawn_key) DO UPDATE SET scope = EXCLUDED.scope \
           WHERE session_context.scope IS NULL",
     )
@@ -945,14 +1016,20 @@ async fn adopt_scope(pool: &PgPool, session_id: &str) -> Option<StoredScope> {
     Some(scope)
 }
 
+async fn skips_rules(pool: &PgPool, session_id: &str) -> bool {
+    crate::session_overrides::of(pool, session_id).await.is_ok_and(|own| own.skip_rules)
+}
+
 /// What one launch of `session_id` carries: its rules, re-resolved now against
 /// the owner's current set, then the memories and prompt frozen at spawn.
 ///
-/// What
-/// was delivered, at which version, is recorded for the session card.
+/// What was delivered, at which version, and what did not fit is recorded for
+/// the session card; the session itself is told by [`cap::Fit::notice`]. A
+/// daemon also pulls to renew a token or to resume, see [`repeats_context`].
 ///
 /// `with_rules` is whether the launching daemon can deliver rules; one that
 /// predates them drops them silently, so they are neither sent nor recorded.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn for_launch(pool: &PgPool, session_id: &str, with_rules: bool) -> Vec<ContextItem> {
     let (ids, scope) = match intent_of(pool, session_id).await {
         Ok(Some(intent)) => (intent.item_ids, intent.scope),
@@ -966,44 +1043,71 @@ pub async fn for_launch(pool: &PgPool, session_id: &str, with_rules: bool) -> Ve
         Some(scope) => Some(scope),
         None => adopt_scope(pool, session_id).await,
     };
-    let mut rules = Vec::new();
+    let repeats = repeats_context(scope.as_ref());
+    let mut fit = cap::Fit::default();
     if let Some(scope) = scope.filter(|_| with_rules) {
         let scope = complete_scope(pool, scope).await;
         match launch_rules(pool, &scope).await {
-            Ok(found) => rules = found,
+            Ok(found) if skips_rules(pool, session_id).await => {
+                fit = found.marked();
+            }
+            Ok(found) => fit = found,
             Err(e) => tracing::warn!(%session_id, error = %e, "rule lookup failed"),
         }
     }
     let frozen = match get_many(pool, &ids).await {
-        Ok(items) => items.into_iter().filter(|i| i.kind != "rule").collect(),
+        Ok(items) => items.into_iter().filter(|i| i.kind != "rule").map(titled).collect(),
         Err(e) => {
             tracing::warn!(%session_id, error = %e, "context item lookup failed");
             Vec::new()
         }
     };
-    record_delivery(pool, session_id, &rules, &frozen).await;
-    rules.extend(frozen);
-    rules
+    if !fit.dropped.is_empty() {
+        let dropped = fit.dropped_refs().into_iter().map(|r| r.name).collect::<Vec<_>>();
+        tracing::warn!(%session_id, kept = fit.kept.len(), ?dropped, "rules past the launch cap");
+    }
+    record_delivery(pool, session_id, &fit, &frozen, repeats).await;
+    let notice = fit.notice();
+    fit.kept.into_iter().chain(notice).chain(frozen).collect()
 }
 
 fn memory_refs(items: &[ContextItem]) -> Vec<AttachedContextRef> {
     items.iter().filter(|i| i.kind == "memory").map(attached_ref).collect()
 }
 
+/// Whether every launch of the session hands it its context anew. Codex takes
+/// it as instructions of the thread, on a resume too. Every other harness reads
+/// it once, in the first turn, and what a later pull resolves never reaches it.
+fn repeats_context(scope: Option<&StoredScope>) -> bool {
+    scope.and_then(|s| s.coords.adapter.as_deref()) == Some("codex")
+}
+
+/// Records the first delivery, and later ones only for a harness that
+/// `repeats` them. The `started` mark lives in the scope, so it follows the set
+/// onto the session's id and onto a fork, which holds what its parent holds.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn record_delivery(
     pool: &PgPool,
     session_id: &str,
-    rules: &[ContextItem],
+    fit: &cap::Fit,
     frozen: &[ContextItem],
+    repeats: bool,
 ) {
-    let rules: Vec<AttachedContextRef> = rules.iter().map(attached_ref).collect();
-    let done =
-        sqlx::query("UPDATE session_context SET rules = $2, memories = $3 WHERE spawn_key = $1")
-            .bind(session_id)
-            .bind(Jsonb(rules))
-            .bind(Jsonb(memory_refs(frozen)))
-            .execute(pool)
-            .await;
+    let rules: Vec<AttachedContextRef> = fit.kept.iter().map(attached_ref).collect();
+    let done = sqlx::query(
+        "UPDATE session_context SET rules = $2, memories = $3, dropped = $4, \
+             scope = scope || '{\"started\": true}'::jsonb \
+          WHERE spawn_key = $1 \
+            AND ($5 OR NOT (coalesce(scope ? 'started', false) OR rules <> '[]' \
+                            OR memories <> '[]' OR dropped <> '[]'))",
+    )
+    .bind(session_id)
+    .bind(Jsonb(rules))
+    .bind(Jsonb(memory_refs(frozen)))
+    .bind(Jsonb(fit.dropped_refs()))
+    .bind(repeats)
+    .execute(pool)
+    .await;
     if let Err(e) = done {
         tracing::warn!(%session_id, error = %e, "could not record the delivered context");
     }
@@ -1020,6 +1124,7 @@ pub fn merge_delivered(
     out
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn record_attached(pool: &PgPool, session_id: &str, picked: &[ContextItem]) {
     let delivered = match intent_of(pool, session_id).await {
         Ok(intent) => intent.map(|i| i.memories).unwrap_or_default(),
@@ -1064,6 +1169,7 @@ pub fn held_memories(
 }
 
 /// Add items to a live session's granted set, so a relaunch restages them.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn grant(pool: &PgPool, session_id: &str, ids: &[Uuid]) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO session_context (spawn_key, item_ids) VALUES ($1, $2) \
@@ -1077,6 +1183,17 @@ pub async fn grant(pool: &PgPool, session_id: &str, ids: &[Uuid]) -> Result<(), 
     .map(|_| ())
 }
 
+/// The prompt template the launch under `spawn_key` was given, if any.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn template_of(
+    pool: &PgPool,
+    spawn_key: &str,
+) -> Result<Option<ContextItem>, sqlx::Error> {
+    let Some(intent) = intent_of(pool, spawn_key).await? else { return Ok(None) };
+    let items = get_many(pool, &intent.item_ids).await?;
+    Ok(items.into_iter().find(|i| i.kind == "prompt"))
+}
+
 /// The context a `CctuiAgent` child inherits: the pinned set of the profile it
 /// names, by name, the way the tool takes it, plus the rules its coordinates
 /// match.
@@ -1084,6 +1201,7 @@ pub async fn grant(pool: &PgPool, session_id: &str, ids: &[Uuid]) -> Result<(), 
 /// The same [`resolve_for_spawn`] the webui path uses, so a profile means the
 /// same thing from a browser and from the tool. Best-effort throughout: a
 /// child launches without context rather than not at all.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn resolve_for_child(
     pool: &PgPool,
     user_id: Uuid,
@@ -1108,13 +1226,7 @@ pub async fn resolve_for_child(
         .fetch_optional(pool)
         .await
         .unwrap_or_default();
-        picks.extend(
-            pinned
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|id| items.iter().find(|i| &i.id == id))
-                .map(|i| i.name.clone()),
-        );
+        picks.extend(pinned.unwrap_or_default().iter().map(Uuid::to_string));
     }
     // A child inherits what its profile pins, never what its cwd happens to
     // match; its rules still apply, as on every launch.
@@ -1123,6 +1235,7 @@ pub async fn resolve_for_child(
 
 /// Stage `names` (memories of `owner`) into a live session as one file and
 /// grant them to it. Unknown names are reported, not fatal.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner, session_id = %session_id))]
 pub async fn attach_memories<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -1162,7 +1275,7 @@ pub async fn attach_memories<S: SessionsContext>(
 fn staging_error(err: crate::bus::BusError) -> AppError {
     use crate::bus::BusError;
     match err {
-        BusError::NotFound => AppError::new(StatusCode::NOT_FOUND, "session not found"),
+        BusError::NotFound => AppError::not_found("session not found"),
         err @ (BusError::NoDaemon(_) | BusError::Closed) => AppError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("{err} — the session's machine is offline; try again"),
@@ -1186,6 +1299,7 @@ pub fn approval_title(kind: &str, name: &str) -> String {
 }
 
 /// Close the proposal's card on the session that filed it. Best-effort.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn close_approval_card<S: SessionsContext>(state: &S, item: &ContextItem, approved: bool) {
     use cctui_proto::api::{UserActionResolver, UserActionStatus};
     let Some(session_id) = item.updated_by_session.as_deref() else { return };
@@ -1205,54 +1319,78 @@ async fn close_approval_card<S: SessionsContext>(state: &S, item: &ContextItem, 
     }
 }
 
-/// `GET /context` — every item the caller owns.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ListQuery {
+    /// `all` lists every user's items and needs an admin.
+    #[serde(default)]
+    pub owners: Option<String>,
+}
+
+/// `GET /context` — every item the caller owns, or with `owners=all` every
+/// user's.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_items<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    Query(q): Query<ListQuery>,
 ) -> Result<Json<Vec<ContextItem>>, AppError> {
-    Ok(Json(list_for_user(state.pool(), ctx.user_id).await?))
+    match q.owners.as_deref().map(str::trim).unwrap_or_default() {
+        "" | "me" => Ok(Json(list_for_user(state.pool(), ctx.user_id).await?)),
+        "all" if ctx.is_admin() => Ok(Json(list_every_owner(state.pool()).await?)),
+        "all" => Err(AppError::forbidden("only an admin can list every user's context")),
+        _ => Err(AppError::bad_request("owners must be me or all")),
+    }
 }
 
-/// `POST /context` — create; 409 on a duplicate `(kind, name)`.
+/// `POST /context` — create; 409 on a duplicate `(kind, name)`, 422 when the
+/// rules marked for delivery alone would no longer fit a launch.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create_item<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Json(spec): Json<ContextItemSpec>,
-) -> Result<(StatusCode, Json<ContextItem>), AppError> {
-    let spec = reach::resolve_owned_spec(state.pool(), &ctx, clean_spec(spec)?, &[]).await?;
-    let row = insert(state.pool(), ctx.user_id, &spec, None, None).await.map_err(db_err)?;
-    Ok((StatusCode::CREATED, Json(row)))
+) -> Result<(StatusCode, Json<SavedContextItem>), AppError> {
+    let spec =
+        reach::resolve_owned_spec(state.pool(), &ctx, ctx.user_id, clean_spec(spec)?, &[]).await?;
+    let overflow = cap::admit(state.pool(), ctx.user_id, None, &spec).await?;
+    let item = insert(state.pool(), ctx.user_id, &spec, None, None).await.map_err(db_err)?;
+    Ok((StatusCode::CREATED, Json(SavedContextItem { item, overflow })))
 }
 
-/// `PATCH /context/{id}` — replace the spec of the caller's own item.
+/// `PATCH /context/{id}` — replace the spec of the caller's own item, or for an
+/// admin of anyone's, who stays its owner.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn update_item<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateContextItemRequest>,
-) -> Result<Json<ContextItem>, AppError> {
-    let spec = req
-        .spec
-        .ok_or_else(|| AppError::new(StatusCode::BAD_REQUEST, "spec is required"))
-        .and_then(clean_spec)?;
-    let before = get_one(state.pool(), ctx.user_id, id).await?;
-    let keep = before.as_ref().map(targets::kept).unwrap_or_default();
-    let spec = reach::resolve_owned_spec(state.pool(), &ctx, spec, &keep).await?;
-    let row = update(state.pool(), ctx.user_id, id, &spec, None).await.map_err(db_err)?;
-    row.map(Json).ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "context item not found"))
+) -> Result<Json<SavedContextItem>, AppError> {
+    let spec =
+        req.spec.ok_or_else(|| AppError::bad_request("spec is required")).and_then(clean_spec)?;
+    let before = editable(state.pool(), &ctx, id).await?;
+    let (owner, keep) = (before.user_id, targets::kept(&before));
+    let spec = reach::resolve_owned_spec(state.pool(), &ctx, owner, spec, &keep).await?;
+    let overflow = cap::admit(state.pool(), owner, Some(&before), &spec).await?;
+    let row =
+        update_by(state.pool(), owner, id, &spec, None, Some(ctx.user_id)).await.map_err(db_err)?;
+    row.map(|item| Json(SavedContextItem { item, overflow }))
+        .ok_or_else(|| AppError::not_found("context item not found"))
 }
 
-/// `DELETE /context/{id}` — the caller's own item only. Sessions already
-/// launched with it keep the copy they were staged.
+/// `DELETE /context/{id}` — the caller's own item, or for an admin anyone's.
+/// Sessions already launched with it keep the copy they were staged.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn delete_item<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
-    if delete(state.pool(), ctx.user_id, id).await? {
+    let owner = editable(state.pool(), &ctx, id).await?.user_id;
+    if delete(state.pool(), owner, id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(AppError::new(StatusCode::NOT_FOUND, "context item not found"))
+        Err(AppError::not_found("context item not found"))
     }
 }
 
@@ -1262,26 +1400,25 @@ fn check_rendered(item: &ContextItem, seen: &SettlePendingRequest) -> Result<(),
     let stale = seen.version.is_some_and(|v| v != item.version)
         || seen.updated_at.is_some_and(|at| at != item.updated_at);
     if stale {
-        return Err(AppError::new(StatusCode::CONFLICT, "the item changed; reload and retry"));
+        return Err(AppError::conflict("the item changed; reload and retry"));
     }
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn settle<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
     id: Uuid,
     approve: bool,
     seen: Option<Json<SettlePendingRequest>>,
-) -> Result<Json<ContextItem>, AppError> {
-    let before = get_one(state.pool(), ctx.user_id, id).await?;
-    let Some(before) = before else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "context item not found"));
-    };
+) -> Result<Json<SavedContextItem>, AppError> {
+    let before = editable(state.pool(), ctx, id).await?;
     check_rendered(&before, &seen.map(|Json(seen)| seen).unwrap_or_default())?;
     let item = settle_item(state.pool(), ctx, &before, approve).await?;
     close_approval_card(state, &before, approve).await;
-    Ok(Json(item))
+    let overflow = if approve { cap::check(state.pool(), &item).await?.overflow } else { None };
+    Ok(Json(SavedContextItem { item, overflow }))
 }
 
 /// `POST /context/{id}/pending/approve` — make an agent's proposal live.
@@ -1290,7 +1427,7 @@ pub async fn approve_pending<S: SessionsContext>(
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
     seen: Option<Json<SettlePendingRequest>>,
-) -> Result<Json<ContextItem>, AppError> {
+) -> Result<Json<SavedContextItem>, AppError> {
     settle(&state, &ctx, id, true, seen).await
 }
 
@@ -1301,7 +1438,7 @@ pub async fn reject_pending<S: SessionsContext>(
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
     seen: Option<Json<SettlePendingRequest>>,
-) -> Result<Json<ContextItem>, AppError> {
+) -> Result<Json<SavedContextItem>, AppError> {
     settle(&state, &ctx, id, false, seen).await
 }
 
@@ -1330,24 +1467,27 @@ pub struct ResolveQuery {
 /// The user and coordinates a launch at `q` resolves against.
 ///
 /// As the spawn and dispatch paths record them: an admin's spawn on another
-/// user's machine belongs to that user. With no machine, a machine of the
-/// caller's.
+/// user's machine belongs to that user, its labels are mapped onto that
+/// user's, and a blank adapter is the one the spawn defaults to. With no
+/// machine, a machine of the caller's.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn preview_scope(
     pool: &PgPool,
     ctx: &AuthContext,
     q: ResolveQuery,
 ) -> Result<StoredScope, AppError> {
     let blank = |s: Option<String>| s.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let label_ids: Vec<String> = q
+        .labels
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut coords = SpawnScope {
         machine_id: None,
         working_dir: blank(q.working_dir),
-        label_ids: q
-            .labels
-            .unwrap_or_default()
-            .split(',')
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect(),
+        label_ids,
         adapter: blank(q.adapter),
         machine_owner: None,
         dispatch: None,
@@ -1364,28 +1504,73 @@ pub async fn preview_scope(
         coords.machine_owner = Some(ctx.user_id);
         return Ok(StoredScope { user_id: ctx.user_id, coords, dispatched: false });
     };
-    let owner = machine_owner(pool, &machine)
-        .await
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such machine"))?;
-    coords.machine_id = Some(machine);
+    let no_machine = || AppError::not_found("no such machine");
+    let machine = Uuid::parse_str(&machine).map_err(|_| no_machine())?;
+    let owner = machine_owner(pool, &machine.to_string()).await.ok_or_else(no_machine)?;
+    coords.label_ids = owner_labels(pool, &coords.label_ids, ctx.owner_filter(), owner).await;
+    coords.machine_id = Some(machine.to_string());
     coords.machine_owner = Some(owner);
+    coords.adapter =
+        Some(coords.adapter.unwrap_or_else(|| cctui_proto::harness::HARNESS_CLAUDE_CODE.into()));
     Ok(StoredScope { user_id: ctx.owner_filter().unwrap_or(owner), coords, dispatched: false })
 }
 
+/// The labels a spawn would carry, in `owner`'s vocabulary.
+///
+/// As [`crate::spawn_labels::for_spawn`] maps them, without creating the
+/// owner's copies: a label the owner lacks matches none of its rules yet.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
+async fn owner_labels(
+    pool: &PgPool,
+    label_ids: &[String],
+    visible_to: Option<Uuid>,
+    owner: Uuid,
+) -> Vec<String> {
+    let requested = crate::spawn_labels::parse_label_ids(label_ids);
+    if requested.is_empty() {
+        return Vec::new();
+    }
+    let mapped: Result<Vec<Uuid>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT DISTINCT o.id FROM labels r \
+           JOIN labels o ON o.user_id = $2 AND lower(o.name) = lower(r.name) \
+          WHERE r.id = ANY($1) AND ($3::uuid IS NULL OR r.user_id = $3)",
+    )
+    .bind(&requested)
+    .bind(owner)
+    .bind(visible_to)
+    .fetch_all(pool)
+    .await;
+    match mapped {
+        Ok(ids) => ids.iter().map(ToString::to_string).collect(),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not map the preview labels");
+            Vec::new()
+        }
+    }
+}
+
 /// `GET /context/resolve`.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn resolve_items<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Query(q): Query<ResolveQuery>,
 ) -> Result<Json<ResolvedContextResponse>, AppError> {
+    let organising = state.config().features.contains(cctui_proto::features::Feature::Organising);
+    let q = ResolveQuery { labels: q.labels.filter(|_| organising), ..q };
     let scope = preview_scope(state.pool(), &ctx, q).await?;
     let own = list_for_user(state.pool(), scope.user_id).await?;
+    let fit = launch_rules(state.pool(), &scope).await?;
     Ok(Json(ResolvedContextResponse {
-        rules: launch_rules(state.pool(), &scope).await?,
-        memories: matching_memories(&own, &scope.coords),
+        dropped: fit.dropped_refs(),
+        total_bytes: fit.total_bytes(),
+        max_bytes: u32::try_from(MAX_RULES_PER_LAUNCH).unwrap_or(u32::MAX),
+        rules: fit.kept,
+        memories: matching_memories(&own, &scope.coords).into_iter().map(titled).collect(),
     }))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 async fn require_session_owner<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -1393,8 +1578,8 @@ async fn require_session_owner<S: SessionsContext>(
 ) -> Result<Uuid, AppError> {
     match crate::authz::session_owner(session_id, state.pool()).await? {
         Some(owner) if owner == ctx.user_id => Ok(owner),
-        Some(_) => Err(AppError::new(StatusCode::FORBIDDEN, "not your session")),
-        None => Err(AppError::new(StatusCode::NOT_FOUND, "no such session")),
+        Some(_) => Err(AppError::forbidden("not your session")),
+        None => Err(AppError::not_found("no such session")),
     }
 }
 
@@ -1408,6 +1593,7 @@ pub async fn session_context<S: SessionsContext>(
 }
 
 /// What `session_id` received, each entry with its [`ContextSource`].
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn received_context(
     pool: &PgPool,
     session_id: &str,
@@ -1422,7 +1608,11 @@ pub async fn received_context(
         .into_iter()
         .map(|m| AttachedContextRef { source: Some(ContextSource::Attached), ..m })
         .collect();
-    Ok(SessionContextResponse { rules: sourced_rules(intent.rules, &current), memories })
+    Ok(SessionContextResponse {
+        rules: sourced_rules(intent.rules, &current),
+        memories,
+        dropped: intent.dropped,
+    })
 }
 
 /// A rule naming no machine and no group reached the session as an
@@ -1455,6 +1645,7 @@ pub fn sourced_rules(
 
 /// `POST /sessions/{id}/context` — stage memories into a live session and tell
 /// it, in one turn, where they are.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn attach_to_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -1463,7 +1654,7 @@ pub async fn attach_to_session<S: SessionsContext>(
 ) -> Result<Json<AttachContextResponse>, AppError> {
     let owner = require_session_owner(&state, &ctx, &session_id).await?;
     if req.names.iter().all(|n| n.trim().is_empty()) {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "names is required"));
+        return Err(AppError::bad_request("names is required"));
     }
     let (path, out) = attach_memories(&state, &session_id, owner, &req.names).await?;
     if let Some(path) = path {
@@ -1474,6 +1665,7 @@ pub async fn attach_to_session<S: SessionsContext>(
 
 /// The one turn naming the staged file. A failure leaves the file staged and
 /// granted, so it is logged rather than unwinding the attach.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn announce_attached<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -1487,15 +1679,10 @@ async fn announce_attached<S: SessionsContext>(
     );
     let env = state.resume_env_for_session(session_id).await;
     let command_id = Uuid::new_v4();
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(session_id.to_owned()),
-        None,
-    );
-    let sent = crate::bus::dispatch(
+    let sent = crate::ws::send_tracked(
         state,
         session_id,
+        command_id,
         cctui_proto::adapter::AdapterCommand::Reply {
             local_id: session_id.to_owned(),
             recover_auth: false,
@@ -1530,6 +1717,7 @@ pub mod test_items {
             match_: m,
             tags: Vec::new(),
             enabled: true,
+            must_deliver: false,
             version: 1,
             pending: None,
             created_by_session: None,
@@ -1564,6 +1752,7 @@ mod tests {
             match_: match_of(scope, scope_ref),
             tags: Vec::new(),
             enabled: true,
+            must_deliver: false,
             version: 1,
             pending: None,
             created_by_session: None,
@@ -1894,6 +2083,24 @@ mod tests {
     }
 
     #[test]
+    fn a_pick_by_id_tells_a_note_from_a_template_of_the_same_name() {
+        let note = item("memory", "review", "user", None);
+        let template = item("prompt", "review", "user", None);
+        let items = vec![note.clone(), template.clone()];
+        let kinds = |picks: &[String]| -> Vec<String> {
+            resolve_for_spawn(&items, &[], picks, &home()).into_iter().map(|i| i.kind).collect()
+        };
+        assert_eq!(kinds(&[template.id.to_string()]), ["prompt"]);
+        assert_eq!(kinds(&[note.id.to_string(), template.id.to_string()]), ["memory", "prompt"]);
+        assert_eq!(
+            kinds(&[template.id.to_string(), "review".to_owned()]),
+            ["prompt"],
+            "the page sends a profile's pins by name too"
+        );
+        assert_eq!(kinds(&["review".to_owned()]), ["memory"]);
+    }
+
+    #[test]
     fn an_unknown_pick_is_ignored_rather_than_failing_the_spawn() {
         let items = vec![item("memory", "known", "user", None)];
         let got = resolve_for_spawn(&items, &[], &["ghost".to_owned()], &SpawnScope::default());
@@ -1935,6 +2142,7 @@ mod tests {
             match_: ContextMatch::default(),
             tags: vec![" Rust ".to_owned(), "rust".to_owned(), String::new()],
             enabled: true,
+            must_deliver: None,
         }
     }
 
@@ -1963,7 +2171,32 @@ mod tests {
 
         let mut blank = spec("memory", "user", None);
         blank.title = "   ".to_owned();
-        assert!(clean_spec(blank).is_err());
+        assert_eq!(clean_spec(blank).expect("a title is optional").title, "");
+        let mut long = spec("memory", "user", None);
+        long.title = "t".repeat(121);
+        assert!(clean_spec(long).is_err(), "a title keeps its 120-char cap");
+    }
+
+    #[test]
+    fn a_blank_title_shows_delivers_and_sorts_as_its_slug() {
+        let mut untitled = rule("zeta", ContextMatch::default());
+        untitled.title = String::new();
+        let mut titled_rule = rule("alpha", ContextMatch::default());
+        titled_rule.title = "Middle".into();
+        assert_eq!(shown_title(&untitled), "zeta");
+        assert_eq!(shown_title(&titled_rule), "Middle");
+        assert_eq!(attached_ref(&untitled).title, "zeta");
+
+        let mut early = rule("aardvark", ContextMatch::default());
+        early.title = "  ".into();
+        let got = resolve_for_spawn(&[untitled, titled_rule, early], &[], &[], &home());
+        assert_eq!(names(&got), ["aardvark", "alpha", "zeta"], "sorted by the shown title");
+        assert!(got.iter().all(|r| r.title == shown_title(r)), "delivered with the slug filled");
+
+        let mut note = item("memory", "ops", "user", None);
+        note.title = String::new();
+        let doc = render_memories(&[note]);
+        assert!(doc.contains("## ops\n\nbody of ops\n"), "{doc}");
     }
 
     #[test]
@@ -2144,6 +2377,86 @@ mod tests {
         sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
     }
 
+    /// A daemon pulls the context again to renew a token and to resume. Only
+    /// codex hands it to the agent again, so only its record moves on.
+    #[tokio::test]
+    async fn a_later_pull_never_changes_what_a_first_turn_delivered() {
+        let Some(pool) = test_pool("context_first_turn_record").await else { return };
+        let uid = seed_user(&pool).await;
+        let everywhere = ContextMatch::default();
+        let rule = insert(&pool, uid, &rule_spec("house", "v1", everywhere), None, None)
+            .await
+            .expect("rule");
+        let mut keys = Vec::new();
+        for adapter in ["claude-code", "opencode", "gemini", "codex"] {
+            let key = format!("ctx-key-{}", Uuid::new_v4());
+            let scope = StoredScope {
+                user_id: uid,
+                coords: owned_at(uid, adapter, "/w"),
+                dispatched: false,
+            };
+            remember_intent(&pool, &key, &[], &scope).await;
+            for_launch(&pool, &key, true).await;
+            keys.push(key);
+        }
+        let mut edited = spec_of(&rule);
+        edited.body = "v2".into();
+        update(&pool, uid, rule.id, &edited, None).await.expect("edit").expect("found");
+        let held = async |key: &str| -> Vec<i32> {
+            let got = received_context(&pool, key).await.expect("read");
+            own_refs(got.rules, &[rule.id]).into_iter().map(|r| r.version).collect()
+        };
+
+        for (key, version) in keys.iter().zip([1, 1, 1, 2]) {
+            let pulled = only(for_launch(&pool, key, true).await, &[uid]);
+            assert_eq!(pulled[0].body, "v2", "the daemon is sent today's rules all the same");
+            assert_eq!(held(key).await, [version], "{key}");
+        }
+
+        let fork = format!("ctx-key-{}", Uuid::new_v4());
+        inherit_intent(&pool, &fork, &keys[0]).await;
+        for_launch(&pool, &fork, true).await;
+        assert_eq!(held(&fork).await, [1], "a fork holds its parent's first turn");
+        keys.push(fork);
+
+        sqlx::query("DELETE FROM session_context WHERE spawn_key = ANY($1)")
+            .bind(keys)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
+    }
+
+    #[tokio::test]
+    async fn a_rule_made_after_the_first_turn_is_not_listed_as_received() {
+        let Some(pool) = test_pool("context_rule_after_start").await else { return };
+        let uid = seed_user(&pool).await;
+        let key = format!("ctx-key-{}", Uuid::new_v4());
+        let scope = StoredScope {
+            user_id: uid,
+            coords: owned_at(uid, "claude-code", "/w"),
+            dispatched: false,
+        };
+        remember_intent(&pool, &key, &[], &scope).await;
+        for_launch(&pool, &key, true).await;
+        let session = format!("ctx-session-{}", Uuid::new_v4());
+        claim_intent(&pool, &session, Some(&key)).await;
+
+        let late = insert(&pool, uid, &rule_spec("late", "b", ContextMatch::default()), None, None)
+            .await
+            .expect("rule");
+        for_launch(&pool, &session, true).await;
+        let got = received_context(&pool, &session).await.expect("read");
+        assert!(own_refs(got.rules, &[late.id]).is_empty(), "the agent never saw it");
+
+        sqlx::query("DELETE FROM session_context WHERE spawn_key = ANY($1)")
+            .bind(vec![key, session])
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
+    }
+
     #[test]
     fn a_rule_naming_no_machine_is_an_all_machines_rule() {
         let all = rule("all", ContextMatch::default());
@@ -2244,6 +2557,7 @@ mod tests {
         let mut wide = spec_of(&everywhere);
         wide.match_.reach = ContextReach::AllUsers;
         update(&pool, owner, everywhere.id, &wide, None).await.expect("edit").expect("found");
+        remember_intent(&pool, &theirs, &[], &away).await;
         let delivered = only(for_launch(&pool, &theirs, true).await, &[owner]);
         assert_eq!(names(&delivered), ["everywhere"]);
         assert_eq!(
@@ -3201,5 +3515,159 @@ mod tests {
         assert!(ghost.is_err(), "an unknown machine");
 
         drop_reach_seed(&pool, &[a, b], &[]).await;
+    }
+
+    /// The create and update routes' write path, with no title.
+    #[tokio::test]
+    async fn an_item_saves_without_a_title_and_launches_under_its_slug() {
+        let Some(pool) = test_pool("context_untitled").await else { return };
+        let uid = seed_user(&pool).await;
+        let me = caller(uid, false);
+        let blank = |kind: &str, name: &str| ContextItemSpec {
+            kind: kind.into(),
+            name: name.into(),
+            title: String::new(),
+            body: format!("{name} body"),
+            enabled: true,
+            ..ContextItemSpec::default()
+        };
+        let create = |spec: ContextItemSpec| {
+            let (pool, me) = (pool.clone(), me.clone());
+            async move {
+                let spec =
+                    reach::resolve_owned_spec(&pool, &me, uid, clean_spec(spec)?, &[]).await?;
+                insert(&pool, me.user_id, &spec, None, None).await.map_err(db_err)
+            }
+        };
+        let rule_item = create(blank("rule", "house-style")).await.expect("create untitled rule");
+        let note = create(blank("memory", "ops-notes")).await.expect("create untitled memory");
+        assert_eq!((rule_item.title.as_str(), note.title.as_str()), ("", ""), "stored blank");
+
+        let mut edit = spec_of(&rule_item);
+        edit.body = "edited".into();
+        let edit = clean_spec(edit).expect("an update with no title is valid");
+        let edited = update(&pool, uid, rule_item.id, &edit, None).await.expect("update");
+        assert_eq!(edited.expect("found").title, "");
+
+        let key = format!("ctx-key-{}", Uuid::new_v4());
+        let stored =
+            StoredScope { user_id: uid, coords: owned_at(uid, "codex", "/w"), dispatched: false };
+        remember_intent(&pool, &key, std::slice::from_ref(&note), &stored).await;
+        let launched = only(for_launch(&pool, &key, true).await, &[uid]);
+        let headings: Vec<(&str, &str)> =
+            launched.iter().map(|i| (i.name.as_str(), i.title.as_str())).collect();
+        assert_eq!(headings, [("house-style", "house-style"), ("ops-notes", "ops-notes")]);
+        assert!(render_memories(&launched[1..]).contains("## ops-notes\n"));
+
+        drop_reach_seed(&pool, &[uid], &[key]).await;
+    }
+
+    async fn seed_label(pool: &PgPool, owner: Uuid, name: &str) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO labels (name, color, user_id) VALUES ($1, '#abcdef', $2) RETURNING id",
+        )
+        .bind(name)
+        .bind(owner)
+        .fetch_one(pool)
+        .await
+        .expect("seed label")
+    }
+
+    /// The spawn dialog's "N rules apply" lists exactly what the launch delivers.
+    ///
+    /// An admin previews a launch on another user's machine, as the spawn
+    /// route records it.
+    #[tokio::test]
+    async fn the_preview_lists_exactly_the_rules_the_launch_delivers() {
+        let Some(pool) = test_pool("context_preview_parity").await else { return };
+        let (a, b) = (seed_user(&pool).await, seed_user(&pool).await);
+        let (mb, elsewhere) = (seed_machine(&pool, b).await, seed_machine(&pool, b).await);
+        let group: Uuid = sqlx::query_scalar(
+            "INSERT INTO machine_groups (user_id, name, machine_ids) VALUES ($1, 'fleet', $2) \
+             RETURNING id",
+        )
+        .bind(b)
+        .bind(vec![mb])
+        .fetch_one(&pool)
+        .await
+        .expect("seed group");
+        let label = format!("lbl-{}", Uuid::new_v4());
+        let (la, lb) = (seed_label(&pool, a, &label).await, seed_label(&pool, b, &label).await);
+
+        let rules = [
+            ("all-machines", ContextMatch::default()),
+            (
+                "on-group",
+                ContextMatch { groups: vec![group.to_string()], ..ContextMatch::default() },
+            ),
+            (
+                "on-machine",
+                ContextMatch { machines: vec![mb.to_string()], ..ContextMatch::default() },
+            ),
+            (
+                "other-machine",
+                ContextMatch { machines: vec![elsewhere.to_string()], ..ContextMatch::default() },
+            ),
+            ("in-dir", ContextMatch { paths: vec!["/w/repo".into()], ..ContextMatch::default() }),
+            (
+                "other-dir",
+                ContextMatch { paths: vec!["/w/else".into()], ..ContextMatch::default() },
+            ),
+            ("labelled", ContextMatch { labels: vec![lb.to_string()], ..ContextMatch::default() }),
+            (
+                "claude-only",
+                ContextMatch { adapters: vec!["claude-code".into()], ..ContextMatch::default() },
+            ),
+            (
+                "codex-only",
+                ContextMatch { adapters: vec!["codex".into()], ..ContextMatch::default() },
+            ),
+        ];
+        for (name, filter) in rules {
+            insert(&pool, b, &rule_spec(name, "body", filter), None, None).await.expect("rule");
+        }
+
+        let admin = caller(a, true);
+        let q = ResolveQuery {
+            machine_id: Some(mb.to_string().to_uppercase()),
+            working_dir: Some("/w/repo/sub".into()),
+            labels: Some(la.to_string()),
+            ..ResolveQuery::default()
+        };
+        let preview = launch_rules(&pool, &preview_scope(&pool, &admin, q).await.expect("preview"))
+            .await
+            .expect("preview rules");
+
+        let launch = StoredScope {
+            user_id: admin.owner_filter().unwrap_or(b),
+            coords: SpawnScope {
+                machine_id: Some(mb.to_string()),
+                working_dir: Some("/w/repo/sub".into()),
+                label_ids: crate::spawn_labels::for_spawn(&pool, &[la.to_string()], None, b).await,
+                adapter: Some(cctui_proto::harness::HARNESS_CLAUDE_CODE.into()),
+                machine_owner: Some(b),
+                dispatch: None,
+            },
+            dispatched: false,
+        };
+        let key = format!("ctx-key-{}", Uuid::new_v4());
+        remember_intent(&pool, &key, &[], &launch).await;
+        let launched = for_launch(&pool, &key, true).await;
+
+        let want = ["all-machines", "claude-only", "in-dir", "labelled", "on-group", "on-machine"];
+        assert_eq!(names(&only(launched, &[b])), want, "what the launch delivers");
+        assert_eq!(names(&only(preview.kept, &[b])), want, "the preview lists the same rules");
+
+        sqlx::query("DELETE FROM machine_groups WHERE user_id = $1")
+            .bind(b)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM labels WHERE user_id = ANY($1)")
+            .bind(vec![a, b])
+            .execute(&pool)
+            .await
+            .ok();
+        drop_reach_seed(&pool, &[a, b], &[key]).await;
     }
 }

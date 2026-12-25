@@ -2,6 +2,7 @@ use cctui_proto::ws::{AgentEvent, ServerEvent};
 
 use super::action::{Action, HeartbeatUsage};
 use super::attention::AttentionAction;
+use super::controls::ControlsAction;
 use super::conversation::ConversationAction;
 use super::diagnose::DiagnoseAction;
 use super::line::agent_event_to_line;
@@ -27,6 +28,11 @@ fn command_result(
     uuid::Uuid::parse_str(command_id).ok().map_or_else(Vec::new, |command_id| {
         vec![
             Action::Send(SendAction::DeliveryResult { command_id, ok, error: error.clone() }),
+            Action::Controls(ControlsAction::CommandDone {
+                command_id,
+                error: (!ok)
+                    .then(|| error.clone().unwrap_or_else(|| "the daemon refused it".to_owned())),
+            }),
             Action::Spawn(SpawnAction::Launched { command_id, ok, error, session_id }),
         ]
     })
@@ -65,6 +71,10 @@ pub fn to_actions(event: ServerEvent) -> Vec<Action> {
         ServerEvent::SessionEnded { session_id, reason, detail } => {
             vec![Action::Attention(AttentionAction::SessionEnded { session_id, reason, detail })]
         }
+        ServerEvent::SoftLimitReached { session_id, own_budget: true, .. } => {
+            let toast = format!("{} spent its own budget", short_id(&session_id));
+            soft_limit(session_id, true, Level::Error, toast)
+        }
         ServerEvent::SoftLimitReached { session_id, account_name, retry_after_secs, .. } => {
             let toast = format!(
                 "{} hit the {account_name} soft limit; retry in {retry_after_secs}s",
@@ -90,12 +100,10 @@ pub fn to_actions(event: ServerEvent) -> Vec<Action> {
         // The socket lagged: the REST refresh is the TUI's whole-state resync,
         // so ask for one now rather than waiting for the poll.
         ServerEvent::Resync { session_id } => {
-            let mut actions: Vec<Action> = session_id
-                .map(|session_id| Action::Conversation(ConversationAction::Resync { session_id }))
-                .into_iter()
-                .collect();
-            actions.push(Action::RefreshSessions);
-            actions
+            vec![
+                Action::Conversation(ConversationAction::Resync { session_id }),
+                Action::RefreshSessions,
+            ]
         }
 
         ServerEvent::ArchiveManifest { .. } => waived("the TUI has no archive browser"),

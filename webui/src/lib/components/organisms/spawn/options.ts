@@ -7,13 +7,12 @@ import type { SelectOption } from '@dorsk/tsumikit';
 import type { ModelOption } from '#lib/harnessModels.ts';
 import {
 	harnessForAdapter,
-	harnessForProvider,
 	harnessLabel,
 	harnessPermissionModes,
 	harnessesForProviders,
 	pickableHarnesses
 } from '#lib/harnesses.ts';
-import { HARNESSES, providerInfo } from '#lib/domainTables.ts';
+import { providerInfo } from '#lib/domainTables.ts';
 import { m } from '#lib/paraglide/messages.js';
 
 export const modes: { v: PermissionMode; label: string; hint: string }[] = [
@@ -32,7 +31,7 @@ export const modes: { v: PermissionMode; label: string; hint: string }[] = [
 			return m.spawn_mode_auto_label();
 		},
 		get hint() {
-			return m.spawn_mode_auto_hint();
+			return autoHint(null);
 		}
 	},
 	{
@@ -55,10 +54,38 @@ export const modes: { v: PermissionMode; label: string; hint: string }[] = [
 	}
 ];
 
+/** `auto` launches a different posture per harness; the hint follows what
+ *  the daemon actually starts, so it must not promise a sandbox claude lacks. */
+export function autoHint(harness: string | null | undefined): string {
+	switch (harness) {
+		case 'claude-code':
+			return m.l6_mode_auto_hint_claude();
+		case 'codex':
+			return m.l6_mode_auto_hint_codex();
+		case 'opencode':
+			return m.l6_mode_auto_hint_opencode();
+		case 'goose':
+			return m.l6_mode_auto_hint_goose();
+		case 'gemini':
+		case 'qwen':
+		case 'antigravity':
+			return m.l6_mode_auto_hint_acp();
+		default:
+			return m.l6_mode_auto_hint_any();
+	}
+}
+
 /** The permission-mode cards a harness can express, in picker order. */
 export const modesFor = (harness: string | null | undefined): typeof modes => {
 	const allowed = harnessPermissionModes(harness);
-	return modes.filter((md) => allowed.includes(md.v));
+	return modes
+		.filter((md) => allowed.includes(md.v))
+		.map((md) => {
+			if (md.v === 'auto') return { v: md.v, label: md.label, hint: autoHint(harness) };
+			if (md.v === 'ask' && harness === 'opencode')
+				return { v: md.v, label: md.label, hint: m.l6_mode_ask_hint_opencode() };
+			return md;
+		});
 };
 
 export { declaredModelOptions, withDeclaredModels } from '#lib/harnessModels.ts';
@@ -76,13 +103,6 @@ export const withAliasTargets = (
 		const target = m.v ? aliases?.[m.v]?.trim() : undefined;
 		return target ? { ...m, label: `${m.label} (${target})` } : m;
 	});
-
-// The harness a provider credential runs: the first harness-table row of the
-// provider's family. Mirrors the server's `Family::from_provider` +
-// `Family::from_adapter`: a fireworks key offered under Claude Code is refused
-// at spawn with "has no anthropic provider".
-export const adapterForProvider = (provider: string): Adapter =>
-	harnessForProvider(provider) ?? HARNESSES[0].id;
 
 export type Adapter = string;
 // The harness cards in table order: every harness that runs by default.
@@ -102,14 +122,6 @@ export const providerForAdapter = (
 ): AccountProvider | undefined => {
 	const family = harnessForAdapter(adapter)?.family;
 	return family ? a?.providers.find((p) => providerInfo(p.provider)?.family === family) : undefined;
-};
-
-// The harness in effect: the user's pick when no account is chosen or the
-// account offers it, else the first harness the account can run.
-export const effectiveAdapterFor = (a: OAuthAccount | undefined, adapterId: string): string => {
-	if (!a) return adapterId;
-	const allowed = accountAdapters(a);
-	return allowed.includes(adapterId) ? adapterId : (allowed[0] ?? adapterId);
 };
 
 // Whether the account can back this harness (has a provider in its family): a
@@ -137,16 +149,6 @@ export const poolValue = (name: string): string => `${POOL_PREFIX}${name}`;
  *  (or Auto / no-account). */
 export const poolName = (value: string): string | undefined =>
 	value.startsWith(POOL_PREFIX) ? value.slice(POOL_PREFIX.length) : undefined;
-
-/** Whether a picker value names an account that is no longer in the list, so
- *  the form should fall back to Auto. Auto, the no-account sentinel and pool
- *  picks are never stale: none of them is matched against account names (a
- *  pool is resolved server-side to one of its members). */
-export const staleAccountPick = (value: string, accounts: OAuthAccount[]): boolean =>
-	!!value &&
-	value !== NO_ACCOUNT &&
-	poolName(value) === undefined &&
-	!accounts.some((a) => a.name === value);
 
 /** The pools that can back this harness: a pool whose members are all known
  *  accounts none of which has a provider in the harness's family can't run it

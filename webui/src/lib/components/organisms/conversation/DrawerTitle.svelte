@@ -1,6 +1,5 @@
 <script lang="ts">
 	import type { SessionListItem } from '@bindings/SessionListItem';
-	import RoomBadge from '#lib/components/molecules/RoomBadge.svelte';
 	import CctuiverseLinkChips from '#lib/components/molecules/CctuiverseLinkChips.svelte';
 	import { Icon, Input, Text } from '@dorsk/tsumikit';
 	import { headerTitleOf } from '#lib/sessionName.ts';
@@ -8,14 +7,12 @@
 
 	let {
 		session,
-		compact,
 		renaming,
 		name = $bindable(),
 		onsubmit,
 		onrename
 	}: {
 		session: SessionListItem;
-		compact: boolean;
 		renaming: boolean;
 		name: string;
 		onsubmit: () => void;
@@ -31,10 +28,7 @@
 			<Text weight="semibold" size="md" truncate>{headerTitleOf(session)}</Text>
 			<span class="pen"><Icon name="edit" size={14} /></span>
 		</button>
-		<RoomBadge name={session.room_name} />
-		{#if !compact}
-			<CctuiverseLinkChips target={{ session: session.id }} />
-		{/if}
+		<CctuiverseLinkChips target={{ session: session.id }} />
 	{/if}
 </div>
 
@@ -64,6 +58,11 @@
 		flex: none;
 		color: var(--text-muted);
 		opacity: 0;
+	}
+	@media (hover: none) {
+		.pen {
+			display: none;
+		}
 	}
 	.tname:hover .pen,
 	.tname:focus-visible .pen {

@@ -43,8 +43,9 @@ enum Command {
     /// Machine management (admin token required).
     #[command(subcommand)]
     Machine(MachineCmd),
-    /// Enroll *this* host: mints a machine key using a user token and
-    /// writes `~/.config/cctui/machine.json`.
+    /// Mint a machine key for this host with a user token and write it to
+    /// `~/.config/cctui/machine.json`, where `usage` and `skills` read it. It
+    /// does not set up the daemon: for that, run `cctui-daemon enroll`.
     Enroll {
         /// Hostname to register (defaults to system hostname).
         #[arg(long)]
@@ -147,7 +148,6 @@ struct MachineRow {
     id: Uuid,
     user_id: Uuid,
     name: String,
-    #[serde(default)]
     display_name: Option<String>,
     first_seen_at: DateTime<Utc>,
     last_seen_at: DateTime<Utc>,
@@ -171,7 +171,7 @@ struct EnrollResponse {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
     let client = Client::builder().build()?;
 
     match cli.cmd {
@@ -305,6 +305,7 @@ async fn enroll_cmd(
     println!("machine_id: {}", res.machine_id);
     println!("hostname:   {hostname}");
     println!("saved:      {}", path.display());
+    println!("`usage` and `skills` use this key. To set up the daemon, run `cctui-daemon enroll`.");
     Ok(())
 }
 
@@ -334,11 +335,8 @@ struct UsageWindowRow {
     label: String,
     #[serde(default)]
     utilization: f64,
-    #[serde(default)]
     amount_usd: Option<f64>,
-    #[serde(default)]
     resets_at: Option<DateTime<Utc>>,
-    #[serde(default)]
     pace: Option<UsagePaceRow>,
 }
 
@@ -346,7 +344,6 @@ struct UsageWindowRow {
 struct UsagePaceRow {
     #[serde(default)]
     ratio: f64,
-    #[serde(default)]
     projected_wall_at: Option<DateTime<Utc>>,
 }
 

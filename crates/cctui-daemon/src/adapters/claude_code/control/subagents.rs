@@ -1,7 +1,19 @@
+use std::path::Path;
+
 use super::{
-    AdapterEvent, Driver, EndReason, PathBuf, SUBAGENT_IDLE_TICKS_TO_END,
-    SUBAGENT_STALL_TICKS_TO_END, SessionMeta, SubagentState, json, transcript,
+    AdapterEvent, Driver, ENDED_SUBAGENTS_TOLD_AGAIN, EndReason, PathBuf,
+    SUBAGENT_CALL_TICKS_TO_END, SUBAGENT_IDLE_TICKS_TO_END, SUBAGENT_STALL_TICKS_TO_END,
+    SessionMeta, SubagentState, json, transcript,
 };
+
+/// How many polls without a new line end a subagent with this transcript.
+fn quiet_ticks_to_end(path: &Path) -> u32 {
+    match transcript::last_step(path) {
+        transcript::LastStep::Finished => SUBAGENT_IDLE_TICKS_TO_END,
+        transcript::LastStep::Calling => SUBAGENT_CALL_TICKS_TO_END,
+        transcript::LastStep::Other => SUBAGENT_STALL_TICKS_TO_END,
+    }
+}
 
 impl Driver {
     /// The `meta.extra` a newly discovered subagent is announced with. The
@@ -46,19 +58,7 @@ impl Driver {
     /// it persists like any other name and a sidecarless subagent keeps the
     /// 6-char-id fallback.
     pub(super) fn subagent_name_status(agent_id: &str, name: String) -> AdapterEvent {
-        AdapterEvent::Status {
-            local_id: agent_id.to_owned(),
-            tempo: None,
-            state: None,
-            detail: None,
-            activity: None,
-            name: Some(name),
-            intent: None,
-            model: None,
-            effort: None,
-            permission_mode: None,
-            children: Vec::new(),
-        }
+        crate::adapters::StatusFields { name: Some(name), ..Default::default() }.event(agent_id)
     }
 
     /// Discover and tail Task-tool subagents for every live parent session.
@@ -80,6 +80,8 @@ impl Driver {
             let dir = transcript::subagents_dir(&parent_path);
             for entry in transcript::discover_subagents(&dir) {
                 let transcript::SubagentEntry { agent_id, path, workflow, meta } = entry;
+                // Offsets start empty in a new process: go on at the server's mark.
+                self.resume_offset(&agent_id, &path);
                 if self.ended_subagents.contains(&agent_id) {
                     // Ended, but its transcript grew since: it was still
                     // working (or got resumed). Re-announce it rather than
@@ -91,15 +93,25 @@ impl Driver {
                     tracing::info!(%agent_id, "subagent transcript grew after its end; reviving");
                     self.ended_subagents.remove(&agent_id);
                 }
-                if !self.subagents.contains_key(&agent_id) {
+                let known = self.subagents.get_mut(&agent_id);
+                let known = known.map(|st| std::mem::take(&mut st.reannounce));
+                if known.is_none() && self.was_over(&agent_id, &path) {
+                    // The end is sent again: the server may have missed it.
+                    self.end_subagent(agent_id).await;
+                    continue;
+                }
+                if known.is_none() {
                     self.subagents.insert(
                         agent_id.clone(),
                         SubagentState {
                             parent_local_id: parent_id.clone(),
                             path: path.clone(),
                             idle_ticks: 0,
+                            reannounce: false,
                         },
                     );
+                }
+                if known != Some(false) {
                     self.emit(AdapterEvent::SessionStarted {
                         local_id: agent_id.clone(),
                         meta: SessionMeta {
@@ -148,28 +160,57 @@ impl Driver {
             }
         }
 
-        // Quiescence-based end: a subagent whose transcript has not grown for
-        // SUBAGENT_IDLE_TICKS_TO_END polls and closes on a finished turn has
-        // finished; one stopped mid-turn only after SUBAGENT_STALL_TICKS_TO_END.
+        // Quiescence-based end, the sooner the more the last entry looks like one.
         let done: Vec<String> = self
             .subagents
             .iter()
             .filter(|(_, st)| {
-                st.idle_ticks >= SUBAGENT_STALL_TICKS_TO_END
-                    || (st.idle_ticks >= SUBAGENT_IDLE_TICKS_TO_END
-                        && transcript::ends_on_finished_turn(&st.path))
+                st.idle_ticks >= SUBAGENT_IDLE_TICKS_TO_END
+                    && st.idle_ticks >= quiet_ticks_to_end(&st.path)
             })
             .map(|(id, _)| id.clone())
             .collect();
         for agent_id in done {
-            self.subagents.remove(&agent_id);
-            self.ended_subagents.insert(agent_id.clone());
-            self.emit(AdapterEvent::SessionEnded {
-                local_id: agent_id,
-                reason: EndReason::Completed,
-            })
-            .await;
+            self.end_subagent(agent_id).await;
         }
+    }
+
+    /// Whether a subagent this process sees for the first time was over before
+    /// it started: read to its end, and silent for as long as the end of one
+    /// that is watched takes. Announcing it would show it as running again.
+    fn was_over(&self, agent_id: &str, path: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else { return false };
+        if meta.len() > self.offsets.get(agent_id) {
+            return false;
+        }
+        let Some(silent) = meta.modified().ok().and_then(|at| at.elapsed().ok()) else {
+            return false;
+        };
+        let poll = self.cfg.poll_interval;
+        silent >= poll * SUBAGENT_IDLE_TICKS_TO_END && silent >= poll * quiet_ticks_to_end(path)
+    }
+
+    pub(super) async fn tell_ends_again(&self) {
+        for agent_id in &self.last_ended_subagents {
+            if self.ended_subagents.contains(agent_id) {
+                self.tell_end(agent_id.clone()).await;
+            }
+        }
+    }
+
+    async fn tell_end(&self, local_id: String) {
+        self.emit(AdapterEvent::SessionEnded { local_id, reason: EndReason::Completed }).await;
+    }
+
+    async fn end_subagent(&mut self, agent_id: String) {
+        self.subagents.remove(&agent_id);
+        self.ended_subagents.insert(agent_id.clone());
+        self.last_ended_subagents.retain(|id| *id != agent_id);
+        if self.last_ended_subagents.len() >= ENDED_SUBAGENTS_TOLD_AGAIN {
+            self.last_ended_subagents.pop_front();
+        }
+        self.last_ended_subagents.push_back(agent_id.clone());
+        self.tell_end(agent_id).await;
     }
 
     /// End any still-tracked subagents whose parent has left the roster — a
@@ -183,13 +224,7 @@ impl Driver {
             .map(|(id, _)| id.clone())
             .collect();
         for agent_id in orphans {
-            self.subagents.remove(&agent_id);
-            self.ended_subagents.insert(agent_id.clone());
-            self.emit(AdapterEvent::SessionEnded {
-                local_id: agent_id,
-                reason: EndReason::Completed,
-            })
-            .await;
+            self.end_subagent(agent_id).await;
         }
     }
 }
@@ -240,6 +275,25 @@ mod tests {
         assert!(started_parent, "parent SessionStarted expected");
         assert!(started_child, "subagent SessionStarted expected");
         assert!(child_text, "subagent transcript should stream through");
+    }
+
+    #[tokio::test]
+    async fn a_new_process_goes_on_at_the_servers_mark_of_a_subagent() {
+        let agent = "a8412884de5cc5396";
+        let line = |text: &str| {
+            format!(
+                r#"{{"type":"assistant","isSidechain":true,"agentId":"{agent}","message":{{"content":[{{"type":"text","text":"{text}"}}]}}}}"#
+            )
+        };
+        let (mut d, mut rx) = driver();
+        let (old, new) = (line("stored"), line("not stored yet"));
+        write_subagent(&d, "abcd1234", agent, &[&old, &new]);
+        let mark = u64::try_from(old.len() + 1).unwrap();
+        d.apply_resume_marks(vec![(agent.to_owned(), mark)]).await;
+
+        d.apply_snapshot(vec![snap("abcd1234", "working", None)]).await;
+
+        assert_eq!(drain_messages(&mut rx), ["not stored yet"]);
     }
 
     #[tokio::test]
@@ -554,7 +608,7 @@ mod tests {
         d.apply_snapshot(vec![snap("abcd1234", "working", None)]).await;
         while rx.try_recv().is_ok() {}
         let (_, ended) =
-            lifecycle_over(&mut d, &mut rx, agent, SUBAGENT_IDLE_TICKS_TO_END * 4).await;
+            lifecycle_over(&mut d, &mut rx, agent, SUBAGENT_STALL_TICKS_TO_END + 1).await;
         assert_eq!(ended, 0, "a subagent waiting on its tool call is still working");
     }
 
@@ -591,6 +645,9 @@ mod tests {
         let (_, ended) =
             lifecycle_over(&mut d, &mut rx, agent, SUBAGENT_IDLE_TICKS_TO_END + 2).await;
         assert_eq!(ended, 1);
+        d.reannounce_live().await;
+        let told_again = lifecycle_over(&mut d, &mut rx, agent, 1).await;
+        assert_eq!(told_again, (0, 1), "the connection may have been dead at its end");
 
         write_subagent(
             &d,
@@ -604,6 +661,61 @@ mod tests {
         let (started, ended) = lifecycle_over(&mut d, &mut rx, agent, 3).await;
         assert_eq!(started, 1, "a grown transcript re-announces the subagent once");
         assert_eq!(ended, 0);
+        d.reannounce_live().await;
+        assert_eq!(lifecycle_over(&mut d, &mut rx, agent, 1).await, (1, 0), "it works again");
+    }
+
+    /// After a restart the daemon knows no subagent. One that was over by then
+    /// is not announced as running again; one that may still work is.
+    #[tokio::test]
+    async fn a_restart_does_not_revive_a_finished_subagent() {
+        let done = r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}}"#;
+        let calling = r#"{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]}}"#;
+        let answered = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}}"#;
+        let agent = "a0c0ffee000000005";
+        let (soon, stalled) = (120, 3600);
+        for (line, silent_secs, read, want) in [
+            (done, soon, true, (0, 1)),
+            (done, 0, true, (1, 0)),
+            (done, soon, false, (1, 0)),
+            (calling, soon, true, (1, 0)),
+            (calling, stalled, true, (1, 0)),
+            (calling, 7 * stalled, true, (0, 1)),
+            (answered, stalled, true, (0, 1)),
+        ] {
+            let (mut d, mut rx) = driver();
+            d.cfg.poll_interval = std::time::Duration::from_secs(2);
+            write_subagent(&d, "abcd1234", agent, &[line]);
+            let parent = transcript::transcript_path(&d.cfg.projects_root, "/tmp", "abcd1234-uuid");
+            let path = transcript::subagents_dir(&parent).join(format!("agent-{agent}.jsonl"));
+            let file = std::fs::File::options().append(true).open(&path).unwrap();
+            let silent = std::time::Duration::from_secs(silent_secs);
+            file.set_modified(std::time::SystemTime::now() - silent).unwrap();
+            if read {
+                d.offsets.set(agent.to_owned(), file.metadata().unwrap().len());
+            }
+            let got = lifecycle_over(&mut d, &mut rx, agent, 3).await;
+            assert_eq!(got, want, "silent for {silent_secs} s, read: {read}, last line {line}");
+        }
+    }
+
+    /// The server ends the row of a subagent when the daemon stays away too
+    /// long; only its registration takes that back.
+    #[tokio::test]
+    async fn a_new_connection_hears_of_a_working_subagent_again() {
+        let (mut d, mut rx) = driver();
+        let agent = "a0c0ffee000000006";
+        write_subagent(
+            &d,
+            "abcd1234",
+            agent,
+            &[
+                r#"{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]}}"#,
+            ],
+        );
+        assert_eq!(lifecycle_over(&mut d, &mut rx, agent, 2).await, (1, 0));
+        d.reannounce_live().await;
+        assert_eq!(lifecycle_over(&mut d, &mut rx, agent, 3).await, (1, 0), "once, not each poll");
     }
 
     /// A subagent with a backlog larger than one poll's budget catches up over

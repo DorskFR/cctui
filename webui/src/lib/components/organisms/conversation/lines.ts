@@ -1,6 +1,6 @@
 import type { AgentEvent } from "@bindings/AgentEvent";
 import { USER_PREFIX } from "#lib/ws.svelte.ts";
-import { looksKeepaliveTick } from "./keepalive";
+import { looksKeepaliveTick, timerWake } from "./keepalive";
 import { inboxBatchMarkdown, parseInboxBatch } from "./inboxBatch";
 import { m } from "#lib/paraglide/messages.js";
 import {
@@ -46,6 +46,7 @@ export interface LineBuildCtx {
 
 export interface DeliveryState {
   pending: Set<number>;
+  handed?: Set<number>;
   failed: Map<number, string>;
   retrying: Map<number, { attempt: number; max: number }>;
 }
@@ -213,6 +214,12 @@ function userOrSystem(
       text: prose,
       inbox: inbox.count,
     };
+  }
+  const wake = timerWake(content);
+  if (wake !== null) {
+    if (!ctx.visible("system")) return null;
+    const prose = m.conversation_timer_wake({ prompt: wake });
+    return { role: "system", ts, html: ctx.renderMarkdown(prose), text: prose };
   }
   if (looksKeepaliveTick(content)) {
     if (!ctx.visible("marker")) return null;
@@ -408,7 +415,14 @@ function buildLine(
     case "tool_call": {
       if (e.tool === "AskUserQuestion") {
         const ask = parseAsk(e.input);
-        if (ask) return { role: "tool", ts: Number(e.ts), tool: e.tool, ask };
+        if (ask)
+          return {
+            role: "tool",
+            ts: Number(e.ts),
+            tool: e.tool,
+            toolUseId: e.tool_use_id ?? undefined,
+            ask,
+          };
       }
       if (e.tool === "ExitPlanMode") {
         const plan = parsePlan(e.input);
@@ -707,10 +721,13 @@ function reconcileQueued(
 }
 
 // Reset/compact markers are keyed by ts so two back-to-back ones aren't
-// collapsed by the consecutive-duplicate guard.
+// collapsed by the consecutive-duplicate guard. Two calls or results may read
+// alike, "(no output)" say: each counts by its call.
 function dedupKey(ln: Line, turnId: string): string {
   if (ln.role === "reset" || ln.role === "compact") return `${ln.role}|${ln.ts}`;
-  return `${ln.role}|${ln.tool ?? ""}|${(ln.uploads?.names ?? []).join(",")}|${ln.text ?? ln.html ?? ""}|${
+  if (ln.tool === "AskUserQuestion")
+    return `${ln.role}|${ln.toolUseId ?? ""}|${JSON.stringify(ln.ask ?? ln.text)}`;
+  return `${ln.role}|${ln.toolUseId ?? ""}|${ln.tool ?? ""}|${(ln.uploads?.names ?? []).join(",")}|${ln.text ?? ln.html ?? ""}|${
     ln.todos ? todoSignature(ln.todos) : ""
   }|${turnId}`;
 }
@@ -736,6 +753,7 @@ function endsTurn(e: AgentEvent): boolean {
 function markDelivery(ln: Line, delivery: DeliveryState | undefined): void {
   if ((ln.role !== "user" && ln.role !== "poll") || !delivery) return;
   if (delivery.pending.has(ln.ts)) ln.pending = true;
+  if (delivery.handed?.has(ln.ts)) ln.handed = true;
   const retry = delivery.retrying.get(ln.ts);
   if (retry !== undefined) ln.retrying = retry;
   const reason = delivery.failed.get(ln.ts);
@@ -836,7 +854,18 @@ export function buildLines(
       }
       continue;
     }
-    const produced = toLines(e, ctx, poll);
+    // An AskUserQuestion result carries the answer its question card shows, so
+    // it survives the filter that hides other results.
+    const askResult =
+      e.type === "tool_result" &&
+      (e.tool ||
+        (e.tool_use_id ? callTools.get(e.tool_use_id) : posCallTool)) ===
+        "AskUserQuestion";
+    const produced = toLines(
+      e,
+      askResult ? Object.create(ctx, { visible: { value: () => true } }) : ctx,
+      poll,
+    );
     if (!produced.length) continue;
     if (produced.some((l) => l.role === "user" || l.role === "reset"))
       closeTurn();

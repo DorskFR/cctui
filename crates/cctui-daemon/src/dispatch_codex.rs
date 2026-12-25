@@ -139,18 +139,10 @@ impl CodexDispatch {
         let workdir =
             std::env::var("CCTUI_DISPATCH_WORKDIR").unwrap_or_else(|_| "/workspace".to_owned());
         let task_id = crate::dispatch::task_id(payload);
-        let model = payload
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let effort = payload
-            .get("effort")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
+        let string = |key: &str| {
+            let value = payload.get(key).and_then(Value::as_str).map(str::trim);
+            value.filter(|s| !s.is_empty()).map(ToOwned::to_owned)
+        };
         let service_tier = crate::adapters::codex::app_server::normalize_service_tier(
             payload.get("service_tier").and_then(Value::as_str),
         );
@@ -163,8 +155,8 @@ impl CodexDispatch {
             task_id,
             prompt,
             workdir,
-            model,
-            effort,
+            model: string("model"),
+            effort: string("effort"),
             service_tier,
             hook_overrides,
             last_message_file: "/tmp/cctui-codex-last-message.txt".to_owned(),
@@ -180,6 +172,29 @@ impl CodexDispatch {
         agent_mcp: Option<crate::adapters::agent_mcp::AgentMcp>,
     ) -> Self {
         self.agent_mcp = agent_mcp;
+        self
+    }
+
+    /// Put the worker's rules and notes in front of its prompt. Not
+    /// `developer_instructions`: that would replace what the worker's own
+    /// config.toml may set there.
+    #[must_use]
+    pub fn with_context(
+        mut self,
+        session_key: &str,
+        context: &[cctui_proto::api::SessionContextItem],
+    ) -> Self {
+        if context.is_empty() {
+            return self;
+        }
+        let preamble = crate::preamble::for_launch(
+            Some(session_key).filter(|k| !k.is_empty()),
+            context,
+            self.agent_mcp.is_some(),
+        );
+        if let Some(preamble) = preamble {
+            self.prompt = format!("{preamble}\n\n{}", self.prompt);
+        }
         self
     }
 
@@ -299,27 +314,15 @@ impl CodexDispatch {
         if !outcome.message.is_empty() {
             publish(
                 sink.as_ref(),
-                AdapterEvent::Message {
-                    local_id: session_id.to_owned(),
-                    payload: json!({"type":"agentMessage", "text":outcome.message}),
-                    turn_id: None,
-                },
+                crate::adapters::message(
+                    session_id,
+                    json!({"type":"agentMessage", "text":outcome.message}),
+                ),
             )
             .await;
         }
         if let Some(usage) = &outcome.usage {
-            publish(
-                sink.as_ref(),
-                AdapterEvent::TokenUsage {
-                    local_id: session_id.to_owned(),
-                    message_id: format!("codex-dispatch:{session_id}"),
-                    input_tokens: usage["input_tokens"].as_u64().unwrap_or_default(),
-                    output_tokens: usage["output_tokens"].as_u64().unwrap_or_default(),
-                    cache_read_tokens: usage["cached_input_tokens"].as_u64().unwrap_or_default(),
-                    cache_creation_tokens: 0,
-                },
-            )
-            .await;
+            publish(sink.as_ref(), usage_event(session_id, usage)).await;
         }
         publish(
             sink.as_ref(),
@@ -340,10 +343,7 @@ impl CodexDispatch {
         .await;
         // Writing the verdict releases the worker entrypoint's shutdown wait.
         // Queue lifecycle and accounting first so graceful teardown flushes them.
-        let result = self.result_json(&outcome);
-        let body = serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_owned());
-        std::fs::write(&self.result_file, &body)
-            .with_context(|| format!("writing result file {}", self.result_file))?;
+        crate::dispatch::write_verdict(&self.result_file, &self.result_json(&outcome))?;
         tracing::info!(
             task_id = %self.task_id,
             status = %outcome.status,
@@ -371,6 +371,9 @@ impl CodexDispatch {
             let mut buf = String::new();
             while let Some(line) = lines.next_line().await? {
                 register_thread_started_line(session_id.as_deref(), &line);
+                if let Some(id) = session_id.as_deref().filter(|_| tells_of_a_call(&line)) {
+                    crate::guardwatch::global().saw_call(id);
+                }
                 buf.push_str(&line);
                 buf.push('\n');
             }
@@ -427,18 +430,14 @@ impl CodexDispatch {
     /// `status`, `error`, plus the codex final `message` and token `usage`.
     #[must_use]
     pub fn result_json(&self, outcome: &CodexOutcome) -> Value {
-        let mut obj = serde_json::Map::new();
-        obj.insert("task_id".to_owned(), json!(self.task_id));
-        obj.insert("flow".to_owned(), json!("codex-dispatch"));
-        obj.insert("status".to_owned(), json!(outcome.status));
-        obj.insert("error".to_owned(), outcome.error.as_ref().map_or(Value::Null, |e| json!(e)));
-        if !outcome.message.is_empty() {
-            obj.insert("message".to_owned(), json!(outcome.message));
-        }
-        if let Some(usage) = &outcome.usage {
-            obj.insert("usage".to_owned(), usage.clone());
-        }
-        Value::Object(obj)
+        let outcome = crate::dispatch::Outcome {
+            status: outcome.status.clone(),
+            error: outcome.error.clone(),
+            message: outcome.message.clone(),
+            stop_reason: None,
+            usage: outcome.usage.clone(),
+        };
+        crate::dispatch::result_json(&self.task_id, "codex-dispatch", &outcome)
     }
 }
 
@@ -484,6 +483,21 @@ fn toml_inline(value: &Value) -> String {
     }
 }
 
+/// The `turn.completed` usage as an event. Its `input_tokens` includes cached
+/// input; subtract it, as the other codex paths do, or it is counted twice.
+fn usage_event(session_id: &str, usage: &Value) -> AdapterEvent {
+    let count = |key: &str| usage[key].as_u64().unwrap_or_default();
+    let cached = count("cached_input_tokens");
+    AdapterEvent::TokenUsage {
+        local_id: session_id.to_owned(),
+        message_id: format!("codex-dispatch:{session_id}"),
+        input_tokens: count("input_tokens").saturating_sub(cached),
+        output_tokens: count("output_tokens"),
+        cache_read_tokens: cached,
+        cache_creation_tokens: 0,
+    }
+}
+
 async fn publish(sink: Option<&crate::dispatch::EventSink>, event: AdapterEvent) {
     if let Some(sink) = sink
         && let Err(err) = sink.send(("codex".to_owned(), event)).await
@@ -518,6 +532,14 @@ impl CodexOutcome {
             thread_id: None,
         }
     }
+}
+
+/// Whether a line of `codex exec --json` tells of a command that ran or a file that changed.
+fn tells_of_a_call(line: &str) -> bool {
+    serde_json::from_str::<Value>(line).is_ok_and(|event| {
+        event["type"] == "item.completed"
+            && matches!(event["item"]["type"].as_str(), Some("command_execution" | "file_change"))
+    })
 }
 
 /// Parse a `codex exec --json` JSONL stream into a [`CodexOutcome`].
@@ -702,6 +724,51 @@ mod tests {
     }
 
     #[test]
+    fn a_command_or_a_changed_file_is_a_call() {
+        for (line, is) in [
+            (
+                r#"{"type":"item.completed","item":{"id":"1","type":"command_execution","command":"ls","exit_code":0}}"#,
+                true,
+            ),
+            (
+                r#"{"type":"item.completed","item":{"id":"2","type":"file_change","changes":[]}}"#,
+                true,
+            ),
+            (
+                r#"{"type":"item.started","item":{"id":"1","type":"command_execution","command":"ls"}}"#,
+                false,
+            ),
+            (
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"command_execution"}}"#,
+                false,
+            ),
+            (r#"{"type":"item.completed","item":{"type":"web_search"}}"#, false),
+            ("command_execution", false),
+        ] {
+            assert_eq!(tells_of_a_call(line), is, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_workers_rules_lead_its_prompt() {
+        let rule = cctui_proto::api::SessionContextItem {
+            kind: "rule".to_owned(),
+            name: "house".to_owned(),
+            title: "House".to_owned(),
+            body: "be terse".to_owned(),
+            version: 1,
+        };
+        let argv = dispatch("go").with_context("sess-1", &[rule]).build_argv();
+        let prompt = argv.last().expect("a prompt");
+        assert!(prompt.starts_with("<cctui-session-context>"), "{prompt}");
+        assert!(prompt.contains("### House\nbe terse"), "{prompt}");
+        assert!(prompt.ends_with("\n\ngo"), "{prompt}");
+
+        let bare = dispatch("go").with_context("sess-1", &[]).build_argv();
+        assert_eq!(bare.last().map(String::as_str), Some("go"));
+    }
+
+    #[test]
     fn build_argv_includes_agent_relay_when_granted() {
         let relay = crate::adapters::agent_mcp::AgentMcp::new(
             "/usr/bin/cctui-daemon".to_owned(),
@@ -868,6 +935,26 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(&d.result_file).unwrap()).unwrap();
             assert_eq!(result["status"], if success { "success" } else { "failed" });
         }
+    }
+
+    #[test]
+    fn cached_input_is_not_counted_as_fresh_input_too() {
+        let usage = json!({
+            "input_tokens": 1_000_000, "cached_input_tokens": 900_000, "output_tokens": 5
+        });
+        let event = usage_event("s", &usage);
+        assert!(
+            matches!(
+                event,
+                AdapterEvent::TokenUsage {
+                    input_tokens: 100_000,
+                    output_tokens: 5,
+                    cache_read_tokens: 900_000,
+                    ..
+                }
+            ),
+            "{event:?}"
+        );
     }
 
     #[test]

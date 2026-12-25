@@ -1,20 +1,24 @@
 <script lang="ts">
-	import { Badge, Button, Card, Checkbox, Disclosure, Heading, Icon, Text } from '@dorsk/tsumikit';
+	import { Badge, Button, Card, Checkbox, Disclosure, Icon, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import { renderMarkdown } from '#lib/markdown.ts';
 	import type { UserAction } from '@bindings/UserAction';
 	import type { UserActionStatus } from '@bindings/UserActionStatus';
+	import { foldOf, rememberFold } from './conversation/needsYouFold';
 	import { groupUserActions } from './conversation/userActions';
 
 	let {
 		actions,
 		interactive,
-		ontick
+		ontick,
+		scope
 	}: {
 		actions: UserAction[];
 		/** False for an archived or ended session: the list stays readable, ticks stop. */
 		interactive: boolean;
 		ontick: (id: string, status: UserActionStatus) => void;
+		/** The session its fold is remembered for; without one it starts open. */
+		scope?: string;
 	} = $props();
 
 	/** Open rows shown before "show N more"; blocking rows are never folded. */
@@ -22,6 +26,16 @@
 
 	const groups = $derived(groupUserActions(actions));
 	let showAll = $state(false);
+
+	let folded = $derived(foldOf(scope));
+	const blockingIds = $derived(groups?.open.filter((a) => a.blocking).map((a) => a.id) ?? []);
+	/** A blocking item that came after the fold opens the card again. */
+	const open = $derived(!folded || blockingIds.some((id) => !folded?.includes(id)));
+
+	function setOpen(next: boolean) {
+		folded = next ? null : blockingIds;
+		rememberFold(scope, folded);
+	}
 
 	const visible = $derived.by(() => {
 		if (!groups) return [];
@@ -48,6 +62,11 @@
 	</span>
 {/snippet}
 
+<!-- The kit turns every chevron inside an open disclosure, nested ones too. -->
+{#snippet chevron(open: boolean)}
+	<span class="ua-chevron"><Icon name={open ? 'chevron-up' : 'chevron-down'} /></span>
+{/snippet}
+
 {#snippet item(a: UserAction)}
 	<li class="ua-item" class:ua-blocking={a.blocking} data-ua-row data-blocking={a.blocking || undefined}>
 		{#if interactive}
@@ -57,8 +76,10 @@
 		{/if}
 		<div class="ua-body">
 			{#if a.detail}
-				<Disclosure chevron="end" flush>
-					{#snippet header()}{@render title(a)}{/snippet}
+				<Disclosure chevron={false} flush>
+					{#snippet header({ open })}
+						<span class="ua-line">{@render title(a)}{@render chevron(open)}</span>
+					{/snippet}
 					<div class="ua-detail">{@html renderMarkdown(a.detail ?? '')}</div>
 				</Disclosure>
 			{:else}
@@ -69,59 +90,70 @@
 {/snippet}
 
 {#if groups}
-	<Card padding="sm" gap="var(--sp-2)" style="margin:var(--sp-2) 0">
-		<div class="ua-head">
-			<Heading level={3} size="sm">{m.user_actions_heading()}</Heading>
-			<Badge tone="neutral" size="xs">{groups.open.length}</Badge>
-			{#if groups.blocking > 0}
-				<Badge tone="warn" size="xs">{m.user_actions_blocking_badge()}</Badge>
-			{/if}
-		</div>
-		{#if groups.blocking > 0}
-			<ul class="ua-list ua-blocking-group" aria-label={m.user_actions_blocking_badge()}>
-				{#each visible.filter((a) => a.blocking) as a (a.id)}
-					{@render item(a)}
-				{/each}
-			</ul>
-		{/if}
-		{#if visible.some((a) => !a.blocking)}
-			<ul class="ua-list">
-				{#each visible.filter((a) => !a.blocking) as a (a.id)}
-					{@render item(a)}
-				{/each}
-			</ul>
-		{/if}
-		{#if groups.open.length > Math.max(VISIBLE_OPEN, groups.blocking)}
-			<div class="ua-more">
-				<Button variant="link" size="sm" onclick={() => (showAll = !showAll)}>
-					{showAll ? m.user_actions_show_less() : m.user_actions_show_more({ count: hidden })}
-				</Button>
-			</div>
-		{/if}
-		{#if groups.resolved.length > 0}
-			<Disclosure size="compact" chevron="start" flush>
+	<Card padding="sm" style="margin:var(--sp-2) 0">
+		<div class="ua-fold">
+			<Disclosure size="compact" chevron="start" flush {open} onchange={setOpen}>
 				{#snippet header()}
-					<span class="ua-resolved-head"><Text tone="faint" size="xs">{resolvedSummary}</Text></span>
+					<div class="ua-head">
+						<Text size="sm" weight="semibold">{m.user_actions_heading()}</Text>
+						<Badge tone="neutral" size="xs">{groups.open.length}</Badge>
+						{#if groups.blocking > 0}
+							<Badge tone="warn" size="xs">{m.user_actions_blocking_badge()}</Badge>
+						{/if}
+					</div>
 				{/snippet}
-				<ul class="ua-list ua-resolved">
-					{#each groups.resolved as a (a.id)}
-						<li class="ua-item ua-resolved-row" class:ua-dropped={a.status === 'dropped'}>
-							<span class="ua-mark">
-								{#if a.status === 'done'}
-									<Icon name="check-circle" tone="ok" label={m.user_actions_status_done()} />
-								{:else}
-									<Icon name="x-circle" label={m.user_actions_status_dropped()} />
-								{/if}
-							</span>
-							<span class="ua-resolved-text">
-								<span class="ua-resolved-title"><Text size="xs" tone="faint">{a.title}</Text></span>
-								{#if a.note}<Text size="xs" tone="faint" italic>{a.note}</Text>{/if}
-							</span>
-						</li>
-					{/each}
-				</ul>
+				<div class="ua-panel">
+					{#if groups.blocking > 0}
+						<ul class="ua-list ua-blocking-group" aria-label={m.user_actions_blocking_badge()}>
+							{#each visible.filter((a) => a.blocking) as a (a.id)}
+								{@render item(a)}
+							{/each}
+						</ul>
+					{/if}
+					{#if visible.some((a) => !a.blocking)}
+						<ul class="ua-list">
+							{#each visible.filter((a) => !a.blocking) as a (a.id)}
+								{@render item(a)}
+							{/each}
+						</ul>
+					{/if}
+					{#if groups.open.length > Math.max(VISIBLE_OPEN, groups.blocking)}
+						<div class="ua-more">
+							<Button variant="link" size="sm" onclick={() => (showAll = !showAll)}>
+								{showAll ? m.user_actions_show_less() : m.user_actions_show_more({ count: hidden })}
+							</Button>
+						</div>
+					{/if}
+					{#if groups.resolved.length > 0}
+						<div class="ua-done">
+							<Disclosure size="compact" chevron={false} flush>
+								{#snippet header({ open })}
+									{@render chevron(open)}
+									<span class="ua-resolved-head"><Text tone="faint" size="xs">{resolvedSummary}</Text></span>
+								{/snippet}
+								<ul class="ua-list ua-resolved">
+									{#each groups.resolved as a (a.id)}
+										<li class="ua-item ua-resolved-row" class:ua-dropped={a.status === 'dropped'}>
+											<span class="ua-mark">
+												{#if a.status === 'done'}
+													<Icon name="check-circle" tone="ok" label={m.user_actions_status_done()} />
+												{:else}
+													<Icon name="x-circle" label={m.user_actions_status_dropped()} />
+												{/if}
+											</span>
+											<span class="ua-resolved-text">
+												<span class="ua-resolved-title"><Text size="xs" tone="faint">{a.title}</Text></span>
+												{#if a.note}<Text size="xs" tone="faint" italic>{a.note}</Text>{/if}
+											</span>
+										</li>
+									{/each}
+								</ul>
+							</Disclosure>
+						</div>
+					{/if}
+				</div>
 			</Disclosure>
-		{/if}
+		</div>
 	</Card>
 {/if}
 
@@ -131,6 +163,27 @@
 		align-items: center;
 		gap: var(--sp-2);
 		min-width: 0;
+	}
+	.ua-panel {
+		display: flex;
+		flex-direction: column;
+		gap: var(--sp-2);
+		padding-top: var(--sp-2);
+		color: var(--text);
+	}
+	.ua-line {
+		display: flex;
+		align-items: center;
+		gap: var(--sp-2);
+		width: 100%;
+	}
+	.ua-line > .ua-title {
+		flex: 1 1 auto;
+	}
+	.ua-chevron {
+		display: inline-flex;
+		flex: none;
+		color: var(--text-muted);
 	}
 	.ua-list {
 		display: flex;
@@ -172,6 +225,32 @@
 		min-width: 0;
 		text-align: start;
 		overflow-wrap: anywhere;
+	}
+	/* The kit makes a disclosure header a full touch target with its text in the
+	   middle: the first line and the checkbox share that middle. */
+	@media (pointer: coarse) {
+		/* A touch target brings its own room: none on top of it. */
+		.ua-fold {
+			margin-block: calc(-1 * var(--sp-2));
+		}
+		.ua-panel {
+			padding-top: 0;
+		}
+		.ua-done {
+			margin-top: calc(-1 * var(--sp-2));
+		}
+		.ua-list:not(.ua-resolved) {
+			gap: 0;
+		}
+		.ua-item:not(.ua-resolved-row) {
+			padding-block: 0;
+		}
+		.ua-check {
+			min-height: var(--touch-target);
+		}
+		.ua-title {
+			padding-block: max(0px, calc((var(--touch-target) - 1lh) / 2));
+		}
 	}
 	.ua-detail {
 		padding-top: var(--sp-1);

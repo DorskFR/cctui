@@ -49,13 +49,14 @@ pub struct ListDirsResponse {
 // resolves `machines.user_id` and applies `admin || owner == caller` before this
 // handler runs (404 unknown machine / 403 not-your-machine / admin bypass). The
 // handler only needs the machine id to talk to the daemon.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn list_dirs<S: SessionsContext>(
     State(state): State<S>,
     Path(machine_id): Path<String>,
     Query(params): Query<ListDirsParams>,
 ) -> Result<Json<ListDirsResponse>, AppError> {
     let machine_uuid = Uuid::parse_str(&machine_id)
-        .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "machine_id must be a uuid"))?;
+        .map_err(|_| AppError::bad_request("machine_id must be a uuid"))?;
 
     match bus::list_dirs(&state, machine_uuid, params.path).await {
         Ok(dirs) => Ok(Json(ListDirsResponse { dirs })),
@@ -65,16 +66,15 @@ pub async fn list_dirs<S: SessionsContext>(
         Err(bus::BusError::Timeout) => {
             Err(AppError::new(StatusCode::GATEWAY_TIMEOUT, "timed out waiting for the daemon"))
         }
-        Err(bus::BusError::ListDirs(msg)) if is_missing_dir(&msg) => {
-            Err(AppError::new(StatusCode::NOT_FOUND, msg))
-        }
-        Err(bus::BusError::ListDirs(msg)) => Err(AppError::new(StatusCode::BAD_REQUEST, msg)),
+        Err(bus::BusError::ListDirs(msg)) if is_missing_dir(&msg) => Err(AppError::not_found(msg)),
+        Err(bus::BusError::ListDirs(msg)) => Err(AppError::bad_request(msg)),
         Err(e) => Err(AppError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }
 }
 
 /// Whether the daemon on `machine_uuid` reports `path` as absent. A daemon it
 /// cannot reach, a timeout, or a refusal unrelated to existence is not a miss.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn dir_missing<S: SessionsContext>(state: &S, machine_uuid: Uuid, path: &str) -> bool {
     matches!(
         bus::list_dirs(state, machine_uuid, path.to_owned()).await,
@@ -96,13 +96,14 @@ pub struct GitInfoParams {
 }
 
 /// Same ownership guard as [`list_dirs`].
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn git_info<S: SessionsContext>(
     State(state): State<S>,
     Path(machine_id): Path<String>,
     Query(params): Query<GitInfoParams>,
 ) -> Result<Json<GitInfo>, AppError> {
     let machine_uuid = Uuid::parse_str(&machine_id)
-        .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "machine_id must be a uuid"))?;
+        .map_err(|_| AppError::bad_request("machine_id must be a uuid"))?;
 
     match bus::git_info(&state, machine_uuid, params.path, params.dirty).await {
         Ok(info) => Ok(Json(info)),
@@ -112,7 +113,7 @@ pub async fn git_info<S: SessionsContext>(
         Err(bus::BusError::Timeout) => {
             Err(AppError::new(StatusCode::GATEWAY_TIMEOUT, "timed out waiting for the daemon"))
         }
-        Err(bus::BusError::GitInfo(msg)) => Err(AppError::new(StatusCode::BAD_REQUEST, msg)),
+        Err(bus::BusError::GitInfo(msg)) => Err(AppError::bad_request(msg)),
         Err(e) => Err(AppError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }
 }
@@ -130,6 +131,7 @@ pub struct ReadFileParams {
 /// session-read authz for the caller, a live (non-archived, non-dead) session,
 /// and a path the agent actually linked in that session.
 #[allow(clippy::too_long_first_doc_paragraph)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, machine_id = %machine_id))]
 pub async fn read_file<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -138,14 +140,14 @@ pub async fn read_file<S: SessionsContext>(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let machine_uuid = Uuid::parse_str(&machine_id)
-        .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "machine_id must be a uuid"))?;
+        .map_err(|_| AppError::bad_request("machine_id must be a uuid"))?;
     let path = params.path.trim().to_owned();
     if path.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "path is required"));
+        return Err(AppError::bad_request("path is required"));
     }
     let sid = params.session_id.trim().to_owned();
     if sid.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "session_id is required"));
+        return Err(AppError::bad_request("session_id is required"));
     }
 
     let cwd = authorize_read(state.pool(), &ctx, machine_uuid, &sid, &path).await?;
@@ -158,6 +160,7 @@ pub async fn read_file<S: SessionsContext>(
 /// or, failing that, in the live session that linked it, from whichever machine
 /// that session runs on. The daemon may be connected to any replica; the bus
 /// forwards. The caller passes the same gates as `fs/file` against the owner.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn read_linked_file<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -167,12 +170,13 @@ pub async fn read_linked_file<S: SessionsContext>(
 ) -> Result<Response, AppError> {
     let path = params.path.trim().to_owned();
     if path.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "path is required"));
+        return Err(AppError::bad_request("path is required"));
     }
     let (owner, cwd) = authorize_linked_read(state.pool(), &ctx, &session_id, &path).await?;
     serve_read(&state, owner.machine_id, &owner.session_id, &path, cwd, &headers).await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn authorize_linked_read(
     pool: &sqlx::PgPool,
     ctx: &AuthContext,
@@ -194,12 +198,8 @@ async fn authorize_linked_read(
     } else {
         find_link_owner(pool, ctx, path, sid).await?
     };
-    let Some(owner) = owner else {
-        return Err(AppError::new(
-            StatusCode::NOT_FOUND,
-            "path is not linked in any session you can read",
-        ));
-    };
+    let owner = owner
+        .ok_or_else(|| AppError::not_found("path is not linked in any session you can read"))?;
     crate::authz::authorize_machine_read(ctx, owner.machine_id, pool)
         .await
         .map_err(|status| AppError::new(status, "not allowed to read this machine"))?;
@@ -207,6 +207,7 @@ async fn authorize_linked_read(
     Ok((owner, cwd))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn serve_read<S: SessionsContext>(
     state: &S,
     machine_uuid: Uuid,
@@ -253,6 +254,7 @@ async fn serve_read<S: SessionsContext>(
 /// leaks least: caller may read the session, the session is live, the path was
 /// linked in it. Returns the session's working dir for the daemon's own root
 /// check.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn authorize_read(
     pool: &sqlx::PgPool,
     ctx: &AuthContext,
@@ -272,25 +274,22 @@ async fn authorize_read(
     .fetch_optional(pool)
     .await?;
     let Some((machine, cwd, status, registered_at, last_heartbeat)) = row else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "unknown session_id"));
+        return Err(AppError::not_found("unknown session_id"));
     };
     if machine != Some(machine_uuid) {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            "session_id does not belong to this machine",
-        ));
+        return Err(AppError::bad_request("session_id does not belong to this machine"));
     }
 
     let (session_status, liveness) =
         crate::routes::sessions::resolve_status_liveness(&status, registered_at, last_heartbeat);
     if session_status == SessionStatus::Archived || liveness == Liveness::Dead {
         tracing::warn!(%sid, %path, ?session_status, ?liveness, "read-file refused: session not live");
-        return Err(AppError::new(StatusCode::FORBIDDEN, "session is no longer live"));
+        return Err(AppError::forbidden("session is no longer live"));
     }
 
     if !path_is_linked(pool, sid, path).await? {
         tracing::warn!(%sid, %path, "read-file refused: path not linked in this session");
-        return Err(AppError::new(StatusCode::FORBIDDEN, "path was not linked in this session"));
+        return Err(AppError::forbidden("path was not linked in this session"));
     }
     Ok(cwd)
 }
@@ -322,6 +321,7 @@ const OWNER_CANDIDATES: i64 = 16;
 /// against `/machines/{machine_id}/fs/file` with the owning `session_id`. Every
 /// gate on that route still applies — this route only discloses sessions the
 /// caller may already read.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn linked_file_owner<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -330,15 +330,10 @@ pub async fn linked_file_owner<S: SessionsContext>(
 ) -> Result<Json<LinkedFileOwner>, AppError> {
     let path = params.path.trim();
     if path.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "path is required"));
+        return Err(AppError::bad_request("path is required"));
     }
     find_link_owner(state.pool(), &ctx, path, &session_id).await?.map_or_else(
-        || {
-            Err(AppError::new(
-                StatusCode::NOT_FOUND,
-                "path is not linked in any session you can read",
-            ))
-        },
+        || Err(AppError::not_found("path is not linked in any session you can read")),
         |owner| Ok(Json(owner)),
     )
 }
@@ -349,6 +344,7 @@ type LinkOwnerRow = (String, Option<Uuid>, String, DateTime<Utc>, DateTime<Utc>)
 
 /// The first session other than `asked` that linked `path`, is live, and the
 /// caller may read. Newest link first, so a re-run of the same work wins.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn find_link_owner(
     pool: &sqlx::PgPool,
     ctx: &AuthContext,
@@ -385,6 +381,7 @@ async fn find_link_owner(
 
 const MAX_LINKS_PER_EVENT: usize = 64;
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn path_is_linked(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -408,6 +405,7 @@ const LINK_BLOBS_SQL: &str = "INSERT INTO session_blob_links (session_id, hash) 
         OR EXISTS (SELECT 1 FROM session_attachments a WHERE a.session_id = $1 AND a.hash = h) \
      ON CONFLICT DO NOTHING";
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn record_blob_link(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -546,10 +544,7 @@ fn file_response(
 
     if let Some(hash) = file.blob_hash.as_deref() {
         let Some(sid) = session_id else {
-            return Err(AppError::new(
-                StatusCode::CONFLICT,
-                "session_id is required to fetch a file this large",
-            ));
+            return Err(AppError::conflict("session_id is required to fetch a file this large"));
         };
         let target =
             format!("/api/v1/sessions/{}/blobs/{}", percent_encode(sid), percent_encode(hash));

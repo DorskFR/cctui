@@ -29,6 +29,7 @@ const item = (over: Partial<ContextItem>): ContextItem => ({
 	match: emptyMatch(),
 	tags: [],
 	enabled: true,
+	must_deliver: false,
 	version: 2,
 	pending: null,
 	created_by_session: null,
@@ -76,6 +77,35 @@ describe('ContextTable', () => {
 		expect(slug.textContent).toBe('cli-tools');
 		expect(title.textContent).toBe('CLI tools');
 		expect(slug.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+	});
+
+	it('names the owner on another user\'s entry and reads its machines as theirs', () => {
+		const owner = (i: ContextItem) => (i.user_id === 'bob' ? 'bob' : null);
+		render([item({ id: 'a', name: 'mine' }), item({ id: 'b', name: 'theirs', user_id: 'bob' })], {
+			owner,
+			nameOn: (i: ContextItem) => () => (owner(i) ? "bob's machines" : 'My machines')
+		});
+		const row = (name: string) => document.querySelector(`[data-row="${name}"]`)!;
+		expect(row('theirs').querySelector('[data-owner]')?.textContent?.trim()).toBe('bob');
+		expect(row('theirs').querySelector('[data-pills]')?.textContent?.trim()).toBe("bob's machines");
+		expect(row('mine').querySelector('[data-owner]')).toBeNull();
+	});
+
+	it('marks a rule that is always delivered', () => {
+		render([
+			item({ id: 'a', name: 'must', kind: 'rule', must_deliver: true }),
+			item({ id: 'b', name: 'may', kind: 'rule' })
+		]);
+		expect(document.querySelector('[data-row="must"] [data-must]')).not.toBeNull();
+		expect(document.querySelector('[data-row="may"] [data-must]')).toBeNull();
+	});
+
+	it('labels an untitled row by its slug alone', () => {
+		render([item({ name: 'cli-tools', title: '' })]);
+		const entry = document.querySelector('[data-row="cli-tools"] .c-entry');
+		expect(entry?.querySelector('[data-slug]')?.textContent).toBe('cli-tools');
+		expect(entry?.querySelector('[data-title]')).toBeNull();
+		expect(entry?.querySelector('.entry')?.getAttribute('title')).toBe('cli-tools');
 	});
 
 	it('shows why an entry reaches the picked target', () => {

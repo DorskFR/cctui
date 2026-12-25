@@ -18,8 +18,9 @@
 //! keeps a burst-429 from ping-ponging a session between accounts.
 
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::account_pick;
 use uuid::Uuid;
 
 use crate::account_resolve::AccountResolutionContext;
@@ -41,13 +42,10 @@ use crate::store::account_redirects::AccountRedirect;
 /// happens once per exhausted window; anything more frequent is a burst limit
 /// the account will recover from on its own, where hopping accounts only
 /// churns bindings (and prompt caches) for nothing.
+///
+/// Measured from the session's latest `session_account_rebinds` row, which
+/// commits with the binding move, so every replica sees the same cooldown.
 const FAILOVER_COOLDOWN: Duration = Duration::from_mins(1);
-
-/// Sessions that failed over recently, keyed by session id. Process-wide like
-/// the orphan-spam config: the map guards wall-clock spacing, which no test
-/// state isolation needs (tests inject their own map).
-static RECENT_FAILOVERS: LazyLock<dashmap::DashMap<String, Instant>> =
-    LazyLock::new(dashmap::DashMap::new);
 
 /// Opt-in: `CCTUI_GATEWAY_FAILOVER=1|true|on|yes`. Unset or anything else
 /// leaves failover off.
@@ -72,22 +70,6 @@ fn outage_failover_enabled() -> bool {
 #[must_use]
 pub fn flag_enables(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
-}
-
-/// True when `session_id` failed over within `cooldown` of `now`.
-#[must_use]
-pub fn cooldown_active(
-    map: &dashmap::DashMap<String, Instant>,
-    session_id: &str,
-    now: Instant,
-    cooldown: Duration,
-) -> bool {
-    map.get(session_id).is_some_and(|at| now.duration_since(*at) < cooldown)
-}
-
-/// Stamp `session_id` as having just failed over.
-pub fn note_failover(map: &dashmap::DashMap<String, Instant>, session_id: &str, now: Instant) {
-    map.insert(session_id.to_owned(), now);
 }
 
 /// Why a session was moved. Recorded verbatim on the audit row and used to
@@ -169,6 +151,33 @@ pub fn explicit_target(
 /// `(session, account owner, session user, account, family, account name, pool)`.
 type BoundToken = (String, Uuid, Option<Uuid>, Uuid, String, String, Option<Uuid>);
 
+/// The live binding behind a session-token hash, and whether the session
+/// failed over within [`FAILOVER_COOLDOWN`].
+async fn bound_token(pool: &sqlx::PgPool, token_hash: &str) -> Option<(BoundToken, bool)> {
+    type Row = (String, Uuid, Option<Uuid>, Uuid, String, String, Option<Uuid>, bool);
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT t.session_id, ap.user_id, COALESCE(t.user_id, s.user_id), \
+                    ap.account_id, ap.family, a.name, t.pool_id, \
+                    EXISTS (SELECT 1 FROM session_account_rebinds r \
+                             WHERE r.session_id = t.session_id \
+                               AND r.created_at > now() - $2 * interval '1 second') \
+             FROM session_tokens t \
+             JOIN account_providers ap ON ap.id = t.account_id \
+             JOIN accounts a ON a.id = ap.account_id \
+             LEFT JOIN sessions s ON s.id = t.session_id \
+             WHERE t.token_hash = $1 AND t.revoked_at IS NULL",
+    )
+    .bind(token_hash)
+    .bind(FAILOVER_COOLDOWN.as_secs_f64())
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    row.map(|(session, owner, user, account, family, name, pool_id, cooling)| {
+        ((session, owner, user, account, family, name, pool_id), cooling)
+    })
+}
+
 /// The credential the session behind `session_token` may move to, or `None`
 /// when nothing authorises a move — the caller then mirrors / refuses as
 /// before.
@@ -188,26 +197,13 @@ pub async fn pick_failover_target(
     // token's user, which a spawn grantee holds on the machine owner's session),
     // and every elected target is re-checked against them: on a shared account
     // the owner's pool holds accounts the grantee was never given.
-    let bound: Option<BoundToken> = sqlx::query_as(
-        "SELECT t.session_id, ap.user_id, COALESCE(t.user_id, s.user_id), \
-                    ap.account_id, ap.family, a.name, t.pool_id \
-             FROM session_tokens t \
-             JOIN account_providers ap ON ap.id = t.account_id \
-             JOIN accounts a ON a.id = ap.account_id \
-             LEFT JOIN sessions s ON s.id = t.session_id \
-             WHERE t.token_hash = $1 AND t.revoked_at IS NULL",
-    )
-    .bind(&hash)
-    .fetch_optional(state.failover_pool())
-    .await
-    .ok()
-    .flatten();
-    let (session_id, user_id, session_user, from_account, family, from_account_name, pool_id) =
-        bound?;
-    let session_user = session_user.unwrap_or(user_id);
-    if cooldown_active(&RECENT_FAILOVERS, &session_id, Instant::now(), FAILOVER_COOLDOWN) {
+    let (bound, cooling_down) = bound_token(state.failover_pool(), &hash).await?;
+    if cooling_down {
         return None;
     }
+    let (session_id, user_id, session_user, from_account, family, from_account_name, pool_id) =
+        bound;
+    let session_user = session_user.unwrap_or(user_id);
 
     // 1. The pool the session was launched into, when its owner armed failover.
     if let Some(pool_id) = pool_id
@@ -311,12 +307,7 @@ async fn pick_within_pool(
         .into_iter()
         .filter(|m| m.provider_id != exclude_provider)
         .filter(|m| {
-            crate::account_pick::serves_model(
-                fam,
-                m.models.as_ref(),
-                m.model_aliases.as_ref(),
-                model,
-            )
+            account_pick::serves_model(fam, m.models.as_ref(), m.model_aliases.as_ref(), model)
         })
         .collect();
     if session_user != user_id {
@@ -355,6 +346,7 @@ async fn pick_within_pool(
         .iter()
         .zip(usages.iter())
         .map(|(m, usage)| crate::account_pick::Candidate {
+            id: m.provider_id,
             name: m.name.clone(),
             windows: usage
                 .as_ref()
@@ -451,14 +443,14 @@ fn elect_among(
     let subset: Vec<crate::account_pick::Candidate> =
         admitted.iter().map(|i| candidates[*i].clone()).collect();
     let pick = if pool.strategy == crate::store::account_pools::STRATEGY_ORDERED {
-        crate::account_pick::pick_in_order(&subset, model, now)
+        account_pick::pick_in_order(&subset, model, now)
     } else {
-        crate::account_pick::pick_account(&subset, model, now)
+        account_pick::pick_account(&subset, model, now)
     };
-    let crate::account_pick::Pick::Chosen { name, .. } = pick else { return None };
+    let crate::account_pick::Pick::Chosen { id, .. } = pick else { return None };
     // Measured room only: see the note above on why an unreadable member is
     // not a failover target even though it is a launch candidate.
-    admitted.into_iter().find(|i| candidates[*i].name == name && candidates[*i].usage_known)
+    admitted.into_iter().find(|i| candidates[*i].id == id && candidates[*i].usage_known)
 }
 
 /// Repoint the session's live token row from `from_provider` to the elected
@@ -480,7 +472,6 @@ pub async fn rebind_session(
         }
     };
     if rebound {
-        note_failover(&RECENT_FAILOVERS, &target.session_id, Instant::now());
         // The token string is unchanged — clear any orphan-spam block on its
         // fingerprint, and dismiss the per-chat soft-limit banner.
         state.clear_failover_signals(&target.session_id).await;
@@ -691,17 +682,6 @@ mod tests {
         assert_eq!(explicit_target(&rules, a, "anthropic", Some("opus")), None);
     }
 
-    #[test]
-    fn cooldown_spaces_rebinds_and_expires() {
-        let map = dashmap::DashMap::new();
-        let t0 = Instant::now();
-        assert!(!cooldown_active(&map, "s1", t0, Duration::from_mins(1)));
-        note_failover(&map, "s1", t0);
-        assert!(cooldown_active(&map, "s1", t0 + Duration::from_secs(59), Duration::from_mins(1)));
-        assert!(!cooldown_active(&map, "s1", t0 + Duration::from_secs(61), Duration::from_mins(1)));
-        assert!(!cooldown_active(&map, "s2", t0, Duration::from_mins(1)));
-    }
-
     fn pool(strategy: &str, failover: bool) -> AccountPool {
         AccountPool {
             id: Uuid::new_v4(),
@@ -715,6 +695,7 @@ mod tests {
 
     fn member(name: &str, five_hour_pct: f64, usage_known: bool) -> crate::account_pick::Candidate {
         crate::account_pick::Candidate {
+            id: Uuid::new_v4(),
             name: name.to_owned(),
             windows: if usage_known {
                 vec![cctui_proto::api::soft_limit::UsageWindow {
@@ -724,6 +705,7 @@ mod tests {
                     utilization: five_hour_pct,
                     amount_usd: None,
                     resets_at: Some(Utc::now() + chrono::Duration::hours(3)),
+                    window_seconds: None,
                     model_id: None,
                     model_display_name: None,
                 }]
@@ -915,6 +897,15 @@ mod tests {
     }
 
     #[test]
+    fn of_two_members_with_one_name_the_elected_one_is_taken() {
+        let p = pool(crate::store::account_pools::STRATEGY_HEADROOM, true);
+        let candidates = [member("work", 100.0, true), member("work", 5.0, true)];
+        let providers = [Uuid::new_v4(), Uuid::new_v4()];
+        let t = elect(&p, &candidates, &providers, &NO_OUTAGE).unwrap();
+        assert_eq!(t.provider_id, providers[1], "the member with room, not its spent namesake");
+    }
+
+    #[test]
     fn an_incident_that_did_not_change_the_pick_is_still_the_pools_doing() {
         let p = pool(crate::store::account_pools::STRATEGY_HEADROOM, true);
         let candidates = [member("roomy", 5.0, true), member("tight", 60.0, true)];
@@ -1074,5 +1065,172 @@ mod tests {
             1,
             "a lost race writes no audit row"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failover_on_one_replica_cools_the_session_down_on_another() {
+        let Some(url) = cctui_server_kernel::test_support::db_url(
+            "a_failover_on_one_replica_cools_the_session_down_on_another",
+        ) else {
+            return;
+        };
+        let connect = || async {
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect(&url)
+                .await
+                .expect("connect test db")
+        };
+        let (replica_a, replica_b) = (connect().await, connect().await);
+        let (session_id, from, to) = seed_bound_session(&replica_a).await;
+        let hash: String =
+            sqlx::query_scalar("SELECT token_hash FROM session_tokens WHERE session_id = $1")
+                .bind(&session_id)
+                .fetch_one(&replica_a)
+                .await
+                .expect("token hash");
+        let (_, cooling) = bound_token(&replica_b, &hash).await.expect("bound token");
+        assert!(!cooling, "a session that never moved may fail over");
+
+        let target = FailoverTarget {
+            session_id: session_id.clone(),
+            provider_id: to,
+            account_name: "to".to_owned(),
+            from_account_name: "from".to_owned(),
+            pool_id: None,
+            reason: REASON_POOL.to_owned(),
+        };
+        assert!(commit_rebind(&replica_a, &target, from).await.unwrap());
+        let (bound, cooling) = bound_token(&replica_b, &hash).await.expect("bound token");
+        assert_eq!(bound.5, format!("to-{}", bound.1), "replica B sees the new binding");
+        assert!(cooling, "replica B honours the cooldown replica A started");
+
+        sqlx::query(
+            "UPDATE session_account_rebinds SET created_at = now() - interval '61 seconds' \
+             WHERE session_id = $1",
+        )
+        .bind(&session_id)
+        .execute(&replica_a)
+        .await
+        .expect("age the rebind");
+        let (_, cooling) = bound_token(&replica_b, &hash).await.expect("bound token");
+        assert!(!cooling, "the cooldown expires after a minute");
+    }
+
+    fn metered(message_id: &str) -> cctui_server_kernel::cost::CapturedUsage {
+        cctui_server_kernel::cost::CapturedUsage {
+            message_id: Some(message_id.to_owned()),
+            usage: cctui_server_kernel::cost::TokenUsage {
+                input: 1_000_000,
+                cached_input: 0,
+                output: 0,
+            },
+        }
+    }
+
+    async fn week_input(pool: &sqlx::PgPool, provider: Uuid) -> i64 {
+        crate::gateway::usage::window_tallies(pool, provider, "7 days")
+            .await
+            .iter()
+            .map(|(_, usage, _)| usage.input)
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn spend_stays_with_the_account_that_served_it_after_a_move() {
+        let Some(url) = cctui_server_kernel::test_support::db_url(
+            "spend_stays_with_the_account_that_served_it_after_a_move",
+        ) else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let (session_id, from, to) = seed_bound_session(&pool).await;
+        let family = crate::gateway::Family::Fireworks;
+        let record = |provider: Uuid, id: &str| {
+            crate::gateway::usage::record_metered_usage(
+                pool.clone(),
+                provider,
+                family,
+                session_id.clone(),
+                None,
+                metered(id),
+            )
+        };
+        record(from, "before").await;
+        crate::daemon_usage::insert_token_usage(&pool, &session_id, "daemon", 5, 0, 0, 0)
+            .await
+            .expect("daemon usage");
+        assert_eq!(week_input(&pool, from).await, 1_000_005);
+
+        let target = FailoverTarget {
+            session_id: session_id.clone(),
+            provider_id: to,
+            account_name: "to".to_owned(),
+            from_account_name: "from".to_owned(),
+            pool_id: None,
+            reason: REASON_POOL.to_owned(),
+        };
+        assert!(commit_rebind(&pool, &target, from).await.unwrap());
+        assert_eq!(week_input(&pool, from).await, 1_000_005, "the old account keeps its spend");
+        assert_eq!(week_input(&pool, to).await, 0, "the new one starts without it");
+
+        record(to, "after").await;
+        assert_eq!(week_input(&pool, from).await, 1_000_005);
+        assert_eq!(week_input(&pool, to).await, 1_000_000);
+
+        let whole: i64 =
+            crate::gateway::usage::model_tallies(&pool, to, "stu.session_id = $2", &session_id)
+                .await
+                .iter()
+                .map(|(_, usage, _)| usage.input)
+                .sum();
+        assert_eq!(whole, 2_000_005, "a session's own cap follows it across accounts");
+    }
+
+    #[tokio::test]
+    async fn a_service_tokens_calls_count_on_its_account() {
+        let Some(url) = cctui_server_kernel::test_support::db_url(
+            "a_service_tokens_calls_count_on_its_account",
+        ) else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let (_, provider, other) = seed_bound_session(&pool).await;
+        let user: Uuid = sqlx::query_scalar("SELECT user_id FROM account_providers WHERE id = $1")
+            .bind(provider)
+            .fetch_one(&pool)
+            .await
+            .expect("provider owner");
+        let (token, _) =
+            cctui_server_kernel::store::tokens::mint_service(&pool, user, provider, "svc")
+                .await
+                .expect("mint");
+        let session_id: String =
+            sqlx::query_scalar("SELECT session_id FROM session_tokens WHERE token_hash = $1")
+                .bind(cctui_server_kernel::auth::sha256_hex(&token))
+                .fetch_one(&pool)
+                .await
+                .expect("service token row");
+        for _ in 0..2 {
+            crate::gateway::usage::record_metered_usage(
+                pool.clone(),
+                provider,
+                crate::gateway::Family::Fireworks,
+                session_id.clone(),
+                None,
+                metered("call"),
+            )
+            .await;
+        }
+        assert_eq!(week_input(&pool, provider).await, 1_000_000, "one answered call, once");
+        assert_eq!(week_input(&pool, other).await, 0);
     }
 }

@@ -304,3 +304,150 @@ async fn a_previously_shipped_checksum_is_still_accepted() {
     })
     .await;
 }
+
+type Ledger = Vec<(i64, String, String, bool)>;
+
+async fn ledger(pool: &sqlx::PgPool) -> Ledger {
+    sqlx::query_as(
+        "SELECT version, encode(checksum, 'hex'), installation, breaking \
+         FROM _cctui_schema_migrations WHERE package = 'workspace' ORDER BY version",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn installed_on(pool: &sqlx::PgPool) -> Vec<(i64, String)> {
+    sqlx::query_as(
+        "SELECT version, installed_on::text FROM _cctui_schema_migrations \
+         WHERE package = 'workspace' ORDER BY version",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn shape(pool: &sqlx::PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT format('column %s.%s %s %s', table_name, column_name, data_type, is_nullable) \
+           FROM information_schema.columns WHERE table_schema = 'public' \
+         UNION ALL SELECT 'index ' || indexdef FROM pg_indexes WHERE schemaname = 'public' \
+         UNION ALL SELECT format('trigger %s.%s', tgrelid::regclass, tgname) \
+           FROM pg_trigger WHERE NOT tgisinternal \
+         ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+fn other_line(sql_53: &'static str) -> Vec<Migration> {
+    let mut stream = super::MIGRATIONS[..52].to_vec();
+    stream.push(Migration { version: 53, name: "drop_redteam_runs", sql: sql_53 });
+    stream
+}
+
+async fn installed_as_other_line(pool: &sqlx::PgPool, sql_53: &'static str) -> MigrationConnection {
+    let conn = installed_until(pool, &other_line(sql_53)).await;
+    let breaking: Vec<i64> = cctui_server_kernel::schema::breaking(super::COMPAT)
+        .filter(|v| *v < 53)
+        .chain([53])
+        .collect();
+    sqlx::query(
+        "UPDATE _cctui_schema_migrations SET breaking = true \
+         WHERE package = 'workspace' AND version = ANY($1)",
+    )
+    .bind(breaking)
+    .execute(pool)
+    .await
+    .unwrap();
+    conn
+}
+
+fn drop_redteam_runs() -> &'static str {
+    super::MIGRATIONS.iter().find(|m| m.name == "drop_redteam_runs").unwrap().sql
+}
+
+#[test]
+fn the_renumbered_checksum_is_this_lines_drop_redteam_runs() {
+    let [entry] = super::RENUMBERED else { panic!("one renumbered migration") };
+    let moved = super::MIGRATIONS.iter().find(|m| m.version == entry.moved_to).unwrap();
+    assert_eq!(moved.name, "drop_redteam_runs");
+    assert_eq!(hex::encode(Sha256::digest(moved.sql.as_bytes())), entry.checksum);
+}
+
+#[tokio::test]
+async fn a_database_from_the_other_numbering_ends_in_this_lines_state() {
+    with_isolated_database("renumbered_reference", |fresh| async move {
+        cctui_server_kernel::schema::core::bootstrap(&fresh).await.unwrap();
+        let mut conn = migration_connection(&fresh).await.unwrap();
+        super::provision(&mut conn, true).await.unwrap();
+        drop(conn);
+        let (want_ledger, want_shape) = (ledger(&fresh).await, shape(&fresh).await);
+
+        with_isolated_database("renumbered_other_line", |pool| async move {
+            let mut conn = installed_as_other_line(&pool, drop_redteam_runs()).await;
+            let before = installed_on(&pool).await;
+            sqlx::query(
+                "INSERT INTO _cctui_schema_migrations (package, version, checksum, installation) \
+                 VALUES ('fixture', 1, '\\x00', 'bootstrap')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            super::provision(&mut conn, true).await.expect("the other numbering upgrades");
+            assert_eq!(ledger(&pool).await, want_ledger, "recorded as this line records it");
+            assert_eq!(shape(&pool).await, want_shape, "the same schema as a fresh install");
+            let after = installed_on(&pool).await;
+            assert_eq!(after[..52], before[..52], "the shared prefix is untouched");
+            assert_eq!(after[53], (54, before[52].1.clone()), "the drop keeps when it ran");
+
+            super::provision(&mut conn, true).await.expect("a second start is a no-op");
+            assert_eq!(installed_on(&pool).await, after, "realigned once");
+            let fixture: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM _cctui_schema_migrations WHERE package = 'fixture'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(fixture, 1, "other packages are not touched");
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_database_on_this_numbering_is_not_realigned() {
+    with_isolated_database("renumbered_this_line", |pool| async move {
+        let mut conn = installed_until(&pool, &super::MIGRATIONS[..53]).await;
+        let before = installed_on(&pool).await;
+        let claim_token = recorded_checksum(&pool, 53).await;
+
+        super::provision(&mut conn, true).await.unwrap();
+        assert_eq!(installed_on(&pool).await[..53], before[..], "53 stays where it ran");
+        assert_eq!(recorded_checksum(&pool, 53).await, claim_token);
+        assert_eq!(recorded_checksum(&pool, 54).await, super::RENUMBERED[0].checksum);
+        let versions: Vec<i64> = ledger(&pool).await.iter().map(|r| r.0).collect();
+        assert_eq!(versions, (1..=73).collect::<Vec<_>>());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_unknown_migration_53_is_still_refused() {
+    with_isolated_database("renumbered_unknown", |pool| async move {
+        let mut conn = installed_as_other_line(&pool, "SELECT 53;").await;
+        let before = (ledger(&pool).await, installed_on(&pool).await, shape(&pool).await);
+
+        let refused = super::provision(&mut conn, true).await;
+        assert!(
+            refused.as_ref().is_err_and(|e| e.to_string().contains("unsupported or altered")),
+            "{refused:?}"
+        );
+        let after = (ledger(&pool).await, installed_on(&pool).await, shape(&pool).await);
+        assert_eq!(after, before, "a refused history is left as it was");
+    })
+    .await;
+}

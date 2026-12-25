@@ -18,16 +18,15 @@
 use crate::context::DispatchCore;
 use std::collections::BTreeMap;
 
-use axum::http::StatusCode;
 use chrono::Utc;
 use uuid::Uuid;
 
 use crate::child_exec::ChildExecutionContext;
-use crate::child_policy::ChildSlots;
 use cctui_proto::api::soft_limit::{self, UsageWindow};
 #[cfg(test)]
 use cctui_proto::api::soft_limit::{Decision, SoftLimits};
 use cctui_server_kernel::accounts_types::UsageContext;
+use cctui_server_kernel::dispatch_types::ChildSlots;
 use cctui_server_kernel::error::AppError;
 
 /// Host completion evidence for the usage tool's child-slot report.
@@ -47,7 +46,7 @@ pub use cctui_server_kernel::dispatch_types::{
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "child_landings", session_id = %session_id, user_id = %owner),
+    fields(session_id = %session_id, user_id = %owner)
 )]
 pub async fn child_landings(
     state: &impl SessionLimitsContext,
@@ -70,7 +69,7 @@ pub async fn child_landings(
                     .await
                 {
                     Ok(landing) => ChildLandingView {
-                        account: Some(landing.account),
+                        account: Some(landing.account.name),
                         via_pool: landing.pool.is_some(),
                         ..ChildLandingView::default()
                     },
@@ -92,7 +91,7 @@ pub async fn child_landings(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "spawnable_landings", session_id = %session_id, user_id = %owner),
+    fields(session_id = %session_id, user_id = %owner)
 )]
 async fn spawnable_landings(
     state: &impl SessionLimitsContext,
@@ -115,10 +114,6 @@ fn window_views(windows: Vec<UsageWindow>, now: chrono::DateTime<Utc>) -> Vec<Wi
         .collect()
 }
 
-fn deny(code: StatusCode, msg: impl Into<String>) -> AppError {
-    AppError::new(code, msg)
-}
-
 /// The calling session's own row: who owns it, what it runs on, and any
 /// durable soft-limit block a previous refusal wrote onto it.
 #[derive(Debug, sqlx::FromRow)]
@@ -137,11 +132,7 @@ struct Unregistered {
     model: Option<String>,
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "session_row", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn session_row(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -176,7 +167,8 @@ async fn session_row(
 }
 
 /// The account the session's live token is pinned to. Ordered so a live token
-/// wins over a revoked one, matching how the spawn path resolves the same row.
+/// wins over a revoked one, and the token of the harness's own provider over
+/// those a multi-provider account adds beside it.
 #[derive(Debug, sqlx::FromRow)]
 struct Binding {
     provider_id: Uuid,
@@ -187,15 +179,25 @@ struct Binding {
     pool: Option<String>,
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "binding_for", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn binding_for(
     pool: &sqlx::PgPool,
     session_id: &str,
 ) -> Result<Option<Binding>, sqlx::Error> {
+    // Before the harness registers the session, its dispatch names the adapter.
+    let adapter: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE( \
+             (SELECT adapter_id FROM sessions WHERE id = $1), \
+             (SELECT COALESCE(adapter, 'claude-code') FROM dispatch_records \
+               WHERE session_id = $1))",
+    )
+    .bind(session_id)
+    .fetch_one(pool)
+    .await?;
+    let family = adapter
+        .as_deref()
+        .and_then(cctui_server_kernel::accounts_types::Family::try_from_adapter)
+        .map(cctui_server_kernel::accounts_types::Family::label);
     sqlx::query_as(
         "SELECT st.account_id AS provider_id, a.id AS account_id, a.name, a.emoji, \
                 ap.provider, p.name AS pool \
@@ -204,9 +206,12 @@ async fn binding_for(
          JOIN accounts a ON a.id = ap.account_id \
          LEFT JOIN account_pools p ON p.id = st.pool_id \
          WHERE st.session_id = $1 \
-         ORDER BY (st.revoked_at IS NULL) DESC, st.created_at DESC LIMIT 1",
+         ORDER BY (st.revoked_at IS NULL) DESC, COALESCE(ap.family = $2, false) DESC, \
+                  st.created_at DESC \
+         LIMIT 1",
     )
     .bind(session_id)
+    .bind(family)
     .fetch_optional(pool)
     .await
 }
@@ -232,7 +237,7 @@ pub fn models_in_play(windows: &[UsageWindow], current: Option<&str>) -> Vec<Str
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "inspect", session_id = %session_id, user_id = %caller),
+    fields(session_id = %session_id, user_id = %caller)
 )]
 pub async fn inspect(
     state: &impl SessionLimitsContext,
@@ -241,17 +246,16 @@ pub async fn inspect(
     q: &LimitsQuery,
 ) -> Result<SessionLimits, AppError> {
     let Some(session) = session_row(state.child_state().pool(), session_id).await? else {
-        return Err(deny(StatusCode::NOT_FOUND, "calling session not found"));
+        return Err(AppError::not_found("calling session not found"));
     };
     if session.user_id != Some(caller) {
-        return Err(deny(StatusCode::FORBIDDEN, "session belongs to another user"));
+        return Err(AppError::forbidden("session belongs to another user"));
     }
     let SessionRow { model: current_model, soft_limit_reason, soft_limit_key, .. } = session;
 
     let binding = binding_for(state.child_state().pool(), session_id).await?;
     let Some(binding) = binding else {
-        return Err(deny(
-            StatusCode::NOT_FOUND,
+        return Err(AppError::not_found(
             "this session has no cctui gateway token, so no account limits apply to it — it is \
              not proxied through cctui (an unbound or non-proxied adapter). Nothing is capping \
              it on cctui's side.",
@@ -271,12 +275,12 @@ pub async fn inspect(
 
     let mut windows = usage.as_ref().map(soft_limit::normalize_usage_windows).unwrap_or_default();
 
-    let account_caps = crate::hooks::DispatchUsage::reload_account(state, binding.provider_id)
-        .await
-        .map(|acct| acct.soft_limits)
-        .unwrap_or_default();
-    let budget = state.child_state().session_usd_budgets().get(session_id).map(|b| *b);
+    let account_caps = account_caps(state.child_state().pool(), binding.provider_id).await;
+    let budget = child_budget(state, session_id).await;
     let caps = cctui_server_kernel::accounts_types::merge_session_budget(&account_caps, budget);
+
+    let no_prices = caps.limits.contains_key(soft_limit::KEY_SESSION_USD)
+        && lacks_prices(state.child_state().pool(), binding.provider_id).await;
 
     let mut spend = BTreeMap::new();
     if let Some(spent) =
@@ -320,6 +324,7 @@ pub async fn inspect(
         windows: views,
         caps,
         spend,
+        note: no_prices.then_some(NO_PRICES),
         decision,
         per_model,
         block: soft_limit_reason.map(|reason| BlockView { reason, key: soft_limit_key }),
@@ -328,6 +333,62 @@ pub async fn inspect(
         age_secs,
         stale: cache_stale,
     })
+}
+
+const NO_PRICES: &str = "cctui knows no prices for this account's models, so everything counts \
+     as $0.00 and the dollar limit never stops this session.";
+
+/// Whether the credential's catalog names no price at all, as that of a Claude
+/// or `ChatGPT` login does unless somebody filled it in.
+#[tracing::instrument(target = "otel", skip_all, fields(provider_id = %provider_id))]
+async fn lacks_prices(pool: &sqlx::PgPool, provider_id: Uuid) -> bool {
+    let catalog: Result<Option<Option<serde_json::Value>>, sqlx::Error> =
+        sqlx::query_scalar("SELECT models FROM account_providers WHERE id = $1")
+            .bind(provider_id)
+            .fetch_optional(pool)
+            .await;
+    match catalog {
+        Ok(catalog) => !cctui_server_kernel::cost::has_prices(catalog.flatten().as_ref()),
+        Err(e) => {
+            tracing::warn!(%provider_id, error = %e, "reading an account's prices failed");
+            false
+        }
+    }
+}
+
+/// The soft limits set on the credential the session runs on.
+#[tracing::instrument(target = "otel", skip_all, fields(provider_id = %provider_id))]
+async fn account_caps(pool: &sqlx::PgPool, provider_id: Uuid) -> soft_limit::SoftLimits {
+    let stored: Result<Option<Option<serde_json::Value>>, sqlx::Error> =
+        sqlx::query_scalar("SELECT soft_limits_json FROM account_providers WHERE id = $1")
+            .bind(provider_id)
+            .fetch_optional(pool)
+            .await;
+    match stored {
+        Ok(caps) => soft_limit::SoftLimits::from_json(caps.flatten().as_ref()),
+        Err(e) => {
+            tracing::warn!(%provider_id, error = %e, "reading an account's soft limits failed");
+            soft_limit::SoftLimits::default()
+        }
+    }
+}
+
+/// The budget a `CctuiAgent` parent set, from memory or, in a process that did
+/// not start the child, from its spawn record.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn child_budget(state: &impl SessionLimitsContext, session_id: &str) -> Option<f64> {
+    let known = state.child_state().session_usd_budgets().get(session_id).map(|b| *b);
+    if known.is_some() {
+        return known;
+    }
+    let pool = state.child_state().pool();
+    match cctui_server_kernel::store::spawn_capabilities::get(pool, session_id).await {
+        Ok(cap) => cap.and_then(|c| c.budget_usd),
+        Err(e) => {
+            tracing::warn!(%session_id, error = %e, "reading the child's budget failed");
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -353,6 +414,7 @@ mod tests {
             utilization,
             amount_usd: None,
             resets_at: Some(Utc::now() + chrono::Duration::hours(3)),
+            window_seconds: None,
             model_id: model.map(str::to_owned),
             model_display_name: None,
         }
@@ -562,6 +624,32 @@ mod tests {
         sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(pool).await.ok();
     }
 
+    #[tokio::test]
+    async fn the_account_caps_in_force_are_reported() {
+        let Some(url) = test_db_url("limits_account_caps") else { return };
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+        let owner = seed_owner(&pool).await;
+        let provider = owner.2;
+        assert!(account_caps(&pool, provider).await.is_unset());
+        sqlx::query("UPDATE account_providers SET soft_limits_json = $2 WHERE id = $1")
+            .bind(provider)
+            .bind(serde_json::json!({ "session": { "cap_pct": 90 } }))
+            .execute(&pool)
+            .await
+            .expect("set a cap");
+        let caps = account_caps(&pool, provider).await;
+        assert!(lacks_prices(&pool, provider).await, "a dollar limit would be no limit");
+        sqlx::query("UPDATE account_providers SET models = $2 WHERE id = $1")
+            .bind(provider)
+            .bind(serde_json::json!([{ "model": "m", "price_input_per_mtok": 1.0 }]))
+            .execute(&pool)
+            .await
+            .expect("set a price");
+        assert!(!lacks_prices(&pool, provider).await);
+        forget_owner(&pool, owner, &[]).await;
+        assert_eq!(caps.limits[soft_limit::KEY_SESSION].cap_pct, Some(90));
+    }
+
     /// A worker asks before its harness registered the session: the dispatch
     /// record, else a token minted for the caller, answers for the row.
     #[tokio::test]
@@ -628,6 +716,97 @@ mod tests {
         assert_eq!(row.soft_limit_reason.as_deref(), Some("weekly cap"));
 
         forget_owner(&pool, owner, &[dispatched.as_str(), spawned.as_str(), orphan.as_str()]).await;
+    }
+
+    /// A dispatch mints one token per provider of the account, the harness's
+    /// own not last: the worker still reads the limits of its own provider.
+    #[tokio::test]
+    async fn a_worker_on_a_two_provider_account_is_bound_to_its_own_harness() {
+        let Some(url) = test_db_url("limits_two_providers") else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let owner = seed_owner(&pool).await;
+        let (uid, acct, anthropic) = owner;
+        let openai = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO account_providers \
+                 (id, user_id, provider, encrypted_refresh_token, account_id) \
+             VALUES ($1, $2, 'openai', 'x', $3)",
+        )
+        .bind(openai)
+        .bind(uid)
+        .bind(acct)
+        .execute(&pool)
+        .await
+        .expect("seed second provider");
+        let sid = |name: &str| format!("limits-{name}-{uid}");
+        let (claude, codex, bare) = (sid("claude"), sid("codex"), sid("bare"));
+        for (session, adapter) in [(&claude, None), (&codex, Some("codex"))] {
+            sqlx::query(
+                "INSERT INTO dispatch_records (session_id, user_id, dispatcher_name, adapter) \
+                 VALUES ($1, $2, 'k8s', $3)",
+            )
+            .bind(session)
+            .bind(uid)
+            .bind(adapter)
+            .execute(&pool)
+            .await
+            .expect("seed dispatch record");
+        }
+        for session in [&claude, &codex, &bare] {
+            for (provider, age_secs) in [(anthropic, 1.0), (openai, 0.0)] {
+                sqlx::query(
+                    "INSERT INTO session_tokens \
+                         (token_hash, session_id, account_id, user_id, created_at) \
+                     VALUES ($1, $2, $3, $4, now() - make_interval(secs => $5))",
+                )
+                .bind(format!("th-{session}-{provider}"))
+                .bind(session)
+                .bind(provider)
+                .bind(uid)
+                .bind(age_secs)
+                .execute(&pool)
+                .await
+                .expect("seed token");
+            }
+        }
+
+        let mut bound = Vec::new();
+        for session in [&claude, &codex, &bare] {
+            bound.push(binding_for(&pool, session).await.unwrap().expect("bound").provider_id);
+        }
+        sqlx::query(
+            "INSERT INTO sessions (id, machine_id, working_dir, user_id, status, adapter_id) \
+             VALUES ($1, 'm1', '/w', $2, 'active', 'claude-code')",
+        )
+        .bind(&claude)
+        .bind(uid)
+        .execute(&pool)
+        .await
+        .expect("seed session");
+        bound.push(binding_for(&pool, &claude).await.unwrap().expect("bound").provider_id);
+
+        sqlx::query("DELETE FROM session_tokens WHERE account_id = $1")
+            .bind(openai)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM account_providers WHERE id = $1")
+            .bind(openai)
+            .execute(&pool)
+            .await
+            .ok();
+        forget_owner(&pool, owner, &[claude.as_str(), codex.as_str(), bare.as_str()]).await;
+        assert_eq!(
+            bound,
+            [anthropic, openai, openai, anthropic],
+            "claude, codex, unknown, registered"
+        );
     }
 
     #[tokio::test]

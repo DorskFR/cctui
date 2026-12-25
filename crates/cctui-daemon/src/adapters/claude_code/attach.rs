@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use cctui_proto::backoff::Backoff;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
 
@@ -91,6 +91,8 @@ pub(super) struct AttachSnapshot {
     /// The session is past its startup, so the folder-trust dialog cannot
     /// appear any more and the PTY stream is no longer searched for it.
     pub trust_disarmed: bool,
+    /// Sign-in URLs printed on the worker's screen, until the poll takes them.
+    pub sign_in_urls: Vec<String>,
     /// When the current/most recent state was recorded.
     pub updated_at: Option<SystemTime>,
 }
@@ -134,6 +136,14 @@ impl AttachManager {
     /// (or recently was) running for it.
     pub(super) fn snapshot(&self, short: &str) -> Option<AttachSnapshot> {
         self.status.lock().ok().and_then(|m| m.get(short).cloned())
+    }
+
+    pub(super) fn take_sign_in_urls(&self, short: &str) -> Vec<String> {
+        self.status
+            .lock()
+            .ok()
+            .and_then(|mut m| m.get_mut(short).map(|s| std::mem::take(&mut s.sign_in_urls)))
+            .unwrap_or_default()
     }
 
     /// Stop looking for the folder-trust dialog on `short` for as long as it
@@ -278,6 +288,20 @@ impl AttachTask {
         });
     }
 
+    fn note_sign_in(&self, scanner: &mut crate::signin_link::Scanner, bytes: &[u8]) {
+        let urls = scanner.scan(&String::from_utf8_lossy(bytes));
+        if urls.is_empty() {
+            return;
+        }
+        self.note(|s| {
+            for url in urls {
+                if !s.sign_in_urls.contains(&url) {
+                    s.sign_in_urls.push(url);
+                }
+            }
+        });
+    }
+
     /// Count one idle confirmation for the hysteresis gate: a probe
     /// tick that found the PTY quiet for at least `IDLE_OUTPUT_QUIET`. Output
     /// resets the counter; state derivation only flips to idle after several.
@@ -303,34 +327,22 @@ impl AttachTask {
             }
             match self.attach_once().await {
                 AttachOutcome::Detached => {
-                    // Clean detach (settle / kick / respawn): reconnect quickly
-                    // in case the worker came back under the same short.
+                    // The worker may come back under the same short.
                     backoff.reset();
                 }
                 AttachOutcome::HeldDead => {
-                    // Keep-alive FAILED: the liveness probe found the
-                    // short we believe held no longer alive (idle-retired despite
-                    // the held attacher), or the held socket stalled half-open.
-                    // Reconnect promptly — a fresh `attach` re-seeds focus and
-                    // re-registers the attacher if the worker is reachable; if it
-                    // is truly gone the reject will downgrade us to Gone and the
-                    // next poll drops us from the roster (where `resume_worker`
-                    // can revive a still-revivable session).
+                    // A fresh `attach` re-seeds focus and re-registers the
+                    // attacher if the worker is reachable; if it is truly gone the
+                    // reject downgrades us to Gone and the next poll drops us from
+                    // the roster (where `resume_worker` can revive the session).
                     backoff.reset();
                 }
                 AttachOutcome::Gone => {
-                    // ENOJOB / EUNVERIFIED: the worker is unrecoverable under
-                    // this short. The next poll will drop us from the roster
-                    // and cancel this task; back off hard meanwhile so we don't
-                    // hammer the socket.
+                    // The next poll drops us from the roster and cancels this task.
                     backoff.saturate();
                 }
                 AttachOutcome::Unauthorized => {
-                    // EAUTH: the control key is missing/rotated/wrong, so every
-                    // attach will fail the same way until it's fixed. Back off
-                    // hard like `Gone` so we don't hammer the socket, but unlike
-                    // `Gone` the roster won't drop us — keep retrying so a
-                    // regenerated key (re-read fresh each cycle) is picked up.
+                    // The key is re-read fresh each cycle.
                     backoff.saturate();
                 }
                 AttachOutcome::Retry => {}
@@ -362,20 +374,11 @@ impl AttachTask {
     #[allow(clippy::cognitive_complexity)]
     async fn dial_and_hold(&self, sock: &Path) -> anyhow::Result<AttachOutcome> {
         let stream = UnixStream::connect(sock).await?;
-        let (read_half, mut write_half) = stream.into_split();
-
         let attach_id = uuid::Uuid::new_v4().simple().to_string();
         let req = attach_request(&self.short, &attach_id);
-        let mut line = serde_json::to_string(&req)?;
-        line.push('\n');
-        write_half.write_all(line.as_bytes()).await?;
-        write_half.flush().await?;
-
-        // Read the single newline-delimited JSON ack.
-        let mut reader = BufReader::new(read_half);
-        let mut ack = String::new();
-        let n = reader.read_line(&mut ack).await?;
-        if n == 0 {
+        // Held to the end: dropping the write half would detach.
+        let (mut reader, _write_half, ack) = super::socket::send_attach(stream, &req).await?;
+        if ack.is_empty() {
             // EOF before any ack — treat as a transient drop.
             return Ok(AttachOutcome::Retry);
         }
@@ -405,7 +408,7 @@ impl AttachTask {
         });
 
         // Attached. Drain the raw PTY byte stream, watching only for the
-        // folder-trust dialog, until the server closes the connection
+        // folder-trust dialog and sign-in URLs, until the server closes the connection
         // (detach/settle) or we're cancelled. We never write to the socket —
         // any bytes written would be injected as keys.
         //
@@ -416,6 +419,7 @@ impl AttachTask {
         // blocking on `read` forever over a worker that already slept.
         let mut buf = [0_u8; 8192];
         let mut trust = TrustPromptDetector::default();
+        let mut sign_in = crate::signin_link::Scanner::default();
         let mut probe = tokio::time::interval(LIVENESS_PROBE_INTERVAL);
         // First tick fires immediately; skip it so we don't probe a worker we
         // just confirmed reachable by attaching.
@@ -439,6 +443,7 @@ impl AttachTask {
                         Ok(Ok(n)) => {
                             self.note_output(n);
                             self.note_trust_prompt(&mut trust, &buf[..n]);
+                            self.note_sign_in(&mut sign_in, &buf[..n]);
                         }
                         Ok(Err(err)) => {
                             tracing::debug!(short = %self.short, %err, "attach stream read error");
@@ -658,6 +663,31 @@ mod tests {
     }
 
     #[test]
+    fn a_sign_in_url_in_the_held_stream_is_handed_over_once() {
+        let mut mgr = AttachManager::new(
+            Discovery::with_base(std::env::temp_dir()),
+            CancellationToken::new(),
+        );
+        mgr.tasks.insert("aaaaaaaa".to_owned(), CancellationToken::new());
+        let task = AttachTask {
+            discovery: Discovery::with_base(std::env::temp_dir()),
+            short: "aaaaaaaa".to_owned(),
+            cancel: CancellationToken::new(),
+            status: mgr.status.clone(),
+        };
+        let url = "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&state=Qm8vT2xRk9LpWn3ZcYb7HdFs4JgKe1Ua";
+        let frame =
+            format!("Use the URL below to sign in:\r\n{url}\r\nPaste code here if prompted >");
+        let mut scanner = crate::signin_link::Scanner::default();
+        let (head, tail) = frame.as_bytes().split_at(70);
+        task.note_sign_in(&mut scanner, head);
+        assert!(mgr.take_sign_in_urls("aaaaaaaa").is_empty());
+        task.note_sign_in(&mut scanner, tail);
+        assert_eq!(mgr.take_sign_in_urls("aaaaaaaa"), [url]);
+        assert!(mgr.take_sign_in_urls("aaaaaaaa").is_empty());
+    }
+
+    #[test]
     fn note_trust_prompt_flags_the_snapshot() {
         let status = AttachStatusMap::default();
         let task = AttachTask {
@@ -672,7 +702,7 @@ mod tests {
         task.note_trust_prompt(&mut detector, frame.as_bytes());
         assert!(status.lock().unwrap()["aaaaaaaa"].trust_prompt);
         assert_eq!(status.lock().unwrap()["aaaaaaaa"].trust_keys, [b"\r".as_slice()]);
-        task.note_trust_prompt(&mut detector, "─".repeat(200).as_bytes());
+        task.note_trust_prompt(&mut detector, "x".repeat(300).as_bytes());
         assert!(!status.lock().unwrap()["aaaaaaaa"].trust_prompt);
     }
 

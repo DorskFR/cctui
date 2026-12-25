@@ -134,6 +134,42 @@ async fn a_text_line_in_the_final_message_is_stored_as_a_text_outcome() {
     assert_eq!(latest.headline, "rotated the key");
 }
 
+async fn codex_item(pool: &sqlx::PgPool, sid: &str, item: serde_json::Value) {
+    sqlx::query(
+        "INSERT INTO stream_events (session_id, event_type, payload) VALUES ($1, 'message', $2)",
+    )
+    .bind(sid)
+    .bind(item)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn each_codex_turn_has_its_own_outcome_read_from_its_last_message() {
+    let Some(state) = test_state("outcome_codex_turns").await else { return };
+    let sid = seed(&state.pool, "outcome-codex").await;
+    for (ask, reply, status) in [
+        ("look around", "I looked around.", OutcomeStatus::EndedWithoutOutcome),
+        ("rotate it", "Done.\nresult: rotated the key", OutcomeStatus::Result),
+        ("deploy", "needs input: which env?", OutcomeStatus::NeedsInput),
+    ] {
+        let user = serde_json::json!({
+            "id": format!("u-{ask}"), "type": "userMessage",
+            "content": [{ "type": "text", "text": ask }],
+        });
+        codex_item(&state.pool, &sid, user).await;
+        let agent = serde_json::json!({
+            "id": format!("a-{ask}"), "type": "agentMessage", "text": reply,
+        });
+        codex_item(&state.pool, &sid, agent).await;
+        evaluate(&state, &sid).await.unwrap();
+        let latest = super::latest(&state.pool, &sid).await.unwrap().unwrap();
+        assert_eq!(latest.status, status, "{ask}");
+    }
+    assert_eq!(count(&state.pool, &sid).await, 3);
+}
+
 #[tokio::test]
 async fn an_open_user_action_keeps_the_turn_from_being_inferred() {
     let Some(state) = test_state("outcome_open_action").await else { return };

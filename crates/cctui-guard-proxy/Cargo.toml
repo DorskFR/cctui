@@ -15,7 +15,7 @@ path = "src/main.rs"
 [dependencies]
 cctui-aws.workspace = true
 cctui-guard = { path = "../cctui-guard" }
-cctui-secrets = { workspace = true, features = ["bao", "k8s", "aws-sm"] }
+cctui-secrets = { workspace = true, features = ["aws-sm"] }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

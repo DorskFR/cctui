@@ -131,17 +131,93 @@ fn reject_command(
     event_tx: &mpsc::Sender<(String, AdapterEvent)>,
     frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
 ) {
-    let event = AdapterEvent::CommandResult { command_id, ok: false, error: Some(error) };
+    crate::replyledger::settle(command_id, false);
+    answer_command(adapter_id, command_id, Some(error), event_tx, frame_up_tx);
+}
+
+/// The answer to a reply that was here before; its result may have been lost
+/// with the link.
+fn answer_repeat(
+    adapter_id: String,
+    command_id: uuid::Uuid,
+    repeat: crate::replyledger::Repeat,
+    event_tx: &mpsc::Sender<(String, AdapterEvent)>,
+    frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
+) {
+    use crate::replyledger::Repeat;
+    tracing::info!(%adapter_id, %command_id, ?repeat, "reply was here before; not given again");
+    let error = match repeat {
+        Repeat::Working => {
+            if let Some(held) = crate::replyledger::still_held(command_id) {
+                send_answer(adapter_id, held, event_tx, frame_up_tx);
+            }
+            return;
+        }
+        Repeat::Delivered => None,
+        Repeat::Failed(why) => Some(why.to_owned()),
+    };
+    answer_command(adapter_id, command_id, error, event_tx, frame_up_tx);
+}
+
+fn answer_command(
+    adapter_id: String,
+    command_id: uuid::Uuid,
+    error: Option<String>,
+    event_tx: &mpsc::Sender<(String, AdapterEvent)>,
+    frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
+) {
+    let event = AdapterEvent::CommandResult { command_id, ok: error.is_none(), error };
+    send_answer(adapter_id, event, event_tx, frame_up_tx);
+}
+
+fn send_answer(
+    adapter_id: String,
+    event: AdapterEvent,
+    event_tx: &mpsc::Sender<(String, AdapterEvent)>,
+    frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
+) {
     if let Err(err) = event_tx.try_send((adapter_id, event)) {
         let (mpsc::error::TrySendError::Full((adapter_id, event))
         | mpsc::error::TrySendError::Closed((adapter_id, event))) = err;
         if let Err(err) = frame_up_tx.try_send(DaemonFrameUp::Event { adapter_id, event }) {
             tracing::error!(
                 %err,
-                "command rejection reached neither lane; the caller will time out"
+                "command result reached neither lane; the caller will time out"
             );
         }
     }
+}
+
+/// Bound on one read of a user-chosen folder. A folder the daemon lost
+/// access to can block `open()` instead of failing it.
+const FOLDER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run a folder read on a blocking thread under [`FOLDER_READ_TIMEOUT`]. On
+/// timeout the thread is left to finish: a blocked `open()` cannot be
+/// cancelled.
+async fn folder_read<T: Send + 'static>(
+    read: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    match tokio::time::timeout(FOLDER_READ_TIMEOUT, tokio::task::spawn_blocking(read)).await {
+        Ok(joined) => joined?,
+        Err(_) => anyhow::bail!(
+            "access blocked: the folder did not answer within {}s",
+            FOLDER_READ_TIMEOUT.as_secs()
+        ),
+    }
+}
+
+/// Answer a folder request off the transport loop, which must never wait on
+/// the filesystem.
+fn spawn_folder_reply(
+    frame_up_tx: mpsc::Sender<DaemonFrameUp>,
+    reply: impl std::future::Future<Output = DaemonFrameUp> + Send + 'static,
+) {
+    tokio::spawn(async move {
+        if frame_up_tx.send(reply.await).await.is_err() {
+            tracing::warn!("frame_up channel closed; dropping a folder reply");
+        }
+    });
 }
 
 /// Queue a correlated reply without awaiting the channel: the transport loop
@@ -188,8 +264,78 @@ type WsSink = futures_util::stream::SplitSink<WsStream, Message>;
 #[derive(Default)]
 struct EventBatch {
     frames: Vec<Vec<u8>>,
+    /// The frames among `frames` that are worth sending again, see
+    /// [`Unconfirmed`].
+    content: Vec<Vec<u8>>,
     bytes: usize,
     deadline: Option<tokio::time::Instant>,
+}
+
+/// Conversation content written to the socket that nothing has confirmed yet.
+///
+/// A write into a dead connection succeeds, so only the server's Pong to a
+/// later Ping proves that it read what came before. What is still here when
+/// the connection ends goes out first on the next one.
+#[derive(Default)]
+struct Unconfirmed {
+    frames: std::collections::VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// How many frames were confirmed or let go before the first one held.
+    before: u64,
+}
+
+/// Bound on what [`Unconfirmed`] holds; past it the oldest frames are let go.
+const UNCONFIRMED_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+impl Unconfirmed {
+    fn sent(&mut self, frames: Vec<Vec<u8>>) {
+        for frame in frames {
+            self.bytes += frame.len();
+            self.frames.push_back(frame);
+        }
+        while self.bytes > UNCONFIRMED_MAX_BYTES {
+            self.pop();
+        }
+    }
+
+    fn pop(&mut self) {
+        if let Some(frame) = self.frames.pop_front() {
+            self.bytes -= frame.len();
+            self.before += 1;
+        }
+    }
+
+    /// The payload of a Ping sent now: the number of frames written before it.
+    fn ping(&self) -> Vec<u8> {
+        (self.before + self.frames.len() as u64).to_be_bytes().to_vec()
+    }
+
+    fn on_frame(&mut self, msg: &Message) {
+        if let Message::Pong(payload) = msg {
+            self.confirm(payload);
+        }
+    }
+
+    /// The server answered the Ping that carried `payload`.
+    fn confirm(&mut self, payload: &[u8]) {
+        let Ok(count) = payload.try_into().map(u64::from_be_bytes) else { return };
+        while self.before < count && !self.frames.is_empty() {
+            self.pop();
+        }
+    }
+}
+
+/// What the server stores once however often it arrives. A status or a prompt
+/// is not: sent again, it could bring back a state that has passed. The start
+/// of a session is, since the server drops the content of one it never met.
+const fn is_content(event: &AdapterEvent) -> bool {
+    matches!(
+        event,
+        AdapterEvent::SessionStarted { .. }
+            | AdapterEvent::Message { .. }
+            | AdapterEvent::ToolUse { .. }
+            | AdapterEvent::TokenUsage { .. }
+    )
 }
 
 impl EventBatch {
@@ -203,10 +349,29 @@ impl EventBatch {
     }
 
     fn push_event(&mut self, adapter_id: String, event: AdapterEvent) -> serde_json::Result<()> {
+        let content = is_content(&event);
         if let Some(frame) = encode_event(adapter_id, event, harness_models_supported())? {
+            if content {
+                self.content.push(frame.clone());
+            }
             self.push(frame);
         }
         Ok(())
+    }
+
+    /// Put content the last connection may have lost back in front.
+    fn restore(&mut self, unconfirmed: Unconfirmed) {
+        let mut frames: Vec<Vec<u8>> = unconfirmed.frames.into();
+        if frames.is_empty() {
+            return;
+        }
+        self.bytes += unconfirmed.bytes;
+        let mut content = frames.clone();
+        content.append(&mut self.content);
+        self.content = content;
+        frames.append(&mut self.frames);
+        self.frames = frames;
+        self.deadline.get_or_insert_with(tokio::time::Instant::now);
     }
 
     fn take(&mut self) -> Vec<Vec<u8>> {
@@ -409,6 +574,7 @@ impl Supervisor {
         stop_adapters(&mut running).await;
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn run_once(
         &self,
         shutdown: CancellationToken,
@@ -425,7 +591,7 @@ impl Supervisor {
         let (frame_up_tx, mut frame_up_rx) = mpsc::channel::<DaemonFrameUp>(64);
         crate::preview::set_uplink(Some(frame_up_tx.clone()));
 
-        let mut scrub = CompiledPatterns::disabled();
+        let mut scrub = scrub_until_reconcile(crate::transcript_scrub::last_config());
 
         let mut ping = tokio::time::interval(self.ping_interval);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -444,8 +610,12 @@ impl Supervisor {
         }
 
         let mut batch = std::mem::take(&mut *self.pending_batch.lock().unwrap());
+        let mut unconfirmed = Unconfirmed::default();
 
         let outcome: anyhow::Result<()> = async {
+            if active.is_some() {
+                self.send_ahead(&mut sink, &mut batch, &mut unconfirmed).await?;
+            }
             loop {
                 crate::loopwatch::beat(crate::loopwatch::Phase::Serving);
                 tokio::select! {
@@ -460,6 +630,7 @@ impl Supervisor {
                         let Some(msg) = msg else { return Ok(()); };
                         let msg = msg?;
                         last_rx = tokio::time::Instant::now();
+                        unconfirmed.on_frame(&msg);
                         if let Some(frame) = parse_frame(msg) {
                             if let DaemonFrameDown::ChunkAck { transfer_id, highest_contiguous_chunk } = &frame {
                                 self.record_chunk_ack(&mut active, transfer_id, *highest_contiguous_chunk);
@@ -495,20 +666,18 @@ impl Supervisor {
                     // event lane loses nothing.
                     // Flush the coalesced batch once its window elapses.
                     () = wait_deadline(batch.deadline), if active.is_none() => {
-                        let frames = batch.take();
-                        if !frames.is_empty() {
-                            self.send_batch(&mut sink, frames, &mut active).await?;
-                        }
+                        self.send_batch(&mut sink, &mut batch, &mut active, &mut unconfirmed)
+                            .await?;
                     }
                     _ = ping.tick() => {
-                        self.send_heartbeat(&mut sink, running, last_rx).await?;
+                        self.send_heartbeat(&mut sink, running, last_rx, unconfirmed.ping()).await?;
                     }
                     Ok(()) = report_changes.changed() => {
-                        self.send_heartbeat(&mut sink, running, last_rx).await?;
+                        self.send_heartbeat(&mut sink, running, last_rx, unconfirmed.ping()).await?;
                     }
                     // Pause new events while a chunked transfer is in flight so a
                     // single WS carries one large transfer at a time.
-                    Some((adapter_id, event)) = event_rx.recv(), if active.is_none() => {
+                    Some((adapter_id, event)) = self.next_event(event_rx, hold.grace_end()), if active.is_none() => {
                         tracing::debug!(
                             %adapter_id,
                             kind = event_kind(&event),
@@ -538,6 +707,7 @@ impl Supervisor {
         crate::loopwatch::beat(crate::loopwatch::Phase::Draining);
         self.serve_held(&mut hold, running, event_tx, &frame_up_tx, &mut scrub, &shutdown).await;
         crate::preview::set_uplink(None);
+        batch.restore(unconfirmed);
         self.park_connection(active, batch);
         outcome
     }
@@ -547,6 +717,19 @@ impl Supervisor {
         crate::serverfeatures::reset();
         self.established.store(false, std::sync::atomic::Ordering::Relaxed);
         crate::framegate::Hold::new(tokio::time::Instant::now())
+    }
+
+    /// The next adapter event. It stays queued until the connection's first
+    /// `Reconcile`, or until `grace_end` with a server that sends none.
+    async fn next_event(
+        &self,
+        event_rx: &mut mpsc::Receiver<(String, AdapterEvent)>,
+        grace_end: tokio::time::Instant,
+    ) -> Option<(String, AdapterEvent)> {
+        if !self.established.load(std::sync::atomic::Ordering::Relaxed) {
+            tokio::time::sleep_until(grace_end).await;
+        }
+        event_rx.recv().await
     }
 
     /// A connection that ends before its announcement or grace serves what it
@@ -619,16 +802,37 @@ impl Supervisor {
         if let Some(t) = active.as_mut()
             && t.id == transfer_id
         {
-            t.record_ack(highest_contiguous_chunk);
-            if t.is_complete() {
-                {
-                    let mut guard = self.guard.lock().unwrap();
-                    guard.complete(&t.id);
-                    guard.flush();
+            let after = t.on_ack(highest_contiguous_chunk, &mut self.guard.lock().unwrap());
+            match after {
+                AfterAck::Sending => {}
+                AfterAck::Done => *active = None,
+                AfterAck::GaveUp => {
+                    tracing::warn!(
+                        transfer_id = %t.id,
+                        attempts = MAX_ATTEMPTS,
+                        sessions = ?t.session_ids(),
+                        "give-up: the server keeps refusing the transfer; tombstoned and dropped",
+                    );
+                    *active = None;
                 }
-                *active = None;
             }
         }
+    }
+
+    /// Send what is older than an interrupted transfer before that goes on: the
+    /// server keeps the order in which things arrive.
+    async fn send_ahead(
+        &self,
+        sink: &mut WsSink,
+        batch: &mut EventBatch,
+        unconfirmed: &mut Unconfirmed,
+    ) -> anyhow::Result<()> {
+        unconfirmed.sent(std::mem::take(&mut batch.content));
+        for msg in shutdown_messages(batch.take()) {
+            self.counters.add(Subsystem::Forward, msg.len() as u64);
+            send_bounded(sink, msg).await?;
+        }
+        Ok(())
     }
 
     /// Send one coalesced batch: inline when it fits a frame, otherwise it
@@ -636,9 +840,15 @@ impl Supervisor {
     async fn send_batch(
         &self,
         sink: &mut WsSink,
-        frames: Vec<Vec<u8>>,
+        batch: &mut EventBatch,
         active: &mut Option<PendingTransfer>,
+        unconfirmed: &mut Unconfirmed,
     ) -> anyhow::Result<()> {
+        let frames = batch.take();
+        let content = std::mem::take(&mut batch.content);
+        if frames.is_empty() {
+            return Ok(());
+        }
         match prepare_serialized(coalesce(frames)) {
             Prepared::Chunked(t) => {
                 if self.guard.lock().unwrap().is_tombstoned(&t.id) {
@@ -653,10 +863,12 @@ impl Supervisor {
             }
             Prepared::Frame(text) => {
                 self.counters.add(Subsystem::Forward, text.len() as u64);
+                unconfirmed.sent(content);
                 send_bounded(sink, Message::Text(text.into())).await?;
             }
             Prepared::Binary(bytes) => {
                 self.counters.add(Subsystem::Forward, bytes.len() as u64);
+                unconfirmed.sent(content);
                 send_bounded(sink, Message::Binary(bytes.into())).await?;
             }
             Prepared::Oversized(len) => {
@@ -678,6 +890,7 @@ impl Supervisor {
         sink: &mut WsSink,
         running: &HashMap<String, AdapterRunning>,
         last_rx: tokio::time::Instant,
+        ping: Vec<u8>,
     ) -> anyhow::Result<()> {
         if last_rx.elapsed() > LIVENESS_TIMEOUT {
             anyhow::bail!(
@@ -685,7 +898,7 @@ impl Supervisor {
                 last_rx.elapsed().as_secs()
             );
         }
-        send_bounded(sink, Message::Ping(Vec::new().into())).await?;
+        send_bounded(sink, Message::Ping(ping.into())).await?;
         // The WS Ping above keeps the socket warm, but the server only
         // advances `machines.last_seen_at` on an application frame; this
         // Heartbeat gives it a per-cadence signal to derive the machine
@@ -713,14 +926,14 @@ impl Supervisor {
         Ok(())
     }
 
-    /// An unfinished transfer resumes next connection, unless it has burned
-    /// `MAX_ATTEMPTS` without progress: then tombstone + drop it.
     /// Keep what the dying connection still owed the wire for the next one.
     fn park_connection(&self, active: Option<PendingTransfer>, batch: EventBatch) {
         self.park_transfer(active);
         *self.pending_batch.lock().unwrap() = batch;
     }
 
+    /// An unfinished transfer resumes next connection, unless it has burned
+    /// `MAX_ATTEMPTS` without progress: then tombstone + drop it.
     fn park_transfer(&self, active: Option<PendingTransfer>) {
         if let Some(t) = active
             && !t.is_complete()
@@ -793,11 +1006,15 @@ impl Supervisor {
                     crate::adapter_runtime::command_span(&adapter_id, &command, trace.as_ref());
                 let _entered = span.enter();
                 crate::user_redact::note_command(command.as_ref());
+                crate::first_prompt::note_command(command.as_ref());
                 if let cctui_proto::adapter::AdapterCommand::WatchPty { local_id, watch } =
                     command.as_ref()
                     && let Some(pty_watch_tx) =
                         running.get(&adapter_id).and_then(|r| r.pty_watch_tx.as_ref())
                 {
+                    if *watch {
+                        crate::signin_link::replay(&adapter_id, local_id, event_tx);
+                    }
                     match pty_watch_tx.try_send((local_id.clone(), *watch)) {
                         Ok(()) => tracing::info!(
                             %adapter_id, %local_id, watch, "pty watch routed off the command path"
@@ -818,6 +1035,9 @@ impl Supervisor {
                 if crate::guardwatch::handle_command(&adapter_id, command.as_ref(), event_tx) {
                     return;
                 }
+                if let AdapterCommand::Interrupt { local_id, .. } = command.as_ref() {
+                    crate::childwatch::global().note_stopped(local_id);
+                }
                 if let cctui_proto::adapter::AdapterCommand::Interrupt { local_id, command_id } =
                     command.as_ref()
                     && let Some(interrupts) =
@@ -825,6 +1045,19 @@ impl Supervisor {
                 {
                     interrupts.push(local_id, *command_id);
                     tracing::info!(%adapter_id, %local_id, "interrupt routed off the command path");
+                    return;
+                }
+                if let AdapterCommand::SendMessage { local_id, message_id: Some(id), .. } =
+                    command.as_ref()
+                    && !crate::callrepeat::first_sight(*id)
+                {
+                    tracing::info!(%adapter_id, %local_id, %id, "message was here before; dropped");
+                    return;
+                }
+                if let AdapterCommand::Reply { command_id: Some(id), .. } = command.as_ref()
+                    && let Some(repeat) = crate::replyledger::repeated(*id)
+                {
+                    answer_repeat(adapter_id, *id, repeat, event_tx, frame_up_tx);
                     return;
                 }
                 if let AdapterCommand::Reply { local_id, text, command_id, .. } = command.as_ref()
@@ -912,36 +1145,24 @@ impl Supervisor {
                 send_reply(frame_up_tx, up);
             }
             DaemonFrameDown::ListDirs { request_id, path } => {
-                let up = match crate::listdirs::list_dirs(&path) {
-                    Ok(dirs) => {
-                        DaemonFrameUp::ListDirsResult { request_id, ok: true, dirs, error: None }
-                    }
-                    Err(err) => DaemonFrameUp::ListDirsResult {
+                spawn_folder_reply(frame_up_tx.clone(), async move {
+                    let listed = folder_read(move || crate::listdirs::list_dirs(&path)).await;
+                    let (dirs, error) = value_or_error(listed);
+                    DaemonFrameUp::ListDirsResult {
                         request_id,
-                        ok: false,
-                        dirs: Vec::new(),
-                        error: Some(err.to_string()),
-                    },
-                };
-                send_reply(frame_up_tx, up);
+                        ok: error.is_none(),
+                        dirs: dirs.unwrap_or_default(),
+                        error,
+                    }
+                });
             }
             DaemonFrameDown::GitInfo { request_id, path, include_dirty } => {
-                let roots = crate::git::default_roots();
-                let up = match crate::git::resolve_git_info(&path, &roots, include_dirty).await {
-                    Ok(info) => DaemonFrameUp::GitInfoResult {
-                        request_id,
-                        ok: true,
-                        info: Some(info),
-                        error: None,
-                    },
-                    Err(err) => DaemonFrameUp::GitInfoResult {
-                        request_id,
-                        ok: false,
-                        info: None,
-                        error: Some(err.to_string()),
-                    },
-                };
-                send_reply(frame_up_tx, up);
+                spawn_folder_reply(frame_up_tx.clone(), async move {
+                    let roots = crate::git::default_roots();
+                    let resolved = crate::git::resolve_git_info(&path, &roots, include_dirty).await;
+                    let (info, error) = value_or_error(resolved);
+                    DaemonFrameUp::GitInfoResult { request_id, ok: error.is_none(), info, error }
+                });
             }
             DaemonFrameDown::ReadFile { request_id, path, max_bytes, cwd } => {
                 self.spawn_read_file(request_id, path, max_bytes, cwd, frame_up_tx.clone());
@@ -949,11 +1170,14 @@ impl Supervisor {
             DaemonFrameDown::TranscriptAudit { request_id, dry_run } => {
                 crate::transcript_scrub::serve_audit(request_id, dry_run, frame_up_tx.clone());
             }
-            DaemonFrameDown::RunUpdateHook { run_id, version, release_url } => {
-                self.spawn_update_hook(run_id, version, release_url);
+            DaemonFrameDown::RunUpdateHook { run_id, version, release_url, serves } => {
+                self.spawn_update_hook(run_id, version, release_url, serves);
             }
             DaemonFrameDown::HarnessUpdatePolicy { policy } => {
                 crate::harness_update::set_policy(policy);
+            }
+            DaemonFrameDown::ChildOwner { child, parent } => {
+                crate::agenttool::set_owner(&child, parent.as_deref());
             }
             DaemonFrameDown::DrainRestart { harness } => {
                 if harness == cctui_proto::harness::HARNESS_CLAUDE_CODE {
@@ -974,14 +1198,19 @@ impl Supervisor {
     /// Deliberately not a correlated request: the hook restarts the server that
     /// sent the frame, so there is no reply to send back — progress goes over
     /// HTTP instead, to whichever server process is alive by then.
-    fn spawn_update_hook(&self, run_id: uuid::Uuid, version: String, release_url: String) {
+    fn spawn_update_hook(
+        &self,
+        run_id: uuid::Uuid,
+        version: String,
+        release_url: String,
+        serves: Option<String>,
+    ) {
         crate::updatehook::spawn(
             self.client.http(),
             self.client.base_url().to_owned(),
             self.machine_key.clone(),
             run_id,
-            version,
-            release_url,
+            crate::updatehook::Release { version, url: release_url, serves },
         );
     }
 
@@ -1172,6 +1401,22 @@ struct PendingTransfer {
     /// Highest chunk index ever emitted, so a re-sent chunk after a resume is
     /// billed as a retransmit rather than forward.
     sent_high_water: Option<u32>,
+    /// Chunks of this connection without an ack; the server acks each one, in order.
+    in_flight: u32,
+    /// How many of them were sent before the last restart: their `None` is old news.
+    stale: u32,
+    /// Going on from an ack of an earlier connection, which the server may have forgotten.
+    resumed: bool,
+    /// The server refused the transfer, or lost chunks it had acked on this connection.
+    refused: bool,
+}
+
+/// What a chunk ack leaves of a transfer.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterAck {
+    Sending,
+    Done,
+    GaveUp,
 }
 
 impl PendingTransfer {
@@ -1191,6 +1436,10 @@ impl PendingTransfer {
             cursor: 0,
             codec,
             sent_high_water: None,
+            in_flight: 0,
+            stale: 0,
+            resumed: false,
+            refused: false,
         })
     }
 
@@ -1200,6 +1449,9 @@ impl PendingTransfer {
 
     fn rewind_to_ack(&mut self) {
         self.cursor = self.resume_index();
+        self.in_flight = 0;
+        self.stale = 0;
+        self.resumed = self.highest_acked.is_some();
     }
 
     const fn has_unsent(&self) -> bool {
@@ -1219,18 +1471,50 @@ impl PendingTransfer {
             self.codec.as_deref(),
         );
         self.cursor = self.cursor.saturating_add(1);
+        self.in_flight = self.in_flight.saturating_add(1);
         if self.sent_high_water.is_none_or(|hw| idx > hw) {
             self.sent_high_water = Some(idx);
         }
         (frame, retransmit)
     }
 
+    /// `None` says that the server has no first chunk: a new connection starts with an empty
+    /// reassembler, and a refused chunk empties it. Then all of it is sent again, once.
     fn record_ack(&mut self, highest_contiguous: Option<u32>) {
-        if let Some(h) = highest_contiguous
-            && self.highest_acked.is_none_or(|cur| h > cur)
-        {
-            self.highest_acked = Some(h);
+        self.in_flight = self.in_flight.saturating_sub(1);
+        let stale = self.stale > 0;
+        self.stale = self.stale.saturating_sub(1);
+        if let Some(h) = highest_contiguous {
+            self.resumed = false;
+            if self.highest_acked.is_none_or(|cur| h > cur) {
+                self.highest_acked = Some(h);
+            }
+            // After a restart the server may hold more than was sent again.
+            self.cursor = self.cursor.max(self.resume_index());
+        } else if !stale {
+            self.highest_acked = None;
+            self.cursor = 0;
+            self.stale = self.in_flight;
+            self.refused = !std::mem::take(&mut self.resumed);
         }
+    }
+
+    /// Takes in one ack. A refusal counts as a failed attempt, or a server that refuses the
+    /// transfer each time would be sent the same chunks for ever.
+    fn on_ack(&mut self, highest_contiguous: Option<u32>, guard: &mut SendGuard) -> AfterAck {
+        let progress = u64::from(self.resume_index());
+        self.record_ack(highest_contiguous);
+        if self.is_complete() {
+            guard.complete(&self.id);
+            guard.flush();
+            return AfterAck::Done;
+        }
+        if !std::mem::take(&mut self.refused) {
+            return AfterAck::Sending;
+        }
+        let gave_up = guard.note_failed_attempt(&self.id, progress);
+        guard.flush();
+        if gave_up { AfterAck::GaveUp } else { AfterAck::Sending }
     }
 
     fn is_complete(&self) -> bool {
@@ -1299,26 +1583,20 @@ impl AdapterRunning {
         &self,
         command: AdapterCommand,
     ) -> Result<(), (&'static str, Option<uuid::Uuid>)> {
-        if let Some(lane) = self.maintenance.as_ref()
-            && crate::maintenance::is_maintenance(&command)
-        {
-            return lane.try_push(command).map_err(|err| match *err {
-                mpsc::error::TrySendError::Full(command) => {
-                    ("maintenance queue is full", command.command_id())
-                }
-                mpsc::error::TrySendError::Closed(command) => {
-                    ("is shutting down", command.command_id())
-                }
-            });
-        }
-        self.commands_tx.try_send(command).map_err(|err| match err {
-            mpsc::error::TrySendError::Full(command) => {
-                ("command queue is full", command.command_id())
-            }
+        let refused = |err: mpsc::error::TrySendError<AdapterCommand>, full| match err {
+            mpsc::error::TrySendError::Full(command) => (full, command.command_id()),
             mpsc::error::TrySendError::Closed(command) => {
                 ("is shutting down", command.command_id())
             }
-        })
+        };
+        if let Some(lane) = self.maintenance.as_ref()
+            && crate::maintenance::is_maintenance(&command)
+        {
+            return lane
+                .try_push(command)
+                .map_err(|err| refused(*err, "maintenance queue is full"));
+        }
+        self.commands_tx.try_send(command).map_err(|err| refused(err, "command queue is full"))
     }
 
     /// Cancel and wait for the tasks to observe it: a replacement must not
@@ -1342,7 +1620,11 @@ impl Supervisor {
     fn purge_archived_jobs(&self, running: &HashMap<String, AdapterRunning>, archived: &[String]) {
         let Some(claude) = running.get(CLAUDE_ADAPTER_ID) else { return };
         let Some(jobs_root) = claude_jobs_root(running) else { return };
-        let leaked = self.not_yet_attempted(leaked_jobs(&jobs_root, archived));
+        let leaked = purge_due(
+            &mut self.purge_attempts.lock().unwrap(),
+            leaked_jobs(&jobs_root, archived),
+            tokio::time::Instant::now(),
+        );
         if leaked.is_empty() {
             return;
         }
@@ -1360,16 +1642,6 @@ impl Supervisor {
         let task =
             tokio::spawn(purge_leaked_jobs(sink, claude.shutdown.clone(), jobs_root, leaked));
         *purge = Some(task.abort_handle());
-    }
-}
-
-impl Supervisor {
-    /// Drop the ids whose retry gap has not elapsed and record the rest as
-    /// attempted now (see [`purge_due`]).
-    fn not_yet_attempted(&self, ids: Vec<String>) -> Vec<String> {
-        let now = tokio::time::Instant::now();
-        let mut attempts = self.purge_attempts.lock().unwrap();
-        purge_due(&mut attempts, ids, now)
     }
 }
 
@@ -1422,6 +1694,13 @@ impl Drop for AdapterRunning {
 /// Stage mid-chat attachments and build the `StageFilesResult` reply.
 /// Filesystem-only and reuses the spawn-time staging dir, so it doesn't need the
 /// running adapter beyond confirming the adapter is supported.
+fn value_or_error<T>(result: anyhow::Result<T>) -> (Option<T>, Option<String>) {
+    match result {
+        Ok(value) => (Some(value), None),
+        Err(err) => (None, Some(err.to_string())),
+    }
+}
+
 fn stage_files_result(
     request_id: uuid::Uuid,
     adapter_id: &str,
@@ -1462,13 +1741,20 @@ fn compile_scrub(cfg: &SecretScrubConfig) -> CompiledPatterns {
     redact::compile(cfg.enabled, &user, &cctui_crypto::vault_key()).honouring_unredacted()
 }
 
+/// The scrub set until the connection's `Reconcile`: the last known settings,
+/// else the defaults.
+fn scrub_until_reconcile(last: Option<SecretScrubConfig>) -> CompiledPatterns {
+    let defaults = || SecretScrubConfig { enabled: true, ..SecretScrubConfig::default() };
+    compile_scrub(&last.unwrap_or_else(defaults))
+}
+
 /// Redact secrets out of an event by round-tripping it through JSON and running
 /// [`redact::redact_json`] over every string leaf. User `<redacted>` spans are
 /// masked first and always; the detector pass is skipped when scrubbing is
 /// disabled. On the (structurally impossible) round-trip failure the event is
 /// passed through unchanged rather than dropped.
 pub(crate) fn scrub_event(event: AdapterEvent, scrub: &CompiledPatterns) -> AdapterEvent {
-    let event = crate::user_redact::mask_event(event);
+    let event = crate::first_prompt::mark(crate::user_redact::mask_event(event));
     let event = match event {
         AdapterEvent::TextDelta { local_id, item_id, delta } => {
             let delta = scrub_delta(&local_id, &item_id, &delta, scrub);
@@ -1476,7 +1762,7 @@ pub(crate) fn scrub_event(event: AdapterEvent, scrub: &CompiledPatterns) -> Adap
         }
         AdapterEvent::TurnEnd { ref local_id, .. }
         | AdapterEvent::SessionEnded { ref local_id, .. } => {
-            held_deltas().remove(local_id);
+            held_deltas().forget(local_id);
             event
         }
         other => other,
@@ -1497,12 +1783,12 @@ pub(crate) fn scrub_event(event: AdapterEvent, scrub: &CompiledPatterns) -> Adap
     serde_json::from_value(value).unwrap_or(event)
 }
 
-/// Raw tail of each session's delta stream, with its item: detectors only
-/// match a whole secret, and the model streams one over several deltas.
-static HELD_DELTAS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (String, String)>>> =
+/// Raw tail of each item's delta stream: detectors only match a whole secret,
+/// and the model streams one over several deltas.
+static HELD_DELTAS: std::sync::OnceLock<std::sync::Mutex<crate::user_redact::Held>> =
     std::sync::OnceLock::new();
 
-fn held_deltas() -> std::sync::MutexGuard<'static, HashMap<String, (String, String)>> {
+fn held_deltas() -> std::sync::MutexGuard<'static, crate::user_redact::Held> {
     HELD_DELTAS
         .get_or_init(Default::default)
         .lock()
@@ -1510,38 +1796,32 @@ fn held_deltas() -> std::sync::MutexGuard<'static, HashMap<String, (String, Stri
 }
 
 fn scrub_delta(local_id: &str, item_id: &str, delta: &str, scrub: &CompiledPatterns) -> String {
-    let previous = held_deltas().remove(local_id);
-    let carry = match previous {
-        Some((item, text)) if item == item_id => text,
-        _ => String::new(),
-    };
+    let carry = held_deltas().take(local_id, item_id);
     let (emit, hold) = redact::split_streamed_secrets(&(carry + delta), scrub);
     if !hold.is_empty() {
-        held_deltas().insert(local_id.to_owned(), (item_id.to_owned(), hold));
+        held_deltas().put(local_id, item_id, hold);
     }
     emit
 }
 
 /// PTY bytes ride as base64, which the high-entropy detector would mask whole:
-/// scrub the decoded text instead, best-effort, and pass non-UTF-8 frames as is.
+/// scrub the decoded text instead, best-effort. Bytes that are no text, like a
+/// letter cut by the frame, pass as they are.
 fn scrub_pty_chunk(data: String, scrub: &CompiledPatterns) -> String {
     use base64::Engine as _;
     let engine = base64::engine::general_purpose::STANDARD;
-    let Ok(text) =
-        engine.decode(&data).map_err(drop).and_then(|b| String::from_utf8(b).map_err(drop))
-    else {
-        return data;
-    };
-    let mut value = serde_json::Value::String(text);
-    if redact::redact_json(&mut value, scrub) == 0 {
-        return data;
+    let Ok(bytes) = engine.decode(&data) else { return data };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut hits = 0;
+    for chunk in bytes.utf8_chunks() {
+        let mut value = serde_json::Value::from(chunk.valid());
+        hits += redact::redact_json(&mut value, scrub);
+        out.extend_from_slice(value.as_str().unwrap_or_default().as_bytes());
+        out.extend_from_slice(chunk.invalid());
     }
-    value.as_str().map_or(data, |text| engine.encode(text))
+    if hits == 0 { data } else { engine.encode(out) }
 }
 
-/// Claude Code requests `thinking.display: "omitted"`, so the API returns
-/// thinking blocks as a bare replay signature. They render as nothing and cost
-/// a `stream_events` row each.
 fn harness_models_supported() -> bool {
     crate::servercaps::server_supports(cctui_proto::capability::HARNESS_MODELS)
 }
@@ -1626,8 +1906,12 @@ fn observe_event(adapter_id: &str, event: &AdapterEvent) {
     crate::childwatch::global().observe(event);
     crate::guardwatch::global().observe(adapter_id, event);
     crate::toolblock_followup::observe(adapter_id, event);
+    crate::replyledger::observe(event);
 }
 
+/// Claude Code requests `thinking.display: "omitted"`, so the API returns
+/// thinking blocks as a bare replay signature. They render as nothing and cost
+/// a `stream_events` row each.
 fn is_textless_thinking(event: &AdapterEvent) -> bool {
     let AdapterEvent::Message { payload, .. } = event else { return false };
     if payload.get("role").and_then(serde_json::Value::as_str) != Some("assistant_thinking") {
@@ -1673,8 +1957,6 @@ const fn event_kind(event: &AdapterEvent) -> &'static str {
     }
 }
 
-/// Collapse a non-empty batch into one wire frame: a lone event stays an
-/// `Event` (no envelope overhead); several become a `Batch` the server unwraps.
 /// Splice already-serialized frames into one wire frame: a lone frame as-is,
 /// several as the JSON of a [`DaemonFrameUp::Batch`].
 fn coalesce(mut frames: Vec<Vec<u8>>) -> Vec<u8> {
@@ -1849,9 +2131,7 @@ async fn purge_leaked_jobs(
     let total = leaked.len();
     let mut sent = 0usize;
     for local_id in leaked {
-        let still_there = crate::configsweep::short_of(&local_id)
-            .is_some_and(|short| jobs_root.join(short).is_dir());
-        if !still_there {
+        if !still_there(&jobs_root, &local_id) {
             continue;
         }
         let command = AdapterCommand::Remove {
@@ -1876,15 +2156,17 @@ async fn purge_leaked_jobs(
     tracing::info!(sent, total, "queued removal of claude jobs of archived sessions");
 }
 
-/// Archived session ids whose claude job directory is still on disk.
+/// Archived session ids that are [`still_there`].
 fn leaked_jobs(jobs_root: &std::path::Path, archived: &[String]) -> Vec<String> {
-    archived
-        .iter()
-        .filter(|id| {
-            crate::configsweep::short_of(id).is_some_and(|short| jobs_root.join(short).is_dir())
-        })
-        .cloned()
-        .collect()
+    archived.iter().filter(|id| still_there(jobs_root, id)).cloned().collect()
+}
+
+/// Whether the job directory of a claude session is on disk, or its `claude`
+/// runs as a child of this daemon, which leaves none.
+fn still_there(jobs_root: &std::path::Path, local_id: &str) -> bool {
+    crate::ownchild::runs(local_id)
+        || crate::configsweep::short_of(local_id)
+            .is_some_and(|short| jobs_root.join(short).is_dir())
 }
 
 /// A frame this build has no variant for is skipped, never fatal: a newer
@@ -1982,8 +2264,8 @@ mod tests {
     use cctui_proto::ws::DaemonFrameUp;
 
     use super::{
-        AdapterRunning, Duration, LIVENESS_TIMEOUT, Lane, PING_INTERVAL, PendingTransfer,
-        Supervisor, compile_scrub, is_textless_thinking, lane, scrub_event,
+        AdapterRunning, AfterAck, Duration, LIVENESS_TIMEOUT, Lane, PING_INTERVAL, PendingTransfer,
+        SendGuard, Supervisor, compile_scrub, is_textless_thinking, lane, scrub_event,
     };
 
     #[test]
@@ -2108,6 +2390,25 @@ mod tests {
     }
 
     #[test]
+    fn scrub_event_masks_a_secret_in_a_frame_cut_inside_a_letter() {
+        use base64::Engine as _;
+        let scrub = compile_scrub(&cctui_proto::ws::SecretScrubConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let token = format!("{}{}", "ghp_ABCDEFGHIJKL", "MNOPQRSTUVWX0123");
+        let ends: [(&[u8], &[u8]); 3] = [(b"\xa9 ", b""), (b"", b" \xe2\x94"), (b"\x80", b"\xc3")];
+        for (front, back) in ends {
+            let frame = [front, token.as_bytes(), back].concat();
+            let data = base64::engine::general_purpose::STANDARD.encode(&frame);
+            let event = AdapterEvent::PtyChunk { local_id: "s".to_owned(), data };
+            let bytes = pty_chunk_bytes(&scrub_event(event, &scrub));
+            assert!(!bytes.windows(8).any(|w| w == b"ghp_ABCD"), "secret leaked: {bytes:?}");
+            assert!(bytes.starts_with(front) && bytes.ends_with(back), "{bytes:?}");
+        }
+    }
+
+    #[test]
     fn scrub_event_keeps_a_pty_sign_in_url_and_unredacted_span_but_masks_tokens() {
         use base64::Engine as _;
         let scrub = compile_scrub(&cctui_proto::ws::SecretScrubConfig {
@@ -2159,6 +2460,32 @@ mod tests {
             panic!("a delta stays a delta");
         };
         assert_eq!(next, "fresh ", "another item's carry is not prepended");
+    }
+
+    #[test]
+    fn scrub_event_never_relays_a_token_split_by_another_items_delta() {
+        let scrub = compile_scrub(&cctui_proto::ws::SecretScrubConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let show = |item: &str, text: &str| {
+            let event = AdapterEvent::TextDelta {
+                local_id: "split-s2".to_owned(),
+                item_id: item.to_owned(),
+                delta: text.to_owned(),
+            };
+            match scrub_event(event, &scrub) {
+                AdapterEvent::TextDelta { delta, .. } => delta,
+                other => panic!("a delta stays a delta: {other:?}"),
+            }
+        };
+        let first = show("m:0", "found ghp_ABCDEFGHIJKL");
+        let aside = show("m:1", "fresh te");
+        let last = show("m:0", "MNOPQRSTUVWX0123 in env ");
+        assert_eq!((first.as_str(), aside.as_str()), ("found ", "fresh "));
+        assert!(last.starts_with("[REDACTED:github_token"), "{last}");
+        assert!(last.ends_with("] in env "), "{last}");
+        assert_eq!(show("m:1", "xt "), "text ");
     }
 
     #[tokio::test]
@@ -2405,6 +2732,69 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_reply_sent_twice_reaches_the_agent_once_and_is_answered_twice() {
+        let supervisor = Supervisor::new(
+            ServerClient::new("http://localhost"),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let shutdown = CancellationToken::new();
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let (frame_up_tx, _frame_up_rx) = mpsc::channel(8);
+        let (commands_tx, mut commands_rx) = mpsc::channel(8);
+        let mut running: std::collections::HashMap<String, AdapterRunning> =
+            std::collections::HashMap::new();
+        running.insert(
+            "claude-code".to_owned(),
+            AdapterRunning {
+                shutdown: CancellationToken::new(),
+                config: serde_json::json!({}),
+                commands_tx,
+                maintenance: None,
+                pty_watch_tx: None,
+                interrupts: None,
+                tasks: Vec::new(),
+            },
+        );
+        let mut scrub = cctui_crypto::redact::CompiledPatterns::disabled();
+        let command_id = uuid::Uuid::new_v4();
+        let reply = || cctui_proto::ws::DaemonFrameDown::Command {
+            adapter_id: "claude-code".to_owned(),
+            command: Box::new(AdapterCommand::Reply {
+                local_id: "s".to_owned(),
+                recover_auth: false,
+                text: "water the plants".to_owned(),
+                ask_picks: None,
+                env: std::collections::BTreeMap::new(),
+                command_id: Some(command_id),
+                turn_id: None,
+            }),
+            trace: None,
+        };
+        for _ in 0..2 {
+            supervisor
+                .handle_frame(reply(), &mut running, &event_tx, &frame_up_tx, &mut scrub, &shutdown)
+                .await;
+        }
+        assert!(matches!(commands_rx.try_recv(), Ok(AdapterCommand::Reply { .. })));
+        assert!(commands_rx.try_recv().is_err(), "once");
+        assert!(event_rx.try_recv().is_err(), "its own result is still to come");
+
+        super::observe_event(
+            "claude-code",
+            &AdapterEvent::CommandResult { command_id, ok: true, error: None },
+        );
+        supervisor
+            .handle_frame(reply(), &mut running, &event_tx, &frame_up_tx, &mut scrub, &shutdown)
+            .await;
+        assert!(commands_rx.try_recv().is_err(), "still once");
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok((_, AdapterEvent::CommandResult { command_id: got, ok: true, .. })) if got == command_id
+        ));
+    }
+
     /// A live view must never share the command queue's fate: with the command
     /// queue full, `WatchPty` still lands — on `pty_watch_tx`.
     #[tokio::test]
@@ -2490,12 +2880,13 @@ mod tests {
             },
         );
         let mut scrub = cctui_crypto::redact::CompiledPatterns::disabled();
+        let followed = crate::childwatch::global().register_bound("interrupt-child-1");
         let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         for command_id in [first, second] {
             let frame = cctui_proto::ws::DaemonFrameDown::Command {
                 adapter_id: "codex".to_owned(),
                 command: Box::new(cctui_proto::adapter::AdapterCommand::Interrupt {
-                    local_id: "sess-1".to_owned(),
+                    local_id: "interrupt-child-1".to_owned(),
                     command_id: Some(command_id),
                 }),
                 trace: None,
@@ -2513,10 +2904,18 @@ mod tests {
                 .expect("handle_frame must not block");
         }
         assert!(event_rx.try_recv().is_err(), "an interrupt is never rejected for a full queue");
+        crate::childwatch::global().note_turn_end("interrupt-child-1");
+        let later = std::time::Instant::now() + crate::childwatch::DONE_TEXT_GRACE;
+        let crate::childwatch::Assessment::Finished(outcome) =
+            followed.snapshot().unwrap().assess(later)
+        else {
+            panic!("the interrupted turn is over");
+        };
+        assert!(outcome.error.is_some(), "a parent must learn that its child was stopped");
         assert_eq!(
             interrupts.drain(),
             vec![crate::adapter_runtime::PendingInterrupt {
-                local_id: "sess-1".to_owned(),
+                local_id: "interrupt-child-1".to_owned(),
                 command_ids: vec![first, second],
             }],
         );
@@ -2701,6 +3100,27 @@ mod tests {
         );
         tokio::task::yield_now().await;
         assert!(commands_rx.try_recv().is_err(), "a session without a job dir must not be removed");
+    }
+
+    /// Archived while the machine was away, in a mode that leaves no job on disk.
+    #[tokio::test]
+    async fn an_archive_that_missed_the_machine_ends_a_child_of_the_daemon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (commands_tx, mut commands_rx) = mpsc::channel(8);
+        let running = claude_running(tmp.path(), commands_tx);
+        let supervisor = Supervisor::new(
+            ServerClient::new("http://localhost"),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let id = |n: u8| format!("0b5e55ed-0000-4000-8000-00000000000{n}");
+        let own = crate::ownchild::OwnChild::hold(&id(1));
+        drop(crate::ownchild::OwnChild::hold(&id(2)));
+        supervisor.purge_archived_jobs(&running, &[id(1), id(2)]);
+        assert_eq!(expect_removals(&mut commands_rx, 1).await, [id(1)]);
+        tokio::task::yield_now().await;
+        assert!(commands_rx.try_recv().is_err(), "one that is over is left alone");
+        drop(own);
     }
 
     fn claude_running(
@@ -2991,6 +3411,74 @@ mod tests {
         super::stop_adapters(&mut running).await;
     }
 
+    #[tokio::test]
+    async fn queued_events_go_out_under_the_settings_of_their_connection() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let supervisor = Supervisor::new(
+            ServerClient::new(format!("http://{addr}")),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let mut running: std::collections::HashMap<String, AdapterRunning> =
+            std::collections::HashMap::new();
+        let event = AdapterEvent::ToolUse {
+            local_id: "s".to_owned(),
+            payload: serde_json::json!({ "command": "queued acme-0042" }),
+        };
+        event_tx.send(("claude-code".to_owned(), event)).await.unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            // A server that is slow to read the settings.
+            tokio::time::sleep(super::BATCH_WINDOW * 3).await;
+            let reconcile = serde_json::json!({
+                "type": "reconcile",
+                "adapters": [],
+                "secret_scrub": {
+                    "enabled": true,
+                    "patterns": [{ "name": "acme", "regex": "acme-[0-9]{4}" }],
+                },
+            });
+            ws.send(Message::Text(reconcile.to_string().into())).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                let Message::Text(text) = msg else { continue };
+                if text.as_str().contains("queued") {
+                    return text.as_str().to_owned();
+                }
+            }
+            panic!("the event never came");
+        });
+        let run = Box::pin(supervisor.run_once(
+            CancellationToken::new(),
+            &mut running,
+            &event_tx,
+            &mut event_rx,
+        ));
+        let sent = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                sent = server => sent.unwrap(),
+                _ = run => panic!("the connection ended before the event was sent"),
+            }
+        })
+        .await
+        .expect("the event follows the settings");
+        assert!(sent.contains("queued [REDACTED:acme"), "{sent}");
+    }
+
+    #[test]
+    fn a_connection_starts_with_the_last_settings_or_the_defaults() {
+        let off = cctui_proto::ws::SecretScrubConfig::default();
+        assert!(super::scrub_until_reconcile(Some(off)).is_empty(), "switched off stays off");
+        assert!(!super::scrub_until_reconcile(None).is_empty(), "on by default");
+    }
+
     fn ended(local_id: &str) -> (String, AdapterEvent) {
         let reason = cctui_proto::adapter::EndReason::Completed;
         ("claude-code".to_owned(), AdapterEvent::SessionEnded { local_id: local_id.into(), reason })
@@ -3000,7 +3488,7 @@ mod tests {
     /// what the adapters emit while the link is down follows it on reconnect.
     #[tokio::test]
     async fn events_from_a_reconnect_gap_land_on_the_next_connection() {
-        use futures_util::StreamExt;
+        use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3017,7 +3505,9 @@ mod tests {
         event_tx.send(ended("batched-1")).await.unwrap();
         let reset = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
-            let ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            let reconcile = serde_json::json!({ "type": "reconcile", "adapters": [] });
+            ws.send(Message::Text(reconcile.to_string().into())).await.unwrap();
             tokio::time::sleep(super::BATCH_WINDOW / 5).await;
             drop(ws);
             listener
@@ -3036,6 +3526,7 @@ mod tests {
         assert_eq!(supervisor.pending_batch.lock().unwrap().frames.len(), 1, "parked, not dropped");
 
         event_tx.send(ended("offline-2")).await.unwrap();
+        // This server never sends a `Reconcile`; the events reach it all the same.
         let server = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
@@ -3067,6 +3558,155 @@ mod tests {
         .await
         .expect("the gap's events reach the new connection");
         assert_eq!(seen, ["batched-1", "offline-2"]);
+    }
+
+    #[test]
+    fn only_a_pong_to_a_later_ping_confirms_a_frame() {
+        let mut held = super::Unconfirmed::default();
+        held.sent(vec![b"a".to_vec(), b"b".to_vec()]);
+        let ping = held.ping();
+        held.sent(vec![b"c".to_vec()]);
+        held.confirm(b"");
+        assert_eq!(held.frames.len(), 3);
+        held.confirm(&ping);
+        assert_eq!(held.frames, [b"c".to_vec()], "written after the ping: still open");
+        held.confirm(&ping);
+        assert_eq!(held.frames.len(), 1);
+        held.confirm(&held.ping());
+        assert!(held.frames.is_empty());
+        assert_eq!(held.bytes, 0);
+    }
+
+    /// A message written into a connection that then turns out dead was never
+    /// confirmed, so the next connection carries it again; its status is not.
+    #[tokio::test]
+    async fn content_a_dead_connection_swallowed_is_sent_on_the_next_one() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn read_until(
+            listener: tokio::net::TcpListener,
+            needle: &'static str,
+        ) -> (tokio::net::TcpListener, String) {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(text) = msg
+                    && text.as_str().contains(needle)
+                {
+                    return (listener, text.as_str().to_owned());
+                }
+            }
+            panic!("{needle} never arrived");
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let supervisor = Supervisor::new(
+            ServerClient::new(format!("http://{addr}")),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let mut running: std::collections::HashMap<String, AdapterRunning> =
+            std::collections::HashMap::new();
+        let message = AdapterEvent::Message {
+            local_id: "s".into(),
+            payload: serde_json::json!({ "role": "assistant", "text": "swallowed" }),
+            turn_id: None,
+        };
+        let started = AdapterEvent::SessionStarted {
+            local_id: "begun-in-the-gap".into(),
+            meta: cctui_proto::adapter::SessionMeta::default(),
+        };
+        event_tx.send(("codex".to_owned(), started)).await.unwrap();
+        event_tx.send(("codex".to_owned(), message)).await.unwrap();
+        event_tx.send(ended("ended-once")).await.unwrap();
+
+        let server = tokio::spawn(read_until(listener, "swallowed"));
+        let first = Box::pin(supervisor.run_once(
+            CancellationToken::new(),
+            &mut running,
+            &event_tx,
+            &mut event_rx,
+        ));
+        let _ = tokio::time::timeout(Duration::from_secs(10), first)
+            .await
+            .expect("the dropped link ends the connection");
+        let (listener, _) = server.await.unwrap();
+
+        let server = tokio::spawn(read_until(listener, "swallowed"));
+        let second = Box::pin(supervisor.run_once(
+            CancellationToken::new(),
+            &mut running,
+            &event_tx,
+            &mut event_rx,
+        ));
+        let (_, resent) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                read = server => read.unwrap(),
+                _ = second => panic!("the connection ended before the message came again"),
+            }
+        })
+        .await
+        .expect("the message reaches the new connection");
+        assert!(!resent.contains("ended-once"), "{resent}");
+        let start = resent.find("begun-in-the-gap").expect("the server must meet the session");
+        assert!(start < resent.find("swallowed").unwrap(), "{resent}");
+    }
+
+    #[tokio::test]
+    async fn what_is_older_than_an_interrupted_transfer_goes_out_before_it() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let supervisor = Supervisor::new(
+            ServerClient::new(format!("http://{addr}")),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let older = AdapterEvent::Message {
+            local_id: "s".into(),
+            payload: serde_json::json!({ "role": "assistant", "text": "older" }),
+            turn_id: None,
+        };
+        supervisor.pending_batch.lock().unwrap().push_event("codex".into(), older).unwrap();
+        let newer = PendingTransfer::new(vec![0; cctui_proto::chunk::CHUNK_THRESHOLD + 1], None);
+        *supervisor.pending_transfer.lock().unwrap() = newer;
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                let Message::Text(text) = msg else { continue };
+                for sent in ["older", "transfer_id"] {
+                    if text.as_str().contains(sent) {
+                        return sent;
+                    }
+                }
+            }
+            panic!("neither arrived");
+        });
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let mut running: std::collections::HashMap<String, AdapterRunning> =
+            std::collections::HashMap::new();
+        let connection = Box::pin(supervisor.run_once(
+            CancellationToken::new(),
+            &mut running,
+            &event_tx,
+            &mut event_rx,
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                first = server => first.unwrap(),
+                _ = connection => panic!("the connection ended first"),
+            }
+        });
+        assert_eq!(first.await.expect("something arrives"), "older");
     }
 
     fn chunk_parts(frame: DaemonFrameUp) -> (String, u32, u32, String) {
@@ -3370,6 +4010,97 @@ mod tests {
         counters.add(Subsystem::Forward, text.len() as u64);
         assert_eq!(counters.summary().forward, text.len() as u64);
         assert!(counters.summary().forward > 0);
+    }
+
+    /// A transfer cut after any number of its four chunks arrives once and whole on the next
+    /// connection, whose server knows none of them, with one, two or eight chunks on the way
+    /// at a time. No chunk goes out twice but those sent before the server said so.
+    #[test]
+    fn a_transfer_cut_by_a_reconnect_completes_on_the_new_connection() {
+        let payload = vec![9u8; cctui_proto::chunk::CHUNK_SIZE * 3 + 1];
+        for sent_before in 0..4 {
+            for window in [1, 2, 8] {
+                let mut guard = SendGuard::open(None);
+                let mut sender = PendingTransfer::new(payload.clone(), None).unwrap();
+                for index in 0..sent_before {
+                    sender.next_frame();
+                    assert_eq!(sender.on_ack(Some(index), &mut guard), AfterAck::Sending);
+                }
+                sender.rewind_to_ack();
+                let mut server = Reassembler::new(64 * 1024 * 1024);
+                let mut acks = std::collections::VecDeque::new();
+                let mut arrived = Vec::new();
+                let mut sent = 0;
+                let mut end = AfterAck::Sending;
+                while end == AfterAck::Sending {
+                    if sender.has_unsent() && acks.len() < window {
+                        sent += 1;
+                        let (id, idx, total, data) = chunk_parts(sender.next_frame().0);
+                        acks.push_back(match server.accept(&id, idx, total, &data) {
+                            Accept::Pending(highest) => highest,
+                            Accept::Complete(bytes) => {
+                                arrived.push(bytes);
+                                Some(total - 1)
+                            }
+                            Accept::Restart => None,
+                        });
+                    } else {
+                        let ack = acks.pop_front().expect("nothing to send and nothing to hear");
+                        end = sender.on_ack(ack, &mut guard);
+                    }
+                }
+                assert_eq!(end, AfterAck::Done, "cut after {sent_before}, {window} at a time");
+                assert!(
+                    arrived == [payload.clone()],
+                    "cut after {sent_before}, {window} at a time"
+                );
+                assert!(sent <= 4 + window, "{sent} chunks, cut after {sent_before}");
+            }
+        }
+    }
+
+    /// A server that refuses the first chunk, or loses the transfer at the third each time, gets
+    /// it a few times and not for ever.
+    #[test]
+    fn a_transfer_refused_again_and_again_is_given_up() {
+        let answers: [fn(u32) -> Option<u32>; 2] = [|_| None, |index| (index < 2).then_some(index)];
+        for answer in answers {
+            let mut guard = SendGuard::open(None);
+            let payload = vec![9u8; cctui_proto::chunk::CHUNK_SIZE * 3 + 1];
+            let mut sender = PendingTransfer::new(payload, None).unwrap();
+            let mut sent = 0;
+            let mut end = AfterAck::Sending;
+            while end == AfterAck::Sending {
+                assert!(sender.has_unsent() && sent < 20, "stuck or endless after {sent} chunks");
+                sent += 1;
+                let (_, index, _, _) = chunk_parts(sender.next_frame().0);
+                end = sender.on_ack(answer(index), &mut guard);
+            }
+            assert_eq!(end, AfterAck::GaveUp);
+            assert!(guard.is_tombstoned(&sender.id));
+        }
+    }
+
+    /// After a new link the server sends a waiting reply again and starts its clock anew.
+    #[tokio::test]
+    async fn a_held_reply_is_said_to_be_held_on_every_repeat() {
+        let id = uuid::Uuid::new_v4();
+        let held = AdapterEvent::ReplyHeld { local_id: "s".to_owned(), command_id: id };
+        assert_eq!(crate::replyledger::repeated(id), None);
+        let (event_tx, mut events) = tokio::sync::mpsc::channel(4);
+        let (up_tx, _up) = tokio::sync::mpsc::channel(4);
+        for known in [false, true, true] {
+            if known {
+                crate::replyledger::observe(&held);
+            }
+            let repeat = crate::replyledger::repeated(id).expect("it was here before");
+            super::answer_repeat("claude-code".to_owned(), id, repeat, &event_tx, &up_tx);
+            let said = events.try_recv().ok();
+            assert_eq!(
+                matches!(said, Some((_, AdapterEvent::ReplyHeld { command_id, .. })) if command_id == id),
+                known
+            );
+        }
     }
 
     #[test]

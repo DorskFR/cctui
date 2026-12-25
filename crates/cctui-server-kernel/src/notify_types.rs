@@ -15,6 +15,9 @@ pub mod kind {
     pub const THROTTLED: &str = "notify_throttled";
 }
 
+/// `subject_kind` of a notice about a message held for a cold session.
+pub const HELD_SUBJECT: &str = "held_message";
+
 #[derive(Debug, Clone)]
 pub struct NewNotification {
     pub user_id: Uuid,
@@ -54,6 +57,16 @@ impl NewNotification {
             anchor_seq: None,
         }
     }
+}
+
+/// How an answer to an agent's prompt landed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptAnswered {
+    Sent,
+    /// Answered elsewhere, over, or replaced by another prompt.
+    Gone,
+    /// The agent's machine did not take it; the prompt stays open.
+    Undelivered,
 }
 
 /// How a tick landed.

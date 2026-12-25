@@ -149,6 +149,8 @@ pub fn expand_batch(frame: DaemonFrameUp) -> Vec<DaemonFrameUp> {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 

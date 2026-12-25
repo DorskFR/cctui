@@ -1,87 +1,67 @@
-import { untrack } from 'svelte';
 import { useVoiceConfig } from '#lib/queries/index.ts';
 import { settings } from '#lib/settings.svelte.ts';
 import { toasts } from '#lib/toast.svelte.ts';
 import { errMessage } from '#lib/api.ts';
-import { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
-import { SpeechPlayer } from '#lib/voice/player.ts';
+import { liveSession } from '#lib/voice/liveSession.svelte.ts';
+import { sessionVoices } from '#lib/voice/sessionVoices.svelte.ts';
 import { speakText } from '#lib/voice/speakLine.ts';
-import { nextRead, readAloud, summarizes, type ReadGesture, type ReadMode } from '#lib/voice/readAloud.svelte.ts';
+import { read, readAloud, summarizes, type ReadGesture } from '#lib/voice/readAloud.svelte.ts';
 import { voiceCaps } from '#lib/voice/capabilities.ts';
-import { acquireWakeLock } from '#lib/voice/wakeLock.ts';
-import { ttsMime } from '#lib/voice/mime.ts';
+import type { VoiceOverride } from '@bindings/VoiceOverride';
 import type { Line } from './types';
 
-/** Construct during component init: it reads query context and owns effects. */
+/** Construct during component init: it reads query context. */
 export class PaneVoice {
+	readonly #id: () => string;
+	readonly #name: () => string;
+	readonly #override: () => VoiceOverride | null | undefined;
 	readonly #config = useVoiceConfig();
 	readonly caps = $derived(voiceCaps(this.#config.data));
-	readonly live: LiveVoice;
-	speakingKey = $state<string | null>(null);
-	readonly #id: () => string;
+	/** The app's live voice, when it is this session's. It outlives the pane. */
+	readonly live = $derived.by(() => (liveSession.isFor(this.#id()) ? liveSession.voice : undefined));
+	readonly speakingKey = $derived(readAloud.pending ? null : readAloud.key);
+	/** What live voice says at this moment, when it is this session's words. */
+	readonly sounding = $derived.by(() => {
+		const said = this.live?.sounding;
+		return said && said.session === this.#id() ? said.text : null;
+	});
 
-	constructor(id: () => string) {
+	constructor(
+		id: () => string,
+		name: () => string,
+		override: () => VoiceOverride | null | undefined = () => null
+	) {
 		this.#id = id;
-		this.live = new LiveVoice({
-			connect: (url) => new WebSocket(url),
-			vad: (cb) => import('#lib/voice/vad.ts').then((mod) => mod.createVad(cb, settings.voice.micId)),
-			player: new SpeechPlayer({
-				mime: () => ttsMime(this.#config.data?.tts_format ?? 'opus'),
-				speed: () => settings.voice.speed,
-				speaker: () => settings.voice.speakerId
-			}),
-			wakeLock: acquireWakeLock,
-			prefs: () => settings.voice
-		});
-		$effect(() => {
-			void this.#id();
-			return () => this.live.stop();
-		});
-		$effect(() => {
-			if (this.live.error) toasts.error(this.live.error);
-		});
-		$effect(() => {
-			this.live.setLanguage(settings.voice.language);
-		});
-		$effect(() => {
-			if (!this.caps.live) untrack(() => this.live.stop());
-		});
+		this.#name = name;
+		this.#override = override;
 	}
 
-	toggleLive = () => {
-		if (this.live.active) this.live.stop();
-		else void this.live.start(this.#id());
+	/** `keep` leaves without losing what was just said. */
+	toggleLive = (keep = false) => {
+		if (this.live) liveSession.end(keep);
+		else if (settings.voice.sessions.some((s) => s.id === this.#id())) liveSession.start(this.#id(), this.#name());
+		else liveSession.naming = { id: this.#id(), title: this.#name() };
 	};
 
 	speak = async (ln: Line, gesture: ReadGesture = 'tap') => {
 		if (!ln.key || !ln.text) return;
-		const key = ln.key;
-		const next = nextRead(readAloud, key, gesture, {
+		const { key, text } = ln;
+		const opts = {
 			quickFirst: settings.voice.summarizeLong,
-			summarizes: summarizes(ln.text, this.#config.data?.can_summarize === true)
-		});
-		const mode = next === 'stop' ? readAloud.mode : next;
+			summarizes: summarizes(text, this.#config.data?.can_summarize === true)
+		};
 		try {
-			const outcome = await speakText(`${key}:${mode}`, ln.text, {
-				voice: settings.voice.voice,
-				speed: settings.voice.speed,
-				summarize: mode === 'quick',
-				speaker: settings.voice.speakerId,
-				onend: () => {
-					if (readAloud.key === key && readAloud.mode === mode) this.#setReading(null, null);
-				}
-			});
-			if (outcome === 'started') this.#setReading(key, mode);
-			else this.#setReading(null, null);
+			await read(key, gesture, opts, (mode, onend) =>
+				speakText(`${key}:${mode}`, text, {
+					voice: sessionVoices.voice(this.#id(), this.#override()),
+					speed: sessionVoices.speed(this.#id(), this.#override()),
+					summarize: mode === 'quick',
+					speaker: settings.voice.speakerId,
+					onend
+				})
+			);
 		} catch (e) {
-			this.#setReading(null, null);
 			toasts.error(errMessage(e));
 		}
 	};
-
-	#setReading(key: string | null, mode: ReadMode | null) {
-		readAloud.key = key;
-		readAloud.mode = key ? mode : null;
-		this.speakingKey = key;
-	}
 }

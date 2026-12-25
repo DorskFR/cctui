@@ -116,5 +116,57 @@ respond 200 "$codex_deny"
 run "$shims/codex/pretool.sh" '{"tool_name":"mcp__github__merge","tool_input":{}}'
 check "MCP deny exits 2" 2 "$rc"
 
+echo "== claude, watching: asks the guard and never stops a call =="
+watch() {
+    printf '%s' "$1" | env -u CCTUI_GUARD_URL "$shims/claude/pretool.sh" watch "${2-$GUARD_URL}" \
+        > "$tmp/out" 2> "$tmp/err"
+    rc=$?
+    out=$(cat "$tmp/out" "$tmp/err")
+}
+for answer in "$claude_allow" "$claude_deny" "$claude_ask" 'not json' '{}' ''; do
+    respond 200 "$answer"
+    watch "$bash_call"
+    check "runs on ${answer:0:60}" "0 " "$rc $out"
+done
+check "says that it only watches" \
+    '/check?dialect=claude&mode=watch {"tool_name":"Bash","tool_input":{"command":"git push"}}' \
+    "$(last_request)"
+respond 500 "$claude_deny"
+watch "$bash_call"
+check "runs on an error of the guard" "0 " "$rc $out"
+for input in '' 'not json' '{"tool_name":""}' '[]'; do
+    watch "$input"
+    check "runs on hook input [$input]" "0 " "$rc $out"
+done
+for url in 'http://127.0.0.1:9' '' 'nonsense'; do
+    watch "$bash_call" "$url"
+    check "runs without a guard at [$url]" "0 " "$rc $out"
+done
+if [ "$(id -u)" != 0 ] && command -v busybox > /dev/null; then
+    printf '%s' "$bash_call" > "$tmp/call"
+    for mode in "watch 0" "enforce 2"; do
+        (ulimit -u 1; exec busybox sh "$shims/claude/pretool.sh" "${mode% *}" "$GUARD_URL") < "$tmp/call" > /dev/null 2>&1
+        check "without a free process: ${mode% *}" "${mode#* }" "$?"
+    done
+else
+    echo "  skip without a free process: needs busybox and no root"
+fi
+python3 -c '
+import socket, sys, time
+s = socket.create_server(("127.0.0.1", 0)); print(s.getsockname()[1], flush=True); time.sleep(20)' > "$tmp/port" &
+hung=$!
+until [ -s "$tmp/port" ]; do sleep 0.1; done
+SECONDS=0
+watch "$bash_call" "http://127.0.0.1:$(cat "$tmp/port")"
+check "runs beside a guard that never answers" "0 " "$rc $out"
+check "waits about two seconds for it" yes "$([ "$SECONDS" -le 4 ] && echo yes || echo "$SECONDS s")"
+kill "$hung"
+mkdir -p "$tmp/no-jq"
+for tool in cat curl; do ln -sf "$(command -v $tool)" "$tmp/no-jq/$tool"; done
+printf '%s' "$bash_call" | PATH="$tmp/no-jq" /bin/sh "$shims/claude/pretool.sh" watch "$GUARD_URL" > /dev/null 2>&1
+check "runs without jq" 0 "$?"
+printf '%s' "$bash_call" | "$shims/claude/pretool.sh" enforce 'http://127.0.0.1:9' > /dev/null 2>&1
+check "enforcing still fails closed" 2 "$?"
+
 [ "$fail" -eq 0 ] || exit 1
 echo "all guard-shim hook cases passed"

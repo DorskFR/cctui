@@ -5,6 +5,8 @@ use std::future::Future;
 use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
 use cctui_proto::api::ApiError;
+use cctui_server_kernel::notify_types::PromptAnswered;
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -12,6 +14,16 @@ use uuid::Uuid;
 pub trait NotifySessions: Send + Sync + 'static {
     /// `inbox::deliver::wake_lane`.
     fn wake_lane(&self, lane_id: Uuid);
+    /// `cold_hold::answered`.
+    fn held_answered(&self) -> impl Future<Output = ()> + Send;
+    /// `open_prompts::answer`.
+    fn answer_prompt(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        seen_at: DateTime<Utc>,
+        allow: bool,
+    ) -> impl Future<Output = sqlx::Result<PromptAnswered>> + Send;
     /// `routes::spawn_child::machine_user`.
     fn machine_user(
         &self,

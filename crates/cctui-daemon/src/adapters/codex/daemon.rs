@@ -301,13 +301,9 @@ async fn handshake(endpoint: &DaemonEndpoint) -> Result<(WsStream, Value)> {
     Ok((ws, resp.get("result").cloned().unwrap_or(Value::Null)))
 }
 
-fn initialize_req(id: i64) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "initialize",
-        "params": {"clientInfo": {"name": "cctui", "version": env!("CARGO_PKG_VERSION")}},
-    })
+pub(super) fn initialize_req(id: i64) -> Value {
+    let client = json!({"name": "cctui", "version": env!("CARGO_PKG_VERSION")});
+    super::app_server::rpc_req(id, "initialize", json!({"clientInfo": client}))
 }
 
 /// Returns the whole JSON-RPC envelope, which is what
@@ -348,9 +344,7 @@ async fn pump(
                 match op {
                     Op::Request { method, params, reply } => {
                         let id = next_id();
-                        let frame = json!({
-                            "jsonrpc": "2.0", "id": id, "method": method, "params": params,
-                        });
+                        let frame = super::app_server::rpc_req(id, &method, params);
                         rings().note_rpc("out", &frame);
                         if let Err(err) = ws.send(Message::Text(frame.to_string().into())).await {
                             rings().note_protocol_error(&format!("{method}: write failed: {err}"));
@@ -441,7 +435,7 @@ fn dispatch(
 }
 
 /// The thread a notification or server request belongs to.
-fn frame_thread(params: &Value) -> Option<&str> {
+pub(super) fn frame_thread(params: &Value) -> Option<&str> {
     params
         .get("threadId")
         .and_then(Value::as_str)

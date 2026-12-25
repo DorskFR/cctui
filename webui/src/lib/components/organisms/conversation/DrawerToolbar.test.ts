@@ -382,7 +382,7 @@ describe('drawer toolbar sizing', () => {
 	});
 
 	it('matches the two chip icons in size', () => {
-		expect(toolbarSource).toContain('<Icon name="filter" size={12} />');
+		expect(toolbarSource).toContain('<Icon name="filter" size={12} style="margin:0" />');
 		expect(toolbarSource).toContain('<Icon name="pin" size={12}');
 	});
 

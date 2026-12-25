@@ -1,3 +1,5 @@
+use crate::routes::context::ownership;
+use crate::store::tokens;
 use cctui_proto::adapter::{AdapterEvent, EndReason};
 use cctui_proto::features::Feature;
 use serde_json::json;
@@ -80,6 +82,7 @@ const SESSION_ENDED_SQL: &str = "INSERT INTO stream_events (session_id, event_ty
 struct TranscriptJournal;
 
 impl crate::lifecycle::SessionEndJournal for TranscriptJournal {
+    #[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, machine_id = %machine_id))]
     async fn before_end(
         &self,
         pool: &sqlx::PgPool,
@@ -189,15 +192,7 @@ async fn rebind_permitted<S: SessionsContext>(
     if !cctui_server_kernel::accounts_types::needs_rebind(spawn_key, local_id) {
         return false;
     }
-    match crate::store::tokens::rebind_allowed(
-        state.pool(),
-        spawn_key,
-        local_id,
-        machine_id,
-        user_id,
-    )
-    .await
-    {
+    match tokens::rebind_allowed(state.pool(), spawn_key, local_id, machine_id, user_id).await {
         Ok(true) => true,
         Ok(false) => {
             tracing::warn!(
@@ -294,13 +289,35 @@ async fn on_session_started<S: SessionsContext>(
         crate::spawn_labels::claim_intent(state.pool(), &local_id, spawn_key_hint.as_deref()).await;
     }
     if features.contains(Feature::Automation) {
-        crate::followup::claim_intent(state.pool(), &local_id, spawn_key_hint.as_deref()).await;
+        let key = spawn_key_hint.as_deref();
+        if let Some(op) = crate::followup::claim_intent(state.pool(), &local_id, key).await {
+            crate::followup_op::launched_from_dialog(state, op);
+        }
+        crate::handover::adopt_orphans(state, &local_id).await;
     }
+    crate::room_intents::claim(state, &local_id, spawn_key_hint.as_deref()).await;
+    crate::detach::claim_intent(state.pool(), &local_id, spawn_key_hint.as_deref()).await;
+    crate::preset_runs::claim(state.pool(), &local_id, spawn_key_hint.as_deref()).await;
+    crate::session_overrides::claim(state.pool(), &local_id, spawn_key_hint.as_deref()).await;
     claim_context(state, &local_id, spawn_key_hint.as_deref()).await;
     state.claim_spawner(&local_id, spawn_key_hint.as_deref()).await;
     if let Some(context_key) = meta.extra.get("context_key").and_then(serde_json::Value::as_str) {
-        claim_fork_context(state, &local_id, context_key, user_id).await;
-        state.claim_spawner(&local_id, Some(context_key)).await;
+        claim_fork(state, machine_id, user_id, &local_id, context_key).await?;
+    }
+    Ok(())
+}
+
+async fn claim_fork<S: SessionsContext>(
+    state: &S,
+    machine_id: Uuid,
+    user_id: Uuid,
+    session_id: &str,
+    context_key: &str,
+) -> Result<(), sqlx::Error> {
+    claim_fork_context(state, session_id, context_key, user_id).await;
+    state.claim_spawner(session_id, Some(context_key)).await;
+    if rebind_permitted(state, machine_id, user_id, context_key, session_id).await {
+        state.adopt_hook_policy(context_key, session_id).await?;
     }
     Ok(())
 }
@@ -309,7 +326,7 @@ async fn claim_context<S: SessionsContext>(state: &S, session_id: &str, spawn_ke
     if state.config().features.contains(Feature::Context) {
         crate::routes::context::claim_intent(state.pool(), session_id, spawn_key).await;
     } else if let Some(spawn_key) = spawn_key {
-        crate::routes::context::ownership::inherit(state.pool(), session_id, spawn_key, None).await;
+        ownership::inherit(state.pool(), session_id, spawn_key, None).await;
     }
 }
 
@@ -323,13 +340,7 @@ async fn claim_fork_context<S: SessionsContext>(
         crate::routes::context::claim_fork_intent(state.pool(), session_id, context_key, user_id)
             .await;
     } else {
-        crate::routes::context::ownership::inherit(
-            state.pool(),
-            session_id,
-            context_key,
-            Some(user_id),
-        )
-        .await;
+        ownership::inherit(state.pool(), session_id, context_key, Some(user_id)).await;
     }
 }
 

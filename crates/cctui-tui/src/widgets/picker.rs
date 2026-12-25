@@ -3,8 +3,9 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
+use super::overlay::frame_in;
 use crate::theme;
 
 /// One row: an optional dim lead (a seq, a target) before the text.
@@ -34,14 +35,7 @@ pub struct Picker<'a> {
 
 pub fn draw(frame: &mut Frame, picker: &Picker) {
     let area = frame.area().inner(Margin { horizontal: 6, vertical: 4 });
-    frame.render_widget(Clear, area);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::border_focused())
-        .title(format!(" {} ", picker.title));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = frame_in(frame, area, &format!(" {} ", picker.title));
 
     let filter_height = u16::from(picker.filter.is_some()) * 2;
     let [filter_area, list_area, hotkeys_area] = Layout::vertical([
@@ -78,12 +72,16 @@ pub fn draw(frame: &mut Frame, picker: &Picker) {
         frame.render_widget(Paragraph::new(rows), list_area);
     }
 
-    let mut footer = Vec::new();
-    for (keys, label) in picker.hotkeys {
-        footer.push(Span::styled(format!(" {keys} "), theme::hotkey()));
-        footer.push(Span::raw(format!("{label} ")));
+    frame.render_widget(Paragraph::new(footer(picker.hotkeys)), hotkeys_area);
+}
+
+pub fn footer(hotkeys: &[(&str, &str)]) -> Line<'static> {
+    let mut spans = Vec::with_capacity(hotkeys.len() * 2);
+    for (keys, label) in hotkeys {
+        spans.push(Span::styled(format!(" {keys} "), theme::hotkey()));
+        spans.push(Span::raw(format!("{label} ")));
     }
-    frame.render_widget(Paragraph::new(Line::from(footer)), hotkeys_area);
+    Line::from(spans)
 }
 
 /// Every row is one screen line whatever its content: newlines become `⏎` so a

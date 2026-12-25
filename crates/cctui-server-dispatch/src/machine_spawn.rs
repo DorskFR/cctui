@@ -2,8 +2,10 @@
 use crate::hooks::{DispatchAccountResolution, DispatchAccountStore, DispatchMint, DispatchUsage};
 use axum::Json;
 use axum::http::StatusCode;
-use cctui_proto::api::{ApiError, SpawnRequest};
-use cctui_server_kernel::accounts_types::{AccountResolutionContext, MintContext, UsageContext};
+use cctui_proto::api::{ApiError, SpawnRequest, soft_limit};
+use cctui_server_kernel::accounts_types::{
+    AccountRef, AccountResolutionContext, MintContext, Pick, UsageContext, pick,
+};
 use cctui_server_kernel::error::{AppError, DB_ERROR};
 use uuid::Uuid;
 
@@ -49,11 +51,10 @@ fn bad_request(error: impl Into<String>) -> (StatusCode, Json<ApiError>) {
     target = "otel",
     skip_all,
     fields(
-        code.function.name = "resolve_spawn_account",
         user_id = %target.uid,
         adapter = %target.adapter_id,
         session_id = %target.token_session_id,
-    ),
+    )
 )]
 pub async fn resolve_spawn_account(
     state: &impl MachineAccountContext,
@@ -102,9 +103,11 @@ pub async fn resolve_spawn_account(
             Some(bound.account)
         }
         AccountDecision::Unbound => None,
-        AccountDecision::ResolveDefault => default_account_name(state, uid, adapter_id).await?,
+        AccountDecision::ResolveDefault => {
+            default_account_name(state, uid, adapter_id).await?.map(AccountRef::named)
+        }
         AccountDecision::Auto => {
-            auto_account_name(state, uid, family_for_binding, model.as_deref()).await?
+            auto_account(state, uid, family_for_binding, model.as_deref()).await?
         }
         AccountDecision::Pool(name) => {
             let (account, pool_id) = crate::hooks::DispatchAccountResolution::resolve_pool(
@@ -120,7 +123,8 @@ pub async fn resolve_spawn_account(
             Some(account)
         }
     };
-    if let Some(account_name) = account_choice.as_deref() {
+    if let Some(account) = account_choice.as_ref() {
+        let account_name = &account.name;
         let acct_ref = if picked_for_you {
             format!("the auto-selected account {account_name:?}")
         } else if auto_bound {
@@ -128,10 +132,16 @@ pub async fn resolve_spawn_account(
         } else {
             format!("account {account_name:?}")
         };
-        mint_account_env(state, target, account_name, &acct_ref, bound_pool, &mut env, &mut model)
+        mint_account_env(state, target, account, &acct_ref, bound_pool, &mut env, &mut model)
             .await?;
     }
-    Ok(BoundAccount { env, model, effort, permission_mode, account_choice })
+    Ok(BoundAccount {
+        env,
+        model,
+        effort,
+        permission_mode,
+        account_choice: account_choice.map(|a| a.name),
+    })
 }
 /// Resolve `model` through the account's alias map and mint the gateway env
 /// for the session. Resolution is by (account identity, harness family): the
@@ -140,17 +150,12 @@ pub async fn resolve_spawn_account(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "mint_account_env",
-        user_id = %target.uid,
-        account = account_name,
-        pool_id = ?bound_pool,
-    ),
+    fields(user_id = %target.uid, account = %account.name, pool_id = ?bound_pool)
 )]
 async fn mint_account_env(
     state: &impl MachineAccountContext,
     target: &AccountTarget,
-    account_name: &str,
+    account: &AccountRef,
     acct_ref: &str,
     bound_pool: Option<Uuid>,
     env: &mut std::collections::BTreeMap<String, String>,
@@ -158,6 +163,7 @@ async fn mint_account_env(
 ) -> Result<(), (StatusCode, Json<ApiError>)> {
     let AccountTarget { uid, adapter_id, token_session_id, .. } = target;
     let uid = *uid;
+    let account_key = account.key();
     let family = cctui_server_kernel::accounts_types::Family::from_adapter(adapter_id)
         .map_err(|e| bad_request(e.to_string()))?;
     // A harness with no default model for its provider (opencode, the
@@ -168,7 +174,7 @@ async fn mint_account_env(
         let resolved = crate::hooks::DispatchMint::resolve_account_model(
             state,
             uid,
-            account_name,
+            &account_key,
             family,
             requested,
         )
@@ -178,7 +184,7 @@ async fn mint_account_env(
     match crate::hooks::DispatchMint::mint_session_env_all_families(
         state,
         uid,
-        account_name,
+        &account_key,
         family,
         token_session_id,
     )
@@ -230,11 +236,7 @@ async fn mint_account_env(
 /// An
 /// unbound desktop worker would run on the machine owner's ambient login, so
 /// the server never guesses between accounts.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "default_account_name", user_id = %user_id, adapter = adapter_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, adapter = adapter_id))]
 pub async fn default_account_name(
     state: &impl MachineAccountContext,
     user_id: Uuid,
@@ -281,11 +283,7 @@ pub type AutoAccountRow = (
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "auto_account_candidates",
-        user_id = %user_id,
-        owned_only = owned_only,
-    ),
+    fields(user_id = %user_id, owned_only = owned_only)
 )]
 pub async fn auto_account_candidates(
     exec: impl sqlx::PgExecutor<'_>,
@@ -324,18 +322,14 @@ pub async fn auto_account_candidates(
 /// cold one costs a single tokenless call per account, made concurrently. An
 /// account whose usage cannot be read is ranked but never treated as
 /// exhausted — see the fail-open note on `pick_account`.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "auto_account_name", user_id = %user_id),
-)]
-pub async fn auto_account_name(
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
+pub async fn auto_account(
     state: &impl MachineAccountContext,
     user_id: Uuid,
     family: cctui_server_kernel::accounts_types::Family,
     model: Option<&str>,
-) -> Result<Option<String>, (StatusCode, Json<ApiError>)> {
-    auto_account_name_scoped(state, user_id, family, model, false).await
+) -> Result<Option<AccountRef>, (StatusCode, Json<ApiError>)> {
+    auto_account_scoped(state, user_id, family, model, false).await
 }
 
 /// `owned_only` drops accounts merely shared with the caller. An election the
@@ -343,19 +337,15 @@ pub async fn auto_account_name(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "auto_account_name_scoped",
-        user_id = %user_id,
-        owned_only = owned_only,
-    ),
+    fields(user_id = %user_id, owned_only = owned_only)
 )]
-pub async fn auto_account_name_scoped(
+pub async fn auto_account_scoped(
     state: &impl MachineAccountContext,
     user_id: Uuid,
     family: cctui_server_kernel::accounts_types::Family,
     model: Option<&str>,
     owned_only: bool,
-) -> Result<Option<String>, (StatusCode, Json<ApiError>)> {
+) -> Result<Option<AccountRef>, (StatusCode, Json<ApiError>)> {
     let rows = auto_account_candidates(state.machine_pool(), user_id, family, owned_only)
         .await
         .map_err(|e| AppError::from(e).into_parts())?;
@@ -401,7 +391,7 @@ pub async fn auto_account_name_scoped(
         .zip(effective)
         .filter(|(_, provider)| {
             let (catalog, aliases) = catalogs.get(provider).copied().unwrap_or((None, None));
-            cctui_server_kernel::accounts_types::pick::serves_model(family, catalog, aliases, model)
+            pick::serves_model(family, catalog, aliases, model)
         })
         .unzip();
     if rows.is_empty() {
@@ -423,11 +413,9 @@ pub async fn auto_account_name_scoped(
         .zip(usages)
         .zip(&effective)
         .map(|((r, usage), provider)| cctui_server_kernel::accounts_types::Candidate {
+            id: r.0,
             name: r.1.clone(),
-            windows: usage
-                .as_ref()
-                .map(cctui_proto::api::soft_limit::normalize_usage_windows)
-                .unwrap_or_default(),
+            windows: usage.as_ref().map(soft_limit::normalize_usage_windows).unwrap_or_default(),
             limits: cctui_proto::api::soft_limit::SoftLimits::from_json(r.3.as_ref()),
             usage_known: usage.is_some(),
             in_flight: in_flight.get(provider).copied().unwrap_or(0),
@@ -435,26 +423,17 @@ pub async fn auto_account_name_scoped(
         })
         .collect();
 
-    match cctui_server_kernel::accounts_types::pick::pick_account(
-        &candidates,
-        model,
-        chrono::Utc::now(),
-    ) {
-        cctui_server_kernel::accounts_types::Pick::Chosen {
-            name,
-            headroom_pct,
-            score,
-            resets_at,
-        } => {
-            let in_flight = candidates.iter().find(|c| c.name == name).map_or(0, |c| c.in_flight);
+    match pick::pick_account(&candidates, model, chrono::Utc::now()) {
+        Pick::Chosen { id, name, headroom_pct, score, resets_at } => {
+            let in_flight = candidates.iter().find(|c| c.id == id).map_or(0, |c| c.in_flight);
             tracing::info!(
                 %user_id, account = %name, family = family.label(), headroom_pct, score,
                 resets_at = resets_at.map(|t| t.to_rfc3339()), in_flight,
                 "auto account: bound the account with the most allocation left"
             );
-            Ok(Some(name))
+            Ok(Some(AccountRef::picked(id, name)))
         }
-        cctui_server_kernel::accounts_types::Pick::Exhausted(blocked) => {
+        Pick::Exhausted(blocked) => {
             let detail = blocked
                 .iter()
                 .map(|b| format!("{}: {}", b.name, b.reason))
@@ -462,7 +441,7 @@ pub async fn auto_account_name_scoped(
                 .join("; ");
             Err(bad_request(format!("no account has allocation left for this session ({detail})")))
         }
-        cctui_server_kernel::accounts_types::Pick::None => Ok(None),
+        Pick::None => Ok(None),
     }
 }
 

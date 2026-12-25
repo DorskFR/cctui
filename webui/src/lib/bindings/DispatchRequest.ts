@@ -37,4 +37,8 @@ provider?: string | null,
 /**
  * At most one per provider family. Takes precedence over `account`.
  */
-accounts?: Array<DispatchAccount>, };
+accounts?: Array<DispatchAccount>, 
+/**
+ * Labels the session gets when its worker registers. Not forwarded.
+ */
+label_ids?: Array<string>, };

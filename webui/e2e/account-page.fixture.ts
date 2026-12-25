@@ -108,7 +108,6 @@ export async function stub(page: Page, { userId = 'u1' }: { userId?: string } = 
 					header_pin: false
 				}))
 			});
-		if (path === '/accounts/usage/closes') return route.fulfill({ json: { closes: [], summary: [] } });
 		if (path === '/accounts/settings-catalog') return route.fulfill({ json: { keys: [], env: [], blocked: [] } });
 		if (path === `/accounts/${ACCT}/tool-policy` && route.request().method() === 'PUT') {
 			const body = route.request().postDataJSON();

@@ -2,10 +2,11 @@ use std::sync::{Arc, OnceLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use reqwest::StatusCode;
 use serde_json::{Value, json};
 
 use super::channel::{
-    Button, Capabilities, Channel, Endpoint, Press, ProviderRef, Rendered, SendError,
+    Button, Capabilities, Channel, Endpoint, Press, ProviderRef, Rendered, SendError, classify,
 };
 use cctui_server_kernel::config::Config;
 
@@ -94,7 +95,7 @@ impl NtfyChannel {
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "publish"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn publish(n: &Rendered, to: &Target, sequence_id: &str) -> Result<(), SendError> {
     let mut req = to
         .request(reqwest::Method::POST, &to.url)
@@ -110,7 +111,8 @@ async fn publish(n: &Rendered, to: &Target, sequence_id: &str) -> Result<(), Sen
     if !n.buttons.is_empty() {
         req = req.header("Actions", encode_header(&actions(&n.buttons).to_string()));
     }
-    classify(req.body(n.body.clone().unwrap_or_default()).send().await).await
+    classify("ntfy", &[StatusCode::GONE], req.body(n.body.clone().unwrap_or_default()).send().await)
+        .await
 }
 
 /// ntfy decodes RFC 2047 words; a raw non-ASCII header would fail the request builder.
@@ -138,27 +140,6 @@ fn sequence_id(r: &ProviderRef) -> Result<&str, SendError> {
         .ok_or_else(|| SendError::Permanent("ntfy provider ref has no sequence id".into()))
 }
 
-async fn classify(resp: Result<reqwest::Response, reqwest::Error>) -> Result<(), SendError> {
-    let resp = match resp {
-        Ok(resp) => resp,
-        Err(e) if e.is_builder() => return Err(SendError::Permanent(e.to_string())),
-        Err(e) => return Err(SendError::Retry(e.to_string())),
-    };
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(());
-    }
-    if status == reqwest::StatusCode::GONE {
-        return Err(SendError::Gone);
-    }
-    let detail = format!("ntfy returned {status}: {}", resp.text().await.unwrap_or_default());
-    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        Err(SendError::Retry(detail))
-    } else {
-        Err(SendError::Permanent(detail))
-    }
-}
-
 #[async_trait::async_trait]
 impl Channel for NtfyChannel {
     fn id(&self) -> &'static str {
@@ -182,7 +163,12 @@ impl Channel for NtfyChannel {
     async fn retract(&self, to: &Endpoint, r: &ProviderRef) -> Result<(), SendError> {
         let target = self.target(to)?;
         let url = format!("{}/{}/clear", target.url, sequence_id(r)?);
-        classify(target.request(reqwest::Method::PUT, &url).send().await).await
+        classify(
+            "ntfy",
+            &[StatusCode::GONE],
+            target.request(reqwest::Method::PUT, &url).send().await,
+        )
+        .await
     }
 }
 
@@ -237,6 +223,7 @@ mod tests {
             tags: Some("rotating_light".into()),
             link: None,
             buttons: Vec::new(),
+            prompt: None,
         }
     }
 

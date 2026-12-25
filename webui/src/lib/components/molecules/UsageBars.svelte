@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { SoftLimitConfig } from '#lib/queries/index.ts';
-	import { useAccountActions, useAccountUsage } from '#lib/queries/index.ts';
+	import { useAccountActions, useAccountUsage, useAllAccountsUsage } from '#lib/queries/index.ts';
 	import { Spinner, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import { toasts } from '#lib/toast.svelte.ts';
@@ -51,12 +51,17 @@
 				provider === 'fireworks' ||
 				provider === 'google')
 	);
-	const q = useAccountUsage(
+	// One request serves every bar on the page. It covers the caller's own and
+	// shared credentials; an admin looking at somebody else's asks for that one.
+	const all = useAllAccountsUsage(() => active);
+	const shared = $derived(all.data?.find((u) => u.account_id === id));
+	const own = useAccountUsage(
 		() => id,
-		() => active
+		() => active && !shared && !all.isLoading
 	);
+	const q = $derived(shared || all.isLoading ? all : own);
 
-	const rows = $derived(mergeUsageWindows(q.data?.windows ?? [], softLimits));
+	const rows = $derived(mergeUsageWindows((shared ?? own.data)?.windows ?? [], softLimits));
 	const hasRows = $derived(rows.observed.length > 0);
 </script>
 

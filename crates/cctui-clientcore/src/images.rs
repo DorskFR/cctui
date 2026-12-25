@@ -11,17 +11,27 @@ use crate::uploads::fmt_size;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageMarker {
     pub alt: String,
+    /// `<id>`, or `<session>/<id>`.
     pub id: String,
     pub start: usize,
     pub end: usize,
 }
 
-/// Every marker in `text`, in the order it appears. Ids are server-minted
-/// uuids, so anything outside `[A-Za-z0-9-]` is not a marker.
+/// `[A-Za-z0-9-]+`, as server-minted ids are, with the owning session before a
+/// slash when the picture lies in another one's store.
+fn is_reference(text: &str) -> bool {
+    let word = |word: &str, more: &str| {
+        !word.is_empty() && word.chars().all(|c| c.is_ascii_alphanumeric() || more.contains(c))
+    };
+    text.split_once('/')
+        .map_or_else(|| word(text, "-"), |(session, id)| word(session, "-_") && word(id, "-"))
+}
+
+/// Every marker in `text`, in the order it appears, as the webui's `CCTUI_IMG`
+/// reads them.
 #[must_use]
 pub fn scan(text: &str) -> Vec<ImageMarker> {
     const SCHEME: &str = "](cctui-img://";
-    let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(found) = text[at..].find("![") {
@@ -34,10 +44,7 @@ pub fn scan(text: &str) -> Vec<ImageMarker> {
         let id_start = alt_end + SCHEME.len();
         let Some(close) = text[id_start..].find(')').map(|i| id_start + i) else { continue };
         let id = &text[id_start..close];
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-            continue;
-        }
-        if bytes[start + 2..alt_end].contains(&b'[') {
+        if !is_reference(id) {
             continue;
         }
         out.push(ImageMarker {

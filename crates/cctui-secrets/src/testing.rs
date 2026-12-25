@@ -37,7 +37,7 @@ pub struct Fixture {
 
 impl Fixture {
     pub async fn start() -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        cctui_tls::install_crypto_provider();
         let values: Values = Arc::default();
         let dir = tempfile::tempdir().expect("fixture tempdir");
         let token = dir.path().join("sa-token");

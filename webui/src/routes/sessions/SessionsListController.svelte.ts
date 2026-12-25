@@ -12,8 +12,6 @@ import {
 	type Dimension,
 	type GroupKey,
 	type Section,
-	type SessionSort,
-	type SessionSortDir,
 	type SessionSortState,
 	type SubGroup
 } from './sessions.logic';
@@ -26,8 +24,6 @@ export interface SessionsListInputs {
 	pinnedArchivedKids: () => SessionListItem[];
 	sections: () => Set<Section>;
 	groupBy: () => Dimension;
-	sort: () => SessionSort;
-	sortDir: () => SessionSortDir;
 	sectionSort: (key: string) => SessionSortState;
 	matchesLabel: (s: SessionListItem) => boolean;
 	matchesClient: (s: SessionListItem) => boolean;
@@ -49,7 +45,6 @@ export class SessionsListController {
 		this.#in = inputs;
 	}
 
-	#sort = (rows: SessionListItem[]) => sortSessions(rows, this.#in.sort(), this.#in.sortDir());
 	#sortIn = (key: string, rows: SessionListItem[]) => {
 		const { sort, sortDir } = this.#in.sectionSort(key);
 		return sortSessions(rows, sort, sortDir);
@@ -61,9 +56,13 @@ export class SessionsListController {
 
 	draftRows = $derived.by(() => this.#in.items().filter((s) => s.status === 'draft'));
 
-	#liveNest = $derived.by(() =>
-		nest([...this.#in.items().filter((s) => s.status !== 'draft'), ...this.#in.pinnedArchivedKids()])
-	);
+	// The live and the archived list refresh separately, so for a moment both
+	// can hold a session that was just archived; a row may appear only once.
+	#liveNest = $derived.by(() => {
+		const live = this.#in.items().filter((s) => s.status !== 'draft');
+		const listed = new Set(live.map((s) => s.id));
+		return nest([...live, ...this.#in.pinnedArchivedKids().filter((s) => !listed.has(s.id))]);
+	});
 	get topLevel(): SessionListItem[] {
 		return this.#liveNest.topLevel;
 	}
@@ -87,12 +86,6 @@ export class SessionsListController {
 			(s) => bucketInSection(groupOf(s), this.#in.sections()) && this.#keep(s)
 		)
 	);
-	// Tiles are one flat, sorted run of the live rows the list would show:
-	// buckets change as a session works, and a tile must not move when it does.
-	tileRows = $derived.by(() =>
-		this.#sort(this.#liveTopFiltered.filter((s) => s.status !== 'archived'))
-	);
-
 	groupedSections = $derived.by(() =>
 		bucketed(this.#in.groupBy())
 			? []

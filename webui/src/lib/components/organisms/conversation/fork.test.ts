@@ -6,8 +6,9 @@ import type { ForkRequest } from '@bindings/ForkRequest';
 import type { CommandOutcome } from '#lib/ws.svelte.ts';
 import { toasts } from '#lib/toast.svelte.ts';
 
-function makeController(overrides: Partial<{ isCodex: boolean; archived: boolean }> = {}) {
+function makeController(overrides: Partial<{ adapter: string; archived: boolean }> = {}) {
 	const session = {
+		adapter_id: overrides.adapter ?? 'claude-code',
 		model: 'opus',
 		effort: 'high',
 		token_usage: {
@@ -22,7 +23,6 @@ function makeController(overrides: Partial<{ isCodex: boolean; archived: boolean
 	const ctl = new ForkController({
 		id: () => 'parent-1',
 		archived: () => overrides.archived ?? false,
-		isCodex: () => overrides.isCodex ?? false,
 		session: () => session,
 		fork: async (id, body) => {
 			calls.push({ id, body });
@@ -32,6 +32,27 @@ function makeController(overrides: Partial<{ isCodex: boolean; archived: boolean
 	});
 	return { ctl, calls, forked };
 }
+
+describe('ForkController models', () => {
+	it('lists the models of the harness that runs the session', () => {
+		const of = (adapter: string) => {
+			const { models, efforts } = makeController({ adapter }).ctl;
+			return [models.map((o) => o.v), efforts] as const;
+		};
+		expect(of('claude-code')[0]).toContain('opus');
+		expect(of('codex')[0]).not.toContain('opus');
+		expect(of('codex')[1]).toContain('ultra');
+		expect(of('gemini')).toEqual([[''], []]);
+	});
+
+	it('asks for no model where the harness would ignore it', async () => {
+		const { ctl, calls } = makeController({ adapter: 'opencode' });
+		ctl.openDialog();
+		expect(ctl.picksModel).toBe(false);
+		await ctl.submit();
+		expect(calls[0].body).toMatchObject({ model: null, effort: null });
+	});
+});
 
 describe('ForkController extract', () => {
 	it('openDialog forks the whole history (extract null)', async () => {
@@ -84,7 +105,6 @@ describe('ForkController spawn verdict', () => {
 		const ctl = new ForkController({
 			id: () => 'parent-1',
 			archived: () => false,
-			isCodex: () => false,
 			session: () => ({ model: 'opus', effort: 'high' }) as unknown as SessionListItem,
 			fork: async () => ({ command_id: 'c', session_id: 'child-9' }),
 			onForked: () => {},

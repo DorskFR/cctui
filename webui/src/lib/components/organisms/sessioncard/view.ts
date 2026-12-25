@@ -6,7 +6,7 @@ import { highlightTerms } from '#lib/search.ts';
 import { type SessionEnd, sessionEnd } from '#lib/sessionEnd.ts';
 import { displayNameOf } from '#lib/sessionName.ts';
 import { outcomeBucket, outcomeHeadline } from '#lib/outcome.ts';
-import { modelShort } from '#lib/format.ts';
+import { messageText } from '#lib/messageText.ts';
 import {
 	type ToolActivity,
 	branchOf,
@@ -147,19 +147,6 @@ export function projectOf(workingDir: string): string {
 	return workingDir.split('/').filter(Boolean).pop() ?? '';
 }
 
-export function metaParts(
-	s: SessionListItem,
-	opts: { showMachine: boolean; branch: string | null }
-): string[] {
-	const machine = opts.showMachine ? s.machine_name || s.machine_id.slice(0, 8) : null;
-	return [
-		machine,
-		projectOf(s.working_dir),
-		opts.branch,
-		s.model ? modelShort(s.model) : null
-	].filter((p): p is string => !!p);
-}
-
 export function livenessClassOf(s: SessionListItem, stale: boolean): string {
 	if (s.hibernated) return 'dot-hibernated';
 	if (stale || s.liveness === 'stale') return 'dot-stale';
@@ -224,8 +211,7 @@ export function buildView(
 		lastMsg:
 			opts.preview ??
 			(outcomeBucket(s) === 'working' ? null : outcomeHeadline(s.latest_outcome)) ??
-			s.last_message_text ??
-			null,
+			messageText(s.last_message_text),
 		snippetHtml:
 			s.match_snippet && opts.highlight.length
 				? highlightTerms(escapeHtml(s.match_snippet), opts.highlight)

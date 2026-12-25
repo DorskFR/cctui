@@ -265,7 +265,7 @@ impl AdapterBinary {
         Some(format!(
             "{adapter_id} is not installed on this machine: `{}` was not found on the daemon's \
              PATH. Install it, or point the `{}` key of the {adapter_id} adapter config \
-             (Settings → Machine adapters) at the binary",
+             (Settings › Instance › Machines & harnesses) at the binary",
             self.bin, self.config_key
         ))
     }
@@ -297,6 +297,11 @@ pub struct HarnessReport {
     /// or before the first probe has run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<MachineHealth>,
+    /// macOS: the service was installed before the launcher existed. Only
+    /// `cctui-daemon service install`, run by hand, repairs that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub launcher_missing: bool,
 }
 
 impl HarnessReport {
@@ -311,38 +316,13 @@ impl HarnessReport {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
 
     fn on(hours: u32) -> HarnessUpdatePolicy {
         HarnessUpdatePolicy { enabled: true, interval_hours: hours, ..Default::default() }
-    }
-
-    #[test]
-    fn default_is_off() {
-        let p = HarnessUpdatePolicy::resolve(None, None);
-        assert!(!p.enabled);
-        assert!(!p.covers(HARNESS_CODEX));
-    }
-
-    #[test]
-    fn machine_override_beats_instance_default() {
-        let off = HarnessUpdatePolicy::default();
-        assert!(HarnessUpdatePolicy::resolve(Some(&on(24)), None).enabled);
-        assert!(!HarnessUpdatePolicy::resolve(Some(&on(24)), Some(&off)).enabled);
-        assert_eq!(HarnessUpdatePolicy::resolve(Some(&off), Some(&on(6))).interval_hours, 6);
-    }
-
-    #[test]
-    fn normalization_clamps_and_filters() {
-        let p = HarnessUpdatePolicy {
-            enabled: true,
-            interval_hours: 0,
-            harnesses: vec!["codex".into(), "opencode".into(), "codex".into()],
-        }
-        .normalized();
-        assert_eq!(p.interval_hours, MIN_INTERVAL_HOURS);
-        assert_eq!(p.harnesses, vec!["codex".to_owned()]);
     }
 
     #[test]
@@ -434,31 +414,6 @@ mod tests {
         let old: HarnessReport = serde_json::from_str(r#"{"outcomes":[]}"#).unwrap();
         assert!(old.health.is_none(), "a daemon that does not probe is not unhealthy");
         assert!(!serde_json::to_string(&old).unwrap().contains("health"));
-    }
-
-    #[test]
-    fn version_skew_names_only_a_daemon_behind_its_cli() {
-        let mut versions = HarnessVersions::default();
-        versions.insert(
-            HARNESS_CLAUDE_CODE,
-            HarnessVersion { cli: Some("2.1.286".into()), daemon: Some("2.1.285".into()) },
-        );
-        versions.insert(
-            HARNESS_CODEX,
-            HarnessVersion { cli: Some("0.155.0".into()), daemon: Some("0.155.0".into()) },
-        );
-        versions.insert("gemini", HarnessVersion { cli: Some("0.62.0".into()), daemon: None });
-        assert_eq!(version_skew(&versions), vec![(HARNESS_CLAUDE_CODE, "2.1.286", "2.1.285")]);
-        assert!(version_skew(&HarnessVersions::default()).is_empty());
-    }
-
-    #[test]
-    fn absent_setting_never_needs_a_push() {
-        let report = HarnessReport::default();
-        assert!(!report.needs_policy(&HarnessUpdatePolicy::resolve(None, None)));
-        assert!(report.needs_policy(&on(24)));
-        let held = HarnessReport { policy: Some(on(24)), ..Default::default() };
-        assert!(!held.needs_policy(&on(24)));
     }
 
     #[test]

@@ -15,7 +15,7 @@ pub const REDIRECT_DELETED: &str = "account_redirect.deleted";
 pub const PROVIDER_MOVED: &str = "account.provider_moved";
 
 /// Insert a `kind` event owned by `owner` on `tx`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record", kind = %kind, owner = %owner))]
+#[tracing::instrument(target = "otel", skip_all, fields(kind = %kind, owner = %owner))]
 pub async fn record(
     pool: &sqlx::PgPool,
     tx: &mut sqlx::PgConnection,

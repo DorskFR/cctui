@@ -1,5 +1,5 @@
 {
-  "_comment": "Running a macro as a session: webui macros.logic.ts spawnBodyFor / macroProblems and cctui-clientcore::macros must agree.",
+  "_comment": "Running a macro as a session: webui macros.logic.ts spawnBodyFor / macroProblems. Only the web runs macros; the terminal pastes their text into the message box. `pool` carries the pool's id, which the server takes as well as its name.",
   "spawnBodyFor": [
     {
       "macro": {

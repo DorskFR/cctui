@@ -371,6 +371,6 @@ impl Default for Sighup {
     }
 }
 
-#[cfg(all(test, feature = "bao", feature = "k8s", feature = "aws-sm"))]
+#[cfg(all(test, feature = "aws-sm"))]
 #[path = "reload_tests.rs"]
 mod tests;

@@ -86,6 +86,7 @@ pub fn invalidate(viewer: Uuid) {
 
 /// The hidden set that filters `ctx`'s listings: `None` for a non-admin, whose
 /// lists are already their own, and for an admin who hides nothing.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn applying_to(
     pool: &sqlx::PgPool,
     ctx: &AuthContext,
@@ -97,6 +98,7 @@ pub async fn applying_to(
     Ok((!set.is_empty()).then_some(set))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn hidden_session_ids(
     pool: &sqlx::PgPool,
     set: &HiddenSet,
@@ -138,12 +140,13 @@ fn viewer(ctx: &AuthContext) -> Result<Uuid, AppError> {
     if ctx.is_admin() && ctx.machine_id.is_none() {
         Ok(ctx.user_id)
     } else {
-        Err(AppError::new(StatusCode::FORBIDDEN, "hiding owners is an admin view preference"))
+        Err(AppError::forbidden("hiding owners is an admin view preference"))
     }
 }
 
 type OwnerRow = (String, Uuid, Option<String>);
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -175,6 +178,7 @@ pub async fn list<S: SessionsContext>(
     Ok(Json(HiddenOwners { owners }))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn target_exists(
     pool: &sqlx::PgPool,
     kind: HiddenOwnerKind,
@@ -194,6 +198,7 @@ fn changed<S: SessionsContext>(state: &S, viewer: Uuid) {
     state.bus().publish_server(ServerEvent::HiddenOwnersChanged { user_id: viewer });
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn hide<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -201,10 +206,10 @@ pub async fn hide<S: SessionsContext>(
 ) -> Result<StatusCode, AppError> {
     let viewer = viewer(&ctx)?;
     if kind == HiddenOwnerKind::User && target == viewer {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "you cannot hide your own sessions"));
+        return Err(AppError::bad_request("you cannot hide your own sessions"));
     }
     if !target_exists(state.pool(), kind, target).await? {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such user or machine"));
+        return Err(AppError::not_found("no such user or machine"));
     }
     let inserted = sqlx::query(
         "INSERT INTO user_hidden_owners (viewer_id, kind, target_id) VALUES ($1, $2, $3) \
@@ -222,6 +227,7 @@ pub async fn hide<S: SessionsContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn unhide<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

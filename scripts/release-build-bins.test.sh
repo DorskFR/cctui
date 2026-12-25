@@ -9,7 +9,8 @@ cat > "$tmp/tools/cargo" <<'CARGO'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" > cargo-args
-shift
+[ "$1" = auditable ]
+shift 2
 packages=() target=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -47,10 +48,10 @@ for platform in linux-amd64 linux-arm64 darwin-arm64; do
       test ! -d image-bins
     fi
     if [ "$os" = darwin ]; then
-      grep -q '^build ' cargo-args
+      grep -q '^auditable build ' cargo-args
       grep -qx 'cctui-daemon selfcheck' invocations
     else
-      grep -q '^zigbuild ' cargo-args
+      grep -q '^auditable zigbuild ' cargo-args
     fi
     if [ "$platform" = linux-arm64 ]; then
       test ! -e invocations

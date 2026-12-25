@@ -38,9 +38,30 @@ pub enum Claim {
     InFlight,
 }
 
+/// The id of a command that may have to be sent again: every attempt at `what`
+/// has the same one, and a daemon gives a reply it has had to the agent once.
+#[must_use]
+pub fn repeatable_id(session_id: &str, what: &str) -> Uuid {
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(format!("{session_id}\n{what}"));
+    let mut id = [0_u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    Uuid::from_bytes(id)
+}
+
 /// Reserves `turn_id` for `session_id`.
 pub async fn claim(pool: &PgPool, session_id: &str, turn_id: Uuid) -> Result<Claim, sqlx::Error> {
-    let token = Uuid::new_v4();
+    claim_for(pool, session_id, turn_id, Uuid::new_v4()).await
+}
+
+/// [`claim`] whose token is the id of the command about to be sent, so that a
+/// refusal which is back before [`confirm`] still finds the claim.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn claim_for(
+    pool: &PgPool,
+    session_id: &str,
+    turn_id: Uuid,
+    token: Uuid,
+) -> Result<Claim, sqlx::Error> {
     let inserted = sqlx::query(
         "INSERT INTO dispatched_turns (session_id, turn_id, claim_token) VALUES ($1, $2, $3) \
          ON CONFLICT (session_id, turn_id) DO NOTHING",
@@ -66,7 +87,7 @@ pub async fn claim(pool: &PgPool, session_id: &str, turn_id: Uuid) -> Result<Cla
 
     match existing {
         Some((Some(command_id), _)) => Ok(Claim::AlreadyDispatched { command_id }),
-        Some((None, true)) => take_over(pool, session_id, turn_id).await,
+        Some((None, true)) => take_over(pool, session_id, turn_id, token).await,
         // Still dispatching, or the row was released between the two statements
         // — either way this attempt did not deliver anything.
         Some((None, false)) | None => Ok(Claim::InFlight),
@@ -75,8 +96,13 @@ pub async fn claim(pool: &PgPool, session_id: &str, turn_id: Uuid) -> Result<Cla
 
 /// Steals an abandoned claim. The `command_id IS NULL` guard is what makes the
 /// steal atomic: only one caller can win it.
-async fn take_over(pool: &PgPool, session_id: &str, turn_id: Uuid) -> Result<Claim, sqlx::Error> {
-    let token = Uuid::new_v4();
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn take_over(
+    pool: &PgPool,
+    session_id: &str,
+    turn_id: Uuid,
+    token: Uuid,
+) -> Result<Claim, sqlx::Error> {
     let stolen = sqlx::query(
         "UPDATE dispatched_turns SET claimed_at = now(), claim_token = $4 \
          WHERE session_id = $1 AND turn_id = $2 AND command_id IS NULL \
@@ -93,8 +119,9 @@ async fn take_over(pool: &PgPool, session_id: &str, turn_id: Uuid) -> Result<Cla
 
 /// Marks the claim as actually delivered, so later retries are deduped against
 /// a command the client can still resolve a delivery state from.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn confirm(
-    pool: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     session_id: &str,
     turn_id: Uuid,
     token: Uuid,
@@ -108,13 +135,14 @@ pub async fn confirm(
     .bind(turn_id)
     .bind(token)
     .bind(command_id)
-    .execute(pool)
+    .execute(db)
     .await
     .map(|done| done.rows_affected())
 }
 
 /// Drops a claim whose dispatch was refused, so the client's retry is dispatched
 /// rather than acked as a duplicate of something that never ran.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn release(
     pool: &PgPool,
     session_id: &str,
@@ -134,6 +162,7 @@ pub async fn release(
 }
 
 /// Drops a confirmed claim whose command the daemon refused.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn release_refused(
     pool: &PgPool,
     session_id: &str,
@@ -152,7 +181,29 @@ pub async fn release_refused(
     .map(|_| ())
 }
 
+/// Drops the claim of a command its daemon refused, whoever sent it: the page and the terminal app
+/// send the same turn again, and acked as a duplicate it would never reach the agent.
+///
+/// A claim not confirmed yet is found by its token: see [`claim_for`].
+pub async fn release_command(
+    pool: &PgPool,
+    machine_id: Uuid,
+    command_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM dispatched_turns t USING sessions s \
+         WHERE s.id = t.session_id AND s.machine_uuid = $1 \
+           AND (t.command_id = $2 OR (t.command_id IS NULL AND t.claim_token = $2))",
+    )
+    .bind(machine_id)
+    .bind(command_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
 /// Prunes claims past their keep window.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep(pool: &PgPool) {
     let deleted =
         sqlx::query("DELETE FROM dispatched_turns WHERE claimed_at < now() - $1::interval")
@@ -173,7 +224,14 @@ mod tests {
     use sqlx::PgPool;
     use uuid::Uuid;
 
-    use super::{Claim, claim, confirm, release, sweep};
+    use super::{Claim, claim, confirm, release, repeatable_id, sweep};
+
+    #[test]
+    fn every_attempt_has_the_same_id_and_no_other_message_has_it() {
+        assert_eq!(repeatable_id("s1", "turn"), repeatable_id("s1", "turn"));
+        assert_ne!(repeatable_id("s1", "turn"), repeatable_id("s2", "turn"));
+        assert_ne!(repeatable_id("s1", "turn"), repeatable_id("s1", "other"));
+    }
 
     async fn seed(pool: &PgPool, name: &str) -> String {
         let id = format!("{name}-{}", Uuid::new_v4());

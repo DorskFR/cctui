@@ -3,11 +3,14 @@ import { tick } from 'svelte';
 import { errMessage } from '#lib/api.ts';
 import {
 	attachFiles,
+	expandFileToken,
 	fileCapError,
+	fileId,
 	fmtSize,
 	isHeic,
 	makeClipboardFiles,
 	maskedPaste,
+	maskedPasteText,
 	normalizePicked,
 	prefixImageTokens,
 	removeFileByName,
@@ -15,7 +18,8 @@ import {
 	rewriteFileTokens,
 	type FileTokenMode
 } from '#lib/attachments.ts';
-import { attachmentDraftSync, restoreDraftTokens } from '#lib/attachmentStore.ts';
+import { attachmentDraftSync, attachmentStore, restoreDraftTokens } from '#lib/attachmentStore.ts';
+import { drafts } from '#lib/drafts.ts';
 import { uploadCaps } from '#lib/uploadCaps.svelte.ts';
 import { imageAttachments } from '#lib/imageAttachments.svelte.ts';
 import { toasts } from '#lib/toast.svelte.ts';
@@ -35,6 +39,20 @@ export interface PromptAttachmentsOpts {
 	sync?: ReturnType<typeof attachmentDraftSync>;
 }
 
+const withoutTokens = (text: string, files: readonly File[]) =>
+	files.reduce((t, f) => removeFileToken(t, f.name), text);
+
+/** Takes files that were sent out of a draft nobody has open. */
+export async function dropFromDraft(draftKey: string, files: readonly File[]): Promise<void> {
+	const sent = new Set(files.map(fileId));
+	const { files: kept } = await attachmentStore.get(draftKey);
+	await attachmentStore.set(
+		draftKey,
+		kept.filter((f) => !sent.has(fileId(f)))
+	);
+	drafts.set(draftKey, withoutTokens(drafts.get(draftKey), files));
+}
+
 export class PromptAttachments {
 	#o: PromptAttachmentsOpts;
 	#sync: ReturnType<typeof attachmentDraftSync>;
@@ -47,6 +65,10 @@ export class PromptAttachments {
 	// switch never writes the old list under the new key.
 	#key = $state<string | null>(null);
 	error = $derived(fileCapError(this.files, uploadCaps));
+	/** What was attached here earlier is still being read. */
+	get restoring(): boolean {
+		return this.#key === null && !!this.#o.draftKey;
+	}
 
 	constructor(o: PromptAttachmentsOpts) {
 		this.#o = o;
@@ -137,6 +159,33 @@ export class PromptAttachments {
 		if (next !== text) this.#o.setInput(next);
 	};
 
+	/** They were sent some other way than with the draft. */
+	drop = (sent: readonly File[]): void => {
+		const ids = new Set(sent.map(fileId));
+		this.files = this.files.filter((f) => !ids.has(fileId(f)));
+		const kept = new Set(this.files.map((f) => f.name));
+		this.#o.setInput(
+			withoutTokens(
+				this.#o.input(),
+				sent.filter((f) => !kept.has(f.name))
+			)
+		);
+	};
+
+	/** Turn a masked paste back into prompt text at the caret. */
+	insertAsText = async (file: File): Promise<void> => {
+		const body = await maskedPasteText(file);
+		if (!this.#enabled() || !this.files.includes(file)) return;
+		const el = this.#o.el?.();
+		const next = expandFileToken(this.#o.input(), file.name, body, el?.selectionStart);
+		this.files = removeFileByName(this.files, file.name);
+		this.#o.setInput(next.text);
+		if (!el) return;
+		await tick();
+		el.focus();
+		el.setSelectionRange(next.caret, next.caret);
+	};
+
 	setDragActive = (active: boolean): void => {
 		this.dragActive = active;
 	};
@@ -170,8 +219,18 @@ export class PromptAttachments {
 		if (!this.files.length) return text;
 		this.uploading = true;
 		try {
-			const { paths } = await stageFiles(this.files);
-			const prose = prefixImageTokens(rewriteFileTokens(text, this.files, paths), this.files, paths);
+			const staged = [...this.files];
+			const uploaded = await stageFiles(staged);
+			// What a spoken message took along meanwhile does not go a second time.
+			const left = new Set(this.files.map(fileId));
+			const files = staged.filter((f) => left.has(fileId(f)));
+			const paths = uploaded.paths.filter((_, i) => !staged[i] || left.has(fileId(staged[i])));
+			const own = withoutTokens(
+				text,
+				staged.filter((f) => !left.has(fileId(f)))
+			);
+			if (!paths.length) return own;
+			const prose = prefixImageTokens(rewriteFileTokens(own, files, paths), files, paths);
 			const list = paths.map((p) => `- ${p}`).join('\n');
 			const header = paths.length === 1 ? 'Attached file:' : `Attached files (${paths.length}):`;
 			this.files = [];

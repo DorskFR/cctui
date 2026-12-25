@@ -92,6 +92,7 @@ fn malformed_events_are_refused() {
         (json!({"payload": [1, 2]}), "payload must be a JSON object"),
         (json!({"payload": {"blob": "x".repeat(9000)}}), "payload must be at most"),
         (json!({"payload": {"env": {"A": "b"}}}), "drop 'env'"),
+        (json!({"payload": {"kind": "scheduled_message"}}), "a person scheduled"),
         (json!({"payload": {"nested": [{"GitHub_Token": "t"}]}}), "drop 'GitHub_Token'"),
         (json!({"not_before": "tomorrow"}), "not_before must be an RFC3339"),
         (json!({"not_before": "2026-12-16T10:00:01Z"}), "at most 30 days"),

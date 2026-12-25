@@ -5,7 +5,7 @@ use cctui_secrets::{Engines, RefResolver as _, SecretError, SecretRef};
 #[tokio::test]
 #[ignore = "calls real AWS: needs credentials and AWS_REGION in the environment"]
 async fn live_get_secret_value_passes_aws_signature_checks() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
     let r = SecretRef::parse("aws-sm:cctui-signature-probe/does-not-exist").unwrap();
     match Engines::new().resolve(&r).await {
         Err(SecretError::NotFound { .. }) => {}

@@ -17,14 +17,28 @@ use crate::error::AppError;
 use crate::live_sessions::live_sessions_predicate;
 use crate::store::sessions::SessionRowStatus;
 
-/// `status`, `ended`, `tempo`, `agent_state`, `activity`, `soft_limit_reason`.
-type SignalRow = (String, bool, Option<String>, Option<String>, Option<String>, Option<String>);
+/// `status`, `ended`, `tempo`, `agent_state`, `activity`, `soft_limit_reason`,
+/// whether it asks the user something, the status of its newest outcome.
+type SignalRow = (
+    String,
+    bool,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<String>,
+);
 
-/// The bucket the session list files a row under, without PR attention:
+/// The group the session list files a row under, without PR attention:
 /// that only turns a non-working row Blocked, so it never moves the Working count.
 fn listed_bucket(row: &SignalRow) -> Bucket {
-    let (status, ended, tempo, agent_state, activity, soft_limit_reason) = row;
-    classify(
+    let (status, ended, tempo, agent_state, activity, soft_limit_reason, asks, outcome) = row;
+    let ended = *ended || matches!(status.as_str(), "ended" | "failed");
+    if *asks && !ended {
+        return Bucket::Blocked;
+    }
+    let bucket = classify(
         &ClassifyInput {
             tempo: tempo.as_deref(),
             state: agent_state.as_deref(),
@@ -32,10 +46,14 @@ fn listed_bucket(row: &SignalRow) -> Bucket {
             children: &[],
             q: None,
             soft_limit_blocked: soft_limit_reason.as_deref(),
-            ended: *ended || matches!(status.as_str(), "ended" | "failed"),
+            ended,
         },
         &HashMap::<String, PrStatus<'_>>::new(),
-    )
+    );
+    match outcome.as_deref() {
+        Some("needs_input" | "failed") if bucket == Bucket::Done => Bucket::Blocked,
+        _ => bucket,
+    }
 }
 
 /// `(working, needs_input)` over non-draft rows, matching the list's
@@ -62,6 +80,7 @@ pub struct RecentDirsParams {
 /// `GET /sessions/recent-dirs?machine_id=…` → up to 5 distinct working dirs
 /// most recently used on that machine (most-recent first). With no
 /// `machine_id`, returns the most recent dirs across all machines.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn recent_dirs<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -144,6 +163,7 @@ const SESSION_COUNTS_SQL: &str = "
 /// undercounts once there are more than 25 sessions. This computes the totals
 /// straight from SQL aggregates (`total`, `archived`), and `live` /
 /// `needs_input` by bucketing every non-archived session the way the list does.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn session_stats<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -163,7 +183,10 @@ pub async fn session_stats<S: SessionsContext>(
 
     let signal_rows: Vec<SignalRow> = sqlx::query_as(concat!(
         "SELECT s.status, s.ended_at IS NOT NULL, s.tempo, s.agent_state, s.activity, \
-                s.soft_limit_reason \
+                s.soft_limit_reason, ",
+        crate::waiting::asks_user_sql!(),
+        ", (SELECT o.status FROM session_outcomes o WHERE o.session_id = s.id \
+             ORDER BY o.created_at DESC LIMIT 1) \
          FROM sessions s LEFT JOIN machines m ON m.id = s.machine_uuid \
          WHERE ",
         live_sessions_predicate!("s"),
@@ -207,6 +230,7 @@ fn day_start_for_offset(now: DateTime<Utc>, tz_offset_minutes: i32) -> DateTime<
 /// One scan of `session_token_usage` with per-window conditional
 /// aggregates. Each window reports the same three figures the session card
 /// shows (`↑input ↓output ⚡cache_read`). Global, like `session_stats`.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn session_token_stats<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -325,7 +349,8 @@ const fn granularity_for_days(days: i64) -> &'static str {
 }
 
 type BucketRow = (DateTime<Utc>, i64, i64, i64, i64);
-/// One [`USAGE_COST_SQL`] row: `(bucket, model, catalog, input, output, cache_read)`.
+/// One [`USAGE_COST_SQL`] row: `(bucket, model, catalog, input, output, cache_read)`,
+/// the input with the cache writes that are billed as such.
 type CostRow = (DateTime<Utc>, Option<String>, Option<serde_json::Value>, i64, i64, i64);
 type ModelRow = (String, i64, i64, i64, i64);
 type HeatRow = (i32, i32, i64, i64);
@@ -357,7 +382,7 @@ const USAGE_COST_SQL: &str = "SELECT \
             + make_interval(mins => $2) AS bucket, \
         COALESCE(NULLIF(stu.model, ''), NULLIF(s.model, '')) AS model, \
         ap.models, \
-        COALESCE(SUM(stu.input_tokens), 0)::bigint, \
+        COALESCE(SUM(stu.input_tokens + stu.cache_creation_tokens), 0)::bigint, \
         COALESCE(SUM(stu.output_tokens), 0)::bigint, \
         COALESCE(SUM(stu.cache_read_tokens), 0)::bigint \
      FROM session_token_usage stu \
@@ -427,6 +452,7 @@ const USAGE_HEATMAP_SQL: &str = "SELECT \
 /// falls back to the session's own, via the PK join `sessions.id =
 /// stu.session_id`; NULL/empty models bucket under `unknown`. Missing time
 /// buckets are zero-filled client-side, not in SQL.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn session_usage_analytics<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -538,7 +564,24 @@ mod tests {
     }
 
     fn row(status: &str, ended: bool, tempo: Option<&str>, state: Option<&str>) -> SignalRow {
-        (status.into(), ended, tempo.map(Into::into), state.map(Into::into), None, None)
+        let (tempo, state) = (tempo.map(Into::into), state.map(Into::into));
+        (status.into(), ended, tempo, state, None, None, false, None)
+    }
+
+    #[test]
+    fn a_session_that_asks_counts_as_needs_input_like_in_the_list() {
+        let count = |ended: bool, tempo: &str, asks: bool, outcome: Option<&str>| {
+            let mut asking = row("active", ended, Some(tempo), None);
+            (asking.6, asking.7) = (asks, outcome.map(Into::into));
+            bucket_counts(&[asking])
+        };
+        assert_eq!(count(false, "active", true, None), (0, 1), "a prompt while it works");
+        assert_eq!(count(true, "active", true, None), (0, 0), "nobody takes that answer");
+        for said in ["needs_input", "failed"] {
+            assert_eq!(count(false, "idle", false, Some(said)), (0, 1), "{said}");
+            assert_eq!(count(false, "active", false, Some(said)), (1, 0), "{said}, and went on");
+        }
+        assert_eq!(count(false, "idle", false, Some("result")), (0, 0));
     }
 
     #[test]
@@ -626,7 +669,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO session_token_usage (session_id, message_id, model, input_tokens, \
                  output_tokens, cache_read_tokens, cache_creation_tokens, created_at) \
-                 VALUES ($1, $2, 'claude-x', 1000000, 100000, 1000000, 0, $3)",
+                 VALUES ($1, $2, 'claude-x', 400000, 100000, 1000000, 600000, $3)",
             )
             .bind(sid)
             .bind(format!("{sid}-m1"))

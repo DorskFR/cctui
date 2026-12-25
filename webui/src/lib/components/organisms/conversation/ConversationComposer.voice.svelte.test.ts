@@ -5,6 +5,8 @@ import type { SessionListItem } from '@bindings/SessionListItem';
 import type { ScrollController } from './scroll.svelte';
 import ConversationComposer from './ConversationComposer.svelte';
 import type { LiveStatus, LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
+import { liveSession } from '#lib/voice/liveSession.svelte.ts';
+import { attachmentStore } from '#lib/attachmentStore.ts';
 import { settings } from '#lib/settings.svelte.ts';
 
 const { postForm } = vi.hoisted(() => ({ postForm: vi.fn(async () => ({ text: 'dictated words' })) }));
@@ -13,6 +15,10 @@ vi.mock('#lib/api.ts', async (importOriginal) => {
 	const real = await importOriginal<typeof import('#lib/api.ts')>();
 	return { ...real, api: { ...real.api, postForm } };
 });
+vi.mock('@tanstack/svelte-query', async (importOriginal) => ({
+	...(await importOriginal<typeof import('@tanstack/svelte-query')>()),
+	useQueryClient: () => ({ invalidateQueries: vi.fn() })
+}));
 vi.mock('#lib/queries/index.ts', async (importOriginal) => {
 	const empty = () => ({ data: undefined });
 	return {
@@ -44,10 +50,11 @@ class FakeRecorder {
 }
 
 const ID = 'aaaaaaaa-0000-0000-0000-000000000001';
-let comp: ReturnType<typeof mount> | null = null;
+let comp: (ReturnType<typeof mount> & { addFiles: (files: File[]) => void }) | null = null;
 
-beforeEach(() => {
+beforeEach(async () => {
 	localStorage.clear();
+	await attachmentStore.clearAll();
 	vi.useFakeTimers();
 	vi.stubGlobal('navigator', {
 		...navigator,
@@ -69,7 +76,11 @@ class FakeLive {
 	level = $state(0);
 	muted = $state(false);
 	transcript = $state('');
+	error = $state<string | null>(null);
+	hearing = $state(false);
+	whisper = $state(false);
 	interrupt = vi.fn();
+	sendNow = vi.fn();
 	get active() {
 		return this.status !== 'off';
 	}
@@ -79,7 +90,12 @@ class FakeLive {
 }
 
 function render(
-	over: { onvoicelive?: () => void; live?: FakeLive; liveLanded?: boolean; supportsAttachments?: boolean } = {}
+	over: {
+		onvoicelive?: () => void;
+		live?: FakeLive;
+		supportsAttachments?: boolean;
+		stageFiles?: (files: File[]) => Promise<{ paths: string[] }>;
+	} = {}
 ) {
 	const props = $state({
 		session: { id: ID, adapter_id: 'claude-code', status: 'active' } as SessionListItem,
@@ -88,19 +104,21 @@ function render(
 		supportsAttachments: over.supportsAttachments ?? false,
 		scroll: { textarea: null } as unknown as ScrollController,
 		onsend: vi.fn(),
-		stageFiles: async () => ({ paths: [] }),
+		stageFiles: over.stageFiles ?? (async () => ({ paths: [] })),
 		onNewFromScript: vi.fn(),
 		voiceEnabled: true,
 		live: over.live as unknown as LiveVoice | undefined,
-		liveLanded: over.liveLanded ?? false,
 		onvoicelive: over.onvoicelive
 	});
-	comp = mount(ConversationComposer, { target: document.body, props });
+	comp = mount(ConversationComposer, { target: document.body, props }) as typeof comp;
 	flushSync();
 	return props;
 }
 
-function renderLive(status: LiveStatus = 'listening', over: { liveLanded?: boolean; supportsAttachments?: boolean } = {}) {
+function renderLive(
+	status: LiveStatus = 'listening',
+	over: { supportsAttachments?: boolean; stageFiles?: (files: File[]) => Promise<{ paths: string[] }> } = {}
+) {
 	const live = new FakeLive();
 	const onvoicelive = vi.fn(() => {
 		live.status = live.active ? 'off' : 'listening';
@@ -121,6 +139,26 @@ const voiceButton = () => document.querySelector<HTMLButtonElement>('[data-journ
 const sendButton = () =>
 	[...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === 'Send') ??
 	null;
+const voiceButtons = () => [
+	...document.querySelectorAll('[data-journey="composer"] [data-journey="voice-controls"] > button')
+];
+const arrow = () => document.querySelector<HTMLButtonElement>('button[aria-label="Voice modes"]')!;
+const modeRow = (name: string) =>
+	[...document.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) =>
+		b.textContent?.trim().startsWith(name)
+	)!;
+/** The simulated DOM has no popovers: the panel opens on the event a browser fires. */
+const togglePopover = (panel: Element, newState: 'open' | 'closed') =>
+	panel.dispatchEvent(Object.assign(new Event('toggle'), { newState }));
+const openModes = async () => {
+	togglePopover(document.querySelector('[data-journey="voice-controls"] [popover]')!, 'open');
+	await settle();
+};
+const pick = async (name: string) => {
+	await openModes();
+	modeRow(name).click();
+	await settle();
+};
 const mic = () => document.querySelector<HTMLButtonElement>('button[aria-label^="Dictate"]')!;
 const bar = () => document.querySelector<HTMLElement>('[data-journey="voice-recording"]');
 const liveBar = () => document.querySelector<HTMLElement>('[data-journey="voice-live"]');
@@ -147,50 +185,15 @@ describe('composer: one voice button, Send always Send', () => {
 		render({ onvoicelive: vi.fn() });
 		expect(sendButton()?.disabled).toBe(true);
 		expect(document.querySelector('button[aria-label="Live voice"]')).toBeNull();
-		expect(document.querySelectorAll('[data-journey="composer"] [data-journey="voice-controls"] button')).toHaveLength(1);
+		expect(voiceButtons()).toEqual([voiceButton(), arrow()]);
 		type('hello');
 		expect(sendButton()?.disabled).toBe(false);
 		type('   ');
 		expect(sendButton()?.disabled).toBe(true);
 	});
 
-	it('has no caret menu next to the mic', () => {
-		render({ onvoicelive: vi.fn() });
-		expect(document.querySelector('button[aria-label="More voice options"]')).toBeNull();
-	});
-
-	it('tap records, tapping the same button again switches to live voice, and Send stays put', async () => {
-		const live = new FakeLive();
-		const onvoicelive = vi.fn();
-		render({ onvoicelive, live });
-		fire(voiceButton(), 'pointerdown');
-		await settle();
-		vi.advanceTimersByTime(80);
-		fire(document.body, 'pointerup');
-		await settle();
-		expect(bar()?.dataset.phase).toBe('recording');
-		expect(voiceButton().getAttribute('aria-label')).toBe('Switch to voice mode');
-		expect(trailing().map((b) => b.textContent?.trim())).toEqual(['Send']);
-		vi.advanceTimersByTime(2000);
-		fire(voiceButton(), 'pointerdown');
-		await settle();
-		fire(document.body, 'pointerup');
-		await settle();
-		expect(onvoicelive).toHaveBeenCalledTimes(1);
-		expect(bar()).toBeNull();
-		expect(postForm).not.toHaveBeenCalled();
-		live.status = 'listening';
-		flushSync();
-		expect(liveBar()).not.toBeNull();
-		live.status = 'off';
-		flushSync();
-		expect(liveBar()).toBeNull();
-		expect(sendButton()).not.toBeNull();
-		expect(voiceButton().dataset.mode).toBe('dictate');
-	});
-
-	it('without voice mode a second tap stops and sends the dictation', async () => {
-		render();
+	it('a second tap stops and sends the dictation, with or without voice mode', async () => {
+		render({ onvoicelive: vi.fn(), live: new FakeLive() });
 		for (let i = 0; i < 2; i++) {
 			fire(voiceButton(), 'pointerdown');
 			await settle();
@@ -272,6 +275,44 @@ describe('composer inline dictation', () => {
 		expect(box().value).toBe('half a thought');
 	});
 
+	describe('with something attached', () => {
+		const shot = () => new File(['x'], 'shot.png', { type: 'image/png' });
+		const notes = () => new File(['log'], 'notes.txt', { type: 'text/plain' });
+		const uploaded = async (files: File[]) => ({ paths: files.map((f) => `/up/${f.name}`) });
+		async function dictate(file: File, stageFiles: typeof uploaded, draft = '') {
+			const props = render({ onvoicelive: vi.fn(), supportsAttachments: true, stageFiles });
+			await settle();
+			if (draft) type(draft);
+			comp?.addFiles([file]);
+			await vi.waitFor(() => expect(document.querySelector('.attachments')?.textContent).toContain(file.name));
+			await tap(mic());
+			vi.advanceTimersByTime(4_000);
+			fire(trailing()[0], 'click');
+			await settle();
+			await settle();
+			return props;
+		}
+
+		it.each([
+			['a picture', shot, '[shot.png]\ndictated words\n\nAttached file:\n- /up/shot.png'],
+			['a file', notes, 'dictated words\n\nAttached file:\n- /up/notes.txt']
+		])('Send takes %s along, and leaves what was typed', async (_, file, sent) => {
+			const props = await dictate(file(), uploaded, 'half a thought');
+			expect(props.onsend).toHaveBeenCalledWith(sent, true);
+			expect(box().value).toBe('half a thought');
+			expect(document.querySelector('.attachments')).toBeNull();
+		});
+
+		it('an upload that fails sends nothing and keeps both', async () => {
+			const props = await dictate(notes(), async () => {
+				throw new Error('refused');
+			});
+			expect(props.onsend).not.toHaveBeenCalled();
+			expect(box().value).toContain('dictated words');
+			expect(document.querySelector('.attachments')?.textContent).toContain('notes.txt');
+		});
+	});
+
 	it('holds Send while the clip is transcribed', async () => {
 		let reply: (v: { text: string }) => void = () => {};
 		postForm.mockImplementationOnce(() => new Promise<{ text: string }>((r) => (reply = r)));
@@ -297,52 +338,177 @@ describe('composer inline dictation', () => {
 });
 
 describe('composer voice mode', () => {
-	it('stays in the composer: quit, waveform and status, with Mute in the Send slot', () => {
+	it('takes the place of the message in one line: waveform, status, Send now while it hears, Mute at the end', () => {
 		const { live } = renderLive('listening');
-		const composer = document.querySelector('[data-journey="composer"]') as HTMLElement;
-		expect(composer.querySelector('.field [data-journey="voice-live"]')).toBe(liveBar());
+		expect(document.querySelector('.field .overlay')?.contains(liveBar())).toBe(true);
 		expect(liveBar()?.dataset.status).toBe('listening');
 		expect(liveBar()?.textContent).toContain('Listening');
 		expect(liveBar()?.querySelector('.wave')).not.toBeNull();
-		expect([...liveBar()!.querySelectorAll('button')].map((b) => b.getAttribute('aria-label'))).toEqual([
-			'Leave voice mode'
-		]);
-		expect(trailing().map((b) => b.textContent?.trim())).toEqual(['Mute']);
-		expect(sendButton()).toBeNull();
-		fire(trailing()[0], 'click');
+		expect(named('Send now')).toBeNull();
+		live.hearing = true;
+		flushSync();
+		fire(named('Send now')!, 'click');
+		expect(live.sendNow).toHaveBeenCalledTimes(1);
+		expect(sendButton()).toBeFalsy();
+		expect(trailing()).toEqual([named('Mute microphone')]);
+		fire(named('Mute microphone')!, 'click');
 		expect(live.muted).toBe(true);
-		expect(trailing().map((b) => b.textContent?.trim())).toEqual(['Unmute']);
 		expect(liveBar()?.textContent).toContain('Muted');
 		expect(liveBar()?.textContent).not.toContain('Listening');
-		expect(trailing()[0].getAttribute('aria-pressed')).toBe('true');
+		expect(named('Unmute microphone')?.textContent?.trim()).toBe('Unmute');
+		expect(line(), 'its buttons do not open the field').not.toBeNull();
 	});
 
-	it('quit sits where the dictation quit sits and leaves voice mode', async () => {
-		const { onvoicelive } = renderLive('listening');
-		const strip = liveBar()!.parentElement!;
-		expect(liveBar()!.firstElementChild).toBe(named('Leave voice mode'));
-		fire(named('Leave voice mode')!, 'click');
-		expect(onvoicelive).toHaveBeenCalledTimes(1);
-		expect(liveBar()).toBeNull();
-		expect(sendButton()).not.toBeNull();
-		await tap(mic());
-		expect(bar()!.parentElement!.className).toBe(strip.className);
-		expect(bar()!.firstElementChild).toBe(named('Discard recording'));
-	});
+	const line = () => named('Write a message');
+	const key = (el: Element, key: string) => {
+		const e = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+		el.dispatchEvent(e);
+		flushSync();
+		return e;
+	};
+	const paste = (text: string) => {
+		const e = new Event('paste', { bubbles: true, cancelable: true });
+		Object.assign(e, { clipboardData: { getData: () => text, items: [], files: [] } });
+		line()!.dispatchEvent(e);
+		flushSync();
+	};
 
-	it('the mode button stays and switches back to dictation', async () => {
+	it.each<[string, string, () => void]>([
+		['a click', '', () => fire(line()!, 'click')],
+		['Enter', '', () => expect(key(line()!, 'Enter').defaultPrevented).toBe(true)],
+		['a letter, which goes on into the field', '', () => expect(key(line()!, 'h').defaultPrevented).toBe(false)],
+		['a paste', 'https://acme.test', () => paste('https://acme.test')]
+	])('%s turns the line into the message, caret in it, and the call goes on', async (_, value, open) => {
 		const { live, onvoicelive } = renderLive('listening');
-		const mode = voiceButton();
-		expect(mode.disabled).toBe(false);
-		expect(mode.getAttribute('aria-label')).toBe('Switch to dictation');
-		fire(mode, 'pointerdown');
+		open();
 		await settle();
-		expect(onvoicelive).toHaveBeenCalledTimes(1);
-		expect(live.active).toBe(false);
+		expect(document.activeElement).toBe(box());
+		expect(box().value).toBe(value);
 		expect(liveBar()).toBeNull();
-		expect(bar()?.dataset.phase).toBe('recording');
-		expect(voiceButton()).toBe(mode);
-		expect(trailing().map((b) => b.textContent?.trim())).toEqual(['Send']);
+		expect(trailing()[0]).toBe(sendButton());
+		expect([live.active, live.muted]).toEqual([true, false]);
+		expect(onvoicelive).not.toHaveBeenCalled();
+	});
+
+	it('Tab and shortcuts leave the line as it is', () => {
+		renderLive('listening');
+		for (const k of ['Tab', 'Escape', 'ArrowUp', 'Shift']) key(line()!, k);
+		expect(line()).not.toBeNull();
+	});
+
+	it('an empty field goes back to the line with Escape or when left, a draft stays', async () => {
+		renderLive('listening');
+		const escaped = vi.fn();
+		window.addEventListener('keydown', escaped);
+		fire(line()!, 'click');
+		key(box(), 'Escape');
+		await settle();
+		expect(liveBar()).not.toBeNull();
+		expect(document.activeElement).toBe(line());
+		expect(escaped, 'the drawer does not close with it').not.toHaveBeenCalled();
+		window.removeEventListener('keydown', escaped);
+
+		fire(line()!, 'click');
+		box().blur();
+		await settle();
+		expect(liveBar()).not.toBeNull();
+
+		fire(line()!, 'click');
+		type('half a tho');
+		key(box(), 'Escape');
+		box().blur();
+		await settle();
+		expect(liveBar()).toBeNull();
+		expect(box().value).toBe('half a tho');
+		box().focus();
+		type('');
+		await settle();
+		expect(liveBar(), 'emptied, but still being written in').toBeNull();
+		box().blur();
+		await settle();
+		expect(liveBar()).not.toBeNull();
+	});
+
+	it('a file alone does not open the field', async () => {
+		renderLive('listening', { supportsAttachments: true });
+		comp?.addFiles([new File(['x'], 'notes.pdf', { type: 'application/pdf' })]);
+		await settle();
+		expect(document.querySelector('.attachments')).not.toBeNull();
+		expect(liveBar()).not.toBeNull();
+		key(line()!, 'h');
+		expect(box().value).toContain('[notes.pdf]');
+		expect(box().selectionStart, 'typed on after its marker').toBe(box().value.length);
+	});
+
+	it.each([
+		['Enter', () => box().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))],
+		['Send', () => sendButton()?.click()]
+	])('what is typed meanwhile goes out with %s and leaves the call alone', async (_, go) => {
+		const { live, onvoicelive, props } = renderLive('listening');
+		box().focus();
+		type('https://acme.test/widgets');
+		live.status = 'speaking';
+		flushSync();
+		live.status = 'listening';
+		flushSync();
+		expect(document.activeElement).toBe(box());
+		go();
+		await settle();
+		expect(props.onsend).toHaveBeenCalledExactlyOnceWith('https://acme.test/widgets', false, 'auto');
+		expect(box().value).toBe('');
+		expect(liveBar(), 'the line is back').not.toBeNull();
+		expect(document.activeElement).toBe(line());
+		expect(onvoicelive).not.toHaveBeenCalled();
+		expect([live.active, live.muted]).toEqual([true, false]);
+		for (const did of [live.interrupt, live.sendNow]) expect(did).not.toHaveBeenCalled();
+	});
+
+	it('text inserted during a call opens the field and is typed on', async () => {
+		renderLive('listening');
+		await (comp as unknown as { insertText(text: string): Promise<void> }).insertText('from a pane');
+		await settle();
+		expect(box().value).toContain('from a pane');
+		expect(liveBar()).toBeNull();
+		expect(document.activeElement).toBe(box());
+	});
+
+	it.each([
+		['the typed message', false, 'look [shot.png]\n\nAttached file:\n- /up/shot.png'],
+		['the spoken one, which left first', true, 'look']
+	])('what is attached goes with %s only', async (_, spokenFirst, sent) => {
+		const reaches = vi.spyOn(liveSession, 'reaches').mockReturnValue(true);
+		const attach = vi.spyOn(liveSession.voice, 'attach').mockImplementation(() => {});
+		let uploads = 0;
+		let done: () => void = () => {};
+		const stageFiles = async (files: File[]) => {
+			// The first upload is for the voice, the second for the typed message.
+			if (++uploads === 2) await new Promise<void>((r) => (done = r));
+			return { paths: files.map((f) => `/up/${f.name}`) };
+		};
+		const { props } = renderLive('listening', { supportsAttachments: true, stageFiles });
+		await settle();
+		type('look ');
+		comp?.addFiles([new File(['x'], 'shot.png', { type: 'image/png' })]);
+		await vi.waitFor(() => expect(attach).toHaveBeenLastCalledWith(ID, expect.any(String), ['/up/shot.png']));
+		const staged = attach.mock.lastCall![1];
+		sendButton()?.click();
+		await settle();
+		expect(attach, 'taken back from the voice').toHaveBeenLastCalledWith(ID, staged, []);
+		if (spokenFirst) liveSession.files.gone(staged);
+		done();
+		await settle();
+		await settle();
+		expect(props.onsend).toHaveBeenCalledTimes(1);
+		const [body] = vi.mocked(props.onsend).mock.lastCall as unknown as [string];
+		if (spokenFirst) expect(body.trim()).toBe(sent);
+		else {
+			expect(body).toContain('/up/shot.png');
+			expect(body.match(/shot\.png/g)?.length).toBeGreaterThan(0);
+		}
+		expect(document.querySelector('.attachments')).toBeNull();
+		expect(box().value).toBe('');
+		reaches.mockRestore();
+		attach.mockRestore();
 	});
 
 	it('names each status and offers to stop the reading only while speaking', () => {
@@ -370,19 +536,134 @@ describe('composer voice mode', () => {
 		expect(last()).toBe('scaleY(0.08)');
 	});
 
-	it('shows the transcript until its voice message lands in the conversation', () => {
-		const { live, props } = renderLive('thinking');
+	it('leaves what the user says to the subtitles', () => {
+		const { live } = renderLive('thinking');
 		live.transcript = 'what is two plus two';
 		flushSync();
-		const composer = document.querySelector('[data-journey="composer"]') as HTMLElement;
-		expect(composer.textContent).toContain('what is two plus two');
-		props.liveLanded = true;
-		flushSync();
-		expect(composer.textContent).not.toContain('what is two plus two');
+		expect(document.querySelector('[data-journey="composer"]')?.textContent).not.toContain('what is two plus two');
 	});
 
-	it('takes no attachment while talking', () => {
-		renderLive('listening', { supportsAttachments: true });
-		expect(document.querySelector<HTMLButtonElement>('[data-journey="attach"]')?.disabled).toBe(true);
+	it('what is attached while talking goes with the next message, then leaves the field', async () => {
+		const reaches = vi.spyOn(liveSession, 'reaches').mockReturnValue(true);
+		const attach = vi.spyOn(liveSession.voice, 'attach').mockImplementation(() => {});
+		const stageFiles = vi.fn(async (files: File[]) => ({ paths: files.map((f) => `/up/${f.name}`) }));
+		const { props } = renderLive('listening', { supportsAttachments: true, stageFiles });
+		await settle();
+		expect(document.querySelector<HTMLButtonElement>('[data-journey="attach"]')?.disabled).toBe(false);
+		type('a thought');
+		comp?.addFiles([new File(['x'], 'shot.png', { type: 'image/png' })]);
+		await vi.waitFor(() => expect(attach).toHaveBeenLastCalledWith(ID, expect.any(String), ['/up/shot.png']));
+		// The list refreshes: a new object, the same session.
+		for (let i = 0; i < 3; i++) {
+			props.session = { ...props.session };
+			await settle();
+		}
+		expect(document.querySelector('.attachments')?.textContent).toContain('shot.png');
+		expect(stageFiles).toHaveBeenCalledTimes(1);
+		liveSession.files.gone(attach.mock.lastCall![1]);
+		flushSync();
+		expect(document.querySelector('.attachments')).toBeNull();
+		expect(box().value.trim()).toBe('a thought');
+		reaches.mockRestore();
+		attach.mockRestore();
+	});
+});
+
+describe('composer voice modes', () => {
+	beforeEach(() => settings.setVoice({ mode: 'mic' }));
+	afterEach(() => settings.setVoice({ mode: 'mic' }));
+
+	it('the arrow opens the three modes with the current one checked', async () => {
+		render({ onvoicelive: vi.fn(), live: new FakeLive() });
+		await openModes();
+		const rows = [...document.querySelectorAll('[role="radio"]')];
+		expect(rows.map((b) => b.querySelector('.words span')?.textContent)).toEqual(['Mic', 'Voice', 'Whisper']);
+		expect(rows.map((b) => b.getAttribute('aria-checked'))).toEqual(['true', 'false', 'false']);
+	});
+
+	it('offers no modes where voice mode is unavailable, whatever was picked before', () => {
+		settings.setVoice({ mode: 'whisper' });
+		render();
+		expect(voiceButtons()).toEqual([voiceButton()]);
+		expect(voiceButton().dataset.mode).toBe('mic');
+	});
+
+	it.each(['Voice', 'Whisper'])('picking %s starts it, and one tap starts it from then on', async (name) => {
+		const live = new FakeLive();
+		const onvoicelive = vi.fn(() => {
+			live.whisper = settings.voice.mode === 'whisper';
+			live.status = live.active ? 'off' : 'listening';
+		});
+		render({ onvoicelive, live });
+		await pick(name);
+		const mode = name.toLowerCase();
+		expect(settings.voice.mode).toBe(mode);
+		expect(onvoicelive).toHaveBeenCalledTimes(1);
+		expect(liveBar()).not.toBeNull();
+		expect(voiceButton().dataset.mode).toBe(mode);
+		expect(voiceButton().getAttribute('aria-label')).toBe('Leave voice mode');
+
+		voiceButton().click();
+		await settle();
+		expect(liveBar()).toBeNull();
+		expect(voiceButton().dataset.mode).toBe(mode);
+		voiceButton().click();
+		await settle();
+		expect(liveBar()).not.toBeNull();
+		expect(bar()).toBeNull();
+	});
+
+	it('draws a different icon for each mode', () => {
+		render({ onvoicelive: vi.fn(), live: new FakeLive() });
+		const icons = (['mic', 'voice', 'whisper'] as const).map((mode) => {
+			settings.setVoice({ mode });
+			flushSync();
+			const svg = voiceButton().querySelector('svg');
+			return [...(svg?.children ?? [])].map((el) => el.outerHTML).join('');
+		});
+		expect(icons.every(Boolean)).toBe(true);
+		expect(new Set(icons).size).toBe(3);
+	});
+
+	it('moving from voice to the mic keeps what was being said', async () => {
+		const { onvoicelive } = renderLive('listening');
+		await pick('Mic');
+		expect(onvoicelive).toHaveBeenCalledWith(true);
+		expect(liveBar()).toBeNull();
+		expect(bar()?.dataset.phase).toBe('recording');
+		expect(settings.voice.mode).toBe('mic');
+	});
+
+	it('moving from the mic to voice keeps the dictation as draft', async () => {
+		const live = new FakeLive();
+		const onvoicelive = vi.fn(() => (live.status = 'listening'));
+		render({ onvoicelive, live });
+		await tap(mic());
+		vi.advanceTimersByTime(3000);
+		await pick('Voice');
+		expect(onvoicelive).toHaveBeenCalledTimes(1);
+		expect(live.active).toBe(true);
+		expect(postForm).toHaveBeenCalledTimes(1);
+		expect(box().value.trim()).toBe('dictated words');
+		expect(liveBar(), 'a draft is not hidden by the call').toBeNull();
+	});
+
+	it('moving between voice and whisper does not restart voice', async () => {
+		const { live, onvoicelive } = renderLive('listening');
+		await pick('Whisper');
+		expect(settings.voice.mode).toBe('whisper');
+		expect(onvoicelive).not.toHaveBeenCalled();
+		expect(live.active).toBe(true);
+	});
+
+	it.each(['ArrowUp', 'ArrowDown'])('%s on the voice button opens the modes', async (key) => {
+		const panel = () => document.querySelector<HTMLElement>('[data-journey="voice-controls"] [popover]')!;
+		render({ onvoicelive: vi.fn() });
+		Object.assign(panel(), { showPopover: () => togglePopover(panel(), 'open') });
+		voiceButton().dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+		await settle();
+		expect(arrow().getAttribute('aria-expanded')).toBe('true');
+		expect(modeRow('Whisper')).toBeDefined();
+		expect(bar()).toBeNull();
 	});
 });

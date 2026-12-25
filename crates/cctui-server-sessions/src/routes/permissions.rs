@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::{Extension, Json};
+use cctui_proto::ws::ServerEvent;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use tokio::sync::RwLock;
@@ -59,12 +60,16 @@ pub enum SessionDecision {
     Foreign,
 }
 
+/// `(session_id, request_id)`: agents pick their own request ids, so two
+/// sessions can use the same one.
+type RequestKey = (String, String);
+
 pub struct PermissionStore {
     /// Pending requests waiting for TUI decision: `request_id` → entry.
     /// Populated by the daemon-WS path when an adapter forwards a
     /// `PermissionRequest`; consumed by `record_decision` when a client
     /// responds via the TUI WS.
-    pending: HashMap<String, PendingPermission>,
+    pending: HashMap<RequestKey, PendingPermission>,
     /// Live `AskUserQuestion` prompts, keyed by `session_id` (a session has at
     /// most one open ask form). Populated on `AskQuestion`, dropped on
     /// `AskResolved`; replayed to (re)subscribing clients so a prompt is never
@@ -74,16 +79,9 @@ pub struct PermissionStore {
     /// Populated on `PlanRequest`, dropped on `PlanResolved`; replayed to
     /// (re)subscribing clients like `asks`.
     plans: HashMap<String, PendingPlan>,
-    /// Decisions recorded by TUI clients: `request_id` → (`session_id`,
-    /// behavior, `decided_at`). Currently used only for the audit window
-    /// covered by `reap_stale`.
-    decisions: HashMap<String, (String, String, DateTime<Utc>)>,
-    /// Sessions with auto-approve enabled. A cctui-layer
-    /// convenience: incoming `PermissionRequest`s for these sessions are
-    /// answered `allow` immediately instead of prompting the user. Distinct
-    /// from the agent's own `auto` permission mode — this works even when the
-    /// agent is launched in `ask` mode. In-memory and reset on restart.
-    auto_approve: std::collections::HashSet<String>,
+    /// When each answered request was settled, kept until the database has
+    /// caught up.
+    decisions: HashMap<RequestKey, DateTime<Utc>>,
 }
 
 impl PermissionStore {
@@ -95,7 +93,6 @@ impl PermissionStore {
             asks: HashMap::new(),
             plans: HashMap::new(),
             decisions: HashMap::new(),
-            auto_approve: std::collections::HashSet::new(),
         }
     }
 
@@ -107,16 +104,38 @@ impl PermissionStore {
     /// Insert a fresh pending request. Called by the daemon-WS path when an
     /// adapter forwards an `AdapterEvent::PermissionRequest`.
     pub fn insert_request(&mut self, req: PendingPermission) {
-        self.pending.insert(req.request_id.clone(), req);
+        self.pending.insert((req.session_id.clone(), req.request_id.clone()), req);
     }
 
-    /// Record a decision and return the `session_id` it belonged to (empty
-    /// string if the `request_id` was unknown — already consumed or never
-    /// submitted). Callers use the `session_id` to broadcast a resolution event.
-    pub fn record_decision(&mut self, request_id: &str, behavior: String) -> String {
-        let session_id = self.pending.remove(request_id).map(|p| p.session_id).unwrap_or_default();
-        self.decisions.insert(request_id.to_string(), (session_id.clone(), behavior, Utc::now()));
-        session_id
+    /// Settle a request; one that is not pending is only remembered.
+    pub fn record_decision(&mut self, session_id: &str, request_id: &str) {
+        let key = (session_id.to_owned(), request_id.to_owned());
+        self.pending.remove(&key);
+        self.decisions.insert(key, Utc::now());
+    }
+
+    /// The request was answered here within the last [`SETTLE_SECS`].
+    #[must_use]
+    pub fn is_settled(&self, session_id: &str, request_id: &str) -> bool {
+        self.decisions.contains_key(&(session_id.to_owned(), request_id.to_owned()))
+    }
+
+    #[must_use]
+    pub fn find(&self, session_id: &str, request_id: &str) -> Option<PendingPermission> {
+        self.pending.get(&(session_id.to_owned(), request_id.to_owned())).cloned()
+    }
+
+    /// Put back a request whose answer did not reach the agent.
+    pub fn restore(&mut self, request: PendingPermission) {
+        self.decisions.remove(&(request.session_id.clone(), request.request_id.clone()));
+        self.insert_request(request);
+    }
+
+    /// The request is pending for another session and not for this one.
+    #[must_use]
+    pub fn is_foreign(&self, session_id: &str, request_id: &str) -> bool {
+        !self.pending.contains_key(&(session_id.to_owned(), request_id.to_owned()))
+            && self.pending.keys().any(|(_, request)| request == request_id)
     }
 
     /// Record a client decision only if `request_id` is pending for
@@ -126,15 +145,16 @@ impl PermissionStore {
         &mut self,
         session_id: &str,
         request_id: &str,
-        behavior: String,
     ) -> SessionDecision {
-        match self.pending.get(request_id) {
-            Some(p) if p.session_id != session_id => SessionDecision::Foreign,
-            Some(_) => {
-                self.record_decision(request_id, behavior);
-                SessionDecision::Recorded
-            }
-            None => SessionDecision::Unknown,
+        if self.is_foreign(session_id, request_id) {
+            return SessionDecision::Foreign;
+        }
+        let known = self.pending.contains_key(&(session_id.to_owned(), request_id.to_owned()));
+        if known {
+            self.record_decision(session_id, request_id);
+            SessionDecision::Recorded
+        } else {
+            SessionDecision::Unknown
         }
     }
 
@@ -190,36 +210,74 @@ impl PermissionStore {
         self.plans.get(session_id).cloned()
     }
 
-    /// Enable/disable auto-approve for a session.
-    pub fn set_auto_approve(&mut self, session_id: &str, enabled: bool) {
-        if enabled {
-            self.auto_approve.insert(session_id.to_string());
-        } else {
-            self.auto_approve.remove(session_id);
+    /// Mirror a prompt event; other events change nothing.
+    pub fn apply(&mut self, event: &ServerEvent, at: DateTime<Utc>) {
+        match event.clone() {
+            ServerEvent::PermissionRequest {
+                session_id,
+                request_id,
+                tool_name,
+                description,
+                input_preview,
+                options,
+            } => self.insert_request(PendingPermission {
+                session_id,
+                request_id,
+                tool_name,
+                description,
+                input_preview,
+                options,
+                received_at: at,
+            }),
+            ServerEvent::PermissionResolved { session_id, request_id } => {
+                self.record_decision(&session_id, &request_id);
+            }
+            ServerEvent::AskQuestion { session_id, question, questions, preamble } => {
+                self.insert_ask(PendingAsk {
+                    session_id,
+                    question,
+                    questions,
+                    preamble,
+                    received_at: at,
+                });
+            }
+            ServerEvent::AskResolved { session_id } => self.remove_ask(&session_id),
+            ServerEvent::PlanRequest { session_id, plan, preamble } => {
+                self.insert_plan(PendingPlan { session_id, plan, preamble, received_at: at });
+            }
+            ServerEvent::PlanResolved { session_id } => self.remove_plan(&session_id),
+            _ => {}
         }
     }
 
-    #[must_use]
-    pub fn is_auto_approve(&self, session_id: &str) -> bool {
-        self.auto_approve.contains(session_id)
-    }
-
-    /// Remove stale entries older than `max_age_secs`
-    pub fn reap_stale(&mut self, max_age_secs: i64) {
-        let cutoff = Utc::now() - chrono::Duration::seconds(max_age_secs);
-        self.pending.retain(|_, p| p.received_at > cutoff);
-        self.decisions.retain(|_, (_, _, decided_at)| *decided_at > cutoff);
-        // Asks are normally cleared by `AskResolved`; this is only a leak
-        // backstop. A user can deliberate over an `AskUserQuestion` for far
-        // longer than a tool-permission prompt, so give it a much wider window
-        // (4×) before treating an entry as stale and dropping it from replay.
-        let ask_cutoff = Utc::now() - chrono::Duration::seconds(max_age_secs.saturating_mul(4));
-        self.asks.retain(|_, a| a.received_at > ask_cutoff);
-        // Plans, like asks, deserve a wide deliberation window before the leak
-        // backstop drops them from replay.
-        self.plans.retain(|_, p| p.received_at > ask_cutoff);
+    /// Match the prompts open in the database at `asked`. A change on its way
+    /// between pods is left alone for [`SETTLE_SECS`] on either side.
+    pub fn follow(&mut self, open: &[(ServerEvent, DateTime<Utc>)], asked: DateTime<Utc>) {
+        let settled = asked - chrono::Duration::seconds(SETTLE_SECS);
+        let mut held = Self::new();
+        for (event, at) in open {
+            held.apply(event, *at);
+        }
+        self.pending.retain(|id, p| held.pending.contains_key(id) || p.received_at > settled);
+        self.asks.retain(|id, a| held.asks.contains_key(id) || a.received_at > settled);
+        self.plans.retain(|id, p| held.plans.contains_key(id) || p.received_at > settled);
+        for (id, p) in held.pending {
+            if !self.decisions.contains_key(&id) {
+                self.pending.entry(id).or_insert(p);
+            }
+        }
+        for (id, a) in held.asks {
+            self.asks.entry(id).or_insert(a);
+        }
+        for (id, p) in held.plans {
+            self.plans.entry(id).or_insert(p);
+        }
+        self.decisions.retain(|_, at| *at > settled);
     }
 }
+
+/// Longer than a prompt event takes from one pod to the other.
+const SETTLE_SECS: i64 = 60;
 
 pub type SharedPermissionStore = Arc<RwLock<PermissionStore>>;
 
@@ -236,6 +294,7 @@ pub struct PendingPermissionView {
 
 /// List all currently-pending permission requests (for web client
 /// reconciliation on (re)connect).
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_pending<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -293,21 +352,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn record_decision_returns_session_id() {
+    fn two_sessions_may_use_the_same_request_id() {
+        let now = Utc::now();
         let mut store = PermissionStore::new();
-        let req = PendingPermission {
-            session_id: "s1".into(),
-            request_id: "r1".into(),
-            tool_name: "Bash".into(),
-            description: "run ls".into(),
-            input_preview: "ls".into(),
-            options: Vec::new(),
-            received_at: Utc::now(),
-        };
-        store.insert_request(req);
-        assert_eq!(store.record_decision("r1", "allow".into()), "s1");
-        // Unknown request_id returns empty.
-        assert_eq!(store.record_decision("nope", "allow".into()), "");
+        store.apply(&request("s1", "call_1"), now);
+        store.apply(&request("s2", "call_1"), now);
+        assert_eq!(store.list_pending().len(), 2);
+        assert_eq!(store.record_session_decision("s1", "call_1"), SessionDecision::Recorded);
+        let left: Vec<_> = store.list_pending().into_iter().map(|p| p.session_id).collect();
+        assert_eq!(left, ["s2"]);
     }
 
     #[test]
@@ -322,22 +375,13 @@ mod tests {
             options: Vec::new(),
             received_at: Utc::now(),
         });
-        assert_eq!(
-            store.record_session_decision("attacker", "r1", "allow".into()),
-            SessionDecision::Foreign
-        );
+        assert_eq!(store.record_session_decision("attacker", "r1"), SessionDecision::Foreign);
         assert_eq!(store.list_pending().len(), 1);
         assert!(store.decisions.is_empty());
 
-        assert_eq!(
-            store.record_session_decision("victim", "r1", "allow".into()),
-            SessionDecision::Recorded
-        );
+        assert_eq!(store.record_session_decision("victim", "r1"), SessionDecision::Recorded);
         assert!(store.list_pending().is_empty());
-        assert_eq!(
-            store.record_session_decision("victim", "r1", "allow".into()),
-            SessionDecision::Unknown
-        );
+        assert_eq!(store.record_session_decision("victim", "r1"), SessionDecision::Unknown);
     }
 
     #[test]
@@ -369,63 +413,50 @@ mod tests {
         store.remove_ask("s1");
     }
 
-    #[test]
-    fn reap_stale_keeps_asks_longer_than_permissions() {
-        let mut store = PermissionStore::new();
-        // An ask older than the permission window but inside the 4× ask window
-        // must survive — users deliberate over AskUserQuestion prompts.
-        store.insert_ask(PendingAsk {
-            session_id: "s1".into(),
+    fn request(session: &str, id: &str) -> ServerEvent {
+        ServerEvent::PermissionRequest {
+            session_id: session.into(),
+            request_id: id.into(),
+            tool_name: "Bash".into(),
+            description: "Bash".into(),
+            input_preview: String::new(),
+            options: Vec::new(),
+        }
+    }
+
+    fn ask(session: &str) -> ServerEvent {
+        ServerEvent::AskQuestion {
+            session_id: session.into(),
             question: "q".into(),
             questions: None,
             preamble: None,
-            received_at: Utc::now() - chrono::Duration::seconds(120),
-        });
-        store.reap_stale(60);
-        assert!(store.pending_ask("s1").is_some(), "ask within 4× window survives");
-        // Beyond the 4× window it is reaped as a leak backstop.
-        store.reap_stale(20);
-        assert!(store.pending_ask("s1").is_none(), "ask beyond 4× window reaped");
+        }
     }
 
     #[test]
-    fn reap_stale_removes_old_pending() {
+    fn following_keeps_what_is_open_however_old_and_drops_the_rest() {
+        let now = Utc::now();
+        let hours_ago = now - chrono::Duration::hours(9);
         let mut store = PermissionStore::new();
-        let mut old_req = PendingPermission {
-            session_id: "s1".into(),
-            request_id: "r1".into(),
-            tool_name: "Bash".into(),
-            description: "run ls".into(),
-            input_preview: "ls".into(),
-            options: Vec::new(),
-            received_at: Utc::now(),
-        };
-        // Backdating to make it stale
-        old_req.received_at = Utc::now() - chrono::Duration::seconds(120);
-        store.insert_request(old_req);
-        assert_eq!(store.pending.len(), 1);
-        store.reap_stale(60); // 60s max age
-        assert_eq!(store.pending.len(), 0);
+        store.apply(&request("s1", "open"), hours_ago);
+        store.apply(&request("s1", "gone"), hours_ago);
+        store.apply(&ask("s2"), hours_ago);
+        store.follow(&[(request("s1", "open"), hours_ago), (ask("s3"), hours_ago)], now);
+        let ids: Vec<_> = store.list_pending().into_iter().map(|p| p.request_id).collect();
+        assert_eq!(ids, ["open"]);
+        assert!(store.pending_ask("s2").is_none());
+        assert!(store.pending_ask("s3").is_some(), "a restarted pod learns the open prompt");
     }
 
     #[test]
-    fn reap_stale_removes_old_decisions() {
+    fn following_never_undoes_a_change_still_on_its_way() {
+        let now = Utc::now();
         let mut store = PermissionStore::new();
-        let req = PendingPermission {
-            session_id: "s1".into(),
-            request_id: "r1".into(),
-            tool_name: "Bash".into(),
-            description: "run ls".into(),
-            input_preview: "ls".into(),
-            options: Vec::new(),
-            received_at: Utc::now(),
-        };
-        store.insert_request(req);
-        store.record_decision("r1", "allow".into());
-        // Backdate the decision
-        store.decisions.get_mut("r1").unwrap().2 = Utc::now() - chrono::Duration::seconds(120);
-        assert_eq!(store.decisions.len(), 1);
-        store.reap_stale(60);
-        assert_eq!(store.decisions.len(), 0);
+        store.apply(&request("s1", "just-raised"), now);
+        store.apply(&request("s1", "just-answered"), now);
+        store.record_decision("s1", "just-answered");
+        store.follow(&[(request("s1", "just-answered"), now)], now);
+        let ids: Vec<_> = store.list_pending().into_iter().map(|p| p.request_id).collect();
+        assert_eq!(ids, ["just-raised"]);
     }
 }

@@ -26,6 +26,7 @@ pub struct StoredScope {
 
 /// Record who `spawn_key` belongs to without touching its context content.
 /// Best-effort: a failure costs the key its ownership record, never its launch.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn record(pool: &PgPool, spawn_key: &str, scope: &StoredScope) {
     let done = cctui_telemetry::db::traced(
         "INSERT INTO session_context (spawn_key, scope) VALUES ($1, $2) \
@@ -40,6 +41,7 @@ pub async fn record(pool: &PgPool, spawn_key: &str, scope: &StoredScope) {
 
 /// Copy `from`'s ownership record onto `to`, leaving the context content
 /// behind. With `user_id`, only a record naming that user is copied.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn inherit(pool: &PgPool, to: &str, from: &str, user_id: Option<Uuid>) {
     if to == from {
         return;
@@ -61,6 +63,7 @@ pub async fn inherit(pool: &PgPool, to: &str, from: &str, user_id: Option<Uuid>)
 }
 
 /// The user recorded as owning `spawn_key`, if any.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn owner_of(pool: &PgPool, spawn_key: &str) -> Result<Option<Uuid>, sqlx::Error> {
     let owner: Option<Option<String>> = cctui_telemetry::db::traced(
         "SELECT scope->>'user_id' FROM session_context WHERE spawn_key = $1",
@@ -71,6 +74,7 @@ pub async fn owner_of(pool: &PgPool, spawn_key: &str) -> Result<Option<Uuid>, sq
 }
 
 /// The coordinates `spawn_key` was launched with, if cctui launched it.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn launch_scope(pool: &PgPool, spawn_key: &str) -> Option<StoredScope> {
     let scope: Result<Option<Option<Jsonb<StoredScope>>>, sqlx::Error> =
         cctui_telemetry::db::traced(

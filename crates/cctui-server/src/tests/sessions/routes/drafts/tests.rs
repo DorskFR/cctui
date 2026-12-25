@@ -268,3 +268,27 @@ async fn a_draft_is_invisible_to_another_user_who_knows_its_key() {
     let still = get_draft(State(state), Extension(ctx(owner)), Path(key)).await.unwrap();
     assert_eq!(still.0.text, "owner's secret", "another user's PUT wrote its own row");
 }
+
+#[tokio::test]
+async fn returned_words_are_compared_whole_with_what_is_in_the_field() {
+    let name = "returned_words_are_compared_whole_with_what_is_in_the_field";
+    let Some(pool) = test_pool(name).await else { return };
+    let uid = insert_user(&pool, "draft-back").await;
+    let session = uid.to_string();
+    for (words, field) in [
+        ("I know now", "I know now"),
+        ("no", "I know now\n\nno"),
+        ("no", "I know now\n\nno"),
+        ("now", "I know now\n\nno\n\nnow"),
+    ] {
+        add_to_message(&pool, uid, &session, words).await.unwrap();
+        let text: String =
+            sqlx::query_scalar("SELECT text FROM user_drafts WHERE user_id = $1 AND key = $2")
+                .bind(uid)
+                .bind(format!("cctui_draft_{session}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(text, field);
+    }
+}

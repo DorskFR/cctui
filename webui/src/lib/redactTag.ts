@@ -4,6 +4,7 @@ export const USER_REDACTED = '[REDACTED:user]';
 const SPAN = /<redacted>([\s\S]*?)<\/redacted>/gi;
 const OPEN = /<redacted>/i;
 const CLOSE = /<\/redacted>/i;
+const TAG = /<\/?redacted>/i;
 const OPEN_LEN = '<redacted>'.length;
 const CLOSE_LEN = '</redacted>'.length;
 
@@ -48,23 +49,32 @@ export function redactUserSpans(text: string): string {
 }
 
 export function hasUnclosedTag(text: string): boolean {
-	return OPEN.test(text.replace(SPAN, ''));
+	return OPEN.test(text.replace(SPAN, ' '));
 }
 
+/** Marks the selection as one span. A span it touches is taken in whole, and
+ *  tags inside it go: a closing one would end the span early. */
 export function wrapRedacted(
 	text: string,
 	start: number,
 	end: number
 ): { text: string; selStart: number; selEnd: number } {
-	const a = Math.max(0, Math.min(start, end, text.length));
-	const b = Math.min(text.length, Math.max(start, end));
+	let a = Math.max(0, Math.min(start, end, text.length));
+	let b = Math.min(text.length, Math.max(start, end));
+	for (const span of redactedSpans(text)) {
+		if (span.start >= b || span.end <= a) continue;
+		a = Math.min(a, span.start);
+		b = Math.max(b, span.end);
+	}
+	let inner = text.slice(a, b);
+	while (TAG.test(inner)) inner = inner.replace(TAG, '');
 	const open = '<redacted>';
-	const next = `${text.slice(0, a)}${open}${text.slice(a, b)}</redacted>${text.slice(b)}`;
-	return { text: next, selStart: a + open.length, selEnd: b + open.length };
+	const next = `${text.slice(0, a)}${open}${inner}</redacted>${text.slice(b)}`;
+	return { text: next, selStart: a + open.length, selEnd: a + open.length + inner.length };
 }
 
 /** JSON documents are masked string by string, so a span cannot straddle two
- *  fields and corrupt the document. */
+ *  fields and corrupt the document. Everything else stays as written. */
 export function redactStoredText(text: string): string {
 	if (!text || !CLOSE.test(text)) return text;
 	let parsed: unknown;
@@ -74,14 +84,9 @@ export function redactStoredText(text: string): string {
 		return redactUserSpans(text);
 	}
 	if (parsed === null || typeof parsed !== 'object') return redactUserSpans(text);
-	return JSON.stringify(redactDeep(parsed));
-}
-
-function redactDeep(v: unknown): unknown {
-	if (typeof v === 'string') return redactUserSpans(v);
-	if (Array.isArray(v)) return v.map(redactDeep);
-	if (v && typeof v === 'object') {
-		return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, redactDeep(x)]));
-	}
-	return v;
+	return text.replace(/"(?:[^"\\]|\\.)*"/g, (raw) => {
+		const value: string = JSON.parse(raw);
+		const masked = redactUserSpans(value);
+		return masked === value ? raw : JSON.stringify(masked);
+	});
 }

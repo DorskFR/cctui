@@ -51,11 +51,35 @@ pub struct PermissionAsked {
     pub metadata: serde_json::Value,
 }
 
+/// `id` is the answered request's, not the event's.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "RepliedProps")]
 pub struct PermissionReplied {
     pub id: String,
-    #[serde(rename = "sessionID")]
     pub session_id: String,
+}
+
+/// opencode has named the answered request in three ways.
+#[derive(Deserialize)]
+struct RepliedProps {
+    #[serde(rename = "sessionID")]
+    session_id: String,
+    #[serde(default, rename = "requestID")]
+    request: Option<String>,
+    #[serde(default, rename = "permissionID")]
+    permission: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+impl TryFrom<RepliedProps> for PermissionReplied {
+    type Error = &'static str;
+
+    fn try_from(props: RepliedProps) -> Result<Self, Self::Error> {
+        let RepliedProps { session_id, request, permission, id } = props;
+        let id = request.or(permission).or(id).ok_or("a permission reply names no request")?;
+        Ok(Self { id, session_id })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -172,6 +196,8 @@ impl SseDecoder {
     }
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -89,7 +89,6 @@ export function stateLabel(n: Notice): string | undefined {
 
 export const DISPATCH_FAILED = 'dispatch_failed';
 export const REDISPATCH = 'redispatch';
-export const DETAILS = 'details';
 
 /** The failure record a dispatch notice stands for. */
 export function failedDispatchOf(n: Notice): string | null {
@@ -121,13 +120,10 @@ export function noticeHref(n: Notice): string | undefined {
 	return record ? failureHref(record) : undefined;
 }
 
-/** Answered here, not by the server: re-run the dispatch, or read its failure record. */
+/** Answered here, not by the server: run the dispatch again. The row opens its record. */
 function dispatchActions(n: Notice): NotificationAction[] {
 	if (!failedDispatchOf(n)) return [];
-	return [
-		{ id: REDISPATCH, label: m.dispatch_failed_rerun(), variant: 'primary' },
-		{ id: DETAILS, label: m.notif_action_details() }
-	];
+	return [{ id: REDISPATCH, label: m.dispatch_failed_rerun() }];
 }
 
 /** Still waiting on a decision, read or not. */

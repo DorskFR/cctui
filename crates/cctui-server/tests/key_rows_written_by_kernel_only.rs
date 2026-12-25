@@ -1,4 +1,8 @@
-use std::path::{Path, PathBuf};
+mod source;
+
+use std::path::Path;
+
+use source::{crates_dir, is_test_path, production_lines, rust_sources};
 
 const KERNEL: &str = "cctui-server-kernel";
 const KEY_AUTHORITY: &str = "cctui-server-kernel/src/key_authority.rs";
@@ -93,6 +97,12 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
         "delete_dispatcher retires the row after the locked may_manage check, beside revoke_dispatcher_keys",
     ),
     (
+        "cctui-server-dispatch/src/targets/dispatcher_management.rs",
+        "dispatchers credential",
+        "insert into dispatchers (user_id, name, kind, revoked_at, deleted_at) select user_id, name, kind, now(), now() from dispatchers where id = $1",
+        "a rename leaves the old name on record as a deleted dispatcher without a key, so it cannot authenticate",
+    ),
+    (
         "cctui-server-dispatch/src/worker_retirement.rs",
         "auth_keys write",
         "with retired as ( update machines set revoked_at = coalesce(revoked_at, now()), deleted_at = now() where kind = 'ephemeral' and deleted_at is null and last_seen_at < $1 returning id ), revoked as ( update auth_keys set revoked_at = coalesce(revoked_at, now()) where machine_id in (select id from retired) returning id ) select id from retired",
@@ -161,7 +171,7 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
     (
         "cctui-server-accounts/src/gateway/mint.rs",
         "session_tokens write",
-        "insert into session_tokens (token_hash, session_id, account_id, encrypted_token, expires_at, user_id) values ($1, $2, $3, $4, $5, $6)",
+        "insert into session_tokens (token_hash, session_id, account_id, encrypted_token, expires_at, user_id, pool_id) values ($1, $2, $3, $4, $5, $6, (select st.pool_id from session_tokens st join account_providers oa on oa.id = st.account_id where st.session_id = $2 and oa.family = $7 order by st.created_at desc limit 1))",
         "minting a session's provider token: the gateway credential, not a cctui login",
     ),
     (
@@ -273,71 +283,6 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
         "switching a session's account moves its provider token",
     ),
 ];
-
-fn crates_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
-}
-
-fn is_test_path(path: &Path) -> bool {
-    let path = path.strip_prefix(crates_dir()).unwrap_or(path);
-    path.components().any(|c| matches!(c.as_os_str().to_str(), Some("tests" | "benches")))
-        || path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-            n.ends_with("tests.rs") || n.ends_with("_test.rs") || n == "test_support.rs"
-        })
-}
-
-fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            if path.file_name().is_some_and(|n| n == "target") {
-                continue;
-            }
-            rust_sources(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push(path);
-        }
-    }
-}
-
-/// Blanks every `#[cfg(test)]` item, keeping line numbers.
-fn production_lines(source: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut skipping = false;
-    let mut opened = false;
-    let mut depth = 0usize;
-    for line in source.lines() {
-        if !skipping && line.trim() == "#[cfg(test)]" {
-            skipping = true;
-            opened = false;
-            depth = 0;
-            out.push(String::new());
-            continue;
-        }
-        if !skipping {
-            out.push(line.to_owned());
-            continue;
-        }
-        out.push(String::new());
-        if !opened && line.trim_start().starts_with("#[") {
-            continue;
-        }
-        for c in line.chars() {
-            match c {
-                '{' => {
-                    opened = true;
-                    depth += 1;
-                }
-                '}' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-        if (opened && depth == 0) || (!opened && line.trim_end().ends_with(';')) {
-            skipping = false;
-        }
-    }
-    out
-}
 
 /// A string literal: the line it starts on, the char range it spans (quotes
 /// included) and its unescaped, whitespace-collapsed, lowercased text.

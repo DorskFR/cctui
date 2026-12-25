@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Button, Text } from '@dorsk/tsumikit';
 	import ContextPicker from '#lib/components/molecules/ContextPicker.svelte';
+	import { shownTitle } from '#lib/components/molecules/context.logic.ts';
 	import { newerVersion, useAttachContext, useContextItems } from '#lib/queries/index.ts';
 	import type { SessionContextResponse } from '@bindings/SessionContextResponse';
 	import type { ContextSource } from '@bindings/ContextSource';
@@ -58,7 +59,7 @@
 					{#each group.rows as r (r.id)}
 						{@const newer = newerVersion(r, items.data)}
 						<li>
-							<span class="title">{r.title}</span>
+							<span class="title">{shownTitle(r)}</span>
 							<span class="version">v{r.version}</span>
 							{#if r.source}
 								<span class="source" data-part="source" data-source={r.source}
@@ -78,6 +79,16 @@
 			{/if}
 		</div>
 	{/each}
+	{#if attached?.dropped?.length}
+		<div class="group" data-part="left-out">
+			<Text size="xs" weight="medium" tone="warn">{m.conversation_context_left_out()}</Text>
+			<ul>
+				{#each attached.dropped as r (r.id)}
+					<li>{shownTitle(r)}</li>
+				{/each}
+			</ul>
+		</div>
+	{/if}
 	{#if canAttach}
 		<div class="group">
 			<Text size="xs" weight="medium">{m.conversation_context_attach()}</Text>
@@ -99,13 +110,14 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-3);
+		min-width: 0;
 		padding: var(--sp-2);
-		width: min(22rem, 90vw);
 	}
 	.group {
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-1);
+		min-width: 0;
 	}
 	ul {
 		margin: 0;

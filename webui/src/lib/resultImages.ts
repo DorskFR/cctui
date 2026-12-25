@@ -16,6 +16,12 @@ const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 // Only raster types an <img> can never run script from are drawn inline.
 const INLINE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 
+const padding = (data: string): number => (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0);
+
+/** Base64 a browser can read: the padding is whole or left out. */
+const isBase64 = (data: string): boolean =>
+	BASE64.test(data) && (padding(data) ? data.length % 4 === 0 : data.length % 4 !== 1);
+
 function imageOf(source: unknown): ResultImage | null {
 	if (!source || typeof source !== 'object') return null;
 	const s = source as Record<string, unknown>;
@@ -28,7 +34,7 @@ function imageOf(source: unknown): ResultImage | null {
 		return { kind: 'blob', hash: s.blob_id, mediaType, size };
 	}
 	if (s.type === 'base64' && typeof s.data === 'string') {
-		if (mediaType && INLINE_TYPES.has(mediaType) && BASE64.test(s.data)) {
+		if (mediaType && INLINE_TYPES.has(mediaType) && isBase64(s.data)) {
 			return { kind: 'inline', mediaType, data: s.data };
 		}
 		return { kind: 'unreadable', mediaType, size: null };
@@ -38,8 +44,7 @@ function imageOf(source: unknown): ResultImage | null {
 
 function imageBytes(img: ResultImage): number | null {
 	if (img.kind !== 'inline') return img.size;
-	const pad = img.data.endsWith('==') ? 2 : img.data.endsWith('=') ? 1 : 0;
-	return (img.data.length / 4) * 3 - pad;
+	return Math.floor(((img.data.length - padding(img.data)) * 3) / 4);
 }
 
 export function resultImageLabel(img: ResultImage): string {

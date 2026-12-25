@@ -80,6 +80,36 @@ pub struct SpawnFields {
     pub context_auto: bool,
 }
 
+impl SpawnFields {
+    /// Whether the account's own models apply instead of the harness's.
+    #[must_use]
+    pub fn uses_account_model(&self) -> bool {
+        is_compatible_provider(&self.account_provider)
+    }
+
+    /// The model the request will carry.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        if self.uses_account_model() {
+            &self.model_account
+        } else if self.adapter_id == "codex" {
+            &self.model_codex
+        } else {
+            &self.model_claude
+        }
+    }
+
+    pub fn model_mut(&mut self) -> &mut String {
+        if self.uses_account_model() {
+            &mut self.model_account
+        } else if self.adapter_id == "codex" {
+            &mut self.model_codex
+        } else {
+            &mut self.model_claude
+        }
+    }
+}
+
 /// Empty string to `None`, trimming first.
 fn some_trimmed(value: &str) -> Option<String> {
     let trimmed = value.trim();
@@ -158,6 +188,7 @@ pub fn build_spawn_body(
         spawn_capability: None,
         relation: followup_parent.map(|_| FOLLOWUP_RELATION.to_owned()),
         parent_session_id: followup_parent.map(str::to_owned),
+        archive_source: false,
         context: Some(SpawnContext {
             items: fields.context_items.clone(),
             auto: fields.context_auto,
@@ -187,29 +218,13 @@ pub fn env_map(rows: &[(String, String)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// A draft carries env var *names* and attachment names, never values or bytes.
-#[must_use]
-pub fn draft_body(
-    spawn: &SpawnRequest,
-    env_keys: Vec<String>,
-    attachment_names: Vec<String>,
-) -> SpawnRequest {
-    SpawnRequest {
-        env: BTreeMap::new(),
-        env_keys,
-        attachment_names,
-        save_draft: true,
-        ..spawn.clone()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        NO_ACCOUNT, SpawnFields, build_spawn_body, draft_body, is_compatible_provider,
-        normalize_dir, pool_name, pool_value,
+        NO_ACCOUNT, SpawnFields, build_spawn_body, is_compatible_provider, normalize_dir,
+        pool_name, pool_value,
     };
 
     fn fields() -> SpawnFields {
@@ -419,18 +434,10 @@ mod tests {
     }
 
     #[test]
-    fn env_reaches_the_request_but_a_draft_keeps_only_the_names() {
-        let mut env = BTreeMap::new();
-        env.insert("TOKEN".to_owned(), "secret".to_owned());
+    fn env_reaches_the_request() {
+        let env = BTreeMap::from([("TOKEN".to_owned(), "secret".to_owned())]);
         let spawn = build_spawn_body(&fields(), None, env, None, None);
         assert_eq!(spawn.env.get("TOKEN").map(String::as_str), Some("secret"));
         assert!(!spawn.save_draft);
-
-        let draft = draft_body(&spawn, vec!["TOKEN".to_owned()], vec!["notes.md".to_owned()]);
-        assert!(draft.env.is_empty(), "a draft never stores a value");
-        assert_eq!(draft.env_keys, ["TOKEN"]);
-        assert_eq!(draft.attachment_names, ["notes.md"]);
-        assert!(draft.save_draft);
-        assert_eq!(draft.machine_id, spawn.machine_id);
     }
 }

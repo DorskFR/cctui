@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use axum::http::StatusCode;
+use cctui_server_kernel::outbound;
 use uuid::Uuid;
 
 use super::sig::{self, Seed};
@@ -48,14 +49,12 @@ pub fn shape_ok(raw: &str, allow_private: bool) -> Result<reqwest::Url, String> 
 }
 
 /// Shape check plus, unless private peers are allowed, the public-address guard.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "check_url"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn check_url(state: &impl ExtrasContext, raw: &str) -> Result<reqwest::Url, String> {
     let allow_private = state.config().cctuiverse.allow_private;
     let url = shape_ok(raw, allow_private)?;
     if !allow_private {
-        cctui_server_kernel::outbound::validate_outbound_url(raw, &[])
-            .await
-            .map_err(|e| e.to_string())?;
+        outbound::validate_outbound_url(raw, &[]).await.map_err(|e| e.to_string())?;
     }
     Ok(url)
 }
@@ -73,11 +72,7 @@ fn http(allow_private: bool) -> &'static reqwest::Client {
                 .expect("build cctuiverse client")
         })
     } else {
-        GUARDED.get_or_init(|| {
-            cctui_server_kernel::outbound::guarded_direct_client(
-                cctui_server_kernel::outbound::no_allowlist,
-            )
-        })
+        GUARDED.get_or_init(|| outbound::guarded_direct_client(outbound::no_allowlist))
     }
 }
 
@@ -88,7 +83,7 @@ pub fn join_url(base_url: &str, route: &str) -> String {
 }
 
 /// POST `body` to `base_url + route`, signed with `seed` under `keyid`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "post_signed", key_id = %keyid, route = %route))]
+#[tracing::instrument(target = "otel", skip_all, fields(key_id = %keyid, route = %route))]
 pub async fn post_signed(
     state: &impl ExtrasContext,
     seed: &Seed,
@@ -101,7 +96,7 @@ pub async fn post_signed(
     let allow_private = state.config().cctuiverse.allow_private;
     let url = shape_ok(&raw, allow_private).map_err(ClientError::Url)?;
     if !allow_private {
-        match cctui_server_kernel::outbound::validate_outbound_url(&raw, &[]).await {
+        match outbound::validate_outbound_url(&raw, &[]).await {
             Ok(()) => {}
             Err(e @ cctui_server_kernel::outbound::OutboundUrlError::Unresolvable) => {
                 return Err(ClientError::Network(e.to_string()));

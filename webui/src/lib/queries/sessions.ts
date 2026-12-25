@@ -118,28 +118,6 @@ export const useConversation = (
   }));
 };
 
-/** Oldest events of a session, independent of the tail window the drawer
- *  renders — the brief strip needs the FIRST user message, which paging back
- *  from the tail would take many fetches to reach. */
-export const CONVERSATION_HEAD_LIMIT = 20;
-
-export const useConversationHead = (
-  id: () => string,
-  enabled: () => boolean = () => true,
-) =>
-  createQuery(() => ({
-    queryKey: qk.conversationHead(id()),
-    queryFn: () =>
-      endpoints.conversation(id(), {
-        limit: CONVERSATION_HEAD_LIMIT,
-        order: "asc",
-      }),
-    enabled: enabled() && !!id(),
-    // The head of a transcript never changes.
-    staleTime: Infinity,
-    gcTime: CONVERSATION_GC_MS,
-  }));
-
 /** Messages the caller pinned in this session (server-side, per user). */
 export const useMessagePins = (
   id: () => string,
@@ -326,33 +304,6 @@ export const useRecentDirs = (machineId: () => string) =>
     queryFn: () => endpoints.recentDirs(machineId()),
     enabled: !!machineId() && hasFeature("machine_spawn"),
     staleTime: 30_000,
-  }));
-
-export const useMachineDirs = (machineId: () => string, path: () => string) =>
-  createQuery(() => ({
-    queryKey: qk.machineDirs(machineId(), path()),
-    queryFn: () => endpoints.machineDirs(machineId(), path()),
-    enabled: !!machineId() && !!path() && hasFeature("files"),
-    staleTime: 10_000,
-    retry: false,
-  }));
-
-export const useCodexModels = (machineId: () => string) =>
-  createQuery(() => ({
-    queryKey: qk.codexModelsFor(machineId()),
-    queryFn: () => endpoints.codexModels(machineId()),
-    enabled: !!machineId(),
-    staleTime: 60_000,
-    retry: false,
-  }));
-
-export const useMergedCodexModels = (enabled: () => boolean = () => true) =>
-  createQuery(() => ({
-    queryKey: qk.codexModelsMerged,
-    queryFn: () => endpoints.codexModelsMerged(),
-    enabled: enabled(),
-    staleTime: 60_000,
-    retry: false,
   }));
 
 export const useSessionBindings = (sessionId: () => string, enabled: () => boolean = () => true) =>

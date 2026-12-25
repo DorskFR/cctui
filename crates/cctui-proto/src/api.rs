@@ -41,6 +41,7 @@ pub mod routes;
 pub mod self_update;
 pub mod service_tokens;
 pub mod session_bindings;
+pub mod session_settings;
 pub mod settings;
 pub mod settings_catalog;
 pub mod shares;
@@ -51,6 +52,7 @@ pub mod update_hook;
 pub mod uploads;
 pub mod usage_history;
 pub mod version;
+pub mod waiting;
 pub mod webhooks;
 
 use serde::{Deserialize, Serialize};
@@ -111,6 +113,10 @@ pub struct SpawnCapability {
     /// `None` = this session is the root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_root: Option<String>,
+    /// What this session itself may spend, set when it was spawned as a child.
+    /// The gateway holds it to this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<f64>,
 }
 
 impl SpawnCapability {
@@ -144,6 +150,7 @@ impl SpawnCapability {
             max_depth: Some(DEFAULT_MAX_DEPTH),
             max_tree_budget_usd: None,
             tree_root: None,
+            budget_usd: None,
         }
     }
 
@@ -155,7 +162,7 @@ impl SpawnCapability {
     }
 
     /// Capability handed to a child: per-child ceiling, posture and depth only
-    /// shrink; tree budget and root carry over.
+    /// shrink; tree budget and root carry over; its own budget is the one granted.
     #[must_use]
     pub fn inherited(
         &self,
@@ -182,6 +189,7 @@ impl SpawnCapability {
             max_depth: self.max_depth.map(|d| d.saturating_sub(1)),
             max_tree_budget_usd: self.max_tree_budget_usd,
             tree_root: Some(self.tree_root.clone().unwrap_or_else(|| self_id.to_owned())),
+            budget_usd: child_budget,
         }
     }
 }
@@ -212,9 +220,30 @@ pub struct SpawnChildRequest {
     /// Added to the parent's rules, never instead of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hook_rules: Vec<crate::hook_policy::HookRule>,
+    /// A room of the calling session, by id or name, the child joins as it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
+    /// The user's own session: not nested, not followed, its answer not delivered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detached: bool,
+    /// One per tool call: a repeat with the same id is answered with the child
+    /// the first one started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<uuid::Uuid>,
 }
 
 impl SpawnChildRequest {
+    /// The child `call` starts for `parent`, the same for every repeat of the
+    /// call. The parent is part of it, so a call can never name another session.
+    #[must_use]
+    pub fn child_of(parent: &str, call: uuid::Uuid) -> uuid::Uuid {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(format!("cctui child call\n{parent}\n{call}"));
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        uuid::Builder::from_random_bytes(bytes).into_uuid()
+    }
+
     /// Effort levels `adapter` accepts; `None` when its own catalog decides.
     #[must_use]
     pub fn effort_levels(adapter: &str) -> Option<Vec<String>> {
@@ -288,12 +317,40 @@ pub struct RoomToolRequest {
 pub struct MessageChildRequest {
     pub session_id: String,
     pub prompt: String,
+    /// One per tool call: a repeat with the same id reaches the child once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<uuid::Uuid>,
 }
 
 /// Body for `POST /api/v1/daemon/sessions/{id}/archive-child`: `session_id` is a
 /// descendant of the caller in its spawn tree.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ArchiveChildRequest {
+    pub session_id: String,
+}
+
+/// Body for `POST /api/v1/daemon/sessions/{id}/answer-child`: the caller answers
+/// an open permission prompt of its direct child `session_id`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnswerChildRequest {
+    pub session_id: String,
+    pub request_id: String,
+    pub allow: bool,
+}
+
+/// Body for `PUT /sessions/{id}/agent-answers`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct AgentAnswersRequest {
+    /// The session may answer its children's permission prompts, within the
+    /// kinds the user's settings allow.
+    pub enabled: bool,
+}
+
+/// Body for `POST /api/v1/daemon/sessions/{id}/detach-child`: `session_id` is a
+/// direct child of the caller.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DetachChildRequest {
     pub session_id: String,
 }
 
@@ -312,6 +369,10 @@ pub struct SpawnChildResponse {
     /// Budget applied after clamping to the capability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_usd: Option<f64>,
+    /// `detached` was honoured. A server that does not know it leaves this out,
+    /// and the session is an ordinary child.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detached: bool,
 }
 
 /// Response for `GET /api/v1/daemon/sessions/{id}/gateway-env`, pulled at every
@@ -344,6 +405,19 @@ pub struct GatewayEnvResponse {
     /// `None` from a server that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_policy: Option<crate::hook_policy::SessionHookPolicy>,
+    /// The mode the session last reported to run in; `None` when it never did,
+    /// or from a server that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<crate::adapter::PermissionMode>,
+    /// The model the session last reported, as its agent names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The machine user's own deny rules, which `settings` holds too: the daemon
+    /// keeps them for a launch while the server is away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_rules: Option<Vec<String>>,
 }
 
 /// One resolved context item as the daemon needs it: enough to stage the body
@@ -614,6 +688,12 @@ pub struct SessionListItem {
     pub auto_archive_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_by: Option<RemoveInitiator>,
+    /// When the session was last archived; absent while it is not archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The session archives itself once its current turn ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archive_when_done: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keepalive: Option<KeepaliveState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -648,6 +728,15 @@ pub struct SessionListItem {
     pub auto_followup_at: Option<u64>,
     #[serde(default)]
     pub auto_followup_override: Option<auto_followup::AutoFollowupOverride>,
+    /// Set when a threshold applies but nothing would start now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_followup_held: Option<auto_followup::FollowupHold>,
+    /// The voice and speed this session speaks with, over its owner's settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_override: Option<crate::voice::VoiceOverride>,
+    /// A person allowed this session to answer its children's permission prompts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answers_children: bool,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -1142,6 +1231,13 @@ pub struct AutoApproveRequest {
     pub enabled: bool,
 }
 
+/// Body of `PUT /sessions/{id}/auto-archive`.
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct AutoArchiveRequest {
+    pub enabled: bool,
+}
+
 /// `None` fields are left unchanged.
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
@@ -1252,6 +1348,10 @@ pub struct SpawnRequest {
     pub relation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    /// Archive the session a `followup` continues once this one runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(type = "boolean", optional))]
+    pub archive_source: bool,
     /// Reusable context to attach. Resolved server-side so a webui spawn, a
     /// `CctuiAgent` child and a dispatch all get the same kit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1293,6 +1393,7 @@ impl std::fmt::Debug for SpawnRequest {
             .field("spawn_capability", &self.spawn_capability)
             .field("relation", &self.relation)
             .field("parent_session_id", &self.parent_session_id)
+            .field("archive_source", &self.archive_source)
             .finish()
     }
 }
@@ -1431,6 +1532,9 @@ pub struct DispatchRequest {
     /// At most one per provider family. Takes precedence over `account`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<DispatchAccount>,
+    /// Labels the session gets when its worker registers. Not forwarded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub label_ids: Vec<String>,
 }
 
 /// One `(account, provider)` entry in [`DispatchRequest::accounts`].

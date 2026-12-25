@@ -1278,6 +1278,24 @@ describe("keep-alive ticks", () => {
   });
 });
 
+describe("the wake of an agent's own timer", () => {
+  const wake =
+    "▷ User: [cctui keep-alive timer 2026-12-25T09:00:00Z] check whether CI is green";
+  const events = [text(wake, 1), text("CI is green, merging", 2)];
+
+  it("shows what it was told and keeps the answer apart", () => {
+    const lines = buildLines(events, ctx());
+    expect(lines.map((l) => l.role)).toEqual(["system", "assistant"]);
+    expect(lines[0].text).toContain("check whether CI is green");
+    expect(lines[1].text).toBe("CI is green, merging");
+  });
+
+  it("never hides the answer with the markers", () => {
+    const lines = buildLines(events, ctx({ marker: false }));
+    expect(lines.at(-1)?.text).toBe("CI is green, merging");
+  });
+});
+
 describe("a queued cctui-delivered turn is never a user bubble", () => {
   const user = (body: string, ts: number, seq: number | null = null) =>
     text(`▷ User: ${body}`, ts, null, seq);

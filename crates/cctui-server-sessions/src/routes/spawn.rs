@@ -57,6 +57,7 @@ pub mod sharing;
 pub async fn spawn_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     headers: axum::http::HeaderMap,
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
@@ -73,6 +74,7 @@ pub async fn spawn_session<S: SessionsContext>(
             })
         })?;
 
+    log_start("spawn", kind.as_deref(), &ctx, req.permission_mode);
     // Draft: stage the spawn payload as a `draft` session row and stop
     // — no env minted, no daemon dispatch, no model turn. Launched later via
     // `POST /sessions/{id}/launch`, which re-reads the files from the blob store.
@@ -99,6 +101,26 @@ pub async fn spawn_session<S: SessionsContext>(
         tracing::warn!(machine = %req.machine_id, "queueing the undelivered spawn: {e}");
         AppError::new(code, error)
     })
+}
+
+/// One line per start asked for over the API: which kind of key wants a session
+/// of how much freedom. `None`: the request named no mode.
+pub(crate) fn log_start(
+    route: &'static str,
+    kind: Option<&crate::auth::KeyKind>,
+    ctx: &AuthContext,
+    mode: Option<cctui_proto::adapter::PermissionMode>,
+) {
+    use crate::auth::KeyKind;
+    let inferred = KeyKind::inferred(ctx);
+    let key_kind = match kind.unwrap_or(&inferred) {
+        KeyKind::Human => "human",
+        KeyKind::Machine => "machine",
+        KeyKind::Dispatcher => "dispatcher",
+        KeyKind::Worker => "worker",
+        KeyKind::Plugin(_) => "plugin",
+    };
+    tracing::info!(route, key_kind, ?mode, "session start asked for");
 }
 
 pub fn copy_uploads(raw: &[crate::uploads::RawUpload]) -> Vec<crate::uploads::RawUpload> {
@@ -158,6 +180,7 @@ pub const fn queues_on(error: &cctui_server_kernel::dispatch_types::LaunchError)
 
 /// Store an undelivered spawn as a `queued` session and put it in its inbox
 /// lane, which launches it once the machine's daemon is back.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn queue_spawn<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -171,6 +194,7 @@ pub async fn queue_spawn<S: SessionsContext>(
 }
 
 /// Put a stored `queued` row in its inbox lane.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn enqueue_spawn<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -211,18 +235,21 @@ pub async fn dispatch_spawn<S: SessionsContext>(
 }
 
 /// [`dispatch_spawn`], telling an undelivered spawn apart from every other failure.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn try_dispatch_spawn<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
-    req: SpawnRequest,
+    mut req: SpawnRequest,
     uploads: Vec<cctui_proto::adapter::BootstrapFile>,
     raw_uploads: Vec<crate::uploads::RawUpload>,
 ) -> Result<(StatusCode, Json<SpawnResponse>), SpawnFailure> {
+    crate::followup_op::keep_limits(state.pool(), &mut req).await.map_err(AppError::from)?;
     try_dispatch_spawn_as(state, ctx, req, uploads, raw_uploads, Uuid::new_v4()).await
 }
 
 /// [`try_dispatch_spawn`] under a caller-chosen `command_id`, the key its
 /// `machine_launches` row is recorded under.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn try_dispatch_spawn_as<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -300,6 +327,7 @@ pub async fn validate_spawn<S: SessionsContext>(
     state.validate_env(req)?;
 
     let (machine_uuid, owner) = state.resolve_spawn_machine(ctx, &req.machine_id).await?;
+    authorize_source(state.pool(), ctx, req).await?;
     refuse_missing_cwd(state, machine_uuid, &req.working_dir).await?;
 
     let adapter_id = state.spawn_adapter_on(machine_uuid, req.adapter_id.as_deref()).await?;
@@ -310,7 +338,7 @@ pub async fn validate_spawn<S: SessionsContext>(
     // Every intent is written before this returns: a fast daemon's
     // `SessionStarted` consumes them as soon as the spawn is delivered.
     let key = token_session_id.as_str();
-    let (context, (), (), ()) = tokio::join!(
+    let (context, (), (), (), ()) = tokio::join!(
         remember_context(state, ctx, req, key, owner, machine_uuid, &adapter_id),
         async {
             if req.auto_archive {
@@ -318,6 +346,21 @@ pub async fn validate_spawn<S: SessionsContext>(
             }
         },
         state.remember_spawner(key, ctx.user_id, req.name.as_deref()),
+        async {
+            crate::session_overrides::remember_launch(state.pool(), key, req).await;
+            let profile_owner = ctx.owner_filter().unwrap_or(owner);
+            crate::session_overrides::remember_profile(
+                state.pool(),
+                key,
+                req.profile_id,
+                profile_owner,
+            )
+            .await;
+            if let Some(source) = crate::followup::parent_of(req) {
+                crate::session_overrides::inherit(state.pool(), key, source).await;
+                crate::session_voice::inherit(state.pool(), key, source).await;
+            }
+        },
         async {
             if state.config().features.contains(cctui_proto::features::Feature::Automation) {
                 let profile_owner = ctx.owner_filter().unwrap_or(owner);
@@ -347,8 +390,34 @@ pub async fn validate_spawn<S: SessionsContext>(
     })
 }
 
+/// The right to start a session on a machine is none to the sessions already
+/// there: a follow-up carries its source's words, and may archive it.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+async fn authorize_source(
+    pool: &sqlx::PgPool,
+    ctx: &AuthContext,
+    req: &SpawnRequest,
+) -> Result<(), (StatusCode, Json<ApiError>)> {
+    let Some(source) = crate::followup::parent_of(req) else { return Ok(()) };
+    let own = crate::authz::session_owner(source, pool).await.map_err(AppError::from);
+    let own = own.map_err(AppError::into_parts)? == Some(ctx.user_id);
+    let allowed = if req.archive_source {
+        crate::authz::authorize_session_write(ctx, source, pool).await
+    } else if own {
+        // A scheduled run follows up its owner's session on a key that may only spawn.
+        Ok(())
+    } else {
+        crate::authz::authorize_session_read(ctx, source, pool).await
+    };
+    allowed.map_err(|code| {
+        let error = "no session of yours to follow up under that id".to_owned();
+        (code, Json(ApiError { error }))
+    })
+}
+
 /// A working directory the machine's daemon says is absent fails here, before
 /// any intent or session row exists. An unreachable daemon is not a refusal.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn refuse_missing_cwd<S: SessionsContext>(
     state: &S,
     machine_uuid: Uuid,
@@ -370,6 +439,7 @@ const fn requested_labels(
 }
 
 /// The spawn's labels and context set, recorded under `spawn_key`.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn remember_context<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -394,7 +464,7 @@ async fn remember_context<S: SessionsContext>(
     }
     let ((), context) = tokio::join!(
         crate::spawn_labels::remember_intent(state.pool(), spawn_key, &label_ids),
-        resolve_spawn_context(state, req, &scope),
+        resolve_spawn_context(state, req, &scope, ctx.user_id),
     );
     crate::routes::context::remember_intent(state.pool(), spawn_key, &context, &scope).await;
     context
@@ -432,43 +502,58 @@ fn launch_owner_scope(
 ///
 /// Best-effort: a lookup failure launches the session without context rather
 /// than refusing it. Context is a convenience, never a precondition.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "resolve_spawn_context")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn resolve_spawn_context<S: SessionsContext>(
     state: &S,
     req: &SpawnRequest,
     scope: &crate::routes::context::StoredScope,
+    picker: Uuid,
 ) -> Vec<crate::routes::context::ContextItem> {
     let uid = scope.user_id;
     let asked = req.context.clone().unwrap_or_default();
     let found = tokio::try_join!(
         crate::routes::context::list_for_user(state.pool(), uid),
         crate::routes::context::list_shared_rules(state.pool(), uid),
+        picked_from(state.pool(), picker, uid),
     );
     let (items, shared) = match found {
-        Ok(found) => found,
+        Ok((own, shared, mut items)) => {
+            items.extend(own);
+            (items, shared)
+        }
         Err(e) => {
             tracing::warn!(error = %e, "context lookup failed; spawning without it");
             return Vec::new();
         }
     };
-    let mut picks = asked.items;
-    picks.extend(profile_context_names(state, req, uid, &items).await);
+    // Pins first: they say by id which of two entries a shared name means.
+    let mut picks = profile_pins(state, req, uid).await;
+    picks.extend(asked.items);
     crate::routes::context::resolve_for_spawn(&items, &shared, &picks, &scope.coords)
 }
 
-/// The names of the items the request's profile pins. Empty when the request
+/// The notes and templates of an admin who starts a session for `owner`: the
+/// names they picked come from their own library. Never their rules, which are
+/// the session owner's own.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
+async fn picked_from(
+    pool: &sqlx::PgPool,
+    picker: Uuid,
+    owner: Uuid,
+) -> Result<Vec<crate::routes::context::ContextItem>, sqlx::Error> {
+    if picker == owner {
+        return Ok(Vec::new());
+    }
+    let mut items = crate::routes::context::list_for_user(pool, picker).await?;
+    items.retain(|i| i.kind != "rule");
+    Ok(items)
+}
+
+/// The ids of the items the request's profile pins. Empty when the request
 /// names no profile — the webui also applies a profile by filling the form,
 /// and doing both is harmless because picks are unioned by id.
-async fn profile_context_names<S: SessionsContext>(
-    state: &S,
-    req: &SpawnRequest,
-    uid: Uuid,
-    items: &[crate::routes::context::ContextItem],
-) -> Vec<String> {
+#[tracing::instrument(target = "otel", skip_all)]
+async fn profile_pins<S: SessionsContext>(state: &S, req: &SpawnRequest, uid: Uuid) -> Vec<String> {
     let Some(profile_id) = req.profile_id else { return Vec::new() };
     let pinned: Option<Vec<Uuid>> = traced(
         "SELECT context_items FROM session_profiles WHERE id = $1 AND user_id = $2",
@@ -476,15 +561,10 @@ async fn profile_context_names<S: SessionsContext>(
     )
     .await
     .unwrap_or_default();
-    pinned
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|id| items.iter().find(|i| &i.id == id))
-        .map(|i| i.name.clone())
-        .collect()
+    pinned.unwrap_or_default().iter().map(Uuid::to_string).collect()
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "stage_uploads"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn stage_uploads<S: SessionsContext>(
     state: &S,
     token_session_id: &str,
@@ -527,11 +607,7 @@ async fn stage_uploads<S: SessionsContext>(
     Ok((bootstrap, recorded.iter().map(|a| a.id).collect()))
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "spawn_service_tier")
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn spawn_service_tier<S: SessionsContext>(
     state: &S,
     adapter_id: &str,
@@ -564,6 +640,23 @@ fn spawn_prompt(
     if req.dictated { prompt.map(|p| cctui_proto::injected::dictated_prompt(&p)) } else { prompt }
 }
 
+/// A follow-up that takes the place of its source is told about the children it
+/// gets. One launched through [`crate::followup_op`] is told already.
+#[tracing::instrument(target = "otel", skip_all)]
+async fn with_children(
+    pool: &sqlx::PgPool,
+    req: &SpawnRequest,
+    prompt: Option<String>,
+) -> Option<String> {
+    let source = crate::followup::parent_of(req).filter(|_| req.archive_source);
+    match (source, prompt) {
+        (Some(source), Some(prompt)) => {
+            Some(crate::handover::brief::in_front(pool, source, &prompt).await)
+        }
+        (_, prompt) => prompt,
+    }
+}
+
 fn templated_prompt(
     req: &SpawnRequest,
     context: &[crate::routes::context::ContextItem],
@@ -572,15 +665,22 @@ fn templated_prompt(
     let Some(template) = context.iter().find(|i| i.kind == "prompt") else {
         return typed;
     };
-    let expanded = crate::routes::context::expand_template(
+    Some(fill_template(
         &template.body,
         &req.working_dir,
         req.name.as_deref().unwrap_or_default(),
-        typed.as_deref().unwrap_or_default(),
-    );
+        typed.as_deref(),
+    ))
+}
+
+/// `template` as a first turn, with what was `typed` in its topic or under it.
+#[must_use]
+pub fn fill_template(template: &str, cwd: &str, name: &str, typed: Option<&str>) -> String {
+    let expanded =
+        crate::routes::context::expand_template(template, cwd, name, typed.unwrap_or_default());
     match typed {
-        Some(typed) if !expanded.contains(&typed) => Some(format!("{expanded}\n\n{typed}")),
-        _ => Some(expanded),
+        Some(typed) if !expanded.contains(typed) => format!("{expanded}\n\n{typed}"),
+        _ => expanded,
     }
 }
 
@@ -618,7 +718,7 @@ async fn execute_spawn<S: SessionsContext>(
     let spec = SessionSpec {
         adapter_id: AdapterId::new(&adapter_id),
         working_dir: Some(req.working_dir.clone()),
-        prompt: spawn_prompt(req, &context),
+        prompt: with_children(state.pool(), req, spawn_prompt(req, &context)).await,
         name: req.name.clone(),
         permission_mode,
         effort,
@@ -692,6 +792,7 @@ async fn execute_spawn<S: SessionsContext>(
 }
 
 /// The no-daemon wording for `machine`, read only when `error` needs it.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn no_daemon_wording<S: SessionsContext>(
     state: &S,
     machine: Uuid,
@@ -741,6 +842,7 @@ fn dispatch_error(
 
 /// [`authorize_launch`] on the machine `session_id` runs on. A session with no
 /// machine still needs the `spawn` scope.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn authorize_session_launch<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -762,6 +864,7 @@ pub async fn authorize_session_launch<S: SessionsContext>(
 /// Refused when the parent runs on
 /// another user's account (the machine owner forking a spawn grantee's
 /// session), so that account only ever serves the session it was bound to.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn refuse_foreign_account<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -786,6 +889,7 @@ pub async fn refuse_foreign_account<S: SessionsContext>(
 /// sticky `draft` status. Attached files are kept
 /// in the blob store under the draft id so the launch can stage them. Returns
 /// the new draft session id in `command_id` with `status = "draft"`.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn save_draft<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -823,6 +927,7 @@ pub async fn save_draft<S: SessionsContext>(
 /// Insert a session row holding `req` under `metadata.draft` (its env sealed
 /// beside it), with its files in the blob store, for a later launch to rebuild
 /// the spawn.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn store_spawn_row<S: SessionsContext>(
     state: &S,
     req: &SpawnRequest,
@@ -1067,6 +1172,7 @@ type StoredSpawn =
 
 /// The spawn a `draft` or `queued` row stores, with its prompt and env unsealed
 /// and its files read back from the blob store.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn stored_spawn<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -1111,8 +1217,9 @@ pub async fn launch_queued<S: SessionsContext>(
     ctx: &AuthContext,
     session_id: &str,
 ) -> Result<SpawnResponse, SpawnFailure> {
-    let (req, uploads, raw_uploads) =
+    let (mut req, uploads, raw_uploads) =
         stored_spawn(state, session_id, SessionRowStatus::Queued).await?;
+    crate::followup_op::keep_limits(state.pool(), &mut req).await.map_err(AppError::from)?;
     let followup =
         crate::followup_op::dequeue(state.pool(), session_id).await.map_err(AppError::from)?;
     let command_id = followup.as_ref().map_or_else(Uuid::new_v4, |op| op.command_id);
@@ -1143,6 +1250,7 @@ pub async fn launch_queued<S: SessionsContext>(
 /// references: any of them absent from the store fails the launch rather than
 /// spawning a prompt that points at files the worker never gets.
 #[allow(clippy::too_long_first_doc_paragraph)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn load_draft_uploads<B: SessionsBlobs>(
     pool: &sqlx::PgPool,
     draft_id: &str,
@@ -1195,8 +1303,10 @@ pub async fn load_draft_uploads<B: SessionsBlobs>(
 /// and caps as `/sessions/spawn`; no file parts clears them). The webui sends
 /// it only when the form's file set changed since the last save, so
 /// `PUT /sessions/{id}/draft` stays a cheap JSON body.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn put_draft_attachments<S: SessionsContext>(
     State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
     Path(session_id): Path<String>,
     multipart: Multipart,
 ) -> Result<Json<Vec<crate::routes::attachments::SessionAttachment>>, AppError> {
@@ -1213,6 +1323,7 @@ pub async fn put_draft_attachments<S: SessionsContext>(
     if SessionRowStatus::parse(&status) != Some(SessionRowStatus::Draft) {
         return Err(AppError::new(StatusCode::BAD_REQUEST, "session is not a draft"));
     }
+    crate::scheduled_spawns::saved_by(state.pool(), &session_id, ctx.user_id).await?;
     let rows = replace_draft_attachments::<S>(state.pool(), &session_id, &parsed.raw)
         .await
         .map_err(|e| {
@@ -1225,6 +1336,7 @@ pub async fn put_draft_attachments<S: SessionsContext>(
 
 /// Swap a draft's attachment rows for `uploads` in one transaction. Blobs are
 /// content-addressed and shared, so only the rows go.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn replace_draft_attachments<B: SessionsBlobs>(
     pool: &sqlx::PgPool,
     draft_id: &str,
@@ -1244,6 +1356,7 @@ pub async fn replace_draft_attachments<B: SessionsBlobs>(
 
 /// `POST /api/v1/sessions/{id}/schedule-launch`. Queue a draft to launch at
 /// `launch_at`; replaces any schedule already on it.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn schedule_draft_launch<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -1277,6 +1390,7 @@ pub async fn schedule_draft_launch<S: SessionsContext>(
 
 /// `POST /api/v1/sessions/{id}/cancel-launch`. Drop a draft's schedule and
 /// leave the draft itself alone.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn cancel_draft_launch<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -1291,11 +1405,11 @@ pub async fn cancel_draft_launch<S: SessionsContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-const CANCELLED_FOLLOWUP: &str = "the queued follow-up was cancelled";
 const DISCARD_SQL: &str = "DELETE FROM sessions WHERE id = $1 AND status IN ('draft', 'queued')";
 
 /// `POST /api/v1/sessions/{id}/discard`. Delete a draft, or cancel a queued
 /// spawn. Only acts on those rows so it can never delete a real session.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn discard_draft<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -1306,8 +1420,12 @@ pub async fn discard_draft<S: SessionsContext>(
     if res.rows_affected() == 0 {
         return Err(AppError::new(StatusCode::NOT_FOUND, "draft not found"));
     }
-    crate::followup_op::fail_queued(&state, std::slice::from_ref(&session_id), CANCELLED_FOLLOWUP)
-        .await?;
+    crate::followup_op::fail_queued(
+        &state,
+        std::slice::from_ref(&session_id),
+        crate::followup_op::CANCELLED,
+    )
+    .await?;
     tracing::info!(draft = %session_id, "draft discarded");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1319,6 +1437,7 @@ pub async fn discard_draft<S: SessionsContext>(
 /// forwarded to the owning daemon over the existing WS as a `StageFiles` op and
 /// staged into the same per-session dir used at spawn time. Returns the staged
 /// absolute paths so the client can reference them under the reply prompt.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn stage_session_files<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -1392,6 +1511,7 @@ pub async fn stage_session_files<S: SessionsContext>(
 /// Poll endpoint superseded by WS push; answers an empty list so polling
 /// clients don't get a 404.
 /// Draining the queue consumes it, so only the machine's owner may poll it.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, machine_id = %machine_id))]
 pub async fn get_machine_commands<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

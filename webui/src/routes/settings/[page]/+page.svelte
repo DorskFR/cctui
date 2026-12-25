@@ -17,7 +17,9 @@
 		EVENTS_PAGE,
 		firstMatchingPage,
 		firstMatchingRow,
+		isAdminPage,
 		isSettingsPage,
+		movedInstanceHref,
 		NON_ADMIN_INSTANCE_FALLBACK,
 		SETTINGS_SECTIONS,
 		settingsHref,
@@ -37,7 +39,9 @@
 	const isEvents = $derived(slug === EVENTS_PAGE);
 	const current = $derived<SettingsPage>(isSettingsPage(slug) ? slug : DEFAULT_SETTINGS_PAGE);
 	$effect(() => {
-		if (current === 'instance' && me.data && !isAdmin)
+		const moved = current === 'instance' ? movedInstanceHref(route.url.hash) : null;
+		if (moved) void goto(moved, { replace: true });
+		else if (isAdminPage(current) && me.data && !isAdmin)
 			void goto(NON_ADMIN_INSTANCE_FALLBACK, { replace: true });
 	});
 
@@ -50,7 +54,9 @@
 		notifications: { icon: 'bell', label: () => m.settings_nav_notifications_voice() },
 		plugins: { icon: 'grid', label: () => m.settings_nav_plugins() },
 		about: { icon: 'info', label: () => m.settings_row_nav_about() },
-		instance: { icon: 'settings', label: () => m.settings_nav_instance() }
+		instance: { icon: 'settings', label: () => m.settings_nav_instance() },
+		users: { icon: 'users', label: () => m.settings_nav_users() },
+		dispatchers: { icon: 'send', label: () => m.settings_nav_dispatchers() }
 	};
 	const entries = $derived<TocEntry[]>(
 		availableSettingsPages(hasFeature, isAdmin).map((page) => ({
@@ -147,7 +153,7 @@
 			<SettingsToc {entries} active={current} bind:query />
 		</aside>
 
-		<main class="main">
+		<main class="main" class:wide={current === 'users' || current === 'dispatchers'}>
 			{#if saveLabel}
 				<span class="saved" class:ok={save.status === 'saved'} aria-live="polite">
 					{#if save.status === 'saved'}
@@ -204,6 +210,9 @@
 		gap: var(--sp-4);
 		max-width: 47.5rem;
 		min-width: 0;
+	}
+	.main.wide {
+		max-width: none;
 	}
 	.saved {
 		position: absolute;

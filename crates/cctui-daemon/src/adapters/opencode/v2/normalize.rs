@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use super::client::{Message, Part};
 use super::events::{Event, Inbox, Step, TextDelta, Tool};
 use crate::adapters::opencode::backend::Signal;
-use crate::adapters::opencode::normalize::{self as v1, Kind};
+use crate::adapters::opencode::normalize::Kind;
+use crate::adapters::payloads;
 
 /// A tool's name and input arrive ahead of its result, and a prompt's text
 /// ahead of its delivery.
@@ -64,6 +65,12 @@ impl Tracker {
                 let text = failure_text(retry.error.as_ref());
                 vec![working(Some(format!("provider retry {}: {text}", retry.attempt)))]
             }
+            // A snapshot can hold the whole text while its pieces are still queued.
+            Event::TextDelta(delta)
+                if self.emitted.contains(&text_id("text", &delta.message_id, delta.ordinal)) =>
+            {
+                Vec::new()
+            }
             Event::TextDelta(delta) => delta_signal(session_id, &delta).into_iter().collect(),
             Event::TextEnded(text) => {
                 self.text(&text.message_id, text.ordinal, &text.text, false).into_iter().collect()
@@ -96,12 +103,22 @@ impl Tracker {
     }
 
     /// Rows for what a `GET /api/session/{id}/message` snapshot holds that the
-    /// stream did not deliver: text, reasoning, tool output and usage from the
+    /// stream did not deliver: prompts, text, reasoning, tool output and usage from the
     /// last assistant item the stream showed onward, or from the snapshot's
     /// last turn when it showed none.
     pub fn catch_up(&mut self, session_id: &str, messages: &[Message]) -> Vec<Signal> {
         let mut out = Vec::new();
-        for message in &messages[self.replay_start(messages)..] {
+        let start = self.replay_start(messages);
+        // Without a seen item the prompts are those of an earlier process.
+        let resumed = matches!(
+            messages.get(start), Some(Message::Assistant { id, .. }) if self.seen.contains(id)
+        );
+        for message in &messages[start..] {
+            if let Message::User { id, text } = message
+                && (resumed || self.inbox.contains_key(id))
+            {
+                out.extend(self.prompt(id, text));
+            }
             let Message::Assistant { id, tokens, cost, content, .. } = message else { continue };
             let rows = self.assistant_rows(id, content);
             if !rows.is_empty() {
@@ -223,10 +240,10 @@ impl Tracker {
             return None;
         }
         if reasoning {
-            let payload = v1::reasoning_payload(text, Some(message_id));
+            let payload = payloads::reasoning_payload(text, Some(message_id));
             return Some(Signal::Rows(vec![(Kind::Message, payload)]));
         }
-        let payload = v1::text_payload("assistant", text, Some(message_id), &id);
+        let payload = payloads::text_payload("assistant", text, Some(message_id), &id);
         let notice = crate::adapters::degenerate::elide(text)
             .map(|elided| (Kind::Message, elided.notice_payload(Some(message_id))));
         Some(Signal::Rows(std::iter::once((Kind::Message, payload)).chain(notice).collect()))
@@ -264,8 +281,8 @@ impl Tracker {
         let output = content_text(tool.content);
         let output = if tool.failed { tool.error.map_or(output, error_text) } else { output };
         Some(Signal::Rows(vec![
-            (Kind::ToolUse, v1::tool_call_payload(&name, &input, tool.id)),
-            (Kind::ToolUse, v1::tool_result_payload(&output, tool.failed, tool.id)),
+            (Kind::ToolUse, payloads::tool_call_payload(&name, &input, tool.id)),
+            (Kind::ToolUse, payloads::tool_result_payload(&output, tool.failed, tool.id)),
         ]))
     }
 
@@ -278,10 +295,16 @@ impl Tracker {
 
     fn deliver(&mut self, inbox: &Inbox) -> Option<Signal> {
         let text = self.inbox.remove(&inbox.inbox_id)?;
-        if text.trim().is_empty() {
+        self.prompt(&inbox.inbox_id, &text)
+    }
+
+    /// The snapshot names a prompt by its inbox id.
+    fn prompt(&mut self, id: &str, text: &str) -> Option<Signal> {
+        self.inbox.remove(id);
+        if text.trim().is_empty() || !self.emitted.insert(format!("prompt:{id}")) {
             return None;
         }
-        let payload = v1::text_payload("user", &text, None, &inbox.inbox_id);
+        let payload = payloads::text_payload("user", text, None, id);
         Some(Signal::Rows(vec![(Kind::Message, payload)]))
     }
 }
@@ -339,6 +362,8 @@ pub fn error_text(error: &Value) -> String {
     if message.is_empty() { kind.to_owned() } else { format!("{kind}: {message}") }
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn a_2_5_catch_up_after_a_drop_recovers_the_tool_reasoning_and_answer_once() {
+    fn a_2_5_catch_up_after_a_drop_recovers_the_tool_reasoning_answer_and_prompts_once() {
         let page: super::super::client::MessagePage =
             serde_json::from_str(include_str!("../fixtures/v2_5_history.json")).unwrap();
         let mut tracker = Tracker::default();
@@ -873,10 +898,10 @@ mod tests {
 
         let got = tracker.catch_up("ses_1", &page.data);
         let got = texts(&got);
-        assert_eq!(got.len(), 4, "{got:?}");
+        assert_eq!(got.len(), 7, "{got:?}");
         assert_eq!(got[0], "call call_1");
         assert!(got[1].starts_with("result total 8\n"), "{got:?}");
-        assert_eq!(got[2..], ["The listing is short.", "All done."]);
+        assert_eq!(got[2..], ["The listing is short.", "All done.", "again", "third", "fourth"]);
         assert!(tracker.catch_up("ses_1", &page.data).is_empty(), "a second read adds nothing");
     }
 

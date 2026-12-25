@@ -162,7 +162,7 @@
 		flex-direction: column;
 		gap: var(--sp-2);
 		padding: var(--sp-3);
-		border-radius: var(--radius-md);
+		border-radius: var(--r-md);
 		background: var(--bg-elevated);
 	}
 	header {

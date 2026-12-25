@@ -3,11 +3,13 @@ use std::sync::Arc;
 
 use cctui_server_accounts::context::AccountsHost;
 use cctui_server_accounts::gateway::failover::FailoverContext;
+use cctui_server_accounts::routes::accounts;
 use cctui_server_accounts::routes::gateway::{
-    CachedUsage, CredentialContext, Family, LimitContext, MintContext, OrphanSpamMap, ProxyContext,
-    ResponseDigest, ResponseStream, ResponseTee, SessionCredentialContext, TraceCapture, TraceSink,
-    UsageContext,
+    Account, CachedUsage, CredentialContext, Family, LimitContext, MintContext, OrphanSpamMap,
+    ProxyContext, ResponseDigest, ResponseStream, ResponseTee, SessionCredentialContext,
+    TraceCapture, TraceSink, UsageContext, voicetee,
 };
+use cctui_server_extras::langfuse::TracePayload;
 use uuid::Uuid;
 
 use crate::state::AppState;
@@ -104,13 +106,7 @@ impl UsageContext for AppState {
     }
 
     async fn usage_updated(&self, id: Uuid, provider: String, usage: Option<&serde_json::Value>) {
-        let row = cctui_server_accounts::routes::accounts::render_and_broadcast_usage(
-            self,
-            id,
-            provider,
-            usage.cloned(),
-        )
-        .await;
+        let row = accounts::render_and_broadcast_usage(self, id, provider, usage.cloned()).await;
         cctui_server_accounts::routes::gateway::record_usage_samples(self, id, usage);
         cctui_server_notify::notify::limit_reset::on_usage(&self.pool, &self.config, &row).await;
     }
@@ -168,11 +164,7 @@ impl TraceSink for FullTraceSink {
                 payload.usage.as_ref(),
             )
             .await;
-            self.client.trace(cctui_server_extras::langfuse::TracePayload {
-                level,
-                status_message,
-                ..payload
-            });
+            self.client.trace(TracePayload { level, status_message, ..payload });
         })
     }
 }
@@ -186,19 +178,19 @@ const fn response_format(family: Family) -> cctui_server_extras::langfuse::Respo
 }
 
 /// The trace a capture becomes, before its cache annotation.
-fn trace_payload(capture: TraceCapture) -> cctui_server_extras::langfuse::TracePayload {
+fn trace_payload(capture: TraceCapture) -> TracePayload {
     let output_redacted = capture.response_summary.is_some();
-    let (output, usage) = match capture.response_summary {
-        Some(summary) => (
-            summary.output_chars.map(cctui_server_extras::langfuse::redacted_output),
-            summary.usage,
-        ),
-        None => cctui_server_extras::langfuse::reconstruct(
+    let (output, usage) = if let Some(summary) = capture.response_summary {
+        (summary.output_chars.map(cctui_server_extras::langfuse::redacted_output), summary.usage)
+    } else {
+        let (output, usage) = cctui_server_extras::langfuse::reconstruct(
             response_format(capture.family),
             &capture.response,
-        ),
+        );
+        let scrub = capture.outbound_scrub.as_deref();
+        (output.map(|text| scrubbed(text, scrub)), usage)
     };
-    cctui_server_extras::langfuse::TracePayload {
+    TracePayload {
         ctx: cctui_server_extras::langfuse::TraceContext {
             session_id: capture.session_id,
             account_id: Some(capture.account_id),
@@ -213,27 +205,25 @@ fn trace_payload(capture: TraceCapture) -> cctui_server_extras::langfuse::TraceP
         output_redacted,
     }
 }
+
+/// What a user has scrubbed on its way to a model stays out of the trace too.
+fn scrubbed(text: String, patterns: Option<&cctui_crypto::redact::CompiledPatterns>) -> String {
+    let Some(patterns) = patterns else { return text };
+    let mut value = serde_json::Value::String(text);
+    cctui_crypto::redact::redact_json(&mut value, patterns);
+    value.as_str().unwrap_or_default().to_owned()
+}
+
 struct FullVoiceTee {
     bus: cctui_server_kernel::bus::Bus,
     voice: cctui_server_accounts::routes::gateway::voicetee::VoiceTee,
 }
 impl ResponseTee for FullVoiceTee {
     fn apply(self: Box<Self>, stream: ResponseStream, readable_sse: bool) -> ResponseStream {
-        cctui_server_accounts::routes::gateway::voicetee::maybe_tee(
-            stream,
-            &self.bus,
-            Some(self.voice),
-            readable_sse,
-        )
+        voicetee::maybe_tee(stream, &self.bus, Some(self.voice), readable_sse)
     }
 }
 impl ProxyContext for AppState {
-    fn rate_windows(
-        &self,
-    ) -> &Arc<dashmap::DashMap<uuid::Uuid, cctui_server_accounts::routes::gateway::RateWindow>>
-    {
-        &self.gateway_rate_windows
-    }
     fn upstream_url_permitted(
         &self,
         url: &str,
@@ -253,7 +243,7 @@ impl ProxyContext for AppState {
         self.bus.any_voice_watch()
     }
     fn watched_session(&self, session: Option<String>) -> Option<String> {
-        cctui_server_accounts::routes::gateway::voicetee::watched_session(&self.bus, session)
+        voicetee::watched_session(&self.bus, session)
     }
     fn voice_from_request(
         &self,
@@ -264,11 +254,7 @@ impl ProxyContext for AppState {
             |voice| Box::new(FullVoiceTee { bus: self.bus.clone(), voice }) as Box<dyn ResponseTee>,
         )
     }
-    async fn deliver_usage_notice(
-        &self,
-        account: &cctui_server_accounts::routes::gateway::Account,
-        token: &str,
-    ) {
+    async fn deliver_usage_notice(&self, account: &Account, token: &str) {
         cctui_server_accounts::routes::gateway::usage_notices::deliver_if_due(self, account, token)
             .await;
     }
@@ -453,6 +439,7 @@ mod tests {
             request_redacted: false,
             response: Vec::new(),
             response_summary: None,
+            outbound_scrub: None,
         }
     }
 
@@ -513,6 +500,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_fireworks_trace_counts_its_tokens_and_holds_its_text_back() {
+        let golden =
+            buffered_trace(Family::Fireworks, None, FIREWORKS_REQUEST, FIREWORKS_SSE.as_bytes());
+        let batch: Value = serde_json::from_str(&golden).unwrap();
+        let generation = &batch["batch"][1]["body"];
+        assert_eq!(generation["usageDetails"], json!({"input": 9, "output": 2}));
+        assert_eq!(generation["output"], json!("[redacted: 6 chars]"));
+    }
+
+    #[test]
+    fn a_captured_answer_goes_through_the_users_outbound_scrub() {
+        let secret = format!("{}{}", "gl", "pat-abcdef0123456789ABCD");
+        let answer = json!({"choices": [{"message": {"content": format!("key {secret} end")}}]});
+        let traced = |outbound_scrub| {
+            let capture = TraceCapture {
+                response: answer.to_string().into_bytes(),
+                outbound_scrub,
+                ..capture(Family::Fireworks, None, None)
+            };
+            ingestion_batch(trace_payload(capture), true, &ids()).to_string()
+        };
+        assert!(traced(None).contains(&secret), "nothing asked to hold it back");
+        let patterns = cctui_crypto::redact::compile(true, &[], b"fixture");
+        let held = traced(Some(std::sync::Arc::new(patterns)));
+        assert!(!held.contains(&secret), "{held}");
+        assert!(held.contains("key [REDACTED:"), "{held}");
     }
 
     #[test]

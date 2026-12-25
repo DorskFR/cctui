@@ -2,13 +2,15 @@
 //! `session:<id>` lane. Each one is its own batch under its turn id.
 
 use cctui_proto::api::auto_followup::SendFollowup;
+use cctui_server_kernel::sessions_types::{Source, peer_message_sender};
 use chrono::{DateTime, Duration, Utc};
 
-use crate::auth::AuthContext;
 use crate::context::SessionsContext;
 use crate::error::AppError;
 use crate::inbox::claim;
 use crate::inbox::deliver::Outcome;
+use crate::inbox::queued::{OWNER_GONE, acting_as};
+use crate::inbox::store::{NewEvent, insert_event, session_lane, session_lane_owner};
 use crate::outbox::{CLAIM_LEASE_SECS, Retry};
 #[cfg(test)]
 use crate::outbox::{MAX_ATTEMPTS, retry_after_failure};
@@ -129,7 +131,8 @@ const CLAIM_ONE_SQL: &str = "\
             next_attempt_at = now() + $3::bigint * interval '1 second' \
         FROM inbox_lanes l \
         WHERE l.id = e.lane_id AND e.id = $1 AND l.key = 'session:' || $2::text \
-          AND e.status = 'pending' AND e.payload->>'kind' = 'scheduled_message' \
+          AND e.status IN ('pending', 'dead') \
+          AND e.payload->>'kind' = 'scheduled_message' \
         RETURNING e.id, l.session_id AS lane_session, e.body, e.sealed_body, e.payload, \
                   e.attempts, e.batch_id, e.user_id, e.not_before, e.claim_token) \
     SELECT c.id, $2::text AS session_id, c.body, c.sealed_body, \
@@ -147,6 +150,8 @@ pub async fn claimed(
     sqlx::query_as(CLAIMED_SQL).bind(event.batch_id).fetch_optional(pool).await
 }
 
+/// The user sends it now: also one that was given up on.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn claim_one(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -160,6 +165,7 @@ pub async fn claim_one(
         .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn scheduled_turns(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -172,11 +178,12 @@ pub async fn scheduled_turns(
     Ok(rows.into_iter().collect())
 }
 
-/// The lane worker's delivery: the wake is checked against the scheduler's
-/// scopes at delivery time.
+/// The lane worker's delivery, with what the message's author may do now: one who
+/// may not write to the session sends nothing, and a wake needs the right to
+/// start a session.
 pub async fn deliver_due<S: SessionsContext>(state: &S, row: ClaimedRow) -> Outcome {
-    match authorize_wake(state, &row).await {
-        Ok(()) => deliver(state, row).await,
+    match authorize_author(state, &row).await {
+        Ok(()) => deliver(state, row, None).await,
         Err(e) => {
             let (code, axum::Json(e)) = e.into_parts();
             if code.is_server_error() {
@@ -189,25 +196,35 @@ pub async fn deliver_due<S: SessionsContext>(state: &S, row: ClaimedRow) -> Outc
     }
 }
 
-async fn authorize_wake<S: SessionsContext>(state: &S, row: &ClaimedRow) -> Result<(), AppError> {
+const MAY_NOT_WRITE: &str = "its author may not write to this session any more";
+
+async fn authorize_author<S: SessionsContext>(state: &S, row: &ClaimedRow) -> Result<(), AppError> {
+    let Some(author) = acting_as(state.pool(), row.user_id).await? else {
+        return Err(AppError::forbidden(OWNER_GONE));
+    };
     let Some(status) = row.session_status.as_deref() else { return Ok(()) };
-    if undeliverable_reason(Some(status)).is_some()
-        || !crate::routes::sessions::reply_wakes_worker(status, row.session_tempo.as_deref())
-    {
+    if undeliverable_reason(Some(status)).is_some() {
         return Ok(());
     }
-    let ctx = AuthContext {
-        user_id: row.user_id,
-        key_id: uuid::Uuid::nil(),
-        machine_id: None,
-        scopes: crate::store::acls::user_ceiling(state.pool(), row.user_id).await?,
-        expires_at: None,
-    };
-    crate::routes::spawn::authorize_session_launch(state, &ctx, &row.session_id).await
+    crate::authz::authorize_session_write(&author, &row.session_id, state.pool())
+        .await
+        .map_err(|code| AppError::new(code, MAY_NOT_WRITE))?;
+    if !crate::routes::sessions::reply_wakes_worker(status, row.session_tempo.as_deref()) {
+        return Ok(());
+    }
+    crate::routes::spawn::authorize_session_launch(state, &author, &row.session_id).await
 }
 
 /// Failures keep the batch, so a retry still carries the scheduled turn id.
-pub async fn deliver<S: SessionsContext>(state: &S, mut row: ClaimedRow) -> Outcome {
+///
+/// A follow-up starts under the rights of `caller`, who sends it now, else
+/// under those of the message's author.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn deliver<S: SessionsContext>(
+    state: &S,
+    mut row: ClaimedRow,
+    caller: Option<&crate::auth::AuthContext>,
+) -> Outcome {
     if let Some(reason) = undeliverable_reason(row.session_status.as_deref()) {
         return Outcome::Dead(reason.to_owned());
     }
@@ -220,11 +237,10 @@ pub async fn deliver<S: SessionsContext>(state: &S, mut row: ClaimedRow) -> Outc
         Ok(text) => text,
         Err(reason) => return Outcome::Dead(reason.to_owned()),
     };
-    let followup = if row.ask_picks.is_some() { SendFollowup::Never } else { SendFollowup::Auto };
+    let ask_picks: Option<Vec<Vec<usize>>> =
+        row.ask_picks.take().and_then(|v| serde_json::from_value(v).ok());
     let key = row.turn_id.to_string();
-    match crate::auto_followup::route(state, None, &row.session_id, followup, &text, Some(&key))
-        .await
-    {
+    match follow_up(state, caller, &row, &text, ask_picks.as_deref(), &key).await {
         Ok(None) => {}
         Ok(Some(followed)) => {
             return Outcome::Delivered {
@@ -234,7 +250,6 @@ pub async fn deliver<S: SessionsContext>(state: &S, mut row: ClaimedRow) -> Outc
         }
         Err(e) => return Outcome::RetryKept(e.into_parts().1.0.error),
     }
-    let ask_picks = row.ask_picks.take().and_then(|v| serde_json::from_value(v).ok());
     let reply = crate::inbox::verdict::Reply { text, ask_picks };
     let (command_id, dispatch) =
         crate::inbox::verdict::dispatch(state, &row.session_id, row.held(), reply).await;
@@ -249,6 +264,139 @@ pub async fn deliver<S: SessionsContext>(state: &S, mut row: ClaimedRow) -> Outc
     }
 }
 
+/// The cache is judged now, at delivery: by the time a message scheduled
+/// hours ago lands, the session it was typed into has usually gone cold.
+#[tracing::instrument(target = "otel", skip_all)]
+async fn follow_up<S: SessionsContext>(
+    state: &S,
+    caller: Option<&crate::auth::AuthContext>,
+    row: &ClaimedRow,
+    text: &str,
+    ask_picks: Option<&[Vec<usize>]>,
+    key: &str,
+) -> Result<Option<crate::auto_followup::Followed>, AppError> {
+    let msg = crate::auto_followup::cold::Message { text, ask_picks, key: Some(key) };
+    let cold = crate::auto_followup::cold::route(state, caller, row.user_id, &row.session_id, msg);
+    if let Some(followed) = cold.await? {
+        return Ok(Some(followed));
+    }
+    let followup = if ask_picks.is_some() { SendFollowup::Never } else { SendFollowup::Auto };
+    crate::auto_followup::route(state, caller, &row.session_id, followup, text, Some(key)).await
+}
+
+/// The suffix of a reason nobody can be sure about.
+const MAY_START: &str = " (it may still start)";
+
+/// What becomes of a scheduled message, or of any other inbox event, whose
+/// follow-up failed.
+///
+/// Cancelled with it, it is never sent. Anything else leaves it to the user:
+/// a launch nobody heard of may still come up, one the daemon gave up on after
+/// its time as well, and two sessions would then do the same work. Clients
+/// choose keys too, so the lane has to belong to the follow-up's owner. A preset
+/// keys its follow-up by the bare batch.
+const SETTLE_LOST_SQL: &str = "\
+    UPDATE inbox_events e \
+       SET status = CASE WHEN o.error = $1 THEN 'cancelled' ELSE 'dead' END, \
+           last_error = CASE WHEN o.error <> $1 AND o.spawn_key IS NOT NULL \
+                             THEN o.error || $2 ELSE o.error END, \
+           attempts = e.attempts + 1, next_attempt_at = now(), claim_token = NULL, \
+           delivered_at = NULL, delivered_session_id = NULL, delivered_as = NULL \
+      FROM session_followup_ops o, inbox_lanes l \
+     WHERE o.state = 'failed' AND o.settled_at > now() - interval '1 hour' \
+       AND l.id = e.lane_id \
+       AND (l.user_id = o.owner_id OR l.key = 'session:' || o.source_session_id \
+            OR l.session_id = o.source_session_id) \
+       AND o.idempotency_key IN ('auto:' || e.batch_id::text, e.batch_id::text) \
+       AND e.status = 'delivered' AND e.delivered_as = 'followup' \
+    RETURNING e.lane_id, e.status, e.last_error, \
+              COALESCE(e.payload->>'kind' = 'scheduled_message', false)";
+
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn settle_lost<S: SessionsContext>(state: &S) -> sqlx::Result<()> {
+    let mut settled: Vec<(uuid::Uuid, String, Option<String>, bool)> =
+        sqlx::query_as(SETTLE_LOST_SQL)
+            .bind(crate::followup_op::CANCELLED)
+            .bind(MAY_START)
+            .fetch_all(state.pool())
+            .await?;
+    // The events of one batch are one notice.
+    settled.sort();
+    settled.dedup();
+    for (lane, status, error, scheduled) in settled {
+        tracing::info!(%lane, %status, scheduled, "the follow-up of an inbox message failed");
+        if status != "dead" {
+            continue;
+        }
+        let reason = error.unwrap_or_default();
+        if let Some(notice) =
+            crate::inbox::guards::message_lost(state.pool(), lane, &reason, scheduled).await?
+        {
+            crate::inbox::guards::alert(state, notice);
+        }
+    }
+    tell_senders(state).await
+}
+
+/// Failed follow-ups that a message of another session started. One that was
+/// never launched is left out: its message went to the session itself.
+const LOST_PEER_SQL: &str = "\
+    SELECT o.id, o.source_session_id, o.owner_id, substr(o.idempotency_key, 6) AS message_key, \
+           COALESCE(o.error, '') AS error \
+      FROM session_followup_ops o \
+     WHERE o.state = 'failed' AND o.settled_at > now() - interval '1 hour' \
+       AND o.spawn_key IS NOT NULL AND o.owner_id IS NOT NULL \
+       AND o.idempotency_key LIKE 'auto:peer:%'";
+
+#[derive(sqlx::FromRow)]
+struct LostPeer {
+    id: uuid::Uuid,
+    source_session_id: String,
+    owner_id: uuid::Uuid,
+    message_key: String,
+    error: String,
+}
+
+/// The sender was told its message arrived. The follow-up's id keeps this to
+/// one event, however often it runs.
+#[tracing::instrument(target = "otel", skip_all)]
+async fn tell_senders<S: SessionsContext>(state: &S) -> sqlx::Result<()> {
+    let pool = state.pool();
+    let lost: Vec<LostPeer> = sqlx::query_as(LOST_PEER_SQL).fetch_all(pool).await?;
+    for op in lost {
+        let Some(sender) = peer_message_sender(&op.message_key) else { continue };
+        // Clients choose keys too: nobody writes into another user's session.
+        if session_lane_owner(pool, sender).await?.flatten() != Some(op.owner_id) {
+            continue;
+        }
+        let lane_id = session_lane(pool, op.owner_id, sender).await?;
+        let source_id = op.id.to_string();
+        let body = format!(
+            "{}your message to session {} did not arrive: the follow-up it started failed: \
+             {}{MAY_START}. That session is as it was. Do not simply send the message again: check first \
+             that no follow-up came up, and tell the user if it keeps failing.",
+            crate::cold_hold::UNDELIVERED,
+            op.source_session_id,
+            op.error
+        );
+        let event = NewEvent {
+            lane_id,
+            user_id: op.owner_id,
+            source: Source::Approval,
+            source_id: Some(&source_id),
+            body: &body,
+            payload: None,
+            not_before: None,
+            expires_at: None,
+        };
+        if !insert_event(pool, &event).await?.deduplicated {
+            crate::inbox::deliver::wake_lane(state, lane_id);
+        }
+    }
+    Ok(())
+}
+
+#[tracing::instrument(target = "otel", skip_all)]
 async fn record_turn(pool: &sqlx::PgPool, row: &ClaimedRow) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO scheduled_turns (turn_id, session_id, event_id, scheduled_at) \
@@ -264,6 +412,7 @@ async fn record_turn(pool: &sqlx::PgPool, row: &ClaimedRow) -> sqlx::Result<()> 
 }
 
 /// Settle a send-now claim, which no lane worker holds.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn settle(
     pool: &sqlx::PgPool,
     held: claim::Held,

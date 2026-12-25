@@ -6,6 +6,9 @@
 // If the user is at the bottom, new content auto-scrolls (sticky). If scrolled
 // up, we don't yank them down — the viewport shows a "jump to bottom" pill.
 
+import { getContext, setContext } from 'svelte';
+import { SvelteSet } from 'svelte/reactivity';
+
 const STICK_SLOP = 48; // px from bottom still counts as "at bottom"
 
 export const FOCUS_FLASH_MS = 1200;
@@ -17,18 +20,50 @@ function flashLine(node: HTMLElement) {
 	setTimeout(() => node.classList.remove('line-focus'), FOCUS_FLASH_MS);
 }
 
+// Which clamped assistant bubbles are open, by message seq. Held per pane and
+// not in the bubble, so a remount (render window shift, focus wrapper) keeps it.
+export class BubbleExpansions {
+	readonly #open = new SvelteSet<number>();
+
+	constructor(readonly reading: () => boolean) {}
+
+	isOpen = (seq: number): boolean => this.#open.has(seq);
+
+	set = (seq: number, open: boolean) => {
+		if (open) this.#open.add(seq);
+		else this.#open.delete(seq);
+	};
+
+	clear = () => this.#open.clear();
+}
+
+const EXPANSIONS = Symbol('bubble-expansions');
+
+export function setBubbleExpansions(x: BubbleExpansions): void {
+	setContext(EXPANSIONS, x);
+}
+
+export function getBubbleExpansions(): BubbleExpansions | undefined {
+	return getContext<BubbleExpansions | undefined>(EXPANSIONS);
+}
+
 export class ScrollController {
 	// Bound by the viewport / composer via bind:this.
 	scroller = $state<HTMLElement | undefined>(undefined);
 	textarea = $state<HTMLTextAreaElement | null>(null);
 	// Currently pinned to the bottom.
 	stuck = $state(true);
+	readonly expansions = new BubbleExpansions(() => !this.stuck);
 
 	// The scroller's clientHeight at the time of the last settled scroll. A shrink
 	// (the composer/textarea grew and stole vertical space) is a LAYOUT-induced
 	// scroll event, never a user gesture, so it must not clear `stuck`. A genuine
 	// user scroll-up arrives with an unchanged clientHeight.
 	#lastClientHeight = 0;
+	// scrollHeight at the last settled scroll. A scroll event that coincides
+	// with a content height change is the browser clamping or anchoring, not
+	// the user arriving at the bottom.
+	#lastScrollHeight = 0;
 	// Timestamp of the last genuine user scroll gesture (wheel / touchmove /
 	// keyboard). Only such a gesture may UNSTICK the view; every other scroll
 	// event is layout-induced (composer growth, new content, on-screen keyboard,
@@ -58,6 +93,8 @@ export class ScrollController {
 		const el = this.scroller;
 		if (!el) return;
 		const ch = el.clientHeight;
+		const contentChanged = el.scrollHeight !== this.#lastScrollHeight;
+		this.#lastScrollHeight = el.scrollHeight;
 		const userDriven = performance.now() - this.#lastUserScroll < 200;
 		// Viewport shrank since the last settled scroll (composer grew / keyboard
 		// opened): layout-induced — re-stick and bail, never recompute `stuck`.
@@ -70,9 +107,10 @@ export class ScrollController {
 		if (userDriven) {
 			// A real gesture: honour where the user landed (may unstick).
 			this.stuck = this.#atBottom();
-		} else if (this.#atBottom()) {
-			// Layout settled back at the bottom — re-pin, but a non-gesture scroll
-			// can NEVER unstick, so a transient mid-grow position can't flip it.
+		} else if (!contentChanged && this.#atBottom()) {
+			// A non-gesture scroll (scrollbar drag) reaching the bottom re-pins. It
+			// can never unstick, and one caused by content growing or shrinking
+			// never re-pins: a reader scrolled up stays where they are.
 			this.stuck = true;
 		}
 	};
@@ -110,7 +148,10 @@ export class ScrollController {
 	// by the next live event; the "jump to bottom" pill is the way back.
 	unstick = () => {
 		this.stuck = false;
-		if (this.scroller) this.#lastClientHeight = this.scroller.clientHeight;
+		if (this.scroller) {
+			this.#lastClientHeight = this.scroller.clientHeight;
+			this.#lastScrollHeight = this.scroller.scrollHeight;
+		}
 	};
 
 	// Centre the line carrying `seq` and flash it. False when the line is not
@@ -123,6 +164,7 @@ export class ScrollController {
 		const offset = node.offsetTop - el.offsetTop;
 		el.scrollTop = Math.max(0, offset - Math.max(0, (el.clientHeight - node.clientHeight) / 2));
 		this.#lastClientHeight = el.clientHeight;
+		this.#lastScrollHeight = el.scrollHeight;
 		flashLine(node);
 		return true;
 	};
@@ -130,6 +172,7 @@ export class ScrollController {
 	// Reset to bottom + sticky when switching sessions.
 	resetForSession = () => {
 		this.stuck = true;
+		this.expansions.clear();
 		this.#lastClientHeight = this.scroller?.clientHeight ?? 0;
 	};
 

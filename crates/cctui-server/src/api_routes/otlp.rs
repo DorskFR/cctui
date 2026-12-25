@@ -7,7 +7,7 @@ use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
-use axum::routing::post;
+use cctui_server_kernel::routing::post;
 use serde_json::Value;
 
 use crate::authz::Routes;
@@ -29,7 +29,6 @@ pub(super) fn register(r: Routes) -> Routes {
     r.add(
         &[Method::POST],
         "/otlp/v1/traces",
-        "Forward the webui's OTLP trace export to this server's collector.",
         post(forward).layer(DefaultBodyLimit::max(BODY_LIMIT)),
         Authn::Bearer,
         Human,

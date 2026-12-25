@@ -1,9 +1,12 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { notify } from '#lib/notify.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { routeToSpeaker } from '#lib/voice/devices.ts';
+	import { liveSession } from '#lib/voice/liveSession.svelte.ts';
+	import { sessionVoices } from '#lib/voice/sessionVoices.svelte.ts';
+	import { playsAloud } from '#lib/voice/playback.ts';
 	import { claimAnnounce, formatClock, voiceNoteUrl } from './voiceNote';
 
 	let {
@@ -25,13 +28,20 @@
 	let current = $state(0);
 	let duration = $state(0);
 
+	const source = {};
+	function heard(on: boolean) {
+		playing = on;
+		playsAloud(source, on);
+	}
+	onDestroy(() => playsAloud(source, false));
+
 	const progress = $derived(duration > 0 ? Math.min(1, current / duration) : 0);
 
 	function toggle() {
 		if (!audio) return;
 		if (audio.paused) {
 			routeToSpeaker(audio, settings.voice.speakerId);
-			audio.playbackRate = settings.voice.speed;
+			audio.playbackRate = sessionVoices.speed(sessionId);
 			void audio.play().catch(() => (playing = false));
 		} else audio.pause();
 	}
@@ -54,16 +64,25 @@
 		}
 	}
 
+	/** A call may learn a moment after the page that it is to say this note. */
+	const CALL_MS = 1000;
+
 	onMount(() => {
 		if (!claimAnnounce(noteId, ts)) return;
-		if (settings.voice.autoPlayVoiceNotes && audio && !document.hidden) {
+		if (liveSession.active) setTimeout(tell, CALL_MS);
+		else tell();
+	});
+
+	function tell() {
+		if (liveSession.voice.saysNote(noteId)) return;
+		if (settings.voice.autoPlayVoiceNotes && !liveSession.away && audio && !document.hidden) {
 			routeToSpeaker(audio, settings.voice.speakerId);
-			audio.playbackRate = settings.voice.speed;
+			audio.playbackRate = sessionVoices.speed(sessionId);
 			void audio.play().catch(announce);
 		} else {
 			announce();
 		}
-	});
+	}
 </script>
 
 <div class="voice-note" data-testid="voice-note">
@@ -73,9 +92,9 @@
 		preload="metadata"
 		bind:currentTime={current}
 		bind:duration
-		onplay={() => (playing = true)}
-		onpause={() => (playing = false)}
-		onended={() => (playing = false)}
+		onplay={() => heard(true)}
+		onpause={() => heard(false)}
+		onended={() => heard(false)}
 	></audio>
 	<div class="player">
 		<button

@@ -3,6 +3,7 @@ mod auth;
 mod clipboard;
 mod config;
 mod editor;
+mod features;
 #[cfg(test)]
 mod journeys;
 mod keys;
@@ -118,7 +119,7 @@ const QUIT_FLUSH: std::time::Duration = std::time::Duration::from_millis(1500);
 #[tokio::main]
 async fn main() -> Result<()> {
     use clap::Parser;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
     let cli = Cli::parse();
     let filter = cli.filter;
     match cli.command {
@@ -251,7 +252,7 @@ async fn run_tui(startup: Startup) -> Result<()> {
 
     let probe =
         Client::with_timeouts(&base_url, &token, Duration::from_secs(3), Duration::from_secs(3));
-    server_capabilities::require_workspace(&probe).await?;
+    let features = server_capabilities::require_workspace(&probe).await?;
     selfupdate::maybe_update(&base_url).await;
 
     install_panic_hook();
@@ -261,7 +262,7 @@ async fn run_tui(startup: Startup) -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let result = run(&mut terminal, base_url, token, startup).await;
+    let result = run(&mut terminal, base_url, token, features, startup).await;
 
     restore_terminal(terminal.backend_mut());
 
@@ -276,12 +277,14 @@ async fn run(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     base_url: String,
     token: String,
+    features: cctui_proto::features::FeatureSet,
     startup: Startup,
 ) -> Result<()> {
     let server = Arc::new(Client::new(&base_url, &token));
     let mut app = App::new();
     app.server_url = base_url.clone();
     apply_config(&mut app);
+    app.use_features(features);
     // The graphics query writes to and reads from the tty, so it runs before
     // the first frame is drawn over it.
     app.images.detect();
@@ -292,7 +295,7 @@ async fn run(
     init_sessions(&server, &mut app).await;
     let startup_effects = app::deeplink::apply(&mut app, startup);
     let (ws, mut event_rx) = server.connect_ws();
-    let (effects, mut action_rx) = Effects::start(Arc::clone(&server), Arc::new(ws));
+    let (effects, mut action_rx) = Effects::start(Arc::clone(&server), Arc::new(ws), features);
     effects.dispatch_all(startup_effects);
     effects.dispatch(app::action::Effect::FetchSessionStats);
     effects.dispatch(app::action::Effect::FetchIdentity);
@@ -440,7 +443,9 @@ fn incoming_actions(incoming: Incoming, ever_connected: &mut bool) -> Vec<Action
             if std::mem::replace(ever_connected, true) {
                 vec![healthy, Action::Reconnected]
             } else {
-                vec![healthy]
+                // What was opened before now missed the events since.
+                let missed = app::conversation::ConversationAction::Resync { session_id: None };
+                vec![healthy, Action::Conversation(missed)]
             }
         }
         Incoming::Disconnected(reason) => {

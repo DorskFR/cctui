@@ -2,7 +2,7 @@
 
 # ---- build the static SPA ----
 # Build context is the repo ROOT (see `make ui/image/build`).
-FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS deps-manifest
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS deps-manifest
 WORKDIR /src
 COPY webui/package.json webui/package-lock.json ./
 # Every release bumps the version; blanking it keeps the npm ci layer cached.
@@ -11,7 +11,7 @@ RUN node -e 'for (const f of ["package.json", "package-lock.json"]) { \
       j.version = "0.0.0"; if (j.packages?.[""]) j.packages[""].version = "0.0.0"; \
       require("fs").writeFileSync(f, JSON.stringify(j, null, 2) + "\n"); }'
 
-FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS build
+FROM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS build
 WORKDIR /app/webui
 COPY --from=deps-manifest /src/package.json /src/package-lock.json ./
 # --ignore-scripts: the `prepare` script compiles the paraglide i18n catalog,

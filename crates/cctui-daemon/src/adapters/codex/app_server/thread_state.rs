@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use cctui_proto::adapter::AdapterEvent;
@@ -77,14 +77,31 @@ impl ActiveTurn {
 pub struct ItemAccumulator {
     /// `agentMessage` / `plan` text (`item/agentMessage|plan/delta`).
     text: HashMap<String, String>,
-    /// `reasoning` content (`item/reasoning/textDelta`).
-    reasoning: HashMap<String, String>,
-    /// `reasoning` summary (`item/reasoning/summaryTextDelta`).
-    summary: HashMap<String, String>,
+    /// `reasoning` content (`item/reasoning/textDelta`), by part.
+    reasoning: HashMap<String, Parts>,
+    /// `reasoning` summary (`item/reasoning/summaryTextDelta`), by part.
+    summary: HashMap<String, Parts>,
     /// `commandExecution` aggregated output (`item/commandExecution/outputDelta`).
     output: HashMap<String, String>,
-    /// itemId → item type, seeded from `item/started`.
-    started: HashMap<String, String>,
+}
+
+/// The parts of a reasoning item by their index: each is a text of its own, and
+/// their deltas may interleave.
+type Parts = BTreeMap<i64, String>;
+
+fn push_part(map: &mut HashMap<String, Parts>, v: &Value, index: &str) {
+    if let (Some(id), Some(delta)) = (
+        v.pointer("/params/itemId").and_then(Value::as_str),
+        v.pointer("/params/delta").and_then(Value::as_str),
+    ) {
+        let part = v.pointer(index).and_then(Value::as_i64).unwrap_or_default();
+        map.entry(id.to_owned()).or_default().entry(part).or_default().push_str(delta);
+    }
+}
+
+fn filled(parts: Option<&Parts>) -> Option<Vec<&String>> {
+    let parts: Vec<&String> = parts?.values().filter(|p| !p.is_empty()).collect();
+    (!parts.is_empty()).then_some(parts)
 }
 
 fn push_delta(map: &mut HashMap<String, String>, v: &Value) {
@@ -97,34 +114,30 @@ fn push_delta(map: &mut HashMap<String, String>, v: &Value) {
 }
 
 /// A JSON `content`/`summary` field carries no renderable text: absent, an
-/// empty array, or an array of only empty strings.
+/// empty array, or an array of only empty texts.
 fn is_text_empty(field: Option<&Value>) -> bool {
     match field {
         None | Some(Value::Null) => true,
-        Some(Value::Array(a)) => {
-            a.iter().all(|e| e.as_str().is_none_or(str::is_empty) && e.get("text").is_none())
-        }
+        Some(Value::Array(a)) => a
+            .iter()
+            .all(|e| e.as_str().or_else(|| e.get("text")?.as_str()).is_none_or(str::is_empty)),
         Some(Value::String(s)) => s.is_empty(),
         _ => false,
     }
 }
 
 impl ItemAccumulator {
-    /// Feed one inbound notification: record `item/started` item types and
-    /// append `item/*/delta` text by item id. No-op for anything else.
+    /// Append one inbound `item/*/delta`'s text by item id. No-op for anything
+    /// else.
     pub fn note(&mut self, v: &Value) {
         match v.get("method").and_then(Value::as_str) {
-            Some("item/started") => {
-                if let (Some(id), Some(ty)) = (
-                    v.pointer("/params/item/id").and_then(Value::as_str),
-                    v.pointer("/params/item/type").and_then(Value::as_str),
-                ) {
-                    self.started.insert(id.to_owned(), ty.to_owned());
-                }
-            }
             Some("item/agentMessage/delta" | "item/plan/delta") => push_delta(&mut self.text, v),
-            Some("item/reasoning/textDelta") => push_delta(&mut self.reasoning, v),
-            Some("item/reasoning/summaryTextDelta") => push_delta(&mut self.summary, v),
+            Some("item/reasoning/textDelta") => {
+                push_part(&mut self.reasoning, v, "/params/contentIndex");
+            }
+            Some("item/reasoning/summaryTextDelta") => {
+                push_part(&mut self.summary, v, "/params/summaryIndex");
+            }
             Some("item/commandExecution/outputDelta" | "command/exec/outputDelta") => {
                 push_delta(&mut self.output, v);
             }
@@ -153,15 +166,15 @@ impl ItemAccumulator {
                 }
             }
             "reasoning" => {
-                if let Some(buf) = self.reasoning.get(&id).filter(|b| !b.is_empty())
+                if let Some(parts) = filled(self.reasoning.get(&id))
                     && is_text_empty(item.get("content"))
                 {
-                    item["content"] = json!([buf]);
+                    item["content"] = json!(parts);
                 }
-                if let Some(buf) = self.summary.get(&id).filter(|b| !b.is_empty())
+                if let Some(parts) = filled(self.summary.get(&id))
                     && is_text_empty(item.get("summary"))
                 {
-                    item["summary"] = json!([buf]);
+                    item["summary"] = json!(parts);
                 }
             }
             "commandExecution" => {
@@ -186,7 +199,6 @@ impl ItemAccumulator {
         self.reasoning.remove(id);
         self.summary.remove(id);
         self.output.remove(id);
-        self.started.remove(id);
     }
 }
 
@@ -256,6 +268,9 @@ pub(super) struct ThreadState {
     /// `-c model=` up front; while set, that request is part of the handshake.
     pub(super) validating_model: bool,
     pub(super) catalog_sent: bool,
+    /// Threads this one's subagents run in, at any depth. Codex sends their
+    /// events on the same stdio connection.
+    pub(super) subagents: HashSet<String>,
     /// The composer turn id of the last send and when it was sent.
     pub(super) pending_turn: Option<(uuid::Uuid, Instant)>,
 }
@@ -265,6 +280,15 @@ pub(super) struct ThreadState {
 const TURN_ID_WINDOW: Duration = Duration::from_mins(1);
 
 impl ThreadState {
+    /// Forget the parked questions codex no longer waits on: all of them once
+    /// their turn is over, else the one request it says is resolved. `true`
+    /// when one was open.
+    pub(super) fn drop_questions(&mut self, resolved: Option<&Value>) -> bool {
+        let before = self.pending_questions.len();
+        self.pending_questions.retain(|(rpc_id, _)| resolved.is_some_and(|id| id != rpc_id));
+        self.pending_questions.len() < before
+    }
+
     pub(super) fn note_turn(&mut self, turn_id: Option<uuid::Uuid>) {
         self.pending_turn = turn_id.map(|id| (id, Instant::now()));
     }
@@ -286,6 +310,8 @@ impl ThreadState {
     }
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::super::rpc::{Incoming, classify};
@@ -321,6 +347,19 @@ mod tests {
         assert_eq!(active.id(), Some("turn-1"));
         active.apply(&TurnLifecycle::Completed { turn_id: "turn-1".to_owned() });
         assert_eq!(active.id(), None);
+    }
+
+    #[test]
+    fn a_question_is_dropped_with_its_request_or_its_turn() {
+        let mut thread = ThreadState::default();
+        for id in [7, 8] {
+            thread.pending_questions.push_back((json!(id), vec!["q".to_owned()]));
+        }
+        assert!(!thread.drop_questions(Some(&json!(9))));
+        assert!(thread.drop_questions(Some(&json!(7))));
+        assert_eq!(thread.pending_questions.len(), 1);
+        assert!(thread.drop_questions(None));
+        assert!(!thread.drop_questions(None), "nothing is left to resolve");
     }
 
     #[test]

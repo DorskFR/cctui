@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { ContextMatch } from '@bindings/ContextMatch';
 	import { m } from '#lib/paraglide/messages.js';
+	import { fishPath } from '#lib/format.ts';
 	import { isBuiltin, targetsOf } from './coverage.logic';
 	import Pill from './Pill.svelte';
 
@@ -22,12 +23,14 @@
 	} = $props();
 
 	const narrowing = $derived([
-		...match.paths,
-		...match.labels.map(labelName),
-		...match.adapters,
-		...(match.dispatch ? [m.context_page_only_dispatch()] : []),
-		...(match.dispatchers ?? []),
-		...(match.profiles ?? [])
+		...match.paths.map((p) => ({ cond: p, text: fishPath(p) })),
+		...[
+			...match.labels.map(labelName),
+			...match.adapters,
+			...(match.dispatch ? [m.context_page_only_dispatch()] : []),
+			...(match.dispatchers ?? []),
+			...(match.profiles ?? [])
+		].map((cond) => ({ cond, text: cond }))
 	]);
 	const kind = (id: string) => (isBuiltin(id) ? 'builtin' : isGroup(id) ? 'group' : 'machine');
 </script>
@@ -36,8 +39,8 @@
 	{#each targetsOf(match) as id (id)}
 		<Pill kind={kind(id)} why={why === id} title={name(id)}>{name(id)}</Pill>
 	{/each}
-	{#each narrowing as cond, i (i)}
-		<Pill kind="when" title={m.context_page_only_when({ cond })}>{cond}</Pill>
+	{#each narrowing as { cond, text }, i (i)}
+		<Pill kind="when" title={m.context_page_only_when({ cond })}>{text}</Pill>
 	{/each}
 </span>
 

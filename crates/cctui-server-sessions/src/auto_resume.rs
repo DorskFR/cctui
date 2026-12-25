@@ -10,6 +10,7 @@
 //! Each nudge carries a timestamp so the `stream_events` dedup index does not
 //! swallow a repeated identical "continue".
 
+use cctui_server_kernel::notify_types::NewNotification;
 use std::time::Duration as StdDuration;
 
 use cctui_proto::adapter::is_gateway_auth_error;
@@ -227,6 +228,7 @@ pub struct StuckRow {
 ///
 /// The daemon rechecks its live turn and local transcript
 /// before touching the worker; a cached server error alone never authorizes it.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn should_recover_gateway_auth<S: SessionsContext>(state: &S, session_id: &str) -> bool {
     let row: Option<(uuid::Uuid, String)> = sqlx::query_as(concat!(
         "SELECT s.machine_uuid, e.payload->>'text' FROM sessions s \
@@ -258,6 +260,7 @@ pub async fn should_recover_gateway_auth<S: SessionsContext>(state: &S, session_
 /// draft sessions are never touched (except an end its live worker outlived),
 /// nor are sessions of users who did not opt in. Best-effort: every failure is
 /// logged and retried on the next tick.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep<S: SessionsContext>(state: &S) {
     let rows: Vec<StuckRow> = match sqlx::query_as(STUCK_SELECT)
         .bind(LOOKBACK_SECS.to_string())
@@ -337,19 +340,18 @@ async fn fire<S: SessionsContext>(
             return;
         }
     }
+    if matches!(crate::cold_gate::check(state.pool(), session_id).await, Ok(Some(_))) {
+        tracing::info!(%session_id, attempt, "auto-resume nudge skipped: the prompt cache is gone");
+        return;
+    }
     // Carry re-minted gateway env so a reply-driven cold-resume revives a
     // hibernated worker with a fresh token rather than empty env.
     let env = state.resume_env_for_session(session_id).await;
     let command_id = uuid::Uuid::new_v4();
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(session_id.clone()),
-        None,
-    );
-    let dispatch = crate::bus::dispatch(
+    let dispatch = crate::ws::send_tracked(
         state,
         session_id,
+        command_id,
         cctui_proto::adapter::AdapterCommand::Reply {
             local_id: session_id.clone(),
             text: if recover_auth {
@@ -471,28 +473,23 @@ async fn exhaust<S: SessionsContext>(state: &S, row: &StuckRow) {
 fn stuck_notice(
     row: &StuckRow,
     name: &str,
-) -> impl FnOnce(uuid::Uuid) -> cctui_server_kernel::notify_types::NewNotification + Send + 'static
-{
+) -> impl FnOnce(uuid::Uuid) -> NewNotification + Send + 'static {
     let session_id = row.session_id.clone();
     let anchor_seq = Some(row.event_id);
     let title = format!("Auto-resume gave up: {name}");
     let body = format!(
-        "Session {session_id} is still stuck on \"{}\" after {MAX_ATTEMPTS} automatic nudges. \
-         It needs a look.",
+        "Session {session_id} is still stuck on \"{}\". Automatic nudges ended after \
+         {MAX_ATTEMPTS} tries; a try sends nothing while the prompt cache is gone. It needs a look.",
         row.text.as_deref().unwrap_or("API Error").trim()
     );
-    move |owner| cctui_server_kernel::notify_types::NewNotification {
+    move |owner| NewNotification {
         severity: "high",
         tags: Some("warning".to_owned()),
         collapse_key: Some(format!("stuck:{session_id}")),
         session_id: Some(session_id),
         body: Some(body),
         anchor_seq,
-        ..cctui_server_kernel::notify_types::NewNotification::new(
-            owner,
-            cctui_server_kernel::notify_types::kind::SESSION_STUCK,
-            title,
-        )
+        ..NewNotification::new(owner, cctui_server_kernel::notify_types::kind::SESSION_STUCK, title)
     }
 }
 

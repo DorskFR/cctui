@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import Host from './VoiceControls.host.test.svelte';
 import { HOLD_MS, MIN_CLIP_MS } from '#lib/voice/tapHold.ts';
-import { WAVE_BARS, barHeight } from '#lib/voice/dictationSession.svelte.ts';
+import { GHOST_CLICK_MS, MIC_DEADLINE_MS, WAVE_BARS, barHeight } from '#lib/voice/dictationSession.svelte.ts';
 
 const { postForm, toast } = vi.hoisted(() => ({
 	postForm: vi.fn(async (_p: string, _f: FormData, _o?: { signal?: AbortSignal }) => ({
@@ -289,6 +289,69 @@ describe('VoiceControls recording waveform', () => {
 	});
 });
 
+describe('VoiceControls microphone start', () => {
+	let level = 0;
+	beforeEach(() => {
+		level = 0;
+		vi.stubGlobal(
+			'AudioContext',
+			function (this: Record<string, unknown>) {
+				this.state = 'running';
+				this.resume = async () => {};
+				this.close = async () => {};
+				this.createAnalyser = () => ({ fftSize: 0, getFloatTimeDomainData: (f: Float32Array) => f.fill(level) });
+				this.createMediaStreamSource = () => ({ connect: () => {} });
+			}
+		);
+	});
+	const status = () => recordingPanel()?.querySelector('.mic-state')?.textContent?.trim();
+
+	it('says the microphone is starting, with no waveform, until audio flows', async () => {
+		await press(80);
+		vi.advanceTimersByTime(500);
+		flushSync();
+		expect(recordingPanel()?.dataset.mic).toBe('starting');
+		expect(status()).toBe('Starting microphone…');
+		expect(recordingPanel()?.querySelector('.wave')).toBeNull();
+		expect(recordingPanel()?.querySelector('.timer')?.textContent).toBe('0:00');
+		level = 0.05;
+		vi.advanceTimersByTime(100);
+		flushSync();
+		expect(recordingPanel()?.dataset.mic).toBe('live');
+		expect(status()).toBeUndefined();
+		expect(recordingPanel()?.querySelector('.wave.metered')).not.toBeNull();
+		expect(recordingPanel()?.querySelector('.timer')?.textContent).toBe('0:00');
+	});
+
+	it('says the microphone is not responding when no audio comes before the deadline', async () => {
+		await press(80);
+		vi.advanceTimersByTime(MIC_DEADLINE_MS + 100);
+		flushSync();
+		expect(recordingPanel()?.dataset.mic).toBe('silent');
+		expect(status()).toBe('Microphone not responding');
+		expect(recordingPanel()?.querySelector('.wave')).toBeNull();
+		level = 0.05;
+		vi.advanceTimersByTime(100);
+		flushSync();
+		expect(recordingPanel()?.dataset.mic).toBe('live');
+		expect(recordingPanel()?.querySelector('.wave.metered')).not.toBeNull();
+	});
+
+	it('starts over on the next recording', async () => {
+		level = 0.05;
+		await press(80);
+		vi.advanceTimersByTime(100);
+		flushSync();
+		expect(recordingPanel()?.dataset.mic).toBe('live');
+		vi.advanceTimersByTime(GHOST_CLICK_MS);
+		fire(document.querySelector('button[aria-label="Discard recording"]')!, 'click');
+		await settle();
+		level = 0;
+		await press(80);
+		expect(recordingPanel()?.dataset.mic).toBe('starting');
+	});
+});
+
 describe('VoiceControls clicks are not holds', () => {
 	it('a 600 ms click keeps recording', async () => {
 		await press(600);
@@ -320,81 +383,5 @@ describe('VoiceControls clicks are not holds', () => {
 		await press(80);
 		expect(postForm).toHaveBeenCalledTimes(1);
 		expect(toast.info).toHaveBeenCalledTimes(1);
-	});
-});
-
-describe('VoiceControls one button: tap to record, tap again for live voice', () => {
-	const onlive = vi.fn();
-	const voiceButton = () => document.querySelector<HTMLButtonElement>('[data-journey="voice-controls"] button')!;
-	const tapVoice = async (ms = 80) => {
-		fire(voiceButton(), 'pointerdown');
-		await settle();
-		vi.advanceTimersByTime(ms);
-		fire(document.body, 'pointerup');
-		await settle();
-	};
-
-	beforeEach(() => {
-		onlive.mockClear();
-		if (comp) unmount(comp);
-		document.body.innerHTML = '';
-		comp = mount(Host, { target: document.body, props: { ondictated, onlive } });
-		flushSync();
-	});
-
-	it('the first tap records into the composer; the same button then offers voice mode', async () => {
-		expect(voiceButton().getAttribute('aria-label')).toMatch(/^Dictate .*tap again for voice mode/);
-		expect(voiceButton().dataset.mode).toBe('dictate');
-		await tapVoice();
-		expect(recordingPanel()?.dataset.phase).toBe('recording');
-		expect(voiceButton().getAttribute('aria-label')).toBe('Switch to voice mode');
-		expect(voiceButton().dataset.mode).toBe('live');
-		expect(onlive).not.toHaveBeenCalled();
-		expect(confirm().classList.contains('btn-pill')).toBe(false);
-	});
-
-	it('tapping the same spot again drops the clip and switches to live voice', async () => {
-		await tapVoice();
-		vi.advanceTimersByTime(3000);
-		const spot = voiceButton();
-		await tapVoice();
-		expect(voiceButton()).toBe(spot);
-		expect(onlive).toHaveBeenCalledTimes(1);
-		expect(recordingPanel()).toBeNull();
-		expect(postForm).not.toHaveBeenCalled();
-		expect(ondictated).not.toHaveBeenCalled();
-		expect(voiceButton().dataset.mode).toBe('dictate');
-	});
-
-	it('the recording bar keeps cancel and confirm', async () => {
-		await tapVoice();
-		vi.advanceTimersByTime(3000);
-		fire(confirm(), 'click');
-		await settle();
-		expect(ondictated).toHaveBeenCalledWith('hello there', false);
-		expect(onlive).not.toHaveBeenCalled();
-		await tapVoice();
-		fire(document.querySelector('button[aria-label="Discard recording"]')!, 'click');
-		await settle();
-		expect(recordingPanel()).toBeNull();
-		expect(onlive).not.toHaveBeenCalled();
-	});
-
-	it('a hold still talks and sends on release, without going live', async () => {
-		await tapVoice(HOLD_MS + 2000);
-		expect(ondictated).toHaveBeenCalledWith('hello there', false);
-		expect(onlive).not.toHaveBeenCalled();
-	});
-
-	it('the keyboard follows the same flow', async () => {
-		const key = (k: string) =>
-			voiceButton().dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
-		key(' ');
-		await settle();
-		expect(recordingPanel()).not.toBeNull();
-		key('Enter');
-		await settle();
-		expect(onlive).toHaveBeenCalledTimes(1);
-		expect(recordingPanel()).toBeNull();
 	});
 });

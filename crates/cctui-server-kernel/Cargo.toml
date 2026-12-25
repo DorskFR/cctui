@@ -16,18 +16,19 @@ test-support = ["dep:tower", "dep:tracing-subscriber"]
 cctui-proto = { workspace = true, features = ["sqlx"] }
 cctui-telemetry.workspace = true
 cctui-crypto.workspace = true
-cctui-secrets = { workspace = true, features = ["bao", "k8s"] }
+cctui-secrets.workspace = true
 anyhow.workspace = true
 toml.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
 dashmap = "6"
+kagi.workspace = true
 futures-util.workspace = true
 http = "1"
 reqwest.workspace = true
 ring = "0.17"
-rustls.workspace = true
+cctui-tls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true

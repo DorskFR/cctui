@@ -1,6 +1,7 @@
 <script lang="ts">
-	import { Field, Input, SegmentedControl, Select, Switch, Text, Toggle } from '@dorsk/tsumikit';
+	import { Field, Input, SegmentedControl, Select, Stack, Switch, Text, Toggle } from '@dorsk/tsumikit';
 	import type { SelectOption } from '@dorsk/tsumikit';
+	import type { OnStale } from '@bindings/OnStale';
 	import type { Overlap } from '@bindings/Overlap';
 	import { getLocale } from '#lib/paraglide/runtime.js';
 	import { m } from '#lib/paraglide/messages.js';
@@ -16,11 +17,14 @@
 	let {
 		form = $bindable(),
 		problems,
-		showErrors = false
+		showErrors = false,
+		showHistory = false
 	}: {
 		form: PresetForm;
 		problems: PresetFormProblems;
 		showErrors?: boolean;
+		/** Offer whether a later run knows the earlier ones. */
+		showHistory?: boolean;
 	} = $props();
 
 	const uid = $props.id();
@@ -52,6 +56,11 @@
 		{ value: 'allow', label: m.schedules_overlap_allow() }
 	]);
 
+	const histories = $derived<SelectOption[]>([
+		{ value: 'followup', label: m.schedules_history_followup() },
+		{ value: 'new', label: m.schedules_history_new() }
+	]);
+
 	function pickKind(kind: string) {
 		if (kind === 'custom' && form.repeat.kind !== 'custom') form.repeat.custom = cron;
 		form.repeat.kind = kind as RepeatKind;
@@ -64,7 +73,7 @@
 	}
 </script>
 
-<div class="schedule" data-testid="schedule-fields">
+<Stack data-testid="schedule-fields">
 	<Field label={m.schedules_repeat_label()}>
 		<SegmentedControl
 			options={kinds}
@@ -135,6 +144,16 @@
 		/>
 	</Field>
 
+	{#if showHistory}
+		<Field label={m.schedules_history_label()} for="{uid}-history" hint={m.schedules_history_hint()}>
+			<Select
+				id="{uid}-history"
+				options={histories}
+				bind:value={() => form.on_stale ?? 'followup', (v: string) => (form.on_stale = v as OnStale)}
+			/>
+		</Field>
+	{/if}
+
 	<Switch
 		id="{uid}-enabled"
 		bind:checked={form.enabled}
@@ -142,14 +161,9 @@
 		labelVisible
 		size="sm"
 	/>
-</div>
+</Stack>
 
 <style>
-	.schedule {
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-3);
-	}
 	.days {
 		display: flex;
 		flex-wrap: wrap;

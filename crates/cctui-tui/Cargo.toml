@@ -11,7 +11,7 @@ name = "cctui"
 path = "src/main.rs"
 
 [dependencies]
-rustls.workspace = true
+cctui-tls.workspace = true
 cctui-client.workspace = true
 cctui-clientcore.workspace = true
 cctui-proto.workspace = true
@@ -45,7 +45,7 @@ semver.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-ratatui-image = { version = "11", default-features = false, features = ["crossterm"] }
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 vt100 = "0.18.1"
 base64.workspace = true
 tempfile.workspace = true

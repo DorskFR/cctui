@@ -13,7 +13,8 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock('#lib/queries/index.ts', () => ({ endpoints: api }));
 vi.mock('#lib/toast.svelte.ts', () => ({ toasts: { ok: vi.fn(), error: vi.fn() } }));
-vi.mock('#lib/harnesses.svelte.ts', () => ({ harnessTable: () => [] }));
+const table = vi.hoisted(() => ({ rows: [] as { id: string; label: string }[] }));
+vi.mock('#lib/harnesses.svelte.ts', () => ({ harnessTable: () => table.rows }));
 
 import { ApiError } from '#lib/api.ts';
 import { toasts } from '#lib/toast.svelte.ts';
@@ -68,6 +69,20 @@ describe('HarnessUpdateGroup codex sandbox badge', () => {
 		await settle();
 		expect(document.querySelectorAll('li.machine')).toHaveLength(1);
 		expect(docsLinks()).toHaveLength(0);
+	});
+});
+
+describe('HarnessUpdateGroup switches', () => {
+	it('has one for each harness that can be updated, and no other', async () => {
+		table.rows = ['claude-code', 'codex', 'opencode', 'gemini'].map((id) => ({ id, label: `the ${id}` }));
+		api.harnessAutoupdate.mockResolvedValue(info([]));
+		comp = mount(HarnessUpdateGroup, { target: document.body });
+		await settle();
+		const names = [...document.querySelectorAll('[role="switch"]')].map((s) => s.getAttribute('aria-label') ?? s.textContent);
+		table.rows = [];
+		expect(names).toHaveLength(3);
+		expect(names.join()).toContain('the codex');
+		expect(names.join()).not.toMatch(/opencode|gemini/);
 	});
 });
 

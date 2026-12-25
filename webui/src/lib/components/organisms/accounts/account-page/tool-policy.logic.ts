@@ -72,6 +72,19 @@ export const blankHook = (): HookDraft => ({
 	timeout: ''
 });
 
+/** Holds the agent on Stop until the checks pass, three tries at most. The
+ *  command and the tries stay editable in the row; a repository without the
+ *  script is left alone. */
+export const checksHook = (): HookDraft => ({
+	event: 'Stop',
+	tool: ANY_TOOL,
+	command: "cctui-daemon hook-shim run-checks --tries 3 --run 'scripts/check.sh'",
+	timeout: '600'
+});
+
+export const hasChecksHook = (hooks: HookDraft[]): boolean =>
+	hooks.some((h) => h.event === 'Stop' && h.command.includes('hook-shim run-checks'));
+
 /** The tool-policy query is typed as the gateway policy; the route also returns hooks. */
 export const hooksOf = (p: ToolPolicy | undefined): HookRule[] =>
 	(p as AccountToolPolicy | undefined)?.hooks ?? [];

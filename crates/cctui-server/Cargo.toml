@@ -25,7 +25,7 @@ cctui-server-voice.workspace = true
 cctui-proto = { workspace = true, features = ["sqlx"] }
 cctui-crypto.workspace = true
 cctui-query.workspace = true
-cctui-secrets = { workspace = true, features = ["bao", "k8s"] }
+cctui-secrets.workspace = true
 cctui-telemetry = { workspace = true, features = ["http"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -48,11 +48,11 @@ tokio-util.workspace = true
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate"] }
 http = "1"
 dashmap = "6"
+kagi.workspace = true
 regex.workspace = true
 async-trait.workspace = true
 reqwest.workspace = true
 lettre.workspace = true
-rustls.workspace = true
 ring = "0.17"
 aws-lc-rs = "1.18.1"
 toml.workspace = true
@@ -60,6 +60,7 @@ log = "0.4.33"
 tokio-tungstenite.workspace = true
 
 [dev-dependencies]
+cctui-tls.workspace = true
 cctui-server-accounts = { workspace = true, features = ["test-support"] }
 cctui-server-dispatch = { workspace = true, features = ["test-support"] }
 cctui-server-extras = { workspace = true, features = ["test-support"] }

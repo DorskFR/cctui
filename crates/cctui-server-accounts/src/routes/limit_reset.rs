@@ -8,7 +8,6 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::{Extension, Json};
 use uuid::Uuid;
 
@@ -157,6 +156,37 @@ fn juniper_tide_entry(jt: &serde_json::Value) -> LimitResetEntry {
         usable,
         unusable_reason: (!usable)
             .then(|| str_at(jt, "ineligible_reason").unwrap_or_else(|| "not_available".to_owned())),
+    }
+}
+
+/// Take the `claimed` one-time resets out of a usage payload read before their
+/// claim. A grant with more than one claim left stays: only upstream knows its count.
+pub fn without_claimed(usage: &mut serde_json::Value, claimed: &[String]) {
+    let is_claimed = |v: &serde_json::Value| {
+        v.get("id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| claimed.iter().any(|c| c == id))
+    };
+    if let Some(grants) =
+        usage.pointer_mut("/cedar_ember/grants").and_then(serde_json::Value::as_array_mut)
+    {
+        grants.retain(|g| {
+            let left = g.get("resets_left").and_then(serde_json::Value::as_i64);
+            !is_claimed(g) || left.is_some_and(|n| n > 1)
+        });
+    }
+    let Some(credits) = usage.get_mut("reset_credits") else { return };
+    let Some(list) = credits.get_mut("credits").and_then(serde_json::Value::as_array_mut) else {
+        return;
+    };
+    let mut dropped = 0;
+    list.retain(|c| {
+        let gone = is_claimed(c) && c.get("status").and_then(|s| s.as_str()) == Some("available");
+        dropped += i64::from(gone);
+        !gone
+    });
+    if let Some(n) = credits.get("available_count").and_then(serde_json::Value::as_i64) {
+        credits["available_count"] = (n - dropped).max(0).into();
     }
 }
 
@@ -455,7 +485,7 @@ pub struct LimitResetRequest {
 ///
 /// `{id}` is the provider-row id. Ownership as for usage:
 /// a user may only act on their own providers; admin on any.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "limit_reset", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 pub async fn limit_reset<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -471,9 +501,7 @@ pub async fn limit_reset<S: AccountsHost>(
     .bind(ctx.owner_filter())
     .fetch_optional(state.kernel_pool())
     .await?;
-    let Some(provider) = provider else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such account"));
-    };
+    let provider = provider.ok_or_else(|| AppError::not_found("no such account"))?;
     let out = redeem(&state, id, &provider, req.credit_id, Some(ctx.user_id)).await?;
     Ok(Json(out))
 }
@@ -484,7 +512,11 @@ pub async fn limit_reset<S: AccountsHost>(
 /// `requested_by` is `None` for a claim the server made on its own policy.
 /// Shared by the button and the auto-redeem sweep so both spend a credit the
 /// same way.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "redeem", account_id = %id, provider = %provider, requested_by = ?requested_by))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(account_id = %id, provider = %provider, requested_by = ?requested_by)
+)]
 pub async fn redeem(
     state: &impl AccountsHost,
     id: Uuid,
@@ -493,7 +525,7 @@ pub async fn redeem(
     requested_by: Option<Uuid>,
 ) -> Result<LimitResetResponse, AppError> {
     let Some(acct) = gateway::reload_account(state, id).await else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such account"));
+        return Err(AppError::not_found("no such account"));
     };
     let access_token = gateway::current_access_token(state, &acct)
         .await
@@ -503,7 +535,7 @@ pub async fn redeem(
         "openai" => claim_codex(state, &acct, &access_token, credit_id, requested_by).await?,
         "anthropic" => claim_claude(state, &acct, &access_token, credit_id, requested_by).await?,
         _ => {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "this provider has no limit reset"));
+            return Err(AppError::bad_request("this provider has no limit reset"));
         }
     };
     record(state, id, &out, requested_by, pending).await;
@@ -524,7 +556,7 @@ pub async fn redeem(
 ///
 /// A retry under the same key reopens that key's unsettled row rather than
 /// adding a second one.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "open_claim", account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %id))]
 async fn open_claim(
     state: &impl AccountsHost,
     id: Uuid,
@@ -562,7 +594,7 @@ async fn open_claim(
 
 /// Settle the claim's audit row: complete the `pending` row when the claim
 /// reached upstream, else write the local answer.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record", account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %id))]
 async fn record(
     state: &impl AccountsHost,
     id: Uuid,
@@ -608,7 +640,7 @@ fn blank(outcome: &str, idempotency_key: String) -> LimitResetResponse {
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "claim_codex", account_id = %acct.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
 async fn claim_codex(
     state: &impl AccountsHost,
     acct: &Account,
@@ -684,7 +716,7 @@ async fn claim_codex(
     Ok((out, pending))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "organization_uuid", account_id = %acct.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
 async fn organization_uuid(
     state: &impl AccountsHost,
     acct: &Account,
@@ -720,7 +752,7 @@ async fn organization_uuid(
 
 /// Re-read the reset programs right before a claim, so the grant the body names
 /// is the one upstream would spend now, and refresh the cached usage with it.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fresh_reset_status", account_id = %acct.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
 async fn fresh_reset_status(
     state: &impl AccountsHost,
     acct: &Account,
@@ -792,7 +824,7 @@ pub fn claude_claim_target(status: &serde_json::Value, requested: Option<&str>) 
     if offered { ClaudeTarget::Grant(requested.to_owned()) } else { ClaudeTarget::Unavailable }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "claim_claude", account_id = %acct.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
 async fn claim_claude(
     state: &impl AccountsHost,
     acct: &Account,
@@ -892,6 +924,28 @@ async fn claim_claude(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_claimed_reset_leaves_the_payload_and_the_others_stay() {
+        let grant = |id: &str, left: i64| serde_json::json!({ "id": id, "resets_left": left, "usable_now": true });
+        let credit = |id: &str| serde_json::json!({ "id": id, "status": "available" });
+        let mut usage = serde_json::json!({
+            "cedar_ember": {
+                "eligible": true,
+                "next_grant_id": "spent",
+                "grants": [grant("spent", 1), grant("open", 1), grant("many", 2)],
+            },
+            "reset_credits": { "available_count": 2, "credits": [credit("spent"), credit("open")] },
+        });
+        without_claimed(&mut usage, &["spent".to_owned(), "many".to_owned()]);
+        let ids = |provider: &str| {
+            limit_resets(provider, &usage).into_iter().map(|e| e.id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids("anthropic"), ["open", "many"]);
+        assert_eq!(ids("openai"), ["open"]);
+        assert_eq!(usage["reset_credits"]["available_count"], 1);
+        assert!(!limit_reset_status("anthropic", &usage).unwrap().available);
+    }
 
     #[test]
     fn juniper_tide_block_is_surfaced() {

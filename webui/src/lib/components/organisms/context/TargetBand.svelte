@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Button, ConfirmModal, Input, Text } from '@dorsk/tsumikit';
+	import Chip from './Chip.svelte';
 	import Pill from './Pill.svelte';
 	import type { ContextItem } from '@bindings/ContextItem';
 	import { m } from '#lib/paraglide/messages.js';
@@ -87,21 +88,24 @@
 	<span class="sp"></span>
 	{#if kind === 'machine'}
 		{#if inGroups.length}
-			<Text size="xs" tone="faint">{m.context_page_band_in()}</Text>
-			{#each inGroups as g (g)}<Pill kind="group" title={g}>{g}</Pill>{/each}
+			<span class="chips" data-band-in>
+				<span class="lead">
+					<Text size="xs" tone="faint">{m.context_page_band_in()}</Text>
+					<Pill kind="group" title={inGroups[0]}>{inGroups[0]}</Pill>
+				</span>
+				{#each inGroups.slice(1) as g (g)}<Pill kind="group" title={g}>{g}</Pill>{/each}
+			</span>
 		{/if}
 	{:else if kind === 'usergroup'}
-		<Text size="xs" tone="faint">{m.context_page_band_members()}</Text>
 		<span class="chips">
+			<Text size="xs" tone="faint">{m.context_page_band_members()}</Text>
 			{#each candidates as mc (mc.id)}
-				<Button
-					size="sm"
-					chip
+				<Chip
+					label={mc.name}
 					pressed={members.includes(mc.id)}
 					disabled={busy}
-					title={mc.name}
-					onclick={() => run(() => onmembers(toggleIn(members, mc.id)))}><span class="chipnm">{mc.name}</span></Button
-				>
+					onclick={() => run(() => onmembers(toggleIn(members, mc.id)))}
+				/>
 			{/each}
 		</span>
 		{#if !renaming}
@@ -159,16 +163,17 @@
 	.sp {
 		flex: 1;
 	}
-	.chipnm {
-		display: block;
-		max-width: 12rem;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+	.lead {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--sp-1);
+		min-width: 0;
+		max-width: 100%;
 	}
 	.chips {
 		display: flex;
 		flex-wrap: wrap;
+		align-items: center;
 		gap: var(--sp-1);
 		min-width: 0;
 	}

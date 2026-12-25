@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 mod rollout;
 
+use crate::adapters::{StatusFields, session_ended};
 use rollout::{
     collect_rollout_files, derive_local_id, read_new_lines, reconcile_tail, rollout_link,
 };
@@ -271,6 +272,8 @@ impl LogTail {
         for (path, stat) in files {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
             if owned.iter().any(|id| stem.ends_with(id.as_str())) {
+                // Followed elsewhere from now on, which is no end.
+                self.sessions.remove(&path);
                 continue;
             }
             alive.insert(path.clone());
@@ -281,14 +284,7 @@ impl LogTail {
             self.sessions.keys().filter(|p| !alive.contains(*p)).cloned().collect();
         for path in ended {
             if let Some(s) = self.sessions.remove(&path) {
-                crate::adapters::emit(
-                    &self.events,
-                    AdapterEvent::SessionEnded {
-                        local_id: s.local_id,
-                        reason: EndReason::Completed,
-                    },
-                )
-                .await;
+                session_ended(&self.events, s.local_id, EndReason::Completed).await;
             }
         }
         let now = Instant::now();
@@ -303,8 +299,9 @@ impl LogTail {
         for path in idle {
             let Some(s) = self.sessions.get_mut(&path) else { continue };
             s.hibernated = true;
-            let local_id = s.local_id.clone();
-            let _ = self.events.send(hibernated_status(local_id)).await;
+            let status =
+                StatusFields { tempo: Some("hibernated".to_owned()), ..StatusFields::default() };
+            let _ = self.events.send(status.event(&s.local_id)).await;
         }
         if !alive.is_empty() {
             let keep: HashSet<String> =
@@ -509,22 +506,6 @@ impl LogTail {
                 return;
             }
         }
-    }
-}
-
-fn hibernated_status(local_id: String) -> AdapterEvent {
-    AdapterEvent::Status {
-        local_id,
-        tempo: Some("hibernated".to_owned()),
-        state: None,
-        detail: None,
-        activity: None,
-        name: None,
-        intent: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        children: Vec::new(),
     }
 }
 
@@ -795,6 +776,33 @@ mod tests {
         std::fs::write(&path, "{\"role\":\"assistant\",\"text\":\"x\"}\n").unwrap();
         tail.scan_once().await;
         assert!(rx.try_recv().is_err(), "owned rollout file must not be tailed");
+    }
+    #[tokio::test]
+    async fn a_session_taken_over_by_the_app_server_does_not_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().to_path_buf();
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut tail = LogTail::new(
+            LogTailConfig {
+                sessions_root: sessions.clone(),
+                poll_interval: Duration::from_millis(10),
+                quiesce: Duration::from_hours(1),
+                offsets_path: None,
+            },
+            tx,
+            CancellationToken::new(),
+        );
+        let served = super::super::thread_read::ServedIds::default();
+        tail.set_served(served.clone());
+        let id = "served-019ea66a";
+        let path = sessions.join(format!("rollout-{id}.jsonl"));
+        std::fs::write(&path, "{\"role\":\"assistant\",\"text\":\"x\"}\n").unwrap();
+        tail.scan_once().await;
+        assert!(matches!(rx.try_recv(), Ok(AdapterEvent::SessionStarted { .. })));
+        while rx.try_recv().is_ok() {}
+        served.lock().await.insert(id.to_owned());
+        tail.scan_once().await;
+        assert!(rx.try_recv().is_err(), "it still runs");
     }
     #[tokio::test]
     async fn subagent_rollout_nests_under_dispatched_parent() {

@@ -1,12 +1,24 @@
 import type { SpawnRequest } from '@bindings/SpawnRequest';
+import type { SpawnResponse } from '@bindings/SpawnResponse';
+import { harnessModelsFallback } from '#lib/domainTables.ts';
+import { m } from '#lib/paraglide/messages.js';
 import type { MacroSpec } from '#lib/settings.svelte.ts';
 
-export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
-export const CODEX_EFFORTS = ['minimal', 'low', 'medium', 'high'] as const;
+/** The server's `MAX_MACRO_PROMPT_CHARS`: it cuts off what is longer. */
+export const MACRO_PROMPT_MAX = 20_000;
 
-/** Efforts a harness accepts (the spawn form's lists, minus the "default" blank). */
-export const effortsFor = (adapter: string): readonly string[] =>
-	adapter === 'codex' ? CODEX_EFFORTS : CLAUDE_EFFORTS;
+export const macroPromptTooLong = (prompt: string): boolean =>
+	[...prompt.trim()].length > MACRO_PROMPT_MAX;
+
+/** The efforts a harness offers, plus a stored one it no longer lists. */
+export function effortsFor(adapter: string, stored: string | null = null): string[] {
+	const efforts = harnessModelsFallback(adapter).efforts.filter(Boolean);
+	return stored && !efforts.includes(stored) ? [stored, ...efforts] : efforts;
+}
+
+/** What a run tells the user: an offline machine starts it later. */
+export const macroRunNotice = (mac: MacroSpec, res: Pick<SpawnResponse, 'status'>): string =>
+	res.status === 'queued' ? m.spawn_toast_queued() : m.macros_toast_started({ title: mac.title });
 
 export const newMacro = (id: string): MacroSpec => ({
 	id,

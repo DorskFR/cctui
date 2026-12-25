@@ -236,6 +236,18 @@ tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 
 [[route]]
+id = "get_admin_instance_room_limit"
+# GET /admin/instance/room-limit — Read or set how many sessions a room may hold (admin).
+tui = "waived"
+reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
+
+[[route]]
+id = "put_admin_instance_room_limit"
+# PUT /admin/instance/room-limit — Read or set how many sessions a room may hold (admin).
+tui = "waived"
+reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
+
+[[route]]
 id = "get_admin_instance_upload_caps"
 # GET /admin/instance/upload-caps — Read or set the per-upload file count and size caps (admin).
 tui = "waived"
@@ -740,6 +752,18 @@ tui = "handled"
 module = "app/effects.rs"
 
 [[route]]
+id = "get_settings_history"
+# GET /settings/history — Your earlier settings, newest first.
+tui = "waived"
+reason = "the way back after a mishap is on the webui's settings page"
+
+[[route]]
+id = "post_settings_history_by_id_restore"
+# POST /settings/history/{id}/restore — Put an earlier version of your settings back.
+tui = "waived"
+reason = "the way back after a mishap is on the webui's settings page"
+
+[[route]]
 id = "post_settings_rescrub"
 # POST /settings/rescrub — Start a privacy scan over your stored events; returns its job.
 tui = "waived"
@@ -774,6 +798,12 @@ id = "get_machines_resources"
 # GET /machines/resources — The caller's daemon machines with their last host CPU/memory/disk snapshot.
 tui = "handled"
 module = "app/effects.rs"
+
+[[route]]
+id = "delete_machines_by_machine"
+# DELETE /machines/{machine_id} — Revoke one of your own machines: its key stops working.
+tui = "waived"
+reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 
 [[route]]
 id = "get_machines_by_machine_status"
@@ -1447,8 +1477,26 @@ tui = "waived"
 reason = "the auto follow-up override is set from the webui session menu"
 
 [[route]]
+id = "put_sessions_by_id_voice"
+# PUT /sessions/{id}/voice — Set or clear the voice and speed a session speaks with.
+tui = "waived"
+reason = "the TUI plays no speech"
+
+[[route]]
 id = "post_sessions_by_id_fork"
 # POST /sessions/{id}/fork — Fork a session into a new one.
+tui = "handled"
+module = "app/effects.rs"
+
+[[route]]
+id = "put_sessions_by_id_agent_answers"
+# PUT /sessions/{id}/agent-answers — Let a session answer its children's permission prompts, or stop that.
+tui = "waived"
+reason = "the grant is given from the webui session menu"
+
+[[route]]
+id = "post_sessions_by_id_detach"
+# POST /sessions/{id}/detach — Detach a child session from its parent.
 tui = "handled"
 module = "app/effects.rs"
 
@@ -1457,6 +1505,12 @@ id = "post_sessions_by_id_auto_approve"
 # POST /sessions/{id}/auto-approve — Toggle auto-approval of tool-use for a session.
 tui = "handled"
 module = "app/effects.rs"
+
+[[route]]
+id = "put_sessions_by_id_auto_archive"
+# PUT /sessions/{id}/auto-archive — Archive a session once its current turn ends, or cancel that.
+tui = "waived"
+reason = "archive-when-done is a composer send option in the webui; the TUI archives by hand"
 
 [[route]]
 id = "post_sessions_by_id_archive"
@@ -1493,6 +1547,18 @@ id = "get_sessions_by_id_hook_policy"
 # GET /sessions/{id}/hook-policy — Read the hook rules the session was launched with.
 tui = "waived"
 reason = "the launched hook rules are a read-only chip in the webui session details popover"
+
+[[route]]
+id = "get_sessions_by_id_settings"
+# GET /sessions/{id}/settings — Read or change the settings one session has differently.
+tui = "waived"
+reason = "a session's own settings are one page in the webui's conversation menu"
+
+[[route]]
+id = "put_sessions_by_id_settings"
+# PUT /sessions/{id}/settings — Read or change the settings one session has differently.
+tui = "waived"
+reason = "a session's own settings are one page in the webui's conversation menu"
 
 [[route]]
 id = "get_sessions_by_id_tool_guard"
@@ -1631,6 +1697,12 @@ id = "get_permissions_pending"
 # GET /permissions/pending — List pending tool-use permission requests.
 tui = "handled"
 module = "app/effects.rs"
+
+[[route]]
+id = "get_waiting"
+# GET /waiting — Everything that waits for an answer from you, across sessions.
+tui = "waived"
+reason = "the TUI's session list already sorts blocked sessions first; no TUI ticket for a list yet"
 
 [[route]]
 id = "get_skills_index"
@@ -1941,6 +2013,12 @@ reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in
 [[route]]
 id = "post_users_by_id_keys"
 # POST /users/{id}/keys — List or mint a user's API keys (self or admin).
+tui = "waived"
+reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
+
+[[route]]
+id = "post_users_by_id_keys_revoke"
+# POST /users/{id}/keys/revoke — Revoke several of a user's API keys at once, with one outcome per key (self or admin).
 tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 

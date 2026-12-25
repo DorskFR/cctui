@@ -30,8 +30,6 @@ export type { UsageHistory } from "@bindings/UsageHistory";
 export type { UsageHistorySample } from "@bindings/UsageHistorySample";
 export type { UsageNotices } from "@bindings/UsageNotices";
 export type { UsagePace } from "@bindings/UsagePace";
-export type { UsageWindowClose } from "@bindings/UsageWindowClose";
-export type { UsageWindowCloses } from "@bindings/UsageWindowCloses";
 export type { WastedSummary } from "@bindings/WastedSummary";
 export type { AccountShareInfo as ShareInfo } from "@bindings/AccountShareInfo";
 

@@ -350,6 +350,8 @@ impl StuckTurnWatchdog {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use std::io::Write as _;
 
@@ -423,33 +425,8 @@ mod tests {
         assert!(!ledger.has_outstanding(), "a new transcript path starts a fresh ledger");
     }
 
-    const MONITOR_START: &str = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"tm","type":"tool_result","content":"Monitor started (task b3bzv1ch3, expires in 30m unless the source ends first; you get one notice at expiry). You will be notified on each event."}]},"toolUseResult":{"taskId":"b3bzv1ch3","timeoutMs":1800000,"persistent":false}}"#;
     const ASYNC_AGENT: &str = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"ta","type":"tool_result","content":[{"type":"text","text":"Async agent launched successfully.\nagentId: a516e4c3eb9cc21fd (internal ID)\nThe agent is working in the background. You will be notified automatically when it completes."}]}]}}"#;
     const FOREGROUND_AGENT: &str = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"tf","type":"tool_result","content":[{"type":"text","text":"The tests run in the background job.\nagentId: a0000fore (use SendMessage to continue this agent)"}]}]}}"#;
-
-    fn monitor_event(id: &str) -> String {
-        format!(
-            r#"{{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>{id}</task-id>\n<summary>Monitor event: \"CI\"</summary>\n<event>pending</event>\n</task-notification>"}}"#
-        )
-    }
-
-    #[test]
-    fn ledger_keeps_a_monitor_through_its_events_until_the_stream_ends() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("s.jsonl");
-        let mut ledger = BgTaskLedger::default();
-        append(&path, &[MONITOR_START, ASSISTANT]);
-        ledger.scan(&path);
-        assert_eq!(ledger.outstanding.keys().collect::<Vec<_>>(), ["b3bzv1ch3"]);
-
-        append(&path, &[&monitor_event("b3bzv1ch3"), &monitor_event("b3bzv1ch3")]);
-        ledger.scan(&path);
-        assert!(ledger.has_outstanding(), "an event notice is not the end of the watch");
-
-        append(&path, &[&notification("b3bzv1ch3")]);
-        ledger.scan(&path);
-        assert!(!ledger.has_outstanding());
-    }
 
     #[test]
     fn ledger_tracks_a_background_agent_but_not_a_foreground_one() {
@@ -465,79 +442,6 @@ mod tests {
     }
 
     #[test]
-    fn terminal_ids_skip_status_less_notices() {
-        let line = "<task-notification><task-id>m1</task-id><event>x</event></task-notification>\
-                    <task-notification><task-id>b2</task-id><status>failed</status></task-notification>";
-        assert_eq!(terminal_ids(line).collect::<Vec<_>>(), ["b2"]);
-        assert_eq!(task_notices(line).collect::<Vec<_>>(), [("m1", false), ("b2", true)]);
-    }
-
-    #[test]
-    fn assistant_text_quoting_a_marker_is_not_a_task() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("s.jsonl");
-        append(
-            &path,
-            &[
-                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Command running in background with ID: fake1"}]}}"#,
-            ],
-        );
-        let mut ledger = BgTaskLedger::default();
-        ledger.scan(&path);
-        assert!(!ledger.has_outstanding());
-    }
-
-    fn stuck(w: &mut StuckTurnWatchdog) {
-        w.ledger.outstanding.insert("b1".to_owned(), BgTask::default());
-    }
-
-    #[test]
-    fn reprompts_once_then_ends_after_further_quiet() {
-        let mut w = watchdog();
-        stuck(&mut w);
-        let t0 = Instant::now();
-        assert_eq!(w.observe(false, t0), None);
-        assert_eq!(w.observe(false, t0 + Duration::from_secs(599)), None);
-        assert_eq!(w.observe(false, t0 + Duration::from_mins(10)), Some(StuckAction::Reprompt));
-        assert_eq!(w.observe(false, t0 + Duration::from_secs(1199)), None);
-        assert_eq!(w.observe(false, t0 + Duration::from_mins(20)), Some(StuckAction::End));
-        assert_eq!(w.observe(false, t0 + Duration::from_hours(2)), None, "ends exactly once");
-    }
-
-    #[test]
-    fn activity_after_the_reprompt_restarts_the_end_clock_without_a_second_reprompt() {
-        let mut w = watchdog();
-        stuck(&mut w);
-        let t0 = Instant::now();
-        w.observe(false, t0);
-        assert_eq!(w.observe(false, t0 + Duration::from_mins(10)), Some(StuckAction::Reprompt));
-        assert_eq!(w.observe(true, t0 + Duration::from_mins(11)), None, "the agent answered");
-        assert_eq!(w.observe(false, t0 + Duration::from_mins(12)), None);
-        assert_eq!(w.observe(false, t0 + Duration::from_secs(1319)), None);
-        assert_eq!(w.observe(false, t0 + Duration::from_mins(22)), Some(StuckAction::End));
-    }
-
-    #[test]
-    fn quiet_without_an_outstanding_task_never_fires() {
-        let mut w = watchdog();
-        let t0 = Instant::now();
-        assert_eq!(w.observe(false, t0), None);
-        assert_eq!(w.observe(false, t0 + Duration::from_hours(3)), None);
-    }
-
-    #[test]
-    fn activity_before_the_threshold_resets_the_reprompt_clock() {
-        let mut w = watchdog();
-        stuck(&mut w);
-        let t0 = Instant::now();
-        w.observe(false, t0);
-        assert_eq!(w.observe(true, t0 + Duration::from_mins(9)), None);
-        assert_eq!(w.observe(false, t0 + Duration::from_mins(10)), None);
-        assert_eq!(w.observe(false, t0 + Duration::from_secs(1199)), None);
-        assert_eq!(w.observe(false, t0 + Duration::from_mins(20)), Some(StuckAction::Reprompt));
-    }
-
-    #[test]
     fn a_growing_task_output_counts_as_activity() {
         let tmp = tempfile::tempdir().unwrap();
         let out = tmp.path().join("b1.output");
@@ -550,105 +454,6 @@ mod tests {
         assert!(!w.outputs_changed());
         std::fs::write(&out, "ab").unwrap();
         assert!(w.outputs_changed());
-    }
-
-    fn monitor(w: &mut StuckTurnWatchdog, expiry: Expiry) {
-        w.ledger.outstanding.insert("m1".to_owned(), BgTask { output: None, expiry });
-    }
-
-    #[test]
-    fn a_live_monitor_holds_the_watchdog_until_the_ceiling() {
-        let mut w = watchdog().with_ceiling(Duration::from_hours(2));
-        monitor(&mut w, Expiry::Never);
-        let (t0, wall) = (Instant::now(), SystemTime::now());
-        assert_eq!(w.observe_at(false, t0, wall), None);
-        assert_eq!(w.observe_at(false, t0 + Duration::from_mins(25), wall), None, "no re-prompt");
-        assert_eq!(w.observe_at(false, t0 + Duration::from_mins(119), wall), None, "no end");
-        assert_eq!(w.observe_at(false, t0 + Duration::from_hours(2), wall), None);
-        assert_eq!(
-            w.observe_at(false, t0 + Duration::from_mins(130), wall),
-            Some(StuckAction::Reprompt),
-            "past the ceiling the normal clock runs"
-        );
-        assert_eq!(
-            w.observe_at(false, t0 + Duration::from_mins(140), wall),
-            Some(StuckAction::End),
-            "and still ends the turn"
-        );
-    }
-
-    #[test]
-    fn activity_restarts_the_ceiling() {
-        let mut w = watchdog().with_ceiling(Duration::from_hours(1));
-        monitor(&mut w, Expiry::Never);
-        let (t0, wall) = (Instant::now(), SystemTime::now());
-        w.observe_at(false, t0, wall);
-        assert_eq!(w.observe_at(true, t0 + Duration::from_mins(50), wall), None, "a monitor event");
-        assert_eq!(w.observe_at(false, t0 + Duration::from_mins(51), wall), None);
-        assert_eq!(w.observe_at(false, t0 + Duration::from_mins(100), wall), None, "held again");
-    }
-
-    #[test]
-    fn a_monitor_past_its_expiry_no_longer_holds() {
-        let mut w = watchdog();
-        let (t0, wall) = (Instant::now(), SystemTime::now());
-        monitor(&mut w, Expiry::At(wall + Duration::from_mins(30)));
-        let at = |mins| (t0 + Duration::from_mins(mins), wall + Duration::from_mins(mins));
-        assert_eq!(w.observe_at(false, t0, wall), None);
-        let (now, then) = at(25);
-        assert_eq!(w.observe_at(false, now, then), None, "still live at 25 min");
-        let (now, then) = at(30);
-        assert_eq!(w.observe_at(false, now, then), None, "the quiet clock starts at expiry");
-        let (now, then) = at(40);
-        assert_eq!(w.observe_at(false, now, then), Some(StuckAction::Reprompt));
-    }
-
-    const MONITOR_DATED: &str = r#"{"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":[{"tool_use_id":"tm","type":"tool_result","content":"Monitor started (task mdated01, expires in 30m unless the source ends first; you get one notice at expiry). You will be notified on each event."}]},"toolUseResult":{"taskId":"mdated01","timeoutMs":1800000,"persistent":false}}"#;
-    const MONITOR_PERSISTENT: &str = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"tp","type":"tool_result","content":"Monitor started (task mpers001). You will be notified on each event."}]},"toolUseResult":{"taskId":"mpers001","persistent":true}}"#;
-    const TASK_STOP: &str = r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"ts","type":"tool_result","content":"{\"message\":\"Successfully stopped task: mpers001 (watch CI)\",\"task_id\":\"mpers001\"}"}]}}"#;
-
-    fn utc(s: &str) -> SystemTime {
-        chrono::DateTime::parse_from_rfc3339(s).unwrap().into()
-    }
-
-    #[test]
-    fn ledger_dates_a_monitor_from_its_start_line() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("s.jsonl");
-        let mut ledger = BgTaskLedger::default();
-        append(&path, &[MONITOR_DATED]);
-        ledger.scan(&path);
-        assert!(ledger.holds_turn(utc("2026-01-01T00:29:00Z")));
-        assert!(!ledger.holds_turn(utc("2026-01-01T00:31:00Z")));
-        assert!(ledger.has_outstanding(), "expiry alone does not clear the task");
-    }
-
-    #[test]
-    fn ledger_holds_a_persistent_monitor_until_it_is_stopped() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("s.jsonl");
-        let mut ledger = BgTaskLedger::default();
-        append(&path, &[MONITOR_PERSISTENT]);
-        ledger.scan(&path);
-        assert!(ledger.holds_turn(SystemTime::now() + Duration::from_hours(48)));
-        append(&path, &[TASK_STOP]);
-        ledger.scan(&path);
-        assert!(!ledger.has_outstanding(), "a TaskStop result clears it");
-    }
-
-    #[test]
-    fn started_id_covers_every_background_launch() {
-        assert_eq!(
-            started_id("Monitor started (task b3bzv1ch3, expires").as_deref(),
-            Some("b3bzv1ch3")
-        );
-        assert_eq!(
-            started_id("Async agent launched successfully.\nagentId: a516e4c3 (internal ID)")
-                .as_deref(),
-            Some("a516e4c3")
-        );
-        assert_eq!(started_id("agentId: a0000fore (use SendMessage)"), None);
-        assert_eq!(stopped_id("Successfully killed shell: bash1 (sleep 99)"), Some("bash1"));
     }
 
     #[test]

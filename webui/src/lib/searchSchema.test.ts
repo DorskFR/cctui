@@ -57,12 +57,24 @@ describe('matchesClientFilters', () => {
 		expect(matchesClientFilters(early, clientFilters)).toBe(false);
 		expect(matchesClientFilters(late, clientFilters)).toBe(true);
 	});
+
+	it('reads one day and a range of days', () => {
+		const at = (registered_at: string) => session({ registered_at });
+		const kept = (query: string) =>
+			['2026-06-30T23:59:00Z', '2026-07-01T00:00:00Z', '2026-07-02T23:59:00Z', '2026-07-03T00:00:00Z'].map((t) => {
+				const { serverQuery, clientFilters } = splitQuery(query, schema);
+				expect(serverQuery).toBe('');
+				return matchesClientFilters(at(t), clientFilters);
+			});
+		expect(kept('created:2026-07-01')).toEqual([false, true, false, false]);
+		expect(kept('created:2026-07-01..2026-07-02')).toEqual([false, true, true, false]);
+	});
 });
 
 describe('SERVER_FIELDS', () => {
 	it('mirrors the cctui-query registry field set', () => {
 		expect([...SERVER_FIELDS].sort()).toEqual(
-			['account', 'adapter', 'dir', 'effort', 'machine', 'model', 'pinned', 'status', 'tag', 'title'].sort()
+			['account', 'adapter', 'dir', 'effort', 'machine', 'model', 'pinned', 'schedule', 'status', 'tag', 'title'].sort()
 		);
 	});
 });

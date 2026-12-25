@@ -1,13 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  rescrubApplyRequest,
   rescrubCategoryRows,
   rescrubHasFindings,
   rescrubIdentifierWarnings,
   rescrubIsRunning,
   rescrubLocal,
   rescrubMachineLine,
+  rescrubPreview,
   rescrubProgress,
-  rescrubSampleLines,
   rescrubScopeSince,
   rescrubSettleNotice,
 } from "./rescrub.logic";
@@ -42,6 +43,8 @@ const job = (over: Partial<PrivacyScanJob> = {}): PrivacyScanJob => ({
   created_at: NOW.toISOString(),
   finished_at: null,
   local_transcripts: null,
+  session_ids: null,
+  since: null,
   ...over,
 });
 
@@ -53,6 +56,33 @@ describe("rescrubScopeSince", () => {
   it("maps the windowed scopes to an RFC3339 instant", () => {
     expect(rescrubScopeSince("30d", NOW)).toBe("2026-08-09T12:00:00.000Z");
     expect(rescrubScopeSince("7d", NOW)).toBe("2026-09-01T12:00:00.000Z");
+  });
+});
+
+describe("rescrubPreview", () => {
+  const since = "2026-09-01T12:00:00Z";
+  const done = job({ status: "completed", since, session_ids: ["s-1"] });
+
+  it("is applied with exactly what it covered", () => {
+    expect(rescrubPreview(done)).toBe(done);
+    expect(rescrubApplyRequest(done)).toEqual({
+      dry_run: false,
+      session_ids: ["s-1"],
+      since,
+      preview: done.id,
+    });
+  });
+
+  it("is not offered while running, after an apply or without a finding", () => {
+    expect(rescrubPreview(null)).toBeNull();
+    expect(rescrubPreview(job())).toBeNull();
+    expect(rescrubPreview({ ...done, dry_run: false })).toBeNull();
+    expect(rescrubPreview({ ...done, substitutions: 0 })).toBeNull();
+  });
+
+  it("is not offered when an older server does not say what it covered", () => {
+    const { since: _, ...older } = done;
+    expect(rescrubPreview(older as PrivacyScanJob)).toBeNull();
   });
 });
 
@@ -97,16 +127,6 @@ describe("rescrubIdentifierWarnings", () => {
     ];
     expect(rescrubIdentifierWarnings(job({ categories }))).toEqual(["mytoken"]);
     expect(rescrubIdentifierWarnings(null)).toEqual([]);
-  });
-});
-
-describe("rescrubSampleLines", () => {
-  it("pairs each match with its context", () => {
-    const c = category({
-      samples: [{ text: "input_token", context: "the …count was 3", value_follows: false }],
-    });
-    expect(rescrubSampleLines(c)).toEqual(["input_token   the …count was 3"]);
-    expect(rescrubSampleLines(category())).toEqual([]);
   });
 });
 

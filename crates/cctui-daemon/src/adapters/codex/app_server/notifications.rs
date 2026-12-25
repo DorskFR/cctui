@@ -3,6 +3,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::rpc::Incoming;
+use crate::adapters::{StatusFields, message};
 
 /// What the adapter does with one `ServerNotification` method. Every method in
 /// the pinned schema resolves to a non-[`Disposition::Unknown`] arm — enforced
@@ -191,17 +192,26 @@ fn agent_message_delta(local_id: &str, method: &str, v: &Value) -> Option<Adapte
 /// `codexNotice` item. `cctui-server`'s codex normalizer turns it into a
 /// notice line; without an entry there it would be dropped as an unknown item.
 fn notice_event(local_id: &str, method: &str, level: &str, params: Option<&Value>) -> AdapterEvent {
-    AdapterEvent::Message {
-        local_id: local_id.to_owned(),
-        payload: json!({
-            "type": "codexNotice",
-            "level": level,
-            "method": method,
-            "text": notice_text(method, params),
-            "params": params.cloned().unwrap_or(Value::Null),
-        }),
-        turn_id: None,
-    }
+    let params_value = params.cloned().unwrap_or(Value::Null);
+    codex_notice(local_id, level, method, &notice_text(method, params), &params_value)
+}
+
+fn codex_notice(
+    local_id: &str,
+    level: &str,
+    method: &str,
+    text: &str,
+    params: &Value,
+) -> AdapterEvent {
+    let payload = json!({
+        "type": "codexNotice",
+        "role": "system_marker",
+        "level": level,
+        "method": method,
+        "text": text,
+        "params": params,
+    });
+    message(local_id, payload)
 }
 
 /// The userns marker in a completed command's output, when that output is a
@@ -219,24 +229,15 @@ pub(super) fn sandbox_failure_marker(event: &AdapterEvent) -> Option<&'static st
 /// notification for it — the failure only ever shows up as a command's output —
 /// so it is minted here in the same shape a real one takes.
 pub(super) fn sandbox_failure_notice(local_id: &str, marker: &str) -> AdapterEvent {
-    AdapterEvent::Message {
-        local_id: local_id.to_owned(),
-        payload: json!({
-            "type": "codexNotice",
-            "level": "warning",
-            "method": "sandbox/failed",
-            "text": format!("{} ({marker})", cctui_proto::harness::CODEX_SANDBOX_FIX),
-            "params": json!({ "marker": marker }),
-        }),
-        turn_id: None,
-    }
+    let text = format!("{} ({marker})", cctui_proto::harness::CODEX_SANDBOX_FIX);
+    codex_notice(local_id, "warning", "sandbox/failed", &text, &json!({ "marker": marker }))
 }
 
-/// Best-effort human summary of a notice: the schema's `message` field where
-/// there is one, else a compact rendering of the params.
+/// Best-effort human summary of a notice: the schema's `message` or `summary`
+/// field where there is one, else a compact rendering of the params.
 fn notice_text(method: &str, params: Option<&Value>) -> String {
     let detail = params.and_then(|p| {
-        for key in ["message", "reason", "name", "status", "state"] {
+        for key in ["message", "summary", "reason", "name", "status", "state"] {
             if let Some(s) = p.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 return Some(s.to_owned());
             }
@@ -246,8 +247,6 @@ fn notice_text(method: &str, params: Option<&Value>) -> String {
     detail.map_or_else(|| method.to_owned(), |d| format!("{method}: {d}"))
 }
 
-/// Map `turn/plan/updated` → a `plan` item, the codex half of the agent task
-/// list. Rendered as an assistant plan line by the existing `plan` normalizer.
 /// Codex `ThreadStatus.type`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -276,9 +275,10 @@ pub(in crate::adapters::codex) enum TurnStatus {
 
 /// Status of one `turn/plan/updated` step.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "camelCase")]
 enum PlanStepStatus {
     Pending,
+    #[serde(alias = "in_progress")]
     InProgress,
     Completed,
     #[default]
@@ -293,6 +293,8 @@ pub(in crate::adapters::codex) fn parse_status<T: for<'de> Deserialize<'de> + De
     T::deserialize(v).unwrap_or_default()
 }
 
+/// Map `turn/plan/updated` → a `plan` item, the codex half of the agent task
+/// list. Rendered as an assistant plan line by the existing `plan` normalizer.
 fn map_plan_updated(local_id: &str, v: &Value) -> Incoming {
     let Some(steps) = v.pointer("/params/plan").and_then(Value::as_array) else {
         return Incoming::Traced { method: "turn/plan/updated".to_owned(), reason: "no plan" };
@@ -314,27 +316,14 @@ fn map_plan_updated(local_id: &str, v: &Value) -> Incoming {
     let text = explanation
         .filter(|e| !e.is_empty())
         .map_or_else(|| rendered.clone(), |e| format!("{e}\n\n{rendered}"));
-    Incoming::Event(AdapterEvent::Message {
-        local_id: local_id.to_owned(),
-        payload: json!({"type": "plan", "text": text, "plan": steps}),
-        turn_id: None,
-    })
+    Incoming::Event(message(local_id, json!({"type": "plan", "text": text, "plan": steps})))
 }
 
 /// Map `thread/compacted` → a `contextCompaction` item: the context-reset
 /// boundary the claude adapter already emits on `/clear` + `/compact`.
 fn map_compacted(local_id: &str, v: &Value) -> Incoming {
-    Incoming::Event(AdapterEvent::Message {
-        local_id: local_id.to_owned(),
-        payload: json!({
-            "type": "contextCompaction",
-            "text": v
-                .pointer("/params/summary")
-                .and_then(Value::as_str)
-                .unwrap_or("context compacted"),
-        }),
-        turn_id: None,
-    })
+    let text = v.pointer("/params/summary").and_then(Value::as_str).unwrap_or("context compacted");
+    Incoming::Event(message(local_id, json!({"type": "contextCompaction", "text": text})))
 }
 
 /// Map the structured `error` notification → [`AdapterEvent::Status`].
@@ -347,19 +336,15 @@ fn map_error_notification(local_id: &str, v: &Value) -> Incoming {
     let will_retry = v.pointer("/params/willRetry").and_then(Value::as_bool).unwrap_or(false);
     let (state, activity) =
         if will_retry { (None, None) } else { (Some("failed"), Some("failure")) };
-    Incoming::Event(AdapterEvent::Status {
-        local_id: local_id.to_owned(),
-        tempo: None,
-        state: state.map(str::to_owned),
-        detail: Some(message.to_owned()),
-        activity: activity.map(str::to_owned),
-        name: None,
-        intent: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        children: vec![],
-    })
+    Incoming::Event(
+        StatusFields {
+            state: state.map(str::to_owned),
+            detail: Some(message.to_owned()),
+            activity: activity.map(str::to_owned),
+            ..StatusFields::default()
+        }
+        .event(local_id),
+    )
 }
 
 fn map_turn_completed(local_id: &str, v: &Value) -> Incoming {
@@ -369,7 +354,7 @@ fn map_turn_completed(local_id: &str, v: &Value) -> Incoming {
     turn_completion(local_id, v, crate::adapters::turn_end::supported())
 }
 
-fn turn_failed(v: &Value) -> bool {
+pub(super) fn turn_failed(v: &Value) -> bool {
     v.pointer("/params/turn/status").map_or(TurnStatus::Unknown, parse_status) == TurnStatus::Failed
 }
 
@@ -397,17 +382,7 @@ pub(super) fn transient_turn_failure(v: &Value) -> bool {
 }
 
 pub(super) fn retry_notice(local_id: &str, text: &str) -> AdapterEvent {
-    AdapterEvent::Message {
-        local_id: local_id.to_owned(),
-        payload: json!({
-            "type": "codexNotice",
-            "level": "warning",
-            "method": "turn/retry",
-            "text": text,
-            "params": Value::Null,
-        }),
-        turn_id: None,
-    }
+    codex_notice(local_id, "warning", "turn/retry", text, &Value::Null)
 }
 
 /// Map `turn/completed` whose `turn.status == "failed"` → failed
@@ -431,19 +406,15 @@ fn turn_completion(local_id: &str, v: &Value, turn_end_supported: bool) -> Incom
         .and_then(Value::as_str)
         .unwrap_or("turn failed")
         .to_owned();
-    Incoming::Event(AdapterEvent::Status {
-        local_id: local_id.to_owned(),
-        tempo: None,
-        state: Some("failed".to_owned()),
-        detail: Some(detail),
-        activity: Some("failure".to_owned()),
-        name: None,
-        intent: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        children: vec![],
-    })
+    Incoming::Event(
+        StatusFields {
+            state: Some("failed".to_owned()),
+            detail: Some(detail),
+            activity: Some("failure".to_owned()),
+            ..StatusFields::default()
+        }
+        .event(local_id),
+    )
 }
 
 fn map_item_completed(local_id: &str, v: &Value) -> Incoming {
@@ -468,7 +439,7 @@ pub fn item_event(local_id: &str, item: &Value) -> AdapterEvent {
         | "webSearch"
         | "imageView"
         | "imageGeneration" => AdapterEvent::ToolUse { local_id: local_id.to_owned(), payload },
-        _ => AdapterEvent::Message { local_id: local_id.to_owned(), payload, turn_id: None },
+        _ => message(local_id, payload),
     }
 }
 
@@ -503,25 +474,23 @@ fn map_status(local_id: &str, v: &Value) -> Incoming {
             };
         }
     };
-    Incoming::Event(AdapterEvent::Status {
-        local_id: local_id.to_owned(),
-        tempo: tempo.map(str::to_owned),
-        state: state.map(str::to_owned),
-        detail: None,
-        activity: activity.map(str::to_owned),
-        name: None,
-        intent: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        children: vec![],
-    })
+    Incoming::Event(
+        StatusFields {
+            tempo: tempo.map(str::to_owned),
+            state: state.map(str::to_owned),
+            activity: activity.map(str::to_owned),
+            ..StatusFields::default()
+        }
+        .event(local_id),
+    )
 }
 
-/// Map `thread/tokenUsage/updated` → [`AdapterEvent::TokenUsage`], keyed by
-/// `turnId` so the server's per-message aggregation sums turns into the
-/// thread total. `inputTokens` includes cached input; subtract it so the
-/// non-cached/cached split matches the claude adapter's semantics.
+/// Map `thread/tokenUsage/updated` → [`AdapterEvent::TokenUsage`]. Codex sends
+/// one per model response, with that response's own usage in `last`, so the key
+/// is the turn plus the running total: every response of a turn counts, and a
+/// repeated notification is still dropped by the server. `inputTokens` includes
+/// cached input; subtract it so the non-cached/cached split matches the claude
+/// adapter's semantics.
 fn map_token_usage(local_id: &str, v: &Value) -> Incoming {
     let turn_id = v.pointer("/params/turnId").and_then(Value::as_str).unwrap_or("");
     if turn_id.is_empty() {
@@ -536,11 +505,15 @@ fn map_token_usage(local_id: &str, v: &Value) -> Incoming {
             reason: "no last usage",
         };
     };
+    let message_id = v
+        .pointer("/params/tokenUsage/total/totalTokens")
+        .and_then(Value::as_u64)
+        .map_or_else(|| turn_id.to_owned(), |total| format!("{turn_id}:{total}"));
     let g = |k: &str| last.get(k).and_then(Value::as_u64).unwrap_or(0);
     let cached = g("cachedInputTokens");
     Incoming::Event(AdapterEvent::TokenUsage {
         local_id: local_id.to_owned(),
-        message_id: turn_id.to_owned(),
+        message_id,
         input_tokens: g("inputTokens").saturating_sub(cached),
         output_tokens: g("outputTokens"),
         cache_read_tokens: cached,
@@ -552,24 +525,17 @@ fn map_token_usage(local_id: &str, v: &Value) -> Incoming {
 /// name. Adapter-level parity with claude; the web display of the name is
 /// tracked separately.
 fn map_name(local_id: &str, v: &Value) -> Incoming {
-    let Some(name) = v.pointer("/params/name").and_then(Value::as_str) else {
+    let name = v.pointer("/params/threadName").or_else(|| v.pointer("/params/name"));
+    let Some(name) = name.and_then(Value::as_str) else {
         return Incoming::Traced { method: "thread/name/updated".to_owned(), reason: "no name" };
     };
-    Incoming::Event(AdapterEvent::Status {
-        local_id: local_id.to_owned(),
-        tempo: None,
-        state: None,
-        detail: None,
-        activity: None,
-        name: Some(name.to_owned()),
-        intent: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        children: vec![],
-    })
+    Incoming::Event(
+        StatusFields { name: Some(name.to_owned()), ..StatusFields::default() }.event(local_id),
+    )
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::super::rpc::classify;
@@ -795,6 +761,29 @@ mod tests {
     }
 
     #[test]
+    fn codex_notices_carry_the_system_marker_role() {
+        let notice = |v: Value| match classify("s", &v) {
+            Incoming::Event(AdapterEvent::Message { payload, .. })
+            | Incoming::Unhandled { event: AdapterEvent::Message { payload, .. }, .. } => payload,
+            other => panic!("expected a notice, got {other:?}"),
+        };
+        let mut payloads = vec![
+            notice(json!({"method": "hook/started", "params": {"name": "pre"}})),
+            notice(json!({"method": "hook/completed", "params": {}})),
+            notice(json!({"method": "warning", "params": {"message": "careful"}})),
+            notice(json!({"method": "future/thing", "params": {}})),
+        ];
+        for event in [retry_notice("s", "retrying"), sandbox_failure_notice("s", "loopback")] {
+            let AdapterEvent::Message { payload, .. } = event else { panic!("want Message") };
+            payloads.push(payload);
+        }
+        for payload in payloads {
+            assert_eq!(payload["type"], "codexNotice");
+            assert_eq!(payload["role"], "system_marker", "{payload}");
+        }
+    }
+
+    #[test]
     fn unknown_method_is_unhandled_not_dropped() {
         let v = json!({"method": "future/thing", "params": {"message": "hi"}});
         match classify("s", &v) {
@@ -933,6 +922,23 @@ mod tests {
             }
             other => panic!("expected TokenUsage, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn every_response_of_a_turn_has_its_own_usage_record() {
+        let usage = |total: u64, output: u64| {
+            let v = json!({"method":"thread/tokenUsage/updated","params":{
+                "turnId":"turn-1",
+                "tokenUsage":{"total":{"totalTokens":total},
+                    "last":{"inputTokens":100,"outputTokens":output}}}});
+            match classify("t", &v) {
+                Incoming::Event(AdapterEvent::TokenUsage { message_id, .. }) => message_id,
+                other => panic!("expected TokenUsage, got {other:?}"),
+            }
+        };
+        let first = usage(110, 10);
+        assert_ne!(first, usage(230, 20), "the second model call of the turn counts too");
+        assert_eq!(first, usage(110, 10), "a repeated notification does not count twice");
     }
 
     #[test]

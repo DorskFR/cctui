@@ -94,36 +94,7 @@ pub async fn session_lane(pool: &PgPool, user_id: Uuid, session_id: &str) -> sql
 }
 
 pub async fn insert_event(pool: &PgPool, event: &NewEvent<'_>) -> sqlx::Result<Inserted> {
-    let inserted: Option<Uuid> = sqlx::query_scalar(
-        "INSERT INTO inbox_events \
-           (lane_id, user_id, source, source_id, body, payload, not_before, next_attempt_at, \
-            expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, now()), COALESCE($7, now()), $8) \
-         ON CONFLICT (lane_id, source, source_id) DO NOTHING \
-         RETURNING id",
-    )
-    .bind(event.lane_id)
-    .bind(event.user_id)
-    .bind(event.source.as_str())
-    .bind(event.source_id)
-    .bind(event.body)
-    .bind(event.payload)
-    .bind(event.not_before)
-    .bind(event.expires_at)
-    .fetch_optional(pool)
-    .await?;
-    if let Some(id) = inserted {
-        return Ok(Inserted { id, deduplicated: false });
-    }
-    let id = sqlx::query_scalar(
-        "SELECT id FROM inbox_events WHERE lane_id = $1 AND source = $2 AND source_id = $3",
-    )
-    .bind(event.lane_id)
-    .bind(event.source.as_str())
-    .bind(event.source_id)
-    .fetch_one(pool)
-    .await?;
-    Ok(Inserted { id, deduplicated: true })
+    insert(pool, event, Lineage::default()).await
 }
 
 pub const MAX_HOPS: i16 = 8;
@@ -135,6 +106,7 @@ pub struct Lineage<'a> {
 }
 
 /// `Ok(None)`: refused, the event is past [`MAX_HOPS`].
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn insert_traced(
     pool: &PgPool,
     event: &NewEvent<'_>,
@@ -143,6 +115,15 @@ pub async fn insert_traced(
     if !(0..=MAX_HOPS).contains(&lineage.hops) {
         return Ok(None);
     }
+    insert(pool, event, lineage).await.map(Some)
+}
+
+#[tracing::instrument(target = "otel", skip_all)]
+async fn insert(
+    pool: &PgPool,
+    event: &NewEvent<'_>,
+    lineage: Lineage<'_>,
+) -> sqlx::Result<Inserted> {
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO inbox_events \
            (lane_id, user_id, source, source_id, body, payload, not_before, next_attempt_at, \
@@ -164,7 +145,7 @@ pub async fn insert_traced(
     .fetch_optional(pool)
     .await?;
     if let Some(id) = inserted {
-        return Ok(Some(Inserted { id, deduplicated: false }));
+        return Ok(Inserted { id, deduplicated: false });
     }
     let id = sqlx::query_scalar(
         "SELECT id FROM inbox_events WHERE lane_id = $1 AND source = $2 AND source_id = $3",
@@ -174,10 +155,11 @@ pub async fn insert_traced(
     .bind(event.source_id)
     .fetch_one(pool)
     .await?;
-    Ok(Some(Inserted { id, deduplicated: true }))
+    Ok(Inserted { id, deduplicated: true })
 }
 
 /// `owner` is [`crate::auth::AuthContext::owner_filter`]; `lane` is a lane id or key.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn list(
     pool: &PgPool,
     owner: Option<Uuid>,
@@ -199,6 +181,7 @@ pub async fn list(
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn get(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result<Option<Event>> {
     sqlx::query_as(concat!(
         select_events!(),
@@ -210,6 +193,7 @@ pub async fn get(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result<O
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn cancel(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result<Cancel> {
     let cancelled: Option<Uuid> = sqlx::query_scalar(
         "UPDATE inbox_events SET status = 'cancelled' \
@@ -240,11 +224,14 @@ pub enum Retry {
     NotFound,
 }
 
+/// A scheduled message keeps its batch: it goes out alone, in the user's words
+/// and as the turn it was scheduled as.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn retry(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result<Retry> {
     let lane_id: Option<Uuid> = sqlx::query_scalar(
         "UPDATE inbox_events \
          SET status = 'pending', attempts = 0, next_attempt_at = now(), last_error = NULL, \
-             batch_id = NULL \
+             batch_id = CASE WHEN payload->>'kind' = 'scheduled_message' THEN batch_id END \
          WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2) AND status = 'dead' \
          RETURNING lane_id",
     )
@@ -266,6 +253,7 @@ pub async fn retry(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result
 }
 
 /// Retention doubles as the source-id dedup window.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn prune_delivered(pool: &PgPool) -> sqlx::Result<u64> {
     let done = sqlx::query(
         "DELETE FROM inbox_events WHERE id IN ( \
@@ -280,6 +268,7 @@ pub async fn prune_delivered(pool: &PgPool) -> sqlx::Result<u64> {
     Ok(done.rows_affected())
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep(pool: &PgPool) {
     match prune_delivered(pool).await {
         Ok(0) => {}

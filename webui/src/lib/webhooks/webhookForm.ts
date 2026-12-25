@@ -19,6 +19,8 @@ export interface WebhookForm {
 	max_usd: string;
 	budget_window_hours: string;
 	enabled: boolean;
+	/** The stored cap, sent back as it is while its text is untouched: it may be finer than a cent. */
+	kept_usd?: number;
 }
 
 export interface WebhookFormProblems {
@@ -67,7 +69,8 @@ export function formFromWebhook(hook: Webhook): WebhookForm {
 		rate_per_minute: String(hook.rate_per_minute),
 		max_usd: hook.max_usd === null ? '' : String(hook.max_usd),
 		budget_window_hours: String(hook.budget_window_hours),
-		enabled: hook.enabled
+		enabled: hook.enabled,
+		kept_usd: hook.max_usd ?? undefined
 	};
 }
 
@@ -94,13 +97,16 @@ export function parseUsd(raw: string | number): number | null | undefined {
 	return n > 0 && n <= USD_MAX ? n : undefined;
 }
 
+const capOf = (form: WebhookForm): number | null | undefined =>
+	form.kept_usd !== undefined && form.max_usd === String(form.kept_usd) ? form.kept_usd : parseUsd(form.max_usd);
+
 export function formProblems(form: WebhookForm): WebhookFormProblems {
 	const out: WebhookFormProblems = {};
 	if (!form.name.trim()) out.name = 'required';
 	if (!form.preset_id) out.preset = 'required';
 	if (!form.prompt_template.trim()) out.template = 'required';
 	if (parseRate(form.rate_per_minute) === null) out.rate = 'range';
-	if (parseUsd(form.max_usd) === undefined) out.budget = 'range';
+	if (capOf(form) === undefined) out.budget = 'range';
 	if (parseWindow(form.budget_window_hours) === null) out.window = 'range';
 	return out;
 }
@@ -113,7 +119,7 @@ export function requestFromForm(form: WebhookForm): WebhookRequest {
 		name: form.name.trim(),
 		prompt_template: form.prompt_template,
 		rate_per_minute: parseRate(form.rate_per_minute),
-		max_usd: parseUsd(form.max_usd) ?? null,
+		max_usd: capOf(form) ?? null,
 		budget_window_hours: parseWindow(form.budget_window_hours),
 		enabled: form.enabled
 	};

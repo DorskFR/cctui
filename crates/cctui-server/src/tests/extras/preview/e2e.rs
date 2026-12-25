@@ -240,7 +240,24 @@ async fn serve_pod(state: &AppState) -> u16 {
     port
 }
 
+/// The whole production router, preview host gate included.
+async fn serve_full_app(state: &AppState) -> u16 {
+    let app = crate::build_app(
+        state,
+        &cctui_server_kernel::config::Config::for_test(vec![]),
+        &state.auth_config,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    port
+}
+
 async fn harness() -> Option<Harness> {
+    harness_on(false).await
+}
+
+async fn harness_on(full_app: bool) -> Option<Harness> {
     let pool = test_pool("preview_e2e").await?;
     let state = pod_state(&pool, "pod-a");
     let user = test_user(&pool).await;
@@ -254,7 +271,7 @@ async fn harness() -> Option<Harness> {
     let preview =
         state.preview.open(&pool, &session, user, machine, upstream_port, None).await.unwrap();
 
-    let port = serve_pod(&state).await;
+    let port = if full_app { serve_full_app(&state).await } else { serve_pod(&state).await };
     let host = state.preview.host().unwrap().host_for(&preview.id);
     Some(Harness { state, port, preview_id: preview.id, user, host })
 }
@@ -357,6 +374,77 @@ async fn preview_host_is_gated_and_tunnels_http() {
         .unwrap();
     assert_eq!(resp.status(), 404, "closed previews vanish");
     assert_eq!(h.state.preview.stream_count(), 0);
+}
+
+const STRAY_PATHS: &[&str] = &["/health", "/metrics", "/llms.txt", "/api/v1/version", "/"];
+
+#[tokio::test]
+async fn a_host_shaped_like_a_preview_never_reaches_the_full_router() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://u:p@127.0.0.1:1/none")
+        .unwrap();
+    let mut state = AppState::for_test(pool);
+    state.preview = Arc::new(Registry::new(
+        Some(PreviewHost::parse("{id}.cctui.example.test").unwrap()),
+        "https://cctui.example.test",
+        b"gate",
+    ));
+    let port = serve_full_app(&state).await;
+    let client = Harness::client();
+    let get = |host: &'static str, path: &str| {
+        client.get(format!("http://127.0.0.1:{port}{path}")).header("host", host).send()
+    };
+    for host in ["zz-nonexistent.cctui.example.test", "a.b.cctui.example.test:443"] {
+        for path in STRAY_PATHS {
+            let resp = get(host, path).await.unwrap();
+            assert_eq!(resp.status(), 404, "{host}{path}");
+            assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store", "{host}{path}");
+        }
+    }
+    for host in ["cctui.example.test", "cctui.example.test:443"] {
+        let resp = get(host, "/health").await.unwrap();
+        assert_eq!(resp.status(), 200, "the main host keeps the full router");
+        assert_eq!(resp.text().await.unwrap(), "ok");
+    }
+}
+
+#[tokio::test]
+async fn the_full_router_proxies_a_live_preview_and_404s_a_dead_one() {
+    let Some(h) = harness_on(true).await else { return };
+    let client = Harness::client();
+
+    let resp = client.get(h.url("/health")).send().await.unwrap();
+    assert_eq!(resp.status(), 200, "the main host keeps the full router");
+
+    let dead = format!("cctui-pv-{}.example.test", "zzzzzzzzzzzzzzzzzzzzzzzz");
+    for host in [dead.as_str(), "cctui-pv-zz-nope.example.test"] {
+        for path in STRAY_PATHS {
+            let resp = client.get(h.url(path)).header("host", host).send().await.unwrap();
+            assert_eq!(resp.status(), 404, "{host}{path}");
+        }
+    }
+
+    let resp = client.get(h.url("/health")).header("host", &h.host).send().await.unwrap();
+    assert_eq!(resp.status(), 401, "a live preview is gated, not served by the API router");
+
+    let cookie = h.cookie().await;
+    let resp = client
+        .get(h.url("/"))
+        .header("host", &h.host)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "root");
+    let resp = client
+        .get(h.url("/health"))
+        .header("host", &h.host)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.text().await.unwrap(), "upstream:/health", "the tunnel, not the server");
 }
 
 #[tokio::test]
@@ -617,7 +705,7 @@ async fn a_rolling_restart_keeps_the_preview_once_the_daemon_re_announces_it() {
         .unwrap();
 
     // Pod A goes down: its WS close path detaches the machine's previews.
-    pod_a.preview.detach_machine(&pool, machine).await;
+    pod_a.preview.detach_machine(&pool, "pod-a", machine).await;
     presence::unregister(&pod_a, presence::Kind::Session, session).await;
     drop(pod_a);
 

@@ -9,7 +9,7 @@ export interface NavItemSpec {
 }
 
 export interface NavGates {
-	/** Enabled page plugins, appended before Settings. */
+	/** Enabled page plugins, appended last. */
 	pages?: { href: string; label: string; iconName: IconName }[];
 }
 
@@ -28,8 +28,7 @@ export function navItems(gates: NavGates = {}): NavItemSpec[] {
 					{ href: '/webhooks', label: m.nav_webhooks(), iconName: 'link' as const }
 				]
 			: []),
-		...(hasFeature('plugins') ? (gates.pages ?? []) : []),
-		{ href: '/settings', label: m.nav_settings(), iconName: 'settings' }
+		...(hasFeature('plugins') ? (gates.pages ?? []) : [])
 	];
 }
 

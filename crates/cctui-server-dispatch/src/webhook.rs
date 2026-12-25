@@ -22,10 +22,11 @@ use std::time::Duration;
 
 use cctui_proto::api::outcome::DeclareOutcomeRequest;
 use cctui_proto::backoff::Backoff;
+use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use crate::dispatch::DispatchContext;
+use crate::dispatch::{DispatchContext, DispatchEvent, DispatchNotification};
 use crate::dispatchers::HandleStatus;
 use cctui_server_kernel::store::sessions::SessionRowStatus;
 
@@ -50,20 +51,22 @@ const fn retry_schedule() -> Backoff {
 
 pub use cctui_server_kernel::outbound::OutboundUrlError as NotifyUrlError;
 
+/// How long a callback is polled for a run that has neither a session nor a
+/// workload handle: past any queue or start-up, nothing is coming.
+const UNPLACED_MAX_DAYS: i64 = 2;
+
 /// Rows fetched per sweep, and how many of them are processed at once.
 const SWEEP_LIMIT: i64 = 50;
 const DELIVERY_CONCURRENCY: usize = 8;
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Fail-closed SSRF guard: requires `https` and refuses a host that is
-/// cluster-local, resolves to an internal address, or does not resolve.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "validate_notify_url"),
-)]
+/// cluster-local, resolves to an internal address, or does not resolve, unless
+/// the operator allows that host and port.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn validate_notify_url(raw: &str) -> Result<(), NotifyUrlError> {
-    cctui_server_kernel::outbound::validate_outbound_url(raw, &[]).await
+    use cctui_server_kernel::outbound::{validate_outbound_url, webhook_allowlist};
+    validate_outbound_url(raw, &webhook_allowlist()).await
 }
 
 /// No redirects and guarded DNS, so neither a 3xx nor a rebound name can move
@@ -71,7 +74,9 @@ pub async fn validate_notify_url(raw: &str) -> Result<(), NotifyUrlError> {
 fn delivery_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        cctui_server_kernel::outbound::guarded_client(cctui_server_kernel::outbound::no_allowlist)
+        cctui_server_kernel::outbound::guarded_client(
+            cctui_server_kernel::outbound::webhook_allowlist,
+        )
     })
 }
 
@@ -89,31 +94,31 @@ fn delivery_client() -> &'static reqwest::Client {
 /// A `death_only` target is the dispatch's `reply_url`: it never receives a
 /// declared outcome, and a 4xx from it ends the row, since the worker's own
 /// callback may already have consumed it.
+///
+/// The callback of another user stays, unless an admin takes the session over.
+///
+/// Returns when a new callback was written, for [`forget_unplaced`]; `None` when
+/// the session had one.
 #[allow(clippy::cognitive_complexity)]
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "register",
-        session_id = %session_id,
-        user_id = %user_id,
-        death_only = death_only,
-    ),
+    fields(session_id = %session_id, user_id = %ctx.user_id, death_only = death_only)
 )]
 pub async fn register(
     state: &impl DispatchContext,
     session_id: &str,
-    user_id: uuid::Uuid,
+    ctx: &cctui_server_kernel::auth::AuthContext,
     notify_url: &str,
     notify_secret: Option<&str>,
     task_id: &str,
     death_only: bool,
-) {
+) -> Option<DateTime<Utc>> {
     if let Err(reason) = validate_notify_url(notify_url).await {
         tracing::warn!(%session_id, "refusing completion webhook with unsafe notify_url: {reason}");
-        return;
+        return None;
     }
-    let res = sqlx::query(
+    let res: Result<Option<(DateTime<Utc>, bool)>, sqlx::Error> = sqlx::query_as(
         "INSERT INTO session_webhooks \
            (session_id, user_id, notify_url, secret, task_id, death_only) \
          VALUES ($1, $2, $3, $4, $5, $6) \
@@ -122,20 +127,80 @@ pub async fn register(
            secret = EXCLUDED.secret, \
            task_id = EXCLUDED.task_id, \
            user_id = EXCLUDED.user_id, \
-           death_only = EXCLUDED.death_only \
-         WHERE session_webhooks.state = 'pending'",
+           death_only = EXCLUDED.death_only, \
+           created_at = clock_timestamp() \
+         WHERE $7 OR session_webhooks.user_id = EXCLUDED.user_id \
+         RETURNING created_at, xmax = 0",
     )
     .bind(session_id)
-    .bind(user_id)
+    .bind(ctx.user_id)
     .bind(notify_url)
     .bind(notify_secret)
     .bind(task_id)
     .bind(death_only)
-    .execute(state.dispatch_pool())
+    .bind(ctx.is_admin())
+    .fetch_optional(state.dispatch_pool())
     .await;
     match res {
-        Ok(_) => tracing::info!(%session_id, "registered completion webhook"),
-        Err(e) => tracing::warn!(%session_id, "failed to register completion webhook: {e}"),
+        Ok(None) => {
+            tracing::warn!(%session_id, "the session has a callback already, which stays");
+            None
+        }
+        Ok(Some((written_at, new))) => {
+            tracing::info!(%session_id, new, "registered completion webhook");
+            new.then_some(written_at)
+        }
+        Err(e) => {
+            tracing::warn!(%session_id, "failed to register completion webhook: {e}");
+            None
+        }
+    }
+}
+
+/// Whether the session's callback is already taken by an earlier run: sent,
+/// closed, or frozen and waiting to be sent.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn is_spent(pool: &sqlx::PgPool, session_id: &str) -> bool {
+    let spent: Result<Option<bool>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT state <> 'pending' OR payload IS NOT NULL FROM session_webhooks \
+         WHERE session_id = $1",
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await;
+    match spent {
+        Ok(spent) => spent.unwrap_or(false),
+        Err(e) => {
+            tracing::warn!(%session_id, "completion webhook lookup failed: {e}");
+            false
+        }
+    }
+}
+
+/// Arm a spent callback again for a fresh run under the same session id, so
+/// that run reports its own result.
+///
+/// Call it only once the run is placed: a dispatch that joined the earlier run
+/// must not make that run report twice. A delivery of the old body still under
+/// way no longer settles the row. Best-effort, like [`register`].
+///
+/// Only the callback of `owner`, who dispatched the run: its result is nobody
+/// else's.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn rearm(pool: &sqlx::PgPool, session_id: &str, owner: uuid::Uuid) {
+    let res = sqlx::query(
+        "UPDATE session_webhooks \
+         SET state = 'pending', payload = NULL, attempts = 0, last_error = NULL, sent_at = NULL, \
+             next_attempt_at = now() + ($2 || ' seconds')::interval \
+         WHERE session_id = $1 AND user_id = $3",
+    )
+    .bind(session_id)
+    .bind(POLL_INTERVAL_SECS.to_string())
+    .bind(owner)
+    .execute(pool)
+    .await;
+    if let Err(e) = res {
+        tracing::warn!(%session_id, "completion webhook of a second run not armed: {e}");
     }
 }
 
@@ -143,6 +208,8 @@ pub async fn register(
 /// pass; a pass that dies mid-row leaves it to be retried after the lease.
 const CLAIM_LEASE_SECS: i64 = 300;
 
+/// A session that ended before its current workload was placed is an earlier
+/// run under the same id, and says nothing about this one.
 const CLAIM_SQL: &str = "\
     WITH claimed AS ( \
         UPDATE session_webhooks q \
@@ -150,7 +217,7 @@ const CLAIM_SQL: &str = "\
         WHERE q.id IN ( \
             SELECT id FROM session_webhooks \
             WHERE state = 'pending' AND next_attempt_at <= now() \
-            ORDER BY next_attempt_at \
+            ORDER BY (payload IS NULL), next_attempt_at \
             LIMIT $2 \
             FOR UPDATE SKIP LOCKED) \
         RETURNING q.id, q.session_id, q.user_id, q.notify_url, q.secret, q.task_id, \
@@ -159,10 +226,11 @@ const CLAIM_SQL: &str = "\
            s.status AS session_status, s.end_reason, s.end_detail, \
            dh.dispatcher_name, dh.handle, c.payload, c.death_only \
     FROM claimed c \
+    LEFT JOIN dispatch_handles dh ON dh.session_id = c.session_id \
     LEFT JOIN sessions s ON s.id = c.session_id \
-    LEFT JOIN dispatch_handles dh ON dh.session_id = c.session_id";
+        AND (s.ended_at IS NULL OR dh.created_at IS NULL OR s.ended_at >= dh.created_at)";
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "claim_due"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn claim_due(pool: &sqlx::PgPool) -> sqlx::Result<Vec<PendingRow>> {
     sqlx::query_as(CLAIM_SQL)
         .bind(CLAIM_LEASE_SECS.to_string())
@@ -249,11 +317,7 @@ pub fn outcome_payload(
 ///
 /// # Errors
 /// The update failed.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "queue_outcome", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn queue_outcome(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -293,6 +357,24 @@ enum Outcome {
     Wait,
 }
 
+/// The fate of an archived run: how it ended before it was archived decides,
+/// as it would have unarchived.
+///
+/// One archived while running, or for its silence, is the time-based backstop
+/// for when no dispatcher poll resolved it first.
+fn archived(end_reason: Option<&str>, end_detail: Option<&str>) -> Outcome {
+    match end_reason {
+        Some(reason @ ("oom_killed" | "spawn_failed" | "crashed")) => {
+            Outcome::Fire(end_detail.unwrap_or(reason).to_owned())
+        }
+        None | Some("reaped_inactive" | "daemon_lost" | "machine_offline") => Outcome::Fire(
+            "session ended without a completion signal (timed out / crashed / connection lost)"
+                .into(),
+        ),
+        Some(_) => Outcome::Supersede,
+    }
+}
+
 /// Decide a pending row's fate. The server is a death-detector: it
 /// fires only for runs that did NOT complete. A clean `SessionEnded` (the
 /// worker reached its exit trap and `POSTed` `REPLY_URL`) is superseded; a session
@@ -301,7 +383,7 @@ enum Outcome {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "decide", webhook_id = %row.id, session_id = %row.session_id),
+    fields(webhook_id = %row.id, session_id = %row.session_id)
 )]
 async fn decide(state: &impl DispatchContext, row: &PendingRow) -> Outcome {
     match row.session_status.as_deref().and_then(SessionRowStatus::parse) {
@@ -325,13 +407,8 @@ async fn decide(state: &impl DispatchContext, row: &PendingRow) -> Outcome {
         Some(SessionRowStatus::Ended) => return Outcome::Supersede,
         // Dispatch never launched a runtime: no worker, no callback ever.
         Some(SessionRowStatus::Failed) => return Outcome::Fire("dispatch never launched".into()),
-        // Time-based archive backstop (silence past grace) for when no
-        // dispatcher poll resolved it first.
         Some(SessionRowStatus::Archived) => {
-            return Outcome::Fire(
-                "session ended without a completion signal (timed out / crashed / connection lost)"
-                    .into(),
-            );
+            return archived(row.end_reason.as_deref(), row.end_detail.as_deref());
         }
         // Non-terminal (active/inactive) or no session row at all (worker never
         // registered — crashloop/never-started): fall through to the dispatcher
@@ -344,7 +421,7 @@ async fn decide(state: &impl DispatchContext, row: &PendingRow) -> Outcome {
         // nothing to probe; the time-based archive path is the only backstop.
         return Outcome::Wait;
     };
-    let Ok(Some(dispatcher)) = crate::dispatch::resolve_dispatcher(state, row.user_id, name).await
+    let Some(dispatcher) = crate::dispatch_liveness::dispatcher_for(state, row.user_id, name).await
     else {
         // Dispatcher gone/unreachable — wait; archive backstop still applies.
         return Outcome::Wait;
@@ -370,7 +447,7 @@ async fn decide(state: &impl DispatchContext, row: &PendingRow) -> Outcome {
 /// death payload and POSTs it (2xx → `sent`, else backoff/dead-letter);
 /// `Supersede` closes the row (the worker's own callback owns the verdict);
 /// `Wait` re-polls on the next sweep. Best-effort and self-healing.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep(state: &impl DispatchContext) {
     let rows = match claim_due(state.dispatch_pool()).await {
         Ok(r) => r,
@@ -396,7 +473,7 @@ where
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "process", webhook_id = %row.id, session_id = %row.session_id),
+    fields(webhook_id = %row.id, session_id = %row.session_id)
 )]
 async fn process(state: &impl DispatchContext, row: PendingRow) {
     // A frozen payload means we already decided to fire — this is a retry.
@@ -436,15 +513,55 @@ async fn process(state: &impl DispatchContext, row: PendingRow) {
         Outcome::Wait => {
             // Back off the next liveness poll without bumping the retry
             // budget (that budget is for delivery failures, not polling).
-            let _ = sqlx::query(
-                "UPDATE session_webhooks \
-                 SET next_attempt_at = now() + ($2 || ' seconds')::interval WHERE id = $1",
-            )
-            .bind(row.id)
-            .bind(POLL_INTERVAL_SECS.to_string())
-            .execute(state.dispatch_pool())
-            .await;
+            poll_later(state.dispatch_pool(), row.id).await;
         }
+    }
+}
+
+/// Look at an undecided row again after [`POLL_INTERVAL_SECS`], or close it
+/// once nothing can decide it any more. A late outcome still revives it.
+#[tracing::instrument(target = "otel", skip_all, fields(webhook_id = %id))]
+async fn poll_later(pool: &sqlx::PgPool, id: uuid::Uuid) {
+    let _ = sqlx::query(
+        "UPDATE session_webhooks q \
+         SET next_attempt_at = now() + ($2 || ' seconds')::interval, \
+             state = CASE WHEN q.payload IS NULL \
+                           AND q.created_at < now() - ($3 || ' days')::interval \
+                           AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = q.session_id) \
+                           AND NOT EXISTS (SELECT 1 FROM dispatch_handles h \
+                                            WHERE h.session_id = q.session_id) \
+                          THEN 'superseded' ELSE q.state END \
+         WHERE q.id = $1",
+    )
+    .bind(id)
+    .bind(POLL_INTERVAL_SECS.to_string())
+    .bind(UNPLACED_MAX_DAYS.to_string())
+    .execute(pool)
+    .await;
+}
+
+/// Drop the callback of a dispatch that placed nothing: its caller was told
+/// so, and no run will ever settle the row.
+///
+/// Only the one it wrote itself, at `written_at`, and only while no other
+/// dispatch of the same session took it over: that one may have been placed. An
+/// earlier run under the same session id keeps it too.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn forget_unplaced(pool: &sqlx::PgPool, session_id: &str, written_at: DateTime<Utc>) {
+    let res = sqlx::query(
+        "DELETE FROM session_webhooks q \
+         WHERE q.session_id = $1 AND q.created_at = $2 \
+           AND q.state = 'pending' AND q.payload IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = q.session_id) \
+           AND NOT EXISTS (SELECT 1 FROM dispatch_handles h WHERE h.session_id = q.session_id) \
+           AND NOT EXISTS (SELECT 1 FROM dispatch_pending p WHERE p.session_id = q.session_id)",
+    )
+    .bind(session_id)
+    .bind(written_at)
+    .execute(pool)
+    .await;
+    if let Err(e) = res {
+        tracing::warn!(%session_id, "completion webhook of a refused dispatch not dropped: {e}");
     }
 }
 
@@ -454,11 +571,10 @@ async fn process(state: &impl DispatchContext, row: PendingRow) {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "deliver", webhook_id = %row.id, session_id = %row.session_id),
+    fields(webhook_id = %row.id, session_id = %row.session_id)
 )]
 async fn deliver(state: &impl DispatchContext, row: &PendingRow, payload: &serde_json::Value) {
-    let (id, url, secret, attempts) =
-        (row.id, row.notify_url.as_str(), row.secret.as_deref(), row.attempts);
+    let (id, url, secret) = (row.id, row.notify_url.as_str(), row.secret.as_deref());
     let body = serde_json::to_vec(payload).unwrap_or_default();
     let mut req =
         delivery_client().post(url).header("content-type", "application/json").body(body.clone());
@@ -472,7 +588,7 @@ async fn deliver(state: &impl DispatchContext, row: &PendingRow, payload: &serde
         Ok(resp) if resp.status().is_success() => {
             let _ = sqlx::query(
                 "UPDATE session_webhooks SET state = 'sent', sent_at = now(), last_error = NULL \
-                 WHERE id = $1",
+                 WHERE id = $1 AND payload IS NOT NULL",
             )
             .bind(id)
             .execute(state.dispatch_pool())
@@ -483,7 +599,7 @@ async fn deliver(state: &impl DispatchContext, row: &PendingRow, payload: &serde
             let err = format!("reply_url refused the death verdict: {}", resp.status());
             let _ = sqlx::query(
                 "UPDATE session_webhooks SET state = 'dead', attempts = attempts + 1, \
-                 last_error = $2 WHERE id = $1",
+                 last_error = $2 WHERE id = $1 AND payload IS NOT NULL",
             )
             .bind(id)
             .bind(&err)
@@ -494,9 +610,10 @@ async fn deliver(state: &impl DispatchContext, row: &PendingRow, payload: &serde
         other => {
             let err = match other {
                 Ok(resp) => format!("non-success status {}", resp.status()),
-                Err(e) => format!("transport error: {e}"),
+                // The URL may carry the secret of whoever waits there.
+                Err(e) => format!("transport error: {}", e.without_url()),
             };
-            schedule_retry(state, id, attempts, &err).await;
+            schedule_retry(state, row, &err).await;
         }
     }
 }
@@ -509,19 +626,39 @@ fn refused_for_good(status: reqwest::StatusCode) -> bool {
         && status != reqwest::StatusCode::TOO_MANY_REQUESTS
 }
 
+/// Tells the dispatch's owner that whoever waits for this run heard nothing.
+fn lost_callback(row: &PendingRow, attempts: i32, err: &str) -> DispatchNotification {
+    let host = reqwest::Url::parse(&row.notify_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "the caller".to_owned());
+    DispatchNotification {
+        event: DispatchEvent::CallbackLost,
+        session_id: row.session_id.clone(),
+        title: format!("Result not delivered to {host}"),
+        message: format!(
+            "session: {}\ntask: {}\ngave up after {attempts} attempts: {err}",
+            row.session_id, row.task_id
+        ),
+        owner: row.user_id,
+        registered: row.session_status.is_some(),
+    }
+}
+
 /// Bump the attempt count and either schedule the next backoff attempt or
 /// dead-letter the row once the budget is exhausted.
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "schedule_retry", webhook_id = %id, attempts = attempts),
+    fields(webhook_id = %row.id, attempts = row.attempts)
 )]
-async fn schedule_retry(state: &impl DispatchContext, id: uuid::Uuid, attempts: i32, err: &str) {
+async fn schedule_retry(state: &impl DispatchContext, row: &PendingRow, err: &str) {
+    let (id, attempts) = (row.id, row.attempts);
     let next = attempts + 1;
     if next >= MAX_ATTEMPTS {
-        let _ = sqlx::query(
+        let died = sqlx::query(
             "UPDATE session_webhooks SET state = 'dead', attempts = $2, last_error = $3 \
-             WHERE id = $1",
+             WHERE id = $1 AND payload IS NOT NULL",
         )
         .bind(id)
         .bind(next)
@@ -533,6 +670,9 @@ async fn schedule_retry(state: &impl DispatchContext, id: uuid::Uuid, attempts: 
             attempts = next,
             "completion webhook dead-lettered after exhausting retries: {err}"
         );
+        if died.is_ok_and(|done| done.rows_affected() == 1) {
+            state.notify(lost_callback(row, next, err));
+        }
         return;
     }
     let backoff = retry_schedule().delay_secs_for(u32::try_from(attempts).unwrap_or(u32::MAX));
@@ -540,7 +680,7 @@ async fn schedule_retry(state: &impl DispatchContext, id: uuid::Uuid, attempts: 
         "UPDATE session_webhooks \
          SET attempts = $2, last_error = $3, \
              next_attempt_at = now() + ($4 || ' seconds')::interval \
-         WHERE id = $1",
+         WHERE id = $1 AND payload IS NOT NULL",
     )
     .bind(id)
     .bind(next)
@@ -658,6 +798,22 @@ mod tests {
     }
 
     #[test]
+    fn archiving_a_finished_run_does_not_turn_it_into_a_failure() {
+        use super::{Outcome, archived};
+        for done in ["completed", "killed", "other"] {
+            assert!(matches!(archived(Some(done), None), Outcome::Supersede), "{done}");
+        }
+        for lost in [None, Some("reaped_inactive"), Some("daemon_lost"), Some("machine_offline")] {
+            let Outcome::Fire(why) = archived(lost, None) else { panic!("{lost:?}") };
+            assert!(why.contains("without a completion signal"), "{lost:?}: {why}");
+        }
+        let Outcome::Fire(why) = archived(Some("oom_killed"), Some("OOMKilled")) else {
+            panic!("a killed worker sent nothing itself");
+        };
+        assert_eq!(why, "OOMKilled");
+    }
+
+    #[test]
     fn signature_is_stable_hex_hmac() {
         // Known HMAC-SHA256("key", "body") so a receiver can reproduce it.
         let sig = sign("key", b"body");
@@ -707,6 +863,47 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_end_from_before_the_current_run_does_not_reach_the_sweep() {
+        let name = "webhook_earlier_run";
+        let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        // Session-private copies: other tests claim from the shared table.
+        for ddl in [
+            "CREATE TEMP TABLE session_webhooks (LIKE public.session_webhooks INCLUDING ALL)",
+            "CREATE TEMP TABLE dispatch_handles (LIKE public.dispatch_handles INCLUDING ALL)",
+            "CREATE TEMP TABLE sessions (LIKE public.sessions INCLUDING ALL)",
+            "INSERT INTO sessions (id, machine_id, working_dir, status, end_reason, ended_at) \
+             VALUES ('second-run', 'm1', '/w', 'ended', 'oom_killed', now() - interval '1 hour'), \
+                    ('first-run', 'm1', '/w', 'ended', 'oom_killed', now())",
+            "INSERT INTO dispatch_handles (session_id, dispatcher_name, handle, created_at) \
+             VALUES ('second-run', 'k8s', 'jobs/b', now() - interval '1 minute'), \
+                    ('first-run', 'k8s', 'jobs/a', now() - interval '1 minute')",
+            "INSERT INTO session_webhooks (session_id, notify_url, task_id) \
+             VALUES ('second-run', 'https://example.com/hook', 't'), \
+                    ('first-run', 'https://example.com/hook', 't')",
+        ] {
+            sqlx::query(ddl).execute(&pool).await.unwrap();
+        }
+        let mut seen: Vec<(String, Option<String>, Option<String>)> = claim_due(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.session_id, r.session_status, r.handle))
+            .collect();
+        seen.sort();
+        let owned = |s: &str| Some(s.to_owned());
+        let want = [
+            ("first-run".to_owned(), owned("ended"), owned("jobs/a")),
+            ("second-run".to_owned(), None, owned("jobs/b")),
+        ];
+        assert_eq!(seen, want);
     }
 
     #[test]
@@ -764,5 +961,52 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_callback_nothing_can_settle_stops_being_polled_and_never_delays_a_due_one() {
+        let name = "webhook_unplaced";
+        let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        // Session-private copies: other tests claim from the shared table.
+        for ddl in [
+            "CREATE TEMP TABLE session_webhooks (LIKE public.session_webhooks INCLUDING ALL)",
+            "CREATE TEMP TABLE dispatch_handles (LIKE public.dispatch_handles INCLUDING ALL)",
+            "CREATE TEMP TABLE sessions (LIKE public.sessions INCLUDING ALL)",
+            "INSERT INTO dispatch_handles (session_id, dispatcher_name, handle) \
+             VALUES ('placed', 'k8s', 'jobs/a')",
+            "INSERT INTO session_webhooks (session_id, notify_url, task_id, created_at) \
+             VALUES ('old', 'https://example.com/hook', 't', now() - interval '3 days'), \
+                    ('placed', 'https://example.com/hook', 't', now() - interval '3 days'), \
+                    ('fresh', 'https://example.com/hook', 't', now())",
+        ] {
+            sqlx::query(ddl).execute(&pool).await.unwrap();
+        }
+        for row in claim_due(&pool).await.unwrap() {
+            super::poll_later(&pool, row.id).await;
+        }
+        let states: Vec<(String, String)> =
+            sqlx::query_as("SELECT session_id, state FROM session_webhooks ORDER BY session_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let want = [("fresh", "pending"), ("old", "superseded"), ("placed", "pending")];
+        assert_eq!(states, want.map(|(id, state)| (id.to_owned(), state.to_owned())));
+
+        for sql in [
+            "INSERT INTO session_webhooks (session_id, notify_url, task_id, next_attempt_at) \
+             SELECT 'backlog-' || n, 'https://example.com/hook', 't', now() - interval '1 hour' \
+             FROM generate_series(1, 200) n",
+            "INSERT INTO session_webhooks (session_id, notify_url, task_id, payload) \
+             VALUES ('finished', 'https://example.com/hook', 't', '{}')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let first = claim_due(&pool).await.unwrap();
+        assert!(first.iter().any(|r| r.session_id == "finished"), "a result goes out first");
     }
 }

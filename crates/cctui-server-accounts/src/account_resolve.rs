@@ -9,9 +9,11 @@
 //! Election reuses the ranker in [`crate::account_pick`]; there is exactly one
 //! of those, and this module does not add a second.
 pub use cctui_server_kernel::accounts_types::{
-    AccountResolutionContext, Bound, LIVENESS_ACTIVE_SECS, ResolveError,
+    AccountRef, AccountResolutionContext, Bound, LIVENESS_ACTIVE_SECS, ResolveError,
 };
 
+use crate::store::account_redirects;
+use cctui_server_kernel::logged;
 use uuid::Uuid;
 
 use crate::account_pick::{Pick, pick_account, pick_in_order};
@@ -42,6 +44,7 @@ pub fn choose_target(name: &str, account_exists: bool, pool: Option<AccountPool>
 /// The member an election bound, with what decided it (for the log).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Elected {
+    pub id: Uuid,
     pub name: String,
     /// Raw margin of the window that decided, `None` without usage data.
     pub headroom_pct: Option<f64>,
@@ -70,8 +73,8 @@ pub fn elect(
         pick_account(candidates, model, now)
     };
     match pick {
-        Pick::Chosen { name, headroom_pct, score, resets_at } => {
-            Ok(Elected { name, headroom_pct, score, resets_at })
+        Pick::Chosen { id, name, headroom_pct, score, resets_at } => {
+            Ok(Elected { id, name, headroom_pct, score, resets_at })
         }
         Pick::Exhausted(blocked) => {
             let detail = blocked
@@ -108,7 +111,7 @@ pub const IN_FLIGHT_RECENT_BINDING_MINUTES: i32 = 30;
 ///
 /// Best-effort: a failed read leaves every count at zero, which only degrades
 /// the election to the usage alone.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "in_flight_by_provider"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn in_flight_by_provider(
     state: &impl AccountResolutionContext,
     providers: &[Uuid],
@@ -146,7 +149,7 @@ pub async fn in_flight_by_provider(
 ///
 /// A failed read falls back to this replica's mirror, so an election never
 /// stops on it.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "needing_reauth"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn needing_reauth(
     state: &impl AccountResolutionContext,
     providers: &[Uuid],
@@ -167,7 +170,7 @@ pub async fn needing_reauth(
 
 /// Whether `user_id` can reach an account called `name` (their own, or one
 /// shared with them) — the same reachability `mint` uses.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "account_exists", user_id = %user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 async fn account_exists(
     state: &impl AccountResolutionContext,
     user_id: Uuid,
@@ -193,22 +196,19 @@ async fn account_exists(
 ///
 /// Usage is measured through any redirect chain, so a member pointed elsewhere
 /// by an explicit rule is scored on the credential that will actually serve.
-/// The elected *name* stays the member's, so mint applies that rule as it
+/// The elected account stays the member, so mint applies that rule as it
 /// would for any launch.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "elect_pool_member", user_id = %user_id, pool_id = %pool.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, pool_id = %pool.id))]
 pub async fn elect_pool_member(
     state: &impl AccountResolutionContext,
     user_id: Uuid,
     family: Family,
     model: Option<&str>,
     pool: &AccountPool,
-) -> Result<String, ResolveError> {
+) -> Result<AccountRef, ResolveError> {
     let members = account_pools::usable_members(state.pool(), pool.id, user_id, family.label())
         .await
-        .map_err(|e| {
-            tracing::error!("reading account pool members: {e}");
-            ResolveError::Db
-        })?;
+        .map_err(logged!("reading account pool members", ResolveError::Db))?;
     if members.is_empty() {
         // Deliberately not a silent fallback to the wider set: the caller
         // named a boundary, and quietly launching outside it is the exact
@@ -242,9 +242,8 @@ pub async fn elect_pool_member(
         )));
     }
 
-    let rules = crate::store::account_redirects::live_for_launch(state.pool(), user_id)
-        .await
-        .unwrap_or_else(|e| {
+    let rules =
+        account_redirects::live_for_launch(state.pool(), user_id).await.unwrap_or_else(|e| {
             tracing::warn!("pool account: reading redirects failed, ranking origins: {e}");
             Vec::new()
         });
@@ -255,13 +254,9 @@ pub async fn elect_pool_member(
     let effective: Vec<Uuid> = members
         .iter()
         .map(|m| {
-            crate::store::account_redirects::follow_account_chain(
-                &rules,
-                m.account_id,
-                family.label(),
-            )
-            .and_then(|to| providers.get(&to).copied())
-            .unwrap_or(m.provider_id)
+            account_redirects::follow_account_chain(&rules, m.account_id, family.label())
+                .and_then(|to| providers.get(&to).copied())
+                .unwrap_or(m.provider_id)
         })
         .collect();
     let usages = futures_util::future::join_all(
@@ -276,6 +271,7 @@ pub async fn elect_pool_member(
         .zip(usages)
         .zip(&effective)
         .map(|((m, usage), provider)| crate::account_pick::Candidate {
+            id: m.account_id,
             name: m.name.clone(),
             windows: usage
                 .as_ref()
@@ -291,31 +287,28 @@ pub async fn elect_pool_member(
         .collect();
 
     let elected = elect(&pool.name, &pool.strategy, &candidates, model, chrono::Utc::now())?;
-    let in_flight = candidates.iter().find(|c| c.name == elected.name).map_or(0, |c| c.in_flight);
+    let in_flight = candidates.iter().find(|c| c.id == elected.id).map_or(0, |c| c.in_flight);
     tracing::info!(
         %user_id, account = %elected.name, pool = %pool.name, strategy = %pool.strategy,
         family = %family.label(), headroom_pct = elected.headroom_pct, score = elected.score,
         resets_at = elected.resets_at.map(|t| t.to_rfc3339()), in_flight,
         "pool account: bound a member of the pool"
     );
-    Ok(elected.name)
+    Ok(AccountRef::picked(elected.id, elected.name))
 }
 
 /// The pool half of resolution only: `name` must name a pool.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve_pool", user_id = %user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn resolve_pool(
     state: &impl AccountResolutionContext,
     user_id: Uuid,
     family: Family,
     model: Option<&str>,
     pool_name: &str,
-) -> Result<(String, Uuid), ResolveError> {
+) -> Result<(AccountRef, Uuid), ResolveError> {
     let pool = account_pools::by_name(state.pool(), user_id, pool_name)
         .await
-        .map_err(|e| {
-            tracing::error!("resolving account pool: {e}");
-            ResolveError::Db
-        })?
+        .map_err(logged!("resolving account pool", ResolveError::Db))?
         .ok_or_else(|| ResolveError::Rejected(format!("no account pool named {pool_name:?}")))?;
     let account = elect_pool_member(state, user_id, family, model, &pool).await?;
     Ok((account, pool.id))
@@ -324,27 +317,24 @@ pub async fn resolve_pool(
 /// Elect within a pool already identified by id — the shape a stored binding
 /// (`dispatchers.default_pool_id`) has, where no name is involved and so no
 /// account can shadow it.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve_pool_by_id", user_id = %user_id, pool_id = %pool_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, pool_id = %pool_id))]
 pub async fn resolve_pool_by_id(
     state: &impl AccountResolutionContext,
     user_id: Uuid,
     family: Family,
     model: Option<&str>,
     pool_id: Uuid,
-) -> Result<(String, Uuid), ResolveError> {
+) -> Result<(AccountRef, Uuid), ResolveError> {
     let pool = account_pools::get(state.pool(), pool_id, Some(user_id))
         .await
-        .map_err(|e| {
-            tracing::error!("resolving account pool: {e}");
-            ResolveError::Db
-        })?
+        .map_err(logged!("resolving account pool", ResolveError::Db))?
         .ok_or_else(|| ResolveError::Rejected("the bound account pool no longer exists".into()))?;
     let account = elect_pool_member(state, user_id, family, model, &pool).await?;
     Ok((account, pool.id))
 }
 
 /// Resolve a name that may be either an account or a pool.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve_account_or_pool", user_id = %user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn resolve_account_or_pool(
     state: &impl AccountResolutionContext,
     user_id: Uuid,
@@ -352,17 +342,17 @@ pub async fn resolve_account_or_pool(
     model: Option<&str>,
     name: &str,
 ) -> Result<Bound, ResolveError> {
-    let pool = account_pools::by_name(state.pool(), user_id, name).await.map_err(|e| {
-        tracing::error!("resolving account pool: {e}");
-        ResolveError::Db
-    })?;
-    let Some(pool) = pool else { return Ok(Bound { account: name.to_owned(), pool_id: None }) };
-    let exists = account_exists(state, user_id, name).await.map_err(|e| {
-        tracing::error!("resolving account by name: {e}");
-        ResolveError::Db
-    })?;
+    let pool = account_pools::by_name(state.pool(), user_id, name)
+        .await
+        .map_err(logged!("resolving account pool", ResolveError::Db))?;
+    let Some(pool) = pool else {
+        return Ok(Bound { account: AccountRef::named(name.to_owned()), pool_id: None });
+    };
+    let exists = account_exists(state, user_id, name)
+        .await
+        .map_err(logged!("resolving account by name", ResolveError::Db))?;
     match choose_target(name, exists, Some(pool)) {
-        Target::Account(a) => Ok(Bound { account: a, pool_id: None }),
+        Target::Account(a) => Ok(Bound { account: AccountRef::named(a), pool_id: None }),
         Target::Pool(pool) => {
             let account = elect_pool_member(state, user_id, family, model, &pool).await?;
             Ok(Bound { account, pool_id: Some(pool.id) })
@@ -373,7 +363,11 @@ pub async fn resolve_account_or_pool(
 /// Record the pool a live session may be moved inside. Best-effort: the
 /// session is already provisioned on a member, and losing the stamp only costs
 /// it the right to be rebound later.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "stamp_pool", session_id = %session_id, pool_id = %pool_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(session_id = %session_id, pool_id = %pool_id)
+)]
 pub async fn stamp_pool(state: &impl AccountResolutionContext, session_id: &str, pool_id: Uuid) {
     if let Err(e) = sqlx::query(
         "UPDATE session_tokens SET pool_id = $2 WHERE session_id = $1 AND revoked_at IS NULL",
@@ -407,6 +401,7 @@ mod tests {
 
     fn candidate(name: &str, five_hour_pct: f64) -> Candidate {
         Candidate {
+            id: uuid::Uuid::new_v4(),
             name: name.to_owned(),
             windows: vec![cctui_proto::api::soft_limit::UsageWindow {
                 key: cctui_proto::api::soft_limit::KEY_SESSION.to_owned(),
@@ -415,6 +410,7 @@ mod tests {
                 utilization: five_hour_pct,
                 amount_usd: None,
                 resets_at: Some(chrono::Utc::now() + chrono::Duration::hours(3)),
+                window_seconds: None,
                 model_id: None,
                 model_display_name: None,
             }],
@@ -630,7 +626,13 @@ mod host_boundary_tests {
         let host = Host { pool, usage: HashMap::new(), reauth: HashSet::new() };
         let bound =
             resolve_account_or_pool(&host, owner, Family::Openai, None, "workers").await.unwrap();
-        assert_eq!(bound, Bound { account: "automation".into(), pool_id: Some(group.id) });
+        assert_eq!(
+            bound,
+            Bound {
+                account: AccountRef::picked(account, "automation".into()),
+                pool_id: Some(group.id)
+            }
+        );
         assert!(
             resolve_pool_by_id(&host, Uuid::new_v4(), Family::Openai, None, group.id)
                 .await
@@ -652,7 +654,7 @@ mod host_boundary_tests {
             .unwrap();
         assert_eq!(
             resolve_account_or_pool(&host, owner, Family::Openai, None, "workers").await.unwrap(),
-            Bound { account: "workers".into(), pool_id: None }
+            Bound { account: AccountRef::named("workers".into()), pool_id: None }
         );
         host.pool.close().await;
     }

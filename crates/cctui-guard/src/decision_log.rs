@@ -59,8 +59,8 @@ pub struct Decision {
     /// `host:port`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub target: String,
-    /// `allow` / `deny` (checks, network), or a transition state
-    /// (`enter`/`allow`/`deny`).
+    /// `allow` / `deny` (checks, network), [`WATCHED`] for a check that would have
+    /// been denied but ran, or a transition state (`enter`/`allow`/`deny`).
     pub verdict: String,
     /// The matched rule or the denial reason; empty on a clean allow.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -68,6 +68,30 @@ pub struct Decision {
     /// The kernel-tokenized argv of an exec record.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub argv: Vec<String>,
+}
+
+impl Decision {
+    /// A record made now, with an empty subject and rule.
+    fn new(source: Source, kind: Kind, step: Option<i64>, verdict: &str) -> Self {
+        Self {
+            ts: now_ts(),
+            source,
+            kind,
+            step,
+            tool: None,
+            target: String::new(),
+            verdict: verdict.to_string(),
+            rule: String::new(),
+            argv: Vec::new(),
+        }
+    }
+}
+
+/// The verdict on a call that the rules forbid while its harness is only watched.
+pub const WATCHED: &str = "watch";
+
+const fn verdict(allowed: bool) -> &'static str {
+    if allowed { "allow" } else { "deny" }
 }
 
 /// Milliseconds-precision UTC timestamp without pulling in `chrono` (the guard
@@ -145,47 +169,31 @@ impl DecisionLog {
 
     /// Record a tool-call `/check` verdict.
     pub fn check(&self, step: i64, tool: &str, target: &str, allowed: bool, rule: &str) {
+        self.checked(step, tool, target, verdict(allowed), rule);
+    }
+
+    /// [`Self::check`] with the verdict as it is to stand in the log.
+    pub fn checked(&self, step: i64, tool: &str, target: &str, verdict: &str, rule: &str) {
         self.record(&Decision {
-            ts: now_ts(),
-            source: Source::Guard,
-            kind: Kind::Check,
-            step: Some(step),
             tool: Some(tool.to_string()),
             target: target.to_string(),
-            verdict: if allowed { "allow" } else { "deny" }.to_string(),
             rule: rule.to_string(),
-            argv: Vec::new(),
+            ..Decision::new(Source::Guard, Kind::Check, Some(step), verdict)
         });
     }
 
     /// Record that `step` became the active step (a timeline anchor).
     pub fn enter(&self, step: i64) {
-        self.record(&Decision {
-            ts: now_ts(),
-            source: Source::Guard,
-            kind: Kind::Enter,
-            step: Some(step),
-            tool: None,
-            target: String::new(),
-            verdict: "enter".to_string(),
-            rule: String::new(),
-            argv: Vec::new(),
-        });
+        self.record(&Decision::new(Source::Guard, Kind::Enter, Some(step), "enter"));
     }
 
     /// Record a `/transition` attempt outcome. `verdict` is `allow`/`deny`;
     /// `rule` carries the gate/judge detail on a refusal.
     pub fn transition(&self, from: i64, target: &str, verdict: &str, rule: &str) {
         self.record(&Decision {
-            ts: now_ts(),
-            source: Source::Guard,
-            kind: Kind::Transition,
-            step: Some(from),
-            tool: None,
             target: target.to_string(),
-            verdict: verdict.to_string(),
             rule: rule.to_string(),
-            argv: Vec::new(),
+            ..Decision::new(Source::Guard, Kind::Transition, Some(from), verdict)
         });
     }
 
@@ -194,30 +202,20 @@ impl DecisionLog {
     /// before the engine (unreadable target, timeout).
     pub fn exec(&self, step: Option<i64>, path: &str, argv: &[String], allowed: bool, rule: &str) {
         self.record(&Decision {
-            ts: now_ts(),
-            source: Source::Exec,
-            kind: Kind::Exec,
-            step,
             tool: Some(path.to_string()),
             target: argv.join(" "),
-            verdict: if allowed { "allow" } else { "deny" }.to_string(),
             rule: rule.to_string(),
             argv: argv.to_vec(),
+            ..Decision::new(Source::Exec, Kind::Exec, step, verdict(allowed))
         });
     }
 
     /// Record a guard-proxy egress verdict on `host:port`.
     pub fn network(&self, host_port: &str, allowed: bool, rule: &str) {
         self.record(&Decision {
-            ts: now_ts(),
-            source: Source::Proxy,
-            kind: Kind::Network,
-            step: None,
-            tool: None,
             target: host_port.to_string(),
-            verdict: if allowed { "allow" } else { "deny" }.to_string(),
             rule: rule.to_string(),
-            argv: Vec::new(),
+            ..Decision::new(Source::Proxy, Kind::Network, None, verdict(allowed))
         });
     }
 }

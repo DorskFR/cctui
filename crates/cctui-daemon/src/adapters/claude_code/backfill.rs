@@ -14,7 +14,7 @@
 //! that clean.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cctui_proto::adapter::{AdapterEvent, EndReason, SessionMeta};
 use serde::{Deserialize, Serialize};
@@ -43,11 +43,8 @@ struct JobState {
     // never tailed and stays invisible in the UI.
     #[serde(default, alias = "resumeSessionId")]
     resume_session_id: Option<String>,
-    #[serde(default)]
     cwd: Option<String>,
-    #[serde(default)]
     state: Option<JobPhase>,
-    #[serde(default)]
     activity: Option<String>,
     #[serde(default, alias = "firstTerminalAt")]
     first_terminal_at: Option<String>,
@@ -200,6 +197,24 @@ pub async fn run_once(
     Ok(count)
 }
 
+/// Emit what `path` holds past `key`'s offset, as events of `local_id`.
+async fn tail_whole(
+    path: &Path,
+    key: &str,
+    local_id: &str,
+    events: &mpsc::Sender<AdapterEvent>,
+    offsets: &mut OffsetStore,
+) {
+    let off = offsets.get(key);
+    let Ok((evts, new_off)) = transcript::tail_once(path, local_id, off) else { return };
+    if new_off != off {
+        offsets.set(key.to_owned(), new_off);
+    }
+    for evt in evts {
+        let _ = events.send(evt).await;
+    }
+}
+
 async fn backfill_one(
     short: &str,
     job: &JobState,
@@ -229,15 +244,7 @@ async fn backfill_one(
     // session, even across a `/clear` rotation (below).
     if let Some(cwd) = job.cwd.as_deref() {
         let path = transcript::transcript_path(&cfg.projects_root, cwd, session_id);
-        let off = offsets.get(session_id);
-        if let Ok((evts, new_off)) = transcript::tail_once(&path, session_id, off) {
-            if new_off != off {
-                offsets.set(session_id.to_owned(), new_off);
-            }
-            for evt in evts {
-                let _ = events.send(evt).await;
-            }
-        }
+        tail_whole(&path, session_id, session_id, events, offsets).await;
 
         // follow a `/clear` rotation into the new transcript, emitting
         // the same `context_reset` boundary the live path uses (control.rs) so
@@ -248,26 +255,17 @@ async fn backfill_one(
         let resume = job.resume_session_id.as_deref().filter(|r| !r.is_empty() && *r != session_id);
         if let Some(resume) = resume {
             let _ = events
-                .send(AdapterEvent::Message {
-                    local_id: session_id.to_owned(),
-                    payload: json!({
+                .send(crate::adapters::message(
+                    session_id,
+                    json!({
                         "role": "context_reset",
                         "text": "context reset (/clear · /compact)",
                         "session_id": resume,
                     }),
-                    turn_id: None,
-                })
+                ))
                 .await;
             let path = transcript::transcript_path(&cfg.projects_root, cwd, resume);
-            let off = offsets.get(resume);
-            if let Ok((evts, new_off)) = transcript::tail_once(&path, session_id, off) {
-                if new_off != off {
-                    offsets.set(resume.to_owned(), new_off);
-                }
-                for evt in evts {
-                    let _ = events.send(evt).await;
-                }
-            }
+            tail_whole(&path, resume, session_id, events, offsets).await;
         }
     }
 

@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod asset_links;
 pub mod gateway;
 pub mod instance;
 pub mod internal;

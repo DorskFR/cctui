@@ -75,7 +75,7 @@
 				onopen={() => panel?.focusSearch()}
 			>
 				{#snippet trigger()}
-					<Icon name="plus" />{m.spawn_add_label()}
+					<Icon name="plus" style="margin-inline-end: var(--sp-1)" />{m.spawn_add_label()}
 				{/snippet}
 				<LabelMenu
 					bind:this={panel}

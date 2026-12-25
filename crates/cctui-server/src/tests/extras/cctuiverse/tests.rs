@@ -333,6 +333,46 @@ async fn outbound_honours_review_and_the_message_cap() {
     cleanup(&state.pool, &[uid]).await;
 }
 
+#[tokio::test]
+async fn a_message_that_fails_on_a_room_link_is_announced_to_its_owner() {
+    let Some(state) = test_state("failed_message_on_a_room_link").await else { return };
+    let pool = &state.pool;
+    let (uid, _) = seed_owner(pool).await;
+    let room: Uuid =
+        sqlx::query_scalar("INSERT INTO rooms (user_id, name) VALUES ($1, 'wave') RETURNING id")
+            .bind(uid)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let (link, _) =
+        handshake::create_invite(&state, uid, Target::Room(room), "alice").await.unwrap();
+    let row: i64 = sqlx::query_scalar(
+        "INSERT INTO cctuiverse_messages (link_id, message_id, direction, kind, body, status) \
+         VALUES ($1, gen_random_uuid(), 'out', 'room_post', '{}', 'queued') RETURNING id",
+    )
+    .bind(link.id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(matches!(outbox::attempt(&state, &link, row).await, SendOutcome::Refused(_)));
+
+    let mut told: Vec<String> = Vec::new();
+    for _ in 0..50 {
+        told = sqlx::query_scalar("SELECT body FROM notifications WHERE user_id = $1")
+            .bind(uid)
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        if !told.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(told, ["message to remote session not delivered: the link has no key"]);
+    sqlx::query("DELETE FROM rooms WHERE id = $1").bind(room).execute(pool).await.ok();
+    cleanup(pool, &[uid]).await;
+}
+
 async fn markers(pool: &sqlx::PgPool, sid: &str) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT payload->>'text' FROM stream_events \
@@ -342,6 +382,17 @@ async fn markers(pool: &sqlx::PgPool, sid: &str) -> Vec<String> {
     .fetch_all(pool)
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn the_same_thing_happening_twice_leaves_two_markers() {
+    let Some(state) = test_state("cctuiverse_marker_twice").await else { return };
+    let (uid, sid) = seed_owner(&state.pool).await;
+    for _ in 0..2 {
+        audit(&state.pool, &sid, "the cctuiverse link with bob expired").await;
+    }
+    assert_eq!(markers(&state.pool, &sid).await.len(), 2);
+    cleanup(&state.pool, &[uid]).await;
 }
 
 async fn close_notices(pool: &sqlx::PgPool, link_id: Uuid) -> Vec<String> {

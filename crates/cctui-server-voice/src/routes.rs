@@ -51,11 +51,7 @@ fn config_info(c: SpeechConfig) -> VoiceConfigInfo {
     }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "config", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn config<S: VoiceContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -72,7 +68,7 @@ struct AudioForm {
 
 /// The `file`, `language` and `model` parts of a transcribe request, the
 /// audio capped at [`MAX_AUDIO_BYTES`].
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "read_audio_form"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn read_audio_form(mut multipart: Multipart) -> Result<AudioForm, AppError> {
     let bad = |msg: &str| AppError::new(StatusCode::BAD_REQUEST, msg);
     let (mut audio, mut mime, mut language, mut model) = (None, None, None, None);
@@ -132,11 +128,7 @@ pub async fn transcribe<S: VoiceContext>(
     Ok(Json(VoiceTranscript { text }))
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "speak", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn speak<S: VoiceContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -144,9 +136,6 @@ pub async fn speak<S: VoiceContext>(
 ) -> Result<Response, AppError> {
     if req.text.trim().is_empty() {
         return Err(AppError::new(StatusCode::BAD_REQUEST, "text is required"));
-    }
-    if req.speed.is_some_and(|s| !(0.25..=4.0).contains(&s)) {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "speed must be between 0.25 and 4"));
     }
     let client = state.speech_client().await?;
     let plain = crate::text::strip_markdown(&req.text);
@@ -165,22 +154,18 @@ pub async fn speak<S: VoiceContext>(
     };
     let text = summary.as_deref().unwrap_or(text);
     let (format, stream) =
-        client.synthesize_all(text, req.voice, req.speed).await.map_err(|e| speech_error(&e))?;
+        client.synthesize_all(text, req.voice).await.map_err(|e| speech_error(&e))?;
     Ok(([(http::header::CONTENT_TYPE, audio_mime(&format))], Body::from_stream(stream))
         .into_response())
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "voices", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn voices<S: VoiceContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<VoiceVoices>, AppError> {
     let client = state.speech_client().await?;
-    let voices = client.voices().await.map_err(|e| speech_error(&e))?;
+    let voices = client.voices(&client.config().tts_model).await.map_err(|e| speech_error(&e))?;
     Ok(Json(VoiceVoices { voices }))
 }
 

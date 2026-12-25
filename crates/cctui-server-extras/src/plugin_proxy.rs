@@ -17,12 +17,13 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{HeaderMap, HeaderName, HeaderValue};
 use axum::response::{IntoResponse, Response};
+use cctui_server_kernel::store::settings;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::sync::LazyLock;
 
 use crate::context::ExtrasContext;
-use cctui_server_kernel::auth::AuthContext;
+use cctui_server_kernel::auth::{AuthContext, KeyKind};
 
 pub const USER_ID_HEADER: &str = "x-cctui-user-id";
 pub const USER_NAME_HEADER: &str = "x-cctui-user-name";
@@ -30,26 +31,23 @@ pub const PLUGIN_HEADER: &str = "x-cctui-plugin";
 pub const TS_HEADER: &str = "x-cctui-ts";
 pub const SIG_HEADER: &str = "x-cctui-sig";
 
+/// Request headers a proxy never passes on: those of the connection itself and
+/// the caller's cctui credentials.
+#[must_use]
+pub fn connection_header(name: &str) -> bool {
+    matches!(name, "host" | "authorization" | "proxy-authenticate" | "proxy-authorization" | "te")
+        || response_strip(name)
+}
+
 /// Headers that are per-connection, or that would let a caller impersonate the
 /// proxy's own identity assertion.
 fn strip(name: &str) -> bool {
-    matches!(
-        name,
-        "host"
-            | "authorization"
-            | "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-            | "content-length"
-    ) || name.starts_with("x-cctui-")
+    connection_header(name) || name.starts_with("x-cctui-")
 }
 
-fn response_strip(name: &str) -> bool {
+/// Response headers of the upstream connection, not of the answer.
+#[must_use]
+pub fn response_strip(name: &str) -> bool {
     matches!(
         name,
         "connection"
@@ -166,7 +164,7 @@ fn transport_error(e: reqwest::Error) -> String {
     out
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "backend", user_id = %ctx.user_id, plugin_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, plugin_id = %id))]
 pub async fn backend<S: ExtrasContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -175,6 +173,13 @@ pub async fn backend<S: ExtrasContext>(
 ) -> Response {
     if ctx.requires(cctui_server_kernel::auth::Scope::Read).is_err() {
         return text(StatusCode::FORBIDDEN, "this credential may not reach plugin backends");
+    }
+    // The backend sees a user, not what their key may do. The plugin's own host
+    // token holds only `read` and may still write there.
+    let kind = request.extensions().get::<KeyKind>().cloned();
+    let own_token = matches!(kind, Some(KeyKind::Plugin(_)));
+    if !request.method().is_safe() && !own_token && !cctui_server_kernel::authz::can_write(&ctx) {
+        return text(StatusCode::FORBIDDEN, "this key may only read");
     }
     if state.plugins().get(&id).is_none() {
         crate::plugin_store::sync_or_warn(state.pool(), state.plugins(), &state).await;
@@ -251,24 +256,19 @@ pub async fn backend<S: ExtrasContext>(
         .unwrap_or_else(|_| text(StatusCode::BAD_GATEWAY, "malformed response from the backend"))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "caller_enabled", user_id = %ctx.user_id, plugin_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, plugin_id = %id))]
 async fn caller_enabled(state: &impl ExtrasContext, ctx: &AuthContext, id: &str) -> bool {
-    let settings: Option<serde_json::Value> =
-        match sqlx::query_scalar("SELECT data FROM user_settings WHERE user_id = $1")
-            .bind(ctx.user_id)
-            .fetch_optional(state.pool())
-            .await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("db error: {e}");
-                return false;
-            }
-        };
+    let settings = match settings::user_settings(state.pool(), ctx.user_id).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!("db error: {e}");
+            return false;
+        }
+    };
     crate::plugins::enabled_ids(settings.as_ref()).iter().any(|e| e == id)
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "user_name", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn user_name(state: &impl ExtrasContext, ctx: &AuthContext) -> String {
     sqlx::query_scalar::<_, String>("SELECT name FROM users WHERE id = $1")
         .bind(ctx.user_id)

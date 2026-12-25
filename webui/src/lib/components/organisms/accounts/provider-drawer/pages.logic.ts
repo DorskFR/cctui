@@ -8,6 +8,7 @@ export const PAGE_IDS = [
 	'ui',
 	'privacy',
 	'tools',
+	'auto',
 	'speed',
 	'reasoning',
 	'gateway',
@@ -54,7 +55,7 @@ export function pagesFor(kind: string): PageId[] {
 	// Only a first-party credential has reset programs; a compatible endpoint
 	// would get a page that can never fill.
 	if (kind === 'anthropic' || kind === 'openai') out.push('resets');
-	if (family === 'anthropic') out.push('ui', 'privacy', 'tools');
+	if (family === 'anthropic') out.push('ui', 'privacy', 'tools', 'auto');
 	if (family === 'openai') out.push('speed', 'reasoning', 'privacy');
 	out.push('models', 'gateway', 'advanced');
 	return out;

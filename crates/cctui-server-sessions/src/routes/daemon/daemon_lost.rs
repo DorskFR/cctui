@@ -71,6 +71,7 @@ pub(super) fn schedule_daemon_lost<S: SessionsContext>(
 
 /// A worker tears its daemon down right after its workflow guard exits, so a
 /// guard-exited session ends `completed` at the disconnect, not after the grace.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 async fn complete_guard_exited<S: SessionsContext>(
     state: &S,
     machine_id: Uuid,
@@ -98,6 +99,7 @@ async fn complete_guard_exited<S: SessionsContext>(
 
 /// The ids ended `completed`: those whose guard exited, per this replica's
 /// mirror (`exited_here`) or the table any replica wrote.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn mark_guard_exited(
     pool: &sqlx::PgPool,
     machine_id: Uuid,
@@ -143,6 +145,7 @@ pub const FINISHED_BEFORE_END: &str = "finished; its daemon disconnected before 
 
 /// A dispatched run that settled done ends `completed`: that is the end its
 /// daemon sends at shutdown, which a socket closed first never delivers.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 async fn complete_finished_dispatches<S: SessionsContext>(
     state: &S,
     machine_id: Uuid,
@@ -175,6 +178,7 @@ struct DispatchedRow {
 
 /// The ids ended `completed`: dispatched sessions the result endpoint reports
 /// done, unless a workflow guard has not reached its exit.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn mark_finished_dispatches(
     pool: &sqlx::PgPool,
     machine_id: Uuid,
@@ -243,6 +247,7 @@ pub async fn mark_finished_dispatches(
 /// and reconnected to a peer replica never cancels the mark scheduled here, but
 /// its heartbeats keep `machines.last_seen_at` fresh from whichever pod they
 /// land on. A DB error answers "not seen", so the mark still lands.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 async fn daemon_seen_recently(pool: &sqlx::PgPool, machine_id: Uuid) -> bool {
     match sqlx::query_scalar::<_, chrono::DateTime<Utc>>(
         "SELECT last_seen_at FROM machines WHERE id = $1",
@@ -270,6 +275,7 @@ fn seen_within(
 
 /// The ids actually ended. A session another replica holds a live
 /// announcement for was re-announced there and is not lost.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn mark_daemon_lost(
     pool: &sqlx::PgPool,
     machine_id: Uuid,

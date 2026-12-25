@@ -16,37 +16,38 @@ use uuid::Uuid;
 
 use crate::context::SessionsContext;
 use crate::error::AppError;
-use crate::routes::context::reach::hold_agent_reach;
+use crate::routes::context::reach::{approved_spec, hold_agent_reach};
 use crate::routes::context::targets::{self, Targets};
 use crate::routes::context::{
-    ContextItem, ContextItemSpec, ContextMatch, KINDS, approval_title, attach_memories, clean_name,
-    clean_spec, count_for_user, db_err, insert, list_for_user, ownership, propose, spec_of, update,
+    ContextItem, ContextItemSpec, ContextMatch, KINDS, approval_title, attach_memories, cap,
+    clean_name, clean_spec, count_for_user, db_err, insert, list_for_user, list_shared_rules,
+    ownership, propose, shown_title, spec_of, update,
 };
 
 pub const SAVES_PER_HOUR: i64 = 20;
 pub const MAX_ITEMS_PER_USER: i64 = 200;
 
 fn bad(msg: impl Into<String>) -> AppError {
-    AppError::new(StatusCode::BAD_REQUEST, msg)
+    AppError::bad_request(msg)
 }
 
-async fn calling_owner<S: SessionsContext>(
+/// The user the calling machine key and its session both belong to.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn calling_owner<S: SessionsContext>(
     state: &S,
     headers: &HeaderMap,
     session_id: &str,
 ) -> Result<Uuid, AppError> {
-    let caller = crate::routes::spawn_child::machine_user(state, headers)
-        .await
-        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+    let caller = crate::routes::spawn_child::machine_user(state, headers).await?;
     let owner: Option<Option<Uuid>> =
         sqlx::query_scalar("SELECT user_id FROM sessions WHERE id = $1")
             .bind(session_id)
             .fetch_optional(state.pool())
             .await?;
     match owner {
-        None => Err(AppError::new(StatusCode::NOT_FOUND, "calling session not found")),
+        None => Err(AppError::not_found("calling session not found")),
         Some(Some(uid)) if uid == caller => Ok(uid),
-        Some(_) => Err(AppError::new(StatusCode::FORBIDDEN, "session belongs to another user")),
+        Some(_) => Err(AppError::forbidden("session belongs to another user")),
     }
 }
 
@@ -55,7 +56,7 @@ pub fn entry(item: &ContextItem, targets: &Targets) -> ContextToolEntry {
     ContextToolEntry {
         kind: item.kind.clone(),
         name: item.name.clone(),
-        title: item.title.clone(),
+        title: shown_title(item).to_owned(),
         match_: item.match_.clone(),
         match_summary: Some(targets.render(&item.match_)),
         enabled: item.enabled,
@@ -100,6 +101,7 @@ pub fn edited_spec(
 }
 
 /// `POST /api/v1/daemon/sessions/{id}/context`.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn context_tool<S: SessionsContext>(
     State(state): State<S>,
     headers: HeaderMap,
@@ -132,6 +134,7 @@ fn known_kind(kind: &str) -> Result<(), AppError> {
     if KINDS.contains(&kind) { Ok(()) } else { Err(bad("kind must be memory, prompt or rule")) }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn list<S: SessionsContext>(
     state: &S,
     owner: Uuid,
@@ -153,6 +156,7 @@ async fn list<S: SessionsContext>(
     })
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn show<S: SessionsContext>(
     state: &S,
     owner: Uuid,
@@ -162,18 +166,43 @@ async fn show<S: SessionsContext>(
     known_kind(kind)?;
     let name = clean_name(req.name.as_deref().unwrap_or_default())?;
     let items = list_for_user(state.pool(), owner).await?;
+    let shared =
+        if kind == "rule" { list_shared_rules(state.pool(), owner).await? } else { Vec::new() };
     let item = items
         .iter()
+        .chain(&shared)
         .find(|i| i.kind == kind && i.name == name)
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, format!("no {kind} named `{name}`")))?;
+        .ok_or_else(|| AppError::not_found(format!("no {kind} named `{name}`")))?;
     let targets = Targets::load(state.pool(), owner).await?;
     Ok(ContextToolResponse {
         item: Some(entry(item, &targets)),
-        body: Some(item.body.clone()),
+        body: Some(shown_body(item)),
         ..ContextToolResponse::default()
     })
 }
 
+pub const PENDING_LABEL: &str = "[pending proposal, awaiting approval: not live yet]";
+
+/// A new item saved for approval has an empty live body and its text only in
+/// `pending`, so the proposal is shown, labelled, after any live body.
+#[must_use]
+pub fn shown_body(item: &ContextItem) -> String {
+    let Some(pending) = &item.pending else {
+        return item.body.clone();
+    };
+    if item.body.is_empty() {
+        return format!("{PENDING_LABEL}\n\n{}", pending.body);
+    }
+    if pending.body == item.body {
+        return format!("{}\n\n{PENDING_LABEL} (settings change only, body unchanged)", item.body);
+    }
+    format!(
+        "{}\n\n{PENDING_LABEL} (replaces the body above once approved)\n\n{}",
+        item.body, pending.body
+    )
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn saves_this_hour(pool: &sqlx::PgPool, session_id: &str) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT count(*) FROM context_tool_saves \
@@ -184,6 +213,7 @@ async fn saves_this_hour(pool: &sqlx::PgPool, session_id: &str) -> Result<i64, s
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn record_save(pool: &sqlx::PgPool, session_id: &str) {
     let done = sqlx::query(
         "WITH gone AS (DELETE FROM context_tool_saves \
@@ -198,6 +228,7 @@ async fn record_save(pool: &sqlx::PgPool, session_id: &str) {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner, session_id = %session_id))]
 async fn save<S: SessionsContext>(
     state: &S,
     owner: Uuid,
@@ -232,28 +263,22 @@ async fn save<S: SessionsContext>(
 
     let item = match (mode, existing) {
         ("create", Some(_)) => {
-            return Err(AppError::new(
-                StatusCode::CONFLICT,
-                format!("a {kind} named `{name}` already exists; save with mode replace or append"),
-            ));
+            return Err(AppError::conflict(format!(
+                "a {kind} named `{name}` already exists; save with mode replace or append"
+            )));
         }
         ("create", None) => {
             if count_for_user(state.pool(), owner).await? >= MAX_ITEMS_PER_USER {
-                return Err(AppError::new(
-                    StatusCode::CONFLICT,
-                    format!("a user may hold at most {MAX_ITEMS_PER_USER} context items"),
-                ));
+                return Err(AppError::conflict(format!(
+                    "a user may hold at most {MAX_ITEMS_PER_USER} context items"
+                )));
             }
             let mut match_ = req.match_.clone().unwrap_or_default();
             hold_agent_reach(&ContextMatch::default(), &mut match_)?;
             let spec = clean_spec(ContextItemSpec {
                 kind: kind.to_owned(),
                 name: name.clone(),
-                title: req
-                    .title
-                    .clone()
-                    .filter(|t| !t.trim().is_empty())
-                    .unwrap_or_else(|| name.clone()),
+                title: req.title.clone().unwrap_or_default(),
                 body: req.body.clone().unwrap_or_default(),
                 match_,
                 enabled: true,
@@ -270,10 +295,9 @@ async fn save<S: SessionsContext>(
             created.map_err(db_err)?
         }
         (_, None) => {
-            return Err(AppError::new(
-                StatusCode::NOT_FOUND,
-                format!("no {kind} named `{name}`; save with mode create"),
-            ));
+            return Err(AppError::not_found(format!(
+                "no {kind} named `{name}`; save with mode create"
+            )));
         }
         (mode, Some(existing)) => {
             let mut next = edited_spec(existing, mode, req, &date, needs_approval);
@@ -286,22 +310,43 @@ async fn save<S: SessionsContext>(
             } else {
                 update(state.pool(), owner, existing.id, &next, Some(session_id)).await
             };
-            saved
-                .map_err(db_err)?
-                .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "context item not found"))?
+            saved.map_err(db_err)?.ok_or_else(|| AppError::not_found("context item not found"))?
         }
     };
     record_save(state.pool(), session_id).await;
+    let warning = overflow_warning(state.pool(), &item).await;
     if needs_approval {
         file_approval_card(state, session_id, &item).await;
     }
     Ok(ContextToolResponse {
         item: Some(entry(&item, &targets)),
         pending: needs_approval,
+        warning,
         ..ContextToolResponse::default()
     })
 }
 
+/// What a saved rule pushes out of a launch, once approved if it waits for that.
+#[tracing::instrument(target = "otel", skip_all)]
+async fn overflow_warning(pool: &sqlx::PgPool, item: &ContextItem) -> Option<String> {
+    let next = match approved_spec(item) {
+        Some(spec) => cap::as_saved(pool, item.user_id, Some(item), &spec).await,
+        None => Ok(item.clone()),
+    };
+    let found = match next {
+        Ok(next) => cap::check(pool, &next).await,
+        Err(e) => Err(e),
+    };
+    match found {
+        Ok(found) => found.overflow.as_ref().map(cap::warning),
+        Err(e) => {
+            tracing::warn!(item = %item.id, error = %e, "rule size check failed");
+            None
+        }
+    }
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn file_approval_card<S: SessionsContext>(state: &S, session_id: &str, item: &ContextItem) {
     let req = AddUserActionRequest {
         title: approval_title(&item.kind, &item.name),
@@ -344,6 +389,7 @@ mod tests {
             match_: ContextMatch { paths: vec!["/w".into()], ..ContextMatch::default() },
             tags: Vec::new(),
             enabled: true,
+            must_deliver: false,
             version: 3,
             pending: None,
             created_by_session: Some("s-0".into()),
@@ -416,6 +462,33 @@ mod tests {
         let next = edited_spec(&item, "replace", &call("replace", "fresh"), "D", false);
         assert_eq!(next.body, "fresh");
         assert_eq!(next.title, "Notes");
+    }
+
+    #[test]
+    fn show_returns_a_new_items_pending_text_labelled_as_unapproved() {
+        let mut item = memory("");
+        item.enabled = false;
+        item.pending =
+            Some(ContextItemSpec { body: "always run the linter".into(), ..spec_of(&item) });
+        let shown = shown_body(&item);
+        assert!(shown.starts_with(PENDING_LABEL), "{shown}");
+        assert!(shown.ends_with("always run the linter"), "{shown}");
+    }
+
+    #[test]
+    fn show_keeps_the_live_body_and_appends_a_pending_edit() {
+        let mut item = memory("live text");
+        item.pending = Some(ContextItemSpec { body: "edited text".into(), ..spec_of(&item) });
+        let shown = shown_body(&item);
+        assert!(shown.starts_with("live text\n\n"), "{shown}");
+        let (live, proposed) = shown.split_once(PENDING_LABEL).unwrap();
+        assert!(!live.contains("edited text"), "{shown}");
+        assert!(proposed.ends_with("edited text"), "{shown}");
+    }
+
+    #[test]
+    fn show_without_a_proposal_is_the_live_body_unchanged() {
+        assert_eq!(shown_body(&memory("live text")), "live text");
     }
 
     #[test]

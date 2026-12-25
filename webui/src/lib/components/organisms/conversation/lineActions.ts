@@ -22,7 +22,47 @@ export function bubbleSelection(bubble: Element | null): string | null {
 	return text;
 }
 
-// Save a single message as a PNG, rendered with the current theme.
+const UNCLAMP: [string, string][] = [
+	['max-height', 'none'],
+	['overflow', 'visible'],
+	['mask-image', 'none'],
+	['-webkit-mask-image', 'none']
+];
+
+// Lift a collapsed bubble's clamp with inline styles for the capture, and take
+// its expand control out of the layout: the rasteriser copies the live node's
+// computed styles, so the copy shows exactly what the screen shows.
+// Returns the undo, which puts the bubble back the way the reader left it.
+function unclampForCapture(node: HTMLElement): () => void {
+	const undo: (() => void)[] = [];
+	for (const b of node.querySelectorAll<HTMLElement>('.bubble.clamped, .bubble.cut')) {
+		for (const [prop, value] of UNCLAMP) {
+			const prev = b.style.getPropertyValue(prop);
+			const prio = b.style.getPropertyPriority(prop);
+			b.style.setProperty(prop, value, 'important');
+			undo.push(() => {
+				if (prev) b.style.setProperty(prop, prev, prio);
+				else b.style.removeProperty(prop);
+			});
+		}
+	}
+	for (const t of node.querySelectorAll<HTMLElement>('[data-bubble-toggle]')) {
+		const prev = t.style.display;
+		t.style.display = 'none';
+		undo.push(() => {
+			t.style.display = prev;
+		});
+	}
+	return () => {
+		for (const u of undo) u();
+	};
+}
+
+export const isExpandControl = (n: Node): boolean =>
+	n instanceof HTMLElement && n.hasAttribute('data-bubble-toggle');
+
+// Save a single message as a PNG, rendered with the current theme, always
+// whole: a collapsed bubble is captured expanded, without its expand control.
 // We snapshot the live `.line` node (so theme colors come for free), filtering
 // out the hover action buttons, and bake the page background in so transparent
 // bubbles read correctly. html-to-image is loaded on demand to keep it out of
@@ -40,17 +80,20 @@ export async function saveLineImage(from: Element, ln: Line) {
 		// theme tokens (and any `opacity:0` on the capture root) resolve to nothing,
 		// yielding a blank PNG. The visible node is already laid out with fonts
 		// loaded and every var/color-mix resolved, so capturing it directly paints
-		// the full content. We only hide the hover action buttons for the duration
-		// of the capture, then restore them.
+		// the full content. We only hide the hover action buttons and lift the
+		// bubble clamp for the duration of the capture, then restore them.
+		const scroller = node.closest<HTMLElement>('.conv');
+		const scrollTop = scroller?.scrollTop;
 		const actions = node.querySelector<HTMLElement>('.line-actions');
 		const prevActionsDisplay = actions?.style.display ?? '';
 		if (actions) actions.style.display = 'none';
-		// Make sure fonts are ready so glyphs paint rather than render as blank
-		// boxes, and let the layout settle (the hidden action buttons reflow).
-		if (document.fonts?.ready) await document.fonts.ready;
-		await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+		const reclamp = unclampForCapture(node);
 		let dataUrl: string;
 		try {
+			// Make sure fonts are ready so glyphs paint rather than render as blank
+			// boxes, and let the layout settle (the hidden action buttons reflow).
+			if (document.fonts?.ready) await document.fonts.ready;
+			await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 			const rect = node.getBoundingClientRect();
 			// The capture adds a uniform PADDING with box-sizing:border-box, which
 			// shrinks the content box by 2×pad — so the content (laid out at its full
@@ -68,10 +111,13 @@ export async function saveLineImage(from: Element, ln: Line) {
 				backgroundColor: bg,
 				width: contentW + pad * 2,
 				height: contentH + pad * 2,
+				filter: (n) => !isExpandControl(n),
 				style: { margin: '0', padding: `${pad}px`, boxSizing: 'border-box', background: bg }
 			});
 		} finally {
+			reclamp();
 			if (actions) actions.style.display = prevActionsDisplay;
+			if (scroller && scrollTop !== undefined) scroller.scrollTop = scrollTop;
 		}
 		const a = document.createElement('a');
 		a.download = `cctui-message-${ln.ts}.png`;

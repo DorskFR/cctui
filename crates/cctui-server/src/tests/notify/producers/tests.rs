@@ -173,6 +173,59 @@ async fn acting_on_the_notification_ticks_the_user_action() {
     assert_eq!(decision_events(&state.pool, n.id).await.len(), 1);
 }
 
+#[tokio::test]
+async fn an_answer_after_the_notice_expired_still_reaches_the_agent() {
+    let Some(state) = state("producer_user_action_late").await else { return };
+    let (_, sid) = seed_session(&state.pool, "producer-ua-late").await;
+    let tick = async |id, by| {
+        user_actions::tick(&state, &sid, id, UserActionStatus::Done, Some("plugged"), by)
+            .await
+            .unwrap()
+    };
+    for (title, blocking, by, events) in [
+        ("Plug the yubikey", true, UserActionResolver::User, 1),
+        ("Look at the colours", false, UserActionResolver::User, 0),
+        ("Never mind", true, UserActionResolver::Agent, 0),
+    ] {
+        let id = add(&state, &sid, title, blocking).await;
+        let first = notice_for(&state.pool, id).await;
+        store::act(&state.pool, first.id, Edge::Expire).await.unwrap().unwrap();
+        assert_eq!(decision_events(&state.pool, first.id).await.len(), usize::from(blocking));
+
+        assert!(matches!(tick(id, by).await, Ticked::Applied(_)));
+        let mut told = Vec::new();
+        for n in notices_for(&state.pool, id).await.iter().filter(|n| n.id != first.id) {
+            assert_eq!((n.state.as_str(), n.decision.as_deref()), ("acted", Some("done")));
+            told.extend(decision_events(&state.pool, n.id).await);
+        }
+        assert_eq!(told.len(), events, "{title}");
+        assert!(told.iter().all(|e| e.payload["note"] == "plugged"));
+        assert_eq!(decision_events(&state.pool, first.id).await.len(), usize::from(blocking));
+    }
+}
+
+#[tokio::test]
+async fn a_message_of_the_user_closes_the_approval_it_answers() {
+    let Some(state) = state("producer_approval_answered").await else { return };
+    let (_, sid) = seed_session(&state.pool, "producer-answered").await;
+    let n = approval_for(&state.pool, &sid).await;
+    let still_open = async || store::get(&state.pool, n.id).await.unwrap().unwrap().state;
+
+    let (_, taken) = cctui_server_sessions::cold_hold::fold(&state, &sid, "/compact".into()).await;
+    cctui_server_sessions::cold_hold::folded(&state, taken, true).await;
+    assert_eq!(still_open().await, "pending", "a slash command answers nothing");
+    for (sent, after) in [(false, "pending"), (true, "resolved")] {
+        let (text, taken) =
+            cctui_server_sessions::cold_hold::fold(&state, &sid, "yes, ship it".into()).await;
+        assert_eq!(text, "yes, ship it");
+        cctui_server_sessions::cold_hold::folded(&state, taken, sent).await;
+        assert_eq!(still_open().await, after);
+    }
+    let edge = Edge::Act { action: "approve", note: None, channel: "web", by: None };
+    assert!(!store::act(&state.pool, n.id, edge).await.unwrap().unwrap().transition.applied);
+    assert!(decision_events(&state.pool, n.id).await.is_empty(), "no second answer");
+}
+
 fn caller(user_id: Uuid) -> AuthContext {
     AuthContext {
         user_id,

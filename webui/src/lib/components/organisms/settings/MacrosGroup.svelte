@@ -14,7 +14,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { modes } from '../spawn/options';
 	import { harnessModelsFallback } from '#lib/domainTables.ts';
-	import { effortsFor, macroProblems, newMacro } from '../macros.logic';
+	import { effortsFor, MACRO_PROMPT_MAX, macroProblems, macroPromptTooLong, newMacro } from '../macros.logic';
 
 	const machinesQ = useMachineResources(() => true);
 	const poolsQ = useAccountPools(() => hasFeature('account_sharing'));
@@ -26,6 +26,7 @@
 	// The row being edited (a copy: nothing lands until Save).
 	let draft = $state<MacroSpec | null>(null);
 	const problems = $derived(draft ? macroProblems(draft) : []);
+	const tooLong = $derived(!!draft && macroPromptTooLong(draft.prompt));
 
 	const machineName = (id: string | null) => {
 		const row = machines.find((r) => r.machine_id === id);
@@ -40,7 +41,7 @@
 		draft = { ...mac };
 	}
 	function save() {
-		if (!draft || problems.length) return;
+		if (!draft || problems.length || tooLong) return;
 		const next = { ...draft, title: draft.title.trim(), working_dir: draft.working_dir?.trim() ?? null };
 		const idx = list.findIndex((x) => x.id === next.id);
 		settings.setMacros(idx < 0 ? [...list, next] : list.map((x, i) => (i === idx ? next : x)));
@@ -158,7 +159,7 @@
 				<SettingRow label={m.spawn_effort_label()}>
 					<Select style="width:100%" value={draft.effort ?? ''} onchange={(e) => (draft!.effort = orNull(sel(e)))}>
 						<option value="">{m.spawn_effort_default()}</option>
-						{#each effortsFor(draft.adapter) as lv (lv)}
+						{#each effortsFor(draft.adapter, draft.effort) as lv (lv)}
 							<option value={lv}>{lv}</option>
 						{/each}
 					</Select>
@@ -194,9 +195,11 @@
 				<SettingRow label="" wide selfLabelled>
 					<div class="acts">
 						<Button onclick={() => (draft = null)}>{m.common_cancel()}</Button>
-						<Button variant="primary" disabled={problems.length > 0} onclick={save}>{m.common_save()}</Button>
+						<Button variant="primary" disabled={problems.length > 0 || tooLong} onclick={save}>{m.common_save()}</Button>
 						{#if problems.length}
 							<Text size="xs" tone="faint">{m.settings_macros_incomplete()}</Text>
+						{:else if tooLong}
+							<Text size="xs" tone="danger">{m.settings_macros_prompt_too_long({ max: MACRO_PROMPT_MAX })}</Text>
 						{/if}
 					</div>
 				</SettingRow>

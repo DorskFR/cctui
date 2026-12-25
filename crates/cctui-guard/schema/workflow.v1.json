@@ -50,6 +50,7 @@
       ]
     },
     "SetDefinition": {
+      "additionalProperties": false,
       "description": "A tool-set / network-set definition authored inline in the prompt.\n`extend` distinguishes `[name]+:` (append) from `[name]:` (replace).",
       "properties": {
         "extend": {
@@ -69,6 +70,7 @@
       "type": "object"
     },
     "Transition": {
+      "additionalProperties": false,
       "description": "A typed `[transition]`: the valid next step numbers and whether `Exit` is an\nauthored target (Exit is always allowed regardless, per the engine).",
       "properties": {
         "exit": {
@@ -103,6 +105,7 @@
       "type": "string"
     },
     "WorkflowStep": {
+      "additionalProperties": false,
       "description": "One compiled workflow step: the typed equivalent of a parsed [`Step`].",
       "properties": {
         "allowed": {
@@ -165,8 +168,13 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
   "description": "The canonical compiled workflow: a version tag plus the ordered steps.",
   "properties": {
+    "$schema": {
+      "description": "Where an editor finds this schema; without effect.",
+      "type": ["string", "null"]
+    },
     "network_default": {
       "anyOf": [
         {

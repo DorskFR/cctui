@@ -16,7 +16,9 @@ vi.mock('#lib/queries/index.ts', () => {
 	return {
 		useUserAcls: () => q({ user_id: 'u1', scopes: state.ceiling }),
 		useUserKeys: () => q(state.keys),
+		useMe: () => q({ user_id: 'u1', user_name: 'jeanne', token_preview: 'cctui_u_zz…zz' }),
 		useMachines: () => q([]),
+		useSessions: () => q({ sessions: [] }),
 		useTokens: () => q([]),
 		useUserPasskeys: () => q({ passkeys: [] }),
 		useHiddenOwners: () => q({ owners: [] }),
@@ -96,7 +98,7 @@ describe('AccessDetail, a plain user on their own page', () => {
 
 		expect(byLabel(m.users_mint_key())).toBeDefined();
 		expect(byLabel(m.access_edit_scopes())).toBeUndefined();
-		expect(byLabel(m.users_revoke_key())).toBeUndefined();
+		expect(byLabel(m.users_revoke_key())).toBeDefined();
 	});
 
 	it('flags the ceiling scopes a key lacks', () => {

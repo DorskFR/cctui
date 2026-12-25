@@ -6,7 +6,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import ResetSoonChip from '#lib/components/molecules/ResetSoonChip.svelte';
 	import SoftLimit from '#lib/components/molecules/SoftLimit.svelte';
-	import { countdown } from '#lib/components/molecules/usage-battery.logic.ts';
+	import { countdown } from '#lib/stats/accounts.ts';
 	import {
 		familyLabel,
 		fmtDemand,

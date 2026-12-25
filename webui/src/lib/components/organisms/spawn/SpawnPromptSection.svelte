@@ -2,6 +2,7 @@
 	import MachineFields from './MachineFields.svelte';
 	import DispatchFields from './DispatchFields.svelte';
 	import SpawnDictation from './SpawnDictation.svelte';
+	import KitFields from './KitFields.svelte';
 	import ProfileList from './ProfileList.svelte';
 	import type { SpawnForm } from './spawnForm.svelte';
 	import { createProfile, deleteProfile, saveProfile } from './profileCrud';
@@ -69,6 +70,14 @@
 			oncreate={(name, spec) => createProfile(sf, name, spec)}
 			onsave={(id, name, spec) => saveProfile(sf, id, name, spec)}
 			ondelete={(id) => deleteProfile(sf, id)}
+		/>
+	{:else}
+		<KitFields
+			bind:draft={() => sf.formKit, () => {}}
+			accounts={sf.allAccounts}
+			pools={sf.allPools}
+			usage={sf.allUsage}
+			machineId={sf.form.machine_id}
 		/>
 	{/if}
 {/if}

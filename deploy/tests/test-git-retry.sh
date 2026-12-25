@@ -13,6 +13,9 @@ check(){ if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: expected [$2] got [$3]"
 has()  { if grep -qF -- "$2" "$3"; then ok "$1"; else bad "$1: [$2] not in output:"; sed 's/^/       /' "$3"; fi; }
 
 eval "$(awk '/^git_retry\(\)/,/^}/' "$ENTRY")"
+for fn in pack_dir_src pack_put pack_home_dir pack_dir_inside pack_link_roots pack_link_allowed pack_drop_foreign_links; do
+    eval "$(awk "/^$fn\\(\\)/,/^}/" "$ENTRY")"
+done
 eval "$(awk '/^phase_context_pack\(\)/,/^}/' "$ENTRY")"
 log() { echo "cctui-worker: $*"; }
 is_root() { return 1; }
@@ -93,13 +96,22 @@ check "exit status"       1        "$(run)"
 check "fetch attempts"    4        "$(calls fetch)"
 has   "fatal message"     "FATAL context-pack fetch failed (CONTEXT_PACK_URL set, ref=0123abcd)" "$T/out"
 
-echo "== 5. default backoff is 2s, 5s, 10s =="
+echo "== 5. CONTEXT_PACK_TOKEN_FROM names a variable and is never run =="
+for from in 'PACK_KEY' 'A1:-};touch "$T/ran";: ${X' '1A' 'A B'; do
+    setup; rm -f "$T/ran"
+    export TASK_PAYLOAD_JSON='{}' PACK_KEY=t0ken CONTEXT_PACK_TOKEN_FROM="$from"
+    check "[$from] exit status" 0 "$(run)"
+    check "[$from] nothing ran" absent "$([ -e "$T/ran" ] && echo present || echo absent)"
+done
+unset TASK_PAYLOAD_JSON PACK_KEY CONTEXT_PACK_TOKEN_FROM
+
+echo "== 6. default backoff is 2s, 5s, 10s =="
 sleep() { echo "$1" >> "$T/sleeps"; }
 rm -f "$T/sleeps"; unset CCTUI_GIT_RETRY_DELAYS
 git_retry "probe" false > /dev/null
 check "delays" "2 5 10" "$(tr '\n' ' ' < "$T/sleeps" | sed 's/ $//')"
 
-echo "== 6. empty delay list means a single attempt =="
+echo "== 7. empty delay list means a single attempt =="
 rm -f "$T/sleeps"; n=0
 count() { n=$((n + 1)); return 1; }
 CCTUI_GIT_RETRY_DELAYS="" git_retry "probe" count > /dev/null

@@ -5,6 +5,9 @@
 	import { compact } from '#lib/format.ts';
 	import type { EnterRoute } from '#lib/followup.ts';
 	import { contextTokens } from './contextMeter';
+	import { setArchiveWhenDone } from './archiveWhenDone';
+	import { errMessage } from '#lib/api.ts';
+	import { toasts } from '#lib/toast.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 
 	let {
@@ -20,6 +23,7 @@
 		launching = false,
 		menu = true,
 		armed = true,
+		archiveWhenDone = null,
 		onclick
 	}: {
 		items: MenuItem[];
@@ -38,8 +42,36 @@
 		menu?: boolean;
 		/** False keeps Send quiet: an idle composer must not add a filled primary. */
 		armed?: boolean;
+		/** The session "Send and archive when done" arms; null leaves the entry out. */
+		archiveWhenDone?: string | null;
 		onclick: () => void;
 	} = $props();
+
+	// Armed before the send: the server only counts a reply that lands after
+	// the arm, so a turn that ends before a later arm would never archive.
+	async function sendAndArchive() {
+		if (!archiveWhenDone) return;
+		try {
+			await setArchiveWhenDone(archiveWhenDone, true);
+		} catch (e) {
+			toasts.error(m.l1_archive_when_done_failed({ message: errMessage(e) }));
+			return;
+		}
+		onclick();
+	}
+	const menuItems: MenuItem[] = $derived(
+		archiveWhenDone
+			? [
+					...items,
+					{
+						id: 'send-archive-when-done',
+						label: m.l1_send_archive_when_done(),
+						icon: 'archive',
+						onselect: () => void sendAndArchive()
+					}
+				]
+			: items
+	);
 
 	const followup = $derived(cacheCold && route !== 'send');
 	const auto = $derived(followup ? null : autoFollowupTokens);
@@ -74,13 +106,13 @@
 		❄️{:else}{m.composer_send()}{/if}
 {/snippet}
 
-{#if menu}
+{#if menu || archiveWhenDone}
 	<SplitButton
 		{variant}
 		size="sm"
 		caret="half"
 		label={m.composer_schedule_menu()}
-		{items}
+		items={menuItems}
 		placement="top-end"
 		disabled={disabled || launching}
 		{onclick}

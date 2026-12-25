@@ -78,11 +78,7 @@ impl Issuers {
         Self::parse(&std::env::var(ISSUERS_ENV).unwrap_or_default())
     }
 
-    #[tracing::instrument(
-        target = "otel",
-        skip_all,
-        fields(code.function.name = "keys", issuer = issuer, kid = ?kid),
-    )]
+    #[tracing::instrument(target = "otel", skip_all, fields(issuer = issuer, kid = ?kid))]
     pub async fn keys(
         &self,
         http: &reqwest::Client,
@@ -119,7 +115,7 @@ impl Issuers {
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch(http: &reqwest::Client, source: &Source) -> Result<Jwks, String> {
     match source {
         Source::File(path) => {
@@ -139,7 +135,7 @@ async fn fetch(http: &reqwest::Client, source: &Source) -> Result<Jwks, String> 
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get_json"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn get_json<T: DeserializeOwned>(http: &reqwest::Client, url: &str) -> Result<T, String> {
     let resp =
         http.get(url).timeout(FETCH_TIMEOUT).send().await.map_err(|e| format!("GET {url}: {e}"))?;
@@ -164,7 +160,7 @@ mod tests {
     }
 
     fn http() -> reqwest::Client {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        cctui_tls::install_crypto_provider();
         reqwest::Client::new()
     }
 

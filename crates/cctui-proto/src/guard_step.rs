@@ -10,6 +10,21 @@ use ts_rs::TS;
 /// The exit pseudo-step, as the guard persists it.
 pub const STEP_EXITED: i64 = -1;
 
+/// What the guard does about a tool call of the session that its step forbids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub enum ToolRules {
+    /// It refuses the call.
+    Binds,
+    /// It writes the call down, and the call runs.
+    Watches,
+    /// Nothing: the session used tools and the guard was not asked.
+    Unchecked,
+    /// Nobody can tell yet: the session was not seen to use a tool.
+    Unknown,
+}
+
 /// One snapshot of the pod's workflow step.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
@@ -30,6 +45,10 @@ pub struct GuardStepState {
     /// Whether `Exit` is listed; the guard always accepts it regardless.
     #[serde(default)]
     pub exit: bool,
+    /// Unset when the guard can't say who asks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub tools: Option<ToolRules>,
 }
 
 impl GuardStepState {
@@ -82,6 +101,7 @@ pub fn parse_state(body: &serde_json::Value) -> Option<GuardStepState> {
         disallowed: text("disallowed"),
         transitions,
         exit: body.get("exit").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        tools: None,
     })
 }
 
@@ -131,6 +151,7 @@ mod tests {
             step: 4,
             title: "Ship".into(),
             transitions: vec![5],
+            tools: Some(ToolRules::Watches),
             ..Default::default()
         };
         let back: GuardStepState =

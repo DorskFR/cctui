@@ -446,6 +446,8 @@ fn close(app: &mut App) {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use cctui_proto::diagnose::SessionDiagnoseResponse;
     use cctui_proto::silence::SilenceReason;

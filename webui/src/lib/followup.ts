@@ -24,15 +24,28 @@ export const PREVIOUS_SESSIONS_TAG = CCTUI_TAGS.previousSessions;
 /** A brief as `GET /sessions/{id}/brief` returns it; `sessions` with `?chain=1`. */
 export type Brief = string | { markdown: string; sessions?: BriefSession[] | null };
 
-const LINKED_RELATIONS = new Set(['fork', FOLLOWUP_RELATION]);
+const DETACHED_RELATION = 'detached';
+const LINKED_RELATIONS = new Set(['fork', FOLLOWUP_RELATION, DETACHED_RELATION]);
 
 function relation(s: Pick<SessionListItem, 'metadata'>): unknown {
 	return (s.metadata as Record<string, unknown> | null)?.relation;
 }
 
-/** A child of its `parent_id`. A fork or follow-up only links to its source. */
+/** A child of its `parent_id`. A fork, follow-up or detached session only links to its source. */
 export function nestsUnderParent(s: Pick<SessionListItem, 'parent_id' | 'metadata'>): boolean {
 	return s.parent_id !== null && !LINKED_RELATIONS.has(relation(s) as string);
+}
+
+/** The session that started this one, which is the user's own. */
+export function startedById(s: Pick<SessionListItem, 'parent_id' | 'metadata'>): string | null {
+	return relation(s) === DETACHED_RELATION ? s.parent_id : null;
+}
+
+/** A child with a session of its own: not a subagent inside its parent's
+ *  process, nor a thread its Codex parent started. */
+export function canDetach(s: Pick<SessionListItem, 'parent_id' | 'metadata' | 'status'>): boolean {
+	const meta = (s.metadata as Record<string, unknown> | null) ?? {};
+	return nestsUnderParent(s) && s.status !== 'archived' && meta.subagent !== true && !('agent_role' in meta);
 }
 
 /** The session this follow-up continues. */
@@ -82,7 +95,8 @@ function attr(v: string): string {
 		.join('')
 		.replace(/&/g, '&amp;')
 		.replace(/"/g, '&quot;')
-		.replace(/</g, '&lt;');
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;');
 }
 
 function byteLength(s: string): number {
@@ -142,6 +156,25 @@ export function followupPrompt(
 	return { prompt: `${open}\n${brief}\n${close}\n\n${ask}`, file: null };
 }
 
+const MILLION_TOKENS = 1_000_000;
+
+/** The harness reports its model without the `[1m]` it was started with; the
+ *  session's context window still tells. */
+function modelOf(session: SessionListItem): string {
+	const model = session.model ?? '';
+	const bare = (session.adapter_id ?? 'claude-code') === 'claude-code' && !/\[1m\]/i.test(model);
+	const wide = (session.context_window ?? 0) >= MILLION_TOKENS;
+	return model && bare && wide ? `${model}[1m]` : model;
+}
+
+/** Claude Code's own names for cctui's permission modes. */
+const HARNESS_MODES: Record<string, string> = {
+	default: 'ask',
+	plan: 'ask',
+	acceptEdits: 'auto',
+	bypassPermissions: 'yolo'
+};
+
 const carried = new Map<string, File[]>();
 
 /** The files a follow-up of `parentId` starts with, handed over once. */
@@ -168,10 +201,10 @@ export function followupPrefill(
 		adapter_id: adapter,
 		name: followupName(session),
 		prompt,
-		[codex ? 'model_codex' : 'model_claude']: session.model ?? '',
+		[codex ? 'model_codex' : 'model_claude']: modelOf(session),
 		[codex ? 'effort_codex' : 'effort_claude']: session.effort ?? '',
 		account: session.account_name ?? '',
-		permission_mode: session.permission_mode ?? '',
+		permission_mode: HARNESS_MODES[session.permission_mode ?? ''] ?? session.permission_mode ?? '',
 		label_ids: session.labels.map((l) => l.id).join(','),
 		relation: FOLLOWUP_RELATION,
 		parent_session_id: session.id,
@@ -189,6 +222,16 @@ export function followupStart(busy: boolean): 'blocked' | 'launch' {
 
 /** `launch`: spawn the follow-up now; `followup`: open the prefilled modal. */
 export type EnterRoute = 'send' | 'followup' | 'launch';
+
+/** The shortest cache whose expiry may replace the session by itself. One that
+ *  lasts minutes runs out in every pause. */
+const FOLLOWUP_MIN_TTL_MS = 30 * 60_000;
+
+/** The user's rule for a session whose cache lives `ttlMs`: below the minimum
+ *  Send stays in the session, and at most a banner offers the follow-up. */
+export function coldRuleFor(setting: FollowupWhenCold, ttlMs: number): FollowupWhenCold {
+	return ttlMs < FOLLOWUP_MIN_TTL_MS && setting !== 'off' ? 'offer' : setting;
+}
 
 export function routeEnter(setting: FollowupWhenCold, cold: boolean): EnterRoute {
 	if (!cold) return 'send';

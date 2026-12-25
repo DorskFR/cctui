@@ -6,11 +6,12 @@
 	import { settings } from '#lib/settings.svelte.ts';
 	import {
 		entryUrgency,
+		resetExpiry,
 		resetReason,
 		resetRestores,
 		resetTitle
 	} from '#lib/components/molecules/limit-reset.ts';
-	import { countdown } from '#lib/components/molecules/usage-battery.logic.ts';
+	import { countdown } from '#lib/stats/accounts.ts';
 
 	let {
 		entries = [],
@@ -60,7 +61,9 @@
 						{#if restores}
 							<Text as="span" size="xs" tone="muted">{m.sessions_limit_reset_clears({ windows: restores })}</Text>
 						{/if}
-						{#if entry.expires_at}
+						{#if entry.id === 'juniper_tide'}
+							<Text as="span" size="xs" tone="muted">{resetExpiry(entry)}</Text>
+						{:else if entry.expires_at}
 							<Text as="span" size="xs" tone={TONE[urgency]} data-reset-soon={urgency}>
 								{m.limit_resets_expires_label()}
 								<Timestamp value={entry.expires_at} mode="date" utc tone="inherit" />

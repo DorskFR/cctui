@@ -106,6 +106,9 @@ Explore; do not modify anything.
 
 - **`[allowed]` / `[disallowed]`** — comma-separated keywords and/or tool-set
   names (expanded from the rules file). `*` is a wildcard. Empty = unrestricted.
+  An `[allowed]` of tool names only (`Read, Edit, Write`) says nothing about the
+  shell, so every command runs: name the ones the step needs (`npm test`). An
+  `[allowed]` whose sets are all empty allows nothing.
 - **`[transition]`** — the valid next steps. A comma-separated list of step
   numbers and/or `Exit`. Numbers are extracted by digit-run, so `Step 9, Step 11`
   and `9, 11` are equivalent. Transitioning to a step not listed is rejected.
@@ -117,7 +120,8 @@ Explore; do not modify anything.
   Omitting `[network]` on a guarded step is default-**deny** (only the always-allow
   hosts reachable); a document-level `[network-default]: allow` header above the
   first step restores the legacy open behavior for every step that omits
-  `[network]`. A prompt with no steps is unguarded and stays default-allow.
+  `[network]`. A guard started on a prompt without steps and rules allows
+  everything; the worker doesn't start it for one and keeps its closed network.
 - **`[gate]`** — an optional deterministic completion check: a shell command run
   (in `--gate-cwd`, default `/workspace`) before any numeric transition *out* of
   the step is allowed. A non-zero exit refuses the transition and returns the
@@ -201,8 +205,13 @@ by default because compaction is lossy and counter-productive on large-context
 models — re-injection re-anchors context without discarding it unless a step
 explicitly asks to trim.
 
-Step `0` or an unknown current step means "no guard" (everything allowed). The
-engine starts on the lowest-numbered step.
+Steps are numbered from 1: a `# Step 0` would not be guarded, so it refuses
+startup, as do `# Step 1b` and a number used twice. The engine starts on the
+lowest-numbered step. A prompt that says nothing to the guard (no annotation, no
+`[guard]` or `[network-default]` header, no `guard` block) is never refused,
+whatever its headings are. `cctui-guard wants PROMPT` tells the two apart: exit
+code 0 for a prompt with rules, 3 for one without, any other if it can't be
+told. Rules without a `# Step N` heading refuse startup: they would not hold.
 
 ## Compiled IR + JSON schema
 
@@ -229,7 +238,9 @@ lint (separate ticket) validates the IR, covering both frontends for free.
   `version` field of a `workflow.json`) selects the IR version; missing ⇒ `v1`.
   An unsupported version fails loudly at startup.
 - **`workflow.json` frontend** — machine writers can skip markdown and hand the
-  daemon a `workflow.json` that deserializes straight into `Workflow`.
+  daemon a `workflow.json` that deserializes straight into `Workflow`. An unknown
+  key refuses startup, also one that a newer version added: the rule behind it
+  would not be enforced. `"$schema"` at the top is allowed, for editors.
 - **No behavior change** — the IR lowers back into the same internal step model
   the engine enforces, so its allow/deny decisions are identical to the markdown
   path. `tests/ir_parity.rs` builds one engine from the markdown parser and one
@@ -242,7 +253,13 @@ lint (separate ticket) validates the IR, covering both frontends for free.
   **every** segment must pass. A segment is matched as the text `Bash <segment>`
   after normalizing away git's global flags (`git -C <path> fetch` → `git fetch`,
   `git -c k=v --no-pager log` → `git log`) so allowlist phrases like `git fetch`
-  match however the working dir/config is passed.
+  match however the working dir/config is passed. A quote inside a `#` comment
+  opens nothing. Without a `Bash` grant a segment is refused when it hides another
+  command: substitution, output to a file, a function definition or any other
+  unquoted `(` inside it, `$'…'` with an escaped quote.
+  With a `Bash` grant the command in a `$(…)`, `` `…` `` or `<(…)` is judged against
+  `[disallowed]` like any other. Where its end can't be read for sure, a forbidden
+  phrase refuses the call wherever it stands.
 - **Built-in tools** (`Read`, `Edit`, `Write`, `Grep`, …) are matched by tool
   name. These built-in names are *stripped* from the allow/disallow lists when
   evaluating Bash, so the bare keyword `Write` can't substring-collide with shell
@@ -281,8 +298,8 @@ sets and are expanded recursively (circular references are broken safely).
 ```
 
 > Note: `Bash` is deliberately excluded from `code-read`/`code-write`. Git/GitHub
-> keywords match Bash commands by substring, so read-only steps that omit `Bash`
-> only permit Bash commands that match a specific keyword. Add `Bash` explicitly
+> keywords match Bash commands by substring, so steps that omit `Bash`
+> but name a command only permit Bash commands that match one. Add `Bash` explicitly
 > to `[allowed]` when a step needs arbitrary shell (e.g. `npm test`, `tsc`).
 
 ### Inline sets + `[rules]` imports (prompt owns its control surface)
@@ -311,6 +328,7 @@ layer's `[name]:` replaces a set and `[name]+:` extends it, so the prompt author
 inline definitions always win — the prompt is a self-contained artifact to
 review, hash, and edit. `--rules` is retained for backward compatibility. An
 unreadable `[rules]` import is a lint error and refuses startup (fail closed);
+so does a step number used twice, since the later step would replace the earlier one;
 `lint --explain` prints each set's effective source (`inline`, `[rules] <path>`,
 `--rules`, `--rules-base`).
 

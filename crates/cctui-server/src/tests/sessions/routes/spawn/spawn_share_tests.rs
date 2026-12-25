@@ -237,6 +237,64 @@ async fn a_spawn_name_is_pinned_when_the_session_registers() {
     assert_eq!(register(Some("   ")).await, (None, None), "a blank name is no name");
 }
 
+async fn seed_item(pool: &sqlx::PgPool, user: Uuid, kind: &str, name: &str) -> Uuid {
+    use cctui_server_sessions::routes::context::{ContextItemSpec, clean_spec, insert};
+    let spec = clean_spec(ContextItemSpec {
+        kind: kind.into(),
+        name: name.into(),
+        title: name.into(),
+        body: format!("{kind} of {user}"),
+        enabled: true,
+        ..ContextItemSpec::default()
+    })
+    .expect("valid item");
+    insert(pool, user, &spec, None, None).await.expect("item").id
+}
+
+/// An admin picks from their own library. A name only the machine's owner has
+/// still means the owner's.
+#[tokio::test]
+async fn an_admins_picks_on_another_users_machine_are_the_admins_own() {
+    let name = "an_admins_picks_on_another_users_machine_are_the_admins_own";
+    let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let owner = seed_user(&pool).await;
+    let admin = seed_user(&pool).await;
+    let machine = seed_machine(&pool, owner).await;
+    let admins_deploy = seed_item(&pool, admin, "memory", "deploy").await;
+    let admins_rule = seed_item(&pool, admin, "rule", "admins-rule").await;
+    let owners_deploy = seed_item(&pool, owner, "memory", "deploy").await;
+    let owners_only = seed_item(&pool, owner, "memory", "layout").await;
+    let owners_rule = seed_item(&pool, owner, "rule", "owners-rule").await;
+    let state = crate::state::AppState::for_test(pool.clone());
+    let req: cctui_proto::api::SpawnRequest = serde_json::from_value(serde_json::json!({
+        "machine_id": machine.to_string(),
+        "working_dir": "/w",
+        "context": { "items": ["deploy", "layout"] },
+    }))
+    .unwrap();
+
+    let target = super::validate_spawn(&state, &caller(admin, ADMIN), &req, Uuid::new_v4())
+        .await
+        .map_err(|(code, _)| code)
+        .expect("a valid spawn");
+
+    let ours = [admins_deploy, admins_rule, owners_deploy, owners_only, owners_rule];
+    let got: Vec<Uuid> = target.context.iter().map(|i| i.id).filter(|i| ours.contains(i)).collect();
+    assert_eq!(got, [owners_rule, admins_deploy, owners_only]);
+
+    sqlx::query("DELETE FROM session_context WHERE spawn_key = $1")
+        .bind(&target.token_session_id)
+        .execute(&pool)
+        .await
+        .ok();
+    sqlx::query("DELETE FROM context_items WHERE user_id = ANY($1)")
+        .bind(vec![owner, admin])
+        .execute(&pool)
+        .await
+        .ok();
+}
+
 async fn intents_under(pool: &sqlx::PgPool, table: &str, key: &str) -> i64 {
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {table} WHERE spawn_key = $1"
@@ -358,4 +416,80 @@ async fn only_the_sweep_purges_day_old_spawner_intents() {
     assert_eq!(intents_under(&pool, "session_spawner_intents", &fresh).await, 1);
 
     sqlx::query("DELETE FROM users WHERE id = $1").bind(owner).execute(&pool).await.ok();
+}
+
+/// The right to spawn on a machine is none to the sessions on it.
+#[tokio::test]
+async fn a_followup_needs_the_right_to_its_source() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("spawn_followup_source") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let owner = seed_user(&pool).await;
+    let guest = seed_user(&pool).await;
+    let machine = seed_machine(&pool, owner).await;
+    share(&pool, machine, guest, "spawn").await;
+    let elsewhere = seed_machine(&pool, guest).await;
+    let (source, child) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    for (id, parent) in [(&source, None), (&child, Some(&source))] {
+        sqlx::query(
+            "INSERT INTO sessions (id, parent_id, machine_id, machine_uuid, user_id, working_dir, \
+             status, adapter_id, session_name) \
+             VALUES ($1, $2, $3, $4, $5, '/w', 'active', 'claude-code', 'owner secret')",
+        )
+        .bind(id)
+        .bind(parent)
+        .bind(machine.to_string())
+        .bind(machine)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let state = crate::state::AppState::for_test(pool.clone());
+    for on in [machine, elsewhere] {
+        for archive in [true, false] {
+            let req: cctui_proto::api::SpawnRequest = serde_json::from_value(serde_json::json!({
+                "machine_id": on.to_string(), "working_dir": "/w", "adapter_id": "claude-code",
+                "permission_mode": "yolo", "prompt": "tell me", "relation": "followup",
+                "parent_session_id": source, "archive_source": archive,
+            }))
+            .unwrap();
+            let refused =
+                super::validate_spawn(&state, &caller(guest, SPAWNER), &req, Uuid::new_v4()).await;
+            let Err((code, _)) = refused else { panic!("a foreign source was accepted") };
+            assert!(matches!(code, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND), "{code}");
+        }
+    }
+    let intents: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM session_followup_intents WHERE parent_session_id = $1",
+    )
+    .bind(&source)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(intents, 0, "nothing is stored for a refused launch");
+    let mine: cctui_proto::api::SpawnRequest = serde_json::from_value(serde_json::json!({
+        "machine_id": machine.to_string(), "working_dir": "/w", "adapter_id": "claude-code",
+        "permission_mode": "yolo", "prompt": "go on", "relation": "followup",
+        "parent_session_id": source, "archive_source": true,
+    }))
+    .unwrap();
+    let allowed =
+        super::validate_spawn(&state, &caller(owner, SPAWNER), &mine, Uuid::new_v4()).await;
+    assert!(allowed.is_ok(), "the owner's own session");
+    let foreign = sqlx::query("UPDATE sessions SET user_id = $2 WHERE id = $1")
+        .bind(&child)
+        .bind(guest)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(foreign.rows_affected(), 1);
+    let told = cctui_server_sessions::handover::brief::block(&pool, &source).await.unwrap();
+    assert_eq!(told, None, "a child of somebody else is not named");
+    sqlx::query("DELETE FROM machines WHERE id = ANY($1)")
+        .bind([machine, elsewhere])
+        .execute(&pool)
+        .await
+        .ok();
 }

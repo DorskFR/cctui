@@ -11,6 +11,7 @@
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::{Extension, Json};
+use cctui_server_kernel::logged;
 use serde_json::{Value, json};
 
 pub use cctui_proto::api::settings::SettingsPayload;
@@ -265,16 +266,30 @@ const MAX_PLUGIN_ID_CHARS: usize = 64;
 /// Normalize the `plugins` block the webui stores:
 ///
 /// `{ enabled: { id: bool }, config: { id: { key: string } } }`. `declared`
-/// gives an installed plugin's setting keys (`None` = not installed). Unknown
-/// plugins and keys are dropped, values are strings of at most
-/// [`cctui_server_kernel::extras_types::MAX_SETTING_VALUE_CHARS`], and the key goes away when
-/// nothing is left.
-pub fn clamp_plugins(data: &mut Value, declared: impl Fn(&str) -> Option<Vec<String>>) {
+/// gives the setting keys of a plugin in use on this server. Of any other, one
+/// an admin turned off or that did not load, the entries `stored` holds stay
+/// and new ones are dropped. Unknown keys are dropped, values are strings of
+/// at most [`cctui_server_kernel::extras_types::MAX_SETTING_VALUE_CHARS`], and
+/// the key goes away when nothing is left.
+pub fn clamp_plugins(
+    data: &mut Value,
+    stored: Option<&Value>,
+    declared: impl Fn(&str) -> Option<Vec<String>>,
+) {
     let Some(obj) = data.as_object_mut() else { return };
-    let Some(raw) = obj.get("plugins") else { return };
+    let raw = obj.get("plugins");
+    let out_of_use = |part: &str| -> serde_json::Map<String, Value> {
+        stored
+            .and_then(|s| s.get("plugins")?.get(part)?.as_object())
+            .into_iter()
+            .flatten()
+            .filter(|(id, _)| declared(id).is_none())
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect()
+    };
     let valid_id = |k: &String| !k.is_empty() && k.chars().count() <= MAX_PLUGIN_ID_CHARS;
-    let enabled: serde_json::Map<String, Value> = raw
-        .get("enabled")
+    let mut enabled: serde_json::Map<String, Value> = raw
+        .and_then(|r| r.get("enabled"))
         .and_then(Value::as_object)
         .map(|m| {
             m.iter()
@@ -284,8 +299,8 @@ pub fn clamp_plugins(data: &mut Value, declared: impl Fn(&str) -> Option<Vec<Str
                 .collect()
         })
         .unwrap_or_default();
-    let config: serde_json::Map<String, Value> = raw
-        .get("config")
+    let mut config: serde_json::Map<String, Value> = raw
+        .and_then(|r| r.get("config"))
         .and_then(Value::as_object)
         .map(|m| {
             m.iter()
@@ -309,6 +324,8 @@ pub fn clamp_plugins(data: &mut Value, declared: impl Fn(&str) -> Option<Vec<Str
                 .collect()
         })
         .unwrap_or_default();
+    enabled.extend(out_of_use("enabled"));
+    config.extend(out_of_use("config"));
     let mut block = serde_json::Map::new();
     if !enabled.is_empty() {
         block.insert("enabled".to_owned(), Value::Object(enabled));
@@ -331,6 +348,7 @@ pub fn clamp_auto_resume(data: &mut Value) {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn get_settings<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -341,10 +359,7 @@ pub async fn get_settings<S: SessionsContext>(
     .bind(ctx.user_id)
     .fetch_optional(state.pool())
     .await
-    .map_err(|e| {
-        tracing::error!("db error: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    .map_err(logged!("db error", StatusCode::INTERNAL_SERVER_ERROR))?;
 
     let payload = match row {
         // Upgrade in memory only — do NOT persist on read (lazy persistence; the
@@ -353,6 +368,7 @@ pub async fn get_settings<S: SessionsContext>(
             let mut data = migrate(data, version);
             state.migrate_sound(&mut data);
             state.plugin_host_token_strip(&mut data);
+            crate::macro_seal::open(&mut data, crate::crypto::vault_key);
             SettingsPayload { version: CURRENT_VERSION, data, revision: Some(revision) }
         }
         None => SettingsPayload { version: CURRENT_VERSION, data: json!({}), revision: None },
@@ -361,22 +377,83 @@ pub async fn get_settings<S: SessionsContext>(
     Ok(Json(payload))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn clamp_notifications<S: SessionsContext>(
     state: &S,
     data: &mut Value,
 ) -> Result<(), AppError> {
     let mut conn = state.pool().acquire().await?;
-    state
-        .clamp_settings(&mut conn, data)
-        .await
-        .map_err(|msg| AppError::new(StatusCode::BAD_REQUEST, msg))
+    state.clamp_settings(&mut conn, data).await.map_err(AppError::bad_request)
 }
 
+/// What the web page of 0.35 does not know, at the top and inside `voice`.
+const NEWER_THAN_0_35: [&str; 3] = ["coldHold", "coldHoldMinTokens", "agentAnswers"];
+const VOICE_NEWER_THAN_0_35: [&str; 8] = [
+    "mode",
+    "sessions",
+    "speeds",
+    "endOfTurnMs",
+    "sentSound",
+    "mediaButton",
+    "phoneHeadphones",
+    "voiceMute",
+];
+
+fn sent_by_0_35(data: &Value) -> bool {
+    data.get("voice").is_some_and(|v| v.get("inputMode").is_some() && v.get("mode").is_none())
+}
+
+/// Copies those of `keys` that `into` lacks.
+fn carry(into: &mut Value, from: &Value, keys: &[&str]) {
+    let (Some(into), Some(from)) = (into.as_object_mut(), from.as_object()) else { return };
+    for key in keys {
+        if let Some(kept) = from.get(*key) {
+            into.entry(*key).or_insert_with(|| kept.clone());
+        }
+    }
+}
+
+/// A page of 0.35 that is still open saves the whole blob under a current
+/// revision, without what it never knew. It does not mean to clear that.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
+async fn keep_what_0_35_drops(
+    pool: &sqlx::PgPool,
+    user_id: uuid::Uuid,
+    data: &mut Value,
+) -> Result<(), AppError> {
+    let stored: Option<Value> =
+        sqlx::query_scalar("SELECT data FROM user_settings WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(stored) = stored else { return Ok(()) };
+    carry(data, &stored, &NEWER_THAN_0_35);
+    if let (Some(voice), Some(stored)) = (data.get_mut("voice"), stored.get("voice")) {
+        carry(voice, stored, &VOICE_NEWER_THAN_0_35);
+    }
+    Ok(())
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn put_settings<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
-    Json(body): Json<SettingsPayload>,
+    Json(mut body): Json<SettingsPayload>,
 ) -> Result<Json<SettingsPayload>, AppError> {
+    if sent_by_0_35(&body.data) {
+        keep_what_0_35_drops(state.pool(), ctx.user_id, &mut body.data).await?;
+    }
+    save(&state, &ctx, body).await.map(Json)
+}
+
+/// Check, clean and store a whole settings blob, and tell the machines when it
+/// changes how they run.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+pub(super) async fn save<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    body: SettingsPayload,
+) -> Result<SettingsPayload, AppError> {
     // Upgrade the incoming payload to the current shape before persisting, so
     // stored rows are always current-versioned.
     let mut data = migrate(body.data, body.version);
@@ -387,16 +464,15 @@ pub async fn put_settings<S: SessionsContext>(
     // Reject the whole PUT if any user scrub regex fails to compile.
     if let Err(msg) = clamp_secret_scrub(&mut data) {
         tracing::info!("rejecting settings PUT: {msg}");
-        return Err(AppError::new(StatusCode::BAD_REQUEST, msg));
+        return Err(AppError::bad_request(msg));
     }
-    clamp_notifications(&state, &mut data).await?;
+    clamp_notifications(state, &mut data).await?;
     clamp_locale(&mut data);
     clamp_session_emoji_prefix(&mut data);
     clamp_auto_resume(&mut data);
     state.dispatch_archive_clamp(&mut data);
     clamp_macros(&mut data);
     crate::routes::spawn_memory::clamp(&mut data);
-    clamp_plugins(&mut data, |id| state.plugin_setting_keys(id));
     let new_mode = harness_mode_of(&data);
     let new_scrub = serde_json::to_value(secret_scrub_of(&data)).unwrap_or(Value::Null);
 
@@ -409,13 +485,24 @@ pub async fn put_settings<S: SessionsContext>(
             .fetch_optional(state.pool())
             .await?;
     // A blob is saved whole, so a copy read before another tab's write would
-    // erase that write. Refuse it before anything below acts on it.
-    if let (Some(expected), Some((_, current))) = (&body.revision, &stored)
-        && expected != current
-    {
-        return Err(stale_copy());
+    // erase that write, and one that was never read would erase them all.
+    // Refuse both before anything below acts on it.
+    match (&stored, &body.revision) {
+        (Some(_), None) => return Err(unread_copy()),
+        (Some((_, current)), Some(expected)) if expected == current => {}
+        // A revision without a row is of another user's copy.
+        (_, Some(_)) => return Err(stale_copy()),
+        (None, None) => {}
     }
     let prev = stored.map(|(data, _)| data);
+    clamp_plugins(&mut data, prev.as_ref(), |id| state.plugin_setting_keys(id));
+    if touches_safety(&mut data, prev.as_ref())?
+        && !cctui_server_kernel::auth::is_human_credential(state.pool(), ctx).await?
+    {
+        return Err(AppError::forbidden(
+            "only a person can change the settings that keep sessions safe",
+        ));
+    }
     let prev_mode = prev.as_ref().map_or(DEFAULT_HARNESS_MODE, |d| harness_mode_of(d));
     let prev_scrub = prev
         .as_ref()
@@ -423,24 +510,10 @@ pub async fn put_settings<S: SessionsContext>(
         .unwrap_or(Value::Null);
 
     state.plugin_host_token_reconcile(ctx.user_id, prev.as_ref(), &mut data).await?;
+    crate::macro_seal::seal(&mut data, prev.as_ref(), crate::crypto::vault_key);
 
-    // The revision check above can race a concurrent write; the conditional
-    // update closes it. Without a revision the write is unconditional.
-    let (version, mut data, revision) = sqlx::query_as::<_, (i32, Value, String)>(
-        "INSERT INTO user_settings (user_id, version, data, updated_at) \
-         VALUES ($1, $2, $3, now()) \
-         ON CONFLICT (user_id) DO UPDATE \
-         SET version = EXCLUDED.version, data = EXCLUDED.data, updated_at = now() \
-         WHERE $4::text IS NULL OR user_settings.updated_at::text = $4 \
-         RETURNING version, data, updated_at::text",
-    )
-    .bind(ctx.user_id)
-    .bind(CURRENT_VERSION)
-    .bind(data)
-    .bind(body.revision.as_deref())
-    .fetch_optional(state.pool())
-    .await?
-    .ok_or_else(stale_copy)?;
+    let (version, mut data, revision) =
+        store(state.pool(), ctx.user_id, &data, body.revision.as_deref()).await?;
     cctui_server_kernel::execution_settings::note_scrub_settings_written(ctx.user_id);
 
     // Live-push a fresh Reconcile to every machine the user owns the instant the
@@ -458,7 +531,7 @@ pub async fn put_settings<S: SessionsContext>(
                 });
         for machine_id in machines {
             if let Err(err) =
-                crate::targets::daemon::reconcile::push_reconcile(&state, machine_id).await
+                crate::targets::daemon::reconcile::push_reconcile(state, machine_id).await
             {
                 tracing::debug!(%machine_id, %err, "push_reconcile after harnessMode change failed");
             }
@@ -466,9 +539,67 @@ pub async fn put_settings<S: SessionsContext>(
     }
 
     state.plugin_host_token_strip(&mut data);
-    Ok(Json(SettingsPayload { version, data, revision: Some(revision) }))
+    crate::macro_seal::open(&mut data, crate::crypto::vault_key);
+    Ok(SettingsPayload { version, data, revision: Some(revision) })
+}
+
+/// Replace the stored blob and keep the one it replaces, both or neither. The
+/// caller's look at the revision can race another write; the condition here
+/// closes that. Without a revision only a first row is written.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
+async fn store(
+    pool: &sqlx::PgPool,
+    user_id: uuid::Uuid,
+    data: &Value,
+    revision: Option<&str>,
+) -> Result<(i32, Value, String), AppError> {
+    let mut tx = pool.begin().await?;
+    super::settings_history::keep(&mut tx, user_id, revision, data).await?;
+    let saved = sqlx::query_as::<_, (i32, Value, String)>(
+        "INSERT INTO user_settings (user_id, version, data, updated_at) \
+         VALUES ($1, $2, $3, now()) \
+         ON CONFLICT (user_id) DO UPDATE \
+         SET version = EXCLUDED.version, data = EXCLUDED.data, updated_at = now() \
+         WHERE user_settings.updated_at::text = $4 \
+         RETURNING version, data, updated_at::text",
+    )
+    .bind(user_id)
+    .bind(CURRENT_VERSION)
+    .bind(data)
+    .bind(revision)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(stale_copy)?;
+    tx.commit().await?;
+    Ok(saved)
+}
+
+/// What the user's sessions are held to. A session can reach its machine's key,
+/// so that key must not loosen any of it.
+const SAFETY_KEYS: [&str; 7] = [
+    "secretScrubEnabled",
+    "secretScrubPatterns",
+    "secretScrubOutbound",
+    "secretScrubLocalTranscripts",
+    crate::child_answers::SETTING_KEY,
+    crate::cold_gate::HOLD_KEY,
+    crate::cold_gate::MIN_TOKENS_KEY,
+];
+
+fn touches_safety(data: &mut Value, stored: Option<&Value>) -> Result<bool, AppError> {
+    let deny_rules = crate::deny_rules::settle(data, stored)?;
+    Ok(deny_rules || SAFETY_KEYS.iter().any(|k| data.get(k) != stored.and_then(|s| s.get(k))))
+}
+
+/// Not `409`: a client answers that by saving again, and an older page would
+/// then put its own copy over the stored one.
+fn unread_copy() -> AppError {
+    AppError::new(
+        StatusCode::PRECONDITION_REQUIRED,
+        "nothing was saved: this page or program never read your settings. Reload it, or update it",
+    )
 }
 
 fn stale_copy() -> AppError {
-    AppError::new(StatusCode::CONFLICT, "settings changed since this copy was read")
+    AppError::conflict("settings changed since this copy was read")
 }

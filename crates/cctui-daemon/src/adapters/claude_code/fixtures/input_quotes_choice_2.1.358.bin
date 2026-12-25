@@ -1,0 +1,41 @@
+[15D[3B[H[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[H[38;2;255;255;255m●[3G[39mI[5Ggot[9Gyour[14Gmessage,[23G"second[31Gmessage[39Gwith[44Gtwo[48Glines,"[56Gbut[60Git[63Gdoesn't[71Gsay[75Gwhat[80Gyou[84Gwant[89Gdone.[95GThe[99Goriginal[108Gcommand[116Gis
+[3Gstill[9Grunning[17Gin[20Gthe[24Gbackground:[36G[38;2;177;185;249mtouch[42Ga.txt;[49Gsleep[55G22[39m.[59GI[61Gwon't[67Gstart[73Ganother[81Gcopy.[87GWhen[92Git[95Gfinishes[104GI'll[109Greport[116Gthe
+[3Gresult.[11GIf[14Gyou[18Gmeant[24Gsomething[34Gelse,[40Gtell[45Gme[48Gwhat[53Git[56Gis.
+
+[38;2;168;168;168m✻[3GChurned[11Gfor[15G9s[18G·[20Gdone[25G10:33[31GAM[39m
+
+[48;2;50;50;50m[38;2;168;168;168m❯ [38;2;255;255;255mthird message[39m                                                                                                         [49m
+
+[3G[38;2;168;168;168mRead[8G[1m1[22m file[15G(ctrl+o[23Gto[26Gexpand)[39m
+
+[38;2;255;255;255m●[3G[39mI[5Ggot[9Gyour[14Gthird[20Gmessage[28Gtoo,[33Gbut[37Git[40Gdoesn't[48Gsay[52Gwhat[57Gyou[61Gneed.[67GThe[71Gbackground[82Gcommand[90G([38;2;177;185;249mtouch[97Ga.txt;[104Gsleep[110G22[39m)[114Ghasn't
+[3Greported[12Gcompletion[23Gyet,[28Gand[32Gits[36Goutput[43Gfile[48Gis[51Gstill[57Gempty.[64GI'll[69Greport[76Gwhen[81Git[84Gfinishes.[94GIf[97Gyou[101Gwant[106Gsomething[116Gelse,
+[3Gtell[8Gme[11Gwhat[16Git[19Gis.
+
+[38;2;168;168;168m✻[3GSautéed[11Gfor[15G2s[18G·[20Gdone[25G10:33[31GAM[39m
+
+[38;2;78;186;101m●[3G[39mBackground[14Gcommand[22G"Create[30Ga.txt[36Gand[40Gwait[45G22[48Gseconds"[57Gcompleted[67G(exit[73Gcode[78G0)
+
+[38;2;255;255;255m●[3G[39mThe[7Gbackground[18Gcommand[26Gfinished[35Gwith[40Gexit[45Gcode[50G0.[53GIt[56Gcreated[64G[38;2;177;185;249ma.txt[70G[39min[73Gthe[77Gworking[85Gdirectory[95Gand[99Gthen[104Gwaited[111G22
+[3Gseconds.
+
+[3GYour[8Gmessages[17G("second[26Gmessage[34Gwith[39Gtwo[43Glines"[50Gand[54G"third[61Gmessage")[71Gdidn't[78Ginclude[86Gany[90Ginstructions,[104Gso[107GI[109Ghaven't
+[3Gtaken[9Gany[13Gother[19Gaction.
+
+[38;2;168;168;168m✻[3GCooked[10Gfor[14G0s[17G·[19Gdone[24G10:34[30GAM[39m
+
+[48;2;50;50;50m[38;2;168;168;168m❯ [38;2;255;255;255mWrite a numbered list: 1. SQLite 2. Postgres 3. Redis, each on its own line. Nothing else.[39m                            [49m
+
+[38;2;255;255;255m●[3G[39m1.[6GSQLite
+[3G2.[6GPostgres
+[3G3.[6GRedis
+
+[38;2;168;168;168m✻[3GBrewed[10Gfor[14G0s[17G·[19Gdone[24G10:34[30GAM[39m
+
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[39m
+❯ About[9Gthis:
+[3G>[5G2.[8GPostgres
+[3Gyes,[8Gthat[13Gone[7m [27m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[39m
+[3G[38;2;168;168;168m⏸[5Gmanual[12Gmode[17Gon[98Gctrl+g[105Gto[108Gedit[113Gin[116GVim[39m
+[15C[3A

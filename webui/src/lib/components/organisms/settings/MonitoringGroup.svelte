@@ -8,19 +8,13 @@
 	import { useMachineResources } from '#lib/queries/index.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import { machineLabel, pctOf } from '#lib/components/molecules/resource-gauge.logic.ts';
+	import { machineLabel, resourceSummary } from '#lib/stats/machines.ts';
 
 	const q = useMachineResources(() => true);
 	const rows = $derived(q.data ?? []);
 	const pinned = $derived(settings.monitoredMachines);
-	const pctText = (v: number | null | undefined) => {
-		const p = pctOf(v);
-		return p === null ? '?' : `${p}%`;
-	};
-	function summary(r: (typeof rows)[number]): string {
-		if (!r.resources) return m.resource_gauge_unknown();
-		return `${m.resource_gauge_cpu()} ${pctText(r.resources.cpu_pct)} · ${m.resource_gauge_mem()} ${pctText(r.resources.mem_pct)} · ${m.resource_gauge_disk()} ${pctText(r.resources.disk_pct)}`;
-	}
+	const summary = (r: (typeof rows)[number]) =>
+		r.resources ? resourceSummary(r.resources) : m.resource_gauge_unknown();
 </script>
 
 <SettingGroup title={m.settings_monitoring_title()}>

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use axum::extract::Path;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -18,23 +19,23 @@ fn clamp_plugins_keeps_installed_boolean_flags_and_drops_an_empty_block() {
         _ => None,
     };
     let mut data = json!({ "plugins": { "enabled": { "yubisashi": true, "other": "yes", "": true, "gone": true } } });
-    clamp_plugins(&mut data, installed);
+    clamp_plugins(&mut data, None, installed);
     assert_eq!(data["plugins"], json!({ "enabled": { "yubisashi": true } }));
 
     let mut empty = json!({ "plugins": { "enabled": { "x": 1 } } });
-    clamp_plugins(&mut empty, installed);
+    clamp_plugins(&mut empty, None, installed);
     assert_eq!(empty, json!({}));
 
     let mut junk = json!({ "plugins": "on" });
-    clamp_plugins(&mut junk, installed);
+    clamp_plugins(&mut junk, None, installed);
     assert_eq!(junk, json!({}));
 
     let mut absent = json!({ "macros": { "enabled": true } });
-    clamp_plugins(&mut absent, installed);
+    clamp_plugins(&mut absent, None, installed);
     assert_eq!(absent, json!({ "macros": { "enabled": true } }));
 
     let mut none = json!({ "plugins": { "enabled": { "yubisashi": true } } });
-    clamp_plugins(&mut none, |_| None);
+    clamp_plugins(&mut none, None, |_| None);
     assert_eq!(none, json!({}));
 }
 
@@ -52,22 +53,78 @@ fn clamp_plugins_keeps_declared_string_config_only() {
         "ghost": { "host": "dropped, not installed" },
         "y": { "host": long }
     } } });
-    clamp_plugins(&mut data, installed);
+    clamp_plugins(&mut data, None, installed);
     assert_eq!(data["plugins"], json!({ "config": { "yubisashi": { "host": "10.0.0.5" } } }));
 
     let mut both = json!({ "plugins": {
         "enabled": { "yubisashi": false },
         "config": { "yubisashi": { "cert": "/c.pem" } }
     } });
-    clamp_plugins(&mut both, installed);
+    clamp_plugins(&mut both, None, installed);
     assert_eq!(
         both["plugins"],
         json!({ "enabled": { "yubisashi": false }, "config": { "yubisashi": { "cert": "/c.pem" } } })
     );
 
     let mut over = json!({ "plugins": { "config": { "yubisashi": { "host": "a".repeat(513) } } } });
-    clamp_plugins(&mut over, installed);
+    clamp_plugins(&mut over, None, installed);
     assert_eq!(over, json!({}));
+}
+
+#[test]
+fn clamp_plugins_keeps_what_is_stored_of_a_plugin_out_of_use() {
+    let in_use = |id: &str| (id == "yubisashi").then(|| vec!["host".to_owned()]);
+    let stored = json!({ "plugins": {
+        "enabled": { "yubisashi": true, "off": true },
+        "config": { "yubisashi": { "host": "old" }, "off": { "token": "t" } },
+        "hostTokens": { "off": "sealed" }
+    } });
+    let mut data = json!({ "plugins": {
+        "enabled": { "yubisashi": false, "off": false, "never": true },
+        "config": { "off": { "token": "changed" }, "never": { "k": "v" } }
+    } });
+    clamp_plugins(&mut data, Some(&stored), in_use);
+    assert_eq!(
+        data["plugins"],
+        json!({
+            "enabled": { "yubisashi": false, "off": true },
+            "config": { "off": { "token": "t" } }
+        })
+    );
+
+    let mut silent = json!({ "nav": "top" });
+    clamp_plugins(&mut silent, Some(&stored), in_use);
+    assert_eq!(
+        silent["plugins"],
+        json!({ "enabled": { "off": true }, "config": { "off": { "token": "t" } } })
+    );
+}
+
+#[tokio::test]
+async fn a_save_while_a_plugin_is_off_keeps_the_users_choice() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("settings_plugin_off") else {
+        return;
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+    let user_id = a_user(&pool).await;
+    let state = AppState::for_test(pool.clone());
+    let archive = cctui_server_extras::plugin_archive::test_support::demo_tgz(None, "1.0.0");
+    let plugin = cctui_server_extras::plugin_archive::load_archive(&archive, true).unwrap();
+    state.plugins.upsert_installed(plugin);
+    let put = async |data: serde_json::Value| {
+        let read = get_settings(State(state.clone()), Extension(ctx(user_id))).await.unwrap().0;
+        let body = SettingsPayload { version: 1, data, revision: read.revision };
+        put_settings(State(state.clone()), Extension(ctx(user_id)), Json(body)).await.unwrap().0
+    };
+
+    let chosen = json!({ "enabled": { "demo": true } });
+    let saved = put(json!({ "nav": "side", "plugins": chosen })).await;
+    assert_eq!(saved.data["plugins"], chosen);
+    state.plugins.set_installed_enabled("demo", false);
+    let saved = put(json!({ "nav": "top", "plugins": chosen })).await;
+    assert_eq!((&saved.data["nav"], &saved.data["plugins"]), (&json!("top"), &chosen));
+
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
 }
 
 #[test]
@@ -408,6 +465,12 @@ async fn put_settings_refuses_a_copy_read_before_another_write() {
         )
     };
 
+    let of_another_user = Some("2026-12-24 10:00:00+00".to_owned());
+    let Err(refused) = put(json!({ "nav": "top" }), of_another_user).await else {
+        panic!("a revision of a row this user does not have is somebody else's copy");
+    };
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+
     let first = put(json!({ "nav": "top" }), None).await.unwrap().0;
     let read_by_stale_tab = get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
     assert_eq!(read_by_stale_tab.revision, first.revision);
@@ -423,8 +486,454 @@ async fn put_settings_refuses_a_copy_read_before_another_write() {
     assert_eq!(kept.data["nav"], json!("side"));
     assert_eq!(kept.revision, second.revision);
 
-    let unconditional = put(json!({ "nav": "top" }), None).await.unwrap().0;
-    assert_eq!(unconditional.data["nav"], json!("top"));
+    let Err(refused) = put(json!({}), None).await else {
+        panic!("a client that never read the settings must not replace them");
+    };
+    assert_eq!(refused.status(), StatusCode::PRECONDITION_REQUIRED);
+    assert!(refused.message().contains("nothing was saved"), "{}", refused.message());
+    let kept = get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+    assert_eq!((kept.data, kept.revision), (second.data, second.revision));
+
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_page_of_0_35_keeps_the_settings_it_does_not_know() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("settings_older_page") else {
+        return;
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+    let user_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, 'older page test', $2)")
+        .bind(user_id)
+        .bind(user_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let put = async |data: serde_json::Value, revision: Option<String>| {
+        let state = State(AppState::for_test(pool.clone()));
+        let body = Json(SettingsPayload { version: 1, data, revision });
+        put_settings(state, Extension(ctx(user_id)), body).await.unwrap().0
+    };
+    let voice = json!({
+        "mode": "whisper", "sessions": [{ "id": "s-1", "name": "build", "color": 0 }],
+        "speeds": { "am_onyx": 2 }, "endOfTurnMs": 900, "sentSound": false, "mediaButton": true,
+        "phoneHeadphones": true, "voiceMute": false,
+    });
+    let top = json!({ "coldHold": true, "coldHoldMinTokens": 50_000, "agentAnswers": true });
+    let mut all = top.clone();
+    all["voice"] = voice.clone();
+    let new = put(all, None).await;
+
+    let old = json!({ "voice": { "inputMode": "push", "speed": 2 } });
+    let saved = put(old, new.revision).await;
+    for (kept, of) in [(&top, &saved.data), (&voice, &saved.data["voice"])] {
+        for (key, value) in kept.as_object().unwrap() {
+            assert_eq!(&of[key], value, "{key}");
+        }
+    }
+    assert_eq!(saved.data["voice"]["speed"], 2, "what it does know, it changes");
+
+    let cleared = put(json!({ "voice": { "mode": "mic" } }), saved.revision).await;
+    assert_eq!(cleared.data["voice"], json!({ "mode": "mic" }), "today's page clears on purpose");
+    for key in top.as_object().unwrap().keys() {
+        assert!(cleared.data.get(key).is_none(), "{key}");
+    }
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn only_a_person_changes_what_keeps_sessions_safe() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("settings_person_only") else {
+        return;
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+    let user_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, 'deny rules test', $2)")
+        .bind(user_id)
+        .bind(user_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let person = ctx(user_id);
+    let machine = AuthContext { machine_id: Some(Uuid::new_v4()), ..ctx(user_id) };
+    let put = async |who: &AuthContext, data: serde_json::Value| {
+        let state = || State(AppState::for_test(pool.clone()));
+        let read = get_settings(state(), Extension(who.clone())).await.unwrap().0;
+        let body = SettingsPayload { version: 1, data, revision: read.revision };
+        put_settings(state(), Extension(who.clone()), Json(body)).await
+    };
+    let rules = json!([{ "rule": "Read(~/.aws/**)", "on": true }]);
+
+    let set = json!({ "denyRules": rules, "secretScrubOutbound": true });
+    let saved = put(&person, set).await.unwrap().0;
+    assert_eq!(saved.data["denyRules"], rules);
+    for (key, looser) in [
+        ("denyRules", json!([])),
+        ("denyRules", json!([{ "rule": "Read(~/.aws/**)", "on": false }])),
+        ("secretScrubEnabled", json!(false)),
+        ("secretScrubOutbound", json!(false)),
+        ("agentAnswers", json!({ "permission": true })),
+        ("coldHold", json!(true)),
+        ("coldHoldMinTokens", json!(1_000_000)),
+    ] {
+        let mut data = saved.data.clone();
+        data[key] = looser;
+        let Err(refused) = put(&machine, data).await else {
+            panic!("a machine's key must not loosen {key}");
+        };
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{key}");
+    }
+    let old_client = json!({ "nav": "top", "secretScrubOutbound": true });
+    let other = put(&machine, old_client).await.unwrap().0;
+    assert_eq!(other.data["denyRules"], rules, "kept by a client that does not send it");
+    let cleared = put(&person, json!({ "denyRules": [] })).await.unwrap().0;
+    assert_eq!(cleared.data["denyRules"], json!([]));
+
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
+}
+
+/// A user with settings of their own in a fresh database.
+async fn a_user(pool: &sqlx::PgPool) -> Uuid {
+    let user_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $2)")
+        .bind(user_id)
+        .bind(user_id.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+    user_id
+}
+
+async fn save(pool: &sqlx::PgPool, who: Uuid, data: serde_json::Value) -> SettingsPayload {
+    let state = || State(AppState::for_test(pool.clone()));
+    let read = get_settings(state(), Extension(ctx(who))).await.unwrap().0;
+    let body = SettingsPayload { version: 1, data, revision: read.revision };
+    put_settings(state(), Extension(ctx(who)), Json(body)).await.unwrap().0
+}
+
+#[tokio::test]
+async fn a_replaced_copy_is_kept_and_can_be_put_back() {
+    use cctui_server_sessions::routes::settings_history::{list, restore};
+    let Some(url) = cctui_server_kernel::test_support::db_url("settings_history") else { return };
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+    let state = || State(AppState::for_test(pool.clone()));
+    let (user_id, other) = (a_user(&pool).await, a_user(&pool).await);
+    let versions = async |who: Uuid| list(state(), Extension(ctx(who))).await.unwrap().0.versions;
+
+    let full = json!({ "nav": "side", "sessionList": { "sort": "name" } });
+    let first = save(&pool, user_id, full.clone()).await;
+    assert!(versions(user_id).await.is_empty(), "nothing was replaced yet");
+    sqlx::query(
+        "UPDATE user_settings SET data = data || '{\"plugins\":{\"hostTokens\":{\"x\":\"sealed\"}}}' \
+          WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    save(&pool, user_id, json!({})).await;
+    save(&pool, user_id, json!({})).await;
+    let outdated =
+        SettingsPayload { version: 1, data: json!({ "nav": "top" }), revision: first.revision };
+    assert!(put_settings(state(), Extension(ctx(user_id)), Json(outdated)).await.is_err());
+
+    let kept = versions(user_id).await;
+    assert_eq!(kept.len(), 1, "neither a save of the same nor a refused one adds a version");
+    assert!(kept[0].saved_at <= kept[0].replaced_at && kept[0].bytes > 40, "{kept:?}");
+    let stored: serde_json::Value =
+        sqlx::query_scalar("SELECT data FROM user_settings_history WHERE id = $1")
+            .bind(kept[0].id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!stored.to_string().contains("sealed"), "{stored}");
+
+    let id = || Path(kept[0].id);
+    let machine = AuthContext { machine_id: Some(Uuid::new_v4()), ..ctx(user_id) };
+    let refused = list(state(), Extension(machine.clone())).await.unwrap_err();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let Err(refused) = restore(state(), Extension(machine), id()).await else {
+        panic!("a machine's key must not put settings back");
+    };
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(versions(other).await.is_empty());
+    let Err(refused) = restore(state(), Extension(ctx(other)), id()).await else {
+        panic!("nobody restores another user's settings");
+    };
+    assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+
+    let back = restore(state(), Extension(ctx(user_id)), id()).await.unwrap().0;
+    assert_eq!(back.data, full);
+    let read = get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+    assert_eq!((read.data, read.revision), (full, back.revision));
+    assert_eq!(versions(user_id).await.len(), 2, "what a restore replaces is kept too");
+
+    sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind([user_id, other])
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_macros_redacted_text_is_stored_sealed_and_served_real() {
+    use cctui_server_sessions::macro_seal::seal_stored;
+    use cctui_server_sessions::routes::settings_history::{list, restore};
+    cctui_server_kernel::test_support::with_isolated_database(
+        "settings_macro_seal",
+        |pool| async move {
+            crate::db::migrate(&pool, false).await.unwrap();
+            cctui_server_kernel::crypto::install_vault_key(vec![7u8; 32]);
+            let state = || State(AppState::for_test(pool.clone()));
+            let user_id = a_user(&pool).await;
+            let read = async || get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+            let sealed_on_disk = async || {
+                let stored: String = sqlx::query_scalar(
+                    "SELECT string_agg(data::text, '') FROM (SELECT data FROM user_settings \
+              WHERE user_id = $1 UNION ALL SELECT data FROM user_settings_history \
+              WHERE user_id = $1) d",
+                )
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert!(!stored.contains("hunter"), "{stored}");
+            };
+            let with = |secret: &str| {
+                let prompt = format!("log in with <redacted>{secret}</redacted>");
+                let mut data = json!({ "macros": { "enabled": true, "items": [
+            { "id": "m1", "title": "Log in", "prompt": prompt },
+        ] } });
+                clamp_macros(&mut data);
+                data
+            };
+
+            // As an older server stored them, with one earlier version.
+            for (table, secret) in
+                [("user_settings_history", "hunter1"), ("user_settings", "hunter2")]
+            {
+                let (more, at) =
+                    if table == "user_settings" { ("", "") } else { (", saved_at", ", now()") };
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "INSERT INTO {table} (user_id, version, data{more}) VALUES ($1, 1, $2{at})"
+                )))
+                .bind(user_id)
+                .bind(with(secret))
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            let open_page = read().await;
+            assert_eq!(open_page.data, with("hunter2"));
+            seal_stored(&pool).await;
+            sealed_on_disk().await;
+            let after = read().await;
+            assert_eq!((after.data, after.revision), (open_page.data.clone(), open_page.revision));
+
+            let count = async || list(state(), Extension(ctx(user_id))).await.unwrap().0.versions;
+            let same = save(&pool, user_id, open_page.data.clone()).await;
+            assert_eq!(same.data, open_page.data, "the answer of a save is the real text too");
+            assert_eq!(count().await.len(), 1, "a save of the same adds no version");
+            save(&pool, user_id, with("hunter3")).await;
+            assert_eq!(read().await.data, with("hunter3"));
+            sealed_on_disk().await;
+
+            let oldest = count().await.last().unwrap().id;
+            let back = restore(state(), Extension(ctx(user_id)), Path(oldest)).await.unwrap().0;
+            assert_eq!(back.data, with("hunter1"));
+            sealed_on_disk().await;
+
+            let mut foreign = with("hunter4");
+            foreign["macros"]["items"][0]["prompt"] = json!("log in with [REDACTED:user]");
+            foreign["macros"]["items"][0]["sealed_prompt"] =
+                json!(cctui_server_kernel::crypto::encrypt("log in", &[8; 32]));
+            let unreadable: i64 = sqlx::query_scalar(
+                "INSERT INTO user_settings_history (user_id, version, data, saved_at) \
+         VALUES ($1, 1, $2, now()) RETURNING id",
+            )
+            .bind(user_id)
+            .bind(foreign)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let refused =
+                restore(state(), Extension(ctx(user_id)), Path(unreadable)).await.unwrap_err();
+            assert_eq!(refused.status(), axum::http::StatusCode::CONFLICT);
+            assert_eq!(read().await.data, with("hunter1"), "no bare mask in its place");
+        },
+    )
+    .await;
+}
+
+/// Two servers pass over both tables at once. The ids of the earlier versions cross a
+/// thousand, where numbers and their text sort differently.
+#[tokio::test]
+async fn stored_macros_are_all_sealed_and_counted_by_two_servers_at_once() {
+    use cctui_server_sessions::macro_seal::{Tally, seal_stored};
+    cctui_server_kernel::crypto::install_vault_key(vec![7u8; 32]);
+    cctui_server_kernel::test_support::with_isolated_database(
+        "macro_seal_all",
+        |pool| async move {
+            crate::db::migrate(&pool, false).await.unwrap();
+            let foreign =
+                cctui_server_kernel::crypto::encrypt("<redacted>old</redacted>", &[8; 32]);
+            let user_id = a_user(&pool).await;
+            sqlx::query(
+                "INSERT INTO users (id, name, key_hash) \
+             SELECT u, u::text, u::text FROM (SELECT gen_random_uuid() AS u \
+               FROM generate_series(1, 119)) ids",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let readable = "jsonb_build_object('macros', jsonb_build_object('items', \
+             jsonb_build_array(jsonb_build_object( \
+                 'id', 'm', 'prompt', '<redacted>hunter</redacted>'))))";
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO user_settings (user_id, version, data) SELECT id, 1, {readable} FROM users"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO user_settings_history (id, user_id, version, data, saved_at) \
+             OVERRIDING SYSTEM VALUE \
+             SELECT n, $1, 1, {readable}, now() FROM generate_series(941, 1060) n"
+            )))
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE user_settings_history SET data = jsonb_set(data, '{macros,items,0}', \
+                 jsonb_build_object('id', 'x', 'prompt', '[REDACTED:user]', \
+                                    'sealed_prompt', $1::text)) WHERE id = 1000",
+            )
+            .bind(&foreign)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let users: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM users").fetch_one(&pool).await.unwrap();
+            let current =
+                Tally { sealed: usize::try_from(users).unwrap(), unopenable: 0, readable: 0 };
+            let earlier = Tally { sealed: 119, unopenable: 1, readable: 0 };
+            let both = tokio::join!(seal_stored(&pool), seal_stored(&pool));
+            assert_eq!(both, (Some([current, earlier]), Some([current, earlier])));
+            let left: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM (SELECT data FROM user_settings \
+                 UNION ALL SELECT data FROM user_settings_history) d \
+              WHERE data::text LIKE '%hunter%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(left, 0);
+            let kept: Option<String> = sqlx::query_scalar(
+                "SELECT data #>> '{macros,items,0,sealed_prompt}' FROM user_settings_history \
+              WHERE id = 1000",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(kept.as_ref(), Some(&foreign), "what another key sealed stays as it is");
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_mistaken_vault_key_seals_no_stored_macro() {
+    use cctui_server_kernel::crypto::encrypt;
+    use cctui_server_sessions::macro_seal::seal_stored;
+    cctui_server_kernel::crypto::install_vault_key(vec![7u8; 32]);
+    cctui_server_kernel::test_support::with_isolated_database("macro_seal_key", |pool| async move {
+        crate::db::migrate(&pool, false).await.unwrap();
+        let user_id = a_user(&pool).await;
+        let data = json!({ "macros": { "items": [
+            { "id": "m", "prompt": "<redacted>hunter2</redacted>" },
+        ] } });
+        sqlx::query("INSERT INTO user_settings (user_id, version, data) VALUES ($1, 1, $2)")
+            .bind(user_id)
+            .bind(&data)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let provider: Uuid = sqlx::query_scalar(
+            "WITH a AS (INSERT INTO accounts (user_id, name) VALUES ($1, 'work') RETURNING id) \
+             INSERT INTO account_providers (user_id, account_id, provider, encrypted_refresh_token) \
+             SELECT $1, id, 'anthropic', $2 FROM a RETURNING id",
+        )
+        .bind(user_id)
+        .bind(encrypt("token", &[8; 32]))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let stored = async || -> serde_json::Value {
+            sqlx::query_scalar("SELECT data FROM user_settings WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+
+        assert_eq!(seal_stored(&pool).await, None, "the stored credential does not open");
+        assert_eq!(stored().await, data, "nothing was touched");
+
+        sqlx::query("UPDATE account_providers SET encrypted_refresh_token = $2 WHERE id = $1")
+            .bind(provider)
+            .bind(encrypt("token", &[7; 32]))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(seal_stored(&pool).await.is_some());
+        assert!(!stored().await.to_string().contains("hunter2"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn earlier_settings_thin_out_to_what_each_hour_began_with() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("settings_history_thins") else {
+        return;
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+    let user_id = a_user(&pool).await;
+    // Per hour, by hours ago: three copies in each, the first being the good one.
+    for hours in [24 * 8, 24 * 6, 5, 4] {
+        for (minute, name) in [(1, "first"), (20, "second"), (40, "third")] {
+            sqlx::query(
+                "INSERT INTO user_settings_history (user_id, version, data, saved_at, replaced_at) \
+                 SELECT $1, 1, jsonb_build_object('hours', $2::int, 'name', $4::text), t, t FROM \
+                 (SELECT date_trunc('hour', now()) - make_interval(hours => $2) \
+                         + make_interval(mins => $3) AS t) x",
+            )
+            .bind(user_id)
+            .bind(hours)
+            .bind(minute)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    }
+    for n in 0..=20 {
+        save(&pool, user_id, json!({ "n": n })).await;
+    }
+
+    let kept: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT data FROM user_settings_history WHERE user_id = $1 ORDER BY replaced_at, id",
+    )
+    .bind(user_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let old: Vec<_> = kept.iter().filter(|d| d.get("hours").is_some()).cloned().collect();
+    assert_eq!(old, [24 * 6, 5, 4].map(|h| json!({ "hours": h, "name": "first" })));
+    let new: Vec<_> = kept.iter().filter_map(|d| d["n"].as_i64()).collect();
+    assert_eq!(new, (0..20).collect::<Vec<_>>(), "the last twenty all stay");
 
     sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
 }

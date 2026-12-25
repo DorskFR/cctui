@@ -9,6 +9,7 @@ use uuid::Uuid;
 use super::channel::{
     Button, Capabilities, Channels, Endpoint, Press, ProviderRef, Rendered, SendError,
 };
+use super::prompts::{PromptAnswer, PromptPush, headline};
 use super::store::{Edge, UPDATE_THROTTLE_SECS, priority_for_severity, transition};
 use super::tokens;
 use cctui_server_kernel::config::Config;
@@ -22,23 +23,32 @@ const fn retry_schedule() -> Backoff {
     Backoff::new(Duration::from_secs(10), Duration::from_hours(1))
 }
 
+/// A prompt cannot be answered while its machine is away: its push waits until
+/// the session is back, or is cancelled with its notice.
 const CLAIM_SQL: &str = "\
     WITH claimed AS ( \
         UPDATE notification_deliveries d \
-        SET next_attempt_at = now() + ($1 || ' seconds')::interval \
+        SET next_attempt_at = now() + ($1 || ' seconds')::interval, \
+            claim_token = gen_random_uuid() \
         WHERE d.id IN ( \
             SELECT id FROM notification_deliveries \
             WHERE op IS NOT NULL AND next_attempt_at <= now() \
               AND ($3::uuid IS NULL OR notification_id = $3) \
               AND NOT (id = ANY($4)) \
+              AND NOT (op = 'send' AND EXISTS ( \
+                  SELECT 1 FROM notifications a JOIN sessions s ON s.id = a.session_id \
+                  WHERE a.id = notification_id AND a.kind = 'needs_input' \
+                    AND s.status = 'ended' \
+                    AND s.end_reason IN ('daemon_lost', 'machine_offline'))) \
             ORDER BY next_attempt_at \
             LIMIT $2 \
             FOR UPDATE SKIP LOCKED) \
         RETURNING d.id, d.notification_id, d.channel, d.endpoint_id, d.op, d.state, \
-                  d.attempts, d.provider_ref, d.next_attempt_at) \
+                  d.attempts, d.provider_ref, d.next_attempt_at, d.claim_token) \
     SELECT c.id, c.notification_id, c.channel, c.endpoint_id, c.op, c.state, c.attempts, \
-           c.provider_ref, c.next_attempt_at AS lease, n.title, n.body, n.severity, n.tags, \
-           n.actions, n.session_id, n.repeat_count, n.subject_kind, n.subject_id, n.anchor_seq, \
+           c.provider_ref, c.next_attempt_at AS lease, c.claim_token, n.title, n.body, \
+           n.kind, n.severity, n.tags, n.actions, n.session_id, n.repeat_count, n.subject_kind, \
+           n.subject_id, n.anchor_seq, \
            e.config AS endpoint_config, e.enabled AS endpoint_enabled \
     FROM claimed c \
     JOIN notifications n ON n.id = c.notification_id \
@@ -55,8 +65,10 @@ struct Due {
     attempts: i32,
     provider_ref: Option<serde_json::Value>,
     lease: chrono::DateTime<chrono::Utc>,
+    claim_token: Uuid,
     title: String,
     body: Option<String>,
+    kind: String,
     severity: String,
     tags: Option<String>,
     actions: serde_json::Value,
@@ -79,7 +91,26 @@ impl Due {
             tags: self.tags.clone(),
             link: None,
             buttons: Vec::new(),
+            prompt: self.prompt(),
         }
+    }
+
+    fn prompt(&self) -> Option<PromptPush> {
+        if self.kind != super::kind::NEEDS_INPUT {
+            return None;
+        }
+        let kind = self.subject_kind.as_deref().unwrap_or_default();
+        let answer = self
+            .actions
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .and_then(|_| self.session_id.clone().zip(self.subject_id.clone()))
+            .map(|(session_id, request_id)| PromptAnswer {
+                notification_id: self.notification_id,
+                session_id,
+                request_id,
+            });
+        Some(PromptPush { title: headline(kind, false), answer })
     }
 
     fn target(&self) -> Target<'_> {
@@ -128,7 +159,7 @@ async fn claim(
 const RENEW_SQL: &str = "\
     UPDATE notification_deliveries \
     SET next_attempt_at = now() + ($5 || ' seconds')::interval \
-    WHERE id = $1 AND op = $2 AND state = $3 AND next_attempt_at = $4";
+    WHERE id = $1 AND op = $2 AND state = $3 AND next_attempt_at = $4 AND claim_token = $6";
 
 async fn still_ours(pool: &PgPool, row: &Due) -> sqlx::Result<bool> {
     let renewed = sqlx::query(RENEW_SQL)
@@ -137,6 +168,7 @@ async fn still_ours(pool: &PgPool, row: &Due) -> sqlx::Result<bool> {
         .bind(&row.state)
         .bind(row.lease)
         .bind(CLAIM_LEASE_SECS.to_string())
+        .bind(row.claim_token)
         .execute(pool)
         .await?;
     Ok(renewed.rows_affected() == 1)
@@ -146,11 +178,7 @@ pub async fn sweep(pool: &PgPool, config: &Config) {
     run(pool, &Channels::from_config(config), None).await;
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "run", notification_id = ?scope),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(notification_id = ?scope))]
 pub async fn run(pool: &PgPool, channels: &Channels, scope: Option<Uuid>) {
     let mut in_flight = FuturesUnordered::new();
     let mut seen = Vec::new();
@@ -178,11 +206,7 @@ pub async fn run(pool: &PgPool, channels: &Channels, scope: Option<Uuid>) {
     }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "process", delivery_id = %row.id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(delivery_id = %row.id))]
 async fn process(pool: &PgPool, channels: &Channels, row: Due) {
     match still_ours(pool, &row).await {
         Ok(true) => {}
@@ -334,25 +358,19 @@ async fn attempt(pool: &PgPool, channels: &Channels, row: &Due) -> Outcome {
 }
 
 async fn settle(pool: &PgPool, row: &Due, outcome: Outcome) -> sqlx::Result<()> {
-    match outcome {
-        Outcome::Sent(r) => sent(pool, row, r).await,
-        Outcome::Updated => updated(pool, row).await,
-        Outcome::Retracted => finish(pool, row, "retracted").await,
-        Outcome::Cancelled => finish(pool, row, "cancelled").await,
-        Outcome::Failed(SendError::Retry(e)) => retry(pool, row, &e).await,
-        Outcome::Failed(SendError::Permanent(e)) => dead(pool, row, &e).await,
-        Outcome::Failed(SendError::Gone) => {
-            sqlx::query("UPDATE notification_endpoints SET enabled = FALSE WHERE id = $1")
-                .bind(row.endpoint_id)
-                .execute(pool)
-                .await?;
-            if row.op == "retract" {
-                finish(pool, row, "retracted").await
-            } else {
-                dead(pool, row, "endpoint gone").await
-            }
-        }
+    let ours = match outcome {
+        Outcome::Sent(r) => sent(pool, row, r).await?,
+        Outcome::Updated => updated(pool, row).await?,
+        Outcome::Retracted => finish(pool, row, "retracted").await?,
+        Outcome::Cancelled => finish(pool, row, "cancelled").await?,
+        Outcome::Failed(SendError::Retry(e)) => retry(pool, row, &e).await?,
+        Outcome::Failed(SendError::Permanent(e)) => dead(pool, row, &e).await?,
+        Outcome::Failed(SendError::Gone) => gone(pool, row).await?,
+    };
+    if !ours {
+        tracing::debug!(delivery_id = %row.id, "notification delivery reclaimed before it settled");
     }
+    Ok(())
 }
 
 /// A notice closed while the send was in flight gets its retraction queued; one that
@@ -367,7 +385,7 @@ const SENT_SQL: &str = "\
             THEN now() + make_interval(secs => $4) ELSE now() END, \
         state = 'sent', provider_ref = $2, sent_at = now(), attempts = 0, last_error = NULL \
     FROM notifications n \
-    WHERE d.id = $1 AND n.id = d.notification_id";
+    WHERE d.id = $1 AND d.claim_token = $5 AND n.id = d.notification_id";
 
 /// `sent_at` tracks the last push, which the collapse throttle counts from.
 const UPDATED_SQL: &str = "\
@@ -376,16 +394,20 @@ const UPDATED_SQL: &str = "\
         next_attempt_at = now() + make_interval(secs => $3), \
         sent_at = now(), attempts = 0, last_error = NULL \
     FROM notifications n \
-    WHERE d.id = $1 AND d.op = 'update' AND n.id = d.notification_id";
+    WHERE d.id = $1 AND d.op = 'update' AND d.claim_token = $4 AND n.id = d.notification_id";
 
-async fn sent(pool: &PgPool, row: &Due, r: ProviderRef) -> sqlx::Result<()> {
-    sqlx::query(SENT_SQL)
+async fn sent(pool: &PgPool, row: &Due, r: ProviderRef) -> sqlx::Result<bool> {
+    let settled = sqlx::query(SENT_SQL)
         .bind(row.id)
         .bind(r.0)
         .bind(row.repeat_count)
         .bind(UPDATE_THROTTLE_SECS)
+        .bind(row.claim_token)
         .execute(pool)
         .await?;
+    if settled.rows_affected() == 0 {
+        return Ok(false);
+    }
     if let Some(endpoint) = row.endpoint_id {
         sqlx::query("UPDATE notification_endpoints SET last_ok_at = now() WHERE id = $1")
             .bind(endpoint)
@@ -393,79 +415,104 @@ async fn sent(pool: &PgPool, row: &Due, r: ProviderRef) -> sqlx::Result<()> {
             .await?;
     }
     transition(pool, row.notification_id, Edge::Deliver).await?;
-    Ok(())
+    Ok(true)
 }
 
-async fn updated(pool: &PgPool, row: &Due) -> sqlx::Result<()> {
-    sqlx::query(UPDATED_SQL)
+async fn updated(pool: &PgPool, row: &Due) -> sqlx::Result<bool> {
+    let settled = sqlx::query(UPDATED_SQL)
         .bind(row.id)
         .bind(row.repeat_count)
         .bind(UPDATE_THROTTLE_SECS)
+        .bind(row.claim_token)
         .execute(pool)
         .await?;
-    Ok(())
+    Ok(settled.rows_affected() > 0)
 }
 
-async fn finish(pool: &PgPool, row: &Due, state: &str) -> sqlx::Result<()> {
-    sqlx::query(
+async fn finish(pool: &PgPool, row: &Due, state: &str) -> sqlx::Result<bool> {
+    let settled = sqlx::query(
         "UPDATE notification_deliveries SET op = NULL, state = $3, \
            attempts = 0, last_error = NULL \
-         WHERE id = $1 AND op = $2",
+         WHERE id = $1 AND op = $2 AND claim_token = $4",
     )
     .bind(row.id)
     .bind(&row.op)
     .bind(state)
+    .bind(row.claim_token)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(settled.rows_affected() > 0)
 }
 
-async fn retry(pool: &PgPool, row: &Due, err: &str) -> sqlx::Result<()> {
+async fn retry(pool: &PgPool, row: &Due, err: &str) -> sqlx::Result<bool> {
     let next = row.attempts + 1;
     if next >= MAX_ATTEMPTS {
         return dead(pool, row, err).await;
     }
     let delay = retry_schedule().delay_secs_for(u32::try_from(row.attempts).unwrap_or(u32::MAX));
-    sqlx::query(
+    let settled = sqlx::query(
         "UPDATE notification_deliveries SET attempts = $3, last_error = $4, \
            next_attempt_at = now() + ($5 || ' seconds')::interval \
-         WHERE id = $1 AND op = $2",
+         WHERE id = $1 AND op = $2 AND claim_token = $6",
     )
     .bind(row.id)
     .bind(&row.op)
     .bind(next)
     .bind(err)
     .bind(delay.to_string())
+    .bind(row.claim_token)
     .execute(pool)
     .await?;
+    if settled.rows_affected() == 0 {
+        return Ok(false);
+    }
     tracing::warn!(
         delivery_id = %row.id,
         attempt = next,
         retry_in_secs = delay,
         "notification delivery failed, will retry: {err}"
     );
-    Ok(())
+    Ok(true)
 }
 
 /// A failed update leaves a sent message in place, so it stays retractable.
-async fn dead(pool: &PgPool, row: &Due, err: &str) -> sqlx::Result<()> {
-    sqlx::query(
+async fn dead(pool: &PgPool, row: &Due, err: &str) -> sqlx::Result<bool> {
+    let settled = sqlx::query(
         "UPDATE notification_deliveries SET \
            state = CASE WHEN op = 'update' THEN state ELSE 'dead' END, \
            op = NULL, attempts = attempts + 1, last_error = $3 \
-         WHERE id = $1 AND op = $2",
+         WHERE id = $1 AND op = $2 AND claim_token = $4",
     )
     .bind(row.id)
     .bind(&row.op)
     .bind(err)
+    .bind(row.claim_token)
     .execute(pool)
     .await?;
+    if settled.rows_affected() == 0 {
+        return Ok(false);
+    }
     tracing::error!(
         delivery_id = %row.id,
         channel = %row.channel,
         "notification delivery dead-lettered: {err}"
     );
-    Ok(())
+    Ok(true)
+}
+
+async fn gone(pool: &PgPool, row: &Due) -> sqlx::Result<bool> {
+    let ours = if row.op == "retract" {
+        finish(pool, row, "retracted").await?
+    } else {
+        dead(pool, row, "endpoint gone").await?
+    };
+    if ours {
+        sqlx::query("UPDATE notification_endpoints SET enabled = FALSE WHERE id = $1")
+            .bind(row.endpoint_id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(ours)
 }
 
 #[cfg(test)]

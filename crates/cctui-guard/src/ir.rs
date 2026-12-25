@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::parser::{
     JudgeQuestion, ParseError, Step, expand_set, parse_prompt_sets, parse_rules_imports,
-    parse_steps, parse_transitions,
+    parse_steps, parse_transitions, starts_rule, step_heading_numbers,
 };
 
 /// The IR schema version. Authored as a `[guard]: v1` header line (or the
@@ -113,11 +113,27 @@ impl Rule {
             }
         }
     }
+
+    /// [`Self::expand`] for an `[allowed]` rule, where no word at all would read
+    /// as unrestricted: a list of nothing but empty sets keeps their names, each
+    /// with a NUL behind it, which no tool call can match.
+    #[must_use]
+    #[allow(clippy::implicit_hasher)]
+    pub fn expand_allowed(&self, tool_sets: &HashMap<String, Vec<String>>) -> Vec<String> {
+        let mut words = self.expand(tool_sets);
+        if let Self::List(items) = self
+            && words.is_empty()
+        {
+            words.extend(items.iter().map(|item| format!("{}\0", item.trim())));
+        }
+        words
+    }
 }
 
 /// A typed `[transition]`: the valid next step numbers and whether `Exit` is an
 /// authored target (Exit is always allowed regardless, per the engine).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Transition {
     /// Numeric next steps, in authored order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -142,6 +158,7 @@ impl Transition {
 
 /// One compiled workflow step: the typed equivalent of a parsed [`Step`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WorkflowStep {
     /// The step number (`# Step N`).
     pub id: u32,
@@ -212,6 +229,7 @@ impl WorkflowStep {
 /// A tool-set / network-set definition authored inline in the prompt.
 /// `extend` distinguishes `[name]+:` (append) from `[name]:` (replace).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetDefinition {
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -222,7 +240,11 @@ pub struct SetDefinition {
 
 /// The canonical compiled workflow: a version tag plus the ordered steps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Workflow {
+    /// Where an editor finds this schema; without effect.
+    #[serde(rename = "$schema", default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
     /// The IR schema version.
     #[serde(default)]
     pub version: Version,
@@ -256,13 +278,18 @@ impl Workflow {
             .into_iter()
             .map(|(name, members, extend)| SetDefinition { name, members, extend })
             .collect();
-        let steps = steps.iter().map(|(id, step)| WorkflowStep::from_step(*id, step)).collect();
-        Ok(Self { version, network_default, rules, sets, steps })
+        let steps: Vec<WorkflowStep> =
+            steps.iter().map(|(id, step)| WorkflowStep::from_step(*id, step)).collect();
+        refuse_unguarded(&steps)?;
+        Ok(Self { schema: None, version, network_default, rules, sets, steps })
     }
 
     /// Load the IR from a machine-authored `workflow.json` document.
     pub fn from_json(json: &str) -> serde_json::Result<Self> {
-        serde_json::from_str(json)
+        let workflow: Self = serde_json::from_str(json)?;
+        refuse_unguarded(&workflow.steps)
+            .map_err(<serde_json::Error as serde::de::Error>::custom)?;
+        Ok(workflow)
     }
 
     /// The steps keyed by step number — the map the engine enforces. A repeated
@@ -273,14 +300,53 @@ impl Workflow {
     }
 }
 
+/// Refuse a step the engine would leave open: step 0, which it reads as "no
+/// guard", and an `[allowed]` that is written but names nothing.
+fn refuse_unguarded(steps: &[WorkflowStep]) -> Result<(), ParseError> {
+    for step in steps {
+        let message = if step.id == 0 {
+            "step 0 is never guarded — number the steps from 1"
+        } else if matches!(&step.allowed, Rule::List(words) if words.iter().all(|w| w.trim().is_empty()))
+        {
+            "[allowed] names nothing — leave it out to allow every tool"
+        } else {
+            continue;
+        };
+        return Err(ParseError { step: step.id, message: message.to_string() });
+    }
+    Ok(())
+}
+
+/// The trimmed lines above the first step heading, without code blocks.
+fn above_steps(markdown: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut fence: Option<&str> = None;
+    for line in markdown.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim();
+        let info = line.trim_start_matches(if line.starts_with('~') { '~' } else { '`' });
+        let marks = &line[..line.len() - info.len()];
+        if let Some(open) = fence {
+            if info.is_empty() && marks.starts_with(open) {
+                fence = None;
+            }
+        } else if marks.len() >= 3 && !(marks.starts_with('`') && info.contains('`')) {
+            fence = Some(marks);
+        } else if step_heading_numbers(line).is_empty() {
+            out.push(line);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Read the `[guard]: vN` header line (case-insensitive, `v` optional) that sits
 /// above the first `# Step` heading. Missing ⇒ [`Version::V1`]. An unknown
 /// version is a parse error.
 fn parse_version_header(markdown: &str) -> Result<Version, ParseError> {
-    for line in markdown.lines() {
-        let stripped = line.trim();
+    for stripped in above_steps(markdown) {
         let lower = stripped.to_ascii_lowercase();
-        if lower.starts_with("[guard]") {
+        if starts_rule(&lower, "[guard]") {
             let value = stripped.split_once(':').map_or("", |(_, v)| v.trim());
             let digits = value.trim_start_matches(['v', 'V']).trim();
             return match digits {
@@ -293,11 +359,6 @@ fn parse_version_header(markdown: &str) -> Result<Version, ParseError> {
                 }),
             };
         }
-        // A `[guard]` header only counts before the first step heading; once
-        // steps begin, a bracket line is step content, not the workflow header.
-        if stripped.starts_with('#') {
-            break;
-        }
     }
     Ok(Version::V1)
 }
@@ -306,10 +367,9 @@ fn parse_version_header(markdown: &str) -> Result<Version, ParseError> {
 /// heading. Missing ⇒ `None` (engine treats it as deny). An unknown value is a
 /// parse error.
 fn parse_network_default_header(markdown: &str) -> Result<Option<NetworkDefault>, ParseError> {
-    for line in markdown.lines() {
-        let stripped = line.trim();
+    for stripped in above_steps(markdown) {
         let lower = stripped.to_ascii_lowercase();
-        if lower.starts_with("[network-default]") {
+        if starts_rule(&lower, "[network-default]") {
             let value = stripped.split_once(':').map_or("", |(_, v)| v.trim()).to_ascii_lowercase();
             return match value.as_str() {
                 "allow" => Ok(Some(NetworkDefault::Allow)),
@@ -322,9 +382,6 @@ fn parse_network_default_header(markdown: &str) -> Result<Option<NetworkDefault>
                 }),
             };
         }
-        if stripped.starts_with('#') {
-            break;
-        }
     }
     Ok(None)
 }
@@ -335,3 +392,6 @@ pub fn json_schema() -> serde_json::Value {
     serde_json::to_value(schemars::schema_for!(Workflow))
         .expect("Workflow schema serializes to JSON")
 }
+
+#[cfg(test)]
+mod every_case;

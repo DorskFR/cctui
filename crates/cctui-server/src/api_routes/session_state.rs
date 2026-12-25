@@ -3,15 +3,14 @@
 use super::{sess_read, sess_write};
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::{get, patch, post};
 use cctui_server_kernel::authz::Authn;
+use cctui_server_kernel::routing::{erase, get, patch, post, put};
 
 pub(super) fn register(r: Routes) -> Routes {
     let r = r
         .add(
             &[Method::GET],
             "/sessions/{id}/brief",
-            "Render a session's user/assistant transcript as a capped markdown brief.",
             get(cctui_server_sessions::brief::session_brief::<crate::state::AppState>),
             Authn::Bearer,
             sess_read(),
@@ -19,7 +18,6 @@ pub(super) fn register(r: Routes) -> Routes {
         .add(
             &[Method::GET],
             "/sessions/{id}/thread",
-            "List the follow-up thread a session belongs to, oldest first.",
             get(cctui_server_sessions::followup::session_thread::<crate::state::AppState>),
             Authn::Bearer,
             sess_read(),
@@ -27,7 +25,6 @@ pub(super) fn register(r: Routes) -> Routes {
         .add(
             &[Method::POST],
             "/sessions/{id}/fork",
-            "Fork a session into a new one.",
             post(cctui_server_sessions::routes::sessions::fork_session::<crate::state::AppState>),
             Authn::Bearer,
             sess_write(),
@@ -35,15 +32,20 @@ pub(super) fn register(r: Routes) -> Routes {
         .add(
             &[Method::POST],
             "/sessions/{id}/auto-approve",
-            "Toggle auto-approval of tool-use for a session.",
             post(cctui_server_sessions::routes::sessions::set_auto_approve::<crate::state::AppState>),
+            Authn::Bearer,
+            sess_write(),
+        )
+        .add(
+            &[Method::PUT],
+            "/sessions/{id}/auto-archive",
+            put(cctui_server_sessions::routes::sessions::set_auto_archive::<crate::state::AppState>),
             Authn::Bearer,
             sess_write(),
         )
         .add(
             &[Method::POST],
             "/sessions/{id}/archive",
-            "Archive a single session.",
             post(cctui_server_sessions::routes::sessions::archive_session::<crate::state::AppState>),
             Authn::Bearer,
             sess_write(),
@@ -51,7 +53,6 @@ pub(super) fn register(r: Routes) -> Routes {
         .add(
             &[Method::POST],
             "/sessions/{id}/unarchive",
-            "Unarchive a single session.",
             post(cctui_server_sessions::routes::sessions::unarchive_session::<crate::state::AppState>),
             Authn::Bearer,
             sess_write(),
@@ -59,7 +60,6 @@ pub(super) fn register(r: Routes) -> Routes {
         .add(
             &[Method::POST],
             "/sessions/{id}/pin",
-            "Pin a single session.",
             post(cctui_server_sessions::routes::sessions::pin_session::<crate::state::AppState>),
             Authn::Bearer,
             sess_write(),
@@ -67,7 +67,6 @@ pub(super) fn register(r: Routes) -> Routes {
         .add(
             &[Method::POST],
             "/sessions/{id}/unpin",
-            "Unpin a single session.",
             post(cctui_server_sessions::routes::sessions::unpin_session::<crate::state::AppState>),
             Authn::Bearer,
             sess_write(),
@@ -75,8 +74,22 @@ pub(super) fn register(r: Routes) -> Routes {
         .add(
             &[Method::POST],
             "/sessions/{id}/keepalive",
-            "Set or clear the session's prompt-cache keep-alive schedule.",
             post(cctui_server_sessions::routes::sessions::set_keepalive::<crate::state::AppState>),
+            Authn::Bearer,
+            sess_write(),
+        );
+    let r = r
+        .add(
+            &[Method::POST],
+            "/sessions/{id}/detach",
+            post(cctui_server_sessions::detach::detach_session::<crate::state::AppState>),
+            Authn::Bearer,
+            sess_write(),
+        )
+        .add(
+            &[Method::PUT],
+            "/sessions/{id}/agent-answers",
+            put(cctui_server_sessions::child_answers::put_grant::<crate::state::AppState>),
             Authn::Bearer,
             sess_write(),
         );
@@ -87,7 +100,6 @@ fn register_policies(r: Routes) -> Routes {
     r.add(
         &[Method::GET],
         "/sessions/{id}/hook-policy",
-        "Read the hook rules the session was launched with.",
         get(cctui_server_accounts::routes::tool_policy::get_session_hook_policy::<
             crate::state::AppState,
         >),
@@ -96,19 +108,31 @@ fn register_policies(r: Routes) -> Routes {
     )
     .add(
         &[Method::GET, Method::PUT],
+        "/sessions/{id}/settings",
+        get(cctui_server_sessions::routes::session_settings::get_session_settings::<
+            crate::state::AppState,
+        >)
+        .put(erase(
+            cctui_server_sessions::routes::session_settings::put_session_settings::<
+                crate::state::AppState,
+            >,
+        )),
+        Authn::Bearer,
+        sess_write(),
+    )
+    .add(
+        &[Method::GET, Method::PUT],
         "/sessions/{id}/tool-guard",
-        "Read or toggle the session's gateway tool-guard bypass.",
         get(cctui_server_accounts::routes::tool_guard::get_tool_guard::<crate::state::AppState>)
-            .put(
+            .put(erase(
                 cctui_server_accounts::routes::tool_guard::put_tool_guard::<crate::state::AppState>,
-            ),
+            )),
         Authn::Bearer,
         sess_write(),
     )
     .add(
         &[Method::PATCH],
         "/sessions/{id}/plugins/{plugin_id}",
-        "Set or clear a session's per-plugin data slot.",
         patch(
             cctui_server_extras::routes::session_plugins::set_session_plugin::<
                 crate::state::AppState,

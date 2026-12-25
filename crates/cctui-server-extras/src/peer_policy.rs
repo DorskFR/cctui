@@ -30,8 +30,11 @@ pub enum Relation {
     Parent,
     Child,
     Sibling,
-    /// Both sessions carry the same `sessions.room_id`.
+    /// Both sessions are in one room.
     Room,
+    /// A child of an earlier session of the caller's own follow-up line. For
+    /// reading only: see [`Relation::may_send`].
+    EarlierChild,
     /// A cctuiverse link on another cctui. Never produced by [`decide`]: a
     /// remote peer is resolved through `cctuiverse::link_for_session` before
     /// the same-owner check is ever reached.
@@ -47,8 +50,15 @@ impl Relation {
             Self::Child => "child",
             Self::Sibling => "sibling",
             Self::Room => "room",
+            Self::EarlierChild => "earlier-child",
             Self::Remote => "remote",
         }
+    }
+
+    /// Whether the relation allows a message, and not only reading.
+    #[must_use]
+    pub const fn may_send(self) -> bool {
+        !matches!(self, Self::EarlierChild)
     }
 }
 
@@ -96,14 +106,16 @@ pub use cctui_server_kernel::peer_session::{SessionNode, state_of};
 pub struct PeerFacts {
     pub caller: SessionNode,
     pub target: SessionNode,
-    /// Both sessions carry the same `sessions.room_id`.
+    /// Both sessions are in one room.
     pub same_room: bool,
+    /// The target nests under a session the caller's follow-up line went through.
+    pub earlier_child: bool,
 }
 
 type Predicate = fn(&PeerFacts) -> Option<Relation>;
 
 /// Evaluated in order; the first match is the reported relation.
-const PREDICATES: &[Predicate] = &[tree_relation, same_room];
+const PREDICATES: &[Predicate] = &[tree_relation, same_room, earlier_child];
 
 /// Parent, child, sibling or self within the `parent_id` tree. Two roots are
 /// NOT siblings: `parent_id IS NULL` is "no parent", not a shared one.
@@ -128,6 +140,33 @@ fn same_room(facts: &PeerFacts) -> Option<Relation> {
     facts.same_room.then_some(Relation::Room)
 }
 
+fn earlier_child(facts: &PeerFacts) -> Option<Relation> {
+    facts.earlier_child.then_some(Relation::EarlierChild)
+}
+
+/// SQL: `line(id, n)`, the sessions `$1` continues through follow-ups, its
+/// source first.
+macro_rules! line_cte {
+    () => {
+        "WITH RECURSIVE line AS ( \
+             SELECT p.id, p.parent_id, p.user_id, p.metadata->>'relation' AS relation, 1 AS n \
+               FROM sessions c JOIN sessions p ON p.id = c.parent_id AND p.user_id = c.user_id \
+              WHERE c.id = $1 AND c.metadata->>'relation' = 'followup' \
+             UNION ALL \
+             SELECT p.id, p.parent_id, p.user_id, p.metadata->>'relation', line.n + 1 \
+               FROM line JOIN sessions p ON p.id = line.parent_id AND p.user_id = line.user_id \
+              WHERE line.relation = 'followup' AND line.n < 100)"
+    };
+}
+
+/// `$1` is the calling session id, `$2` the target's.
+const EARLIER_CHILD_SQL: &str = concat!(
+    line_cte!(),
+    " SELECT 1 FROM sessions t JOIN line ON line.id = t.parent_id \
+       WHERE t.id = $2 AND COALESCE(t.metadata->>'relation', '') NOT IN ('fork', 'followup') \
+       LIMIT 1"
+);
+
 /// May `caller` address `target`, and why?
 ///
 /// Ownership is checked once, here: a predicate never sees a cross-owner pair,
@@ -149,6 +188,45 @@ pub struct Peer {
     pub machine: Option<String>,
     pub state: &'static str,
     pub relation: String,
+    /// The prompt it cannot go on without.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<String>,
+}
+
+/// `session, kind, request, tool, what it is about` of an open prompt.
+type PromptRow = (String, String, String, Option<String>, Option<String>);
+
+const PROMPTS_SQL: &str = "\
+SELECT session_id, kind, request_id, event->>'tool_name', \
+       left(COALESCE(event->>'input_preview', event->>'question', event->>'plan'), 200) \
+  FROM open_prompts WHERE session_id = ANY($1) ORDER BY raised_at DESC";
+
+/// What each of `sessions` is blocked on, the oldest prompt of each.
+#[tracing::instrument(target = "otel", skip_all, fields(sessions = sessions.len()))]
+pub async fn waiting_on(
+    pool: &sqlx::PgPool,
+    sessions: &[String],
+) -> Result<std::collections::HashMap<String, String>, sqlx::Error> {
+    if sessions.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows: Vec<PromptRow> = sqlx::query_as(PROMPTS_SQL).bind(sessions).fetch_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(session, kind, request, tool, about)| {
+            let mut text = tool.map_or_else(|| kind.clone(), |tool| format!("{kind} {tool}"));
+            if let Some(about) = about.filter(|a| !a.trim().is_empty()) {
+                text.push_str(": ");
+                text.push_str(&about.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
+            if !request.is_empty() {
+                text.push_str(" (request_id ");
+                text.push_str(&request);
+                text.push(')');
+            }
+            (session, cctui_server_kernel::envelope_guard::neutralize(&text))
+        })
+        .collect())
 }
 
 /// Columns of [`ROSTER_SQL`], in order.
@@ -160,24 +238,32 @@ pub type RosterRow =
 /// would then refuse.
 ///
 /// `$1` is the calling session id.
-pub const ROSTER_SQL: &str = "\
-WITH me AS (SELECT id, user_id, parent_id, room_id FROM sessions WHERE id = $1) \
+pub const ROSTER_SQL: &str = concat!(
+    line_cte!(),
+    ", \
+me AS (SELECT id, user_id, parent_id FROM sessions WHERE id = $1), \
+mates AS (SELECT b.session_id FROM session_rooms a \
+            JOIN session_rooms b ON b.room_id = a.room_id WHERE a.session_id = $1) \
 SELECT s.id, s.session_name, s.adapter_id, m.name, s.status, \
        CASE \
          WHEN s.id = me.parent_id THEN 'parent' \
          WHEN s.parent_id = me.id THEN 'child' \
          WHEN me.parent_id IS NOT NULL AND s.parent_id = me.parent_id THEN 'sibling' \
-         ELSE 'room' \
-       END \
+         WHEN s.id IN (SELECT session_id FROM mates) THEN 'room' \
+         ELSE 'earlier-child' \
+       END AS relation \
   FROM me \
   JOIN sessions s ON s.user_id = me.user_id AND s.id <> me.id \
   LEFT JOIN machines m ON m.id = s.machine_uuid \
  WHERE s.id = me.parent_id \
     OR s.parent_id = me.id \
     OR (me.parent_id IS NOT NULL AND s.parent_id = me.parent_id) \
-    OR (me.room_id IS NOT NULL AND s.room_id = me.room_id) \
- ORDER BY 6, s.id \
- LIMIT 200";
+    OR s.id IN (SELECT session_id FROM mates) \
+    OR (s.parent_id IN (SELECT id FROM line) \
+        AND COALESCE(s.metadata->>'relation', '') NOT IN ('fork', 'followup')) \
+ ORDER BY (s.parent_id IN (SELECT id FROM line) AND s.status = 'archived'), 6, s.id \
+ LIMIT 200"
+);
 
 /// `$1` is the calling session id, `$2` the target's.
 ///
@@ -188,16 +274,20 @@ SELECT s.id, s.session_name, s.adapter_id, m.name, s.status, \
 /// session, and unarchiving one session restores its reach without having to
 /// unarchive the room too.
 pub const SAME_ROOM_SQL: &str = "\
-SELECT 1 FROM sessions a \
-  JOIN sessions b ON b.room_id = a.room_id \
- WHERE a.id = $1 AND b.id = $2 AND a.room_id IS NOT NULL \
+SELECT 1 FROM session_rooms a \
+  JOIN session_rooms b ON b.room_id = a.room_id \
+ WHERE a.session_id = $1 AND b.session_id = $2 \
  LIMIT 1";
 
 pub use cctui_server_kernel::peer_session::load_node;
 
 /// Load both sessions and the share fact, then [`decide`]. A database error
 /// refuses rather than grants: the check is fail-closed like the spawn one.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "authorize", caller_session_id = %caller_id, target_session_id = %target_id, user_id = %caller_owner))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(caller_session_id = %caller_id, target_session_id = %target_id, user_id = %caller_owner)
+)]
 pub async fn authorize(
     pool: &sqlx::PgPool,
     caller_id: &str,
@@ -216,7 +306,14 @@ pub async fn authorize(
         .await
         .map_err(|_| Refusal::Unknown)?
         .is_some();
-    let facts = PeerFacts { caller, target, same_room };
+    let earlier_child: bool = sqlx::query_scalar::<_, i32>(EARLIER_CHILD_SQL)
+        .bind(caller_id)
+        .bind(target_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| Refusal::Unknown)?
+        .is_some();
+    let facts = PeerFacts { caller, target, same_room, earlier_child };
     decide(&facts).map(|relation| (relation, facts))
 }
 
@@ -239,7 +336,7 @@ mod tests {
     }
 
     fn facts(caller: SessionNode, target: SessionNode) -> PeerFacts {
-        PeerFacts { caller, target, same_room: false }
+        PeerFacts { caller, target, same_room: false, earlier_child: false }
     }
 
     /// The policy table the two tickets specify, in one place.
@@ -315,6 +412,7 @@ mod tests {
             caller: node("mine", Uuid::new_v4(), None),
             target: node("theirs", Uuid::new_v4(), None),
             same_room: true,
+            earlier_child: true,
         };
         assert_eq!(decide(&f), Err(Refusal::Unknown));
     }
@@ -366,7 +464,13 @@ mod tests {
     /// emit is a [`Relation`] the policy also knows.
     #[test]
     fn the_roster_sql_labels_match_the_relation_vocabulary() {
-        for relation in [Relation::Parent, Relation::Child, Relation::Sibling, Relation::Room] {
+        for relation in [
+            Relation::Parent,
+            Relation::Child,
+            Relation::Sibling,
+            Relation::Room,
+            Relation::EarlierChild,
+        ] {
             assert!(
                 ROSTER_SQL.contains(&format!("'{}'", relation.as_str())),
                 "{} missing from the roster CASE",
@@ -379,8 +483,8 @@ mod tests {
         );
         assert!(ROSTER_SQL.contains("s.user_id = me.user_id"), "the roster must stay owner-scoped");
         assert!(
-            ROSTER_SQL.contains("s.room_id = me.room_id"),
-            "a room is a field on sessions, not a membership table"
+            ROSTER_SQL.contains("JOIN session_rooms b ON b.room_id = a.room_id"),
+            "the roster and SAME_ROOM_SQL read the same memberships"
         );
         assert!(
             !SAME_ROOM_SQL.contains("archived_at"),

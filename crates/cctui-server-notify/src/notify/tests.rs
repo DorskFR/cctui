@@ -182,11 +182,14 @@ async fn read_all_reads_actionable_notices_but_leaves_them_answerable() {
     let mut ask = NewNotification::new(u, kind::APPROVAL, "Ship?".into());
     ask.actions = json!([{ "id": "approve", "label": "Approve" }]);
     let ask = emit(&pool, Routing::default(), ask).await.unwrap().id;
+    let question = NewNotification::new(u, kind::NEEDS_INPUT, "Question waiting: shop".into());
+    let question = emit(&pool, Routing::default(), question).await.unwrap().id;
     let info_push = escalation(&pool, info).await;
     let ask_push = escalation(&pool, ask).await;
+    let question_push = escalation(&pool, question).await;
 
     let read = read_all(&pool, u).await.unwrap();
-    assert_eq!(read.len(), 2);
+    assert_eq!(read.len(), 3);
     assert!(read.iter().all(|n| n.state == "read" && n.read_at.is_some()));
     assert_eq!(unread_count(&pool, u).await.unwrap(), 0);
     let asked = read.iter().find(|n| n.id == ask).unwrap();
@@ -195,6 +198,11 @@ async fn read_all_reads_actionable_notices_but_leaves_them_answerable() {
     assert!(!needs_answer(read.iter().find(|n| n.id == info).unwrap()));
     assert_eq!(delivery_row(&pool, info_push).await.state, "cancelled");
     assert_eq!(delivery_row(&pool, ask_push).await.state, "scheduled");
+    assert_eq!(
+        delivery_row(&pool, question_push).await.state,
+        "scheduled",
+        "a question is answered in the session, not by a button, and waits just the same"
+    );
 
     let acted = apply(&pool, ask, APPROVE).await;
     assert!(acted.applied);

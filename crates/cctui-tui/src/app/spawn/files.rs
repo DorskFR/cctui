@@ -178,6 +178,13 @@ impl SpawnSection for FilesSection {
         self.own_handle(key)
     }
 
+    /// A path pasted, or a file dropped, needs no `o` before it.
+    fn paste(&mut self, _row: usize, text: &str, _fields: &mut SpawnFields) {
+        let line = crate::app::paste::one_line(text);
+        self.input.get_or_insert_with(String::new).push_str(&line);
+        self.error = None;
+    }
+
     fn apply(&self, request: &mut cctui_proto::api::SpawnRequest) {
         self.fill_names(request);
     }

@@ -1,4 +1,6 @@
+use cctui_server_kernel::search_types::Chunked;
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use cctui_proto::adapter::AdapterEvent;
 use cctui_proto::features::Feature;
@@ -20,14 +22,14 @@ pub enum Stored {
 
 /// A persistable event held back so consecutive ones from one frame share a
 /// single `stream_events` insert.
-pub(super) struct Ingest {
+pub struct Ingest {
     adapter_id: String,
     event: AdapterEvent,
     row: NewEvent,
 }
 
 impl Ingest {
-    pub(super) fn take(frame: DaemonFrameUp) -> Result<Self, Box<DaemonFrameUp>> {
+    pub fn take(frame: DaemonFrameUp) -> Result<Self, Box<DaemonFrameUp>> {
         let DaemonFrameUp::Event { adapter_id, mut event } = frame else {
             return Err(Box::new(frame));
         };
@@ -53,15 +55,18 @@ impl Ingest {
 
 /// Insert a run of held-back events in one statement, then run each event's
 /// side effects in order with its outcome.
-pub(super) async fn ingest_run<S: SessionsContext>(
+///
+/// `false` when an outage of the database lost the run: nothing that follows it
+/// on the connection may be confirmed, or the daemon never sends it again.
+pub async fn ingest_run<S: SessionsContext>(
     state: &S,
     bumps: &Bumps,
     machine_id: Uuid,
     user_id: Uuid,
     run: &mut Vec<Ingest>,
-) {
+) -> bool {
     if run.is_empty() {
-        return;
+        return true;
     }
     let mut events = Vec::with_capacity(run.len());
     let mut rows = Vec::with_capacity(run.len());
@@ -85,7 +90,7 @@ pub(super) async fn ingest_run<S: SessionsContext>(
         Ok(seqs) => seqs,
         Err(err) => {
             tracing::warn!(%err, %machine_id, events = events.len(), "batched event insert failed");
-            return;
+            return !lost_to_outage(&err);
         }
     };
     state.index_new(
@@ -93,11 +98,7 @@ pub(super) async fn ingest_run<S: SessionsContext>(
             .into_iter()
             .zip(seqs.iter().copied())
             .filter_map(|((session_id, bodies), seq)| {
-                seq.map(|event_id| cctui_server_kernel::search_types::Chunked {
-                    event_id,
-                    session_id,
-                    bodies,
-                })
+                seq.map(|event_id| Chunked { event_id, session_id, bodies })
             })
             .collect(),
     );
@@ -109,6 +110,58 @@ pub(super) async fn ingest_run<S: SessionsContext>(
             tracing::warn!(%err, "handle_event error");
         }
     }
+    true
+}
+
+/// Pauses between the attempts of [`retrying`].
+pub(super) const RETRY_DELAYS: [Duration; 3] =
+    [Duration::from_millis(200), Duration::from_millis(800), Duration::from_secs(2)];
+
+/// SQLSTATE classes that say nothing about the statement itself: connection,
+/// read-only standby, rollback, resources, lock, operator, system.
+const OUTAGE_CLASSES: [&str; 7] = ["08", "25", "40", "53", "55", "57", "58"];
+
+const QUERY_CANCELED: &str = "57014";
+
+fn has_sqlstate(err: &sqlx::Error, is: impl Fn(&str) -> bool) -> bool {
+    err.as_database_error().and_then(sqlx::error::DatabaseError::code).is_some_and(|c| is(&c))
+}
+
+fn timed_out(err: &sqlx::Error) -> bool {
+    has_sqlstate(err, |code| code == QUERY_CANCELED)
+}
+
+/// Whether the same statement may well succeed later.
+pub(super) fn is_outage(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_)
+        | sqlx::Error::PoolTimedOut
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::WorkerCrashed => true,
+        _ => has_sqlstate(err, |code| OUTAGE_CLASSES.iter().any(|class| code.starts_with(class))),
+    }
+}
+
+/// [`is_outage`] for an error that already left the database layer.
+#[must_use]
+pub fn lost_to_outage(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<sqlx::Error>().is_some_and(is_outage)
+}
+
+/// Run a write that is safe to repeat until it is through or the outage
+/// outlasts [`RETRY_DELAYS`].
+pub(super) async fn retrying<T, F>(attempt: impl Fn() -> F) -> sqlx::Result<T>
+where
+    F: Future<Output = sqlx::Result<T>>,
+{
+    for delay in RETRY_DELAYS {
+        match attempt().await {
+            Err(err) if is_outage(&err) => tokio::time::sleep(delay).await,
+            done => return done,
+        }
+    }
+    attempt().await
 }
 
 /// Bump the per-machine persisted-insert counter feeding divergence detection,
@@ -176,6 +229,28 @@ impl NewEvent {
     }
 }
 
+/// SQL: the event is not one the storage lifecycle has shortened since. Told
+/// like the dedup indexes tell a duplicate, by the hash it came in with.
+macro_rules! not_shortened {
+    ($session:literal, $event_type:literal, $payload:literal, $turn:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM storage_lifecycle_originals l \
+               JOIN stream_events o ON o.id = l.event_id \
+              WHERE l.session_id = ",
+            $session,
+            " AND l.content_hash = public.digest((",
+            $payload,
+            ")::text, 'sha256') AND o.event_type = ",
+            $event_type,
+            " AND (o.turn_id IS NOT DISTINCT FROM ",
+            $turn,
+            " OR ",
+            $payload,
+            " ? 'line_id'))"
+        )
+    };
+}
+
 /// `WHERE EXISTS`: a daemon can emit events for a session the server never
 /// registered (missed `SessionStarted`, ephemeral subagent); those are a no-op
 /// instead of an FK violation.
@@ -183,14 +258,19 @@ impl NewEvent {
 /// Untargeted `ON CONFLICT`: two dedup indexes
 /// cover this table and either must suppress the row; a targeted clause can
 /// only name one.
-pub const INSERT_ONE_SQL: &str = "INSERT INTO stream_events \
+pub const INSERT_ONE_SQL: &str = concat!(
+    "INSERT INTO stream_events \
      (session_id, event_type, payload, turn_id) \
      SELECT $1, $2, $3, $4 WHERE EXISTS ( \
          SELECT 1 FROM sessions WHERE id = $1 AND machine_uuid = $5 AND user_id = $6) \
-     ON CONFLICT DO NOTHING \
-     RETURNING id";
+     AND ",
+    not_shortened!("$1", "$2::text", "$3::jsonb", "$4::uuid"),
+    " ON CONFLICT DO NOTHING \
+     RETURNING id"
+);
 
-pub const INSERT_MANY_SQL: &str = "WITH src AS ( \
+pub const INSERT_MANY_SQL: &str = concat!(
+    "WITH src AS ( \
          SELECT nextval(pg_get_serial_sequence('stream_events', 'id')) AS id, r.* \
          FROM ( \
              SELECT u.* \
@@ -199,7 +279,9 @@ pub const INSERT_MANY_SQL: &str = "WITH src AS ( \
              WHERE EXISTS ( \
                  SELECT 1 FROM sessions s \
                  WHERE s.id = u.session_id AND s.machine_uuid = $5 AND s.user_id = $6) \
-             ORDER BY u.ord \
+             AND ",
+    not_shortened!("u.session_id", "u.event_type", "u.payload", "u.turn_id"),
+    " ORDER BY u.ord \
          ) r \
      ), ins AS ( \
          INSERT INTO stream_events (id, session_id, event_type, payload, turn_id) \
@@ -208,10 +290,66 @@ pub const INSERT_MANY_SQL: &str = "WITH src AS ( \
          ON CONFLICT DO NOTHING \
          RETURNING id \
      ) \
-     SELECT src.ord, ins.id FROM ins JOIN src USING (id)";
+     SELECT src.ord, ins.id FROM ins JOIN src USING (id)"
+);
 
 /// Rows per `stream_events` statement: bounds one statement's bind size.
 const INSERT_BATCH: usize = 1000;
+
+/// Insert one statement's rows; returns `(ordinal, id)` of the new ones.
+///
+/// Should the database refuse the statement, each row goes in on its own, so
+/// that one bad row does not take the others with it.
+async fn insert_rows(
+    pool: &sqlx::PgPool,
+    machine_id: Uuid,
+    user_id: Uuid,
+    ids: &[String],
+    types: &[&'static str],
+    payloads: &[Value],
+    turns: &[Option<Uuid>],
+) -> sqlx::Result<Vec<(i64, i64)>> {
+    let batch = retrying(|| {
+        sqlx::query_as::<_, (i64, i64)>(INSERT_MANY_SQL)
+            .bind(ids)
+            .bind(types)
+            .bind(payloads)
+            .bind(turns)
+            .bind(machine_id)
+            .bind(user_id)
+            .fetch_all(pool)
+    })
+    .await;
+    match batch {
+        Err(err) if !is_outage(&err) || timed_out(&err) => {
+            tracing::warn!(%err, %machine_id, rows = ids.len(), "event batch refused, going row by row");
+        }
+        done => return done,
+    }
+    let mut inserted = Vec::with_capacity(ids.len());
+    for (ord, i) in (1_i64..).zip(0..ids.len()) {
+        let row = retrying(|| {
+            sqlx::query_scalar::<_, i64>(INSERT_ONE_SQL)
+                .bind(&ids[i])
+                .bind(types[i])
+                .bind(&payloads[i])
+                .bind(turns[i])
+                .bind(machine_id)
+                .bind(user_id)
+                .fetch_optional(pool)
+        })
+        .await;
+        match row {
+            Ok(id) => inserted.extend(id.map(|id| (ord, id))),
+            // One row that runs into the time limit every time would come again for ever.
+            Err(err) if is_outage(&err) && !timed_out(&err) => return Err(err),
+            Err(err) => {
+                tracing::error!(%err, session_id = %ids[i], "event dropped, the database refused it");
+            }
+        }
+    }
+    Ok(inserted)
+}
 
 /// Batched [`insert_event`]: the same ownership guard and dedup, one statement
 /// per [`INSERT_BATCH`] rows.
@@ -239,15 +377,8 @@ pub async fn insert_events(
             payloads.push(std::mem::take(&mut row.payload));
             turns.push(row.turn_id);
         }
-        let inserted: Vec<(i64, i64)> = sqlx::query_as(INSERT_MANY_SQL)
-            .bind(&ids)
-            .bind(&types)
-            .bind(&payloads)
-            .bind(&turns)
-            .bind(machine_id)
-            .bind(user_id)
-            .fetch_all(pool)
-            .await?;
+        let inserted =
+            insert_rows(pool, machine_id, user_id, &ids, &types, &payloads, &turns).await?;
         let mut seqs = vec![None; chunk.len()];
         for (ord, id) in inserted {
             if let Some(slot) = usize::try_from(ord - 1).ok().and_then(|i| seqs.get_mut(i)) {
@@ -255,13 +386,33 @@ pub async fn insert_events(
             }
         }
         for ((seq, local_id), links) in seqs.iter().zip(&ids).zip(&links) {
-            if seq.is_some() {
-                crate::routes::fs::record_links(pool, local_id, links).await?;
+            // One that is stored already may have lost its links to an outage.
+            let linked = !links.0.is_empty() || !links.1.is_empty();
+            if linked && (seq.is_some() || owns(pool, local_id, machine_id, user_id).await?) {
+                retrying(|| crate::routes::fs::record_links(pool, local_id, links)).await?;
             }
         }
         out.extend(seqs);
     }
     Ok(out)
+}
+
+/// The guard of [`INSERT_ONE_SQL`] on its own.
+async fn owns(
+    pool: &sqlx::PgPool,
+    session_id: &str,
+    machine_id: Uuid,
+    user_id: Uuid,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions \
+                         WHERE id = $1 AND machine_uuid = $2 AND user_id = $3)",
+    )
+    .bind(session_id)
+    .bind(machine_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
 }
 
 pub const ASSISTANT_TEXT_CAP: usize = 64 * 1024;
@@ -355,6 +506,29 @@ mod tests {
         assert_eq!(v["command"], "echo hi");
         // Non-strings untouched.
         assert_eq!(v["nested"]["arr"][1], 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_is_repeated_through_an_outage_and_only_then() {
+        let calls = std::cell::Cell::new(0);
+        let failing = |outages: u32, err: fn() -> sqlx::Error| {
+            let calls = &calls;
+            calls.set(0);
+            move || {
+                calls.set(calls.get() + 1);
+                let down = calls.get() <= outages;
+                async move { if down { Err(err()) } else { Ok(7) } }
+            }
+        };
+        let outage: fn() -> sqlx::Error = || sqlx::Error::PoolTimedOut;
+        assert_eq!(retrying(failing(2, outage)).await.unwrap(), 7);
+        assert_eq!(calls.get(), 3);
+        let lost = retrying(failing(u32::MAX, outage)).await.unwrap_err();
+        assert_eq!(calls.get(), 4);
+        assert!(lost_to_outage(&lost.into()));
+        let refused = retrying(failing(u32::MAX, || sqlx::Error::RowNotFound)).await.unwrap_err();
+        assert_eq!(calls.get(), 1);
+        assert!(!lost_to_outage(&refused.into()));
     }
 
     fn assistant_message(payload: serde_json::Value) -> AdapterEvent {
@@ -639,6 +813,32 @@ mod tests {
         .execute(&mut *conn)
         .await;
         assert!(replay.is_err(), "the line_id index now rejects a turn-less replay");
+    }
+
+    /// A NUL in a key is refused by `jsonb`; [`strip_nul`] cleans values only.
+    #[tokio::test]
+    async fn a_row_the_database_refuses_does_not_take_its_neighbours_with_it() {
+        let Some(url) = cctui_server_kernel::test_support::db_url("refused_row") else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let (uid, mid) = seed_machine(&pool, "refused").await;
+        let sid = seed_owned_session(&pool, uid, mid).await;
+        let row = |payload| NewEvent::unchunked(&sid, "message", payload, None);
+        let rows = vec![
+            row(json!({ "text": "before" })),
+            row(json!({ "bad\u{0000}key": 1 })),
+            row(json!({ "text": "after" })),
+        ];
+        let seqs = insert_events(&pool, mid, uid, rows).await.expect("the others are stored");
+        assert!(seqs[0].is_some() && seqs[1].is_none() && seqs[2].is_some(), "{seqs:?}");
+        assert!(seqs[0] < seqs[2]);
+
+        drop_machines(&pool, &[sid], &[(uid, mid)]).await;
     }
 
     #[tokio::test]

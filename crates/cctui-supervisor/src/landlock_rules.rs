@@ -1,10 +1,7 @@
 //! Landlock filesystem restriction.
 //!
-//! Port of the rule-construction in `main.go`: read-only path set + read-write
-//! path set, best-effort newest-ABI-down, RW paths additionally granted
-//! `IoctlDev` so `claude --bg` can ioctl its PTY. `path_beneath_rules`
-//! auto-detects file vs directory and clamps access rights, replacing the Go
-//! `os.Stat`/`RODirs`/`ROFiles`/`RWDirs`/`RWFiles` branching.
+//! Read-only path set + read-write path set, best-effort newest-ABI-down, RW
+//! paths additionally granted `IoctlDev` so `claude --bg` can ioctl its PTY.
 
 use std::path::{Component, Path};
 
@@ -14,9 +11,7 @@ use landlock::{
     path_beneath_rules,
 };
 
-/// Target Landlock ABI. The Go reference targets V5 (`landlock.V5.BestEffort()`);
-/// the underlying access set at V5 includes `LANDLOCK_ACCESS_FS_IOCTL_DEV`,
-/// which is why the Go code adds `WithIoctlDev()` to RW rules.
+/// Target Landlock ABI: V5 is the first with `LANDLOCK_ACCESS_FS_IOCTL_DEV`.
 const TARGET_ABI: ABI = ABI::V5;
 
 /// Outcome of applying Landlock, summarised for the report.
@@ -80,8 +75,7 @@ pub fn plan(ro: &[String], rw: &[String], exec_rw: &[String], guard_exec: bool) 
 /// Best-effort: on a kernel without Landlock the ruleset reports `NotEnforced`
 /// rather than erroring; the caller decides whether that is fatal (`--strict`).
 /// Nonexistent paths are silently skipped by `path_beneath_rules` (it opens
-/// each path and filters failures), mirroring the Go "warning: cannot stat …
-/// (skipping)" behaviour.
+/// each path and filters failures).
 pub fn apply(ro: &[String], rw: &[String]) -> Result<Outcome> {
     apply_with(ro, rw, &[], false)
 }

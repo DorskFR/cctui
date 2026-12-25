@@ -95,6 +95,7 @@ fn semver(v: &str) -> Option<(u64, u64, u64)> {
 
 /// The newest codex CLI any machine reported in its heartbeat: what a worker
 /// actually runs, used when npm cannot be read.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn installed_codex_version<S: SessionsContext>(state: &S) -> Option<String> {
     let versions: Vec<String> = sqlx::query_scalar(
         "SELECT harness_report->'versions'->'codex'->>'cli' FROM machines \
@@ -111,6 +112,7 @@ async fn installed_codex_version<S: SessionsContext>(state: &S) -> Option<String
 
 /// `.version` of the npm dist-tag document. `None` on any transport, status or
 /// shape failure — the caller keeps the last good value.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn fetch_latest_codex_version(client: &reqwest::Client, url: &str) -> Option<String> {
     let resp = client
         .get(url)
@@ -134,6 +136,7 @@ pub async fn fetch_latest_codex_version(client: &reqwest::Client, url: &str) -> 
 /// Re-resolve the latest codex release and, when the resolved `client_version`
 /// moves, refetch every account catalog rather than waiting out
 /// [`ACCOUNT_CATALOG_TTL`].
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn refresh_client_version<S: SessionsContext>(state: &S) -> Option<String> {
     let (version, moved) = resolve_latest(state).await;
     if moved {
@@ -142,6 +145,7 @@ pub async fn refresh_client_version<S: SessionsContext>(state: &S) -> Option<Str
     version
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn resolve_latest<S: SessionsContext>(state: &S) -> (Option<String>, bool) {
     let installed = installed_codex_version(state).await;
     resolve_latest_into(
@@ -156,6 +160,7 @@ async fn resolve_latest<S: SessionsContext>(state: &S) -> (Option<String>, bool)
 /// Re-resolve and cache; the flag says whether the resolved version moved, which
 /// is what makes a catalog refetch due. When npm cannot be read the last good
 /// version is kept, else `installed` is used.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn resolve_latest_into(
     client: &reqwest::Client,
     url: &str,
@@ -442,6 +447,7 @@ pub async fn store_account_catalog<S: SessionsContext>(
 ///
 /// Skipped while no codex release is known: the endpoint filters models by
 /// `client_version`, and a guessed one would hide or offer the wrong ones.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn refresh_account_catalogs<S: SessionsContext>(state: &S) -> usize {
     let client_version = match codex_client_version(state) {
         Some(v) => Some(v),
@@ -484,6 +490,7 @@ fn refresh_account_catalogs_if_stale<S: SessionsContext>(state: &S) {
     });
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn warm_cache<S: SessionsContext>(state: &S) {
     let rows: Vec<(Uuid, serde_json::Value, DateTime<Utc>)> =
         sqlx::query_as("SELECT provider_id, catalog, fetched_at FROM codex_account_model_catalogs")
@@ -509,6 +516,7 @@ pub async fn warm_cache<S: SessionsContext>(state: &S) {
     warm_machine_cache(state).await;
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn warm_machine_cache<S: SessionsContext>(state: &S) {
     let rows: Vec<(Uuid, serde_json::Value, DateTime<Utc>)> =
         match sqlx::query_as("SELECT machine_id, catalog, fetched_at FROM codex_model_catalogs")
@@ -535,11 +543,11 @@ async fn warm_machine_cache<S: SessionsContext>(state: &S) {
 }
 
 fn parse_machine(machine_id: &str) -> Result<Uuid, AppError> {
-    Uuid::parse_str(machine_id)
-        .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "machine_id must be a uuid"))
+    Uuid::parse_str(machine_id).map_err(|_| AppError::bad_request("machine_id must be a uuid"))
 }
 
 #[allow(clippy::unused_async)]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn get_codex_models<S: SessionsContext>(
     State(state): State<S>,
     Path(machine_id): Path<String>,
@@ -588,6 +596,7 @@ pub fn effective_catalog<S: SessionsContext>(
 }
 
 #[allow(clippy::unused_async)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn get_merged_codex_models<S: SessionsContext>(
     State(state): State<S>,
 ) -> Result<Json<MergedCodexCatalog>, AppError> {
@@ -607,6 +616,7 @@ pub async fn get_merged_codex_models<S: SessionsContext>(
 /// The ↻ button. The machine is only the caller's authorization handle: the
 /// catalog is read from upstream per account, since a gateway-only machine's
 /// codex can only answer from its compiled-in list.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn refresh_codex_models<S: SessionsContext>(
     State(state): State<S>,
     Path(machine_id): Path<String>,

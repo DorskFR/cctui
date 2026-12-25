@@ -213,4 +213,20 @@ describe('UtteranceChunker', () => {
 		c.end();
 		expect(emitted.map((e) => [e.samples.length, e.last])).toEqual([[90, true]]);
 	});
+
+	it('sends an utterance whole through pauses and server part lengths, up to the cap', () => {
+		const { emitted, c } = fed();
+		c.setWhole(true);
+		c.setLivePartMs(30);
+		c.setMinPartMs(20);
+		c.start();
+		for (let i = 0; i < 9; i++) c.frame(ramp(i * 10, 10), i % 3 ? 0.05 : 0.9);
+		expect(emitted).toEqual([]);
+		c.end();
+		expect(emitted.map((e) => [e.samples.length, e.last])).toEqual([[90, true]]);
+
+		c.start();
+		for (let i = 0; i < 40; i++) c.frame(ramp(i * 10, 10), 0.05);
+		expect(emitted.at(1)).toMatchObject({ last: false });
+	});
 });

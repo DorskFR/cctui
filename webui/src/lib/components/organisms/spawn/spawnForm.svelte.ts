@@ -1,7 +1,6 @@
 import { untrack } from 'svelte';
 import { errMessage } from '#lib/api.ts';
 import type { SpawnRequest } from '@bindings/SpawnRequest';
-import type { SessionProfile } from '@bindings/SessionProfile';
 import {
 	useMachineResources,
 	useDispatchers,
@@ -29,23 +28,25 @@ import {
 	FOLLOWUP_ARCHIVE_SOURCE,
 	normalizeDir
 } from '#lib/drafts.ts';
-import { recordProfileUse, PROFILE_USES } from '#lib/spawnMemory.ts';
-import { attachmentStore } from '#lib/attachmentStore.ts';
+import { attachmentStore, dropMissingTokens } from '#lib/attachmentStore.ts';
 import { PromptAttachments } from '#lib/promptAttachments.svelte.ts';
-import { BRIEF_FILE_NAME, FOLLOWUP_RELATION, takeFollowupFiles } from '#lib/followup.ts';
+import { BRIEF_FILE_NAME, takeFollowupFiles } from '#lib/followup.ts';
 import { settings } from '#lib/settings.svelte.ts';
 import { m } from '#lib/paraglide/messages.js';
 import type { EnvRow, Form, SpawnPrefill, Target } from './types';
 import { accountBacksAdapter, providerForAdapter, NO_ACCOUNT, poolName } from './options';
 import {
 	applySpec,
+	EMPTY_SPEC,
 	initialProfile,
+	sameKnobs,
 	sortProfiles,
 	specFromForm,
 	specOf,
+	turnKnob,
 	type ProfileSpecForm
 } from './profiles';
-import { blank, seedForm } from './spawnSeed';
+import { blank, seedForm, type GivenKit } from './spawnSeed';
 import { SpawnRecall } from './spawnRecall';
 import { makeCwdCheckWatcher, type CwdCheck } from './cwdCheck';
 import { fsLiveness } from './cwdGitInfo';
@@ -57,11 +58,13 @@ import { hasFeature } from '#lib/features.svelte.ts';
 import {
 	autosave,
 	dispatchToK8s,
+	fileSetKey,
 	saveDraft,
 	scheduleLaunch as queueLaunch,
 	scheduleRepeat as queueRepeat,
 	spawnOnMachine
 } from './spawnSubmit';
+import { storedDraftFiles } from './draftFiles';
 import type { RepeatDraftRequest } from '@bindings/RepeatDraftRequest';
 
 const PERSIST_DELAY_MS = 300;
@@ -110,6 +113,7 @@ export class SpawnForm {
 	readonly labelApi = {
 		attachLabel: (sessionId: string, labelId: string) =>
 			this.actions.attachLabel(sessionId, labelId),
+		session: (sessionId: string) => endpoints.session(sessionId),
 		listSessions: () => endpoints.sessions(false)
 	};
 
@@ -148,14 +152,23 @@ export class SpawnForm {
 		return this.canAttach ? this.att.files : [];
 	}
 	private filesRestored = $state(false);
-	/** `fileSetKey` of the files the draft row holds; '' = none. */
-	syncedFileSet = '';
+	/** `fileSetKey` of the files the draft row holds; '' = none, null = not to
+	 *  be relied on. */
+	syncedFileSet: string | null = '';
+	/** The files stored with the draft are in the list. */
+	draftFilesLoaded: boolean;
+	private draftFilesLoading: Promise<void> | null = null;
+	private localFiles: Promise<void> = Promise.resolve();
+	private readonly slotOfDraft: boolean;
+	private closed = false;
 	archiveSource = $state(false);
 	busy = $state(false);
 	selectedProfileId = $state<string | null>(null);
 	oneOff = $state<ProfileSpecForm | null>(null);
+	private given = $state.raw<GivenKit | null>(null);
+	/** The profile card shows `given`, so an edit there now overrules it. */
+	private givenShown = $state(false);
 	contextPins = $state<string[]>([]);
-	usageRaw = $state(drafts.get(PROFILE_USES));
 	spawnFailure = $state<string | null>(null);
 	/** Settles the open sharing warning: true to spawn anyway. */
 	sharingAnswer = $state<((confirmed: boolean) => void) | null>(null);
@@ -177,6 +190,8 @@ export class SpawnForm {
 	private autosaveSnapshot: string | null = null;
 	readonly followupParent: string | null;
 	private readonly followupFile: string;
+	/** Opened to follow a session up, not on the draft or slot of such a form. */
+	private readonly newFollowup: boolean;
 	/** Files handed over on open: a follow-up's staged files or a share's. */
 	private readonly carried: File[];
 
@@ -204,11 +219,31 @@ export class SpawnForm {
 	profiles = $derived(this.profilesQuery.data ?? []);
 	selectedProfile = $derived(this.profiles.find((p) => p.id === this.selectedProfileId) ?? null);
 	profileSpec = $derived(this.oneOff ?? (this.selectedProfile ? specOf(this.selectedProfile) : null));
-	effectiveForm = $derived(
-		this.target === 'machine' && this.profileSpec
-			? applySpec(this.form, this.profileSpec, this.allAccounts, this.allPools)
-			: this.form
+	private givenSpec = $derived(
+		this.given ? specFromForm(this.given.kit, this.allAccounts, this.allPools) : null
 	);
+	private sendsGiven = $derived.by(() => {
+		if (!this.givenSpec || !this.canUseProfiles) return false;
+		if (this.givenShown) return !!this.oneOff && sameKnobs(this.oneOff, this.givenSpec);
+		return !this.selectedProfileId && (!this.oneOff || sameKnobs(this.oneOff, EMPTY_SPEC));
+	});
+	effectiveForm = $derived.by(() => {
+		if (this.target !== 'machine') return this.form;
+		if (this.given && this.sendsGiven) return { ...this.form, ...this.given.kit };
+		return this.profileSpec
+			? applySpec(this.form, this.profileSpec, this.allAccounts, this.allPools)
+			: this.form;
+	});
+
+	private formSpec = $derived(specFromForm(this.form, this.allAccounts, this.allPools));
+	/** The form's own kit for `KitFields`, every knob written through to the form. */
+	readonly formKit: ProfileSpecForm = new Proxy({} as ProfileSpecForm, {
+		get: (_, knob) => Reflect.get(this.formSpec, knob),
+		set: (_, knob, value) => {
+			Object.assign(this.form, turnKnob(this.form, knob, value, this.allAccounts, this.allPools));
+			return true;
+		}
+	});
 
 	selectedAccount = $derived(
 		this.effectiveForm.account &&
@@ -218,7 +253,8 @@ export class SpawnForm {
 			: undefined
 	);
 	spawnProvider = $derived(
-		providerForAdapter(this.selectedAccount, this.effectiveForm.adapter_id)?.provider
+		providerForAdapter(this.selectedAccount, this.effectiveForm.adapter_id)?.provider ??
+			((this.sendsGiven && this.given?.kit.account_provider) || undefined)
 	);
 	harnessValid = $derived(accountBacksAdapter(this.selectedAccount, this.effectiveForm.adapter_id));
 	dispatchProvider = $derived(
@@ -286,19 +322,25 @@ export class SpawnForm {
 		const seed = seedForm(prefill, this.slotKey);
 		this.form = seed.form;
 		this.draftId = seed.draftId;
+		this.draftFilesLoaded = seed.draftFilesLoaded;
+		if (seed.draftFilesLoaded) this.syncedFileSet = null;
+		this.slotOfDraft = seed.slotOfDraft;
 		this.envRows = seed.envRows;
 		this.recall = new SpawnRecall(seed.form, {
 			prefill: !!prefill,
 			prefillDir: !!prefill?.working_dir,
 			loadedDraft: seed.loadedDraft
 		});
-		this.followupParent =
-			prefill?.relation === FOLLOWUP_RELATION ? (prefill.parent_session_id ?? null) : null;
-		this.followupFile = this.followupParent ? (prefill?.followup_file ?? '') : '';
-		this.carried = this.followupParent ? takeFollowupFiles(this.followupParent) : [...(opts.files ?? [])];
-		if (this.followupParent && !prefill?.draft_id) this.draftId = null;
-		this.archiveSource =
-			prefill?.archive_source === '1' || drafts.get(FOLLOWUP_ARCHIVE_SOURCE) === '1';
+		this.given = seed.given;
+		this.followupParent = seed.followupParent;
+		this.newFollowup = !!this.followupParent && !!prefill && !prefill.draft_id;
+		this.followupFile = this.newFollowup ? (prefill?.followup_file ?? '') : '';
+		this.carried =
+			this.newFollowup && this.followupParent
+				? takeFollowupFiles(this.followupParent)
+				: [...(opts.files ?? [])];
+		if (this.newFollowup) this.draftId = null;
+		this.archiveSource = seed.archiveSource ?? drafts.get(FOLLOWUP_ARCHIVE_SOURCE) === '1';
 		this.effects();
 	}
 
@@ -324,6 +366,7 @@ export class SpawnForm {
 			if (next !== null) this.form.working_dir = next;
 		});
 		$effect(() => {
+			if (this.given?.own) return;
 			const recalled = this.recall.machine(this.form);
 			if (!recalled) return;
 			Object.assign(this.form, recalled.patch);
@@ -337,14 +380,25 @@ export class SpawnForm {
 			if (this.form.dispatcher || !this.dispatcherIds.length) return;
 			this.form.dispatcher = this.dispatcherIds[0];
 		});
-		// Each machine opens on the profile it last spawned from.
+		// Each machine opens on the profile it last spawned from, unless the form
+		// opened with a kit.
 		$effect(() => {
 			const profiles = this.profiles;
-			if (!profiles.length) return;
 			const machine = this.form.machine_id;
+			if (this.given && !this.givenShown) {
+				if (!this.selectedProfileId) {
+					this.showGiven(this.given);
+					return;
+				}
+				// Picked before the lists were here: that ends the given kit.
+				this.given = null;
+				this.profileMachineApplied = machine;
+			}
+			if (!profiles.length) return;
 			const stillThere =
 				!!this.selectedProfileId && profiles.some((p) => p.id === this.selectedProfileId);
 			if (machine === this.profileMachineApplied && stillThere) return;
+			if (this.given && (stillThere || (!this.selectedProfileId && this.oneOff))) return;
 			this.profileMachineApplied = machine;
 			const last = settings.lastEntryFor(machine)?.profile_id ?? null;
 			this.selectedProfileId = initialProfile(sortProfiles(profiles), last)?.id ?? null;
@@ -352,10 +406,10 @@ export class SpawnForm {
 		});
 		// First open with no profile yet: seed "Default" from the spawn memory.
 		$effect(() => {
-			if (this.seededDefault || this.profilesQuery.data === undefined || this.profiles.length) return;
-			if (!this.form.machine_id || this.accounts.data === undefined || this.pools.data === undefined) {
-				return;
-			}
+			if (this.given || this.seededDefault || this.profilesQuery.data === undefined || this.profiles.length) return;
+			if (!this.form.machine_id || this.accounts.data === undefined) return;
+			// Never read while accounts can't be shared.
+			if (this.pools.data === undefined && hasFeature('account_sharing')) return;
 			this.seededDefault = true;
 			void this.profileActions
 				.create({
@@ -370,7 +424,8 @@ export class SpawnForm {
 		$effect(() => {
 			const { form, keys, names } = this.watched();
 			const { prompt: _prompt, ...rest } = form;
-			const key = JSON.stringify({ rest, keys, names, draftId: this.draftId, restored: this.filesRestored });
+			const launch = this.slotLaunch();
+			const key = JSON.stringify({ rest, launch, keys, names, draftId: this.draftId, restored: this.filesRestored });
 			const typing = key === this.persistedRest;
 			this.persistedRest = key;
 			if (this.persistTimer) clearTimeout(this.persistTimer);
@@ -382,6 +437,13 @@ export class SpawnForm {
 			if (this.persistTimer) this.flushSlot();
 		});
 		$effect(() => this.restoreFiles());
+		// A failed read is told to the user when the form is sent.
+		$effect(() => {
+			untrack(() => this.loadDraftFiles())?.catch(() => {});
+			return () => {
+				this.closed = true;
+			};
+		});
 		$effect(() => {
 			const state = this.watched();
 			if (this.autosaveSnapshot === null) {
@@ -398,6 +460,34 @@ export class SpawnForm {
 			}, this.autosaveDelay());
 		});
 		$effect(() => () => this.cancelAutosave());
+	}
+
+	/** Put the given kit on the profile card, once the lists that name it are here;
+	 *  without account sharing there are no pools to wait for. */
+	private showGiven(given: GivenKit) {
+		const pools = hasFeature('account_sharing') ? this.pools.data : [];
+		const listed = [this.profilesQuery.data, this.accounts.data, pools];
+		if (listed.includes(undefined)) return;
+		const profile = this.profiles.find((p) => p.id === given.profileId);
+		this.selectedProfileId = profile?.id ?? null;
+		if (profile && !given.own) {
+			this.profileMachineApplied = this.form.machine_id;
+			this.oneOff = null;
+			this.given = null;
+			return;
+		}
+		const spec = specFromForm(given.kit, this.allAccounts, this.allPools);
+		this.oneOff = profile ? { ...specOf(profile), ...spec } : spec;
+		this.givenShown = true;
+	}
+
+	/** The launch as the local slot keeps it; prompt, name and env have their own place. */
+	private slotLaunch(): Pick<SpawnSlotPayload, 'request' | 'ownKit'> {
+		if (this.target !== 'machine') return {};
+		return {
+			request: { ...this.buildSpawnBody(), prompt: null, name: null, env: {} },
+			ownKit: this.sendsGiven || !!this.oneOff
+		};
 	}
 
 	private watched() {
@@ -436,7 +526,9 @@ export class SpawnForm {
 			prompt: withoutInvite(persisted.prompt),
 			envRows: envKeys,
 			draftId: this.draftId,
-			attachmentNames: this.files.map((f) => f.name)
+			attachmentNames: this.files.map((f) => f.name),
+			draftFilesLoaded: this.draftFilesLoaded && this.filesRestored,
+			...this.slotLaunch()
 		};
 		drafts.set(this.slotKey, JSON.stringify(payload));
 		drafts.set(SPAWN_SLOT, this.slotKey);
@@ -444,13 +536,13 @@ export class SpawnForm {
 	}
 
 	private restoreFiles() {
-		if (this.followupParent || this.carried.length) {
+		if (this.newFollowup || this.carried.length) {
 			untrack(() => (this.files = this.withFollowupFiles(this.files)));
 			this.filesRestored = true;
 			return;
 		}
 		let live = true;
-		void this.att.restore(this.loadKey).then((ok) => {
+		this.localFiles = this.att.restore(this.loadKey).then((ok) => {
 			if (!live || !ok) return;
 			this.filesRestored = true;
 			if (this.loadKey !== this.slotKey) void attachmentStore.clear(this.loadKey);
@@ -458,6 +550,38 @@ export class SpawnForm {
 		return () => {
 			live = false;
 		};
+	}
+
+	/** Takes the files stored with the draft into the list; null when there is
+	 *  nothing to wait for. Rejects when they cannot be read; the next call tries
+	 *  again. A wait drops the current span, so a launch waits before its span. */
+	loadDraftFiles(): Promise<void> | null {
+		const id = this.draftId;
+		if (!id || this.draftFilesLoaded || !this.canAttach) return null;
+		this.draftFilesLoading ??= this.fetchDraftFiles(id).finally(() => {
+			this.draftFilesLoading = null;
+		});
+		return this.draftFilesLoading;
+	}
+
+	private async fetchDraftFiles(id: string) {
+		const stored = await storedDraftFiles(id);
+		await this.localFiles;
+		if (this.draftId !== id || this.draftFilesLoaded) return;
+		const own = new Set(this.slotOfDraft ? this.files.map((f) => f.name) : []);
+		const taken = stored.files.filter((f) => !own.has(f.name));
+		const names = new Set(taken.map((f) => f.name));
+		if (taken.length) this.files = [...taken, ...this.files.filter((f) => !names.has(f.name))];
+		this.draftFilesLoaded = true;
+		this.syncedFileSet = stored.missing.length ? null : fileSetKey(stored.files);
+		const present = new Set(this.files.map((f) => f.name));
+		const missing = stored.missing.filter((n) => !present.has(n));
+		const { text, dropped } = dropMissingTokens(this.form.prompt, missing);
+		if (dropped) {
+			this.form.prompt = text;
+			toasts.info(m.attachments_missing_dropped({ count: dropped }));
+		}
+		if (!this.closed) this.flushSlot();
 	}
 
 	private withFollowupFiles(files: File[]): File[] {
@@ -487,7 +611,8 @@ export class SpawnForm {
 			this.spawnProvider,
 			envMap(this.envRows),
 			this.followupParent,
-			this.selectedProfileId
+			this.selectedProfileId,
+			this.archiveSource
 		);
 		if (!this.canLabel) delete body.label_ids;
 		return body;
@@ -524,6 +649,8 @@ export class SpawnForm {
 		this.files = [];
 		this.att.images.reset();
 		this.oneOff = null;
+		this.given = null;
+		this.givenShown = false;
 		this.dictated = false;
 	}
 	discardMirror() {
@@ -553,12 +680,6 @@ export class SpawnForm {
 		this.target = value === 'dispatch' ? 'dispatch' : 'machine';
 	}
 
-	rememberProfileUse(p: SessionProfile | null) {
-		if (!p) return;
-		this.usageRaw = recordProfileUse(this.usageRaw, p.id);
-		drafts.set(PROFILE_USES, this.usageRaw);
-	}
-
 	/** Never the prompt or env values: only what identifies where it went. */
 	private spanAttrs(mode: 'launch' | 'draft' | 'dispatch') {
 		return mode === 'dispatch'
@@ -581,6 +702,8 @@ export class SpawnForm {
 		promptHistory.push(this.form.prompt);
 		try {
 			if (this.target === 'machine') {
+				const stored = this.loadDraftFiles();
+				if (stored) await stored;
 				await withUserSpan(SPAWN_SPAN, this.spanAttrs('launch'), () => spawnOnMachine(this));
 			} else {
 				await withUserSpan(SPAWN_SPAN, this.spanAttrs('dispatch'), () => dispatchToK8s(this));
@@ -601,6 +724,8 @@ export class SpawnForm {
 		if (!this.draftValid || this.busy) return;
 		this.busy = true;
 		try {
+			const stored = this.loadDraftFiles();
+			if (stored) await stored;
 			await withUserSpan(SPAWN_SPAN, this.spanAttrs('draft'), () => saveDraft(this));
 		} catch (e) {
 			toasts.error(m.spawn_toast_save_draft_failed({ error: errMessage(e) }));

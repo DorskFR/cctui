@@ -10,11 +10,18 @@ mod auto_archive {
 mod auto_followup {
     pub use cctui_server_sessions::auto_followup::*;
 
+    mod cold_tests;
     mod tests;
 }
 
 mod auto_resume {
     pub use cctui_server_sessions::auto_resume::*;
+
+    mod tests;
+}
+
+mod context_full {
+    pub use cctui_server_sessions::context_full::*;
 
     mod tests;
 }
@@ -36,7 +43,13 @@ mod followup {
 mod followup_op {
     pub use cctui_server_sessions::followup_op::*;
 
+    mod auto_approve_tests;
+    mod child_answers_tests;
+    mod cold_hold_tests;
+    mod detached_tests;
+    mod owed_stops_tests;
     mod queued_tests;
+    mod session_settings_tests;
     mod tests;
 }
 
@@ -89,6 +102,14 @@ mod presets {
 }
 
 mod routes {
+    mod context {
+        pub use cctui_server_sessions::routes::context::*;
+
+        use cctui_server_kernel::error::AppError;
+
+        mod tests;
+    }
+
     mod attachments {
         pub use cctui_server_sessions::routes::attachments::*;
 
@@ -296,6 +317,12 @@ mod routes {
         mod tests;
     }
 
+    mod prompts {
+        pub use cctui_server_sessions::routes::prompts::*;
+
+        mod tests;
+    }
+
     mod sessions {
         pub use cctui_server_sessions::routes::sessions::*;
 
@@ -304,6 +331,7 @@ mod routes {
         use cctui_server_kernel::sessions_types::ArchiveOutcome;
 
         mod archive_pin_tests;
+        mod codex_preview_tests;
         mod switch_account_tests;
         mod tests;
     }
@@ -443,6 +471,10 @@ mod targets {
             mod tests;
         }
     }
+}
+
+mod waiting {
+    mod tests;
 }
 
 mod ws {

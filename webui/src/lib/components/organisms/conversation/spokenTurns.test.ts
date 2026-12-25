@@ -4,7 +4,6 @@ import { defaultFilter } from './filters';
 import { mergeEventSources } from './format';
 import { buildLines, type LineBuildCtx } from './lines';
 import { mergeLiveEvent } from './stream.svelte';
-import { voiceTranscriptLanded } from './voiceMessage';
 import fixture from './spokenTurns.fixture.json';
 
 const ctx = (): LineBuildCtx => {
@@ -66,7 +65,6 @@ describe('spoken turns in the thread', () => {
 		expect(mergeLiveEvent(merged, { ...live, seq: 198935001 } as AgentEvent)).toBe(merged);
 		const lines = buildLines(merged ?? [], ctx());
 		expect(lines.filter((l) => l.role === 'user' && l.voice)).toHaveLength(6);
-		expect(voiceTranscriptLanded(lines, UTTERANCE)).toBe(true);
 	});
 
 	it('renders two identical live spoken turns in a row, each once', () => {

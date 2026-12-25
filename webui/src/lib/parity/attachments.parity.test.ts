@@ -4,7 +4,6 @@ import {
 	MAX_FILES,
 	MAX_FILE_BYTES,
 	MAX_TOTAL_BYTES,
-	appendFileTokens,
 	extForType,
 	fileCapError,
 	fmtSize,
@@ -22,7 +21,6 @@ type Fixture = {
 	capError: { perFile: string; tooMany: string; total: string };
 	uniqueName: { taken: string[]; incoming: string; name: string }[];
 	nextPasteIndex: { names: string[]; text: string; used: string[]; next: number }[];
-	appendFileTokens: { text: string; names: string[]; out: string }[];
 	rewriteFileTokens: { text: string; names: string[]; paths: string[]; out: string }[];
 	extForType: { type: string; ext: string }[];
 };
@@ -72,9 +70,7 @@ describe('attachment parity fixtures', () => {
 		}
 	});
 
-	it('appends and rewrites file tokens the way cctui-clientcore does', () => {
-		for (const c of fx.appendFileTokens)
-			expect(appendFileTokens(c.text, c.names.map((n) => file(n)))).toBe(c.out);
+	it('rewrites file tokens the way cctui-clientcore does', () => {
 		for (const c of fx.rewriteFileTokens)
 			expect(rewriteFileTokens(c.text, c.names.map((n) => file(n)), c.paths)).toBe(c.out);
 	});

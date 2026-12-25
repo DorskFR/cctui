@@ -4,6 +4,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use cctui_proto::api::SkillIndexEntry;
+use cctui_server_kernel::logged;
 use futures_util::TryStreamExt;
 use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
@@ -59,7 +60,11 @@ struct NewEntry<'a> {
     content_type: &'a str,
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "upsert_entry", user_id = %e.user_id, machine_id = %e.machine_id, skill = %e.name))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %e.user_id, machine_id = %e.machine_id, skill = %e.name)
+)]
 async fn upsert_entry(pool: &sqlx::PgPool, e: NewEntry<'_>) -> sqlx::Result<Row> {
     sqlx::query_as(
         "INSERT INTO skill_registry \
@@ -84,7 +89,7 @@ async fn upsert_entry(pool: &sqlx::PgPool, e: NewEntry<'_>) -> sqlx::Result<Row>
     .await
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_entries", user_id = %user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 async fn list_entries(pool: &sqlx::PgPool, user_id: Uuid) -> sqlx::Result<Vec<Row>> {
     sqlx::query_as(
         "SELECT name, version, sha256, size_bytes, uploaded_by_machine, uploaded_at, \
@@ -111,7 +116,7 @@ fn row_to_entry(r: Row) -> SkillIndexEntry {
 }
 
 #[allow(clippy::similar_names)]
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "put", user_id = %ctx.user_id, skill = %name))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, skill = %name))]
 pub async fn put(
     State(state): State<SkillState>,
     Extension(ctx): Extension<AuthContext>,
@@ -168,28 +173,23 @@ struct Upload<'a> {
 
 /// Write the bundle under the uploader's own directory and upsert the
 /// uploader's own row; another account's skill of the same name is untouched.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "store_upload", user_id = %u.user_id, skill = %u.name))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %u.user_id, skill = %u.name))]
 async fn store_upload<R: tokio::io::AsyncRead + Unpin>(
     pool: &sqlx::PgPool,
     store: &SkillStore,
     u: Upload<'_>,
     reader: R,
 ) -> Result<Row, StatusCode> {
-    let stats = store.write(u.user_id, u.name, reader).await.map_err(|e| match e {
-        SkillError::InvalidName => StatusCode::BAD_REQUEST,
-        SkillError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-        SkillError::Io(err) => {
-            tracing::error!("skill write io error: {err}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
-    })?;
-
-    if let Some(claimed) = u.claimed_hash
-        && claimed != stats.sha256
-    {
-        let _ = tokio::fs::remove_file(store.path_of(u.user_id, u.name)).await;
-        return Err(StatusCode::CONFLICT);
-    }
+    let stats =
+        store.write(u.user_id, u.name, u.claimed_hash, reader).await.map_err(|e| match e {
+            SkillError::InvalidName => StatusCode::BAD_REQUEST,
+            SkillError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            SkillError::HashMismatch => StatusCode::CONFLICT,
+            SkillError::Io(err) => {
+                tracing::error!("skill write io error: {err}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
 
     let size_i64 = i64::try_from(stats.size_bytes).unwrap_or(i64::MAX);
     upsert_entry(
@@ -205,27 +205,23 @@ async fn store_upload<R: tokio::io::AsyncRead + Unpin>(
         },
     )
     .await
-    .map_err(|e| {
-        tracing::error!("skill registry upsert error: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })
+    .map_err(logged!("skill registry upsert error", StatusCode::INTERNAL_SERVER_ERROR))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "index", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn index(
     State(state): State<SkillState>,
     Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<Vec<SkillIndexEntry>>, StatusCode> {
     let user_id = require_user_scope(&ctx)?;
-    let rows = list_entries(&state.pool, user_id).await.map_err(|e| {
-        tracing::error!("skill index db error: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    let rows = list_entries(&state.pool, user_id)
+        .await
+        .map_err(logged!("skill index db error", StatusCode::INTERNAL_SERVER_ERROR))?;
 
     Ok(Json(rows.into_iter().map(row_to_entry).collect()))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get", user_id = %ctx.user_id, skill = %name))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, skill = %name))]
 pub async fn get(
     State(state): State<SkillState>,
     Extension(ctx): Extension<AuthContext>,
@@ -255,7 +251,7 @@ struct Bundle {
 
 /// `user_id`'s own row and bundle for `name`. A bundle still in the ownerless
 /// layout is adopted on first read when it matches the row's hash.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "open_bundle", user_id = %user_id, skill = %name))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, skill = %name))]
 async fn open_bundle(
     pool: &sqlx::PgPool,
     store: &SkillStore,
@@ -270,10 +266,7 @@ async fn open_bundle(
     .bind(user_id)
     .fetch_optional(pool)
     .await
-    .map_err(|e| {
-        tracing::error!("skill get db error: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    .map_err(logged!("skill get db error", StatusCode::INTERNAL_SERVER_ERROR))?;
     let (sha256, size_bytes, content_type) = row.ok_or(StatusCode::NOT_FOUND)?;
 
     let path = store.path_of(user_id, name);
@@ -447,6 +440,34 @@ mod tests {
         let owner_dir = dir.path().join(user_id.to_string());
         let left = std::fs::read_dir(&owner_dir).map_or(0, Iterator::count);
         assert_eq!(left, 0, "no partial file under {}", owner_dir.display());
+    }
+
+    #[tokio::test]
+    async fn an_upload_with_a_wrong_hash_is_refused_and_keeps_the_stored_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SkillStore::new(dir.path().to_path_buf());
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://cctui@127.0.0.1:1/unreachable")
+            .unwrap();
+        let user_id = Uuid::new_v4();
+        store.write(user_id, "deploy", None, &b"good"[..]).await.unwrap();
+        let wrong = "0".repeat(64);
+        let upload = Upload {
+            name: "deploy",
+            version: "2",
+            claimed_hash: Some(&wrong),
+            content_type: DEFAULT_CONTENT_TYPE,
+            machine_id: Uuid::new_v4(),
+            user_id,
+        };
+
+        let outcome = store_upload(&pool, &store, upload, &b"cut short"[..]).await;
+
+        assert_eq!(outcome.err(), Some(StatusCode::CONFLICT));
+        assert_eq!(std::fs::read(store.path_of(user_id, "deploy")).unwrap(), b"good");
+        let owner_dir = dir.path().join(user_id.to_string());
+        assert_eq!(std::fs::read_dir(owner_dir).unwrap().count(), 1, "no partial file is left");
     }
 
     #[tokio::test]

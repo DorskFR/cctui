@@ -114,6 +114,7 @@ pub(super) fn driver() -> (Driver, mpsc::Receiver<AdapterEvent>) {
         discovery: Discovery::with_base(tmp.join("daemon")),
         offsets_path: Some(tmp.join("offsets.json")),
         backfill_cursor_path: Some(tmp.join("backfill.json")),
+        peer_queue_path: Some(tmp.join("peer-queue.json")),
         skip_backfill: true,
         claude_bin: "claude".to_string(),
         hook_socket_path: tmp.join("hook.sock"),
@@ -121,6 +122,7 @@ pub(super) fn driver() -> (Driver, mpsc::Receiver<AdapterEvent>) {
     };
     let mut d = Driver::new(cfg, tx, cmd_rx, CancellationToken::new());
     d.boot_grace = super::boot_grace::BootGrace::new(Duration::ZERO, |_| false);
+    d.perm_seq = 0;
     (d, rx)
 }
 

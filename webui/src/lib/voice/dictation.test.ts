@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Dictation, SPEECH_RMS } from './dictation';
+import { Dictation, METER_RESUME_MS, SPEECH_RMS } from './dictation';
+import { isDictating } from './playback';
+import { WHISPER_RMS } from './whisper';
 
 vi.mock('#lib/api.ts', () => ({ api: {} }));
 
@@ -46,14 +48,17 @@ describe('Dictation', () => {
 		expect(mic.track.stop).toHaveBeenCalled();
 	});
 
-	it('records once the microphone opens', async () => {
+	it('records once the microphone opens, and has it to itself meanwhile', async () => {
 		const mic = stubMic();
 		const d = new Dictation();
+		expect(isDictating()).toBe(false);
 		const started = d.start();
+		expect(isDictating()).toBe(true);
 		mic.grant();
 		await started;
 		expect(d.recording).toBe(true);
 		d.cancel();
+		expect(isDictating()).toBe(false);
 		expect(mic.track.stop).toHaveBeenCalled();
 	});
 
@@ -117,6 +122,19 @@ describe('Dictation speech meter', () => {
 		expect(d.heard).toBe(true);
 		d.cancel();
 		expect(audio?.closed).toHaveBeenCalled();
+	});
+
+	it('tells a whisper from a voice, and both from a quiet room', async () => {
+		for (const [level, whisper, voice] of [
+			[WHISPER_RMS / 4, false, false],
+			[WHISPER_RMS * 1.5, true, false],
+			[SPEECH_RMS * 1.5, true, true]
+		] as const) {
+			const { d } = await opened(level);
+			vi.advanceTimersByTime(300);
+			expect([d.heardWhisper, d.heard]).toEqual([whisper, voice]);
+			d.cancel();
+		}
 	});
 
 	it('exposes the input level and reports every meter tick', async () => {
@@ -185,5 +203,127 @@ describe('Dictation stop', () => {
 		const stopped = d.stop(ctl.signal);
 		ctl.abort();
 		await expect(stopped).resolves.toBe('');
+	});
+});
+
+describe('Dictation meter context', () => {
+	const flush = async () => {
+		for (let i = 0; i < 10; i++) await Promise.resolve();
+	};
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.unstubAllGlobals();
+	});
+
+	function stubContext(state: 'running' | 'suspended', level = 0.1) {
+		const made: Record<string, unknown>[] = [];
+		const sources = vi.fn(() => ({ connect: () => {} }));
+		let wake: () => void = () => {};
+		vi.stubGlobal(
+			'AudioContext',
+			function (this: Record<string, unknown>) {
+				this.state = state;
+				this.resume = vi.fn(() => new Promise<void>((r) => (wake = r)));
+				this.close = vi.fn(async () => {});
+				this.createAnalyser = () => ({
+					fftSize: 0,
+					getFloatTimeDomainData: (f: Float32Array) => f.fill(level)
+				});
+				this.createMediaStreamSource = sources;
+				made.push(this);
+			}
+		);
+		const run = () => {
+			for (const c of made) c.state = 'running';
+			wake();
+		};
+		return { made, sources, run };
+	}
+
+	it('creates and resumes the context inside the tap, before the microphone opens', () => {
+		stubMic();
+		const audio = stubContext('running');
+		const d = new Dictation();
+		void d.start();
+		expect(audio.made).toHaveLength(1);
+		expect(audio.made[0].resume).toHaveBeenCalledTimes(1);
+		d.cancel();
+		expect(audio.made[0].close).toHaveBeenCalled();
+	});
+
+	it('records unmetered when the context stays suspended: no source node on the mic', async () => {
+		vi.useFakeTimers();
+		const mic = stubMic();
+		const audio = stubContext('suspended');
+		const onlive = vi.fn();
+		const d = new Dictation(() => ({}), undefined, onlive);
+		const started = d.start();
+		mic.grant();
+		await started;
+		expect(mic.recorders[0].start).toHaveBeenCalled();
+		vi.advanceTimersByTime(METER_RESUME_MS);
+		await flush();
+		expect(audio.sources).not.toHaveBeenCalled();
+		expect(audio.made[0].close).toHaveBeenCalled();
+		expect(d.recording).toBe(true);
+		expect(d.level).toBeNull();
+		expect(d.heard).toBe(true);
+		expect(onlive).toHaveBeenCalledTimes(1);
+		d.cancel();
+	});
+
+	it('meters once a context that started suspended resumes in time', async () => {
+		vi.useFakeTimers();
+		const mic = stubMic();
+		const audio = stubContext('suspended');
+		const d = new Dictation();
+		const started = d.start();
+		mic.grant();
+		await started;
+		expect(audio.sources).not.toHaveBeenCalled();
+		audio.run();
+		await flush();
+		expect(audio.sources).toHaveBeenCalledTimes(1);
+		expect(d.level).toBe(0);
+		d.cancel();
+	});
+
+	it('is live on the first frame with sound, not on digital silence', async () => {
+		vi.useFakeTimers();
+		const mic = stubMic();
+		let level = 0;
+		vi.stubGlobal(
+			'AudioContext',
+			function (this: Record<string, unknown>) {
+				this.state = 'running';
+				this.resume = async () => {};
+				this.close = async () => {};
+				this.createAnalyser = () => ({ fftSize: 0, getFloatTimeDomainData: (f: Float32Array) => f.fill(level) });
+				this.createMediaStreamSource = () => ({ connect: () => {} });
+			}
+		);
+		const onlive = vi.fn();
+		const d = new Dictation(() => ({}), undefined, onlive);
+		const started = d.start();
+		mic.grant();
+		await started;
+		vi.advanceTimersByTime(500);
+		expect(onlive).not.toHaveBeenCalled();
+		level = 0.001;
+		vi.advanceTimersByTime(100);
+		expect(onlive).toHaveBeenCalledTimes(1);
+		d.cancel();
+	});
+
+	it('is live as soon as it records where the level cannot be read', async () => {
+		const mic = stubMic();
+		const onlive = vi.fn();
+		const d = new Dictation(() => ({}), undefined, onlive);
+		const started = d.start();
+		expect(onlive).not.toHaveBeenCalled();
+		mic.grant();
+		await started;
+		expect(onlive).toHaveBeenCalledTimes(1);
+		d.cancel();
 	});
 });

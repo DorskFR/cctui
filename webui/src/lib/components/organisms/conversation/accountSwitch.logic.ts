@@ -22,6 +22,10 @@ export interface PendingSwitch {
 
 export const KEEP = '';
 
+/** Where an account of unknown use ranks: spent is 95 % and more, as in the
+ *  terminal's picker. */
+const UNKNOWN = 95;
+
 export function switchRows(
 	bindings: SessionBinding[],
 	accounts: OAuthAccount[],
@@ -40,6 +44,12 @@ export function switchRows(
 			}));
 		return { binding: b, limited: limitedCredential === b.credential_id, current, options };
 	});
+}
+
+/** The option with the most room, one of unknown use only before a spent one. */
+export function roomiest(options: SwitchChoice[], fullest: (credId: string) => number | null): string {
+	const ranked = options.map((o) => ({ id: o.credId, used: fullest(o.credId) ?? UNKNOWN }));
+	return ranked.reduce((best, o) => (o.used < best.used ? o : best), ranked[0])?.id ?? KEEP;
 }
 
 export function pendingSwitches(rows: SwitchRow[], chosen: Record<string, string>): PendingSwitch[] {

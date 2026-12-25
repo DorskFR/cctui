@@ -174,12 +174,7 @@ impl Dispatcher for Spawner {
             anyhow::bail!("starting container: {e}");
         }
 
-        Ok(SpawnOutcome {
-            handle: format!("container/{name}"),
-            status: "dispatched".to_owned(),
-            namespace: None,
-            exposure: None,
-        })
+        Ok(SpawnOutcome::container(&name, "dispatched"))
     }
 
     /// Lifecycle of a container handle, plus a human reason when it FAILED — a
@@ -269,12 +264,7 @@ const fn holds_a_live_run(status: Option<ContainerStateStatusEnum>) -> bool {
 }
 
 fn deduplicated(name: &str) -> SpawnOutcome {
-    SpawnOutcome {
-        handle: format!("container/{name}"),
-        status: "deduplicated".to_owned(),
-        namespace: None,
-        exposure: None,
-    }
+    SpawnOutcome::container(name, "deduplicated")
 }
 
 #[cfg(test)]

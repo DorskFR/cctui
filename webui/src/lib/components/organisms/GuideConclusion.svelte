@@ -17,7 +17,7 @@
 
 {#snippet body()}
 	<div class="beat" data-guide-conclusion>
-		<Stack gap="md" align="center">
+		<Stack gap="var(--sp-3)" align="center">
 			<div class="seal" aria-hidden="true">◆</div>
 			<Heading level={2} size="lg">{m.guide_done_title()}</Heading>
 			<Text tone="muted">{m.guide_done_body({ title })}</Text>
@@ -41,7 +41,7 @@
 
 <style>
 	.beat {
-		padding-block: var(--space-md);
+		padding-block: var(--sp-3);
 		text-align: center;
 	}
 

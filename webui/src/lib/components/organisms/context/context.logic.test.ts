@@ -17,7 +17,9 @@ import {
 	pendingChanges,
 	RULE_BODY_MAX,
 	sameSpec,
+	shownTitle,
 	slugify,
+	TITLE_MAX,
 	toSpec
 } from './context.logic';
 import type { ContextItem } from '@bindings/ContextItem';
@@ -37,6 +39,7 @@ const item = (over: Partial<ContextItem> = {}): ContextItem => ({
 	updated_by_session: null,
 	tags: [],
 	enabled: true,
+	must_deliver: false,
 	version: 2,
 	created_at: '2026-09-30T00:00:00Z',
 	updated_at: '2026-09-30T00:00:00Z',
@@ -59,8 +62,19 @@ describe('contextProblems', () => {
 		expect(contextProblems(draft())).toEqual([]);
 	});
 
-	it('requires a title, a slug name and a body', () => {
-		expect(contextProblems({ ...draft(), title: '  ' })).toContain('title');
+	it('accepts an empty title, the slug stands in', () => {
+		expect(contextProblems({ ...draft(), title: '' })).toEqual([]);
+		expect(contextProblems({ ...draft(), title: '  ' })).not.toContain('title');
+		expect(shownTitle({ name: 'house-style', title: ' ' })).toBe('house-style');
+		expect(shownTitle({ name: 'house-style', title: 'House style' })).toBe('House style');
+	});
+
+	it('caps a title at 120 characters', () => {
+		expect(contextProblems({ ...draft(), title: 'é'.repeat(TITLE_MAX) })).toEqual([]);
+		expect(contextProblems({ ...draft(), title: 't'.repeat(TITLE_MAX + 1) })).toContain('title');
+	});
+
+	it('requires a slug name and a body', () => {
 		expect(contextProblems({ ...draft(), body: '  ' })).toContain('body');
 		for (const bad of ['', '-lead', 'has space', 'Upper', 'under_score']) {
 			expect(contextProblems({ ...draft(), name: bad })).toContain('name');
@@ -96,7 +110,8 @@ describe('toSpec', () => {
 			scope_ref: null,
 			match: emptyMatch(),
 			tags: ['rust'],
-			enabled: true
+			enabled: true,
+			must_deliver: false
 		});
 	});
 

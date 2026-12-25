@@ -20,9 +20,10 @@ use cctui_server_kernel::key_authority::{
 };
 
 pub use cctui_proto::api::admin::{
-    ApiKeyRow, CreateUserRequest, CreateUserResponse, MachineRow, MintKeyRequest, MintKeyResponse,
-    RelabelTokenRequest, RenameMachineRequest, RotateResponse, SetAclsRequest, UpdateUserRequest,
-    UserAclsResponse, UserRow, UserTokenRow,
+    ApiKeyRow, CreateUserRequest, CreateUserResponse, KeyRevokeOutcome, MachineRow, MintKeyRequest,
+    MintKeyResponse, RelabelTokenRequest, RenameMachineRequest, RevokeKeysRequest,
+    RevokeKeysResponse, RotateResponse, SetAclsRequest, UpdateUserRequest, UserAclsResponse,
+    UserRow, UserTokenRow,
 };
 
 fn forbid_or(ctx: &AuthContext) -> Result<(), AppError> {
@@ -46,7 +47,7 @@ async fn require_human(pool: &sqlx::PgPool, ctx: &AuthContext) -> Result<(), App
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "create_user", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create_user<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -88,14 +89,16 @@ pub async fn create_user<S: IdentityContext>(
     Ok(Json(CreateUserResponse { id, name: req.name, key: token }))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_users", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_users<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<Vec<UserRow>>, AppError> {
     human_admin(state.pool(), &ctx).await?;
     let rows: Vec<UserRow> = sqlx::query_as(
-        "SELECT u.id, u.name, u.created_at, u.revoked_at, u.disabled_at, u.can_dispatch, \
+        "SELECT u.id, u.name, u.created_at, u.revoked_at, u.disabled_at, \
+         EXISTS (SELECT 1 FROM user_acls a WHERE a.user_id = u.id AND a.scope = 'dispatch') \
+             AS can_dispatch, \
          (SELECT max(k.last_used_at) FROM auth_keys k WHERE k.user_id = u.id) AS last_seen_at \
          FROM users u ORDER BY u.created_at",
     )
@@ -104,7 +107,11 @@ pub async fn list_users<S: IdentityContext>(
     Ok(Json(rows))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_user", user_id = %ctx.user_id, target_user_id = %id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %id)
+)]
 pub async fn revoke_user<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -130,7 +137,11 @@ pub async fn revoke_user<S: IdentityContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rotate_user", user_id = %ctx.user_id, target_user_id = %id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %id)
+)]
 pub async fn rotate_user<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -151,7 +162,7 @@ pub async fn rotate_user<S: IdentityContext>(
 /// would accept it, then mint the replacement with the owner's current ceiling
 /// as its grant. One transaction holding the user row, so even concurrent
 /// rotations never leave two live keys or none. Returns the new plaintext token.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rotate_primary_key", target_user_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(target_user_id = %id))]
 async fn rotate_primary_key(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: Uuid,
@@ -192,7 +203,11 @@ async fn rotate_primary_key(
     Ok(token)
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_user_machines", user_id = %ctx.user_id, target_user_id = %user_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %user_id)
+)]
 pub async fn list_user_machines<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -221,7 +236,7 @@ pub async fn list_user_machines<S: IdentityContext>(
 /// Only allowed once the machine is already
 /// revoked — we preserve the row itself so historical FK references
 /// (sessions, archive entries) don't break, but hide it from the admin UI.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_machine", user_id = %ctx.user_id, machine_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, machine_id = %id))]
 pub async fn delete_machine<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -257,7 +272,7 @@ pub async fn delete_machine<S: IdentityContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_machine", user_id = %ctx.user_id, machine_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, machine_id = %id))]
 pub async fn revoke_machine<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -268,12 +283,58 @@ pub async fn revoke_machine<S: IdentityContext>(
     let owner = machine_owner(state.pool(), id).await?;
     let mut tx = state.pool().begin().await?;
     let caller = admin_caller(&mut tx, &ctx, &headers, owner).await?;
+    retire_machine(&state, tx, &caller, owner, id).await
+}
+
+/// Revoke one of the caller's own machines.
+///
+/// `DELETE /machines/{machine_id}` has the effect of the admin's revoke. A
+/// machine of somebody else is not found, whoever asks: an admin has its own
+/// route for those.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, machine_id = %id))]
+pub async fn revoke_own_machine<S: IdentityContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<StatusCode, AppError> {
+    require_human(state.pool(), &ctx).await?;
+    let owner = ctx.user_id;
+    let own: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM machines \
+                         WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL)",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_one(state.pool())
+    .await?;
+    if !own {
+        return Err(AppError::not_found("machine not found"));
+    }
+    let mut tx = state.pool().begin().await?;
+    let caller = person_caller(&mut tx, &ctx, &headers, owner).await?;
+    retire_machine(&state, tx, &caller, owner, id).await
+}
+
+/// End `owner`'s machine and its keys for a caller holding every scope of them.
+async fn retire_machine<S: IdentityContext>(
+    state: &S,
+    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    caller: &LockedCaller,
+    owner: Uuid,
+    id: Uuid,
+) -> Result<StatusCode, AppError> {
     let machine = key_authority::lock_machine(&mut tx, id).await?.filter(|m| !m.revoked);
     let Some(machine) = machine else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
     };
+    if machine.kind == "dispatch" {
+        return Err(AppError::conflict(
+            "this row stands for dispatched workers: it has no key to revoke",
+        ));
+    }
     let held = machine_scopes(&mut tx, owner, &machine).await?;
-    if !may_issue(&caller, owner, &held) {
+    if !may_issue(caller, owner, &held) {
         return Err(AppError::new(StatusCode::FORBIDDEN, WIDER));
     }
     sqlx::query("UPDATE machines SET revoked_at = now() WHERE id = $1")
@@ -281,18 +342,19 @@ pub async fn revoke_machine<S: IdentityContext>(
         .execute(&mut *tx)
         .await?;
     key_authority::revoke_machine_keys(&mut *tx, id).await?;
+    let tokens = cctui_server_kernel::store::tokens::revoke_by_machine(&mut *tx, id).await?;
     let key_ids: Vec<Uuid> = machine.keys.iter().map(|k| k.id).collect();
     let issued_workers = key_authority::issued_live_workers(&mut *tx, &key_ids).await?;
     crate::identity::me::retire_hash(&mut tx, &machine.key_hash).await?;
     tx.commit().await?;
     purge_machine(state.auth_config(), &machine, issued_workers);
-    tracing::info!(machine_id = %id, "machine revoked");
+    tracing::info!(machine_id = %id, session_tokens = tokens, "machine revoked");
     cctui_server_kernel::events::record(
         state.pool(),
         state.bus(),
         cctui_server_kernel::events::Event::new(
             cctui_server_kernel::events::kind::MACHINE_REVOKED,
-            cctui_server_kernel::events::Actor::User(ctx.user_id),
+            cctui_server_kernel::events::Actor::User(caller.user_id),
         )
         .severity(cctui_server_kernel::events::Severity::Warn)
         .machine(id),
@@ -300,7 +362,7 @@ pub async fn revoke_machine<S: IdentityContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rename_machine", user_id = %ctx.user_id, machine_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, machine_id = %id))]
 pub async fn rename_machine<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -330,9 +392,14 @@ pub async fn rename_machine<S: IdentityContext>(
 /// Update a user's mutable fields (rename + dispatch toggle).
 ///
 /// `name` is `NOT NULL`, so a blank name is rejected rather than cleared;
-/// `can_dispatch` flips the per-user dispatch permission. Fields left `None`
-/// are untouched, so the UI can PATCH just the field it changed.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "update_user", user_id = %ctx.user_id, target_user_id = %id))]
+/// `can_dispatch` adds or removes the `dispatch` scope of the user's ceiling,
+/// under the rules of [`set_user_acls`]. Fields left `None` are untouched, so
+/// the UI can PATCH just the field it changed.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %id)
+)]
 pub async fn update_user<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -351,7 +418,7 @@ pub async fn update_user<S: IdentityContext>(
         return Err(AppError::new(StatusCode::BAD_REQUEST, "nothing to update"));
     }
     let mut tx = state.pool().begin().await?;
-    let (_, proof) = provisioner(&mut tx, &ctx, &headers, id).await?;
+    let (caller, proof) = provisioner(&mut tx, &ctx, &headers, id).await?;
     if req.disabled == Some(true) {
         refuse_env_admin(&mut tx, id).await?;
     }
@@ -387,13 +454,43 @@ pub async fn update_user<S: IdentityContext>(
     if outcome.rows_affected() == 0 {
         return Err(AppError::new(StatusCode::NOT_FOUND, "user not found"));
     }
+    if let Some(allowed) = req.can_dispatch {
+        set_dispatch_scope(&mut tx, &caller, proof.is_some(), id, allowed).await?;
+    }
     tx.commit().await?;
-    // Disabling must take effect immediately, not after the auth-cache TTL.
-    if req.disabled == Some(true) {
+    // Both must take effect immediately, not after the auth-cache TTL.
+    if req.disabled == Some(true) || req.can_dispatch.is_some() {
         state.auth_config().purge_all();
     }
     tracing::info!(user_id = %id, name, can_dispatch = ?req.can_dispatch, disabled = ?req.disabled, "user updated");
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Adds or removes `dispatch` in `user_id`'s ceiling; no change when it is
+/// already as asked. `whole` says the caller holds its own whole ceiling.
+#[tracing::instrument(target = "otel", skip_all, fields(target_user_id = %user_id, allowed))]
+async fn set_dispatch_scope(
+    tx: &mut sqlx::PgConnection,
+    caller: &LockedCaller,
+    whole: bool,
+    user_id: Uuid,
+    allowed: bool,
+) -> Result<(), AppError> {
+    let mut ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, user_id).await?;
+    let changed =
+        if allowed { ceiling.insert(Scope::Dispatch) } else { ceiling.remove(&Scope::Dispatch) };
+    if !changed {
+        return Ok(());
+    }
+    if !whole && caller.user_id == user_id {
+        return Err(AppError::new(StatusCode::FORBIDDEN, OWN_ACCOUNT));
+    }
+    if !whole && allowed {
+        return Err(AppError::new(StatusCode::FORBIDDEN, WIDENS));
+    }
+    let scopes: Vec<Scope> = ceiling.into_iter().collect();
+    cctui_server_kernel::store::acls::set_user_ceiling(tx, user_id, &scopes).await?;
+    Ok(())
 }
 
 /// Permanently delete a revoked user and everything owned by it.
@@ -403,7 +500,11 @@ pub async fn update_user<S: IdentityContext>(
 /// uploaded skills cascade on the FK; `sessions` reference the user/machine
 /// WITHOUT cascade, so we null those references first (history is preserved,
 /// just disowned). All in one transaction so a partial failure rolls back.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "purge_user", user_id = %ctx.user_id, target_user_id = %id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %id)
+)]
 pub async fn purge_user<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -450,7 +551,11 @@ pub async fn purge_user<S: IdentityContext>(
 
 /// List a user's tokens. Token secrets are never recoverable —
 /// this returns only metadata so the UI can relabel/revoke them.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_user_tokens", user_id = %ctx.user_id, target_user_id = %id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %id)
+)]
 pub async fn list_user_tokens<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -469,7 +574,11 @@ pub async fn list_user_tokens<S: IdentityContext>(
 
 /// Relabel a token by its `user_tokens` or `auth_keys` id (its owner or an
 /// admin). `None`/blank clears the label.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "relabel_user_token", user_id = %ctx.user_id, target_user_id = %user_id, token_id = %token_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %user_id, token_id = %token_id)
+)]
 pub async fn relabel_user_token<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -503,7 +612,11 @@ pub async fn relabel_user_token<S: IdentityContext>(
 /// Look up the secret behind a `user_tokens` row. Revocation keys off the hash,
 /// not the row id: the same secret also has an `auth_keys` row under a different
 /// id, and auth resolves that one first.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "user_token_hash", target_user_id = %user_id, token_id = %token_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(target_user_id = %user_id, token_id = %token_id)
+)]
 async fn user_token_hash(
     exec: impl sqlx::PgExecutor<'_>,
     user_id: Uuid,
@@ -519,7 +632,11 @@ async fn user_token_hash(
 }
 
 /// Revoke a single token everywhere auth would accept it. Idempotent.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_user_token", user_id = %ctx.user_id, target_user_id = %user_id, token_id = %token_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %user_id, token_id = %token_id)
+)]
 pub async fn revoke_user_token<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -544,7 +661,11 @@ pub async fn revoke_user_token<S: IdentityContext>(
 /// removes it entirely. A token is pure auth surface with no historical FK, so
 /// deleting the row is safe and equivalent to revoking from a security view.
 /// The auth cache is purged so the secret stops working immediately.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_user_token", user_id = %ctx.user_id, target_user_id = %user_id, token_id = %token_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %user_id, token_id = %token_id)
+)]
 pub async fn delete_user_token<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -569,7 +690,7 @@ pub async fn delete_user_token<S: IdentityContext>(
 /// caller holds every scope the replacement would. A live key's scopes and
 /// lifetime carry over; an expired one renews as permanent with what the key
 /// the machine points at held.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rotate_machine", user_id = %ctx.user_id, machine_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, machine_id = %id))]
 pub async fn rotate_machine<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -868,7 +989,11 @@ fn permitted(locked: Locked, allowed: Allowed, missing: &str) -> Result<LockedCa
 }
 
 /// `GET /users/{id}/acls` — the user's ceiling. Self or admin.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get_user_acls", user_id = %ctx.user_id, target_user_id = %user_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %user_id)
+)]
 pub async fn get_user_acls<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -895,7 +1020,11 @@ fn parse_scopes(raw: &[String]) -> Result<Vec<Scope>, AppError> {
 /// user new capabilities is privileged. Setting the ceiling re-intersects all
 /// of the user's keys at the next request (the drift-killer), so demotion is
 /// immediate; the cache is purged to skip the TTL.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_user_acls", user_id = %ctx.user_id, target_user_id = %user_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %user_id)
+)]
 pub async fn set_user_acls<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -933,7 +1062,11 @@ pub async fn set_user_acls<S: IdentityContext>(
 
 /// `GET /users/{id}/keys` — the user's `auth_keys` with their granted scopes. Self
 /// or admin.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_user_keys", user_id = %ctx.user_id, target_user_id = %user_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %user_id)
+)]
 pub async fn list_user_keys<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -962,7 +1095,11 @@ pub async fn list_user_keys<S: IdentityContext>(
 ///
 /// `POST /users/{id}/keys`: a scope beyond the caller or the owner's ceiling
 /// is dropped; the key expires only when asked to.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mint_user_key", user_id = %ctx.user_id, target_user_id = %user_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %user_id)
+)]
 pub async fn mint_user_key<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -1006,7 +1143,11 @@ pub async fn mint_user_key<S: IdentityContext>(
 ///
 /// `PATCH /users/{id}/keys/{kid}/acls` edits the grant (the secret/hash is
 /// untouched, so the token keeps working); cache purged so it takes effect now.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_key_acls", user_id = %ctx.user_id, target_user_id = %user_id, key_id = %key_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %user_id, key_id = %key_id)
+)]
 pub async fn set_key_acls<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -1035,7 +1176,11 @@ pub async fn set_key_acls<S: IdentityContext>(
 /// would accept it, keeping the audit row. Besides the key itself, only a
 /// person's key holding every scope of the target may revoke it, so a narrower
 /// key cannot lock its owner out.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_user_key", user_id = %ctx.user_id, target_user_id = %user_id, key_id = %key_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %user_id, key_id = %key_id)
+)]
 pub async fn revoke_user_key<S: IdentityContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -1044,8 +1189,68 @@ pub async fn revoke_user_key<S: IdentityContext>(
 ) -> Result<StatusCode, AppError> {
     self_or_admin(&ctx, user_id)?;
     require_human(state.pool(), &ctx).await?;
+    revoke_one(&state, &ctx, &headers, user_id, key_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub const MAX_BULK_REVOKE: usize = 500;
+
+/// Revoke several keys in one call (self or admin).
+///
+/// `POST /users/{id}/keys/revoke` applies the single-key rules to each key in
+/// its own transaction and reports one outcome per key, so a refused key
+/// neither blocks nor hides the others. The caller's own key goes last: once
+/// it is revoked the caller can no longer manage the rest.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %user_id, count = req.ids.len())
+)]
+pub async fn revoke_user_keys<S: IdentityContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(user_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<RevokeKeysRequest>,
+) -> Result<Json<RevokeKeysResponse>, AppError> {
+    self_or_admin(&ctx, user_id)?;
+    if req.ids.len() > MAX_BULK_REVOKE {
+        return Err(AppError::new(
+            StatusCode::BAD_REQUEST,
+            format!("at most {MAX_BULK_REVOKE} keys per call"),
+        ));
+    }
+    require_human(state.pool(), &ctx).await?;
+    let mut outcomes = Vec::with_capacity(req.ids.len());
+    for key_id in revoke_order(req.ids, ctx.key_id) {
+        let error = match revoke_one(&state, &ctx, &headers, user_id, key_id).await {
+            Ok(()) => None,
+            Err(e) => Some(e.into_parts().1.0.error),
+        };
+        outcomes.push(KeyRevokeOutcome { id: key_id, revoked: error.is_none(), error });
+    }
+    Ok(Json(RevokeKeysResponse { outcomes }))
+}
+
+fn revoke_order(ids: Vec<Uuid>, own: Uuid) -> Vec<Uuid> {
+    let mut seen = std::collections::HashSet::new();
+    let mut order: Vec<Uuid> = ids.into_iter().filter(|id| seen.insert(*id)).collect();
+    if let Some(at) = order.iter().position(|id| *id == own) {
+        order.remove(at);
+        order.push(own);
+    }
+    order
+}
+
+async fn revoke_one<S: IdentityContext>(
+    state: &S,
+    ctx: &AuthContext,
+    headers: &HeaderMap,
+    user_id: Uuid,
+    key_id: Uuid,
+) -> Result<(), AppError> {
     let mut tx = state.pool().begin().await?;
-    may_manage(&mut tx, &ctx, &headers, key_authority::may_manage, user_id, key_id).await?;
+    may_manage(&mut tx, ctx, headers, key_authority::may_manage, user_id, key_id).await?;
     if key_authority::is_env_admin_key(&mut *tx, key_id).await? {
         return Err(AppError::new(StatusCode::FORBIDDEN, ENV_ADMIN));
     }
@@ -1056,10 +1261,14 @@ pub async fn revoke_user_key<S: IdentityContext>(
         state.bus().evict_dispatcher(dispatcher);
     }
     tracing::info!(%user_id, %key_id, "key revoked");
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_key_rows", target_user_id = %user_id, key_id = %key_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(target_user_id = %user_id, key_id = %key_id)
+)]
 async fn revoke_key_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: Uuid,
@@ -1108,6 +1317,14 @@ mod tests {
             panic!("expected a status error");
         };
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn bulk_revoke_dedupes_and_takes_the_callers_own_key_last() {
+        let [a, b, own] = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        assert_eq!(revoke_order(vec![own, a, b, a, own], own), vec![a, b, own]);
+        assert_eq!(revoke_order(vec![b, a], own), vec![b, a], "order kept without the own key");
+        assert!(revoke_order(Vec::new(), own).is_empty());
     }
 
     #[test]

@@ -15,7 +15,6 @@ pub struct EnrollDispatcherResponse {
     pub server_version: String,
     /// When the key stops working: the enrolling credential's expiry. `None`
     /// never expires, and is what a server that predates the field sends.
-    #[serde(default)]
     pub expires_at: Option<DateTime<Utc>>,
 }
 

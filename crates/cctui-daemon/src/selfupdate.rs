@@ -20,7 +20,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use cctui_proto::release_sig::{Channel, UpdateDecision};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::counters::{BandwidthCounters, Subsystem};
@@ -51,27 +50,45 @@ pub fn reexec_prep() -> CancellationToken {
 const REEXEC_GRACE: Duration = Duration::from_secs(3);
 
 /// Longest an applied update waits for in-flight turns before re-execing anyway.
-const BUSY_DEFER_CAP: Duration = Duration::from_mins(30);
+/// A launch held to its own limit still gets its first turn out.
+const BUSY_DEFER_CAP: Duration = crate::launchgate::MAX_HOLD.saturating_add(Duration::from_mins(5));
 
-static BUSY_TURNS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static BUSY_TURNS: AtomicUsize = AtomicUsize::new(0);
 
-/// Held while an adapter's child is mid-turn; the auto-update re-exec, which
-/// would kill that child, waits for every guard to drop.
+/// Held while an adapter's child is mid-turn or a launch waits to send its
+/// first one; the auto-update re-exec, which would end either, waits for every
+/// guard to drop.
 #[derive(Debug)]
-pub struct BusyTurn(());
+pub struct BusyTurn(&'static AtomicUsize);
 
 impl BusyTurn {
     #[must_use]
     pub fn hold() -> Self {
-        BUSY_TURNS.fetch_add(1, Ordering::SeqCst);
-        Self(())
+        Self::hold_in(&BUSY_TURNS)
+    }
+
+    /// Counted in `turns`, so that a test need not share the count of its process.
+    pub(crate) fn hold_in(turns: &'static AtomicUsize) -> Self {
+        turns.fetch_add(1, Ordering::SeqCst);
+        Self(turns)
+    }
+
+    /// How many are held in this process.
+    #[must_use]
+    pub fn held() -> usize {
+        BUSY_TURNS.load(Ordering::SeqCst)
     }
 }
 
 impl Drop for BusyTurn {
     fn drop(&mut self) {
-        BUSY_TURNS.fetch_sub(1, Ordering::SeqCst);
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+#[must_use]
+pub fn turns_in_flight() -> usize {
+    BUSY_TURNS.load(Ordering::SeqCst)
 }
 
 async fn wait_until_idle(busy: &AtomicUsize, cap: Duration) {
@@ -103,22 +120,6 @@ pub fn version_display() -> &'static str {
     DISPLAY.as_str()
 }
 
-/// Release-asset basename for this build target, e.g.
-/// `cctui-daemon-linux-amd64`. Used for the `SHA256SUMS` lookup (keyed by
-/// filename). Empty when no pre-built asset exists for the target.
-const fn asset_basename() -> &'static str {
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        "cctui-daemon-linux-amd64"
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        "cctui-daemon-linux-arm64"
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        "cctui-daemon-darwin-arm64"
-    } else {
-        // No matching pre-built asset; the update path becomes a no-op.
-        ""
-    }
-}
-
 /// The manifest/proxy `{target}` segment for this build target, e.g.
 /// `linux-amd64`. Empty when unsupported.
 const fn target_name() -> &'static str {
@@ -147,7 +148,6 @@ pub struct DaemonManifest {
 pub struct DaemonAsset {
     pub target: String,
     pub url: String,
-    #[serde(default)]
     pub sig_url: Option<String>,
 }
 
@@ -303,17 +303,7 @@ pub fn parse_sha256sums(text: &str, target: &str) -> Option<String> {
     })
 }
 
-#[must_use]
-pub fn hex_sha256(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    let out = h.finalize();
-    out.iter().fold(String::with_capacity(out.len() * 2), |mut acc, b| {
-        use std::fmt::Write;
-        write!(acc, "{b:02x}").expect("formatting to a String is infallible");
-        acc
-    })
-}
+pub use cctui_proto::util::sha256_hex as hex_sha256;
 
 /// Check `bin` against its `SHA256SUMS` entry and the release signature.
 pub fn verify_release(asset: &str, bin: &[u8], sums_text: &str, minisig: &[u8]) -> Result<()> {
@@ -364,26 +354,14 @@ const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// launchd/systemd forever (the updater's first tick is skipped, so a broken
 /// image can never heal itself) — gate the re-exec on it.
 async fn verify_binary(path: &Path) -> Result<String> {
-    let out = tokio::time::timeout(
-        HEALTH_CHECK_TIMEOUT,
-        tokio::process::Command::new(path).arg("--version").kill_on_drop(true).output(),
-    )
-    .await
-    .map_err(|_| anyhow!("`{} --version` timed out", path.display()))?
-    .with_context(|| format!("run `{} --version`", path.display()))?;
+    let out = run_binary(path, "--version").await?;
     if !out.status.success() {
         bail!("`{} --version` exited {}", path.display(), out.status);
     }
     // `--version` never reaches TLS set-up, where a binary built with an
     // ambiguous rustls crypto provider panics on start. Releases without the
     // subcommand exit with clap's usage code, which passes.
-    let check = tokio::time::timeout(
-        HEALTH_CHECK_TIMEOUT,
-        tokio::process::Command::new(path).arg("selfcheck").kill_on_drop(true).output(),
-    )
-    .await
-    .map_err(|_| anyhow!("`{} selfcheck` timed out", path.display()))?
-    .with_context(|| format!("run `{} selfcheck`", path.display()))?;
+    let check = run_binary(path, "selfcheck").await?;
     if !check.status.success() && check.status.code() != Some(CLAP_USAGE_EXIT) {
         bail!("`{} selfcheck` exited {}", path.display(), check.status);
     }
@@ -391,6 +369,16 @@ async fn verify_binary(path: &Path) -> Result<String> {
 }
 
 const CLAP_USAGE_EXIT: i32 = 2;
+
+async fn run_binary(path: &Path, arg: &str) -> Result<std::process::Output> {
+    tokio::time::timeout(
+        HEALTH_CHECK_TIMEOUT,
+        tokio::process::Command::new(path).arg(arg).kill_on_drop(true).output(),
+    )
+    .await
+    .map_err(|_| anyhow!("`{} {arg}` timed out", path.display()))?
+    .with_context(|| format!("run `{} {arg}`", path.display()))
+}
 
 /// Run one check-and-apply cycle against the cctui-server.
 ///
@@ -480,7 +468,8 @@ impl UpdateEnv for Live<'_> {
         let bin_bytes =
             download(client, server_url, &bin_url, key).await.context("download binary")?;
         self.counters.add(Subsystem::SelfUpdate, bin_bytes.len() as u64);
-        verify_release(asset_basename(), &bin_bytes, sums_text, &sig_bytes)?;
+        let asset = format!("cctui-daemon-{}", target_name());
+        verify_release(&asset, &bin_bytes, sums_text, &sig_bytes)?;
         Ok(bin_bytes)
     }
 
@@ -557,7 +546,7 @@ async fn apply_manifest(
     now: std::time::Instant,
 ) -> Result<Cycle> {
     let target = target_name();
-    if asset_basename().is_empty() || target.is_empty() {
+    if target.is_empty() {
         tracing::debug!("no pre-built asset for this target; skipping update");
         return Ok(Cycle::Done);
     }
@@ -667,6 +656,7 @@ pub fn reexec(exe: &Path) -> ! {
     cmd.args(&args[1..]);
     crate::runlock::export_for_reexec(&mut cmd);
     crate::harden::export_for_reexec(&mut cmd);
+    crate::loopwatch::export_for_reexec(&mut cmd);
     let err = cmd.exec();
     eprintln!("re-exec failed: {err}");
     std::process::exit(1);
@@ -745,7 +735,7 @@ pub fn spawn_loop(
                     // the same PID/cgroup) picks up the new image immediately.
                     // Re-exec the resolved install path, not current_exe() —
                     // see reexec() for why.
-                    let busy = BUSY_TURNS.load(Ordering::SeqCst);
+                    let busy = turns_in_flight();
                     if busy > 0 {
                         tracing::info!(busy, "auto-update applied; waiting for in-flight turns");
                         wait_until_idle(&BUSY_TURNS, BUSY_DEFER_CAP).await;

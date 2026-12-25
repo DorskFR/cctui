@@ -1,8 +1,14 @@
 //! Rebinding a running session's gateway account.
 
+use cctui_client::session_bindings::SessionBinding;
+use cctui_client::usage::{AccountUsageEntry, UsageWindowView};
 use cctui_clientcore::account_switch::{
-    Binding, Credential, LIMITED_PCT, Option_, recommended, switch_options,
+    Binding, Credential, LIMITED_PCT, Option_, Window, recommended, switch_options,
 };
+use cctui_clientcore::mention::move_selection;
+use cctui_proto::api::soft_limit::{UsageWindow, window_applies};
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
 
 use super::action::Effect;
 use super::state::{App, View};
@@ -60,7 +66,8 @@ pub async fn load(
 ) -> Result<(Vec<Binding>, Vec<Credential>), cctui_client::ClientError> {
     let bindings = server.session_bindings(session_id).await?;
     let usage = server.accounts_usage().await?;
-    let now = chrono::Utc::now();
+    let model = server.get_session(session_id).await?.model;
+    let credentials = credentials(&bindings, &usage, model.as_deref(), Utc::now());
     Ok((
         bindings
             .into_iter()
@@ -70,23 +77,80 @@ pub async fn load(
                 account_name: b.account_name,
             })
             .collect(),
-        usage
+        credentials,
+    ))
+}
+
+/// The accounts the server lets each binding move to, and the one it is on. The
+/// usage list says how full they are, but not which: it leaves out shared
+/// accounts and gives an admin everybody's. It decides only for a server that
+/// names no targets.
+fn credentials(
+    bindings: &[SessionBinding],
+    usage: &[AccountUsageEntry],
+    model: Option<&str>,
+    now: DateTime<Utc>,
+) -> Vec<Credential> {
+    if bindings.iter().any(|b| b.options.is_none()) {
+        return usage.iter().map(|entry| credential(entry.clone(), model, now)).collect();
+    }
+    let windows = |id: Uuid| {
+        let entry = usage.iter().find(|entry| entry.account_id == id);
+        entry.map_or_else(Vec::new, |entry| credential(entry.clone(), model, now).windows)
+    };
+    let mut out = Vec::new();
+    for b in bindings {
+        out.push(Credential {
+            account_id: b.account_id.to_string(),
+            account_name: b.account_name.clone(),
+            provider: b.family.clone(),
+            windows: windows(b.credential_id),
+        });
+        for o in b.options.iter().flatten() {
+            let whose = if o.takeover { " (moves to you)" } else { "" };
+            out.push(Credential {
+                account_id: o.account_id.to_string(),
+                account_name: format!("{}{whose}", o.account_name),
+                provider: o.provider.clone(),
+                windows: windows(o.credential_id),
+            });
+        }
+    }
+    out
+}
+
+/// One usage entry as the ordering reads it: only the windows that count for
+/// `model`, by the rule the server refuses and elects with.
+fn credential(entry: AccountUsageEntry, model: Option<&str>, now: DateTime<Utc>) -> Credential {
+    Credential {
+        account_id: entry.account.to_string(),
+        account_name: entry.account_name,
+        provider: entry.provider,
+        windows: entry
+            .windows
             .into_iter()
-            .map(|entry| Credential {
-                account_id: entry.account.to_string(),
-                account_name: entry.account_name,
-                provider: entry.provider,
-                windows: entry
-                    .windows
-                    .into_iter()
-                    .map(|w| cctui_clientcore::account_switch::Window {
-                        pct: w.utilization.unwrap_or(0.0),
-                        resets_in_secs: w.resets_at.map(|at| (at - now).num_seconds()),
-                    })
-                    .collect(),
+            .map(measured)
+            .filter(|w| window_applies(w, model))
+            .map(|w| Window {
+                pct: w.utilization,
+                resets_in_secs: w.resets_at.map(|at| (at - now).num_seconds()),
             })
             .collect(),
-    ))
+    }
+}
+
+fn measured(w: UsageWindowView) -> UsageWindow {
+    UsageWindow {
+        key: w.key,
+        kind: w.kind,
+        label: w.label,
+        utilization: w.utilization.unwrap_or(0.0),
+        amount_usd: w.amount_usd,
+        resets_at: w.resets_at,
+        window_seconds: None,
+        model_id: w.model_id,
+        model_display_name: w.model_display_name,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -126,18 +190,14 @@ pub fn reduce_account_switch(app: &mut App, action: AccountSwitchAction) -> Vec<
             Vec::new()
         }
         AccountSwitchAction::SelectNext => {
-            if let Some(p) = app.account_switch.as_mut()
-                && !p.options.is_empty()
-            {
-                p.focused = (p.focused + 1) % p.options.len();
+            if let Some(p) = app.account_switch.as_mut() {
+                p.focused = move_selection(p.focused, 1, p.options.len());
             }
             Vec::new()
         }
         AccountSwitchAction::SelectPrev => {
-            if let Some(p) = app.account_switch.as_mut()
-                && !p.options.is_empty()
-            {
-                p.focused = p.focused.checked_sub(1).unwrap_or(p.options.len() - 1);
+            if let Some(p) = app.account_switch.as_mut() {
+                p.focused = move_selection(p.focused, -1, p.options.len());
             }
             Vec::new()
         }
@@ -218,10 +278,15 @@ fn commit(app: &mut App) -> Vec<Effect> {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use cctui_clientcore::account_switch::{Binding, Credential, Window};
 
-    use super::{AccountSwitchAction, Picker};
+    use super::{
+        AccountSwitchAction, AccountUsageEntry, LIMITED_PCT, Picker, SessionBinding,
+        UsageWindowView, Utc, credentials, switch_options,
+    };
     use crate::app::action::Effect;
     use crate::app::state::{App, View};
     use crate::app::{Action, reduce};
@@ -367,6 +432,65 @@ mod tests {
         assert!(dispatch(&mut app, AccountSwitchAction::Commit).is_empty());
         assert!(picker(&app).error.is_some());
         assert!(!picker(&app).switching);
+    }
+
+    #[test]
+    fn the_picker_lists_what_the_server_accepts_and_nothing_else() {
+        let id = uuid::Uuid::from_u128;
+        let used = |credential: u128, name: &str, percent: f64| AccountUsageEntry {
+            account_id: id(credential),
+            provider: "anthropic".to_owned(),
+            account: id(credential + 100),
+            account_name: name.to_owned(),
+            windows: vec![UsageWindowView {
+                key: "session".to_owned(),
+                utilization: Some(percent),
+                ..UsageWindowView::default()
+            }],
+            ..AccountUsageEntry::default()
+        };
+        let binding = |options: &str| -> SessionBinding {
+            serde_json::from_str(&format!(
+                r#"{{"family":"anthropic","credential_id":"{}","account_id":"{}",
+                     "account_name":"main"{options}}}"#,
+                id(1),
+                id(101),
+            ))
+            .unwrap()
+        };
+        let option = |credential: u128, name: &str, takeover: bool| {
+            format!(
+                r#"{{"credential_id":"{}","account_id":"{}","account_name":"{name}",
+                     "provider":"anthropic","takeover":{takeover}}}"#,
+                id(credential),
+                id(credential + 100),
+            )
+        };
+        // Account 3 is shared with the user, so its use is not in the list; 4 is a stranger's.
+        let usage = [used(1, "main", 96.0), used(2, "spare", 20.0), used(4, "stranger", 0.0)];
+        let listed = |b: SessionBinding| -> Vec<(String, Option<f64>)> {
+            let b = [b];
+            let found = credentials(&b, &usage, None, Utc::now());
+            let on = Binding {
+                family: "anthropic".to_owned(),
+                account_id: id(101).to_string(),
+                account_name: "main".to_owned(),
+            };
+            let rows = switch_options(&on, &found, LIMITED_PCT);
+            assert!(rows[0].current);
+            rows.into_iter().map(|r| (r.account_name, r.pct)).collect()
+        };
+        let targets = [option(3, "shared", false), option(2, "spare", true)].join(",");
+        assert_eq!(
+            listed(binding(&format!(r#","options":[{targets}]"#))),
+            [
+                ("main".to_owned(), Some(96.0)),
+                ("spare (moves to you)".to_owned(), Some(20.0)),
+                ("shared".to_owned(), None),
+            ]
+        );
+        let older_server = listed(binding(""));
+        assert_eq!(older_server.len(), 3, "the usage list, as before: {older_server:?}");
     }
 
     #[test]

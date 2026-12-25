@@ -170,7 +170,11 @@ impl CloudflareAccess {
             claims.email.as_deref().and_then(normalized_email).ok_or_else(invalid_assertion)?;
         let expires_at = DateTime::from_timestamp(claims.exp.saturating_add(CLOCK_SKEW_SECS), 0)
             .ok_or_else(invalid_assertion)?;
-        Ok(Identity { email, expires_at })
+        let signed_in_at = claims
+            .iat
+            .and_then(|at| DateTime::from_timestamp(at, 0))
+            .map_or(DateTime::UNIX_EPOCH, |at| at.min(Utc::now()));
+        Ok(Identity { email, signed_in_at, expires_at })
     }
 }
 
@@ -178,10 +182,14 @@ impl CloudflareAccess {
 struct Claims {
     email: Option<String>,
     exp: i64,
+    iat: Option<i64>,
 }
 
 struct Identity {
     email: String,
+    /// When Access issued the assertion: its cookie can be exchanged again and
+    /// again, and only the first time is a sign-in. Long ago if it does not say.
+    signed_in_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
 }
 
@@ -279,7 +287,7 @@ pub async fn login<S: KernelContext>(
         user,
         BrowserSession::CloudflareAccess,
         "Cloudflare Access",
-        Utc::now(),
+        identity.signed_in_at,
         identity.expires_at,
     )
     .await?;

@@ -30,7 +30,8 @@ const ref = (id: string, kind: string, title: string, version: number) => ({
 });
 const attached: SessionContextResponse = {
 	rules: [ref('r1', 'rule', 'House', 3)],
-	memories: [ref('m1', 'memory', 'Notes', 1)]
+	memories: [ref('m1', 'memory', 'Notes', 1)],
+	dropped: []
 };
 const rows = () =>
 	[...document.querySelectorAll('.group li')].map((li) =>
@@ -80,7 +81,8 @@ describe('SessionContextPanel', () => {
 						sourced(ref('r2', 'rule', 'Pinned', 1), 'this_machine'),
 						ref('r3', 'rule', 'Deleted', 1)
 					],
-					memories: [sourced(ref('m1', 'memory', 'Notes', 1), 'attached')]
+					memories: [sourced(ref('m1', 'memory', 'Notes', 1), 'attached')],
+					dropped: []
 				},
 				canAttach: false
 			}
@@ -94,5 +96,17 @@ describe('SessionContextPanel', () => {
 		expect(document.querySelector('[data-part="all-machines-note"]')?.textContent).toContain(
 			'apply to every session'
 		);
+	});
+
+	it('names the rules the session started without', () => {
+		comp = mount(SessionContextPanel, {
+			target: document.body,
+			props: {
+				sessionId: 's1',
+				attached: { rules: [], memories: [], dropped: [ref('r1', 'rule', 'When to act', 1)] },
+				canAttach: false
+			}
+		});
+		expect(document.querySelector('[data-part="left-out"]')?.textContent).toContain('When to act');
 	});
 });

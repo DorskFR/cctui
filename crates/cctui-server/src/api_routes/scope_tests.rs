@@ -78,6 +78,84 @@ async fn read_only_key_cannot_message_or_kill_a_session() {
     }
 }
 
+/// Writing routes a key with only `read` may call, each with its reason. A new
+/// writing route asks for a write scope or is named here.
+const OPEN_TO_READERS: &[(&str, &str)] = &[
+    ("PATCH /admin/users/{id}/tokens/{token_id}", "handler: a key holding the token's scopes"),
+    ("POST /auth/device/{user_code}/decision", "the device gets at most the approver's scopes"),
+    ("POST /deenroll", "handler: a machine key, for its own machine"),
+    ("POST /hooks/{id}", "public: checked by its signature"),
+    ("POST /machines/{machine_id}/codex-models/refresh", "reads the model lists afresh"),
+    ("DELETE /me/key", "a key may always retire itself"),
+    ("POST /notifications/read-all", "the reader's own bell"),
+    ("POST /notifications/{id}/read", "the reader's own bell"),
+    ("POST /otlp/v1/traces", "the browser's own traces"),
+    ("POST /passkeys/register/finish", "handler: a key holding the whole ceiling"),
+    ("POST /passkeys/register/start", "handler: a key holding the whole ceiling"),
+    ("POST /passkeys/test/finish", "confirms the caller's own sign-in, with their passkey"),
+    ("POST /passkeys/test/start", "changes nothing"),
+    ("DELETE /passkeys/{id}", "handler: a key holding the whole ceiling"),
+    ("PATCH /passkeys/{id}", "handler: a key holding the whole ceiling"),
+    ("POST /sessions/register", "handler: a machine key, for its own machine"),
+    ("POST /sessions/{id}/previews/{pid}/ticket", "opens a preview the reader may see"),
+    ("POST /users/{id}/keys", "handler: at most the caller's scopes"),
+    ("DELETE /users/{id}/keys/{kid}", "handler: itself, or a key holding its scopes"),
+    ("POST /users/{id}/keys/revoke", "handler: itself, or a key holding its scopes"),
+    ("POST /users/{id}/tokens", "handler: at most the caller's scopes"),
+    ("POST /version/refresh", "asks for the newest release"),
+    ("POST /voice/speak", "stores nothing"),
+    ("POST /voice/transcribe", "stores nothing"),
+];
+
+#[tokio::test]
+async fn a_read_only_key_is_refused_by_every_writing_route() {
+    let app = real_router(principal(Uuid::new_v4(), &[Scope::Read]), KeyKind::Human);
+    let mut open = Vec::new();
+    for route in crate::build_api_routes().into_parts().2 {
+        let named = format!("{} {}", route.method, route.path);
+        if route.method == Method::GET || OPEN_TO_READERS.iter().any(|(name, _)| *name == named) {
+            continue;
+        }
+        let uri: Vec<String> = route
+            .path
+            .split('/')
+            .map(|part| if part.starts_with('{') { Uuid::nil().to_string() } else { part.into() })
+            .collect();
+        if status(&app, route.method.as_str(), &uri.join("/")).await != StatusCode::FORBIDDEN {
+            open.push(named);
+        }
+    }
+    assert!(open.is_empty(), "ask for a write scope, or name the reason: {open:?}");
+}
+
+/// A plugin's host token holds only `read` by design and writes to its backend.
+#[tokio::test]
+async fn a_plugin_token_still_writes_to_its_backend() {
+    let kind = KeyKind::Plugin("demo".to_owned());
+    let app = real_router(principal(Uuid::new_v4(), &[Scope::Read]), kind);
+    for method in ["POST", "PUT", "PATCH", "DELETE"] {
+        let answer = status(&app, method, "/plugins/demo/backend/v1/items").await;
+        assert_eq!(answer, StatusCode::NOT_FOUND, "{method}: past the scope check, no such plugin");
+    }
+}
+
+#[test]
+fn routes_open_to_readers_exist() {
+    let routes = crate::build_api_routes().into_parts().2;
+    for (name, _) in OPEN_TO_READERS {
+        assert!(routes.iter().any(|r| format!("{} {}", r.method, r.path) == *name), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_key_that_may_spawn_passes_the_write_policies() {
+    let app = real_router(principal(Uuid::new_v4(), &[Scope::Read, Scope::Spawn]), KeyKind::Human);
+    let id = Uuid::nil();
+    for (method, uri) in [("POST", "/labels".to_owned()), ("DELETE", format!("/profiles/{id}"))] {
+        assert_ne!(status(&app, method, &uri).await, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+}
+
 #[tokio::test]
 async fn enroll_only_key_cannot_read_transcripts() {
     for scopes in [&[][..], &[Scope::Enroll]] {
@@ -121,6 +199,54 @@ async fn spawn_key_can_drive_its_sessions() {
     let path = "/sessions/{id}/conversation";
     let reader = app(path, &Method::GET, principal(owner, &[Scope::Read]));
     assert_eq!(call(reader, "GET", &path.replace("{id}", &sid)).await, StatusCode::OK);
+}
+
+/// A refused or failed dispatch, or a queued one, has no session row: whoever
+/// dispatched it reads its result and nothing else, and nobody else learns of it.
+#[tokio::test]
+async fn a_dispatch_without_a_session_answers_only_whoever_dispatched_it() {
+    let name = "a_dispatch_without_a_session_answers_only_whoever_dispatched_it";
+    let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let (other, taken) = cctui_server_kernel::test_support::seed_session(&pool, name).await;
+    let (owner, _) = cctui_server_kernel::test_support::seed_session(&pool, name).await;
+    let ownerless = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO sessions (id, machine_id, working_dir) VALUES ($1, 'm', '/w')")
+        .bind(&ownerless)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let failed = Uuid::new_v4().to_string();
+    for sid in [&failed, &taken, &ownerless] {
+        sqlx::query(
+            "INSERT INTO dispatch_records (session_id, user_id, dispatcher_name, outcome) \
+             VALUES ($1, $2, 'k8s', 'failed')",
+        )
+        .bind(sid)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let cfg = cctui_server_kernel::auth::AuthConfig::new(Vec::new(), pool.clone());
+    let ask = async |path: &str, user: Uuid, sid: &str| {
+        let ctx = principal(user, &[Scope::Read]);
+        let app = route_app(path, policy(&Method::GET, path), ctx, KeyKind::Human, cfg.clone());
+        call(app, "GET", &path.replace("{id}", sid)).await
+    };
+    let result = "/sessions/{id}/result";
+    assert_eq!(ask(result, owner, &failed).await, StatusCode::OK);
+    assert_eq!(ask(result, other, &failed).await, StatusCode::NOT_FOUND, "somebody else's");
+    let unknown = Uuid::new_v4().to_string();
+    assert_eq!(ask(result, owner, &unknown).await, StatusCode::NOT_FOUND);
+    for path in ["/sessions/{id}", "/sessions/{id}/conversation", "/sessions/{id}/events"] {
+        assert_eq!(ask(path, owner, &failed).await, StatusCode::NOT_FOUND, "{path}");
+    }
+
+    assert_eq!(ask(result, other, &taken).await, StatusCode::OK, "the session's owner");
+    let stranger = ask(result, owner, &taken).await;
+    assert_eq!(stranger, StatusCode::FORBIDDEN, "a session row decides over the dispatch record");
+    assert_eq!(ask(result, owner, &ownerless).await, StatusCode::NOT_FOUND);
 }
 
 fn reaches(kind: &KeyKind, ctx: &AuthContext, routes: &[(Method, &str)]) {
@@ -221,6 +347,8 @@ fn browser_session_reaches_the_web_ui_routes() {
             (Method::POST, "/sessions/archive"),
             (Method::GET, "/settings"),
             (Method::PUT, "/settings"),
+            (Method::GET, "/settings/history"),
+            (Method::POST, "/settings/history/{id}/restore"),
             (Method::GET, "/accounts"),
             (Method::GET, "/notifications"),
             (Method::POST, "/sessions/spawn"),
@@ -243,6 +371,7 @@ fn plugin_token_reaches_its_backend() {
 fn self_scoped_writes_declare_the_write_policy() {
     for (method, path) in [
         (Method::PUT, "/settings"),
+        (Method::POST, "/settings/history/{id}/restore"),
         (Method::POST, "/settings/rescrub"),
         (Method::POST, "/settings/rescrub/cancel"),
         (Method::POST, "/sessions/archive"),

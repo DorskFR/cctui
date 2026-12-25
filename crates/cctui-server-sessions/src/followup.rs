@@ -9,6 +9,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use cctui_proto::api::{BriefResponse, SessionThreadResponse, SpawnRequest, ThreadSession};
 
@@ -20,14 +21,6 @@ use crate::error::AppError;
 pub mod thread;
 
 pub const RELATION: &str = "followup";
-
-/// SQL: the session nests under its `parent_id` as a child. A fork or a
-/// follow-up only links to the session it came from; it is never its child.
-macro_rules! nests_under_parent {
-    ($alias:literal) => {
-        concat!("COALESCE(", $alias, ".metadata->>'relation', '') NOT IN ('fork', 'followup')")
-    };
-}
 
 /// SQL: the model session `s` was launched with. The harness reports it
 /// without its `[1m]` suffix. Claude pre-mints its id, so the launch row's
@@ -55,9 +48,9 @@ macro_rules! followup_count_sql {
     };
 }
 
+pub(crate) use cctui_server_kernel::nests_under_parent;
 pub(crate) use followup_count_sql;
 pub(crate) use launched_model_sql;
-pub(crate) use nests_under_parent;
 pub(crate) use next_session_sql;
 
 /// The latest follow-up continuing `id`, if any.
@@ -67,6 +60,7 @@ pub async fn next_of(pool: &PgPool, id: &str) -> Result<Option<String>, sqlx::Er
 }
 
 /// The latest follow-up continuing `id` and how many continue it in all.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn followups_of(pool: &PgPool, id: &str) -> Result<(Option<String>, u32), sqlx::Error> {
     let row: Option<(Option<String>, i32)> = sqlx::query_as(concat!(
         "SELECT ",
@@ -143,6 +137,7 @@ const CHAIN_SQL: &str = concat!(
 type ThreadRow = (String, Option<String>, String, DateTime<Utc>, Option<String>, bool);
 
 /// The follow-up tree `id` belongs to, root first; empty when `id` is unknown.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn thread_of(pool: &PgPool, id: &str) -> Result<Vec<ThreadSession>, sqlx::Error> {
     let rows: Vec<ThreadRow> = sqlx::query_as(THREAD_SQL).bind(id).fetch_all(pool).await?;
     Ok(rows
@@ -185,12 +180,15 @@ pub fn parent_of(req: &SpawnRequest) -> Option<&str> {
 
 /// Remember which session the spawn under `spawn_key` follows up on.
 /// Best-effort: a lost intent leaves the session unlinked.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn remember_intent(pool: &PgPool, spawn_key: &str, req: &SpawnRequest) {
     let Some(parent) = parent_of(req) else { return };
     if let Err(e) = cctui_telemetry::db::traced(
-        "INSERT INTO session_followup_intents (spawn_key, parent_session_id) VALUES ($1, $2) \
-         ON CONFLICT (spawn_key) DO UPDATE SET parent_session_id = EXCLUDED.parent_session_id",
-        |sql| sqlx::query(sql).bind(spawn_key).bind(parent).execute(pool),
+        "INSERT INTO session_followup_intents (spawn_key, parent_session_id, archive_source) \
+         VALUES ($1, $2, $3) \
+         ON CONFLICT (spawn_key) DO UPDATE SET parent_session_id = EXCLUDED.parent_session_id, \
+             archive_source = EXCLUDED.archive_source",
+        |sql| sqlx::query(sql).bind(spawn_key).bind(parent).bind(req.archive_source).execute(pool),
     )
     .await
     {
@@ -204,12 +202,32 @@ pub async fn remember_intent(pool: &PgPool, spawn_key: &str, req: &SpawnRequest)
 /// Looked up by its own id and by the spawn key the adapter echoed, so
 /// both pre-minted (claude-code) and self-minted (codex) ids resolve. The
 /// parent must exist and share the session's owner, else the link is skipped.
-pub async fn claim_intent(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
+/// The follow-up joins its parent's room, whatever the member limit: it takes
+/// over the place its parent leaves. Returns the follow-up op to settle when the
+/// launch asked to archive the parent: it is written as the intent goes, so a
+/// server that dies here leaves the archive to the sweep.
+pub async fn claim_intent(
+    pool: &PgPool,
+    session_id: &str,
+    spawn_key: Option<&str>,
+) -> Option<Uuid> {
     crate::followup_op::claim(pool, session_id, spawn_key).await;
     let key = spawn_key.unwrap_or(session_id);
-    let parent = match sqlx::query_scalar::<_, String>(
-        "DELETE FROM session_followup_intents WHERE spawn_key = $1 OR spawn_key = $2 \
-         RETURNING parent_session_id",
+    let (parent, op) = match sqlx::query_as::<_, (String, Option<Uuid>)>(
+        "WITH intent AS ( \
+             DELETE FROM session_followup_intents WHERE spawn_key = $1 OR spawn_key = $2 \
+             RETURNING parent_session_id, archive_source), \
+         op AS ( \
+             INSERT INTO session_followup_ops \
+                 (source_session_id, owner_id, idempotency_key, reason, archive_source, \
+                  command_id, spawn_key, target_session_id, state, registered_at) \
+             SELECT p.id, s.user_id, 'dialog:' || s.id, 'manual', true, gen_random_uuid(), $2, \
+                    s.id, 'registered', now() \
+               FROM intent i JOIN sessions s ON s.id = $1 \
+               JOIN sessions p ON p.id = i.parent_session_id AND p.user_id = s.user_id \
+              WHERE i.archive_source LIMIT 1 \
+             ON CONFLICT (source_session_id, idempotency_key) DO NOTHING RETURNING id) \
+         SELECT parent_session_id, (SELECT id FROM op) FROM intent LIMIT 1",
     )
     .bind(session_id)
     .bind(key)
@@ -217,15 +235,18 @@ pub async fn claim_intent(pool: &PgPool, session_id: &str, spawn_key: Option<&st
     .await
     {
         Ok(Some(parent)) => parent,
-        Ok(None) => return,
+        Ok(None) => return None,
         Err(e) => {
             tracing::warn!(%session_id, error = %e, "follow-up intent lookup failed");
-            return;
+            return None;
         }
     };
     let linked = sqlx::query_scalar::<_, Option<String>>(
         "UPDATE sessions SET \
              parent_id = COALESCE(parent_id, (SELECT p.id FROM sessions p \
+                 WHERE p.id = $2 AND p.user_id IS NOT DISTINCT FROM sessions.user_id)), \
+             room_id = COALESCE(room_id, (SELECT p.room_id FROM sessions p \
+                 JOIN rooms r ON r.id = p.room_id AND r.archived_at IS NULL \
                  WHERE p.id = $2 AND p.user_id IS NOT DISTINCT FROM sessions.user_id)), \
              metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('relation', $3::text) \
          WHERE id = $1 RETURNING parent_id",
@@ -240,6 +261,10 @@ pub async fn claim_intent(pool: &PgPool, session_id: &str, spawn_key: Option<&st
             if let Err(e) = stamp_thread_root(pool, session_id, &linked_parent).await {
                 tracing::warn!(%session_id, error = %e, "could not record the thread root");
             }
+            if let Err(e) = join_rooms_of(pool, session_id, &linked_parent).await {
+                tracing::warn!(%session_id, error = %e, "could not take over the parent's rooms");
+            }
+            return op;
         }
         Ok(_) => {}
         Err(e) => {
@@ -248,6 +273,24 @@ pub async fn claim_intent(pool: &PgPool, session_id: &str, spawn_key: Option<&st
             );
         }
     }
+    None
+}
+
+/// The parent's other live rooms; its first one came with the link.
+async fn join_rooms_of(pool: &PgPool, session_id: &str, parent: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO session_rooms (session_id, room_id) \
+         SELECT s.id, sr.room_id FROM sessions s \
+           JOIN sessions p ON p.id = $2 AND p.user_id = s.user_id \
+           JOIN session_rooms sr ON sr.session_id = p.id \
+           JOIN rooms r ON r.id = sr.room_id AND r.archived_at IS NULL \
+          WHERE s.id = $1 ON CONFLICT DO NOTHING",
+    )
+    .bind(session_id)
+    .bind(parent)
+    .execute(pool)
+    .await
+    .map(drop)
 }
 
 /// `session_id` joins the line of `parent`: the parent becomes a root when it
@@ -276,6 +319,7 @@ async fn stamp_thread_root(
 }
 
 /// The recorded root of the line through `id`; `None` until a follow-up joins it.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn thread_root_of(pool: &PgPool, id: &str) -> Result<Option<String>, sqlx::Error> {
     let root: Option<Option<String>> =
         sqlx::query_scalar("SELECT thread_root_id FROM sessions WHERE id = $1")
@@ -287,6 +331,7 @@ pub async fn thread_root_of(pool: &PgPool, id: &str) -> Result<Option<String>, s
 
 /// Reaper tick: drop intents whose spawn never registered and finish the
 /// follow-up ops their watcher lost.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep<S: SessionsContext>(state: &S) {
     let cutoff = chrono::Utc::now() - chrono::Duration::seconds(INTENT_TTL_SECS);
     if let Err(e) = sqlx::query("DELETE FROM session_followup_intents WHERE created_at < $1")
@@ -339,6 +384,7 @@ pub async fn followup_for(
     Ok(chain.map(|chain| followup_from_brief(&chain, instruction)))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn chain_brief(
     pool: &PgPool,
     reader: brief::Reader<'_>,

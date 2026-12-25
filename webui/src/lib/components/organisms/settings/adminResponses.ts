@@ -1,5 +1,6 @@
 import type { EventRetentionInfo } from '@bindings/EventRetentionInfo';
 import type { HarnessAutoupdateInfo } from '@bindings/HarnessAutoupdateInfo';
+import type { RoomLimitInfo } from '@bindings/RoomLimitInfo';
 import type { SpawnDefaultsInfo } from '@bindings/SpawnDefaultsInfo';
 import type { SpeechSettingsInfo } from '@bindings/SpeechSettingsInfo';
 import type { UploadCapsInfo } from '@bindings/UploadCapsInfo';
@@ -36,4 +37,10 @@ export function asUploadCapsInfo(v: unknown): UploadCapsInfo | null {
 
 export function asEventRetentionInfo(v: unknown): EventRetentionInfo | null {
 	return isRecord(v) && typeof v.days === 'number' ? (v as EventRetentionInfo) : null;
+}
+
+export function asRoomLimitInfo(v: unknown): RoomLimitInfo | null {
+	return isRecord(v) && typeof v.max_members === 'number' && typeof v.ceiling === 'number'
+		? (v as RoomLimitInfo)
+		: null;
 }

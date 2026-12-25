@@ -29,7 +29,7 @@
 		{/if}
 		{#if outcome.evidence?.length}
 			<ul class="evidence" aria-label={m.outcome_evidence()}>
-				{#each outcome.evidence as e (e)}
+				{#each new Set(outcome.evidence) as e (e)}
 					<li>
 						{#if isLink(e)}
 							<Link href={e} target="_blank" rel="noreferrer noopener"

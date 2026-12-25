@@ -9,6 +9,7 @@ use super::Source;
 use super::store::{self, Lineage, NewEvent};
 use crate::context::SessionsContext;
 use crate::error::AppError;
+use crate::followup::nests_under_parent;
 
 pub const MIN_DELAY_SECS: u32 = 60;
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
@@ -33,8 +34,17 @@ pub enum Mode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum Accepted {
-    Tick { fires_at: DateTime<Utc> },
-    Event { fires_at: DateTime<Utc>, event_id: Uuid, deduplicated: bool, archives: bool },
+    Tick {
+        fires_at: DateTime<Utc>,
+    },
+    /// `waits`: archived only once its subagent or its message is done with.
+    Event {
+        fires_at: DateTime<Utc>,
+        event_id: Uuid,
+        deduplicated: bool,
+        archives: bool,
+        waits: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -78,20 +88,26 @@ pub fn mode_for(delay_secs: u32, adapter_id: Option<&str>, model: Option<&str>) 
 struct SessionFacts {
     adapter_id: Option<String>,
     model: Option<String>,
-    pinned: bool,
+    /// Pinned, or a subagent: archived, it would come back beside its parent
+    /// and outside the limits it shares with it.
+    stays: bool,
     owner: Option<Uuid>,
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn facts(pool: &sqlx::PgPool, session_id: &str) -> sqlx::Result<Option<SessionFacts>> {
-    sqlx::query_as(
-        "SELECT s.adapter_id, s.model, s.pinned, COALESCE(m.user_id, s.user_id) AS owner \
+    sqlx::query_as(concat!(
+        "SELECT s.adapter_id, s.model, s.pinned OR s.parent_id IS NOT NULL AND ",
+        nests_under_parent!("s"),
+        " AS stays, COALESCE(m.user_id, s.user_id) AS owner \
          FROM sessions s LEFT JOIN machines m ON m.id = s.machine_uuid WHERE s.id = $1",
-    )
+    ))
     .bind(session_id)
     .fetch_optional(pool)
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner, session_id = %session_id))]
 async fn lane_of(pool: &sqlx::PgPool, owner: Uuid, session_id: &str) -> sqlx::Result<Uuid> {
     let preset_lane: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM inbox_lanes WHERE user_id = $1 AND session_id = $2 \
@@ -107,14 +123,22 @@ async fn lane_of(pool: &sqlx::PgPool, owner: Uuid, session_id: &str) -> sqlx::Re
     store::session_lane(pool, owner, session_id).await
 }
 
+/// `stays`: the wake reaches the session itself, so it does not go on the lane of
+/// a preset, which would start a new run for it.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner, session_id = %session_id))]
 async fn queue_event(
     pool: &sqlx::PgPool,
     owner: Uuid,
     session_id: &str,
+    stays: bool,
     req: &TimerRequest,
     fires_at: DateTime<Utc>,
 ) -> Result<store::Inserted, AppError> {
-    let lane_id = lane_of(pool, owner, session_id).await?;
+    let lane_id = if stays {
+        store::session_lane(pool, owner, session_id).await?
+    } else {
+        lane_of(pool, owner, session_id).await?
+    };
     let source_id = format!("{session_id}:{}", req.tool_use_id.trim());
     let event = NewEvent {
         lane_id,
@@ -136,6 +160,7 @@ async fn queue_event(
 ///
 /// # Errors
 /// A database failure.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn schedule<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -146,7 +171,7 @@ pub async fn schedule<S: SessionsContext>(
         return Ok(Err(e));
     }
     let Some(session) = facts(state.pool(), session_id).await? else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "calling session not found"));
+        return Err(AppError::not_found("calling session not found"));
     };
     let fires_at = now + Duration::seconds(i64::from(req.delay_secs));
     if mode_for(req.delay_secs, session.adapter_id.as_deref(), session.model.as_deref())
@@ -164,16 +189,34 @@ pub async fn schedule<S: SessionsContext>(
     let Some(owner) = session.owner else {
         return Ok(Err("a session without an owner has no inbox lane".into()));
     };
-    let inserted = queue_event(state.pool(), owner, session_id, req, fires_at).await?;
+    let inserted =
+        queue_event(state.pool(), owner, session_id, session.stays, req, fires_at).await?;
+    let archives = !session.stays && !inserted.deduplicated;
+    let waits = archives && archive_waits(state, session_id).await?;
     Ok(Ok(Accepted::Event {
         fires_at,
         event_id: inserted.id,
         deduplicated: inserted.deduplicated,
-        archives: !session.pinned && !inserted.deduplicated,
+        archives,
+        waits,
     }))
 }
 
+/// A subagent still works in the session, or a message for it is still to come
+/// or not answered in words yet.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn archive_waits<S: SessionsContext>(state: &S, session_id: &str) -> sqlx::Result<bool> {
+    Ok(crate::handover::works_inside(state, session_id).await?
+        || crate::auto_archive::still_to_come(state.pool(), session_id).await?)
+}
+
+/// False when the session stays open: pinned, or something in it has to end first.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn archive<S: SessionsContext>(state: &S, session_id: &str) -> sqlx::Result<bool> {
+    if archive_waits(state, session_id).await? {
+        crate::auto_archive::arm(state.pool(), session_id, true).await?;
+        return Ok(false);
+    }
     let outcome = crate::routes::sessions::archive_one(
         state,
         session_id,
@@ -199,6 +242,7 @@ fn archive_later<S: SessionsContext>(state: &S, session_id: &str) {
 ///
 /// # Errors
 /// The caller does not own the session, or a database failure.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn daemon_timer<S: SessionsContext>(
     State(state): State<S>,
     headers: HeaderMap,

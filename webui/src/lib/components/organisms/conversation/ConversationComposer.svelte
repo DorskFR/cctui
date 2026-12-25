@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { tick, untrack } from 'svelte';
+	import { flushSync, tick, untrack } from 'svelte';
 	import type { FollowupReason } from '@bindings/FollowupReason';
 	import type { FollowupResponse } from '@bindings/FollowupResponse';
 	import type { SendFollowup } from '@bindings/SendFollowup';
@@ -32,26 +32,30 @@
 	import RedactedChips from './RedactedChips.svelte';
 	import SpeechCapsHint from './SpeechCapsHint.svelte';
 	import { wrapRedacted } from '#lib/redactTag.ts';
+	import { toggleQuote } from '#lib/quoteToggle.ts';
 	import SendButton from './SendButton.svelte';
 	import VoiceControls from './VoiceControls.svelte';
 	import ComposerVoiceOverlay from './ComposerVoiceOverlay.svelte';
 	import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 	import { DictationSession } from '#lib/voice/dictationSession.svelte.ts';
+	import { liveSession } from '#lib/voice/liveSession.svelte.ts';
+	import { pushToTalk } from '#lib/voice/pushToTalk.ts';
 	import { CacheColdClock } from './cacheCold.svelte';
 	import { followupDue } from './contextMeter';
+	import { removeFileToken } from '#lib/attachments.ts';
 	import { PromptAttachments } from '#lib/promptAttachments.svelte.ts';
 	import { filePickGuard } from '#lib/filePickGuard.ts';
 	import { scheduleBody } from './scheduleBody';
 	import { coldSendItems, scheduleMenuItems } from './scheduleMenu';
 	import { parseCustom, toLocalInput } from './scheduleTimes';
-	import { drafts, composerKey, history as msgHistory } from '#lib/drafts.ts';
+	import { drafts, composerKey, DRAFT_ADDED, history as msgHistory } from '#lib/drafts.ts';
 	import { serverDrafts } from '#lib/serverDrafts.ts';
 	import { HistoryNav } from '#lib/historyNav.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import type { ScrollController } from './scroll.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { settings } from '#lib/settings.svelte.ts';
-	import { followupStart, launchFollowup, routeEnter, showColdOffer } from '#lib/followup.ts';
+	import { followupStart, launchFollowup, coldRuleFor, routeEnter, showColdOffer } from '#lib/followup.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { composerClearance } from '#lib/composerClearance.ts';
 	import MachineOfflineNotice from './MachineOfflineNotice.svelte';
@@ -70,10 +74,8 @@
 		onResume,
 		onFollowup,
 		onfollowupstarted,
-		compact = false,
 		voiceEnabled = false,
 		live,
-		liveLanded = false,
 		onvoicelive,
 		carriesDraft = () => false
 	}: {
@@ -93,15 +95,11 @@
 		onFollowup?: (instruction?: string, files?: File[]) => void;
 		/** The server took a follow-up of this session. */
 		onfollowupstarted?: (res: FollowupResponse, instruction: string, reason: FollowupReason) => void;
-		/** Tile chrome: one line of input until it takes focus. */
-		compact?: boolean;
 		/** The instance transcribes speech: show dictation. */
 		voiceEnabled?: boolean;
 		live?: LiveVoice;
-		/** The live transcript already shows as a message in the conversation. */
-		liveLanded?: boolean;
 		/** Voice mode is available: toggles it. */
-		onvoicelive?: () => void;
+		onvoicelive?: (keep?: boolean) => void;
 		/** Moving from one session to the other keeps the typed draft, unless
 		 *  the other already has one. */
 		carriesDraft?: (from: string, to: string) => boolean;
@@ -109,18 +107,19 @@
 
 	let focused = $state(false);
 	const voiceLive = $derived(live?.active === true);
-	// Folded: a tile's composer before it takes focus — the input line alone.
-	const folded = $derived.by(() => compact && !focused && !voiceLive && !dictation.active);
+	const callMuted = $derived(live?.muted || live?.asleep);
 	$effect(() => {
 		if (archived && voiceLive) onvoicelive?.();
 	});
 
+	// Changes only with the session: the list hands over a new object on every refresh.
+	const sid = $derived(session.id);
 	// svelte-ignore state_referenced_locally
 	let draftId = session.id;
 	let input = $state(drafts.get(composerKey(draftId)));
 	let revealed = $state<ReadonlySet<string>>(new Set());
 	$effect(() => {
-		const id = session.id;
+		const id = sid;
 		if (id !== draftId) {
 			const from = draftId;
 			draftId = id;
@@ -128,7 +127,16 @@
 			if (!own && untrack(() => carriesDraft(from, id))) drafts.clear(composerKey(from));
 			else input = own;
 		}
-		drafts.set(composerKey(id), input);
+		// Writing what is there already would undo what the server has added since.
+		if (input !== drafts.get(composerKey(id))) drafts.set(composerKey(id), input);
+	});
+	$effect(() => {
+		const key = composerKey(sid);
+		const added = (e: Event) => {
+			if ((e as CustomEvent).detail === key) input = drafts.get(key);
+		};
+		window.addEventListener(DRAFT_ADDED, added);
+		return () => window.removeEventListener(DRAFT_ADDED, added);
 	});
 	let dictatedDraft = $state(false);
 	$effect(() => {
@@ -138,11 +146,12 @@
 	// A draft written on another device lands after first paint (which seeds from
 	// the local mirror), so adopt it only while the box still holds what we seeded.
 	$effect(() => {
-		const key = composerKey(session.id);
+		const key = composerKey(sid);
 		const seeded = untrack(() => input);
 		void serverDrafts.ready.then(() => {
 			const roamed = drafts.get(key);
 			if (roamed && untrack(() => input) === seeded) input = roamed;
+			void serverDrafts.refresh(key);
 		});
 	});
 
@@ -151,12 +160,37 @@
 		() => supportsAttachments && !archived
 	);
 	const att = new PromptAttachments({
-		draftKey: () => composerKey(session.id),
+		draftKey: () => composerKey(sid),
 		enabled: () => supportsAttachments && !archived,
 		input: () => input,
 		setInput: (text) => (input = text),
 		stagedNames: () => (stagedQuery.data ?? []).map((a) => a.name),
 		el: () => scroll.textarea
+	});
+	const spoken = $derived(supportsAttachments && !archived && liveSession.reaches(sid));
+	const field = {
+		upload: (files: File[]) => stageFiles(files),
+		failed: (e: unknown) => toasts.error(m.voice_attach_failed({ message: errMessage(e) }))
+	};
+	$effect(() => {
+		if (!spoken || att.restoring) return;
+		void liveSession.calls;
+		// Sent as typed, they are not to go with what is said meanwhile.
+		const files = att.error || att.uploading ? [] : [...att.files];
+		const pending = att.images.pending.length > 0;
+		untrack(() => liveSession.files.show(sid, files, pending, field));
+	});
+	$effect(() => {
+		const id = sid;
+		const end = liveSession.files.onGone((gone, files) => {
+			if (gone !== id) return false;
+			att.drop(files);
+			return true;
+		});
+		return () => {
+			end();
+			liveSession.files.left(id);
+		};
 	});
 	let filePicker = $state<HTMLInputElement>();
 	const pickGuard = filePickGuard(() => toasts.error(m.attach_pick_lost()));
@@ -173,6 +207,7 @@
 		lastActivityAt: () => session.last_activity_at ?? null,
 		lastAgentAt: () => lastAgentAt
 	});
+	const coldRule = $derived(coldRuleFor(settings.followupWhenCold, cache.ttlMs));
 	const burstTokens = $derived(session.estimated_burst_tokens ?? null);
 
 	// ── Scheduled send ───────────────────────────────────────────
@@ -190,7 +225,7 @@
 	// What Send / Enter does right now. A cold Send starts a follow-up only
 	// where this pane can open one.
 	const route = $derived(
-		onFollowup ? routeEnter(settings.followupWhenCold, cache.cold) : 'send'
+		onFollowup ? routeEnter(coldRule, cache.cold) : 'send'
 	);
 	const machines = useMachineResources(() => route === 'launch' && !archived);
 	const offline = $derived(route === 'launch' ? offlineMachine(session, machines.data) : null);
@@ -271,7 +306,7 @@
 	let coldOfferDismissed = $state<string | null>(null);
 	const coldOffer = $derived(
 		!!onFollowup &&
-			showColdOffer(settings.followupWhenCold, cache.cold, coldOfferDismissed === session.id)
+			showColdOffer(coldRule, cache.cold, coldOfferDismissed === session.id)
 	);
 	function followup() {
 		if (followupStart(att.uploading || att.images.pending.length > 0) === 'blocked') {
@@ -292,6 +327,7 @@
 		revealed = new Set();
 		resetHistoryNav();
 		drafts.clear(composerKey(id));
+		void closeField();
 	}
 
 	/** Start the follow-up with the draft as its instruction. Staged files are
@@ -370,11 +406,69 @@
 		input = draft.text;
 		dictatedDraft = draft.dictated;
 		resetHistoryNav();
-		scroll.textarea?.focus();
+		openField();
 	}
 
 	export function focus() {
-		scroll.textarea?.focus();
+		openField();
+	}
+
+	/** While a call runs, the field's box shows the call until it is opened to
+	 *  type, and for as long as something is typed in it. */
+	let writing = $state(false);
+	/** More than the markers of attached files, which go with what is said. */
+	const typed = $derived(
+		att.files.reduce((text, f) => removeFileToken(text, f.name), input).trim() !== ''
+	);
+	const callLine = $derived(voiceLive && !writing && !typed);
+	let fieldEl = $state<HTMLElement>();
+	let trailEl = $state<HTMLElement>();
+	let lineButton = $state<HTMLButtonElement>();
+	$effect(() => {
+		void sid;
+		void voiceLive;
+		writing = false;
+	});
+
+	/** Focus moves within the event: a phone opens its keyboard only then, and
+	 *  a key that opened the field is typed into it. */
+	function openField() {
+		const covered = callLine;
+		if (voiceLive) {
+			writing = true;
+			flushSync();
+		}
+		const el = scroll.textarea;
+		el?.focus();
+		if (covered) el?.setSelectionRange(el.value.length, el.value.length);
+	}
+
+	async function closeField() {
+		if (!writing) return;
+		const here = !!fieldEl?.contains(document.activeElement);
+		writing = false;
+		await tick();
+		if (here && !coarsePointer) lineButton?.focus();
+	}
+
+	function onFieldBlur(e: FocusEvent) {
+		// The line's own button goes away as the field opens.
+		if (e.target === lineButton) return;
+		// Another window took the focus; it comes back to the field.
+		if (!document.hasFocus()) return;
+		if (e.relatedTarget instanceof Node && trailEl?.contains(e.relatedTarget)) return;
+		if (!typed) writing = false;
+	}
+
+	function pasteOnLine(e: ClipboardEvent) {
+		if (supportsAttachments) att.onPaste(e);
+		const text = e.clipboardData?.getData('text/plain');
+		if (e.defaultPrevented || !text) return;
+		e.preventDefault();
+		openField();
+		input += text;
+		flushSync();
+		scroll.textarea?.setSelectionRange(input.length, input.length);
 	}
 
 	/** Drop a block at the caret (a plugin pane's context), keeping the draft. */
@@ -395,18 +489,42 @@
 	 *  into the draft. */
 	async function dictated(text: string, send: boolean) {
 		const out = send || settings.voice.autoSend;
-		if (out && route === 'send') return sendText(text, true);
+		const attached = att.files.length > 0 || att.images.pending.length > 0;
+		if (out && route === 'send' && !attached) return sendText(text, true);
+		if (out && route === 'send' && (await sendDictatedFiles(text))) return;
 		dictatedDraft = true;
 		await insertText(text);
-		if (out) submit();
+		if (out && route !== 'send') submit();
+	}
+
+	/** Sends what was dictated with what is attached; the typed draft stays.
+	 *  False, and said why, when the files cannot go now. */
+	async function sendDictatedFiles(text: string): Promise<boolean> {
+		if (att.uploading || att.images.pending.length > 0) {
+			toasts.error(m.dictated_attach_busy());
+			return false;
+		}
+		if (att.error) {
+			toasts.error(att.error);
+			return false;
+		}
+		const files = [...att.files];
+		const body = await att.stage(text, stageFiles);
+		if (body === null) return false;
+		att.drop(files);
+		sendText(body, true);
+		return true;
 	}
 
 	const dictation = new DictationSession(
 		(text, send) => void dictated(text, send),
-		() => voiceLive,
-		() => (voiceLive ? undefined : onvoicelive)
+		() => voiceLive
 	);
 	$effect(() => () => dictation.cancel());
+	const mediaButton = { session: dictation, blocked: () => voiceLive };
+	$effect(() => {
+		if (voiceEnabled && !archived && settings.voice.mediaButton) return pushToTalk.register(mediaButton);
+	});
 	let leadW = $state(0);
 	let trailW = $state(0);
 
@@ -434,6 +552,29 @@
 		if (!body || archived) return;
 		onsend(body, dictated);
 		msgHistory.push(session.id, body);
+	}
+
+	/** Nothing typed, attached, dictated, scheduled or on its way out. */
+	export function isIdle(): boolean {
+		return (
+			!archived &&
+			!input &&
+			att.files.length === 0 &&
+			att.images.pending.length === 0 &&
+			!att.uploading &&
+			!launching &&
+			!voiceLive &&
+			!dictation.active &&
+			scheduledCount === 0
+		);
+	}
+
+	/** Send `text` as if it had been typed: `submit` decides whether it goes out
+	 *  here or starts a follow-up. */
+	export function quickReply(text: string) {
+		if (!isIdle()) return;
+		input = text;
+		submit();
 	}
 
 	function sendHere() {
@@ -469,10 +610,10 @@
 		typeof window.matchMedia === 'function' &&
 		window.matchMedia('(pointer: coarse)').matches;
 
-	async function wrapSelection() {
+	async function editSelection(edit: typeof wrapRedacted) {
 		const el = scroll.textarea;
 		if (!el) return;
-		const next = wrapRedacted(input, el.selectionStart, el.selectionEnd);
+		const next = edit(input, el.selectionStart, el.selectionEnd);
 		input = next.text;
 		resetHistoryNav();
 		await tick();
@@ -480,11 +621,24 @@
 	}
 
 	// Plain Enter is the Textarea's `submitOn`; only history nav, the
-	// always-available mod+Enter chord and the redact wrap are handled here.
+	// always-available mod+Enter chord, the redact wrap and the quote toggle are
+	// handled here.
 	function onKey(e: KeyboardEvent) {
+		if (e.key === 'Escape' && writing && !typed) {
+			e.preventDefault();
+			e.stopPropagation();
+			void closeField();
+			return;
+		}
 		if (e.key.toLowerCase() === 'r' && e.shiftKey && (e.ctrlKey || e.metaKey) && !e.altKey) {
 			e.preventDefault();
-			void wrapSelection();
+			void editSelection(wrapRedacted);
+			return;
+		}
+		// Shift is let through: some layouts need it to type a slash.
+		if (e.key === '/' && (e.ctrlKey || e.metaKey) && !e.altKey) {
+			e.preventDefault();
+			void editSelection(toggleQuote);
 			return;
 		}
 		if (nav.handleKey(e)) return;
@@ -501,24 +655,31 @@
 	{@attach composerClearance}
 	{@attach pickGuard}
 	class:dropping={att.dragActive}
-	class:compact
-	onfocusin={() => (focused = true)}
+	onfocusin={() => {
+		focused = true;
+		pushToTalk.focus(mediaButton);
+	}}
 	onfocusout={() => (focused = false)}
 >
 	{#if archived}
-		<ArchivedActions {onNewFromScript} {onFork} {onResume} />
+		<ArchivedActions
+			{onNewFromScript}
+			{onFork}
+			{onResume}
+			onFollowup={onFollowup ? () => onFollowup() : undefined}
+		/>
 	{:else}
 		<!-- Failed sends surface inline on the message bubble itself (red +
 		     Retry), so there's no separate composer banner. -->
 		{#if schedulingOn}
-			<div class="scheduled" class:hidden={folded} bind:this={scheduledEl}><ScheduledMessages sessionId={session.id} {archived} /></div>
+			<div class="scheduled" bind:this={scheduledEl}><ScheduledMessages sessionId={session.id} {archived} /></div>
 		{/if}
 		{#if supportsAttachments && (att.files.length || att.images.pending.length)}
 			<div class="attachments">
 				<AttachmentList {att} />
 			</div>
 		{/if}
-		{#if coldOffer && !folded}
+		{#if coldOffer}
 			<div class="cold-offer" data-testid="cold-offer">
 				<Text tone="muted" size="sm">
 					{#if route === 'launch'}
@@ -540,16 +701,11 @@
 				/>
 			</div>
 		{/if}
-		{#if offline && !folded}
+		{#if offline}
 			<MachineOfflineNotice machine={offline} />
 		{/if}
-		{#if !folded}
-			<RedactedChips text={input} bind:revealed />
-			<SpeechCapsHint />
-		{/if}
-		{#if live && voiceLive && live.transcript && !liveLanded}
-			<div class="live-transcript"><Text size="sm" tone="muted" truncate>{live.transcript}</Text></div>
-		{/if}
+		<RedactedChips text={input} bind:revealed />
+		<SpeechCapsHint />
 		{#snippet leadingTools()}
 			<span class="tools" bind:offsetWidth={leadW}>
 				{#if supportsAttachments}
@@ -557,7 +713,6 @@
 						box="md"
 						size={20}
 						variant="ghost"
-						disabled={voiceLive}
 						label={m.composer_attach_files()}
 						title={m.composer_attach_files()}
 						data-journey="attach"
@@ -580,45 +735,62 @@
 					/>
 				{/if}
 				{#if voiceEnabled}
-					<VoiceControls {dictation} live={!!onvoicelive} onleavelive={voiceLive ? onvoicelive : undefined} />
+					<VoiceControls {dictation} {session} live={voiceLive ? live : undefined} onlive={onvoicelive} />
 				{/if}
 			</span>
 		{/snippet}
 		<!-- The `#` session-mention panel opens as a dropup above the field
 		     (the composer is pinned to the bottom of the drawer). -->
-		<div class="field">
-			<InputGroup leading={(supportsAttachments || voiceEnabled) && !folded ? leadingTools : undefined}>
-				<PromptField
-					att={supportsAttachments ? att : undefined}
-					bind:value={input}
-					bind:el={scroll.textarea}
-					excludeId={session.id}
-					{revealed}
-					placement="up"
-					rows={1}
-					autoresize
-					resize="top"
-					maxHeight="40vh"
-					submitOn={coarsePointer ? 'mod-enter' : 'enter'}
-					onsubmit={submit}
-					data-journey="message"
-					aria-label={m.a11y_composer_message()}
-					placeholder={coarsePointer
-						? m.composer_placeholder_message()
-						: m.composer_placeholder_message_enter()}
-					onkeydown={onKey}
-					oninput={() => resetHistoryNav()}
-				/>
+		<div
+			class="field"
+			bind:this={fieldEl}
+			onfocusin={(e) => {
+				if (voiceLive && e.target === scroll.textarea) writing = true;
+			}}
+			onfocusout={onFieldBlur}
+		>
+			<InputGroup leading={supportsAttachments || voiceEnabled ? leadingTools : undefined}>
+				<div class:covered={callLine}>
+					<PromptField
+						att={supportsAttachments ? att : undefined}
+						bind:value={input}
+						bind:el={scroll.textarea}
+						excludeId={session.id}
+						{revealed}
+						placement="up"
+						rows={1}
+						autoresize
+						resize="top"
+						maxHeight="40vh"
+						submitOn={coarsePointer ? 'mod-enter' : 'enter'}
+						onsubmit={submit}
+						data-journey="message"
+						aria-label={m.a11y_composer_message()}
+						placeholder={coarsePointer
+							? m.composer_placeholder_message()
+							: m.composer_placeholder_message_enter()}
+						onkeydown={onKey}
+						oninput={() => resetHistoryNav()}
+					/>
+				</div>
 				{#snippet trailing()}
-					<span class="trail" bind:offsetWidth={trailW}>
-						{#if live && voiceLive}
+					<!-- svelte-ignore a11y_no_static_element_interactions -->
+					<span
+						class="trail"
+						bind:this={trailEl}
+						bind:offsetWidth={trailW}
+						onmousedown={(e) => {
+							if (writing) e.preventDefault();
+						}}
+					>
+						{#if live && callLine}
 							<Button
 								size="sm"
-								pressed={live.muted}
-								title={live.muted ? m.voice_live_unmute() : m.voice_live_mute()}
+								aria-label={callMuted ? m.voice_live_unmute() : m.voice_live_mute()}
+								title={callMuted ? m.voice_live_unmute() : m.voice_live_mute()}
 								onclick={() => live.toggleMute()}
 							>
-								{live.muted ? m.composer_voice_unmute() : m.composer_voice_mute()}
+								{callMuted ? m.composer_voice_unmute() : m.composer_voice_mute()}
 							</Button>
 						{:else if dictation.active}
 							<Button
@@ -646,14 +818,23 @@
 								{launching}
 								menu={schedulingOn || coldItems !== null || autoFollowupTokens !== null}
 								armed={focused || !!input.trim() || att.files.length > 0}
+								archiveWhenDone={route === 'send' ? session.id : null}
 								onclick={submit}
 							/>
 						{/if}
 					</span>
 				{/snippet}
 			</InputGroup>
-			{#if dictation.active || voiceLive}
-				<ComposerVoiceOverlay {dictation} {live} onstop={onvoicelive} lead={leadW} trail={trailW} />
+			{#if dictation.active || callLine}
+				<ComposerVoiceOverlay
+					{dictation}
+					live={callLine ? live : undefined}
+					lead={leadW}
+					trail={trailW}
+					bind:lineButton
+					onopen={openField}
+					onpaste={pasteOnLine}
+				/>
 			{/if}
 		</div>
 	{/if}
@@ -682,14 +863,6 @@
 			padding: var(--sp-2) var(--sp-2) calc(var(--sp-2) + var(--safe-bottom));
 		}
 	}
-	/* A tile's composer is one line of chrome until the user means to type. */
-	.composer.compact {
-		gap: var(--sp-1);
-		padding: var(--sp-1) var(--sp-2) calc(var(--sp-1) + var(--safe-bottom));
-	}
-	.hidden {
-		display: none;
-	}
 	.scheduled:empty {
 		display: none;
 	}
@@ -715,12 +888,12 @@
 	.field {
 		position: relative;
 	}
+	/* Under the line of the call: out of the tab order, its height kept. */
+	.covered {
+		visibility: hidden;
+	}
 	.trail {
 		display: flex;
 		align-items: stretch;
-	}
-	.live-transcript {
-		min-width: 0;
-		padding-inline: var(--sp-1);
 	}
 </style>

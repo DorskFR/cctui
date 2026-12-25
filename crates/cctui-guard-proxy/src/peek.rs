@@ -2,121 +2,102 @@
 //! the intended hostname: the SNI from a TLS `ClientHello`, or the `Host` header
 //! from a plaintext HTTP request.
 
+/// Takes fields off the front of a message; `None` once one runs past its end.
+struct Fields<'a>(&'a [u8]);
+
+impl<'a> Fields<'a> {
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let (field, rest) = self.0.split_at_checked(len)?;
+        self.0 = rest;
+        Some(field)
+    }
+
+    /// A big-endian number of `bytes` bytes.
+    fn number(&mut self, bytes: usize) -> Option<usize> {
+        Some(self.take(bytes)?.iter().fold(0, |n, &b| (n << 8) | usize::from(b)))
+    }
+}
+
 /// Parses a TLS `ClientHello` record and returns the SNI server name, or `None`
 /// if the data isn't a `ClientHello` or carries no SNI extension.
 #[must_use]
 pub fn extract_sni(data: &[u8]) -> Option<String> {
-    // TLS record: type(1) version(2) length(2) fragment
-    if data.len() < 5 {
-        return None;
-    }
-    // 0x16 = Handshake
-    if data[0] != 0x16 {
-        return None;
-    }
-    let length = u16::from_be_bytes([data[3], data[4]]) as usize;
-    if data.len() < 5 + length {
-        return None;
-    }
+    read_sni(data).flatten()
+}
 
-    // Handshake: type(1) length(3) body
-    if data.len() < 9 {
+/// The SNI name of a `ClientHello`, `Some(None)` when it carries none, and
+/// `None` when it can't be read: a server may still find a name in it.
+#[must_use]
+#[allow(clippy::option_option)]
+pub fn read_sni(data: &[u8]) -> Option<Option<String>> {
+    let mut hello = Fields(data);
+    // TLS record: type(1) version(2) length(2) fragment; 0x16 = Handshake
+    if hello.number(1)? != 0x16 {
         return None;
     }
-    // 0x01 = ClientHello
-    if data[5] != 0x01 {
+    hello.take(2)?;
+    let len = hello.number(2)?;
+    let mut hello = Fields(hello.take(len)?);
+    // Handshake: type(1) length(3) body; 0x01 = ClientHello
+    if hello.number(1)? != 0x01 {
         return None;
     }
-    let handshake_len = u32::from_be_bytes([0, data[6], data[7], data[8]]) as usize;
-    if data.len() < 9 + handshake_len {
-        return None;
-    }
+    let len = hello.number(3)?;
+    let mut hello = Fields(hello.take(len)?);
 
     // ClientHello: version(2) random(32) sessionID_len(1) sessionID
     //   cipher_suites_len(2) cipher_suites compression_len(1) compression
     //   extensions_len(2) extensions
-    let mut pos = 9usize;
-    pos += 2 + 32; // skip version + random
-    if pos >= data.len() {
+    hello.take(2 + 32)?;
+    for len_bytes in [1, 2, 1] {
+        let len = hello.number(len_bytes)?;
+        hello.take(len)?;
+    }
+    if hello.0.is_empty() {
+        return Some(None);
+    }
+    let len = hello.number(2)?;
+    let mut extensions = Fields(hello.take(len)?);
+    if !hello.0.is_empty() {
         return None;
     }
 
-    let session_id_len = data[pos] as usize;
-    pos += 1 + session_id_len;
-    if pos + 2 > data.len() {
-        return None;
-    }
-
-    let cipher_suites_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
-    pos += 2 + cipher_suites_len;
-    if pos + 2 > data.len() {
-        return None;
-    }
-
-    let compression_len = data[pos] as usize;
-    pos += 1 + compression_len;
-    if pos + 2 > data.len() {
-        return None;
-    }
-
-    let extensions_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
-    pos += 2;
-    let extensions_end = pos + extensions_len;
-    if extensions_end > data.len() {
-        return None;
-    }
-
-    // Extensions: type(2) length(2) data
-    while pos < extensions_end {
-        if pos + 4 > extensions_end {
-            break;
-        }
-        let ext_type = u16::from_be_bytes([data[pos], data[pos + 1]]);
-        let ext_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
-        pos += 4;
-        if pos + ext_len > extensions_end {
-            break;
-        }
-        let ext_data = &data[pos..pos + ext_len];
-        pos += ext_len;
-
-        // 0x0000 = server_name extension
+    // Extensions: type(2) length(2) data; 0x0000 = server_name
+    let mut server_name = None;
+    while !extensions.0.is_empty() {
+        let ext_type = extensions.number(2)?;
+        let len = extensions.number(2)?;
+        let ext_data = extensions.take(len)?;
         if ext_type == 0x0000 {
-            return parse_sni_extension(ext_data);
+            if server_name.is_some() {
+                return None;
+            }
+            server_name = Some(parse_sni_extension(ext_data)?);
         }
     }
-
-    None
+    Some(server_name)
 }
 
 /// SNI extension: `list_length(2) [name_type(1) name_length(2) name]…`
 fn parse_sni_extension(data: &[u8]) -> Option<String> {
-    if data.len() < 2 {
+    let mut names = Fields(data);
+    if names.number(2)? != names.0.len() {
         return None;
     }
-    let list_len = u16::from_be_bytes([data[0], data[1]]) as usize;
-    let mut pos = 2usize;
-
-    while pos < data.len() && pos - 2 < list_len {
-        if pos + 3 > data.len() {
-            break;
-        }
-        let name_type = data[pos];
-        let name_len = u16::from_be_bytes([data[pos + 1], data[pos + 2]]) as usize;
-        pos += 3;
-        if pos + name_len > data.len() {
-            break;
-        }
-        let name = &data[pos..pos + name_len];
-        pos += name_len;
-
+    let mut host = None;
+    while !names.0.is_empty() {
+        let name_type = names.number(1)?;
+        let len = names.number(2)?;
+        let name = names.take(len)?;
         // 0 = host_name
         if name_type == 0 {
-            return String::from_utf8(name.to_vec()).ok();
+            if host.is_some() {
+                return None;
+            }
+            host = Some(String::from_utf8(name.to_vec()).ok()?);
         }
     }
-
-    None
+    host
 }
 
 /// Parses the `Host` header from the start of a plaintext HTTP request. Returns
@@ -135,16 +116,18 @@ pub fn extract_http_host(data: &[u8]) -> Option<String> {
     }
 
     let text = String::from_utf8_lossy(data);
-    for line in text.replace("\r\n", "\n").split('\n') {
+    for line in text.split_inclusive('\n') {
+        // A line still without its end may go on in the next packet.
+        let line = line.strip_suffix('\n')?;
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
             break; // end of headers
         }
-        if line.len() >= HP.len() && line[..HP.len()].eq_ignore_ascii_case(HP) {
+        if line.get(..HP.len()).is_some_and(|name| name.eq_ignore_ascii_case(HP)) {
             let mut host = line[HP.len()..].trim().to_string();
-            // Strip a port the client put in the Host header (unless bracketed IPv6).
-            if !host.contains(']')
-                && let Some(idx) = host.rfind(':')
-            {
+            // Strip a port the client put in the Host header; a colon inside
+            // the brackets of an IPv6 address starts none.
+            if let Some(idx) = host.rfind(':').filter(|&i| !host[i..].contains(']')) {
                 host.truncate(idx);
             }
             return Some(host);
@@ -160,16 +143,20 @@ fn looks_like_http_request_line(line: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn extract_http_host_cases() {
-        let cases: [(&str, Option<&str>); 6] = [
+        let cases: [(&str, Option<&str>); 7] = [
             ("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", Some("example.com")),
             ("POST /x HTTP/1.1\r\nHost: example.com:8080\r\n\r\n", Some("example.com")),
             ("GET / HTTP/1.1\r\nhOsT:  foo.bar \r\n\r\n", Some("foo.bar")),
             ("GET / HTTP/1.1\r\nAccept: */*\r\n\r\n", None),
+            // "é" spans the byte where the header name would end.
+            ("GET / HTTP/1.1\r\nabcdé: x\r\nHost: foo.bar\r\n\r\n", Some("foo.bar")),
             ("\x16\x03\x01\x00\x50binarygarbage", None),
             ("", None),
         ];

@@ -8,7 +8,7 @@
 //! Phase 3 — `list` already gives us state/tempo/detail at the
 //! 2s poll cadence.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -36,12 +36,14 @@ use crate::adapter_runtime::{CommandOutcome, Handled, Interrupter, SessionDriver
 
 mod boot_grace;
 mod delivered;
+mod deny_memory;
 mod diagnose;
 mod hookless_turn;
 #[cfg(test)]
 mod lane_tests;
 mod lanes;
 mod liveness;
+mod peer_queue;
 mod removal;
 mod reply;
 mod reseed;
@@ -60,6 +62,7 @@ mod tests;
 mod trust_tests;
 mod voice;
 
+use peer_queue::PeerTurn;
 use settings::{BG_ISOLATION_ENV, agent_relay_config, build_session_context, with_bg_isolation};
 #[cfg(test)]
 pub(super) use settings::{ConfigRootOverride, HookSettingsError};
@@ -87,6 +90,9 @@ pub struct DriverConfig {
     /// Optional override for the backfill cursor path. `None` uses the
     /// default `$XDG_CONFIG_HOME/cctui/backfill.json`.
     pub backfill_cursor_path: Option<PathBuf>,
+    /// Where turns from other sessions wait for their target. `None` keeps
+    /// them in memory only.
+    pub peer_queue_path: Option<PathBuf>,
     /// Skip the startup backfill pass. Default: false (backfill runs).
     pub skip_backfill: bool,
     /// Binary used for the `claude rm <short>` removal invoked by
@@ -113,12 +119,21 @@ impl Default for DriverConfig {
             discovery: Discovery::for_current_user(),
             offsets_path: None,
             backfill_cursor_path: None,
+            peer_queue_path: default_peer_queue_path(),
             skip_backfill: false,
             claude_bin: "claude".to_string(),
             hook_socket_path: super::resolve_legacy_socket_path(&serde_json::Value::Null),
             supervise_daemon: true,
         }
     }
+}
+
+/// Unit tests never touch the developer's real state file.
+fn default_peer_queue_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    dirs::config_dir().map(|d| d.join("cctui").join("peer-queue.json"))
 }
 
 /// Machine-local override for `supervise_daemon`. The `adapters_enabled.config`
@@ -332,10 +347,29 @@ const CONCURRENT_REMOVALS: usize = 1;
 /// different turn, most likely typed into the native TUI.
 const TURN_ID_WINDOW: Duration = Duration::from_mins(1);
 
+/// How long a reply's own text is waited for: Claude writes a message down when
+/// it takes it, which for one queued behind a long turn is late.
+const TURN_TEXT_WINDOW: Duration = Duration::from_hours(1);
+
+/// Replies per session whose text is waited for.
+const MAX_PENDING_TURNS: usize = 16;
+
 #[derive(Clone, Copy)]
 struct PendingTurn {
     id: uuid::Uuid,
     at: Instant,
+    text: Option<delivered::Fingerprint>,
+    /// When its text was first read back.
+    read: Option<Instant>,
+}
+
+impl PendingTurn {
+    /// The same words typed into the native TUI later on are another turn.
+    fn awaits(&self, text: delivered::Fingerprint) -> bool {
+        self.text.is_some_and(|own| own.same(text))
+            && self.at.elapsed() <= TURN_TEXT_WINDOW
+            && self.read.is_none_or(|read| read.elapsed() <= TURN_ID_WINDOW)
+    }
 }
 
 /// A prepared spawn/fork `dispatch` request whose control-socket round-trip
@@ -451,6 +485,9 @@ pub struct Driver {
     /// subagent's still-present transcript from being rediscovered and
     /// re-announced on the next poll.
     ended_subagents: HashSet<String>,
+    /// The last of them, told again on every new connection: the old one may
+    /// have been dead when they ended.
+    last_ended_subagents: VecDeque<String>,
     /// Self-heals the on-demand `claude daemon`: when the control socket is
     /// missing (idle shutdown, sleep, teardown) this boots it via `claude
     /// agents --json` so polling/dispatch stop failing with "no claude daemon
@@ -478,6 +515,8 @@ pub struct Driver {
     /// control socket exposes no id for an interactive prompt (the `needs`
     /// string is all we get), so we mint our own purely as a correlation token
     /// the server/clients echo back; the answer is keyed on the worker `short`.
+    /// It starts at the clock: an open page may still show a card of the daemon
+    /// before this one, whose id must not come again for another prompt.
     perm_seq: u64,
     /// Sessions with an `AskUserQuestion` form currently up in the PTY,
     /// maintained by the ask-hook listener. A `reply` injected while
@@ -517,17 +556,18 @@ pub struct Driver {
     /// session list still shows the model/effort we launched the worker with.
     /// `Mutex` because `spawn` takes `&self` while the poll loop holds `&mut self`.
     spawn_model_effort: std::sync::Mutex<HashMap<String, SpawnModelEffort>>,
-    /// The turn id of the reply most recently injected into each session, with
-    /// the instant it was injected. Claude re-encodes one injected turn as
-    /// several transcript lines, so every user event inside
-    /// [`TURN_ID_WINDOW`] takes the same id; past the window a turn typed
-    /// straight into the native TUI would otherwise inherit it.
+    /// The replies injected into each session, the latest last. A user event
+    /// takes the id of the reply whose text it has. Claude re-encodes one
+    /// injected turn as several transcript lines, so any other user event
+    /// inside [`TURN_ID_WINDOW`] takes the latest id; past the window a turn
+    /// typed straight into the native TUI would otherwise inherit it.
     /// `Mutex` because the reply path takes `&self` while the poll loop holds
     /// `&mut self`.
-    pending_turns: std::sync::Mutex<HashMap<String, PendingTurn>>,
+    pending_turns: std::sync::Mutex<HashMap<String, Vec<PendingTurn>>>,
     /// Peer turns that arrived while an ask form was up, delivered by the poll
-    /// once the form is gone so they never decline it.
-    deferred_peer: HashMap<String, std::collections::VecDeque<String>>,
+    /// once the form is gone so they never decline it, and turns whose worker
+    /// did not start.
+    deferred_peer: peer_queue::PeerQueue,
     /// Fingerprints of text this daemon delivered per session, so a transcript
     /// user line it wrote is never mistaken for harness-injected text.
     delivered: Arc<delivered::Delivered>,
@@ -546,6 +586,9 @@ pub struct Driver {
     /// so roster discovery never re-announces it, and the session works for
     /// hours with no row (404, every usage frame an FK error).
     announced_meta: std::sync::Mutex<HashMap<String, (String, SessionMeta)>>,
+    /// Until when no transcript is read, unless the server's resume marks come
+    /// first (see [`MARKS_GRACE`]).
+    marks_awaited: Option<Instant>,
     /// Connect edges from the supervisor (see [`Self::with_connected`]).
     connected: Option<tokio::sync::broadcast::Receiver<()>>,
     /// Authenticated server client + machine key for the launch-time gateway-env
@@ -557,6 +600,9 @@ pub struct Driver {
     /// the pushed env hint.
     server: Option<crate::client::ServerClient>,
     machine_key: Option<String>,
+    /// Session folders can block `open()`, so their git metadata is never
+    /// read on the poll.
+    git_meta: crate::git::GitMetaCache,
     /// Turn-complete watcher for the one session `maybe_dispatch_on_start`
     /// launched: writes `<jobs_root>/<short>/dispatch_done` once
     /// that session has been busy and then settles idle, so the worker
@@ -603,7 +649,18 @@ struct PendingPerm {
     /// The raw `needs` string this request was emitted for. A change means a
     /// new prompt (the previous one resolved), so we re-emit.
     needs: String,
+    /// When its keys were sent.
+    answered: Option<std::time::Instant>,
+    /// Raised because an answered `needs` stayed listed: another prompt with
+    /// the same text, or a roster that lags behind.
+    repeated: bool,
+    /// Repeats in a row whose answer found no prompt on the screen.
+    misses: u32,
 }
+
+/// How long the roster may still list a prompt that was answered.
+const ANSWER_SETTLES: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 200 } else { 6000 });
 
 /// How many consecutive idle polls end a subagent whose transcript closes on a
 /// finished turn (~30s at the 2s default poll). Lifecycle end never arrives
@@ -616,10 +673,23 @@ struct PendingPerm {
 /// assistant turn counts as done after this short window.
 const SUBAGENT_IDLE_TICKS_TO_END: u32 = 15;
 
-/// Backstop for a subagent whose transcript stops mid-turn (a pending tool
-/// call, a reply still streaming): ~45 min at the 2s default poll, longer than
-/// any single foreground tool call, so a crashed subagent still ends.
+/// Backstop for a subagent whose transcript stops mid-turn while the model is
+/// to answer: ~45 min at the 2s default poll, so a crashed subagent still ends.
 const SUBAGENT_STALL_TICKS_TO_END: u32 = 1350;
+
+/// The same for one that waits for a tool, which can run for hours: ~6 h. Once
+/// it counts as over, its parent can be archived and the call is stopped.
+const SUBAGENT_CALL_TICKS_TO_END: u32 = 10_800;
+
+const ENDED_SUBAGENTS_TOLD_AGAIN: usize = 100;
+
+/// How long a started driver leaves the transcripts alone while the server's
+/// resume marks are missing.
+///
+/// They follow the frame that starts the driver, and without them every
+/// transcript is read from its first byte. A server that holds no mark for this
+/// machine sends none.
+const MARKS_GRACE: Duration = Duration::from_secs(5);
 
 /// Transcript bytes one live poll reads per session (see
 /// [`transcript::tail_bounded`]). Far above a poll's normal growth, so live
@@ -657,6 +727,8 @@ struct SubagentState {
     path: PathBuf,
     /// Consecutive polls during which the transcript did not grow.
     idle_ticks: u32,
+    /// A new connection has not heard of it yet.
+    reannounce: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -700,12 +772,14 @@ pub(super) struct LaunchEnv {
     /// The server's record of the session's launch policy; `None` when the
     /// pull did not happen or the server predates it.
     pub hook_policy: Option<cctui_proto::hook_policy::SessionHookPolicy>,
+    /// The permission mode the server has stored, `None` likewise.
+    pub permission_mode: Option<cctui_proto::adapter::PermissionMode>,
 }
 
 /// Resolve a launch env into a full [`LaunchEnv`] from the server pull, shared
 /// by the control/headless/oneshot drivers. Fail-closed refusal (account-bound
-/// but missing/partial gateway env) surfaces as `Err`; a pull failure or absent
-/// server degrades to `hint`.
+/// but missing/partial gateway env) surfaces as `Err`; an absent server degrades
+/// to `hint`, and a failed pull to `hint` under the user's last known deny rules.
 pub(super) async fn resolve_launch_env_for(
     server: Option<&crate::client::ServerClient>,
     machine_key: Option<&String>,
@@ -727,8 +801,11 @@ pub(super) async fn resolve_launch_env_for(
         otel.kind = "client",
         session_id = %local_id,
     );
-    match server.gateway_env(mk, local_id).instrument(span).await {
+    match pull(server, mk, local_id).instrument(span).await {
         Ok(resp) => {
+            if let Some(rules) = &resp.deny_rules {
+                deny_memory::keep(rules);
+            }
             let mut env = with_resume_guard(crate::adapters::gateway_env::launch_env_decision(
                 "claude",
                 local_id,
@@ -756,17 +833,65 @@ pub(super) async fn resolve_launch_env_for(
                 context: resp.context,
                 pulled: true,
                 hook_policy: resp.hook_policy,
+                permission_mode: resp.permission_mode,
             })
         }
         Err(e) => {
-            tracing::warn!(%local_id, "gateway-env pull failed; falling back to pushed env: {e}");
+            crate::adapters::gateway_env::refuse_on_timeout("claude", local_id, &e)?;
+            let rules = deny_memory::kept().map_err(|unread| {
+                tracing::error!(%local_id, "gateway-env pull failed, and the kept deny rules: {unread:#}");
+                DenyRulesUnread(format!("{e:#}"))
+            })?;
+            tracing::warn!(
+                %local_id, deny_rules = rules.len(),
+                "gateway-env pull failed; falling back to pushed env: {e:#}"
+            );
+            let settings = (!rules.is_empty()).then(|| json!({ "permissions": { "deny": rules } }));
             let mut env = with_resume_guard(hint.clone());
             crate::childenv::with_web_origin(&mut env, server.base_url());
             crate::childenv::with_session_id(&mut env, local_id);
             with_bg_isolation(&mut env, std::env::var(BG_ISOLATION_ENV).ok(), None);
-            Ok(LaunchEnv { env, ..Default::default() })
+            Ok(LaunchEnv { env, settings, ..Default::default() })
         }
     }
+}
+
+/// The user has deny rules, and neither the server nor the kept copy says which.
+#[derive(Debug)]
+pub(super) struct DenyRulesUnread(String);
+
+impl std::fmt::Display for DenyRulesUnread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "your deny rules could not be read, neither from the server nor from this machine's \
+             copy, so the session was not started without them. Try again. ({})",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for DenyRulesUnread {}
+
+const PULL_PAUSES: [Duration; 2] = [Duration::from_millis(300), Duration::from_secs(1)];
+
+/// The launch pull, tried again over a short outage. One that ran out of time
+/// has waited long enough.
+async fn pull(
+    server: &crate::client::ServerClient,
+    machine_key: &str,
+    local_id: &str,
+) -> anyhow::Result<cctui_proto::api::GatewayEnvResponse> {
+    for pause in PULL_PAUSES {
+        match server.gateway_env(machine_key, local_id).await {
+            Err(e) if !crate::adapters::gateway_env::is_timeout(&e) => {
+                tracing::warn!(%local_id, "gateway-env pull failed, trying again: {e:#}");
+                tokio::time::sleep(pause).await;
+            }
+            done => return done,
+        }
+    }
+    server.gateway_env(machine_key, local_id).await
 }
 
 /// Bound what Claude Code's own supervisor may do when it respawns one of our
@@ -790,8 +915,6 @@ fn with_resume_guard(
 /// still pick its turn up, short enough that a supervisor revive hours later
 /// never re-sends a whole context.
 const RESUME_INTERRUPTED_TURN_MAX_AGE_MS: &str = "60000";
-
-const MAX_DEFERRED_PEER: usize = 32;
 
 /// A peer turn never touches an open ask form: it waits until the form resolves.
 fn defers_for_ask(ask_up: bool, text: &str) -> bool {
@@ -831,6 +954,7 @@ impl Driver {
             .offsets_path
             .clone()
             .map_or_else(|| OffsetStore::open(None), |p| OffsetStore::open(Some(p)));
+        let deferred_peer = peer_queue::PeerQueue::open(cfg.peer_queue_path.clone());
         let kickstarter = Kickstarter::new(cfg.claude_bin.clone(), cfg.supervise_daemon);
         let version_gate = super::version_gate::VersionGate::new(cfg.claude_bin.clone());
         let attach = super::attach::AttachManager::new(cfg.discovery.clone(), shutdown.clone());
@@ -860,12 +984,13 @@ impl Driver {
             short_by_session: super::roster::SessionRoster::default(),
             subagents: HashMap::new(),
             ended_subagents: HashSet::new(),
+            last_ended_subagents: VecDeque::new(),
             kickstarter,
             version_gate,
             attach,
             pending_perms: HashMap::new(),
             trust_baseline: HashMap::new(),
-            perm_seq: 0,
+            perm_seq: crate::adapters::now_ms(),
             pending_asks: super::PendingAsks::default(),
             pending_perm_hooks: super::PendingPermHooks::default(),
             last_reconcile: Instant::now(),
@@ -874,14 +999,16 @@ impl Driver {
             acked_marks: HashMap::new(),
             spawn_model_effort: std::sync::Mutex::new(HashMap::new()),
             pending_turns: std::sync::Mutex::new(HashMap::new()),
-            deferred_peer: HashMap::new(),
+            deferred_peer,
             delivered: Arc::default(),
             voice: Arc::default(),
             fork_parent_by_short: ForkParents::default(),
             announced_meta: std::sync::Mutex::new(HashMap::new()),
+            marks_awaited: None,
             connected: None,
             server: None,
             machine_key: None,
+            git_meta: crate::git::GitMetaCache::default(),
             dispatch_done: std::sync::Mutex::new(None),
             stuck_turn: std::sync::Mutex::new(None),
             hook_log: super::HookLog::default(),
@@ -976,9 +1103,6 @@ impl Driver {
     #[allow(clippy::cognitive_complexity)]
     pub async fn run(mut self) -> anyhow::Result<()> {
         self.refresh_managed_unit().await;
-        if !self.cfg.skip_backfill {
-            self.run_backfill().await;
-        }
         // Dispatched-worker bring-up: if this daemon was launched as a
         // dispatched kube/docker worker, self-start its session before entering
         // the poll loop. Best-effort — never aborts `run`.
@@ -989,7 +1113,20 @@ impl Driver {
         watched_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let events = self.events.clone();
         let mut connected = self.connected.take();
+        self.marks_awaited = connected.is_some().then(|| Instant::now() + MARKS_GRACE);
+        let mut backfill = !self.cfg.skip_backfill;
+        let mut waited = false;
         loop {
+            if self.awaits_marks() {
+                waited = true;
+            } else {
+                if std::mem::take(&mut waited) {
+                    tick.reset_immediately();
+                }
+                if std::mem::take(&mut backfill) {
+                    self.run_backfill().await;
+                }
+            }
             let watched = self.has_text_watch();
             tokio::select! {
                 // Biased: the interval's first tick is ready immediately, so an
@@ -1028,6 +1165,12 @@ impl Driver {
                 }
             }
         }
+    }
+
+    /// Whether no transcript may be read yet. Everything else goes on: the
+    /// sessions are listed and commands are served.
+    pub(super) fn awaits_marks(&self) -> bool {
+        self.marks_awaited.is_some_and(|until| Instant::now() < until)
     }
 
     /// Shorts the claude daemon currently lists as live — the jobs backfill
@@ -1097,7 +1240,7 @@ impl Driver {
     }
 
     async fn answer_permission(
-        &self,
+        &mut self,
         sock: &Path,
         local_id: &str,
         request_id: &str,
@@ -1125,11 +1268,66 @@ impl Driver {
         // prompt surfaced only via the legacy `tempo:"blocked"`/`needs`
         // signal). The control socket's `permission-response` op is a
         // no-op stub, so answer the way a human does — attach to the PTY
-        // and inject `1`+Enter (approve) or ESC (deny).
+        // and inject `1`+Enter (approve) or ESC (deny). The keys answer
+        // whatever prompt is on screen, so only the prompt this id was given
+        // out for may get them: the card of a hook that died with an earlier
+        // daemon, or of a prompt already answered, must not.
         let short = self.resolve_short(local_id)?;
-        socket::attach_permission_response(sock, &short, allow).await?;
+        let asked = self.pending_perms.get(&short).filter(|p| p.request_id == request_id);
+        if asked.is_some_and(|p| p.answered.is_some()) {
+            anyhow::bail!("permission {request_id} is answered already; no key was sent");
+        }
+        if asked.is_some_and(|p| p.repeated) && !socket::menu_is_open(sock, &short).await {
+            self.note_answered(&short, false);
+            self.close_card(local_id, request_id).await;
+            anyhow::bail!("{short} shows no prompt any more; no key was sent");
+        }
+        let on_screen = match asked {
+            Some(p) => reply::still_needs(sock, &short, &p.needs).await,
+            None => false,
+        };
+        if !on_screen {
+            self.forget_permission(&short, local_id, request_id).await;
+            anyhow::bail!(
+                "permission {request_id} is not the prompt {short} shows now; no key was sent"
+            );
+        }
+        if let Err(e) = socket::attach_permission_response(sock, &short, allow).await {
+            self.forget_permission(&short, local_id, request_id).await;
+            return Err(e);
+        }
+        self.note_answered(&short, true);
         tracing::info!(%short, %request_id, allow, "answered permission prompt via attach (fallback)");
         Ok(())
+    }
+
+    /// Closes a card whose answer did not get through. If its prompt is still
+    /// open, the next poll raises it again under a new id.
+    async fn forget_permission(&mut self, short: &str, local_id: &str, request_id: &str) {
+        if self.pending_perms.get(short).is_some_and(|p| p.request_id == request_id) {
+            if self.pending_perms[short].repeated {
+                self.note_answered(short, false);
+            } else {
+                self.pending_perms.remove(short);
+            }
+        }
+        self.close_card(local_id, request_id).await;
+    }
+
+    async fn close_card(&self, local_id: &str, request_id: &str) {
+        self.emit(AdapterEvent::PermissionResolved {
+            local_id: local_id.to_owned(),
+            request_id: request_id.to_owned(),
+        })
+        .await;
+    }
+
+    /// `typed` is false for a repeated card that got no key.
+    fn note_answered(&mut self, short: &str, typed: bool) {
+        if let Some(p) = self.pending_perms.get_mut(short) {
+            p.answered = Some(std::time::Instant::now());
+            p.misses = if typed { 0 } else { p.misses + 1 };
+        }
     }
 
     fn pending_trust_short(&self, request_id: &str) -> Option<String> {
@@ -1242,8 +1440,9 @@ impl Driver {
         Ok(Handled::Deferred)
     }
 
-    fn enqueue_reply(&mut self, job: reply::ReplyJob, command_id: Option<uuid::Uuid>) {
+    fn enqueue_reply(&mut self, mut job: reply::ReplyJob, command_id: Option<uuid::Uuid>) {
         let local_id = job.local_id().to_owned();
+        job.patience = Some(self.lanes.patience(&local_id, &self.shutdown, command_id));
         let (voice, hop_id) = (Arc::clone(&self.voice), local_id.clone());
         self.run_in_lane(&local_id, command_id, async move {
             let delivered = Box::pin(job.deliver()).await;
@@ -1252,6 +1451,14 @@ impl Driver {
             }
             delivered.into()
         });
+    }
+
+    fn deliver_turns(&mut self, local_id: &str, mut jobs: Vec<(reply::ReplyJob, PeerTurn)>) {
+        for (job, _) in &mut jobs {
+            job.patience = Some(self.lanes.patience(local_id, &self.shutdown, None));
+        }
+        self.deferred_peer.handed(local_id, jobs.iter().map(|(_, turn)| turn.clone()).collect());
+        self.run_in_lane(local_id, None, lanes::deliver_in_order(jobs));
     }
 
     async fn report_command(
@@ -1415,7 +1622,7 @@ impl Driver {
             self.churned = false;
             self.reconcile_tail(true).await;
         }
-        self.flush_deferred_peer(&sock);
+        self.flush_deferred_peer(&sock).await;
         let interval = Self::reseed_interval();
         if reseed_due(self.last_reseed, interval, reattached) {
             self.reseed_gateway_env(interval);
@@ -1424,44 +1631,58 @@ impl Driver {
         Ok(())
     }
 
-    fn defer_peer(&mut self, local_id: &str, text: String) {
-        let queue = self.deferred_peer.entry(local_id.to_owned()).or_default();
-        if queue.len() >= MAX_DEFERRED_PEER {
-            queue.pop_front();
+    async fn defer_peer(&mut self, local_id: &str, turn: PeerTurn) {
+        if let Some(dropped) = self.deferred_peer.push(local_id, turn) {
             tracing::warn!(%local_id, "deferred peer queue full; dropped the oldest");
+            self.peer_lost(local_id, &dropped, "too many messages were waiting").await;
         }
-        queue.push_back(text);
-        tracing::info!(%local_id, "peer turn deferred until the ask form resolves");
+        tracing::info!(%local_id, "peer turn deferred");
+    }
+
+    async fn peer_lost(&self, local_id: &str, turn: &PeerTurn, why: &str) {
+        self.emit(crate::adapters::message(local_id, peer_queue::lost_payload(turn, why))).await;
     }
 
     async fn drop_stale_ask(&self, local_id: &str) {
         drop_stale_ask(&self.pending_asks, &self.events, local_id).await;
     }
 
-    fn flush_deferred_peer(&mut self, sock: &std::path::Path) {
+    /// Whether the last poll saw a question form of `local_id` that no hook
+    /// reported.
+    fn lists_a_form(&self, local_id: &str) -> bool {
+        self.short_by_session
+            .get(local_id)
+            .and_then(|short| self.last_status.get(&short))
+            .is_some_and(|status| status.asking)
+    }
+
+    async fn flush_deferred_peer(&mut self, sock: &std::path::Path) {
+        // The last poll before the process ends: a turn taken off the disk now
+        // would die with its lane.
+        if self.shutdown.is_cancelled() {
+            return;
+        }
         let ready: Vec<String> = self
             .deferred_peer
-            .keys()
+            .due(Instant::now())
+            .into_iter()
             .filter(|id| !self.lanes.is_busy(id))
-            .filter(|id| !self.pending_asks.lock().is_ok_and(|m| m.contains_key(*id)))
-            .cloned()
+            .filter(|id| !self.pending_asks.lock().is_ok_and(|m| m.contains_key(id)))
+            .filter(|id| !self.lists_a_form(id))
             .collect();
         for local_id in ready {
-            let Some(queue) = self.deferred_peer.remove(&local_id) else { continue };
-            let jobs: Vec<_> = queue
-                .into_iter()
-                .filter_map(|text| {
-                    let env = std::collections::BTreeMap::default();
-                    match self.reply_job(sock, &local_id, &text, None, env, None) {
-                        Ok(job) => Some((job, text)),
-                        Err(err) => {
-                            tracing::warn!(%local_id, %err, "deferred peer turn not delivered");
-                            None
-                        }
+            let mut jobs = Vec::new();
+            for turn in self.deferred_peer.take(&local_id) {
+                let env = std::collections::BTreeMap::default();
+                match self.reply_job(sock, &local_id, &turn.text, None, env, None) {
+                    Ok(job) => jobs.push((job, turn)),
+                    Err(err) => {
+                        tracing::warn!(%local_id, %err, "deferred peer turn not delivered");
+                        self.peer_lost(&local_id, &turn, &err.to_string()).await;
                     }
-                })
-                .collect();
-            self.run_in_lane(&local_id, None, lanes::deliver_in_order(jobs));
+                }
+            }
+            self.deliver_turns(&local_id, jobs);
         }
     }
 
@@ -1507,34 +1728,46 @@ impl Driver {
         if let AdapterEvent::Message { local_id, payload, turn_id } = &mut evt
             && turn_id.is_none()
             && payload.get("role").and_then(serde_json::Value::as_str) == Some("user")
-            && let Some(id) = self.turn_for(local_id)
+            && let Some(id) = self.turn_for(
+                local_id,
+                payload.get("text").and_then(serde_json::Value::as_str).unwrap_or_default(),
+            )
         {
             *turn_id = Some(id);
         }
         evt
     }
 
-    fn note_turn(&self, local_id: &str, turn_id: Option<uuid::Uuid>) {
+    fn note_turn(&self, local_id: &str, text: &str, turn_id: Option<uuid::Uuid>) {
         let Ok(mut map) = self.pending_turns.lock() else { return };
-        match turn_id {
-            Some(id) => {
-                map.insert(local_id.to_owned(), PendingTurn { id, at: Instant::now() });
-            }
-            None => {
-                map.remove(local_id);
-            }
+        let Some(id) = turn_id else {
+            map.remove(local_id);
+            return;
+        };
+        let text = delivered::fingerprint(text);
+        let pending = map.entry(local_id.to_owned()).or_default();
+        // The same reply, handed over a second time.
+        pending.retain(|turn| turn.id != id);
+        pending.push(PendingTurn { id, at: Instant::now(), text, read: None });
+        if pending.len() > MAX_PENDING_TURNS {
+            pending.remove(0);
         }
     }
 
-    fn turn_for(&self, local_id: &str) -> Option<uuid::Uuid> {
+    fn turn_for(&self, local_id: &str, text: &str) -> Option<uuid::Uuid> {
         let mut map = self.pending_turns.lock().ok()?;
-        let pending = *map.get(local_id)?;
-        let live = pending.at.elapsed() <= TURN_ID_WINDOW;
-        if !live {
-            map.remove(local_id);
-        }
+        let pending = map.get_mut(local_id)?;
+        let own = delivered::fingerprint(text)
+            .and_then(|text| pending.iter().rposition(|turn| turn.awaits(text)));
+        let latest = pending.last().filter(|turn| turn.at.elapsed() <= TURN_ID_WINDOW);
+        let latest = latest.map(|turn| turn.id);
+        let own = own.map(|own| {
+            let turn = &mut pending[own];
+            turn.read.get_or_insert_with(Instant::now);
+            turn.id
+        });
         drop(map);
-        live.then_some(pending.id)
+        own.or(latest)
     }
 }
 
@@ -1575,14 +1808,29 @@ impl SessionDriver for Driver {
 
     async fn send_message(&mut self, local_id: String, text: String) -> CommandOutcome {
         let ask_up = self.pending_asks.lock().is_ok_and(|m| m.contains_key(&local_id));
-        if defers_for_ask(ask_up, &text) {
-            self.defer_peer(&local_id, text);
+        // Behind the turns that already wait, never past them.
+        let waits = ask_up || self.deferred_peer.contains_key(&local_id);
+        if defers_for_ask(waits, &text) {
+            self.defer_peer(&local_id, text.into()).await;
             return Ok(Handled::Done);
         }
-        let sock = self.ensure_socket().await?;
+        let turn = PeerTurn::from(text);
+        let sock = match self.ensure_socket().await {
+            Ok(sock) => sock,
+            Err(err) => {
+                self.defer_peer(&local_id, turn).await;
+                return Err(err);
+            }
+        };
         let env = std::collections::BTreeMap::default();
-        let job = self.reply_job(&sock, &local_id, &text, None, env, None)?;
-        self.run_in_lane(&local_id, None, lanes::deliver_in_order(vec![(job, text)]));
+        let job = match self.reply_job(&sock, &local_id, &turn.text, None, env, None) {
+            Ok(job) => job,
+            Err(err) => {
+                self.peer_lost(&local_id, &turn, &err.to_string()).await;
+                return Err(err);
+            }
+        };
+        self.deliver_turns(&local_id, vec![(job, turn)]);
         Ok(Handled::Deferred)
     }
 
@@ -1640,6 +1888,7 @@ impl SessionDriver for Driver {
         local_id: String,
         working_dir: Option<String>,
         env: std::collections::BTreeMap<String, String>,
+        _command_id: Option<uuid::Uuid>,
     ) -> CommandOutcome {
         let sock = self.ensure_socket().await?;
         let short =

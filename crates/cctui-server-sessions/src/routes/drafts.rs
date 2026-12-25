@@ -9,6 +9,7 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use cctui_proto::drafts::{
     DRAFT_CAP_PER_USER, DRAFT_KEY_MAX, DRAFT_TEXT_MAX, Draft, DraftList, PutDraftRequest,
+    composer_draft_key,
 };
 
 use crate::auth::AuthContext;
@@ -18,13 +19,12 @@ use crate::error::AppError;
 /// Reject a key/body that is out of bounds before it reaches SQL.
 fn validate(key: &str, text: &str) -> Result<(), AppError> {
     if key.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "draft key must not be empty"));
+        return Err(AppError::bad_request("draft key must not be empty"));
     }
     if key.chars().count() > DRAFT_KEY_MAX {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("draft key longer than {DRAFT_KEY_MAX} characters"),
-        ));
+        return Err(AppError::bad_request(format!(
+            "draft key longer than {DRAFT_KEY_MAX} characters"
+        )));
     }
     if text.len() > DRAFT_TEXT_MAX {
         return Err(AppError::new(
@@ -35,6 +35,7 @@ fn validate(key: &str, text: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_drafts<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -52,6 +53,7 @@ pub async fn list_drafts<S: SessionsContext>(
     Ok(Json(DraftList { drafts }))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn get_draft<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -66,14 +68,14 @@ pub async fn get_draft<S: SessionsContext>(
     .fetch_optional(state.pool())
     .await?;
 
-    let (text, updated_at) =
-        row.ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such draft"))?;
+    let (text, updated_at) = row.ok_or_else(|| AppError::not_found("no such draft"))?;
     Ok(Json(Draft { key, text, updated_at }))
 }
 
 /// Upsert a draft, or delete it when the body is empty so a cleared composer
 /// leaves no row behind. `<redacted>` spans are stored masked: drafts and
 /// prompt history share this table.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn put_draft<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -100,16 +102,46 @@ pub async fn put_draft<S: SessionsContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Puts `text` into the message field of `session_id`, below what is there.
+/// A paragraph that is there already is not added again.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, session_id = %session_id))]
+pub async fn add_to_message(
+    pool: &sqlx::PgPool,
+    user_id: uuid::Uuid,
+    session_id: &str,
+    text: &str,
+) -> Result<(), sqlx::Error> {
+    let text = cctui_crypto::redact::mask_user_spans(text);
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO user_drafts (user_id, key, text, updated_at) VALUES ($1, $2, $3, now()) \
+         ON CONFLICT (user_id, key) DO UPDATE SET updated_at = now(), text = CASE \
+           WHEN strpos(E'\\n\\n' || user_drafts.text || E'\\n\\n', \
+                       E'\\n\\n' || EXCLUDED.text || E'\\n\\n') > 0 THEN user_drafts.text \
+           WHEN btrim(user_drafts.text) = '' THEN EXCLUDED.text \
+           ELSE user_drafts.text || E'\\n\\n' || EXCLUDED.text END",
+    )
+    .bind(user_id)
+    .bind(composer_draft_key(session_id))
+    .bind(text.as_ref())
+    .execute(&mut *tx)
+    .await?;
+    evict_over_cap(&mut tx, user_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Drop the least recently updated drafts past [`DRAFT_CAP_PER_USER`].
 ///
 /// Runs in the put's transaction, after the upsert: the row just written is the
 /// newest, so a put is never the thing evicted and never fails for being over
 /// the cap. `key` breaks ties so concurrent puts in the same statement-timestamp
 /// evict deterministically.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 async fn evict_over_cap(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: uuid::Uuid,
-) -> Result<(), AppError> {
+) -> Result<(), sqlx::Error> {
     let over = i64::try_from(DRAFT_CAP_PER_USER).unwrap_or(i64::MAX);
     sqlx::query(
         "DELETE FROM user_drafts WHERE user_id = $1 AND key IN ( \
@@ -124,6 +156,7 @@ async fn evict_over_cap(
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn delete_draft<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

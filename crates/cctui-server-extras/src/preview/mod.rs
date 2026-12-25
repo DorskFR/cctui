@@ -31,6 +31,11 @@ pub const MIN_PORT: u16 = 1024;
 /// Response body chunks buffered per stream before the daemon link is
 /// paused (each chunk ≤ `PREVIEW_CHUNK_BYTES`).
 const BODY_BACKLOG: usize = 32;
+/// How long a full stream may pause the daemon link, which carries every
+/// session of the machine. A browser on a slow link is safe as long as it takes
+/// one chunk in that time, about 6.5 kB/s; the daemon's one minute per request
+/// ends a large download slower than that anyway.
+const BODY_STALL: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The `:port` of `external_url`, or `""` when it is the scheme's default.
 ///
@@ -108,8 +113,39 @@ pub type OpenedStream =
 
 struct Stream {
     preview_id: String,
+    /// The daemon connection it runs over.
+    conn: Option<Uuid>,
+    reading: std::sync::Mutex<Reading>,
     head: std::sync::Mutex<Option<oneshot::Sender<Result<Head, String>>>>,
     body: mpsc::Sender<Result<Inbound, String>>,
+}
+
+/// What the browser is known to have read of a stream.
+struct Reading {
+    /// Free places in the queue after the last piece went in.
+    free: usize,
+    /// When it last took a piece.
+    at: tokio::time::Instant,
+}
+
+impl Stream {
+    fn reading(&self) -> std::sync::MutexGuard<'_, Reading> {
+        self.reading.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// How much longer a full queue may pause the daemon link. The time the
+    /// browser read nothing counts from its last piece, also while the link
+    /// waited for another stream: of several that stopped together only the
+    /// first is waited for.
+    fn patience(&self) -> std::time::Duration {
+        let free = self.body.capacity();
+        let mut reading = self.reading();
+        if free > reading.free {
+            reading.at = tokio::time::Instant::now();
+        }
+        reading.free = free.saturating_sub(1);
+        BODY_STALL.saturating_sub(reading.at.elapsed())
+    }
 }
 
 #[derive(Debug)]
@@ -137,6 +173,7 @@ impl OpenError {
 pub struct Registry {
     host: Option<PreviewHost>,
     external_url: String,
+    main_host: Option<String>,
     previews: DashMap<String, Preview>,
     streams: DashMap<String, Arc<Stream>>,
     tickets: ticket::Signer,
@@ -145,9 +182,14 @@ pub struct Registry {
 impl Registry {
     #[must_use]
     pub fn new(host: Option<PreviewHost>, external_url: &str, key: &[u8]) -> Self {
+        let main_host = external_url
+            .parse::<axum::http::Uri>()
+            .ok()
+            .and_then(|uri| uri.host().map(str::to_ascii_lowercase));
         Self {
             host,
             external_url: external_url.to_owned(),
+            main_host,
             previews: DashMap::new(),
             streams: DashMap::new(),
             tickets: ticket::Signer::new(key),
@@ -162,6 +204,17 @@ impl Registry {
     #[must_use]
     pub const fn host(&self) -> Option<&PreviewHost> {
         self.host.as_ref()
+    }
+
+    /// The host of `external_url`. A broad pattern may match it, and it must
+    /// still reach the regular router.
+    #[must_use]
+    pub fn is_main_host(&self, host: &str) -> bool {
+        let host = host.trim().to_ascii_lowercase();
+        let bare = host.rsplit_once(':').map_or(host.as_str(), |(h, port)| {
+            if port.chars().all(|c| c.is_ascii_digit()) { h } else { host.as_str() }
+        });
+        self.main_host.as_deref() == Some(bare)
     }
 
     #[must_use]
@@ -180,7 +233,11 @@ impl Registry {
     /// Register a preview and bind its daemon link to this pod. `requested_id`
     /// is a daemon re-announcing after a reconnect: the existing row is adopted
     /// only when machine, session, user and port all still match.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "open", session_id = %session_id, user_id = %user_id, machine_id = %machine_id, port = port))]
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(session_id = %session_id, user_id = %user_id, machine_id = %machine_id, port = port)
+    )]
     pub async fn open(
         &self,
         pool: &sqlx::PgPool,
@@ -201,6 +258,9 @@ impl Registry {
                 store::rebind(pool, requested, session_id, user_id, machine_id, port).await
             {
                 tracing::info!(preview_id = %preview.id, %session_id, port, "preview re-bound to this pod");
+                // The daemon announces on a new connection only, and it ended
+                // every stream of the one before.
+                self.streams.retain(|_, s| s.preview_id != preview.id);
                 self.bind_local(&preview);
                 return Ok(preview);
             }
@@ -268,7 +328,7 @@ impl Registry {
     }
 
     /// Forget a preview everywhere: the shared row and this pod's streams.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "close", preview_id = %id))]
+    #[tracing::instrument(target = "otel", skip_all, fields(preview_id = %id))]
     pub async fn close(&self, pool: &sqlx::PgPool, id: &str) -> Option<Preview> {
         let preview = store::lookup(pool, id).await;
         store::delete(pool, id).await;
@@ -281,7 +341,7 @@ impl Registry {
         self.streams.retain(|_, s| s.preview_id != id);
     }
 
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "close_port", session_id = %session_id, port = port))]
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, port = port))]
     pub async fn close_port(
         &self,
         pool: &sqlx::PgPool,
@@ -293,7 +353,7 @@ impl Registry {
     }
 
     /// The session is over: its previews go for good.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "close_session", session_id = %session_id))]
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
     pub async fn close_session(&self, pool: &sqlx::PgPool, session_id: &str) -> Vec<Preview> {
         let previews = store::list_session(pool, session_id).await;
         store::delete_session(pool, session_id).await;
@@ -305,9 +365,9 @@ impl Registry {
 
     /// A daemon dropped its WS. The rows survive the grace period so a rolling
     /// restart can re-announce them, but this pod no longer serves them.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "detach_session", session_id = %session_id))]
-    pub async fn detach_session(&self, pool: &sqlx::PgPool, session_id: &str) {
-        store::detach_session(pool, session_id).await;
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+    pub async fn detach_session(&self, pool: &sqlx::PgPool, pod: &str, session_id: &str) {
+        store::detach_session(pool, pod, session_id).await;
         let ids: Vec<String> = self
             .previews
             .iter()
@@ -319,9 +379,9 @@ impl Registry {
         }
     }
 
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "detach_machine", machine_id = %machine_id))]
-    pub async fn detach_machine(&self, pool: &sqlx::PgPool, machine_id: Uuid) {
-        store::detach_machine(pool, machine_id).await;
+    #[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
+    pub async fn detach_machine(&self, pool: &sqlx::PgPool, pod: &str, machine_id: Uuid) {
+        store::detach_machine(pool, pod, machine_id).await;
         let ids: Vec<String> = self
             .previews
             .iter()
@@ -335,9 +395,10 @@ impl Registry {
 
     /// Park a new tunnelled stream; the daemon's head and body arrive on the
     /// returned receivers. Bounded: a slow browser pauses the daemon link
-    /// once `BODY_BACKLOG` chunks are queued instead of buffering in memory.
+    /// once `BODY_BACKLOG` chunks are queued instead of buffering in memory,
+    /// and loses the stream after `BODY_STALL`.
     #[must_use]
-    pub fn open_stream(&self, preview_id: &str) -> OpenedStream {
+    pub fn open_stream(&self, preview_id: &str, conn: Option<Uuid>) -> OpenedStream {
         let stream_id = Uuid::new_v4().simple().to_string();
         let (head_tx, head_rx) = oneshot::channel();
         let (body_tx, body_rx) = mpsc::channel(BODY_BACKLOG);
@@ -345,11 +406,21 @@ impl Registry {
             stream_id.clone(),
             Arc::new(Stream {
                 preview_id: preview_id.to_owned(),
+                conn,
+                reading: std::sync::Mutex::new(Reading {
+                    free: 0,
+                    at: tokio::time::Instant::now(),
+                }),
                 head: std::sync::Mutex::new(Some(head_tx)),
                 body: body_tx,
             }),
         );
         (stream_id, head_rx, body_rx)
+    }
+
+    /// End what still ran over a daemon connection that is gone.
+    pub fn drop_streams_of(&self, conn: Uuid) {
+        self.streams.retain(|_, s| s.conn != Some(conn));
     }
 
     pub fn drop_stream(&self, stream_id: &str) {
@@ -376,7 +447,11 @@ async fn send_down(
     state.bus().command_daemon_local_for_session(machine_id, session_id, frame).await.is_ok()
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_owner_on_machine", session_id = %session_id, machine_id = %machine_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(session_id = %session_id, machine_id = %machine_id)
+)]
 async fn session_owner_on_machine(
     state: &impl ExtrasContext,
     session_id: &str,
@@ -467,7 +542,7 @@ pub async fn on_frame(
                 .map(|data| Inbound { data: Bytes::from(data), text, end })
                 .map_err(|e| format!("malformed preview chunk: {e}"));
             let closes = end || item.is_err();
-            if stream.body.send(item).await.is_err() {
+            if !relay_body(&stream, &stream_id, item).await {
                 registry.drop_stream(&stream_id);
                 abort_stream(state, registry, &stream.preview_id, &stream_id).await;
             } else if closes {
@@ -484,12 +559,30 @@ pub async fn on_frame(
                     let _ = waiter.send(Err(error));
                 }
                 None => {
-                    let _ = stream.body.send(Err(error)).await;
+                    relay_body(&stream, &stream_id, Err(error)).await;
                 }
             }
         }
         _ => {}
     }
+}
+
+/// Queue one body piece for the browser. `false`: it went away, or read nothing
+/// for [`BODY_STALL`].
+async fn relay_body(stream: &Stream, stream_id: &str, item: Result<Inbound, String>) -> bool {
+    let full = stream.body.capacity() == 0;
+    let sent = tokio::time::timeout(stream.patience(), stream.body.send(item)).await;
+    if full {
+        stream.reading().at = tokio::time::Instant::now();
+    }
+    if sent.is_err() {
+        tracing::warn!(
+            preview_id = %stream.preview_id,
+            %stream_id,
+            "preview stream cut: the browser stopped reading it",
+        );
+    }
+    matches!(sent, Ok(Ok(())))
 }
 
 /// Tell the daemon the browser side of a stream went away.
@@ -511,7 +604,7 @@ pub async fn abort_stream(
 }
 
 /// Close every preview of `session_id` and let its daemon forget them.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "close_session", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn close_session(state: &impl ExtrasContext, session_id: &str) {
     for preview in state.preview().close_session(state.pool(), session_id).await {
         send_down(
@@ -560,12 +653,88 @@ mod tests {
     }
 
     #[test]
+    fn the_main_host_is_recognised_with_or_without_a_port() {
+        let pattern = PreviewHost::parse("{id}.example.test").unwrap();
+        let registry = Registry::new(Some(pattern), "https://CCTUI.example.test", b"k");
+        assert!(registry.is_main_host("cctui.example.test"));
+        assert!(registry.is_main_host("cctui.example.test:443"));
+        assert!(!registry.is_main_host("zz.example.test"));
+        assert!(!Registry::new(None, "", b"k").is_main_host(""));
+    }
+
+    #[test]
     fn preview_ids_are_long_lowercase_and_unique() {
         let a = new_preview_id();
         let b = new_preview_id();
         assert_eq!(a.len(), 24);
         assert!(is_preview_id(&a));
         assert_ne!(a, b);
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn piece() -> Result<Inbound, String> {
+        Ok(Inbound { data: Bytes::from_static(b"x"), text: false, end: false })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_browser_that_stops_reading_holds_the_daemon_link_only_briefly() {
+        let reg = registry();
+        let (id, _head, mut body) = reg.open_stream("p", None);
+        let stream = reg.stream(&id).unwrap();
+        for _ in 0..BODY_BACKLOG {
+            assert!(relay_body(&stream, &id, piece()).await);
+        }
+        let started = tokio::time::Instant::now();
+        assert!(!relay_body(&stream, &id, piece()).await, "nothing was read");
+        assert_eq!(started.elapsed(), BODY_STALL);
+
+        let slow = tokio::spawn(async move {
+            for _ in 0..3 {
+                tokio::time::sleep(BODY_STALL / 2).await;
+                assert!(body.recv().await.is_some());
+            }
+            body
+        });
+        for _ in 0..3 {
+            assert!(relay_body(&stream, &id, piece()).await, "a slow browser keeps its stream");
+        }
+        drop(slow.await.unwrap());
+        assert!(!relay_body(&stream, &id, piece()).await, "and one that left has none");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streams_that_stop_together_hold_the_daemon_link_once() {
+        let reg = registry();
+        let mut opened = Vec::new();
+        for _ in 0..6 {
+            opened.push(reg.open_stream("p", None));
+        }
+        for (id, ..) in &opened {
+            let stream = reg.stream(id).unwrap();
+            for _ in 0..BODY_BACKLOG / 2 {
+                assert!(relay_body(&stream, id, piece()).await);
+            }
+        }
+        let started = tokio::time::Instant::now();
+        for (id, ..) in &opened {
+            let stream = reg.stream(id).unwrap();
+            for _ in 0..BODY_BACKLOG / 2 {
+                assert!(relay_body(&stream, id, piece()).await, "there is still room");
+            }
+            assert!(!relay_body(&stream, id, piece()).await, "nothing was read");
+        }
+        assert_eq!(started.elapsed(), BODY_STALL, "all six together");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_is_gone_takes_only_its_own_streams() {
+        let reg = registry();
+        let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+        let (_, _head, mut dead) = reg.open_stream("p", Some(old));
+        let (kept, ..) = reg.open_stream("p", Some(new));
+        reg.drop_streams_of(old);
+        assert!(dead.recv().await.is_none(), "the browser is not left waiting");
+        assert!(reg.stream(&kept).is_some());
     }
 
     async fn test_user(pool: &sqlx::PgPool) -> Uuid {
@@ -615,7 +784,7 @@ mod tests {
 
         // A reconnect re-announcing its id adopts the row; a mismatched
         // session/user/machine never does.
-        reg.detach_machine(&pool, machine).await;
+        reg.detach_machine(&pool, "pod-a", machine).await;
         assert!(reg.local(&p.id).is_none(), "a detached preview is not served by this pod");
         let rebound = reg.open(&pool, &s1, user, machine, 5173, Some(&p.id)).await.unwrap();
         assert_eq!(rebound.id, p.id, "the existing id is rebound");
@@ -624,7 +793,7 @@ mod tests {
         let stolen = reg.open(&pool, &s1, other_user, machine, 5173, Some(&p.id)).await;
         assert!(matches!(stolen, Err(OpenError::Taken)), "another user cannot claim the id");
 
-        let (sid, _, _) = reg.open_stream(&p.id);
+        let (sid, _, _) = reg.open_stream(&p.id, None);
         assert_eq!(reg.stream_count(), 1);
         assert_eq!(reg.close_port(&pool, &s1, 5173).await.map(|c| c.id), Some(p.id.clone()));
         assert_eq!(reg.stream_count(), 0, "closing a preview drops its streams");
@@ -638,7 +807,7 @@ mod tests {
 
         // A daemon disconnect only detaches: the row survives for the reconnect
         // and the sweeper is what finally drops it.
-        reg.detach_machine(&pool, other.machine_id).await;
+        reg.detach_machine(&pool, "pod-a", other.machine_id).await;
         assert!(reg.get(&pool, &other.id).await.is_some(), "still resolvable during the grace");
         assert!(reg.local(&other.id).is_none());
         store::delete_session(&pool, &s2).await;
@@ -662,7 +831,7 @@ mod tests {
         let session = format!("sweep-{}", Uuid::new_v4());
         let p = reg.open(&pool, &session, user, Uuid::new_v4(), 5173, None).await.unwrap();
 
-        reg.detach_machine(&pool, p.machine_id).await;
+        reg.detach_machine(&pool, "pod-a", p.machine_id).await;
         store::sweep(&pool, true).await;
         assert!(reg.get(&pool, &p.id).await.is_some(), "inside the grace period it stays");
 
@@ -694,6 +863,88 @@ mod tests {
             reg.get(&pool, &orphan.id).await.is_none(),
             "with presence tracking the orphan is reaped"
         );
+    }
+
+    async fn is_detached(pool: &sqlx::PgPool, id: &str) -> bool {
+        sqlx::query_scalar("SELECT detached_at IS NOT NULL FROM previews WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// The daemon reconnected to pod B before pod A noticed that its own
+    /// connection was dead.
+    #[tokio::test]
+    async fn a_late_disconnect_leaves_a_preview_another_pod_serves() {
+        let Some(url) = cctui_server_kernel::test_support::db_url("preview_late_detach") else {
+            return;
+        };
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+        let (pod_a, pod_b) = (registry(), registry());
+        let user = test_user(&pool).await;
+        let (session, machine) = (Uuid::new_v4(), Uuid::new_v4());
+        let sid = session.to_string();
+        let p = pod_a.open(&pool, &sid, user, machine, 5173, None).await.unwrap();
+        pod_b.open(&pool, &sid, user, machine, 5173, Some(&p.id)).await.unwrap();
+        sqlx::query(
+            "INSERT INTO ws_presence (kind, entity_id, pod, pod_ip) \
+             VALUES ('session', $1, 'pod-b', '127.0.0.1')",
+        )
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        pod_a.detach_session(&pool, "pod-a", &sid).await;
+        pod_a.detach_machine(&pool, "pod-a", machine).await;
+        assert!(pod_a.local(&p.id).is_none(), "pod A no longer serves it");
+        assert!(!is_detached(&pool, &p.id).await, "pod B does, so the sweep must not take it");
+
+        pod_b.detach_session(&pool, "pod-b", &sid).await;
+        assert!(is_detached(&pool, &p.id).await, "the pod that serves it does detach it");
+
+        // An opencode id is no UUID; only the machine's connection is recorded.
+        let other = format!("ses_{}", Uuid::new_v4().simple());
+        let p = pod_a.open(&pool, &other, user, machine, 5174, None).await.unwrap();
+        sqlx::query(
+            "INSERT INTO ws_presence (kind, entity_id, pod, pod_ip) \
+             VALUES ('daemon', $1, 'pod-b', '127.0.0.1')",
+        )
+        .bind(machine)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pod_a.detach_session(&pool, "pod-a", &other).await;
+        assert!(!is_detached(&pool, &p.id).await, "the machine is connected to pod B");
+
+        sqlx::query("DELETE FROM ws_presence WHERE entity_id = ANY($1)")
+            .bind([session, machine])
+            .execute(&pool)
+            .await
+            .unwrap();
+        store::delete_session(&pool, &sid).await;
+        store::delete_session(&pool, &other).await;
+    }
+
+    #[tokio::test]
+    async fn a_re_announced_preview_ends_the_streams_of_the_dead_connection() {
+        let Some(url) = cctui_server_kernel::test_support::db_url("preview_dead_streams") else {
+            return;
+        };
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+        let reg = registry();
+        let (user, machine) = (test_user(&pool).await, Uuid::new_v4());
+        let session = format!("streams-{}", Uuid::new_v4());
+        let p = reg.open(&pool, &session, user, machine, 5173, None).await.unwrap();
+        let (_, _head, mut body) = reg.open_stream(&p.id, None);
+
+        reg.open(&pool, &session, user, machine, 5173, Some(&p.id)).await.unwrap();
+        assert!(body.recv().await.is_none(), "the browser is not left waiting");
+        assert_eq!(reg.stream_count(), 0);
+        store::delete_session(&pool, &session).await;
     }
 
     #[tokio::test]

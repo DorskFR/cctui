@@ -1,6 +1,7 @@
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
+use cctui_server_kernel::key_authority::Grant;
 use uuid::Uuid;
 
 use crate::auth::{AuthContext, mint_secret, sha256_hex, user_token};
@@ -24,6 +25,7 @@ fn authorize_token_mint(ctx: &AuthContext, human: bool, user_id: Uuid) -> Result
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn mint_user_token<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -31,8 +33,7 @@ pub async fn mint_user_token<S: SessionsContext>(
     headers: HeaderMap,
     Json(req): Json<MintTokenRequest>,
 ) -> Result<Json<MintTokenResponse>, AppError> {
-    authorize_token_mint(&ctx, ctx.machine_id.is_none(), user_id)
-        .map_err(|msg| AppError::new(StatusCode::FORBIDDEN, msg))?;
+    authorize_token_mint(&ctx, ctx.machine_id.is_none(), user_id).map_err(AppError::forbidden)?;
     let credential = crate::auth::bearer_or_cookie(&headers)
         .map(|token| sha256_hex(&token))
         .ok_or_else(|| AppError::new(StatusCode::UNAUTHORIZED, "no credential presented"))?;
@@ -44,16 +45,10 @@ pub async fn mint_user_token<S: SessionsContext>(
             .ok_or_else(|| {
                 AppError::new(StatusCode::UNAUTHORIZED, "this key is no longer valid")
             })?;
-    authorize_token_mint(&caller, caller.is_person(), user_id)
-        .map_err(|msg| AppError::new(StatusCode::FORBIDDEN, msg))?;
+    authorize_token_mint(&caller, caller.is_person(), user_id).map_err(AppError::forbidden)?;
     let ceiling = crate::store::acls::user_ceiling(&mut *tx, user_id).await?;
-    let grant = cctui_server_kernel::key_authority::Grant::delegated(
-        &caller,
-        user_id,
-        &ceiling,
-        ceiling.iter().copied(),
-        req.expires_at,
-    );
+    let grant =
+        Grant::delegated(&caller, user_id, &ceiling, ceiling.iter().copied(), req.expires_at);
     let expires_at = grant.expires_at();
     let token = user_token(&mint_secret());
     let hash = sha256_hex(&token);

@@ -12,6 +12,7 @@
 //! Accounts belong to the registering user and are visible/usable only by that
 //! user (the `Human` route policy + `owner_filter`).
 
+use crate::store::usage_samples;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -45,7 +46,7 @@ pub use crate::accounts::*;
 /// model list are configured. Retained for env-var deployments.
 // Linear per-user upsert loop; the parent+child pair pushes it over the limit.
 #[allow(clippy::cognitive_complexity)]
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sync_litellm_shim"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sync_litellm_shim(pool: &sqlx::PgPool, config: &cctui_server_kernel::config::Config) {
     let Some(endpoint) = config.claude_litellm_endpoint.as_deref() else { return };
     let models = config.claude_litellm_visible_models();
@@ -143,72 +144,6 @@ pub async fn sync_litellm_shim(pool: &sqlx::PgPool, config: &cctui_server_kernel
     tracing::info!("CCTUI_CLAUDE_LITELLM_* shim: synced managed compatible providers");
 }
 
-pub async fn list_accounts<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-) -> Result<Json<Vec<AccountInfo>>, AppError> {
-    crate::accounts::list_accounts(&state, &ctx).await
-}
-
-pub async fn get_account<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
-) -> Result<Json<AccountInfo>, AppError> {
-    crate::accounts::get_account(&state, &ctx, id).await
-}
-
-pub async fn create_account<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Json(req): Json<CreateAccount>,
-) -> Result<(StatusCode, Json<AccountInfo>), AppError> {
-    crate::accounts::create_account(&state, &ctx, req).await
-}
-
-pub async fn update_account<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
-    Json(req): Json<UpdateAccount>,
-) -> Result<Json<AccountInfo>, AppError> {
-    crate::accounts::update_account(&state, &ctx, id, req).await
-}
-
-pub async fn delete_account<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
-) -> Result<StatusCode, AppError> {
-    crate::accounts::delete_account(&state, &ctx, id).await
-}
-
-pub async fn add_provider<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Path(id): Path<Uuid>,
-    Json(req): Json<ProviderSpec>,
-) -> Result<(StatusCode, Json<ProviderInfo>), AppError> {
-    crate::accounts::add_provider(&state, &ctx, id, req).await
-}
-
-pub async fn update_provider<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Path((id, provider_id)): Path<(Uuid, Uuid)>,
-    Json(req): Json<UpdateProvider>,
-) -> Result<Json<ProviderInfo>, AppError> {
-    crate::accounts::update_provider(&state, &ctx, (id, provider_id), req).await
-}
-
-pub async fn delete_provider<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Path((id, provider_id)): Path<(Uuid, Uuid)>,
-) -> Result<StatusCode, AppError> {
-    crate::accounts::delete_provider(&state, &ctx, (id, provider_id)).await
-}
-
 pub async fn move_provider<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -218,21 +153,6 @@ pub async fn move_provider<S: AccountsHost>(
     crate::accounts::move_provider(&state, &ctx, (id, provider_id), req).await
 }
 
-pub async fn oauth_start<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Json(req): Json<OAuthStart>,
-) -> Result<Json<OAuthStartResponse>, AppError> {
-    crate::accounts::oauth_start(&state, &ctx, req).await
-}
-
-pub async fn oauth_finish<S: AccountsHost>(
-    State(state): State<S>,
-    Extension(ctx): Extension<AuthContext>,
-    Json(req): Json<OAuthFinish>,
-) -> Result<(StatusCode, Json<AccountInfo>), AppError> {
-    crate::accounts::oauth_finish(&state, &ctx, req).await
-}
 /// How long a cached usage fetch is served before we re-hit upstream.
 /// Anthropic's usage endpoint rate-limits per access token (safe at ~180s); we
 /// cache for a few minutes so a viewed accounts page + slow background poll never
@@ -252,7 +172,7 @@ fn usage_window_view(
 /// The earlier readings a provider's windows are rated against, or none when
 /// the lookup fails: a slope refines the pace, it is never a precondition for
 /// serving the gauge.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "previous_samples", provider_id = %provider_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(provider_id = %provider_id))]
 async fn previous_samples(
     state: &impl AccountsHost,
     provider_id: Uuid,
@@ -262,13 +182,7 @@ async fn previous_samples(
         return Vec::new();
     };
     let windows = cctui_proto::api::soft_limit::normalize_usage_windows(usage);
-    match crate::store::usage_samples::previous_for(
-        state.kernel_pool(),
-        provider_id,
-        &windows,
-        Utc::now(),
-    )
-    .await
+    match usage_samples::previous_for(state.kernel_pool(), provider_id, &windows, Utc::now()).await
     {
         Ok(rows) => rows,
         Err(e) => {
@@ -276,6 +190,49 @@ async fn previous_samples(
             Vec::new()
         }
     }
+}
+
+/// Drop the resets already claimed from `usage`: a reading taken before the
+/// claim, here or on another server, still offers them.
+#[tracing::instrument(target = "otel", skip_all, fields(provider_id = %provider_id))]
+async fn drop_claimed_resets(
+    state: &impl AccountsHost,
+    provider_id: Uuid,
+    usage: &mut serde_json::Value,
+) {
+    if usage.get("cedar_ember").is_none() && usage.get("reset_credits").is_none() {
+        return;
+    }
+    let claimed: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT DISTINCT credit_id FROM account_limit_resets \
+         WHERE provider_id = $1 AND credit_id IS NOT NULL \
+           AND outcome IN ('reset', 'already_redeemed', 'already_used')",
+    )
+    .bind(provider_id)
+    .fetch_all(state.kernel_pool())
+    .await;
+    match claimed {
+        Ok(claimed) => crate::routes::limit_reset::without_claimed(usage, &claimed),
+        Err(e) => {
+            tracing::warn!(provider_id = %provider_id, error = %e, "reading claimed resets failed");
+        }
+    }
+}
+
+/// The row every usage answer and push carries, from a reading `age_secs` old.
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %id))]
+async fn usage_row(
+    state: &impl AccountsHost,
+    id: Uuid,
+    provider: String,
+    mut usage: Option<serde_json::Value>,
+    age_secs: u64,
+) -> AccountUsage {
+    if let Some(usage) = usage.as_mut() {
+        drop_claimed_resets(state, id, usage).await;
+    }
+    let previous = previous_samples(state, id, usage.as_ref()).await;
+    with_provider_status(build_account_usage(id, provider, usage, age_secs, &previous), state)
 }
 
 /// Assemble the view; `previous` carries at most one earlier sample per
@@ -333,7 +290,7 @@ fn with_provider_status(mut row: AccountUsage, state: &impl AccountsHost) -> Acc
 /// per [`USAGE_CACHE_TTL`] and keeps the event from becoming a refresh storm.
 /// An empty `provider` means the account no longer resolves: still cached, but
 /// not published, since there is no row shape to patch a client cache with.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "store_and_broadcast_usage", account_id = %id, provider = %provider))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %id, provider = %provider))]
 pub async fn store_and_broadcast_usage(
     state: &impl AccountsHost,
     id: Uuid,
@@ -345,15 +302,14 @@ pub async fn store_and_broadcast_usage(
 }
 
 /// Render and publish a reading already stored in the shared quota cache.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "render_and_broadcast_usage", account_id = %id, provider = %provider))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %id, provider = %provider))]
 pub async fn render_and_broadcast_usage(
     state: &impl AccountsHost,
     id: Uuid,
     provider: String,
     usage: Option<serde_json::Value>,
 ) -> AccountUsage {
-    let previous = previous_samples(state, id, usage.as_ref()).await;
-    let row = with_provider_status(build_account_usage(id, provider, usage, 0, &previous), state);
+    let row = usage_row(state, id, provider, usage, 0).await;
     if row.provider.is_empty() {
         return row;
     }
@@ -377,7 +333,7 @@ pub async fn render_and_broadcast_usage(
 /// have no such API, so the 5h/7d windows are metered locally from recorded
 /// token usage — same shape, same cache, same UI chip.
 /// Readable by the owner, a live share grantee of the account, or an admin.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "account_usage", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 pub async fn account_usage<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -385,9 +341,7 @@ pub async fn account_usage<S: AccountsHost>(
 ) -> Result<Json<AccountUsage>, AppError> {
     let provider =
         account_providers::provider_readable(state.kernel_pool(), id, ctx.owner_filter()).await?;
-    let Some(provider) = provider else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such account"));
-    };
+    let provider = provider.ok_or_else(|| AppError::not_found("no such account"))?;
 
     // Serve a fresh-enough cached value without touching upstream.
     if let Some(hit) = state.usage_cache().get(&id)
@@ -396,11 +350,7 @@ pub async fn account_usage<S: AccountsHost>(
         let age_secs = hit.fetched_at.elapsed().as_secs();
         let usage = hit.usage.clone();
         drop(hit);
-        let previous = previous_samples(&state, id, usage.as_ref()).await;
-        return Ok(Json(with_provider_status(
-            build_account_usage(id, provider, usage, age_secs, &previous),
-            &state,
-        )));
+        return Ok(Json(usage_row(&state, id, provider, usage, age_secs).await));
     }
 
     // Stale or absent → fetch upstream (anthropic only; Codex returns None).
@@ -416,11 +366,7 @@ pub async fn account_usage<S: AccountsHost>(
             .get(&id)
             .map(|hit| (hit.usage.clone(), hit.fetched_at.elapsed().as_secs()));
         if let Some((usage, age_secs)) = cached {
-            let previous = previous_samples(&state, id, usage.as_ref()).await;
-            return Ok(Json(with_provider_status(
-                build_account_usage(id, provider, usage, age_secs, &previous),
-                &state,
-            )));
+            return Ok(Json(usage_row(&state, id, provider, usage, age_secs).await));
         }
         // No prior value — surface as "no usage" so the UI just hides the chip.
         None
@@ -445,7 +391,7 @@ struct UsageProviderRow {
 /// same per-provider cache as the single-provider route, refreshed upstream at
 /// most once per [`USAGE_CACHE_TTL`]; a provider whose fetch fails and has no
 /// cached value reports empty windows rather than failing the whole list.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "all_accounts_usage", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn all_accounts_usage<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -459,29 +405,21 @@ pub async fn all_accounts_usage<S: AccountsHost>(
 
     let fetches = rows.iter().map(|r| gateway::usage_for_soft_limit(&state, r.id));
     let usages = futures_util::future::join_all(fetches).await;
-    let previous = futures_util::future::join_all(
-        rows.iter().zip(&usages).map(|(r, usage)| previous_samples(&state, r.id, usage.as_ref())),
-    )
-    .await;
-    let out = rows
-        .into_iter()
-        .zip(usages)
-        .zip(previous)
-        .map(|((r, usage), previous)| {
+    let entries = rows.into_iter().zip(usages).map(|(r, usage)| {
+        let state = &state;
+        async move {
             let age_secs =
                 state.usage_cache().get(&r.id).map_or(0, |hit| hit.fetched_at.elapsed().as_secs());
             AccountUsageEntry {
-                usage: with_provider_status(
-                    build_account_usage(r.id, r.provider, usage, age_secs, &previous),
-                    &state,
-                ),
+                usage: usage_row(state, r.id, r.provider, usage, age_secs).await,
                 account: r.account_id,
                 account_name: r.account_name,
                 account_emoji: r.account_emoji,
                 header_pin: r.header_pin,
             }
-        })
-        .collect();
+        }
+    });
+    let out = futures_util::future::join_all(entries).await;
     Ok(Json(out))
 }
 
@@ -498,7 +436,7 @@ pub async fn all_accounts_usage<S: AccountsHost>(
 
 /// `GET /api/v1/accounts/{id}/shares` — who the account is shared with (owner-
 /// scoped). Lists only live grants (`revoked_at IS NULL`).
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_shares", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 pub async fn list_shares<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -523,7 +461,7 @@ pub async fn list_shares<S: AccountsHost>(
 ///
 /// `user` is a UUID or login. Idempotent: re-granting a
 /// revoked share un-revokes it in place rather than 409ing on the primary key.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "grant_share", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 pub async fn grant_share<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -536,13 +474,13 @@ pub async fn grant_share<S: AccountsHost>(
     // silently store a dead action that no code path honours.
     let action = req.action.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("use");
     if action != "use" {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "action must be 'use'"));
+        return Err(AppError::bad_request("action must be 'use'"));
     }
 
     // Resolve the grantee by UUID or login (`users.name`), active users only.
     let ident = req.user.trim();
     if ident.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "user required"));
+        return Err(AppError::bad_request("user required"));
     }
     let target: Option<Uuid> = Uuid::parse_str(ident)
         .map_or_else(
@@ -557,9 +495,7 @@ pub async fn grant_share<S: AccountsHost>(
         )
         .fetch_optional(state.kernel_pool())
         .await?;
-    let Some(target) = target else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such user"));
-    };
+    let target = target.ok_or_else(|| AppError::not_found("no such user"))?;
 
     sqlx::query(
         "INSERT INTO resource_shares (resource_type, resource_id, grantee_id, action) \
@@ -591,7 +527,11 @@ pub async fn grant_share<S: AccountsHost>(
 /// `DELETE /api/v1/accounts/{id}/shares/{user_id}` — revoke a grant (owner-
 /// scoped) by setting `revoked_at`. Idempotent-ish: 404 if there was no live
 /// share to revoke.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_share", user_id = %ctx.user_id, account_id = %id, grantee_id = %user_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, account_id = %id, grantee_id = %user_id)
+)]
 pub async fn revoke_share<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -608,7 +548,7 @@ pub async fn revoke_share<S: AccountsHost>(
     .execute(state.kernel_pool())
     .await?;
     if res.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such share"));
+        return Err(AppError::not_found("no such share"));
     }
     revoke_grantee_session_tokens(state.kernel_pool(), id, user_id).await;
     Ok(StatusCode::NO_CONTENT)
@@ -623,7 +563,7 @@ async fn prepare_provider_write(spec: &ProviderSpec) -> Result<ProviderWrite, Ap
 }
 
 #[allow(clippy::unused_async)]
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "settings_catalog"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn settings_catalog(
     axum::extract::Query(q): axum::extract::Query<SettingsCatalogQuery>,
 ) -> Json<cctui_proto::api::accounts::SettingsCatalogResponse> {

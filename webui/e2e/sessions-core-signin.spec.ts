@@ -78,7 +78,7 @@ test('signing in on a core server adopts its feature list without a reload', asy
 	const keys = await nav
 		.locator('[data-journey="nav"]')
 		.evaluateAll((els) => els.map((el) => el.getAttribute('data-journey-key')));
-	expect(keys).toEqual(['overview', 'sessions', 'accounts', 'settings']);
+	expect(keys).toEqual(['overview', 'sessions', 'accounts']);
 	expect(state.capabilityAnswers[0]).toBe(401);
 	expect(state.capabilityAnswers).toContain(200);
 

@@ -51,10 +51,17 @@ export function groupFailures(
   return groups;
 }
 
-export const useFailedDispatches = () =>
+/** Failures nobody has dismissed or run again. */
+export function openFailures(list: FailedDispatch[]): number {
+  const { active, older } = groupFailures(list);
+  return active.length + older.length;
+}
+
+export const useFailedDispatches = (enabled: () => boolean = () => true) =>
   createQuery(() => ({
     queryKey: key,
     queryFn: failedDispatchEndpoints.list,
+    enabled: enabled(),
     refetchInterval: 60_000,
   }));
 

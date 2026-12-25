@@ -72,9 +72,13 @@ export interface Form {
 
 /** What opens the form pre-seeded: a session's config, or a draft to edit
  * (`draft_id` names its row, `env_keys` the comma-joined env var names,
- * `label_ids` the comma-joined label ids, `auto_archive` '1' or '0'). */
-export type SpawnPrefill = Omit<Partial<Form>, 'auto_archive'> & {
+ * `label_ids` the comma-joined label ids, `context_names` the comma-joined
+ * context picks, `auto_archive` and `context_auto` '1' or '0'). */
+export type SpawnPrefill = Omit<Partial<Form>, 'auto_archive' | 'context_items' | 'context_auto'> & {
 	auto_archive?: string;
+	context_names?: string;
+	context_auto?: string;
+	profile_id?: string;
 	draft_id?: string;
 	env_keys?: string;
 	label_ids?: string;

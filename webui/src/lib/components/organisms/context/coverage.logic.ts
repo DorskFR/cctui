@@ -11,7 +11,7 @@ export type Machine = { id: string; owner: string; name: string; online: boolean
 export type RailOwner = { owner: string; label: string; machines: Machine[] };
 export type World = { me: string | null; machines: readonly Machine[]; groups: readonly MachineGroup[] };
 export type Cover = { how: 'direct' | 'group'; via: string };
-export type Coverable = Pick<ContextItem, 'user_id' | 'match'>;
+export type Coverable = Pick<ContextItem, 'user_id' | 'match' | 'kind'>;
 
 /** What an item names as its targets; both lists empty means the built-in one for its reach. */
 export function targetsOf(match: ContextMatch): string[] {
@@ -30,7 +30,9 @@ export function coverMachine(item: Coverable, machineId: string, world: World): 
 	const machine = world.machines.find((m) => m.id === machineId);
 	if (!machine) return null;
 	const match = item.match;
-	if (machine.owner !== item.user_id && reachOf(match) !== 'all_users') return null;
+	// "All users" shares an enforced entry only; a note is offered to its owner alone.
+	const shared = item.kind === 'rule' && reachOf(match) === 'all_users';
+	if (machine.owner !== item.user_id && !shared) return null;
 	const groups = match.groups ?? [];
 	if (!groups.length && !match.machines.length)
 		return { how: 'group', via: reachOf(match) === 'all_users' ? ALL : MINE };
@@ -45,7 +47,8 @@ export function coverMachine(item: Coverable, machineId: string, world: World): 
 
 /** A group counts as covered when the item names it, or reaches every one of its members. */
 export function coverTarget(item: Coverable, target: string, world: World): Cover | null {
-	if (targetsOf(item.match).includes(target)) return { how: 'direct', via: target };
+	const theirs = target === MINE && item.user_id !== world.me;
+	if (!theirs && targetsOf(item.match).includes(target)) return { how: 'direct', via: target };
 	const isGroup = isBuiltin(target) || world.groups.some((g) => g.id === target);
 	if (!isGroup) return coverMachine(item, target, world);
 	const members = membersOf(target, world);
@@ -56,12 +59,23 @@ export function coverTarget(item: Coverable, target: string, world: World): Cove
 
 export const delivered = (i: Pick<ContextItem, 'enabled' | 'kind'>) => i.enabled && i.kind !== 'prompt';
 
-export function appliedTo<T extends Coverable & Pick<ContextItem, 'enabled' | 'kind'>>(
+export function appliedTo<T extends Coverable & Pick<ContextItem, 'enabled'>>(
 	items: readonly T[],
 	target: string,
 	world: World
 ): T[] {
 	return items.filter((i) => delivered(i) && coverTarget(i, target, world));
+}
+
+/** Who owns the entries, in name order; the page only speaks of owners when there are several. */
+export function ownersOf(
+	items: readonly Pick<ContextItem, 'user_id'>[],
+	me: string | null,
+	name: (id: string) => string
+): { id: string; name: string }[] {
+	return [...new Set(items.map((i) => i.user_id))]
+		.map((id) => ({ id, name: name(id) }))
+		.sort((a, b) => Number(b.id === me) - Number(a.id === me) || a.name.localeCompare(b.name));
 }
 
 export const reachedMachines = (item: Coverable, world: World) =>

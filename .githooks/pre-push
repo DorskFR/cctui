@@ -1,0 +1,9 @@
+#!/bin/sh
+# Only checks that take seconds: tests, clippy and builds run in CI on the PR.
+set -e
+refs=$(cat)
+printf '%s\n' "$refs" | bash scripts/check-forbidden-terms.sh --pre-push
+# CI fails on the same advisories, but only once a PR runs.
+if command -v audit-locks >/dev/null; then audit-locks </dev/null || exit 1; fi
+bash scripts/ci-prepush.sh schema </dev/null
+bash scripts/check-migration-history.sh

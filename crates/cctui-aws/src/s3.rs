@@ -226,7 +226,7 @@ fn parse_listing(xml: &str) -> Option<Vec<ListedObject>> {
     Some(objects)
 }
 
-fn xml_element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn xml_element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     let open = format!("<{name}>");
     let start = xml.find(&open)? + open.len();
     let len = xml[start..].find(&format!("</{name}>"))?;
@@ -304,9 +304,7 @@ async fn failure(resp: reqwest::Response, op: &str, key: &str) -> anyhow::Error 
 }
 
 fn xml_code(xml: &str) -> Option<&str> {
-    let start = xml.find("<Code>")? + "<Code>".len();
-    let len = xml[start..].find("</Code>")?;
-    let code = xml[start..start + len].trim();
+    let code = xml_element(xml, "Code")?.trim();
     (!code.is_empty() && code.len() <= 64 && code.bytes().all(|b| b.is_ascii_alphanumeric()))
         .then_some(code)
 }
@@ -492,7 +490,7 @@ mod tests {
     }
 
     async fn serve(fake: Fake) -> String {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        cctui_tls::install_crypto_provider();
         let app = Router::new().route("/{*path}", any(handle)).with_state(fake);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

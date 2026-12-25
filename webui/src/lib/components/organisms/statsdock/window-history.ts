@@ -1,4 +1,4 @@
-import type { UsageHistorySample, WastedSummary } from '#lib/queries/index.ts';
+import type { UsageHistorySample } from '#lib/queries/index.ts';
 
 export const WINDOW_MS: Record<string, number> = {
 	session: 5 * 3600_000,
@@ -17,10 +17,23 @@ export interface WindowLine {
 	points: { x: number; y: number }[];
 }
 
+const DAY = 24 * 3600_000;
+
+/** How long the window is: what upstream reports, else its usual length. */
+export const windowMs = (windowKey: string, reported?: number | null): number | undefined =>
+	reported ? reported * 1000 : WINDOW_MS[windowKey];
+
+/** Three instances of a window that is longer than usual. */
+export const lookbackMs = (windowKey: string, len?: number): number =>
+	Math.max(LOOKBACK_MS[windowKey] ?? 0, len && len > (WINDOW_MS[windowKey] ?? 0) ? Math.min(3 * len, 90 * DAY) : 0);
+
 /** Samples grouped into one line per window instance, oldest first. Instances
  *  whose `resets_at` differ by under a minute are the same window. */
-export function windowLines(samples: UsageHistorySample[], windowKey: string): WindowLine[] {
-	const len = WINDOW_MS[windowKey];
+export function windowLines(
+	samples: UsageHistorySample[],
+	windowKey: string,
+	len = windowMs(windowKey)
+): WindowLine[] {
 	if (!len) return [];
 	const lines: { resetMs: number; line: WindowLine }[] = [];
 	const sorted = samples
@@ -44,10 +57,4 @@ export function polyline(line: WindowLine): string {
 	return line.points
 		.map((p) => `${(p.x * 100).toFixed(2)},${(100 - Math.min(100, p.y)).toFixed(2)}`)
 		.join(' ');
-}
-
-/** Mean unused share of a window key, rounded, or null when none closed. */
-export function wastedPct(summary: WastedSummary[] | undefined, windowKey: string): number | null {
-	const s = summary?.find((x) => x.window_key === windowKey);
-	return s && s.windows > 0 ? Math.round(s.mean_wasted_pct) : null;
 }

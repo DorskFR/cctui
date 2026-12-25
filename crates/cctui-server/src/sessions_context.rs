@@ -1,4 +1,8 @@
 //! The host's implementation of the sessions context and its ports.
+use cctui_server_accounts::usage_history;
+use cctui_server_dispatch::{launch_credentials, machine_launches, machine_policy};
+use cctui_server_extras::routes::rooms;
+use cctui_server_notify::notify;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -160,12 +164,7 @@ impl SessionsAccounts for AppState {
         windows: &[RateLimitWindow],
         observed_at: Option<i64>,
     ) {
-        cctui_server_accounts::usage_history::record_agent_limits(
-            self,
-            session_id,
-            windows,
-            observed_at,
-        );
+        usage_history::record_agent_limits(self, session_id, windows, observed_at);
     }
     async fn on_token_usage(&self, event: AdapterEvent) -> sqlx::Result<()> {
         cctui_server_accounts::daemon_usage::on_token_usage(&self.pool, event).await
@@ -184,11 +183,18 @@ impl SessionsAccounts for AppState {
         )
         .await
     }
+    async fn adopt_hook_policy(
+        &self,
+        launch_key: &str,
+        session_id: &str,
+    ) -> Result<(), sqlx::Error> {
+        cctui_server_accounts::hook_policy::adopt(&self.pool, launch_key, session_id).await
+    }
     async fn hook_policy_for_session(
         &self,
         session_id: &str,
     ) -> Result<SessionHookPolicy, sqlx::Error> {
-        cctui_server_accounts::hook_policy::for_session(&self.pool, session_id).await
+        cctui_server_accounts::hook_policy::for_relaunch(&self.pool, session_id).await
     }
 }
 
@@ -248,7 +254,7 @@ impl SessionsDispatch for AppState {
         caller: Uuid,
         session_id: &str,
         req: &MessageChildRequest,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         cctui_server_dispatch::child_exec::message_child(self, caller, session_id, req).await
     }
     async fn deliver_completion(
@@ -300,14 +306,14 @@ impl SessionsDispatch for AppState {
         ctx: &AuthContext,
         machine_id: &str,
     ) -> Result<(Uuid, Uuid), (StatusCode, Json<ApiError>)> {
-        cctui_server_dispatch::machine_policy::resolve_spawn_machine(self, ctx, machine_id).await
+        machine_policy::resolve_spawn_machine(self, ctx, machine_id).await
     }
     async fn spawn_adapter_on(
         &self,
         machine_uuid: Uuid,
         requested: Option<&str>,
     ) -> Result<String, (StatusCode, Json<ApiError>)> {
-        cctui_server_dispatch::machine_policy::spawn_adapter_on(self, machine_uuid, requested).await
+        machine_policy::spawn_adapter_on(self, machine_uuid, requested).await
     }
     async fn persist_spawn_capability(
         &self,
@@ -316,7 +322,7 @@ impl SessionsDispatch for AppState {
         permission_mode: Option<cctui_proto::adapter::PermissionMode>,
         token_session_id: &str,
     ) {
-        cctui_server_dispatch::machine_policy::persist_spawn_capability(
+        machine_policy::persist_spawn_capability(
             self,
             machine_uuid,
             req,
@@ -330,30 +336,26 @@ impl SessionsDispatch for AppState {
         ctx: &AuthContext,
         machine_uuid: Uuid,
     ) -> Result<(), AppError> {
-        cctui_server_dispatch::machine_policy::authorize_launch(self, ctx, machine_uuid).await
+        machine_policy::authorize_launch(self, ctx, machine_uuid).await
     }
     async fn resolve_owned_machine(
         &self,
         ctx: &AuthContext,
         machine_id: &str,
     ) -> Result<(Uuid, Uuid), (StatusCode, Json<ApiError>)> {
-        cctui_server_dispatch::machine_policy::resolve_owned_machine(self, ctx, machine_id).await
+        machine_policy::resolve_owned_machine(self, ctx, machine_id).await
     }
     async fn claim_spawner(&self, session_id: &str, spawn_key: Option<&str>) {
-        cctui_server_dispatch::machine_policy::claim_spawner(&self.pool, session_id, spawn_key)
-            .await;
+        machine_policy::claim_spawner(&self.pool, session_id, spawn_key).await;
     }
     async fn fill_spawner(&self, session_id: &str, user_id: Uuid) {
-        cctui_server_dispatch::machine_policy::fill_spawner(&self.pool, session_id, user_id).await;
+        machine_policy::fill_spawner(&self.pool, session_id, user_id).await;
     }
     async fn remember_spawner(&self, spawn_key: &str, user_id: Uuid, name: Option<&str>) {
-        cctui_server_dispatch::machine_policy::remember_spawner(
-            &self.pool, spawn_key, user_id, name,
-        )
-        .await;
+        machine_policy::remember_spawner(&self.pool, spawn_key, user_id, name).await;
     }
     fn validate_env(&self, req: &SpawnRequest) -> Result<(), (StatusCode, Json<ApiError>)> {
-        cctui_server_dispatch::machine_policy::validate_env(req)
+        machine_policy::validate_env(req)
     }
     async fn gateway_env_allowed(
         &self,
@@ -361,13 +363,10 @@ impl SessionsDispatch for AppState {
         machine_id: Uuid,
         session_id: &str,
     ) -> Result<bool, sqlx::Error> {
-        cctui_server_dispatch::launch_credentials::gateway_env_allowed(
-            &self.pool, user_id, machine_id, session_id,
-        )
-        .await
+        launch_credentials::gateway_env_allowed(&self.pool, user_id, machine_id, session_id).await
     }
     async fn spawn_capability_for(&self, session_id: &str) -> Option<SpawnCapability> {
-        cctui_server_dispatch::launch_credentials::spawn_capability_for(self, session_id).await
+        launch_credentials::spawn_capability_for(self, session_id).await
     }
     async fn token_valid(
         &self,
@@ -375,10 +374,7 @@ impl SessionsDispatch for AppState {
         session_id: &str,
         hash: &str,
     ) -> Result<Option<bool>, sqlx::Error> {
-        cctui_server_dispatch::launch_credentials::token_valid(
-            &self.pool, user_id, session_id, hash,
-        )
-        .await
+        launch_credentials::token_valid(&self.pool, user_id, session_id, hash).await
     }
     async fn queue_outcome(
         &self,
@@ -413,7 +409,7 @@ impl SessionsDispatch for AppState {
         identity: &str,
         actor: Option<Uuid>,
     ) -> Result<Option<Launch>, sqlx::Error> {
-        cctui_server_dispatch::machine_launches::find(&self.pool, identity, actor).await
+        machine_launches::find(&self.pool, identity, actor).await
     }
     async fn machine_launches_verdict(
         &self,
@@ -423,10 +419,7 @@ impl SessionsDispatch for AppState {
         ok: bool,
         detail: Option<&str>,
     ) -> Result<Option<Launch>, sqlx::Error> {
-        cctui_server_dispatch::machine_launches::verdict(
-            &self.pool, command, machine, owner, ok, detail,
-        )
-        .await
+        machine_launches::verdict(&self.pool, command, machine, owner, ok, detail).await
     }
     async fn machine_launches_registered(
         &self,
@@ -435,10 +428,7 @@ impl SessionsDispatch for AppState {
         machine: Uuid,
         owner: Uuid,
     ) -> Result<(), sqlx::Error> {
-        cctui_server_dispatch::machine_launches::registered(
-            &self.pool, key, session, machine, owner,
-        )
-        .await
+        machine_launches::registered(&self.pool, key, session, machine, owner).await
     }
     async fn execute_preset_dispatch(
         &self,
@@ -454,6 +444,9 @@ impl SessionsDispatch for AppState {
 }
 
 impl SessionsExtras for AppState {
+    async fn join_room_at_start(&self, session_id: &str, room: Uuid) -> Result<(), AppError> {
+        rooms::join_at_start(self, session_id, room).await
+    }
     async fn register_conn(&self, kind: Kind, entity_id: Uuid, conn: Uuid) {
         cctui_server_extras::presence::register_conn(self, kind, entity_id, conn).await;
     }
@@ -467,10 +460,13 @@ impl SessionsExtras for AppState {
         &self.presence.pod
     }
     async fn preview_detach_session(&self, session_id: &str) {
-        self.preview.detach_session(&self.pool, session_id).await;
+        self.preview.detach_session(&self.pool, &self.presence.pod, session_id).await;
+    }
+    fn preview_drop_streams_of(&self, conn: Uuid) {
+        self.preview.drop_streams_of(conn);
     }
     async fn preview_detach_machine(&self, machine_id: Uuid) {
-        self.preview.detach_machine(&self.pool, machine_id).await;
+        self.preview.detach_machine(&self.pool, &self.presence.pod, machine_id).await;
     }
     async fn preview_on_frame(&self, machine_id: Uuid, daemon_user: Uuid, frame: DaemonFrameUp) {
         cctui_server_extras::preview::on_frame(self, machine_id, daemon_user, frame).await;
@@ -541,35 +537,49 @@ impl SessionsNotify for AppState {
     where
         F: FnOnce(Uuid) -> NewNotification + Send + 'static,
     {
-        cctui_server_notify::notify::emit_detached(&self.config, owner, build);
+        notify::emit_detached(&self.config, owner, build);
     }
     fn alert(&self, notice: NewNotification) {
         let pool = self.pool.clone();
         let routing = cctui_server_notify::notify::Routing::from_config(&self.config);
         let channels = cctui_server_notify::notify::Channels::from_config(&self.config);
         tokio::spawn(async move {
-            cctui_server_notify::notify::emit_now(&pool, routing, &channels, notice).await;
+            notify::emit_now(&pool, routing, &channels, notice).await;
         });
     }
     async fn on_outcome(&self, outcome: &SessionOutcome) {
-        cctui_server_notify::notify::producers::on_outcome(self, outcome).await;
+        notify::producers::on_outcome(self, outcome).await;
+    }
+    async fn prompts_changed(&self, session_id: &str) {
+        let routing = cctui_server_notify::notify::Routing::from_config(&self.config);
+        if let Err(err) = notify::prompts::sync(&self.pool, routing, session_id).await {
+            tracing::warn!(%session_id, %err, "prompt notices not updated");
+        }
+    }
+    async fn held_settled(&self, holds: &[Uuid]) {
+        if let Err(err) = notify::store::held_settled(&self.pool, holds).await {
+            tracing::warn!(?holds, %err, "notices of held messages not closed");
+        }
+    }
+    async fn approval_answered(&self, session_id: &str) {
+        if let Err(err) = notify::producers::approval_over(&self.pool, session_id).await {
+            tracing::warn!(%session_id, %err, "the answered approval is still open");
+        }
     }
     async fn session_archived(&self, session_ids: &[String]) {
-        if let Err(err) =
-            cctui_server_notify::notify::store::session_archived(&self.pool, session_ids).await
-        {
+        if let Err(err) = notify::store::session_archived(&self.pool, session_ids).await {
             tracing::warn!(?session_ids, %err, "archiving the sessions' notifications failed");
         }
     }
     fn migrate_sound(&self, data: &mut Value) {
-        cctui_server_notify::notify::prefs::migrate_sound(data);
+        notify::prefs::migrate_sound(data);
     }
     async fn clamp_settings(
         &self,
         conn: &mut PgConnection,
         data: &mut Value,
     ) -> Result<(), String> {
-        cctui_server_notify::notify::prefs::clamp_settings(conn, data).await
+        notify::prefs::clamp_settings(conn, data).await
     }
     async fn user_actions_list(&self, session_id: &str) -> Result<Vec<UserAction>, AppError> {
         cctui_server_notify::routes::user_actions::list(&self.pool, session_id).await
@@ -653,13 +663,34 @@ impl ChildExecutionContext for AppState {
         )
         .await;
     }
+    async fn room_of(&self, parent: &Parent, named: &str) -> Result<Uuid, AppError> {
+        if !self.config.features.contains(cctui_proto::features::Feature::Rooms) {
+            return Err(AppError::new(
+                axum::http::StatusCode::BAD_REQUEST,
+                "rooms are switched off on this server",
+            ));
+        }
+        rooms::room_to_join(self, &parent.session_id, parent.user_id, named).await
+    }
+    async fn remember_room(&self, key: &str, room: Uuid) -> Result<(), sqlx::Error> {
+        cctui_server_sessions::room_intents::remember(&self.pool, key, room).await
+    }
+    async fn remember_detached(&self, key: &str) -> Result<bool, sqlx::Error> {
+        cctui_server_sessions::detach::remember_intent(&self.pool, key).await.map(|()| true)
+    }
     async fn deliver_child(
         &self,
         parent: &Parent,
         child: Uuid,
-        spec: cctui_proto::adapter::SessionSpec,
+        mut spec: cctui_proto::adapter::SessionSpec,
     ) -> Result<(), AppError> {
         use cctui_server_dispatch::launch::launch_durable;
+        cctui_server_sessions::routes::spawn_child::apply_template(
+            &self.pool,
+            &child.to_string(),
+            &mut spec,
+        )
+        .await;
         let failed = cctui_server_kernel::commands::FailedSpawnRow {
             session_id: child.to_string(),
             machine_id: parent.machine_uuid,

@@ -6,7 +6,6 @@
 	import { harnessLabel } from '#lib/harnesses.ts';
 	import { harnessTable } from '#lib/harnesses.svelte.ts';
 	import type { CodexSandbox } from '@bindings/CodexSandbox';
-	import type { HarnessAutoupdateInfo } from '@bindings/HarnessAutoupdateInfo';
 	import type { HarnessUpdatePolicy } from '@bindings/HarnessUpdatePolicy';
 	import type { HarnessVersion } from '@bindings/HarnessVersion';
 	import type { HarnessVersions } from '@bindings/HarnessVersions';
@@ -14,47 +13,41 @@
 	import { DRAIN_RESTARTABLE, deniedHealth, versionSkew } from '#lib/harnessHealth.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import { autoSave, serverSave } from './serverSave.svelte.ts';
+	import { autoSave, serverSave, serverSetting } from './serverSave.svelte.ts';
 	import { asHarnessAutoupdateInfo } from './adminResponses';
 
-	const DEFAULT_HARNESSES = ['claude-code', 'codex'];
+	/** The harnesses with an update command of their own (`KNOWN_HARNESSES` in cctui-proto). */
+	const UPDATABLE = ['claude-code', 'codex'];
 	const CODEX_SANDBOX_DOCS =
 		'https://github.com/DorskFR/cctui/blob/main/docs/codex-sandbox.md';
 	const DEFAULT_POLICY: HarnessUpdatePolicy = {
 		enabled: false,
 		interval_hours: 24,
-		harnesses: [...DEFAULT_HARNESSES]
+		harnesses: [...UPDATABLE]
 	};
 	const harnessIds = $derived(harnessTable().map((h) => h.id));
 
-	let info = $state<HarnessAutoupdateInfo | null>(null);
 	let enabled = $state(false);
 	let hours = $state('24');
-	let harnesses = $state<string[]>([...DEFAULT_HARNESSES]);
+	let harnesses = $state<string[]>([...UPDATABLE]);
 
-	let malformed = $state(false);
-	function apply(raw: unknown) {
-		const next = asHarnessAutoupdateInfo(raw);
-		malformed = !next;
-		if (!next) return;
-		info = next;
-		const p = next.instance ?? DEFAULT_POLICY;
-		enabled = p.enabled;
-		hours = String(p.interval_hours);
-		harnesses = [...p.harnesses];
-	}
-
-	$effect(() => {
-		endpoints
-			.harnessAutoupdate()
-			.then(apply)
-			.catch(() => {});
+	const setting = serverSetting({
+		read: endpoints.harnessAutoupdate,
+		parse: asHarnessAutoupdateInfo,
+		fill: (i) => {
+			const p = i.instance ?? DEFAULT_POLICY;
+			enabled = p.enabled;
+			hours = String(p.interval_hours);
+			harnesses = [...p.harnesses];
+		},
+		draft: () => draft
 	});
+	const info = $derived(setting.info);
 
 	const normalize = (p: HarnessUpdatePolicy): HarnessUpdatePolicy => ({
 		enabled: p.enabled,
 		interval_hours: p.interval_hours,
-		harnesses: harnessIds.filter((h) => p.harnesses.includes(h))
+		harnesses: UPDATABLE.filter((h) => p.harnesses.includes(h))
 	});
 	const draft = $derived<HarnessUpdatePolicy>(
 		normalize({ enabled, interval_hours: Math.max(1, Math.floor(Number(hours) || 24)), harnesses })
@@ -63,16 +56,9 @@
 		JSON.stringify(draft) !== JSON.stringify(normalize(info?.instance ?? DEFAULT_POLICY))
 	);
 
-	async function run(call: () => Promise<HarnessAutoupdateInfo>) {
-		const sent = JSON.stringify(draft);
-		const res = await serverSave.run(call);
-		if (!res) return;
-		if (JSON.stringify(draft) === sent) apply(res);
-		else info = asHarnessAutoupdateInfo(res) ?? info;
-	}
 	autoSave(
 		() => (info && dirty ? draft : undefined),
-		(next) => run(() => endpoints.setHarnessAutoupdate(next))
+		(next) => setting.save(() => endpoints.setHarnessAutoupdate(next))
 	);
 
 	function toggleHarness(h: string, on: boolean) {
@@ -95,7 +81,7 @@
 	function setOverride(row: MachineHarnessInfo, value: string) {
 		const base = info?.instance ?? DEFAULT_POLICY;
 		const policy = value === 'inherit' ? null : { ...base, enabled: value === 'on' };
-		run(() => endpoints.setMachineHarnessAutoupdate(row.machine_id, policy));
+		setting.save(() => endpoints.setMachineHarnessAutoupdate(row.machine_id, policy));
 	}
 
 	let restarting = $state<string | null>(null);
@@ -134,7 +120,7 @@
 </script>
 
 <SettingGroup title={m.settings_harness_update_label()}>
-	{#if malformed}
+	{#if setting.malformed}
 		<EmptyState size="compact" title={m.settings_sheet_admin_empty()} />
 	{:else}
 		<SettingRow label={m.settings_harness_update_enable()} help={m.settings_harness_update_help()} server admin>
@@ -143,7 +129,7 @@
 		<SettingRow label={m.settings_harness_update_interval()} server admin>
 			<Input bind:value={hours} inputmode="numeric" style="width:100%" />
 		</SettingRow>
-		{#each harnessIds as h (h)}
+		{#each UPDATABLE as h (h)}
 			<SettingRow label={harnessLabel(h, harnessTable())} server admin selfLabelled>
 				<Switch
 					label={harnessLabel(h, harnessTable())}
@@ -177,6 +163,11 @@
 										{m.settings_machine_health_denied({ name: row.name })}
 									</Badge>
 									<Text size="xs" tone="faint" variant="code">{denied.detail}</Text>
+								{/if}
+								{#if row.report.launcher_missing}
+									<Badge tone="warn" size="sm" border>
+										{m.settings_machine_launcher_missing({ name: row.name })}
+									</Badge>
 								{/if}
 								{#each versionSkew(row.report.versions) as skew (skew.harness)}
 									<Badge tone="warn" size="sm" border>

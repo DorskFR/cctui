@@ -1,5 +1,3 @@
-use axum::Json;
-use axum::http::StatusCode;
 use cctui_proto::api::SpawnRequest;
 use cctui_proto::api::presets::{
     LaunchPreset, LaunchPresetRequest, RepeatDraftRequest, SpawnTemplate,
@@ -21,6 +19,7 @@ struct Draft {
     sealed_env: Option<String>,
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn read(pool: &PgPool, draft_id: &str) -> Result<Draft, AppError> {
     let row: Option<(String, serde_json::Value)> =
         sqlx::query_as("SELECT status, metadata FROM sessions WHERE id = $1")
@@ -28,16 +27,16 @@ async fn read(pool: &PgPool, draft_id: &str) -> Result<Draft, AppError> {
             .fetch_optional(pool)
             .await?;
     let Some((status, metadata)) = row else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "draft not found"));
+        return Err(AppError::not_found("draft not found"));
     };
     if SessionRowStatus::parse(&status) != Some(SessionRowStatus::Draft) {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "session is not a draft"));
+        return Err(AppError::bad_request("session is not a draft"));
     }
     let payload = metadata
         .get("draft")
         .cloned()
         .and_then(|v| serde_json::from_value(v).ok())
-        .ok_or_else(|| AppError::new(StatusCode::BAD_REQUEST, "corrupt draft payload"))?;
+        .ok_or_else(|| AppError::bad_request("corrupt draft payload"))?;
     let text = |key: &str| metadata.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
     Ok(Draft {
         payload,
@@ -50,6 +49,7 @@ fn named(v: Option<&str>) -> Option<&str> {
     v.map(str::trim).filter(|n| !n.is_empty())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn account_pick(
     pool: &PgPool,
     owner: Uuid,
@@ -72,10 +72,9 @@ async fn account_pick(
         .fetch_optional(pool)
         .await?;
         return id.map(|id| (Some(id), None, false)).ok_or_else(|| {
-            AppError::new(
-                StatusCode::BAD_REQUEST,
-                format!("the draft's account {name:?} is not one a schedule of yours can use"),
-            )
+            AppError::bad_request(format!(
+                "the draft's account {name:?} is not one a schedule of yours can use"
+            ))
         });
     }
     if let Some(name) = named(payload.pool.as_deref()) {
@@ -86,10 +85,7 @@ async fn account_pick(
                 .fetch_optional(pool)
                 .await?;
         return id.map(|id| (None, Some(id), false)).ok_or_else(|| {
-            AppError::new(
-                StatusCode::BAD_REQUEST,
-                format!("the draft's account pool {name:?} is not one of yours"),
-            )
+            AppError::bad_request(format!("the draft's account pool {name:?} is not one of yours"))
         });
     }
     Ok((None, None, false))
@@ -143,6 +139,7 @@ fn request_of(
 }
 
 /// The schedule belongs to the draft machine's owner, and replaces the draft.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn repeat<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -150,14 +147,11 @@ pub async fn repeat<S: SessionsContext>(
     body: &RepeatDraftRequest,
 ) -> Result<LaunchPreset, AppError> {
     let draft = read(state.pool(), draft_id).await?;
-    let (machine, owner) = state
-        .resolve_owned_machine(ctx, &draft.payload.machine_id)
-        .await
-        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+    let (machine, owner) = state.resolve_owned_machine(ctx, &draft.payload.machine_id).await?;
     let account = account_pick(state.pool(), owner, &draft.payload).await?;
     let card_labels = crate::spawn_labels::draft_label_ids(state.pool(), draft_id).await;
     let req = request_of(&draft, machine, account, card_labels, body);
-    let valid = super::validate(&req).map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e))?;
+    let valid = super::validate(&req).map_err(AppError::bad_request)?;
     let created = super::store::create_written(state.pool(), owner, &valid, Some(ctx))
         .await
         .map_err(crate::routes::presets::write_error)?;
@@ -178,5 +172,5 @@ pub async fn repeat<S: SessionsContext>(
     tracing::info!(draft = %draft_id, preset = %created.id, "draft turned into a schedule");
     super::store::get(state.pool(), Some(owner), created.id)
         .await?
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "the new schedule is gone"))
+        .ok_or_else(|| AppError::not_found("the new schedule is gone"))
 }

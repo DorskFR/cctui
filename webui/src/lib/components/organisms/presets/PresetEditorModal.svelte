@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { LaunchPreset } from '@bindings/LaunchPreset';
-	import { Button, Callout, Field, Input, Modal, Textarea } from '@dorsk/tsumikit';
+	import { Button, Callout, Field, Input, Modal, Stack, Textarea } from '@dorsk/tsumikit';
 	import { errMessage } from '#lib/api.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { PromptAttachments } from '#lib/promptAttachments.svelte.ts';
@@ -48,10 +48,12 @@
 	let busy = $state(false);
 	let failure = $state('');
 	let clearFiles = $state(false);
+	let promptEl = $state<HTMLTextAreaElement | null>(null);
 
 	const att = new PromptAttachments({
 		input: () => form.spawn.prompt,
 		setInput: (text) => (form.spawn.prompt = text),
+		el: () => promptEl,
 		enabled: () => !busy && hasFeature('uploads')
 	});
 	const problems = $derived(formProblems(form, { schedule, dispatcher, external }));
@@ -77,7 +79,7 @@
 
 <Modal open {title} {onclose} {busy} size="lg">
 	{#snippet body()}
-		<div class="editor" data-testid="preset-editor">
+		<Stack data-testid="preset-editor">
 			{#if dispatcher}
 				<Field
 					label={m.schedules_name_label()}
@@ -98,28 +100,20 @@
 				</Callout>
 				<PresetEnvFields bind:form {problems} />
 			{:else}
-				<PresetSpawnFields bind:form {att} {problems} {schedule} showErrors={tried} {storedFiles} bind:clearFiles />
+				<PresetSpawnFields bind:form {att} {problems} {schedule} showErrors={tried} {storedFiles} bind:clearFiles bind:promptEl />
 			{/if}
 
 			{#if schedule}
-				<ScheduleFields bind:form {problems} showErrors={tried} />
+				<ScheduleFields bind:form {problems} showErrors={tried} showHistory />
 			{/if}
 
 			{#if failure}
 				<Callout tone="danger" icon="alert" role="alert">{failure}</Callout>
 			{/if}
-		</div>
+		</Stack>
 	{/snippet}
 	{#snippet footer()}
 		<Button variant="ghost" disabled={busy} onclick={onclose}>{m.common_cancel()}</Button>
 		<Button variant="primary" disabled={busy} onclick={save}>{m.common_save()}</Button>
 	{/snippet}
 </Modal>
-
-<style>
-	.editor {
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-3);
-	}
-</style>

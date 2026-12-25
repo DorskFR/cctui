@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { stubApi } from './tiles.fixture';
+import { resize, stubApi } from './tiles.fixture';
 
 type Body = Record<string, unknown>;
 type Match = { machines: string[]; groups?: string[]; paths: string[]; labels: string[]; adapters: string[]; reach?: string };
@@ -187,9 +187,10 @@ async function stub(page: Page) {
 
 const row = (page: Page, slug: string) => page.locator(`[data-row="${slug}"]`);
 
-test('the context page lists, filters by target, edits, restores and groups', async ({ page }) => {
+test('the context page lists, filters by target, edits, restores and groups; on a wide page the header acts on checked rows', async ({ page }) => {
+	test.setTimeout(60_000);
 	await page.setViewportSize({ width: 1600, height: 900 });
-	const { calls } = await stub(page);
+	const { calls, items } = await stub(page);
 	await page.goto('/context');
 
 	const first = row(page, 'cli-tools');
@@ -247,6 +248,53 @@ test('the context page lists, filters by target, edits, restores and groups', as
 	await expect
 		.poll(() => calls.find((c) => c.method === 'PATCH' && c.path === '/context/groups/g-3')?.body)
 		.toEqual({ name: 'Build farm', machine_ids: ['worker-2'] });
+
+	await page.locator('[data-context-rail] [data-target="all"]').click();
+	await expect(page.locator('[data-band]')).toHaveCount(0);
+	calls.length = 0;
+	await test.step('it keeps the target rail and the plain header switches', async () => {
+		await expect(page.locator('[data-context-rail] [data-target="worker-1"]')).toBeVisible();
+		await expect(page.locator('[data-context-scope]')).toHaveCount(0);
+		for (const name of ['Show', 'View']) {
+			const g = page.getByRole('radiogroup', { name });
+			await expect(g).toBeVisible();
+			await expect(g).not.toHaveClass(/\baccent\b/);
+		}
+	});
+
+	await test.step('checked rows are enforced together', async () => {
+		await row(page, 'house-note-01').getByRole('checkbox').check({ force: true });
+		await row(page, 'house-note-02').getByRole('checkbox').check({ force: true });
+		const bulk = page.locator('[data-bulk]');
+		await expect(bulk).toContainText('2 selected');
+		await bulk.getByRole('button', { name: 'Enforce', exact: true }).click();
+		await expect.poll(() => calls.filter((c) => c.method === 'PATCH').length).toBe(1);
+		expect(calls).toEqual([
+			{
+				method: 'PATCH',
+				path: '/context',
+				body: { ids: ['house-note-01', 'house-note-02'].map((n) => items.find((i) => i.name === n)!.id), kind: 'rule' }
+			}
+		]);
+		await bulk.getByRole('button', { name: 'Clear selection' }).click();
+		await expect(bulk).toHaveCount(0);
+	});
+
+	await test.step('checked rows have their targets cleared', async () => {
+		await row(page, 'worker-bake-checklist').getByRole('checkbox').check({ force: true });
+		await row(page, 'release-pipeline').getByRole('checkbox').check({ force: true });
+		await page.locator('[data-bulk]').getByRole('button', { name: 'Clear targets' }).click();
+		const dialog = page.getByRole('dialog');
+		await expect(dialog).toContainText('Clear the targets of 2 entries?');
+		await dialog.getByRole('button', { name: 'Clear targets' }).click();
+		await expect.poll(() => calls.findLast((c) => c.method === 'PATCH' && c.path === '/context')?.body).toEqual({
+			ids: ['worker-bake-checklist', 'release-pipeline'].map((n) => items.find((i) => i.name === n)!.id),
+			set: { clear_machines: true }
+		});
+		await expect(row(page, 'worker-bake-checklist')).not.toContainText('Workers');
+		await expect(row(page, 'release-pipeline')).not.toContainText('box-a');
+		await expect(row(page, 'release-pipeline')).toContainText('My machines');
+	});
 });
 
 test('the old settings review link opens the entry on its revisions', async ({ page }) => {
@@ -259,58 +307,19 @@ test('the old settings review link opens the entry on its revisions', async ({ p
 	await expect(detail.getByRole('button', { name: 'Approve' })).toBeVisible();
 });
 
-test('checked rows are enforced together from the header', async ({ page }) => {
-	await page.setViewportSize({ width: 1600, height: 900 });
-	const { calls, items } = await stub(page);
-	await page.goto('/context');
-	await row(page, 'house-note-01').getByRole('checkbox').check({ force: true });
-	await row(page, 'house-note-02').getByRole('checkbox').check({ force: true });
-	const bulk = page.locator('[data-bulk]');
-	await expect(bulk).toContainText('2 selected');
-	await bulk.getByRole('button', { name: 'Enforce', exact: true }).click();
-	await expect.poll(() => calls.filter((c) => c.method === 'PATCH').length).toBe(1);
-	expect(calls).toEqual([
-		{
-			method: 'PATCH',
-			path: '/context',
-			body: { ids: ['house-note-01', 'house-note-02'].map((n) => items.find((i) => i.name === n)!.id), kind: 'rule' }
-		}
-	]);
-	await bulk.getByRole('button', { name: 'Clear selection' }).click();
-	await expect(bulk).toHaveCount(0);
-});
-
-test('checked rows have their targets cleared from the header', async ({ page }) => {
-	await page.setViewportSize({ width: 1600, height: 900 });
-	const { calls, items } = await stub(page);
-	await page.goto('/context');
-	await row(page, 'worker-bake-checklist').getByRole('checkbox').check({ force: true });
-	await row(page, 'release-pipeline').getByRole('checkbox').check({ force: true });
-	await page.locator('[data-bulk]').getByRole('button', { name: 'Clear targets' }).click();
-	const dialog = page.getByRole('dialog');
-	await expect(dialog).toContainText('Clear the targets of 2 entries?');
-	await dialog.getByRole('button', { name: 'Clear targets' }).click();
-	await expect.poll(() => calls.find((c) => c.method === 'PATCH' && c.path === '/context')?.body).toEqual({
-		ids: ['worker-bake-checklist', 'release-pipeline'].map((n) => items.find((i) => i.name === n)!.id),
-		set: { clear_machines: true }
-	});
-	await expect(row(page, 'worker-bake-checklist')).not.toContainText('Workers');
-	await expect(row(page, 'release-pipeline')).not.toContainText('box-a');
-	await expect(row(page, 'release-pipeline')).toContainText('My machines');
-});
-
 test('no text spills out of its box', async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 800 });
+	await stub(page);
+	await page.goto('/context');
 	for (const size of [
-		{ width: 1600, height: 900 },
+		{ width: 390, height: 800 },
 		{ width: 1100, height: 800 },
-		{ width: 390, height: 800 }
+		{ width: 1600, height: 900 }
 	]) {
-		await page.setViewportSize(size);
-		await stub(page);
-		await page.goto('/context');
+		await resize(page, size);
 		await expect(row(page, 'cli-tools')).toBeVisible();
 		if (size.width > 1024) {
-			await row(page, 'cli-tools').click();
+			if (!(await page.locator('[data-detail]').isVisible())) await row(page, 'cli-tools').click();
 			await expect(page.locator('[data-detail]')).toBeVisible();
 		}
 		const spills = await page.evaluate(() => {
@@ -374,5 +383,153 @@ test.describe('screenshots', () => {
 		await shot('phone-list');
 		await row(page, 'cli-tools').click();
 		await shot('phone-detail');
+	});
+});
+
+test('back closes the open entry, asks about unsaved edits, and stays on the context page', async ({ page }) => {
+	await page.setViewportSize({ width: 504, height: 800 });
+	await stub(page);
+	await page.goto('/context');
+	const detail = page.locator('[data-detail]');
+
+	await test.step('with unsaved edits it asks first', async () => {
+		await row(page, 'cli-tools').click();
+		await detail.getByRole('textbox', { name: 'Body' }).fill('an unsaved edit');
+		await page.goBack();
+		const dialog = page.getByRole('dialog');
+		await expect(dialog).toBeVisible();
+		await dialog.getByRole('button', { name: 'Keep editing' }).click();
+		await expect(detail.getByRole('textbox', { name: 'Body' })).toHaveValue('an unsaved edit');
+		await page.goBack();
+		await page.getByRole('dialog').getByRole('button', { name: 'Leave without saving' }).click();
+		await expect(detail).toHaveCount(0);
+		await expect(page).toHaveURL(/\/context$/);
+	});
+
+	await test.step('otherwise it closes the entry, and leaves the page only from the list', async () => {
+		await row(page, 'cli-tools').click();
+		await expect(detail.locator('[data-detail-slug]')).toHaveText('cli-tools');
+		await detail.getByRole('tab', { name: /Revisions/ }).click();
+		await expect(detail.locator('[data-rev="1"]')).toBeVisible();
+		await page.goBack();
+		await expect(detail).toHaveCount(0);
+		await expect(page).toHaveURL(/\/context$/);
+		await expect(row(page, 'cli-tools')).toBeVisible();
+
+		await row(page, 'cli-tools').click();
+		await expect(detail).toBeVisible();
+		await detail.getByRole('button', { name: '← Back' }).click();
+		await expect(detail).toHaveCount(0);
+		await page.goBack();
+		await expect(page).not.toHaveURL(/\/context/);
+	});
+});
+
+test('a deep link opens the entry and its Back closes it on the page', async ({ page }) => {
+	await page.setViewportSize({ width: 504, height: 800 });
+	await stub(page);
+	await page.goto('/context?review=item-2');
+	const detail = page.locator('[data-detail]');
+	await expect(detail.locator('[data-detail-slug]')).toHaveText('background-first');
+	await detail.getByRole('button', { name: '← Back' }).click();
+	await expect(detail).toHaveCount(0);
+	await expect(page).toHaveURL(/\/context/);
+	await expect(row(page, 'cli-tools')).toBeVisible();
+});
+
+test('a narrow page picks its scope from one dropdown', async ({ page }) => {
+	await page.setViewportSize({ width: 412, height: 800 });
+	const { calls } = await stub(page);
+	await page.goto('/context');
+	const scope = page.locator('[data-context-scope]');
+	const select = scope.getByRole('combobox', { name: 'Targets' });
+	await expect(select).toBeVisible();
+	await expect(select).toHaveValue('__all__');
+	expect((await scope.boundingBox())!.height).toBeLessThan(60);
+	expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+	await expect(select.locator('optgroup').first()).toHaveAttribute('label', 'Groups');
+	const values = await select.locator('option').evaluateAll((os) => os.map((o) => (o as HTMLOptionElement).value));
+	for (const id of ['g-personal', 'g-workers', ...MACHINES.map((x) => x.id)]) expect(values).toContain(id);
+	const texts = await select.locator('option:not([value="__new__"])').allTextContents();
+	for (const t of texts) expect(t).toMatch(/ · \d+$/);
+	await expect(select.locator('option[value="box-b"]')).toContainText('(offline)');
+
+	await select.selectOption('worker-1');
+	await expect(page.locator('[data-band]')).toContainText('worker-1');
+	await expect(row(page, 'release-pipeline')).toHaveCount(0);
+	const band = page.locator('[data-band]');
+	const [inLabel, firstGroup] = await Promise.all([
+		band.getByText('in', { exact: true }).boundingBox(),
+		band.locator('[data-pill="group"]').first().boundingBox()
+	]);
+	expect(Math.abs(inLabel!.y + inLabel!.height / 2 - (firstGroup!.y + firstGroup!.height / 2))).toBeLessThan(4);
+	expect(firstGroup!.x).toBeGreaterThan(inLabel!.x);
+	await select.selectOption('__all__');
+	await expect(page.locator('[data-band]')).toHaveCount(0);
+
+	await select.selectOption('__new__');
+	await expect(select).toHaveValue('__all__');
+	const name = page.getByRole('textbox', { name: 'Group name' });
+	await name.fill('Build farm');
+	await name.press('Enter');
+	await expect.poll(() => calls.find((c) => c.path === '/context/groups')?.body).toEqual({ name: 'Build farm', machine_ids: [] });
+	await expect(page.locator('[data-band]')).toContainText('Build farm');
+	await expect(select).toHaveValue('g-3');
+	await expect(page.locator('[data-context-rail] button[data-target]')).toHaveCount(0);
+});
+
+test('applies-to chips and the reach switch show what is selected', async ({ page }) => {
+	await page.setViewportSize({ width: 504, height: 900 });
+	await stub(page);
+	await page.goto('/context');
+	await row(page, 'worker-bake-checklist').click();
+	const detail = page.locator('[data-detail]');
+	await detail.getByRole('tab', { name: 'Applies to' }).click();
+	const applies = detail.locator('[data-applies]');
+	const workers = applies.locator('[data-chip="g-workers"]');
+	const personal = applies.locator('[data-chip="g-personal"]');
+	await expect(workers).toHaveAttribute('aria-pressed', 'true');
+	await expect(personal).toHaveAttribute('aria-pressed', 'false');
+	await expect(workers.locator('svg')).toHaveCount(1);
+	await expect(personal.locator('svg')).toHaveCount(0);
+	const [on, off] = await Promise.all([workers, personal].map((c) => c.evaluate((el) => getComputedStyle(el).backgroundColor)));
+	expect(on).not.toEqual(off);
+
+	await personal.click();
+	await expect(personal).toHaveAttribute('aria-pressed', 'true');
+	await expect(personal.locator('svg')).toHaveCount(1);
+
+	const long = applies.locator('[data-chip="carol-workstation-with-a-rather-long-hostname"]');
+	const reach = applies.getByRole('radiogroup', { name: 'Whose machines' });
+	await reach.getByRole('radio', { name: "all users' machines" }).click();
+	await expect(reach.getByRole('radio', { name: "all users' machines" })).toHaveAttribute('aria-checked', 'true');
+	const [active, idle] = await Promise.all(
+		["all users' machines", 'my machines'].map((n) =>
+			reach.getByRole('radio', { name: n }).evaluate((el) => getComputedStyle(el).backgroundColor)
+		)
+	);
+	expect(active).not.toEqual(idle);
+	await expect(reach).toHaveClass(/\baccent\b/);
+	await expect(long).toBeVisible();
+	const text = await long.evaluate((el) => (el.textContent ?? '').trim());
+	expect(text).toBe('carol-workstation-with-a-rather-long-hostname');
+	const [chip, box] = await Promise.all([long.boundingBox(), applies.boundingBox()]);
+	expect(chip!.x + chip!.width).toBeLessThanOrEqual(box!.x + box!.width + 1);
+
+	if (SHOTS) await page.screenshot({ path: `${SHOTS}/phone-applies-504.png` });
+});
+
+test.describe('narrow screenshots', () => {
+	test.skip(!SHOTS, 'set CONTEXT_SHOTS to a directory to write the review screenshots');
+
+	test('scope dropdown and group band at phone width', async ({ page }) => {
+		await page.setViewportSize({ width: 504, height: 800 });
+		await stub(page);
+		await page.goto('/context');
+		await expect(row(page, 'cli-tools')).toBeVisible();
+		await page.screenshot({ path: `${SHOTS}/phone-scope-504.png` });
+		await page.locator('[data-context-scope] select').selectOption('g-workers');
+		await page.screenshot({ path: `${SHOTS}/phone-scope-group-504.png` });
 	});
 });

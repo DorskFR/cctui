@@ -9,6 +9,7 @@ pub use cctui_server_kernel::sessions_types::LIVE_WITHIN_SECS;
 pub const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(15);
 const REAP_AFTER_SECS: f64 = 600.0;
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn stamp(pool: &PgPool, pod: &str, sessions: &[String]) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO session_viewers (session_id, pod, seen_at) \
@@ -43,6 +44,7 @@ pub async fn closed<S: SessionsContext>(state: &S, session_id: &str) {
 
 /// Re-stamp what this pod holds, drop what it no longer holds, and reap rows
 /// a crashed replica left behind.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn heartbeat<S: SessionsContext>(state: &S) {
     let held = state.bus().viewed_sessions();
     let pod = state.presence_pod();
@@ -67,6 +69,7 @@ pub async fn heartbeat<S: SessionsContext>(state: &S) {
 }
 
 /// Whether any of `sessions` is open in a client on any replica.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn any_viewed(pool: &PgPool, sessions: &[String]) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM session_viewers \

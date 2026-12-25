@@ -15,10 +15,12 @@ use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::blobs_types::StoredBlob;
 use cctui_server_kernel::error::AppError;
 use cctui_server_kernel::events::Actor;
+use cctui_server_kernel::notify_types::NewNotification;
 use cctui_server_kernel::sessions_types::{
-    ArchiveOutcome, ConversationQuery, Followed, Header, Reader, RenderableRow, Rendered,
-    RenderedThread,
+    ArchiveOutcome, ConversationQuery, Followed, Header, HeldMessage, Incoming, Reader,
+    RenderableRow, Rendered, RenderedThread,
 };
+use cctui_server_sessions::routes::sessions;
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -60,10 +62,7 @@ impl SessionsHooks for AppState {
         adapter_id: &str,
         params: &ConversationQuery,
     ) -> Result<Vec<RenderableRow>, sqlx::Error> {
-        cctui_server_sessions::routes::sessions::renderable_rows(
-            pool, session_id, adapter_id, params,
-        )
-        .await
+        sessions::renderable_rows(pool, session_id, adapter_id, params).await
     }
     async fn archive_one(
         &self,
@@ -72,10 +71,7 @@ impl SessionsHooks for AppState {
         initiator: RemoveInitiator,
         actor: Actor,
     ) -> Result<ArchiveOutcome, sqlx::Error> {
-        cctui_server_sessions::routes::sessions::archive_one(
-            self, session_id, force, initiator, actor,
-        )
-        .await
+        sessions::archive_one(self, session_id, force, initiator, actor).await
     }
     async fn machine_user(
         &self,
@@ -104,6 +100,9 @@ impl SessionsHooks for AppState {
     async fn refuse_while_pending(&self, pool: &PgPool, session_id: &str) -> Result<(), AppError> {
         cctui_server_sessions::followup_op::refuse_while_pending(pool, session_id).await
     }
+    async fn hold_cold(&self, message: &Incoming<'_>) -> Option<HeldMessage> {
+        cctui_server_sessions::cold_hold::hold_or_deliver(self, message).await
+    }
     async fn conversation(
         &self,
         reader: Reader<'_>,
@@ -129,6 +128,9 @@ impl SessionsHooks for AppState {
         budget: usize,
     ) -> RenderedThread {
         cctui_server_sessions::transcript_md::render_thread(page, roles, budget)
+    }
+    fn alert(&self, notice: NewNotification) {
+        cctui_server_sessions::ports::SessionsNotify::alert(self, notice);
     }
 }
 

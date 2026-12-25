@@ -5,11 +5,7 @@ use uuid::Uuid;
 
 pub use cctui_server_kernel::dispatch_types::Launch;
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "prepare", command_id = %command, user_id = %actor),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(command_id = %command, user_id = %actor))]
 pub async fn prepare(
     pool: &PgPool,
     command: Uuid,
@@ -22,22 +18,14 @@ pub async fn prepare(
     Ok(())
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "delivered", command_id = %command),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(command_id = %command))]
 pub async fn delivered(pool: &PgPool, command: Uuid) -> Result<(), sqlx::Error> {
     cctui_telemetry::db::traced("UPDATE machine_launches SET state='delivered',updated_at=now() WHERE command_id=$1 AND state='prepared'", |sql| sqlx::query(sql)
         .bind(command).execute(pool)).await?;
     Ok(())
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "delivery_failed", command_id = %command),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(command_id = %command))]
 pub async fn delivery_failed(
     pool: &PgPool,
     command: Uuid,
@@ -53,12 +41,7 @@ pub async fn delivery_failed(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "verdict",
-        command_id = %command,
-        machine_id = %machine,
-        user_id = %owner,
-    ),
+    fields(command_id = %command, machine_id = %machine, user_id = %owner)
 )]
 pub async fn verdict(
     pool: &PgPool,
@@ -77,12 +60,7 @@ pub async fn verdict(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "registered",
-        session_id = %session,
-        machine_id = %machine,
-        user_id = %owner,
-    ),
+    fields(session_id = %session, machine_id = %machine, user_id = %owner)
 )]
 pub async fn registered(
     pool: &PgPool,
@@ -96,11 +74,7 @@ pub async fn registered(
     Ok(())
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "find", user_id = ?actor),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = ?actor))]
 pub async fn find(
     pool: &PgPool,
     identity: &str,
@@ -108,4 +82,21 @@ pub async fn find(
 ) -> Result<Option<Launch>, sqlx::Error> {
     sqlx::query_as("SELECT command_id,session_id,registered_session_id,machine_id,user_id,acting_user_id,adapter_id,working_dir,name,model,effort,state,detail FROM machine_launches WHERE (command_id::text=$1 OR session_id=$1 OR registered_session_id=$1) AND ($2::uuid IS NULL OR acting_user_id=$2)")
         .bind(identity).bind(actor).fetch_optional(pool).await
+}
+
+/// What a launch says when its daemon took the frame and then went silent.
+pub const NEVER_ANSWERED: &str = "daemon never answered";
+
+/// Fails the launches still unanswered `after_secs` past delivery.
+///
+/// The flip is atomic, so with several replicas sweeping each launch is
+/// returned to exactly one of them.
+#[tracing::instrument(target = "otel", skip_all, fields(after_secs))]
+pub async fn expire_delivered(
+    pool: &PgPool,
+    after_secs: i64,
+    detail: &str,
+) -> Result<Vec<Launch>, sqlx::Error> {
+    cctui_telemetry::db::traced("UPDATE machine_launches ml SET state='delivery_failed',detail=$2,updated_at=now() WHERE ml.state='delivered' AND ml.registered_session_id IS NULL AND ml.updated_at < now() - $1::bigint * interval '1 second' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=ml.session_id) RETURNING command_id,session_id,registered_session_id,machine_id,user_id,acting_user_id,adapter_id,working_dir,name,model,effort,state,detail", |sql| sqlx::query_as(sql)
+        .bind(after_secs).bind(detail).fetch_all(pool)).await
 }

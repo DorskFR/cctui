@@ -7,13 +7,18 @@ import type { SessionContextResponse } from "@bindings/SessionContextResponse";
 import type { BulkContextUpdate } from "@bindings/BulkContextUpdate";
 import type { BulkContextOutcome } from "@bindings/BulkContextOutcome";
 import type { AttachedContextRef } from "@bindings/AttachedContextRef";
+import type { SavedContextItem } from "@bindings/SavedContextItem";
 import type { SettlePendingRequest } from "@bindings/SettlePendingRequest";
 import type { ContextRevision } from "@bindings/ContextRevision";
 import type { MachineGroup } from "@bindings/MachineGroup";
 import type { MachineGroupSpec } from "@bindings/MachineGroupSpec";
+import { andThen } from "./andThen";
 import { endpoints } from "./endpoints";
 import { qk } from "./keys";
 import { hasFeature } from "#lib/features.svelte.ts";
+import { waiting } from "#lib/waiting.svelte.ts";
+import { toasts } from "#lib/toast.svelte.ts";
+import { m } from "#lib/paraglide/messages.js";
 
 const list = <T>(v: unknown): T[] => (Array.isArray(v) ? v : []);
 const field = (v: unknown, key: string): unknown =>
@@ -34,10 +39,14 @@ export const asItems = (v: unknown): ContextItem[] =>
 export const asResolved = (v: unknown): ResolvedContextResponse => ({
   rules: asItems(field(v, "rules")),
   memories: asItems(field(v, "memories")),
+  dropped: list(field(v, "dropped")),
+  total_bytes: Number(field(v, "total_bytes") ?? 0),
+  max_bytes: Number(field(v, "max_bytes") ?? 0),
 });
 export const asSessionContext = (v: unknown): SessionContextResponse => ({
   rules: list(field(v, "rules")),
   memories: list(field(v, "memories")),
+  dropped: list(field(v, "dropped")),
 });
 /** The owner's current version of an item a session received, when it has
  * moved past the one delivered. */
@@ -69,12 +78,18 @@ export const writableSpec = (spec: ContextItemSpec): ContextItemSpec => {
   return { ...spec, match };
 };
 
-export const useContextItems = (enabled: () => boolean = () => true) =>
-  createQuery(() => ({
-    queryKey: qk.context,
-    queryFn: async () => asItems(await endpoints.contextItems()),
-    enabled: enabled() && hasFeature("context"),
-  }));
+export const useContextItems = (
+  enabled: () => boolean = () => true,
+  everyone: () => boolean = () => false,
+) =>
+  createQuery(() => {
+    const all = everyone();
+    return {
+      queryKey: all ? qk.contextEveryone : qk.context,
+      queryFn: async () => asItems(await endpoints.contextItems(all)),
+      enabled: enabled() && hasFeature("context"),
+    };
+  });
 
 export const useContextRevisions = (id: () => string | null) =>
   createQuery(() => ({
@@ -96,20 +111,12 @@ export function useMachineGroupActions() {
   const qc = useQueryClient();
   const invalidate = () => qc.invalidateQueries({ queryKey: qk.context });
   return {
-    create: async (spec: MachineGroupSpec): Promise<MachineGroup> => {
-      const group = await endpoints.createMachineGroup(spec);
-      await invalidate();
-      return group;
-    },
-    update: async (id: string, spec: MachineGroupSpec): Promise<MachineGroup> => {
-      const group = await endpoints.updateMachineGroup(id, spec);
-      await invalidate();
-      return group;
-    },
-    remove: async (id: string): Promise<void> => {
-      await endpoints.deleteMachineGroup(id);
-      await invalidate();
-    },
+    create: (spec: MachineGroupSpec) =>
+      andThen(endpoints.createMachineGroup(spec), invalidate),
+    update: (id: string, spec: MachineGroupSpec) =>
+      andThen(endpoints.updateMachineGroup(id, spec), invalidate),
+    remove: (id: string) =>
+      andThen(endpoints.deleteMachineGroup(id), invalidate),
   };
 }
 
@@ -167,24 +174,42 @@ export const useSessionContext = (
     enabled: enabled() && !!sessionId() && hasFeature("context"),
   }));
 
+const kb = (bytes: number) => `${(bytes / 1024).toFixed(1)} KB`;
+
+/** Says so when a saved rule pushes others out of a session. */
+function told(saved: SavedContextItem): SavedContextItem {
+  const o = saved?.overflow;
+  if (!o) return saved;
+  const machine = o.machine ?? "";
+  toasts.info(
+    m.context_page_overflow({
+      where: o.path
+        ? m.context_page_overflow_in({ machine, path: o.path })
+        : m.context_page_overflow_on({ machine }),
+      total: kb(o.total_bytes),
+      max: kb(o.max_bytes),
+      names: o.dropped.join(", "),
+    }),
+  );
+  return saved;
+}
+
 export function useContextActions() {
   const qc = useQueryClient();
   const invalidate = () => qc.invalidateQueries({ queryKey: qk.context });
   return {
     create: async (spec: ContextItemSpec): Promise<ContextItem> => {
-      const item = await endpoints.createContextItem(writableSpec(spec));
+      const item = told(await endpoints.createContextItem(writableSpec(spec)));
       await invalidate();
       return item;
     },
     update: async (id: string, spec: ContextItemSpec): Promise<ContextItem> => {
-      const item = await endpoints.updateContextItem(id, { spec: writableSpec(spec) });
+      const item = told(await endpoints.updateContextItem(id, { spec: writableSpec(spec) }));
       await invalidate();
       return item;
     },
-    remove: async (id: string): Promise<void> => {
-      await endpoints.deleteContextItem(id);
-      await invalidate();
-    },
+    remove: (id: string) =>
+      andThen(endpoints.deleteContextItem(id), invalidate),
     bulk: async (req: BulkContextUpdate): Promise<BulkContextOutcome[]> => {
       const res = await endpoints.bulkUpdateContext(req);
       await invalidate();
@@ -192,8 +217,9 @@ export function useContextActions() {
     },
     approvePending: async (seen: ContextItem): Promise<ContextItem> => {
       try {
-        return await endpoints.approveContextPending(seen.id, renderedAs(seen));
+        return told(await endpoints.approveContextPending(seen.id, renderedAs(seen)));
       } finally {
+        waiting.refreshSoon();
         await invalidate();
       }
     },
@@ -201,6 +227,7 @@ export function useContextActions() {
       try {
         return await endpoints.rejectContextPending(seen.id, renderedAs(seen));
       } finally {
+        waiting.refreshSoon();
         await invalidate();
       }
     },

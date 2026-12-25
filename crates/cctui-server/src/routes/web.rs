@@ -42,8 +42,7 @@ pub async fn version(
 /// webui can say so instead of silently showing a stale "up to date".
 pub async fn refresh_version(State(state): State<AppState>) -> Result<Json<VersionInfo>, AppError> {
     if !update_check::enabled_from_env() {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
+        return Err(AppError::conflict(
             "update check is disabled on this server (CCTUI_UPDATE_CHECK=0)",
         ));
     }
@@ -71,7 +70,8 @@ async fn manifest_info(state: &AppState) -> VersionInfo {
         repo_url: REPO_URL,
         commit_url,
         latest_version: latest.as_ref().map(|l| l.version.clone()),
-        latest_url: latest.map(|l| l.url),
+        latest_url: latest.as_ref().map(|l| l.url.clone()),
+        latest_server_version: latest.and_then(|l| l.server_version),
         instance_name: None,
         self_update_ready: false,
         self_update_hook: false,
@@ -153,6 +153,7 @@ mod tests {
             "commit_url",
             "latest_version",
             "latest_url",
+            "latest_server_version",
             "instance_name",
             "self_update_ready",
             "self_update_hook",

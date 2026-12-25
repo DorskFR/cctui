@@ -39,10 +39,17 @@ type Row = (
     Option<String>,
 );
 
+/// Of the resolved items, how many of the newest a list still carries.
+const RESOLVED_SHOWN: i64 = 50;
+
 /// Open items first (blocking ahead of the rest), then resolved ones oldest
 /// first, so the list a model reads back needs no re-sorting.
 const LIST_SQL: &str = "SELECT id, title, detail, kind, blocking, status, note, created_at, \
-                        resolved_at, resolved_by FROM session_user_actions WHERE session_id = $1 \
+                        resolved_at, resolved_by FROM session_user_actions \
+                        WHERE session_id = $1 AND (status = 'open' OR id IN ( \
+                          SELECT id FROM session_user_actions \
+                          WHERE session_id = $1 AND status <> 'open' \
+                          ORDER BY resolved_at DESC NULLS LAST, id LIMIT $2)) \
                         ORDER BY (status <> 'open'), (blocking AND status = 'open') DESC, \
                         created_at";
 
@@ -78,13 +85,10 @@ fn clean_optional(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "list", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn list(pool: &sqlx::PgPool, session_id: &str) -> Result<Vec<UserAction>, AppError> {
-    let rows: Vec<Row> = sqlx::query_as(LIST_SQL).bind(session_id).fetch_all(pool).await?;
+    let rows: Vec<Row> =
+        sqlx::query_as(LIST_SQL).bind(session_id).bind(RESOLVED_SHOWN).fetch_all(pool).await?;
     Ok(rows.into_iter().map(to_action).collect())
 }
 
@@ -103,7 +107,8 @@ fn broadcast(state: &impl KernelContext, list: &UserActionList) {
     });
 }
 
-/// A session that can no longer act on its list still shows it; only writes stop.
+/// A session that can no longer act on its list still shows it; only its own
+/// writes stop, the user can settle what is open.
 async fn writable(pool: &sqlx::PgPool, session_id: &str) -> Result<bool, AppError> {
     let status: Option<String> = sqlx::query_scalar("SELECT status FROM sessions WHERE id = $1")
         .bind(session_id)
@@ -113,11 +118,7 @@ async fn writable(pool: &sqlx::PgPool, session_id: &str) -> Result<bool, AppErro
 }
 
 /// Add one item, or return the existing open item with the same title.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "add", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn add(
     state: &impl KernelContext,
     session_id: &str,
@@ -139,9 +140,9 @@ pub async fn add(
         result.added = Some(existing.id);
         return Ok(result);
     }
-    if result.list.items.len() >= USER_ACTION_LIMIT {
+    if result.list.items.iter().filter(|i| i.status.is_open()).count() >= USER_ACTION_LIMIT {
         result.error = Some(format!(
-            "this session already holds {USER_ACTION_LIMIT} user actions; tick or drop some before \
+            "this session already holds {USER_ACTION_LIMIT} open user actions; tick or drop some before \
              adding more"
         ));
         return Ok(result);
@@ -192,11 +193,7 @@ pub use cctui_server_kernel::notify_types::Ticked;
 ///
 /// The caller gates on [`writable`] first, so a rejected tick can say *why*
 /// instead of pretending the item is gone.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "tick", session_id = %session_id, action_id = %id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, action_id = %id))]
 pub async fn tick(
     state: &impl NotifyContext,
     session_id: &str,
@@ -254,28 +251,21 @@ async fn daemon_session(
     headers: &HeaderMap,
     session_id: &str,
 ) -> Result<(), AppError> {
-    let caller = state
-        .machine_user(headers)
-        .await
-        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+    let caller = state.machine_user(headers).await?;
     let owner: Option<Option<Uuid>> =
         sqlx::query_scalar("SELECT user_id FROM sessions WHERE id = $1")
             .bind(session_id)
             .fetch_optional(state.pool())
             .await?;
     match owner {
-        None => Err(AppError::new(StatusCode::NOT_FOUND, "calling session not found")),
+        None => Err(AppError::not_found("calling session not found")),
         Some(uid) if uid == Some(caller) => Ok(()),
         Some(_) => Err(AppError::new(StatusCode::FORBIDDEN, "session belongs to another user")),
     }
 }
 
 /// `POST /api/v1/daemon/sessions/{id}/user-actions`.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "daemon_add", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn daemon_add<S: NotifyContext>(
     State(state): State<S>,
     headers: HeaderMap,
@@ -287,11 +277,7 @@ pub async fn daemon_add<S: NotifyContext>(
 }
 
 /// `POST /api/v1/daemon/sessions/{id}/user-actions/tick`.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "daemon_tick", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn daemon_tick<S: NotifyContext>(
     State(state): State<S>,
     headers: HeaderMap,
@@ -336,11 +322,7 @@ pub async fn daemon_tick<S: NotifyContext>(
 // ---- user-facing: the route's `Resource(Session, ..)` guard is the gate ----
 
 /// `GET /api/v1/sessions/{id}/user-actions`.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "get_list", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn get_list<S: KernelContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -368,19 +350,13 @@ pub struct UiTickResult {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "ui_tick", session_id = %session_id, action_id = %action_id),
+    fields(session_id = %session_id, action_id = %action_id)
 )]
 pub async fn ui_tick<S: NotifyContext>(
     State(state): State<S>,
     Path((session_id, action_id)): Path<(String, Uuid)>,
     Json(req): Json<UiTick>,
 ) -> Result<Json<UiTickResult>, AppError> {
-    if !writable(state.pool(), &session_id).await? {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            "this session is archived, so its list is read-only",
-        ));
-    }
     let ticked = tick(
         &state,
         &session_id,
@@ -393,9 +369,7 @@ pub async fn ui_tick<S: NotifyContext>(
     match ticked {
         Ticked::Applied(list) => Ok(Json(UiTickResult { list, applied: true })),
         Ticked::AlreadyResolved(list, _) => Ok(Json(UiTickResult { list, applied: false })),
-        Ticked::Missing => {
-            Err(AppError::new(StatusCode::NOT_FOUND, "no such user action on this session"))
-        }
+        Ticked::Missing => Err(AppError::not_found("no such user action on this session")),
     }
 }
 

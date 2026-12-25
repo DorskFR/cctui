@@ -30,6 +30,8 @@ pub const SECRET_ENV: [&str; 7] = [
     "CCTUI_SMTP_URL",
 ];
 
+const DEFAULT_EXTERNAL_URL: &str = "http://localhost:8700";
+
 pub const DEFAULT_UPLOAD_BODY_LIMIT: u64 = 24 * 1024 * 1024;
 pub const UPLOAD_BODY_LIMIT_ENV: &str = "CCTUI_UPLOAD_BODY_LIMIT";
 
@@ -154,6 +156,9 @@ pub struct Config {
     /// case — derives it from `external_url`'s host. Set it only to scope
     /// passkeys to a parent domain of the host serving the UI.
     pub rp_id: Option<String>,
+    /// `CCTUI_ANDROID_APPS` (comma-separated `package=SHA-256 fingerprint`): Android apps that
+    /// may use this server's passkeys and open its links. Empty by default.
+    pub android_apps: Vec<kagi::AndroidApp>,
     /// `CCTUI_PLUGINS_DIR`: folder of runtime plugins. `None` = feature off.
     pub plugins_dir: Option<std::path::PathBuf>,
     /// How long a session may sit without activity before the reaper
@@ -405,6 +410,14 @@ impl Config {
             errors.push("DATABASE_URL must be set".into());
             String::new()
         });
+        let android_apps = set("CCTUI_ANDROID_APPS")
+            .map(|s| {
+                kagi::parse_android_apps(&s).unwrap_or_else(|e| {
+                    errors.push(format!("CCTUI_ANDROID_APPS: {e}"));
+                    Vec::new()
+                })
+            })
+            .unwrap_or_default();
         let http_dispatchers = set("CCTUI_HTTP_DISPATCHERS")
             .map(|s| {
                 serde_json::from_str(&s).unwrap_or_else(|e| {
@@ -434,8 +447,7 @@ impl Config {
         }
 
         let token = |k: &str| set(k).map(|v| Secret::fixed(k, &v));
-        let external_url =
-            get("CCTUI_EXTERNAL_URL").unwrap_or_else(|| "http://localhost:8700".into());
+        let external_url = get("CCTUI_EXTERNAL_URL").unwrap_or_else(|| DEFAULT_EXTERNAL_URL.into());
         let allowed_origins =
             parse_allowed_origins(get("CCTUI_ALLOWED_ORIGINS").as_deref(), &external_url);
         let preview_host = match get("CCTUI_PREVIEW_HOST") {
@@ -454,6 +466,7 @@ impl Config {
             allowed_origins,
             preview_host,
             rp_id: set("CCTUI_RP_ID"),
+            android_apps,
             plugins_dir: set("CCTUI_PLUGINS_DIR").map(std::path::PathBuf::from),
             inactive_after_secs: get("CCTUI_INACTIVE_AFTER")
                 .or_else(|| get("CCTUI_HEARTBEAT_TIMEOUT"))
@@ -505,6 +518,11 @@ impl Config {
             tracing::warn!("CCTUI_EMOJI_ENDPOINT is ignored: feature `organising` is off");
         }
         self
+    }
+
+    #[must_use]
+    pub fn has_external_url(&self) -> bool {
+        self.external_url != DEFAULT_EXTERNAL_URL
     }
 
     #[must_use]
@@ -585,6 +603,7 @@ impl Config {
             allowed_origins,
             preview_host: None,
             rp_id: None,
+            android_apps: Vec::new(),
             plugins_dir: None,
             inactive_after_secs: 0,
             archive_after_secs: 0,
@@ -783,6 +802,7 @@ mod tests {
             allowed_origins: vec![],
             preview_host: None,
             rp_id: None,
+            android_apps: Vec::new(),
             plugins_dir: None,
             inactive_after_secs: 0,
             archive_after_secs: 0,
@@ -1009,12 +1029,14 @@ mod tests {
     fn from_lookup_reports_every_invalid_var() {
         let env = |k: &str| match k {
             "CCTUI_HTTP_DISPATCHERS" => Some("not json".to_owned()),
+            "CCTUI_ANDROID_APPS" => Some("org.example.app=*".to_owned()),
             "CCTUI_CLAUDE_LITELLM_MODELS" => Some("{}".to_owned()),
             _ => None,
         };
         let msg = Config::from_lookup(env).unwrap_err().to_string();
         assert!(msg.contains("DATABASE_URL"), "{msg}");
         assert!(msg.contains("CCTUI_HTTP_DISPATCHERS"), "{msg}");
+        assert!(msg.contains("CCTUI_ANDROID_APPS"), "{msg}");
         assert!(msg.contains("CCTUI_CLAUDE_LITELLM_MODELS"), "{msg}");
     }
 
@@ -1025,6 +1047,19 @@ mod tests {
         assert_eq!(cfg.database_url, "postgres://x");
         assert_eq!(cfg.port, 8700);
         assert!(cfg.http_dispatchers.is_empty());
+        assert!(cfg.android_apps.is_empty());
+    }
+
+    #[test]
+    fn an_external_url_counts_only_when_it_is_set() {
+        let env = |k: &str| match k {
+            "DATABASE_URL" => Some("postgres://x".to_owned()),
+            "CCTUI_EXTERNAL_URL" => Some("https://cctui.example.com".to_owned()),
+            _ => None,
+        };
+        assert!(Config::from_lookup(env).unwrap().has_external_url());
+        let without = Config::from_lookup(|k| env(k).filter(|_| k == "DATABASE_URL")).unwrap();
+        assert!(!without.has_external_url());
     }
 
     #[test]

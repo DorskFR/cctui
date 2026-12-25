@@ -187,7 +187,7 @@ fn notify_url(target: &Target, raw: Option<&str>) -> Result<Option<String>, Stri
     Ok(Some(url))
 }
 
-/// A dispatcher refuses caller env that redirects egress; say so at save time.
+/// A dispatcher refuses caller env that redirects egress or is its own; say so at save time.
 fn env_edit(target: &Target, req: &LaunchPresetRequest) -> Result<EnvEdit, String> {
     if req.env_keys.is_none() && req.env.is_none() {
         return Ok(EnvEdit::Unchanged);
@@ -199,7 +199,7 @@ fn env_edit(target: &Target, req: &LaunchPresetRequest) -> Result<EnvEdit, Strin
         && let Some(name) = keep
             .iter()
             .chain(set.keys())
-            .find(|n| n.ends_with("_BASE_URL") || n.starts_with("WORKER_NET_"))
+            .find(|n| n.ends_with("_BASE_URL") || cctui_proto::worker_env::is_reserved_env_key(n))
     {
         return Err(format!("env {name} is reserved on a dispatcher target"));
     }
@@ -285,22 +285,13 @@ pub fn validate(req: &LaunchPresetRequest) -> Result<ValidPreset, String> {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
-    use cctui_proto::adapter::PermissionMode;
-    use cctui_proto::api::presets::{LaunchPresetRequest, OnStale, Overlap, SpawnTemplate};
+    use cctui_proto::api::presets::LaunchPresetRequest;
     use uuid::Uuid;
 
-    use super::{AccountPick, EnvEdit, Target, validate};
-
-    fn machine() -> LaunchPresetRequest {
-        LaunchPresetRequest {
-            name: " nightly ".into(),
-            prompt: "triage the queue".into(),
-            machine_id: Some(Uuid::nil()),
-            working_dir: Some("/w".into()),
-            ..LaunchPresetRequest::default()
-        }
-    }
+    use super::{EnvEdit, validate};
 
     fn container() -> LaunchPresetRequest {
         LaunchPresetRequest {
@@ -312,122 +303,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_machine_preset_gets_the_defaults() {
-        let valid = validate(&machine()).unwrap();
-        assert_eq!(valid.name, "nightly");
-        assert_eq!((valid.fresh_secs, valid.max_batch), (900, 20));
-        assert_eq!(valid.on_stale, OnStale::Followup);
-        let Target::Machine { adapter_id, .. } = valid.target else { panic!("machine target") };
-        assert_eq!(adapter_id, "claude-code");
-    }
-
-    #[test]
-    fn fresh_secs_and_max_batch_are_clamped() {
-        for (raw, want) in [(Some(1), 60), (Some(59), 60), (Some(600), 600), (Some(99_999), 2700)] {
-            let req = LaunchPresetRequest { fresh_secs: raw, ..machine() };
-            assert_eq!(validate(&req).unwrap().fresh_secs, want, "{raw:?}");
-        }
-        for (raw, want) in [(Some(0), 1), (Some(-3), 1), (Some(500), 100), (None, 20)] {
-            let req = LaunchPresetRequest { max_batch: raw, ..machine() };
-            assert_eq!(validate(&req).unwrap().max_batch, want, "{raw:?}");
-        }
-    }
-
-    #[test]
-    fn a_target_is_a_machine_or_a_dispatcher() {
-        assert!(validate(&container()).is_ok());
-        let both = LaunchPresetRequest { dispatcher_id: Some(Uuid::nil()), ..machine() };
-        assert!(validate(&both).unwrap_err().contains("not both"));
-        let neither = LaunchPresetRequest { machine_id: None, working_dir: None, ..machine() };
-        assert!(validate(&neither).unwrap_err().contains("needs a target"));
-        let no_cwd = LaunchPresetRequest { working_dir: Some(" ".into()), ..machine() };
-        assert!(validate(&no_cwd).unwrap_err().contains("working_dir"));
-        let relative = LaunchPresetRequest { working_dir: Some("w".into()), ..machine() };
-        assert!(validate(&relative).unwrap_err().contains("absolute"));
-        let no_profile = LaunchPresetRequest { profile: None, ..container() };
-        assert!(validate(&no_profile).unwrap_err().contains("profile"));
-        let model = LaunchPresetRequest { model: Some("opus".into()), ..container() };
-        assert!(validate(&model).unwrap_err().contains("machine targets only"));
-    }
-
-    #[test]
-    fn a_machine_preset_picks_at_most_one_account_and_defaults_to_auto() {
-        let pick = |req: LaunchPresetRequest| match validate(&req).map(|v| v.target) {
-            Ok(Target::Machine { account, .. }) => Ok(account),
-            Ok(Target::Container { .. }) => panic!("machine target"),
-            Err(e) => Err(e),
-        };
-        let id = Uuid::from_u128(7);
-        assert_eq!(pick(machine()), Ok(AccountPick::Auto));
-        assert_eq!(
-            pick(LaunchPresetRequest { account_id: Some(id), ..machine() }),
-            Ok(AccountPick::Account(id))
-        );
-        assert_eq!(
-            pick(LaunchPresetRequest { pool_id: Some(id), ..machine() }),
-            Ok(AccountPick::Pool(id))
-        );
-        assert_eq!(
-            pick(LaunchPresetRequest { no_account: true, ..machine() }),
-            Ok(AccountPick::Unbound)
-        );
-        let two = LaunchPresetRequest { account_id: Some(id), no_account: true, ..machine() };
-        assert!(pick(two).unwrap_err().contains("at most one"));
-        let on_container = LaunchPresetRequest { pool_id: Some(id), ..container() };
-        assert!(validate(&on_container).unwrap_err().contains("machine targets only"));
-    }
-
-    #[test]
-    fn a_machine_preset_taking_external_sources_must_be_guarded() {
-        for mode in [None, Some(PermissionMode::Yolo), Some(PermissionMode::Whip)] {
-            let req =
-                LaunchPresetRequest { external_sources: true, permission_mode: mode, ..machine() };
-            assert!(validate(&req).unwrap_err().contains("guarded"), "{mode:?}");
-        }
-        for mode in [PermissionMode::Ask, PermissionMode::Auto] {
-            let req = LaunchPresetRequest {
-                external_sources: true,
-                permission_mode: Some(mode),
-                ..machine()
-            };
-            assert!(validate(&req).is_ok(), "{mode:?}");
-        }
-        let unguarded_internal =
-            LaunchPresetRequest { permission_mode: Some(PermissionMode::Yolo), ..machine() };
-        assert!(validate(&unguarded_internal).is_ok());
-        let external_container = LaunchPresetRequest { external_sources: true, ..container() };
-        assert!(validate(&external_container).is_ok());
-    }
-
-    #[test]
-    fn notify_url_is_an_https_url_on_a_dispatcher_target() {
-        let url = Some(" https://n8n.example/hook ".to_owned());
-        let container_url = LaunchPresetRequest { notify_url: url.clone(), ..container() };
-        assert_eq!(
-            validate(&container_url).unwrap().notify_url.as_deref(),
-            Some("https://n8n.example/hook")
-        );
-        let machine_url = LaunchPresetRequest { notify_url: url, ..machine() };
-        assert!(validate(&machine_url).unwrap_err().contains("dispatcher targets only"));
-        let plain = LaunchPresetRequest { notify_url: Some("http://x/h".into()), ..container() };
-        assert!(validate(&plain).unwrap_err().contains("https"));
-        let blank = LaunchPresetRequest { notify_url: Some(" ".into()), ..container() };
-        assert_eq!(validate(&blank).unwrap().notify_url, None);
-    }
-
-    #[test]
-    fn name_prompt_and_cron_are_checked() {
-        assert!(validate(&LaunchPresetRequest { name: " ".into(), ..machine() }).is_err());
-        assert!(validate(&LaunchPresetRequest { prompt: "\n".into(), ..machine() }).is_err());
-        let bad_cron = LaunchPresetRequest { cron: Some("every day".into()), ..machine() };
-        assert!(validate(&bad_cron).unwrap_err().starts_with("cron"));
-        let cron = LaunchPresetRequest { cron: Some(" 0 9 * * 1-5 ".into()), ..machine() };
-        assert_eq!(validate(&cron).unwrap().cron.as_deref(), Some("0 9 * * 1-5"));
-        let blank = LaunchPresetRequest { cron: Some(String::new()), ..machine() };
-        assert_eq!(validate(&blank).unwrap().cron, None);
-    }
-
     fn env(pairs: &[(&str, &str)]) -> cctui_proto::api::presets::EnvValues {
         cctui_proto::api::presets::EnvValues(
             pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
@@ -435,102 +310,14 @@ mod tests {
     }
 
     #[test]
-    fn env_is_left_alone_unless_the_request_names_it() {
-        assert_eq!(validate(&machine()).unwrap().env, EnvEdit::Unchanged);
-        let keys_only = LaunchPresetRequest { env_keys: Some(vec!["A".into()]), ..machine() };
-        assert_eq!(
-            validate(&keys_only).unwrap().env,
-            EnvEdit::Edit { keep: vec!["A".into()], set: crate::sealed_env::EnvMap::new() }
-        );
-        let values_only = LaunchPresetRequest { env: Some(env(&[("B", "v")])), ..machine() };
-        let EnvEdit::Edit { keep, set } = validate(&values_only).unwrap().env else {
-            panic!("an edit")
-        };
-        assert!(keep.is_empty());
-        assert_eq!(set.get("B").map(String::as_str), Some("v"));
-        let cleared = LaunchPresetRequest { env_keys: Some(Vec::new()), ..machine() };
-        assert!(matches!(validate(&cleared).unwrap().env, EnvEdit::Edit { .. }));
-    }
-
-    #[test]
-    fn env_names_are_checked_and_values_stay_out_of_debug() {
-        let bad = LaunchPresetRequest { env_keys: Some(vec!["lower".into()]), ..machine() };
-        assert!(validate(&bad).unwrap_err().contains("invalid env key"));
-        let bad_value_key = LaunchPresetRequest { env: Some(env(&[("1X", "v")])), ..machine() };
-        assert!(validate(&bad_value_key).is_err());
-        let ok = LaunchPresetRequest { env: Some(env(&[("TOKEN", "s3cr3t-v4lue")])), ..machine() };
-        let valid = validate(&ok).unwrap();
-        assert!(!format!("{valid:?}").contains("s3cr3t-v4lue"), "{valid:?}");
-        assert!(format!("{valid:?}").contains("TOKEN"));
-    }
-
-    #[test]
     fn a_dispatcher_target_carries_env_but_not_a_reserved_name() {
         let carried = LaunchPresetRequest { env: Some(env(&[("FEED_TOKEN", "t")])), ..container() };
         assert!(matches!(validate(&carried).unwrap().env, EnvEdit::Edit { .. }));
-        for name in ["ANTHROPIC_BASE_URL", "WORKER_NET_PROXY"] {
+        for name in ["ANTHROPIC_BASE_URL", "WORKER_NET_PROXY", "PATH", "WARM_REPO_DIR", "TASK_X"] {
             let reserved = LaunchPresetRequest { env: Some(env(&[(name, "x")])), ..container() };
             assert!(validate(&reserved).unwrap_err().contains("reserved"), "{name}");
+            let kept = LaunchPresetRequest { env_keys: Some(vec![name.into()]), ..container() };
+            assert!(validate(&kept).unwrap_err().contains("reserved"), "{name}");
         }
-    }
-
-    #[test]
-    fn a_template_is_kept_unless_sent_and_normalised_when_it_is() {
-        assert_eq!(validate(&machine()).unwrap().template, None);
-        let sent = LaunchPresetRequest {
-            template: Some(SpawnTemplate {
-                effort: Some(" high ".into()),
-                service_tier: Some(" ".into()),
-                label_ids: vec!["l1".into(), " l1 ".into(), String::new(), "l2".into()],
-                context: Some(cctui_proto::api::SpawnContext { items: Vec::new(), auto: false }),
-                auto_archive: true,
-                attachment_names: vec!["forged.md".into()],
-                ..SpawnTemplate::default()
-            }),
-            ..machine()
-        };
-        let t = validate(&sent).unwrap().template.expect("sent");
-        assert_eq!(t.effort.as_deref(), Some("high"));
-        assert_eq!(t.service_tier, None);
-        assert_eq!(t.label_ids, ["l1", "l2"]);
-        assert_eq!(t.context, None, "an empty pick is no context");
-        assert!(t.auto_archive);
-        assert!(t.attachment_names.is_empty(), "files are set by their own route");
-    }
-
-    #[test]
-    fn a_dispatcher_target_takes_a_blank_template_only() {
-        let blank = LaunchPresetRequest { template: Some(SpawnTemplate::default()), ..container() };
-        assert!(validate(&blank).is_ok(), "a GET of a dispatcher preset round-trips");
-        let effort = LaunchPresetRequest {
-            template: Some(SpawnTemplate {
-                effort: Some("high".into()),
-                ..SpawnTemplate::default()
-            }),
-            ..container()
-        };
-        assert!(validate(&effort).unwrap_err().contains("machine targets only"));
-    }
-
-    #[test]
-    fn a_schedule_defaults_to_utc_enabled_and_overlapping() {
-        let valid = validate(&machine()).unwrap();
-        assert_eq!(
-            (valid.timezone.as_str(), valid.enabled, valid.overlap),
-            ("UTC", true, Overlap::Allow)
-        );
-        let set = LaunchPresetRequest {
-            timezone: Some(" Asia/Tokyo ".into()),
-            enabled: Some(false),
-            overlap: Some(Overlap::Skip),
-            ..machine()
-        };
-        let valid = validate(&set).unwrap();
-        assert_eq!(
-            (valid.timezone.as_str(), valid.enabled, valid.overlap),
-            ("Asia/Tokyo", false, Overlap::Skip)
-        );
-        let long = LaunchPresetRequest { timezone: Some("x".repeat(65)), ..machine() };
-        assert!(validate(&long).unwrap_err().contains("timezone"));
     }
 }

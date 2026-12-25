@@ -4,8 +4,9 @@
 	let {
 		levels,
 		color = 'var(--danger)',
-		dim = false
-	}: { levels: number[]; color?: string; dim?: boolean } = $props();
+		dim = false,
+		snug = false
+	}: { levels: number[]; color?: string; dim?: boolean; snug?: boolean } = $props();
 
 	const DELAYS = Array.from({ length: WAVE_BARS }, (_, i) => ((i * 7) % 10) / 10);
 	const metered = $derived(levels.length > 0);
@@ -14,12 +15,13 @@
 	);
 </script>
 
-<span class="wave" class:metered class:dim aria-hidden="true" style:color>
-	{#if metered}
-		{#each heights as h, i (i)}<i style:transform="scaleY({Math.max(0.08, h)})"></i>{/each}
-	{:else}
-		{#each DELAYS as delay, i (i)}<i style:animation-delay="-{delay}s"></i>{/each}
-	{/if}
+<span class="wave" class:metered class:dim class:snug aria-hidden="true" style:color>
+	{#each heights as h, i (i)}
+		<i
+			style:transform={metered ? `scaleY(${Math.max(0.08, h)})` : undefined}
+			style:animation-delay={metered ? undefined : `-${DELAYS[i]}s`}
+		></i>
+	{/each}
 </span>
 
 <style>
@@ -27,17 +29,29 @@
 		flex: 1;
 		display: flex;
 		align-items: center;
-		justify-content: center;
+		justify-content: flex-end;
 		gap: 3px;
 		height: 1.5rem;
 		min-width: 0;
 		overflow: hidden;
 		transition: color var(--dur-fast) ease;
 	}
+	.wave.snug {
+		flex: 0 1 auto;
+	}
 	.wave.dim {
 		opacity: 0.4;
 	}
+	/* Centred while the bars fit; once they overflow, the oldest are clipped
+	   on the left and the newest level stays in view. */
+	.wave i:first-child {
+		margin-inline-start: auto;
+	}
+	.wave i:last-child {
+		margin-inline-end: auto;
+	}
 	.wave i {
+		flex: none;
 		width: 3px;
 		height: 100%;
 		border-radius: 2px;

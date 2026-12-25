@@ -514,6 +514,57 @@ async fn registration_writes_no_label_or_context_content_with_both_off() {
     .await;
 }
 
+/// Codex names a fork's thread itself, so the fork's rules are recorded under its command id. The
+/// thread that registers for it gets them, once.
+#[tokio::test]
+async fn a_fork_is_found_with_its_hook_rules_under_the_thread_id_it_registers() {
+    use cctui_server_accounts::hook_policy::{carry, for_session, record_for_session};
+    let Some(url) = cctui_server_kernel::test_support::db_url("start_fork_policy") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let state = AppState::for_test(pool.clone());
+    let (uid, mid) = seed_machine(&pool, "start-fork-policy").await;
+    let (thread, fork_key) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    let stop = cctui_proto::hook_policy::HookRule {
+        event: cctui_proto::hook_policy::HookEvent::Stop,
+        ..cctui_proto::hook_policy::no_direct_harness_rule()
+    };
+    let carried = carry("codex", Vec::new()).expect("rules");
+    record_for_session(&pool, &fork_key, &carried).await.expect("record");
+
+    let announce = |key: &str| AdapterEvent::SessionStarted {
+        local_id: thread.clone(),
+        meta: cctui_proto::adapter::SessionMeta {
+            working_dir: Some("/w".to_owned()),
+            parent_local_id: None,
+            extra: json!({ "context_key": key }),
+        },
+    };
+    super::on_session_event(&state, mid, uid, "codex", announce(&fork_key)).await.expect("started");
+    assert_eq!(for_session(&pool, &thread).await.expect("policy"), carried);
+
+    let other = Uuid::new_v4().to_string();
+    let more = carry("codex", vec![stop]).expect("rules");
+    record_for_session(&pool, &other, &more).await.expect("record");
+    super::on_session_event(&state, mid, uid, "codex", announce(&other)).await.expect("again");
+    assert_eq!(for_session(&pool, &thread).await.expect("policy"), carried, "once, not replaced");
+
+    for key in [&thread, &fork_key, &other] {
+        sqlx::query("DELETE FROM session_hook_policies WHERE session_id = $1")
+            .bind(key)
+            .execute(&pool)
+            .await
+            .ok();
+    }
+    cctui_server_sessions::routes::daemon::test_support::drop_machines(
+        &pool,
+        &[thread],
+        &[(uid, mid)],
+    )
+    .await;
+}
+
 /// A daemon reconnecting mid-dispatch re-announces a session whose turn
 /// already ended: the upsert keeps it live without reopening anything, the
 /// re-sent Status lands, and a completed end survives a later re-announce.

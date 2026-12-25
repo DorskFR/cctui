@@ -85,18 +85,23 @@ impl Launcher {
             // aborting, so the UI shows the account problem rather than the launch
             // silently dying.
             Err(e) => {
+                let detail = if crate::adapters::gateway_env::is_timeout(&e) {
+                    format!("launch refused: the server did not answer in time. ({e})")
+                } else if e.is::<super::DenyRulesUnread>() {
+                    format!("launch refused: {e}")
+                } else {
+                    format!(
+                        "account-bound session refused: the server returned no gateway \
+                         credential (account missing/unmintable). The worker was NOT \
+                         launched on ambient credentials — reconnect the account in cctui. \
+                         ({e})"
+                    )
+                };
                 let _ = self
                     .events
                     .send(AdapterEvent::SessionEnded {
                         local_id: local_id.to_owned(),
-                        reason: EndReason::Crashed {
-                            detail: format!(
-                                "account-bound session refused: the server returned no gateway \
-                                 credential (account missing/unmintable). The worker was NOT \
-                                 launched on ambient credentials — reconnect the account in cctui. \
-                                 ({e})"
-                            ),
-                        },
+                        reason: EndReason::Crashed { detail },
                     })
                     .await;
                 Err(e)
@@ -132,7 +137,6 @@ impl Launcher {
         // unavailable — a cold-resume must never relaunch the worker with empty
         // env (it would 401). Fail-closed inside `resolve_launch_env`.
         let launch = self.resolve_launch_env(local_id, env).await?;
-        let env = launch.env;
 
         // Re-apply the managed hook settings on cold resume so the revived worker
         // keeps its ask/permission/Stop hooks AND picks up the (possibly
@@ -140,8 +144,9 @@ impl Launcher {
         // has no `spec`: the policy comes from the server's record and the whip
         // posture from the sealed copy, never from the agent-writable settings.
         let seal_key = self.machine_key.as_deref();
-        let posture = HookPosture::recover(short, seal_key, launch.hook_policy.as_ref())
+        let posture = HookPosture::recover(short, seal_key, &launch)
             .with_context(|| format!("refusing to resume {short} without its hook policy"))?;
+        let env = launch.env;
         let st = StateJson::read(&self.jobs_root, short);
         // The relay is keyed by the cctui session id the server bound the
         // capability to, never a rotated `resumeSessionId`.
@@ -640,37 +645,14 @@ impl Launcher {
         cwd: &str,
     ) -> anyhow::Result<DeferredDispatch> {
         let (short, session_id) = (ids.short.as_str(), ids.session_id.as_str());
-        let whip = spec.permission_mode.is_some_and(cctui_proto::adapter::PermissionMode::is_whip);
         // Resolved before the managed settings file so the account settings are
         // merged under the managed hooks. Fail-closed: account-bound but
         // unmintable aborts rather than launching a worker that will 401.
         let launch_env = self.resolve_launch_env(session_id, &spec.env).await?;
         let mut launch = spawn_launch(spec, session_id);
-        launch.plugin_dirs.clone_from(&launch_env.plugin_dirs);
-        launch.mcp_config =
-            agent_relay_config(short, session_id, launch_env.spawn_capability.as_ref());
-        // The `SessionStart` hook that holds the first turn is only registered
-        // when there is a relay to wait for.
+        let model = (spec.model.as_deref(), spec.effort.as_deref());
+        self.apply_launch_env(&mut launch, spec, &ids, &launch_env, model)?;
         let agent_tool = launch.mcp_config.is_some();
-        launch.settings_path = Some(
-            ensure_hook_settings(
-                &self.hook_socket_path,
-                whip,
-                short,
-                launch_env.settings.as_ref(),
-                &launch_env.env,
-                spec.model.as_deref(),
-                spec.effort.as_deref(),
-                launch_env.whip_phrases.as_ref(),
-                agent_tool.then_some(session_id),
-                LaunchPolicy {
-                    policy: spec.hook_policy.as_ref(),
-                    seal_key: self.machine_key.as_deref(),
-                },
-            )?
-            .to_string_lossy()
-            .into_owned(),
-        );
         // A staging failure is fatal: silently dropping an attachment the user
         // expects the worker to read would be worse.
         let staged = crate::adapters::uploads::stage_bootstrap(session_id, &spec.bootstrap)
@@ -712,6 +694,40 @@ impl Launcher {
             gate,
             watchdog: Some(self.watchdog()),
         })
+    }
+
+    /// Point `launch` at what the launch env grants: plugins, the agent relay and
+    /// the managed settings file, whose first turn is held only when there is a
+    /// relay to wait for.
+    fn apply_launch_env(
+        &self,
+        launch: &mut LaunchArgs,
+        spec: &cctui_proto::adapter::SessionSpec,
+        ids: &JobIds,
+        launch_env: &LaunchEnv,
+        (model, effort): (Option<&str>, Option<&str>),
+    ) -> anyhow::Result<()> {
+        let (short, session_id) = (ids.short.as_str(), ids.session_id.as_str());
+        launch.plugin_dirs.clone_from(&launch_env.plugin_dirs);
+        launch.mcp_config =
+            agent_relay_config(short, session_id, launch_env.spawn_capability.as_ref());
+        let settings = ensure_hook_settings(
+            &self.hook_socket_path,
+            spec.permission_mode.is_some_and(cctui_proto::adapter::PermissionMode::is_whip),
+            short,
+            launch_env.settings.as_ref(),
+            &launch_env.env,
+            model,
+            effort,
+            launch_env.whip_phrases.as_ref(),
+            launch.mcp_config.is_some().then_some(session_id),
+            LaunchPolicy {
+                policy: spec.hook_policy.as_ref(),
+                seal_key: self.machine_key.as_deref(),
+            },
+        )?;
+        launch.settings_path = Some(settings.to_string_lossy().into_owned());
+        Ok(())
     }
 
     fn watchdog(&self) -> SpawnWatchdog {
@@ -792,33 +808,12 @@ impl Launcher {
             self.materialize_fork_slice(cwd, &resume_id, session_id, extract)?;
         }
         let mut launch = fork_launch(spec, &resume_id, session_id, extract.is_some());
-        let whip = spec.permission_mode.is_some_and(cctui_proto::adapter::PermissionMode::is_whip);
         // The server binds the child before dispatch. Pull its own credential;
         // the pushed env covers a transient pull failure without reusing the
         // parent's token or confusing guard variables with authentication.
         let launch_env = self.resolve_launch_env(session_id, &spec.env).await?;
-        launch.plugin_dirs.clone_from(&launch_env.plugin_dirs);
-        launch.mcp_config =
-            agent_relay_config(short, session_id, launch_env.spawn_capability.as_ref());
-        launch.settings_path = Some(
-            ensure_hook_settings(
-                &self.hook_socket_path,
-                whip,
-                short,
-                launch_env.settings.as_ref(),
-                &launch_env.env,
-                None,
-                None,
-                launch_env.whip_phrases.as_ref(),
-                launch.mcp_config.is_some().then_some(session_id),
-                LaunchPolicy {
-                    policy: spec.hook_policy.as_ref(),
-                    seal_key: self.machine_key.as_deref(),
-                },
-            )?
-            .to_string_lossy()
-            .into_owned(),
-        );
+        // A fork's model and effort ride on its argv, never in the settings file.
+        self.apply_launch_env(&mut launch, spec, &ids, &launch_env, (None, None))?;
         let prompt = spec.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty());
         if let Some(prompt) = prompt {
             self.delivered.note(session_id, prompt);

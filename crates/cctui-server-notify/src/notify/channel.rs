@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
+use super::prompts::PromptPush;
 use cctui_server_kernel::config::Config;
 
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,6 +27,33 @@ pub enum SendError {
     Gone,
 }
 
+/// What a push service's answer means for a delivery. `gone` holds the statuses
+/// by which it says the endpoint no longer exists.
+pub async fn classify(
+    service: &str,
+    gone: &[reqwest::StatusCode],
+    resp: Result<reqwest::Response, reqwest::Error>,
+) -> Result<(), SendError> {
+    let resp = match resp {
+        Ok(resp) => resp,
+        Err(e) if e.is_builder() => return Err(SendError::Permanent(e.to_string())),
+        Err(e) => return Err(SendError::Retry(e.to_string())),
+    };
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    if gone.contains(&status) {
+        return Err(SendError::Gone);
+    }
+    let detail = format!("{service} returned {status}: {}", resp.text().await.unwrap_or_default());
+    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        Err(SendError::Retry(detail))
+    } else {
+        Err(SendError::Permanent(detail))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Rendered {
     pub delivery_id: Uuid,
@@ -35,6 +63,8 @@ pub struct Rendered {
     pub tags: Option<String>,
     pub link: Option<String>,
     pub buttons: Vec<Button>,
+    /// Set for a prompt an agent is blocked on.
+    pub prompt: Option<PromptPush>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

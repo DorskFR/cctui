@@ -57,12 +57,9 @@ const account = {
 	created_at: '2026-01-01T00:00:00Z'
 } as unknown as OAuthAccount;
 
-describe.each([
-	['dock', true],
-	['accounts page', false]
-])('AccountCard head (%s)', (_, compact) => {
+describe('AccountCard head', () => {
 	it('shows no per-account provider status even while a provider is degraded', () => {
-		comp = mount(AccountCard, { target: document.body, props: { account, compact, showOwner: true } });
+		comp = mount(AccountCard, { target: document.body, props: { account, showOwner: true } });
 		flushSync();
 		const head = document.querySelector('header.head') as HTMLElement;
 		expect(head.textContent).toContain('alpha');
@@ -86,7 +83,7 @@ const menuLabels = () =>
 const offers = (label: string) => menuLabels().some((l) => l === label || l.endsWith(label));
 
 describe('AccountCard menu ownership', () => {
-	const props = { account, compact: false, canAddProvider: true, onedit: vi.fn(), onremove: vi.fn(), onaddprovider: vi.fn() };
+	const props = { account, canAddProvider: true, onedit: vi.fn(), onremove: vi.fn(), onaddprovider: vi.fn() };
 
 	it('offers the owner edit, add-provider and delete', async () => {
 		comp = mount(AccountCard, { target: document.body, props: { ...props, owned: true } });

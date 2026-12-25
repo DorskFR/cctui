@@ -1,16 +1,45 @@
 <script lang="ts">
-	import { updated } from '$app/state';
+	import { shell } from '#lib/shell.svelte.ts';
 	import { ws } from '#lib/ws.svelte.ts';
-	import { Text } from '@dorsk/tsumikit';
+	import { Icon, Text } from '@dorsk/tsumikit';
 	import NavLink from '#lib/components/atoms/NavLink.svelte';
 	import ProviderStatusAlert from '#lib/components/molecules/ProviderStatusAlert.svelte';
+	import { liveSession } from '#lib/voice/liveSession.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
+
+	// A page load would end a running live voice.
+	const waits = $derived(shell.fresh && !liveSession.active);
+	let version = $state<string | null>(null);
+	const label = $derived(
+		!waits
+			? m.nav_sessions()
+			: version
+				? m.reload_new_version({ version })
+				: m.reload_new_version_unnamed()
+	);
+
+	$effect(() => {
+		if (!shell.fresh) return;
+		fetch('/_app/version.json', { cache: 'no-store' })
+			.then((r) => r.json())
+			.then((built: { version: string }) => (version = built.version.split('+')[0] || null))
+			.catch(() => {});
+	});
+
+	function tap(e: MouseEvent) {
+		if (!waits || e.metaKey || e.ctrlKey || e.shiftKey) return;
+		e.preventDefault();
+		location.reload();
+	}
 </script>
 
 <div class="lead">
-	<NavLink href="/sessions" title={m.nav_sessions()}>
+	<NavLink href="/sessions" title={label} aria-label={waits ? label : undefined} onclick={tap}>
 		<div class="brand">
-			<Text variant="code" tone="accent" size="lg" weight="bold">»_</Text>
+			<span class="mark">
+				<Text variant="code" tone="accent" size="lg" weight="bold">»_</Text>
+				{#if waits}<span class="new" data-testid="new-version"><Icon name="arrow-up" size={10} stroke-width={3} /></span>{/if}
+			</span>
 			<Text size="lg" weight="bold">cctui</Text>
 		</div>
 	</NavLink>
@@ -21,16 +50,6 @@
 		title={m.nav_ws_status({ status: ws.status })}
 	></span>
 	<ProviderStatusAlert />
-	{#if updated.current}
-		<button
-			type="button"
-			class="reload"
-			title={m.reload_new_ui_title()}
-			onclick={() => location.reload()}
-		>
-			<Text size="xs" tone="accent" weight="semibold" nowrap>{m.version_chip_reload()}</Text>
-		</button>
-	{/if}
 </div>
 
 <style>
@@ -60,19 +79,22 @@
 	.conn.mid {
 		background: var(--warn);
 	}
-	.reload {
-		border: 0;
-		flex: none;
-		height: 24px;
-		padding: 0 var(--sp-2);
-		border-radius: var(--r-pill);
-		background: var(--bg-elevated-2);
-		cursor: pointer;
-		font: inherit;
-	}
 	@media (pointer: coarse) {
-		.reload {
+		.brand {
 			min-height: 44px;
 		}
+	}
+	.mark {
+		position: relative;
+		display: inline-flex;
+	}
+	/* In the free space above the underscore. */
+	.new {
+		position: absolute;
+		inset-block-start: var(--sp-1);
+		inset-inline-end: 0;
+		display: inline-flex;
+		color: var(--accent);
+		pointer-events: none;
 	}
 </style>

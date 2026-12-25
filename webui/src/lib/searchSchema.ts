@@ -13,6 +13,7 @@ export const SERVER_FIELDS = new Set([
 	'effort',
 	'adapter',
 	'pinned',
+	'schedule',
 	'dir'
 ]);
 
@@ -103,6 +104,14 @@ export function buildSessionSearchSchema(fetchValues: FetchValues): Schema {
 				]
 			},
 			{
+				name: 'schedule',
+				label: m.search_field_schedule(),
+				type: 'id',
+				aliases: ['preset'],
+				operators: ['eq', 'ne', 'in'],
+				provider: providerFor('schedule', fetchValues)
+			},
+			{
 				name: 'dir',
 				label: m.search_field_dir(),
 				type: 'string',
@@ -122,7 +131,7 @@ export function buildSessionSearchSchema(fetchValues: FetchValues): Schema {
 				label: m.search_field_created(),
 				type: 'date',
 				aliases: ['time'],
-				operators: ['gte', 'lte', 'gt', 'lt', 'range'],
+				operators: ['eq', 'gte', 'lte', 'gt', 'lt', 'range'],
 				valuePlaceholder: 'YYYY-MM-DD'
 			}
 		]
@@ -173,6 +182,8 @@ function matchesDate(t: number, f: FilterNode): boolean {
 	const at = Date.parse(f.values[0] ?? '');
 	if (Number.isNaN(at)) return true;
 	switch (f.op) {
+		case 'eq':
+			return t >= at && t < at + DAY_MS;
 		case 'gt':
 			return t >= at + DAY_MS;
 		case 'gte':

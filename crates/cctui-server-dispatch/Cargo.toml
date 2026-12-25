@@ -20,7 +20,6 @@ cctui-crypto.workspace = true
 cctui-telemetry.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
-rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
@@ -39,6 +38,7 @@ hmac.workspace = true
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json"] }
 
 [dev-dependencies]
+cctui-tls.workspace = true
 cctui-server-kernel = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true

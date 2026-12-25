@@ -15,14 +15,28 @@ impl Chord {
         Self { code, mods }
     }
 
-    /// A pressed key reduced to its lookup form: a character already carries
-    /// its own case, so `SHIFT` on `G` must not make it a different chord.
+    /// A pressed key reduced to its lookup form, the same one a written chord
+    /// is reduced to: a character carries its own case, a terminal sends no
+    /// case along with `ctrl`, and `Shift+Tab` arrives as `BackTab`.
     pub fn from_event(event: KeyEvent) -> Self {
-        let mut mods = event.modifiers;
-        if matches!(event.code, KeyCode::Char(_)) {
+        let KeyEvent { mut code, modifiers: mut mods, .. } = event;
+        let shift = mods.contains(KeyModifiers::SHIFT);
+        match code {
+            KeyCode::Char(c) => {
+                if mods.contains(KeyModifiers::CONTROL) {
+                    code = KeyCode::Char(c.to_ascii_lowercase());
+                } else if shift {
+                    code = KeyCode::Char(c.to_ascii_uppercase());
+                }
+                mods.remove(KeyModifiers::SHIFT);
+            }
+            KeyCode::Tab if shift => code = KeyCode::BackTab,
+            _ => {}
+        }
+        if code == KeyCode::BackTab {
             mods.remove(KeyModifiers::SHIFT);
         }
-        Self { code: event.code, mods }
+        Self { code, mods }
     }
 
     /// The key press this chord stands for, for a binding that may have to
@@ -84,7 +98,9 @@ impl Chord {
         }
         let mut mods = KeyModifiers::NONE;
         let mut rest = text;
-        while let Some((head, tail)) = rest.split_once('+') {
+        while single_char(rest).is_none()
+            && let Some((head, tail)) = rest.split_once('+')
+        {
             if head.is_empty() || tail.is_empty() {
                 return Err(format!("`{text}` is not a key"));
             }
@@ -98,10 +114,14 @@ impl Chord {
         }
         let code =
             parse_code(rest).ok_or_else(|| format!("`{rest}` is not a key (in `{text}`)"))?;
-        if matches!(code, KeyCode::Char(_)) {
-            mods.remove(KeyModifiers::SHIFT);
+        // Which character `shift+1` types is the keyboard's business.
+        if let KeyCode::Char(c) = code
+            && mods.contains(KeyModifiers::SHIFT)
+            && !(c.is_ascii_alphabetic() || c == ' ')
+        {
+            return Err(format!("`{text}`: write the character it types instead"));
         }
-        Ok(Self { code, mods })
+        Ok(Self::from_event(KeyEvent::new(code, mods)))
     }
 
     /// Every chord a spec string names: comma-separated, with `a-z` ranges.
@@ -128,7 +148,10 @@ impl Chord {
 fn char_range(part: &str) -> Option<(char, char)> {
     let (a, b) = part.split_once('-')?;
     let (a, b) = (single_char(a)?, single_char(b)?);
-    (a < b && a.is_ascii_alphanumeric() && b.is_ascii_alphanumeric()).then_some((a, b))
+    let one_kind = [char::is_ascii_digit, char::is_ascii_lowercase, char::is_ascii_uppercase]
+        .iter()
+        .any(|kind| kind(&a) && kind(&b));
+    (a < b && one_kind).then_some((a, b))
 }
 
 fn single_char(text: &str) -> Option<char> {
@@ -151,6 +174,8 @@ fn parse_code(text: &str) -> Option<KeyCode> {
         "enter" | "return" => KeyCode::Enter,
         "esc" | "escape" => KeyCode::Esc,
         "space" => KeyCode::Char(' '),
+        // A list of chords is split at its commas.
+        "comma" => KeyCode::Char(','),
         "tab" => KeyCode::Tab,
         "backtab" => KeyCode::BackTab,
         "backspace" => KeyCode::Backspace,
@@ -181,12 +206,13 @@ impl fmt::Display for Chord {
         }
         match self.code {
             KeyCode::Char(' ') => f.write_str("space"),
+            KeyCode::Char(',') => f.write_str("comma"),
             KeyCode::Char(c) => write!(f, "{c}"),
             KeyCode::F(n) => write!(f, "f{n}"),
             KeyCode::Enter => f.write_str("enter"),
             KeyCode::Esc => f.write_str("esc"),
             KeyCode::Tab => f.write_str("tab"),
-            KeyCode::BackTab => f.write_str("backtab"),
+            KeyCode::BackTab => f.write_str("shift+tab"),
             KeyCode::Backspace => f.write_str("backspace"),
             KeyCode::Delete => f.write_str("delete"),
             KeyCode::Insert => f.write_str("insert"),
@@ -204,39 +230,4 @@ impl fmt::Display for Chord {
 }
 
 #[cfg(test)]
-mod tests {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-    use super::Chord;
-
-    #[test]
-    fn modifiers_and_named_keys_round_trip() {
-        for text in ["ctrl+c", "alt+enter", "shift+tab", "pageup", "g", "?", "f5", "space"] {
-            let chord = Chord::parse(text).expect("parses");
-            assert_eq!(chord.to_string(), text, "round trip of {text}");
-        }
-    }
-
-    #[test]
-    fn a_capital_letter_needs_no_shift_modifier() {
-        let parsed = Chord::parse("G").expect("parses");
-        assert_eq!(parsed, Chord::new(KeyCode::Char('G'), KeyModifiers::NONE));
-        let pressed = Chord::from_event(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
-        assert_eq!(pressed, parsed);
-    }
-
-    #[test]
-    fn a_list_expands_ranges_and_commas() {
-        let chords = Chord::parse_list("1-9").expect("parses");
-        assert_eq!(chords.len(), 9);
-        assert_eq!(chords[2].digit(), Some(2));
-        assert_eq!(Chord::parse_list("j, down").expect("parses").len(), 2);
-    }
-
-    #[test]
-    fn unknown_keys_and_modifiers_are_rejected() {
-        assert!(Chord::parse("hyper+x").is_err());
-        assert!(Chord::parse("nosuchkey").is_err());
-        assert!(Chord::parse_list("  ").is_err());
-    }
-}
+mod every_case;

@@ -14,6 +14,7 @@ pub async fn rebind_session_id(
 }
 
 /// Workspace records follow a successful execution-record rebind.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn rebind_attachments(
     exec: impl sqlx::PgExecutor<'_>,
     spawn_key: &str,

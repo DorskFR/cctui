@@ -1,6 +1,7 @@
 //! `/api/v1/settings` (per-user blob) and `/api/v1/admin/settings/*`
 //! (admin-editable server settings).
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
@@ -14,10 +15,30 @@ pub struct SettingsPayload {
     pub version: i32,
     pub data: Value,
     /// Opaque marker of the stored row this copy was read from. A `PUT` carrying
-    /// one is refused with `409` once another write has landed since.
+    /// one is refused with `409` once another write has landed since; a `PUT`
+    /// without one is refused with `428` when a row is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub revision: Option<String>,
+}
+
+/// Your settings as they were between two changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct SettingsVersion {
+    #[cfg_attr(test, ts(type = "number"))]
+    pub id: i64,
+    pub saved_at: DateTime<Utc>,
+    pub replaced_at: DateTime<Utc>,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub bytes: i64,
+}
+
+/// `GET /settings/history`, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct SettingsHistory {
+    pub versions: Vec<SettingsVersion>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,11 +57,8 @@ pub enum SettingSource {
 #[cfg_attr(test, derive(TS), ts(export))]
 #[allow(clippy::struct_field_names)]
 pub struct SpawnDefaults {
-    #[serde(default)]
     pub max_children: Option<u32>,
-    #[serde(default)]
     pub max_depth: Option<u32>,
-    #[serde(default)]
     pub max_tree_budget_usd: Option<f64>,
 }
 
@@ -123,6 +141,25 @@ pub struct EventRetentionRequest {
     pub days: Option<u32>,
 }
 
+/// How many sessions a room may hold, `GET /admin/instance/room-limit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct RoomLimitInfo {
+    pub max_members: u32,
+    pub default_max_members: u32,
+    /// The highest value the setting takes.
+    pub ceiling: u32,
+    /// `settings` once an admin saved a value, else `default`.
+    pub source: SettingSource,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct RoomLimitRequest {
+    /// `null` clears the saved value, restoring the default.
+    pub max_members: Option<u32>,
+}
+
 /// Non-secret part of the `speech` instance setting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
@@ -179,15 +216,12 @@ pub struct SpeechSettingsRequest {
     pub config: SpeechConfig,
     /// The `revision` the form was loaded from. The save is refused with `409`
     /// once another write has landed since; `null` overwrites unconditionally.
-    #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub revision: Option<String>,
     /// A new key to store; `null` keeps the current one.
-    #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub api_key: Option<String>,
     /// Drops the stored key.
-    #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub clear_key: Option<bool>,
 }
@@ -228,15 +262,10 @@ pub struct VoiceConfigInfo {
 pub struct VoiceSpeakRequest {
     pub text: String,
     /// Read a summary of long text instead of all of it.
-    #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub summarize: Option<bool>,
-    #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub voice: Option<String>,
-    #[serde(default)]
-    #[cfg_attr(test, ts(optional))]
-    pub speed: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

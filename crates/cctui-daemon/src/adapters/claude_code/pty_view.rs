@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use cctui_proto::adapter::AdapterEvent;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -234,18 +234,11 @@ impl PtyViewTask {
             anyhow::bail!("no live claude daemon socket");
         };
         let stream = UnixStream::connect(&sock).await?;
-        let (read_half, mut write_half) = stream.into_split();
-
         let attach_id = uuid::Uuid::new_v4().simple().to_string();
         let req = attach_request(&self.short, &attach_id);
-        let mut line = serde_json::to_string(&req)?;
-        line.push('\n');
-        write_half.write_all(line.as_bytes()).await?;
-        write_half.flush().await?;
-
-        let mut reader = BufReader::new(read_half);
-        let mut ack = String::new();
-        if reader.read_line(&mut ack).await? == 0 {
+        // Held to the end: dropping the write half would detach.
+        let (mut reader, _write_half, ack) = super::socket::send_attach(stream, &req).await?;
+        if ack.is_empty() {
             anyhow::bail!("eof before attach ack");
         }
         let ack: Value = serde_json::from_str(ack.trim())?;

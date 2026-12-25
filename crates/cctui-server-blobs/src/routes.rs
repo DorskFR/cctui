@@ -19,6 +19,7 @@ use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use cctui_proto::media::sniff_media_type;
+use cctui_server_kernel::logged;
 use sha2::{Digest, Sha256};
 
 use crate::blob_store::{self, BlobStore};
@@ -53,11 +54,7 @@ async fn require_machine<S: KernelContext>(
     state: &S,
     headers: &header::HeaderMap,
 ) -> Result<uuid::Uuid, StatusCode> {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let token = cctui_server_kernel::auth::bearer(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let ctx = state.auth_config().validate(token).await.ok_or(StatusCode::UNAUTHORIZED)?;
     if ctx.machine_id.is_none() {
         return Err(StatusCode::FORBIDDEN);
@@ -117,11 +114,7 @@ pub use cctui_server_kernel::blobs_types::StoredBlob;
 /// The uploader is recorded also when the hash was already stored: the upload
 /// proves the user holds the bytes. One user's uploads are serialized across
 /// replicas so the quota holds under concurrency.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "store_upload", user_id = %user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn store_upload(
     pool: &sqlx::PgPool,
     bytes: &[u8],
@@ -211,7 +204,7 @@ pub async fn store_blob_in(
     store_blob_with(conn, blob_store::current()?, bytes, media_type).await
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "store_blob_with"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn store_blob_with(
     conn: &mut sqlx::PgConnection,
     store: &BlobStore,
@@ -265,11 +258,7 @@ pub async fn fetch_session_blob(
     fetch_session_blob_with(pool, blob_store::current()?, session_id, hash).await
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "fetch_session_blob_with", session_id = %session_id, hash = %hash),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, hash = %hash))]
 pub async fn fetch_session_blob_with(
     pool: &sqlx::PgPool,
     store: &BlobStore,
@@ -310,11 +299,7 @@ pub async fn read_blob_in(
     read_blob_with(conn, blob_store::current()?, hash).await
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "read_blob_with", hash = %hash),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(hash = %hash))]
 pub async fn read_blob_with(
     conn: &mut sqlx::PgConnection,
     store: &BlobStore,
@@ -329,11 +314,7 @@ pub async fn read_blob_with(
     Ok(Some(resolve(store, hash, bytes, external, size).await?))
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "get_blob", session_id = %session_id, hash = %hash),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, hash = %hash))]
 pub async fn get_blob<S: KernelContext>(
     State(state): State<S>,
     Path((session_id, hash)): Path<(String, String)>,
@@ -341,10 +322,9 @@ pub async fn get_blob<S: KernelContext>(
     if !is_sha256_hex(&hash) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let row = fetch_session_blob(state.pool(), &session_id, &hash).await.map_err(|e| {
-        tracing::error!("blob get: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    let row = fetch_session_blob(state.pool(), &session_id, &hash)
+        .await
+        .map_err(logged!("blob get", StatusCode::INTERNAL_SERVER_ERROR))?;
     let (_, bytes) = row.ok_or(StatusCode::NOT_FOUND)?;
     Ok(blob_response(&hash, bytes))
 }

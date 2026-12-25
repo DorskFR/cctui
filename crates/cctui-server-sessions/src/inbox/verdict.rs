@@ -25,6 +25,7 @@ pub struct Reply {
     pub ask_picks: Option<Vec<Vec<usize>>>,
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn dispatch<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -37,15 +38,10 @@ pub async fn dispatch<S: SessionsContext>(
         tracing::warn!(%batch_id, %command_id, "inbox: stamping the command failed: {e}");
     }
     let env = state.resume_env_for_session(session_id).await;
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(session_id.to_owned()),
-        None,
-    );
-    let dispatch = crate::bus::dispatch(
+    let dispatch = crate::ws::send_tracked(
         state,
         session_id,
+        command_id,
         cctui_proto::adapter::AdapterCommand::Reply {
             local_id: session_id.to_owned(),
             recover_auth: false,
@@ -60,6 +56,7 @@ pub async fn dispatch<S: SessionsContext>(
     (command_id, dispatch)
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn stamp(pool: &PgPool, held: Held, command_id: Uuid) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE inbox_events SET command_id = $3, delivery_verdict = NULL \
@@ -75,6 +72,7 @@ async fn stamp(pool: &PgPool, held: Held, command_id: Uuid) -> sqlx::Result<()> 
 
 /// Settles a batch whose reply was queued for the daemon. `Some` when the
 /// daemon already refused it: the batch went back to retry.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn settle_sent(
     pool: &PgPool,
     held: Held,
@@ -118,6 +116,7 @@ pub async fn settle_sent(
     Ok(None)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn release_turn(pool: &PgPool, session_id: &str, batch_id: Uuid, command_id: Uuid) {
     if let Err(e) =
         crate::turn_dedupe::release_refused(pool, session_id, batch_id, command_id).await
@@ -215,16 +214,40 @@ async fn refuse(
     Ok(Applied::Retried(retry))
 }
 
-pub async fn on_command_result(
-    pool: &PgPool,
+/// The batch stamped with `command_id`; a refusal takes the stamp off.
+async fn batch_of(pool: &PgPool, command_id: Uuid) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT batch_id FROM inbox_events \
+         WHERE command_id = $1 AND batch_id IS NOT NULL LIMIT 1",
+    )
+    .bind(command_id)
+    .fetch_optional(pool)
+    .await
+}
+
+async fn tell_owner<S: SessionsContext>(state: &S, batch_id: Uuid, reason: &str) {
+    match super::guards::dead_after_refusal(state.pool(), batch_id, reason).await {
+        Ok(Some(notice)) => super::guards::alert(state, notice),
+        Ok(None) => {}
+        Err(e) => tracing::error!(%batch_id, "inbox: a dead batch was not reported: {e}"),
+    }
+}
+
+pub async fn on_command_result<S: SessionsContext>(
+    state: &S,
     machine_id: Uuid,
     command_id: Uuid,
     ok: bool,
     error: Option<&str>,
 ) {
+    let pool = state.pool();
+    let refused = if ok { None } else { batch_of(pool, command_id).await.ok().flatten() };
     match apply(pool, machine_id, command_id, ok, error).await {
         Ok(Applied::Retried(Retry::Dead { attempts })) => {
             tracing::error!(%command_id, attempts, "inbox batch dead-lettered after a refusal");
+            if let Some(batch_id) = refused {
+                tell_owner(state, batch_id, error.unwrap_or(REFUSED)).await;
+            }
         }
         Ok(Applied::Retried(Retry::After { secs, .. })) => {
             tracing::warn!(%command_id, retry_in_secs = secs, "inbox reply refused, retrying");
@@ -235,6 +258,7 @@ pub async fn on_command_result(
 }
 
 /// Batches still awaiting a verdict past [`UNCONFIRMED_AFTER`].
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn mark_unconfirmed(pool: &PgPool) -> sqlx::Result<u64> {
     sqlx::query(
         "UPDATE inbox_events SET delivery_verdict = 'unconfirmed', last_error = $2 \

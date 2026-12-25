@@ -116,7 +116,7 @@ pub fn register(r: Routes) -> Routes {
 mod route_table {
     use std::collections::BTreeSet;
 
-    use cctui_proto::api::routes::{self, ROUTES};
+    use cctui_proto::api::routes::ROUTES;
     use cctui_proto::features::{Feature, FeatureSet};
 
     /// `(METHOD, path)` pairs the axum router is actually built from.
@@ -151,19 +151,6 @@ mod route_table {
             "routes in cctui_proto::api::routes::ROUTES that no longer exist on the router: \
              {extra:?}"
         );
-    }
-
-    #[test]
-    fn summaries_match_the_router() {
-        for d in crate::build_api_routes().into_parts().2 {
-            let method = routes::Method::parse(d.method.as_str()).expect("known method");
-            let route = routes::find(method, d.path).expect("route is tabled");
-            assert_eq!(
-                route.summary, d.summary,
-                "{} {}: summary drifted from the router",
-                d.method, d.path
-            );
-        }
     }
 
     fn mounted(features: FeatureSet) -> BTreeSet<(String, &'static str)> {

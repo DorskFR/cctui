@@ -21,14 +21,13 @@ export interface FilledBucket {
 }
 
 const HOUR_MS = 3_600_000;
-const DAY_MS = 86_400_000;
 
 /** Local-time truncation to the granularity floor, as epoch ms. */
 function truncateLocal(d: Date, granularity: Granularity): number {
-	const c = new Date(d.getTime());
-	c.setMinutes(0, 0, 0);
-	if (granularity === 'day') c.setHours(0);
-	return c.getTime();
+	// Subtracted, not set: the hour that comes twice in autumn is two buckets.
+	if (granularity === 'hour')
+		return d.getTime() - (d.getMinutes() * 60 + d.getSeconds()) * 1000 - d.getMilliseconds();
+	return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 }
 
 /**
@@ -43,7 +42,6 @@ export function fillBuckets(
 	granularity: Granularity,
 	now: Date = new Date(),
 ): FilledBucket[] {
-	const step = granularity === 'hour' ? HOUR_MS : DAY_MS;
 	const count = granularity === 'hour' ? days * 24 : days;
 	const byMs = new Map<number, UsageBucket>();
 	for (const r of rows) {
@@ -51,9 +49,15 @@ export function fillBuckets(
 		byMs.set(ms, r);
 	}
 	const end = truncateLocal(now, granularity);
+	// A local day is not always 24 hours long.
+	const last = new Date(end);
+	const slot = (back: number) =>
+		granularity === 'hour'
+			? end - back * HOUR_MS
+			: new Date(last.getFullYear(), last.getMonth(), last.getDate() - back).getTime();
 	const out: FilledBucket[] = [];
 	for (let i = count - 1; i >= 0; i--) {
-		const ms = end - i * step;
+		const ms = slot(i);
 		const r = byMs.get(ms);
 		out.push({
 			ms,

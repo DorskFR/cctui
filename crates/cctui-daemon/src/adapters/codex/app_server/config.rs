@@ -1,3 +1,4 @@
+use cctui_proto::adapter::PermissionMode;
 use serde_json::Value;
 
 use super::requests::normalize_service_tier;
@@ -46,7 +47,9 @@ pub struct AppServerConfig {
     /// downgrade the operator must opt into.
     pub sandbox_fallback: SandboxFallback,
     /// The hook rules the launch carried. Per-thread like `service_tier` and
-    /// persisted with it, so a resume or fork re-sends them.
+    /// persisted with it, so a resume or fork re-sends them. Every launch
+    /// carries some: `None` on a record says that it was rebuilt from codex's
+    /// own state, which does not know what the thread was launched with.
     pub hook_policy: Option<cctui_proto::hook_policy::HookPolicy>,
 }
 
@@ -87,6 +90,44 @@ impl Default for AppServerConfig {
 }
 
 impl AppServerConfig {
+    #[must_use]
+    pub fn permission_mode(&self) -> Option<PermissionMode> {
+        PermissionMode::from_codex(&self.sandbox_mode, &self.approval_policy)
+    }
+
+    pub fn set_permission_mode(&mut self, mode: PermissionMode) {
+        let (sandbox, approval, network) = mode.codex_sandbox_approval();
+        sandbox.clone_into(&mut self.sandbox_mode);
+        approval.clone_into(&mut self.approval_policy);
+        self.network_access = network;
+    }
+
+    /// Keeps the thread within what it was launched with. `recorded` is the mode
+    /// the server knows, `rebuilt` that this record knows nothing of the launch:
+    /// where neither does, the thread asks, whatever this machine's default is.
+    pub fn restore_permissions(&mut self, recorded: Option<PermissionMode>, rebuilt: bool) {
+        if rebuilt {
+            self.set_permission_mode(recorded.unwrap_or(PermissionMode::Ask));
+        } else if let (Some(recorded), Some(own)) = (recorded, self.permission_mode())
+            && recorded.rank() < own.rank()
+        {
+            let own = self.clone();
+            self.set_permission_mode(recorded);
+            self.keep_network_of(&own);
+        }
+    }
+
+    /// Gives this thread no more network than `origin` has. In the same mode it
+    /// gets the same: a machine may have its own setting beside the mode's.
+    pub fn keep_network_of(&mut self, origin: &Self) {
+        const FENCED: &str = "workspace-write";
+        if self.sandbox_mode != FENCED || origin.sandbox_mode != FENCED {
+            return;
+        }
+        let same_mode = self.approval_policy == origin.approval_policy;
+        self.network_access = origin.network_access && (same_mode || self.network_access);
+    }
+
     /// The string-valued `-c key="value"` overrides passed to `codex
     /// app-server` for a spawn. They are PROCESS-level — they apply to every
     /// thread this app-server serves — so nothing per-session belongs here.
@@ -222,18 +263,25 @@ pub(super) fn launch_overrides(
     cfg: &AppServerConfig,
     env: &std::collections::BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
-    let managed: Vec<(String, String)> =
-        [cfg.managed_overrides(), quoted(gateway_provider_overrides(env))].concat();
-    let account = env
+    let managed = [cfg.managed_overrides(), quoted(gateway_provider_overrides(env))].concat();
+    over_account(managed, env, |_| true)
+}
+
+/// The account's own overrides that `allowed` lets through, then `managed`.
+fn over_account(
+    managed: Vec<(String, String)>,
+    env: &std::collections::BTreeMap<String, String>,
+    allowed: impl Fn(&str) -> bool,
+) -> Vec<(String, String)> {
+    let mut overrides = env
         .get(cctui_proto::codex_config::CONFIG_TOML_ENV)
         .map(|b| cctui_proto::codex_config::overrides_from_block(b))
         .unwrap_or_default();
-    let owned: std::collections::BTreeSet<&str> = managed.iter().map(|(k, _)| k.as_str()).collect();
-    account
-        .into_iter()
-        .filter(|(k, _)| !owned.contains(k.as_str()) && !NEVER_CONFIG.contains(&k.as_str()))
-        .chain(managed.iter().cloned())
-        .collect()
+    overrides.retain(|(k, _)| {
+        allowed(k) && !NEVER_CONFIG.contains(&k.as_str()) && managed.iter().all(|(m, _)| m != k)
+    });
+    overrides.extend(managed);
+    overrides
 }
 
 /// Whether a session can run on the shared app-server without losing what a
@@ -265,21 +313,7 @@ pub(super) fn shared_overlay(
     cfg: &AppServerConfig,
     env: &std::collections::BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
-    let managed = cfg.managed_overrides();
-    let account = env
-        .get(cctui_proto::codex_config::CONFIG_TOML_ENV)
-        .map(|b| cctui_proto::codex_config::overrides_from_block(b))
-        .unwrap_or_default();
-    let owned: std::collections::BTreeSet<&str> = managed.iter().map(|(k, _)| k.as_str()).collect();
-    account
-        .into_iter()
-        .filter(|(k, _)| {
-            !owned.contains(k.as_str())
-                && !NEVER_CONFIG.contains(&k.as_str())
-                && !k.starts_with("model_provider")
-        })
-        .chain(managed.iter().cloned())
-        .collect()
+    over_account(cfg.managed_overrides(), env, |k| !k.starts_with("model_provider"))
 }
 
 #[cfg(test)]

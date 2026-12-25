@@ -302,7 +302,7 @@ fn resume_guard_bounds_supervisor_revives_but_yields_to_the_caller() {
 async fn injected_turn_stamps_every_encoding_with_one_id() {
     let (d, mut rx) = driver();
     let id = uuid::Uuid::new_v4();
-    d.note_turn("sess-1", Some(id));
+    d.note_turn("sess-1", "look at this", Some(id));
     // The three shapes Claude stores one attachment-carrying turn in.
     for text in [
         "look at this\nAttached file:\n- /tmp/cctui-uploads/sess-1/shot.png",
@@ -349,8 +349,8 @@ async fn injected_turn_stamps_every_encoding_with_one_id() {
 #[tokio::test]
 async fn a_reply_without_a_turn_id_clears_the_previous_one() {
     let (d, mut rx) = driver();
-    d.note_turn("sess-1", Some(uuid::Uuid::new_v4()));
-    d.note_turn("sess-1", None);
+    d.note_turn("sess-1", "ship it", Some(uuid::Uuid::new_v4()));
+    d.note_turn("sess-1", "", None);
     d.emit_fresh(AdapterEvent::Message {
         local_id: "sess-1".into(),
         payload: json!({"role": "user", "text": "typed in the TUI"}),
@@ -370,9 +370,41 @@ fn a_turn_id_older_than_the_window_is_not_reused() {
     let stale = Instant::now()
         .checked_sub(TURN_ID_WINDOW + Duration::from_secs(1))
         .expect("monotonic clock must already be older than the window");
-    d.pending_turns.lock().unwrap().insert("sess-1".into(), PendingTurn { id, at: stale });
-    assert_eq!(d.turn_for("sess-1"), None);
-    assert!(!d.pending_turns.lock().unwrap().contains_key("sess-1"));
+    let turn = PendingTurn { id, at: stale, text: None, read: None };
+    d.pending_turns.lock().unwrap().insert("sess-1".into(), vec![turn]);
+    assert_eq!(d.turn_for("sess-1", "typed in the TUI"), None);
+}
+
+#[test]
+fn a_line_takes_the_turn_of_the_message_it_repeats() {
+    let (d, _rx) = driver();
+    let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    // Longer than the head that a fingerprint also knows a message by.
+    let spoken = |words: &str| format!("{}\n\n{words}", "The user spoke this aloud. ".repeat(20));
+    d.note_turn("sess-1", &spoken("Is it done?"), Some(first));
+    d.note_turn("sess-1", &spoken("And the tests?"), Some(second));
+    assert_eq!(d.turn_for("sess-1", &spoken("Is it done?")), Some(first));
+    assert_eq!(d.turn_for("sess-1", &spoken("And the tests?")), Some(second));
+    assert_eq!(d.turn_for("sess-1", "[Image #1]something else"), Some(second));
+}
+
+#[test]
+fn a_message_queued_behind_a_long_turn_keeps_its_id_and_lends_it_to_no_other() {
+    let (d, _rx) = driver();
+    let id = uuid::Uuid::new_v4();
+    let Some(ago) = Instant::now().checked_sub(TURN_ID_WINDOW + Duration::from_secs(1)) else {
+        return;
+    };
+    let text = delivered::fingerprint("yes");
+    let hold = |read| {
+        let turn = PendingTurn { id, at: ago, text, read };
+        d.pending_turns.lock().unwrap().insert("sess-1".into(), vec![turn]);
+    };
+    hold(None);
+    assert_eq!(d.turn_for("sess-1", "no"), None);
+    assert_eq!(d.turn_for("sess-1", "yes"), Some(id));
+    hold(Some(ago));
+    assert_eq!(d.turn_for("sess-1", "yes"), None, "typed again in the TUI");
 }
 
 #[test]
@@ -512,6 +544,58 @@ async fn a_dead_worker_drops_its_stale_ask_and_an_ended_one_its_deferred_peer_tu
     assert_eq!(resolved, ["hib", "gone"]);
 }
 
+const PEER: &str = "<cctui-room name=\"ops\" from=\"a\">\nhi\n</cctui-room>";
+
+#[tokio::test]
+async fn a_peer_turn_behind_an_open_form_outlives_the_daemon() {
+    let (mut d, _rx) = driver();
+    d.pending_asks.lock().unwrap().insert("s1".to_owned(), None);
+    d.send_message("s1".to_owned(), PEER.to_owned()).await.unwrap();
+    let (events, _events_rx) = mpsc::channel(8);
+    let (_commands_tx, commands) = mpsc::channel(8);
+    let next = Driver::new(d.cfg.clone(), events, commands, CancellationToken::new());
+    assert!(next.deferred_peer.contains_key("s1"), "a restart must not lose the message");
+}
+
+/// A hibernated worker that cannot be started: the job is on disk, and the
+/// claude daemon does not answer.
+#[tokio::test]
+async fn a_peer_turn_is_kept_when_its_worker_does_not_start_and_reported_at_last() {
+    let (d, mut rx) = driver();
+    let local_id = "aabbccdd-0000-4000-8000-000000000000";
+    std::fs::create_dir_all(d.cfg.jobs_root.join("aabbccdd")).unwrap();
+    let sock = Path::new("/nonexistent/control.sock");
+    let mut turn = PeerTurn::from(PEER.to_owned());
+    let mut kept = 0;
+    loop {
+        let env = std::collections::BTreeMap::new();
+        let job = d.reply_job(sock, local_id, &turn.text, None, env, None).unwrap();
+        let done = super::lanes::deliver_in_order(vec![(job, turn)]).await;
+        let Some(again) = done.undelivered.into_iter().next() else { break };
+        assert!(rx.try_recv().is_err(), "nothing is said while there are tries left");
+        turn = again;
+        kept += 1;
+    }
+    assert!(kept > 1, "one failed start is not the end: {kept}");
+    let AdapterEvent::Message { local_id: told, payload, .. } = rx.try_recv().unwrap() else {
+        panic!("the session's timeline says what was lost");
+    };
+    assert_eq!(told, local_id);
+    assert_eq!(payload["marker"], "cctui/peer-lost");
+    assert!(payload["text"].as_str().unwrap().contains("\nhi\n"));
+}
+
+/// The final poll of a daemon that stops: what it takes off the disk is lost.
+#[tokio::test]
+async fn a_daemon_that_stops_leaves_the_waiting_turns_on_disk() {
+    let (mut d, _rx) = driver();
+    d.defer_peer("s1", PEER.to_owned().into()).await;
+    d.shutdown.cancel();
+    d.flush_deferred_peer(Path::new("/nonexistent/control.sock")).await;
+    let store = d.cfg.peer_queue_path.clone();
+    assert!(super::peer_queue::PeerQueue::open(store).contains_key("s1"));
+}
+
 #[tokio::test]
 async fn the_interrupter_drops_a_stale_ask_only_when_one_is_up() {
     let (d, mut rx) = driver();
@@ -566,6 +650,76 @@ async fn the_launch_pull_carries_the_servers_hook_policy_record() {
         .await
         .expect("no server degrades to the hint");
     assert_eq!(offline.hook_policy, None, "no pull, no record: the kept copy decides");
+}
+
+/// The launch of a session whose pull is answered with a server error.
+async fn launch_without_a_pull() -> anyhow::Result<LaunchEnv> {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        while let Ok((mut sock, _)) = listener.accept() {
+            let _ = sock.read(&mut [0u8; 4096]);
+            let _ = write!(
+                sock,
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
+    });
+    let server = crate::client::ServerClient::new(format!("http://{addr}"));
+    let hint = std::collections::BTreeMap::from([("HINT".to_owned(), "1".to_owned())]);
+    resolve_launch_env_for(Some(&server), Some(&"machine-key".to_owned()), "s1", &hint).await
+}
+
+/// A pull that succeeds and says which rules the user has.
+async fn pull_with(rules: &[&str]) {
+    let body = serde_json::to_string(&cctui_proto::api::GatewayEnvResponse {
+        deny_rules: Some(rules.iter().map(|r| (*r).to_owned()).collect()),
+        ..Default::default()
+    })
+    .unwrap();
+    let server = crate::client::ServerClient::new(serve_gateway_env(body));
+    let hint = std::collections::BTreeMap::new();
+    resolve_launch_env_for(Some(&server), Some(&"machine-key".to_owned()), "s1", &hint)
+        .await
+        .expect("the pull answers");
+}
+
+#[tokio::test]
+async fn a_failed_pull_starts_as_pushed_when_no_deny_rules_are_known() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _root = ConfigRootOverride::set(&tmp.path().join("cfg"));
+    for known in [None, Some(&[] as &[&str])] {
+        if let Some(rules) = known {
+            pull_with(&["Read(~/.aws/**)"]).await;
+            pull_with(rules).await;
+        }
+        let launch = launch_without_a_pull().await.expect("almost nobody has deny rules");
+        assert_eq!(launch.env["HINT"], "1");
+        assert!(!launch.pulled && launch.settings.is_none(), "{:?}", launch.settings);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_pull_starts_under_the_last_known_deny_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _root = ConfigRootOverride::set(&tmp.path().join("cfg"));
+    pull_with(&["Read(~/.aws/**)"]).await;
+    let launch = launch_without_a_pull().await.expect("the rules are known");
+    let deny = json!({ "permissions": { "deny": ["Read(~/.aws/**)"] } });
+    assert_eq!((launch.env["HINT"].as_str(), launch.settings), ("1", Some(deny)));
+}
+
+#[tokio::test]
+async fn a_failed_pull_is_refused_when_deny_rules_exist_but_cannot_be_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cfg");
+    let _root = ConfigRootOverride::set(&root);
+    pull_with(&["Read(~/.aws/**)"]).await;
+    std::fs::write(root.join("deny-rules.json"), b"{").unwrap();
+    let Err(refused) = launch_without_a_pull().await else { panic!("it starts without them") };
+    assert!(refused.is::<DenyRulesUnread>());
+    assert!(refused.to_string().contains("deny rules could not be read"), "{refused}");
 }
 
 /// Answers `has` with a dead worker until a `dispatch` arrives, then alive,
@@ -671,5 +825,53 @@ async fn a_resume_relaunches_with_the_agent_relay_keyed_by_the_cctui_session() {
         settings.contains("mcp-wait") && settings.contains(local_id),
         "SessionStart waits for the relay: {settings}"
     );
+    std::fs::remove_dir_all(d.cfg.jobs_root.parent().unwrap()).unwrap();
+}
+
+/// Accepts connections and reads the request, but never answers it.
+fn silent_server() -> String {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        while let Ok((mut sock, _)) = listener.accept() {
+            let _ = sock.read(&mut [0u8; 4096]);
+            std::mem::forget(sock);
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn a_spawn_whose_gateway_env_pull_never_answers_is_refused_within_the_timeout() {
+    let (mut d, mut events) = driver();
+    let tmp = tempfile::tempdir().unwrap();
+    let _root = ConfigRootOverride::set(&tmp.path().join("cfg"));
+    d.server = Some(crate::client::ServerClient::with_timeouts(
+        silent_server(),
+        Duration::from_millis(300),
+        Duration::from_millis(300),
+    ));
+    d.machine_key = Some("machine-key".to_owned());
+    let spec = workdir_spec(&d);
+    let session = uuid::Uuid::new_v4().to_string();
+    let command_id = uuid::Uuid::new_v4();
+    let plan = d.plan_spawn(&tmp.path().join("unused.sock"), &spec, Some(&session)).unwrap();
+    plan.run_detached(d.events.clone(), Some(command_id));
+
+    let (ok, error) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let AdapterEvent::CommandResult { command_id: got, ok, error } =
+                events.recv().await.expect("event stream open")
+                && got == command_id
+            {
+                return (ok, error.unwrap_or_default());
+            }
+        }
+    })
+    .await
+    .expect("the spawn got a verdict instead of hanging");
+    assert!(!ok, "a launch with no answer from the server was accepted");
+    assert!(error.contains("did not answer the gateway-env pull"), "{error}");
     std::fs::remove_dir_all(d.cfg.jobs_root.parent().unwrap()).unwrap();
 }

@@ -11,10 +11,12 @@ use ts_rs::TS;
 pub struct RescrubRequest {
     #[serde(default)]
     pub dry_run: bool,
-    #[serde(default)]
     pub session_ids: Option<Vec<String>>,
-    #[serde(default)]
     pub since: Option<chrono::DateTime<chrono::Utc>>,
+    /// The finished preview an apply rewrites. It decides what is covered, not
+    /// the two fields above; an apply without one is refused.
+    #[serde(default)]
+    pub preview: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -57,6 +59,10 @@ pub struct PrivacyScanJob {
     pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Absent when the local transcript opt-in was off as the job started.
     pub local_transcripts: Option<LocalTranscriptsScan>,
+    /// What the job covers, as it was asked for: an apply repeats the values of
+    /// its preview.
+    pub session_ids: Option<Vec<String>>,
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// What one daemon found in its machine's harness transcripts. Counts and
@@ -118,11 +124,8 @@ pub struct MachineTranscriptScan {
     pub machine_id: String,
     pub machine_name: String,
     pub state: MachineScanState,
-    #[serde(default)]
     pub reason: Option<NotScannedReason>,
-    #[serde(default)]
     pub detail: Option<String>,
-    #[serde(default)]
     pub report: Option<TranscriptAuditReport>,
 }
 

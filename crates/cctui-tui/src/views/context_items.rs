@@ -3,10 +3,11 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use crate::app::context_items::{Browser, Row, Tab};
 use crate::theme;
+use crate::widgets::overlay::{frame_in, hints};
 
 fn row(row: &Row, focused: bool, armed: bool) -> Line<'static> {
     let mut spans = vec![
@@ -37,16 +38,11 @@ fn row(row: &Row, focused: bool, armed: bool) -> Line<'static> {
 
 pub fn draw(frame: &mut Frame, browser: &Browser) {
     let area = frame.area().inner(Margin { horizontal: 4, vertical: 3 });
-    frame.render_widget(Clear, area);
-
     let title = match browser.tab {
-        Tab::Catalogue => " Context · catalogue ".to_owned(),
-        Tab::Session => " Context · this session ".to_owned(),
+        Tab::Catalogue => " Context · catalogue ",
+        Tab::Session => " Context · this session ",
     };
-    let block =
-        Block::default().borders(Borders::ALL).border_style(theme::border_focused()).title(title);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = frame_in(frame, area, title);
 
     let [list_area, note_area, hotkeys_area] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1), Constraint::Length(1)])
@@ -94,25 +90,10 @@ pub fn draw(frame: &mut Frame, browser: &Browser) {
     };
     frame.render_widget(Paragraph::new(Line::from(note)), note_area);
 
-    let mut hotkeys = vec![
-        Span::styled(" ↑↓ ", theme::hotkey()),
-        Span::raw("Pick  "),
-        Span::styled("a ", theme::hotkey()),
-        Span::raw("Approve  "),
-        Span::styled("x ", theme::hotkey()),
-        Span::raw("Reject  "),
-        Span::styled("d ", theme::hotkey()),
-        Span::raw("Delete  "),
-    ];
+    let mut hotkeys = vec![("↑↓", "Pick"), ("a", "Approve"), ("x", "Reject"), ("d", "Delete")];
     if browser.session_id.is_some() {
-        hotkeys.push(Span::styled("Enter ", theme::hotkey()));
-        hotkeys.push(Span::raw("Attach  "));
-        hotkeys.push(Span::styled("tab ", theme::hotkey()));
-        hotkeys.push(Span::raw("Tab  "));
+        hotkeys.extend([("Enter", "Attach"), ("tab", "Tab")]);
     }
-    hotkeys.push(Span::styled("r ", theme::hotkey()));
-    hotkeys.push(Span::raw("Reload  "));
-    hotkeys.push(Span::styled("Esc ", theme::hotkey()));
-    hotkeys.push(Span::raw("Close"));
-    frame.render_widget(Paragraph::new(Line::from(hotkeys)), hotkeys_area);
+    hotkeys.extend([("r", "Reload"), ("Esc", "Close")]);
+    frame.render_widget(Paragraph::new(hints(&hotkeys)), hotkeys_area);
 }

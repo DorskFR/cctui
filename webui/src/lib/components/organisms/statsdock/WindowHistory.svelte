@@ -1,9 +1,10 @@
 <script lang="ts">
-	import { useAllAccountsUsage, useUsageCloses, useUsageHistory } from '#lib/queries/index.ts';
+	import { useAllAccountsUsage, useUsageHistory, useUsageLedger } from '#lib/queries/index.ts';
 	import { Field, Select, Text, Timestamp } from '@dorsk/tsumikit';
 	import SegmentedControl from '#lib/components/molecules/SegmentedControl.svelte';
 	import { m } from '#lib/paraglide/messages.js';
-	import { LOOKBACK_MS, polyline, windowLines } from './window-history';
+	import { ledgerRows } from '#lib/stats/ledger.ts';
+	import { lookbackMs, polyline, windowLines, windowMs } from './window-history';
 
 	// Utilization across each past instance of one quota window, one line per
 	// instance on a shared elapsed-time axis, plus how the latest ones closed.
@@ -14,19 +15,23 @@
 	let windowKey = $state('session');
 
 	const mountedAt = Date.now();
-	const from = $derived(new Date(mountedAt - LOOKBACK_MS[windowKey]).toISOString());
+	const windowLength = $derived(
+		windowMs(
+			windowKey,
+			rows.find((r) => r.account_id === accountId)?.windows.find((w) => w.key === windowKey)?.window_seconds
+		)
+	);
+	const from = $derived(new Date(mountedAt - lookbackMs(windowKey, windowLength)).toISOString());
 	const history = useUsageHistory(
 		() => accountId,
 		() => windowKey,
 		() => from
 	);
-	const closes = useUsageCloses(() => from);
+	const ledger = useUsageLedger(() => from);
 
-	const lines = $derived(windowLines(history.data?.samples ?? [], windowKey));
+	const lines = $derived(windowLines(history.data?.samples ?? [], windowKey, windowLength));
 	const recentCloses = $derived(
-		(closes.data?.closes ?? [])
-			.filter((c) => c.account_id === accountId && c.window_key === windowKey)
-			.slice(0, 5)
+		accountId ? ledgerRows(ledger.data, { account: accountId, window: windowKey }).slice(0, 5) : []
 	);
 	const windowOptions = [
 		{ value: 'session', label: m.stats_dock_window_5h() },
@@ -78,7 +83,7 @@
 				<Text size="xs" numeric>
 					{m.stats_dock_window_close({
 						used: Math.round(c.final_utilization),
-						wasted: Math.round(c.wasted_pct)
+						wasted: Math.round(c.unused_pct)
 					})}
 				</Text>
 			</div>

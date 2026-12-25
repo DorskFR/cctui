@@ -20,6 +20,7 @@
 //!   or error is logged at `debug` and dropped. Backpressure is shed by simply
 //!   not awaiting.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -56,7 +57,7 @@ impl LangfuseConfig {
     /// `CCTUI_LANGFUSE_SECRET_KEY` are all set and non-empty.
     /// `CCTUI_LANGFUSE_SECRET_KEY` may be a secret ref, tracked by `secrets`
     /// for reload; one that does not resolve is an error.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "from_env"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn from_env(secrets: &cctui_secrets::SecretRegistry) -> anyhow::Result<Option<Self>> {
         Self::from_lookup(secrets, |k| std::env::var(k).ok()).await
     }
@@ -145,6 +146,12 @@ struct CachedSessionUsage {
 
 const USAGE_TTL: Duration = Duration::from_mins(1);
 
+/// Pages of a session's trace list read for one rollup; a longer list gives a
+/// partial one.
+const MAX_TRACE_PAGES: u32 = 100;
+/// Likewise the time after which no further page is asked for.
+const MAX_TRACE_TIME: Duration = Duration::from_secs(15);
+
 impl LangfuseClient {
     #[must_use]
     pub fn new(config: LangfuseConfig, http: reqwest::Client) -> Self {
@@ -171,7 +178,7 @@ impl LangfuseClient {
 
     /// Resolve the Langfuse project id once (via `GET /api/public/projects`) and
     /// memoize it for deep links. Fail-open: an error yields `None`.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "project_id"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn project_id(&self) -> Option<String> {
         self.project_id
             .get_or_init(|| async { self.fetch_project_id().await.ok().flatten() })
@@ -179,7 +186,7 @@ impl LangfuseClient {
             .clone()
     }
 
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch_project_id"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn fetch_project_id(&self) -> Result<Option<String>, String> {
         let resp = self
             .http
@@ -203,17 +210,68 @@ impl LangfuseClient {
 
     /// Aggregate one cctui session's Langfuse traces into a cost/usage rollup,
     /// serving a fresh-enough cached value without touching upstream.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_usage", session_id = %session_id))]
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
     pub async fn session_usage(&self, session_id: &str) -> Result<LangfuseSessionUsage, String> {
         if let Some(hit) = self.usage_cache.get(session_id)
             && hit.fetched_at.elapsed() < USAGE_TTL
         {
             return Ok(hit.usage.clone());
         }
-        let resp = self
+        let (traces, whole) = self.session_traces(session_id, MAX_TRACE_TIME).await?;
+        let mut usage = aggregate_traces(&traces);
+        usage.partial = !whole || self.config.sample_rate < 1.0;
+        self.usage_cache.insert(
+            session_id.to_string(),
+            CachedSessionUsage { fetched_at: Instant::now(), usage: usage.clone() },
+        );
+        Ok(usage)
+    }
+
+    /// The session's traces, each once, and whether that is all of them.
+    ///
+    /// How many a page holds is up to the server, so the list ends with the
+    /// first page that brings nothing new. Traces arriving meanwhile may move
+    /// one onto the next page: it is told by its id.
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+    async fn session_traces(
+        &self,
+        session_id: &str,
+        limit: Duration,
+    ) -> Result<(Vec<Value>, bool), String> {
+        let mut seen = HashSet::new();
+        let mut traces = Vec::new();
+        let started = Instant::now();
+        for page in 1..=MAX_TRACE_PAGES {
+            let left = limit.saturating_sub(started.elapsed());
+            let asked = tokio::time::timeout(left, self.trace_page(session_id, page));
+            let answered = asked.await.unwrap_or_else(|_| Err("no answer in time".to_owned()));
+            let rows = match answered {
+                Ok(rows) => rows,
+                Err(e) if page == 1 => return Err(e),
+                Err(e) => {
+                    tracing::debug!(page, "langfuse trace list cut short: {e}");
+                    return Ok((traces, false));
+                }
+            };
+            let before = traces.len();
+            traces.extend(rows.into_iter().filter(|t| is_new(&mut seen, t, page)));
+            if traces.len() == before {
+                return Ok((traces, true));
+            }
+        }
+        Ok((traces, false))
+    }
+
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, page = page))]
+    async fn trace_page(&self, session_id: &str, page: u32) -> Result<Vec<Value>, String> {
+        let mut request = self
             .http
             .get(format!("{}/api/public/traces", self.config.host))
-            .query(&[("sessionId", session_id)])
+            .query(&[("sessionId", session_id)]);
+        if page > 1 {
+            request = request.query(&[("page", page)]);
+        }
+        let resp = request
             .header(reqwest::header::AUTHORIZATION, self.config.basic_auth())
             .send()
             .await
@@ -221,14 +279,11 @@ impl LangfuseClient {
         if !resp.status().is_success() {
             return Err(format!("status {}", resp.status()));
         }
-        let body: Value = resp.json().await.map_err(|e| format!("decode: {e}"))?;
-        let data = body.get("data").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-        let usage = aggregate_traces(data);
-        self.usage_cache.insert(
-            session_id.to_string(),
-            CachedSessionUsage { fetched_at: Instant::now(), usage: usage.clone() },
-        );
-        Ok(usage)
+        let mut body: Value = resp.json().await.map_err(|e| format!("decode: {e}"))?;
+        Ok(match body.get_mut("data").map(Value::take) {
+            Some(Value::Array(rows)) => rows.into_iter().map(without_content).collect(),
+            _ => Vec::new(),
+        })
     }
 
     #[must_use]
@@ -255,6 +310,16 @@ impl LangfuseClient {
             }
         });
     }
+}
+
+/// A listed trace without its texts: with content capture on they are whole
+/// prompts, too much to hold for a long session.
+fn without_content(mut trace: Value) -> Value {
+    if let Some(fields) = trace.as_object_mut() {
+        fields.remove("input");
+        fields.remove("output");
+    }
+    trace
 }
 
 /// Strip prompt and completion content from a trace unless content capture is
@@ -300,7 +365,7 @@ pub fn redacted_output(chars: usize) -> String {
 
 /// Build the ingestion batch (one `trace-create` + one `generation-create`) and
 /// POST it. Errors are returned to the caller, which logs+drops them.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "post_ingestion"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn post_ingestion(
     http: &reqwest::Client,
     config: &LangfuseConfig,
@@ -436,6 +501,7 @@ fn rand_unit() -> f64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResponseFormat {
     Anthropic,
+    /// The Responses API and chat completions, told apart by their fields.
     Openai,
     Gemini,
 }
@@ -502,8 +568,12 @@ fn whole_body(format: ResponseFormat, trimmed: &str) -> Option<(Option<String>, 
     match format {
         ResponseFormat::Anthropic => (v.get("content").is_some() || v.get("usage").is_some())
             .then(|| (anthropic_output_text(&v), v.get("usage").map(normalize_usage))),
-        ResponseFormat::Openai => (v.get("output").is_some() || v.get("usage").is_some())
-            .then(|| (openai_output_text(&v), v.get("usage").map(openai_usage))),
+        ResponseFormat::Openai => {
+            ["output", "choices", "usage"].iter().any(|k| v.get(k).is_some()).then(|| {
+                let text = openai_output_text(&v).or_else(|| chat_text(&v, "message"));
+                (text, v.get("usage").map(openai_usage))
+            })
+        }
         ResponseFormat::Gemini => {
             (v.get("candidates").is_some() || v.get("usageMetadata").is_some()).then(|| {
                 let mut fold = Fold::<String>::new(format);
@@ -627,6 +697,15 @@ impl<T: TextOut> Fold<T> {
             }
             Some("response.completed" | "response.incomplete") => {
                 if let Some(u) = ev.pointer("/response/usage") {
+                    self.usage = Some(openai_usage(u));
+                }
+            }
+            // A chat completions chunk names no type.
+            None => {
+                if let Some(t) = chat_text(ev, "delta") {
+                    self.text.append(&t);
+                }
+                if let Some(u) = ev.get("usage").filter(|u| u.is_object()) {
                     self.usage = Some(openai_usage(u));
                 }
             }
@@ -779,14 +858,25 @@ fn openai_output_text(v: &Value) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// Map an `OpenAI` Responses `usage` object into the shared Langfuse
+/// The answer in a chat completions object: `choices[].message` when whole,
+/// `choices[].delta` when streamed. Reasoning is left out, as for Gemini.
+fn chat_text(v: &Value, part: &str) -> Option<String> {
+    let choices = v.get("choices")?.as_array()?;
+    let s: String = choices.iter().filter_map(|c| c.get(part)?.get("content")?.as_str()).collect();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Map an `OpenAI` Responses or chat completions `usage` object into the shared Langfuse
 /// `usageDetails` shape. `input` is billed non-cached input, so it subtracts the
 /// cached (saturating) tokens; the cached count is reported as
 /// `cache_read_input_tokens`. `OpenAI` has no cache-creation class.
 fn openai_usage(u: &Value) -> Value {
-    let input_tokens = u.get("input_tokens").and_then(Value::as_u64);
-    let cached = u.pointer("/input_tokens_details/cached_tokens").and_then(Value::as_u64);
-    let output_tokens = u.get("output_tokens").and_then(Value::as_u64);
+    let num = |responses: &str, chat: &str| {
+        u.pointer(responses).or_else(|| u.pointer(chat)).and_then(Value::as_u64)
+    };
+    let input_tokens = num("/input_tokens", "/prompt_tokens");
+    let cached = num("/input_tokens_details/cached_tokens", "/prompt_tokens_details/cached_tokens");
+    let output_tokens = num("/output_tokens", "/completion_tokens");
     let input = input_tokens.map(|i| i.saturating_sub(cached.unwrap_or(0)));
     usage_details(input, output_tokens, cached, None)
 }
@@ -823,6 +913,12 @@ fn normalize_usage(u: &Value) -> Value {
         u.get("cache_read_input_tokens").and_then(Value::as_u64),
         u.get("cache_creation_input_tokens").and_then(Value::as_u64),
     )
+}
+
+/// Whether `trace` was on no page before. One without an id counts on the first
+/// page only, or a server that ignores `page` would have it counted on each.
+fn is_new(seen: &mut HashSet<String>, trace: &Value, page: u32) -> bool {
+    trace.get("id").and_then(Value::as_str).map_or(page == 1, |id| seen.insert(id.to_owned()))
 }
 
 /// Fold a Langfuse `GET /traces?sessionId=` `data[]` array into a session
@@ -1005,6 +1101,38 @@ mod tests {
     }
 
     #[test]
+    fn reconstruct_openai_chat_completions_stream() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"plan\"}}],\"usage\":null}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"}}],\"usage\":null}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}],\"usage\":null}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"prompt_tokens_details\":{\"cached_tokens\":40},\"completion_tokens\":12,\"total_tokens\":112}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (out, usage) = reconstruct_openai(sse.as_bytes());
+        assert_eq!(out.as_deref(), Some("Hello"));
+        assert_eq!(
+            usage.unwrap(),
+            json!({"input": 60, "output": 12, "cache_read_input_tokens": 40})
+        );
+    }
+
+    #[test]
+    fn reconstruct_openai_chat_completions_non_streaming() {
+        let body = serde_json::to_vec(&json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "hello world"},
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35},
+        }))
+        .unwrap();
+        let (out, usage) = reconstruct_openai(&body);
+        assert_eq!(out.as_deref(), Some("hello world"));
+        assert_eq!(usage.unwrap(), json!({"input": 30, "output": 5}));
+    }
+
+    #[test]
     fn reconstruct_openai_garbage_is_empty() {
         let (out, usage) = reconstruct_openai(b"not json, not sse");
         assert!(out.is_none());
@@ -1096,6 +1224,88 @@ mod tests {
         let agg = aggregate_traces(&[]);
         assert_eq!(agg.trace_count, 0);
         assert!(agg.cost_usd.abs() < 1e-9);
+    }
+
+    type Asked = std::collections::HashMap<String, String>;
+
+    /// A trace list of `traces` rows at one cent each, `per_page` to a page; one
+    /// that does not know `page` answers with the first every time.
+    async fn trace_server(traces: usize, per_page: usize, knows_pages: bool) -> String {
+        let list = move |axum::extract::Query(asked): axum::extract::Query<Asked>| async move {
+            assert_eq!(asked["sessionId"], "s1");
+            let page = asked.get("page").filter(|_| knows_pages);
+            let page: usize = page.map_or(1, |p| p.parse().unwrap());
+            let rows: Vec<Value> = (0..traces)
+                .skip((page - 1) * per_page)
+                .take(per_page)
+                .map(|i| json!({"id": format!("t{i}"), "totalCost": 0.01}))
+                .collect();
+            axum::Json(json!({ "data": rows }))
+        };
+        let app = axum::Router::new().route("/api/public/traces", axum::routing::get(list));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        host
+    }
+
+    fn client(host: String, sample_rate: f64) -> LangfuseClient {
+        let config = LangfuseConfig {
+            public_host: host.clone(),
+            host,
+            public_key: "p".into(),
+            secret_key: cctui_secrets::Secret::fixed(SECRET_KEY_ENV, "s"),
+            sample_rate,
+            capture_content: false,
+        };
+        LangfuseClient::new(config, cctui_server_kernel::client::build_http_client())
+    }
+
+    async fn usage_from(host: String, sample_rate: f64) -> LangfuseSessionUsage {
+        client(host, sample_rate).session_usage("s1").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_page_that_hangs_ends_with_the_time_for_all_of_them() {
+        let list = |axum::extract::Query(asked): axum::extract::Query<Asked>| async move {
+            if asked.contains_key("page") {
+                std::future::pending::<()>().await;
+            }
+            axum::Json(json!({ "data": [{ "id": "t0", "totalCost": 0.01 }] }))
+        };
+        let app = axum::Router::new().route("/api/public/traces", axum::routing::get(list));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = client(host, 1.0);
+        let asked = client.session_traces("s1", Duration::from_secs(2));
+        let (traces, whole) =
+            tokio::time::timeout(Duration::from_secs(30), asked).await.expect("ends").unwrap();
+        assert_eq!((traces.len(), whole), (1, false), "what came is kept, and said to be partial");
+    }
+
+    #[tokio::test]
+    async fn a_session_costs_every_page_of_its_traces() {
+        for per_page in [7, 50, 1000] {
+            let usage = usage_from(trace_server(120, per_page, true).await, 1.0).await;
+            assert_eq!(usage.trace_count, 120, "{per_page} to a page");
+            assert!((usage.cost_usd - 1.2).abs() < 1e-9, "{}", usage.cost_usd);
+            assert!(!usage.partial);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_without_pages_counts_each_trace_once() {
+        let usage = usage_from(trace_server(30, 30, false).await, 1.0).await;
+        assert_eq!(usage.trace_count, 30);
+    }
+
+    #[tokio::test]
+    async fn a_sample_or_an_overlong_list_is_said_to_be_partial() {
+        assert!(usage_from(trace_server(5, 50, true).await, 0.1).await.partial);
+        let long = usage_from(trace_server(150, 1, true).await, 1.0).await;
+        assert!(long.partial);
+        assert_eq!(long.trace_count, u64::from(MAX_TRACE_PAGES));
     }
 
     #[test]

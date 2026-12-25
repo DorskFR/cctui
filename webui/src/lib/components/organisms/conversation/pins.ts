@@ -1,4 +1,3 @@
-import type { MessagePin } from '@bindings/MessagePin';
 import type { Line } from './types';
 import { m } from '#lib/paraglide/messages.js';
 
@@ -28,8 +27,4 @@ export function pinRole(line: Line | undefined): string {
 		default:
 			return 'boundary';
 	}
-}
-
-export function isPinned(pins: MessagePin[] | undefined, seq: number | undefined): boolean {
-	return seq !== undefined && !!pins?.some((p) => p.seq === seq);
 }

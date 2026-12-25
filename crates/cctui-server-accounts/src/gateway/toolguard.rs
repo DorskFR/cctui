@@ -209,6 +209,8 @@ const LOCAL_CCTUI_TOOLS: &[&str] = &[
     "CctuiUserActionTick",
     "CctuiAgent",
     "CctuiAgentArchive",
+    "CctuiAgentAnswer",
+    "CctuiAgentDetach",
 ];
 
 /// Matches `mcp__cctui__<Tool>` (Claude Code, and codex's namespaced call once
@@ -931,10 +933,43 @@ fn gemini_json_hit(policy: &CompiledPolicy, candidates: &[Value]) -> Option<(Str
         })
 }
 
+fn calls_a_function(chunk: &Value) -> bool {
+    chunk
+        .get("candidates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.pointer("/content/parts").and_then(Value::as_array))
+        .flatten()
+        .any(|part| part.get("functionCall").is_some())
+}
+
+/// `streamGenerateContent` without `alt=sse`: the chunks of the stream as one
+/// JSON array. As in the event stream, a match replaces everything from the
+/// first function call on with one final chunk, which keeps the last tally.
+fn rewrite_gemini_chunks(policy: &CompiledPolicy, chunks: &[Value]) -> Option<(Vec<u8>, Block)> {
+    let (name, hit, input) = chunks.iter().find_map(|chunk| {
+        gemini_json_hit(policy, chunk.get("candidates").and_then(Value::as_array)?)
+    })?;
+    let first = chunks.iter().position(calls_a_function).unwrap_or(0);
+    let (kept, replaced) = chunks.split_at(first);
+    let mut last = serde_json::Map::new();
+    for fields in replaced.iter().filter_map(Value::as_object) {
+        last.extend(fields.clone());
+    }
+    last.insert("candidates".into(), json!([gemini_blocked_candidate(&explanation(&name, &hit))]));
+    let mut out = kept.to_vec();
+    out.push(Value::Object(last));
+    Some((serde_json::to_vec(&out).ok()?, Block::new(&name, &hit, &input)))
+}
+
 /// Rewrite a complete JSON response. `None` = nothing matched; forward the
 /// original bytes.
 pub fn rewrite_json(policy: &CompiledPolicy, body: &[u8]) -> Option<(Vec<u8>, Block)> {
     let mut v: Value = serde_json::from_slice(body).ok()?;
+    if let Some(chunks) = v.as_array() {
+        return rewrite_gemini_chunks(policy, chunks);
+    }
     let block;
     if let Some(candidates) = v.get("candidates").and_then(Value::as_array) {
         let (name, hit, input) = gemini_json_hit(policy, candidates)?;
@@ -1238,7 +1273,7 @@ pub async fn guard_for(
     Ok(Some(ActiveGuard { policy, account_id, session_id: session.session_id }))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_block", account_id = %guard.account_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %guard.account_id))]
 async fn record_block(state: &GuardContext, guard: &ActiveGuard, block: Block) {
     tracing::warn!(
         account = %guard.account_id,
@@ -1273,9 +1308,47 @@ async fn record_block(state: &GuardContext, guard: &ActiveGuard, block: Block) {
 enum Guarded {
     Sse(SseGuard),
     Json(Arc<CompiledPolicy>, Vec<u8>),
+    /// Held until its first bytes say what it is, whatever its label says.
+    Undecided {
+        policy: Arc<CompiledPolicy>,
+        label: BodyKind,
+        buf: Vec<u8>,
+    },
+    Plain,
+}
+
+const BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// What a body starts like; `None` while too little of it is there.
+fn sniff(body: &[u8]) -> Option<BodyKind> {
+    const SSE_FIELDS: [&[u8]; 5] = [b"data:", b"event:", b"id:", b"retry:", b":"];
+    if BOM.starts_with(body) {
+        return None;
+    }
+    let text = body.strip_prefix(BOM).unwrap_or(body).trim_ascii_start();
+    if matches!(text.first(), Some(b'{' | b'[')) {
+        return Some(BodyKind::Json);
+    }
+    if SSE_FIELDS.iter().any(|field| text.starts_with(field)) {
+        return Some(BodyKind::Sse);
+    }
+    let undecided = SSE_FIELDS.iter().any(|field| field.starts_with(text));
+    (!undecided).then_some(BodyKind::Unlabelled)
 }
 
 impl Guarded {
+    fn new(label: BodyKind, policy: &Arc<CompiledPolicy>) -> Self {
+        Self::Undecided { policy: policy.clone(), label, buf: Vec::new() }
+    }
+
+    fn reader(kind: BodyKind, policy: &Arc<CompiledPolicy>) -> Self {
+        match kind {
+            BodyKind::Sse => Self::Sse(SseGuard::new(policy.clone())),
+            BodyKind::Json => Self::Json(policy.clone(), Vec::new()),
+            BodyKind::Unlabelled => Self::Plain,
+        }
+    }
+
     fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         match self {
             Self::Sse(g) => g.push(chunk),
@@ -1283,6 +1356,23 @@ impl Guarded {
                 buf.extend_from_slice(chunk);
                 Vec::new()
             }
+            Self::Undecided { policy, label, buf } => {
+                buf.extend_from_slice(chunk);
+                let Some(found) = sniff(buf) else { return Vec::new() };
+                let held = std::mem::take(buf);
+                let kind = if found == BodyKind::Unlabelled { *label } else { found };
+                *self = Self::reader(kind, policy);
+                if kind == BodyKind::Unlabelled {
+                    tracing::warn!(
+                        "an upstream response is neither JSON nor an event stream; it is not \
+                         scanned for tool calls"
+                    );
+                    return held;
+                }
+                // Neither reader skips the mark, clients do.
+                self.push(held.strip_prefix(BOM).unwrap_or(&held))
+            }
+            Self::Plain => chunk.to_vec(),
         }
     }
 
@@ -1299,13 +1389,15 @@ impl Guarded {
                     None => (buf, Vec::new()),
                 }
             }
+            Self::Undecided { buf, .. } => (std::mem::take(buf), Vec::new()),
+            Self::Plain => (Vec::new(), Vec::new()),
         }
     }
 
     fn take_blocks(&mut self) -> Vec<Block> {
         match self {
             Self::Sse(g) => g.take_blocks(),
-            Self::Json(..) => Vec::new(),
+            Self::Json(..) | Self::Undecided { .. } | Self::Plain => Vec::new(),
         }
     }
 }
@@ -1329,22 +1421,32 @@ pub fn unscannable_response(is_anthropic: bool) -> axum::response::Response {
         .into_response()
 }
 
-/// Whether a response with these headers can be guarded. Compressed bodies
-/// cannot be read here; the proxy strips `accept-encoding` while a guard is
-/// active so upstreams answer in identity.
+/// What the headers of a guarded body say it is. Its first bytes overrule them:
+/// a client may read the body for what it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyKind {
+    Sse,
+    Json,
+    /// The headers name neither.
+    Unlabelled,
+}
+
+/// How to guard a response with these headers; `None` when it cannot be.
+/// Compressed bodies cannot be read here; the proxy strips `accept-encoding`
+/// while a guard is active so upstreams answer in identity.
 #[must_use]
-pub fn guardable(content_type: Option<&str>, content_encoding: Option<&str>) -> Option<bool> {
+pub fn guardable(content_type: Option<&str>, content_encoding: Option<&str>) -> Option<BodyKind> {
     if content_encoding.is_some_and(|e| !e.trim().eq_ignore_ascii_case("identity")) {
         return None;
     }
     let ct = content_type.unwrap_or("").to_ascii_lowercase();
-    if ct.starts_with("text/event-stream") {
-        Some(true)
+    Some(if ct.starts_with("text/event-stream") {
+        BodyKind::Sse
     } else if ct.contains("json") {
-        Some(false)
+        BodyKind::Json
     } else {
-        None
-    }
+        BodyKind::Unlabelled
+    })
 }
 
 fn report(state: &GuardContext, guard: &ActiveGuard, blocks: Vec<Block>) {
@@ -1358,18 +1460,14 @@ fn report(state: &GuardContext, guard: &ActiveGuard, blocks: Vec<Block>) {
 pub fn guard_stream<S, E>(
     inner: S,
     guard: ActiveGuard,
-    sse: bool,
+    kind: BodyKind,
     state: GuardContext,
 ) -> impl Stream<Item = Result<Bytes, E>> + Send + 'static
 where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
     E: Send + 'static,
 {
-    let body = if sse {
-        Guarded::Sse(SseGuard::new(guard.policy.clone()))
-    } else {
-        Guarded::Json(guard.policy.clone(), Vec::new())
-    };
+    let body = Guarded::new(kind, &guard.policy);
     futures_util::stream::unfold(
         (Box::pin(inner), body, guard, state, false),
         move |(mut inner, mut body, guard, state, done)| async move {
@@ -2042,6 +2140,60 @@ mod tests {
         assert_eq!(block.tool_name, "run_shell_command");
     }
 
+    /// The same chunks as [`gemini`], in the array Google sends without `alt=sse`.
+    fn gemini_array(text: &str, tools: &[(&str, Value)]) -> Vec<Value> {
+        events(&gemini(text, tools))
+            .iter()
+            .map(|(_, data)| serde_json::from_str(data).expect("chunk is JSON"))
+            .collect()
+    }
+
+    #[test]
+    fn a_gemini_stream_sent_as_an_array_is_scanned() {
+        let guarded = |kind: BodyKind, body: &[u8], size: usize| {
+            let mut g = Guarded::new(kind, &policy());
+            let mut out: Vec<u8> = body.chunks(size).flat_map(|c| g.push(c)).collect();
+            let (rest, blocks) = g.finish();
+            out.extend(rest);
+            (out, blocks)
+        };
+        let pretty = |chunks: &[Value]| serde_json::to_vec_pretty(chunks).unwrap();
+        let call = |command: &str| ("run_shell_command", json!({ "command": command }));
+        let history = ("mcp__cctui__CctuiHistory", json!({"query": "AcmeCorp"}));
+
+        let clean =
+            pretty(&gemini_array("AcmeCorp is fine in text", &[history.clone(), call("ls")]));
+        let chunks = gemini_array("ok", &[history, call("ls"), call("echo internal-2024")]);
+        let hit = pretty(&chunks);
+        for kind in [BodyKind::Json, BodyKind::Unlabelled] {
+            for size in [1, 7, hit.len()] {
+                assert_eq!(guarded(kind, &clean, size), (clean.clone(), vec![]), "{kind:?} {size}");
+                let (out, blocks) = guarded(kind, &hit, size);
+                assert_eq!(blocks.len(), 1, "{kind:?} {size}");
+                assert_eq!(blocks[0].tool_name, "run_shell_command");
+                let out: Vec<Value> = serde_json::from_slice(&out).unwrap();
+                assert_eq!(out.len(), 2, "the text before the calls stays, one chunk ends it");
+                assert_eq!(out[0], chunks[0]);
+                assert!(!out.iter().any(calls_a_function));
+                let end = &out[1]["candidates"][0];
+                assert_eq!(end["finishReason"], "STOP");
+                let text = end["content"]["parts"][0]["text"].as_str().unwrap();
+                assert!(text.contains("⛔ cctui blocked a run_shell_command call"), "{text}");
+                assert_eq!(out[1]["usageMetadata"], chunks[3]["usageMetadata"], "the last tally");
+                assert_eq!(out[1]["responseId"], "r1");
+            }
+        }
+    }
+
+    #[test]
+    fn an_array_that_is_no_answer_passes() {
+        let p = policy();
+        for body in ["[]", "[1, null, \"internal-2024\"]", "[{\"error\": \"internal-2024\"}]", "[["]
+        {
+            assert!(rewrite_json(&p, body.as_bytes()).is_none(), "{body}");
+        }
+    }
+
     // ---- non-streaming JSON ----
 
     #[test]
@@ -2291,8 +2443,49 @@ mod tests {
         let roots_only = ToolPolicy { exempt_roots: vec!["/w".into()], ..ToolPolicy::default() };
         assert!(CompiledPolicy::compile(&roots_only).is_none());
         assert!(guardable(Some("text/event-stream"), Some("gzip")).is_none());
-        assert_eq!(guardable(Some("text/event-stream; charset=utf-8"), None), Some(true));
-        assert_eq!(guardable(Some("application/json"), Some("identity")), Some(false));
+        let sse = Some("text/event-stream; charset=utf-8");
+        assert_eq!(guardable(sse, None), Some(BodyKind::Sse));
+        assert_eq!(guardable(Some("application/json"), Some("identity")), Some(BodyKind::Json));
+    }
+
+    #[test]
+    fn a_response_is_scanned_for_what_it_is_whatever_its_content_type_says() {
+        for label in [None, Some("text/plain"), Some("application/octet-stream")] {
+            assert_eq!(guardable(label, None), Some(BodyKind::Unlabelled), "{label:?}");
+            assert_eq!(guardable(label, Some("br")), None);
+        }
+        let labels = [BodyKind::Unlabelled, BodyKind::Json, BodyKind::Sse];
+        let guarded = |label: BodyKind, body: &[u8], size: usize| {
+            let mut g = Guarded::new(label, &policy());
+            let mut out = Vec::new();
+            let mut blocks = Vec::new();
+            for chunk in body.chunks(size) {
+                out.extend(g.push(chunk));
+                blocks.extend(g.take_blocks());
+            }
+            let (rest, last) = g.finish();
+            out.extend(rest);
+            blocks.extend(last);
+            (out, blocks.len())
+        };
+        let hit = [("run_shell_command", json!({"command": "echo internal-2024"}))];
+        let stream = gemini("ok", &hit);
+        let with_mark = [BOM, stream.as_slice()].concat();
+        let answer = json!({"content": [{"type": "tool_use", "id": "t", "name": "Bash",
+            "input": {"command": "echo internal-2024"}}]})
+        .to_string();
+        for body in [stream.as_slice(), with_mark.as_slice(), answer.as_bytes()] {
+            for (label, size) in labels.iter().flat_map(|l| [(*l, body.len()), (*l, 7), (*l, 1)]) {
+                let (out, blocks) = guarded(label, body, size);
+                assert_eq!(blocks, 1, "labelled {label:?}, chunk size {size}");
+                assert!(!String::from_utf8_lossy(&out).contains("echo internal-2024"));
+            }
+        }
+        for body in [&b"\x89PNG\r\n\x1a\n\0\xff"[..], b"dat", b" ", b"internal-2024"] {
+            for label in [BodyKind::Unlabelled, BodyKind::Json] {
+                assert_eq!(guarded(label, body, 2), (body.to_vec(), 0), "{label:?} {body:?}");
+            }
+        }
     }
 
     #[test]

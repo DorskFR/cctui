@@ -77,9 +77,7 @@ impl AutoFollowupSetting {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
 pub struct AutoFollowupOverride {
-    #[serde(default)]
     pub enabled: Option<bool>,
-    #[serde(default)]
     pub threshold: Option<AutoFollowupThreshold>,
 }
 
@@ -96,6 +94,19 @@ impl AutoFollowupOverride {
             None => true,
         }
     }
+}
+
+/// Why a set threshold does not start a follow-up now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum FollowupHold {
+    /// Pinned, and the threshold is not the session's own.
+    Pinned,
+    /// In the middle of a turn.
+    Busy,
+    /// Stopped inside a turn: a prompt is open, or its account is at a limit.
+    Waiting,
 }
 
 /// `never` is "Send here".

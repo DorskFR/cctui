@@ -328,6 +328,7 @@ No words, no punctuation, no explanation.";
 /// Returns `None` on any problem at all (no endpoint, HTTP error, timeout, a
 /// reply that is not a lone emoji) — every one of which simply leaves the
 /// table's emoji in place.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn pick_with_model(
     client: &reqwest::Client,
     picker: Picker<'_>,

@@ -4,7 +4,9 @@ use opentelemetry::trace::{SpanId, TraceId, TracerProvider as _};
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
 use tracing_subscriber::layer::SubscriberExt;
 
-use super::{current_traceparent, enabled, exporter_requested, init, set_parent, widen};
+use super::{
+    NameFunctions, current_traceparent, enabled, exporter_requested, init, set_parent, widen,
+};
 
 const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
 const PARENT_ID: &str = "00f067aa0ba902b7";
@@ -122,6 +124,16 @@ fn exporter_filter_admits_request_and_frame_spans_under_a_narrow_log_filter() {
 }
 
 #[test]
+fn spoken_words_stay_out_of_the_exporter_when_their_log_is_on() {
+    let filter = || tracing_subscriber::EnvFilter::new("info,cctui_voice_route=debug");
+    let on = || tracing::enabled!(target: "cctui_voice_route", tracing::Level::DEBUG);
+    let log = tracing_subscriber::registry().with(filter());
+    assert!(tracing::subscriber::with_default(log, on));
+    let exporter = tracing_subscriber::registry().with(widen(filter()));
+    assert!(!tracing::subscriber::with_default(exporter, on));
+}
+
+#[test]
 fn capture_records_a_continued_span_with_its_remote_parent() {
     let ((), spans) = crate::testing::capture(|| {
         let span = tracing::info_span!("continued");
@@ -132,4 +144,68 @@ fn capture_records_a_continued_span_with_its_remote_parent() {
     assert_eq!(span.trace_id, TRACE_ID);
     assert_eq!(span.parent_span_id, PARENT_ID);
     assert!(span.remote_parent);
+}
+
+struct Issuer(u8);
+
+impl Issuer {
+    #[tracing::instrument(target = "otel", skip_all)]
+    fn lock(&self) -> u8 {
+        self.0
+    }
+
+    #[tracing::instrument(
+        target = "otel",
+        name = "Issuer::lock_all",
+        skip_all,
+        fields(code.function.name = "lock_all")
+    )]
+    fn lock_all(&self) -> u8 {
+        self.0
+    }
+}
+
+#[tracing::instrument(target = "otel", skip_all)]
+fn spelled_out() {}
+
+#[tracing::instrument(target = "otel", skip_all)]
+async fn handler() {}
+
+#[tokio::test]
+async fn an_exported_function_span_names_its_function_and_file() {
+    let exporter = InMemorySpanExporter::default();
+    let provider =
+        SdkTracerProvider::builder().with_simple_exporter(NameFunctions(exporter.clone())).build();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+    let guard = tracing::subscriber::set_default(subscriber);
+    spelled_out();
+    handler().await;
+    let issuer = Issuer(1);
+    assert_eq!(issuer.lock() + issuer.lock_all(), 2);
+    tracing::info_span!("voice").in_scope(|| {});
+    drop(guard);
+
+    let spans = exporter.get_finished_spans().expect("exporter readable");
+    let named: Vec<(&str, Vec<String>, bool)> = spans
+        .iter()
+        .map(|span| {
+            let of = |key: &str| {
+                let hits = span.attributes.iter().filter(|kv| kv.key.as_str() == key);
+                hits.map(|kv| kv.value.to_string()).collect::<Vec<_>>()
+            };
+            (span.name.as_ref(), of("code.function.name"), of("code.file.path") == [file!()])
+        })
+        .collect();
+    let function = |name: &str| vec![name.to_owned()];
+    assert_eq!(
+        named,
+        [
+            ("spelled_out", function("spelled_out"), true),
+            ("handler", function("handler"), true),
+            ("lock", function("lock"), true),
+            ("Issuer::lock_all", function("lock_all"), true),
+            ("voice", vec![], true),
+        ]
+    );
 }

@@ -19,7 +19,8 @@
 		hidden,
 		ontogglehidden,
 		onarchive,
-		archiving = false
+		archiving = false,
+		note
 	}: {
 		label: string;
 		// Rendered title; empty when `lead` already names the section.
@@ -34,6 +35,8 @@
 		ontogglehidden: () => void;
 		onarchive?: () => void;
 		archiving?: boolean;
+		/** Something to see to in this section, before its controls. */
+		note?: Snippet;
 	} = $props();
 
 	const eyeLabel = $derived(
@@ -69,6 +72,7 @@
 </div>
 
 {#snippet headerActions()}
+	{@render note?.()}
 	<SessionSortMenu {sort} {sortDir} {onsort} compact={tight} journey="group-sort" />
 	<IconButton
 		inline

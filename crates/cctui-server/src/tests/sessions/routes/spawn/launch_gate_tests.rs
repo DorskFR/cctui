@@ -108,6 +108,7 @@ async fn fork(
     cctui_server_sessions::routes::sessions::fork_session(
         State(state.clone()),
         Extension(ctx),
+        None,
         Path(sid.to_owned()),
         Json(cctui_proto::api::ForkRequest::default()),
     )
@@ -137,6 +138,88 @@ async fn spawned_by(pool: &sqlx::PgPool, sid: &str) -> Option<Uuid> {
         .fetch_one(pool)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn a_fork_runs_in_the_mode_of_its_parent() {
+    use cctui_proto::adapter::{AdapterCommand, PermissionMode};
+
+    let name = "a_fork_runs_in_the_mode_of_its_parent";
+    let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let owner = seed_user(&pool).await;
+    let machine = seed_machine(&pool, owner).await;
+    let state = AppState::for_test(pool.clone());
+    let mut rx = daemon(&state, machine);
+    for (stored, want) in [
+        (Some("whip"), Some(PermissionMode::Whip)),
+        (Some("ask"), Some(PermissionMode::Ask)),
+        (None, None),
+    ] {
+        let parent = seed_session(&pool, owner, machine).await;
+        sqlx::query("UPDATE sessions SET permission_mode = $2 WHERE id = $1")
+            .bind(&parent)
+            .bind(stored)
+            .execute(&pool)
+            .await
+            .unwrap();
+        fork(&state, caller(owner, SPAWNER), &parent).await.unwrap();
+        let mode = loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await;
+            if let cctui_proto::ws::DaemonFrameDown::Command { command, .. } =
+                frame.expect("a fork is sent").unwrap()
+                && let AdapterCommand::Fork { spec, .. } = *command
+            {
+                break spec.permission_mode;
+            }
+        };
+        assert_eq!(mode, want, "{stored:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_codex_fork_runs_at_the_speed_of_its_parent() {
+    let name = "a_codex_fork_runs_at_the_speed_of_its_parent";
+    let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let owner = seed_user(&pool).await;
+    let machine = seed_machine(&pool, owner).await;
+    let state = AppState::for_test(pool.clone());
+    let mut rx = daemon(&state, machine);
+    for (chosen, want) in [(Some("fast"), "fast"), (None, "default")] {
+        let parent = seed_session(&pool, owner, machine).await;
+        sqlx::query("UPDATE sessions SET adapter_id = 'codex' WHERE id = $1")
+            .bind(&parent)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO session_overrides (session_key, service_tier) VALUES ($1, $2)")
+            .bind(&parent)
+            .bind(chosen)
+            .execute(&pool)
+            .await
+            .unwrap();
+        fork(&state, caller(owner, SPAWNER), &parent).await.unwrap();
+        let (spec, key) = loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await;
+            if let cctui_proto::ws::DaemonFrameDown::Command { command, .. } =
+                frame.expect("a fork is sent").unwrap()
+                && let cctui_proto::adapter::AdapterCommand::Fork { spec, command_id, .. } =
+                    *command
+            {
+                break (spec, command_id.expect("a fork carries its command id").to_string());
+            }
+        };
+        assert_eq!(spec.service_tier.as_deref(), Some(want), "{chosen:?}");
+        let kept: Option<String> =
+            sqlx::query_scalar("SELECT service_tier FROM session_overrides WHERE session_key = $1")
+                .bind(&key)
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+                .flatten();
+        assert_eq!(kept.as_deref(), chosen, "the follow-ups of the fork go on at it");
+    }
 }
 
 /// The child must already own a credential when the daemon receives Fork,

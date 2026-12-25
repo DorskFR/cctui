@@ -1,4 +1,4 @@
--- Extra invented fixture for the marketing clips, applied after the base
+-- Extra invented fixture for the pictures of the documentation, applied after the base
 -- deploy/local/fixture/seed.sql. Re-running it is a no-op: it clears its own
 -- rows first. Rows carrying a live prompt (permission, question, plan) cannot
 -- be seeded; site/demo/live-driver.mjs produces those.
@@ -224,5 +224,15 @@ INSERT INTO events (occurred_at, kind, severity, session_id, machine_id, user_id
   (now() - interval '2 days', 'machine.offline', 'warn', NULL, :'bb3', :'usr', 'reaper', 'build-box-03 offline: no heartbeat for 1h', '{"demo":true,"machine_label":"build-box-03"}'::jsonb),
   (now() - interval '9 days', 'system.dispatcher_online', 'info', NULL, NULL, :'usr', 'system', 'dispatcher kube-eu online', '{"demo":true,"dispatcher_id":"kube-eu"}'::jsonb),
   (now() - interval '3 hours', 'system.dispatcher_offline', 'warn', NULL, NULL, :'usr', 'system', 'dispatcher kube-us offline', '{"demo":true,"dispatcher_id":"kube-us"}'::jsonb);
+
+-- What a first launch looks like: the profile cctui creates itself.
+UPDATE session_profiles SET name = 'Default', sort_order = -1 WHERE id = 'd0000000-0000-4000-8000-000000000002';
+INSERT INTO stream_events (session_id, event_type, payload, created_at) VALUES
+  (:'s5', 'message', '{"role":"assistant","text":"The empty page and the stale cursor are covered. Both tests pass."}'::jsonb, now() - interval '3 minutes');
+
+-- The fake daemon keeps these two connected; an hour ahead reads as online the whole time.
+UPDATE machines SET last_seen_at = now() + interval '1 hour' WHERE id IN (:'ws1', :'ci2');
+DELETE FROM notifications;
+DELETE FROM webauthn_credentials;
 
 COMMIT;

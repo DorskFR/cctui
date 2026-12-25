@@ -1,13 +1,17 @@
 //! The wrappers cctui injects into agent prompts.
 //!
 //! Keep the tag names in sync with the webui's list in
-//! `webui/src/lib/components/organisms/conversation/format.ts`. Stored history
-//! is immutable, so readers accept the legacy names forever.
+//! `webui/src/lib/injected.ts`. Stored history is immutable, so readers accept
+//! the legacy names forever.
 
 pub const SESSION_CONTEXT: &str = "cctui-session-context";
 pub const PREVIOUS_CONVERSATION: &str = "cctui-previous-conversation";
 /// A follow-up chain: one previous-conversation block per earlier session.
 pub const PREVIOUS_SESSIONS: &str = "cctui-previous-sessions";
+/// The child sessions a follow-up takes over.
+pub const CHILDREN: &str = "cctui-children";
+/// Messages held while the session was idle, sent with the user's next one.
+pub const HELD_MESSAGES: &str = "cctui-held-messages";
 pub const PEER_MESSAGE: &str = "cctui-peer-message";
 pub const ROOM: &str = "cctui-room";
 pub const ROOM_JOINED: &str = "cctui-room-joined";
@@ -28,7 +32,9 @@ impl InjectedKind {
     #[must_use]
     pub fn from_tag(tag: &str) -> Option<Self> {
         match tag {
-            SESSION_CONTEXT | LEGACY_SESSION_CONTEXT => Some(Self::SessionContext),
+            SESSION_CONTEXT | LEGACY_SESSION_CONTEXT | CHILDREN | HELD_MESSAGES => {
+                Some(Self::SessionContext)
+            }
             PREVIOUS_CONVERSATION | LEGACY_PREVIOUS_CONVERSATION | PREVIOUS_SESSIONS => {
                 Some(Self::PreviousConversation)
             }
@@ -59,12 +65,10 @@ impl InjectedBlock<'_> {
 pub fn attr_value(attrs: &str, name: &str) -> Option<String> {
     let mut rest = attrs;
     loop {
-        let at = rest.find(name)?;
-        let starts_word = rest[..at].chars().next_back().is_none_or(char::is_whitespace);
-        let after = &rest[at + name.len()..];
-        if starts_word && let Some(value) = after.strip_prefix("=\"") {
-            let end = value.find('"')?;
-            return Some(decode_entities(&value[..end]));
+        let (before, value) = rest.split_once("=\"")?;
+        let (value, after) = value.split_once('"')?;
+        if before.rsplit(char::is_whitespace).next() == Some(name) {
+            return Some(decode_entities(value));
         }
         rest = after;
     }
@@ -155,7 +159,7 @@ fn parse_block(s: &str) -> Option<(InjectedBlock<'_>, &str)> {
     let tag = &after_lt[..name_len];
     let kind = InjectedKind::from_tag(tag)?;
     let after_name = &after_lt[name_len..];
-    let gt = after_name.find('>')?;
+    let gt = tag_end(after_name)?;
     let attrs = &after_name[..gt];
     if !attrs.is_empty() && !attrs.starts_with(char::is_whitespace) {
         return None;
@@ -165,6 +169,22 @@ fn parse_block(s: &str) -> Option<(InjectedBlock<'_>, &str)> {
     let end = balanced_close(inner, tag, &close).or_else(|| inner.rfind(&close))?;
     let block = InjectedBlock { kind, tag, attrs: attrs.trim(), body: inner[..end].trim() };
     Some((block, &inner[end + close.len()..]))
+}
+
+/// The offset of the `>` that ends a tag: one inside a quoted value does not. With a
+/// quote still open at the end of its line it is the first, or the search would run on
+/// into the body.
+fn tag_end(s: &str) -> Option<usize> {
+    let mut quoted = false;
+    for (at, c) in s.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '>' if !quoted => return Some(at),
+            '\n' if quoted => break,
+            _ => {}
+        }
+    }
+    s.find('>')
 }
 
 /// The offset of the `close` that matches the already-open `tag`, counting
@@ -185,6 +205,8 @@ fn balanced_close(s: &str, tag: &str, close: &str) -> Option<usize> {
     None
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;
