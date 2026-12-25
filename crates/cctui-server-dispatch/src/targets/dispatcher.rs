@@ -107,6 +107,7 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
         return Err(AppError::bad_request("name required"));
     }
     reject_live_name(state.pool(), name).await?;
+    refuse_reserved_name(state.pool(), state.dispatcher_registry(), &ctx, name).await?;
 
     let dispatcher_id = Uuid::new_v4();
     let secret = mint_secret();
@@ -181,6 +182,43 @@ async fn reject_live_name(pool: &sqlx::PgPool, name: &str) -> Result<(), AppErro
     if name_taken.is_some() {
         return Err(AppError::conflict(format!(
             "a dispatcher named {name:?} is already enrolled; revoke or delete it before re-enrolling"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a name that is already spoken for: a configured dispatcher's, or one
+/// a dispatch policy still lists after its owner deleted it. The last owner may
+/// enroll it again; an admin may take any.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+pub(crate) async fn refuse_reserved_name(
+    pool: &sqlx::PgPool,
+    registry: &crate::dispatchers::Registry,
+    ctx: &AuthContext,
+    name: &str,
+) -> Result<(), AppError> {
+    let Some(uid) = ctx.owner_filter() else { return Ok(()) };
+    if registry.get(name).is_ok() {
+        return Err(AppError::conflict(format!(
+            "{name:?} is a dispatcher this server is configured with; choose another name or ask \
+             an admin to enroll it"
+        )));
+    }
+    let granted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM dispatch_policies \
+                         WHERE $1 = ANY(dispatchers) AND user_id <> $2) \
+            AND COALESCE((SELECT user_id <> $2 FROM dispatchers \
+                           WHERE name = $1 AND deleted_at IS NOT NULL \
+                           ORDER BY deleted_at DESC LIMIT 1), false)",
+    )
+    .bind(name)
+    .bind(uid)
+    .fetch_one(pool)
+    .await?;
+    if granted {
+        return Err(AppError::conflict(format!(
+            "{name:?} was another user's dispatcher and a dispatch policy still names it; choose \
+             another name or ask an admin to enroll it"
         )));
     }
     Ok(())

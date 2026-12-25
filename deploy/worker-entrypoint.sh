@@ -1011,10 +1011,11 @@ pack_dirs() {
 }
 
 # Source dir (relative to $CONTEXT_DIR) declared for a [dirs] key in $_dirs;
-# empty when the key is not declared.
+# empty when the key is not declared or its path could leave the pack.
 pack_dir_src() {
     printf '%s\n' "$_dirs" | while read -r _k _s; do
         [ "$_k" = "$1" ] || continue
+        case "$_s" in /*|*..*) break ;; esac
         printf '%s' "${_s:-$1}"
         break
     done
@@ -1034,6 +1035,30 @@ pack_dir_target() {
     esac
 }
 
+# Moves the finished file $1 to $2 with mode $3, replacing a link there; a
+# directory stays. $4 is `as_worker` for a place below the home.
+pack_put() {
+    chmod "${3:-644}" "$1"
+    if is_root; then chown "${WORKER_UID}:${WORKER_UID}" "$1" 2>/dev/null || true; fi
+    ${4:-} mv -fT "$1" "$2" 2>/dev/null && return 0
+    log "WARNING: context pack: could not write $2"
+    rm -f "$1"
+    return 1
+}
+
+# Makes $1, a directory below the home, ready for a copy by the worker. One that
+# a link puts outside the home is left as it is.
+pack_home_dir() {
+    as_worker mkdir -p "$1" 2>/dev/null || true
+    _phd="$1"
+    while [ ! -d "$_phd" ]; do _phd=$(dirname "$_phd"); done
+    if pack_dir_inside "$_phd" "$(cd -P "$_home" 2>/dev/null && pwd -P)"; then
+        mkdir_worker "$1" || return 1
+        if is_root; then chown -R "${WORKER_UID}:${WORKER_UID}" "$1" 2>/dev/null || true; fi
+    fi
+    [ -d "$1" ]
+}
+
 # Stage the pack's AGENTS.md/CLAUDE.md in the checkout's parent: harnesses walk
 # up from the cwd (never $HOME), and the repo's own files still load and win.
 pack_wire_instructions() {
@@ -1044,27 +1069,78 @@ pack_wire_instructions() {
     [ -z "$_src" ] && [ -f "$CONTEXT_DIR/CLAUDE.md" ] && _src="$CONTEXT_DIR/CLAUDE.md"
     [ -n "$_src" ] || return 0
 
-    cp -f "$_src" "$_ws/AGENTS.md" || return 0
+    _new=$(mktemp)
+    as_worker cat "$_src" > "$_new"
 
     _proj=$(pack_dir_src projects)
     if [ -n "${TASK_REPO:-}" ] && [ -n "$_proj" ] \
             && [ -d "$CONTEXT_DIR/$_proj/$TASK_REPO" ]; then
         for _pf in "$CONTEXT_DIR/$_proj/$TASK_REPO"/*.md; do
             [ -f "$_pf" ] || continue
-            printf '\n' >> "$_ws/AGENTS.md"
-            cat "$_pf" >> "$_ws/AGENTS.md"
+            printf '\n' >> "$_new"
+            as_worker cat "$_pf" >> "$_new"
         done
         log "context pack: appended ${_proj}/${TASK_REPO} to ${_ws}/AGENTS.md"
     fi
+    pack_put "$_new" "$_ws/AGENTS.md" || return 0
 
+    _new=$(mktemp)
     if [ -f "$CONTEXT_DIR/CLAUDE.md" ] && [ "$_src" != "$CONTEXT_DIR/CLAUDE.md" ]; then
-        cp -f "$CONTEXT_DIR/CLAUDE.md" "$_ws/CLAUDE.md"
+        as_worker cat "$CONTEXT_DIR/CLAUDE.md" > "$_new"
     else
-        printf '@AGENTS.md\n' > "$_ws/CLAUDE.md"
+        printf '@AGENTS.md\n' > "$_new"
     fi
-
-    chown "${WORKER_UID}:${WORKER_UID}" "$_ws/AGENTS.md" "$_ws/CLAUDE.md" 2>/dev/null || true
+    pack_put "$_new" "$_ws/CLAUDE.md" || return 0
     log "context pack: wired AGENTS.md + CLAUDE.md -> ${_ws}/"
+}
+
+# Whether $1, a directory, stays inside $2 once every link and `..` is resolved.
+pack_dir_inside() {
+    _pdi=$(cd -P "$1" 2>/dev/null && pwd -P) || return 1
+    case "$_pdi/" in "$2"/*) return 0 ;; esac
+    return 1
+}
+
+# The paths outside the pack that its links may lead to: a subset of what
+# run_supervised_daemon opens to the agent, without /proc, /dev and /tmp.
+pack_link_roots() {
+    for _r in /usr /lib /lib64 /bin /sbin /etc /prompts /workspace "/home/${WORKER_USER}"; do
+        printf '%s\n' "$_r"
+    done
+    printf '%s\n' "${CCTUI_WORKER_EXTRA_RO:-}" "${CCTUI_WORKER_EXTRA_RW:-}" | tr ':' '\n'
+}
+
+# Whether the worker may read all of $1, a resolved path outside the pack, and
+# everything in it, its own links followed, lies in one of the lines of $2.
+pack_link_allowed() {
+    [ -z "$(as_worker find -L "$1" ! -readable -print -quit 2>&1)" ] || return 1
+    as_worker find -L "$1" -exec readlink -f {} + 2>/dev/null \
+        | PACK_ROOTS="$2" awk '
+            BEGIN { n = split(ENVIRON["PACK_ROOTS"], root, "\n") }
+            { ok = 0
+              for (i = 1; i <= n; i++)
+                  if (root[i] != "" && index($0 "/", root[i] "/") == 1) ok = 1
+              if (!ok) { bad = 1; exit } }
+            END { exit bad || NR == 0 }'
+}
+
+# Drops the pack's links that lead out of it to something the agent may not
+# read; a link inside the pack or to an allowed path stays.
+pack_drop_foreign_links() {
+    _ctx=$(cd -P "$CONTEXT_DIR" && pwd -P)
+    _roots=$(pack_link_roots | while IFS= read -r _r; do
+        [ -n "$_r" ] && readlink -f "$_r"
+    done || true)
+    # A name holding a newline would be read as two below.
+    find "$_ctx" -type l -path '*
+*' -exec rm -f {} +
+    find "$_ctx" -type l -print | while IFS= read -r _link; do
+        _to=$(readlink -f "$_link" 2>/dev/null) || _to=""
+        case "$_to" in "$_ctx"|"$_ctx"/*) continue ;; esac
+        if [ -n "$_to" ] && pack_link_allowed "$_to" "$_roots"; then continue; fi
+        log "WARNING: context pack: dropped ${_link#"$_ctx"/}, a link out of the pack to a path that is missing or closed to the agent"
+        rm -f "$_link"
+    done
 }
 
 phase_context_pack() {
@@ -1184,6 +1260,11 @@ phase_context_pack() {
         echo "cctui-worker: FATAL context-pack subdir not found: ${CONTEXT_PACK_SUBDIR}" >&2
         exit 1
     fi
+    _pack_root=$(cd -P "$_tmp" && pwd -P)
+    if ! pack_dir_inside "$_src" "$_pack_root"; then
+        echo "cctui-worker: FATAL context-pack subdir leads out of the pack: ${CONTEXT_PACK_SUBDIR}" >&2
+        exit 1
+    fi
 
     # Optional `_base` layer (pack.toml `base = "../_base"`, else repo-root
     # `_base` when a subdir is selected) is copied first so the pack wins.
@@ -1199,6 +1280,10 @@ phase_context_pack() {
         elif [ -d "$_tmp/_base" ]; then
             _base_dir="$_tmp/_base"
         fi
+        if [ -d "$_base_dir" ] && ! pack_dir_inside "$_base_dir" "$_pack_root"; then
+            log "WARNING: context pack: ignoring a base layer outside the pack"
+            _base_dir=""
+        fi
     fi
 
     # Non-root can't recreate $CONTEXT_DIR under root-owned /opt: the image
@@ -1212,16 +1297,39 @@ phase_context_pack() {
         }
     fi
     mkdir -p "$CONTEXT_DIR"
+    # Layered in a staging dir, as the worker; a file of the second layer
+    # replaces a link of the first.
+    _stage=$(mktemp -d)
+    if is_root; then chown -hR "${WORKER_UID}:${WORKER_UID}" "$_tmp" "$_stage" 2>/dev/null || true; fi
+    pack_layer() {
+        if is_root; then as_worker cp -a --remove-destination "$1/." "$_stage/"
+        else cp -a --remove-destination "$1/." "$_stage/"; fi
+    }
     # Base layer first (if any), then the pack overlays on top; both drop .git.
     if [ -n "$_base_dir" ] && [ -d "$_base_dir" ]; then
         rm -rf "$_base_dir/.git"
-        cp -a "$_base_dir/." "$CONTEXT_DIR/" 2>/dev/null || true
+        pack_layer "$_base_dir" 2>/dev/null || true
         log "context pack: merged base layer from ${_base_rel:-_base}"
     fi
     # Copy the pack contents (drop .git) into the read-only context dir.
     rm -rf "$_src/.git"
-    cp -a "$_src/." "$CONTEXT_DIR/" 2>/dev/null || true
-    rm -rf "$_tmp"
+    pack_layer "$_src" 2>/dev/null || true
+    cp -a "$_stage/." "$CONTEXT_DIR/" 2>/dev/null || true
+    rm -rf "$_tmp" "$_stage"
+    pack_drop_foreign_links
+
+    # /opt/context stays root-owned + RO under landlock, but must be world-
+    # READABLE/traversable: the dropped-privilege daemon (worker uid) reads the
+    # prompt + guard-rules from here. mkdir inherits root's umask (077 -> 700),
+    # which blocks the worker from traversing it, so force a+rX.
+    # Non-root keeps it worker-owned: Landlock's RO set is then the only
+    # write barrier.
+    if is_root; then
+        chown -R 0:0 "$CONTEXT_DIR" 2>/dev/null || true
+    else
+        log "context pack: non-root, $CONTEXT_DIR stays uid $(id -u)-owned (read-only via Landlock only)"
+    fi
+    chmod -R a+rX "$CONTEXT_DIR" 2>/dev/null || true
 
     # Wire the pack into the locations the agent expects. Copies (not symlinks)
     # so landlock RO on /opt/context covers them.
@@ -1248,8 +1356,11 @@ projects projects"
         for _p in style; do
             _s=$(pack_dir_src "$_p")
             if [ -n "$_s" ] && [ -d "$CONTEXT_DIR/$_s" ]; then
-                mkdir -p "$_iso/$_p" "${_home}/$_p"
-                mount --bind "$_iso/$_p" "${_home}/$_p" 2>/dev/null || true
+                mkdir -p "$_iso/$_p"
+                if pack_home_dir "${_home}/$_p" \
+                        && pack_dir_inside "${_home}/$_p" "$(cd -P "$_home" && pwd -P)"; then
+                    mount --bind "$_iso/$_p" "${_home}/$_p" 2>/dev/null || true
+                fi
             fi
         done
     fi
@@ -1266,10 +1377,14 @@ projects projects"
         _tgt=$(pack_dir_target "$_key")
         [ -n "$_tgt" ] || continue
         [ -d "$CONTEXT_DIR/$_srcd" ] || continue
-        mkdir_worker "${_home}/${_tgt}"
-        cp -a "$CONTEXT_DIR/$_srcd/." "${_home}/${_tgt}/" 2>/dev/null || true
-        [ "$_key" = hooks ] && chmod +x "${_home}/${_tgt}"/*.sh 2>/dev/null || true
-        chown -R "${WORKER_UID}:${WORKER_UID}" "${_home}/${_tgt}" 2>/dev/null || true
+        if ! pack_home_dir "${_home}/${_tgt}"; then
+            log "WARNING: context pack: cannot create ~/${_tgt}, ${_srcd}/ not wired"
+            continue
+        fi
+        # As the worker: a link in a home that outlives workers then leads
+        # nowhere it could not write itself.
+        as_worker cp -a --remove-destination "$CONTEXT_DIR/$_srcd/." "${_home}/${_tgt}/" 2>/dev/null || true
+        [ "$_key" = hooks ] && as_worker chmod +x "${_home}/${_tgt}"/*.sh 2>/dev/null || true
         log "context pack: wired ${_srcd}/ -> ~/${_tgt}"
     done
     # Merge (not overwrite): a credential helper may already own ~/.mcp.json.
@@ -1281,27 +1396,14 @@ projects projects"
         if [ -f "$_mcpf" ]; then
             jq -s '.[0] * {mcpServers: ((.[0].mcpServers // {}) + (.[1].mcpServers // {}))}' \
                 "$_mcpf" "$CONTEXT_DIR/mcp.json" > "$_t" 2>/dev/null \
-                && mv "$_t" "$_mcpf" || rm -f "$_t"
+                && mv -fT "$_t" "$_mcpf" || rm -f "$_t"
         else
             jq '{mcpServers: (.mcpServers // {})}' "$CONTEXT_DIR/mcp.json" > "$_t" 2>/dev/null \
-                && mv "$_t" "$_mcpf" || rm -f "$_t"
+                && mv -fT "$_t" "$_mcpf" || rm -f "$_t"
         fi
-        [ -f "$_mcpf" ] && chown "${WORKER_UID}:${WORKER_UID}" "$_mcpf" 2>/dev/null || true
+        [ -f "$_mcpf" ] && chown -h "${WORKER_UID}:${WORKER_UID}" "$_mcpf" 2>/dev/null || true
         log "context pack: merged mcp.json -> ${_mcpf}"
     fi
-
-    # /opt/context stays root-owned + RO under landlock, but must be world-
-    # READABLE/traversable: the dropped-privilege daemon (worker uid) reads the
-    # prompt + guard-rules from here. mkdir inherits root's umask (077 -> 700),
-    # which blocks the worker from traversing it, so force a+rX.
-    # Non-root keeps it worker-owned: Landlock's RO set is then the only
-    # write barrier.
-    if is_root; then
-        chown -R 0:0 "$CONTEXT_DIR" 2>/dev/null || true
-    else
-        log "context pack: non-root, $CONTEXT_DIR stays uid $(id -u)-owned (read-only via Landlock only)"
-    fi
-    chmod -R a+rX "$CONTEXT_DIR" 2>/dev/null || true
 
     # Resolve the guard-rules seam. The pack's guard-rules.md is the override/
     # extend layer; any operator-provided GUARD_RULES_FILE becomes the base
@@ -1393,6 +1495,7 @@ phase_codex_config() {
     _cfgdir="${CODEX_HOME:-/home/${WORKER_USER}/.codex}"
     _cfg="$_cfgdir/config.toml"
     mkdir -p "$_cfgdir"
+    if is_root; then chown -R "${WORKER_UID}:${WORKER_UID}" "$_cfgdir" 2>/dev/null || true; fi
 
     # Model + reasoning effort, pinned per-pod so one-off `codex exec` needs no
     # --model/-c flags — config.toml owns them. Model names are BARE (no `-codex` suffix); default is the gpt-5.6-sol frontier.
@@ -1416,11 +1519,12 @@ phase_codex_config() {
     # duplicate TOML key.
     _kept=""
     if [ -f "$_cfg" ]; then
-        _kept=$(awk -v b="$CODEX_MARKER_BEGIN" -v e="$CODEX_MARKER_END" '
+        _kept=$(as_worker awk -v b="$CODEX_MARKER_BEGIN" -v e="$CODEX_MARKER_END" '
             $0==b {skip=1; next} $0==e {skip=0; next} skip{next} {print}
         ' "$_cfg" | grep -vE '^[[:space:]]*(model_provider|service_tier|model|model_reasoning_effort|approval_policy|sandbox_mode)[[:space:]]*=' || true)
     fi
 
+    _new=$(mktemp)
     {
         [ -n "$_kept" ] && printf '%s\n' "$_kept"
         printf '%s\n' "$CODEX_MARKER_BEGIN"
@@ -1461,8 +1565,8 @@ phase_codex_config() {
             codex_mcp_toml "$CONTEXT_DIR/mcp.json"
         fi
         printf '%s\n' "$CODEX_MARKER_END"
-    } > "$_cfg"
-    chown -R "${WORKER_UID}:${WORKER_UID}" "$_cfgdir" 2>/dev/null || true
+    } > "$_new"
+    pack_put "$_new" "$_cfg" 600 as_worker || true
     log "codex: model_provider 'cctui' wired into $_cfg (base_url from OPENAI_BASE_URL)"
 }
 
@@ -1480,22 +1584,23 @@ phase_codex_pack() {
     # the cwd ancestry, so codex reads it without a copy here. Staging into
     # CCTUI_DISPATCH_WORKDIR would write INSIDE the checkout (it resolves to
     # /workspace/${TASK_REPO}) and clobber a repo that commits its own AGENTS.md.
+    mkdir -p "$_cfgdir"
+    if is_root; then chown -R "${WORKER_UID}:${WORKER_UID}" "$_cfgdir" 2>/dev/null || true; fi
     _instr=""
     [ -f "$CONTEXT_DIR/AGENTS.md" ] && _instr="$CONTEXT_DIR/AGENTS.md"
     [ -z "$_instr" ] && [ -f "$CONTEXT_DIR/CLAUDE.md" ] && _instr="$CONTEXT_DIR/CLAUDE.md"
     if [ -n "$_instr" ]; then
-        mkdir -p "$_cfgdir"
-        cp -f "$_instr" "$_cfgdir/AGENTS.md" 2>/dev/null || true
-        log "codex: staged AGENTS.md (<- $(basename "$_instr")) into $_cfgdir"
+        _new=$(mktemp)
+        as_worker cat "$_instr" > "$_new"
+        pack_put "$_new" "$_cfgdir/AGENTS.md" 644 as_worker \
+            && log "codex: staged AGENTS.md (<- $(basename "$_instr")) into $_cfgdir"
     fi
 
     if [ -d "$CONTEXT_DIR/prompts" ]; then
-        mkdir -p "$_cfgdir/prompts"
-        cp -a "$CONTEXT_DIR/prompts/." "$_cfgdir/prompts/" 2>/dev/null || true
+        as_worker mkdir -p "$_cfgdir/prompts" 2>/dev/null || true
+        as_worker cp -a --remove-destination "$CONTEXT_DIR/prompts/." "$_cfgdir/prompts/" 2>/dev/null || true
         log "codex: staged prompts/ -> $_cfgdir/prompts"
     fi
-
-    chown -R "${WORKER_UID}:${WORKER_UID}" "$_cfgdir" 2>/dev/null || true
 }
 
 # ── Phase 5: Result callback trap ───────────────────────────────────────────
@@ -2036,7 +2141,17 @@ default_node_ca() {
     esac
     export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--use-openssl-ca"
 }
+# TASK_REPO becomes a path below /workspace, beside the AGENTS.md and CLAUDE.md
+# a context pack puts there.
+check_task_repo() {
+    case "/${TASK_REPO:-repo}/" in
+        */../*|/AGENTS.md/*|/CLAUDE.md/*|/./*/*|//*)
+            echo "cctui-worker: FATAL TASK_REPO is not a repo name: ${TASK_REPO}" >&2
+            exit 1 ;;
+    esac
+}
 derive_task_env
+check_task_repo
 default_bg_isolation
 phase_network
 phase_workspace

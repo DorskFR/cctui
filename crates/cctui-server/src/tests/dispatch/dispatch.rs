@@ -191,6 +191,122 @@ fn a_dispatched_worker_resolves_rules_by_adapter_and_cwd_and_saves_for_approval(
     assert_eq!(bare.coords.working_dir.as_deref(), Some("/srv"));
 }
 
+fn state_with_http_dispatcher(pool: &sqlx::PgPool, name: &str) -> crate::state::AppState {
+    cctui_server_kernel::client::install_crypto_provider();
+    let endpoint = cctui_server_dispatch::dispatchers::http::HttpDispatcher::new(
+        name,
+        "http://127.0.0.1:1/dispatch",
+        None,
+        reqwest::Client::new(),
+    );
+    let mut state = crate::state::AppState::for_test(pool.clone());
+    state.dispatchers = std::sync::Arc::new(
+        cctui_server_dispatch::dispatchers::Registry::new().with(std::sync::Arc::new(endpoint)),
+    );
+    state
+}
+
+/// Enroll and rename both refuse a configured dispatcher's name and one a
+/// policy still lists after another user deleted it. The last owner takes it
+/// back, and an existing dispatcher keeps the name it has.
+#[tokio::test]
+async fn a_dispatcher_name_already_spoken_for_is_refused() {
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    use axum::{Extension, Json};
+    use cctui_server_dispatch::targets::{dispatcher, dispatcher_management};
+    use cctui_server_kernel::auth::Scope;
+    let Some(url) = crate::routes::gateway::test_db_url("dispatcher_reserved_names") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+    let (uid, former, service) =
+        (seed_user(&pool).await, seed_user(&pool).await, seed_user(&pool).await);
+    let (configured, granted, own) =
+        (format!("conf-{uid}"), format!("granted-{uid}"), format!("own-{uid}"));
+    let state = state_with_http_dispatcher(&pool, &configured);
+    sqlx::query(
+        "INSERT INTO dispatchers (user_id, name, kind, deleted_at) \
+         VALUES ($1, $2, 'kubernetes', now())",
+    )
+    .bind(former)
+    .bind(&granted)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let rules = cctui_proto::api::admin::DispatchPolicyRules {
+        dispatchers: vec![granted.clone()],
+        ..Default::default()
+    };
+    cctui_server_dispatch::store::dispatch_policies::upsert(&pool, service, &rules).await.unwrap();
+
+    let caller = |user_id| cctui_server_kernel::auth::AuthContext {
+        user_id,
+        key_id: uuid::Uuid::new_v4(),
+        machine_id: None,
+        scopes: [Scope::Read, Scope::Enroll].into_iter().collect(),
+        expires_at: None,
+    };
+    let enroll = |user_id, name: &str| {
+        dispatcher::enroll(
+            State(state.clone()),
+            Extension(caller(user_id)),
+            axum::http::HeaderMap::new(),
+            Json(dispatcher::EnrollRequest {
+                name: name.to_owned(),
+                kind: None,
+                account: None,
+                provider: None,
+                pool: None,
+            }),
+        )
+    };
+    let status = |r: Result<_, cctui_server_kernel::error::AppError>| match r {
+        Ok(_) => StatusCode::OK,
+        Err(e) => e.into_parts().0,
+    };
+    let configured_enroll = status(enroll(uid, &configured).await);
+    let granted_enroll = status(enroll(uid, &granted).await);
+    // Past the name check, a call without a credential stops at the next one.
+    let own_enroll = status(enroll(uid, &own).await);
+    let former_enroll = status(enroll(former, &granted).await);
+
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO dispatchers (user_id, name, kind) VALUES ($1, $2, 'http') RETURNING id",
+    )
+    .bind(uid)
+    .bind(&own)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut answers = Vec::new();
+    for name in [&configured, &granted, &own] {
+        let edit = serde_json::from_value(serde_json::json!({ "name": name })).unwrap();
+        let renamed = dispatcher_management::update_dispatcher(
+            State(state.clone()),
+            Extension(caller(uid)),
+            Path(id),
+            Json(edit),
+        )
+        .await;
+        answers.push(renamed.map_or_else(|e| e.0, |_| StatusCode::OK));
+    }
+
+    for user in [uid, former, service] {
+        sqlx::query("DELETE FROM dispatchers WHERE user_id = $1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(user).execute(&pool).await.ok();
+    }
+    assert_eq!(configured_enroll, StatusCode::CONFLICT);
+    assert_eq!(granted_enroll, StatusCode::CONFLICT);
+    assert_eq!(own_enroll, StatusCode::UNAUTHORIZED, "a free name passes the check");
+    assert_eq!(former_enroll, StatusCode::UNAUTHORIZED, "the last owner takes its name back");
+    assert_eq!(answers, [StatusCode::CONFLICT, StatusCode::CONFLICT, StatusCode::OK]);
+}
+
 /// Records every dispatch it receives and refuses the first.
 struct RefuseFirst {
     calls: std::sync::Mutex<Vec<Call>>,

@@ -128,8 +128,8 @@ pub async fn update_dispatcher<S: DispatchCore>(
 
     // Names are resolved against the dispatcher's OWNER, not the caller: an
     // admin editing someone else's dispatcher must not bind its own accounts.
-    let owner: Option<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM dispatchers \
+    let current: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT user_id, name FROM dispatchers \
          WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2) AND deleted_at IS NULL",
     )
     .bind(id)
@@ -137,7 +137,22 @@ pub async fn update_dispatcher<S: DispatchCore>(
     .fetch_optional(state.pool())
     .await
     .map_err(|e| db_err(&e))?;
-    let Some(owner) = owner else { return Err(not_found()) };
+    let Some((owner, current_name)) = current else { return Err(not_found()) };
+
+    let name = req.name.trim();
+    if name != current_name {
+        crate::targets::dispatcher::refuse_reserved_name(
+            state.pool(),
+            state.dispatcher_registry(),
+            &ctx,
+            name,
+        )
+        .await
+        .map_err(|e| {
+            let (status, Json(body)) = e.into_parts();
+            (status, Json(serde_json::json!({ "error": body.error })))
+        })?;
+    }
 
     let account = resolve_binding_id(
         &state,
@@ -165,7 +180,7 @@ pub async fn update_dispatcher<S: DispatchCore>(
     )
     .bind(id)
     .bind(ctx.owner_filter())
-    .bind(req.name.trim())
+    .bind(name)
     .bind(account.is_some())
     .bind(account.flatten())
     .bind(pool.is_some())

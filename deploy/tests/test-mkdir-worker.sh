@@ -43,7 +43,8 @@ check "no chown" "" "$(cat "$chowned")"
 
 echo "== 4. root-run callers under the home use it =="
 check "guard shims" "1" "$(grep -c 'mkdir_worker "\$_ocdir/plugins"' "$ENTRY")"
-check "context pack dirs" "1" "$(grep -c 'mkdir_worker "\${_home}/\${_tgt}"' "$ENTRY")"
+check "context pack dirs" "1" "$(grep -c 'pack_home_dir "\${_home}/\${_tgt}"' "$ENTRY")"
+check "through pack_home_dir" "1" "$(awk '/^pack_home_dir\(\)/,/^}/' "$ENTRY" | grep -c 'mkdir_worker "\$1"')"
 
 [ "$fail" -eq 0 ] || exit 1
 echo "all mkdir-worker cases passed"
