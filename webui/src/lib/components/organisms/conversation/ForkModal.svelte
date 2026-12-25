@@ -7,11 +7,14 @@
 	import { Button, Field, Modal, Select, Text, Textarea } from '@dorsk/tsumikit';
 	import ModelPicker from '#lib/components/molecules/ModelPicker.svelte';
 	import type { ModelOption } from '#lib/harnessModels.ts';
+	import { harnessLabel } from '#lib/harnesses.ts';
+	import { harnessTable } from '#lib/harnesses.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 
 	let {
 		archived,
-		isCodexSession,
+		harness,
+		picksModel = true,
 		parentTokens,
 		models,
 		efforts,
@@ -24,7 +27,9 @@
 		onsubmit
 	}: {
 		archived: boolean;
-		isCodexSession: boolean;
+		harness: string;
+		/** False → the fork keeps the parent's model: no picker. */
+		picksModel?: boolean;
 		// Parent's total tokens — shown so the user knows the opening turn re-bills
 		// this much context.
 		parentTokens: number;
@@ -53,10 +58,12 @@
 				<Text as="p" tone="accent" size="sm">{m.fork_extract_desc({ label: extractLabel })}</Text>
 			{:else}
 				<Text as="p" tone="muted" size="sm">
-					{m.fork_desc({ target: isCodexSession ? m.fork_target_codex() : m.fork_target_claude() })}
+					{m.fork_desc({ harness: harnessLabel(harness, harnessTable()) })}
+					{#if picksModel}{m.fork_desc_adjust()}{/if}
 				</Text>
 				<Text as="p" tone="muted" size="sm">{m.fork_cost({ tokens: compact(parentTokens) })}</Text>
 			{/if}
+			{#if picksModel}
 			<Field label={m.fork_model()} for="fork-model">
 				<ModelPicker id="fork-model" bind:value={model} options={models} />
 			</Field>
@@ -65,6 +72,7 @@
 					{#each efforts as e (e)}<option value={e}>{e || m.fork_default()}</option>{/each}
 				</Select>
 			</Field>
+			{/if}
 			<Field label={m.fork_prompt()} for="fork-prompt">
 				<Textarea id="fork-prompt" rows={3} autoresize bind:value={prompt} placeholder={m.fork_prompt_placeholder()} />
 			</Field>

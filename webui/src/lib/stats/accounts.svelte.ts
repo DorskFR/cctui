@@ -64,9 +64,10 @@ export function useUsageGauge(which: 'pinned' | 'all' = 'pinned') {
 
 const HOUR_MS = 3_600_000;
 
-/** The quota ledger of the last seven days. The start is cut to the hour, so
- *  every view asks for the same range and shares one request. */
+/** The quota ledger of the last seven days. The start is rounded up to the hour:
+ *  every view asks for the same range and shares one request, and a reset of
+ *  just over a week ago stays out. */
 export function useWeekLedger() {
-	const from = new Date((Math.floor(Date.now() / HOUR_MS) - 7 * 24) * HOUR_MS).toISOString();
+	const from = new Date((Math.ceil(Date.now() / HOUR_MS) - 7 * 24) * HOUR_MS).toISOString();
 	return useUsageLedger(() => from);
 }

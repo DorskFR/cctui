@@ -20,7 +20,6 @@ export type { ModelOption };
 export interface ForkOpts {
 	id: () => string;
 	archived: () => boolean;
-	isCodex: () => boolean;
 	session: () => SessionListItem;
 	// Server fork action.
 	fork: (
@@ -52,7 +51,7 @@ export class ForkController {
 		this.#opts = opts;
 		try {
 			this.#models = useHarnessModels(
-				() => (opts.isCodex() ? 'codex' : 'claude-code'),
+				() => this.harness,
 				() => '',
 				() => this.model,
 				() => this.open
@@ -63,7 +62,15 @@ export class ForkController {
 	}
 
 	#fallback() {
-		return harnessModelsFallback(this.#opts.isCodex() ? 'codex' : 'claude-code');
+		return harnessModelsFallback(this.harness);
+	}
+
+	get harness(): string {
+		return this.#opts.session().adapter_id ?? 'claude-code';
+	}
+	/** OpenCode copies the session with its model, whatever is asked for. */
+	get picksModel(): boolean {
+		return this.harness !== 'opencode';
 	}
 
 	// The parent's model stays selectable even when no list knows it.
@@ -122,8 +129,8 @@ export class ForkController {
 		this.forking = true;
 		try {
 			const res = await this.#opts.fork(this.#opts.id(), {
-				model: this.model.trim() || null,
-				effort: this.effort.trim() || null,
+				model: (this.picksModel && this.model.trim()) || null,
+				effort: (this.picksModel && this.effort.trim()) || null,
 				prompt: this.prompt.trim() || null,
 				name: null,
 				extract: this.extract

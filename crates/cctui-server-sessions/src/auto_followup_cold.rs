@@ -67,6 +67,16 @@ pub fn is_cold(last_turn_at: Option<DateTime<Utc>>, now: DateTime<Utc>, ttl_secs
     last_turn_at.is_some_and(|at| now - at > Duration::seconds(i64::from(ttl_secs)))
 }
 
+/// The shortest cache whose expiry may replace the session, as in the webui's
+/// `coldRuleFor`: one that lasts minutes runs out in every pause.
+const FOLLOWUP_MIN_TTL_SECS: u32 = 30 * 60;
+
+/// Whether an expired cache of this lifetime is a reason for a follow-up.
+#[must_use]
+pub const fn lasts(ttl_secs: u32) -> bool {
+    ttl_secs >= FOLLOWUP_MIN_TTL_SECS
+}
+
 /// What the follow-up is told when it continues from an answered ask: each
 /// question with the picked labels, in the webui's answer format.
 #[must_use]
@@ -193,6 +203,7 @@ pub async fn applies(pool: &sqlx::PgPool, session_id: &str, user: Uuid) -> sqlx:
         !row.child
             && !row.working()
             && pref.follows_up()
+            && lasts(ttl)
             && is_cold(row.last_turn_at, Utc::now(), ttl)
     }))
 }

@@ -53,7 +53,7 @@
 	import type { ScrollController } from './scroll.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { settings } from '#lib/settings.svelte.ts';
-	import { followupStart, launchFollowup, routeEnter, showColdOffer } from '#lib/followup.ts';
+	import { followupStart, launchFollowup, coldRuleFor, routeEnter, showColdOffer } from '#lib/followup.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { composerClearance } from '#lib/composerClearance.ts';
 	import MachineOfflineNotice from './MachineOfflineNotice.svelte';
@@ -167,6 +167,7 @@
 		lastActivityAt: () => session.last_activity_at ?? null,
 		lastAgentAt: () => lastAgentAt
 	});
+	const coldRule = $derived(coldRuleFor(settings.followupWhenCold, cache.ttlMs));
 	const burstTokens = $derived(session.estimated_burst_tokens ?? null);
 
 	// ── Scheduled send ───────────────────────────────────────────
@@ -184,7 +185,7 @@
 	// What Send / Enter does right now. A cold Send starts a follow-up only
 	// where this pane can open one.
 	const route = $derived(
-		onFollowup ? routeEnter(settings.followupWhenCold, cache.cold) : 'send'
+		onFollowup ? routeEnter(coldRule, cache.cold) : 'send'
 	);
 	const machines = useMachineResources(() => route === 'launch' && !archived);
 	const offline = $derived(route === 'launch' ? offlineMachine(session, machines.data) : null);
@@ -265,7 +266,7 @@
 	let coldOfferDismissed = $state<string | null>(null);
 	const coldOffer = $derived(
 		!!onFollowup &&
-			showColdOffer(settings.followupWhenCold, cache.cold, coldOfferDismissed === session.id)
+			showColdOffer(coldRule, cache.cold, coldOfferDismissed === session.id)
 	);
 	function followup() {
 		if (followupStart(att.uploading || att.images.pending.length > 0) === 'blocked') {

@@ -23,7 +23,6 @@
 	let {
 		session,
 		archived,
-		isCodexSession,
 		livenessClass,
 		showStatusBadge,
 		onclose,
@@ -49,7 +48,6 @@
 	}: {
 		session: SessionListItem;
 		archived: boolean;
-		isCodexSession: boolean;
 		livenessClass: string;
 		showStatusBadge: boolean;
 		onclose?: () => void;
@@ -169,7 +167,7 @@
 			</div>
 			<HeaderSubtitle {session} {archived} {collapsed} {showStatusBadge} />
 		</div>
-		<HeaderMeta {session} {archived} {isCodexSession} {box} brief={collapsed} ringOnly={barWidth < PHONE_BELOW} {onsetmodel} {onfork} />
+		<HeaderMeta {session} {archived} {box} brief={collapsed} ringOnly={barWidth < PHONE_BELOW} {onsetmodel} {onfork} />
 		{#if !archived}
 			<IconButton
 				{box}

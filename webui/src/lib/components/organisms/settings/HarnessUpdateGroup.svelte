@@ -16,19 +16,20 @@
 	import { autoSave, serverSave, serverSetting } from './serverSave.svelte.ts';
 	import { asHarnessAutoupdateInfo } from './adminResponses';
 
-	const DEFAULT_HARNESSES = ['claude-code', 'codex'];
+	/** The harnesses with an update command of their own (`KNOWN_HARNESSES` in cctui-proto). */
+	const UPDATABLE = ['claude-code', 'codex'];
 	const CODEX_SANDBOX_DOCS =
 		'https://github.com/DorskFR/cctui/blob/main/docs/codex-sandbox.md';
 	const DEFAULT_POLICY: HarnessUpdatePolicy = {
 		enabled: false,
 		interval_hours: 24,
-		harnesses: [...DEFAULT_HARNESSES]
+		harnesses: [...UPDATABLE]
 	};
 	const harnessIds = $derived(harnessTable().map((h) => h.id));
 
 	let enabled = $state(false);
 	let hours = $state('24');
-	let harnesses = $state<string[]>([...DEFAULT_HARNESSES]);
+	let harnesses = $state<string[]>([...UPDATABLE]);
 
 	const setting = serverSetting({
 		read: endpoints.harnessAutoupdate,
@@ -46,7 +47,7 @@
 	const normalize = (p: HarnessUpdatePolicy): HarnessUpdatePolicy => ({
 		enabled: p.enabled,
 		interval_hours: p.interval_hours,
-		harnesses: harnessIds.filter((h) => p.harnesses.includes(h))
+		harnesses: UPDATABLE.filter((h) => p.harnesses.includes(h))
 	});
 	const draft = $derived<HarnessUpdatePolicy>(
 		normalize({ enabled, interval_hours: Math.max(1, Math.floor(Number(hours) || 24)), harnesses })
@@ -128,7 +129,7 @@
 		<SettingRow label={m.settings_harness_update_interval()} server admin>
 			<Input bind:value={hours} inputmode="numeric" style="width:100%" />
 		</SettingRow>
-		{#each harnessIds as h (h)}
+		{#each UPDATABLE as h (h)}
 			<SettingRow label={harnessLabel(h, harnessTable())} server admin selfLabelled>
 				<Switch
 					label={harnessLabel(h, harnessTable())}

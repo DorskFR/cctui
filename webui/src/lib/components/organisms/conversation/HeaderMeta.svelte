@@ -32,7 +32,6 @@
 	let {
 		session,
 		archived,
-		isCodexSession,
 		box = 'md',
 		brief = false,
 		ringOnly = false,
@@ -41,7 +40,6 @@
 	}: {
 		session: SessionListItem;
 		archived: boolean;
-		isCodexSession: boolean;
 		box?: 'sm' | 'md';
 		/** Logo and context only on the pill; the popover always holds it all. */
 		brief?: boolean;
@@ -118,17 +116,18 @@
 
 	// Fetched only while the editor is open; the server narrows the catalog to
 	// the session's machine and the effort list to the pending model.
-	const codexModels = useHarnessModels(
-		() => 'codex',
+	const harness = $derived(session.adapter_id ?? 'claude-code');
+	const harnessModels = useHarnessModels(
+		() => harness,
 		() => session.machine_id,
 		() => pendingModel,
-		() => isCodexSession && modelEditing
+		() => modelEditing
 	);
-	const codexModelOptions = $derived(
-		codexModels.data?.models ?? harnessModelsFallback('codex').models
+	const modelOptions = $derived(
+		harnessModels.data?.models ?? harnessModelsFallback(harness).models
 	);
-	const codexEffortOptions = $derived(
-		codexModels.data?.efforts ?? harnessModelsFallback('codex').efforts
+	const effortOptions = $derived(
+		harnessModels.data?.efforts ?? harnessModelsFallback(harness).efforts
 	);
 
 	function openModelEditor() {
@@ -179,7 +178,7 @@
 						variant="embedded"
 						width="full"
 						bind:value={pendingModel}
-						options={codexModelOptions}
+						options={modelOptions}
 						aria-label={m.drawer_model_aria()}
 					/>
 					<span class="keep"><CodexModelsRefresh machineId={session.machine_id} size={14} /></span>
@@ -191,7 +190,7 @@
 						bind:value={pendingEffort}
 						aria-label={m.drawer_effort_aria()}
 					>
-						{#each codexEffortOptions as e (e)}<option value={e}>{e || m.drawer_default_effort()}</option>{/each}
+						{#each effortOptions as e (e)}<option value={e}>{e || m.drawer_default_effort()}</option>{/each}
 					</Select>
 					<span class="keep">
 						<IconButton chip variant="default" icon="check" label={m.common_apply()} onclick={applyModelChange} />

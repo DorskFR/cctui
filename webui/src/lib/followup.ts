@@ -203,6 +203,16 @@ export function followupStart(busy: boolean): 'blocked' | 'launch' {
 /** `launch`: spawn the follow-up now; `followup`: open the prefilled modal. */
 export type EnterRoute = 'send' | 'followup' | 'launch';
 
+/** The shortest cache whose expiry may replace the session by itself. One that
+ *  lasts minutes runs out in every pause. */
+const FOLLOWUP_MIN_TTL_MS = 30 * 60_000;
+
+/** The user's rule for a session whose cache lives `ttlMs`: below the minimum
+ *  Send stays in the session, and at most a banner offers the follow-up. */
+export function coldRuleFor(setting: FollowupWhenCold, ttlMs: number): FollowupWhenCold {
+	return ttlMs < FOLLOWUP_MIN_TTL_MS && setting !== 'off' ? 'offer' : setting;
+}
+
 export function routeEnter(setting: FollowupWhenCold, cold: boolean): EnterRoute {
 	if (!cold) return 'send';
 	if (setting === 'auto') return 'launch';

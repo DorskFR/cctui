@@ -207,7 +207,6 @@ export class PaneModel extends PaneInputsHolder {
 	readonly fork = new ForkController({
 		id: () => this.id,
 		archived: () => this.archived,
-		isCodex: () => this.isCodexSession,
 		session: () => this.session,
 		fork: (sid, body) => this.actions.fork(sid, body),
 		// Jump to the new conversation when claude returned its id; otherwise
