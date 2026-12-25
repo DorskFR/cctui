@@ -633,3 +633,78 @@ async fn a_limit_reset_is_recorded_pending_before_the_claim_and_completed_after(
     assert_eq!(after[0].1, "already_redeemed");
     assert_eq!(after[0].2, key);
 }
+
+/// Two servers share a database, each with its own reading from before the claim,
+/// and upstream is not asked again yet.
+#[tokio::test(flavor = "current_thread")]
+async fn a_claimed_reset_is_gone_from_every_server_at_once() {
+    use crate::gateway::usage::cache_usage;
+    use cctui_server_kernel::accounts_types::UsageContext;
+
+    let Some(pool) = shared_pool("a_claimed_reset_is_gone_from_every_server_at_once").await else {
+        return;
+    };
+    let owner = mk_user(&pool).await;
+    let account = mk_account(&pool, owner, "codex").await;
+    let provider: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_providers \
+           (user_id, account_id, provider, auth_scheme, encrypted_access_token, expires_at, \
+            provider_account_id) \
+         VALUES ($1, $2, 'openai', 'oauth', $3, now() + interval '1 hour', 'chatgpt-acct') \
+         RETURNING id",
+    )
+    .bind(owner)
+    .bind(account)
+    .bind(cctui_crypto::encrypt("upstream-access", &VAULT_KEY))
+    .fetch_one(&pool)
+    .await
+    .expect("seed codex provider");
+    let before = json!({
+        "five_hour": { "utilization": 100.0 },
+        "reset_credits": { "available_count": 2, "credits": [
+            { "id": "spent", "status": "available" },
+            { "id": "open", "status": "available" },
+        ] },
+    });
+    sqlx::query(
+        "INSERT INTO account_usage_reads (account_id, read_after, reading, read_at) \
+         VALUES ($1, now() + interval '1 minute', $2, now())",
+    )
+    .bind(provider)
+    .bind(&before)
+    .execute(&pool)
+    .await
+    .expect("seed the shared reading");
+    let (claiming, other) = (Host::new(pool.clone()), Host::new(pool.clone()));
+    for host in [&claiming, &other] {
+        cache_usage(host.usage_cache(), provider, Some(before.clone()));
+    }
+
+    let upstream = axum::Router::new()
+        .fallback(axum::routing::post(|| async { Json(json!({ "outcome": "reset" })) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    crate::routes::limit_reset::CONSUME_URL.set(Some(format!("http://{addr}/consume")));
+    let out = crate::routes::limit_reset::redeem(
+        &claiming,
+        provider,
+        "openai",
+        Some("spent".to_owned()),
+        Some(owner),
+    )
+    .await
+    .expect("redeem");
+    crate::routes::limit_reset::CONSUME_URL.set(None);
+    server.abort();
+    assert_eq!(out.outcome, "reset");
+
+    for (name, host) in [("claiming", claiming), ("other", other)] {
+        let Json(rows) =
+            crate::routes::accounts::all_accounts_usage(State(host), Extension(ctx(owner)))
+                .await
+                .expect("usage list");
+        let offered: Vec<&str> = rows[0].usage.limit_resets.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(offered, ["open"], "the {name} server still offers a claimed reset");
+    }
+}

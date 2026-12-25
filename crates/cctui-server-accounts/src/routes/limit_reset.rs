@@ -159,6 +159,37 @@ fn juniper_tide_entry(jt: &serde_json::Value) -> LimitResetEntry {
     }
 }
 
+/// Take the `claimed` one-time resets out of a usage payload read before their
+/// claim. A grant with more than one claim left stays: only upstream knows its count.
+pub fn without_claimed(usage: &mut serde_json::Value, claimed: &[String]) {
+    let is_claimed = |v: &serde_json::Value| {
+        v.get("id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| claimed.iter().any(|c| c == id))
+    };
+    if let Some(grants) =
+        usage.pointer_mut("/cedar_ember/grants").and_then(serde_json::Value::as_array_mut)
+    {
+        grants.retain(|g| {
+            let left = g.get("resets_left").and_then(serde_json::Value::as_i64);
+            !is_claimed(g) || left.is_some_and(|n| n > 1)
+        });
+    }
+    let Some(credits) = usage.get_mut("reset_credits") else { return };
+    let Some(list) = credits.get_mut("credits").and_then(serde_json::Value::as_array_mut) else {
+        return;
+    };
+    let mut dropped = 0;
+    list.retain(|c| {
+        let gone = is_claimed(c) && c.get("status").and_then(|s| s.as_str()) == Some("available");
+        dropped += i64::from(gone);
+        !gone
+    });
+    if let Some(n) = credits.get("available_count").and_then(serde_json::Value::as_i64) {
+        credits["available_count"] = (n - dropped).max(0).into();
+    }
+}
+
 /// Every reset the account's cached usage payload currently offers, usable
 /// first and then by soonest expiry (an entry with no expiry sorts last).
 ///
@@ -893,6 +924,28 @@ async fn claim_claude(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_claimed_reset_leaves_the_payload_and_the_others_stay() {
+        let grant = |id: &str, left: i64| serde_json::json!({ "id": id, "resets_left": left, "usable_now": true });
+        let credit = |id: &str| serde_json::json!({ "id": id, "status": "available" });
+        let mut usage = serde_json::json!({
+            "cedar_ember": {
+                "eligible": true,
+                "next_grant_id": "spent",
+                "grants": [grant("spent", 1), grant("open", 1), grant("many", 2)],
+            },
+            "reset_credits": { "available_count": 2, "credits": [credit("spent"), credit("open")] },
+        });
+        without_claimed(&mut usage, &["spent".to_owned(), "many".to_owned()]);
+        let ids = |provider: &str| {
+            limit_resets(provider, &usage).into_iter().map(|e| e.id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids("anthropic"), ["open", "many"]);
+        assert_eq!(ids("openai"), ["open"]);
+        assert_eq!(usage["reset_credits"]["available_count"], 1);
+        assert!(!limit_reset_status("anthropic", &usage).unwrap().available);
+    }
 
     #[test]
     fn juniper_tide_block_is_surfaced() {

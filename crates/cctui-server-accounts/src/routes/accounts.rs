@@ -192,6 +192,49 @@ async fn previous_samples(
     }
 }
 
+/// Drop the resets already claimed from `usage`: a reading taken before the
+/// claim, here or on another server, still offers them.
+#[tracing::instrument(target = "otel", skip_all, fields(provider_id = %provider_id))]
+async fn drop_claimed_resets(
+    state: &impl AccountsHost,
+    provider_id: Uuid,
+    usage: &mut serde_json::Value,
+) {
+    if usage.get("cedar_ember").is_none() && usage.get("reset_credits").is_none() {
+        return;
+    }
+    let claimed: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT DISTINCT credit_id FROM account_limit_resets \
+         WHERE provider_id = $1 AND credit_id IS NOT NULL \
+           AND outcome IN ('reset', 'already_redeemed', 'already_used')",
+    )
+    .bind(provider_id)
+    .fetch_all(state.kernel_pool())
+    .await;
+    match claimed {
+        Ok(claimed) => crate::routes::limit_reset::without_claimed(usage, &claimed),
+        Err(e) => {
+            tracing::warn!(provider_id = %provider_id, error = %e, "reading claimed resets failed");
+        }
+    }
+}
+
+/// The row every usage answer and push carries, from a reading `age_secs` old.
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %id))]
+async fn usage_row(
+    state: &impl AccountsHost,
+    id: Uuid,
+    provider: String,
+    mut usage: Option<serde_json::Value>,
+    age_secs: u64,
+) -> AccountUsage {
+    if let Some(usage) = usage.as_mut() {
+        drop_claimed_resets(state, id, usage).await;
+    }
+    let previous = previous_samples(state, id, usage.as_ref()).await;
+    with_provider_status(build_account_usage(id, provider, usage, age_secs, &previous), state)
+}
+
 /// Assemble the view; `previous` carries at most one earlier sample per
 /// window key (see [`previous_samples`]).
 fn build_account_usage(
@@ -266,8 +309,7 @@ pub async fn render_and_broadcast_usage(
     provider: String,
     usage: Option<serde_json::Value>,
 ) -> AccountUsage {
-    let previous = previous_samples(state, id, usage.as_ref()).await;
-    let row = with_provider_status(build_account_usage(id, provider, usage, 0, &previous), state);
+    let row = usage_row(state, id, provider, usage, 0).await;
     if row.provider.is_empty() {
         return row;
     }
@@ -308,11 +350,7 @@ pub async fn account_usage<S: AccountsHost>(
         let age_secs = hit.fetched_at.elapsed().as_secs();
         let usage = hit.usage.clone();
         drop(hit);
-        let previous = previous_samples(&state, id, usage.as_ref()).await;
-        return Ok(Json(with_provider_status(
-            build_account_usage(id, provider, usage, age_secs, &previous),
-            &state,
-        )));
+        return Ok(Json(usage_row(&state, id, provider, usage, age_secs).await));
     }
 
     // Stale or absent → fetch upstream (anthropic only; Codex returns None).
@@ -328,11 +366,7 @@ pub async fn account_usage<S: AccountsHost>(
             .get(&id)
             .map(|hit| (hit.usage.clone(), hit.fetched_at.elapsed().as_secs()));
         if let Some((usage, age_secs)) = cached {
-            let previous = previous_samples(&state, id, usage.as_ref()).await;
-            return Ok(Json(with_provider_status(
-                build_account_usage(id, provider, usage, age_secs, &previous),
-                &state,
-            )));
+            return Ok(Json(usage_row(&state, id, provider, usage, age_secs).await));
         }
         // No prior value — surface as "no usage" so the UI just hides the chip.
         None
@@ -371,29 +405,21 @@ pub async fn all_accounts_usage<S: AccountsHost>(
 
     let fetches = rows.iter().map(|r| gateway::usage_for_soft_limit(&state, r.id));
     let usages = futures_util::future::join_all(fetches).await;
-    let previous = futures_util::future::join_all(
-        rows.iter().zip(&usages).map(|(r, usage)| previous_samples(&state, r.id, usage.as_ref())),
-    )
-    .await;
-    let out = rows
-        .into_iter()
-        .zip(usages)
-        .zip(previous)
-        .map(|((r, usage), previous)| {
+    let entries = rows.into_iter().zip(usages).map(|(r, usage)| {
+        let state = &state;
+        async move {
             let age_secs =
                 state.usage_cache().get(&r.id).map_or(0, |hit| hit.fetched_at.elapsed().as_secs());
             AccountUsageEntry {
-                usage: with_provider_status(
-                    build_account_usage(r.id, r.provider, usage, age_secs, &previous),
-                    &state,
-                ),
+                usage: usage_row(state, r.id, r.provider, usage, age_secs).await,
                 account: r.account_id,
                 account_name: r.account_name,
                 account_emoji: r.account_emoji,
                 header_pin: r.header_pin,
             }
-        })
-        .collect();
+        }
+    });
+    let out = futures_util::future::join_all(entries).await;
     Ok(Json(out))
 }
 
