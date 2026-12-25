@@ -26,6 +26,7 @@ fn copy(d: &Desk) -> Desk {
         asked: d.asked,
         note: d.note.clone(),
         drafts: d.drafts.clone(),
+        begun: d.begun.clone(),
         hushed: d.hushed.clone(),
         waiting: d.waiting.clone(),
         unannounced: d.unannounced.clone(),
@@ -64,6 +65,8 @@ enum Event {
     Speaks(usize),
     /// Its turn is over.
     Ends(usize),
+    /// The word to ignore a message reaches it.
+    Told(usize),
     /// The user picks it.
     Goes(usize),
     /// The user says something for the session they are with.
@@ -77,15 +80,16 @@ enum Event {
     Renews,
 }
 
-use Event::{Announces, Corrects, Ends, Goes, Message, Next, Renews, Speaks};
+use Event::{Announces, Corrects, Ends, Goes, Message, Next, Renews, Speaks, Told};
 
-const EVENTS: [Event; 14] = [
+const EVENTS: [Event; 15] = [
     Speaks(0),
     Speaks(1),
     Speaks(2),
     Ends(0),
     Ends(1),
     Ends(2),
+    Told(0),
     Goes(0),
     Goes(1),
     Goes(2),
@@ -114,6 +118,8 @@ struct Truth {
     news: Vec<usize>,
     /// Told to ignore a message: the answer to that is no news.
     told_off: [bool; 3],
+    /// Whether the running turn began with that word.
+    ignoring: [Option<bool>; 3],
     last: Option<&'static str>,
     hinted: bool,
     said: usize,
@@ -122,7 +128,7 @@ struct Truth {
 impl Truth {
     fn applies(&self, event: Event) -> bool {
         match event {
-            Speaks(who) | Ends(who) | Goes(who) => who != self.with,
+            Speaks(who) | Ends(who) | Told(who) | Goes(who) => who != self.with,
             Announces => !self.fixed,
             Renews => self.ids[1] == "n" && self.with != 1,
             Message | Corrects | Next => true,
@@ -137,7 +143,8 @@ impl Truth {
         self.news.retain(|who| *who != to);
         let mut heard = std::mem::take(&mut self.unheard[to]);
         let words = self.words[to].take();
-        if !std::mem::take(&mut self.told_off[to]) {
+        let told_off = std::mem::take(&mut self.told_off[to]);
+        if !(told_off && self.ignoring[to] == Some(true)) {
             heard.extend(words);
         }
         heard
@@ -145,7 +152,7 @@ impl Truth {
 
     fn ends(&mut self, who: usize) {
         let words = self.words[who].take();
-        if std::mem::take(&mut self.told_off[who]) {
+        if self.ignoring[who].take() == Some(true) && std::mem::take(&mut self.told_off[who]) {
             return;
         }
         let Some(words) = words else { return };
@@ -204,6 +211,14 @@ fn play(desk: &mut Desk, truth: &mut Truth, event: Event) -> Option<String> {
             let words = format!("{} {}", NAMES[who], truth.said);
             desk.said(truth.ids[who], &words);
             truth.words[who] = truth.known[who].then_some(words);
+            if truth.known[who] {
+                truth.ignoring[who].get_or_insert(false);
+            }
+            None
+        }
+        Told(who) => {
+            desk.began(truth.ids[who], TAKEN_BACK);
+            truth.ignoring[who].get_or_insert(true);
             None
         }
         Ends(who) => {
@@ -237,6 +252,7 @@ fn play(desk: &mut Desk, truth: &mut Truth, event: Event) -> Option<String> {
             desk.supersede("n", &session("n2", NAMES[1]));
             truth.ids[1] = "n2";
             truth.told_off[1] = false;
+            truth.ignoring[1] = None;
             None
         }
     };
@@ -267,6 +283,7 @@ fn start(fixed: bool) -> (Desk, Truth) {
         queue: Vec::new(),
         news: Vec::new(),
         told_off: [false; 3],
+        ignoring: [None; 3],
         last: None,
         hinted: false,
         said: 0,
@@ -290,7 +307,7 @@ fn walk(walked: &mut Walked<Event>, desk: &Desk, truth: &Truth, left: usize) {
 
 /// What a session of the call answers while the user is with another waits in order, is announced
 /// once and heard once, when the user goes there; only the answer to "ignore my message" is not
-/// kept, and that ends with the turn or when the user goes there. A correction takes back only what
+/// kept, in the turn that word began, and that ends with the turn or when the user goes there. A correction takes back only what
 /// was said last, and only from who got it. Every course of up to four events (three among named
 /// sessions) after each of three beginnings, the calls made as the engine makes them. Assumed: what
 /// the session in focus says is read out by the engine.

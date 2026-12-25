@@ -36,7 +36,9 @@ enum Cmd {
         ssh_target: Option<String>,
         #[arg(long)]
         server_url: String,
-        #[arg(long)]
+        /// Token that may enroll machines. In the environment it stays out of
+        /// the process list and the shell history.
+        #[arg(long, env = "CCTUI_ENROLL_TOKEN", hide_env_values = true)]
         token: String,
         /// Machine name. Required for local enrolment; defaults to the remote
         /// hostname for remote enrolment.
@@ -616,6 +618,17 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn the_enrolment_token_can_come_from_the_environment() {
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        let enroll = cli.find_subcommand("enroll").unwrap();
+        let token = enroll.get_arguments().find(|arg| arg.get_id() == "token").unwrap();
+        assert_eq!(token.get_env(), Some(std::ffi::OsStr::new("CCTUI_ENROLL_TOKEN")));
+        assert!(token.is_hide_env_values_set(), "--help must not print it");
+        assert_eq!(token.get_long(), Some("token"));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn auth_retry_returns_promptly_on_shutdown() {

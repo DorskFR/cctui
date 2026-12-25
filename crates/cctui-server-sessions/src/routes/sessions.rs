@@ -4769,6 +4769,7 @@ fn fork_detail(
 async fn fork_service_tier<S: SessionsContext>(
     state: &S,
     session_id: &str,
+    child_key: &str,
     adapter_id: &str,
 ) -> Option<String> {
     if cctui_server_kernel::accounts_types::Family::from_adapter(adapter_id)
@@ -4776,9 +4777,10 @@ async fn fork_service_tier<S: SessionsContext>(
     {
         return None;
     }
+    let chosen = crate::session_overrides::inherit_speed(state.pool(), child_key, session_id).await;
     let account_settings = state.resolve_session_settings(session_id).await;
     Some(cctui_server_kernel::execution_settings::resolve_service_tier(
-        None,
+        chosen.as_deref(),
         account_settings.as_ref(),
     ))
 }
@@ -4885,7 +4887,7 @@ pub async fn fork_session<S: SessionsContext>(
         permission_mode: mode,
         effort: norm(req.effort),
         model: norm(req.model),
-        service_tier: fork_service_tier(&state, &session_id, &adapter_id).await,
+        service_tier: fork_service_tier(&state, &session_id, &child_key, &adapter_id).await,
         env: if is_claude {
             state.fork_env_for_session(&session_id, &child_key).await?
         } else {

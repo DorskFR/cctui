@@ -34,8 +34,17 @@ pub enum Mode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum Accepted {
-    Tick { fires_at: DateTime<Utc> },
-    Event { fires_at: DateTime<Utc>, event_id: Uuid, deduplicated: bool, archives: bool },
+    Tick {
+        fires_at: DateTime<Utc>,
+    },
+    /// `waits`: archived only once its subagent or its message is done with.
+    Event {
+        fires_at: DateTime<Utc>,
+        event_id: Uuid,
+        deduplicated: bool,
+        archives: bool,
+        waits: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -182,21 +191,29 @@ pub async fn schedule<S: SessionsContext>(
     };
     let inserted =
         queue_event(state.pool(), owner, session_id, session.stays, req, fires_at).await?;
+    let archives = !session.stays && !inserted.deduplicated;
+    let waits = archives && archive_waits(state, session_id).await?;
     Ok(Ok(Accepted::Event {
         fires_at,
         event_id: inserted.id,
         deduplicated: inserted.deduplicated,
-        archives: !session.stays && !inserted.deduplicated,
+        archives,
+        waits,
     }))
 }
 
-/// False when the session stays open: pinned, a subagent still works in it, or
-/// a message is still to come for it.
+/// A subagent still works in the session, or a message for it is still to come
+/// or not answered in words yet.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn archive_waits<S: SessionsContext>(state: &S, session_id: &str) -> sqlx::Result<bool> {
+    Ok(crate::handover::works_inside(state, session_id).await?
+        || crate::auto_archive::still_to_come(state.pool(), session_id).await?)
+}
+
+/// False when the session stays open: pinned, or something in it has to end first.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn archive<S: SessionsContext>(state: &S, session_id: &str) -> sqlx::Result<bool> {
-    if crate::handover::works_inside(state, session_id).await?
-        || crate::auto_archive::still_to_come(state.pool(), session_id).await?
-    {
+    if archive_waits(state, session_id).await? {
         crate::auto_archive::arm(state.pool(), session_id, true).await?;
         return Ok(false);
     }

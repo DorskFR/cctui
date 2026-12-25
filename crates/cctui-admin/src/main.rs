@@ -43,8 +43,9 @@ enum Command {
     /// Machine management (admin token required).
     #[command(subcommand)]
     Machine(MachineCmd),
-    /// Enroll *this* host: mints a machine key using a user token and
-    /// writes `~/.config/cctui/machine.json`.
+    /// Mint a machine key for this host with a user token and write it to
+    /// `~/.config/cctui/machine.json`, where `usage` and `skills` read it. It
+    /// does not set up the daemon: for that, run `cctui-daemon enroll`.
     Enroll {
         /// Hostname to register (defaults to system hostname).
         #[arg(long)]
@@ -304,6 +305,7 @@ async fn enroll_cmd(
     println!("machine_id: {}", res.machine_id);
     println!("hostname:   {hostname}");
     println!("saved:      {}", path.display());
+    println!("`usage` and `skills` use this key. To set up the daemon, run `cctui-daemon enroll`.");
     Ok(())
 }
 

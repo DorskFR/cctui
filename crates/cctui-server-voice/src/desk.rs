@@ -2,9 +2,10 @@
 //! sessions: names and switching, taking a message back, and the answers of
 //! the other sessions waiting to be heard.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use crate::mainline::squash;
 use crate::question::{Ask, CHOICES, Call, Question, Reply, Step, TIMES, mean, step, sure, which};
 use crate::similar::{CLOSE, NEAR, SAME, alikeness, distance, sound};
 
@@ -593,8 +594,12 @@ pub struct Desk {
     note: Option<String>,
     /// The last answer of each session out of focus, until its turn ends.
     drafts: HashMap<String, String>,
-    /// Told to ignore a message: what they answer to that is no news.
-    hushed: HashSet<String>,
+    /// The prompt that began the running turn of each session, empty when it
+    /// was not heard here.
+    begun: HashMap<String, String>,
+    /// Told to ignore a message, which is kept here: what they answer to that
+    /// is no news.
+    hushed: HashMap<String, String>,
     waiting: VecDeque<Waiting>,
     unannounced: VecDeque<Named>,
     hinted: bool,
@@ -854,7 +859,8 @@ impl Desk {
             asked: 0,
             note: None,
             drafts: HashMap::new(),
-            hushed: HashSet::new(),
+            begun: HashMap::new(),
+            hushed: HashMap::new(),
             waiting: VecDeque::new(),
             unannounced: VecDeque::new(),
             hinted: false,
@@ -1039,6 +1045,8 @@ impl Desk {
             self.drafts.insert(to.id.clone(), draft);
         }
         self.learned.values_mut().filter(|id| *id == from).for_each(|id| id.clone_from(&to.id));
+        self.begun.remove(from);
+        self.hushed.remove(from);
         to.clone()
     }
 
@@ -1339,7 +1347,7 @@ impl Desk {
             return self.deliver(to, Some(text));
         }
         self.drafts.remove(&from.id);
-        self.hushed.insert(from.id.clone());
+        self.hushed.insert(from.id.clone(), text.clone());
         self.move_to(to.clone());
         self.last_sent = Some((to, text.clone()));
         Route::TakenBack { from: from.id, note: TAKEN_BACK.to_owned(), text }
@@ -2226,9 +2234,33 @@ impl Desk {
         }
     }
 
+    /// A prompt reached a session, in focus or not. In a turn that runs already
+    /// it changes nothing: that turn is about what it began with.
+    pub fn began(&mut self, id: &str, prompt: &str) {
+        if self.knows(id) {
+            self.begun.entry(id.to_owned()).or_insert_with(|| prompt.to_owned());
+        }
+    }
+
+    /// The turn of the session in focus is over: the user heard it.
+    pub fn ended(&mut self, id: &str) {
+        self.begun.remove(id);
+    }
+
+    /// Its running turn began with the message to ignore, or with the word to
+    /// ignore it.
+    fn ignoring(&self, id: &str) -> bool {
+        let (Some(text), Some(begun)) = (self.hushed.get(id), self.begun.get(id)) else {
+            return false;
+        };
+        let begun = squash(begun);
+        begun.ends_with(&squash(text)) || begun.ends_with(&squash(TAKEN_BACK))
+    }
+
     /// A session out of focus said something; its last words are its answer.
     pub fn said(&mut self, id: &str, text: &str) {
         if !text.trim().is_empty() && self.knows(id) {
+            self.began(id, "");
             self.drafts.insert(id.to_owned(), text.to_owned());
         }
     }
@@ -2236,7 +2268,12 @@ impl Desk {
     /// Its turn is over: the answer waits, after an older one.
     pub fn done(&mut self, id: &str) {
         let draft = self.drafts.remove(id);
-        if self.hushed.remove(id) {
+        let ignoring = self.ignoring(id);
+        let begun = self.begun.remove(id);
+        if ignoring {
+            if begun.is_some_and(|b| squash(&b).ends_with(&squash(TAKEN_BACK))) {
+                self.hushed.remove(id);
+            }
             return;
         }
         let Some(text) = draft else { return };
@@ -2266,8 +2303,9 @@ impl Desk {
     /// All `id` has said and nobody heard, as the user is with it now.
     pub fn take(&mut self, id: &str) -> Option<String> {
         self.unannounced.retain(|s| s.id != id);
-        let hushed = self.hushed.remove(id);
-        let draft = self.drafts.remove(id).filter(|_| !hushed);
+        let ignoring = self.ignoring(id);
+        self.hushed.remove(id);
+        let draft = self.drafts.remove(id).filter(|_| !ignoring);
         let at = self.waiting.iter().position(|w| w.from.id == id);
         let waiting = at.and_then(|at| self.waiting.remove(at)).map(|w| w.text);
         match (waiting, draft) {
@@ -2405,9 +2443,47 @@ mod tests {
         d.route("Did the backup run?");
         assert_eq!(says(&d.route("Wrong session.")), "Sorry. Who was it for?");
         assert!(matches!(d.route("Garden."), Route::TakenBack { .. }));
+        d.began("a", TAKEN_BACK);
         d.said("a", "Understood, ignoring it.");
         d.done("a");
         assert_eq!(d.announce(), None, "its answer to the correction is no news");
+    }
+
+    #[test]
+    fn after_a_correction_only_the_answer_to_the_mistake_is_hushed() {
+        let answer = |d: &mut Desk, begun: Option<&str>, text: &str| {
+            if let Some(prompt) = begun {
+                d.began("a", prompt);
+            }
+            d.said("a", text);
+            d.done("a");
+            d.waiting.iter().any(|w| w.text.contains(text))
+        };
+        let corrected = |running: Option<&str>| {
+            let mut d = desk();
+            if let Some(prompt) = running {
+                d.began("a", prompt);
+            }
+            d.route("Did the backup run?");
+            d.began("a", "Did the backup run?");
+            assert!(matches!(d.route("No, I meant Garden"), Route::TakenBack { .. }));
+            d
+        };
+
+        let mut d = corrected(Some("Build the release."));
+        d.began("a", TAKEN_BACK);
+        assert!(answer(&mut d, None, "The release is built."));
+        assert!(!answer(&mut d, Some(TAKEN_BACK), "Okay, ignoring it."));
+        assert!(answer(&mut d, None, "The tests pass too."));
+
+        let mut d = corrected(None);
+        assert!(!answer(&mut d, None, "Okay, ignoring it."), "both came in one turn");
+        assert!(!answer(&mut d, Some(TAKEN_BACK), "Okay, ignoring it."), "or in two");
+        assert!(answer(&mut d, Some("Next job."), "Done."));
+
+        let mut d = corrected(Some("Build the release."));
+        d.said("a", "Still building.");
+        assert_eq!(d.take("a").as_deref(), Some("Still building."), "heard on a visit too");
     }
 
     #[test]

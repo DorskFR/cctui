@@ -1300,6 +1300,12 @@ fn render_timer_result(v: &Value) -> Value {
              End your turn now."
         ),
         Some("event") if flag("deduplicated") => format!("timer already queued for {at}."),
+        Some("event") if flag("waits") => format!(
+            "timer queued for {at}: past the cache TTL. This session still has something to finish \
+             first (a message to answer, a wake or a subagent). Once that is done and you have \
+             answered in words, it is archived and a follow-up session picks up your prompt then. \
+             Until then it stays. End your turn with a short answer."
+        ),
         Some("event") if flag("archives") => format!(
             "timer queued for {at}: past the cache TTL, so this session will be archived \
              shortly and a follow-up session picks up your prompt then. End your turn now."
@@ -2406,6 +2412,9 @@ mod tests {
         assert!(text(json!({ "mode": "tick", "fires_at": at })).contains("this session wakes at"));
         let archived = json!({ "mode": "event", "fires_at": at, "archives": true });
         assert!(text(archived).contains("will be archived"));
+        let waits = json!({ "mode": "event", "fires_at": at, "archives": true, "waits": true });
+        let waits = text(waits);
+        assert!(waits.contains("Until then it stays") && !waits.contains("shortly"), "{waits}");
         let kept = json!({ "mode": "event", "fires_at": at, "archives": false });
         assert!(text(kept).contains("the session stays"));
         let again = json!({ "mode": "event", "fires_at": at, "deduplicated": true });

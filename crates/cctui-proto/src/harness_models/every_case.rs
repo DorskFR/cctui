@@ -152,8 +152,7 @@ fn efforts_come_from_the_chosen_model() {
                 for_codex.unwrap_or_else(|| CODEX.map(Into::into).into()),
                 "{ctx}"
             );
-            let without = if catalog.is_some() { vec![] } else { CLAUDE.map(Into::into).into() };
-            assert_eq!(efforts("gemini"), for_others.unwrap_or(without), "{ctx}");
+            assert_eq!(efforts("gemini"), for_others.unwrap_or_default(), "{ctx}");
             assert_eq!(efforts("claude-code"), CLAUDE, "{ctx}");
             assert_eq!(efforts("opencode"), [""; 0], "{ctx}");
         }
@@ -161,22 +160,22 @@ fn efforts_come_from_the_chosen_model() {
     searched(cases);
 }
 
-/// The fixed lists: codex and opencode name no model, claude and an unknown harness without a
-/// catalog name the claude ones. A chosen model that no list knows is added last, pickable, once.
+/// The fixed lists: only claude names models, every other harness without a catalog its own
+/// default. A chosen model that no list knows is added last, pickable, once.
 /// Bound: five harnesses, with no catalog and an empty one, and every model of each list.
 #[test]
 fn fixed_lists_and_a_model_nobody_lists() {
     let claude = ["", "haiku", "sonnet", "opus", "fable"];
     let empty = CodexModelCatalog::default();
     let mut cases = 0;
-    for (harness, bare, reported) in [
-        ("codex", &claude[..1], &claude[..1]),
-        ("opencode", &claude[..1], &claude[..1]),
-        ("claude-code", &claude[..], &claude[..]),
-        ("gemini", &claude[..], &claude[..1]),
-        ("", &claude[..], &claude[..1]),
+    for (harness, want) in [
+        ("codex", &claude[..1]),
+        ("opencode", &claude[..1]),
+        ("claude-code", &claude[..]),
+        ("gemini", &claude[..1]),
+        ("", &claude[..1]),
     ] {
-        for (catalog, want) in [(None, bare), (Some(&empty), reported)] {
+        for catalog in [None, Some(&empty)] {
             let got = harness_models(harness, catalog, "");
             assert_eq!(got.harness, harness);
             assert_eq!(got.models[0], ModelOption::plain("", "Default"));
