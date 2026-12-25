@@ -1078,6 +1078,7 @@
 	"limit_resets_none": "None right now",
 	"limits_intro": "Drag the bar to cap cctui's share of each window. Past the cap, workers get a 429 and leave headroom for your own Claude Code. Bypass lifts the cap for the last N minutes before the window resets.",
 	"limits_unlimited": "unlimited",
+	"login_admin_token_dropped": "This admin token no longer works: it is not in CCTUI_ADMIN_TOKENS any more. Use a current one, or add it there again.",
 	"login_invalid_token": "Invalid or unauthorized token.",
 	"login_passkey_button": "Sign in with a passkey",
 	"login_passkey_failed": "That passkey was not accepted. Try again, or sign in with your token.",

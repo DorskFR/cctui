@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -476,9 +476,14 @@ impl AdminTokens {
     }
 }
 
+/// `code` of the 401 for an admin token that left `CCTUI_ADMIN_TOKENS`.
+pub const DROPPED_ADMIN_CODE: &str = "admin_token_dropped";
+
 #[derive(Clone)]
 pub struct AuthConfig {
     admin: Arc<RwLock<Arc<AdminTokens>>>,
+    /// Hashes of admin tokens this database knows from an earlier `CCTUI_ADMIN_TOKENS`.
+    dropped_admins: Arc<RwLock<HashSet<String>>>,
     pub pool: PgPool,
     cache: Arc<Mutex<HashMap<String, CacheEntry>>>,
     /// Bumped by every purge so a lookup that raced it doesn't re-cache the
@@ -504,6 +509,7 @@ impl AuthConfig {
         drop(caches);
         Self {
             admin: Arc::new(RwLock::new(Arc::new(AdminTokens::new(admin_tokens)))),
+            dropped_admins: Arc::default(),
             pool,
             cache: Arc::new(Mutex::new(HashMap::new())),
             epoch: Arc::new(AtomicU64::new(0)),
@@ -559,6 +565,58 @@ impl AuthConfig {
         if !retired.is_empty() {
             self.retire_env_admin(&retired).await;
         }
+        self.tell_dropped_admins().await;
+    }
+
+    /// Say at the start which admin tokens stopped working, as their owner would
+    /// otherwise learn it from a script that fails. Best-effort.
+    #[tracing::instrument(target = "otel", skip_all)]
+    pub async fn tell_dropped_admins(&self) {
+        let known: Vec<(String, Option<i64>)> = match sqlx::query_as(
+            "SELECT key_hash, (extract(epoch FROM now() - last_used_at) / 86400)::bigint \
+             FROM auth_keys WHERE user_id = $1 AND kind = $2 AND key_hash <> ALL($3)",
+        )
+        .bind(Uuid::nil())
+        .bind(crate::key_authority::ENV_ADMIN_KIND)
+        .bind(&self.admin().hashes)
+        .fetch_all(&self.pool)
+        .await
+        {
+            Ok(known) => known,
+            Err(e) => {
+                tracing::warn!("reading the admin tokens of earlier configurations failed: {e}");
+                return;
+            }
+        };
+        let used: Vec<i64> =
+            known.iter().filter_map(|(_, days)| *days).filter(|d| *d < 90).collect();
+        if let Some(last_used_days_ago) = used.iter().min() {
+            tracing::warn!(
+                count = used.len(),
+                last_used_days_ago,
+                "{} admin token(s) used in the last 90 days are not in CCTUI_ADMIN_TOKENS any \
+                 more and are refused. If a script still uses one, add it there again or give \
+                 the script a key of its own",
+                used.len()
+            );
+        }
+        *self.dropped_admins.write().unwrap_or_else(PoisonError::into_inner) =
+            known.into_iter().map(|(hash, _)| hash).collect();
+    }
+
+    /// The answer to a refused `token`: with the reason when it is an admin token
+    /// of an earlier configuration.
+    #[must_use]
+    pub fn refusal(&self, token: &str) -> Response {
+        let dropped = self.dropped_admins.read().unwrap_or_else(PoisonError::into_inner);
+        if !dropped.contains(&sha256_hex(token)) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let body = serde_json::json!({
+            "error": "this admin token is not in CCTUI_ADMIN_TOKENS any more",
+            "code": DROPPED_ADMIN_CODE,
+        });
+        (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response()
     }
 
     #[tracing::instrument(target = "otel", skip_all, fields(count = hashes.len()))]
@@ -1358,8 +1416,8 @@ pub async fn auth_middleware(request: Request, next: Next) -> Result<Response, S
     let principal = match request.extensions_mut().remove::<Resolved>() {
         Some(Resolved(principal)) => principal,
         None => auth_config.validate_principal(&token).await,
-    }
-    .ok_or(StatusCode::UNAUTHORIZED)?;
+    };
+    let Some(principal) = principal else { return Ok(auth_config.refusal(&token)) };
 
     request.extensions_mut().insert(principal.ctx);
     request.extensions_mut().insert(principal.kind);
@@ -1962,6 +2020,18 @@ mod tests {
             let restarted = AuthConfig::new(tokens.clone(), pool.clone());
             restarted.seed_admin().await;
             assert!(restarted.validate(&old).await.is_none(), "{} configured", tokens.len());
+            let why = async |token: &str| {
+                let answer = restarted.refusal(token);
+                assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+                let body = axum::body::to_bytes(answer.into_body(), 1024).await.unwrap();
+                String::from_utf8_lossy(&body).contains(DROPPED_ADMIN_CODE)
+            };
+            restarted.tell_dropped_admins().await;
+            assert!(why(&old).await, "its owner is told why");
+            assert!(!why("never-a-token").await, "and nobody else learns anything");
+            for token in &tokens {
+                assert!(!why(token).await);
+            }
             for token in &tokens {
                 assert!(restarted.validate(token).await.is_some_and(|c| c.is_admin()));
             }
