@@ -1,0 +1,92 @@
+{
+  "accounts-pool": {
+    "width": 2560,
+    "height": 1600,
+    "scale": 2
+  },
+  "context-page": {
+    "width": 2560,
+    "height": 1600,
+    "scale": 2
+  },
+  "conversation": {
+    "width": 1798,
+    "height": 1600,
+    "scale": 2
+  },
+  "enroll-command": {
+    "width": 510,
+    "height": 958,
+    "scale": 2
+  },
+  "first-session-form": {
+    "width": 1088,
+    "height": 1488,
+    "scale": 2
+  },
+  "first-session-permission": {
+    "width": 1798,
+    "height": 1600,
+    "scale": 2
+  },
+  "home-sessions": {
+    "width": 2560,
+    "height": 1600,
+    "scale": 2
+  },
+  "notification-matrix": {
+    "width": 2304,
+    "height": 1316,
+    "scale": 2
+  },
+  "passkeys": {
+    "width": 1520,
+    "height": 656,
+    "scale": 2
+  },
+  "phone-sessions": {
+    "width": 780,
+    "height": 1688,
+    "scale": 2
+  },
+  "plugins-admin": {
+    "width": 1520,
+    "height": 884,
+    "scale": 2
+  },
+  "profile-editor": {
+    "width": 1088,
+    "height": 2252,
+    "scale": 2
+  },
+  "search-results": {
+    "width": 2560,
+    "height": 1600,
+    "scale": 2
+  },
+  "sessions-filter": {
+    "width": 1320,
+    "height": 780,
+    "scale": 2
+  },
+  "terminal-sessions": {
+    "width": 1944,
+    "height": 794,
+    "scale": 2
+  },
+  "usage-page": {
+    "width": 2560,
+    "height": 1600,
+    "scale": 2
+  },
+  "voice-menu": {
+    "width": 1798,
+    "height": 1080,
+    "scale": 2
+  },
+  "waiting-bell": {
+    "width": 1080,
+    "height": 800,
+    "scale": 2
+  }
+}

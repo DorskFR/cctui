@@ -56,7 +56,7 @@ const UNBREAKABLE =
 /** A transcript shaped like the ones that really overflow a pane: an unbreakable
  *  line, a code block wider than any pane, a wide table, and enough turns to
  *  overflow vertically. */
-export function transcript(sessionId: string) {
+export function transcript(sessionId: string, turns = 40) {
 	const base = Date.now() - 3_600_000;
 	const events: unknown[] = [];
 	let seq = 0;
@@ -64,7 +64,7 @@ export function transcript(sessionId: string) {
 	events.push({ type: 'text', content: `# ${sessionId}\n\n${UNBREAKABLE}`, meta: false, ts: at(), seq: seq++ });
 	events.push({ type: 'text', content: '```ts\n' + WIDE_CODE + '\n```', meta: false, ts: at(), seq: seq++ });
 	events.push({ type: 'text', content: WIDE_TABLE, meta: false, ts: at(), seq: seq++ });
-	for (let i = 0; i < 40; i++) {
+	for (let i = 0; i < turns; i++) {
 		events.push({
 			type: 'text',
 			content: `Turn ${i}: ${'lorem ipsum dolor sit amet consectetur adipiscing elit '.repeat(8)}`,

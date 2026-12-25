@@ -1,5 +1,5 @@
 import { type Page, expect, test } from '@playwright/test';
-import { session, stubApi } from './tiles.fixture';
+import { resize, session, stubApi } from './tiles.fixture';
 
 const SHOTS = process.env.DENY_SHOTS;
 const shot = async (page: Page, name: string) => {
@@ -8,10 +8,12 @@ const shot = async (page: Page, name: string) => {
 const overflow = (page: Page) =>
 	page.evaluate(() => (document.scrollingElement as Element).scrollWidth - innerWidth);
 
-for (const [device, viewport] of [
+const SIZES = [
 	['desktop', { width: 1280, height: 800 }],
 	['phone', { width: 390, height: 844 }]
-] as const) {
+] as const;
+
+for (const [device, viewport] of SIZES) {
 	test(`${device}: a deny rule is added with the keyboard and saved`, async ({ page }) => {
 		await page.setViewportSize(viewport);
 		await stubApi(page, [session(0)]);
@@ -37,28 +39,35 @@ for (const [device, viewport] of [
 			.toEqual({ rule: 'Bash(npm publish *)', on: true });
 	});
 
-	test(`${device}: a session's settings show the safety ones locked`, async ({ page }) => {
-		await page.setViewportSize(viewport);
-		const target = { ...session(4), adapter_id: 'claude-code' };
-		await stubApi(page, [target]);
-		await page.route('**/api/v1/sessions/*/settings', (r) =>
-			r.fulfill({
-				json: {
-					skip_rules: false,
-					allow_worktrees: false,
-					worktrees_blocked: true,
-					locked: ['hook_policy', 'soft_limits', 'secret_scrubbing'].map((setting) => ({ setting, on: true }))
-				}
-			})
-		);
-		await page.goto(`/sessions/${target.id}`);
-		await page.locator('[data-journey="actions"]').click();
-		await page.getByRole('menuitem', { name: 'Session settings' }).click();
-		const locked = page.locator('[data-locked]');
-		await expect(locked.locator('[data-setting]')).toHaveCount(3);
-		await expect(locked.locator('button, input, [role="switch"]')).toHaveCount(0);
-		await expect(page.locator('[data-setting="worktrees"]').getByRole('switch')).toBeVisible();
-		await shot(page, `${device}-session`);
-		expect(await overflow(page)).toBeLessThanOrEqual(0);
-	});
 }
+
+test("a session's settings show the safety ones locked", async ({ page }) => {
+	// Opened on the phone, where nothing else reaches it through the menu.
+	const sizes = [...SIZES].reverse();
+	await page.setViewportSize(sizes[0][1]);
+	const target = { ...session(4), adapter_id: 'claude-code' };
+	await stubApi(page, [target]);
+	await page.route('**/api/v1/sessions/*/settings', (r) =>
+		r.fulfill({
+			json: {
+				skip_rules: false,
+				allow_worktrees: false,
+				worktrees_blocked: true,
+				locked: ['hook_policy', 'soft_limits', 'secret_scrubbing'].map((setting) => ({ setting, on: true }))
+			}
+		})
+	);
+	await page.goto(`/sessions/${target.id}`);
+	await page.locator('[data-journey="actions"]').click();
+	await page.getByRole('menuitem', { name: 'Session settings' }).click();
+	for (const [device, viewport] of sizes)
+		await test.step(device, async () => {
+			await resize(page, viewport);
+			const locked = page.locator('[data-locked]');
+			await expect(locked.locator('[data-setting]')).toHaveCount(3);
+			await expect(locked.locator('button, input, [role="switch"]')).toHaveCount(0);
+			await expect(page.locator('[data-setting="worktrees"]').getByRole('switch')).toBeVisible();
+			await shot(page, `${device}-session`);
+			expect(await overflow(page)).toBeLessThanOrEqual(0);
+		});
+});

@@ -171,6 +171,53 @@ describe('load', () => {
 	});
 });
 
+describe('refresh', () => {
+	const there = (text: string) => get.mockResolvedValue({ key: 'k', text, updated_at: '2026-01-01T00:00:00Z' });
+
+	it('leaves the draft alone, without a word, when there is no usable answer', async () => {
+		const { drafts, composerKey, serverDrafts } = await fresh();
+		const key = composerKey('s1');
+		drafts.set(key, 'half a thought');
+		serverDrafts.reset();
+		for (const answer of [{}, null]) {
+			get.mockResolvedValueOnce(answer);
+			await expect(serverDrafts.refresh(key)).resolves.toBeUndefined();
+		}
+		get.mockRejectedValueOnce(new Error('offline'));
+		await expect(serverDrafts.refresh(key)).resolves.toBeUndefined();
+		expect(drafts.get(key)).toBe('half a thought');
+	});
+
+	it('adopts words the server added, into an empty field and below a text', async () => {
+		const { drafts, composerKey, serverDrafts, DRAFT_ADDED } = await fresh();
+		const added = vi.fn();
+		window.addEventListener(DRAFT_ADDED, added);
+		const key = composerKey('s1');
+		there('water the plants');
+		await serverDrafts.refresh(key);
+		expect(drafts.get(key)).toBe('water the plants');
+		there('water the plants\n\nand the lawn');
+		await serverDrafts.refresh(key);
+		expect(drafts.get(key)).toBe('water the plants\n\nand the lawn');
+		expect(added).toHaveBeenCalledTimes(2);
+		expect(put).not.toHaveBeenCalled();
+		window.removeEventListener(DRAFT_ADDED, added);
+	});
+
+	it('does not bring back what was cleared or changed here and is not saved yet', async () => {
+		const { drafts, composerKey, serverDrafts } = await fresh();
+		const key = composerKey('s1');
+		there('just sent');
+		del.mockReturnValue(new Promise(() => {}));
+		drafts.set(key, '');
+		await serverDrafts.refresh(key);
+		expect(drafts.get(key)).toBe('');
+		drafts.set(key, 'just');
+		await serverDrafts.refresh(key);
+		expect(drafts.get(key)).toBe('just');
+	});
+});
+
 describe('account boundary', () => {
 	const listOf = (key: string, text: string) => ({
 		drafts: [{ key, text, updated_at: '2026-01-01T00:00:00Z' }]

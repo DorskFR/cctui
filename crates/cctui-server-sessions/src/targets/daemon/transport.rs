@@ -254,6 +254,7 @@ pub fn session_scope(frame: &DaemonFrameUp) -> Option<&str> {
                 | AdapterEvent::GuardStepState { local_id, .. }
                 | AdapterEvent::TranscriptMark { local_id, .. }
                 | AdapterEvent::TurnEnd { local_id, .. }
+                | AdapterEvent::ReplyHeld { local_id, .. }
                 | AdapterEvent::RateLimits { local_id, .. }
                 | AdapterEvent::Todos { local_id, .. }
                 | AdapterEvent::Title { local_id, .. },

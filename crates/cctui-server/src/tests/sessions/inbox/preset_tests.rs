@@ -668,6 +668,125 @@ async fn inbox_preset_followup_goes_through_the_op() {
     assert!(busy, "the pending op holds the source against a plain send");
 }
 
+async fn spawned(
+    rx: &mut tokio::sync::mpsc::Receiver<cctui_proto::ws::DaemonFrameDown>,
+) -> (cctui_proto::adapter::SessionSpec, String) {
+    let Some(cctui_proto::ws::DaemonFrameDown::Command { command, .. }) = rx.recv().await else {
+        panic!("expected a command frame")
+    };
+    let cctui_proto::adapter::AdapterCommand::Spawn { spec, session_id, .. } = *command else {
+        panic!("expected a spawn")
+    };
+    (spec, session_id.expect("a spawn key").to_string())
+}
+
+/// What the agent asked for itself is no way out of the limits it runs under.
+#[tokio::test]
+async fn a_wake_keeps_its_sessions_limits_effort_labels_and_children() {
+    use cctui_proto::api::SpawnCapability;
+    use cctui_server_kernel::store::spawn_capabilities;
+    let Some(pool) = pool("inbox_wake_keeps_limits").await else { return };
+    let (owner, sid, lane_id) = archived_session_lane(&pool, "wake-limits").await;
+    let limits = SpawnCapability {
+        max_children: Some(3),
+        max_depth: Some(1),
+        max_tree_budget_usd: Some(5.0),
+        ..SpawnCapability::machine_default()
+    };
+    spawn_capabilities::upsert(&pool, &sid, &limits).await.unwrap();
+    sqlx::query("UPDATE sessions SET effort = 'high' WHERE id = $1")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let label: Uuid = sqlx::query_scalar(
+        "WITH l AS (INSERT INTO labels (name, color, user_id) VALUES ('ci', '120', $2) \
+                    RETURNING id) \
+         INSERT INTO session_labels (session_id, label_id) SELECT $1, id FROM l RETURNING label_id",
+    )
+    .bind(&sid)
+    .bind(owner.user)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let child = format!("{sid}-child");
+    sqlx::query(
+        "INSERT INTO sessions (id, machine_id, machine_uuid, user_id, working_dir, status, \
+             adapter_id, parent_id, tempo, agent_state) \
+         SELECT $2, machine_id, machine_uuid, user_id, '/w', 'active', 'claude-code', id, \
+                'active', 'working' FROM sessions WHERE id = $1",
+    )
+    .bind(&sid)
+    .bind(&child)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let event = timer_event(&pool, lane_id, owner.user, Some(&sid)).await;
+    let state = AppState::for_test(pool.clone());
+    let daemon =
+        cctui_server_sessions::routes::fs::answer_list_dirs(&state, owner.machine, Ok(Vec::new()));
+
+    deliver_due(&state, 1, only(lane_id)).await;
+
+    let (status, _, _, error, ..) = event_row(&pool, event).await;
+    assert_eq!(status, "delivered", "{error:?}");
+    let (spec, key) = spawned(&mut daemon.await.unwrap()).await;
+    let granted = spawn_capabilities::get(&pool, &key).await.unwrap().expect("a grant");
+    assert_eq!(
+        (granted.max_children, granted.max_depth, granted.max_tree_budget_usd),
+        (Some(3), Some(1), Some(5.0))
+    );
+    assert_eq!(spec.effort.as_deref(), Some("high"));
+    let labels: Vec<Uuid> =
+        sqlx::query_scalar("SELECT label_ids FROM session_label_intents WHERE spawn_key = $1")
+            .bind(&key)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(labels, [label]);
+    let prompt = spec.prompt.unwrap_or_default();
+    assert!(prompt.contains(&format!("{child} working")), "{prompt}");
+}
+
+#[tokio::test]
+async fn a_wake_of_a_run_goes_on_from_it_though_every_run_starts_a_new_session() {
+    use cctui_proto::api::SpawnCapability;
+    use cctui_server_kernel::store::spawn_capabilities;
+    let Some(pool) = pool("inbox_wake_of_a_new_run").await else { return };
+    let (owner, sid, _) = archived_session_lane(&pool, "wake-new-run").await;
+    let preset_id = machine_preset(&pool, &owner).await;
+    sqlx::query("UPDATE presets SET on_stale = 'new' WHERE id = $1")
+        .bind(preset_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let limits = SpawnCapability { max_children: Some(2), ..SpawnCapability::machine_default() };
+    spawn_capabilities::upsert(&pool, &sid, &limits).await.unwrap();
+    let lane_id = lane(&pool, owner.user, preset_id, "default").await.unwrap();
+    sqlx::query("UPDATE inbox_lanes SET session_id = $2 WHERE id = $1")
+        .bind(lane_id)
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let event = timer_event(&pool, lane_id, owner.user, Some(&sid)).await;
+    let state = AppState::for_test(pool.clone());
+    let daemon =
+        cctui_server_sessions::routes::fs::answer_list_dirs(&state, owner.machine, Ok(Vec::new()));
+
+    deliver_due(&state, 1, only(lane_id)).await;
+
+    let (status, _, _, error, delivered_as, _) = event_row(&pool, event).await;
+    let delivered = (status.as_str(), delivered_as.as_deref());
+    assert_eq!(delivered, ("delivered", Some("followup")), "{error:?}");
+    let (spec, key) = spawned(&mut daemon.await.unwrap()).await;
+    let granted = spawn_capabilities::get(&pool, &key).await.unwrap().expect("a grant");
+    assert_eq!(granted.max_children, Some(2));
+    let prompt = spec.prompt.unwrap_or_default();
+    assert!(prompt.contains("check the CI run"), "{prompt}");
+    assert!(!prompt.contains("triage"), "the whole task would start again: {prompt}");
+}
+
 async fn seed_run_session(pool: &PgPool, owner: &Owner, id: &str, parent: Option<&str>) {
     sqlx::query(
         "INSERT INTO sessions (id, parent_id, machine_id, machine_uuid, user_id, working_dir, \

@@ -111,6 +111,9 @@ pub async fn write_status_signals(
     decorated: Option<&str>,
 ) -> anyhow::Result<Option<Written>> {
     let children = serde_json::to_value(s.children).unwrap_or_else(|_| serde_json::json!([]));
+    // Claude knows whip as yolo, and a daemon that lost its own record of the
+    // launch reports it as such: that is no change of mode.
+    //
     // `metadata.agent_title` is the exact name cctui last wrote from an agent
     // title: a stored name still equal to it is agent-owned and claimable, any
     // other name was typed by the user and an agent title must not touch it.
@@ -179,7 +182,9 @@ pub async fn write_status_signals(
             intent = COALESCE($6, sessions.intent), \
             model = COALESCE(sessions.model, $7), \
             effort = COALESCE($8, sessions.effort), \
-            permission_mode = COALESCE($11, sessions.permission_mode), \
+            permission_mode = CASE \
+                WHEN sessions.permission_mode = 'whip' AND $11::text = 'yolo' THEN 'whip' \
+                ELSE COALESCE($11, sessions.permission_mode) END, \
             children = CASE WHEN jsonb_array_length($9) > 0 THEN $9 ELSE sessions.children END \
          FROM prev \
          WHERE sessions.id = prev.id \
@@ -194,7 +199,8 @@ pub async fn write_status_signals(
                     COALESCE($3, sessions.agent_state), \
                     COALESCE($4, sessions.activity), COALESCE($6, sessions.intent), \
                     COALESCE(sessions.model, $7), COALESCE($8, sessions.effort), \
-                    COALESCE($11, sessions.permission_mode), \
+                    CASE WHEN sessions.permission_mode = 'whip' AND $11::text = 'yolo' \
+                         THEN 'whip' ELSE COALESCE($11, sessions.permission_mode) END, \
                     CASE WHEN jsonb_array_length($9) > 0 THEN $9 ELSE sessions.children END)) \
          RETURNING prev.old_name, prev.emoji_on, prev.new_name IS NOT NULL AS renamed, \
                    prev.old_tempo, prev.old_state, prev.old_activity",
@@ -490,6 +496,40 @@ mod tests {
         );
 
         drop_machines(&pool, &[sid], &[(uid, mid)]).await;
+    }
+
+    #[tokio::test]
+    async fn a_whip_session_reported_as_yolo_stays_whip() {
+        let Some(url) = cctui_server_kernel::test_support::db_url("whip_reported_as_yolo") else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let (uid, mid) = seed_machine(&pool, "whip-yolo").await;
+        let sid = seed_owned_session(&pool, uid, mid).await;
+        let mut modes = Vec::new();
+        for reported in [Some("whip"), Some("yolo"), None, Some("ask"), Some("yolo")] {
+            let reported = StatusSignals {
+                permission_mode: reported.map(str::to_owned),
+                ..signals(None, None)
+            };
+            write_status_signals(&pool, &sid, &reported, None).await.expect("status write");
+            modes.push(
+                sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT permission_mode FROM sessions WHERE id = $1",
+                )
+                .bind(&sid)
+                .fetch_one(&pool)
+                .await
+                .expect("mode"),
+            );
+        }
+        drop_machines(&pool, &[sid], &[(uid, mid)]).await;
+        let want = ["whip", "whip", "whip", "ask", "yolo"].map(|m| Some(m.to_owned()));
+        assert_eq!(modes, want);
     }
 
     async fn write(

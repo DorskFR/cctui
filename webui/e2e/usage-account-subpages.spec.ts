@@ -70,21 +70,11 @@ test.describe('account sub-pages', () => {
 		});
 	});
 
-	test('sub-pages deep link and keep guard rules and hooks apart', async ({ page }) => {
-		await stub(page);
-		await page.goto(`/accounts/${ACCT}/guard`, { waitUntil: 'domcontentloaded' });
-		await expect(page.locator('textarea').first()).toHaveValue('secret', { timeout: 30_000 });
-		await expect(page.getByTestId('hook-policy-editor')).toHaveCount(0);
-
-		await page.goto(`/accounts/${ACCT}/hooks`, { waitUntil: 'domcontentloaded' });
-		await expect(page.getByTestId('hook-policy-editor')).toBeVisible({ timeout: 30_000 });
-		await expect(page.locator('textarea')).toHaveCount(0);
-	});
-
 	test('one save bar appears on edit, saves the whole policy and then lets you leave', async ({ page }) => {
 		const seen = await stub(page);
 		await page.goto(`/accounts/${ACCT}/hooks`, { waitUntil: 'domcontentloaded' });
 		await expect(page.getByTestId('hook-policy-editor')).toBeVisible({ timeout: 30_000 });
+		await expect(page.locator('textarea'), 'no guard rules among the hooks').toHaveCount(0);
 		await expect(saveBar(page)).toHaveCount(0);
 
 		await page.getByRole('button', { name: 'Add hook' }).click();
@@ -111,6 +101,7 @@ test.describe('account sub-pages', () => {
 		await page.goto(`/accounts/${ACCT}/guard`, { waitUntil: 'domcontentloaded' });
 		const terms = page.locator('textarea').first();
 		await expect(terms).toHaveValue('secret', { timeout: 30_000 });
+		await expect(page.getByTestId('hook-policy-editor'), 'no hooks among the guard rules').toHaveCount(0);
 		await terms.fill('secret\nfalcon');
 		await expect(saveBar(page)).toBeVisible();
 
@@ -132,6 +123,7 @@ test.describe('account sub-pages', () => {
 		await page.goto(`/accounts/${ACCT}/providers/p-claude/aliases`, { waitUntil: 'domcontentloaded' });
 		const settings = page.locator('#provider-settings');
 		await expect(settings).toBeVisible({ timeout: 30_000 });
+		await expect(settings.locator('[aria-current="page"], .active').first()).toContainText('Aliases');
 		await expect(saveBar(page)).toHaveCount(0);
 
 		await settings.getByRole('button', { name: 'Add alias' }).click();

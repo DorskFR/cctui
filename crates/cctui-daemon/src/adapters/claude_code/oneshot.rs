@@ -181,11 +181,10 @@ impl OneshotDriver {
         let posture = match self.hook_postures.entry(local_id.to_owned()) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(slot) => {
-                let recorded = launch_env.hook_policy.as_ref();
-                let recovered = super::control::HookPosture::recover(short, seal_key, recorded)
+                let recovered = super::control::HookPosture::recover(short, seal_key, launch_env)
                     .with_context(|| {
-                        format!("refusing a turn for {local_id} without its hook policy")
-                    })?;
+                    format!("refusing a turn for {local_id} without its hook policy")
+                })?;
                 slot.insert(recovered)
             }
         };

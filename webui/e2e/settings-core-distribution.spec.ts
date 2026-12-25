@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { ROUTES } from '../src/lib/bindings/routes';
 import { ALL_FEATURES } from '../src/lib/features.fixture';
 import { session, stubApi, watch } from './tiles.fixture';
-import { waitForDrawerOpen } from './drawer.fixture';
+import { visit, waitForDrawerOpen } from './drawer.fixture';
 
 const langfuse = { available: false, host: null, public_host: null, project_id: null };
 
@@ -131,51 +131,46 @@ test('the onboarding card on a core server asks for a dispatcher, then a dispatc
 	expect(errors).toEqual([]);
 });
 
-test('the guides page on a core server offers no machine or search guide', async ({ page }) => {
-	const offRequests = await coreServer(page);
-	await page.goto('/settings/guides');
-	await expect(page).toHaveURL(/\/help$/);
-	const guides = page.locator('[data-help-guides]');
-	await expect(guides.locator('[data-journey="guide"][data-journey-key="welcome"]')).toBeVisible();
-	for (const id of ['enroll-machine', 'spawn-session', 'search-sessions']) {
-		await expect(guides.locator(`[data-journey="guide"][data-journey-key="${id}"]`)).toHaveCount(0);
-	}
-	expect(offRequests).toEqual([]);
-});
-
-test('the launch form on a core server is the dispatch form with no tab strip', async ({ page }) => {
-	const errors = watch(page);
-	const offRequests = await coreServer(page, [session(1)], ['k8s']);
-	await page.goto('/sessions');
-	await page.locator('[data-journey="new"]').click();
-	const dialog = page.getByRole('dialog');
-	await expect(dialog.locator('#sp-dispatcher')).toBeVisible();
-	await expect(dialog.getByRole('radiogroup')).toHaveCount(0);
-	await expect(dialog.locator('#sp-cwd')).toHaveCount(0);
-	await expect(dialog.getByRole('button', { name: /^Dispatch\b/ })).toBeVisible();
-	await expect(dialog.getByRole('button', { name: 'Draft', exact: true })).toHaveCount(0);
-	expect(offRequests).toEqual([]);
-	expect(errors).toEqual([]);
-});
-
-test('a conversation on a core server offers no fork', async ({ page }) => {
+test('a core server: no guide, settings page, launch tab or menu item of a feature that is off, and no request for one', async ({ page }) => {
+	test.setTimeout(60_000);
 	await page.setViewportSize({ width: 1280, height: 900 });
-	const offRequests = await coreServer(page);
-	await page.goto('/sessions');
-	await page.locator(`[data-journey="session"][data-session-id="${session(1).id}"] [data-journey="title"]`).click();
-	await waitForDrawerOpen(page);
-	await page.locator('[data-journey="header"] [data-journey="actions"]').click();
-	await expect(page.getByRole('menuitem', { name: 'Copy shareable link' })).toBeVisible();
-	await expect(page.getByRole('menuitem', { name: 'Fork conversation' })).toHaveCount(0);
-	expect(offRequests).toEqual([]);
-});
-
-test('Settings on a core server lists exactly the core pages', async ({ page }) => {
-	const offRequests = await coreServer(page);
-	await page.goto('/settings/appearance');
-	const toc = page.locator('nav.toc [data-journey="settings-nav"]');
-	await expect(toc.first()).toBeVisible();
-	const pages = await toc.evaluateAll((els) => els.map((el) => el.getAttribute('data-journey-key')));
-	expect(pages).toEqual(CORE_SETTINGS_PAGES);
+	const offRequests = await coreServer(page, [session(1)], ['k8s']);
+	await test.step('the guides page offers no machine or search guide', async () => {
+		await page.goto('/settings/guides');
+		await expect(page).toHaveURL(/\/help$/);
+		const guides = page.locator('[data-help-guides]');
+		await expect(guides.locator('[data-journey="guide"][data-journey-key="welcome"]')).toBeVisible();
+		for (const id of ['enroll-machine', 'spawn-session', 'search-sessions']) {
+			await expect(guides.locator(`[data-journey="guide"][data-journey-key="${id}"]`)).toHaveCount(0);
+		}
+	});
+	await test.step('Settings lists exactly the core pages', async () => {
+		await visit(page, '/settings/appearance');
+		const toc = page.locator('nav.toc [data-journey="settings-nav"]');
+		await expect(toc.first()).toBeVisible();
+		const pages = await toc.evaluateAll((els) => els.map((el) => el.getAttribute('data-journey-key')));
+		expect(pages).toEqual(CORE_SETTINGS_PAGES);
+	});
+	await test.step('the launch form is the dispatch form with no tab strip', async () => {
+		const errors = watch(page);
+		await visit(page, '/sessions');
+		await page.locator('[data-journey="new"]').click();
+		const dialog = page.getByRole('dialog');
+		await expect(dialog.locator('#sp-dispatcher')).toBeVisible();
+		await expect(dialog.getByRole('radiogroup')).toHaveCount(0);
+		await expect(dialog.locator('#sp-cwd')).toHaveCount(0);
+		await expect(dialog.getByRole('button', { name: /^Dispatch\b/ })).toBeVisible();
+		await expect(dialog.getByRole('button', { name: 'Draft', exact: true })).toHaveCount(0);
+		expect(errors).toEqual([]);
+	});
+	await test.step('a conversation offers no fork', async () => {
+		await page.keyboard.press('Escape');
+		await expect(page.getByRole('dialog')).toHaveCount(0);
+		await page.locator(`[data-journey="session"][data-session-id="${session(1).id}"] [data-journey="title"]`).click();
+		await waitForDrawerOpen(page);
+		await page.locator('[data-journey="header"] [data-journey="actions"]').click();
+		await expect(page.getByRole('menuitem', { name: 'Copy shareable link' })).toBeVisible();
+		await expect(page.getByRole('menuitem', { name: 'Fork conversation' })).toHaveCount(0);
+	});
 	expect(offRequests).toEqual([]);
 });

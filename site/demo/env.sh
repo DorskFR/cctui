@@ -8,8 +8,7 @@ CCTUI_ADMIN_TOKENS=$(openssl rand -hex 32)
 CCTUI_VAULT_KEY=$(openssl rand -hex 32)
 CCTUI_SERVER_PORT=8790
 CCTUI_UI_PORT=8788
-CCTUI_EXTERNAL_URL=http://localhost:8790
-CCTUI_ALLOWED_ORIGINS=http://localhost:8788,http://127.0.0.1:8788
+CCTUI_EXTERNAL_URL=http://localhost:8788
 EOT
 	)
 fi

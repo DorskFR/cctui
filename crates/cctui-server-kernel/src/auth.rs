@@ -1008,7 +1008,8 @@ impl AuthConfig {
     /// A worker key ends no later than its issuer's key and its dispatcher's key.
     ///
     /// Scopes = `key_acls` ∩ `user_acls`, narrowed to [`worker_key_scopes`] for a
-    /// session-bound worker key.
+    /// session-bound worker key. An env admin's row counts only while its token
+    /// is configured.
     async fn validate_api_key(&self, hash: &str) -> Result<Option<Lookup>, sqlx::Error> {
         #[derive(sqlx::FromRow)]
         struct KeyRow {
@@ -1057,6 +1058,14 @@ impl AuthConfig {
         else {
             return Ok(None);
         };
+        // A restart has no previous token list to retire from: a row left by a
+        // token no longer configured is refused here.
+        if kind == crate::key_authority::ENV_ADMIN_KIND
+            && user_id.is_nil()
+            && !self.is_env_admin(hash)
+        {
+            return Ok(None);
+        }
         #[cfg(test)]
         if let Ok(pause) = SLOW_GRANTS.try_with(|pause| *pause) {
             tokio::time::sleep(pause).await;
@@ -1927,6 +1936,41 @@ mod tests {
 
         sqlx::query("DELETE FROM auth_keys WHERE key_hash = $1")
             .bind(&hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    /// A restart with a new `CCTUI_ADMIN_TOKENS` never sees the old list, so
+    /// nothing revoked the old token's row.
+    #[tokio::test]
+    async fn an_env_admin_token_dropped_by_a_restart_stops_authenticating() {
+        let name = "an_env_admin_token_dropped_by_a_restart_stops_authenticating";
+        let Some(url) = crate::test_support::db_url(name) else { return };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let old = format!("{TOKEN_PREFIX}old-{}", Uuid::new_v4());
+        let new = format!("{TOKEN_PREFIX}new-{}", Uuid::new_v4());
+        let before = AuthConfig::new(vec![old.clone()], pool.clone());
+        before.seed_admin().await;
+        assert!(before.validate(&old).await.is_some_and(|c| c.is_admin()));
+
+        for tokens in [vec![new.clone()], Vec::new()] {
+            let restarted = AuthConfig::new(tokens.clone(), pool.clone());
+            restarted.seed_admin().await;
+            assert!(restarted.validate(&old).await.is_none(), "{} configured", tokens.len());
+            for token in &tokens {
+                assert!(restarted.validate(token).await.is_some_and(|c| c.is_admin()));
+            }
+        }
+        let rolled_back = AuthConfig::new(vec![old.clone()], pool.clone());
+        assert!(rolled_back.validate(&old).await.is_some_and(|c| c.is_admin()));
+
+        sqlx::query("DELETE FROM auth_keys WHERE key_hash = ANY($1)")
+            .bind(vec![sha256_hex(&old), sha256_hex(&new)])
             .execute(&pool)
             .await
             .unwrap();

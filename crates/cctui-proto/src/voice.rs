@@ -269,6 +269,13 @@ pub enum VoiceServerMsg {
     Attached {
         id: String,
     },
+    /// A message that was on its way did not reach the session, as far as
+    /// anybody knows. It is not sent again; the user finds `text` in the
+    /// message field of that session.
+    Undelivered {
+        session_id: String,
+        text: String,
+    },
     Pong {},
     /// What the user says goes to this session from now on.
     Session {
@@ -413,6 +420,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!(delivered, r#"{"type":"delivered","utterances":2,"sent":true}"#);
+        let lost = VoiceServerMsg::Undelivered { session_id: "s".into(), text: "Hi.".into() };
+        let lost = serde_json::to_string(&lost).unwrap();
+        assert_eq!(lost, r#"{"type":"undelivered","session_id":"s","text":"Hi."}"#);
         let listen = VoiceServerMsg::Listen { part_ms: Some(320), min_part_ms: None };
         let listen = serde_json::to_string(&listen).unwrap();
         assert_eq!(listen, r#"{"type":"listen","part_ms":320,"min_part_ms":null}"#);

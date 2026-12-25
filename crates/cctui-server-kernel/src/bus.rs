@@ -268,6 +268,30 @@ pub enum VoiceEvent {
         claim: Uuid,
         utterances: Option<u32>,
     },
+    /// The daemon has the message kept under `id` and waits for its agent to take it.
+    Held {
+        id: Uuid,
+    },
+    /// What became of a message `scope` said, which was kept under `id`.
+    Settled {
+        scope: String,
+        id: Uuid,
+        /// Where it went, or was to go.
+        session_id: String,
+        fate: VoiceFate,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceFate {
+    /// The machine is out of reach; it is sent once that is back.
+    Waiting,
+    Arrived,
+    /// It is not sent any more: these words are the user's again.
+    Lost {
+        text: String,
+    },
 }
 
 pub const VOICE_WATCH_REFRESH: std::time::Duration = std::time::Duration::from_secs(20);

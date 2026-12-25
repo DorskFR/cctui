@@ -144,11 +144,13 @@ LOCAL_ENV ?= deploy/local/.env
 # the generated secrets, so local/* recipes drop them.
 LOCAL_UNSET = env -u CCTUI_ADMIN_TOKENS -u CCTUI_VAULT_KEY -u CCTUI_TOKEN -u DATABASE_URL
 LOCAL_DC = $(LOCAL_UNSET) docker compose -f $(LOCAL_COMPOSE) --env-file $(LOCAL_ENV)
+LOCAL_URL = http://localhost:$$(p=$$(sed -n 's/^CCTUI_UI_PORT=//p' $(LOCAL_ENV)); echo $${p:-8088})
 LOCAL_ADMIN_TOKEN = $$(sed -n 's/^CCTUI_ADMIN_TOKENS=//p' $(LOCAL_ENV) | cut -d, -f1)
 
 .PHONY: local/up local/down local/logs local/pull local/ps local/seed local/demo local/otel-trace
 
 $(LOCAL_ENV):
+	@command -v openssl >/dev/null || { echo "openssl is needed to generate $@" >&2; exit 1; }
 	@umask 077 && { \
 		echo "CCTUI_ADMIN_TOKENS=$$(openssl rand -hex 32)"; \
 		echo "CCTUI_VAULT_KEY=$$(openssl rand -hex 32)"; \
@@ -159,15 +161,15 @@ $(LOCAL_ENV):
 
 local/up: $(LOCAL_ENV)  ## Start the full local stack (postgres + server + UI) from published images
 	$(LOCAL_DC) up -d
-	@echo "cctui up — UI: http://localhost:8088  ·  API: http://localhost:8700  (admin token: $(LOCAL_ADMIN_TOKEN))"
+	@echo "cctui up: $(LOCAL_URL) (admin token: $(LOCAL_ADMIN_TOKEN))"
 
 local/seed: $(LOCAL_ENV)  ## Load the demo fixture into the running local stack
-	$(LOCAL_UNSET) CCTUI_TOKEN="$(LOCAL_ADMIN_TOKEN)" bash deploy/local/fixture/seed.sh
+	$(LOCAL_UNSET) CCTUI_API_URL="$(LOCAL_URL)" CCTUI_TOKEN="$(LOCAL_ADMIN_TOKEN)" bash deploy/local/fixture/seed.sh
 
 local/demo: local/up  ## Start the local stack and fill it with demo data
-	@until curl -s -o /dev/null $(CCTUI_URL)/api/v1/version 2>/dev/null; do sleep 1; done
+	@until curl -sf -o /dev/null $(LOCAL_URL)/api/v1/version; do sleep 1; done
 	@$(MAKE) local/seed
-	@echo "demo data loaded — open http://localhost:8088 and log in with the admin token in $(LOCAL_ENV)"
+	@echo "demo data loaded — open $(LOCAL_URL) and log in with the admin token in $(LOCAL_ENV)"
 
 local/down: $(LOCAL_ENV)  ## Stop the local stack (keeps the postgres volume)
 	$(LOCAL_DC) down

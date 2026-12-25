@@ -33,7 +33,7 @@ sent: boolean,
 /**
  * It was a command: understood, with nothing to send.
  */
-quiet?: boolean, } | { "type": "attached", id: string, } | { "type": "pong", } | { "type": "session", session_id: string, name: string, 
+quiet?: boolean, } | { "type": "attached", id: string, } | { "type": "undelivered", session_id: string, text: string, } | { "type": "pong", } | { "type": "session", session_id: string, name: string, 
 /**
  * It continues the one before: what is being said goes on.
  */

@@ -249,7 +249,7 @@ impl Driver {
     }
 
     fn sealed_whip(&self, short: &str) -> bool {
-        super::settings::recover_whip(short, self.machine_key.as_deref()).unwrap_or(false)
+        super::settings::recover_whip(short, self.machine_key.as_deref()) == Ok(Some(true))
     }
 
     pub(super) fn permission_mode_fact(&self, short: Option<&str>) -> DiagnoseFact<String> {

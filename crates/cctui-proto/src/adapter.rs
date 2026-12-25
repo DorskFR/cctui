@@ -67,6 +67,7 @@ pub struct HarnessDescriptor {
     pub permission_modes: Vec<PermissionMode>,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct HarnessRow {
     id: &'static str,
     label: &'static str,
@@ -81,6 +82,12 @@ struct HarnessRow {
     /// The gateway meters the harness's usage from the responses it proxies,
     /// so what the agent reports itself would double count.
     gateway_metered: bool,
+    /// The binary's name, as a shell would start it.
+    program: &'static str,
+    /// Its npm package.
+    package: Option<&'static str>,
+    /// The daemon's adapter converts a hook policy into native hooks.
+    takes_hooks: bool,
 }
 
 impl HarnessRow {
@@ -118,6 +125,9 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         permission_modes: &PermissionMode::ALL,
         needs_model: false,
         gateway_metered: false,
+        program: "claude",
+        package: Some("@anthropic-ai/claude-code"),
+        takes_hooks: true,
     },
     HarnessRow {
         id: "codex",
@@ -138,6 +148,9 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         permission_modes: &PermissionMode::ALL,
         needs_model: false,
         gateway_metered: false,
+        program: "codex",
+        package: Some("@openai/codex"),
+        takes_hooks: true,
     },
     HarnessRow {
         id: "opencode",
@@ -158,6 +171,9 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         permission_modes: &PermissionMode::ALL,
         needs_model: true,
         gateway_metered: true,
+        program: "opencode",
+        package: Some("opencode-ai"),
+        takes_hooks: false,
     },
     HarnessRow {
         id: "gemini",
@@ -169,6 +185,9 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         permission_modes: ACP_PERMISSION_MODES,
         needs_model: false,
         gateway_metered: true,
+        program: "gemini",
+        package: Some("@google/gemini-cli"),
+        takes_hooks: false,
     },
     HarnessRow {
         id: "qwen",
@@ -180,6 +199,9 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         permission_modes: ACP_PERMISSION_MODES,
         needs_model: true,
         gateway_metered: false,
+        program: "qwen",
+        package: Some("@qwen-code/qwen-code"),
+        takes_hooks: false,
     },
     HarnessRow {
         id: "goose",
@@ -191,6 +213,9 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         permission_modes: ACP_PERMISSION_MODES,
         needs_model: true,
         gateway_metered: false,
+        program: "goose",
+        package: None,
+        takes_hooks: false,
     },
     HarnessRow {
         id: "antigravity",
@@ -202,6 +227,9 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         permission_modes: ACP_PERMISSION_MODES,
         needs_model: false,
         gateway_metered: true,
+        program: "agy",
+        package: None,
+        takes_hooks: false,
     },
 ];
 
@@ -287,6 +315,30 @@ pub fn needs_model(adapter_id: &str) -> bool {
 #[must_use]
 pub fn gateway_metered_harness_ids() -> Vec<&'static str> {
     HARNESS_ROWS.iter().filter(|r| r.gateway_metered).map(|r| r.id).collect()
+}
+
+/// Whether `name` is the binary of a harness.
+#[must_use]
+pub fn is_harness_program(name: &str) -> bool {
+    HARNESS_ROWS.iter().any(|r| r.program == name)
+}
+
+/// The harness binaries, in table order.
+#[must_use]
+pub fn harness_programs() -> Vec<&'static str> {
+    HARNESS_ROWS.iter().map(|r| r.program).collect()
+}
+
+/// Whether `name` is the npm package of a harness.
+#[must_use]
+pub fn is_harness_package(name: &str) -> bool {
+    HARNESS_ROWS.iter().any(|r| r.package == Some(name))
+}
+
+/// Whether the harness with exactly this id runs hook rules.
+#[must_use]
+pub fn takes_hooks(id: &str) -> bool {
+    HARNESS_ROWS.iter().any(|r| r.id == id && r.takes_hooks)
 }
 
 /// The harness ids whose family is `family`, in table order.
@@ -637,6 +689,13 @@ pub enum AdapterEvent {
         /// Unix seconds. `None` = now.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ts: Option<i64>,
+    },
+    /// The reply `command_id` is with the daemon and waits for its worker to take it, for as long
+    /// as that needs; its [`Self::CommandResult`] follows. Send only to a server that advertises
+    /// [`crate::capability::REPLY_HELD`].
+    ReplyHeld {
+        local_id: String,
+        command_id: Uuid,
     },
     /// Rate-limit windows the agent reported for its bound credential.
     RateLimits {

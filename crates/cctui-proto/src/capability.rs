@@ -27,8 +27,11 @@ pub const TITLES: &str = "titles";
 /// [`AdapterEvent::SignInLink`](crate::adapter::AdapterEvent::SignInLink).
 pub const SIGN_IN_LINKS: &str = "sign_in_links";
 
+/// [`AdapterEvent::ReplyHeld`](crate::adapter::AdapterEvent::ReplyHeld).
+pub const REPLY_HELD: &str = "reply_held";
+
 /// Everything this build understands, for a server to advertise.
-pub const ALL: &[&str] = &[TURN_END, HARNESS_MODELS, TODOS, TITLES, SIGN_IN_LINKS];
+pub const ALL: &[&str] = &[TURN_END, HARNESS_MODELS, TODOS, TITLES, SIGN_IN_LINKS, REPLY_HELD];
 
 /// Whether `advertised` contains `capability`.
 #[must_use]

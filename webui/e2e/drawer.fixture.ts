@@ -30,11 +30,12 @@ export const ASK = {
 };
 
 /** Stubs the API for a drawer opened on a long transcript, optionally ending
- *  on a pending AskUserQuestion form. */
-export function stubDrawer(page: Page, opts: { ask?: boolean } = {}) {
+ *  on a pending AskUserQuestion form. `turns`: a shorter one renders quicker,
+ *  for specs that are not about the transcript. */
+export function stubDrawer(page: Page, opts: { ask?: boolean; turns?: number } = {}) {
 	return stubApi(page, SESSIONS, {
 		conversation: (id) => {
-			const events = transcript(id) as { ts: number; seq: number }[];
+			const events = transcript(id, opts.turns) as { ts: number; seq: number }[];
 			if (!opts.ask) return events;
 			const last = events[events.length - 1];
 			return [
@@ -77,6 +78,16 @@ export async function waitForDrawerOpen(page: Page) {
 	await page.locator('[data-journey="composer"]').waitFor();
 	await settled(page, '.panel');
 }
+
+/** A navigation inside the app, as a link does it: no page load. */
+export const visit = (page: Page, href: string) =>
+	page.evaluate((to) => {
+		const a = document.createElement('a');
+		a.href = to;
+		document.body.append(a);
+		a.click();
+		a.remove();
+	}, href);
 
 /** A session is asked for its short name the first time it is taken into voice. */
 export async function nameForVoice(page: Page, name?: string) {

@@ -2,7 +2,9 @@
 
 Two layers configure `cctui-daemon`, and they answer different questions.
 
-## `~/.config/cctui/daemon.toml`
+## `daemon.toml`
+
+In `~/.config/cctui/` on Linux and `~/Library/Application Support/cctui/` on macOS.
 
 Machine identity and update policy, written by `cctui-daemon enroll`.
 
@@ -32,15 +34,16 @@ PUT    /api/v1/machines/{machine_id}/adapters/{adapter}   {"enabled": bool, "con
 DELETE /api/v1/machines/{machine_id}/adapters/{adapter}
 ```
 
-or from Settings › Instance › Machine adapters. A `PUT` with only one field
+or from Settings › Instance › Machines & harnesses › Machine adapters. A `PUT` with only one field
 keeps the other as stored; `DELETE` drops the row and the table default applies
 again. Every write pushes a fresh `Reconcile` to the machine's daemon; running
 sessions are left alone.
 
-`config` is a JSON object the adapter interprets. Today the keys in use are the
-claude-code `mode` and `supervise_daemon` below. Adapters that drive an external
-binary read `bin` (path or name), `args` (extra argv) and `env` (names of
-environment variables to pass through); an absent `bin` means the id itself.
+`config` is a JSON object the adapter interprets. `claude_bin`
+(claude-code), `codex_bin` (codex) and `bin` (all others) name the binary, as a
+path or a name; without one it is the program's usual name. Further keys are the
+claude-code `mode` and `supervise_daemon` below and `codex_sandbox_fallback`
+([codex-sandbox.md](./codex-sandbox.md)).
 
 ## Environment overrides
 

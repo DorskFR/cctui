@@ -393,10 +393,9 @@ impl SdkDriver {
         let hooks = if let Some(hooks) = posture.hooks.take() {
             hooks
         } else {
-            let recorded = launch_env.hook_policy.as_ref();
-            super::control::HookPosture::recover(short, seal_key, recorded).with_context(|| {
-                format!("refusing to relaunch {local_id} without its hook policy")
-            })?
+            super::control::HookPosture::recover(short, seal_key, &launch_env).with_context(
+                || format!("refusing to relaunch {local_id} without its hook policy"),
+            )?
         };
         let settings_path =
             hooks.write(&self.cfg.hook_socket_path, short, &launch_env, seal_key)?;

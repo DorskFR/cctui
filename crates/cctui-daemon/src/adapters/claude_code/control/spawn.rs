@@ -137,7 +137,6 @@ impl Launcher {
         // unavailable — a cold-resume must never relaunch the worker with empty
         // env (it would 401). Fail-closed inside `resolve_launch_env`.
         let launch = self.resolve_launch_env(local_id, env).await?;
-        let env = launch.env;
 
         // Re-apply the managed hook settings on cold resume so the revived worker
         // keeps its ask/permission/Stop hooks AND picks up the (possibly
@@ -145,8 +144,9 @@ impl Launcher {
         // has no `spec`: the policy comes from the server's record and the whip
         // posture from the sealed copy, never from the agent-writable settings.
         let seal_key = self.machine_key.as_deref();
-        let posture = HookPosture::recover(short, seal_key, launch.hook_policy.as_ref())
+        let posture = HookPosture::recover(short, seal_key, &launch)
             .with_context(|| format!("refusing to resume {short} without its hook policy"))?;
+        let env = launch.env;
         let st = StateJson::read(&self.jobs_root, short);
         // The relay is keyed by the cctui session id the server bound the
         // capability to, never a rotated `resumeSessionId`.

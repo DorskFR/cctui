@@ -176,10 +176,27 @@ for (const { name, use } of SIZES) {
 			if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}-${id}.png` });
 		};
 
-		test('voice goes on when its session is left, and the bubble leads back to it', async ({ page }) => {
-			test.setTimeout(60_000);
-			const socks = await setup(page);
-			await goVoice(page, 1);
+		test('a session is given its short name once; voice goes on when it is left, and the bubble leads back to it', async ({ page }) => {
+			test.setTimeout(90_000);
+			const socks = await setup(page, {}, []);
+			const saved: { voice?: { sessions: { name: string }[] } }[] = [];
+			await page.route('**/api/v1/settings', (route) => {
+				if (route.request().method() === 'PUT') saved.push(route.request().postDataJSON().data);
+				return route.fulfill({ json: { data: saved.at(-1) ?? {} } });
+			});
+			await open(page, 1);
+			await page.getByRole('button', { name: 'Voice modes' }).click();
+			await page.getByRole('radio', { name: 'Voice' }).click();
+			const sheet = page.locator('dialog[open]');
+			await sheet.locator('#voice-name input').first().fill('Work');
+			await expect(sheet).toContainText('Sentences often begin with this word');
+			await still(page, 'dialog[open]');
+			await shot(page, 'name');
+			expect(socks).toHaveLength(0);
+			await sheet.getByRole('button', { name: 'Start talking' }).click();
+			await expect(bar(page)).toContainText('Listening', { timeout: 30_000 });
+			await expect.poll(() => saved.at(-1)?.voice?.sessions.map((s) => s.name)).toEqual(['Work']);
+
 			await expect(bubble(page)).toBeVisible();
 
 			for (const [href, id] of [
@@ -341,97 +358,76 @@ for (const { name, use } of SIZES) {
 			await expect(bar(page)).toHaveCount(0);
 		});
 
-		test('a bubble dropped on the X ends its voice alone, and can be brought back', async ({ page }) => {
+		test('by keyboard the menu is entered and left and a bubble moved; dropped on the X it ends its voice alone, and can be brought back', async ({ page }) => {
+			test.setTimeout(90_000);
 			if (name === 'phone') await page.setViewportSize({ width: 411, height: 844 });
 			const socks = await setup(page, {}, [WORK, call(4, 'Home', 1)]);
 			await goVoice(page, 1);
-			const bin = page.locator('[data-journey="voice-bubbles"] .bin');
-			const hold = async (i: number, dy: number) => {
-				const f = (await page.locator('[data-journey="voice-bubbles"]').boundingBox())!;
-				const b = (await named(page, i).boundingBox())!;
-				await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
-				await page.mouse.down();
-				await page.mouse.move(f.x + f.width / 2 + 20, f.y + f.height - dy, { steps: 8 });
-			};
-			await expect(bin).toHaveCount(0);
-			await hold(4, 250);
-			await expect(bin).toBeVisible();
-			await expect(bin).not.toHaveClass(/over/);
-			await shot(page, 'bin');
-			await page.mouse.up();
-			await expect(bin).toHaveCount(0);
-			await expect(named(page, 4)).toBeVisible();
-
-			await hold(4, 60);
-			await expect(bin).toHaveClass(/over/);
-			await still(page, '[data-journey="voice-bubbles"] .bin');
-			await shot(page, 'bin-over');
-			await page.mouse.up();
-			await expect(named(page, 4)).toHaveCount(0);
-			await says(page, 'Listening');
-			// With one session left the connection is made anew.
-			await expect.poll(() => socks.at(-1)?.open).toBe(true);
-			await expect.poll(() => mics(page)).toBe(1);
-			await page.locator('.toaster-host').getByRole('button', { name: 'Undo' }).click();
-			await expect(named(page, 4)).toBeVisible();
-
-			await hold(1, 60);
-			await page.mouse.up();
-			await expect(named(page, 1)).toHaveCount(0);
-			await expect.poll(() => mics(page)).toBe(0);
-			await expect(page).toHaveURL(new RegExp(at(1)));
-			// The newest one may say that the last words were not sent.
-			await page.locator('.toaster-host').getByRole('button', { name: 'Undo' }).last().click();
-			await expect(named(page, 1)).toBeVisible();
-			await says(page, 'Listening', 30_000);
-			await expect.poll(() => mics(page)).toBe(1);
-		});
-
-		test('by keyboard: the menu is entered and left, the page stays, arrows move a bubble', async ({ page }) => {
-			const socks = await setup(page, {}, [WORK, call(4, 'Home', 1)]);
-			await goVoice(page, 1);
-			await bubble(page).getByRole('button').focus();
-			await page.keyboard.press('Enter');
-			await expect(speech(page).getByRole('button', { name: 'Mute microphone' })).toBeFocused();
-			await page.keyboard.press('Tab');
-			await expect(speech(page).getByRole('button', { name: 'Open session' })).toBeFocused();
-			await page.keyboard.press('Escape');
-			await expect(speech(page)).toHaveCount(0);
-			await expect(page).toHaveURL(new RegExp(at(1)));
-			await expect(bubble(page).getByRole('button')).toBeFocused();
-			await page.keyboard.press('ArrowLeft');
-			await still(page);
-			expect((await bubble(page).boundingBox())!.x).toBeLessThan(use.viewport.width / 2);
-			const asked: string[] = [];
-			socks[0].ws.onMessage((m) => {
-				if (typeof m === 'string') asked.push(JSON.parse(m).type);
+			await test.step('by keyboard', async () => {
+				await bubble(page).getByRole('button').focus();
+				await page.keyboard.press('Enter');
+				await expect(speech(page).getByRole('button', { name: 'Mute microphone' })).toBeFocused();
+				await page.keyboard.press('Tab');
+				await expect(speech(page).getByRole('button', { name: 'Open session' })).toBeFocused();
+				await page.keyboard.press('Escape');
+				await expect(speech(page)).toHaveCount(0);
+				await expect(page).toHaveURL(new RegExp(at(1)));
+				await expect(bubble(page).getByRole('button')).toBeFocused();
+				await page.keyboard.press('ArrowLeft');
+				await still(page);
+				expect((await bubble(page).boundingBox())!.x).toBeLessThan(use.viewport.width / 2);
+				const asked: string[] = [];
+				socks[0].ws.onMessage((m) => {
+					if (typeof m === 'string') asked.push(JSON.parse(m).type);
+				});
+				socks[0].ws.send(JSON.stringify({ type: 'hold', session_id: WORK.id, text: 'is it done?', ms: 1000 }));
+				await expect(speech(page)).toContainText('To Work');
+				await page.keyboard.press('Escape');
+				await expect.poll(() => asked).toContain('cancel');
+				await expect(page).toHaveURL(new RegExp(at(1)));
 			});
-			socks[0].ws.send(JSON.stringify({ type: 'hold', session_id: WORK.id, text: 'is it done?', ms: 1000 }));
-			await expect(speech(page)).toContainText('To Work');
-			await page.keyboard.press('Escape');
-			await expect.poll(() => asked).toContain('cancel');
-			await expect(page).toHaveURL(new RegExp(at(1)));
-		});
+			await test.step('dropped on the X', async () => {
+				const bin = page.locator('[data-journey="voice-bubbles"] .bin');
+				const hold = async (i: number, dy: number) => {
+					const f = (await page.locator('[data-journey="voice-bubbles"]').boundingBox())!;
+					const b = (await named(page, i).boundingBox())!;
+					await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+					await page.mouse.down();
+					await page.mouse.move(f.x + f.width / 2 + 20, f.y + f.height - dy, { steps: 8 });
+				};
+				await expect(bin).toHaveCount(0);
+				await hold(4, 250);
+				await expect(bin).toBeVisible();
+				await expect(bin).not.toHaveClass(/over/);
+				await shot(page, 'bin');
+				await page.mouse.up();
+				await expect(bin).toHaveCount(0);
+				await expect(named(page, 4)).toBeVisible();
 
-		test('a session is given its short name once, and is then a tap away', async ({ page }) => {
-			const socks = await setup(page, {}, []);
-			const saved: { voice?: { sessions: { name: string }[] } }[] = [];
-			await page.route('**/api/v1/settings', (route) => {
-				if (route.request().method() === 'PUT') saved.push(route.request().postDataJSON().data);
-				return route.fulfill({ json: { data: saved.at(-1) ?? {} } });
+				await hold(4, 60);
+				await expect(bin).toHaveClass(/over/);
+				await still(page, '[data-journey="voice-bubbles"] .bin');
+				await shot(page, 'bin-over');
+				await page.mouse.up();
+				await expect(named(page, 4)).toHaveCount(0);
+				await says(page, 'Listening');
+				// With one session left the connection is made anew.
+				await expect.poll(() => socks.at(-1)?.open).toBe(true);
+				await expect.poll(() => mics(page)).toBe(1);
+				await page.locator('.toaster-host').getByRole('button', { name: 'Undo' }).click();
+				await expect(named(page, 4)).toBeVisible();
+
+				await hold(1, 60);
+				await page.mouse.up();
+				await expect(named(page, 1)).toHaveCount(0);
+				await expect.poll(() => mics(page)).toBe(0);
+				await expect(page).toHaveURL(new RegExp(at(1)));
+				// The newest one may say that the last words were not sent.
+				await page.locator('.toaster-host').getByRole('button', { name: 'Undo' }).last().click();
+				await expect(named(page, 1)).toBeVisible();
+				await says(page, 'Listening', 30_000);
+				await expect.poll(() => mics(page)).toBe(1);
 			});
-			await open(page, 1);
-			await page.getByRole('button', { name: 'Voice modes' }).click();
-			await page.getByRole('radio', { name: 'Voice' }).click();
-			const sheet = page.locator('dialog[open]');
-			await sheet.locator('#voice-name input').first().fill('Work');
-			await expect(sheet).toContainText('Sentences often begin with this word');
-			await still(page, 'dialog[open]');
-			await shot(page, 'name');
-			expect(socks).toHaveLength(0);
-			await sheet.getByRole('button', { name: 'Start talking' }).click();
-			await expect(bar(page)).toContainText('Listening', { timeout: 30_000 });
-			await expect.poll(() => saved.at(-1)?.voice?.sessions.map((s) => s.name)).toEqual(['Work']);
 		});
 	});
 }
@@ -534,27 +530,6 @@ test.describe('touch', () => {
 	});
 });
 
-test('a tap on a bubble answers who it is for; on a low screen the question stays off the composer', async ({ page }) => {
-	const five = [WORK, call(4, 'Home', 1), call(7, 'Nova', 2), call(10, 'Mango', 3), call(13, 'Falcon', 4)];
-	const socks = await setup(page, {}, five);
-	await page.setViewportSize({ width: 640, height: 360 });
-	await goVoice(page, 1);
-	const asked: { type: string; session_id?: string }[] = [];
-	socks[0].ws.onMessage((m) => {
-		if (typeof m === 'string') asked.push(JSON.parse(m));
-	});
-	const sessions = [1, 4, 7, 10].map((i) => SESSIONS[i].id);
-	const text = `Nova is the build green? ${'It was red when I last looked at it this morning. '.repeat(8)}`;
-	socks[0].ws.send(JSON.stringify({ type: 'ask', text, sessions }));
-	await expect(speech(page)).toContainText('Who is this for?');
-	await still(page, `${PLACED}, [data-journey="voice-bubbles"] .speech`);
-	if (SHOTS) await page.screenshot({ path: `${SHOTS}/low-ask.png` });
-	await apart(speech(page), page.locator('[data-journey="composer"]'));
-	await named(page, 7).getByRole('button').click();
-	await expect.poll(() => asked.filter((m) => m.type !== 'ping').at(-1)).toEqual({ type: 'answer', session_id: SESSIONS[7].id });
-	await expect(speech(page)).toHaveCount(0);
-});
-
 test('each bubble shows the account its session runs on', async ({ page }) => {
 	const runs = [
 		[1, 'office', '💼'],
@@ -639,21 +614,44 @@ test('a renewed session keeps its bubble where it was, also after a reload', asy
 	expect(Math.abs(after.y - before.y)).toBeLessThan(20);
 });
 
-test('five bubbles have room on a phone on its side', async ({ page }) => {
+test('five bubbles have room on a phone on its side; a tap on one answers who it is for, the question off the composer', async ({ page }) => {
 	const five = [WORK, call(4, 'Home', 1), call(7, 'Nova', 2), call(10, 'Mango', 3), call(13, 'Falcon', 4)];
-	await setup(page, {}, five);
-	for (const viewport of [{ width: 844, height: 390 }, { width: 640, height: 360 }]) {
-		await page.setViewportSize(viewport);
-		await page.goto('/sessions');
-		await expect(named(page, 13)).toBeVisible();
-		await still(page);
-		if (SHOTS) await page.screenshot({ path: `${SHOTS}/side-${viewport.width}.png` });
-		const all = [1, 4, 7, 10, 13].map((i) => named(page, i));
-		for (const [n, a] of all.entries()) for (const b of all.slice(n + 1)) await apart(a, b);
-	}
+	const socks = await setup(page, {}, five);
+	const wide = { width: 844, height: 390 };
+	await page.setViewportSize(wide);
+	await page.goto('/sessions');
+	for (const viewport of [wide, { width: 640, height: 360 }])
+		await test.step(`room at ${viewport.width}px`, async () => {
+			await resize(page, viewport);
+			await expect(named(page, 13)).toBeVisible();
+			await still(page);
+			if (SHOTS) await page.screenshot({ path: `${SHOTS}/side-${viewport.width}.png` });
+			const all = [1, 4, 7, 10, 13].map((i) => named(page, i));
+			for (const [n, a] of all.entries()) for (const b of all.slice(n + 1)) await apart(a, b);
+		});
+
+	await visit(page, at(1));
+	await waitForDrawerOpen(page);
+	await still(page);
+	await startVoice(page);
+	const asked: { type: string; session_id?: string }[] = [];
+	socks[0].ws.onMessage((m) => {
+		if (typeof m === 'string') asked.push(JSON.parse(m));
+	});
+	const sessions = [1, 4, 7, 10].map((i) => SESSIONS[i].id);
+	const text = `Nova is the build green? ${'It was red when I last looked at it this morning. '.repeat(8)}`;
+	socks[0].ws.send(JSON.stringify({ type: 'ask', text, sessions }));
+	await expect(speech(page)).toContainText('Who is this for?');
+	await still(page, `${PLACED}, [data-journey="voice-bubbles"] .speech`);
+	if (SHOTS) await page.screenshot({ path: `${SHOTS}/low-ask.png` });
+	await apart(speech(page), page.locator('[data-journey="composer"]'));
+	await named(page, 7).getByRole('button').click();
+	await expect.poll(() => asked.filter((m) => m.type !== 'ping').at(-1)).toEqual({ type: 'answer', session_id: SESSIONS[7].id });
+	await expect(speech(page)).toHaveCount(0);
 });
 
-test('nothing in the conversation but its own controls ends voice', async ({ page }) => {
+test('nothing in the conversation but its own controls ends voice; the bubble keeps off a button of the page', async ({ page }) => {
+	test.setTimeout(60_000);
 	const socks = await setup(page);
 	await page.setViewportSize({ width: 1280, height: 844 });
 	await goVoice(page, 1);
@@ -671,52 +669,17 @@ test('nothing in the conversation but its own controls ends voice', async ({ pag
 	await says(page, 'Listening');
 	expect(socks).toHaveLength(1);
 	expect(socks[0].open).toBe(true);
-});
 
-test('voice in a session that has no name yet goes there: one microphone', async ({ page }) => {
-	test.setTimeout(60_000);
-	const socks = await setup(page);
-	await page.setViewportSize({ width: 1280, height: 844 });
-	await goVoice(page, 1);
-	await visit(page, at(4));
-	await waitForDrawerOpen(page);
-	await page.getByRole('button', { name: 'Voice modes' }).click();
-	await page.getByRole('radio', { name: 'Voice' }).click();
-	await nameForVoice(page, 'Home');
-	await says(page, 'You are talking to Home', 30_000);
-	await expect.poll(() => mics(page)).toBe(1);
-	// The first one stays a moment, for what was just said there to be delivered.
-	await expect
-		.poll(() => socks.filter((s) => s.open).map((s) => s.session), { timeout: 25_000 })
-		.toEqual([SESSIONS[4].id]);
-});
-
-test('a reply keeps playing in the bubble, and a lost connection comes back', async ({ page }) => {
-	const socks = await setup(page);
-	await page.setViewportSize({ width: 390, height: 844 });
-	await goVoice(page, 1);
-	await visit(page, '/settings');
-	const tell = (msg: object) => socks[0].ws.send(JSON.stringify(msg));
-	tell({ type: 'state', state: 'speaking' });
-	tell({ type: 'speak_start', line_id: '1-1', text: 'reply' });
-	socks[0].ws.send(REPLY);
-	tell({ type: 'speak_end', line_id: '1-1' });
-	tell({ type: 'state', state: 'listening' });
-	await says(page, 'Speaking', 15_000);
-	if (SHOTS) await page.screenshot({ path: `${SHOTS}/phone-speaking.png` });
-	await visit(page, '/accounts');
-	await says(page, 'Speaking');
-	await says(page, 'Listening', 15_000);
-
-	await socks[0].ws.close();
-	await says(page, 'Reconnecting');
-	if (SHOTS) await page.screenshot({ path: `${SHOTS}/phone-reconnecting.png` });
-	await says(page, 'Listening');
-	expect(socks.map((s) => s.session)).toEqual([SESSIONS[1].id, SESSIONS[1].id]);
-	expect(await mics(page)).toBe(1);
-	const states = await page.evaluate(() => (globalThis as Spied).states);
-	expect(states.slice(states.findIndex((s) => s.active)).every((s) => s.active)).toBe(true);
-	expect(states.map((s) => s.status)).toContain('reconnecting');
+	await test.step('a bubble over a button of the page is moved out of its way', async () => {
+		await resize(page, { width: 1280, height: 800 });
+		await visit(page, '/context');
+		await page.getByRole('button', { name: 'New entry' }).first().click();
+		await page.getByRole('textbox').last().fill('a');
+		const save = page.locator('[data-journey="save-bar"]');
+		await expect(save).toBeVisible();
+		await still(page, `${PLACED}, [data-journey="save-bar"]`);
+		await apart(bubble(page), save);
+	});
 });
 
 test('dictating in another session is not heard by the live one', async ({ page }) => {
@@ -737,19 +700,6 @@ test('dictating in another session is not heard by the live one', async ({ page 
 	await page.locator('[data-journey="voice-controls"] > button').first().click();
 	await expect(page.locator('[data-journey="composer"] textarea')).toHaveValue(/dictated words/);
 	await says(page, 'Listening');
-});
-
-test('a bubble over a button of the page can be moved out of its way', async ({ page }) => {
-	await setup(page);
-	await page.setViewportSize({ width: 1280, height: 800 });
-	await goVoice(page, 1);
-	await visit(page, '/context');
-	await page.getByRole('button', { name: 'New entry' }).first().click();
-	await page.getByRole('textbox').last().fill('a');
-	const save = page.locator('[data-journey="save-bar"]');
-	await expect(save).toBeVisible();
-	await still(page, `${PLACED}, [data-journey="save-bar"]`);
-	await apart(bubble(page), save);
 });
 
 test('the bubble follows a rename, and voice ends with its session', async ({ page }) => {
@@ -791,26 +741,6 @@ test('the bubble follows a rename, and voice ends with its session', async ({ pa
 	expect(socks).toHaveLength(1);
 });
 
-test('a native shell can mute and stop voice, and is told', async ({ page }) => {
-	await setup(page);
-	await goVoice(page, 1);
-	const command = (name: string) =>
-		page.evaluate(
-			(c) => dispatchEvent(new CustomEvent('cctui:live-voice-command', { detail: { command: c } })),
-			name
-		);
-	const last = () => page.evaluate(() => (globalThis as Spied).states.at(-1));
-	await command('mute');
-	await expect.poll(last).toMatchObject({ active: true, muted: true });
-	await command('mute');
-	await expect(bar(page)).toContainText('Muted');
-	await command('unmute');
-	await expect.poll(last).toMatchObject({ active: true, muted: false });
-	await command('stop');
-	await expect.poll(last).toMatchObject({ active: false, sessionId: null });
-	await expect(bar(page)).toHaveCount(0);
-});
-
 const SHEET = 'dialog[data-tsu="Modal"][open]';
 const pressable = (b: Locator) =>
 	b.evaluate((el) => {
@@ -818,10 +748,25 @@ const pressable = (b: Locator) =>
 		return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
 	});
 
-test('a sheet that covers voice can still mute it', async ({ page }) => {
+test('voice is muted from a native shell, a sheet that covers it and the notifications; ended, it leaves no button behind', async ({ page }) => {
+	test.setTimeout(90_000);
 	await setup(page);
 	await page.setViewportSize({ width: 390, height: 844 });
 	await goVoice(page, 1);
+	const command = (name: string) =>
+		page.evaluate(
+			(c) => dispatchEvent(new CustomEvent('cctui:live-voice-command', { detail: { command: c } })),
+			name
+		);
+	const last = () => page.evaluate(() => (globalThis as Spied).states.at(-1));
+	await test.step('a native shell can mute, and is told', async () => {
+		await command('mute');
+		await expect.poll(last).toMatchObject({ active: true, muted: true });
+		await command('mute');
+		await expect(bar(page)).toContainText('Muted');
+		await command('unmute');
+		await expect.poll(last).toMatchObject({ active: true, muted: false });
+	});
 	await visit(page, '/sessions');
 	await expect(bubble(page)).toBeVisible();
 	const sheet = page.locator(SHEET);
@@ -849,33 +794,36 @@ test('a sheet that covers voice can still mute it', async ({ page }) => {
 			await expect(sheet).toHaveCount(0);
 			await expect(page.locator('[data-journey="voice-modal-mute"]')).toHaveCount(0);
 		});
-	await menu(page, 'End voice');
-	await page.getByRole('button', { name: 'New session' }).first().click();
-	await expect(sheet).toBeVisible();
-	await expect(page.locator('[data-journey="voice-modal-mute"]')).toHaveCount(0);
-});
-
-test('the notifications panel can mute too, and the button goes away with voice', async ({ page }) => {
-	await setup(page);
-	await page.setViewportSize({ width: 390, height: 844 });
-	await goVoice(page, 1);
-	await visit(page, '/sessions');
-	await page.getByRole('button', { name: 'Notifications' }).first().click();
-	const sheet = page.locator('dialog[open]');
-	const mute = sheet.getByRole('button', { name: 'Mute microphone' });
-	await expect(mute).toBeVisible();
-	await still(page, 'dialog[open]');
-	if (SHOTS) await page.screenshot({ path: `${SHOTS}/sheet-notifications.png` });
-	expect(await pressable(mute)).toBe(true);
-	for (const other of await sheet.locator('.nc-head button').all()) {
-		if ((await other.getAttribute('aria-label')) !== 'Mute microphone') await apart(mute, other);
-	}
-	await mute.click();
-	await expect.poll(() => mics(page)).toBe(0);
-	await page.evaluate(() =>
-		dispatchEvent(new CustomEvent('cctui:live-voice-command', { detail: { command: 'stop' } }))
-	);
-	await expect(page.locator('[data-journey="voice-modal-mute"]')).toHaveCount(0);
+	await test.step('the notifications panel can mute too, a native shell can stop', async () => {
+		await resize(page, { width: 390, height: 844 });
+		await page.getByRole('button', { name: 'Notifications' }).first().click();
+		const panel = page.locator('dialog[open]');
+		const mute = panel.getByRole('button', { name: 'Mute microphone' });
+		await expect(mute).toBeVisible();
+		await still(page, 'dialog[open]');
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/sheet-notifications.png` });
+		expect(await pressable(mute)).toBe(true);
+		for (const other of await panel.locator('.nc-head button').all()) {
+			if ((await other.getAttribute('aria-label')) !== 'Mute microphone') await apart(mute, other);
+		}
+		await mute.click();
+		await expect.poll(() => mics(page)).toBe(0);
+		await command('stop');
+		await expect.poll(last).toMatchObject({ active: false, sessionId: null });
+		await expect(page.locator('[data-journey="voice-modal-mute"]')).toHaveCount(0);
+	});
+	await test.step('without voice a sheet has no button for it', async () => {
+		await page.keyboard.press('Escape');
+		await expect(page.locator('dialog[open]')).toHaveCount(0);
+		await page.getByRole('button', { name: 'New session' }).first().click();
+		await expect(sheet).toBeVisible();
+		await expect(page.locator('[data-journey="voice-modal-mute"]')).toHaveCount(0);
+		await page.keyboard.press('Escape');
+		await expect(sheet).toHaveCount(0);
+		await visit(page, at(1));
+		await waitForDrawerOpen(page);
+		await expect(bar(page)).toHaveCount(0);
+	});
 });
 
 test('muted means no microphone: while voice starts, and through a change of mode', async ({ page }) => {
@@ -990,7 +938,8 @@ test('a reply whose connection drops is read once, not again from the start', as
 	expect(read).toEqual(reply);
 });
 
-test('the message being read is marked, and the mark follows what is heard', async ({ page }) => {
+test('a reply is marked while it is read, keeps playing in the bubble, and a lost connection comes back; another session takes voice over', async ({ page }) => {
+	test.setTimeout(90_000);
 	await page.setViewportSize({ width: 390, height: 844 });
 	const socks = await setup(page);
 	const now = Date.now();
@@ -1016,4 +965,43 @@ test('the message being read is marked, and the mark follows what is heard', asy
 	await expect(line('The build is green').getByTestId('line-reading')).toBeVisible({ timeout: 30_000 });
 	await expect(mark).toHaveCount(1);
 	await expect(mark).toHaveCount(0, { timeout: 30_000 });
+
+	await test.step('elsewhere the bubble goes on speaking, and a lost connection comes back', async () => {
+		await visit(page, '/settings');
+		const tell = (msg: object) => ws.send(JSON.stringify(msg));
+		tell({ type: 'state', state: 'speaking' });
+		tell({ type: 'speak_start', line_id: '2-1', text: 'reply' });
+		ws.send(REPLY);
+		tell({ type: 'speak_end', line_id: '2-1' });
+		tell({ type: 'state', state: 'listening' });
+		await says(page, 'Speaking', 15_000);
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/phone-speaking.png` });
+		await visit(page, '/accounts');
+		await says(page, 'Speaking');
+		await says(page, 'Listening', 15_000);
+
+		await socks[0].ws.close();
+		await says(page, 'Reconnecting');
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/phone-reconnecting.png` });
+		await says(page, 'Listening');
+		expect(socks.map((s) => s.session)).toEqual([SESSIONS[1].id, SESSIONS[1].id]);
+		expect(await mics(page)).toBe(1);
+		const states = await page.evaluate(() => (globalThis as Spied).states);
+		expect(states.slice(states.findIndex((s) => s.active)).every((s) => s.active)).toBe(true);
+		expect(states.map((s) => s.status)).toContain('reconnecting');
+	});
+	await test.step('started in a session that has no name yet it goes there: one microphone', async () => {
+		await resize(page, { width: 1280, height: 844 });
+		await visit(page, at(4));
+		await waitForDrawerOpen(page);
+		await page.getByRole('button', { name: 'Voice modes' }).click();
+		await page.getByRole('radio', { name: 'Voice' }).click();
+		await nameForVoice(page, 'Home');
+		await says(page, 'You are talking to Home', 30_000);
+		await expect.poll(() => mics(page)).toBe(1);
+		// The first one stays a moment, for what was just said there to be delivered.
+		await expect
+			.poll(() => socks.filter((s) => s.open).map((s) => s.session), { timeout: 25_000 })
+			.toEqual([SESSIONS[4].id]);
+	});
 });

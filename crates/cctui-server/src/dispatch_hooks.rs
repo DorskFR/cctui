@@ -4,7 +4,7 @@
 macro_rules! impl_dispatch_account_resolution {
     ($host:ty) => {
         const _: () = {
-            use ::cctui_server_accounts::account_resolve::{self, Bound, ResolveError};
+            use ::cctui_server_accounts::account_resolve::{self, AccountRef, Bound, ResolveError};
             use ::cctui_server_accounts::gateway::Family;
             use ::std::collections::{HashMap, HashSet};
             use ::uuid::Uuid;
@@ -32,7 +32,7 @@ macro_rules! impl_dispatch_account_resolution {
                     family: Family,
                     model: Option<&str>,
                     pool_name: &str,
-                ) -> Result<(String, Uuid), ResolveError> {
+                ) -> Result<(AccountRef, Uuid), ResolveError> {
                     account_resolve::resolve_pool(self, user_id, family, model, pool_name).await
                 }
                 async fn resolve_pool_by_id(
@@ -41,7 +41,7 @@ macro_rules! impl_dispatch_account_resolution {
                     family: Family,
                     model: Option<&str>,
                     pool_id: Uuid,
-                ) -> Result<(String, Uuid), ResolveError> {
+                ) -> Result<(AccountRef, Uuid), ResolveError> {
                     account_resolve::resolve_pool_by_id(self, user_id, family, model, pool_id).await
                 }
                 async fn stamp_pool(&self, session_id: &str, pool_id: Uuid) {
@@ -179,7 +179,7 @@ macro_rules! impl_dispatch_account_store {
                 async fn account_rules(
                     &self,
                     session_id: &str,
-                ) -> Result<Vec<HookRule>, ::sqlx::Error> {
+                ) -> Result<Vec<HookRule>, PolicyError> {
                     hook_policy::account_rules(&self.$pool, session_id).await
                 }
                 async fn for_child(

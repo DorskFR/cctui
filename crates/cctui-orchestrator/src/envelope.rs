@@ -28,7 +28,7 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const NET_INIT_CONTAINER: &str = "net-init";
 pub const GUARD_PROXY_CONTAINER: &str = "guard-proxy";
@@ -338,6 +338,7 @@ pub fn inject(pod: &Pod, cfg: &EnvelopeConfig) -> Pod {
     if cfg.guard_pod() {
         return inject_external_guard(pod, cfg);
     }
+    let own = own_volumes(pod);
     let mut pod = with_volumes(pod, envelope_volumes(cfg));
     let spec = pod.spec.get_or_insert_with(Default::default);
 
@@ -346,7 +347,7 @@ pub fn inject(pod: &Pod, cfg: &EnvelopeConfig) -> Pod {
     init.insert(1, guard_proxy_container(cfg));
 
     if let Some(worker) = spec.containers.iter_mut().find(|c| c.name == cfg.worker_container) {
-        sandbox_worker(worker, cfg);
+        sandbox_worker(worker, cfg, &own);
     }
     pod
 }
@@ -373,16 +374,30 @@ fn with_volumes(pod: &Pod, wanted: Vec<Volume>) -> Pod {
     pod
 }
 
-fn add_mounts(worker: &mut Container, wanted: Vec<VolumeMount>) {
+/// The names of the volumes a pod brings itself.
+fn own_volumes(pod: &Pod) -> BTreeSet<String> {
+    let volumes = pod.spec.as_ref().and_then(|s| s.volumes.as_ref());
+    volumes.into_iter().flatten().map(|v| v.name.clone()).collect()
+}
+
+/// Adds each mount beside the worker's own, also when the worker mounts that volume elsewhere.
+///
+/// Such a second mount is left out where it would do harm: at a path that is taken (the API
+/// server refuses the pod), and of a volume in `own`, which may be a share that is meant to hold
+/// only what the profile puts there.
+fn add_mounts(worker: &mut Container, wanted: Vec<VolumeMount>, own: &BTreeSet<String>) {
     let mounts = worker.volume_mounts.get_or_insert_with(Vec::new);
     for m in wanted {
-        if !mounts.iter().any(|x| x.name == m.name) {
+        let path = m.mount_path.as_str();
+        let mounted = mounts.iter().any(|x| x.name == m.name);
+        let taken = mounts.iter().any(|x| x.mount_path.trim_end_matches('/') == path);
+        if !(mounted && (taken || own.contains(&m.name))) {
             mounts.push(m);
         }
     }
 }
 
-fn sandbox_worker(worker: &mut Container, cfg: &EnvelopeConfig) {
+fn sandbox_worker(worker: &mut Container, cfg: &EnvelopeConfig, own: &BTreeSet<String>) {
     worker.security_context =
         Some(worker_security_context_with(cfg.posture, cfg.exec_interception));
 
@@ -404,7 +419,7 @@ fn sandbox_worker(worker: &mut Container, cfg: &EnvelopeConfig) {
         wanted.push(mount(VOL_GPG_AGENT, "/var/run/gpg-agent", false));
     }
     wanted.retain(|m| has_overlay(cfg.posture) || m.name != VOL_OVERLAY);
-    add_mounts(worker, wanted);
+    add_mounts(worker, wanted, own);
 }
 
 /// The worker half of a `pod`-placed guard: no `net-init`, no sidecar, the
@@ -417,6 +432,7 @@ fn inject_external_guard(pod: &Pod, cfg: &EnvelopeConfig) -> Pod {
         empty_dir(VOL_GUARD_PROXY_CA),
         guard_auth_volume(),
     ];
+    let own = own_volumes(pod);
     let mut pod = with_volumes(pod, wanted);
     let spec = pod.spec.get_or_insert_with(Default::default);
     if let Some(worker) = spec.containers.iter_mut().find(|c| c.name == cfg.worker_container) {
@@ -433,7 +449,7 @@ fn inject_external_guard(pod: &Pod, cfg: &EnvelopeConfig) -> Pod {
             mount(VOL_GUARD_PROXY_CA, "/var/run/guard-proxy-ca", false),
             mount(VOL_GUARD_AUTH, GUARD_AUTH_DIR, true),
         ];
-        add_mounts(worker, mounts);
+        add_mounts(worker, mounts, &own);
     }
     pod
 }
@@ -837,7 +853,10 @@ fn mount(name: &str, path: &str, read_only: bool) -> VolumeMount {
     }
 }
 
+/// Sets `name` once: Kubernetes takes the last entry of a name, so a doubled one must not stay.
 fn upsert_env(env: &mut Vec<EnvVar>, name: &str, value: &str) {
+    let mut found = false;
+    env.retain(|e| e.name != name || !std::mem::replace(&mut found, true));
     if let Some(existing) = env.iter_mut().find(|e| e.name == name) {
         existing.value = Some(value.to_owned());
         existing.value_from = None;
@@ -868,6 +887,9 @@ fn merged<'a>(
     map.extend(overrides.into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())));
     map
 }
+
+#[cfg(test)]
+mod every_case;
 
 #[cfg(test)]
 mod tests {

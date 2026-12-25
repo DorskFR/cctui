@@ -1,8 +1,9 @@
 import { browser } from '$app/env';
 import { api } from './api';
+import type { Draft } from '@bindings/Draft';
 import type { DraftList } from '@bindings/DraftList';
 import type { PutDraftRequest } from '@bindings/PutDraftRequest';
-import { type DraftRemote, drafts, hydrateLocal, localRoamingKeys, setDraftRemote } from './drafts';
+import { draftAdded, type DraftRemote, drafts, hydrateLocal, localRoamingKeys, setDraftRemote } from './drafts';
 import { redactStoredText } from './redactTag';
 import { hasFeature } from './features.svelte';
 
@@ -21,6 +22,8 @@ function draftPath(key: string): string {
 class ServerDrafts implements DraftRemote {
 	#timers = new Map<string, ReturnType<typeof setTimeout>>();
 	#pending = new Map<string, string>();
+	/** Keys whose last write the server has not confirmed. */
+	#unsaved = new Map<string, symbol>();
 	#loading: Promise<void> | null = null;
 	/** Bumped on sign-out, so an answer for the previous account is dropped. */
 	#generation = 0;
@@ -40,9 +43,38 @@ class ServerDrafts implements DraftRemote {
 	del(key: string) {
 		if (!browser || !hasFeature('drafts')) return;
 		this.#cancel(key);
-		void api.del(draftPath(key)).catch(() => {
-			/* offline / already gone — the local mirror is already cleared */
-		});
+		// Offline / already gone: the local mirror is already cleared.
+		this.#write(key, api.del(draftPath(key)));
+	}
+
+	#write(key: string, request: Promise<unknown>) {
+		const write = Symbol();
+		this.#unsaved.set(key, write);
+		request.then(
+			() => {
+				if (this.#unsaved.get(key) === write) this.#unsaved.delete(key);
+			},
+			() => {}
+		);
+	}
+
+	/** Adopts what the server has added below this browser's text since. Text
+	 *  still on its way there makes its copy stale: that is left alone. */
+	async refresh(key: string): Promise<void> {
+		if (!browser || !hasFeature('drafts')) return;
+		const generation = this.#generation;
+		const stale = () => generation !== this.#generation || this.#pending.has(key) || this.#unsaved.has(key);
+		if (stale()) return;
+		const before = drafts.get(key);
+		const theirs = await api.get<Partial<Draft> | null>(draftPath(key)).then(
+			(d) => d?.text,
+			() => undefined
+		);
+		if (typeof theirs !== 'string') return;
+		const known = redactStoredText(before);
+		if (stale() || drafts.get(key) !== before || theirs === known || !theirs.startsWith(known)) return;
+		hydrateLocal(key, before + theirs.slice(known.length));
+		draftAdded(key);
 	}
 
 	#cancel(key: string) {
@@ -58,9 +90,8 @@ class ServerDrafts implements DraftRemote {
 		this.#pending.delete(key);
 		if (text === undefined) return;
 		const body: PutDraftRequest = { text: redactStoredText(text) };
-		void api.put(draftPath(key), body, keepalive ? { keepalive: true } : undefined).catch(() => {
-			/* offline / 401 — the local mirror still holds the text */
-		});
+		// Offline / 401: the local mirror still holds the text.
+		this.#write(key, api.put(draftPath(key), body, keepalive ? { keepalive: true } : undefined));
 	}
 
 	/** Send every queued write immediately; without this a reload inside the
@@ -76,6 +107,7 @@ class ServerDrafts implements DraftRemote {
 		for (const t of this.#timers.values()) clearTimeout(t);
 		this.#timers.clear();
 		this.#pending.clear();
+		this.#unsaved.clear();
 		this.#loading = null;
 		this.#generation++;
 	}

@@ -55,6 +55,19 @@ export function freshResults(seen: Set<string>, sessions: SessionListItem[]): Se
 
 const squash = (s: string) => s.replace(/[\s*_`#>-]+/g, ' ').trim().toLowerCase();
 
+/** Whether `b` right behind `a` goes on with its last word or number: "5" and ".50". */
+const goesOn = (a: string, b: string) => /[\p{L}\p{N}][.,]?$/u.test(a) && /^[.,]?[\p{L}\p{N}]/u.test(b);
+
+/** Whether `text` has `part` as whole words: "PR 1" is not in "PR 12", nor "1.2" in "1.2.3". */
+function hasWords(text: string, part: string): boolean {
+	if (!part) return true;
+	for (let at = text.indexOf(part); at !== -1; at = text.indexOf(part, at + 1)) {
+		const end = at + part.length;
+		if (!goesOn(text.slice(Math.max(0, at - 3), at), part) && !goesOn(part, text.slice(end, end + 3))) return true;
+	}
+	return false;
+}
+
 /** The newest assistant reply already carries the outcome body. */
 export function bodyInLastReply(
 	body: string | null | undefined,
@@ -64,7 +77,7 @@ export function bodyInLastReply(
 	for (let i = lines.length - 1; i >= 0; i--) {
 		const l = lines[i];
 		if (l.role !== 'assistant' || !l.text?.trim()) continue;
-		return squash(l.text).includes(squash(body));
+		return hasWords(squash(l.text), squash(body));
 	}
 	return false;
 }

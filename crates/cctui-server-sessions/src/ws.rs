@@ -311,9 +311,23 @@ pub async fn dispatch_reply<S: SessionsContext>(
     ask_picks: Option<Vec<Vec<usize>>>,
     turn_id: Option<uuid::Uuid>,
 ) -> (uuid::Uuid, Result<(), crate::bus::BusError>) {
+    let command_id = uuid::Uuid::new_v4();
+    let sent = dispatch_reply_as(state, session_id, content, ask_picks, turn_id, command_id).await;
+    (command_id, sent)
+}
+
+/// [`dispatch_reply`] under a given id: the daemon gives a reply it has had
+/// under that id to the agent only once.
+pub async fn dispatch_reply_as<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    content: String,
+    ask_picks: Option<Vec<Vec<usize>>>,
+    turn_id: Option<uuid::Uuid>,
+    command_id: uuid::Uuid,
+) -> Result<(), crate::bus::BusError> {
     let started = std::time::Instant::now();
     let spoken = cctui_proto::injected::is_spoken_prompt(&content);
-    let command_id = uuid::Uuid::new_v4();
     // Re-minted gateway env lets a reply-driven cold-resume of a hibernated
     // worker revive it with a fresh token; ignored when the worker is alive.
     let env = state.resume_env_for_session(session_id).await;
@@ -333,8 +347,9 @@ pub async fn dispatch_reply<S: SessionsContext>(
         },
     )
     .await;
-    reply_hop(spoken, session_id, command_id, "handed to the daemon link", started);
-    (command_id, dispatch)
+    let hop = if dispatch.is_ok() { "handed to the daemon link" } else { "no daemon link took it" };
+    reply_hop(spoken, session_id, command_id, hop, started);
+    dispatch
 }
 
 /// One step of a reply's way to its daemon: info for a spoken prompt, whose

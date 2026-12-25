@@ -593,11 +593,12 @@ const BUILTINS: &[Builtin] = &[
         high_entropy: true,
     },
     // `group: 1` on the next two: mask only the credential span so the
-    // connection string / endpoint / variable name stays legible.
+    // connection string / endpoint / variable name stays legible. A URL may
+    // carry a password without a user name: `redis://:password@host`.
     B {
         category: "db_url_password",
         family: "generic",
-        regex: r"[a-zA-Z][a-zA-Z0-9+.\-]*://[^:/@\s]+:([^@/\s\[\]]+)@",
+        regex: r"[a-zA-Z][a-zA-Z0-9+.\-]*://[^:/@\s]*:([^@/\s\[\]]+)@",
         group: 1,
         high_entropy: false,
     },
@@ -1293,6 +1294,16 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("s3cr3tPass"));
+    }
+
+    #[test]
+    fn a_url_password_without_a_user_name_is_masked() {
+        let out = redact_str("REDIS_URL=redis://:s3cr3tPass99@cache:6379/0");
+        assert_eq!(out, "REDIS_URL=redis://:[REDACTED:db_url_password]@cache:6379/0");
+        assert_eq!(redact_str(&out), out, "a second pass changes nothing");
+        for plain in ["redis://cache:6379/0", "http://[::1]:8080/a@b", "http://:8080/a@b"] {
+            assert_eq!(redact_str(plain), plain);
+        }
     }
 
     #[test]

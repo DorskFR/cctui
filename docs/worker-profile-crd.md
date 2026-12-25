@@ -1,7 +1,7 @@
 # WorkerProfile CRD (`cctui.dev/v1alpha1`)
 
 `WorkerProfile` is the operator-authored description of a worker workload
-*shape*. The dispatcher instantiates it into a Job; the injection webhook
+_shape_. The dispatcher instantiates it into a Job; the injection webhook
 augments the resulting pod at admission. Types live in `crates/cctui-orchestrator`
 (`WorkerProfile`, `WorkerProfileSpec`) and are importable by the webhook and
 dispatcher crates.
@@ -29,23 +29,24 @@ and is left untouched.
 
 ## Field ownership
 
-| Field | Owner | Notes |
-|---|---|---|
-| `image`, `command`, `args`, `resources`, `env` | operator | worker-container shape; `env` is non-secret |
-| `envFrom`, `volumeMounts` | operator | worker-container env sources / mounts; non-secret config, mounts name operator-owned `volumes` |
-| `workerContainer` | operator | overrides the sandboxed container name (default `worker`) |
-| `containers`, `initContainers`, `volumes`, `imagePullSecrets`, `nodeSelector`, `tolerations`, `affinity`, `runtimeClassName` | operator | passthrough pod shape; webhook does not sandbox these |
-| `podAnnotations` | operator | stamped onto each instantiated pod's template metadata; the dispatcher's own `cctui.dev/*` session annotations win on key conflict |
-| `pod` | operator | `labels`, `annotations` (stamped onto the Job **and** its pod template) and `priorityClassName`, for clusters whose admission policies require them (see [Pod labels, annotations and priority](#pod-labels-annotations-and-priority)) |
-| `serviceAccountName` | operator | identity / secret scope mapping; the dispatch request never sets this |
-| `gpgSigning` | operator | opt-in; webhook wires a gpg-agent socket into the worker container |
-| `guard` | operator | guard-proxy sidecar `envFrom`/`env` layered over `guard-proxy-env`; widening needs `allowPrivateEgress`; `cloudIdentity` confines a cloud identity webhook's token to the guard-proxy (see worker-contract.md) |
-| `posture` | operator | `root` or `nonroot`: the worker container's security posture (see [Posture](#posture)); unset is `root` |
-| `preflight` | operator | `mode` (`enforce`/`warn`/`off`) and extra `deny` targets for the worker's pre-flight isolation check, rendered as `CCTUI_PREFLIGHT_*` worker env after the per-run env, so neither the profile's own `env` nor a dispatch can override them (see worker-contract.md) |
-| `dnsResolver` | operator | restricted DNS resolver (IPv4 or pod-search-relative name) rendered as `WORKER_DNS_RESOLVER` on the injected `net-init`; unset uses the orchestrator's `CCTUI_ORCH_DNS_RESOLVER`, else `cctui-worker-dns`. A resolver that does not resolve fails the pod; neither the profile's `env` nor a dispatch can override it (see worker-contract.md) |
-| `sidecarResources` | operator | `netInit` / `guardProxy` container `resources` blocks merged key by key over the injected sidecars' defaults (net-init 10m/16Mi/4Mi request, 100m/64Mi/16Mi limit; guard-proxy 25m/32Mi/32Mi request, 500m/256Mi/128Mi limit, as cpu/memory/ephemeral-storage), so a namespace `LimitRange` default never sizes them |
-| per-run env (session id, reply URL, task payload, ...) | dispatcher | layered onto the worker `env` at Job creation |
-| secretless credential envelope, gpg-agent socket | webhook | injected into **only** the worker container at pod admission |
+| Field                                                                                                                        | Owner      | Notes                                                                                                                                                                                                                                                                                                                                          |
+| ---------------------------------------------------------------------------------------------------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `image`, `command`, `args`, `resources`, `env`                                                                               | operator   | worker-container shape; `env` is non-secret                                                                                                                                                                                                                                                                                                    |
+| `envFrom`, `volumeMounts`                                                                                                    | operator   | worker-container env sources / mounts; non-secret config, mounts name operator-owned `volumes`                                                                                                                                                                                                                                                 |
+| `workerContainer`                                                                                                            | operator   | overrides the sandboxed container name (default `worker`)                                                                                                                                                                                                                                                                                      |
+| `containers`, `initContainers`, `volumes`, `imagePullSecrets`, `nodeSelector`, `tolerations`, `affinity`, `runtimeClassName` | operator   | passthrough pod shape; webhook does not sandbox these                                                                                                                                                                                                                                                                                          |
+| `podAnnotations`                                                                                                             | operator   | stamped onto each instantiated pod's template metadata; the dispatcher's own `cctui.dev/*` session annotations win on key conflict                                                                                                                                                                                                             |
+| `pod`                                                                                                                        | operator   | `labels`, `annotations` (stamped onto the Job **and** its pod template) and `priorityClassName`, for clusters whose admission policies require them (see [Pod labels, annotations and priority](#pod-labels-annotations-and-priority))                                                                                                         |
+| `serviceAccountName`                                                                                                         | operator   | identity / secret scope mapping; the dispatch request never sets this                                                                                                                                                                                                                                                                          |
+| `gpgSigning`                                                                                                                 | operator   | opt-in; webhook wires a gpg-agent socket into the worker container                                                                                                                                                                                                                                                                             |
+| `guard`                                                                                                                      | operator   | guard-proxy sidecar `envFrom`/`env` layered over `guard-proxy-env`; widening needs `allowPrivateEgress`; `cloudIdentity` confines a cloud identity webhook's token to the guard-proxy (see worker-contract.md)                                                                                                                                 |
+| `posture`                                                                                                                    | operator   | `root` or `nonroot`: the worker container's security posture (see [Posture](#posture)); unset is `root`                                                                                                                                                                                                                                        |
+| `preflight`                                                                                                                  | operator   | `mode` (`enforce`/`warn`/`off`) and extra `deny` targets for the worker's pre-flight isolation check, rendered as `CCTUI_PREFLIGHT_*` worker env after the per-run env, so neither the profile's own `env` nor a dispatch can override them (see worker-contract.md)                                                                           |
+| `dnsResolver`                                                                                                                | operator   | restricted DNS resolver (IPv4 or pod-search-relative name) rendered as `WORKER_DNS_RESOLVER` on the injected `net-init`; unset uses the orchestrator's `CCTUI_ORCH_DNS_RESOLVER`, else `cctui-worker-dns`. A resolver that does not resolve fails the pod; neither the profile's `env` nor a dispatch can override it (see worker-contract.md) |
+| `maxInflight`                                                                                                                | operator   | how many dispatches of this profile run at the same time; more wait as suspended Jobs; unset is no limit                                                                                                                                                                                                                                       |
+| `sidecarResources`                                                                                                           | operator   | `netInit` / `guardProxy` container `resources` blocks merged key by key over the injected sidecars' defaults (net-init 10m/16Mi/4Mi request, 100m/64Mi/16Mi limit; guard-proxy 25m/32Mi/32Mi request, 500m/256Mi/128Mi limit, as cpu/memory/ephemeral-storage), so a namespace `LimitRange` default never sizes them                           |
+| per-run env (session id, reply URL, task payload, ...)                                                                       | dispatcher | layered onto the worker `env` at Job creation                                                                                                                                                                                                                                                                                                  |
+| secretless credential envelope, gpg-agent socket                                                                             | webhook    | injected into **only** the worker container at pod admission                                                                                                                                                                                                                                                                                   |
 
 ## Scheduling on dedicated nodes
 
@@ -100,15 +101,15 @@ own keys win silently.
 `spec.posture` picks the worker container's `securityContext`. The webhook
 renders it; a profile never sets the worker `securityContext` itself.
 
-| | `root` | `nonroot` |
-|---|---|---|
-| worker user | uid 0 (the supervisor drops the agent to 1000) | `runAsUser`/`runAsGroup: 1000`, `runAsNonRoot: true` |
-| worker capabilities | `drop: [ALL]` + `SYS_ADMIN`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `SETUID`, `SETGID`, `SETPCAP` | `drop: [ALL]`, `allowPrivilegeEscalation: false` |
-| seccomp / AppArmor | runtime default / `Unconfined` | `RuntimeDefault` / runtime default |
-| `overlay` emptyDir + `/overlay` mount | yes | no |
-| `WARM_REPO_DIR` | overlayfs warm cache | stripped from the worker env |
-| guard-proxy sidecar | uid/gid 1337, `drop: [ALL]`, no privilege escalation | same, plus `runAsNonRoot` and `RuntimeDefault` seccomp |
-| `net-init`, pod `fsGroup: 1000` | unchanged | unchanged |
+|                                       | `root`                                                                                                          | `nonroot`                                              |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| worker user                           | uid 0 (the supervisor drops the agent to 1000)                                                                  | `runAsUser`/`runAsGroup: 1000`, `runAsNonRoot: true`   |
+| worker capabilities                   | `drop: [ALL]` + `SYS_ADMIN`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `SETUID`, `SETGID`, `SETPCAP` | `drop: [ALL]`, `allowPrivilegeEscalation: false`       |
+| seccomp / AppArmor                    | runtime default / `Unconfined`                                                                                  | `RuntimeDefault` / runtime default                     |
+| `overlay` emptyDir + `/overlay` mount | yes                                                                                                             | no                                                     |
+| `WARM_REPO_DIR`                       | overlayfs warm cache                                                                                            | stripped from the worker env                           |
+| guard-proxy sidecar                   | uid/gid 1337, `drop: [ALL]`, no privilege escalation                                                            | same, plus `runAsNonRoot` and `RuntimeDefault` seccomp |
+| `net-init`, pod `fsGroup: 1000`       | unchanged                                                                                                       | unchanged                                              |
 
 **Unset is `root`, permanently.** The CRD schema has no default on purpose:
 the API server applies structural defaults to stored objects when it reads
@@ -123,7 +124,7 @@ kind: WorkerProfile
 metadata:
   name: example
 spec:
-  image: registry.example.com/acme/cctui-worker-agents:latest  # built FROM cctui-worker
+  image: registry.example.com/acme/cctui-worker-agents:latest # built FROM cctui-worker
   posture: nonroot
 ```
 
@@ -183,25 +184,25 @@ source; `spec.guard.env` may not set it). The guard-proxy enforces the gate's
 rule set. The built-in sets police GitHub egress (`github.com`,
 `www.github.com`, `gist.github.com`, `api.github.com`, `uploads.github.com`):
 
-| gate | refused |
-|---|---|
-| `noPush` | `git push` (receive-pack discovery and upload); API writes to refs (`git/refs`), contents, merges (`merges`, `merge-upstream`, `pulls/{n}/merge`), `pulls/{n}/update-branch`, branch renames, releases, repository settings/deletion/transfer; the GraphQL mutations that move a ref or merge (`createRef`, `updateRef(s)`, `deleteRef`, `createCommitOnBranch`, `mergeBranch`, `mergePullRequest`, `enablePullRequestAutoMerge`, `enqueuePullRequest`, `revertPullRequest`, `updatePullRequestBranch`, `updateRepository`, `archiveRepository`); every API write and mutation outside the allow-list below |
-| `draftPrOnly` | a push or API write to a protected branch, or to a ref that is not a branch (tags included); a pull request created without `draft: true` (REST body, or GraphQL `createPullRequest(input: $v)` whose `$v.draft` is `true`; an inline input is refused); `markPullRequestReadyForReview`; every merge; branch renames, releases, repository settings writes; the same ref-moving GraphQL mutations as `noPush` except `updatePullRequestBranch`; every API write and mutation outside the allow-list below |
-| `outwardHeldForApproval` | nothing yet: there is no approval flow to hold an outward write for. Admission denies it on a profile that declares all three exposures; on any other profile it is a no-op. |
+| gate                     | refused                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `noPush`                 | `git push` (receive-pack discovery and upload); API writes to refs (`git/refs`), contents, merges (`merges`, `merge-upstream`, `pulls/{n}/merge`), `pulls/{n}/update-branch`, branch renames, releases, repository settings/deletion/transfer; the GraphQL mutations that move a ref or merge (`createRef`, `updateRef(s)`, `deleteRef`, `createCommitOnBranch`, `mergeBranch`, `mergePullRequest`, `enablePullRequestAutoMerge`, `enqueuePullRequest`, `revertPullRequest`, `updatePullRequestBranch`, `updateRepository`, `archiveRepository`); every API write and mutation outside the allow-list below |
+| `draftPrOnly`            | a push or API write to a protected branch, or to a ref that is not a branch (tags included); a pull request created without `draft: true` (REST body, or GraphQL `createPullRequest(input: $v)` whose `$v.draft` is `true`; an inline input is refused); `markPullRequestReadyForReview`; every merge; branch renames, releases, repository settings writes; the same ref-moving GraphQL mutations as `noPush` except `updatePullRequestBranch`; every API write and mutation outside the allow-list below                                                                                                  |
+| `outwardHeldForApproval` | nothing yet: there is no approval flow to hold an outward write for. Admission denies it on a profile that declares all three exposures; on any other profile it is a no-op.                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 Under `noPush` and `draftPrOnly`, reads pass, an `uploads.github.com` write is
 refused, and an `api.github.com` write (any method but `GET`, `HEAD`,
 `OPTIONS`) is refused unless it is one of:
 
-| allowed write | REST (under `repos/{o}/{r}` or `repositories/{id}`) | GraphQL mutation |
-|---|---|---|
-| issues | `POST issues`, `PATCH issues/{n}`, labels and assignees on `issues/{n}` | `createIssue`, `updateIssue`, `closeIssue`, `reopenIssue`, `addLabelsToLabelable`, `removeLabelsFromLabelable`, `addAssigneesToAssignable`, `removeAssigneesFromAssignable` |
-| comments | `POST issues/{n}/comments`, `PATCH`/`DELETE issues/comments/{id}` | `addComment`, `updateIssueComment`, `deleteIssueComment` |
-| reviews | `pulls/{n}/reviews[/{id}[/events]]`, `pulls/{n}/comments[/{id}/replies]`, `PATCH`/`DELETE pulls/comments/{id}`, `pulls/{n}/requested_reviewers` | `addPullRequestReview`, `submitPullRequestReview`, `updatePullRequestReview`, `deletePullRequestReview`, `addPullRequestReviewComment`, `updatePullRequestReviewComment`, `deletePullRequestReviewComment`, `addPullRequestReviewThread`, `addPullRequestReviewThreadReply`, `resolveReviewThread`, `unresolveReviewThread`, `requestReviews` |
-| reactions | `POST`/`DELETE` `reactions` on an issue, an issue comment or a review comment | `addReaction`, `removeReaction` |
-| pull requests | `POST pulls` (a draft under `draftPrOnly`), `PATCH pulls/{n}` whose body sets only `title`/`body` | `createPullRequest` (a draft under `draftPrOnly`), `updatePullRequest` whose `input` variable sets only `pullRequestId`, `title`, `body`, `clientMutationId`, `convertPullRequestToDraft`, `markPullRequestReadyForReview` (`noPush` only) |
-| branch writes | `draftPrOnly` only: `git/refs`, `contents`, `merges`, `merge-upstream` to an unprotected branch, `pulls/{n}/update-branch` | `updatePullRequestBranch` (`draftPrOnly` only) |
-| git objects | `POST git/blobs`, `git/trees`, `git/commits`, `git/tags` | |
+| allowed write | REST (under `repos/{o}/{r}` or `repositories/{id}`)                                                                                             | GraphQL mutation                                                                                                                                                                                                                                                                                                                              |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| issues        | `POST issues`, `PATCH issues/{n}`, labels and assignees on `issues/{n}`                                                                         | `createIssue`, `updateIssue`, `closeIssue`, `reopenIssue`, `addLabelsToLabelable`, `removeLabelsFromLabelable`, `addAssigneesToAssignable`, `removeAssigneesFromAssignable`                                                                                                                                                                   |
+| comments      | `POST issues/{n}/comments`, `PATCH`/`DELETE issues/comments/{id}`                                                                               | `addComment`, `updateIssueComment`, `deleteIssueComment`                                                                                                                                                                                                                                                                                      |
+| reviews       | `pulls/{n}/reviews[/{id}[/events]]`, `pulls/{n}/comments[/{id}/replies]`, `PATCH`/`DELETE pulls/comments/{id}`, `pulls/{n}/requested_reviewers` | `addPullRequestReview`, `submitPullRequestReview`, `updatePullRequestReview`, `deletePullRequestReview`, `addPullRequestReviewComment`, `updatePullRequestReviewComment`, `deletePullRequestReviewComment`, `addPullRequestReviewThread`, `addPullRequestReviewThreadReply`, `resolveReviewThread`, `unresolveReviewThread`, `requestReviews` |
+| reactions     | `POST`/`DELETE` `reactions` on an issue, an issue comment or a review comment                                                                   | `addReaction`, `removeReaction`                                                                                                                                                                                                                                                                                                               |
+| pull requests | `POST pulls` (a draft under `draftPrOnly`), `PATCH pulls/{n}` whose body sets only `title`/`body`                                               | `createPullRequest` (a draft under `draftPrOnly`), `updatePullRequest` whose `input` variable sets only `pullRequestId`, `title`, `body`, `clientMutationId`, `convertPullRequestToDraft`, `markPullRequestReadyForReview` (`noPush` only)                                                                                                    |
+| branch writes | `draftPrOnly` only: `git/refs`, `contents`, `merges`, `merge-upstream` to an unprotected branch, `pulls/{n}/update-branch`                      | `updatePullRequestBranch` (`draftPrOnly` only)                                                                                                                                                                                                                                                                                                |
+| git objects   | `POST git/blobs`, `git/trees`, `git/commits`, `git/tags`                                                                                        |                                                                                                                                                                                                                                                                                                                                               |
 
 Everything else is refused, among them Actions workflow dispatch and re-runs,
 `dispatches`, secrets, deploy keys, webhooks, collaborators, environments,
@@ -264,13 +265,13 @@ A rule set without `extends` replaces any set of that name; `extends` starts
 from another set and adds to it (naming the set's own name starts from the
 built-in one). A set holds:
 
-| field | meaning |
-|---|---|
-| `protectedBranches` | branch names every branch check refuses, added to the base's |
-| `hosts.<host>.kind` | `api` (REST rules plus GraphQL at `/graphql`), `rest` (REST rules only) or `git` (smart HTTP: only pushes are reviewed); required for a host the base does not police |
-| `hosts.<host>.push` | `git` hosts: `refuse` (default) or `unprotectedBranches` |
-| `hosts.<host>.rest` | allowed writes: `method` (one, a list, or `*`), `path` and an optional `check` |
-| `hosts.<host>.mutations` | allowed GraphQL mutations: a name, or `{ "name", "check" }` |
+| field                    | meaning                                                                                                                                                               |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `protectedBranches`      | branch names every branch check refuses, added to the base's                                                                                                          |
+| `hosts.<host>.kind`      | `api` (REST rules plus GraphQL at `/graphql`), `rest` (REST rules only) or `git` (smart HTTP: only pushes are reviewed); required for a host the base does not police |
+| `hosts.<host>.push`      | `git` hosts: `refuse` (default) or `unprotectedBranches`                                                                                                              |
+| `hosts.<host>.rest`      | allowed writes: `method` (one, a list, or `*`), `path` and an optional `check`                                                                                        |
+| `hosts.<host>.mutations` | allowed GraphQL mutations: a name, or `{ "name", "check" }`                                                                                                           |
 
 A `path` is matched segment by segment, case-insensitively, after
 percent-decoding: `*` is one segment, a trailing `**` any number, a leading
@@ -292,14 +293,14 @@ GitHub Enterprise hosts, and git hosts other than GitHub.
 `spec.guard.placement` picks where the guard-proxy runs. Unset is `sidecar`,
 and renders every pod exactly as before the field existed.
 
-| | `sidecar` (default) | `pod` |
-| --- | --- | --- |
-| guard-proxy | native sidecar in the worker pod, `transparent` mode | its own pod `<job>-g<4 hex>` + Service, `forward` mode behind a per-dispatch proxy token |
-| `net-init` (root, `NET_ADMIN`) | yes | no |
-| worker `securityContext` | per `spec.posture` | restricted uid 1000 (`posture: nonroot` required) |
-| egress enforcement | iptables REDIRECT in the pod's netns | static NetworkPolicies + the proxy env (`WORKER_NET_MODE=external-pod`) |
-| gpg signing | forwarded agent socket | not forwarded: commits are unsigned |
-| extra dispatcher RBAC | none | `pods` create/delete, `services` create/delete |
+|                                | `sidecar` (default)                                  | `pod`                                                                                    |
+| ------------------------------ | ---------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| guard-proxy                    | native sidecar in the worker pod, `transparent` mode | its own pod `<job>-g<4 hex>` + Service, `forward` mode behind a per-dispatch proxy token |
+| `net-init` (root, `NET_ADMIN`) | yes                                                  | no                                                                                       |
+| worker `securityContext`       | per `spec.posture`                                   | restricted uid 1000 (`posture: nonroot` required)                                        |
+| egress enforcement             | iptables REDIRECT in the pod's netns                 | static NetworkPolicies + the proxy env (`WORKER_NET_MODE=external-pod`)                  |
+| gpg signing                    | forwarded agent socket                               | not forwarded: commits are unsigned                                                      |
+| extra dispatcher RBAC          | none                                                 | `pods` create/delete, `services` create/delete                                           |
 
 ```yaml
 spec:

@@ -61,7 +61,7 @@ function room() {
 /** Live voice with `sessions`, and a server that says what it is asked to. */
 async function talk(page: Page, sessions: Named[], devices: ((device: unknown) => void)[] = []) {
 	await page.addInitScript(room);
-	await stubDrawer(page);
+	await stubDrawer(page, { turns: 3 });
 	await page.route('**/api/v1/voice/config', (r) =>
 		r.fulfill({
 			json: {
@@ -156,10 +156,19 @@ const shot = async (page: Page, id: string) => {
 
 for (const sessions of [[WORK], [WORK, HOME, NOVA]]) {
 	test(`voice and name change from the bubble while talking, ${sessions.length} in the call`, async ({ page }) => {
+		test.setTimeout(60_000);
 		const s = await talk(page, sessions);
 		const several = sessions.length > 1;
-		await bubble(page, WORK).getByRole('button').click();
 		const name = speech(page).getByRole('textbox', { name: 'What you call it' });
+		await bubble(page, WORK).getByRole('button').click();
+		if (several)
+			await test.step('a name typed and left by Escape is not kept', async () => {
+				await name.fill('Garden');
+				await page.keyboard.press('Escape');
+				await expect(speech(page)).toHaveCount(0);
+				await expect(bubble(page, WORK).getByRole('button')).toHaveAccessibleName(/^Work: /);
+				await bubble(page, WORK).getByRole('button').click();
+			});
 		await expect(name).toHaveValue('Work');
 		await shot(page, `edit-${sessions.length}`);
 		if (several) {
@@ -189,26 +198,19 @@ for (const sessions of [[WORK], [WORK, HOME, NOVA]]) {
 		await page.keyboard.press('Escape');
 		await expect(speech(page)).toHaveCount(0);
 		await expect(bubble(page, WORK).getByRole('button')).toHaveAccessibleName(/^Office: .*Listening/);
+		if (several)
+			await test.step('left by a tap beside the menu it is kept', async () => {
+				await bubble(page, WORK).getByRole('button').click();
+				await name.fill('Garden');
+				await page.mouse.click(8, 120);
+				await expect(speech(page)).toHaveCount(0);
+				await expect.poll(() => s.saved()[0].name).toBe('Garden');
+			});
 		s.line(WORK.id, 'Now in the other voice.');
 		await expect(bubble(page, WORK)).toHaveClass(/speaking/);
 		expect([s.sockets(), await s.mics()]).toEqual([1, 1]);
 	});
 }
-
-test('a name typed and left by a tap beside the menu is kept, by Escape it is not', async ({ page }) => {
-	const s = await talk(page, [WORK, HOME]);
-	const name = speech(page).getByRole('textbox', { name: 'What you call it' });
-	await bubble(page, WORK).getByRole('button').click();
-	await name.fill('Garden');
-	await page.keyboard.press('Escape');
-	await expect(speech(page)).toHaveCount(0);
-	await expect(bubble(page, WORK).getByRole('button')).toHaveAccessibleName(/^Work: /);
-	await bubble(page, WORK).getByRole('button').click();
-	await name.fill('Garden');
-	await page.mouse.click(8, 120);
-	await expect(speech(page)).toHaveCount(0);
-	await expect.poll(() => s.saved()[0].name).toBe('Garden');
-});
 
 test('another session speaks up in a silence, stops for the user and goes on later', async ({ page }) => {
 	test.setTimeout(90_000);

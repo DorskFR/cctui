@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { session, stubApi } from './tiles.fixture';
+import { resize, session, stubApi } from './tiles.fixture';
 
 const SHOTS = process.env.LEDGER_SHOTS_DIR;
 const HOUR = 3600_000;
@@ -39,35 +39,45 @@ const LEDGER = {
 	totals: [total('personal', 'session', 40, 3, 0), total('personal', 'weekly_all', 6, 1, 0), total('work', 'session', null, 1, 1)]
 };
 
-async function open(page: Page, path: string, settings = {}) {
+async function stub(page: Page, settings = {}) {
 	await stubApi(page, [session(0)], { settings });
 	await page.route('**/api/v1/accounts/usage/ledger*', (route) => route.fulfill({ json: LEDGER }));
-	await page.goto(path);
 }
 
-for (const [width, scheme] of [[1440, 'dark'], [390, 'light']] as const) {
-	test(`the overview lists every reset per account at ${width} px`, async ({ page }) => {
-		await page.emulateMedia({ colorScheme: scheme });
-		await page.setViewportSize({ width, height: 900 });
-		await open(page, '/');
-		const card = page.locator('[data-journey="quota-ledger"]');
-		await expect(card.locator('tbody tr')).toHaveCount(5);
-		await expect(card).toContainText('5h: 40% unused, 3 of 3 windows used');
-		await expect(card).toContainText('5h: not used');
-		await card.scrollIntoViewIfNeeded();
-		if (SHOTS) await card.screenshot({ path: `${SHOTS}/ledger-${width}.png` });
+test('the overview lists every reset per account, wide and dark, narrow and light', async ({ page }) => {
+	await page.emulateMedia({ colorScheme: 'dark' });
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await stub(page);
+	await page.goto('/');
+	const card = page.locator('[data-journey="quota-ledger"]');
+	const account = card.getByRole('combobox', { name: 'Account' });
+	const windows = card.getByRole('combobox', { name: 'Window' });
+	await expect(card.locator('tbody tr')).toHaveCount(5);
+	const all = [await account.inputValue(), await windows.inputValue()];
+	for (const [width, colorScheme] of [[1440, 'dark'], [390, 'light']] as const)
+		await test.step(`${width} px`, async () => {
+			await page.emulateMedia({ colorScheme });
+			await resize(page, { width, height: 900 });
+			await account.selectOption(all[0]);
+			await windows.selectOption(all[1]);
+			await expect(card.locator('tbody tr')).toHaveCount(5);
+			await expect(card).toContainText('5h: 40% unused, 3 of 3 windows used');
+			await expect(card).toContainText('5h: not used');
+			await card.scrollIntoViewIfNeeded();
+			if (SHOTS) await card.screenshot({ path: `${SHOTS}/ledger-${width}.png` });
 
-		await card.getByRole('combobox', { name: 'Account' }).selectOption('personal');
-		await card.getByRole('combobox', { name: 'Window' }).selectOption('weekly_all');
-		await expect(card.locator('tbody tr')).toHaveCount(1);
-		await expect(card.locator('tbody tr')).toContainText('6%');
-		expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
-	});
-}
+			await account.selectOption('personal');
+			await windows.selectOption('weekly_all');
+			await expect(card.locator('tbody tr')).toHaveCount(1);
+			await expect(card.locator('tbody tr')).toContainText('6%');
+			expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
+		});
+});
 
 test('the stats panel names what each account lost last, no average across them', async ({ page }) => {
 	await page.setViewportSize({ width: 1440, height: 900 });
-	await open(page, '/sessions', { statsDock: { enabled: true, side: 'left', width: 360 } });
+	await stub(page, { statsDock: { enabled: true, side: 'left', width: 360 } });
+	await page.goto('/sessions');
 	const list = page.locator('[data-journey="quota-losses"]');
 	await expect(list.locator('li')).toHaveCount(1);
 	await expect(list).toContainText('personal');
@@ -81,18 +91,18 @@ test('the overview and the panel show the same figures', async ({ page }) => {
 	const at = { input: 1200, output: 340, cache_read: 56_000 };
 	const settings = { statsDock: { enabled: true, side: 'left', width: 360 } };
 	const stats = { total: 40, live: 2, needs_input: 1, archived: 30, today: 3, yesterday: 4, week: 12, month: 30 };
-	const setup = async (path: string) => {
-		await open(page, path, settings);
-		await page.route(/sessions\/stats\/tokens/, (r) => r.fulfill({ json: { hour: at, today: at, day: at, week: at, month: at } }));
-		await page.route(/sessions\/stats(\?|$)/, (r) => r.fulfill({ json: stats }));
-		await page.reload();
+	await stub(page, settings);
+	await page.route(/sessions\/stats\/tokens/, (r) => r.fulfill({ json: { hour: at, today: at, day: at, week: at, month: at } }));
+	await page.route(/sessions\/stats(\?|$)/, (r) => r.fulfill({ json: stats }));
+	const load = async (path: string) => {
+		await page.goto(path);
 		await expect(page.locator('[data-journey="tiles"]')).toContainText('40');
 	};
 	const tiles = () => page.locator('[data-journey="tile"]').allInnerTexts();
-	await setup('/');
+	await load('/');
 	const overview = await tiles();
 	if (SHOTS) await page.screenshot({ path: `${SHOTS}/overview.png` });
-	await setup('/sessions');
+	await load('/sessions');
 	expect(await tiles()).toEqual(overview);
 	await expect(page.locator('aside.dock').first()).toContainText('56k');
 	if (SHOTS) await page.locator('aside.dock').first().screenshot({ path: `${SHOTS}/panel.png` });

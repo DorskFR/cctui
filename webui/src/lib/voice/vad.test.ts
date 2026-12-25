@@ -1,3 +1,4 @@
+import type { RealTimeVADOptions } from '@ricky0123/vad-web';
 import {
 	defaultFrameProcessorOptions,
 	FrameProcessor
@@ -97,21 +98,81 @@ describe('end of turn', () => {
 	});
 });
 
-const { mics } = vi.hoisted(() => ({ mics: { live: 0 } }));
+/** Scores a frame as Silero does, beside the loudest it remembers. */
+const { mics, detector } = vi.hoisted(() => {
+	let loudest = 0;
+	return {
+		mics: { live: 0 },
+		detector: {
+			hear: async (_: Float32Array): Promise<void> => {},
+			process: async (frame: Float32Array) => {
+				loudest = Math.max(loudest, frame[0]);
+				const isSpeech = frame[0] > 0.001 && frame[0] >= loudest * 0.2 ? 0.9 : 0.02;
+				return { isSpeech, notSpeech: 1 - isSpeech };
+			},
+			reset_state: () => {
+				loudest = 0;
+			}
+		}
+	};
+});
 vi.mock('@ricky0123/vad-web', () => ({
 	MicVAD: {
 		/** Like the library's, it opens the microphone when made unless told not to. */
-		new: async (opts: { startOnLoad?: boolean }) => {
+		new: async (opts: Partial<RealTimeVADOptions>) => {
+			const frames = new FrameProcessor(
+				detector.process,
+				detector.reset_state,
+				{ ...defaultFrameProcessorOptions, ...opts },
+				32
+			);
+			frames.resume();
+			detector.hear = (frame) =>
+				frames.process(frame, (e) => {
+					if (e.msg === Message.SpeechEnd) void opts.onSpeechEnd?.(e.audio);
+					if (e.msg === Message.VADMisfire) void opts.onVADMisfire?.();
+				});
 			let on = false;
 			const set = async (to: boolean) => {
 				if (on !== to) mics.live += to ? 1 : -1;
 				on = to;
 			};
 			if (opts.startOnLoad !== false) await set(true);
-			return { start: () => set(true), pause: () => set(false), destroy: () => set(false) };
+			return {
+				model: detector,
+				start: () => set(true),
+				pause: () => set(false),
+				destroy: () => set(false)
+			};
 		}
 	}
 }));
+
+describe('a soft answer after something loud', () => {
+	it.each([
+		['a sentence', 1000, ['end', 'end']],
+		['a noise too short to be one', 200, ['misfire', 'end']]
+	])('is heard after %s', async (_, loudMs, heard) => {
+		detector.reset_state();
+		const got: string[] = [];
+		const cb = {
+			onSpeechStart() {},
+			onSpeechEnd: () => got.push('end'),
+			onMisfire: () => got.push('misfire'),
+			onFrame() {}
+		};
+		await createVad(cb, { endOfTurnMs: 1500 });
+		for (const [level, ms] of [
+			[0.1, loudMs],
+			[0, 2000],
+			[0.01, 700],
+			[0, 2000]
+		]) {
+			for (let i = 0; i < ms / 32; i++) await detector.hear(new Float32Array(512).fill(level));
+		}
+		expect(got).toEqual(heard);
+	});
+});
 
 describe('opening and closing the microphone', () => {
 	it('stays closed until asked, so voice that starts muted never opens it', async () => {

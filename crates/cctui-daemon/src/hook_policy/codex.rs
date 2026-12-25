@@ -14,7 +14,9 @@
 
 pub mod interactive;
 
-use cctui_proto::hook_policy::{HookEvent, HookPolicy, HookRule, ToolClass};
+use cctui_proto::hook_policy::{
+    HookEvent, HookPolicy, HookRule, NO_DIRECT_HARNESS_COMMAND, ToolClass,
+};
 use serde_json::{Value, json};
 
 use super::shim::Tools;
@@ -70,21 +72,27 @@ pub const fn matcher(tool: ToolClass) -> &'static str {
     }
 }
 
-const fn shim_tools(tool: ToolClass) -> Option<Tools> {
-    match tool {
+/// Which calls the shim hands to a rule. A rule on the shell or on subagents
+/// needs it too: Codex runs the call when a hook answers `ask`. The two shell
+/// guards of cctui never do.
+fn shim_tools(rule: &HookRule) -> Option<Tools> {
+    match rule.tool {
+        _ if !rule.event.takes_tool() => None,
         ToolClass::FileEdit => Some(Tools::Edit),
         ToolClass::FileWrite => Some(Tools::Write),
         ToolClass::Any => Some(Tools::Any),
-        ToolClass::Shell | ToolClass::Subagent => None,
+        ToolClass::Shell | ToolClass::Subagent => (rule.event == HookEvent::PreToolUse
+            && ![NO_DIRECT_HARNESS_COMMAND, NO_INTERACTIVE_SHELL_COMMAND]
+                .contains(&rule.command.as_str()))
+        .then_some(Tools::Any),
     }
 }
 
 impl Codex {
-    fn command(&self, rule: &HookRule) -> String {
-        let tools = rule.event.takes_tool().then(|| shim_tools(rule.tool)).flatten();
+    fn command(&self, rule: &HookRule, tools: Option<Tools>) -> String {
         let Some(tools) = tools else { return rule.command.clone() };
         self.exe.as_deref().map_or_else(
-            || "echo 'cctui: apply_patch hook shim unavailable' >&2; exit 2".to_owned(),
+            || "echo 'cctui: hook shim unavailable' >&2; exit 2".to_owned(),
             |exe| {
                 format!(
                     "{} hook-shim apply-patch --tools {} --run {}",
@@ -112,16 +120,18 @@ impl HookPolicySink for Codex {
         if policy.rules.is_empty() {
             return Ok(());
         }
-        let policy = super::materialize(&with_interactive_refusal(policy), self.exe.as_deref());
+        let asked = with_interactive_refusal(policy);
+        let policy = super::materialize(&asked, self.exe.as_deref());
         let config = object(config);
         let hooks = object(config.entry("hooks").or_insert_with(|| json!({})));
-        for rule in &policy.rules {
+        for (asked, rule) in asked.rules.iter().zip(&policy.rules) {
+            let command = self.command(rule, shim_tools(asked));
             let groups = hooks.entry(event_key(rule.event)).or_insert_with(|| json!([]));
             if !groups.is_array() {
                 *groups = json!([]);
             }
             if let Some(groups) = groups.as_array_mut() {
-                groups.push(group(rule, &self.command(rule), matcher(rule.tool)));
+                groups.push(group(rule, &command, matcher(rule.tool)));
             }
         }
         if let Some(features) = config.get_mut("features").and_then(Value::as_object_mut) {

@@ -4,7 +4,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { useQueryClient } from '@tanstack/svelte-query';
-	import { EmptyState } from '@dorsk/tsumikit';
+	import { EmptyState, Spinner } from '@dorsk/tsumikit';
 	import SpawnModal from '#lib/components/organisms/SpawnModal.svelte';
 	import { supportsAttachments } from '#lib/attachments.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
@@ -56,8 +56,8 @@
 	const takesFiles = (s: SessionListItem) => hasFeature('uploads') && supportsAttachments(s.adapter_id);
 	const takes = (s: SessionListItem) => !stashed?.files.length || takesFiles(s);
 
-	const drop = () => {
-		if (share.stash) void dropStash(share.stash).catch(() => {});
+	const drop = async () => {
+		if (share.stash) await dropStash(share.stash).catch(() => {});
 	};
 	const leave = (to: string) => void goto(to, { replaceState: true });
 
@@ -73,7 +73,8 @@
 			step = 'choosing';
 			return;
 		}
-		drop();
+		// Leaving can load the page anew, which would end the deletion.
+		await drop();
 		leave(`/sessions/${encodeURIComponent(session.id)}`);
 	}
 
@@ -108,18 +109,28 @@
 		onpick={(s) => void give(s)}
 		onnew={() => (step = 'new')}
 	/>
+{:else if step === 'giving'}
+	<div class="giving"><Spinner label={m.share_giving()} /></div>
 {:else if stashed && step === 'new'}
 	<SpawnModal
 		prefill={prompt ? { prompt } : null}
 		files={stashed.files}
-		onclose={() => {
-			drop();
+		onclose={async () => {
+			await drop();
 			leave('/sessions');
 		}}
-		onspawned={(id) => {
-			drop();
+		onspawned={async (id) => {
+			await drop();
 			void qc.invalidateQueries({ queryKey: qk.sessionsAll });
 			leave(id ? `/sessions/${encodeURIComponent(id)}` : '/sessions');
 		}}
 	/>
 {/if}
+
+<style>
+	.giving {
+		display: grid;
+		place-items: center;
+		padding: var(--sp-10);
+	}
+</style>

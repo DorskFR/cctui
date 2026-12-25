@@ -147,7 +147,12 @@ fn answer_repeat(
     use crate::replyledger::Repeat;
     tracing::info!(%adapter_id, %command_id, ?repeat, "reply was here before; not given again");
     let error = match repeat {
-        Repeat::Working => return,
+        Repeat::Working => {
+            if let Some(held) = crate::replyledger::still_held(command_id) {
+                send_answer(adapter_id, held, event_tx, frame_up_tx);
+            }
+            return;
+        }
         Repeat::Delivered => None,
         Repeat::Failed(why) => Some(why.to_owned()),
     };
@@ -162,6 +167,15 @@ fn answer_command(
     frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
 ) {
     let event = AdapterEvent::CommandResult { command_id, ok: error.is_none(), error };
+    send_answer(adapter_id, event, event_tx, frame_up_tx);
+}
+
+fn send_answer(
+    adapter_id: String,
+    event: AdapterEvent,
+    event_tx: &mpsc::Sender<(String, AdapterEvent)>,
+    frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
+) {
     if let Err(err) = event_tx.try_send((adapter_id, event)) {
         let (mpsc::error::TrySendError::Full((adapter_id, event))
         | mpsc::error::TrySendError::Closed((adapter_id, event))) = err;
@@ -3671,6 +3685,28 @@ mod tests {
             }
             assert_eq!(end, AfterAck::GaveUp);
             assert!(guard.is_tombstoned(&sender.id));
+        }
+    }
+
+    /// After a new link the server sends a waiting reply again and starts its clock anew.
+    #[tokio::test]
+    async fn a_held_reply_is_said_to_be_held_on_every_repeat() {
+        let id = uuid::Uuid::new_v4();
+        let held = AdapterEvent::ReplyHeld { local_id: "s".to_owned(), command_id: id };
+        assert_eq!(crate::replyledger::repeated(id), None);
+        let (event_tx, mut events) = tokio::sync::mpsc::channel(4);
+        let (up_tx, _up) = tokio::sync::mpsc::channel(4);
+        for known in [false, true, true] {
+            if known {
+                crate::replyledger::observe(&held);
+            }
+            let repeat = crate::replyledger::repeated(id).expect("it was here before");
+            super::answer_repeat("claude-code".to_owned(), id, repeat, &event_tx, &up_tx);
+            let said = events.try_recv().ok();
+            assert_eq!(
+                matches!(said, Some((_, AdapterEvent::ReplyHeld { command_id, .. })) if command_id == id),
+                known
+            );
         }
     }
 

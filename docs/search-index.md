@@ -1,7 +1,7 @@
 # Transcript search index
 
-Search reads `search_chunks`: the text of each stream event as the webui shows
-it (markdown markers, link URLs, code fences and ANSI removed; NFKC; smart quotes
+Search reads `search_chunks`: the text of user and assistant messages and of
+thinking as the webui shows it (markdown markers, link URLs, code fences and ANSI removed; NFKC; smart quotes
 straightened; whitespace collapsed), split into ~4 KB chunks that overlap by
 512 bytes. Base64 image/document blocks and other 200+ character base64/hex runs
 are not indexed; at most 64 KiB of text is indexed per event.
@@ -26,11 +26,11 @@ already have chunks, so rows chunked on ingest are not chunked again. It is
 idempotent and resumes where it stopped after a restart. One replica walks at a
 time (advisory lock). An event is found by search only once it has chunks.
 
-| Variable | Default | Effect |
-| --- | --- | --- |
-| `CCTUI_SEARCH_BACKFILL` | on | `0`/`false`/`off`/`no` pauses the walk; the cursor stays put |
-| `CCTUI_SEARCH_BACKFILL_BATCH` | `50` | events per batch |
-| `CCTUI_SEARCH_BACKFILL_PAUSE_MS` | `250` | sleep between full batches |
+| Variable                          | Default   | Effect                                                                                          |
+| --------------------------------- | --------- | ----------------------------------------------------------------------------------------------- |
+| `CCTUI_SEARCH_BACKFILL`           | on        | `0`/`false`/`off`/`no` pauses the walk; the cursor stays put                                    |
+| `CCTUI_SEARCH_BACKFILL_BATCH`     | `50`      | events per batch                                                                                |
+| `CCTUI_SEARCH_BACKFILL_PAUSE_MS`  | `250`     | sleep between full batches                                                                      |
 | `CCTUI_SEARCH_BACKFILL_BUDGET_MB` | unlimited | chunk body bytes this process writes before the walk stops; restart to continue from the cursor |
 
 Every 100 batches the walk logs `search backfill progress` with its cursor,

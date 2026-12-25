@@ -187,9 +187,10 @@ async function stub(page: Page) {
 
 const row = (page: Page, slug: string) => page.locator(`[data-row="${slug}"]`);
 
-test('the context page lists, filters by target, edits, restores and groups', async ({ page }) => {
+test('the context page lists, filters by target, edits, restores and groups; on a wide page the header acts on checked rows', async ({ page }) => {
+	test.setTimeout(60_000);
 	await page.setViewportSize({ width: 1600, height: 900 });
-	const { calls } = await stub(page);
+	const { calls, items } = await stub(page);
 	await page.goto('/context');
 
 	const first = row(page, 'cli-tools');
@@ -247,23 +248,10 @@ test('the context page lists, filters by target, edits, restores and groups', as
 	await expect
 		.poll(() => calls.find((c) => c.method === 'PATCH' && c.path === '/context/groups/g-3')?.body)
 		.toEqual({ name: 'Build farm', machine_ids: ['worker-2'] });
-});
 
-test('the old settings review link opens the entry on its revisions', async ({ page }) => {
-	await stub(page);
-	await page.goto('/settings/privacy?review=item-2');
-	await expect(page).toHaveURL(/\/context\?review=item-2$/);
-	const detail = page.locator('[data-detail]');
-	await expect(detail.locator('[data-detail-slug]')).toHaveText('background-first');
-	await expect(detail.locator('[data-rev="pending"]')).toContainText('awaiting approval');
-	await expect(detail.getByRole('button', { name: 'Approve' })).toBeVisible();
-});
-
-test('a wide page: target rail, header switches, and what the header does to checked rows', async ({ page }) => {
-	await page.setViewportSize({ width: 1600, height: 900 });
-	const { calls, items } = await stub(page);
-	await page.goto('/context');
-
+	await page.locator('[data-context-rail] [data-target="all"]').click();
+	await expect(page.locator('[data-band]')).toHaveCount(0);
+	calls.length = 0;
 	await test.step('it keeps the target rail and the plain header switches', async () => {
 		await expect(page.locator('[data-context-rail] [data-target="worker-1"]')).toBeVisible();
 		await expect(page.locator('[data-context-scope]')).toHaveCount(0);
@@ -307,6 +295,16 @@ test('a wide page: target rail, header switches, and what the header does to che
 		await expect(row(page, 'release-pipeline')).not.toContainText('box-a');
 		await expect(row(page, 'release-pipeline')).toContainText('My machines');
 	});
+});
+
+test('the old settings review link opens the entry on its revisions', async ({ page }) => {
+	await stub(page);
+	await page.goto('/settings/privacy?review=item-2');
+	await expect(page).toHaveURL(/\/context\?review=item-2$/);
+	const detail = page.locator('[data-detail]');
+	await expect(detail.locator('[data-detail-slug]')).toHaveText('background-first');
+	await expect(detail.locator('[data-rev="pending"]')).toContainText('awaiting approval');
+	await expect(detail.getByRole('button', { name: 'Approve' })).toBeVisible();
 });
 
 test('no text spills out of its box', async ({ page }) => {

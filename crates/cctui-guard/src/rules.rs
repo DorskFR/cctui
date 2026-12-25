@@ -125,8 +125,17 @@ pub fn split_bash_segments(cmd: &str) -> Vec<String> {
 }
 
 /// Git global options that take a separate argument.
-const GIT_ARG_FLAGS: &[&str] =
-    &["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"];
+const GIT_ARG_FLAGS: &[&str] = &[
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--config-env",
+    "--super-prefix",
+    "--attr-source",
+    "--shallow-file",
+];
 
 fn is_git(tok: &str) -> bool {
     tok.rsplit('/').next() == Some("git")
@@ -503,7 +512,14 @@ pub fn check_rules(
 
     let match_str = build_match_string(tool, tool_input);
     let token_match = !tool.starts_with("mcp__");
-    check_single(&match_str, allowed, disallowed, token_match, false)
+    let verdict = check_single(&match_str, allowed, disallowed, token_match, false);
+    if verdict.0 && tool == "Monitor" && tool_input.get("command").is_some() {
+        // It runs a shell command: a step that allows the tool still forbids
+        // the same commands as for Bash.
+        let allowed: &[String] = if allowed.is_empty() { &[] } else { &["Bash".to_string()] };
+        return check_rules("Bash", tool_input, allowed, disallowed);
+    }
+    verdict
 }
 
 #[cfg(test)]
@@ -517,6 +533,31 @@ mod tests {
         let allowed: Vec<String> = allowed.iter().map(ToString::to_string).collect();
         let disallowed: Vec<String> = disallowed.iter().map(ToString::to_string).collect();
         check_rules("Bash", &json!({ "command": cmd }), &allowed, &disallowed)
+    }
+
+    /// `Monitor` runs any shell command: what a step forbids for Bash it forbids there too.
+    #[test]
+    fn a_monitor_runs_no_forbidden_command() {
+        let words = |w: &[&str]| w.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let monitor = |input: &Value, allowed: &[&str], disallowed: &[&str]| {
+            check_rules("Monitor", input, &words(allowed), &words(disallowed)).0
+        };
+        for command in ["git push", "tail -f x | git push", "cd /r && git -C . push origin"] {
+            let call = json!({ "command": command });
+            for allowed in [&[][..], &["*"], &["Monitor"], &["Monitor", "git fetch"], &["Bash"]] {
+                assert!(!monitor(&call, allowed, &["git push"]), "{command} {allowed:?}");
+            }
+            assert!(monitor(&call, &[], &[]), "{command}");
+            assert!(monitor(&call, &["Monitor"], &["git fetch"]), "{command}");
+        }
+        let watch = json!({ "command": "tail -f x.log" });
+        for allowed in [&[][..], &["*"], &["Monitor"]] {
+            assert!(monitor(&watch, allowed, &["git push"]), "{allowed:?}");
+        }
+        assert!(monitor(&watch, &["Monitor"], &["*"]));
+        assert!(monitor(&json!({ "ws": { "url": "wss://x" } }), &[], &["git push"]));
+        assert!(!monitor(&watch, &["Bash"], &[]), "a step that names only Bash");
+        assert!(!monitor(&watch, &[], &["Monitor"]));
     }
 
     #[test]

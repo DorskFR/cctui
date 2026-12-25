@@ -1241,7 +1241,8 @@ fn init_dispatchers(config: &Config) -> Arc<dispatchers::Registry> {
 }
 
 /// Auto-archive sessions silent past the TTL so the default list stays
-/// self-cleaning, asking the daemon to remove each underlying job. `0` disables.
+/// self-cleaning, asking the daemon to remove each underlying job. One with a
+/// message or a wake still to come is spared. `0` disables.
 async fn auto_archive_stale(state: &AppState) -> usize {
     if state.config.archive_after_secs == 0 {
         return 0;
@@ -1250,24 +1251,23 @@ async fn auto_archive_stale(state: &AppState) -> usize {
         - chrono::Duration::seconds(
             i64::try_from(state.config.archive_after_secs).unwrap_or(i64::MAX),
         );
-    match sqlx::query_scalar::<_, String>(
-        // Drafts are staged-not-running — never auto-archive them.
-        concat!(
-            "UPDATE sessions SET status = 'archived', archived_by = 'automatic', \
-                 tempo = NULL, agent_state = NULL, activity = NULL, soft_limit_reason = NULL, \
-                 ended_at = COALESCE(ended_at, now()), \
-                 end_reason = COALESCE(end_reason, 'reaped_inactive') \
-             WHERE ",
-            live_sessions_predicate!(),
-            " AND status <> ALL($2) \
-               AND pinned = false AND last_heartbeat < $1 \
-             RETURNING id"
-        ),
-    )
-    .bind(cutoff)
-    .bind(SessionRowStatus::names(SessionRowStatus::NOT_ARCHIVABLE))
-    .fetch_all(&state.pool)
-    .await
+    // Drafts are staged-not-running — never auto-archive them.
+    let sql = format!(
+        "UPDATE sessions SET status = 'archived', archived_by = 'automatic', \
+             tempo = NULL, agent_state = NULL, activity = NULL, soft_limit_reason = NULL, \
+             ended_at = COALESCE(ended_at, now()), \
+             end_reason = COALESCE(end_reason, 'reaped_inactive') \
+         WHERE {} AND status <> ALL($2) \
+           AND pinned = false AND last_heartbeat < $1 AND NOT {} \
+         RETURNING id",
+        live_sessions_predicate!(),
+        auto_archive::STILL_TO_COME_SQL,
+    );
+    match sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+        .bind(cutoff)
+        .bind(SessionRowStatus::names(SessionRowStatus::NOT_ARCHIVABLE))
+        .fetch_all(&state.pool)
+        .await
     {
         Ok(ids) if !ids.is_empty() => {
             tracing::info!(count = ids.len(), "auto-archived stale sessions");
@@ -1350,10 +1350,10 @@ fn spawn_reaper_sweeps(state: &AppState) {
     spawn_sweep(state, "usage_history", |state| async move { usage_history::sweep(&state) });
     if Task::FollowUp.enabled(features) {
         spawn_sweep(state, "followup", |state| async move { followup::sweep(&state).await });
-        spawn_sweep(state, "voice_handovers", |state| async move {
-            voice_context::sweep(&state).await;
-        });
     }
+    spawn_sweep(state, "voice_handovers", |state| async move {
+        voice_context::sweep(&state).await;
+    });
     spawn_sweep(state, "preset_runs_backfill", |state| async move {
         cctui_server_sessions::preset_runs::backfill(&state.pool).await;
     });

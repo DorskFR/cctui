@@ -17,7 +17,7 @@ impl ClaudeCode {
 #[must_use]
 pub const fn matcher(tool: ToolClass) -> &'static str {
     match tool {
-        ToolClass::Shell => "Bash",
+        ToolClass::Shell => "Bash|Monitor",
         ToolClass::FileEdit => "Edit|MultiEdit|NotebookEdit",
         ToolClass::FileWrite => "Write",
         ToolClass::Subagent => "Task|Agent",

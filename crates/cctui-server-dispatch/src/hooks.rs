@@ -7,7 +7,7 @@ use cctui_proto::api::account_pools::AccountPool;
 use cctui_proto::api::account_redirects::AccountRedirect;
 use cctui_proto::hook_policy::{HookPolicy, HookRule, SessionHookPolicy};
 use cctui_server_kernel::accounts_types::{
-    Account, Bound, Family, MintSessionEnvError, PolicyError, ProviderRow, ResolveError,
+    Account, AccountRef, Bound, Family, MintSessionEnvError, PolicyError, ProviderRow, ResolveError,
 };
 use cctui_server_kernel::bus::BusError;
 use uuid::Uuid;
@@ -31,14 +31,14 @@ pub trait DispatchAccountResolution: Sync {
         family: Family,
         model: Option<&str>,
         pool_name: &str,
-    ) -> impl Future<Output = Result<(String, Uuid), ResolveError>> + Send;
+    ) -> impl Future<Output = Result<(AccountRef, Uuid), ResolveError>> + Send;
     fn resolve_pool_by_id(
         &self,
         user_id: Uuid,
         family: Family,
         model: Option<&str>,
         pool_id: Uuid,
-    ) -> impl Future<Output = Result<(String, Uuid), ResolveError>> + Send;
+    ) -> impl Future<Output = Result<(AccountRef, Uuid), ResolveError>> + Send;
     fn stamp_pool(&self, session_id: &str, pool_id: Uuid) -> impl Future<Output = ()> + Send;
 }
 
@@ -109,7 +109,7 @@ pub trait DispatchAccountStore: Sync {
     fn account_rules(
         &self,
         session_id: &str,
-    ) -> impl Future<Output = Result<Vec<HookRule>, sqlx::Error>> + Send;
+    ) -> impl Future<Output = Result<Vec<HookRule>, PolicyError>> + Send;
     fn for_child(
         &self,
         parent_session_id: &str,

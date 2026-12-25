@@ -198,7 +198,8 @@ pub struct AcpSession {
     turn: Option<Turn>,
     turn_task: Option<tokio::task::JoinHandle<anyhow::Result<Value>>>,
     turns: u64,
-    queued: VecDeque<(String, Option<Uuid>, Option<Uuid>)>,
+    /// Prompts for the next turns, already answered.
+    queued: VecDeque<(String, Option<Uuid>)>,
     pending: HashMap<String, Pending>,
     form: Option<PendingForm>,
     current_mode: Option<String>,
@@ -678,20 +679,26 @@ impl AcpSession {
         self.local_id.clone().unwrap_or_default()
     }
 
+    /// Answered at once: the turn at work may take longer than a sender waits.
+    async fn queue(&mut self, text: String, command_id: Option<Uuid>, turn_id: Option<Uuid>) {
+        self.queued.push_back((text, turn_id));
+        command_result(&self.events, command_id, None).await;
+    }
+
     /// `false` when the session ended.
     async fn on_command(&mut self, cmd: SessionCommand) -> bool {
         let local_id = self.local_id();
         match cmd {
             SessionCommand::Prompt { text, ask_picks, command_id, turn_id } => {
                 if holds_for_form(self.form.is_some(), &text) {
-                    self.queued.push_back((text, command_id, turn_id));
+                    self.queue(text, command_id, turn_id).await;
                     return true;
                 }
                 if self.answer_form(&text, ask_picks.as_deref(), command_id).await {
                     return true;
                 }
                 if self.turn.is_some() {
-                    self.queued.push_back((text, command_id, turn_id));
+                    self.queue(text, command_id, turn_id).await;
                 } else {
                     self.begin_turn(&local_id, &text, command_id, turn_id).await;
                 }
@@ -765,6 +772,10 @@ impl AcpSession {
         if self.params.row.id == super::rows::ANTIGRAVITY.id
             && update["sessionUpdate"] == "user_message_chunk"
         {
+            return;
+        }
+        // An agent can still be replaying after it answered `session/load`.
+        if self.turns == 0 && self.params.resume.is_some() && is_transcript(update) {
             return;
         }
         for out in self.coalescer.update(update) {
@@ -1034,8 +1045,8 @@ impl AcpSession {
             self.kill(reason).await;
             return false;
         }
-        if let Some((text, command_id, turn_id)) = self.queued.pop_front() {
-            self.begin_turn(&local_id, &text, command_id, turn_id).await;
+        if let Some((text, turn_id)) = self.queued.pop_front() {
+            self.begin_turn(&local_id, &text, None, turn_id).await;
         }
         true
     }
@@ -1246,6 +1257,20 @@ async fn turn_done(
     }
 }
 
+fn is_transcript(update: &Value) -> bool {
+    matches!(
+        update.get("sessionUpdate").and_then(Value::as_str),
+        Some(
+            "user_message_chunk"
+                | "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call"
+                | "tool_call_update"
+                | "plan"
+        )
+    )
+}
+
 fn machine_name() -> Option<String> {
     std::env::var("HOSTNAME").ok().filter(|h| !h.is_empty()).or_else(|| {
         std::fs::read_to_string("/etc/hostname")
@@ -1408,6 +1433,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_replay_that_goes_on_after_the_load_answer_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, mut rx) = test_session(dir.path(), false);
+        session.params.resume = Some(Resume { session_id: "acp-1".to_owned(), started_at_ms: 1 });
+        let said = |kind: &str| {
+            serde_json::json!({ "update": {
+                "sessionUpdate": kind, "content": { "type": "text", "text": "Done." },
+            } })
+        };
+        for kind in ["user_message_chunk", "agent_thought_chunk", "agent_message_chunk"] {
+            session.on_update("acp-1", &said(kind)).await;
+        }
+        session.flush_streamed("acp-1").await;
+        assert!(drain(&mut rx).is_empty());
+
+        session.turns = 1;
+        session.on_update("acp-1", &said("agent_message_chunk")).await;
+        session.flush_streamed("acp-1").await;
+        assert_eq!(drain(&mut rx).len(), 1, "the first turn after it is told");
+    }
+
+    #[tokio::test]
     async fn a_oneshot_turn_with_runaway_output_ends_degraded_not_completed() {
         let dir = tempfile::tempdir().unwrap();
         let (mut session, mut rx) = test_session(dir.path(), true);
@@ -1418,6 +1465,25 @@ mod tests {
             _ => None,
         });
         assert_eq!(ended, Some(EndReason::Other { detail: DEGRADED_DETAIL.to_owned() }));
+    }
+
+    #[tokio::test]
+    async fn a_prompt_queued_behind_a_turn_is_answered_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, mut rx) = test_session(dir.path(), false);
+        let id = Uuid::new_v4();
+        let prompt = SessionCommand::Prompt {
+            text: "and the tests?".to_owned(),
+            ask_picks: None,
+            command_id: Some(id),
+            turn_id: None,
+        };
+        assert!(session.on_command(prompt).await);
+        assert_eq!(session.queued.len(), 1);
+        assert!(drain(&mut rx).iter().any(|event| matches!(
+            event,
+            AdapterEvent::CommandResult { command_id, ok: true, .. } if *command_id == id
+        )));
     }
 
     #[test]

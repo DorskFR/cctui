@@ -40,5 +40,28 @@ unset CODEX_PACKAGE_DIR
 CODEX_HOME="$tmp/home4" phase_codex_package
 check "unset dir is a no-op" "no" "$([ -e "$tmp/home4" ] && echo yes || echo no)"
 
+echo "== 4. config.toml and AGENTS.md replace a link and keep the user's own keys =="
+for fn in pack_put phase_codex_config phase_codex_pack; do
+    eval "$(awk "/^$fn\\(\\)/,/^}/" "$ENTRY")"
+done
+is_root() { return 1; }
+as_worker() { "$@"; }
+adapter_is_codex() { return 0; }
+CODEX_MARKER_BEGIN='# begin'; CODEX_MARKER_END='# end'; WORKER_USER=worker
+CONTEXT_DIR="$tmp/ctx"; mkdir -p "$CONTEXT_DIR/prompts" "$tmp/home5"
+printf 'PACK\n' > "$CONTEXT_DIR/AGENTS.md"; printf 'PROMPT\n' > "$CONTEXT_DIR/prompts/go.md"
+printf 'own = 1\nmodel = "old"\n' > "$tmp/target"
+ln -s "$tmp/target" "$tmp/home5/config.toml"; ln -s "$tmp/target" "$tmp/home5/AGENTS.md"
+export CODEX_HOME="$tmp/home5" OPENAI_API_KEY=k OPENAI_BASE_URL=https://example.invalid
+for _ in 1 2; do phase_codex_config; phase_codex_pack; done
+check "the target is untouched" 'own = 1
+model = "old"' "$(cat "$tmp/target")"
+check "own key kept once" 1 "$(grep -c '^own = 1$' "$tmp/home5/config.toml")"
+check "one model" 'model = "gpt-5.6-sol"' "$(grep '^model = ' "$tmp/home5/config.toml")"
+check "one managed block" 1 "$(grep -c '^# begin$' "$tmp/home5/config.toml")"
+check "closed to others" 600 "$(stat -c %a "$tmp/home5/config.toml")"
+check "AGENTS.md" PACK "$(cat "$tmp/home5/AGENTS.md")"
+check "prompts" PROMPT "$(cat "$tmp/home5/prompts/go.md")"
+
 [ "$fail" -eq 0 ] || exit 1
 echo "all codex-package cases passed"

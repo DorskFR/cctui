@@ -33,6 +33,18 @@ for (const { name, use } of [
 
 			await nav(page).locator('[data-journey-key="sessions"]').click();
 			await expect.poll(() => lit(page)).toBe(false);
+			if (name === 'desktop')
+				await test.step('the keyboard reaches it', async () => {
+					await page.getByRole('button', { name: 'Account menu' }).focus();
+					await page.keyboard.press('Enter');
+					const item = page.getByRole('menuitem', { name: 'Settings' });
+					await expect(item).toBeVisible();
+					await page.keyboard.press('ArrowDown');
+					for (let i = 0; i < 6 && !(await item.evaluate((el) => el === document.activeElement)); i++)
+						await page.keyboard.press('ArrowDown');
+					await page.keyboard.press('Enter');
+					await expect(page).toHaveURL(/\/settings\//);
+				});
 			expect(errors).toEqual([]);
 		});
 
@@ -55,17 +67,3 @@ for (const { name, use } of [
 		});
 	});
 }
-
-test('the keyboard reaches it', async ({ page }) => {
-	await stubApi(page, [session(0)]);
-	await page.goto('/sessions');
-	await page.getByRole('button', { name: 'Account menu' }).focus();
-	await page.keyboard.press('Enter');
-	const item = page.getByRole('menuitem', { name: 'Settings' });
-	await expect(item).toBeVisible();
-	await page.keyboard.press('ArrowDown');
-	for (let i = 0; i < 6 && !(await item.evaluate((el) => el === document.activeElement)); i++)
-		await page.keyboard.press('ArrowDown');
-	await page.keyboard.press('Enter');
-	await expect(page).toHaveURL(/\/settings\//);
-});

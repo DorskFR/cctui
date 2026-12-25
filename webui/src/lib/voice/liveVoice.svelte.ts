@@ -185,6 +185,8 @@ export interface LiveVoiceDeps {
 	left?: (device: string | null) => void;
 	/** Voice is over, and its last words did not reach the session. */
 	notSent?: () => void;
+	/** A message that had left did not reach the session. */
+	undelivered?: (sessionId: string, text: string) => void;
 	/** The call ended before these sessions could say what they had to. */
 	unheard?: (sessions: string[]) => void;
 	/** The files of this `attach` went with a message. */
@@ -734,6 +736,9 @@ export class LiveVoice {
 						counted = msg.utterances;
 						this.dealtWith(msg);
 						if (!msg.sent) this.deps.notSent?.();
+						break;
+					case 'undelivered':
+						this.returned(msg);
 						break;
 					case 'error':
 						failed = true;
@@ -1500,6 +1505,9 @@ export class LiveVoice {
 				this.dealtWith(msg);
 				this.deps.talk?.({ type: 'settled' });
 				break;
+			case 'undelivered':
+				this.returned(msg);
+				break;
 			case 'hold':
 				this.deps.talk?.({ type: 'hold', session: msg.session_id, text: msg.text, ms: msg.ms });
 				break;
@@ -1572,6 +1580,13 @@ export class LiveVoice {
 		if (!sent) this.unsent();
 		else if (!quiet) this.tell('sent');
 		this.toldUnsent = false;
+	}
+
+	private returned({ session_id, text }: { session_id: string; text: string }) {
+		this.toldUnsent = false;
+		this.unsent();
+		this.endAwait();
+		this.deps.undelivered?.(session_id, text);
 	}
 
 	private unsent() {

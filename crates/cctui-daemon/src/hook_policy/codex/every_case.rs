@@ -15,16 +15,17 @@ const UNRESOLVED: &str =
     "echo 'cctui: the cctui-daemon binary is unresolved, this hook blocks' >&2; exit 2";
 const UNRESOLVED_STOP: &str =
     "echo 'cctui: the cctui-daemon binary is unresolved, this hook did not run' >&2; exit 1";
-const NO_SHIM: &str = "echo 'cctui: apply_patch hook shim unavailable' >&2; exit 2";
+const NO_SHIM: &str = "echo 'cctui: hook shim unavailable' >&2; exit 2";
 
 /// Every tool on every event, a guard of the user's and one of the daemon's own. On a tool event a
-/// file rule, and one for any tool, runs through the shim; without the daemon it blocks.
+/// file rule, and one for any tool, runs through the shim; without the daemon it blocks. Before a
+/// call the rules on shells and subagents do so too, or Codex would take their `ask` for a yes.
 fn rules() -> Vec<Case> {
     let tools = [
-        (ToolClass::Shell, "Bash", None),
+        (ToolClass::Shell, "Bash", Some("any")),
         (ToolClass::FileEdit, "apply_patch", Some("edit")),
         (ToolClass::FileWrite, "apply_patch", Some("write")),
-        (ToolClass::Subagent, "spawn_agent", None),
+        (ToolClass::Subagent, "spawn_agent", Some("any")),
         (ToolClass::Any, "*", Some("any")),
     ];
     let events = [
@@ -37,6 +38,7 @@ fn rules() -> Vec<Case> {
     let mut out = Vec::new();
     for (event, of_a_tool) in events {
         for (tool, matcher, shim) in tools {
+            let after = matches!(tool, ToolClass::Shell | ToolClass::Subagent);
             for own in [false, true] {
                 let command = if own { "cctui-daemon x || exit 2" } else { "guard 'x'" };
                 let (plain, quoted) = if own {
@@ -46,13 +48,15 @@ fn rules() -> Vec<Case> {
                     (command.to_owned(), r"'guard '\''x'\'''".to_owned())
                 };
                 let blocked = if event == HookEvent::Stop { UNRESOLVED_STOP } else { UNRESOLVED };
-                let (with, without) = shim.filter(|_| of_a_tool).map_or_else(
-                    || (plain.clone(), if own { blocked.to_owned() } else { plain.clone() }),
-                    |tools| {
-                        let shim = format!("{QUOTED} hook-shim apply-patch --tools {tools}");
-                        (format!("{shim} --run {quoted}"), NO_SHIM.to_owned())
-                    },
-                );
+                let (with, without) = shim
+                    .filter(|_| of_a_tool && (event == HookEvent::PreToolUse || !after))
+                    .map_or_else(
+                        || (plain.clone(), if own { blocked.to_owned() } else { plain.clone() }),
+                        |tools| {
+                            let shim = format!("{QUOTED} hook-shim apply-patch --tools {tools}");
+                            (format!("{shim} --run {quoted}"), NO_SHIM.to_owned())
+                        },
+                    );
                 let timeout_secs = own.then_some(7);
                 out.push(Case {
                     rule: HookRule { event, tool, command: command.to_owned(), timeout_secs },
