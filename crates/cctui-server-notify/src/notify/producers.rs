@@ -66,7 +66,21 @@ pub async fn user_action_added(
     routing: Routing,
     added: &AddedAction<'_>,
 ) -> sqlx::Result<Option<NotificationRecord>> {
-    let Some(user_id) = session_owner(pool, added.session_id).await? else { return Ok(None) };
+    let notice = {
+        let mut conn = pool.acquire().await?;
+        user_action_notice(&mut conn, added).await?
+    };
+    let Some(n) = notice else { return Ok(None) };
+    store::emit(pool, routing, n).await.map(Some)
+}
+
+async fn user_action_notice(
+    conn: &mut PgConnection,
+    added: &AddedAction<'_>,
+) -> sqlx::Result<Option<NewNotification>> {
+    let Some(user_id) = session_owner(&mut *conn, added.session_id).await? else {
+        return Ok(None);
+    };
     let mut n = NewNotification::new(user_id, USER_ACTION, added.title.to_owned());
     n.severity = if added.blocking { "high" } else { "info" };
     n.blocking = added.blocking;
@@ -75,9 +89,37 @@ pub async fn user_action_added(
     n.subject_id = Some(added.id.to_string());
     n.collapse_key = Some(format!("{USER_ACTION}:{}", added.id));
     n.body = added.detail.map(str::to_owned);
-    n.anchor_seq = latest_seq(pool, added.session_id).await?;
+    n.anchor_seq = latest_seq(conn, added.session_id).await?;
     n.actions = user_action_buttons();
-    store::emit(pool, routing, n).await.map(Some)
+    Ok(Some(n))
+}
+
+/// The user settles a blocking item whose notice ended before it: the agent has
+/// heard `expired` and still waits, so the answer gets a notice of its own.
+async fn answered_late(
+    conn: &mut PgConnection,
+    action_id: Uuid,
+    edge: Edge<'_>,
+) -> sqlx::Result<Option<Closed>> {
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT a.session_id, a.title, a.detail FROM session_user_actions a \
+         JOIN sessions s ON s.id = a.session_id \
+         WHERE a.id = $1 AND a.blocking AND s.status <> 'archived'",
+    )
+    .bind(action_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((session_id, title, detail)) = row else { return Ok(None) };
+    let added = AddedAction {
+        session_id: &session_id,
+        id: action_id,
+        title: &title,
+        detail: detail.as_deref(),
+        blocking: true,
+    };
+    let Some(n) = user_action_notice(&mut *conn, &added).await? else { return Ok(None) };
+    let id = store::upsert(&mut *conn, &n, true).await?.id;
+    store::close_in(conn, id, edge).await
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(action_id = %action_id))]
@@ -100,14 +142,20 @@ pub async fn user_action_ticked(
     .bind(action_id.to_string())
     .fetch_optional(&mut *conn)
     .await?;
-    let Some(id) = open else { return Ok(None) };
     let edge = match by {
         UserActionResolver::User => {
             Edge::Act { action: status.as_str(), note, channel: "web", by: None }
         }
         UserActionResolver::Agent => Edge::Resolve { reason: SUBJECT_CLOSED },
     };
-    store::close_in(conn, id, edge).await
+    let closed = match open {
+        Some(id) => store::close_in(&mut *conn, id, edge).await?,
+        None => None,
+    };
+    if closed.is_some() || by == UserActionResolver::Agent {
+        return Ok(closed);
+    }
+    answered_late(conn, action_id, edge).await
 }
 
 async fn approval(
@@ -161,8 +209,18 @@ pub async fn outcome_declared(
     if !outcome.source.is_declared() {
         return Ok(None);
     }
+    approval_over(pool, &outcome.session_id).await
+}
+
+/// Close the session's open approval: the agent went on, or the user wrote to
+/// it, which is the answer it waited for.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn approval_over(
+    pool: &PgPool,
+    session_id: &str,
+) -> sqlx::Result<Option<NotificationRecord>> {
     let mut tx = pool.begin().await?;
-    let closed = supersede_approval(&mut tx, &outcome.session_id).await?;
+    let closed = supersede_approval(&mut tx, session_id).await?;
     tx.commit().await?;
     if let Some(n) = &closed {
         super::in_app::changed(pool, n).await;

@@ -1508,7 +1508,9 @@ When a notification that holds a session's run is answered or expires (an
 `approval` notice, or a blocking user action), the decision is written to that
 session's lane as an `approval` event: `source_id` is the notification id,
 `body` is `<decision>: <note or title>` (`expired: …` when nobody answered),
-and the session gets it as its next turn, or a follow-up when it is gone.
+and the session gets it as its next turn, or a follow-up when it is gone. A
+blocking user action stays open after `expired`: when the user settles it later,
+a second event with a `notification_id` of its own carries that answer.
 The event's `payload`:
 
 ```jsonc

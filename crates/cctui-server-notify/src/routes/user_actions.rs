@@ -39,10 +39,17 @@ type Row = (
     Option<String>,
 );
 
+/// Of the resolved items, how many of the newest a list still carries.
+const RESOLVED_SHOWN: i64 = 50;
+
 /// Open items first (blocking ahead of the rest), then resolved ones oldest
 /// first, so the list a model reads back needs no re-sorting.
 const LIST_SQL: &str = "SELECT id, title, detail, kind, blocking, status, note, created_at, \
-                        resolved_at, resolved_by FROM session_user_actions WHERE session_id = $1 \
+                        resolved_at, resolved_by FROM session_user_actions \
+                        WHERE session_id = $1 AND (status = 'open' OR id IN ( \
+                          SELECT id FROM session_user_actions \
+                          WHERE session_id = $1 AND status <> 'open' \
+                          ORDER BY resolved_at DESC NULLS LAST, id LIMIT $2)) \
                         ORDER BY (status <> 'open'), (blocking AND status = 'open') DESC, \
                         created_at";
 
@@ -80,7 +87,8 @@ fn clean_optional(raw: Option<&str>) -> Option<String> {
 
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn list(pool: &sqlx::PgPool, session_id: &str) -> Result<Vec<UserAction>, AppError> {
-    let rows: Vec<Row> = sqlx::query_as(LIST_SQL).bind(session_id).fetch_all(pool).await?;
+    let rows: Vec<Row> =
+        sqlx::query_as(LIST_SQL).bind(session_id).bind(RESOLVED_SHOWN).fetch_all(pool).await?;
     Ok(rows.into_iter().map(to_action).collect())
 }
 
@@ -132,9 +140,9 @@ pub async fn add(
         result.added = Some(existing.id);
         return Ok(result);
     }
-    if result.list.items.len() >= USER_ACTION_LIMIT {
+    if result.list.items.iter().filter(|i| i.status.is_open()).count() >= USER_ACTION_LIMIT {
         result.error = Some(format!(
-            "this session already holds {USER_ACTION_LIMIT} user actions; tick or drop some before \
+            "this session already holds {USER_ACTION_LIMIT} open user actions; tick or drop some before \
              adding more"
         ));
         return Ok(result);

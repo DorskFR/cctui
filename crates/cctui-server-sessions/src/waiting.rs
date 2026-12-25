@@ -218,7 +218,8 @@ async fn orphans(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
            AND NOT EXISTS (SELECT 1 FROM notifications n \
                             WHERE n.session_id = s.id AND n.kind = 'approval' \
                               AND n.subject_id = o.id::text \
-                              AND n.state IN ('pending', 'delivered', 'read', 'acted')) \
+                              AND (n.state IN ('pending', 'delivered', 'read', 'acted') \
+                                   OR n.resolved_reason = 'superseded')) \
          ORDER BY o.created_at LIMIT {PER_KIND}"
     )))
     .bind(user)

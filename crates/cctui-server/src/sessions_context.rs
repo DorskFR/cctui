@@ -558,6 +558,11 @@ impl SessionsNotify for AppState {
             tracing::warn!(?holds, %err, "notices of held messages not closed");
         }
     }
+    async fn approval_answered(&self, session_id: &str) {
+        if let Err(err) = notify::producers::approval_over(&self.pool, session_id).await {
+            tracing::warn!(%session_id, %err, "the answered approval is still open");
+        }
+    }
     async fn session_archived(&self, session_ids: &[String]) {
         if let Err(err) = notify::store::session_archived(&self.pool, session_ids).await {
             tracing::warn!(?session_ids, %err, "archiving the sessions' notifications failed");

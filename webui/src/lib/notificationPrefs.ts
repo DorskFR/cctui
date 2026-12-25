@@ -87,7 +87,7 @@ export function clampQuietHours(v: unknown): QuietHours | null {
 
 export function clampMaxPushPerHour(v: unknown): number {
   if (typeof v !== "number" || !Number.isFinite(v)) return MAX_PUSH_PER_HOUR_DEFAULT;
-  return Math.min(MAX_PUSH_PER_HOUR_LIMIT, Math.max(0, Math.round(v)));
+  return Math.min(MAX_PUSH_PER_HOUR_LIMIT, Math.max(1, Math.round(v)));
 }
 
 export function mergeNotifications(v: unknown, displayNotifySound?: unknown): NotificationSettings {

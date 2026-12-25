@@ -327,6 +327,7 @@ async fn settling_a_question_of_an_archived_session_starts_nothing() {
                 let path = Path((s.clone(), id));
                 let _ = questions::ui_tick(State(state.clone()), path, Json(tick)).await.unwrap();
             }
+            assert_eq!(clear(true).await, (1, 0), "the late answer to c has a notice of its own");
         }
     }
 }
@@ -657,6 +658,53 @@ async fn a_prompt_is_answered_from_its_notice() {
     assert!(held(&state, &s).await.is_empty());
     assert_eq!(notice(&pool, &s).await.1, "resolved", "the push is taken back");
     assert_eq!(press(&state, ctx(me), id, "allow").await, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn clear_all_leaves_the_notice_of_an_open_prompt_and_its_push() {
+    use cctui_server_notify::routes::notifications::DismissQuery;
+    let Some(pool) = test_pool("clear_all_leaves_an_open_prompt").await else { return };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let clear = async |confirm| {
+        let query = axum::extract::Query(DismissQuery { confirm });
+        let Json(out) = notifications::clear_all(State(state.clone()), Extension(ctx(me)), query)
+            .await
+            .unwrap();
+        (out.cleared, out.kept)
+    };
+    let prompts: [fn(&str, &str) -> ServerEvent; 2] = [permission, |s, _| question(s)];
+    for event in prompts {
+        let s = session(&pool, me).await;
+        raise(&state, event(&s, "r1")).await;
+        let (id, _) = notice(&pool, &s).await;
+        let push: Uuid = sqlx::query_scalar(
+            "INSERT INTO notification_deliveries (notification_id, channel, op, stage) \
+             VALUES ($1, 'web_push', 'send', 1) RETURNING id",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        for confirm in [false, true] {
+            assert_eq!(clear(confirm).await, (0, 0), "nothing to ask about");
+        }
+        assert_eq!(notice(&pool, &s).await.1, "pending");
+        let planned: String =
+            sqlx::query_scalar("SELECT state FROM notification_deliveries WHERE id = $1")
+                .bind(push)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(planned, "scheduled", "a phone still hears of it");
+
+        sqlx::query("DELETE FROM open_prompts WHERE session_id = $1")
+            .bind(&s)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(clear(false).await, (1, 0), "a left-over is news like any other");
+    }
 }
 
 #[tokio::test]
