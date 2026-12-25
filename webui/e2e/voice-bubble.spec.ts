@@ -530,58 +530,68 @@ test.describe('touch', () => {
 	});
 });
 
-test('each bubble shows the account its session runs on', async ({ page }) => {
-	const runs = [
-		[1, 'office', '💼'],
-		[4, 'family', '🏠']
-	] as const;
-	const list = SESSIONS as { account_name?: string | null }[];
-	const before = runs.map(([i]) => list[i].account_name);
-	for (const [i, account] of runs) list[i].account_name = account;
+test('a bubble shows what its voice does, how loud, and whose it is', async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	const list = SESSIONS as { bucket?: string; account_name?: string | null }[];
+	const before = [4, 7].map((i) => ({ ...list[i] }));
+	Object.assign(list[4], { bucket: 'working' });
+	Object.assign(list[7], { bucket: 'blocked' });
 	try {
-		await setup(page, {}, [WORK, call(4, 'Home', 1), call(7, 'Nova', 2)]);
-		await page.route('**/api/v1/accounts', (route) =>
-			route.fulfill({
-				json: runs.map(([, name, emoji]) => ({ id: name, name, emoji, user_id: 'u1', user_name: 'me', providers: [], env_names: [] }))
-			})
-		);
-		await page.setViewportSize({ width: 390, height: 844 });
-		await page.goto(at(1));
-		for (const [i, , emoji] of runs) await expect(named(page, i).locator('.account')).toContainText(emoji);
-		await expect(named(page, 7).locator('.account')).toHaveCount(0);
-		if (SHOTS) {
-			await still(page);
-			await page.screenshot({ path: `${SHOTS}/accounts.png` });
+		const socks = await setup(page, {}, [WORK, call(4, 'Home', 1), call(7, 'Nova', 2)]);
+		await goVoice(page, 1);
+		const bead = (i: number) => named(page, i).locator('[data-tsu="VoiceBead"]');
+		const picture = (i: number) => bead(i).locator('canvas').evaluate((c) => (c as HTMLCanvasElement).toDataURL());
+		const words = (i: number) => bead(i).locator('.words');
+		const states = async (...want: string[]) => {
+			for (const [n, i] of [1, 4, 7].entries()) await expect(bead(i)).toHaveAttribute('data-state', want[n]);
+		};
+		await states('listening', 'working', 'needs-you');
+		await still(page);
+		for (const i of [1, 4, 7]) {
+			const [button, glass] = [(await named(page, i).getByRole('button').boundingBox())!, (await bead(i).locator('canvas').boundingBox())!];
+			expect(Math.min(button.width, button.height)).toBeGreaterThanOrEqual(44);
+			expect(Math.abs(button.x + button.width / 2 - glass.x - glass.width / 2)).toBeLessThanOrEqual(0.5);
+			expect(Math.abs(button.y + button.height / 2 - glass.y - glass.height / 2)).toBeLessThanOrEqual(0.5);
 		}
-	} finally {
-		for (const [n, [i]] of runs.entries()) list[i].account_name = before[n];
-	}
-});
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/listening.png` });
 
-test('what a bubble shows sits in its centre', async ({ page }) => {
-	await page.setViewportSize({ width: 411, height: 844 });
-	const socks = await setup(page, {}, [WORK, call(4, 'Home', 1)]);
-	const accounts = SESSIONS.map((s) => ({ ...s, account_name: 'personal' }));
-	await page.route(/\/api\/v1\/sessions(\?|$)/, (route) => route.fulfill({ json: { sessions: accounts } }));
-	const centred = async (inner: Locator, outer: Locator, what: string) => {
-		const [a, b] = [(await inner.boundingBox())!, (await outer.boundingBox())!];
-		expect(Math.abs(a.x + a.width / 2 - b.x - b.width / 2), `${what}, sideways`).toBeLessThanOrEqual(0.5);
-		expect(Math.abs(a.y + a.height / 2 - b.y - b.height / 2), `${what}, up or down`).toBeLessThanOrEqual(0.5);
-	};
-	await goVoice(page, 1);
-	const talking = bubble(page);
-	await centred(talking.locator('.letter'), talking.locator('.face'), 'letter while listening');
-	await centred(named(page, 4).locator('.letter'), named(page, 4).locator('.face'), 'letter of the other one');
-	await centred(talking.locator('.acct > *'), talking.locator('.account'), 'account');
-	const text = 'Two things are left. '.repeat(12);
-	socks[0].ws.send(JSON.stringify({ type: 'speak_start', line_id: '1-1', text, session_id: WORK.id }));
-	socks[0].ws.send(REPLY);
-	socks[0].ws.send(JSON.stringify({ type: 'speak_end', line_id: '1-1' }));
-	await expect(talking).toHaveClass(/speaking/, { timeout: 15_000 });
-	await centred(talking.locator('.letter'), talking.locator('.face'), 'letter while it speaks');
-	await menu(page, 'Mute');
-	await centred(talking.locator('button svg'), talking.locator('.face'), 'crossed-out microphone');
-	if (SHOTS) await page.screenshot({ path: `${SHOTS}/centred.png` });
+		await expect
+			.poll(async () => { const was = await picture(1); await page.waitForTimeout(400); return was === (await picture(1)); }, { timeout: 15_000 })
+			.toBe(true);
+
+		await visit(page, at(9));
+		await expect(page).toHaveURL(new RegExp(SESSIONS[9].id));
+		socks.at(-1)!.ws.send(JSON.stringify({ type: 'waiting', sessions: [SESSIONS[4].id] }));
+		await states('listening', 'waiting', 'needs-you');
+		const text = 'Two things are left. '.repeat(4);
+		socks.at(-1)!.ws.send(JSON.stringify({ type: 'speak_start', line_id: '1-1', text, session_id: WORK.id }));
+		socks.at(-1)!.ws.send(REPLY);
+		socks.at(-1)!.ws.send(JSON.stringify({ type: 'speak_end', line_id: '1-1' }));
+		await states('speaking', 'waiting', 'needs-you');
+		const was = await picture(1);
+		await expect.poll(() => picture(1)).not.toBe(was);
+		if (SHOTS) {
+			await page.screenshot({ path: `${SHOTS}/speaking.png` });
+			await page.setViewportSize({ width: 1280, height: 844 });
+			await page.waitForTimeout(500);
+			await page.screenshot({ path: `${SHOTS}/speaking-desktop.png` });
+			await page.setViewportSize({ width: 390, height: 844 });
+		}
+
+		await menu(page, 'Mute');
+		await expect(bead(1)).toHaveAttribute('data-state', 'muted', { timeout: 15_000 });
+		await named(page, 7).getByRole('button').hover();
+		await expect(words(7)).toHaveText('Nova');
+		await expect(words(7)).toHaveClass(/shown/);
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/named.png` });
+		await page.mouse.move(100, 200);
+		await expect(words(7)).not.toHaveClass(/shown/);
+	} finally {
+		for (const [n, i] of [4, 7].entries()) {
+			delete list[i].bucket;
+			Object.assign(list[i], before[n]);
+		}
+	}
 });
 
 test('a renewed session keeps its bubble where it was, also after a reload', async ({ page }) => {
@@ -613,7 +623,8 @@ test('a renewed session keeps its bubble where it was, also after a reload', asy
 	await expect(page.locator('[data-journey="composer"]')).toBeVisible();
 	await still(page);
 	const after = (await named(page, 10).boundingBox())!;
-	expect(after.x).toBe(before.x);
+	// Smaller while nobody talks with it, on the same line.
+	expect(after.x + after.width / 2).toBe(before.x + before.width / 2);
 	expect(Math.abs(after.y - before.y)).toBeLessThan(20);
 });
 
