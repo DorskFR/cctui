@@ -3,14 +3,16 @@ import { QueryClient } from '@tanstack/svelte-query';
 import { createAsyncStoragePersister } from '@tanstack/query-async-storage-persister';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { apiFetch, waitUntilUp, toastError } = vi.hoisted(() => ({
+const { apiFetch, waitUntilUp, toastError, dropSubscription } = vi.hoisted(() => ({
 	apiFetch: vi.fn<(url: string, init?: RequestInit) => Promise<Response>>(),
 	waitUntilUp: vi.fn<() => Promise<void>>(),
-	toastError: vi.fn()
+	toastError: vi.fn(),
+	dropSubscription: vi.fn<() => Promise<void>>()
 }));
 
 vi.mock('$app/environment', () => ({ browser: true }));
 vi.mock('./api', () => ({ apiFetch }));
+vi.mock('./push', () => ({ dropSubscription }));
 vi.mock('./workspaceSupport', () => ({
 	bootCapabilities: vi.fn(async () => null),
 	refreshCapabilities: vi.fn(async () => null)
@@ -56,6 +58,7 @@ beforeEach(() => {
 	apiFetch.mockReset();
 	waitUntilUp.mockReset().mockResolvedValue(undefined);
 	toastError.mockReset();
+	dropSubscription.mockReset().mockResolvedValue(undefined);
 	auth.isAuthed = true;
 });
 
@@ -87,6 +90,21 @@ describe('sign-out purges the query cache', () => {
 		expect(client.getQueryData(['conversation', 'a-session'])).toBeUndefined();
 		expect(client.getQueryCache().getAll()).toEqual([]);
 		await vi.waitFor(() => expect(disk.has(CACHE_KEY)).toBe(false));
+	});
+});
+
+describe('push notices after a sign-out', () => {
+	it('logout drops the subscription of this browser', async () => {
+		apiFetch.mockImplementation(async () => ok());
+		auth.logout();
+		expect(dropSubscription).toHaveBeenCalledOnce();
+		await vi.waitFor(() => expect(localStorage.getItem('cctui_logout_pending')).toBeNull());
+	});
+
+	it('a session that ran out keeps it', () => {
+		apiFetch.mockImplementation(async () => new Response('', { status: 401 }));
+		auth.markLoggedOut();
+		expect(dropSubscription).not.toHaveBeenCalled();
 	});
 });
 

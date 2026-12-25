@@ -126,6 +126,17 @@ export async function subscribe(client: PushApi = pushApi): Promise<Notification
   });
 }
 
+/** Sign-out: this browser stops showing the user's notices. Needs no server, whose
+ *  row is switched off when its next push finds the subscription gone. */
+export async function dropSubscription(): Promise<void> {
+  if (!pushSupported()) return;
+  try {
+    await (await browserSubscription())?.unsubscribe();
+  } catch (e) {
+    console.warn("push subscription not dropped", e);
+  }
+}
+
 export async function unsubscribe(client: PushApi = pushApi): Promise<void> {
   const sub = await browserSubscription();
   if (!sub) return;

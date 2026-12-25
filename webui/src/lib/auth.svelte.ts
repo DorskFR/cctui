@@ -10,6 +10,7 @@ import {
 	type AuthenticationResponseJSON,
 	type RequestOptionsJSON
 } from '@dorsk/kagi';
+import { dropSubscription } from './push';
 import { bootCapabilities, refreshCapabilities } from './workspaceSupport';
 import { toasts } from './toast.svelte';
 import { m } from './paraglide/messages.js';
@@ -248,6 +249,8 @@ class Auth {
 	/** POST the logout until the server confirms it, warning once. A sign-in
 	 *  meanwhile ends the loop: its cookie must not be cleared. */
 	async #confirmLogout(): Promise<void> {
+		// Only a wanted sign-out: an expired session must not silence the user's own device.
+		void dropSubscription();
 		const run = ++this.#logoutRun;
 		let warned = false;
 		for (let attempt = 0; ; attempt++) {
