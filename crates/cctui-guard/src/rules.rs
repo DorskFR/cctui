@@ -407,14 +407,31 @@ fn quotes_may_be_astray(cmd: &str, segments: &[String]) -> bool {
         || (cmd.contains("$'") && cmd.contains("\\'"))
 }
 
-/// Whether a line of the command holds the phrase, whatever its quotes mean. Lines ending in `\` are
-/// read both ways, joined and apart.
+/// The command with the lines joined that a `\` continues. In a comment it continues nothing, and
+/// whether a `#` opens one is unsure here.
+fn join_continued(cmd: &str, comments_end: bool) -> String {
+    let mut joined = String::with_capacity(cmd.len());
+    for line in cmd.split_inclusive('\n') {
+        let text = line.strip_suffix('\n').unwrap_or(line);
+        let slashes = text.chars().rev().take_while(|c| *c == '\\').count();
+        if slashes % 2 == 1 && !(comments_end && text.contains('#')) {
+            joined.push_str(&text[..text.len() - 1]);
+        } else {
+            joined.push_str(line);
+        }
+    }
+    joined
+}
+
+/// Whether a line of the command holds the phrase, whatever its quotes mean.
 fn stands_in_a_line(cmd: &str, keyword: &str) -> bool {
-    [cmd, &cmd.replace("\\\n", "")].iter().flat_map(|text| text.split(['\n', '\r'])).any(|line| {
-        let words = line.replace([';', '&', '|', '(', ')', '{', '}', '<', '>', '`'], " ");
-        holds_phrase(line, keyword)
-            || holds_phrase(&words, keyword)
-            || holds_git_command(&words, keyword)
+    [true, false].iter().any(|comments_end| {
+        join_continued(cmd, *comments_end).split(['\n', '\r']).any(|line| {
+            let words = line.replace([';', '&', '|', '(', ')', '{', '}', '<', '>', '`'], " ");
+            holds_phrase(line, keyword)
+                || holds_phrase(&words, keyword)
+                || holds_git_command(&words, keyword)
+        })
     })
 }
 
