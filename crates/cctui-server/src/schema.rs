@@ -84,6 +84,7 @@ pub const COMPAT: &[(i64, Compat)] = &[
     (40, Compat::Additive),
     (54, Compat::Breaking),
     (61, Compat::Additive),
+    (65, Compat::Additive),
 ];
 
 /// Another released line numbered `drop_redteam_runs` 53. Migration 53 here
@@ -160,6 +161,7 @@ pub const MIGRATIONS: &[Migration] = &[
     migration!(version: 62, include_str!("../schema/0062_session_overrides.sql")),
     migration!(version: 63, include_str!("../schema/0063_session_voice.sql")),
     migration!(version: 64, include_str!("../schema/0064_user_settings_history.sql")),
+    migration!(version: 65, include_str!("../schema/0065_prompts_per_user.sql")),
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -397,7 +399,8 @@ mod tests {
                     (61, "bootstrap".to_owned()),
                     (62, "bootstrap".to_owned()),
                     (63, "bootstrap".to_owned()),
-                    (64, "bootstrap".to_owned())
+                    (64, "bootstrap".to_owned()),
+                    (65, "bootstrap".to_owned())
                 ]
             );
 
@@ -511,7 +514,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&64));
+            assert_eq!(versions.last(), Some(&65));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1050,78 +1053,11 @@ mod tests {
                 core,
                 [
                     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-                    23, 24, 25
+                    23, 24, 25, 26
                 ]
             );
-            assert_eq!(
-                installations(&pool, "workspace").await,
-                [
-                    (1, "bootstrap".to_owned()),
-                    (2, "bootstrap".to_owned()),
-                    (3, "bootstrap".to_owned()),
-                    (4, "bootstrap".to_owned()),
-                    (5, "bootstrap".to_owned()),
-                    (6, "bootstrap".to_owned()),
-                    (7, "bootstrap".to_owned()),
-                    (8, "bootstrap".to_owned()),
-                    (9, "bootstrap".to_owned()),
-                    (10, "bootstrap".to_owned()),
-                    (11, "bootstrap".to_owned()),
-                    (12, "bootstrap".to_owned()),
-                    (13, "bootstrap".to_owned()),
-                    (14, "bootstrap".to_owned()),
-                    (15, "bootstrap".to_owned()),
-                    (16, "bootstrap".to_owned()),
-                    (17, "bootstrap".to_owned()),
-                    (18, "bootstrap".to_owned()),
-                    (19, "bootstrap".to_owned()),
-                    (20, "bootstrap".to_owned()),
-                    (21, "bootstrap".to_owned()),
-                    (22, "bootstrap".to_owned()),
-                    (23, "bootstrap".to_owned()),
-                    (24, "bootstrap".to_owned()),
-                    (25, "bootstrap".to_owned()),
-                    (26, "bootstrap".to_owned()),
-                    (27, "bootstrap".to_owned()),
-                    (28, "bootstrap".to_owned()),
-                    (29, "bootstrap".to_owned()),
-                    (30, "bootstrap".to_owned()),
-                    (31, "bootstrap".to_owned()),
-                    (32, "bootstrap".to_owned()),
-                    (33, "bootstrap".to_owned()),
-                    (34, "bootstrap".to_owned()),
-                    (35, "bootstrap".to_owned()),
-                    (36, "bootstrap".to_owned()),
-                    (37, "bootstrap".to_owned()),
-                    (38, "bootstrap".to_owned()),
-                    (39, "bootstrap".to_owned()),
-                    (40, "bootstrap".to_owned()),
-                    (41, "bootstrap".to_owned()),
-                    (42, "bootstrap".to_owned()),
-                    (43, "bootstrap".to_owned()),
-                    (44, "bootstrap".to_owned()),
-                    (45, "bootstrap".to_owned()),
-                    (46, "bootstrap".to_owned()),
-                    (47, "bootstrap".to_owned()),
-                    (48, "bootstrap".to_owned()),
-                    (49, "bootstrap".to_owned()),
-                    (50, "bootstrap".to_owned()),
-                    (51, "bootstrap".to_owned()),
-                    (52, "bootstrap".to_owned()),
-                    (53, "bootstrap".to_owned()),
-                    (54, "bootstrap".to_owned()),
-                    (55, "bootstrap".to_owned()),
-                    (56, "bootstrap".to_owned()),
-                    (57, "bootstrap".to_owned()),
-                    (58, "bootstrap".to_owned()),
-                    (59, "bootstrap".to_owned()),
-                    (60, "bootstrap".to_owned()),
-                    (61, "bootstrap".to_owned()),
-                    (62, "bootstrap".to_owned()),
-                    (63, "bootstrap".to_owned()),
-                    (64, "bootstrap".to_owned())
-                ]
-            );
+            let every: Vec<_> = (1..=65).map(|v| (v, "bootstrap".to_owned())).collect();
+            assert_eq!(installations(&pool, "workspace").await, every);
             let rows: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM dispatch_identities WHERE dispatch_id=$1")
                     .bind(kept)

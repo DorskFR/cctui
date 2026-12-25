@@ -27,6 +27,9 @@ const SLOW: std::time::Duration = std::time::Duration::from_secs(5);
 const RESULT_WAIT: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 8 } else { 120 });
 const RESULT_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a daemon may hold a message its agent does not take. The result comes
+/// in the end, unless the session is archived or the machine never comes back.
+const HELD_WAIT: std::time::Duration = std::time::Duration::from_hours(1);
 
 impl VoiceContext for AppState {
     async fn authorize_reply(&self, ctx: &AuthContext, session_id: &str) -> Result<(), AppError> {
@@ -322,13 +325,16 @@ async fn send(
 ) -> Result<Outcome, sqlx::Error> {
     use cctui_server_sessions::cold_hold;
     let mut news = state.bus.subscribe_server();
+    let mut calls = state.bus.subscribe_voice();
     let at: DateTime<Utc> = sqlx::query_scalar("SELECT now()").fetch_one(&state.pool).await?;
     let (content, taken) = cold_hold::fold(state, to, content).await;
     let sent =
         cctui_server_sessions::ws::dispatch_reply_as(state, to, content, None, Some(kept), kept)
             .await;
     let outcome = match sent {
-        Ok(()) | Err(BusError::Unanswered) => result(state, to, kept, at, &mut news).await,
+        Ok(()) | Err(BusError::Unanswered) => {
+            result(state, to, kept, at, &mut news, &mut calls).await
+        }
         Err(err) => {
             tracing::warn!(session_id = %to, id = %kept, %err, "voice: a message has not left yet");
             Ok(Outcome::Unreached)
@@ -345,9 +351,11 @@ async fn result(
     kept: Uuid,
     at: DateTime<Utc>,
     news: &mut Receiver<ServerFrame>,
+    calls: &mut Receiver<VoiceEvent>,
 ) -> Result<Outcome, sqlx::Error> {
     let id = kept.to_string();
-    let deadline = Instant::now() + RESULT_WAIT;
+    let began = Instant::now();
+    let mut wait = RESULT_WAIT;
     let mut look = tokio::time::interval(RESULT_LOOK);
     loop {
         tokio::select! {
@@ -367,6 +375,11 @@ async fn result(
                 Err(RecvError::Lagged(_)) => {}
                 Err(RecvError::Closed) => return Ok(Outcome::Unreached),
             },
+            call = calls.recv() => {
+                if matches!(call, Ok(VoiceEvent::Held { id }) if id == kept) {
+                    wait = HELD_WAIT;
+                }
+            }
             _ = look.tick() => {
                 renew(&state.pool, kept).await?;
                 if in_history(&state.pool, to, kept).await? {
@@ -376,7 +389,11 @@ async fn result(
                     tracing::info!(session_id = %to, %id, "voice: the link was lost; sending again");
                     return Ok(Outcome::Unreached);
                 }
-                if Instant::now() >= deadline {
+                // Nothing more is said of a message whose session was closed under it.
+                if wait == HELD_WAIT && archived(&state.pool, to).await? {
+                    return Ok(Outcome::Lost);
+                }
+                if began.elapsed() >= wait {
                     tracing::warn!(session_id = %to, %id, "voice: nobody said how a message went");
                     return Ok(Outcome::Lost);
                 }
@@ -848,6 +865,23 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(field, "water the plants");
+    }
+
+    /// The daemon holds a message its agent does not take yet: it is not given back meanwhile, or
+    /// the user would send it a second time.
+    #[tokio::test]
+    async fn a_message_the_daemon_holds_is_waited_for() {
+        let _alone = SWEEPS.lock().await;
+        let Some(s) = spoken("voice_held").await else { return };
+        let mut voice = s.state.bus.subscribe_voice();
+        let (_link, mut rx) = s.link().await;
+        s.say("water the plants").await;
+        let (command, _) = next_reply(&mut rx).await.expect("it leaves");
+        s.state.bus.publish_voice(VoiceEvent::Held { id: command });
+        tokio::time::sleep(RESULT_WAIT + RESULT_LOOK * 2).await;
+        assert_eq!(s.kept().await, 1, "still with the daemon");
+        s.state.bus.publish_server(result_of(command, true));
+        assert_eq!(fate_of(&mut voice, s.ctx.user_id).await, VoiceFate::Arrived);
     }
 
     #[tokio::test]

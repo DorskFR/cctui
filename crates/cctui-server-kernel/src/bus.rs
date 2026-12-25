@@ -268,6 +268,10 @@ pub enum VoiceEvent {
         claim: Uuid,
         utterances: Option<u32>,
     },
+    /// The daemon has the message kept under `id` and waits for its agent to take it.
+    Held {
+        id: Uuid,
+    },
     /// What became of a message `scope` said, which was kept under `id`.
     Settled {
         scope: String,

@@ -59,7 +59,7 @@ not a new provider kind, and the family count in the UI stays at two.
 
 | Probe | Reads | Reports |
 |---|---|---|
-| `openrouter` | `GET {base}/api/v1/key` with the stored credential as a Bearer | `usd_7d` from `usage_weekly`, resetting Monday 00:00 UTC |
+| `openrouter` | `GET {base}/api/v1/key` with the stored credential as a Bearer; a `base_url` ending in `/api` or `/api/v1` reaches the same address | `usd_7d` from `usage_weekly`, resetting Monday 00:00 UTC |
 | `litellm` | `GET {base}/key/info` | `usd_5h` or `usd_7d` from the virtual key's `spend`, when its `budget_duration` is one of those lengths |
 
 A probe reports nothing rather than guess. A LiteLLM key on a 30-day budget has

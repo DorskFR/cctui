@@ -618,9 +618,21 @@ async fn carried(pool: &PgPool, source: &str) -> sqlx::Result<Carried> {
     Ok(found.unwrap_or_default())
 }
 
+/// The effort and labels of `source`, for a follow-up with no settings of its own.
+pub async fn carry_settings(
+    pool: &PgPool,
+    source: &str,
+    req: &mut cctui_proto::api::SpawnRequest,
+) -> sqlx::Result<()> {
+    let Carried { effort, label_ids, .. } = carried(pool, source).await?;
+    req.effort = effort;
+    req.label_ids = label_ids;
+    Ok(())
+}
+
 /// The source's spawn limits, if it runs under any: a follow-up is no way out of
 /// them. A session without any gets what the machine grants now.
-async fn limits_of(
+pub async fn limits_of(
     pool: &PgPool,
     source: &str,
 ) -> sqlx::Result<Option<cctui_proto::api::SpawnCapability>> {
@@ -639,8 +651,25 @@ async fn limits_of(
             if c.tree_root.is_none() {
                 c.max_permission_mode = None;
             }
+            // Granted to the source for its own work, not to the user's follow-up.
+            c.budget_usd = None;
             c
         }))
+}
+
+/// Gives a follow-up whose request names no limits those of its source: the
+/// dialog has no field for them.
+pub async fn keep_limits(
+    pool: &PgPool,
+    req: &mut cctui_proto::api::SpawnRequest,
+) -> sqlx::Result<()> {
+    if req.spawn_capability.is_none()
+        && let Some(source) = crate::followup::parent_of(req)
+    {
+        let limits = limits_of(pool, source).await?;
+        req.spawn_capability = limits;
+    }
+    Ok(())
 }
 
 fn ask(instruction: &str) -> String {

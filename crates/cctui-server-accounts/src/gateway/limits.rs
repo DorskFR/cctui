@@ -39,20 +39,37 @@ pub fn durable_block_key(account: &SoftLimits, effective: &SoftLimits, key: &str
 }
 
 /// The account's soft limits with any per-session `CctuiAgent` budget applied.
-/// Skips the token→session lookup entirely while no child budget is live.
+///
+/// The map knows only the children this process started since it came up; any
+/// other child's budget is read from its spawn record.
 pub async fn session_budget_limits(
     state: &impl LimitContext,
     acct: &Account,
     session_token: &str,
 ) -> SoftLimits {
-    if state.session_usd_budgets().is_empty() {
-        return acct.soft_limits.clone();
-    }
-    let Some(session_id) = session_id_for_token(state, session_token).await else {
-        return acct.soft_limits.clone();
+    let budget = match budget_in_memory(state, session_token).await {
+        Some(budget) => Some(budget),
+        None => recorded_budget(state, session_token).await,
     };
-    let budget = state.session_usd_budgets().get(&session_id).map(|b| *b);
     merge_session_budget(&acct.soft_limits, budget)
+}
+
+async fn budget_in_memory(state: &impl LimitContext, session_token: &str) -> Option<f64> {
+    if state.session_usd_budgets().is_empty() {
+        return None;
+    }
+    let session_id = session_id_for_token(state, session_token).await?;
+    state.session_usd_budgets().get(&session_id).map(|b| *b)
+}
+
+async fn recorded_budget(state: &impl LimitContext, session_token: &str) -> Option<f64> {
+    let hash = cctui_server_kernel::auth::sha256_hex(session_token);
+    cctui_server_kernel::store::spawn_capabilities::budget_by_token_hash(state.pool(), &hash)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "reading a child's budget failed; only account limits apply");
+            None
+        })
 }
 
 /// Resolve a session token to its `(session_id, account_name)`.
@@ -576,6 +593,70 @@ mod tests {
             .execute(&pool)
             .await
             .expect("cleanup");
+    }
+
+    /// A child's budget outlives the process that started it, and its session's end.
+    #[tokio::test]
+    async fn a_child_keeps_its_budget_in_a_process_that_did_not_start_it() {
+        use crate::gateway::credentials::resolve_account;
+        use crate::gateway::mint::mint_env_for_account;
+        use cctui_proto::api::SpawnCapability;
+        use cctui_server_kernel::store::{spawn_capabilities, tokens};
+
+        cctui_server_kernel::test_support::with_isolated_database(
+            "child_budget",
+            |pool| async move {
+                cctui_server_kernel::schema::core::bootstrap(&pool).await.unwrap();
+                let (uid, child) =
+                    cctui_server_kernel::test_support::seed_session(&pool, "child-budget").await;
+                let acct: uuid::Uuid = sqlx::query_scalar(
+                    "INSERT INTO accounts (user_id, name) VALUES ($1, 'priced') RETURNING id",
+                )
+                .bind(uid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let provider: uuid::Uuid = sqlx::query_scalar(
+                    "INSERT INTO account_providers (user_id, account_id, provider, auth_scheme) \
+                 VALUES ($1, $2, 'fireworks', 'bearer') RETURNING id",
+                )
+                .bind(uid)
+                .bind(acct)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let granted =
+                    SpawnCapability::machine_default().inherited("parent", Some(5.0), None);
+                spawn_capabilities::upsert(&pool, &child, &granted).await.unwrap();
+
+                let host = crate::test_host::Host::new(pool.clone());
+                let cap_of = async |session: &str| {
+                    let env =
+                        mint_env_for_account(&host, provider, "fireworks", session, Some(uid))
+                            .await
+                            .unwrap();
+                    let token = &env["FIREWORKS_API_KEY"];
+                    let acct = resolve_account(&host, token).await.unwrap().unwrap();
+                    let limits = super::session_budget_limits(&host, &acct, token).await;
+                    limits.limits.get(KEY_SESSION_USD).and_then(|l| l.cap_usd)
+                };
+                assert_eq!(cap_of(&child).await, Some(5.0));
+                tokens::revoke_by_session(&pool, &child).await.unwrap();
+                assert_eq!(cap_of(&child).await, Some(5.0), "a resumed child keeps it");
+
+                let root = SpawnCapability {
+                    max_budget_usd: Some(2.0),
+                    ..SpawnCapability::machine_default()
+                };
+                spawn_capabilities::upsert(&pool, "root", &root).await.unwrap();
+                assert_eq!(
+                    cap_of("root").await,
+                    None,
+                    "a ceiling for children is not its own budget"
+                );
+            },
+        )
+        .await;
     }
 
     #[test]

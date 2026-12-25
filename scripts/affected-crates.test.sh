@@ -91,6 +91,9 @@ check "a committed binding belongs to cctui-proto" "cctui-proto core server tool
 check "the scrub detector copy belongs to cctui-crypto" "cctui-crypto core server tools " \
   "$(affected write webui/src/lib/scrubDetectors.generated.ts 'x')"
 check "--all lists every crate" "$everything" "$(bash scripts/affected-crates.sh --all | tr '\n' ' ')"
+check "--needed follows dependencies, dev ones too" "cctui-crypto cctui-proto core tools " \
+  "$(bash scripts/affected-crates.sh --needed tools | tr '\n' ' ')"
+check "--needed of a leaf is the leaf" "leaf " "$(bash scripts/affected-crates.sh --needed leaf | tr '\n' ' ')"
 
 stub="$tmp/stub"
 mkdir -p "$stub"

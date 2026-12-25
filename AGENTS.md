@@ -136,7 +136,7 @@ Every wrapper cctui puts into an agent's prompt is namespaced `cctui-*` so it
 cannot be mistaken for harness markup: `<cctui-session-context>`,
 `<cctui-previous-conversation session=".." id="..">`, `<cctui-peer-message>`,
 `<cctui-room>`, `<cctui-room-joined>`. The names live in
-`cctui_proto::injected` (Rust) and the webui's `conversation/format.ts`; change
+`cctui_proto::injected` (Rust) and the webui's `src/lib/injected.ts`; change
 both together. Stored history is immutable, so readers keep accepting the
 legacy `session-context`, `previous-conversation` and `cross-session-message`
 forever. Only wrappers that lead a turn are context; a tag quoted mid-message

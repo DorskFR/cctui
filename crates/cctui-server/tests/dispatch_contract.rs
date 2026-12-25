@@ -1277,3 +1277,76 @@ async fn a_server_issued_run_without_dispatch_never_dispatches() {
         .unwrap_err();
     assert_eq!(error.0, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn an_admins_unsafe_notify_url_is_refused_like_anyone_elses() {
+    let Some(mut f) = Fixture::new(StatusCode::OK, json!({"handle":"job/review"})).await else {
+        return;
+    };
+    f.ctx.scopes.insert(Scope::Admin);
+    let mut request = Fixture::request(json!({}));
+    request.notify_url = Some("https://10.0.0.1/hook".into());
+    let error = execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap_err();
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert!(f.requests.try_recv().is_err(), "nothing was forwarded");
+}
+
+/// An admin reaches another user's dispatcher, so its callback must ask there
+/// about a worker that never registered.
+#[tokio::test]
+async fn a_worker_lost_on_another_users_dispatcher_fires_the_admins_callback() {
+    use cctui_proto::ws::{DispatcherFrameDown, DispatcherFrameUp};
+    let Some(f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
+    let pool = &f.host.pool;
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO dispatchers (id, user_id, name, kind) \
+         VALUES ($1, $2, 'theirs', 'kubernetes')",
+    )
+    .bind(id)
+    .bind(Uuid::new_v4())
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO dispatch_handles (session_id, dispatcher_name, handle) \
+         VALUES ('lost', 'theirs', 'jobs/lost')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session_webhooks (session_id, user_id, notify_url, task_id) \
+         VALUES ('lost', $1, 'https://hook.invalid/', 'T-7')",
+    )
+    .bind(f.ctx.user_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<DispatcherFrameDown>(8);
+    f.host.bus.register_dispatcher(id, tx);
+    let bus = f.host.bus.clone();
+    let fake = tokio::spawn(async move {
+        while let Some(DispatcherFrameDown::Status { request_id, handle }) = rx.recv().await {
+            let reply = DispatcherFrameUp::StatusResult {
+                request_id,
+                handle,
+                state: Some("failed".into()),
+                error: Some("ImagePullBackOff".into()),
+                worker_exit: None,
+            };
+            assert!(bus.resolve_dispatcher_reply(request_id, reply));
+        }
+    });
+    cctui_server_dispatch::webhook::sweep(&f.host).await;
+    fake.abort();
+    let payload: Option<Value> =
+        sqlx::query_scalar("SELECT payload FROM session_webhooks WHERE session_id = 'lost'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        payload,
+        Some(json!({"task_id": "T-7", "status": "failed", "error": "ImagePullBackOff"}))
+    );
+}

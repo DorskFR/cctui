@@ -110,11 +110,13 @@ pub fn plan(
     {
         return Plan::Reply(s.id.clone());
     }
-    let parent = parent_override.or_else(|| current.map(|s| s.id.as_str()));
-    match (on_stale, parent) {
-        (OnStale::Followup, Some(parent)) => Plan::Followup { parent: parent.to_owned() },
-        _ => Plan::Spawn,
-    }
+    // A wake goes on from the session that set it, whatever the preset does with
+    // its next run.
+    let parent = parent_override.or_else(|| match on_stale {
+        OnStale::Followup => current.map(|s| s.id.as_str()),
+        OnStale::New => None,
+    });
+    parent.map_or(Plan::Spawn, |parent| Plan::Followup { parent: parent.to_owned() })
 }
 
 /// A reply carries text only, so a batch with files starts a session instead.
@@ -423,6 +425,16 @@ fn parent_override(events: &[BatchEvent]) -> Option<&str> {
     events.iter().rev().find_map(|e| e.parent_session_id.as_deref())
 }
 
+/// What the run is asked to do. A batch of nothing but wakes comes without the
+/// preset's prompt: the session that set them is at that work already.
+fn ask_of(preset: &Preset, events: &[BatchEvent], text: String) -> String {
+    if events.iter().all(|e| e.parent_session_id.is_some()) {
+        text
+    } else {
+        instruction(preset, &text)
+    }
+}
+
 #[must_use]
 pub fn instruction(preset: &Preset, text: &str) -> String {
     match preset.prompt.trim_end() {
@@ -523,6 +535,46 @@ pub fn dispatch_request(
         provider: None,
         accounts: Vec::new(),
     }
+}
+
+/// `ask` behind the children the follow-up takes over. It does so only from an
+/// archived session.
+async fn told_children(pool: &PgPool, plan: &Plan, ask: &str) -> sqlx::Result<String> {
+    let Plan::Followup { parent } = plan else { return Ok(ask.to_owned()) };
+    let archived: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND status = 'archived')",
+    )
+    .bind(parent)
+    .fetch_one(pool)
+    .await?;
+    Ok(if archived {
+        crate::handover::brief::in_front(pool, parent, ask).await
+    } else {
+        ask.to_owned()
+    })
+}
+
+/// What a follow-up a session caused itself takes over from it.
+///
+/// Always its limits, or a timer would be the way out of them, and without a
+/// preset its effort and labels. A run its preset starts has the preset's
+/// settings.
+async fn take_over(
+    pool: &PgPool,
+    preset: &Preset,
+    plan: &Plan,
+    events: &[BatchEvent],
+    req: &mut SpawnRequest,
+) -> sqlx::Result<()> {
+    let Plan::Followup { parent } = plan else { return Ok(()) };
+    if parent_override(events) != Some(parent.as_str()) {
+        return Ok(());
+    }
+    req.spawn_capability = crate::followup_op::limits_of(pool, parent).await?;
+    if preset.id.is_none() {
+        crate::followup_op::carry_settings(pool, parent, req).await?;
+    }
+    Ok(())
 }
 
 /// A parent that no longer exists degrades to a plain spawn prompt.
@@ -678,12 +730,13 @@ async fn spawn<S: SessionsContext>(
         Ok(text) => text,
         Err(reason) => return Ok(Outcome::Dead(reason.to_owned())),
     };
-    let ask = instruction(preset, &text);
-    let FollowupPrompt { prompt, file: brief } =
-        spawn_prompt(state.pool(), plan, ask.clone()).await?;
+    let ask = ask_of(preset, events, text);
+    let told = told_children(state.pool(), plan, &ask).await?;
+    let FollowupPrompt { prompt, file: brief } = spawn_prompt(state.pool(), plan, told).await?;
     let Some(mut req) = spawn_request(preset, plan, &prompt) else {
         return Ok(Outcome::Dead(MACHINE_GONE.to_owned()));
     };
+    take_over(state.pool(), preset, plan, events, &mut req).await?;
     req.env = match run_env(preset, crate::crypto::vault_key) {
         Ok(env) => env,
         Err(reason) => return Ok(Outcome::Dead(reason.to_owned())),

@@ -85,9 +85,18 @@ fn a_stale_session_is_followed_up_from_the_lane_session_or_the_events_parent() {
 #[test]
 fn stale_with_on_stale_new_or_no_parent_is_a_plain_spawn() {
     let stale = session("active", "claude-code", 5000);
-    assert_eq!(plan(900, OnStale::New, Some(&stale), Some("asker")), Plan::Spawn);
+    assert_eq!(plan(900, OnStale::New, Some(&stale), None), Plan::Spawn);
     assert_eq!(plan(900, OnStale::Followup, None, None), Plan::Spawn);
     assert_eq!(plan(900, OnStale::New, None, None), Plan::Spawn);
+}
+
+#[test]
+fn a_wake_follows_up_its_session_even_if_every_run_starts_a_new_one() {
+    let archived = session("archived", "claude-code", 5000);
+    assert_eq!(
+        plan(900, OnStale::New, Some(&archived), Some("asker")),
+        Plan::Followup { parent: "asker".into() }
+    );
 }
 
 #[test]

@@ -1,7 +1,7 @@
 {
   "name": "cctui-webui",
   "private": true,
-  "version": "0.36.0-beta.59",
+  "version": "0.36.0-beta.60",
   "type": "module",
   "packageManager": "npm@10.9.8",
   "scripts": {
@@ -20,7 +20,7 @@
     "test": "bash ../scripts/heavy.sh vitest run",
     "lint": "biome lint . && npm run --silent lint:design",
     "lint:design": "tsumikit-lint --baseline tsumikit-lint.baseline.json src",
-    "e2e": "playwright test --project hermetic --project drawer --project drawer-header",
+    "e2e": "playwright test --project voice --project hermetic --project drawer --project drawer-header",
     "e2e:opt-in": "sh -c 'if [ \"$E2E\" = 1 ] || ! git diff --quiet \"${E2E_BASE:-origin/main}...HEAD\" -- e2e playwright.config.ts; then exec npm run e2e -- \"$@\"; fi; echo \"e2e skipped: nothing changed under webui/e2e or playwright.config.ts since ${E2E_BASE:-origin/main} (E2E=1 runs it)\"' e2e",
     "plugins:local": "vite build --config ../deploy/local/plugins/pagedemo/vite.config.ts",
     "journey:compile": "journey compile --public -o src/lib/journeys.generated.json",

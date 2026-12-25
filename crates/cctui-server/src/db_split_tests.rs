@@ -68,10 +68,13 @@ async fn execution_data(pool: &PgPool) -> Value {
 
 async fn assert_credentials(pool: &PgPool) {
     assert!(
-        cctui_server_kernel::auth::AuthConfig::new(vec![], pool.clone())
-            .validate("cctui_u_fixture-upgrade-admin")
-            .await
-            .is_some()
+        cctui_server_kernel::auth::AuthConfig::new(
+            vec!["cctui_u_fixture-upgrade-admin".into()],
+            pool.clone()
+        )
+        .validate("cctui_u_fixture-upgrade-admin")
+        .await
+        .is_some()
     );
     let token: String = sqlx::query_scalar("SELECT encrypted_access_token FROM account_providers")
         .fetch_one(pool)
@@ -482,7 +485,7 @@ async fn an_adopted_legacy_schema_ends_without_the_search_text_column() {
             .fetch_all(&pool)
             .await
             .unwrap();
-            assert_eq!(versions.last(), Some(&64), "search={search}");
+            assert_eq!(versions.last(), Some(&65), "search={search}");
 
             let next: i64 = sqlx::query_scalar(
                 "INSERT INTO stream_events (session_id,event_type,payload) \

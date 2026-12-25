@@ -1523,6 +1523,50 @@ async fn only_a_key_holding_its_ceiling_re_enables_a_user() {
     cleanup(&db.pool, &[admin, target]).await;
 }
 
+#[tokio::test]
+async fn can_dispatch_takes_and_gives_the_dispatch_scope() {
+    let name = "can_dispatch_takes_and_gives_the_dispatch_scope";
+    let Some(db) = db(name).await else { return };
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let whole = key(&db.pool, admin, &Scope::all()).await;
+    let target = seed_user(&db.pool, &USER).await;
+    let theirs = key(&db.pool, target, &USER).await;
+    let uri = format!("/admin/users/{target}");
+    let flag = |on: bool| Some(json!({ "can_dispatch": on }));
+    let auth = db.state.auth_config();
+    let dispatches =
+        async || auth.validate(&theirs.token).await.is_some_and(|ctx| ctx.has(Scope::Dispatch));
+    let listed = async || {
+        let list = "/admin/users".to_owned();
+        let (_, users) = call(db.state.clone(), whole.token.clone(), Method::GET, list, None).await;
+        let id = json!(target);
+        let row = users.as_array().unwrap().iter().find(|u| u["id"] == id).cloned();
+        row.unwrap()["can_dispatch"].clone()
+    };
+    assert!(dispatches().await);
+    assert_eq!(listed().await, true);
+
+    let [narrowed, _] = narrowed_admins(&db.pool, admin).await;
+    let (code, out) =
+        call(db.state.clone(), narrowed.token, Method::PATCH, uri.clone(), flag(false)).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "narrowing needs only an admin: {out}");
+    assert_eq!(ceiling_of(&db.pool, target).await, ["read", "spawn"]);
+    assert!(!dispatches().await, "the user's cached key still dispatches");
+    assert_eq!(listed().await, false);
+
+    for refused in narrowed_admins(&db.pool, admin).await {
+        let (code, out) =
+            call(db.state.clone(), refused.token, Method::PATCH, uri.clone(), flag(true)).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "a narrowed admin raised a ceiling: {out}");
+        assert_eq!(ceiling_of(&db.pool, target).await, ["read", "spawn"]);
+    }
+    let (code, out) = call(db.state.clone(), whole.token, Method::PATCH, uri, flag(true)).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    assert_eq!(ceiling_of(&db.pool, target).await, ["dispatch", "read", "spawn"]);
+    assert!(dispatches().await);
+    cleanup(&db.pool, &[admin, target]).await;
+}
+
 async fn machine_key_id(pool: &sqlx::PgPool, machine: Uuid) -> Uuid {
     let id: Uuid = sqlx::query_scalar("SELECT id FROM auth_keys WHERE machine_id = $1")
         .bind(machine)

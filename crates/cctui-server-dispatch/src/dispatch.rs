@@ -418,6 +418,15 @@ pub fn resolve_dispatch_session_id(
     }
 }
 
+/// The dedup key a dispatcher gets for `user_id`'s dispatch.
+///
+/// Dispatchers derive the worker's name from it, and users can share a
+/// dispatcher or its namespace, so a readable key counts only among the
+/// dispatches of one user. A UUID names the session itself and stays as given.
+fn users_dedup_key(user_id: uuid::Uuid, session_id: &str, key: String) -> String {
+    if key == session_id { key } else { format!("{user_id}:{key}") }
+}
+
 /// Apply a resolved account model alias to the payload.
 ///
 /// Rewrite `payload.model` to `mapped` iff it differs from `raw`, returning
@@ -649,6 +658,7 @@ async fn validate_dispatch(
     // while each round gets a fresh UUID session.
     let (session_id, display_name, dedup_key) =
         resolve_dispatch_session_id(req.session_id.as_deref());
+    let dedup_key = dedup_key.map(|key| users_dedup_key(ctx.user_id, &session_id, key));
 
     // Alert that a dispatch arrived. Built from the *original* payload
     // (before the machine key is injected) and no-ops unless ntfy is configured.
@@ -670,7 +680,7 @@ async fn validate_dispatch(
     // the gateway token is bound to. A pre-minted row would just linger as an
     // empty `dispatch:<origin>` placeholder alongside it. Double dispatch is
     // still idempotent: the dispatcher derives the k8s Job name from
-    // `sha(dedup_key)` (the caller's logical key), so a repeat of the
+    // `sha(dedup_key)` (the caller and their logical key), so a repeat of the
     // same key maps to the same Job (409 → same handle) even though each
     // dispatch mints a fresh `session_id`.
 
@@ -681,10 +691,10 @@ async fn validate_dispatch(
         (s, Json(ApiError { error: "dispatch is not permitted for this token".into() }))
     })?;
 
-    // Gated on `owner_filter()` to match webhook registration: an admin-token
-    // dispatch has no owning user and never registers a webhook.
+    // Gated on `dispatching_user` to match webhook registration: the env admin
+    // token has no owning user and never registers a webhook.
     if let (Some(_), Some(notify_url)) =
-        (ctx.owner_filter(), req.notify_url.as_deref().filter(|u| !u.trim().is_empty()))
+        (dispatching_user(ctx), req.notify_url.as_deref().filter(|u| !u.trim().is_empty()))
     {
         crate::webhook::validate_notify_url(notify_url).await.map_err(|e| {
             tracing::warn!(uid = %ctx.user_id, "dispatch rejected: unsafe notify_url ({e})");
@@ -757,7 +767,7 @@ async fn inject_worker_credential(
 
 type RoutedAccounts = (Vec<(String, Option<String>)>, Option<uuid::Uuid>);
 
-/// The `(account, provider hint)` pairs a dispatch routes through, every pool
+/// The `(account name or id, provider hint)` pairs a dispatch routes through, every pool
 /// name already elected to a member, plus the pool that owns the session's
 /// failover boundary. An explicit `req.accounts` list wins — it's the
 /// cross-account mix form, each entry optionally family-constrained by its
@@ -796,7 +806,7 @@ async fn resolve_routed_accounts(
                     .await
                     .map_err(dispatch_resolve_err)?;
                 bound_pool = Some(pool_id);
-                vec![(account, None)]
+                vec![(account.key(), None)]
             }
             None => Vec::new(),
         }
@@ -824,7 +834,7 @@ async fn resolve_routed_accounts(
             // still elects, it just cannot also claim the stamp.
             bound_pool = bound_pool.or(bound.pool_id);
         }
-        resolved.push((bound.account, hint));
+        resolved.push((bound.account.key(), hint));
     }
     Ok((resolved, bound_pool))
 }
@@ -1627,6 +1637,13 @@ async fn refuse_weakened_account_rules(
     effective_rules(&inherited, additions).map(drop).map_err(|e| bad_request(e.to_string()))
 }
 
+/// The user a dispatch belongs to, admins included; `None` only for the env
+/// admin token, whose reserved user is no one.
+#[must_use]
+pub fn dispatching_user(ctx: &AuthContext) -> Option<uuid::Uuid> {
+    (!ctx.user_id.is_nil()).then_some(ctx.user_id)
+}
+
 /// Authorize, prepare and forward a dispatch through shared execution services.
 ///
 /// validate → resolve identity/accounts → execute. The shared dispatch-machine
@@ -1641,7 +1658,7 @@ pub async fn execute_dispatch(
     credential: Credential<'_>,
     mut req: DispatchRequest,
 ) -> DispatchResult<Forwarded> {
-    let real_user = (ctx.user_id != uuid::Uuid::nil()).then_some(ctx.user_id);
+    let real_user = dispatching_user(ctx);
     let policy = match real_user {
         Some(uid) => {
             crate::dispatch_policy::enforce(state.dispatch_pool(), uid, &mut req)
@@ -1923,6 +1940,32 @@ mod alias_tests {
         assert_eq!(hinted, vec!["openai"]);
         let bare: Vec<&str> = alias_rows(&rows, None).iter().map(|r| r.family().label()).collect();
         assert_eq!(bare, vec!["anthropic", "openai", "fireworks"]);
+    }
+}
+
+#[cfg(test)]
+mod dedup_key_tests {
+    use uuid::Uuid;
+
+    use super::{resolve_dispatch_session_id, users_dedup_key};
+
+    fn key_of(user: Uuid, logical: &str) -> String {
+        let (session_id, _, key) = resolve_dispatch_session_id(Some(logical));
+        users_dedup_key(user, &session_id, key.unwrap())
+    }
+
+    #[test]
+    fn a_readable_id_is_shared_by_one_users_dispatches_only() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        assert_eq!(key_of(a, "review-PR-12"), key_of(a, "review-PR-12"));
+        assert_ne!(key_of(a, "review-PR-12"), key_of(b, "review-PR-12"));
+        assert_ne!(key_of(a, "review-PR-12"), key_of(a, "review-PR-13"));
+    }
+
+    #[test]
+    fn a_uuid_stays_the_key_of_its_own_session() {
+        let session = Uuid::from_u128(3).to_string();
+        assert_eq!(key_of(Uuid::from_u128(1), &session), session);
     }
 }
 

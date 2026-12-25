@@ -7,7 +7,9 @@ export type AskOutcome =
 
 const ASK_TOOL = 'AskUserQuestion';
 const SKIPPED = /doesn't want to proceed|declined to answer|hook error|tool use was rejected/i;
-const RESULT_TAIL = /"\.\s*You can now continue/;
+/** Words the owner gave with a refusal: no question shows them, so the line stays. */
+const REASON = /the user said:\s*\S/i;
+const RESULT_END = /"\s*\.?\s*(?:You can now continue[\s\S]*)?$/;
 
 const head = (q: AskQuestion) => (q.header ? `**${q.header}** — ` : '');
 const blockPrefix = (q: AskQuestion) => `${head(q)}${q.question}\n→ `;
@@ -34,7 +36,7 @@ export function splitPicks(q: AskQuestion, raw: string): string[] {
 	return out;
 }
 
-function sliceByMarkers(text: string, markers: string[], tail?: RegExp): string[] | null {
+function sliceByMarkers(text: string, markers: string[]): string[] | null {
 	const starts: number[] = [];
 	let from = 0;
 	for (const mk of markers) {
@@ -45,37 +47,44 @@ function sliceByMarkers(text: string, markers: string[], tail?: RegExp): string[
 	}
 	return markers.map((mk, i) => {
 		const start = starts[i] + mk.length;
-		const next = starts[i + 1];
-		if (next !== undefined) return text.slice(start, next);
-		const t = tail ? text.slice(start).search(tail) : -1;
-		return t >= 0 ? text.slice(start, start + t) : text.slice(start);
+		return text.slice(start, starts[i + 1]);
 	});
 }
 
+/** Null when anything stands before the answer: the caller folds the whole
+ * message away, and those words would go with it. */
 export function parseAnswerText(questions: AskQuestion[], text: string): string[][] | null {
-	if (!questions.length) return null;
+	if (!questions.length || !text.trim().startsWith(blockPrefix(questions[0]))) return null;
 	const parts = sliceByMarkers(text.trim(), questions.map(blockPrefix));
 	if (!parts) return null;
 	return parts.map((p, qi) => splitPicks(questions[qi], p.replace(/\n\n$/, '')));
 }
 
-/** Claude's result text: `…: "Q1"="A1", "Q2"="A2". You can now continue…`. */
+/** The answer in a user turn. Claude can deliver several queued messages as one
+ * turn: with other words before the answer `whole` is false. */
+function typedAnswer(questions: AskQuestion[], text: string): { answers: string[][]; whole: boolean } | null {
+	const answers = parseAnswerText(questions, text);
+	if (answers) return { answers, whole: true };
+	const at = questions.length ? text.indexOf(`\n${blockPrefix(questions[0])}`) : -1;
+	const later = at < 0 ? null : parseAnswerText(questions, text.slice(at));
+	return later && { answers: later, whole: false };
+}
+
+/** Claude's result text: `…: "Q1"="A1", "Q2"="A2". You can now continue…`.
+ * It names only the questions that got an answer, in any order. */
 export function parseAskResult(questions: AskQuestion[], text: string): AskOutcome | null {
-	if (!questions.length) return null;
 	const markers = questions.map((q) => `"${q.question}"="`);
-	const parts = sliceByMarkers(text, markers, RESULT_TAIL);
-	if (parts) {
-		const raws = parts.map((p, i) => (i < parts.length - 1 ? p.replace(/",\s*$/, '') : p.replace(/"\s*\.?\s*$/, '')));
-		const flattened = parseAnswerText(questions, raws[0]);
-		if (flattened) return { kind: 'answered', answers: flattened };
-		return { kind: 'answered', answers: raws.map((r, qi) => splitPicks(questions[qi], r)) };
-	}
-	// The free-text path can answer only the first question with the whole
-	// flattened text.
-	const first = sliceByMarkers(text, [markers[0]], RESULT_TAIL);
-	if (first) {
-		const flattened = parseAnswerText(questions, first[0].replace(/"\s*\.?\s*$/, ''));
-		if (flattened) return { kind: 'answered', answers: flattened };
+	const starts = markers.map((mk) => text.indexOf(mk));
+	const raws = starts.map((at, qi) => {
+		if (at < 0) return null;
+		const end = Math.min(...starts.filter((other) => other > at));
+		const raw = text.slice(at + markers[qi].length, end);
+		return raw.replace(end < text.length ? /",\s*$/ : RESULT_END, '');
+	});
+	if (raws.some((raw) => raw !== null)) {
+		// The free-text path answers the first question with the whole flattened text.
+		const flattened = parseAnswerText(questions, raws[0] ?? '');
+		return { kind: 'answered', answers: flattened ?? raws.map((raw, qi) => splitPicks(questions[qi], raw ?? '')) };
 	}
 	if (SKIPPED.test(text)) return { kind: 'skipped' };
 	return null;
@@ -96,34 +105,41 @@ export function pairAskAnswers(lines: Line[]): AskPairing {
 	const settled = new Set<string>();
 	const consumed = new Set<string>();
 	const askIdx = lines.flatMap((ln, i) => (ln.ask ? [i] : []));
+	const askOf = new Map(askIdx.map((i) => [lines[i].toolUseId, i]));
+	/** The ask a result names by its call id; without one it goes by position. */
+	const named = (ln: Line) => (ln.toolUseId ? askOf.get(ln.toolUseId) : undefined);
 	askIdx.forEach((ai, n) => {
 		const ask = lines[ai].ask ?? [];
+		const key = lineKey(lines[ai], ai);
 		const lo = n > 0 ? askIdx[n - 1] + 1 : 0;
 		const hi = askIdx[n + 1] ?? lines.length;
-		let fromResult: AskOutcome | null = null;
-		let fromEcho: string[][] | null = null;
+		let outcome: AskOutcome = { kind: 'none' };
+		for (let i = ai + 1; i < lines.length; i++) {
+			const ln = lines[i];
+			const own = named(ln) === ai;
+			if (own || (i < hi && (ln.role === 'assistant' || ln.role === 'user' || ln.role === 'result'))) settled.add(key);
+			if (outcome.kind !== 'none' || ln.role !== 'result' || ln.tool !== ASK_TOOL) continue;
+			// Two ids that differ never belong together, even when the other question is not here.
+			if (!own && (i >= hi || named(ln) !== undefined || (ln.toolUseId && lines[ai].toolUseId))) continue;
+			// A result that can't be read stays in view as a line of its own.
+			const read = parseAskResult(ask, ln.text ?? '');
+			if (!read) continue;
+			outcome = read;
+			if (read.kind === 'answered' || !REASON.test(ln.text ?? '')) consumed.add(lineKey(ln, i));
+		}
 		for (let i = lo; i < hi; i++) {
 			const ln = lines[i];
-			if (i > ai && (ln.role === 'assistant' || ln.role === 'user' || ln.role === 'result'))
-				settled.add(lineKey(lines[ai], ai));
-			if (i > ai && !fromResult && ln.role === 'result' && ln.tool === ASK_TOOL) {
-				fromResult = parseAskResult(ask, ln.text ?? '') ?? { kind: 'none' };
-				consumed.add(lineKey(ln, i));
-			} else if (!fromEcho && ln.role === 'user' && ln.text && !consumed.has(lineKey(ln, i))) {
-				const echo = parseAnswerText(ask, ln.text);
-				if (echo) {
-					fromEcho = echo;
-					consumed.add(lineKey(ln, i));
-				}
-			}
+			if (ln.role !== 'user' || !ln.text || consumed.has(lineKey(ln, i))) continue;
+			const typed = typedAnswer(ask, ln.text);
+			if (!typed) continue;
+			const { answers, whole } = typed;
+			// Another answer than the recorded one belongs to another ask.
+			if (outcome.kind === 'answered' && JSON.stringify(outcome.answers) !== JSON.stringify(answers)) continue;
+			outcome = { kind: 'answered', answers };
+			if (whole) consumed.add(lineKey(ln, i));
+			break;
 		}
-		const outcome: AskOutcome =
-			fromResult?.kind === 'answered'
-				? fromResult
-				: fromEcho
-					? { kind: 'answered', answers: fromEcho }
-					: (fromResult ?? { kind: 'none' });
-		outcomes.set(lineKey(lines[ai], ai), outcome);
+		outcomes.set(key, outcome);
 	});
 	return { outcomes, settled, consumed };
 }

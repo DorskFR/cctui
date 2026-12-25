@@ -147,7 +147,7 @@ export function localFileHref(path: string, links: LocalFileLinks): string {
 // opens a new path, so surrounding prose stays out. The space-free alternative
 // comes first and therefore wins whenever it can.
 const LOCAL_PATH =
-  /(^|[\s([;>])(~?\/(?:[A-Za-z0-9_.@+%-]+\/)*(?:[A-Za-z0-9_.@+%-]+\.[A-Za-z0-9]{1,8}|[A-Za-z0-9_.@+%-]+(?: (?!\/)[A-Za-z0-9_.@+%-]+){1,5}\.[A-Za-z]{1,8}))(?=[\s)\],;:!?<]|\.(?:\s|$)|$)/g;
+  /(^|[\s([;>])(~?\/(?:[A-Za-z0-9_.@+%-]+\/)*(?:[A-Za-z0-9_.@+%-]+\.[A-Za-z0-9]{1,8}|[A-Za-z0-9_.@+%-]+(?: (?!\/)[A-Za-z0-9_.@+%-]+?){1,5}?\.[A-Za-z]{1,8}))(?=[\s)\],;:!?<]|\.(?:\s|$)|$)/g;
 
 // Turn local file paths into links to the machine-scoped read-file route.
 // Runs after autolinkUrls so anchors (and the paths inside their URLs) are

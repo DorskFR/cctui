@@ -714,6 +714,7 @@ type TokenTotalsRow = (String, Option<String>, Option<i64>, Option<i64>, Option<
 /// tuple: sqlx only implements `FromRow` for tuples up to 16 columns and this
 /// select is past that.
 #[derive(Debug, Default, sqlx::FromRow)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SignalRow {
     pub id: String,
     pub status: String,
@@ -736,6 +737,8 @@ pub struct SignalRow {
     pub archived_by: Option<String>,
     pub archived_at: Option<DateTime<Utc>>,
     pub archive_when_done: bool,
+    /// See [`crate::auto_archive::still_to_come`].
+    pub still_to_come: bool,
     pub keepalive_json: Option<serde_json::Value>,
     pub last_keepalive_at: Option<DateTime<Utc>>,
     pub next_session_id: Option<String>,
@@ -750,6 +753,8 @@ const SIGNAL_SQL: &str = concat!(
             archived_at, keepalive_json, last_keepalive_at, \
             COALESCE(metadata->>'auto_archive' = 'true', false) AS archive_when_done, \
             tool_guard_bypass_by IS NOT NULL AS tool_guard_bypass, ",
+    crate::auto_archive::still_to_come_sql!(),
+    " AS still_to_come, ",
     next_session_sql!(),
     " AS next_session_id, ",
     followup_count_sql!(),
@@ -1361,7 +1366,8 @@ fn apply_signals(
         s.pinned,
         s.last_heartbeat,
         archive_after_secs,
-    );
+    )
+    .filter(|_| !row.still_to_come);
     s.keepalive = row.keepalive_json.and_then(|v| serde_json::from_value(v).ok());
     s.last_keepalive_at = row.last_keepalive_at;
     s.next_session_id = row.next_session_id;
@@ -2946,12 +2952,16 @@ pub type EndRow = (
     bool,
     Option<DateTime<Utc>>,
     bool,
+    bool,
 );
 
-pub const END_ROW_SQL: &str = "SELECT end_reason, end_detail, ended_at, todos, permission_mode, \
-                                  pinned, archived_by, tool_guard_bypass_by IS NOT NULL, \
-                                  archived_at, COALESCE(metadata->>'auto_archive' = 'true', false) \
-                           FROM sessions WHERE id = $1";
+pub const END_ROW_SQL: &str = concat!(
+    "SELECT end_reason, end_detail, ended_at, todos, permission_mode, \
+            pinned, archived_by, tool_guard_bypass_by IS NOT NULL, \
+            archived_at, COALESCE(metadata->>'auto_archive' = 'true', false), ",
+    crate::auto_archive::still_to_come_sql!(),
+    " FROM sessions WHERE id = $1"
+);
 
 #[allow(clippy::too_many_lines)]
 pub async fn get_session<S: SessionsContext>(
@@ -3014,6 +3024,7 @@ pub async fn get_session<S: SessionsContext>(
         tool_guard_bypass,
         archived_at,
         archive_when_done,
+        still_to_come,
     )) = end
     {
         item.end_reason = end_reason.as_deref().map(SessionEndReason::parse);
@@ -3031,7 +3042,8 @@ pub async fn get_session<S: SessionsContext>(
             pinned,
             item.last_heartbeat,
             state.config().archive_after_secs,
-        );
+        )
+        .filter(|_| !still_to_come);
     }
     item.user_actions =
         fetch_user_actions(&state, std::slice::from_ref(&item.id)).await?.remove(&item.id);
@@ -7889,6 +7901,25 @@ mod tests {
         assert_eq!(listed("ended", "active", "running", 5), Bucket::Done);
         assert_eq!(listed("failed", "active", "adopted", 5), Bucket::Done);
         assert_eq!(listed("active", "active", "running", 5), Bucket::Working);
+    }
+
+    #[test]
+    fn a_session_with_something_still_to_come_announces_no_archive() {
+        let archive_at = |still_to_come: bool| {
+            let mut item = bare_session("s");
+            item.last_heartbeat = Some(ts(0));
+            let mut ctx = super::EnrichContext { archive_after_secs: 60, ..Default::default() };
+            let row = super::SignalRow {
+                id: "s".into(),
+                children: serde_json::json!([]),
+                still_to_come,
+                ..Default::default()
+            };
+            ctx.signals.insert("s".into(), row);
+            super::enrich(vec![(ts(0), item)], ctx)[0].1.auto_archive_at
+        };
+        assert_eq!(archive_at(false), Some(ts(60)));
+        assert_eq!(archive_at(true), None);
     }
 
     #[test]

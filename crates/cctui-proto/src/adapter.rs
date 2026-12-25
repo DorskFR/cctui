@@ -690,6 +690,13 @@ pub enum AdapterEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ts: Option<i64>,
     },
+    /// The reply `command_id` is with the daemon and waits for its worker to take it, for as long
+    /// as that needs; its [`Self::CommandResult`] follows. Send only to a server that advertises
+    /// [`crate::capability::REPLY_HELD`].
+    ReplyHeld {
+        local_id: String,
+        command_id: Uuid,
+    },
     /// Rate-limit windows the agent reported for its bound credential.
     RateLimits {
         local_id: String,

@@ -1,10 +1,11 @@
 //! Agent-linked local path detection, shared by the server's transcript indexer
 //! and the TUI's file viewer.
 //!
-//! The twin of the webui `LOCAL_PATH` regex in `markdown.ts`; the golden cases
-//! in `fixtures/parity/localPaths.json` hold the three implementations together.
+//! The twin of the webui `LOCAL_PATH` regex in `markdown.ts`: what the webui links
+//! must be found here, or the server refuses to serve it.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 const fn is_path_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'@' | b'+' | b'%' | b'-' | b'/')
@@ -14,25 +15,19 @@ const fn is_path_byte(b: u8) -> bool {
 /// treated as prose rather than one file name.
 const MAX_SPACE_CHUNKS: usize = 5;
 
-/// Bytes a candidate may start after. Anything else (a letter, a `:`) means the
-/// `/` belongs to something larger, such as a URL's path.
-const fn lead_ok(b: u8) -> bool {
-    matches!(
-        b,
-        b' ' | b'\t'
-            | b'\n'
-            | b'\r'
-            | b'('
-            | b'['
-            | b';'
-            | b'>'
-            | b'"'
-            | b'\''
-            | b'`'
-            | b','
-            | b'='
-            | b'*'
-    )
+/// What a candidate may start after. Anything else (a letter, a `:`) means the
+/// `/` belongs to something larger, such as a URL's path. Holds whatever the webui
+/// links after: it sees a `<` or `&` escaped, a table cell without its `|`, and takes a
+/// byte order mark for white space.
+const fn lead_ok(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(c, '(' | '[' | ';' | '<' | '>' | '"' | '\'' | '`' | ',' | '=' | '*' | '|')
+        || matches!(c, '&' | '\u{feff}')
+}
+
+/// Whether `cand`, found at `at`, is the name in a closing tag: `</Dialog.Title>`.
+fn closes_a_tag(s: &str, at: usize, cand: &str) -> bool {
+    s[..at].ends_with('<') && s[at + cand.len()..].starts_with('>') && cand.rfind('/') == Some(0)
 }
 
 /// Absolute (`/a/b.ext`) and home-relative (`~/a/b.ext`) paths in `s`, in
@@ -43,13 +38,17 @@ const fn lead_ok(b: u8) -> bool {
 /// not start with `/`.
 #[must_use]
 pub fn scan(s: &str) -> Vec<String> {
+    spans(s).into_iter().map(|span| s[span].to_owned()).collect()
+}
+
+/// Where the paths of [`scan`] stand in `s`.
+fn spans(s: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        let boundary = i == 0 || lead_ok(bytes[i - 1]);
         let starts = bytes[i] == b'/' || (bytes[i] == b'~' && bytes.get(i + 1) == Some(&b'/'));
-        if !(boundary && starts) {
+        if !(starts && s[..i].chars().next_back().is_none_or(lead_ok)) {
             i += 1;
             continue;
         }
@@ -59,9 +58,11 @@ pub fn scan(s: &str) -> Vec<String> {
         }
         let cand = trim_dots(&s[i..j]);
         if has_extension(cand) {
-            out.push(cand.to_owned());
+            if !closes_a_tag(s, i, cand) {
+                out.push(i..i + cand.len());
+            }
         } else if let Some(end) = extend_over_spaces(s, i, j) {
-            out.push(s[i..end].to_owned());
+            out.push(i..end);
             i = end;
             continue;
         }
@@ -79,9 +80,12 @@ pub fn scan_into(s: &str, out: &mut BTreeSet<String>) {
 /// `…/Screenshot 2026-09-29 at 10.11.12.png` links as one path. Returns the end
 /// of the first chunk completing an alphabetic extension; a chunk opening with
 /// `/` starts a new path and ends the attempt, which is what keeps surrounding
-/// prose out.
+/// prose out. So does a slash without a name after it (`a / b.rs`, `// see b.rs`).
 fn extend_over_spaces(s: &str, start: usize, end: usize) -> Option<usize> {
     let bytes = s.as_bytes();
+    if s[..end].ends_with('/') {
+        return None;
+    }
     let mut at = end;
     for _ in 0..MAX_SPACE_CHUNKS {
         if bytes.get(at) != Some(&b' ') || bytes.get(at + 1).is_none_or(|b| *b == b'/') {
@@ -126,23 +130,15 @@ pub fn has_extension(cand: &str) -> bool {
 /// The path a cursor at `col` sits on, for `gf` on a rendered line.
 #[must_use]
 pub fn at_column(line: &str, col: usize) -> Option<String> {
-    let mut best: Option<String> = None;
-    let mut from = 0;
-    for path in scan(line) {
-        let Some(at) = line[from..].find(&path).map(|i| from + i) else { continue };
-        from = at + path.len();
-        if (at..at + path.len()).contains(&col) {
-            return Some(path);
-        }
-        // Remember the first path on the line, so a cursor sitting in prose
-        // still opens something rather than nothing.
-        if best.is_none() {
-            best = Some(path);
-        }
-    }
-    best
+    let spans = spans(line);
+    // The first path on the line otherwise, so a cursor sitting in prose still
+    // opens something rather than nothing.
+    let span = spans.iter().find(|span| span.contains(&col)).or_else(|| spans.first())?;
+    Some(line[span.clone()].to_owned())
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::{at_column, extension_of, has_extension, scan};

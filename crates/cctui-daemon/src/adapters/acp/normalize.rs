@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 use super::modes::ModeTable;
 use super::protocol::TurnUsage;
 use crate::adapters::degenerate::elide;
-#[cfg(test)]
-use crate::adapters::payloads::TOOL_OUTPUT_CAP;
-use crate::adapters::payloads::{reasoning_payload, text_payload, tool_result_payload};
+use crate::adapters::payloads::{
+    TOOL_OUTPUT_CAP, reasoning_payload, text_payload, tool_result_payload,
+};
 use crate::adapters::{StatusFields, message};
 
 /// What one update turned into, before it is addressed to a session.
@@ -51,8 +51,27 @@ struct Chunk {
 #[derive(Debug, Default)]
 struct ToolState {
     name: String,
+    title: Option<String>,
+    output: String,
     call_emitted: bool,
     result_emitted: bool,
+}
+
+impl ToolState {
+    /// An update carries only what changed since the one before it; `content`
+    /// replaces the earlier one, also with nothing. Held until the result.
+    fn learn(&mut self, update: &Value) {
+        if self.result_emitted {
+            return;
+        }
+        if let Some(title) = update.get("title").and_then(Value::as_str) {
+            self.title = Some(title.to_owned());
+        }
+        let output = tool_output(update);
+        if !output.is_empty() || update.get("content").is_some_and(Value::is_array) {
+            self.output = output.chars().take(TOOL_OUTPUT_CAP).collect();
+        }
+    }
 }
 
 /// Per-session streaming state.
@@ -66,8 +85,9 @@ pub struct Coalescer {
     thought: Option<Chunk>,
     user: Option<Chunk>,
     tools: HashMap<String, ToolState>,
-    /// Counts updates so a user line without a message id still hashes apart
-    /// from a repeat of the same prose.
+    /// How many rows each message with an id has given.
+    pieces: HashMap<(Slot, String), u32>,
+    /// Counts updates, for the ids of plans.
     seq: u64,
 }
 
@@ -122,11 +142,24 @@ impl Coalescer {
     pub fn flush(&mut self) -> Vec<Out> {
         let mut out = Vec::new();
         for slot in [Slot::User, Slot::Thought, Slot::Message] {
-            if let Some(chunk) = self.slot(slot).take() {
-                out.extend(emit_chunk(slot, &chunk, self.seq));
-            }
+            out.extend(self.close(slot));
         }
         out
+    }
+
+    /// The server stores equal rows once, so a row that is no replay of an
+    /// earlier one has to differ from it: by a message id of its own, or by
+    /// which piece of its message it is.
+    fn close(&mut self, slot: Slot) -> Vec<Out> {
+        let Some(mut chunk) = self.slot(slot).take() else { return Vec::new() };
+        let Some(id) = chunk.message_id.clone() else {
+            let side = if slot == Slot::User { "user" } else { "agent" };
+            chunk.message_id = Some(format!("acp-{side}-{}", uuid::Uuid::new_v4()));
+            return emit_chunk(slot, &chunk, 1);
+        };
+        let piece = self.pieces.entry((slot, id)).or_default();
+        *piece += 1;
+        emit_chunk(slot, &chunk, *piece)
     }
 
     const fn slot(&mut self, slot: Slot) -> &mut Option<Chunk> {
@@ -141,17 +174,23 @@ impl Coalescer {
         let Some(text) = update.pointer("/content/text").and_then(Value::as_str) else {
             return Vec::new();
         };
-        let message_id = update.get("messageId").and_then(Value::as_str).map(str::to_owned);
-        let seq = self.seq;
-        let open = self.slot(slot);
-        let mut out = Vec::new();
-        if let Some(current) = open.as_ref()
-            && current.message_id != message_id
-            && let Some(done) = open.take()
-        {
-            out.extend(emit_chunk(slot, &done, seq));
+        if text.is_empty() {
+            return Vec::new();
         }
-        let chunk = open.get_or_insert_with(|| Chunk { message_id, text: String::new() });
+        let message_id = update.get("messageId").and_then(Value::as_str).map(str::to_owned);
+        let mut out = Vec::new();
+        for other in [Slot::User, Slot::Thought, Slot::Message] {
+            if other != slot {
+                out.extend(self.close(other));
+            }
+        }
+        if let Some(current) = self.slot(slot).as_ref()
+            && current.message_id != message_id
+        {
+            out.extend(self.close(slot));
+        }
+        let chunk =
+            self.slot(slot).get_or_insert_with(|| Chunk { message_id, text: String::new() });
         chunk.text.push_str(text);
         out
     }
@@ -161,10 +200,11 @@ impl Coalescer {
         let name = tool_name(update);
         let state = self.tools.entry(id.clone()).or_default();
         state.name.clone_from(&name);
+        state.learn(update);
         let mut out = Vec::new();
         if !state.call_emitted && (!awaits_input(update) || is_final(update)) {
             state.call_emitted = true;
-            out.push(Out::ToolUse(tool_call_payload(&name, update, &id)));
+            out.push(Out::ToolUse(tool_call_payload(&name, state.title.as_deref(), update, &id)));
         }
         out.extend(self.result_if_final(&id, update));
         out
@@ -175,12 +215,18 @@ impl Coalescer {
         let mut out = Vec::new();
         let known = self.tools.contains_key(&id);
         let state = self.tools.entry(id.clone()).or_default();
+        state.learn(update);
         if !state.call_emitted && (!known || has_input(update) || is_final(update)) {
             if !known || state.name.is_empty() {
                 state.name = tool_name(update);
             }
             state.call_emitted = true;
-            out.push(Out::ToolUse(tool_call_payload(&state.name.clone(), update, &id)));
+            out.push(Out::ToolUse(tool_call_payload(
+                &state.name,
+                state.title.as_deref(),
+                update,
+                &id,
+            )));
         }
         out.extend(self.result_if_final(&id, update));
         out
@@ -198,31 +244,39 @@ impl Coalescer {
             return Vec::new();
         }
         state.result_emitted = true;
-        vec![Out::ToolUse(tool_result_payload(&tool_output(update), error, id))]
+        state.title = None;
+        let output = std::mem::take(&mut state.output);
+        vec![Out::ToolUse(tool_result_payload(&output, error, id))]
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Slot {
     Message,
     Thought,
     User,
 }
 
-fn emit_chunk(slot: Slot, chunk: &Chunk, seq: u64) -> Vec<Out> {
+/// Clients tell the live copy of a row from its stored one by `message_id`,
+/// and a `line_id` reaches only the stored copy: an agent row must have none.
+fn emit_chunk(slot: Slot, chunk: &Chunk, piece: u32) -> Vec<Out> {
     let text = chunk.text.as_str();
     if text.trim().is_empty() {
         return Vec::new();
     }
     let message_id = chunk.message_id.as_deref();
-    let payload = match slot {
+    let mut payload = match slot {
         Slot::Message => text_payload("assistant", text, message_id, ""),
         Slot::Thought => reasoning_payload(text, message_id),
         Slot::User => {
-            let line_id = message_id.map_or_else(|| format!("acp-user-{seq}"), str::to_owned);
+            let id = message_id.unwrap_or_default();
+            let line_id = if piece > 1 { format!("{id}:{piece}") } else { id.to_owned() };
             return vec![user_message(text, &line_id)];
         }
     };
+    if piece > 1 {
+        payload["piece"] = json!(piece);
+    }
     let elided = (slot == Slot::Message).then(|| elide(text)).flatten();
     let notice = elided.map(|e| Out::Message(e.notice_payload(message_id)));
     std::iter::once(Out::Message(payload)).chain(notice).collect()
@@ -265,12 +319,12 @@ fn tool_name(update: &Value) -> String {
         .to_owned()
 }
 
-fn tool_call_payload(name: &str, update: &Value, call_id: &str) -> Value {
+fn tool_call_payload(name: &str, title: Option<&str>, update: &Value, call_id: &str) -> Value {
     let input = match update.get("rawInput") {
         Some(raw) if !raw.is_null() => raw.clone(),
         _ => {
             let mut input = serde_json::Map::new();
-            if let Some(title) = update.get("title").and_then(Value::as_str) {
+            if let Some(title) = title {
                 input.insert("title".to_owned(), Value::String(title.to_owned()));
             }
             if let Some(kind) = update.get("kind").and_then(Value::as_str) {
@@ -285,7 +339,7 @@ fn tool_call_payload(name: &str, update: &Value, call_id: &str) -> Value {
         "input": input,
         "id": call_id,
         "tool_use_id": call_id,
-        "title": update.get("title").and_then(Value::as_str),
+        "title": title,
     })
 }
 
@@ -440,6 +494,8 @@ pub fn token_usage(local_id: &str, message_id: String, usage: &TurnUsage) -> Ada
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -515,7 +571,7 @@ mod tests {
         assert_eq!(out.len(), 2, "{out:?}");
         let Out::Message(p) = &out[0] else { panic!("{out:?}") };
         assert_eq!(p["content"], "ab");
-        assert!(p["message_id"].is_null());
+        assert!(p["message_id"].as_str().unwrap().starts_with("acp-agent-"));
         let Out::ToolUse(t) = &out[1] else { panic!("{out:?}") };
         assert_eq!(t["type"], "tool_call");
     }

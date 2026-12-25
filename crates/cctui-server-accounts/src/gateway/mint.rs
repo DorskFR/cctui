@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 /// Resolve an account identity by name for a user — either one they OWN or one SHARED to them (`account_shares`), preferring their own on a name clash — and return its provider rows.
 ///
+/// `account_name` may also be the account's id, see `AccountRef::key`.
+///
 /// `Ok(None)` means no such account; `Ok(Some(rows))` may be empty for an identity with no connected providers.
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn account_provider_rows(
@@ -19,15 +21,16 @@ pub async fn account_provider_rows(
 ) -> Result<Option<Vec<ProviderRow>>, sqlx::Error> {
     let account_id: Option<Uuid> = sqlx::query_scalar(
         "SELECT a.id FROM accounts a \
-         WHERE a.name = $2 \
+         WHERE (a.id = $3 OR a.name = $2) \
            AND (a.user_id = $1 OR EXISTS ( \
                SELECT 1 FROM resource_shares s \
                 WHERE s.resource_type = 'account' AND s.resource_id = a.id \
                   AND s.grantee_id = $1 AND s.revoked_at IS NULL)) \
-         ORDER BY (a.user_id = $1) DESC LIMIT 1",
+         ORDER BY (a.id IS NOT DISTINCT FROM $3) DESC, (a.user_id = $1) DESC LIMIT 1",
     )
     .bind(user_id)
     .bind(account_name)
+    .bind(Uuid::try_parse(account_name).ok())
     .fetch_optional(state.pool())
     .await?;
     let Some(account_id) = account_id else { return Ok(None) };
@@ -588,13 +591,19 @@ async fn mint_env_trusted(
             // First token for this session: mint a fresh opaque token (same
             // shape/entropy as other secrets), store its hash AND its
             // encrypted plaintext so resume can re-supply the same string.
+            // Session end revoked the last one: its account pool carries over.
             let token = format!("cctui_s_{}", cctui_server_kernel::auth::mint_secret());
             let token_hash = cctui_server_kernel::auth::sha256_hex(&token);
             let enc = cctui_crypto::encrypt(&token, &key);
             traced(
                 "INSERT INTO session_tokens \
-                 (token_hash, session_id, account_id, encrypted_token, expires_at, user_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                 (token_hash, session_id, account_id, encrypted_token, expires_at, user_id, \
+                  pool_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, \
+                         (SELECT st.pool_id FROM session_tokens st \
+                            JOIN account_providers oa ON oa.id = st.account_id \
+                           WHERE st.session_id = $2 AND oa.family = $7 \
+                           ORDER BY st.created_at DESC LIMIT 1))",
                 |sql| {
                     sqlx::query(sql)
                         .bind(&token_hash)
@@ -603,6 +612,7 @@ async fn mint_env_trusted(
                         .bind(&enc)
                         .bind(Utc::now() + session_token_ttl())
                         .bind(acting)
+                        .bind(family.label())
                         .execute(state.pool())
                 },
             )
