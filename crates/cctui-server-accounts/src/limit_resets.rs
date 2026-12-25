@@ -36,7 +36,7 @@ const BLOCKED_SQL: &str = concat!(
        JOIN session_tokens t ON t.session_id = s.id AND t.revoked_at IS NULL \
        JOIN account_providers p ON p.id = t.account_id \
       WHERE s.soft_limit_reason IS NOT NULL AND s.soft_limit_key <> $1 \
-        AND NOT starts_with(s.soft_limit_key, $2) AND ",
+        AND NOT starts_with(s.soft_limit_key, $2) AND s.ended_at IS NULL AND ",
     live_sessions_predicate!("s"),
 );
 
@@ -216,6 +216,14 @@ mod tests {
                 bind(&pool, user, &session, json!({})).await;
                 block(&pool, &session, soft_limit::KEY_SESSION).await;
             }
+            let (user, stopped) = seed_session(&pool, "limit-stopped").await;
+            bind(&pool, user, &stopped, json!({})).await;
+            block(&pool, &stopped, soft_limit::KEY_SESSION).await;
+            sqlx::query("UPDATE sessions SET ended_at = now(), status = 'ended' WHERE id = $1")
+                .bind(&stopped)
+                .execute(&pool)
+                .await
+                .unwrap();
             let host = crate::test_host::Host::new(pool.clone());
             let still = async || {
                 sqlx::query_scalar::<_, i64>(
@@ -226,9 +234,10 @@ mod tests {
                 .unwrap()
             };
             sweep(&host).await;
-            assert_eq!(still().await, 1);
+            assert_eq!(still().await, 2);
             sweep(&host).await;
-            assert_eq!(still().await, 0);
+            assert_eq!(still().await, 1);
+            assert!(blocked(&pool, &stopped).await, "a stopped session is left alone");
         })
         .await;
     }
