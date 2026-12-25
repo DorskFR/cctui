@@ -57,7 +57,8 @@ async fn due(pool: &sqlx::PgPool, name: &str) -> (uuid::Uuid, super::DueTimer) {
 async fn read(pool: &sqlx::PgPool, id: &str) -> super::DueTimer {
     sqlx::query_as(
         "SELECT s.id, s.status, s.tempo, s.soft_limit_reason, s.ended_at, \
-                t.timer_prompt AS prompt, t.timer_at AS due_at, t.timer_ticks \
+                t.timer_prompt AS prompt, t.timer_at AS due_at, t.timer_ticks, \
+                CASE WHEN t.put_off_to = t.timer_at THEN t.first_due_at END AS first_due_at \
          FROM sessions s JOIN session_timers t ON t.session_id = s.id WHERE s.id = $1",
     )
     .bind(id)
@@ -122,6 +123,62 @@ async fn a_timer_due_while_the_daemon_is_away_stays_set() {
     let (prompt, soon, ticks) = stored(&state.pool, &timer.id).await;
     assert_eq!((prompt.as_deref(), soon, ticks), (Some("look again"), Some(true), 0));
     cleanup(&state.pool, user, &timer.id).await;
+}
+
+/// The daemon may have got the wake that seemed to fail; under the same id it
+/// gives it to the agent only once.
+#[tokio::test]
+async fn a_wake_that_is_put_off_keeps_its_id_and_a_new_timer_gets_its_own() {
+    let Some(state) = state("keepalive_timer_put_off").await else { return };
+    let pool = &state.pool;
+    let (user, timer) = due(pool, "keepalive-put-off").await;
+    let wake = timer.wake_id();
+    for _ in 0..2 {
+        super::send_timer(&state, &read(pool, &timer.id).await).await;
+    }
+    let put_off = read(pool, &timer.id).await;
+    assert_ne!(put_off.due_at, timer.due_at, "no daemon took it");
+    let mut rx = connect(&state, &timer.id).await;
+    super::send_timer(&state, &put_off).await;
+    assert_eq!(replies(&mut rx), [Some(wake)]);
+
+    sqlx::query(
+        "UPDATE session_timers SET timer_at = now(), timer_prompt = 'again' WHERE session_id = $1",
+    )
+    .bind(&timer.id)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_ne!(read(pool, &timer.id).await.wake_id(), wake);
+    cleanup(pool, user, &timer.id).await;
+}
+
+#[tokio::test]
+async fn a_wake_the_daemon_refuses_is_set_again() {
+    let Some(state) = state("keepalive_timer_refused").await else { return };
+    let pool = &state.pool;
+    let (user, timer) = due(pool, "keepalive-refused").await;
+    let mut rx = connect(&state, &timer.id).await;
+    let machine: uuid::Uuid = sqlx::query_scalar("SELECT machine_uuid FROM sessions WHERE id = $1")
+        .bind(&timer.id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    super::send_timer(&state, &timer).await;
+    assert_eq!(replies(&mut rx), [Some(timer.wake_id())]);
+    assert_eq!(stored(pool, &timer.id).await, (None, None, 1));
+
+    let refused = async |machine| {
+        cctui_server_sessions::keepalive::wake_refused(pool, machine, timer.wake_id())
+            .await
+            .unwrap()
+    };
+    assert!(!refused(uuid::Uuid::new_v4()).await, "another machine has no say in it");
+    assert!(refused(machine).await);
+    let (prompt, soon, ticks) = stored(pool, &timer.id).await;
+    assert_eq!((prompt.as_deref(), soon, ticks), (Some("look again"), Some(true), 1), "counted");
+    assert!(!refused(machine).await, "once");
+    cleanup(pool, user, &timer.id).await;
 }
 
 #[tokio::test]

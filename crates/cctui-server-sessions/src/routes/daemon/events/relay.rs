@@ -69,6 +69,11 @@ async fn on_command_result<S: SessionsContext>(
         {
             tracing::warn!(%command_id, "releasing a refused turn failed: {e}");
         }
+        match crate::keepalive::wake_refused(state.pool(), machine_id, command_id).await {
+            Ok(true) => tracing::info!(%command_id, "a refused wake is set again"),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(%command_id, "setting a refused wake again failed: {e}"),
+        }
     }
     verdict::on_command_result(state, machine_id, command_id, ok, error.as_deref()).await;
     let known = match state.machine_launches_find(&command_id.to_string(), None).await {
