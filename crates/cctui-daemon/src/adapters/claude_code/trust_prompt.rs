@@ -8,8 +8,10 @@ use serde_json::json;
 const WINDOW: usize = 8192;
 const CLEAR_AFTER: usize = 256;
 
-const QUESTIONS: &[&[u8]] =
-    &[b"isthisaprojectyoucreatedoroneyoutrust", b"doyoutrustthefilesinthisfolder"];
+const QUESTIONS: &[&[u8]] = &[
+    b"isthisaprojectyoucreatedoroneyoutrust",
+    b"doyoutrustthefilesinthisfolder",
+];
 const ACCEPTS: &[&[u8]] = &[b"yes,itrustthisfolder", b"yes,proceed"];
 const EXIT: &[u8] = b"no,exit";
 const CURSOR: &[u8] = "\u{276f}".as_bytes();
@@ -215,6 +217,9 @@ mod tests {
     /// Its repaint after one Down arrow: the cursor moves onto "Yes".
     const RECORDED_DOWN: &[u8] = include_bytes!("fixtures/trust_dialog_2.1.345_down.bin");
 
+    /// The first paint in 2.1.358, which words the question anew.
+    const RECORDED_358: &[u8] = include_bytes!("fixtures/trust_dialog_2.1.358.bin");
+
     /// A layout with numbered options and "Yes" preselected.
     fn numbered_dialog_frame() -> Vec<u8> {
         let mut f = Vec::new();
@@ -259,11 +264,13 @@ mod tests {
 
     #[test]
     fn trust_prompt_matches_recorded_dialog_split_anywhere() {
-        for mid in 1..RECORDED.len() {
-            let mut d = TrustPromptDetector::default();
-            let seen = [d.feed(&RECORDED[..mid]), d.feed(&RECORDED[mid..])];
-            assert_eq!(seen.iter().flatten().collect::<Vec<_>>(), [&true], "split at {mid}");
-            assert_eq!(d.accept_keys(), DEFAULT_ACCEPT, "split at {mid}");
+        for recorded in [RECORDED, RECORDED_358] {
+            for mid in 1..recorded.len() {
+                let mut d = TrustPromptDetector::default();
+                let seen = [d.feed(&recorded[..mid]), d.feed(&recorded[mid..])];
+                assert_eq!(seen.iter().flatten().collect::<Vec<_>>(), [&true], "split at {mid}");
+                assert_eq!(d.accept_keys(), DEFAULT_ACCEPT, "split at {mid}");
+            }
         }
     }
 
@@ -283,10 +290,12 @@ mod tests {
 
     #[test]
     fn real_startup_trust_dialog_is_still_detected() {
-        let mut d = TrustPromptDetector::default();
-        assert_eq!(d.feed(RECORDED), Some(true));
-        assert_eq!(d.accept_keys(), ACCEPT_BELOW);
-        assert_eq!(accept_keys_on_screen(RECORDED), Some(ACCEPT_BELOW));
+        for recorded in [RECORDED, RECORDED_358] {
+            let mut d = TrustPromptDetector::default();
+            assert_eq!(d.feed(recorded), Some(true));
+            assert_eq!(d.accept_keys(), ACCEPT_BELOW);
+            assert_eq!(accept_keys_on_screen(recorded), Some(ACCEPT_BELOW));
+        }
         assert_eq!(accept_keys_on_screen(&numbered_dialog_frame()), Some(ACCEPT_SELECTED));
     }
 
