@@ -184,3 +184,76 @@ async fn an_image_result_is_stored_once_by_reference_and_served_to_each_session(
     drop_machines(&pool, &[a, b], &[(uid, mid)]).await;
     sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1").bind(&hash).execute(&pool).await.ok();
 }
+
+/// The daemon reads old lines of a transcript again after every restart.
+#[tokio::test]
+async fn a_shortened_output_does_not_come_back_in_full_and_nothing_else_is_dropped() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("ingest_shortened") else {
+        return;
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .expect("connect test db");
+    let (uid, mid) = seed_machine(&pool, "ingest_shortened").await;
+    let sid = seed_owned_session(&pool, uid, mid).await;
+    let other = seed_owned_session(&pool, uid, mid).await;
+    let output =
+        |text: &str| json!({ "kind": "tool_result", "tool_use_id": "t1", "content": text });
+    let row = |sid: &str, text: &str, turn_id| NewEvent {
+        local_id: sid.to_owned(),
+        event_type: "tool_use",
+        payload: output(text),
+        turn_id,
+    };
+    let turn = Some(Uuid::new_v4());
+    let id = insert_event(&pool, mid, uid, row(&sid, "the full output", turn))
+        .await
+        .expect("insert")
+        .expect("new row");
+    sqlx::query(
+        "INSERT INTO storage_lifecycle_originals (event_id, session_id, content_hash) \
+         SELECT id, session_id, content_hash FROM stream_events WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .expect("original");
+    sqlx::query("UPDATE stream_events SET payload = $2 WHERE id = $1")
+        .bind(id)
+        .bind(output("[removed]"))
+        .execute(&pool)
+        .await
+        .expect("shorten");
+
+    let again = row(&sid, "the full output", turn);
+    assert_eq!(insert_event(&pool, mid, uid, again).await.expect("single"), None);
+    let batch = vec![
+        row(&sid, "the full output", turn),
+        row(&sid, "another output", turn),
+        row(&sid, "the full output", Some(Uuid::new_v4())),
+        row(&other, "the full output", turn),
+    ];
+    let new: Vec<bool> = insert_events(&pool, mid, uid, batch)
+        .await
+        .expect("batch")
+        .iter()
+        .map(Option::is_some)
+        .collect();
+    assert_eq!(new, [false, true, true, true], "only the shortened event itself is known");
+    let stored: serde_json::Value =
+        sqlx::query_scalar("SELECT payload FROM stream_events WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("stored row");
+    assert_eq!(stored["content"], "[removed]");
+
+    sqlx::query("DELETE FROM stream_events WHERE session_id = ANY($1)")
+        .bind(vec![sid.clone(), other.clone()])
+        .execute(&pool)
+        .await
+        .expect("its original goes with the event");
+    drop_machines(&pool, &[sid, other], &[(uid, mid)]).await;
+}
