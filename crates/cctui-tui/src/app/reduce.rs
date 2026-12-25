@@ -18,7 +18,7 @@ pub fn reduce(app: &mut App, action: Action) -> Vec<Effect> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn reduce_action(app: &mut App, action: Action) -> Vec<Effect> {
+pub(super) fn reduce_action(app: &mut App, action: Action) -> Vec<Effect> {
     match action {
         Action::Auth(auth) => super::identity::reduce_auth(app, auth),
         Action::RowAction(action) => row_actions::reduce_row_actions(app, action),
@@ -47,8 +47,8 @@ fn reduce_action(app: &mut App, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::PasteText(text) => {
-            if super::cmdline::paste(app, &text) {
-                return Vec::new();
+            if let Some(effects) = super::paste::into_field(app, &text) {
+                return effects;
             }
             app.input_active = true;
             app.message_input.insert_str(&text);

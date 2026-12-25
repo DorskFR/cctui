@@ -226,9 +226,20 @@ fn edit(search: &mut ListSearch, key: KeyEvent) {
         }
         _ => return,
     }
+    edited(search);
+}
+
+fn edited(search: &mut ListSearch) {
     search.terms = free_terms(&search.query);
     search.values.clear();
     search.answered = false;
+}
+
+/// Puts a paste, already made one line, into the open search.
+pub fn paste(app: &mut App, line: &str) {
+    app.list_search.query.push_str(line);
+    edited(&mut app.list_search);
+    schedule(app);
 }
 
 /// Arms the debounce. The request itself goes out on the tick that finds the
