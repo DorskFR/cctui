@@ -655,6 +655,21 @@ pub async fn limits_of(
         }))
 }
 
+/// Gives a follow-up whose request names no limits those of its source: the
+/// dialog has no field for them.
+pub async fn keep_limits(
+    pool: &PgPool,
+    req: &mut cctui_proto::api::SpawnRequest,
+) -> sqlx::Result<()> {
+    if req.spawn_capability.is_none()
+        && let Some(source) = crate::followup::parent_of(req)
+    {
+        let limits = limits_of(pool, source).await?;
+        req.spawn_capability = limits;
+    }
+    Ok(())
+}
+
 fn ask(instruction: &str) -> String {
     match instruction.trim() {
         "" => crate::followup::DEFAULT_INSTRUCTION.to_owned(),
