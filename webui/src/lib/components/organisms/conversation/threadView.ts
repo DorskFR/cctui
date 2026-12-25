@@ -155,20 +155,33 @@ function injectedFirstTurn(body: string): { prose: string } | null {
 	return blocks.some((b) => b.kind === 'previous-conversation') ? { prose: prose.trim() } : null;
 }
 
-/** The marker's instruction stands in for the first turn's prose. */
+/** Written below the instruction by the server (`UNCARRIED` in `followup_op.rs`). */
+const UNCARRIED = 'These files were attached in the previous session but could not be carried over:';
+
+/** What a first turn says beyond the instruction its marker shows: the files
+ *  that were lost on the way, or a message delivered in the same turn. */
+function beyond(prose: string, instruction: string): string {
+	const own = instruction.trim();
+	if (prose.startsWith(own)) return prose.slice(own.length).trim();
+	const at = prose.indexOf(UNCARRIED);
+	return at < 0 ? '' : prose.slice(at);
+}
+
+function withBody(ev: AgentEvent, body: string): AgentEvent {
+	return ev.type === 'reply'
+		? { ...ev, content: body }
+		: { ...(ev as Extract<AgentEvent, { type: 'text' }>), content: `${USER_PREFIX} ${body}` };
+}
+
+/** The marker's instruction stands in for the same words in the first turn. */
 export function stripFirstTurn(events: AgentEvent[], instruction: string | null): AgentEvent[] {
 	const at = events.findIndex((e) => userBody(e) !== null);
 	if (at < 0) return events;
 	const first = events[at];
 	const injected = injectedFirstTurn(userBody(first) ?? '');
 	if (!injected) return events;
-	const rest = [...events.slice(0, at), ...events.slice(at + 1)];
-	if (instruction || !injected.prose) return rest;
-	const prose: AgentEvent =
-		first.type === 'reply'
-			? { ...first, content: injected.prose }
-			: { ...(first as Extract<AgentEvent, { type: 'text' }>), content: `${USER_PREFIX} ${injected.prose}` };
-	return [...events.slice(0, at), prose, ...events.slice(at + 1)];
+	const prose = instruction ? beyond(injected.prose, instruction) : injected.prose;
+	return [...events.slice(0, at), ...(prose ? [withBody(first, prose)] : []), ...events.slice(at + 1)];
 }
 
 export function instructionEvent(mark: FollowupMark): AgentEvent | null {
@@ -235,8 +248,10 @@ export function segmentsOf(entries: readonly PageEntry[]): ThreadSegment[] {
 		if (e.injected) continue;
 		const ev = eventOf(e);
 		const firstTurn = ev.seq != null && injectedSeqs.get(e.generation)?.has(ev.seq);
-		if (firstTurn && marks.get(e.generation)?.instruction) continue;
-		segment(e.generation, e.session_id).events.push(ev);
+		const instruction = firstTurn ? marks.get(e.generation)?.instruction : null;
+		const body = instruction ? beyond((userBody(ev) ?? '').trim(), instruction) : null;
+		if (body === '') continue;
+		segment(e.generation, e.session_id).events.push(body === null ? ev : withBody(ev, body));
 	}
 	for (const seg of out) {
 		if (seg.generation >= 2) seg.events = generationEvents(seg.events, seg.mark);
