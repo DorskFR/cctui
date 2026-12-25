@@ -53,19 +53,24 @@ const REEXEC_GRACE: Duration = Duration::from_secs(3);
 /// A launch held to its own limit still gets its first turn out.
 const BUSY_DEFER_CAP: Duration = crate::launchgate::MAX_HOLD.saturating_add(Duration::from_mins(5));
 
-static BUSY_TURNS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static BUSY_TURNS: AtomicUsize = AtomicUsize::new(0);
 
 /// Held while an adapter's child is mid-turn or a launch waits to send its
 /// first one; the auto-update re-exec, which would end either, waits for every
 /// guard to drop.
 #[derive(Debug)]
-pub struct BusyTurn(());
+pub struct BusyTurn(&'static AtomicUsize);
 
 impl BusyTurn {
     #[must_use]
     pub fn hold() -> Self {
-        BUSY_TURNS.fetch_add(1, Ordering::SeqCst);
-        Self(())
+        Self::hold_in(&BUSY_TURNS)
+    }
+
+    /// Counted in `turns`, so that a test need not share the count of its process.
+    pub(crate) fn hold_in(turns: &'static AtomicUsize) -> Self {
+        turns.fetch_add(1, Ordering::SeqCst);
+        Self(turns)
     }
 
     /// How many are held in this process.
@@ -77,7 +82,7 @@ impl BusyTurn {
 
 impl Drop for BusyTurn {
     fn drop(&mut self) {
-        BUSY_TURNS.fetch_sub(1, Ordering::SeqCst);
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

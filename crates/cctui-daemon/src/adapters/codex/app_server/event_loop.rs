@@ -1922,11 +1922,13 @@ done
 
     #[tokio::test]
     async fn stop_ends_a_retry_that_is_due() {
-        let (_dir, bin) = fake_codex(&turn_server_script(concat!(
+        let script = turn_server_script(concat!(
             r#"echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"t-1","#,
             r#""turn":{"id":"u","items":[],"status":"failed","error":{"message":"overloaded","#,
             r#""codexErrorInfo":"serverOverloaded"}}}}'"#,
-        )));
+        ));
+        // The interrupts of a thread are kept for the whole process.
+        let (_dir, bin) = fake_codex(&script.replace("t-1", "t-retry"));
         let (tx, mut rx) = mpsc::channel(64);
         let shutdown = CancellationToken::new();
         let session = CodexSession::new_fresh(
@@ -1953,7 +1955,7 @@ done
                 match rx.recv().await.expect("the session lives") {
                     AdapterEvent::Status { state: Some(state), .. } if state == "working" => {
                         pressed =
-                            pressed || super::super::registry::raise_interrupt("t-1", &[stop]);
+                            pressed || super::super::registry::raise_interrupt("t-retry", &[stop]);
                     }
                     AdapterEvent::Status { state: Some(state), .. } if state == "failed" => {
                         failed = pressed;

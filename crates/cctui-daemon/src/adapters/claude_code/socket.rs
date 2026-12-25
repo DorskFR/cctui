@@ -196,6 +196,16 @@ pub enum QuestionOpen {
     AfterEnter,
 }
 
+/// Somebody writes in the message that stands in the input line: an Enter
+/// would send their half sentence along.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("somebody edits the message in the terminal")]
+pub struct HandEdited;
+
+fn written_in(screen: &str, first: Option<&str>, text: &str) -> bool {
+    composer::held_draft(screen).is_some_and(|draft| composer::written_in(&draft, first, text))
+}
+
 /// How [`attach_submit`] decides an Enter actually submitted the draft.
 #[derive(Debug, Clone)]
 pub enum SubmitConfirm {
@@ -327,8 +337,14 @@ pub fn composer_known_empty(short: &str) -> bool {
 /// ingesting the paste — image paths take seconds (claude reads the file and
 /// swaps it for an `[Image #N]` placeholder), so no fixed delay is safe.
 /// Wait for the screen to go quiet, press Enter, and re-press until `confirm`
-/// proves it landed. An open menu gets no Enter: [`QuestionOpen`].
-pub async fn attach_submit(socket: &Path, short: &str, confirm: &SubmitConfirm) -> Result<()> {
+/// proves it landed. An open menu gets no Enter: [`QuestionOpen`]. Nor does a
+/// draft of `text` that somebody writes in: [`HandEdited`].
+pub async fn attach_submit(
+    socket: &Path,
+    short: &str,
+    text: &str,
+    confirm: &SubmitConfirm,
+) -> Result<()> {
     /// Window in which a submitted Enter must produce its confirm signal.
     const CONFIRM: Duration = wait_ms(1500);
     /// Poll cadence for the transcript while draining PTY bytes.
@@ -339,7 +355,7 @@ pub async fn attach_submit(socket: &Path, short: &str, confirm: &SubmitConfirm) 
     const MAX_LANDED_ENTERS: u32 = 2;
 
     if matches!(confirm, SubmitConfirm::Composer) {
-        return attach_submit_probed(socket, short).await;
+        return attach_submit_probed(socket, short, text).await;
     }
 
     let (attempts, confirm_window) = match confirm {
@@ -353,16 +369,16 @@ pub async fn attach_submit(socket: &Path, short: &str, confirm: &SubmitConfirm) 
     let (mut reader, mut write_half) = attach_handshake(socket, short).await?;
     let mut buf = vec![0_u8; READ_BUF];
     let mut landed_enters = 0_u32;
-    let frame = settle(&mut reader, &mut buf).await?;
+    let first = composer::strip_ansi(&settle(&mut reader, &mut buf).await?);
+    let first_draft = composer::held_draft(&first);
 
     for attempt in 1..=attempts {
-        let state = if attempt == 1 {
-            composer::composer_state(&composer::strip_ansi(&frame))
-        } else {
-            probe_composer(socket, short).await
-        };
-        if landed_behind_menu(state, confirm, attempt)? {
+        let screen = if attempt == 1 { first.clone() } else { probe_screen(socket, short).await };
+        if landed_behind_menu(composer::composer_state(&screen), confirm, attempt)? {
             return Ok(());
+        }
+        if attempt > 1 && written_in(&screen, first_draft.as_deref(), text) {
+            return Err(HandEdited.into());
         }
         write_half.write_all(b"\r").await?;
         write_half.flush().await?;
@@ -424,6 +440,8 @@ pub struct Standing<'a> {
     pub confirm: &'a SubmitConfirm,
     /// An Enter was pressed on it.
     pub pressed: bool,
+    /// See [`HandEdited`]: no Enter any more, whoever wrote there sends it.
+    pub edited: bool,
     pub stop: &'a CancellationToken,
     /// How long it may stand before somebody is told.
     pub slow_after: Duration,
@@ -463,7 +481,8 @@ where
     let started = tokio::time::Instant::now();
     let mut say_slow = Some(say_slow);
     let (mut pressed, mut stands) = (message.pressed, !message.pressed);
-    let mut seen: Option<String> = None;
+    let (mut seen, mut first): (Option<String>, Option<String>) = (None, None);
+    let mut edited = message.edited;
     let (mut wait, mut blind) = (FIRST, 0_u32);
     loop {
         if user_line_landed(message.confirm) {
@@ -492,10 +511,18 @@ where
                         after => stands = after == composer::ComposerState::Holding,
                     }
                 }
-                if seen.is_none() {
+                let known = first.is_some();
+                if first.is_none() {
+                    first.clone_from(&draft);
+                }
+                edited |= known
+                    && draft
+                        .as_deref()
+                        .is_some_and(|d| composer::written_in(d, first.as_deref(), message.text));
+                if seen.is_none() && !edited {
                     wait = FIRST;
                 }
-                seen = draft;
+                seen = draft.filter(|_| !edited);
             }
             composer::ComposerState::Menu => {}
             composer::ComposerState::Unknown => {
@@ -631,12 +658,17 @@ async fn composer_emptied(socket: &Path, short: &str) -> bool {
 /// Read the composer off a fresh full-screen repaint. Unreadable, unattachable
 /// or slow answers `Unknown` — callers must never press Enter on a guess.
 async fn probe_composer(socket: &Path, short: &str) -> composer::ComposerState {
+    composer::composer_state(&probe_screen(socket, short).await)
+}
+
+/// A fresh full-screen repaint, empty when it cannot be had in time.
+async fn probe_screen(socket: &Path, short: &str) -> String {
     /// How long the probe collects bytes for its frame.
     const WINDOW: Duration = wait_ms(700);
     /// Bound on the whole probe — an unattachable worker must not hang a submit.
     const TIMEOUT: Duration = wait_ms(3000);
 
-    read_composer(socket, short, WINDOW, WINDOW, TIMEOUT).await
+    read_screen(socket, short, WINDOW, WINDOW, TIMEOUT).await
 }
 
 /// Read the composer off a fresh repaint, returning once the repaint has gone
@@ -647,23 +679,23 @@ async fn probe_composer_settled(socket: &Path, short: &str) -> composer::Compose
     const QUIET: Duration = wait_ms(250);
     const TIMEOUT: Duration = wait_ms(3000);
 
-    read_composer(socket, short, WINDOW, QUIET, TIMEOUT).await
+    composer::composer_state(&read_screen(socket, short, WINDOW, QUIET, TIMEOUT).await)
 }
 
-async fn read_composer(
+async fn read_screen(
     socket: &Path,
     short: &str,
     window: Duration,
     quiet: Duration,
     bound: Duration,
-) -> composer::ComposerState {
+) -> String {
     match tokio::time::timeout(bound, attach_screen(socket, short, window, quiet)).await {
-        Ok(Ok(screen)) => composer::composer_state(&screen),
+        Ok(Ok(screen)) => screen,
         Ok(Err(err)) => {
             tracing::debug!(%err, %short, "composer probe failed");
-            composer::ComposerState::Unknown
+            String::new()
         }
-        Err(_) => composer::ComposerState::Unknown,
+        Err(_) => String::new(),
     }
 }
 
@@ -754,7 +786,7 @@ pub async fn attach_trust_dialog(socket: &Path, short: &str, accept: bool) -> Re
 /// full-screen repaint. Re-press only while the draft is provably still there,
 /// which is the one state where another Enter cannot double-submit. A menu on
 /// the screen gets no Enter at all, not even the first.
-async fn attach_submit_probed(socket: &Path, short: &str) -> Result<()> {
+async fn attach_submit_probed(socket: &Path, short: &str, text: &str) -> Result<()> {
     /// Grace for the composer to finish ingesting the paste (image paths are
     /// read and swapped for `[Image #N]`) before the first Enter.
     const INGEST_GRACE: Duration = wait_ms(1200);
@@ -770,10 +802,11 @@ async fn attach_submit_probed(socket: &Path, short: &str) -> Result<()> {
     // Draining is not optional: an unread attach backs up the worker's PTY
     // writer.
     let frame = drain_for(&mut reader, &mut buf, INGEST_GRACE).await?;
-    let state = composer::composer_state(&composer::strip_ansi(&frame));
-    if state == composer::ComposerState::Menu {
+    let first = composer::strip_ansi(&frame);
+    if composer::composer_state(&first) == composer::ComposerState::Menu {
         return Err(QuestionOpen::BeforeEnter.into());
     }
+    let first_draft = composer::held_draft(&first);
 
     let mut unknown = 0_u32;
     for attempt in 1..=MAX_ATTEMPTS {
@@ -781,7 +814,8 @@ async fn attach_submit_probed(socket: &Path, short: &str) -> Result<()> {
         write_half.flush().await?;
         drain_for(&mut reader, &mut buf, AFTER_ENTER).await?;
 
-        let state = probe_composer(socket, short).await;
+        let screen = probe_screen(socket, short).await;
+        let state = composer::composer_state(&screen);
         if matches!(state, composer::ComposerState::Unknown) {
             unknown += 1;
         } else {
@@ -794,6 +828,9 @@ async fn attach_submit_probed(socket: &Path, short: &str) -> Result<()> {
                 }
                 tokio::time::sleep(wait_ms(200)).await;
                 return Ok(());
+            }
+            composer::SubmitStep::Press if written_in(&screen, first_draft.as_deref(), text) => {
+                return Err(HandEdited.into());
             }
             composer::SubmitStep::Press => {}
             composer::SubmitStep::GiveUp if state == composer::ComposerState::Menu => {
@@ -1171,7 +1208,7 @@ mod tests {
             tokio::time::sleep(wait_ms(400)).await;
         });
 
-        attach_submit(&sock, "aaaaaaaa", &SubmitConfirm::Repaint)
+        attach_submit(&sock, "aaaaaaaa", "", &SubmitConfirm::Repaint)
             .await
             .expect("submit should succeed via retry");
         server.await.unwrap();
@@ -1216,9 +1253,14 @@ mod tests {
             tokio::time::sleep(wait_ms(600)).await;
         });
 
-        attach_submit(&sock, "aaaaaaaa", &SubmitConfirm::Transcript { path: transcript, baseline })
-            .await
-            .expect("submit should confirm via transcript growth");
+        attach_submit(
+            &sock,
+            "aaaaaaaa",
+            "",
+            &SubmitConfirm::Transcript { path: transcript, baseline },
+        )
+        .await
+        .expect("submit should confirm via transcript growth");
         server.await.unwrap();
     }
 
@@ -1419,7 +1461,7 @@ mod tests {
             let (server, _, typed) = spawn_idle_worker(listener, frame);
             let (result, want) = match &confirm {
                 Some(confirm) => (
-                    Box::pin(attach_submit(&sock, "aaaaaaaa", confirm)).await,
+                    Box::pin(attach_submit(&sock, "aaaaaaaa", "", confirm)).await,
                     QuestionOpen::BeforeEnter,
                 ),
                 None => (
@@ -1470,6 +1512,7 @@ mod tests {
         let err = attach_submit(
             &sock,
             "aaaaaaaa",
+            "",
             &SubmitConfirm::Transcript { path: transcript, baseline },
         )
         .await
@@ -1495,7 +1538,7 @@ mod tests {
             write_half.write_all(b"{\"ok\":true,\"op\":\"attach\"}\n").await.unwrap();
         });
 
-        let err = attach_submit(&sock, "aaaaaaaa", &SubmitConfirm::Repaint)
+        let err = attach_submit(&sock, "aaaaaaaa", "", &SubmitConfirm::Repaint)
             .await
             .expect_err("FIN must be an error");
         assert!(err.to_string().contains("detached"), "unexpected error: {err}");
@@ -1570,7 +1613,7 @@ mod tests {
         let server = spawn_busy_worker(listener, std::sync::Arc::clone(&enters), 1);
 
         let started = std::time::Instant::now();
-        attach_submit(&sock, "aaaaaaaa", &SubmitConfirm::Composer)
+        attach_submit(&sock, "aaaaaaaa", "", &SubmitConfirm::Composer)
             .await
             .expect("submit should confirm once the composer empties");
         assert_eq!(enters.load(Ordering::SeqCst), 2, "one swallowed Enter, one that landed");
@@ -1589,7 +1632,7 @@ mod tests {
         let enters = std::sync::Arc::new(AtomicU32::new(0));
         let server = spawn_busy_worker(listener, std::sync::Arc::clone(&enters), 0);
 
-        attach_submit(&sock, "aaaaaaaa", &SubmitConfirm::Composer)
+        attach_submit(&sock, "aaaaaaaa", "", &SubmitConfirm::Composer)
             .await
             .expect("submit should confirm on the first Enter");
         assert_eq!(enters.load(Ordering::SeqCst), 1, "exactly one Enter");
@@ -1624,7 +1667,7 @@ mod tests {
         let hint = "\u{1b}[2J\u{2500}\u{2500}\r\n\u{276f}\u{a0}\u{1b}[39m\u{1b}[7mP\u{1b}[27m\u{1b}[2mress up \
                     to edit queued messages\u{1b}[22m\r\n\u{2500}\u{2500}\r\n";
         let (server, _, typed) = spawn_idle_worker(listener, hint);
-        Box::pin(attach_submit(&sock, "aaaaaaaa", &SubmitConfirm::Composer)).await.unwrap();
+        Box::pin(attach_submit(&sock, "aaaaaaaa", "", &SubmitConfirm::Composer)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(typed.lock().unwrap().as_slice(), b"\r");
         server.abort();
@@ -1635,7 +1678,7 @@ mod tests {
         stop: &'a CancellationToken,
         slow_after: Duration,
     ) -> Standing<'a> {
-        Standing { text: "line", confirm, pressed: true, stop, slow_after }
+        Standing { text: "line", confirm, pressed: true, edited: false, stop, slow_after }
     }
 
     /// The message went in and a person writes, or claude suggests something: no Enter sends that.
@@ -1689,7 +1732,7 @@ mod tests {
         let enters = std::sync::Arc::new(AtomicU32::new(0));
         let server = spawn_busy_worker(listener, std::sync::Arc::clone(&enters), 6);
         let confirm = SubmitConfirm::Composer;
-        let err = Box::pin(attach_submit(&sock, "aaaaaaaa", &confirm)).await.unwrap_err();
+        let err = Box::pin(attach_submit(&sock, "aaaaaaaa", "", &confirm)).await.unwrap_err();
         assert!(err.to_string().contains("still in the composer"), "{err}");
 
         let (stop, told) = (CancellationToken::new(), AtomicU32::new(0));
@@ -1711,7 +1754,7 @@ mod tests {
     #[tokio::test]
     async fn a_message_that_stands_to_the_end_is_lost() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        for removed in [false, true] {
+        for (removed, words) in [(false, None), (true, None), (true, Some("line and I"))] {
             let dir = tempfile::tempdir().unwrap();
             let sock = dir.path().join("control.sock");
             let listener = tokio::net::UnixListener::bind(&sock).unwrap();
@@ -1719,9 +1762,12 @@ mod tests {
             let ended = std::sync::Arc::clone(&gone);
             let keys = Typed::default();
             let typed = std::sync::Arc::clone(&keys);
+            let looks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let looked = std::sync::Arc::clone(&looks);
             let server = tokio::spawn(async move {
                 for changed in 0.. {
                     let Ok((stream, _)) = listener.accept().await else { return };
+                    looked.fetch_add(1, Ordering::SeqCst);
                     let gone = ended.load(Ordering::SeqCst);
                     let typed = std::sync::Arc::clone(&typed);
                     tokio::spawn(async move {
@@ -1733,7 +1779,12 @@ mod tests {
                             let _ = write_half.write_all(b"{\"ok\":true,\"alive\":false}\n").await;
                             return;
                         }
-                        let screen = format!("{{\"ok\":true}}\n> line {changed}\n");
+                        let draft = match words {
+                            Some(words) if changed > 0 => words.to_owned(),
+                            Some(_) => "line".to_owned(),
+                            None => format!("line {changed}"),
+                        };
+                        let screen = format!("{{\"ok\":true}}\n> {draft}\n");
                         let _ = write_half.write_all(screen.as_bytes()).await;
                         let mut rest = Vec::new();
                         let _ = reader.read_to_end(&mut rest).await;
@@ -1751,6 +1802,9 @@ mod tests {
             let wait = Box::pin(attach_submit_patiently(&sock, "aaaaaaaa", &message, say));
             let end = async {
                 tokio::time::sleep(Duration::from_millis(1600)).await;
+                while words.is_some() && looks.load(Ordering::SeqCst) < 5 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
                 if removed {
                     stop.cancel();
                 } else {
@@ -1759,7 +1813,7 @@ mod tests {
             };
             let bound = Duration::from_secs(20);
             let (stood, ()) = tokio::join!(tokio::time::timeout(bound, wait), end);
-            assert_eq!(stood.expect("it ends"), Stood::Lost, "removed: {removed}");
+            assert_eq!(stood.expect("it ends"), Stood::Lost, "{removed}, {words:?}");
             assert!(!told.load(Ordering::SeqCst), "nobody is told so soon");
             assert!(keys.lock().unwrap().is_empty(), "no Enter into a draft that is being changed");
             server.abort();
@@ -1808,7 +1862,7 @@ mod tests {
             }
         });
 
-        let err = attach_submit(&sock, "aaaaaaaa", &SubmitConfirm::Composer)
+        let err = attach_submit(&sock, "aaaaaaaa", "", &SubmitConfirm::Composer)
             .await
             .expect_err("an unreadable screen cannot confirm a submit");
         assert!(err.to_string().contains("composer"), "unexpected error: {err}");
