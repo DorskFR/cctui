@@ -1554,6 +1554,8 @@ still suspended, `deduplicated` carries
 `queue_position` too. `queue_position` counts the profile's suspended Jobs
 oldest first, the order they are resumed in.
 
+A `409` means the `session_id` belongs to a session of another user.
+
 A `502` means nothing was placed: the dispatcher was offline or refused the
 spec. A `504` means the dispatcher took the dispatch but did not answer within
 90 s or dropped its connection first: the worker may still start, the use stays

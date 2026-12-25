@@ -284,6 +284,60 @@ async fn dispatch_rejects_scope_and_reserved_environment_before_minting_a_worker
 }
 
 #[tokio::test]
+async fn a_dispatch_naming_another_users_session_is_refused_before_anything_is_written() {
+    let Some(mut f) = Fixture::new(StatusCode::OK, json!({"handle":"job/review"})).await else {
+        return;
+    };
+    let (registered, dispatched, own) =
+        (Uuid::new_v4().to_string(), Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    let other = Uuid::new_v4();
+    for (sid, user) in [(&registered, other), (&own, f.ctx.user_id)] {
+        sqlx::query(
+            "INSERT INTO sessions (id, machine_id, working_dir, user_id, status) \
+             VALUES ($1, 'm1', '/w', $2, 'active')",
+        )
+        .bind(sid)
+        .bind(user)
+        .execute(&f.host.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO dispatch_records (session_id, user_id, dispatcher_name, outcome) \
+         VALUES ($1, $2, 'executor', 'forwarded')",
+    )
+    .bind(&dispatched)
+    .bind(other)
+    .execute(&f.host.pool)
+    .await
+    .unwrap();
+
+    for sid in [&registered, &dispatched] {
+        let mut request = Fixture::request(json!({"spawn_capability": {"max_children": 10}}));
+        request.session_id = Some(sid.clone());
+        let refused =
+            execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap_err();
+        assert_eq!(refused.0, StatusCode::CONFLICT, "{sid}");
+    }
+    assert!(f.requests.try_recv().is_err(), "nothing reaches the dispatcher");
+    let callbacks = std::mem::take(&mut *f.host.callbacks.lock().unwrap());
+    assert!(callbacks.iter().all(|c| *c == "notify"), "{callbacks:?}");
+    for table in [
+        "SELECT count(*) FROM session_spawn_capabilities",
+        "SELECT count(*) FROM session_hook_policies",
+        "SELECT count(*) FROM dispatch_handles",
+    ] {
+        assert_eq!(count(&f.host.pool, table).await, 0, "{table}");
+    }
+
+    let mut retry = Fixture::request(json!({}));
+    retry.session_id = Some(own.clone());
+    let (status, reply) =
+        execute_dispatch(&f.host, &f.ctx, Credential::Server, retry).await.unwrap();
+    assert_eq!((status, &reply.session_id), (StatusCode::ACCEPTED, &own), "a retry of one's own");
+}
+
+#[tokio::test]
 async fn refusal_and_deduplication_refund_policy_capacity_and_keep_children_disabled() {
     for (status, response, expected) in [
         (StatusCode::BAD_REQUEST, json!({"error":"invalid fixture"}), StatusCode::BAD_REQUEST),

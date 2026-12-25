@@ -691,6 +691,12 @@ async fn validate_dispatch(
         (s, Json(ApiError { error: "dispatch is not permitted for this token".into() }))
     })?;
 
+    if let Some(uid) = ctx.owner_filter()
+        && dedup_key.as_deref() == Some(session_id.as_str())
+    {
+        refuse_foreign_session(state.dispatch_pool(), uid, &session_id).await?;
+    }
+
     // Gated on `dispatching_user` to match webhook registration: the env admin
     // token has no owning user and never registers a webhook.
     if let (Some(_), Some(notify_url)) =
@@ -732,6 +738,45 @@ async fn validate_dispatch(
     }
 
     Ok(ValidatedDispatch { dispatcher, enrolled, session_id, dedup_key, caller, forwarded_payload })
+}
+
+/// Refuse a dispatch that names a session of another user.
+///
+/// The callback, the spawn ceiling, the hook record and the workload handle
+/// are all keyed by the session id, so the dispatch would overwrite theirs.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %uid, session_id = session_id))]
+async fn refuse_foreign_session(
+    pool: &sqlx::PgPool,
+    uid: uuid::Uuid,
+    session_id: &str,
+) -> DispatchResult<()> {
+    let foreign: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND user_id <> $2) \
+             OR EXISTS (SELECT 1 FROM dispatch_records \
+                         WHERE session_id = $1 AND user_id <> $2 \
+                           AND outcome IN ('pending', 'forwarded'))",
+    )
+    .bind(session_id)
+    .bind(uid)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| {
+        tracing::error!(%session_id, error = %e, "session owner lookup failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError { error: "could not check who owns the named session".into() }),
+        )
+    })?;
+    if foreign {
+        tracing::warn!(%uid, %session_id, "dispatch refused: the session belongs to another user");
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ApiError {
+                error: format!("session_id {session_id} is in use by another user; name a new one"),
+            }),
+        ));
+    }
+    Ok(())
 }
 
 /// Resolve the caller's stable dispatch machine and forward a per-session
