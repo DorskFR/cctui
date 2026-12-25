@@ -629,9 +629,20 @@ fn phrase_matches_anchored(match_str: &str, keyword: &str) -> bool {
     hay.get(start..).is_some_and(|rest| rest.starts_with(&needle))
 }
 
+/// Match an allow keyword in `mcp <tool-name> <json-input>` only where it
+/// begins in the tool's name: the name says which tool it is, the input does not.
+fn begins_in_tool_name(match_str: &str, keyword: &str) -> bool {
+    let name_end = match_str.match_indices(' ').nth(1).map_or(match_str.len(), |(at, _)| at);
+    match_str
+        .to_ascii_lowercase()
+        .find(&keyword.to_ascii_lowercase())
+        .is_some_and(|at| at < name_end)
+}
+
 /// Check a single match string against allowed/disallowed keyword lists.
 /// Returns `(is_allowed, reason)`. When `token_match` is set, keywords are
-/// matched as argv token phrases; otherwise plain substring (MCP payloads).
+/// matched as argv token phrases; otherwise plain substring (MCP payloads),
+/// where an allow keyword must begin in the tool's name.
 /// With `anchor_allowed`, allow phrases must sit at the command's start.
 fn check_single(
     match_str: &str,
@@ -648,7 +659,13 @@ fn check_single(
         }
     };
     let allows = |kw: &str| {
-        if anchor_allowed { phrase_matches_anchored(match_str, kw) } else { contains(kw) }
+        if anchor_allowed {
+            phrase_matches_anchored(match_str, kw)
+        } else if token_match {
+            contains(kw)
+        } else {
+            begins_in_tool_name(match_str, kw)
+        }
     };
     let has_wildcard = |v: &[String]| v.iter().any(|s| s == "*");
 
@@ -862,6 +879,27 @@ mod tests {
         assert!(!bash("git -p push", &[], &["git push"]).0);
         assert!(!bash("sudo git --paginate push", &["*"], &["git push"]).0);
         assert!(bash("git --no-pager -C /r fetch", &["git fetch"], &[]).0);
+    }
+
+    /// Allowing goes by the tool's name, forbidding by the name and the input.
+    #[test]
+    fn an_mcp_tool_is_allowed_by_its_name() {
+        let input = json!({ "body": "already read mcp__fs__list and git log" });
+        let runs = |allowed: &str, disallowed: &[&str]| {
+            let disallowed: Vec<String> = disallowed.iter().map(ToString::to_string).collect();
+            check_rules("mcp__hub__merge", &input, &[allowed.to_string()], &disallowed).0
+        };
+        for word in ["read", "Read", "git log", "mcp__fs__list", "body", "already"] {
+            assert!(!runs(word, &[]), "{word}");
+            assert!(!runs(word, &["*"]), "{word}");
+        }
+        for word in ["git log", "mcp__fs__list", "body", "already"] {
+            assert!(!runs("*", &[word]), "{word}");
+        }
+        for word in ["mcp__hub__merge", "mcp__hub", "MERGE", "mcp__", "merge {\"body\":\"already"] {
+            assert!(runs(word, &[]), "{word}");
+            assert!(runs(word, &["*"]), "{word}");
+        }
     }
 
     #[test]
