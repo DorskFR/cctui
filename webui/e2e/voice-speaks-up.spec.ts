@@ -149,7 +149,7 @@ async function talk(page: Page, sessions: Named[], devices: ((device: unknown) =
 }
 
 const bubble = (page: Page, s: Named) => page.locator(`[data-journey="voice-bubbles"] [data-session="${s.id}"]`);
-const speech = (page: Page) => page.locator('[data-journey="voice-bubbles"] .speech');
+const speech = (page: Page) => page.locator('[data-journey="voice-bubbles"] .speech:not([data-tsu])');
 const shot = async (page: Page, id: string) => {
 	if (SHOTS) await page.screenshot({ path: `${SHOTS}/${id}.png` });
 };
@@ -160,15 +160,18 @@ for (const sessions of [[WORK], [WORK, HOME, NOVA]]) {
 		const s = await talk(page, sessions);
 		const several = sessions.length > 1;
 		const name = speech(page).getByRole('textbox', { name: 'What you call it' });
+		const rename = () => speech(page).getByRole('button', { name: 'What you call it' }).click();
 		await bubble(page, WORK).getByRole('button').click();
 		if (several)
 			await test.step('a name typed and left by Escape is not kept', async () => {
+				await rename();
 				await name.fill('Garden');
 				await page.keyboard.press('Escape');
 				await expect(speech(page)).toHaveCount(0);
 				await expect(bubble(page, WORK).getByRole('button')).toHaveAccessibleName(/^Work: /);
 				await bubble(page, WORK).getByRole('button').click();
 			});
+		await rename();
 		await expect(name).toHaveValue('Work');
 		await shot(page, `edit-${sessions.length}`);
 		if (several) {
@@ -201,6 +204,7 @@ for (const sessions of [[WORK], [WORK, HOME, NOVA]]) {
 		if (several)
 			await test.step('left by a tap beside the menu it is kept', async () => {
 				await bubble(page, WORK).getByRole('button').click();
+				await rename();
 				await name.fill('Garden');
 				await page.mouse.click(8, 120);
 				await expect(speech(page)).toHaveCount(0);
@@ -246,10 +250,10 @@ test('another session speaks up in a silence, stops for the user and goes on lat
 	expect((s.asked('speak_up')[1].lines as string[]).at(-1)).toBe('May I delete the old copies?');
 
 	await bubble(page, WORK).getByRole('button').click();
-	const others = speech(page).getByRole('button', { name: 'Let others speak up' });
-	await expect(others).toHaveAttribute('aria-pressed', 'true');
+	const others = speech(page).getByRole('switch', { name: 'Let others speak up' });
+	await expect(others).toBeChecked();
 	await others.click();
-	await expect(others).toHaveAttribute('aria-pressed', 'false');
+	await expect(others).not.toBeChecked();
 	await expect(bubble(page, HOME)).not.toHaveClass(/speaking/);
 	await shot(page, 'switch');
 	await speech(page).getByRole('button', { name: 'End voice' }).click();

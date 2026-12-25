@@ -52,7 +52,7 @@ fn hash(text: &str) -> u64 {
     hasher.finish()
 }
 
-fn fingerprint(text: &str) -> Option<Fingerprint> {
+pub(super) fn fingerprint(text: &str) -> Option<Fingerprint> {
     let normalized = normalize(text);
     if normalized.is_empty() {
         return None;
@@ -62,6 +62,11 @@ fn fingerprint(text: &str) -> Option<Fingerprint> {
 }
 
 impl Fingerprint {
+    /// The whole body: two spoken messages open with the same instructions.
+    pub(super) const fn same(self, other: Self) -> bool {
+        self.full == other.full
+    }
+
     const fn matches(self, other: Self) -> bool {
         self.full == other.full || matches!((self.head, other.head), (Some(a), Some(b)) if a == b)
     }

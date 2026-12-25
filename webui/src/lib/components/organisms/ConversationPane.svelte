@@ -3,6 +3,7 @@
 	import { showsSession } from '#lib/onScreen.svelte.ts';
 	import { ws } from '#lib/ws.svelte.ts';
 	import { withUserSpan } from '#lib/telemetry.ts';
+	import { liveSession } from '#lib/voice/liveSession.svelte.ts';
 	import { Dropzone } from '@dorsk/tsumikit';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { forksFromTranscript } from '#lib/harnesses.ts';
@@ -257,6 +258,7 @@
 				onspeak={voice.caps.tts ? voice.speak : undefined}
 				speakingKey={voice.speakingKey}
 				sounding={voice.sounding}
+				writing={liveSession.writes(id)}
 			>
 				{#snippet tail()}
 					{#if p.quickReplies.shown}

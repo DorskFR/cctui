@@ -1,7 +1,7 @@
 {
   "name": "cctui-webui",
   "private": true,
-  "version": "0.36.0-beta.62",
+  "version": "0.36.0-beta.63",
   "type": "module",
   "packageManager": "npm@10.9.8",
   "scripts": {
@@ -54,7 +54,7 @@
     "@dorsk/hmm": "^0.16.0",
     "@dorsk/journey": "^0.14.1",
     "@dorsk/kagi": "github:DorskFR/kagi#v0.4.0",
-    "@dorsk/tsumikit": "^0.125.1",
+    "@dorsk/tsumikit": "^0.126.0",
     "@opentelemetry/api": "~1.10.0",
     "@opentelemetry/core": "~3.1.2",
     "@opentelemetry/exporter-trace-otlp-http": "^0.302.0",

@@ -221,7 +221,7 @@ impl Driver {
         env: std::collections::BTreeMap<String, String>,
         turn_id: Option<uuid::Uuid>,
     ) -> anyhow::Result<ReplyJob> {
-        self.note_turn(local_id, turn_id);
+        self.note_turn(local_id, text, turn_id);
         self.note_delivered(local_id, text);
         // A hibernated session has left `short_by_session`, so derive the short
         // from the session id. That resolves on any machine, so without the

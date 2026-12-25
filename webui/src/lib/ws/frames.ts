@@ -115,10 +115,21 @@ export function turnIdOf(ev: AgentEvent): string | null {
 }
 
 export function userMsgKey(ev: AgentEvent): string | null {
-	if (ev.type === 'reply') return canonUserBody(ev.content);
-	if (ev.type === 'text' && ev.content.startsWith(USER_PREFIX))
-		return canonUserBody(ev.content.slice(USER_PREFIX.length));
+	const body = userBody(ev);
+	return body === null ? null : canonUserBody(body);
+}
+
+function userBody(ev: AgentEvent): string | null {
+	if (ev.type === 'reply') return ev.content;
+	if (ev.type === 'text' && ev.content.startsWith(USER_PREFIX)) return ev.content.slice(USER_PREFIX.length);
 	return null;
+}
+
+/** `userMsgKey` of the user's own words: the server may wrap more around a
+ * message on its way than its echo knows of. */
+export function userWordsKey(ev: AgentEvent): string | null {
+	const body = userBody(ev);
+	return body === null ? null : canonUserBody(withoutInjected(body));
 }
 
 /** A live GitHub inbox nudge: "something about a tracked PR changed" — the

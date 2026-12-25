@@ -1,15 +1,20 @@
 <script lang="ts">
-	import { IconButton } from '@dorsk/tsumikit';
+	import { Button, IconButton } from '@dorsk/tsumikit';
 	import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import LiveVoiceWave from './LiveVoiceWave.svelte';
 	import { liveLabel } from './liveLabel';
 
 	let { voice }: { voice: LiveVoice } = $props();
+
+	/** A press here leaves the focus, and a phone's keyboard, in the message. */
+	const keepFocus = (e: MouseEvent) => e.preventDefault();
 </script>
 
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
 	class="live-bar"
+	onmousedown={keepFocus}
 	data-journey="voice-live"
 	data-status={voice.status}
 	role="status"
@@ -44,6 +49,13 @@
 			onclick={() => voice.interrupt()}
 		/>
 	{/if}
+	<Button
+		aria-label={voice.muted ? m.voice_live_unmute() : m.voice_live_mute()}
+		title={voice.muted ? m.voice_live_unmute() : m.voice_live_mute()}
+		onclick={() => voice.toggleMute()}
+	>
+		{voice.muted ? m.composer_voice_unmute() : m.composer_voice_mute()}
+	</Button>
 </div>
 
 <style>
@@ -52,7 +64,8 @@
 		align-items: center;
 		gap: var(--sp-2);
 		min-width: 0;
-		flex: 1;
+		/* As high with its buttons as without: they come and go with the status. */
+		min-height: max(var(--box-md), var(--control-height-default));
 	}
 	.status {
 		color: var(--text-muted);

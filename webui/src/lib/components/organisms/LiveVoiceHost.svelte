@@ -4,7 +4,9 @@
 	import { untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { auth } from '#lib/auth.svelte.ts';
-	import { addToMessage } from '#lib/drafts.ts';
+	import { addToMessage, composerKey } from '#lib/drafts.ts';
+	import { serverDrafts } from '#lib/serverDrafts.ts';
+	import { ws } from '#lib/ws.svelte.ts';
 	import { locale } from '#lib/locale.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { isOnScreen } from '#lib/onScreen.svelte.ts';
@@ -81,6 +83,22 @@
 		toasts.dismiss(moved);
 		moved = null;
 	});
+	// A message given up can arrive all the same: then its words are not to be
+	// sent a second time.
+	const givenUp = new Map<string, ReturnType<typeof toasts.error>>();
+	$effect(() => {
+		const offReturned = ws.onWordsReturned((id) => void serverDrafts.refresh(composerKey(id)));
+		const offTaken = ws.onWordsTaken(({ session, words }) => {
+			const told = givenUp.get(`${session} ${words}`);
+			if (told !== undefined) toasts.dismiss(told);
+			givenUp.delete(`${session} ${words}`);
+			toasts.info(m.voice_arrived_late());
+		});
+		return () => {
+			offReturned();
+			offTaken();
+		};
+	});
 	// Its words are in its conversation, as any voice note.
 	$effect(() => {
 		liveSession.onUnheard = (names, first) =>
@@ -97,10 +115,11 @@
 		liveSession.onNotSent = () => toasts.error(m.voice_not_sent());
 		liveSession.onUndelivered = (id, text) => {
 			addToMessage(id, text);
-			toasts.error(m.voice_undelivered({ text }), 0, {
+			const told = toasts.error(m.voice_undelivered({ text }), 0, {
 				label: m.voice_bubble_open(),
 				run: () => void goto(sessionHref(id))
 			});
+			givenUp.set(`${id} ${text}`, told);
 		};
 		return () => {
 			liveSession.onAway = null;

@@ -130,6 +130,8 @@ export class ConversationStream {
 	// Per-message delivery state, mirrored from the ws singleton so a
 	// failed/in-flight send survives the drawer being reopened.
 	pendingReplies = $state<Set<number>>(new Set());
+	/** Of those, the ones the server delivers by itself. */
+	handedReplies = $state<Set<number>>(new Set());
 	failedReplies = $state<Map<number, string>>(new Map());
 	retryingReplies = $state<Map<number, { attempt: number; max: number }>>(new Map());
 	// Activity indicator: true while claude is processing this turn.
@@ -228,6 +230,18 @@ export class ConversationStream {
 			this.working = workingAfter(this.working, ev);
 			this.lastAgentAt = untrack(() => agentActivityAt(this.lastAgentAt, ev));
 		});
+		const offEcho = ws.onEcho(sid, (change) => {
+			if ('shown' in change) {
+				const turnId = turnIdOf(change.shown);
+				if (this.live.some((e) => turnIdOf(e) === turnId)) return;
+				this.live = [...this.live, change.shown];
+				this.#began();
+				return;
+			}
+			const { ts } = change.gone;
+			this.live = this.live.filter((e) => !(e.type === 'reply' && e.ts === ts));
+			if (change.lost) this.working = ws.bufferedEvents(sid).reduce(workingAfter, false);
+		});
 		const offPerms = ws.onPerms(sid, (list) => {
 			this.perms = list;
 			// A permission prompt means claude is blocked on the user, not working.
@@ -288,6 +302,7 @@ export class ConversationStream {
 		// immediately with the current snapshot and on every ack / auto-retry.
 		const offDelivery = ws.onDelivery(sid, (snap) => {
 			this.pendingReplies = snap.pending;
+			this.handedReplies = snap.handed ?? new Set();
 			this.failedReplies = snap.failed;
 			this.retryingReplies = snap.retrying;
 			// A failed answer must not leave the ask sites locked "Answering…"
@@ -301,6 +316,7 @@ export class ConversationStream {
 			if (this.#taskRefresh) clearTimeout(this.#taskRefresh);
 			this.#taskRefresh = null;
 			offStream();
+			offEcho();
 			offPerms();
 			offAsk();
 			offPlan();
@@ -487,6 +503,7 @@ export class ConversationStream {
 	 * red bubbles with Retry, unless `history` shows that they did arrive. */
 	async restoreUnsent(history: AgentEvent[]): Promise<void> {
 		const id = this.#opts.id();
+		ws.spokenHistory(id, history);
 		const left = await unsent.orphans(id);
 		if (!left.length || id !== this.#opts.id()) return;
 		const arrived = new Set(history.map(turnIdOf));

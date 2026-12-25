@@ -48,6 +48,8 @@ In live voice you speak and the session answers aloud. The microphone stays open
 
 The session becomes a round bubble that stays on every page. Tap it for its menu: name, voice, speed, mute, **Open session** and **End voice**. A change of voice or speed counts at once. Drag the bubble to move it, or onto the cross to end voice.
 
+What you said shows in the conversation as soon as it has left for the session. You can still type while you talk: a typed message goes to the session that is open, and what you attach goes with the next message, typed or spoken.
+
 Permission requests are not answered by voice. Answer them on screen.
 
 ![The voice menu open beside the microphone button](shot:voice-menu)

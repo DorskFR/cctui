@@ -6,7 +6,7 @@ use cctui_server_kernel::error::AppError;
 use uuid::Uuid;
 
 use crate::desk::Named;
-use crate::engine::{Delivery, Heir};
+use crate::engine::{Delivery, Heir, OnItsWay};
 use crate::speech::{SpeechClient, SpeechConfig};
 
 /// The session and settings paths voice shares with the rest of the host.
@@ -24,6 +24,8 @@ pub trait VoiceContext: KernelContext {
         session_id: &str,
         content: String,
     ) -> impl Future<Output = Result<Delivery, AppError>> + Send;
+    /// The spoken messages of `ctx` that no machine has confirmed yet.
+    fn voice_on_their_way(&self, ctx: &AuthContext) -> impl Future<Output = Vec<OnItsWay>> + Send;
     fn dispatch_interrupt(
         &self,
         session_id: &str,

@@ -16,9 +16,12 @@ const DELIVERY_ACK_TIMEOUT_MS = 20_000;
  * - `pending`: ts of sends in flight (awaiting ack) or waiting on a backoff.
  * - `retrying`: ts → auto-retry progress, for a "retrying (n/m)" hint.
  * - `failed`: ts → reason, for sends that exhausted auto-retry (red + Retry).
+ * - `handed`: those of `pending` the server delivers by itself, for good: there
+ *   is nothing to take back or send again.
  */
 export interface DeliverySnapshot {
 	pending: Set<number>;
+	handed?: Set<number>;
 	retrying: Map<number, { attempt: number; max: number }>;
 	failed: Map<number, string>;
 }
@@ -96,6 +99,7 @@ export class DeliveryTracker {
 	/** clientMsgId → the send it belongs to, for ack correlation. */
 	private ackIndex = new Map<string, { sid: string; ts: number }>();
 	private deliveryCbs = new KeyedListeners<DeliverySnapshot>();
+	private handed = new Map<string, Set<number>>();
 
 	constructor(private host: DeliveryHost) {}
 
@@ -194,6 +198,17 @@ export class DeliveryTracker {
 		this.notifyDelivery(sid);
 	}
 
+	/** The server is delivering this message, or has. */
+	setHanded(sid: string, ts: number, on: boolean) {
+		const all = new Set(this.handed.get(sid));
+		if (on === all.has(ts)) return;
+		if (on) all.add(ts);
+		else all.delete(ts);
+		if (all.size) this.handed.set(sid, all);
+		else this.handed.delete(sid);
+		this.notifyDelivery(sid);
+	}
+
 	/** Current delivery snapshot for a session — seed for a freshly-(re)opened
 	 * drawer; also pushed on every change via `onDelivery`. */
 	deliverySnapshot(sid: string): DeliverySnapshot {
@@ -214,7 +229,10 @@ export class DeliveryTracker {
 				}
 			}
 		}
-		return { pending, retrying, failed };
+		const handed = this.handed.get(sid);
+		if (!handed) return { pending, retrying, failed };
+		for (const ts of handed) pending.add(ts);
+		return { pending, retrying, failed, handed: new Set(handed) };
 	}
 
 	/** Subscribe to a session's delivery state. Fires immediately with the

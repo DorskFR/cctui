@@ -158,6 +158,7 @@ export class PaneModel extends PaneInputsHolder {
 		prior: () => (this.threadShown ? this.line.segments : []),
 		scheduledTurns: () => this.#scheduledTurns,
 		pending: () => this.stream.pendingReplies,
+		handed: () => this.stream.handedReplies,
 		failed: () => this.stream.failedReplies,
 		retrying: () => this.stream.retryingReplies,
 		askPreamble: () => this.stream.ask?.preamble,

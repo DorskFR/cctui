@@ -46,6 +46,7 @@ export interface LineBuildCtx {
 
 export interface DeliveryState {
   pending: Set<number>;
+  handed?: Set<number>;
   failed: Map<number, string>;
   retrying: Map<number, { attempt: number; max: number }>;
 }
@@ -752,6 +753,7 @@ function endsTurn(e: AgentEvent): boolean {
 function markDelivery(ln: Line, delivery: DeliveryState | undefined): void {
   if ((ln.role !== "user" && ln.role !== "poll") || !delivery) return;
   if (delivery.pending.has(ln.ts)) ln.pending = true;
+  if (delivery.handed?.has(ln.ts)) ln.handed = true;
   const retry = delivery.retrying.get(ln.ts);
   if (retry !== undefined) ln.retrying = retry;
   const reason = delivery.failed.get(ln.ts);

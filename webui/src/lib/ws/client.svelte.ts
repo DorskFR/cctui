@@ -32,10 +32,12 @@ import {
 export type CommandResultEvent = { commandId: string; ok: boolean; error: string | null };
 import { CommandWaiters } from './commands';
 import { LivePrompts } from './prompts';
-import { SessionStreams, type StreamCb } from './stream';
+import { SessionStreams, type EchoChange, type StreamCb } from './stream';
+import { SpokenEchoes, type Handed } from './spoken';
 import { LiveSocket, type Status } from './socket.svelte';
 import { DeliveryTracker, type DeliverySnapshot } from './delivery';
 import type { UnsentMessage } from './unsent';
+import { takeFromMessage } from '../drafts';
 import { StreamCatchUp } from './catchup';
 import { endpoints } from '../queries/endpoints';
 import { conversationCursor, rewindConversation } from '../queries/sessions';
@@ -127,13 +129,40 @@ export class WsClient {
 	 * broadcast channel the mounted inbox subscribes to. Not reactive. */
 	private githubCbs = new Listeners<GithubEvent>();
 
-	private streams = new SessionStreams();
+	private streams = new SessionStreams((sid, ev, echo) => this.spoken.row(sid, ev, echo));
 	private prompts = new LivePrompts({
 		emitListPatch: (p) => this.listPatchCbs.emit(p),
 		markListDirty: () => this.markListDirty()
 	});
 	private commands = new CommandWaiters();
 	private delivery = new DeliveryTracker(this);
+	private spoken = new SpokenEchoes({
+		known: (sid) =>
+			this.subscriberCount(sid) > (this.follows.get(sid) ?? 0)
+				? [
+						...(this.queryClient?.getQueryData<AgentEvent[]>(qk.conversation(sid)) ?? []),
+						...this.streams.bufferedEvents(sid)
+					]
+				: [],
+		show: (sid, echo) => this.streams.showEcho(sid, echo),
+		hide: (sid, echo, lost) => this.streams.hideEcho(sid, echo, lost),
+		sending: (sid, ts, on) => this.delivery.setHanded(sid, ts, on),
+		follow: (sid) => {
+			this.follows.set(sid, (this.follows.get(sid) ?? 0) + 1);
+			this.subscribe(sid);
+		},
+		unfollow: (sid) => {
+			const left = (this.follows.get(sid) ?? 1) - 1;
+			if (left) this.follows.set(sid, left);
+			else this.follows.delete(sid);
+			this.unsubscribe(sid);
+			if (this.subscriberCount(sid) === 0) this.clearStream(sid);
+		},
+		takeBack: (session, words) => {
+			takeFromMessage(session, words);
+			this.wordsTakenCbs.emit({ session, words });
+		}
+	});
 	private catchUp = new StreamCatchUp({
 		cursor: (sid) => {
 			const cached = this.queryClient?.getQueryData<AgentEvent[]>(qk.conversation(sid));
@@ -150,6 +179,8 @@ export class WsClient {
 	 *  the same session open, and the last one out is the only one allowed to
 	 *  unsubscribe. */
 	private subscribed = new Map<string, number>();
+	/** Of those, the ones held for a spoken message instead of a view. */
+	private follows = new Map<string, number>();
 	private listDirtyTimer: ReturnType<typeof setTimeout> | null = null;
 	private queryClient: QueryClient | null = null;
 
@@ -219,6 +250,7 @@ export class WsClient {
 			}
 			case 'command_result': {
 				this.commands.resolveCommand(msg.command_id, { ok: msg.ok, error: msg.error ?? undefined });
+				if (msg.ok) this.spoken.arrived(msg.command_id);
 				this.commandResultCbs.emit({ commandId: msg.command_id, ok: msg.ok, error: msg.error ?? null });
 				break;
 			}
@@ -249,6 +281,8 @@ export class WsClient {
 				break;
 			case 'session_superseded': {
 				const { type: _, ...ev } = msg;
+				// A view of `from` keeps what it shows now.
+				this.spoken.followed(ev.from, ev.to);
 				this.supersededCbs.emit(ev.from, ev);
 				this.markListDirty();
 				break;
@@ -262,9 +296,12 @@ export class WsClient {
 				this.listPatchCbs.emit({ session_id: msg.session_id, latest_outcome: msg.outcome });
 				this.markListDirty();
 				break;
-			case 'notification':
+			case 'notification': {
+				const session = this.spoken.notice(msg.notification);
+				if (session) this.wordsReturnedCbs.emit(session);
 				this.notificationCbs.emit(msg.notification);
 				break;
+			}
 			case 'notifications_unread':
 				this.unreadCbs.emit(msg.count);
 				break;
@@ -352,6 +389,14 @@ export class WsClient {
 	/** Something may have joined or left what waits for the user. */
 	private waitingCbs = new Listeners<void>();
 	onWaitingChanged = this.waitingCbs.add;
+
+	/** The server put words of an undelivered message into this session's
+	 *  message field. */
+	private wordsReturnedCbs = new Listeners<string>();
+	onWordsReturned = this.wordsReturnedCbs.add;
+	/** That message has arrived after all: its words left the field again. */
+	private wordsTakenCbs = new Listeners<{ session: string; words: string }>();
+	onWordsTaken = this.wordsTakenCbs.add;
 
 	private notificationCbs = new Listeners<Notice>();
 	onNotification = this.notificationCbs.add;
@@ -478,6 +523,32 @@ export class WsClient {
 
 	dropOptimistic(id: string, ts: number) {
 		this.streams.dropOptimistic(id, ts);
+	}
+
+	onEcho(id: string, cb: (change: EchoChange) => void): () => void {
+		return this.streams.onEcho(id, cb);
+	}
+
+	/** A message spoken in a call of this page left for its session. */
+	spokenHanded(message: Handed) {
+		this.spoken.handed(message);
+	}
+
+	spokenArrived(turn: string, session: string) {
+		this.spoken.arrived(turn, session);
+	}
+
+	/** False when it is known to have arrived after all. */
+	spokenLost(turn: string, session: string, words: string): boolean {
+		return this.spoken.lost(turn, session, words);
+	}
+
+	spokenFollowed(from: string, to: string) {
+		this.spoken.followed(from, to);
+	}
+
+	spokenHistory(id: string, events: readonly AgentEvent[]) {
+		this.spoken.history(id, events);
 	}
 
 	/** Start relaying a session's live terminal. Idempotent — the

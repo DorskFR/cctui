@@ -48,7 +48,7 @@
 			<Text tone="warn" size="xs">{m.conversation_sending()}</Text>
 		{/if}
 	</span>
-	{#if !archived}
+	{#if !archived && !ln.handed}
 		<IconButton
 			inline
 			icon="edit"
