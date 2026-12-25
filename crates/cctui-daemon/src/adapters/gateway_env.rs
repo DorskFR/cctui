@@ -185,6 +185,8 @@ pub struct LaunchEnv {
     /// The server's record of the session's launch policy; `None` when the
     /// server did not answer or predates it.
     pub hook_policy: Option<cctui_proto::hook_policy::SessionHookPolicy>,
+    /// The mode the session last reported; `None` when nobody recorded one.
+    pub permission_mode: Option<cctui_proto::adapter::PermissionMode>,
 }
 
 pub async fn resolve_launch(
@@ -205,8 +207,17 @@ pub async fn resolve_launch(
             let plugins = resp.plugins.clone();
             let context = resp.context.clone();
             let hook_policy = resp.hook_policy.clone();
+            let permission_mode = resp.permission_mode;
             let env = launch_env_decision(adapter, local_id, &resp, hint, required_keys)?;
-            Ok(LaunchEnv { env, settings, spawn_capability, plugins, context, hook_policy })
+            Ok(LaunchEnv {
+                env,
+                settings,
+                spawn_capability,
+                plugins,
+                context,
+                hook_policy,
+                permission_mode,
+            })
         }
         Err(e) => {
             refuse_on_timeout(adapter, local_id, &e)?;

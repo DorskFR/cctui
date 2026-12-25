@@ -1,3 +1,4 @@
+use cctui_proto::adapter::PermissionMode;
 use serde_json::Value;
 
 use super::requests::normalize_service_tier;
@@ -89,6 +90,44 @@ impl Default for AppServerConfig {
 }
 
 impl AppServerConfig {
+    #[must_use]
+    pub fn permission_mode(&self) -> Option<PermissionMode> {
+        PermissionMode::from_codex(&self.sandbox_mode, &self.approval_policy)
+    }
+
+    pub fn set_permission_mode(&mut self, mode: PermissionMode) {
+        let (sandbox, approval, network) = mode.codex_sandbox_approval();
+        sandbox.clone_into(&mut self.sandbox_mode);
+        approval.clone_into(&mut self.approval_policy);
+        self.network_access = network;
+    }
+
+    /// Keeps the thread within what it was launched with. `recorded` is the mode
+    /// the server knows, `rebuilt` that this record knows nothing of the launch:
+    /// where neither does, the thread asks, whatever this machine's default is.
+    pub fn restore_permissions(&mut self, recorded: Option<PermissionMode>, rebuilt: bool) {
+        if rebuilt {
+            self.set_permission_mode(recorded.unwrap_or(PermissionMode::Ask));
+        } else if let (Some(recorded), Some(own)) = (recorded, self.permission_mode())
+            && recorded.rank() < own.rank()
+        {
+            let own = self.clone();
+            self.set_permission_mode(recorded);
+            self.keep_network_of(&own);
+        }
+    }
+
+    /// Gives this thread no more network than `origin` has. In the same mode it
+    /// gets the same: a machine may have its own setting beside the mode's.
+    pub fn keep_network_of(&mut self, origin: &Self) {
+        const FENCED: &str = "workspace-write";
+        if self.sandbox_mode != FENCED || origin.sandbox_mode != FENCED {
+            return;
+        }
+        let same_mode = self.approval_policy == origin.approval_policy;
+        self.network_access = origin.network_access && (same_mode || self.network_access);
+    }
+
     /// The string-valued `-c key="value"` overrides passed to `codex
     /// app-server` for a spawn. They are PROCESS-level — they apply to every
     /// thread this app-server serves — so nothing per-session belongs here.
