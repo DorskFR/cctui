@@ -72,41 +72,108 @@ pub fn seal(data: &mut Value, stored: Option<&Value>, key: impl Fn() -> Vec<u8>)
     }
 }
 
-/// Seals what was stored readable, earlier versions included. A row saved meanwhile is left alone.
-pub async fn seal_stored(pool: &PgPool) {
-    let tables = [
-        (
-            "SELECT user_id::text, data FROM user_settings \
-              WHERE data #>> '{macros,items}' ILIKE '%</redacted>%'",
-            "UPDATE user_settings SET data = $2 WHERE user_id::text = $1 AND data = $3",
-        ),
-        (
-            "SELECT id::text, data FROM user_settings_history \
-              WHERE data #>> '{macros,items}' ILIKE '%</redacted>%'",
-            "UPDATE user_settings_history SET data = $2 WHERE id::text = $1 AND data = $3",
-        ),
-    ];
-    for (select, update) in tables {
-        if let Err(err) = seal_rows(pool, select, update).await {
-            tracing::warn!(%err, "sealing stored macros failed");
+const BATCH: i64 = 50;
+const PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The macros of one table after a pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Tally {
+    pub sealed: usize,
+    /// Sealed ones the vault key does not open: kept as they are.
+    pub unopenable: usize,
+    /// With a `<redacted>` part that is still stored as typed.
+    pub readable: usize,
+}
+
+impl Tally {
+    fn add(&mut self, data: &mut Value) {
+        for item in items(data) {
+            match item.get(SEALED).and_then(Value::as_str) {
+                Some(sealed) if unseal(sealed, vault_key).is_none() => self.unopenable += 1,
+                Some(_) => self.sealed += 1,
+                None if cctui_crypto::redact::has_user_spans(text(item, "prompt")) => {
+                    self.readable += 1;
+                }
+                None => {}
+            }
         }
     }
+}
+
+/// Seals what was stored readable, earlier versions included.
+///
+/// One pass over each table in key order, a batch at a time. It keeps no place: a
+/// pass that is cut off starts over, and what it had sealed costs only a read.
+pub async fn seal_stored(pool: &PgPool) -> [Tally; 2] {
+    let tables = [
+        (
+            "user_settings",
+            "SELECT user_id::text, data FROM user_settings \
+              WHERE ($1::text IS NULL OR user_id > $1::text::uuid) \
+                AND data @? '$.macros.items[0]' ORDER BY user_id LIMIT $2",
+            "UPDATE user_settings SET data = $2 WHERE user_id = $1::text::uuid AND data = $3",
+        ),
+        (
+            "user_settings_history",
+            "SELECT id::text, data FROM user_settings_history \
+              WHERE ($1::text IS NULL OR id > $1::text::bigint) \
+                AND data @? '$.macros.items[0]' ORDER BY id LIMIT $2",
+            "UPDATE user_settings_history SET data = $2 WHERE id = $1::text::bigint AND data = $3",
+        ),
+    ];
+    let mut tallies = [Tally::default(); 2];
+    for ((table, select, update), tally) in tables.into_iter().zip(&mut tallies) {
+        match seal_rows(pool, select, update).await {
+            Ok(done) => *tally = done,
+            Err(err) => tracing::warn!(%err, table, "sealing stored macros failed"),
+        }
+        let Tally { sealed, unopenable, readable } = *tally;
+        if unopenable > 0 || readable > 0 {
+            tracing::warn!(table, sealed, unopenable, readable, "stored macros");
+        } else {
+            tracing::info!(table, sealed, "stored macros");
+        }
+    }
+    tallies
 }
 
 async fn seal_rows(
     pool: &PgPool,
     select: &'static str,
     update: &'static str,
-) -> Result<(), sqlx::Error> {
-    let rows: Vec<(String, Value)> = sqlx::query_as(select).fetch_all(pool).await?;
-    for (id, readable) in rows {
-        let mut sealed = readable.clone();
-        seal(&mut sealed, None, vault_key);
-        if sealed != readable {
-            sqlx::query(update).bind(id).bind(sealed).bind(readable).execute(pool).await?;
+) -> Result<Tally, sqlx::Error> {
+    let mut tally = Tally::default();
+    let mut after: Option<String> = None;
+    loop {
+        let rows: Vec<(String, Value)> =
+            sqlx::query_as(select).bind(after.as_deref()).bind(BATCH).fetch_all(pool).await?;
+        let Some((last, _)) = rows.last() else { return Ok(tally) };
+        after = Some(last.clone());
+        for (id, mut stored) in rows {
+            if let Some(sealed) = sealed_row(&stored, vault_key) {
+                // A row saved meanwhile is left to the next pass.
+                let done = sqlx::query(update).bind(id).bind(&sealed).bind(&stored);
+                if done.execute(pool).await?.rows_affected() == 1 {
+                    stored = sealed;
+                }
+            }
+            tally.add(&mut stored);
         }
+        tokio::time::sleep(PAUSE).await;
     }
-    Ok(())
+}
+
+/// `stored` with its readable macros sealed; `None` when there is nothing to seal, or when it
+/// would not read the same again: it holds the only copy of the text.
+fn sealed_row(stored: &Value, key: impl Fn() -> Vec<u8>) -> Option<Value> {
+    let mut sealed = stored.clone();
+    seal(&mut sealed, None, &key);
+    let read = |data: &Value| {
+        let mut data = data.clone();
+        open(&mut data, &key);
+        data
+    };
+    (sealed != *stored && read(&sealed) == read(stored)).then_some(sealed)
 }
 
 #[cfg(test)]
@@ -165,6 +232,20 @@ mod tests {
         open(&mut other_key, || vec![8; 32]);
         assert_eq!(other_key, settings(SHOWN));
         assert_eq!(sealed(SHOWN, Some(&stored)), stored);
+    }
+
+    #[test]
+    fn sealing_a_row_leaves_what_another_key_sealed() {
+        let foreign = crate::crypto::encrypt("<redacted>old</redacted>", &[8; 32]);
+        let mut stored = settings(TYPED);
+        stored["macros"]["items"][1] =
+            json!({ "id": "b", "prompt": "[REDACTED:user]", SEALED: foreign });
+        let sealed = sealed_row(&stored, key).expect("one is readable");
+        assert_eq!(sealed["macros"]["items"][1], stored["macros"]["items"][1]);
+        assert!(!sealed.to_string().contains("hunter2"), "{sealed}");
+        assert_eq!(opened(sealed.clone())["macros"]["items"][0]["prompt"], TYPED);
+        assert_eq!(sealed_row(&sealed, key), None, "a second pass finds nothing to do");
+        assert_eq!(sealed_row(&stored, Vec::new), None, "without a key nothing is touched");
     }
 
     #[test]

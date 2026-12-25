@@ -690,6 +690,48 @@ async fn a_macros_redacted_text_is_stored_sealed_and_served_real() {
 }
 
 #[tokio::test]
+async fn stored_macros_are_sealed_past_the_first_batch_and_counted() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("settings_macro_seal_many") else {
+        return;
+    };
+    cctui_server_kernel::crypto::install_vault_key(vec![7u8; 32]);
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+    let user_id = a_user(&pool).await;
+    let foreign = cctui_server_kernel::crypto::encrypt("<redacted>old</redacted>", &[8; 32]);
+    sqlx::query(
+        "INSERT INTO user_settings_history (user_id, version, data, saved_at) \
+         SELECT $1, 1, jsonb_build_object('macros', jsonb_build_object('items', \
+             CASE WHEN n = 120 \
+                  THEN jsonb_build_array(jsonb_build_object( \
+                      'id', 'x', 'prompt', '[REDACTED:user]', 'sealed_prompt', $2::text)) \
+                  ELSE jsonb_build_array(jsonb_build_object( \
+                      'id', 'm', 'prompt', '<redacted>hunter' || n || '</redacted>')) END)), now() \
+           FROM generate_series(1, 120) n",
+    )
+    .bind(user_id)
+    .bind(&foreign)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let [_, earlier] = cctui_server_sessions::macro_seal::seal_stored(&pool).await;
+    assert!(earlier.sealed >= 119 && earlier.unopenable >= 1, "{earlier:?}");
+    let (readable, sealed, kept): (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE data::text LIKE '%hunter%'), \
+                count(*) FILTER (WHERE data @? '$.macros.items[*].sealed_prompt'), \
+                count(*) FILTER (WHERE data #>> '{macros,items,0,sealed_prompt}' = $2) \
+           FROM user_settings_history WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .bind(&foreign)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((readable, sealed, kept), (0, 120, 1), "what another key sealed stays as it is");
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
+}
+
+#[tokio::test]
 async fn earlier_settings_thin_out_to_what_each_hour_began_with() {
     let Some(url) = cctui_server_kernel::test_support::db_url("settings_history_thins") else {
         return;

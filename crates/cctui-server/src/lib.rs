@@ -484,11 +484,13 @@ async fn start_background_tasks(state: &AppState) {
         });
     }
 
-    spawn_supervised("macro_seal", REAPER_PERIOD, {
+    spawn_periodic("macro_seal", MACRO_SEAL_PERIOD, {
         let pool = state.pool.clone();
         move || {
             let pool = pool.clone();
-            async move { cctui_server_sessions::macro_seal::seal_stored(&pool).await }
+            async move {
+                cctui_server_sessions::macro_seal::seal_stored(&pool).await;
+            }
         }
     });
 
@@ -1345,6 +1347,7 @@ async fn reaper_sweep(state: &AppState) {
 }
 
 const REAPER_PERIOD: std::time::Duration = std::time::Duration::from_secs(30);
+const MACRO_SEAL_PERIOD: std::time::Duration = std::time::Duration::from_hours(1);
 const PLUGIN_SYNC_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn webhook_sweep(state: AppState) {
