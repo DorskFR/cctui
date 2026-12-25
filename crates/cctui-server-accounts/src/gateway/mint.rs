@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 /// Resolve an account identity by name for a user — either one they OWN or one SHARED to them (`account_shares`), preferring their own on a name clash — and return its provider rows.
 ///
+/// `account_name` may also be the account's id, see `AccountRef::key`.
+///
 /// `Ok(None)` means no such account; `Ok(Some(rows))` may be empty for an identity with no connected providers.
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn account_provider_rows(
@@ -19,15 +21,16 @@ pub async fn account_provider_rows(
 ) -> Result<Option<Vec<ProviderRow>>, sqlx::Error> {
     let account_id: Option<Uuid> = sqlx::query_scalar(
         "SELECT a.id FROM accounts a \
-         WHERE a.name = $2 \
+         WHERE (a.id = $3 OR a.name = $2) \
            AND (a.user_id = $1 OR EXISTS ( \
                SELECT 1 FROM resource_shares s \
                 WHERE s.resource_type = 'account' AND s.resource_id = a.id \
                   AND s.grantee_id = $1 AND s.revoked_at IS NULL)) \
-         ORDER BY (a.user_id = $1) DESC LIMIT 1",
+         ORDER BY (a.id IS NOT DISTINCT FROM $3) DESC, (a.user_id = $1) DESC LIMIT 1",
     )
     .bind(user_id)
     .bind(account_name)
+    .bind(Uuid::try_parse(account_name).ok())
     .fetch_optional(state.pool())
     .await?;
     let Some(account_id) = account_id else { return Ok(None) };

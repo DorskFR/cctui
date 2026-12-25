@@ -69,7 +69,7 @@ pub async fn child_landings(
                     .await
                 {
                     Ok(landing) => ChildLandingView {
-                        account: Some(landing.account),
+                        account: Some(landing.account.name),
                         via_pool: landing.pool.is_some(),
                         ..ChildLandingView::default()
                     },

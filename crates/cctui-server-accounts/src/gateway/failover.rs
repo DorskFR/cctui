@@ -346,6 +346,7 @@ async fn pick_within_pool(
         .iter()
         .zip(usages.iter())
         .map(|(m, usage)| crate::account_pick::Candidate {
+            id: m.provider_id,
             name: m.name.clone(),
             windows: usage
                 .as_ref()
@@ -446,10 +447,10 @@ fn elect_among(
     } else {
         account_pick::pick_account(&subset, model, now)
     };
-    let crate::account_pick::Pick::Chosen { name, .. } = pick else { return None };
+    let crate::account_pick::Pick::Chosen { id, .. } = pick else { return None };
     // Measured room only: see the note above on why an unreadable member is
     // not a failover target even though it is a launch candidate.
-    admitted.into_iter().find(|i| candidates[*i].name == name && candidates[*i].usage_known)
+    admitted.into_iter().find(|i| candidates[*i].id == id && candidates[*i].usage_known)
 }
 
 /// Repoint the session's live token row from `from_provider` to the elected
@@ -694,6 +695,7 @@ mod tests {
 
     fn member(name: &str, five_hour_pct: f64, usage_known: bool) -> crate::account_pick::Candidate {
         crate::account_pick::Candidate {
+            id: Uuid::new_v4(),
             name: name.to_owned(),
             windows: if usage_known {
                 vec![cctui_proto::api::soft_limit::UsageWindow {
@@ -891,6 +893,15 @@ mod tests {
         assert_eq!(steered.provider_id, providers[1]);
         assert_eq!(steered.reason, "outage:openai");
         assert_eq!(steered.pool_id, Some(p.id));
+    }
+
+    #[test]
+    fn of_two_members_with_one_name_the_elected_one_is_taken() {
+        let p = pool(crate::store::account_pools::STRATEGY_HEADROOM, true);
+        let candidates = [member("work", 100.0, true), member("work", 5.0, true)];
+        let providers = [Uuid::new_v4(), Uuid::new_v4()];
+        let t = elect(&p, &candidates, &providers, &NO_OUTAGE).unwrap();
+        assert_eq!(t.provider_id, providers[1], "the member with room, not its spent namesake");
     }
 
     #[test]

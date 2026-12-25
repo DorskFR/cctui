@@ -340,6 +340,72 @@ async fn machine_account_preparation_needs_no_workspace_storage() {
     assert!(error.error.contains("several are available"));
 }
 
+/// A friend shares an account of the same name as one of the user's own; only the friend's
+/// is in the pool.
+#[tokio::test]
+async fn a_pool_binds_the_member_it_elected_and_not_the_users_namesake() {
+    use cctui_server_dispatch::machine_spawn::{AccountTarget, resolve_spawn_account};
+    let Some(f) = Fixture::new().await else { return };
+    let pool = &f.host.pool;
+    for ddl in [
+        "CREATE TEMP TABLE account_pool_members (LIKE public.account_pool_members INCLUDING DEFAULTS)",
+        "CREATE TEMP TABLE account_redirects (LIKE public.account_redirects INCLUDING DEFAULTS)",
+    ] {
+        sqlx::query(ddl).execute(pool).await.unwrap();
+    }
+    let user = f.grantee;
+    sqlx::query("INSERT INTO resource_shares (resource_type, resource_id, grantee_id) VALUES ('account', $1, $2)")
+        .bind(f.account).bind(user).execute(pool).await.unwrap();
+    let own: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts (user_id, name) VALUES ($1, 'automation') RETURNING id",
+    )
+    .bind(user)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO account_providers (user_id, account_id, provider) VALUES ($1, $2, 'anthropic')")
+        .bind(user).bind(own).execute(pool).await.unwrap();
+    let group: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_pools (user_id, name) VALUES ($1, 'team') RETURNING id",
+    )
+    .bind(user)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO account_pool_members (pool_id, account_id, position) VALUES ($1, $2, 0)",
+    )
+    .bind(group)
+    .bind(f.account)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let target = AccountTarget {
+        uid: user,
+        adapter_id: "claude-code".into(),
+        token_session_id: "pooled".into(),
+    };
+    let mut req: cctui_proto::api::SpawnRequest = serde_json::from_value(
+        json!({"machine_id":"machine", "working_dir":"/work", "pool":"team"}),
+    )
+    .unwrap();
+    let bound = resolve_spawn_account(&f.host, &target, &req).await.unwrap();
+    assert_eq!(bound.account_choice.as_deref(), Some("automation"), "shown by name");
+    let providers = "SELECT st.account_id FROM session_tokens st \
+                       JOIN account_providers ap ON ap.id = st.account_id \
+                      WHERE st.session_id = $1 AND ap.family = 'anthropic'";
+    let served: Uuid = sqlx::query_scalar(providers).bind("pooled").fetch_one(pool).await.unwrap();
+    assert_eq!(served, f.anthropic, "the session runs on the pool's member");
+
+    req.pool = None;
+    req.account = Some("automation".into());
+    let target = AccountTarget { token_session_id: "named".into(), ..target };
+    resolve_spawn_account(&f.host, &target, &req).await.unwrap();
+    let served: Uuid = sqlx::query_scalar(providers).bind("named").fetch_one(pool).await.unwrap();
+    assert_ne!(served, f.anthropic, "a typed name still means the user's own account");
+}
+
 #[tokio::test]
 async fn credential_rebind_and_revocation_preserve_host_order_without_attachments() {
     use cctui_proto::ids::{SessionId, SpawnKey};

@@ -757,7 +757,7 @@ async fn inject_worker_credential(
 
 type RoutedAccounts = (Vec<(String, Option<String>)>, Option<uuid::Uuid>);
 
-/// The `(account, provider hint)` pairs a dispatch routes through, every pool
+/// The `(account name or id, provider hint)` pairs a dispatch routes through, every pool
 /// name already elected to a member, plus the pool that owns the session's
 /// failover boundary. An explicit `req.accounts` list wins — it's the
 /// cross-account mix form, each entry optionally family-constrained by its
@@ -796,7 +796,7 @@ async fn resolve_routed_accounts(
                     .await
                     .map_err(dispatch_resolve_err)?;
                 bound_pool = Some(pool_id);
-                vec![(account, None)]
+                vec![(account.key(), None)]
             }
             None => Vec::new(),
         }
@@ -824,7 +824,7 @@ async fn resolve_routed_accounts(
             // still elects, it just cannot also claim the stamp.
             bound_pool = bound_pool.or(bound.pool_id);
         }
-        resolved.push((bound.account, hint));
+        resolved.push((bound.account.key(), hint));
     }
     Ok((resolved, bound_pool))
 }
