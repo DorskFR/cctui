@@ -3681,6 +3681,31 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_child_is_never_told_to_go_on() {
+        for said in [None, Some("Now let me check the callers:")] {
+            let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
+            let handle = watch.register_bound("child-1");
+            if let Some(text) = said {
+                watch.observe(&cctui_proto::adapter::AdapterEvent::Message {
+                    local_id: "child-1".into(),
+                    payload: json!({ "role": "assistant", "text": text }),
+                    turn_id: None,
+                });
+            }
+            watch.note_stopped("child-1");
+            watch.note_turn_end("child-1");
+            let later = std::time::Instant::now() + crate::childwatch::DONE_TEXT_GRACE;
+            let Assessment::Finished(outcome) = handle.snapshot().unwrap().assess(later) else {
+                panic!("a stopped turn is over");
+            };
+            assert!(!should_nudge(&outcome), "{outcome:?}");
+            let frame = reply_frame(&outcome);
+            assert_eq!(frame["ok"], json!(false));
+            assert!(frame["error"].as_str().unwrap().contains("the user stopped"), "{frame}");
+        }
+    }
+
+    #[test]
     fn a_speak_call_needs_text_within_the_cap_and_keeps_the_voice() {
         let ok = json!({ "kind": "speak", "session_id": "p", "args": {
             "text": " hi ", "voice": "af_bella", "when_quiet": true, "needs_user": true,

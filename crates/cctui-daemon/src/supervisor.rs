@@ -916,6 +916,9 @@ impl Supervisor {
                 if crate::guardwatch::handle_command(&adapter_id, command.as_ref(), event_tx) {
                     return;
                 }
+                if let AdapterCommand::Interrupt { local_id, .. } = command.as_ref() {
+                    crate::childwatch::global().note_stopped(local_id);
+                }
                 if let cctui_proto::adapter::AdapterCommand::Interrupt { local_id, command_id } =
                     command.as_ref()
                     && let Some(interrupts) =
@@ -2758,12 +2761,13 @@ mod tests {
             },
         );
         let mut scrub = cctui_crypto::redact::CompiledPatterns::disabled();
+        let followed = crate::childwatch::global().register_bound("interrupt-child-1");
         let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         for command_id in [first, second] {
             let frame = cctui_proto::ws::DaemonFrameDown::Command {
                 adapter_id: "codex".to_owned(),
                 command: Box::new(cctui_proto::adapter::AdapterCommand::Interrupt {
-                    local_id: "sess-1".to_owned(),
+                    local_id: "interrupt-child-1".to_owned(),
                     command_id: Some(command_id),
                 }),
                 trace: None,
@@ -2781,10 +2785,18 @@ mod tests {
                 .expect("handle_frame must not block");
         }
         assert!(event_rx.try_recv().is_err(), "an interrupt is never rejected for a full queue");
+        crate::childwatch::global().note_turn_end("interrupt-child-1");
+        let later = std::time::Instant::now() + crate::childwatch::DONE_TEXT_GRACE;
+        let crate::childwatch::Assessment::Finished(outcome) =
+            followed.snapshot().unwrap().assess(later)
+        else {
+            panic!("the interrupted turn is over");
+        };
+        assert!(outcome.error.is_some(), "a parent must learn that its child was stopped");
         assert_eq!(
             interrupts.drain(),
             vec![crate::adapter_runtime::PendingInterrupt {
-                local_id: "sess-1".to_owned(),
+                local_id: "interrupt-child-1".to_owned(),
                 command_ids: vec![first, second],
             }],
         );
