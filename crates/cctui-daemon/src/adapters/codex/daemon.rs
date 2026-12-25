@@ -435,7 +435,7 @@ fn dispatch(
 }
 
 /// The thread a notification or server request belongs to.
-fn frame_thread(params: &Value) -> Option<&str> {
+pub(super) fn frame_thread(params: &Value) -> Option<&str> {
     params
         .get("threadId")
         .and_then(Value::as_str)
