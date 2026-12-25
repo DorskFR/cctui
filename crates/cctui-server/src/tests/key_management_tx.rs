@@ -1616,6 +1616,109 @@ async fn revoking_a_machine_takes_its_keys_before_its_row() {
     cleanup(&db.pool, &[admin, owner]).await;
 }
 
+async fn revoke_own(db: &Db, token: &str, machine: Uuid) -> (StatusCode, Value) {
+    let uri = format!("/machines/{machine}");
+    call(db.state.clone(), token.to_owned(), Method::DELETE, uri, None).await
+}
+
+#[tokio::test]
+async fn a_person_revokes_their_own_machine() {
+    let name = "a_person_revokes_their_own_machine";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let mine = key(&db.pool, me, &USER).await;
+    let host = machine(&db.pool, me, None).await;
+    let spare = machine(&db.pool, me, None).await;
+    let host_key = machine_key_id(&db.pool, host.id).await;
+    let worker = issued_worker(&db.pool, me, host_key).await;
+    let auth = db.state.auth_config().clone();
+    for cached in [&host.token, &worker] {
+        assert!(auth.validate(cached).await.is_some(), "cached while live");
+    }
+
+    let (code, out) = revoke_own(&db, &mine.token, host.id).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    for cached in [&host.token, &worker] {
+        assert!(auth.validate(cached).await.is_none(), "the cache outlived the revoke");
+    }
+    assert!(!authenticates(&db.pool, &host.token).await);
+    assert!(authenticates(&db.pool, &spare.token).await, "the other machine keeps its key");
+    let listed = "/machines/resources".to_owned();
+    let (_, rows) = call(db.state.clone(), mine.token.clone(), Method::GET, listed, None).await;
+    let ids: Vec<&Value> = rows.as_array().unwrap().iter().map(|r| &r["machine_id"]).collect();
+    assert_eq!(ids, [&json!(spare.id)], "a revoked machine leaves the person's list");
+    let (code, out) = revoke_own(&db, &mine.token, host.id).await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "revoked already: {out}");
+    cleanup(&db.pool, &[me]).await;
+}
+
+#[tokio::test]
+async fn nobody_revokes_somebody_elses_machine_as_their_own() {
+    let name = "nobody_revokes_somebody_elses_machine_as_their_own";
+    let Some(db) = db(name).await else { return };
+    let owner = seed_user(&db.pool, &USER).await;
+    let host = machine(&db.pool, owner, None).await;
+    let other = seed_user(&db.pool, &USER).await;
+    let theirs = key(&db.pool, other, &USER).await;
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    sqlx::query(
+        "INSERT INTO resource_shares (resource_type, resource_id, grantee_id) \
+         VALUES ('machine', $1, $2)",
+    )
+    .bind(host.id)
+    .bind(other)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    for (who, token) in [("a grantee", &theirs.token), ("an admin", &admin_key.token)] {
+        let (code, out) = revoke_own(&db, token, host.id).await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "{who}: {out}");
+    }
+    assert!(authenticates(&db.pool, &host.token).await, "the machine is untouched");
+    cleanup(&db.pool, &[owner, other, admin]).await;
+}
+
+#[tokio::test]
+async fn a_key_that_could_not_issue_the_machines_cannot_revoke_it() {
+    let name = "a_key_that_could_not_issue_the_machines_cannot_revoke_it";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let host = machine(&db.pool, me, None).await;
+    let host_key = machine_key_id(&db.pool, host.id).await;
+    sqlx::query("INSERT INTO key_acls (key_id, scope) VALUES ($1, 'dispatch')")
+        .bind(host_key)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let reader = key(&db.pool, me, &[Scope::Read]).await;
+    let narrower = key(&db.pool, me, &[Scope::Read, Scope::Spawn]).await;
+    let sibling = machine(&db.pool, me, None).await;
+    let door = dispatcher(&db.pool, me, &USER).await;
+    for (who, token) in [
+        ("a read-only key", &reader.token),
+        ("a narrower key", &narrower.token),
+        ("the machine's own key", &host.token),
+        ("another machine's key", &sibling.token),
+        ("a dispatcher's key", &door.token),
+    ] {
+        let (code, out) = revoke_own(&db, token, host.id).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{who}: {out}");
+    }
+    assert!(authenticates(&db.pool, &host.token).await, "the machine is untouched");
+
+    sqlx::query("UPDATE machines SET kind = 'dispatch' WHERE id = $1")
+        .bind(sibling.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mine = key(&db.pool, me, &USER).await;
+    let (code, out) = revoke_own(&db, &mine.token, sibling.id).await;
+    assert_eq!(code, StatusCode::CONFLICT, "the row of dispatched workers stays: {out}");
+    cleanup(&db.pool, &[me]).await;
+}
+
 #[tokio::test]
 async fn deenrolling_takes_the_keys_before_the_machine_row() {
     let name = "deenrolling_takes_the_keys_before_the_machine_row";

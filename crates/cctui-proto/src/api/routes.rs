@@ -437,6 +437,8 @@ pub const ROUTES: &[Route] = routes! {
         "Enroll this machine and mint its machine key.";
     "get_machines_resources": Get "/machines/resources" in MachineSpawn,
         "The caller's daemon machines with their last host CPU/memory/disk snapshot.";
+    "delete_machines_by_machine": Delete "/machines/{machine_id}" in MachineSpawn,
+        "Revoke one of your own machines: its key stops working.";
     "get_machines_by_machine_status": Get "/machines/{machine_id}/status" in MachineSpawn,
         "Machine connectivity/liveness snapshot (remote-enroll verification).";
     "post_deenroll": Post "/deenroll" in MachineSpawn,

@@ -48,7 +48,7 @@ const selectAll = () =>
 	document.querySelector<HTMLInputElement>('[data-part="selection-bar"] input[type="checkbox"]');
 
 let comp: ReturnType<typeof mount> | null = null;
-const render = (canManage = true) => {
+const render = (canManage = true, canRevoke = canManage) => {
 	comp = mount(AccessKeysTab, {
 		target: document.body,
 		props: {
@@ -57,6 +57,7 @@ const render = (canManage = true) => {
 			mintable: new Set(['read']),
 			canMint: false,
 			canManage,
+			canRevoke,
 			onsecret: () => {}
 		}
 	});
@@ -135,6 +136,15 @@ describe('AccessKeysTab', () => {
 		state.rows = [row('k1', 'alpha')];
 		render(false);
 		expect(button(m.l4_select_keys())).toBeUndefined();
+	});
+
+	it('lets a person who edits no scopes still revoke their keys', () => {
+		state.rows = [row('k1', 'alpha')];
+		render(false, true);
+		expect(button(m.l4_select_keys())).toBeDefined();
+		const labelled = (label: string) => document.querySelector(`button[aria-label="${label}"]`);
+		expect(labelled(m.users_revoke_key())).not.toBeNull();
+		expect(labelled(m.access_edit_scopes())).toBeNull();
 	});
 
 	it('selects only active keys and revokes them in one call after one confirm with warnings', async () => {
