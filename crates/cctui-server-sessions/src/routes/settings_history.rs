@@ -95,6 +95,9 @@ pub async fn list<S: SessionsContext>(
     Ok(Json(SettingsHistory { versions }))
 }
 
+pub const OTHER_KEY: &str = "this version has a macro with a redacted part that this server cannot \
+     read, because it was stored under another vault key. Nothing was put back";
+
 /// Put an earlier copy back. An ordinary save: what it replaces is kept too.
 pub async fn restore<S: SessionsContext>(
     State(state): State<S>,
@@ -110,6 +113,9 @@ pub async fn restore<S: SessionsContext>(
     .fetch_optional(state.pool())
     .await?
     .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "this version is no longer kept"))?;
+    if !crate::macro_seal::all_open(&data) {
+        return Err(AppError::conflict(OTHER_KEY));
+    }
     crate::macro_seal::open(&mut data, crate::crypto::vault_key);
     let revision: Option<String> =
         sqlx::query_scalar("SELECT updated_at::text FROM user_settings WHERE user_id = $1")

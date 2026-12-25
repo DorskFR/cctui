@@ -1,6 +1,8 @@
 //! A macro's `<redacted>` text at rest: the prompt is stored masked, the real one beside it under
 //! the vault key. Clients read and write the real text.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde_json::{Map, Value};
 use sqlx::PgPool;
 
@@ -39,6 +41,18 @@ pub fn open(data: &mut Value, key: impl Fn() -> Vec<u8>) {
     }
 }
 
+fn fits(sealed: &str) -> bool {
+    let key = vault_key();
+    !key.is_empty() && cctui_crypto::opens(sealed, &key)
+}
+
+/// Whether the vault key opens every sealed macro of `data`.
+#[must_use]
+pub fn all_open(data: &Value) -> bool {
+    let macros = data.pointer(ITEMS).and_then(Value::as_array).into_iter().flatten();
+    macros.filter_map(|item| item.get(SEALED)?.as_str()).all(fits)
+}
+
 /// The seal and the masked text of the `stored` macro `item` still is, unchanged or as a client
 /// saw it that could not have the real text.
 fn kept(
@@ -74,6 +88,8 @@ pub fn seal(data: &mut Value, stored: Option<&Value>, key: impl Fn() -> Vec<u8>)
 
 const BATCH: i64 = 50;
 const PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
+/// Whether this server has warned of a table already: a pass an hour finds the same.
+static WARNED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 /// The macros of one table after a pass.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +105,7 @@ impl Tally {
     fn add(&mut self, data: &mut Value) {
         for item in items(data) {
             match item.get(SEALED).and_then(Value::as_str) {
-                Some(sealed) if unseal(sealed, vault_key).is_none() => self.unopenable += 1,
+                Some(sealed) if !fits(sealed) => self.unopenable += 1,
                 Some(_) => self.sealed += 1,
                 None if cctui_crypto::redact::has_user_spans(text(item, "prompt")) => {
                     self.readable += 1;
@@ -122,16 +138,21 @@ pub async fn seal_stored(pool: &PgPool) -> [Tally; 2] {
         ),
     ];
     let mut tallies = [Tally::default(); 2];
-    for ((table, select, update), tally) in tables.into_iter().zip(&mut tallies) {
+    for (((table, select, update), tally), warned) in
+        tables.into_iter().zip(&mut tallies).zip(&WARNED)
+    {
         match seal_rows(pool, select, update).await {
             Ok(done) => *tally = done,
-            Err(err) => tracing::warn!(%err, table, "sealing stored macros failed"),
+            Err(err) => {
+                tracing::warn!(%err, table, "sealing stored macros broke off, it goes on in an hour");
+                continue;
+            }
         }
         let Tally { sealed, unopenable, readable } = *tally;
-        if unopenable > 0 || readable > 0 {
+        if (unopenable > 0 || readable > 0) && !warned.swap(true, Ordering::Relaxed) {
             tracing::warn!(table, sealed, unopenable, readable, "stored macros");
         } else {
-            tracing::info!(table, sealed, "stored macros");
+            tracing::info!(table, sealed, unopenable, readable, "stored macros");
         }
     }
     tallies

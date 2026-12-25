@@ -686,6 +686,23 @@ async fn a_macros_redacted_text_is_stored_sealed_and_served_real() {
     assert_eq!(back.data, with("hunter1"));
     sealed_on_disk().await;
 
+    let mut foreign = with("hunter4");
+    foreign["macros"]["items"][0]["prompt"] = json!("log in with [REDACTED:user]");
+    foreign["macros"]["items"][0]["sealed_prompt"] =
+        json!(cctui_server_kernel::crypto::encrypt("log in", &[8; 32]));
+    let unreadable: i64 = sqlx::query_scalar(
+        "INSERT INTO user_settings_history (user_id, version, data, saved_at) \
+         VALUES ($1, 1, $2, now()) RETURNING id",
+    )
+    .bind(user_id)
+    .bind(foreign)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let refused = restore(state(), Extension(ctx(user_id)), Path(unreadable)).await.unwrap_err();
+    assert_eq!(refused.status(), axum::http::StatusCode::CONFLICT);
+    assert_eq!(read().await.data, with("hunter1"), "no bare mask in its place");
+
     sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
 }
 
