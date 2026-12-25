@@ -338,111 +338,54 @@ describe('composer inline dictation', () => {
 });
 
 describe('composer voice mode', () => {
-	it('takes the place of the message in one line: waveform, status, Send now while it hears, Mute at the end', () => {
+	it('stands at the end of the line: waveform, status, Send, Mute, and the message stays free', () => {
 		const { live } = renderLive('listening');
-		expect(document.querySelector('.field .overlay')?.contains(liveBar())).toBe(true);
+		const end = document.querySelector('.ig-trailing')!;
+		expect(end.contains(liveBar())).toBe(true);
 		expect(liveBar()?.dataset.status).toBe('listening');
 		expect(liveBar()?.textContent).toContain('Listening');
 		expect(liveBar()?.querySelector('.wave')).not.toBeNull();
-		expect(named('Send now')).toBeNull();
+		expect(document.querySelector('.field .overlay')).toBeNull();
+		expect(trailing().map((b) => [b.getAttribute('aria-label'), b.disabled])).toEqual([
+			['Send', true],
+			['Mute microphone', false]
+		]);
 		live.hearing = true;
 		flushSync();
 		fire(named('Send now')!, 'click');
 		expect(live.sendNow).toHaveBeenCalledTimes(1);
-		expect(sendButton()).toBeFalsy();
-		expect(trailing()).toEqual([named('Mute microphone')]);
 		fire(named('Mute microphone')!, 'click');
 		expect(live.muted).toBe(true);
 		expect(liveBar()?.textContent).toContain('Muted');
 		expect(liveBar()?.textContent).not.toContain('Listening');
 		expect(named('Unmute microphone')?.textContent?.trim()).toBe('Unmute');
-		expect(line(), 'its buttons do not open the field').not.toBeNull();
+		expect(callSend()?.disabled, 'muted: nothing is being said').toBe(true);
 	});
 
-	const line = () => named('Write a message');
-	const key = (el: Element, key: string) => {
-		const e = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
-		el.dispatchEvent(e);
-		flushSync();
-		return e;
-	};
-	const paste = (text: string) => {
-		const e = new Event('paste', { bubbles: true, cancelable: true });
-		Object.assign(e, { clipboardData: { getData: () => text, items: [], files: [] } });
-		line()!.dispatchEvent(e);
-		flushSync();
-	};
+	const callSend = () => trailing().find((b) => b.getAttribute('aria-label') === 'Send');
 
-	it.each<[string, string, () => void]>([
-		['a click', '', () => fire(line()!, 'click')],
-		['Enter', '', () => expect(key(line()!, 'Enter').defaultPrevented).toBe(true)],
-		['a letter, which goes on into the field', '', () => expect(key(line()!, 'h').defaultPrevented).toBe(false)],
-		['a paste', 'https://acme.test', () => paste('https://acme.test')]
-	])('%s turns the line into the message, caret in it, and the call goes on', async (_, value, open) => {
-		const { live, onvoicelive } = renderLive('listening');
-		open();
-		await settle();
-		expect(document.activeElement).toBe(box());
-		expect(box().value).toBe(value);
-		expect(liveBar()).toBeNull();
-		expect(trailing()[0]).toBe(sendButton());
-		expect([live.active, live.muted]).toEqual([true, false]);
-		expect(onvoicelive).not.toHaveBeenCalled();
-	});
-
-	it('Tab and shortcuts leave the line as it is', () => {
-		renderLive('listening');
-		for (const k of ['Tab', 'Escape', 'ArrowUp', 'Shift']) key(line()!, k);
-		expect(line()).not.toBeNull();
-	});
-
-	it('an empty field goes back to the line with Escape or when left, a draft stays', async () => {
-		renderLive('listening');
-		const escaped = vi.fn();
-		window.addEventListener('keydown', escaped);
-		fire(line()!, 'click');
-		key(box(), 'Escape');
-		await settle();
-		expect(liveBar()).not.toBeNull();
-		expect(document.activeElement).toBe(line());
-		expect(escaped, 'the drawer does not close with it').not.toHaveBeenCalled();
-		window.removeEventListener('keydown', escaped);
-
-		fire(line()!, 'click');
-		box().blur();
-		await settle();
-		expect(liveBar()).not.toBeNull();
-
-		fire(line()!, 'click');
+	it('Send sends what is typed, not what is being said', async () => {
+		const { live, props } = renderLive('listening');
+		live.hearing = true;
 		type('half a tho');
-		key(box(), 'Escape');
-		box().blur();
+		expect(named('Send now')).toBeNull();
+		fire(callSend()!, 'click');
 		await settle();
-		expect(liveBar()).toBeNull();
-		expect(box().value).toBe('half a tho');
-		box().focus();
-		type('');
-		await settle();
-		expect(liveBar(), 'emptied, but still being written in').toBeNull();
-		box().blur();
-		await settle();
-		expect(liveBar()).not.toBeNull();
+		expect(live.sendNow).not.toHaveBeenCalled();
+		expect(props.onsend).toHaveBeenCalledTimes(1);
 	});
 
-	it('a file alone does not open the field', async () => {
-		renderLive('listening', { supportsAttachments: true });
-		comp?.addFiles([new File(['x'], 'notes.pdf', { type: 'application/pdf' })]);
-		await settle();
-		expect(document.querySelector('.attachments')).not.toBeNull();
-		expect(liveBar()).not.toBeNull();
-		key(line()!, 'h');
-		expect(box().value).toContain('[notes.pdf]');
-		expect(box().selectionStart, 'typed on after its marker').toBe(box().value.length);
+	it('typed text keeps Send while a reply is read, an empty field offers to stop the reading', () => {
+		renderLive('speaking');
+		expect(named('Stop reading')).not.toBeNull();
+		type('wait');
+		expect(named('Stop reading')).toBeNull();
+		expect(callSend()?.disabled).toBe(false);
 	});
 
 	it.each([
 		['Enter', () => box().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))],
-		['Send', () => sendButton()?.click()]
+		['Send', () => callSend()?.click()]
 	])('what is typed meanwhile goes out with %s and leaves the call alone', async (_, go) => {
 		const { live, onvoicelive, props } = renderLive('listening');
 		box().focus();
@@ -456,19 +399,18 @@ describe('composer voice mode', () => {
 		await settle();
 		expect(props.onsend).toHaveBeenCalledExactlyOnceWith('https://acme.test/widgets', false, 'auto');
 		expect(box().value).toBe('');
-		expect(liveBar(), 'the line is back').not.toBeNull();
-		expect(document.activeElement).toBe(line());
+		expect(liveBar()).not.toBeNull();
 		expect(onvoicelive).not.toHaveBeenCalled();
 		expect([live.active, live.muted]).toEqual([true, false]);
 		for (const did of [live.interrupt, live.sendNow]) expect(did).not.toHaveBeenCalled();
 	});
 
-	it('text inserted during a call opens the field and is typed on', async () => {
+	it('text inserted during a call lands in the field', async () => {
 		renderLive('listening');
 		await (comp as unknown as { insertText(text: string): Promise<void> }).insertText('from a pane');
 		await settle();
 		expect(box().value).toContain('from a pane');
-		expect(liveBar()).toBeNull();
+		expect(liveBar()).not.toBeNull();
 		expect(document.activeElement).toBe(box());
 	});
 
@@ -491,7 +433,7 @@ describe('composer voice mode', () => {
 		comp?.addFiles([new File(['x'], 'shot.png', { type: 'image/png' })]);
 		await vi.waitFor(() => expect(attach).toHaveBeenLastCalledWith(ID, expect.any(String), ['/up/shot.png']));
 		const staged = attach.mock.lastCall![1];
-		sendButton()?.click();
+		callSend()?.click();
 		await settle();
 		expect(attach, 'taken back from the voice').toHaveBeenLastCalledWith(ID, staged, []);
 		if (spokenFirst) liveSession.files.gone(staged);
@@ -645,7 +587,7 @@ describe('composer voice modes', () => {
 		expect(live.active).toBe(true);
 		expect(postForm).toHaveBeenCalledTimes(1);
 		expect(box().value.trim()).toBe('dictated words');
-		expect(liveBar(), 'a draft is not hidden by the call').toBeNull();
+		expect(document.querySelector('.field .overlay'), 'a draft is not hidden by the call').toBeNull();
 	});
 
 	it('moving between voice and whisper does not restart voice', async () => {

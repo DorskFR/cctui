@@ -39,7 +39,6 @@
 
 	const openCount = $derived(prompts && !archived ? openPromptCount(stream, lines as Line[]) : 0);
 
-
 	// The agent is blocked on the user while an ask/plan/permission is pending —
 	// same gating the inline spinner this replaces used.
 	const active = $derived(
@@ -90,12 +89,20 @@
 	const now = $derived(
 		active ? clockNow(1_000) : waiting && waitingSince !== null ? clockNow(60_000) : Date.now()
 	);
+	/** Beside the button that says who waits for what. */
+	const idleSince = $derived(
+		waitingSince === null
+			? m.conversation_activity_idle()
+			: m.conversation_activity_idle_age({ age: waitAge(now - waitingSince) })
+	);
 	const idleLabel = $derived(
 		!waiting
 			? m.conversation_activity_idle()
-			: waitingSince === null
-				? m.conversation_activity_waiting()
-				: m.conversation_activity_waiting_age({ age: waitAge(now - waitingSince) })
+			: openable
+				? idleSince
+				: waitingSince === null
+					? m.conversation_activity_waiting()
+					: m.conversation_activity_waiting_age({ age: waitAge(now - waitingSince) })
 	);
 
 	function waitAge(ms: number): string {
@@ -119,29 +126,20 @@
 	{#if needsYouOpen}
 		{m.outcome_hide()}
 	{:else}
-		{m.needs_you_show()}{#if openCount > 0}&nbsp;<Badge tone="warn" size="xs">{openCount}</Badge>{/if}
+		{m.conversation_activity_waiting()}{#if openCount > 0}&nbsp;<Badge tone="warn" size="xs">{openCount}</Badge>{/if}
 	{/if}
 {/snippet}
 
-{#snippet opener(whole: boolean)}
+{#snippet opener()}
 	<Button
-		variant={whole ? 'ghost' : 'link'}
+		variant="link"
 		size="sm"
-		block={whole}
-		style={whole ? 'padding-inline:0;font-size:inherit;font-weight:inherit;color:inherit;text-align:start' : undefined}
 		aria-expanded={needsYouOpen}
 		aria-controls={needsYouId}
 		data-testid="needs-you-toggle"
 		onclick={() => (needsYouOpen = !needsYouOpen)}
 	>
-		{#if whole}
-			<span class="row openable">
-				{@render line()}
-				<span class="opener">{@render openerLabel()}</span>
-			</span>
-		{:else}
-			{@render openerLabel()}
-		{/if}
+		{@render openerLabel()}
 	</Button>
 {/snippet}
 
@@ -194,12 +192,13 @@
 					onclick={() => (openId = detailsOpen ? null : (shown?.id ?? null))}
 					>{detailsOpen ? m.outcome_hide() : m.outcome_details()}</Button
 				>
-				{#if openable}{@render opener(false)}{/if}
+				{#if openable}<span class="opener">{@render opener()}</span>{/if}
 			</div>
-		{:else if openable}
-			{@render opener(true)}
 		{:else}
-			<div class="row">{@render line()}</div>
+			<div class="row" class:openable>
+				{@render line()}
+				{#if openable}<span class="opener">{@render opener()}</span>{/if}
+			</div>
 		{/if}
 		{#if tool && tool.summary}
 			<div class="row sub">
@@ -247,19 +246,21 @@
 		border-top: 1px solid var(--border-subtle, var(--border));
 		background: var(--bg-elevated);
 	}
-	/* The kit button centres its label; this one is as wide as the line. */
 	.row.openable {
-		width: 100cqi;
-		/* Room for the tails of g and y, which the truncated text would cut. */
-		line-height: var(--lh-normal, 1.5);
 		align-items: center;
 	}
+	/* As high as the row, not only as its letters. */
 	.opener {
 		flex: none;
-		display: inline-flex;
-		align-items: center;
-		color: var(--accent-text, var(--accent));
-		font-weight: var(--fw-semibold, 600);
+		display: flex;
+		align-self: stretch;
+		align-items: stretch;
+		margin-block: calc(-1 * var(--sp-1));
+	}
+	@media (pointer: coarse) {
+		.opener {
+			min-height: 44px;
+		}
 	}
 	.sep {
 		flex: none;
