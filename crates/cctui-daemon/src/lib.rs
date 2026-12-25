@@ -50,6 +50,7 @@ pub mod maintenance;
 pub mod mcp;
 pub mod mcpready;
 pub mod offsets;
+pub mod ownchild;
 pub mod plugins;
 pub mod preamble;
 pub mod preflight;

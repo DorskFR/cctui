@@ -2131,9 +2131,7 @@ async fn purge_leaked_jobs(
     let total = leaked.len();
     let mut sent = 0usize;
     for local_id in leaked {
-        let still_there = crate::configsweep::short_of(&local_id)
-            .is_some_and(|short| jobs_root.join(short).is_dir());
-        if !still_there {
+        if !still_there(&jobs_root, &local_id) {
             continue;
         }
         let command = AdapterCommand::Remove {
@@ -2158,15 +2156,17 @@ async fn purge_leaked_jobs(
     tracing::info!(sent, total, "queued removal of claude jobs of archived sessions");
 }
 
-/// Archived session ids whose claude job directory is still on disk.
+/// Archived session ids that are [`still_there`].
 fn leaked_jobs(jobs_root: &std::path::Path, archived: &[String]) -> Vec<String> {
-    archived
-        .iter()
-        .filter(|id| {
-            crate::configsweep::short_of(id).is_some_and(|short| jobs_root.join(short).is_dir())
-        })
-        .cloned()
-        .collect()
+    archived.iter().filter(|id| still_there(jobs_root, id)).cloned().collect()
+}
+
+/// Whether the job directory of a claude session is on disk, or its `claude`
+/// runs as a child of this daemon, which leaves none.
+fn still_there(jobs_root: &std::path::Path, local_id: &str) -> bool {
+    crate::ownchild::runs(local_id)
+        || crate::configsweep::short_of(local_id)
+            .is_some_and(|short| jobs_root.join(short).is_dir())
 }
 
 /// A frame this build has no variant for is skipped, never fatal: a newer
@@ -3100,6 +3100,27 @@ mod tests {
         );
         tokio::task::yield_now().await;
         assert!(commands_rx.try_recv().is_err(), "a session without a job dir must not be removed");
+    }
+
+    /// Archived while the machine was away, in a mode that leaves no job on disk.
+    #[tokio::test]
+    async fn an_archive_that_missed_the_machine_ends_a_child_of_the_daemon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (commands_tx, mut commands_rx) = mpsc::channel(8);
+        let running = claude_running(tmp.path(), commands_tx);
+        let supervisor = Supervisor::new(
+            ServerClient::new("http://localhost"),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let id = |n: u8| format!("0b5e55ed-0000-4000-8000-00000000000{n}");
+        let own = crate::ownchild::OwnChild::hold(&id(1));
+        drop(crate::ownchild::OwnChild::hold(&id(2)));
+        supervisor.purge_archived_jobs(&running, &[id(1), id(2)]);
+        assert_eq!(expect_removals(&mut commands_rx, 1).await, [id(1)]);
+        tokio::task::yield_now().await;
+        assert!(commands_rx.try_recv().is_err(), "one that is over is left alone");
+        drop(own);
     }
 
     fn claude_running(

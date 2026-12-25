@@ -62,6 +62,7 @@ impl Turn {
     async fn run(mut self) {
         // Also on a panic, or the turns behind this one would wait forever.
         let _done = self.slot.done.clone().drop_guard();
+        let _own = crate::ownchild::OwnChild::hold(&self.local_id);
         let _busy = crate::selfupdate::BusyTurn::hold();
         if let Some(before) = &self.before {
             before.cancelled().await;
