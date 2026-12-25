@@ -29,11 +29,12 @@ pub fn parse(input: &str) -> Result<Command, String> {
     let verb = words.next().ok_or_else(|| "type a command".to_owned())?;
     match verb {
         "attach" | "a" => {
-            let rest: Vec<&str> = words.collect();
-            if rest.is_empty() {
+            // As typed, not word by word: a name may hold two blanks in a row.
+            let path = input.trim_start()[verb.len()..].trim();
+            if path.is_empty() {
                 return Err("usage: :attach <path>".to_owned());
             }
-            Ok(Command::Attach { path: PathBuf::from(rest.join(" ")) })
+            Ok(Command::Attach { path: PathBuf::from(path) })
         }
         // `:fork` takes no options yet; refusing them beats silently dropping them.
         "fork" => {

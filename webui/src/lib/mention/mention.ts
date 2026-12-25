@@ -12,6 +12,12 @@ export type MentionTrigger = {
   query: string;
 };
 
+// Any letter or digit, not only ASCII: `é#`. Not those of a script written
+// without blanks between words, where `見て#` is how a mention starts. For one
+// character: V8 misses a surrogate pair before a mere `$`.
+const GLUED =
+  /^(?![\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{sc=Thai}\p{sc=Lao}\p{sc=Khmer}\p{sc=Myanmar}])[\p{Alphabetic}\p{N}_#]$/u;
+
 /**
  * Find an active `#query` immediately before the caret. Returns null when the
  * caret is not inside one: no `#`, whitespace between `#` and the caret (so
@@ -27,7 +33,8 @@ export function findTrigger(
   if (hash < 0) return null;
   const query = before.slice(hash + 1);
   if (/\s/.test(query)) return null;
-  if (hash > 0 && /[\w#]/.test(before[hash - 1])) return null;
+  const [last = ""] = [...before.slice(Math.max(0, hash - 2), hash)].slice(-1);
+  if (GLUED.test(last)) return null;
   return { start: hash, query };
 }
 

@@ -17,11 +17,29 @@ pub struct MentionSession {
     pub machine_name: Option<String>,
 }
 
+/// A letter of Han, Kana, Thai, Lao, Myanmar or Khmer, as in the webui's `mention.ts`.
+const fn is_unspaced(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0e00}'..='\u{0eff}'
+            | '\u{1000}'..='\u{109f}'
+            | '\u{1780}'..='\u{17ff}'
+            | '\u{3005}'..='\u{3007}'
+            | '\u{3040}'..='\u{30ff}'
+            | '\u{31f0}'..='\u{31ff}'
+            | '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{ff66}'..='\u{ff9f}'
+            | '\u{20000}'..='\u{323af}'
+    )
+}
+
 /// Find an active `#query` immediately before the caret (a char offset).
 ///
 /// `None` when the caret is not inside one: no `#`, whitespace between `#` and
 /// the caret, or the `#` glued to a preceding word character (`C#`, a URL
-/// fragment).
+/// fragment). Scripts without blanks between words start a mention like that: `見て#`.
 #[must_use]
 pub fn find_trigger(text: &str, caret: usize) -> Option<MentionTrigger> {
     let chars: Vec<char> = text.chars().collect();
@@ -34,7 +52,7 @@ pub fn find_trigger(text: &str, caret: usize) -> Option<MentionTrigger> {
     }
     if hash > 0 {
         let prev = before[hash - 1];
-        if prev == '#' || prev == '_' || prev.is_alphanumeric() {
+        if prev == '#' || prev == '_' || (prev.is_alphanumeric() && !is_unspaced(prev)) {
             return None;
         }
     }

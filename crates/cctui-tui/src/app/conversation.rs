@@ -42,6 +42,7 @@ pub fn reduce(app: &mut App, action: ConversationAction) -> Vec<Effect> {
                 store.merge_page(kind, claim, rows, etag, has_more);
             });
             anchor_pending_seq(app, &session_id);
+            super::cmdline::refresh_hits(app);
             let mut effects = catch_up(app, &session_id);
             effects.extend(super::pins::after_page(app, &session_id));
             effects
@@ -100,6 +101,8 @@ pub fn open(app: &mut App, session_id: String) -> Vec<Effect> {
     app.line_cursor = None;
     app.router.push(View::Conversation);
     app.subscribed = Some(session_id.clone());
+    app.find.forget_place();
+    super::cmdline::refresh_hits(app);
     super::unread::opened(app, &session_id);
     evict_cold_stores(app);
 
@@ -198,7 +201,7 @@ fn keep_place<R>(
 
 /// An entry's position whatever is above it: an event without a `seq` follows
 /// the one it borrowed its own from.
-const fn place(entry: &Entry) -> (i64, bool) {
+pub(super) const fn place(entry: &Entry) -> (i64, bool) {
     (entry.seq, !entry.sequenced)
 }
 
