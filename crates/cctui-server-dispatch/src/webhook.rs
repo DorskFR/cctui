@@ -340,6 +340,24 @@ enum Outcome {
     Wait,
 }
 
+/// The fate of an archived run: how it ended before it was archived decides,
+/// as it would have unarchived.
+///
+/// One archived while running, or for its silence, is the time-based backstop
+/// for when no dispatcher poll resolved it first.
+fn archived(end_reason: Option<&str>, end_detail: Option<&str>) -> Outcome {
+    match end_reason {
+        Some(reason @ ("oom_killed" | "spawn_failed" | "crashed")) => {
+            Outcome::Fire(end_detail.unwrap_or(reason).to_owned())
+        }
+        None | Some("reaped_inactive" | "daemon_lost" | "machine_offline") => Outcome::Fire(
+            "session ended without a completion signal (timed out / crashed / connection lost)"
+                .into(),
+        ),
+        Some(_) => Outcome::Supersede,
+    }
+}
+
 /// Decide a pending row's fate. The server is a death-detector: it
 /// fires only for runs that did NOT complete. A clean `SessionEnded` (the
 /// worker reached its exit trap and `POSTed` `REPLY_URL`) is superseded; a session
@@ -372,13 +390,8 @@ async fn decide(state: &impl DispatchContext, row: &PendingRow) -> Outcome {
         Some(SessionRowStatus::Ended) => return Outcome::Supersede,
         // Dispatch never launched a runtime: no worker, no callback ever.
         Some(SessionRowStatus::Failed) => return Outcome::Fire("dispatch never launched".into()),
-        // Time-based archive backstop (silence past grace) for when no
-        // dispatcher poll resolved it first.
         Some(SessionRowStatus::Archived) => {
-            return Outcome::Fire(
-                "session ended without a completion signal (timed out / crashed / connection lost)"
-                    .into(),
-            );
+            return archived(row.end_reason.as_deref(), row.end_detail.as_deref());
         }
         // Non-terminal (active/inactive) or no session row at all (worker never
         // registered — crashloop/never-started): fall through to the dispatcher
@@ -734,6 +747,22 @@ mod tests {
         assert_eq!(p["status"], "failed");
         assert_eq!(p["error"], "CrashLoopBackOff");
         assert!(p.get("verdict").is_none());
+    }
+
+    #[test]
+    fn archiving_a_finished_run_does_not_turn_it_into_a_failure() {
+        use super::{Outcome, archived};
+        for done in ["completed", "killed", "other"] {
+            assert!(matches!(archived(Some(done), None), Outcome::Supersede), "{done}");
+        }
+        for lost in [None, Some("reaped_inactive"), Some("daemon_lost"), Some("machine_offline")] {
+            let Outcome::Fire(why) = archived(lost, None) else { panic!("{lost:?}") };
+            assert!(why.contains("without a completion signal"), "{lost:?}: {why}");
+        }
+        let Outcome::Fire(why) = archived(Some("oom_killed"), Some("OOMKilled")) else {
+            panic!("a killed worker sent nothing itself");
+        };
+        assert_eq!(why, "OOMKilled");
     }
 
     #[test]
