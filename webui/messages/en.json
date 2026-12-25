@@ -3004,6 +3004,7 @@
 	"voice_moved_unknown": "Voice is on another device",
 	"voice_moved_back": "Take it back",
 	"voice_not_sent": "The last thing you said to live voice was not sent.",
+	"voice_undelivered": "Not delivered: “{text}” It is in the message field of the session.",
 	"voice_unheard": "Not heard: {names}. It is in the conversation.",
 	"voice_bubble_to": "To {name}",
 	"voice_bubble_hold": "Goes in a second",

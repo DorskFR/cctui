@@ -1,19 +1,20 @@
 //! The voice conversation loop, independent of the socket and the speech
 //! upstream: utterances in, control frames and synthesized sentences out.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use cctui_proto::voice::{
     SpokenStyle, VoiceClientMsg, VoiceQueued, VoiceServerMsg, VoiceSession, VoiceState,
 };
+use cctui_server_kernel::bus::VoiceFate;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until};
 use tracing::Instrument;
+use uuid::Uuid;
 
 use super::attach::Attachments;
 use super::audio::{MAX_CHUNK_BYTES, split_utterance};
@@ -154,6 +155,12 @@ pub enum Signal {
         heard: String,
         lines: Vec<String>,
     },
+    /// What became of a message that was kept.
+    Settled {
+        id: Uuid,
+        session: String,
+        fate: VoiceFate,
+    },
     /// Something above from one session of several.
     Of {
         session: String,
@@ -204,6 +211,9 @@ const MAX_HANDED: usize = 20;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
     Sent,
+    /// It is kept under this id until its daemon has confirmed it, whatever
+    /// becomes of this connection. [`Signal::Settled`] says how it went.
+    Kept(Uuid),
     /// A follow-up starts and gets it, or, should that fail, the session it
     /// was for: it is not to be sent again.
     Handed,
@@ -224,8 +234,15 @@ struct Unanswered {
     message: String,
     /// It has left.
     sent: bool,
+    /// The server sees to it that it arrives: it is not to be sent again.
     handed: bool,
+    /// As in [`Delivery::Kept`].
+    kept: Option<Uuid>,
 }
+
+/// Enough for the messages whose fate is known before the loop hears that they
+/// were kept.
+const EARLY_FATES: usize = 8;
 
 /// A sentence to speak.
 struct Line {
@@ -243,6 +260,8 @@ struct Up {
     /// Lines said once this one is; the first gives the name and is none.
     said: u32,
 }
+
+const NOT_DELIVERED: &str = "Your message was not delivered. You find it in the message field.";
 
 /// How long the first message after a spoken switch can be taken back.
 const TAKE_BACK: Duration = Duration::from_secs(1);
@@ -535,6 +554,8 @@ enum Heard {
     Sent(u32),
     /// As `Sent`, to a follow-up that is starting.
     Handed(u32),
+    /// As `Sent`, but nobody has confirmed it yet.
+    Kept(u32, Uuid),
     Failed,
     /// As `Sent`, but there was nothing to send: it was a command.
     Done(u32),
@@ -1085,16 +1106,16 @@ impl<B: VoiceBackend> Ear<B> {
             Some(to) => Some(self.backend.heir(&to).await.map_or(to, |heir| heir.to.id)),
             None => None,
         };
+        let (session_id, words) = (to.clone().unwrap_or_default(), text.clone());
         let taken = self.attachments.ready(&[named, to.clone()]).await;
         let text = taken.as_ref().map_or_else(|| text.clone(), |t| t.with(&text));
         let message = spoken_prompt(&text, style);
         let _ = self.heard.send(Heard::Sending { to: to.clone(), message: message.clone() }).await;
         let backend = self.backend.clone();
-        let handed = Arc::new(AtomicBool::new(false));
-        let told = handed.clone();
+        let left = Arc::new(OnceLock::new());
+        let told = left.clone();
         let send = async move {
-            let delivery = backend.send_message(to, message).await?;
-            told.store(delivery == Delivery::Handed, Ordering::SeqCst);
+            let _ = told.set(backend.send_message(to, message).await?);
             Ok(())
         };
         let dealt = claim.deal(utterances, send).await;
@@ -1104,10 +1125,16 @@ impl<B: VoiceBackend> Ear<B> {
             let _ = self.out.send(Outbound::Control(attached)).await;
         }
         match dealt {
-            Some(Ok(())) if handed.load(Ordering::SeqCst) => Heard::Handed(utterances),
-            Some(Ok(())) => Heard::Sent(utterances),
+            Some(Ok(())) => match left.get() {
+                Some(Delivery::Handed) => Heard::Handed(utterances),
+                Some(Delivery::Kept(id)) => Heard::Kept(utterances, *id),
+                Some(Delivery::Sent) | None => Heard::Sent(utterances),
+            },
             Some(Err(message)) => {
                 self.error(message).await;
+                let lost = VoiceServerMsg::Undelivered { session_id, text: words };
+                let _ = self.out.send(Outbound::Control(lost)).await;
+                let _ = self.heard.send(Heard::Say(NOT_DELIVERED.to_owned())).await;
                 Heard::Failed
             }
             None => Heard::Failed,
@@ -1341,6 +1368,12 @@ struct Engine<B: VoiceBackend> {
     /// Continues the session in focus, from the next pause on.
     heir: Option<Heir>,
     unanswered: Option<Unanswered>,
+    /// Messages nobody has confirmed yet, and those confirmed before the loop
+    /// knew of them.
+    kept: Vec<Uuid>,
+    early: Vec<(Uuid, String)>,
+    /// Utterances of this connection that are dealt with.
+    dealt: u32,
     /// Whose waiting answers the browser knows of.
     waiting: Vec<String>,
     /// The user has heard that a follow-up is starting.
@@ -1445,6 +1478,9 @@ impl<B: VoiceBackend> Engine<B> {
             focus,
             heir: None,
             unanswered: None,
+            kept: Vec::new(),
+            early: Vec::new(),
+            dealt: 0,
             starting: false,
             waiting: Vec::new(),
             backend,
@@ -1565,6 +1601,7 @@ impl<B: VoiceBackend> Engine<B> {
                     message: message.clone(),
                     sent: false,
                     handed: false,
+                    kept: None,
                 });
                 *self.probe() = Some(Probe::start());
                 self.turns.sent();
@@ -1581,14 +1618,26 @@ impl<B: VoiceBackend> Engine<B> {
                     message.sent = true;
                 }
                 self.hearing.done();
-                self.send(VoiceServerMsg::Delivered { utterances, sent: true, quiet: false }).await;
+                self.delivered(utterances, true, false).await;
+            }
+            Heard::Kept(utterances, id) => {
+                if let Some(message) = &mut self.unanswered {
+                    (message.sent, message.handed, message.kept) = (true, true, Some(id));
+                }
+                self.hearing.done();
+                self.kept.push(id);
+                self.delivered(utterances, true, true).await;
+                if let Some(at) = self.early.iter().position(|(known, _)| *known == id) {
+                    let (id, session) = self.early.remove(at);
+                    self.arrived(id, session).await;
+                }
             }
             Heard::Handed(utterances) => {
                 if let Some(message) = &mut self.unanswered {
                     (message.sent, message.handed) = (true, true);
                 }
                 self.hearing.done();
-                self.send(VoiceServerMsg::Delivered { utterances, sent: true, quiet: false }).await;
+                self.delivered(utterances, true, false).await;
                 if !std::mem::replace(&mut self.starting, true) {
                     let focus = self.focus.clone();
                     self.say("A new session takes over. One moment.", focus.as_deref()).await;
@@ -1596,13 +1645,11 @@ impl<B: VoiceBackend> Engine<B> {
             }
             Heard::Done(utterances) => {
                 self.hearing.done();
-                let done = VoiceServerMsg::Delivered { utterances, sent: true, quiet: true };
-                self.send(done).await;
+                self.delivered(utterances, true, true).await;
             }
             Heard::Idle(utterances) => {
                 self.hearing.done();
-                self.send(VoiceServerMsg::Delivered { utterances, sent: false, quiet: false })
-                    .await;
+                self.delivered(utterances, false, false).await;
             }
             Heard::Held => self.hearing.done(),
             Heard::Partial => {}
@@ -1615,6 +1662,56 @@ impl<B: VoiceBackend> Engine<B> {
             }
         }
         self.emit_state().await;
+    }
+
+    /// `quiet` when there is no message to report on, or not yet.
+    async fn delivered(&mut self, utterances: u32, sent: bool, quiet: bool) {
+        self.dealt = self.dealt.max(utterances);
+        self.send(VoiceServerMsg::Delivered { utterances, sent, quiet }).await;
+    }
+
+    /// The daemon of `session` has message `id`.
+    async fn arrived(&mut self, id: Uuid, session: String) {
+        let Some(at) = self.kept.iter().position(|known| *known == id) else {
+            self.early.push((id, session));
+            let over = self.early.len().saturating_sub(EARLY_FATES);
+            self.early.drain(..over);
+            return;
+        };
+        self.kept.remove(at);
+        if let Some(message) = self.unanswered.as_mut().filter(|u| u.kept == Some(id)) {
+            // Its session may still be archived before it answers.
+            (message.handed, message.kept) = (session != message.to, None);
+        }
+        self.delivered(self.dealt, true, false).await;
+    }
+
+    async fn settled(&mut self, id: Uuid, session: String, fate: VoiceFate) {
+        match fate {
+            VoiceFate::Arrived => self.arrived(id, session).await,
+            VoiceFate::Waiting => {
+                let name = self.name_of(&session);
+                let line = format!("{name} can't be reached. I send your message once it is back.");
+                self.say(&line, None).await;
+            }
+            VoiceFate::Lost { text } => {
+                self.kept.retain(|known| *known != id);
+                if self.unanswered.take_if(|u| u.kept == Some(id)).is_some() {
+                    self.turns.unsent();
+                    self.turn_active = false;
+                }
+                let lost = VoiceServerMsg::Undelivered { session_id: session, text };
+                self.send(lost).await;
+                self.say(NOT_DELIVERED, None).await;
+                self.emit_state().await;
+            }
+        }
+    }
+
+    fn name_of(&self, session: &str) -> String {
+        let name = self.desk.as_ref().and_then(|desk| at_desk(desk, |d| d.called(session)));
+        let name = name.filter(|name| !name.trim().is_empty());
+        name.map_or_else(|| "The session".to_owned(), |name| spoken_name(&name))
     }
 
     fn probe(&self) -> std::sync::MutexGuard<'_, Option<Probe>> {
@@ -1974,7 +2071,8 @@ impl<B: VoiceBackend> Engine<B> {
         let replaced = self.focus.replace(to.id.clone());
         let started = std::mem::take(&mut self.starting);
         let theirs = |u: &mut Unanswered| u.to == to.id || replaced.as_ref() == Some(&u.to);
-        if let Some(Unanswered { to: got, message, handed, .. }) = self.unanswered.take_if(theirs)
+        if let Some(Unanswered { to: got, message, handed, kept, .. }) =
+            self.unanswered.take_if(theirs)
             && (archived || handed || got == to.id)
         {
             // An archived session never answers what it got last.
@@ -1989,8 +2087,13 @@ impl<B: VoiceBackend> Engine<B> {
                     self.turn_active = true;
                     let ready = self.main.prompt(&message);
                     self.play(ready).await;
-                    self.unanswered =
-                        Some(Unanswered { to: to.id.clone(), message, sent: true, handed: false });
+                    self.unanswered = Some(Unanswered {
+                        to: to.id.clone(),
+                        message,
+                        sent: true,
+                        handed: kept.is_some(),
+                        kept,
+                    });
                 }
                 Err(message) => {
                     self.send(VoiceServerMsg::Error { message }).await;
@@ -2101,13 +2204,15 @@ impl<B: VoiceBackend> Engine<B> {
             Signal::HandedOff { session, heard, lines } => {
                 return self.handed_off(&session, heard, lines).await;
             }
+            Signal::Settled { id, session, fate } => return self.settled(id, session, fate).await,
             sig => sig,
         };
         match sig {
             Signal::Of { .. }
             | Signal::Superseded { .. }
             | Signal::Queued(_)
-            | Signal::HandedOff { .. } => {}
+            | Signal::HandedOff { .. }
+            | Signal::Settled { .. } => {}
             Signal::TurnStart(prompt) => {
                 // Now it is in the history the follow-up is told of.
                 self.caught_up();
@@ -2464,7 +2569,7 @@ mod tests {
     use super::*;
     use crate::resume::Conversations;
     use crate::speech::SttInput;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::sync::Semaphore;
 
@@ -2480,6 +2585,9 @@ mod tests {
         heirs: Mutex<Vec<(String, Heir)>>,
         /// Messages start a follow-up.
         hands_over: AtomicBool,
+        /// Messages are kept, under this id, until somebody confirms them.
+        keeps: Option<Uuid>,
+        refuses: bool,
         /// A plan (`true`) or question open in every session.
         open: Mutex<Option<bool>>,
         synthesized: Mutex<Vec<String>>,
@@ -2677,10 +2785,13 @@ mod tests {
             if let Some(gate) = &self.send_gate {
                 gate.acquire().await.unwrap().forget();
             }
+            if self.refuses {
+                return Err("db error".into());
+            }
             Ok(if self.hands_over.load(Ordering::SeqCst) {
                 Delivery::Handed
             } else {
-                Delivery::Sent
+                self.keeps.map_or(Delivery::Sent, Delivery::Kept)
             })
         }
         fn desk(&self) -> Option<SharedDesk> {
@@ -4771,6 +4882,102 @@ mod tests {
         h.signals.send(of("a2", Signal::Text("Both are done.".into()))).await.unwrap();
         h.quiet().await;
         assert_eq!(Mock::log(&h.mock.synthesized)[2..], ["Both are done."]);
+    }
+
+    async fn keeping(id: Uuid) -> Harness {
+        let named = Named { id: "a".into(), name: "Android".into(), helper: false };
+        let desk = Some(Arc::new(Mutex::new(Desk::alone(named))));
+        let mock = Mock { echo: true, desk, keeps: Some(id), ..Mock::default() };
+        start(mock, Prefs::default()).await
+    }
+
+    async fn settle(h: &Harness, id: Uuid, session: &str, fate: VoiceFate) {
+        h.signals.send(Signal::Settled { id, session: session.into(), fate }).await.unwrap();
+    }
+
+    fn told(sent: bool, quiet: bool) -> Outbound {
+        Outbound::Control(VoiceServerMsg::Delivered { utterances: 1, sent, quiet })
+    }
+
+    #[tokio::test]
+    async fn a_message_counts_as_sent_once_its_daemon_has_confirmed_it() {
+        let id = Uuid::new_v4();
+        let mut h = keeping(id).await;
+        let frames = hear(&mut h, "Is it done?").await;
+        assert_eq!(frames.last(), Some(&told(true, true)), "dealt with, and not called sent");
+        assert!(!h.quiet().await.contains(&told(true, false)));
+        settle(&h, id, "a", VoiceFate::Arrived).await;
+        assert!(h.quiet().await.contains(&told(true, false)));
+        settle(&h, id, "a", VoiceFate::Arrived).await;
+        assert!(!h.quiet().await.contains(&told(true, false)), "said once");
+    }
+
+    #[tokio::test]
+    async fn a_confirmation_ahead_of_the_loop_is_not_missed() {
+        let id = Uuid::new_v4();
+        let mut h = keeping(id).await;
+        settle(&h, id, "a", VoiceFate::Arrived).await;
+        assert!(h.quiet().await.is_empty());
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b"Is it done?"))).await.unwrap();
+        assert!(h.quiet().await.contains(&told(true, false)));
+    }
+
+    #[tokio::test]
+    async fn the_user_sees_and_hears_that_a_message_waits_and_that_it_is_lost() {
+        let id = Uuid::new_v4();
+        let mut h = keeping(id).await;
+        hear(&mut h, "Is it done?").await;
+        settle(&h, id, "a", VoiceFate::Waiting).await;
+        h.quiet().await;
+        let heard = Mock::log(&h.mock.synthesized).join(" ");
+        assert!(heard.starts_with("Android can't be reached."), "{heard}");
+        settle(&h, id, "a", VoiceFate::Lost { text: "Is it done?".into() }).await;
+        let frames = h.quiet().await;
+        let lost =
+            VoiceServerMsg::Undelivered { session_id: "a".into(), text: "Is it done?".into() };
+        assert!(frames.contains(&Outbound::Control(lost)), "{frames:?}");
+        assert!(!frames.contains(&told(true, false)), "{frames:?}");
+        let heard = Mock::log(&h.mock.synthesized).join(" ");
+        assert!(heard.ends_with(NOT_DELIVERED), "{heard}");
+    }
+
+    #[tokio::test]
+    async fn a_message_that_could_not_even_be_kept_goes_back_to_the_user() {
+        let named = Named { id: "a".into(), name: "Android".into(), helper: false };
+        let desk = Some(Arc::new(Mutex::new(Desk::alone(named))));
+        let mock = Mock { echo: true, desk, refuses: true, ..Mock::default() };
+        let mut h = start(mock, Prefs::default()).await;
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b"Is it done?"))).await.unwrap();
+        let frames = h.quiet().await;
+        let lost =
+            VoiceServerMsg::Undelivered { session_id: "a".into(), text: "Is it done?".into() };
+        assert!(frames.contains(&Outbound::Control(lost)), "{frames:?}");
+        assert!(Mock::log(&h.mock.synthesized).join(" ").ends_with(NOT_DELIVERED));
+    }
+
+    #[tokio::test]
+    async fn a_kept_message_is_not_sent_again_by_the_loop_when_its_session_is_followed_up() {
+        let id = Uuid::new_v4();
+        let mut h = keeping(id).await;
+        hear(&mut h, "Is it done?").await;
+        supersede(&h, heir("a2", true)).await;
+        h.quiet().await;
+        assert_eq!(ids(&h), ["a"], "the server takes it to the follow-up");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_message_is_not_said_again_on_the_next_connection() {
+        let id = Uuid::new_v4();
+        let mock = Arc::new(Mock { echo: true, keeps: Some(id), ..Mock::default() });
+        let (mut dead, _) = resume(&mock, "c", 0).await;
+        say(&dead, "One.").await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let frames = dead.quiet().await;
+        assert!(frames.contains(&told(true, true)), "{frames:?}");
+        assert!(!frames.contains(&told(true, false)), "nobody has confirmed it: {frames:?}");
+        let (_next, dealt) = resume(&mock, "c", 0).await;
+        assert_eq!(dealt, 1, "it is the server's to deliver, confirmed or not");
+        assert_eq!(Mock::log(&mock.sent).len(), 1);
     }
 
     #[tokio::test]

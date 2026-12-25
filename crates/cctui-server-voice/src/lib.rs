@@ -406,6 +406,9 @@ fn call_signal(event: VoiceEvent, user: &str, course: &Following) -> Result<Sign
         VoiceEvent::HandOff { scope, session_id: session, heard, lines } if scope == user => {
             Ok(Signal::HandedOff { session, heard, lines })
         }
+        VoiceEvent::Settled { scope, id, session_id: session, fate } if scope == user => {
+            Ok(Signal::Settled { id, session, fate })
+        }
         event => Err(event),
     }
 }
@@ -775,6 +778,14 @@ mod tests {
         };
         assert!(matches!(told(left("me")), Some(Signal::HandedOff { .. })));
         assert_eq!(told(left("somebody else")), None);
+        let settled = |scope: &str| VoiceEvent::Settled {
+            scope: scope.into(),
+            id: uuid::Uuid::nil(),
+            session_id: "elsewhere".into(),
+            fate: cctui_server_kernel::bus::VoiceFate::Arrived,
+        };
+        assert!(matches!(told(settled("me")), Some(Signal::Settled { .. })));
+        assert_eq!(told(settled("somebody else")), None);
     }
 
     #[test]

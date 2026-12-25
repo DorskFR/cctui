@@ -3,6 +3,8 @@ import { useQueryClient } from '@tanstack/svelte-query';
 import type { MachineResourcesRow } from '@bindings/MachineResourcesRow';
 import type { SessionListResponse } from '@bindings/SessionListResponse';
 import { ws } from '#lib/ws.svelte.ts';
+import { composerKey } from '#lib/drafts.ts';
+import { serverDrafts } from '#lib/serverDrafts.ts';
 import { useSessions, useVersion, qk, usageKeys, type AccountUsageEntry } from '#lib/queries/index.ts';
 import { patchUsageEntries } from '#lib/stats/accounts.ts';
 import { patchRow } from '#lib/stats/machines.ts';
@@ -72,6 +74,14 @@ export function installShellWatchers() {
 	$effect(() => notifications.connect(ws));
 	$effect(() => connectWaiting(ws));
 	$effect(() => ws.onNotification((n) => notify.announce(n)));
+	// Its words are in the message field on the server; the call may be over.
+	$effect(() =>
+		ws.onNotification((n) => {
+			if (n.session_id && n.collapse_key?.startsWith('voice_undelivered:')) {
+				void serverDrafts.refresh(composerKey(n.session_id));
+			}
+		})
+	);
 	$effect(() => notify.setUnread(notifications.unread));
 	// A socket that was down missed frames: every (re)open reloads the list.
 	$effect(() => {

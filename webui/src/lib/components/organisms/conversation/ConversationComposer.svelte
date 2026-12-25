@@ -47,7 +47,7 @@
 	import { scheduleBody } from './scheduleBody';
 	import { coldSendItems, scheduleMenuItems } from './scheduleMenu';
 	import { parseCustom, toLocalInput } from './scheduleTimes';
-	import { drafts, composerKey, history as msgHistory } from '#lib/drafts.ts';
+	import { drafts, composerKey, DRAFT_ADDED, history as msgHistory } from '#lib/drafts.ts';
 	import { serverDrafts } from '#lib/serverDrafts.ts';
 	import { HistoryNav } from '#lib/historyNav.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
@@ -110,12 +110,14 @@
 		if (archived && voiceLive) onvoicelive?.();
 	});
 
+	// Changes only with the session: the list hands over a new object on every refresh.
+	const sid = $derived(session.id);
 	// svelte-ignore state_referenced_locally
 	let draftId = session.id;
 	let input = $state(drafts.get(composerKey(draftId)));
 	let revealed = $state<ReadonlySet<string>>(new Set());
 	$effect(() => {
-		const id = session.id;
+		const id = sid;
 		if (id !== draftId) {
 			const from = draftId;
 			draftId = id;
@@ -123,7 +125,16 @@
 			if (!own && untrack(() => carriesDraft(from, id))) drafts.clear(composerKey(from));
 			else input = own;
 		}
-		drafts.set(composerKey(id), input);
+		// Writing what is there already would undo what the server has added since.
+		if (input !== drafts.get(composerKey(id))) drafts.set(composerKey(id), input);
+	});
+	$effect(() => {
+		const key = composerKey(sid);
+		const added = (e: Event) => {
+			if ((e as CustomEvent).detail === key) input = drafts.get(key);
+		};
+		window.addEventListener(DRAFT_ADDED, added);
+		return () => window.removeEventListener(DRAFT_ADDED, added);
 	});
 	let dictatedDraft = $state(false);
 	$effect(() => {
@@ -133,11 +144,12 @@
 	// A draft written on another device lands after first paint (which seeds from
 	// the local mirror), so adopt it only while the box still holds what we seeded.
 	$effect(() => {
-		const key = composerKey(session.id);
+		const key = composerKey(sid);
 		const seeded = untrack(() => input);
 		void serverDrafts.ready.then(() => {
 			const roamed = drafts.get(key);
 			if (roamed && untrack(() => input) === seeded) input = roamed;
+			void serverDrafts.refresh(key);
 		});
 	});
 
@@ -145,8 +157,6 @@
 		() => session.id,
 		() => supportsAttachments && !archived
 	);
-	// Changes only with the session: the list hands over a new object on every refresh.
-	const sid = $derived(session.id);
 	const att = new PromptAttachments({
 		draftKey: () => composerKey(sid),
 		enabled: () => supportsAttachments && !archived,
