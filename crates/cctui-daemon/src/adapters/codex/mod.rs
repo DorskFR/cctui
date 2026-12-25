@@ -39,7 +39,8 @@ use crate::adapters::{StatusFields, command_result, session_ended};
 use crate::client::ServerClient;
 use app_server::{
     AppServerConfig, CodexLiveSnapshot, CodexSession, LiveSessionRegistry, RouteAction,
-    SessionCommand, SessionRegistry, route_or_prepare_resume, spawn_resumed_session,
+    SessionCommand, SessionRegistry, claim_for_resume, route_or_prepare_resume,
+    spawn_resumed_session,
 };
 use cctui_proto::diagnose::{CodexDiagnose, SessionDiagnose};
 use cctui_proto::hook_policy::{
@@ -1026,10 +1027,15 @@ async fn dispatch(
             } else {
                 resolve_context(server, machine_key, local_id).await.unwrap_or_default()
             };
+            let commands = vec![command];
+            let Some(inbox) = claim_for_resume(live, events, local_id, &commands).await else {
+                return DispatchOutcome::Handled(true);
+            };
             spawn_resumed_session(
                 record,
                 local_id,
-                vec![command],
+                inbox,
+                commands,
                 skills,
                 context,
                 events.clone(),
@@ -1476,6 +1482,78 @@ mod tests {
             resume_needs_env_pull(&restored),
             "a restored record keeps its base URL but has no credential, so it must pull"
         );
+    }
+
+    /// Logs each request's method and holds the handshake until `$GO` exists, so
+    /// that the second command arrives during it.
+    const SLOW_RESUME_SERVER: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/^[^}]*"id":\([0-9]*\).*$/\1/')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  printf '%s\n' "$method" >> '$LOG'
+  case "$method" in
+    initialize) until [ -e '$GO' ]; do sleep 0.05; done; echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"userAgent\":\"codex/0.144.1\"}}" ;;
+    thread/resume) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"thread\":{\"id\":\"tid\",\"cwd\":\"/tmp\"}}}" ;;
+    turn/start) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+  esac
+done
+"#;
+
+    #[tokio::test]
+    async fn two_messages_to_a_hibernated_thread_start_one_app_server() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("methods.log");
+        let go = dir.path().join("go");
+        let bin = dir.path().join("codex");
+        let script = SLOW_RESUME_SERVER
+            .replace("$LOG", &log.to_string_lossy())
+            .replace("$GO", &go.to_string_lossy());
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let live = LiveSessionRegistry::default();
+        let registry = SessionRegistry::default();
+        registry.lock().await.insert(
+            "tid".to_owned(),
+            app_server::SessionRecord {
+                cfg: AppServerConfig {
+                    bin: bin.to_string_lossy().into_owned(),
+                    ..AppServerConfig::default()
+                },
+                cwd: "/tmp".to_owned(),
+                name: None,
+                env: std::collections::BTreeMap::new(),
+                spawn_relay: false,
+                started_at_ms: None,
+            },
+        );
+        let (tx, mut rx) = mpsc::channel(64);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let mut waiting = std::collections::HashSet::new();
+        for text in ["first", "second"] {
+            let command_id = uuid::Uuid::new_v4();
+            waiting.insert(command_id);
+            let command = SessionCommand::Send {
+                text: text.to_owned(),
+                command_id: Some(command_id),
+                turn_id: None,
+            };
+            let outcome =
+                dispatch(&live, &registry, &tx, &shutdown, None, None, "tid", command).await;
+            assert!(matches!(outcome, DispatchOutcome::Handled(true)));
+        }
+        std::fs::write(&go, "").unwrap();
+        while !waiting.is_empty() {
+            if let AdapterEvent::CommandResult { command_id, ok, error } = recv(&mut rx).await {
+                assert!(ok, "{error:?}");
+                waiting.remove(&command_id);
+            }
+        }
+        shutdown.cancel();
+        let methods = std::fs::read_to_string(&log).unwrap();
+        let count = |method: &str| methods.lines().filter(|m| *m == method).count();
+        assert_eq!(count("initialize"), 1, "one app-server drives the thread: {methods}");
+        assert_eq!(count("turn/start"), 2, "both messages reach it: {methods}");
     }
 
     #[tokio::test]

@@ -453,10 +453,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn thread_info_reads_session_id_and_path() {
+    fn thread_info_reads_the_threads_own_id_and_path() {
         let result = json!({"thread": {
             "id": "019e6628-af3f-7131",
-            "sessionId": "019e6628-af3f-7131",
+            "sessionId": "019e6628-0000-7000",
             "cwd": "/tmp",
             "path": "/home/u/.codex/sessions/2026/05/27/rollout-x-019e6628.jsonl",
         }});

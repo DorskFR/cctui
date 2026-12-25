@@ -354,7 +354,7 @@ fn map_turn_completed(local_id: &str, v: &Value) -> Incoming {
     turn_completion(local_id, v, crate::adapters::turn_end::supported())
 }
 
-fn turn_failed(v: &Value) -> bool {
+pub(super) fn turn_failed(v: &Value) -> bool {
     v.pointer("/params/turn/status").map_or(TurnStatus::Unknown, parse_status) == TurnStatus::Failed
 }
 
@@ -485,10 +485,12 @@ fn map_status(local_id: &str, v: &Value) -> Incoming {
     )
 }
 
-/// Map `thread/tokenUsage/updated` → [`AdapterEvent::TokenUsage`], keyed by
-/// `turnId` so the server's per-message aggregation sums turns into the
-/// thread total. `inputTokens` includes cached input; subtract it so the
-/// non-cached/cached split matches the claude adapter's semantics.
+/// Map `thread/tokenUsage/updated` → [`AdapterEvent::TokenUsage`]. Codex sends
+/// one per model response, with that response's own usage in `last`, so the key
+/// is the turn plus the running total: every response of a turn counts, and a
+/// repeated notification is still dropped by the server. `inputTokens` includes
+/// cached input; subtract it so the non-cached/cached split matches the claude
+/// adapter's semantics.
 fn map_token_usage(local_id: &str, v: &Value) -> Incoming {
     let turn_id = v.pointer("/params/turnId").and_then(Value::as_str).unwrap_or("");
     if turn_id.is_empty() {
@@ -503,11 +505,15 @@ fn map_token_usage(local_id: &str, v: &Value) -> Incoming {
             reason: "no last usage",
         };
     };
+    let message_id = v
+        .pointer("/params/tokenUsage/total/totalTokens")
+        .and_then(Value::as_u64)
+        .map_or_else(|| turn_id.to_owned(), |total| format!("{turn_id}:{total}"));
     let g = |k: &str| last.get(k).and_then(Value::as_u64).unwrap_or(0);
     let cached = g("cachedInputTokens");
     Incoming::Event(AdapterEvent::TokenUsage {
         local_id: local_id.to_owned(),
-        message_id: turn_id.to_owned(),
+        message_id,
         input_tokens: g("inputTokens").saturating_sub(cached),
         output_tokens: g("outputTokens"),
         cache_read_tokens: cached,
@@ -916,6 +922,23 @@ mod tests {
             }
             other => panic!("expected TokenUsage, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn every_response_of_a_turn_has_its_own_usage_record() {
+        let usage = |total: u64, output: u64| {
+            let v = json!({"method":"thread/tokenUsage/updated","params":{
+                "turnId":"turn-1",
+                "tokenUsage":{"total":{"totalTokens":total},
+                    "last":{"inputTokens":100,"outputTokens":output}}}});
+            match classify("t", &v) {
+                Incoming::Event(AdapterEvent::TokenUsage { message_id, .. }) => message_id,
+                other => panic!("expected TokenUsage, got {other:?}"),
+            }
+        };
+        let first = usage(110, 10);
+        assert_ne!(first, usage(230, 20), "the second model call of the turn counts too");
+        assert_eq!(first, usage(110, 10), "a repeated notification does not count twice");
     }
 
     #[test]
