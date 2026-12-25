@@ -711,7 +711,48 @@ async fn refuse_detached_here(pool: &sqlx::PgPool, machine: Uuid) -> Result<(), 
     Ok(())
 }
 
-/// Relay a follow-up only to a direct child owned by the parent's owner.
+/// `/compact` and the like: the harness only runs one its message begins with, so
+/// it goes out bare, with whatever follows it.
+fn is_slash_command(prompt: &str) -> bool {
+    let Some(command) = prompt.trim().strip_prefix('/') else { return false };
+    let name = command.split_whitespace().next().unwrap_or_default();
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+}
+
+/// Whether the child waits at a prompt that a bare text would answer or close.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %child))]
+async fn asks_the_user(pool: &sqlx::PgPool, child: &str) -> Result<bool, AppError> {
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM open_prompts WHERE session_id = $1)")
+        .bind(child)
+        .fetch_one(pool)
+        .await?)
+}
+
+/// The parent's words in the envelope every message between sessions has, so
+/// that nobody takes them for the user's, and a daemon keeps them away from a
+/// question that waits for the user.
+async fn from_parent(pool: &sqlx::PgPool, parent: &str, prompt: &str) -> Result<String, AppError> {
+    use cctui_proto::injected::PEER_MESSAGE;
+    use cctui_server_kernel::peer_session::{load_node, parent_envelope};
+    // Refused, not rewritten: the parent's daemon looks for the prompt as it was sent.
+    if prompt.to_ascii_lowercase().contains(&format!("</{PEER_MESSAGE}")) {
+        return Err(deny(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "prompt must not contain </{PEER_MESSAGE}>: it would end the envelope your \
+                 words travel in. Quote it differently (e.g. without the angle bracket)."
+            ),
+        ));
+    }
+    let sender = load_node(pool, parent)
+        .await?
+        .ok_or_else(|| deny(StatusCode::NOT_FOUND, "calling session not found"))?;
+    Ok(parent_envelope(&sender, prompt))
+}
+
+/// Relay a follow-up only to a direct child owned by the parent's owner. Whether
+/// the child has a prompt open, which the follow-up may have to wait behind.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -722,7 +763,7 @@ pub async fn message_child(
     caller: Uuid,
     session_id: &str,
     req: &cctui_proto::api::MessageChildRequest,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let parent = load_parent(state, session_id, caller).await?;
     if req.prompt.trim().is_empty() {
         return Err(deny(StatusCode::BAD_REQUEST, "prompt is required"));
@@ -732,13 +773,20 @@ pub async fn message_child(
         return Err(deny(StatusCode::BAD_REQUEST, "session_id is required"));
     }
     resolve_child_adapter(state.child_state().pool(), caller, &parent, child).await?;
+    let pool = state.child_state().pool();
+    let asks = asks_the_user(pool, child).await?;
+    let text = if is_slash_command(&req.prompt) && !asks {
+        req.prompt.clone()
+    } else {
+        from_parent(pool, session_id, &req.prompt).await?
+    };
     cctui_server_kernel::bus::dispatch_session(
         state.child_state().pool(),
         state.child_state().bus(),
         child,
         cctui_proto::adapter::AdapterCommand::SendMessage {
             local_id: child.to_owned(),
-            text: req.prompt.clone(),
+            text,
             message_id: req.call_id,
         },
     )
@@ -747,7 +795,7 @@ pub async fn message_child(
         deny(StatusCode::SERVICE_UNAVAILABLE, format!("could not reach the daemon: {err}"))
     })?;
     tracing::info!(parent = %session_id, %child, "CctuiAgent follow-up relayed");
-    Ok(())
+    Ok(asks)
 }
 
 /// Validate direct-child ownership and adapter availability before delivery.

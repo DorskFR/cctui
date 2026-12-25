@@ -254,7 +254,7 @@ impl SessionsDispatch for AppState {
         caller: Uuid,
         session_id: &str,
         req: &MessageChildRequest,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         cctui_server_dispatch::child_exec::message_child(self, caller, session_id, req).await
     }
     async fn deliver_completion(

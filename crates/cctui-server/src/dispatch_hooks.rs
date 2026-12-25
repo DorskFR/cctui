@@ -138,16 +138,10 @@ macro_rules! impl_dispatch_mint {
 macro_rules! impl_dispatch_usage {
     ($host:ty) => {
         const _: () = {
-            use ::cctui_server_accounts::gateway::{credentials, usage};
+            use ::cctui_server_accounts::gateway::usage;
             use ::uuid::Uuid;
 
             impl ::cctui_server_dispatch::hooks::DispatchUsage for $host {
-                async fn reload_account(
-                    &self,
-                    id: Uuid,
-                ) -> Option<::cctui_server_accounts::gateway::credentials::Account> {
-                    credentials::reload_account(self, id).await
-                }
                 async fn session_spend_usd(
                     &self,
                     account_id: Uuid,

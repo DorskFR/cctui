@@ -198,6 +198,85 @@ async fn a_launch_carrying_the_confirmation_records_it_and_proceeds() {
     cleanup(&pool, &[machine]).await;
 }
 
+/// The daemon's own call: a session the grantee started asks for a child.
+async fn child_of(
+    state: &AppState,
+    machine: Uuid,
+    parent: &str,
+    adapter: &str,
+) -> cctui_server_kernel::error::AppError {
+    let token = format!("cctui_{}", Uuid::new_v4().simple());
+    sqlx::query("UPDATE machines SET key_hash = $2 WHERE id = $1")
+        .bind(machine)
+        .bind(cctui_server_kernel::auth::sha256_hex(&token))
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+    cctui_server_sessions::routes::spawn_child::spawn_child(
+        axum::extract::State(state.clone()),
+        headers,
+        axum::extract::Path(parent.to_owned()),
+        axum::Json(cctui_proto::api::SpawnChildRequest {
+            adapter: adapter.to_owned(),
+            prompt: "review this".to_owned(),
+            ..cctui_proto::api::SpawnChildRequest::default()
+        }),
+    )
+    .await
+    .map(|_| ())
+    .expect_err("no capability lets this parent start one")
+}
+
+#[tokio::test]
+async fn a_child_on_another_users_personal_login_needs_the_spawners_confirmation() {
+    let name = "a_child_on_another_users_personal_login_needs_the_spawners_confirmation";
+    let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let owner = seed_user(&pool).await;
+    let grantee = seed_user(&pool).await;
+    let machine = seed_machine(&pool, owner).await;
+    share(&pool, machine, grantee, "spawn").await;
+    let state = AppState::for_test(pool.clone());
+    let mut parents = Vec::new();
+    for spawner in [grantee, owner] {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO sessions (id, machine_id, machine_uuid, user_id, spawned_by, \
+             working_dir, status) VALUES ($1, $2, $2, $3, $4, '/w', 'active')",
+        )
+        .bind(&id)
+        .bind(machine)
+        .bind(owner)
+        .bind(spawner)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // The child is refused either way: only what asks for the confirmation counts.
+        let none = cctui_proto::api::SpawnCapability::default();
+        cctui_server_kernel::store::spawn_capabilities::upsert(&pool, &id, &none).await.unwrap();
+        parents.push(id);
+    }
+    let (theirs, owners) = (&parents[0], &parents[1]);
+
+    let refused = child_of(&state, machine, theirs, "antigravity").await;
+    assert_eq!(refused.status(), StatusCode::PRECONDITION_REQUIRED, "{refused}");
+    let gemini = child_of(&state, machine, theirs, "gemini").await;
+    assert_ne!(gemini.status(), StatusCode::PRECONDITION_REQUIRED, "not a personal login");
+    let own = child_of(&state, machine, owners, "antigravity").await;
+    assert_ne!(own.status(), StatusCode::PRECONDITION_REQUIRED, "the owner's own login");
+
+    let req = request(machine, "antigravity");
+    let id = machine.to_string();
+    sharing::confirm(&state, &caller(grantee, SPAWNER), &req, Some(&id)).await.unwrap();
+    let confirmed = child_of(&state, machine, theirs, "antigravity").await;
+    assert_ne!(confirmed.status(), StatusCode::PRECONDITION_REQUIRED, "{confirmed}");
+
+    sqlx::query("DELETE FROM sessions WHERE id = ANY($1)").bind(&parents).execute(&pool).await.ok();
+    cleanup(&pool, &[machine]).await;
+}
+
 async fn agy_preset(pool: &sqlx::PgPool, user: Uuid, machine: Uuid) -> Uuid {
     sqlx::query_scalar(
         "INSERT INTO presets (user_id, name, prompt, machine_id, working_dir, adapter_id) \

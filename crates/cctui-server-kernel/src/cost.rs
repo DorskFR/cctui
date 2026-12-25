@@ -84,6 +84,16 @@ pub fn price_for_model(catalog: Option<&serde_json::Value>, model: &str) -> Opti
     })
 }
 
+/// Whether the catalog prices any model. Without prices no spend is counted.
+#[must_use]
+pub fn has_prices(catalog: Option<&serde_json::Value>) -> bool {
+    let models = catalog.and_then(serde_json::Value::as_array);
+    models.into_iter().flatten().any(|entry| {
+        let model = entry.get("model").and_then(serde_json::Value::as_str);
+        model.is_some_and(|m| price_for_model(catalog, m).is_some())
+    })
+}
+
 fn tail(model: &str) -> &str {
     model.rsplit('/').next().unwrap_or(model)
 }

@@ -182,6 +182,13 @@ pub async fn spawn_child<S: SessionsContext>(
     let caller = machine_user(&state, &headers)
         .await
         .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+    let parent = state.load_parent(&session_id, caller).await?;
+    crate::routes::spawn::sharing::refuse_unconfirmed_child(
+        state.pool(),
+        &parent.session_id,
+        &req.adapter,
+    )
+    .await?;
     state.spawn_child(caller, &session_id, &req).await.map(Json)
 }
 
@@ -200,8 +207,8 @@ pub async fn message_child<S: SessionsContext>(
     let caller = machine_user(&state, &headers)
         .await
         .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
-    state.message_child(caller, &session_id, &req).await?;
-    Ok(Json(serde_json::json!({})))
+    let prompt_open = state.message_child(caller, &session_id, &req).await?;
+    Ok(Json(serde_json::json!({ "prompt_open": prompt_open })))
 }
 
 pub use cctui_server_kernel::dispatch_types::ChildCompletion;

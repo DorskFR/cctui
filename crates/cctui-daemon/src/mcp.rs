@@ -229,7 +229,8 @@ pub fn tool_schema() -> Value {
             "budget_usd": {
                 "type": "number",
                 "description": "Optional dollar ceiling for this child's own spend. Must not \
-        exceed this session's ceiling when it has one; omit to inherit it (no limit by default).",
+        exceed this session's ceiling when it has one; omit to inherit it (no limit by default). \
+        Only models cctui has a price for count: Claude and ChatGPT logins usually have none.",
             },
             "cwd": {
                 "type": "string",

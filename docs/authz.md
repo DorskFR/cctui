@@ -76,9 +76,15 @@ no endpoint ever re-implements authorization:
 ### Resource sharing
 
 An admin may do everything, then ownership counts, then, for reading only, a
-share. All three are in [`Resource::authorize`], so every [`Authz::Resource`] route follows both without a check of
-its own. Shares are rows in the database
-(`crates/cctui-server-kernel/src/store/shares.rs`) and can be revoked.
+share. All three are in [`Resource::authorize`], so every [`Authz::Resource`]
+route follows them without a check of its own. `resource_shares` holds the
+grants (`use`, or `spawn` on a machine), each until it is revoked
+(`crates/cctui-server-kernel/src/store/shares.rs`). Only the owner writes to a
+shared machine or administers it. Sessions are not shareable.
+
+Accounts and dispatchers have no `Resource` guard. Their handlers check the
+owner and the shares in SQL, and so does a start on a shared machine, which
+needs the `spawn` action. A shared dispatcher is only listed for the grantee.
 
 ## Recent sign-in before a lasting credential or a passkey removal
 

@@ -121,6 +121,49 @@ async fn a_policy_grants_another_owners_dispatcher_by_name() {
     }
 }
 
+#[tokio::test]
+async fn a_revoked_dispatcher_is_not_offered_for_a_start() {
+    use axum::extract::State;
+    use axum::{Extension, Json};
+    let Some(pool) = connect("a_revoked_dispatcher_is_not_offered_for_a_start").await else {
+        return;
+    };
+    let state = crate::state::AppState::for_test(pool.clone());
+    let owner = seed_user(&pool, "revoker").await;
+    let name = format!("kube-{}", uuid::Uuid::new_v4());
+    let dispatcher_id = seed_dispatcher(&pool, owner, &name).await;
+    let ctx = cctui_server_kernel::auth::AuthContext {
+        user_id: owner,
+        key_id: uuid::Uuid::new_v4(),
+        machine_id: None,
+        scopes: std::iter::once(cctui_server_kernel::auth::Scope::Read).collect(),
+        expires_at: None,
+    };
+    let offered = || async {
+        let Json(names) = cctui_server_dispatch::routes::dispatch::list_dispatchers(
+            State(state.clone()),
+            Extension(ctx.clone()),
+        )
+        .await;
+        names.contains(&name)
+    };
+    let before = offered().await;
+    sqlx::query("UPDATE dispatchers SET revoked_at = now() WHERE id = $1")
+        .bind(dispatcher_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let after = offered().await;
+
+    sqlx::query("DELETE FROM dispatchers WHERE id = $1")
+        .bind(dispatcher_id)
+        .execute(&pool)
+        .await
+        .ok();
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(owner).execute(&pool).await.ok();
+    assert_eq!((before, after), (true, false));
+}
+
 /// The store round-trips every rule, `enforce` is a no-op without a row and
 /// refuses on the DB-backed caps once the row exists.
 #[tokio::test]

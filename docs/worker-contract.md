@@ -2459,6 +2459,8 @@ writable by the session:
   `max_permission_mode`, children may run as permissively as the worker itself
   (`payload.permission_mode`, else yolo — workers run approvals-off), still
   clamped to the parent's reported mode. Set `max_permission_mode` to narrow it.
+  `payload.permission_mode` has no other effect: the worker itself always runs
+  without asking, also when it says `ask`.
 
 ```jsonc
 "spawn_capability": {

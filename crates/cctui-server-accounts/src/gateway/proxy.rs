@@ -9,8 +9,9 @@ use super::credentials::{
 use super::failover::{failover_retry_response, pick_failover_target, rebind_session};
 use super::limits::{
     LimitContext, clear_account_reauth, clear_soft_limit_block, clear_soft_limit_block_for_token,
-    durable_block_key, flag_account_reauth, mark_soft_limit_block, note_orphan_401,
-    note_token_used, orphan_is_blocked, session_and_account_name_for_token, session_budget_limits,
+    durable_block_key, flag_account_reauth, is_own_budget, mark_soft_limit_block, note_orphan_401,
+    note_token_used, orphan_is_blocked, refusal_text, session_and_account_name_for_token,
+    session_budget_limits,
 };
 use super::mint::session_id_for_token;
 use super::toolguard::{GuardContext, guard_for, guard_stream, guardable};
@@ -521,7 +522,8 @@ fn path_refused(reason: GatewayPathError, is_anthropic: bool) -> Response {
 }
 
 /// Refuse a request the soft limit blocks: fail it over to a sibling account
-/// with headroom if there is one, else flag the session and 429.
+/// with headroom if there is one, else flag the session and 429. A session over
+/// its own budget stays: the budget moves with it.
 ///
 /// `model` is what the sibling must have room for; `None` (model not yet read
 /// off the body) elects conservatively, counting every window.
@@ -539,11 +541,13 @@ async fn soft_limit_refusal(
     // Before refusing with the account's own reset horizon, try to rebind the
     // session to a sibling with headroom — the worker's 429 retry then lands on
     // the new account instead of stalling.
-    if let Some(target) = pick_failover_target(state, session_token, acct.id, model).await
+    if !is_own_budget(&block_key)
+        && let Some(target) = pick_failover_target(state, session_token, acct.id, model).await
         && rebind_session(state, &target, acct.id).await
     {
         return Ok(failover_retry_response(&target.account_name, &target.reason, is_anthropic));
     }
+    let reason = refusal_text(&block_key, reason);
     // Surface the block as a per-session signal so the webui can offer
     // "continue on another account". Best-effort + dedup'd.
     if let Some((session_id, account_name)) =
@@ -1456,18 +1460,17 @@ async fn relay_response(
         content_encoding.as_deref().is_some_and(|e| !e.trim().eq_ignore_ascii_case("identity"));
     let guarded = match tool_guard.filter(|_| status.is_success()) {
         None => None,
-        Some(g) => match guardable(content_type.as_deref(), content_encoding.as_deref()) {
-            Some(sse) => Some((g, sse)),
-            None if encoded => {
+        Some(g) => {
+            let Some(kind) = guardable(content_type.as_deref(), content_encoding.as_deref()) else {
                 tracing::warn!(account = %acct.id, "encoded upstream response cannot be tool-guarded");
                 return Ok(super::toolguard::unscannable_response(is_anthropic));
-            }
-            None => None,
-        },
+            };
+            Some((g, kind))
+        }
     };
     let resp_stream: BoxStream<'static, Result<Bytes, reqwest::Error>> = match guarded {
-        Some((g, sse)) => {
-            guard_stream(upstream.bytes_stream(), g, sse, guard_context(state)).boxed()
+        Some((g, kind)) => {
+            guard_stream(upstream.bytes_stream(), g, kind, guard_context(state)).boxed()
         }
         None => upstream.bytes_stream().boxed(),
     };

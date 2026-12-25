@@ -739,6 +739,15 @@ mod tests {
     }
 
     #[test]
+    fn child_budget_above_the_account_cap_does_not_lift_it() {
+        let account =
+            cctui_proto::api::soft_limit::SoftLimits::from_json(Some(&serde_json::json!({
+                "session_usd": { "cap_usd": 5.0 },
+            })));
+        assert_eq!(merge_session_budget(&account, Some(20.0)), account);
+    }
+
+    #[test]
     fn no_or_invalid_budget_leaves_the_account_limits_untouched() {
         let account =
             cctui_proto::api::soft_limit::SoftLimits::from_json(Some(&serde_json::json!({

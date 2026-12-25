@@ -167,7 +167,7 @@ pub trait SessionsDispatch: Send + Sync + 'static {
         caller: Uuid,
         session_id: &str,
         req: &MessageChildRequest,
-    ) -> impl Future<Output = Result<(), AppError>> + Send;
+    ) -> impl Future<Output = Result<bool, AppError>> + Send;
     fn deliver_completion(
         &self,
         caller: Uuid,

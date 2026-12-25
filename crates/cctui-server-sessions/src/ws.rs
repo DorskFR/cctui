@@ -1439,6 +1439,7 @@ mod tests {
                 account_name: "bob-max".into(),
                 reason: "cap".into(),
                 retry_after_secs: 60,
+                own_budget: false,
             },
             ServerEvent::MachineResources {
                 machine_id: BOB_MACHINE,

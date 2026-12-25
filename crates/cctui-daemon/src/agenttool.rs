@@ -1744,8 +1744,12 @@ async fn start_or_join(
         CallKind::Message(req) => {
             let handle = watch.register_follow_up(&req.session_id, &req.prompt);
             let send = || ctx.server.message_child(&ctx.machine_key, &ctx.parent, req);
-            if let Err(err) = crate::callrepeat::until_answered(send).await {
-                return Joined::Ready(json!({ "ok": false, "error": err.to_string() }));
+            match crate::callrepeat::until_answered(send).await {
+                Ok(true) => watch.note_prompt_open(&req.session_id),
+                Ok(false) => {}
+                Err(err) => {
+                    return Joined::Ready(json!({ "ok": false, "error": err.to_string() }));
+                }
             }
             tracing::info!(
                 parent = %ctx.parent,
