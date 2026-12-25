@@ -1,7 +1,7 @@
 <script lang="ts">
 	// What a voice bubble says, beside it, in five lines at most: the newest of what is
 	// read aloud, or what the user is asked.
-	import { Button } from '@dorsk/tsumikit';
+	import { Button, SpeechBubble } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import type { VoiceCall } from '#lib/settings.svelte.ts';
 	import type { Speech } from '#lib/voice/voiceTalk.svelte.ts';
@@ -11,6 +11,9 @@
 		name,
 		calls,
 		current,
+		color,
+		from,
+		tail,
 		oncancel,
 		onanswer
 	}: {
@@ -20,6 +23,10 @@
 		calls: readonly VoiceCall[];
 		/** The session one is talking to. */
 		current: string | null;
+		color: string;
+		/** The side its bubble is on, and how far down. */
+		from: 'left' | 'right';
+		tail: number;
 		oncancel: () => void;
 		onanswer: (id: string) => void;
 	} = $props();
@@ -43,47 +50,41 @@
 	const closes = $derived(options.length === 1 && options[0].id === current);
 </script>
 
-{#if head}<span class="head">{head}</span>{/if}
-{#if speech.kind !== 'hold'}
-	<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-	<div class="text" class:long bind:this={text} tabindex={long ? 0 : undefined} data-kind={speech.kind}>{speech.text}</div>
-{/if}
-{#if speech.kind === 'hold'}
-	<div class="act">
-		<span class="note">{m.voice_bubble_hold()}</span>
-		<Button variant="danger" onclick={oncancel}>{m.common_cancel()}</Button>
-	</div>
-	<span class="time" style:animation-duration="{speech.ms}ms"></span>
-{:else if speech.kind === 'ask'}
+{#snippet hold()}
+	<span class="note">{m.voice_bubble_hold()}</span>
+	<Button size="sm" variant="danger" onclick={oncancel}>{m.common_cancel()}</Button>
+{/snippet}
+{#snippet ask()}
 	<span class="note ask">{closes ? m.voice_bubble_close() : m.voice_bubble_ask()}</span>
-	<div class="act wrap">
-		{#each options as c (c.id)}
-			<Button variant={c.id === current && !closes ? undefined : 'primary'} onclick={() => onanswer(c.id)}>
-				{closes ? m.voice_bubble_send() : m.voice_bubble_to({ name: c.name })}
-			</Button>
-		{/each}
-		{#if closes}
-			<Button onclick={oncancel}>{m.common_cancel()}</Button>
-		{/if}
-	</div>
-{/if}
+	{#each options as c (c.id)}
+		<Button size="sm" variant={c.id === current && !closes ? undefined : 'primary'} onclick={() => onanswer(c.id)}>
+			{closes ? m.voice_bubble_send() : m.voice_bubble_to({ name: c.name })}
+		</Button>
+	{/each}
+	{#if closes}<Button size="sm" onclick={oncancel}>{m.common_cancel()}</Button>{/if}
+{/snippet}
+
+<SpeechBubble
+	name={head ?? undefined}
+	{color}
+	{from}
+	{tail}
+	actions={speech.kind === 'hold' ? hold : speech.kind === 'ask' ? ask : undefined}
+>
+	{#if speech.kind !== 'hold'}
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+		<div class="text" class:long bind:this={text} tabindex={long ? 0 : undefined} data-kind={speech.kind}>{speech.text}</div>
+	{:else}
+		<span class="time" style:--call={color} style:animation-duration="{speech.ms}ms"></span>
+	{/if}
+</SpeechBubble>
 
 <style>
-	.head {
-		display: block;
-		padding: var(--sp-2) var(--sp-3) 0;
-		font-size: var(--fs-xs);
-		font-weight: var(--fw-bold, 700);
-		color: var(--call);
-	}
 	.text {
-		flex: 0 1 auto;
-		min-height: calc(1lh + var(--sp-2));
-		max-height: calc(5lh + var(--sp-2));
+		min-height: 1lh;
+		max-height: 5lh;
 		overflow-y: auto;
 		scrollbar-width: none;
-		padding: var(--sp-0-5) var(--sp-3) var(--sp-2);
-		font-size: var(--fs-sm);
 		overflow-wrap: anywhere;
 	}
 	.text.long {
@@ -93,31 +94,18 @@
 		mask: linear-gradient(transparent, var(--text) 1.5lh);
 	}
 	.note {
+		flex: 1;
 		font-size: var(--fs-xs);
 		color: var(--text-muted);
 	}
 	.ask {
-		display: block;
-		padding: 0 var(--sp-3) var(--sp-2);
-	}
-	.act {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: var(--sp-2);
-		padding: 0 var(--sp-2) var(--sp-2) var(--sp-3);
-	}
-	.wrap {
-		flex-wrap: wrap;
-		justify-content: flex-start;
-		padding-left: var(--sp-2);
+		flex-basis: 100%;
 	}
 	.time {
-		position: absolute;
-		left: 0;
-		bottom: 0;
+		display: block;
 		height: 3px;
-		width: 100%;
+		margin-top: var(--sp-1);
+		border-radius: 2px;
 		transform-origin: left;
 		background: var(--call);
 		animation: fill linear both;

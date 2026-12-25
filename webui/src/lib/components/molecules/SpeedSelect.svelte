@@ -8,6 +8,7 @@
 		none,
 		label,
 		size,
+		variant,
 		onpick
 	}: {
 		/** Null picks no speed, which only `none` offers. */
@@ -15,6 +16,8 @@
 		none?: string;
 		label: string;
 		size?: 'sm' | 'md';
+		/** `ghost` covers the row it is in, which shows the value. */
+		variant?: 'ghost';
 		onpick: (speed: number | null) => void;
 	} = $props();
 
@@ -27,7 +30,7 @@
 	}
 </script>
 
-<Select value={value === null ? '' : String(value)} style="width:100%" {size} aria-label={label} onchange={change}>
+<Select value={value === null ? '' : String(value)} style="width:100%" {size} {variant} aria-label={label} onchange={change}>
 	{#if none !== undefined}<option value="">{none}</option>{/if}
 	{#each speeds as s (s)}
 		<option value={String(s)}>{s}×</option>

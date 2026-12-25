@@ -89,7 +89,7 @@ const at = (i: number) => `/sessions/${SESSIONS[i].id}`;
 /** The one the user is talking to. */
 const bubble = (page: Page) => page.locator('[data-journey="voice-bubbles"] .current');
 const named = (page: Page, i: number) => page.locator(`[data-journey="voice-bubbles"] [data-session="${SESSIONS[i].id}"]`);
-const speech = (page: Page) => page.locator('[data-journey="voice-bubbles"] .speech');
+const speech = (page: Page) => page.locator('[data-journey="voice-bubbles"] .speech:not([data-tsu])');
 const subtitles = (page: Page) => page.locator('[data-journey="voice-subtitles"]');
 const says = (page: Page, status: string, timeout = 5000) =>
 	expect(bubble(page).getByRole('button')).toHaveAccessibleName(new RegExp(status), { timeout });
@@ -227,7 +227,7 @@ for (const { name, use } of SIZES) {
 			await shot(page, 'muted');
 			await bubble(page).getByRole('button').click();
 			await expect(speech(page)).toBeVisible();
-			await still(page, '[data-journey="voice-bubbles"] .speech');
+			await still(page, '[data-journey="voice-bubbles"] .speech:not([data-tsu])');
 			for (const b of await speech(page).getByRole('button').all()) {
 				expect((await b.boundingBox())!.height).toBeGreaterThanOrEqual(44);
 			}
