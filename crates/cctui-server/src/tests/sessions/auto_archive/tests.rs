@@ -339,6 +339,69 @@ async fn archive_when_done_waits_for_a_message_or_a_wake_still_to_come() {
     assert_eq!(status_of(&pool, &woken).await, "archived");
 }
 
+/// The wake of `sid` is due and goes to its daemon.
+async fn wake_up(state: &AppState, sid: &str) {
+    use cctui_server_sessions::keepalive::{DueTimer, send_timer};
+    let timer: DueTimer = sqlx::query_as(
+        "WITH due AS (UPDATE session_timers SET timer_at = now() - interval '1 second' \
+                       WHERE session_id = $1 RETURNING *) \
+         SELECT s.id, s.status, s.tempo, s.soft_limit_reason, s.ended_at, \
+                due.timer_prompt AS prompt, due.timer_at AS due_at, due.timer_ticks \
+           FROM due JOIN sessions s ON s.id = due.session_id",
+    )
+    .bind(sid)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    send_timer(state, &timer).await;
+}
+
+#[tokio::test]
+async fn a_session_just_woken_is_not_archived_before_its_turn_starts() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("auto_archive_just_woken") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let state = AppState::for_test(pool.clone());
+    let (uid, machine) = seed_user_machine(&pool, "aa-woken").await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    state.bus.register_daemon(machine, uuid::Uuid::new_v4(), tx);
+    let armed = seed_session(&pool, uid, machine, Some("armed")).await;
+    let silent = seed_session(&pool, uid, machine, Some("silent")).await;
+    set_signals(&pool, &armed, None, DONE, json!({"auto_archive": true})).await;
+    reply(&pool, &armed, "the turn before").await;
+    set_signals(&pool, &silent, None, DONE, json!({})).await;
+    sqlx::query(
+        "UPDATE sessions SET last_heartbeat = now() - interval '2 days' WHERE user_id = $1",
+    )
+    .bind(uid)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for sid in [&armed, &silent] {
+        wake(&pool, sid).await;
+        wake_up(&state, sid).await;
+        assert!(rx.try_recv().is_ok(), "the wake went to the daemon");
+    }
+
+    run(&state, Some(uid)).await;
+    assert_eq!(status_of(&pool, &armed).await, "active", "it still shows the turn before");
+    let still_silent: bool = sqlx::query_scalar(
+        "SELECT last_heartbeat < now() - interval '1 hour' FROM sessions WHERE id = $1",
+    )
+    .bind(&silent)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!still_silent, "the archive of silent sessions passes it over");
+    let metadata = metadata_of(&pool, &silent).await;
+    assert!(metadata.get("auto_archive_woken_at").is_none(), "nobody armed it: {metadata}");
+
+    reply(&pool, &armed, "looked again").await;
+    run(&state, Some(uid)).await;
+    assert_eq!(status_of(&pool, &armed).await, "archived");
+}
+
 #[tokio::test]
 async fn a_silent_session_is_kept_while_a_message_or_a_wake_is_still_to_come() {
     let Some(url) = cctui_server_kernel::test_support::db_url("silent_archive_still_to_come")
@@ -365,6 +428,11 @@ async fn a_silent_session_is_kept_while_a_message_or_a_wake_is_still_to_come() {
     .execute(&pool)
     .await
     .unwrap();
+    cctui_server_sessions::guard_step::record(
+        silent.clone(),
+        cctui_proto::guard_step::GuardStepState { step: 2, ..Default::default() },
+    );
+    state.bus.register_session_stream(&silent);
     let message = scheduled_message(&pool, uid, &messaged).await;
     wake(&pool, &woken).await;
     let long_timer = scheduled_message(&pool, uid, &follows_up).await;
@@ -393,6 +461,8 @@ async fn a_silent_session_is_kept_while_a_message_or_a_wake_is_still_to_come() {
     assert_eq!(status_of(&pool, &follows_up).await, "archived", "a long timer follows up");
     assert_eq!(status_of(&pool, &subagent).await, "active", "a subagent is woken in place");
     assert_eq!(status_of(&pool, &silent).await, "archived");
+    assert_eq!(cctui_server_sessions::guard_step::get(&silent), None, "its step goes with it");
+    assert!(state.bus.subscribe_session(&silent).is_none(), "and so does its stream");
 
     nothing_to_come(&pool, message, &woken).await;
     crate::auto_archive_stale(&state).await;

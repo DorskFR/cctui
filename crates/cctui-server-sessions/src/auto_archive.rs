@@ -160,7 +160,8 @@ pub async fn arm(pool: &sqlx::PgPool, session_id: &str, enabled: bool) -> sqlx::
 /// No reply of its own is still to come, and how its last turn ended holds nothing back: see [`superseded_is_over`].
 pub async fn arm_superseded(pool: &sqlx::PgPool, session_id: &str) -> sqlx::Result<bool> {
     let res = sqlx::query(
-        "UPDATE sessions SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'auto_archive_armed_at') \
+        "UPDATE sessions SET metadata = (COALESCE(metadata, '{}'::jsonb) \
+                    - 'auto_archive_armed_at' - 'auto_archive_woken_at') \
                 || '{\"auto_archive\": true, \"superseded\": true}'::jsonb \
           WHERE id = $1 AND status <> 'archived'",
     )
@@ -177,14 +178,18 @@ pub fn superseded_is_over(tempo: Option<&str>, children_live: usize) -> bool {
     children_live == 0 && !matches!(tempo, Some("active" | "blocked"))
 }
 
-/// A session armed by [`arm`] has replied since; one armed at spawn has no
-/// arm time and is never held back. Codex messages are stored without a role.
-const REPLIED_SINCE_ARMED_SQL: &str = "(metadata->>'auto_archive_armed_at' IS NULL \
+/// A session armed by [`arm`], or woken by its own timer, has replied since; one
+/// armed at spawn and never woken has neither time and is never held back. Codex
+/// messages are stored without a role.
+const REPLIED_SINCE_ARMED_SQL: &str = "(COALESCE(metadata->>'auto_archive_armed_at', \
+                                                 metadata->>'auto_archive_woken_at') IS NULL \
      OR EXISTS (SELECT 1 FROM stream_events se \
                  WHERE se.session_id = sessions.id AND se.event_type = 'message' \
                    AND (se.payload->>'role' = 'assistant' \
                         OR se.payload->>'type' = 'agentMessage') \
-                   AND se.created_at > (sessions.metadata->>'auto_archive_armed_at')::timestamptz))";
+                   AND se.created_at > GREATEST( \
+                        (sessions.metadata->>'auto_archive_armed_at')::timestamptz, \
+                        (sessions.metadata->>'auto_archive_woken_at')::timestamptz)))";
 
 /// A session nested under one being archived, with what it last reported.
 #[derive(Debug, Clone, Default, sqlx::FromRow)]

@@ -404,8 +404,9 @@ async fn sweep_ticks<S: SessionsContext>(state: &S) {
             tracing::info!(session_id = %row.id, "keep-alive tick skipped: the cache is gone");
             continue;
         }
-        fire(state, &row.id, tick_prompt(Utc::now())).await;
-        tracing::info!(session_id = %row.id, tick = schedule.ticks_sent, "keep-alive tick");
+        if fire(state, &row.id, tick_prompt(Utc::now()), None).await.is_ok() {
+            tracing::info!(session_id = %row.id, tick = schedule.ticks_sent, "keep-alive tick");
+        }
     }
 }
 
@@ -423,8 +424,13 @@ pub fn unique_accounts(per_row: &[Vec<uuid::Uuid>]) -> Vec<uuid::Uuid> {
     per_row.iter().flatten().copied().filter(|id| seen.insert(*id)).collect()
 }
 
-/// `false` when no daemon took it.
-async fn fire<S: SessionsContext>(state: &S, session_id: &str, text: String) -> bool {
+/// `command_id` when the text may have to be sent again.
+async fn fire<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    text: String,
+    command_id: Option<uuid::Uuid>,
+) -> Result<(), crate::bus::BusError> {
     let env = state.resume_env_for_session(session_id).await;
     let dispatch = crate::bus::dispatch(
         state,
@@ -435,7 +441,7 @@ async fn fire<S: SessionsContext>(state: &S, session_id: &str, text: String) -> 
             text,
             ask_picks: None,
             env,
-            command_id: None,
+            command_id,
             turn_id: None,
         },
     )
@@ -443,7 +449,7 @@ async fn fire<S: SessionsContext>(state: &S, session_id: &str, text: String) -> 
     if let Err(err) = &dispatch {
         tracing::warn!(%session_id, %err, "keep-alive tick could not be dispatched");
     }
-    dispatch.is_ok()
+    dispatch
 }
 
 /// Arms the session's one pending timer, replacing an earlier one. `false`
@@ -492,46 +498,49 @@ macro_rules! at_rest_sql {
 pub(crate) use at_rest_sql;
 
 /// Waits only for a turn or an open prompt.
-pub const TIMER_CLAIM_SQL: &str = concat!(
-    "WITH due AS ( \
-        SELECT t.session_id, t.timer_prompt FROM session_timers t \
-        JOIN sessions s ON s.id = t.session_id \
-        WHERE t.timer_at <= now() AND t.timer_prompt IS NOT NULL \
-          AND s.status = ANY($2) \
-          AND s.ended_at IS NULL \
-          AND s.soft_limit_reason IS NULL \
-          AND ",
+pub const TIMERS_DUE_SQL: &str = concat!(
+    "SELECT t.session_id AS id, s.status, s.tempo, s.soft_limit_reason, s.ended_at, \
+            t.timer_prompt AS prompt, t.timer_at AS due_at, t.timer_ticks \
+       FROM session_timers t JOIN sessions s ON s.id = t.session_id \
+      WHERE t.timer_at <= now() AND t.timer_prompt IS NOT NULL \
+        AND s.status = ANY($2) \
+        AND s.ended_at IS NULL \
+        AND s.soft_limit_reason IS NULL \
+        AND ",
     at_rest_sql!(),
     " AND t.timer_ticks < $3 \
-        ORDER BY t.timer_at \
-        LIMIT $1 \
-        FOR UPDATE OF t SKIP LOCKED \
-     ) \
-     UPDATE session_timers t \
-     SET timer_at = NULL, timer_prompt = NULL, timer_ticks = t.timer_ticks + 1 \
-     FROM due, sessions s \
-     WHERE t.session_id = due.session_id AND s.id = t.session_id AND t.timer_at <= now() \
-     RETURNING t.session_id AS id, s.status, s.tempo, s.soft_limit_reason, \
-               s.ended_at, due.timer_prompt AS prompt, t.timer_ticks"
+      ORDER BY t.timer_at \
+      LIMIT $1"
 );
 
 const TIMER_USAGE_RETRY_SECS: i32 = 300;
 /// A daemon that restarts is back within seconds.
 const TIMER_AWAY_RETRY_SECS: i32 = 15;
 
+/// A timer whose time has come. It stays set until its wake was sent, so a
+/// server that stops in between loses nothing.
 #[derive(Debug, sqlx::FromRow)]
-pub struct ClaimedTimer {
+pub struct DueTimer {
     pub id: String,
     status: String,
     tempo: Option<String>,
     soft_limit_reason: Option<String>,
     ended_at: Option<DateTime<Utc>>,
     pub prompt: String,
+    pub due_at: DateTime<Utc>,
     pub timer_ticks: i32,
 }
 
-pub async fn claim_timers(pool: &sqlx::PgPool) -> sqlx::Result<Vec<ClaimedTimer>> {
-    sqlx::query_as(TIMER_CLAIM_SQL)
+impl DueTimer {
+    /// Names this wake to the other servers and to the daemon.
+    fn wake_id(&self) -> uuid::Uuid {
+        let what = format!("timer:{}", self.due_at.timestamp_micros());
+        crate::turn_dedupe::repeatable_id(&self.id, &what)
+    }
+}
+
+pub async fn due_timers(pool: &sqlx::PgPool) -> sqlx::Result<Vec<DueTimer>> {
+    sqlx::query_as(TIMERS_DUE_SQL)
         .bind(BATCH)
         .bind(SessionRowStatus::names(SessionRowStatus::KEEPALIVE))
         .bind(i32::try_from(DEFAULT_MAX_TICKS).unwrap_or(i32::MAX))
@@ -539,20 +548,87 @@ pub async fn claim_timers(pool: &sqlx::PgPool) -> sqlx::Result<Vec<ClaimedTimer>
         .await
 }
 
-async fn rearm_later(pool: &sqlx::PgPool, timer: &ClaimedTimer, secs: i32) {
-    let armed = sqlx::query(
-        "UPDATE session_timers \
-         SET timer_at = now() + make_interval(secs => $3), timer_prompt = $2, \
-           timer_ticks = GREATEST(timer_ticks - 1, 0) \
-         WHERE session_id = $1 AND timer_at IS NULL",
+/// The right to send a wake, which lapses with [`crate::turn_dedupe::IN_FLIGHT_TTL`].
+struct Taken {
+    token: uuid::Uuid,
+    /// Before anything was sent.
+    since: DateTime<Utc>,
+}
+
+/// `None` when another server sends it or has sent it, or when the session set
+/// another time.
+async fn take(pool: &sqlx::PgPool, timer: &DueTimer) -> sqlx::Result<Option<Taken>> {
+    use crate::turn_dedupe::Claim;
+    let Claim::Granted { token } =
+        crate::turn_dedupe::claim(pool, &timer.id, timer.wake_id()).await?
+    else {
+        return Ok(None);
+    };
+    let since: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT clock_timestamp() FROM session_timers WHERE session_id = $1 AND timer_at = $2",
     )
     .bind(&timer.id)
-    .bind(&timer.prompt)
+    .bind(timer.due_at)
+    .fetch_optional(pool)
+    .await?;
+    Ok(since.map(|since| Taken { token, since }))
+}
+
+/// The wake is out of the server's hands: it counts, and a timer the session
+/// has set since stays.
+///
+/// `woken`: its turn starts in a moment. Until then the session must not look
+/// silent or done, or a sweep archives it.
+async fn settle(
+    pool: &sqlx::PgPool,
+    timer: &DueTimer,
+    taken: &Taken,
+    woken: bool,
+) -> sqlx::Result<()> {
+    let wake = timer.wake_id();
+    let mut tx = pool.begin().await?;
+    if crate::turn_dedupe::confirm(&mut *tx, &timer.id, wake, taken.token, wake).await? == 0 {
+        return Ok(());
+    }
+    if woken {
+        sqlx::query(
+            "UPDATE sessions SET last_heartbeat = now(), \
+                 metadata = CASE WHEN metadata->>'auto_archive' = 'true' \
+                                 THEN metadata || jsonb_build_object('auto_archive_woken_at', \
+                                                                     $2::timestamptz) \
+                                 ELSE metadata END \
+             WHERE id = $1",
+        )
+        .bind(&timer.id)
+        .bind(taken.since)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE session_timers \
+         SET timer_ticks = timer_ticks + 1, timer_at = NULLIF(timer_at, $2), \
+             timer_prompt = CASE WHEN timer_at = $2 THEN NULL ELSE timer_prompt END \
+         WHERE session_id = $1",
+    )
+    .bind(&timer.id)
+    .bind(timer.due_at)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+async fn put_off(pool: &sqlx::PgPool, timer: &DueTimer, secs: i32) {
+    let put_off = sqlx::query(
+        "UPDATE session_timers SET timer_at = now() + make_interval(secs => $3) \
+         WHERE session_id = $1 AND timer_at = $2",
+    )
+    .bind(&timer.id)
+    .bind(timer.due_at)
     .bind(secs)
     .execute(pool)
     .await;
-    if let Err(e) = armed {
-        tracing::warn!(session_id = %timer.id, "timer re-arm failed: {e}");
+    if let Err(e) = put_off {
+        tracing::warn!(session_id = %timer.id, "putting a timer off failed: {e}");
     }
 }
 
@@ -570,10 +646,10 @@ async fn usage_of<S: SessionsContext>(state: &S, session_id: &str) -> Vec<Vec<Us
 }
 
 async fn sweep_timers<S: SessionsContext>(state: &S) {
-    let timers = match claim_timers(state.pool()).await {
+    let timers = match due_timers(state.pool()).await {
         Ok(t) => t,
         Err(e) => {
-            tracing::warn!("timer claim query failed: {e}");
+            tracing::warn!("due timers query failed: {e}");
             return;
         }
     };
@@ -582,43 +658,57 @@ async fn sweep_timers<S: SessionsContext>(state: &S) {
     }
 }
 
-/// Wakes the session of a claimed timer; one that cannot be sent now stays set.
-pub async fn send_timer<S: SessionsContext>(state: &S, timer: &ClaimedTimer) {
+/// Wakes the session of a due timer; one that cannot be sent now stays set.
+pub async fn send_timer<S: SessionsContext>(state: &S, timer: &DueTimer) {
+    let pool = state.pool();
     if being_replaced(state, &timer.id).await {
-        rearm_later(state.pool(), timer, TIMER_AWAY_RETRY_SECS).await;
+        put_off(pool, timer, TIMER_AWAY_RETRY_SECS).await;
         return;
     }
     let snap = Snapshot {
         status: &timer.status,
-        // Idle or blocked, the claim found no turn and no prompt open.
+        // Idle or blocked, the query found no turn and no prompt open.
         tempo: timer.tempo.as_deref().filter(|tempo| *tempo == "active"),
         agent_state: None,
         soft_limit_reason: timer.soft_limit_reason.as_deref(),
         ended: timer.ended_at.is_some(),
-        ticks_sent: u32::try_from(timer.timer_ticks - 1).unwrap_or(0),
+        ticks_sent: u32::try_from(timer.timer_ticks).unwrap_or(0),
         max_ticks: DEFAULT_MAX_TICKS,
     };
-    match decide(&snap, &usage_of(state, &timer.id).await) {
-        None => {
-            let text = timer_prompt(Utc::now(), &timer.prompt);
-            let wake = Incoming {
-                target: &timer.id,
-                sender: None,
-                source: "timer",
-                text: &text,
-                ask: true,
-            };
-            if crate::cold_hold::hold_or_deliver(state, &wake).await.is_some() {
-                return;
-            }
-            if !fire(state, &timer.id, text).await {
-                rearm_later(state.pool(), timer, TIMER_AWAY_RETRY_SECS).await;
-            }
+    if let Some(reason) = decide(&snap, &usage_of(state, &timer.id).await) {
+        tracing::info!(session_id = %timer.id, ?reason, "timer put off");
+        put_off(pool, timer, TIMER_USAGE_RETRY_SECS).await;
+        return;
+    }
+    let sent = match take(pool, timer).await {
+        Ok(Some(taken)) => send_taken(state, timer, &taken).await,
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = sent {
+        tracing::warn!(session_id = %timer.id, "timer not settled, it is sent again: {e}");
+    }
+}
+
+async fn send_taken<S: SessionsContext>(
+    state: &S,
+    timer: &DueTimer,
+    taken: &Taken,
+) -> sqlx::Result<()> {
+    let text = timer_prompt(Utc::now(), &timer.prompt);
+    let wake =
+        Incoming { target: &timer.id, sender: None, source: "timer", text: &text, ask: true };
+    if crate::cold_hold::hold_or_deliver(state, &wake).await.is_some() {
+        return settle(state.pool(), timer, taken, false).await;
+    }
+    match fire(state, &timer.id, text, Some(timer.wake_id())).await {
+        Ok(()) => settle(state.pool(), timer, taken, true).await,
+        // The daemon may have it: the next try goes out under the same id.
+        Err(crate::bus::BusError::Unanswered) => Ok(()),
+        Err(_) => {
+            put_off(state.pool(), timer, TIMER_AWAY_RETRY_SECS).await;
+            Ok(())
         }
-        Some(Skip::UsageHigh) => {
-            rearm_later(state.pool(), timer, TIMER_USAGE_RETRY_SECS).await;
-        }
-        Some(reason) => tracing::info!(session_id = %timer.id, ?reason, "timer dropped"),
     }
 }
 
@@ -628,7 +718,7 @@ mod tests {
     use chrono::{TimeZone, Utc};
 
     use super::{
-        CLAIM_SQL, DEFAULT_MAX_TICKS, MIN_INTERVAL_SECS, Skip, Snapshot, TIMER_CLAIM_SQL,
+        CLAIM_SQL, DEFAULT_MAX_TICKS, MIN_INTERVAL_SECS, Skip, Snapshot, TIMERS_DUE_SQL,
         cache_ttl_secs, decide, default_interval_secs, is_human_message, is_tick, is_timer_wake,
         schedule_from_request, skip_reason, stamp_tick, tick_prompt, timer_prompt, unique_accounts,
         usage_too_high,
@@ -793,18 +883,17 @@ mod tests {
     }
 
     #[test]
-    fn the_timer_claim_shares_the_skip_rules_and_guards_the_update() {
+    fn due_timers_share_the_skip_rules() {
         for guard in [
-            "FOR UPDATE OF t SKIP LOCKED",
             "s.status = ANY($2)",
             "s.ended_at IS NULL",
             "s.soft_limit_reason IS NULL",
             "COALESCE(s.tempo, '') <> 'active'",
             "NOT EXISTS (SELECT 1 FROM open_prompts p WHERE p.session_id = s.id)",
             "t.timer_ticks < $3",
-            "WHERE t.session_id = due.session_id AND s.id = t.session_id AND t.timer_at <= now()",
+            "t.timer_at <= now()",
         ] {
-            assert!(TIMER_CLAIM_SQL.contains(guard), "timer claim lost the `{guard}` guard");
+            assert!(TIMERS_DUE_SQL.contains(guard), "the timer query lost the `{guard}` guard");
         }
     }
 

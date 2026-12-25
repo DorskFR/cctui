@@ -3862,40 +3862,84 @@ pub async fn send_message<S: SessionsContext>(
     }
     crate::followup_op::refuse_while_pending(state.pool(), &session_id).await?;
     authorize_reply(&state, &ctx, &session_id).await?;
+    let mut reserved = None;
+    if let Some(turn_id) = req.turn_id {
+        use crate::turn_dedupe::Claim;
+        match crate::turn_dedupe::claim(state.pool(), &session_id, turn_id).await {
+            Ok(Claim::Granted { token }) => reserved = Some((turn_id, token)),
+            Ok(Claim::AlreadyDispatched { command_id }) => {
+                return Ok(crate::ws::dispatched(command_id));
+            }
+            Ok(Claim::InFlight) => {
+                return Err(AppError::conflict("that message is still being delivered"));
+            }
+            // A guard against a second copy must not cost the message itself.
+            Err(e) => tracing::warn!(%e, %session_id, "claiming the turn failed"),
+        }
+    }
+    let command_id = req.turn_id.map_or_else(uuid::Uuid::new_v4, |turn_id| {
+        crate::turn_dedupe::repeatable_id(&session_id, &turn_id.to_string())
+    });
+    let person = kind.is_none_or(|Extension(kind)| kind.is_human());
+    let sent = send_reply(&state, &ctx, &session_id, req, person, command_id).await;
+    if let Some((turn_id, token)) = reserved {
+        let pool = state.pool();
+        let settled = if matches!(sent, Ok(None)) {
+            crate::turn_dedupe::confirm(pool, &session_id, turn_id, token, command_id).await
+        } else {
+            crate::turn_dedupe::release(pool, &session_id, turn_id, token).await
+        };
+        if let Err(e) = settled {
+            tracing::warn!(%e, %session_id, "settling the turn failed");
+        }
+    }
+    Ok(sent?.map_or_else(
+        || crate::ws::dispatched(command_id),
+        |elsewhere| (StatusCode::ACCEPTED, Json(elsewhere)),
+    ))
+}
+
+/// Hands a message to the session's daemon under `command_id`. `Some` when it
+/// went elsewhere: into a follow-up, or on hold.
+async fn send_reply<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    session_id: &str,
+    req: MessageRequest,
+    person: bool,
+    command_id: uuid::Uuid,
+) -> Result<Option<cctui_proto::api::SpawnResponse>, AppError> {
     let turn_key = req.turn_id.map(|t| t.to_string());
     if let Some(followed) = crate::auto_followup::route(
-        &state,
-        Some(&ctx),
-        &session_id,
+        state,
+        Some(ctx),
+        session_id,
         req.followup,
         &req.content,
         turn_key.as_deref(),
     )
     .await?
     {
-        return Ok((StatusCode::ACCEPTED, Json(crate::auto_followup::spawn_response(&followed))));
+        return Ok(Some(crate::auto_followup::spawn_response(&followed)));
     }
-    let person = kind.is_none_or(|Extension(kind)| kind.is_human());
-    if !person && let Some(held) = held_cold(&state, &session_id, &req.content).await {
-        return Ok((StatusCode::ACCEPTED, Json(held)));
+    if !person && let Some(held) = held_cold(state, session_id, &req.content).await {
+        return Ok(Some(held));
     }
     let (content, taken) = if person {
-        crate::cold_hold::fold(&state, &session_id, req.content).await
+        crate::cold_hold::fold(state, session_id, req.content).await
     } else {
         (req.content, crate::cold_hold::Taken::default())
     };
     // Carry re-minted gateway env so a reply-driven cold-resume revives the
     // worker with a fresh valid token rather than empty env.
-    let env = state.resume_env_for_session(&session_id).await;
-    let command_id = uuid::Uuid::new_v4();
+    let env = state.resume_env_for_session(session_id).await;
     let dispatch = crate::ws::send_tracked(
-        &state,
-        &session_id,
+        state,
+        session_id,
         command_id,
         cctui_proto::adapter::AdapterCommand::Reply {
-            local_id: session_id.clone(),
-            recover_auth: crate::auto_resume::should_recover_gateway_auth(&state, &session_id)
-                .await,
+            local_id: session_id.to_owned(),
+            recover_auth: crate::auto_resume::should_recover_gateway_auth(state, session_id).await,
             text: content,
             ask_picks: None,
             env,
@@ -3904,7 +3948,7 @@ pub async fn send_message<S: SessionsContext>(
         },
     )
     .await;
-    crate::cold_hold::folded(&state, taken, dispatch.is_ok()).await;
+    crate::cold_hold::folded(state, taken, dispatch.is_ok()).await;
     if let Err(err) = dispatch {
         use crate::bus::BusError;
         let status = match err {
@@ -3914,7 +3958,7 @@ pub async fn send_message<S: SessionsContext>(
         tracing::warn!(%session_id, %err, "message dispatch failed");
         return Err(AppError::new(status, err.to_string()));
     }
-    Ok(crate::ws::dispatched(command_id))
+    Ok(None)
 }
 
 /// The answer to a key that is no person's, when its message was held.
@@ -5099,22 +5143,18 @@ impl ArchiveTeardown {
             dispatch_remove(state, child, self.initiator).await;
         }
         dispatch_remove(state, &self.session_id, self.initiator).await;
-        {
-            let mut registry = state.registry().write().await;
-            registry.deregister(&self.session_id);
-            for child in &self.children {
-                registry.deregister(child);
-            }
-        }
-        crate::guard_step::forget(&self.session_id);
+        forget_live_state(state, &self.session_id).await;
         for child in &self.children {
-            crate::guard_step::forget(child);
-        }
-        state.bus().deregister_session_stream(&self.session_id);
-        for child in &self.children {
-            state.bus().deregister_session_stream(child);
+            forget_live_state(state, child).await;
         }
     }
+}
+
+/// Drops what the server keeps in memory of a session that is over.
+pub async fn forget_live_state<S: SessionsContext>(state: &S, session_id: &str) {
+    state.registry().write().await.deregister(session_id);
+    crate::guard_step::forget(session_id);
+    state.bus().deregister_session_stream(session_id);
 }
 
 /// A DB error counts as archived, so the teardown runs as it would have.

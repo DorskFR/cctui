@@ -38,6 +38,16 @@ pub enum Claim {
     InFlight,
 }
 
+/// The id of a command that may have to be sent again: every attempt at `what`
+/// has the same one, and a daemon gives a reply it has had to the agent once.
+#[must_use]
+pub fn repeatable_id(session_id: &str, what: &str) -> Uuid {
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(format!("{session_id}\n{what}"));
+    let mut id = [0_u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    Uuid::from_bytes(id)
+}
+
 /// Reserves `turn_id` for `session_id`.
 pub async fn claim(pool: &PgPool, session_id: &str, turn_id: Uuid) -> Result<Claim, sqlx::Error> {
     let token = Uuid::new_v4();
@@ -94,7 +104,7 @@ async fn take_over(pool: &PgPool, session_id: &str, turn_id: Uuid) -> Result<Cla
 /// Marks the claim as actually delivered, so later retries are deduped against
 /// a command the client can still resolve a delivery state from.
 pub async fn confirm(
-    pool: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     session_id: &str,
     turn_id: Uuid,
     token: Uuid,
@@ -108,7 +118,7 @@ pub async fn confirm(
     .bind(turn_id)
     .bind(token)
     .bind(command_id)
-    .execute(pool)
+    .execute(db)
     .await
     .map(|done| done.rows_affected())
 }
@@ -191,7 +201,14 @@ mod tests {
     use sqlx::PgPool;
     use uuid::Uuid;
 
-    use super::{Claim, claim, confirm, release, sweep};
+    use super::{Claim, claim, confirm, release, repeatable_id, sweep};
+
+    #[test]
+    fn every_attempt_has_the_same_id_and_no_other_message_has_it() {
+        assert_eq!(repeatable_id("s1", "turn"), repeatable_id("s1", "turn"));
+        assert_ne!(repeatable_id("s1", "turn"), repeatable_id("s2", "turn"));
+        assert_ne!(repeatable_id("s1", "turn"), repeatable_id("s1", "other"));
+    }
 
     async fn seed(pool: &PgPool, name: &str) -> String {
         let id = format!("{name}-{}", Uuid::new_v4());
