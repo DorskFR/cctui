@@ -39,16 +39,21 @@ const BATCH: i64 = 100;
 /// a wake it set itself, or a message or event waiting for it.
 ///
 /// An event that names its parent outlives the session: it comes back as a
-/// follow-up. A timer of an ended session cannot fire.
+/// follow-up. Not so the long wake of a subagent, which goes on in place. A
+/// timer of an ended session cannot fire.
 macro_rules! still_to_come_sql {
     () => {
-        "(EXISTS (SELECT 1 FROM session_timers t WHERE t.session_id = sessions.id \
+        concat!(
+            "(EXISTS (SELECT 1 FROM session_timers t WHERE t.session_id = sessions.id \
                    AND t.timer_at IS NOT NULL AND t.timer_prompt IS NOT NULL \
                    AND sessions.ended_at IS NULL) \
           OR EXISTS (SELECT 1 FROM inbox_lanes l JOIN inbox_events e ON e.lane_id = l.id \
                       WHERE l.session_id = sessions.id AND l.preset_id IS NULL \
                         AND NOT l.paused AND e.status IN ('pending', 'claimed') \
-                        AND e.parent_session_id IS NULL))"
+                        AND (e.parent_session_id IS NULL OR sessions.parent_id IS NOT NULL AND ",
+            crate::followup::nests_under_parent!("sessions"),
+            ")))"
+        )
     };
 }
 pub(crate) use still_to_come_sql;

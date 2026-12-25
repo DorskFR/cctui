@@ -342,15 +342,31 @@ async fn a_silent_session_is_kept_while_a_message_or_a_wake_is_still_to_come() {
     let woken = seed_session(&pool, uid, machine, Some("woken")).await;
     let follows_up = seed_session(&pool, uid, machine, Some("follows up")).await;
     let silent = seed_session(&pool, uid, machine, Some("silent")).await;
+    let subagent = seed_session(&pool, uid, machine, Some("subagent")).await;
+    sqlx::query(
+        "UPDATE sessions SET parent_id = $2, \
+             metadata = COALESCE(metadata, '{}'::jsonb) || '{\"relation\": \"subagent\"}'::jsonb \
+         WHERE id = $1",
+    )
+    .bind(&subagent)
+    .bind(&messaged)
+    .execute(&pool)
+    .await
+    .unwrap();
     let message = scheduled_message(&pool, uid, &messaged).await;
     wake(&pool, &woken).await;
     let long_timer = scheduled_message(&pool, uid, &follows_up).await;
-    sqlx::query("UPDATE inbox_events SET source = 'timer', parent_session_id = $2 WHERE id = $1")
-        .bind(long_timer)
-        .bind(&follows_up)
+    let its_timer = scheduled_message(&pool, uid, &subagent).await;
+    for (timer, session) in [(long_timer, &follows_up), (its_timer, &subagent)] {
+        sqlx::query(
+            "UPDATE inbox_events SET source = 'timer', parent_session_id = $2 WHERE id = $1",
+        )
+        .bind(timer)
+        .bind(session)
         .execute(&pool)
         .await
         .unwrap();
+    }
     sqlx::query(
         "UPDATE sessions SET last_heartbeat = now() - interval '30 years' WHERE user_id = $1",
     )
@@ -363,6 +379,7 @@ async fn a_silent_session_is_kept_while_a_message_or_a_wake_is_still_to_come() {
     assert_eq!(status_of(&pool, &messaged).await, "active", "its message is still to come");
     assert_eq!(status_of(&pool, &woken).await, "active", "its wake is still to come");
     assert_eq!(status_of(&pool, &follows_up).await, "archived", "a long timer follows up");
+    assert_eq!(status_of(&pool, &subagent).await, "active", "a subagent is woken in place");
     assert_eq!(status_of(&pool, &silent).await, "archived");
 
     nothing_to_come(&pool, message, &woken).await;
