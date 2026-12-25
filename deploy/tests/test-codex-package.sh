@@ -10,7 +10,11 @@ bad()  { printf '  FAIL %s\n' "$1"; fail=1; }
 check(){ if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: expected [$2] got [$3]"; fi; }
 log()  { :; }
 
-eval "$(awk '/^phase_codex_package\(\)/,/^}/' "$ENTRY")"
+for fn in worker_dir phase_codex_package; do
+    eval "$(awk "/^$fn\\(\\)/,/^}/" "$ENTRY")"
+done
+is_root() { return 1; }
+as_worker() { "$@"; }
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -19,6 +23,7 @@ printf '#!/bin/sh\n' > "$tmp/pkg/bin/codex"
 chmod +x "$tmp/pkg/bin/codex"
 ln -s bin/codex "$tmp/pkg/codex"
 WORKER_UID="$(id -u)"
+WORKER_USER=worker
 
 echo "== 1. links current to the package =="
 CODEX_PACKAGE_DIR="$tmp/pkg" CODEX_HOME="$tmp/home1" phase_codex_package
@@ -44,10 +49,8 @@ echo "== 4. config.toml and AGENTS.md replace a link and keep the user's own key
 for fn in pack_put phase_codex_config phase_codex_pack; do
     eval "$(awk "/^$fn\\(\\)/,/^}/" "$ENTRY")"
 done
-is_root() { return 1; }
-as_worker() { "$@"; }
 adapter_is_codex() { return 0; }
-CODEX_MARKER_BEGIN='# begin'; CODEX_MARKER_END='# end'; WORKER_USER=worker
+CODEX_MARKER_BEGIN='# begin'; CODEX_MARKER_END='# end'
 CONTEXT_DIR="$tmp/ctx"; mkdir -p "$CONTEXT_DIR/prompts" "$tmp/home5"
 printf 'PACK\n' > "$CONTEXT_DIR/AGENTS.md"; printf 'PROMPT\n' > "$CONTEXT_DIR/prompts/go.md"
 printf 'own = 1\nmodel = "old"\n' > "$tmp/target"

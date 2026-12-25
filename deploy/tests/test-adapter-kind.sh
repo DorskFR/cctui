@@ -16,7 +16,11 @@ eval "$(grep '^ACP_AGENTS=' "$ENTRY")"
 eval "$(awk '/^adapter_kind\(\)/,/^}/' "$ENTRY")"
 eval "$(awk '/^adapter_is_codex\(\)/,/^}/' "$ENTRY")"
 eval "$(awk '/^require_known_adapter\(\)/,/^}/' "$ENTRY")"
-eval "$(awk '/^phase_acp_config\(\)/,/^}/' "$ENTRY")"
+for fn in worker_dir worker_json pack_put phase_acp_config; do
+  eval "$(awk "/^$fn\\(\\)/,/^}/" "$ENTRY")"
+done
+is_root() { return 1; }
+as_worker() { "$@"; }
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
