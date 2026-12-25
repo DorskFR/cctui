@@ -38,6 +38,24 @@ pub async fn revoke_by_user(
     Ok(())
 }
 
+/// Revoke every live token of the sessions on one machine, so that a worker still
+/// running there loses its access to the accounts with the machine.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
+pub async fn revoke_by_machine(
+    exec: impl PgExecutor<'_>,
+    machine_id: uuid::Uuid,
+) -> Result<u64, sqlx::Error> {
+    let revoked = sqlx::query(
+        "UPDATE session_tokens SET revoked_at = now() \
+         WHERE revoked_at IS NULL \
+           AND session_id IN (SELECT id FROM sessions WHERE machine_uuid = $1)",
+    )
+    .bind(machine_id)
+    .execute(exec)
+    .await?;
+    Ok(revoked.rows_affected())
+}
+
 const SERVICE_SESSION_PREFIX: &str = "svc:";
 
 /// Whether a token's session id is the synthetic one of a service token, which

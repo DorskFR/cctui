@@ -1652,6 +1652,102 @@ async fn a_person_revokes_their_own_machine() {
     cleanup(&db.pool, &[me]).await;
 }
 
+/// A session of `user` on `machine`, and the token its worker uses the accounts with.
+async fn worker_token(pool: &sqlx::PgPool, user: Uuid, provider: Uuid, machine: Uuid) -> String {
+    let (session, token) = (Uuid::new_v4().to_string(), format!("cctui_s_{}", Uuid::new_v4()));
+    sqlx::query(
+        "INSERT INTO sessions (id, machine_id, working_dir, user_id, machine_uuid, adapter_id) \
+         VALUES ($1, 'm', '/w', $2, $3, 'claude-code')",
+    )
+    .bind(&session)
+    .bind(user)
+    .bind(machine)
+    .execute(pool)
+    .await
+    .unwrap();
+    mint(pool, &session, provider, &token).await;
+    token
+}
+
+async fn mint(pool: &sqlx::PgPool, session: &str, provider: Uuid, token: &str) {
+    sqlx::query(
+        "INSERT INTO session_tokens (token_hash, session_id, account_id) VALUES ($1, $2, $3)",
+    )
+    .bind(cctui_server_kernel::auth::sha256_hex(token))
+    .bind(session)
+    .bind(provider)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// A lost laptop: with the machine its sessions lose the accounts, whoever revokes
+/// it. The sessions of another machine go on.
+#[tokio::test]
+async fn revoking_a_machine_ends_the_account_access_of_its_sessions() {
+    use cctui_server_accounts::gateway::credentials::resolve_account;
+    let name = "revoking_a_machine_ends_the_account_access_of_its_sessions";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let mine = key(&db.pool, me, &USER).await;
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let (account, provider) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO accounts (id, user_id, name) VALUES ($1, $2, 'lost laptop')")
+        .bind(account)
+        .bind(me)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO account_providers \
+             (id, user_id, provider, encrypted_refresh_token, account_id) \
+         VALUES ($1, $2, 'anthropic', 'x', $3)",
+    )
+    .bind(provider)
+    .bind(me)
+    .bind(account)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let spare = machine(&db.pool, me, None).await;
+    let kept = worker_token(&db.pool, me, provider, spare.id).await;
+    let resolves = async |token: &str| resolve_account(&db.state, token).await.unwrap().is_some();
+
+    for by_admin in [false, true] {
+        let lost = machine(&db.pool, me, None).await;
+        let token = worker_token(&db.pool, me, provider, lost.id).await;
+        assert!(resolves(&token).await, "live before");
+        let (code, out) = if by_admin {
+            let uri = format!("/admin/machines/{}", lost.id);
+            call(db.state.clone(), admin_key.token.clone(), Method::DELETE, uri, None).await
+        } else {
+            revoke_own(&db, &mine.token, lost.id).await
+        };
+        assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+        let (session, ended): (String, bool) = sqlx::query_as(
+            "SELECT session_id, revoked_at IS NOT NULL FROM session_tokens WHERE token_hash = $1",
+        )
+        .bind(cctui_server_kernel::auth::sha256_hex(&token))
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(ended, "revoked with the machine, by_admin: {by_admin}");
+        assert!(!resolves(&token).await);
+
+        let late = format!("cctui_s_{}", Uuid::new_v4());
+        mint(&db.pool, &session, provider, &late).await;
+        assert!(!resolves(&late).await, "one minted at the same moment is no use either");
+    }
+    assert!(resolves(&kept).await, "the other machine's worker goes on");
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(me)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    cleanup(&db.pool, &[me, admin]).await;
+}
+
 #[tokio::test]
 async fn nobody_revokes_somebody_elses_machine_as_their_own() {
     let name = "nobody_revokes_somebody_elses_machine_as_their_own";

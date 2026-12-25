@@ -342,12 +342,13 @@ async fn retire_machine<S: IdentityContext>(
         .execute(&mut *tx)
         .await?;
     key_authority::revoke_machine_keys(&mut *tx, id).await?;
+    let tokens = cctui_server_kernel::store::tokens::revoke_by_machine(&mut *tx, id).await?;
     let key_ids: Vec<Uuid> = machine.keys.iter().map(|k| k.id).collect();
     let issued_workers = key_authority::issued_live_workers(&mut *tx, &key_ids).await?;
     crate::identity::me::retire_hash(&mut tx, &machine.key_hash).await?;
     tx.commit().await?;
     purge_machine(state.auth_config(), &machine, issued_workers);
-    tracing::info!(machine_id = %id, "machine revoked");
+    tracing::info!(machine_id = %id, session_tokens = tokens, "machine revoked");
     cctui_server_kernel::events::record(
         state.pool(),
         state.bus(),
