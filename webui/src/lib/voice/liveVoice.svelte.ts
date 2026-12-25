@@ -234,6 +234,11 @@ interface SpokenLine {
 	up?: number;
 }
 
+/** Speech has an RMS of about a quarter of full scale at most. */
+const LOUDNESS_GAIN = 4;
+/** Drawn for a line whose level the player cannot read. */
+const LOUDNESS_UNREAD = 0.35;
+
 export class LiveVoice {
 	status = $state<LiveStatus>('off');
 	level = $state(0);
@@ -384,6 +389,14 @@ export class LiveVoice {
 	private readonly sampleRate: number;
 	private replyTimer: ReturnType<typeof setTimeout> | null = null;
 	private readonly deps: LiveVoiceDeps;
+
+	/** How loud whoever is heard is at this moment, 0 to 1: the reply while one is
+	 *  played, else the user. To be polled; it announces no change. */
+	get loudness(): number {
+		const { player } = this.deps;
+		if (!player.playing) return this.level;
+		return player.level === 1 ? LOUDNESS_UNREAD : Math.min(1, player.level * LOUDNESS_GAIN);
+	}
 	private readonly chunker: UtteranceChunker;
 	private readonly gate: ReplyGate;
 

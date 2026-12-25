@@ -226,7 +226,7 @@ test('another session speaks up in a silence, stops for the user and goes on lat
 	queue(NOVA.id, 'The nightly run is green.');
 	queue(HOME.id, 'The backup stopped. May I delete the old copies?', true);
 	await expect(bubble(page, HOME).getByRole('button')).toHaveAccessibleName(/Home has something to say/);
-	await expect(bubble(page, HOME).locator('.new')).toBeVisible();
+	await expect(bubble(page, HOME).locator('[data-tsu="VoiceBead"]')).toHaveAttribute('data-state', 'waiting');
 	await shot(page, 'queued');
 	expect(s.asked('speak_up')).toEqual([]);
 
@@ -242,7 +242,7 @@ test('another session speaks up in a silence, stops for the user and goes on lat
 	await page.evaluate((b64) => (globalThis as Spied).say(b64), USER.toString('base64'));
 	await expect.poll(() => s.asked('hush').length, { timeout: 10_000 }).toBe(1);
 	await expect(bubble(page, HOME)).not.toHaveClass(/speaking/);
-	await expect(bubble(page, HOME).locator('.new')).toBeVisible();
+	await expect(bubble(page, HOME).locator('[data-tsu="VoiceBead"]')).toHaveAttribute('data-state', 'waiting');
 	await shot(page, 'stopped');
 
 	await expect.poll(() => s.asked('speak_up').length, { timeout: 30_000 }).toBe(2);

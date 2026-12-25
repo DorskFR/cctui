@@ -6,8 +6,8 @@ const spot = (side: 'left' | 'right', y: number, size = SMALL_PX): Spot => ({ pl
 
 describe('voice bubbles on the page', () => {
 	it('stay in the field on their edge', () => {
-		expect(position(spot('left', 0), field)).toEqual({ x: 10, y: 0 });
-		expect(position(spot('right', 1, LARGE_PX), field)).toEqual({ x: 390 - 68 - 10, y: 600 - 68 });
+		expect(position(spot('left', 0), field)).toEqual({ x: 11, y: 0 });
+		expect(position(spot('right', 1, LARGE_PX), field)).toEqual({ x: 390 - 56 - 6, y: 600 - 56 });
 		expect(position(spot('right', 3), field).y).toBe(600 - SMALL_PX);
 	});
 	it('go to the nearest edge when let go, also below or above the field', () => {
