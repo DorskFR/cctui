@@ -1685,11 +1685,15 @@ prompt_wants_guard() {
     fail_dispatch "cctui-guard can't tell whether the prompt has rules (exit $_wants), so the agent was not started: $(printf '%s\n' "$_says" | grep -m 1 .)"
 }
 
+# $1 says why the agent runs without a guard.
+unguarded() {
+    [ -f "$_rules" ] \
+        || log "guard: DEFAULT engaged (no guard-rules.md at $_rules) — tools=ALL (no gating); network=deny-default + seeded structural hosts only. Give the prompt steps with rules to gate its tools."
+    log "guard: $1, running without guard"
+}
+
 phase_guard() {
     _rules="${GUARD_RULES_FILE:-$CONTEXT_DIR/guard-rules.md}"
-    if [ ! -f "$_rules" ]; then
-        log "guard: DEFAULT engaged (no guard-rules.md at $_rules) — tools=ALL (no gating); network=deny-default + seeded structural hosts only. Ship a pack guard-rules.md to gate tools per workflow step."
-    fi
     _inline=""
     [ -z "${TASK_PAYLOAD_JSON:-}" ] \
         || _inline=$(printf '%s' "$TASK_PAYLOAD_JSON" | jq -r '.prompt | strings' 2>/dev/null || true)
@@ -1704,12 +1708,13 @@ phase_guard() {
         rm -f "$_t"
     fi
     _prompt=$(resolve_prompt_path)
-    [ -n "$_prompt" ] || { log "guard: no prompt, running without guard"; return 0; }
+    [ -n "$_prompt" ] || { unguarded "no prompt"; return 0; }
     if [ ! -f "$_prompt" ]; then
-        [ -z "$_inline" ] || { log "guard: prompt $_prompt not found and not used, running without guard"; return 0; }
+        [ -z "$_inline" ] || { unguarded "prompt $_prompt not found and not used"; return 0; }
         fail_dispatch "prompt file $_prompt not found, so the agent was not started"
     fi
-    prompt_wants_guard "$_prompt" || { log "guard: $_says, running without guard"; return 0; }
+    prompt_wants_guard "$_prompt" || { unguarded "$_says"; return 0; }
+    [ -f "$_rules" ] || log "guard: no guard-rules.md at $_rules; only the prompt's own rules and sets hold"
 
     mkdir -p "$(dirname "$GUARD_STATE")" "$(dirname "$POLICY_FILE")"
 

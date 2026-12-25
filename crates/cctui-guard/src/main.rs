@@ -421,7 +421,9 @@ fn wants_guard(prompt: &Path) -> anyhow::Result<bool> {
     let text = std::fs::read_to_string(prompt)
         .map_err(|e| anyhow::anyhow!("prompt file {}: {e}", prompt.display()))?;
     let json = prompt.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-    Ok(json || speaks_to_guard(&text))
+    // A `workflow.json` sent as text has another name.
+    let sent = || Workflow::from_json(&text).is_ok_and(|workflow| !workflow.steps.is_empty());
+    Ok(json || speaks_to_guard(&text) || sent())
 }
 
 /// The first step number used twice: the later step would drop the rules of the
@@ -431,10 +433,24 @@ fn repeated_step(ids: &[u32]) -> Option<u32> {
     ids.iter().copied().find(|id| !seen.insert(*id))
 }
 
-/// Refuse to start on a repeated step number, an unreadable import or registry
+/// The names a step uses like sets that neither the prompt nor its imports define. Taken for plain
+/// words they would match no tool and open no host.
+fn undefined_sets(workflow: &Workflow, resolved: &ResolvedSets) -> Vec<String> {
+    let report = cctui_guard::lint::lint(workflow, &resolved.sets, &[]);
+    let errors = report.diagnostics.iter().filter(|d| d.severity == Severity::Error);
+    let names = errors.filter(|d| d.message.starts_with("unknown "));
+    let mut names: Vec<String> =
+        names.filter_map(|d| d.message.split('\'').nth(1).map(str::to_owned)).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Refuse to start on a repeated step number, with no rules file on a set nothing defines, an unreadable import or registry
 /// layer; with `--check`, on any lint error.
 fn preflight(
     check: bool,
+    no_rules_file: bool,
     workflow: &Workflow,
     ids: &[u32],
     resolved: &ResolvedSets,
@@ -442,6 +458,14 @@ fn preflight(
 ) -> anyhow::Result<()> {
     for message in resolved.import_errors.iter().chain(&loaded.errors) {
         tracing::error!("{message}");
+    }
+    if no_rules_file {
+        let unknown = undefined_sets(workflow, resolved);
+        anyhow::ensure!(
+            unknown.is_empty(),
+            "the prompt names sets that nothing defines, as there is no guard-rules file: {}",
+            unknown.join(", ")
+        );
     }
     if check {
         if !print_lint(&full_lint(workflow, ids, resolved, loaded), false) {
@@ -505,7 +529,9 @@ async fn main() -> anyhow::Result<()> {
         Some(prompt.as_path()),
         Some(&workflow),
     );
-    preflight(cli.check, &workflow, &ids, &resolved, &loaded)?;
+    let no_rules_file =
+        !cli.rules.is_file() && !cli.rules_base.as_ref().is_some_and(|base| base.is_file());
+    preflight(cli.check, no_rules_file, &workflow, &ids, &resolved, &loaded)?;
     let tool_sets = resolved.sets;
 
     let guarded_default_allow = matches!(workflow.network_default, Some(NetworkDefault::Allow));
@@ -622,7 +648,8 @@ mod tests {
             let path = dir.path().join("prompt.md");
             std::fs::write(&path, format!("# Step 1\n[disallowed]: git push\n{rest}")).unwrap();
             let (workflow, ids) = load_workflow(&path).unwrap();
-            preflight(false, &workflow, &ids, &ResolvedSets::default(), &LoadedRegistry::default())
+            let (sets, registry) = (ResolvedSets::default(), LoadedRegistry::default());
+            preflight(false, true, &workflow, &ids, &sets, &registry)
         };
         for rest in ["### Step 1 (continued)\n", "# Step 2\n# Step 1\n"] {
             let error = start(rest).unwrap_err().to_string();
@@ -643,7 +670,7 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             let (workflow, ids) = load_workflow(&path)?;
             let resolved = resolve_sets(None, &dir.path().join("none.md"), &path, &workflow);
-            preflight(false, &workflow, &ids, &resolved, &LoadedRegistry::default())?;
+            preflight(false, true, &workflow, &ids, &resolved, &LoadedRegistry::default())?;
             anyhow::Ok(ids)
         };
         let said = [
@@ -734,14 +761,47 @@ mod tests {
             "# Step 1: One\ntext",
             "## Step 1b\n[docs]: x\n[x] done\n[allow]: y",
             "# Step 1\n[Network](https://h.example)\n[gate][1]\n[docs]: x",
+            "# Step 1\n[guard](/docs/guard.md)\n[Allowed](#rules)\n[network-default](../x)",
+            "{\"steps\": []}",
         ] {
             assert!(!wants("p.md", plain).unwrap(), "{plain}");
         }
+        for wrong in ["[disallowed](git push)", "[allowed][x]: Read", "[gate](make test)"] {
+            let text = format!("# Step 1\n{wrong}\n");
+            assert!(wants("p.md", &text).unwrap(), "{text}");
+            assert!(load_workflow(&dir.path().join("p.md")).is_err(), "{text}");
+        }
+        let sent = r#"{"steps": [{"id": 1, "disallowed": "wildcard", "transition": {}}]}"#;
+        assert!(wants("p.txt", sent).unwrap(), "a workflow.json sent as text");
         assert!(wants("p.json", "{}").unwrap());
         assert!(wants("p.json", r#"{"steps": []}"#).unwrap());
         assert!(load_workflow(&dir.path().join("p.json")).is_err(), "no step, so all open");
         assert!(wants_guard(&dir.path().join("none.md")).is_err());
         assert!(wants_guard(dir.path()).is_err());
+    }
+
+    /// Without a rules file a set name means nothing: the start is refused and names it. One the
+    /// prompt defines itself, a plain word and a command are no such names.
+    #[test]
+    fn a_set_nobody_defines_refuses_the_start_without_a_rules_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.md");
+        let start = |text: &str, no_rules_file: bool| {
+            std::fs::write(&path, text).unwrap();
+            let (workflow, ids) = load_workflow(&path).unwrap();
+            let resolved = resolve_sets(None, &dir.path().join("none.md"), &path, &workflow);
+            preflight(false, no_rules_file, &workflow, &ids, &resolved, &LoadedRegistry::default())
+                .map_err(|error| error.to_string())
+        };
+        let text = "# Step 1\n[allowed]: all-read, Bash\n[network]: net-github, h:443\n\
+                    # Step 2\n[disallowed]: all-read\n";
+        let error = start(text, true).unwrap_err();
+        assert!(error.ends_with(": all-read, net-github"), "{error}");
+        assert!(start(text, false).is_ok(), "with a rules file as before");
+        let own = format!("[all-read]: Read\n[net-github]: github.com:443\n{text}");
+        assert!(start(&own, true).is_ok(), "{own}");
+        let words = "# Step 1\n[allowed]: Read, apt-get install, --force, mcp__a-b__c\n";
+        assert!(start(words, true).is_ok());
     }
 
     #[test]

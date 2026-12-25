@@ -27,7 +27,7 @@ chmod +x "$work/bin/curl"
     echo 'url_hostport() { :; }; gateway_hostports() { :; }; guard_proxy_ready_addr() { :; }'
     echo 'guard_exec_on() { return 1; }; is_root() { return 0; }'
     echo 'CONTEXT_DIR=$WORK/ctx CCTUI_DISPATCH_PROMPT_DIRS=$WORK/ctx/prompts:$WORK/prompts GUARD_STATE=$WORK/s/state POLICY_FILE=$WORK/s/policy GUARD_PORT=1 GUARD_PID= CCTUI_BASE_URL=x GUARD_ON=off RESULT_FILE=$WORK/result.json TERMINATION_LOG=$WORK/termination'
-    for fn in guard_ended fail_dispatch resolve_prompt_path prompt_wants_guard phase_guard; do awk "/^${fn}\\(\\)/,/^}/" "$ENTRY"; done
+    for fn in guard_ended fail_dispatch resolve_prompt_path prompt_wants_guard unguarded phase_guard; do awk "/^${fn}\\(\\)/,/^}/" "$ENTRY"; done
     echo 'phase_guard'
     echo 'echo "agent started, guard $GUARD_ON"'
     echo 'kill "$GUARD_PID" 2>/dev/null || true'
@@ -49,8 +49,10 @@ check "so does the pod's end" 1 "$(grep -c 'defined twice' "$work/termination")"
 start 'exec sleep 30'
 check "a slow guard does not" "0 1" "$code $started"
 check "with the guard on" 1 "$(grep -c 'agent started, guard on' <<<"$out")"
+check "and nothing says that tools are not gated" 0 "$(grep -c 'tools=ALL' <<<"$out")"
 start 'exec sleep 30' 'echo "no steps with rules"; exit 3'
 check "a prompt without rules runs without a guard" "0 1" "$code $(grep -c 'agent started, guard off' <<<"$out")"
+check "and the log says so" 1 "$(grep -c 'tools=ALL' <<<"$out")"
 for answer in 'echo "unrecognized subcommand" >&2; exit 2' 'exit 1' 'exit 101' 'kill -9 $$'; do
     start 'exec sleep 30' "$answer"
     check "no answer, no agent: $answer" "1 0" "$code $started"

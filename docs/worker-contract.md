@@ -147,7 +147,7 @@ case, never a _no-`SESSION_ID`_ case.
 
 | Var                | Meaning                                                                                                                                                                                                                                                                                                                                 |
 | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `TASK_PROMPT_FILE` | Prompt file; resolves under `/opt/context/prompts/` (absolute path honored as-is). Drives guard activation. When a pack is active (`CONTEXT_PACK_URL` set) and this is unset, the entrypoint derives it from `payload.prompt_file` so the guard engages on the pack's prompt; legacy (no-pack) dispatches are left unguarded as before. |
+| `TASK_PROMPT_FILE` | Prompt file; searched under `/opt/context/prompts/`, then `/prompts/` (absolute path honored as-is). Drives guard activation. When unset, the entrypoint derives it from `payload.prompt_file`, with or without a pack, so the guard engages on every prompt with rules. |
 | `TASK_IDENTITY`    | Selects the credential env set (`GITHUB_TOKEN_<ID>`, …). Absent ⇒ image default.                                                                                                                                                                                                                                                        |
 | `REPLY_URL`        | Result-callback target (a bearer capability — never logged). Set ⇒ exit trap installed. Its host is always-allowed.                                                                                                                                                                                                                     |
 | `RESULT_FILE`      | Where the session writes its verdict. Default `/tmp/cctui-result.json`.                                                                                                                                                                                                                                                                 |
@@ -1818,7 +1818,8 @@ start):
    `[guard]` or `[network-default]` header or `guard` block (`cctui-guard wants`
    decides); always-allow the structural hosts. The dispatch fails with the
    reason where a rule would not hold: no answer from the guard, rules without a
-   `# Step N` heading outside code blocks, a named prompt file that is not
+   `# Step N` heading outside code blocks, set names that nothing defines when
+   there is no `guard-rules.md`, a named prompt file that is not
    found, or rules in a prompt sent as text (`prompt`), which the guard doesn't
    read. From then on a step without `[network]` reaches only the structural
    hosts, not the repo's git host, its package registries or the pack's host.
