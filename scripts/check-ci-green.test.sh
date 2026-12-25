@@ -27,7 +27,9 @@ case "$url" in
 esac
 cat "$GH_STUB/$key" 2>/dev/null || true
 STUB
-chmod +x "$tmp/bin/gh"
+# The scripts count the seconds they asked for, not the clock.
+printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/sleep"
+chmod +x "$tmp/bin/gh" "$tmp/bin/sleep"
 
 reset() { rm -f "$tmp/stub"/*; echo 0 > "$tmp/stub/runs.n"; : > "$tmp/stub/runs"; }
 runs() { printf '%s\n' "$@" > "$tmp/stub/runs"; }
