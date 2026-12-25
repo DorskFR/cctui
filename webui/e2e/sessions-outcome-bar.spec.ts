@@ -1,12 +1,14 @@
 import { expect, test } from '@playwright/test';
 import { OUTCOME, bar, conversation, openOutcome, panel } from './outcome-bar.fixture';
+import { resize } from './tiles.fixture';
 
 const activity = (page: import('@playwright/test').Page) => page.locator('[data-journey="activity"]');
 
-for (const viewport of [
+const VIEWPORTS = [
 	{ width: 390, height: 844 },
 	{ width: 1280, height: 900 }
-]) {
+];
+for (const viewport of VIEWPORTS) {
 	test.describe(`${viewport.width}px`, () => {
 		test.use({ viewport, ...(viewport.width < 600 ? { isMobile: true, hasTouch: true } : {}) });
 
@@ -16,6 +18,7 @@ for (const viewport of [
 			await expect(activity(page)).not.toContainText('Idle');
 			await expect(page.getByTestId('outcome-strip')).toHaveCount(0);
 			await expect(page.getByTestId('outcome-inline')).toHaveCount(0);
+			await page.screenshot({ path: test.info().outputPath(`bar-${viewport.width}-collapsed.png`) });
 			const withOutcome = (await activity(page).boundingBox())?.height ?? 0;
 
 			await test.step('Details opens the full outcome above the bar without horizontal overflow', async () => {
@@ -38,6 +41,7 @@ for (const viewport of [
 				const pageOverflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
 				expect(pageOverflow).toBeLessThanOrEqual(0);
 
+				await page.screenshot({ path: test.info().outputPath(`bar-${viewport.width}-details.png`) });
 				await bar(page).getByRole('button', { name: 'Hide' }).click();
 				await expect(panel(page)).toHaveCount(0);
 			});
@@ -48,14 +52,20 @@ for (const viewport of [
 			const idle = (await activity(page).boundingBox())?.height ?? 0;
 			expect(Math.abs(withOutcome - idle)).toBeLessThanOrEqual(1);
 		});
-
-		test('needs input and failed take their own label', async ({ page }) => {
-			await openOutcome(page, { outcome: { status: 'needs_input', headline: 'Which of the two migration plans should I apply on production?' } });
-			await expect(bar(page)).toContainText('Needs you');
-			await expect(bar(page)).toHaveAttribute('data-tone', 'warn');
-			await openOutcome(page, { outcome: { status: 'failed', headline: 'The release build failed: the signing key is not available on this machine.' } });
-			await expect(bar(page)).toContainText('Failed');
-			await expect(bar(page)).toHaveAttribute('data-tone', 'danger');
-		});
 	});
 }
+
+test('needs input and failed take their own label', async ({ page }) => {
+	await openOutcome(page, { outcome: { status: 'needs_input', headline: 'Which of the two migration plans should I apply on production?' } });
+	for (const viewport of VIEWPORTS) {
+		await resize(page, viewport);
+		await expect(bar(page)).toContainText('Needs you');
+		await expect(bar(page)).toHaveAttribute('data-tone', 'warn');
+	}
+	await openOutcome(page, { outcome: { status: 'failed', headline: 'The release build failed: the signing key is not available on this machine.' } });
+	for (const viewport of VIEWPORTS) {
+		await resize(page, viewport);
+		await expect(bar(page)).toContainText('Failed');
+		await expect(bar(page)).toHaveAttribute('data-tone', 'danger');
+	}
+});

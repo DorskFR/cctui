@@ -75,7 +75,7 @@ async function wholeVersionOnDevice(page: Page) {
 	await expect.poll(whole, { timeout: 30_000 }).toBe(true);
 }
 
-test('on a network that hangs, every main tab opens from the device and half-written text stays', async ({ page, baseURL }) => {
+test('on a network that hangs, every main tab opens from the device and half-written text stays; a page load starts from the kept copy, says so, and goes on by itself', async ({ page, baseURL }) => {
 	test.setTimeout(90_000);
 	const net = await network(baseURL!, [session(0)]);
 	await page.goto(`${net.site}/sessions`);
@@ -112,20 +112,15 @@ test('on a network that hangs, every main tab opens from the device and half-wri
 
 	await page.locator('[data-journey="session"] [data-journey="title"]').first().click();
 	await expect(composer).toHaveValue('half a sentence');
-	net.close();
-});
-
-test('a page load on a network that hangs starts from the kept copy, says so, and goes on by itself', async ({ page, baseURL }) => {
-	test.setTimeout(60_000);
-	const net = await network(baseURL!, [session(0)]);
-	await page.goto(`${net.site}/sessions`);
-	await wholeVersionOnDevice(page);
-	net.stall();
-	await page.reload({ waitUntil: 'domcontentloaded', timeout: 20_000 });
-	await expect(page.getByTestId('maintenance-screen')).toBeVisible({ timeout: 6000 });
-	if (SHOTS) await page.screenshot({ path: `${SHOTS}/slow-start.png` });
-	net.resume();
-	await expect(page.locator('[data-journey="session"]').first()).toBeVisible({ timeout: 20_000 });
+	await test.step('a page load while it hangs', async () => {
+		await page.goBack();
+		await expect(composer).toHaveCount(0);
+		await page.reload({ waitUntil: 'domcontentloaded', timeout: 20_000 });
+		await expect(page.getByTestId('maintenance-screen')).toBeVisible({ timeout: 6000 });
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/slow-start.png` });
+		net.resume();
+		await expect(page.locator('[data-journey="session"]').first()).toBeVisible({ timeout: 20_000 });
+	});
 	net.close();
 });
 

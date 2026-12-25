@@ -54,6 +54,12 @@ test.describe('phone: every settings page fits in three screens', () => {
 				await visit(page, slug);
 				await measure(page, slug);
 			});
+		await test.step('the guides open from Help, not from Settings', async () => {
+			await page.locator('[data-journey="open-help"]').click();
+			await expect(page).toHaveURL(/\/help$/);
+			await expect(page.locator('[data-help-guides]')).toBeVisible();
+			if (SHOTS) await page.screenshot({ path: join(SHOTS, 'help-390.png'), fullPage: true });
+		});
 	});
 
 	test('every page only an admin has', async ({ page }) => {
@@ -70,14 +76,4 @@ test.describe('phone: every settings page fits in three screens', () => {
 		await expect(page.getByText('No storage figures from the server yet.', { exact: true })).toHaveCount(1);
 		await expect(page.getByText('The server sent nothing to show here.', { exact: true })).toHaveCount(4);
 	});
-});
-
-test('phone: the guides open from Help, not from Settings', async ({ page }) => {
-	await stubDrawer(page);
-	await page.setViewportSize(PHONE);
-	await page.goto('/settings/about');
-	await page.locator('[data-journey="open-help"]').click();
-	await expect(page).toHaveURL(/\/help$/);
-	await expect(page.locator('[data-help-guides]')).toBeVisible();
-	if (SHOTS) await page.screenshot({ path: join(SHOTS, 'help-390.png'), fullPage: true });
 });

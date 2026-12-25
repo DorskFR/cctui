@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { ALL_FEATURES } from '../src/lib/features.fixture';
+import { visit } from './drawer.fixture';
 import { stubApi, watch } from './tiles.fixture';
 
 const PRESET = '0b5e6c1a-2f7d-4c1e-9d3a-6f2b8e4a1c90';
@@ -153,7 +154,7 @@ const row = (page: Page, key: string) => page.locator(`[data-journey="activity-r
 test.describe('activity log', () => {
 	test.use({ viewport: { width: 1280, height: 900 } });
 
-	test('lists the server-merged log, failures first, by human name, and pages older entries', async ({ page }) => {
+	test('lists the server-merged log, failures first, by human name, pages older entries, and acts on failed rows only', async ({ page }) => {
 		const errors = watch(page);
 		const calls = await stub(page);
 		await page.goto('/activity');
@@ -183,25 +184,22 @@ test.describe('activity log', () => {
 		await expect(row(page, 'event:1')).toBeVisible();
 		expect(calls.activity.map((q) => q.get('cursor')).filter(Boolean)).toEqual(['older']);
 		expect(errors).toEqual([]);
-	});
 
-	test('acts only on failed rows: Retry, Details and Dismiss, with the dispatch card as details', async ({ page }) => {
-		const calls = await stub(page);
-		await page.goto('/activity');
+		await test.step('Retry, Details and Dismiss, with the dispatch card as details', async () => {
+			const dead = row(page, 'inbox:i-dead');
+			await dead.getByRole('button', { name: 'Details' }).click();
+			await expect(dead.locator('[data-journey="activity-detail"]')).toHaveText('the lane has no live session');
+			await dead.getByRole('button', { name: 'Retry' }).click();
+			await expect.poll(() => calls.retried).toEqual(['i-dead']);
+			await dead.getByRole('button', { name: 'Dismiss' }).click();
+			await expect.poll(() => calls.cancelled).toEqual(['i-dead']);
 
-		const dead = row(page, 'inbox:i-dead');
-		await dead.getByRole('button', { name: 'Details' }).click();
-		await expect(dead.locator('[data-journey="activity-detail"]')).toHaveText('the lane has no live session');
-		await dead.getByRole('button', { name: 'Retry' }).click();
-		await expect.poll(() => calls.retried).toEqual(['i-dead']);
-		await dead.getByRole('button', { name: 'Dismiss' }).click();
-		await expect.poll(() => calls.cancelled).toEqual(['i-dead']);
-
-		const failure = row(page, 'dispatch:d-1');
-		await failure.getByRole('button', { name: 'Details' }).click();
-		await expect(failure.locator('[data-journey="activity-detail"]')).toContainText('Deploy preview');
-		await failure.getByRole('button', { name: 'Dismiss' }).first().click();
-		await expect.poll(() => calls.dismissed).toEqual(['d-1']);
+			const failure = row(page, 'dispatch:d-1');
+			await failure.getByRole('button', { name: 'Details' }).click();
+			await expect(failure.locator('[data-journey="activity-detail"]')).toContainText('Deploy preview');
+			await failure.getByRole('button', { name: 'Dismiss' }).first().click();
+			await expect.poll(() => calls.dismissed).toEqual(['d-1']);
+		});
 	});
 
 	test('filters by kind and state through the URL and on the server', async ({ page }) => {
@@ -222,22 +220,25 @@ test.describe('activity log', () => {
 		await expect(page).toHaveURL(/\/activity$/);
 	});
 
-	for (const [from, kind] of [
-		['/inbox', 'inbox'],
-		['/events', 'event'],
-		['/dispatch-failures?record=d-1', 'dispatch']
-	] as const) {
-		test(`${from} opens the Activity page filtered on ${kind}`, async ({ page }) => {
-			await stub(page);
-			await page.goto(from);
-			await expect(page).toHaveURL(new RegExp(`/activity\\?.*kind=${kind}`));
-			await expect(rows(page).first()).toHaveAttribute('data-kind', kind);
-			if (kind === 'dispatch') {
-				await expect(row(page, 'dispatch:d-1')).toHaveClass(/focused/);
-				await expect(row(page, 'dispatch:d-1').locator('[data-journey="activity-detail"]')).toBeVisible();
-			}
-		});
-	}
+	test('the old addresses open the Activity page filtered on their kind', async ({ page }) => {
+		await stub(page);
+		for (const [from, kind] of [
+			['/inbox', 'inbox'],
+			['/events', 'event'],
+			['/dispatch-failures?record=d-1', 'dispatch']
+		] as const)
+			await test.step(from, async () => {
+				// One is opened inside the app; the link to a record comes from outside.
+				if (kind === 'event') await visit(page, from);
+				else await page.goto(from);
+				await expect(page).toHaveURL(new RegExp(`/activity\\?.*kind=${kind}`));
+				await expect(rows(page).first()).toHaveAttribute('data-kind', kind);
+				if (kind === 'dispatch') {
+					await expect(row(page, 'dispatch:d-1')).toHaveClass(/focused/);
+					await expect(row(page, 'dispatch:d-1').locator('[data-journey="activity-detail"]')).toBeVisible();
+				}
+			});
+	});
 
 	test('keeps its header and reports the failure when the log request fails', async ({ page }) => {
 		await stub(page);

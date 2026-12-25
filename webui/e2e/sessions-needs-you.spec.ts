@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { SESSIONS, stubDrawer, waitForDrawerOpen } from './drawer.fixture';
+import { resize } from './tiles.fixture';
 
 const SHOTS = process.env.NEEDS_YOU_SHOTS_DIR;
 const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
@@ -41,10 +42,12 @@ const shot = async (page: Page, name: string) => {
 	if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}.png`, animations: 'disabled' });
 };
 
-for (const [name, size] of [
+const SIZES = [
 	['phone', { width: 390, height: 844 }],
 	['desktop', { width: 1440, height: 900 }]
-] as const) {
+] as const;
+
+for (const [name, size] of SIZES) {
 	test.describe(`what waits for the user, on ${name}`, () => {
 		test.use({ viewport: size });
 
@@ -72,19 +75,6 @@ for (const [name, size] of [
 			await expect(toggle).toHaveAttribute('aria-expanded', 'true');
 			await toggle.click();
 			await expect(page.getByTestId('needs-you-dock')).toBeHidden();
-		});
-
-		test('says what a session without a listed item asked for', async ({ page }) => {
-			const outcome = {
-				id: 'o1', session_id: sid, dispatch_id: null, turn_seq: null, status: 'needs_input', headline: 'Which colour should the button have?',
-				body: 'Blue or green.', evidence: [], source: 'tool', created_at: ago(2)
-			};
-			await open(page, [], { latest_outcome: outcome });
-			await scrollUp(page);
-			await page.getByTestId('needs-you-toggle').click();
-			await expect(page.getByTestId('outcome-details')).toContainText('Which colour should the button have?');
-			await expect(page.getByTestId('outcome-details')).toBeInViewport();
-			await shot(page, `${name}-outcome`);
 		});
 
 		test('a half-filled answer survives opening and closing', async ({ page }) => {
@@ -118,11 +108,34 @@ for (const [name, size] of [
 			await toggle.click();
 			await expect.poll(picked, { message: 'closed and opened again' }).toBe('true');
 		});
+	});
+}
 
-		test('nothing open, nothing to press', async ({ page }) => {
-			await open(page, [], { attention: null });
+test('says what a session without a listed item asked for', async ({ page }) => {
+	const outcome = {
+		id: 'o1', session_id: sid, dispatch_id: null, turn_seq: null, status: 'needs_input', headline: 'Which colour should the button have?',
+		body: 'Blue or green.', evidence: [], source: 'tool', created_at: ago(2)
+	};
+	await open(page, [], { latest_outcome: outcome });
+	for (const [name, size] of SIZES)
+		await test.step(name, async () => {
+			await resize(page, size);
+			await scrollUp(page);
+			await page.getByTestId('needs-you-toggle').click();
+			await expect(page.getByTestId('outcome-details')).toContainText('Which colour should the button have?');
+			await expect(page.getByTestId('outcome-details')).toBeInViewport();
+			await shot(page, `${name}-outcome`);
+			await page.getByTestId('needs-you-toggle').click();
+			await expect(page.getByTestId('needs-you-dock')).toBeHidden();
+		});
+});
+
+test('nothing open, nothing to press', async ({ page }) => {
+	await open(page, [], { attention: null });
+	for (const [name, size] of SIZES)
+		await test.step(name, async () => {
+			await resize(page, size);
 			await expect(page.locator('[data-journey="activity"]')).toBeVisible();
 			await expect(page.getByTestId('needs-you-toggle')).toHaveCount(0);
 		});
-	});
-}
+});

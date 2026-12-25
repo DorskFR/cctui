@@ -10,7 +10,7 @@ test.beforeEach(async ({ page }) => {
 	await waitForDrawerOpen(page);
 });
 
-test('toolbar icons stay centred when their labels are hidden', async ({ page }) => {
+test('toolbar icons stay centred when their labels are hidden, and each quick filter shows its own role colour', async ({ page }) => {
 	for (const name of ['Assistant', 'User', 'Tools', 'Message categories', 'Session context', 'Pinned messages']) {
 		const offset = await page
 			.locator('.toolbar')
@@ -24,9 +24,7 @@ test('toolbar icons stay centred when their labels are hidden', async ({ page })
 			});
 		expect(offset, name).toBeLessThanOrEqual(1);
 	}
-});
 
-test('each quick filter shows its own role colour', async ({ page }) => {
 	const colours = await page
 		.locator('[data-journey="quick"][aria-pressed="true"]')
 		.evaluateAll((all) => all.map((el) => getComputedStyle(el).color));

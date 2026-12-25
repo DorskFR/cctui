@@ -30,50 +30,58 @@ const chips = (page: Page) => page.locator('[data-journey="composer"] [data-test
 test.describe('redacted tags', () => {
 	test.use({ viewport: { width: 1536, height: 900 } });
 
-	test('a closed span gets a chip that reveals it in the field on click', async ({ page }) => {
+	test('a closed span gets a chip that reveals it, Ctrl+Shift+R makes one, an unclosed tag warns', async ({ page }) => {
 		await open(page);
-		await message(page).fill(`login with <redacted>${SECRET}</redacted> please`);
-		const masked = page.locator('[data-journey="composer"] [data-tsu="TextareaMirror"] .masked');
+		await test.step('the chip', async () => {
+			await message(page).fill(`login with <redacted>${SECRET}</redacted> please`);
+			const masked = page.locator('[data-journey="composer"] [data-tsu="TextareaMirror"] .masked');
 
-		await expect(chips(page)).toHaveCount(1);
-		await expect(chips(page)).not.toContainText(SECRET);
-		await expect(masked).toHaveCount(1);
+			await expect(chips(page)).toHaveCount(1);
+			await expect(chips(page)).not.toContainText(SECRET);
+			await expect(masked).toHaveCount(1);
 
-		await chips(page).click();
-		await expect(chips(page)).toHaveAttribute('aria-pressed', 'true');
-		await expect(masked).toHaveCount(0);
-		await chips(page).click();
-		await expect(masked).toHaveCount(1);
+			await chips(page).click();
+			await expect(chips(page)).toHaveAttribute('aria-pressed', 'true');
+			await expect(masked).toHaveCount(0);
+			await chips(page).click();
+			await expect(masked).toHaveCount(1);
+		});
+		await test.step('Ctrl+Shift+R wraps the selection in tags', async () => {
+			const box = message(page);
+			await box.fill(`token ${SECRET} ok`);
+			await box.evaluate((el: HTMLTextAreaElement, s) => {
+				const at = el.value.indexOf(s);
+				el.focus();
+				el.setSelectionRange(at, at + s.length);
+			}, SECRET);
+
+			await page.keyboard.press('Control+Shift+R');
+
+			await expect(box).toHaveValue(`token <redacted>${SECRET}</redacted> ok`);
+			await expect(chips(page)).toHaveCount(1);
+		});
+		await test.step('an unclosed tag warns inline until it is closed', async () => {
+			const warning = page.locator('[data-journey="composer"] [data-testid="redacted-unclosed"]');
+			await message(page).fill(`x <redacted>${SECRET}`);
+			await expect(warning).toBeVisible();
+
+			await message(page).fill(`x <redacted>${SECRET}</redacted>`);
+			await expect(warning).toHaveCount(0);
+		});
 	});
 
-	test('Ctrl+Shift+R wraps the selection in tags', async ({ page }) => {
-		await open(page);
-		const box = message(page);
-		await box.fill(`token ${SECRET} ok`);
-		await box.evaluate((el: HTMLTextAreaElement, s) => {
-			const at = el.value.indexOf(s);
-			el.focus();
-			el.setSelectionRange(at, at + s.length);
-		}, SECRET);
+	test('the transcript renders [REDACTED:user] as a pill hidden by you; bubble, draft and history of a new message carry only that', async ({ page }) => {
+		const now = Date.now();
+		const puts = await open(page, [
+			{ type: 'text', content: '▷ User: my key is [REDACTED:user] thanks', meta: false, ts: now - 2000, seq: 1 },
+			{ type: 'text', content: 'Got it, using [REDACTED:user].', meta: false, ts: now - 1000, seq: 2 }
+		]);
 
-		await page.keyboard.press('Control+Shift+R');
+		const pills = page.locator('.bubble [data-redacted="user"]');
+		await expect(pills).toHaveCount(2);
+		await expect(pills.first()).toHaveAttribute('title', 'hidden by you');
+		await expect(page.locator('.bubble', { hasText: '[REDACTED:user]' })).toHaveCount(0);
 
-		await expect(box).toHaveValue(`token <redacted>${SECRET}</redacted> ok`);
-		await expect(chips(page)).toHaveCount(1);
-	});
-
-	test('an unclosed tag warns inline until it is closed', async ({ page }) => {
-		await open(page);
-		const warning = page.locator('[data-journey="composer"] [data-testid="redacted-unclosed"]');
-		await message(page).fill(`x <redacted>${SECRET}`);
-		await expect(warning).toBeVisible();
-
-		await message(page).fill(`x <redacted>${SECRET}</redacted>`);
-		await expect(warning).toHaveCount(0);
-	});
-
-	test('the optimistic bubble, synced draft and history carry only the masked form', async ({ page }) => {
-		const puts = await open(page);
 		await message(page).fill(`deploy now <redacted>${SECRET}</redacted>`);
 		await expect
 			.poll(() => puts.some((p) => p.key.startsWith('cctui_draft_')), { timeout: 5_000 })
@@ -92,18 +100,5 @@ test.describe('redacted tags', () => {
 			expect(p.body).not.toContain(SECRET);
 			if (/^cctui_(draft|history)_/.test(p.key)) expect(p.body).toContain('[REDACTED:user]');
 		}
-	});
-
-	test('the transcript renders [REDACTED:user] as a pill hidden by you', async ({ page }) => {
-		const now = Date.now();
-		await open(page, [
-			{ type: 'text', content: '▷ User: my key is [REDACTED:user] thanks', meta: false, ts: now - 2000, seq: 1 },
-			{ type: 'text', content: 'Got it, using [REDACTED:user].', meta: false, ts: now - 1000, seq: 2 }
-		]);
-
-		const pills = page.locator('.bubble [data-redacted="user"]');
-		await expect(pills).toHaveCount(2);
-		await expect(pills.first()).toHaveAttribute('title', 'hidden by you');
-		await expect(page.locator('.bubble', { hasText: '[REDACTED:user]' })).toHaveCount(0);
 	});
 });

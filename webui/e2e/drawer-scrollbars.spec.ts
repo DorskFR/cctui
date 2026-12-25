@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { stubDrawer, verticalOverflow, waitForDrawerOpen } from './drawer.fixture';
+import { resize } from './tiles.fixture';
 
 const DESKTOP = { width: 1536, height: 900 };
 const NARROW = { width: 800, height: 780 };
@@ -77,17 +78,14 @@ test('desktop: only the transcript scrolls, and closing the drawer restores the 
 	expect(await htmlOverflowY(page)).not.toBe('hidden');
 });
 
-test('800px: only the transcript scrolls, the full-bleed drawer fits the viewport', async ({ page }) => {
+test('800px and 390px: only the transcript scrolls, the full-bleed drawer fits the viewport', async ({ page }) => {
 	await openDrawer(page, NARROW);
 	const panel = await page.locator('.panel:visible').first().boundingBox();
 	const inner = await page.evaluate(() => window.innerWidth);
 	expect(panel!.x).toBeGreaterThanOrEqual(0);
 	expect(panel!.x + panel!.width).toBeLessThanOrEqual(inner);
 	await expectOnlyTranscriptScrolls(page, NARROW);
-});
-
-test('390px: only the transcript scrolls, the panel is exactly the viewport', async ({ page }) => {
-	await openDrawer(page, MOBILE);
+	await resize(page, MOBILE);
 	await expectOnlyTranscriptScrolls(page, MOBILE);
 });
 
