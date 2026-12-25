@@ -199,8 +199,10 @@ async fn handle_message<S: SessionsContext>(
     // if the dispatch succeeded and released if it did not, because a message
     // the daemon refused has to be dispatchable by the retry.
     let mut claimed = None;
+    let command_id = uuid::Uuid::new_v4();
     if let Some(turn_id) = turn_id {
-        match crate::turn_dedupe::claim(state.pool(), &session_id, turn_id).await {
+        let pool = state.pool();
+        match crate::turn_dedupe::claim_for(pool, &session_id, turn_id, command_id).await {
             Ok(crate::turn_dedupe::Claim::Granted { token }) => claimed = Some((turn_id, token)),
             Ok(crate::turn_dedupe::Claim::AlreadyDispatched { command_id }) => {
                 tracing::debug!(%session_id, %turn_id, "resend of an already dispatched turn");
@@ -223,8 +225,8 @@ async fn handle_message<S: SessionsContext>(
     } else {
         (content, crate::cold_hold::Taken::default())
     };
-    let (command_id, dispatch) =
-        dispatch_reply(state, &session_id, content, ask_picks, turn_id).await;
+    let dispatch =
+        dispatch_reply_as(state, &session_id, content, ask_picks, turn_id, command_id).await;
     crate::cold_hold::folded(state, taken, dispatch.is_ok()).await;
     let err_reason = dispatch.as_ref().err().map(|err| {
         use crate::bus::BusError;
@@ -304,19 +306,8 @@ pub fn dispatched(command_id: uuid::Uuid) -> (StatusCode, Json<cctui_proto::api:
 }
 
 /// Queue `content` toward the session's daemon as a typed reply.
-pub async fn dispatch_reply<S: SessionsContext>(
-    state: &S,
-    session_id: &str,
-    content: String,
-    ask_picks: Option<Vec<Vec<usize>>>,
-    turn_id: Option<uuid::Uuid>,
-) -> (uuid::Uuid, Result<(), crate::bus::BusError>) {
-    let command_id = uuid::Uuid::new_v4();
-    let sent = dispatch_reply_as(state, session_id, content, ask_picks, turn_id, command_id).await;
-    (command_id, sent)
-}
-
-/// [`dispatch_reply`] under a given id: the daemon gives a reply it has had
+///
+/// `command_id` is given: the daemon gives a reply it has had
 /// under that id to the agent only once.
 pub async fn dispatch_reply_as<S: SessionsContext>(
     state: &S,

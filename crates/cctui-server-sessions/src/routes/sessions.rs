@@ -3862,10 +3862,14 @@ pub async fn send_message<S: SessionsContext>(
     }
     crate::followup_op::refuse_while_pending(state.pool(), &session_id).await?;
     authorize_reply(&state, &ctx, &session_id).await?;
+    let command_id = req.turn_id.map_or_else(uuid::Uuid::new_v4, |turn_id| {
+        crate::turn_dedupe::repeatable_id(&session_id, &turn_id.to_string())
+    });
     let mut reserved = None;
     if let Some(turn_id) = req.turn_id {
         use crate::turn_dedupe::Claim;
-        match crate::turn_dedupe::claim(state.pool(), &session_id, turn_id).await {
+        let pool = state.pool();
+        match crate::turn_dedupe::claim_for(pool, &session_id, turn_id, command_id).await {
             Ok(Claim::Granted { token }) => reserved = Some((turn_id, token)),
             Ok(Claim::AlreadyDispatched { command_id }) => {
                 return Ok(crate::ws::dispatched(command_id));
@@ -3877,9 +3881,6 @@ pub async fn send_message<S: SessionsContext>(
             Err(e) => tracing::warn!(%e, %session_id, "claiming the turn failed"),
         }
     }
-    let command_id = req.turn_id.map_or_else(uuid::Uuid::new_v4, |turn_id| {
-        crate::turn_dedupe::repeatable_id(&session_id, &turn_id.to_string())
-    });
     let person = kind.is_none_or(|Extension(kind)| kind.is_human());
     let sent = send_reply(&state, &ctx, &session_id, req, person, command_id).await;
     if let Some((turn_id, token)) = reserved {

@@ -155,6 +155,34 @@ async fn a_message_sent_again_under_its_turn_reaches_the_agent_once() {
     assert!(replied(&mut rx), "the daemon refused it, so it may be sent again");
 }
 
+/// The daemon's refusal can be back before the server has noted the message as
+/// sent.
+#[tokio::test]
+async fn a_message_refused_at_once_is_not_noted_as_delivered() {
+    use cctui_server_sessions::turn_dedupe::{Claim, claim_for, confirm, release_command};
+    let name = "a_message_refused_at_once_is_not_noted_as_delivered";
+    let Some(state) = state(name).await else { return };
+    let pool = state.pool.clone();
+    let (owner, machine) = seed_owner(&pool, SPAWN).await;
+    let live = seed_session(&pool, owner, machine, "idle").await;
+    let (turn, command) = (Uuid::new_v4(), Uuid::new_v4());
+    let claimed = claim_for(&pool, &live, turn, command).await.unwrap();
+    assert!(matches!(claimed, Claim::Granted { token } if token == command));
+
+    release_command(&pool, Uuid::new_v4(), command).await.unwrap();
+    let held = claim_for(&pool, &live, turn, Uuid::new_v4()).await.unwrap();
+    assert!(matches!(held, Claim::InFlight), "another machine has no say in it");
+    release_command(&pool, machine, command).await.unwrap();
+    assert_eq!(confirm(&pool, &live, turn, command, command).await.unwrap(), 0);
+
+    let mut rx = daemon(&state, machine);
+    let sent = say(&state, owner, &live, turn).await.unwrap();
+    assert!(replied(&mut rx), "sent again, it reaches the daemon");
+    let in_time = say(&state, owner, &live, turn).await.unwrap();
+    assert_eq!(in_time.command_id, sent.command_id);
+    assert!(rx.try_recv().is_err());
+}
+
 async fn queue(state: &AppState, sid: &str, user: Uuid) -> Uuid {
     let at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
     let (_, Json(resp)) = cctui_server_sessions::routes::scheduled_messages::schedule(
