@@ -1104,4 +1104,121 @@ mod tests {
         let (_, cooling) = bound_token(&replica_b, &hash).await.expect("bound token");
         assert!(!cooling, "the cooldown expires after a minute");
     }
+
+    fn metered(message_id: &str) -> cctui_server_kernel::cost::CapturedUsage {
+        cctui_server_kernel::cost::CapturedUsage {
+            message_id: Some(message_id.to_owned()),
+            usage: cctui_server_kernel::cost::TokenUsage {
+                input: 1_000_000,
+                cached_input: 0,
+                output: 0,
+            },
+        }
+    }
+
+    async fn week_input(pool: &sqlx::PgPool, provider: Uuid) -> i64 {
+        crate::gateway::usage::window_tallies(pool, provider, "7 days")
+            .await
+            .iter()
+            .map(|(_, usage, _)| usage.input)
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn spend_stays_with_the_account_that_served_it_after_a_move() {
+        let Some(url) = cctui_server_kernel::test_support::db_url(
+            "spend_stays_with_the_account_that_served_it_after_a_move",
+        ) else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let (session_id, from, to) = seed_bound_session(&pool).await;
+        let family = crate::gateway::Family::Fireworks;
+        let record = |provider: Uuid, id: &str| {
+            crate::gateway::usage::record_metered_usage(
+                pool.clone(),
+                provider,
+                family,
+                session_id.clone(),
+                None,
+                metered(id),
+            )
+        };
+        record(from, "before").await;
+        crate::daemon_usage::insert_token_usage(&pool, &session_id, "daemon", 5, 0, 0, 0)
+            .await
+            .expect("daemon usage");
+        assert_eq!(week_input(&pool, from).await, 1_000_005);
+
+        let target = FailoverTarget {
+            session_id: session_id.clone(),
+            provider_id: to,
+            account_name: "to".to_owned(),
+            from_account_name: "from".to_owned(),
+            pool_id: None,
+            reason: REASON_POOL.to_owned(),
+        };
+        assert!(commit_rebind(&pool, &target, from).await.unwrap());
+        assert_eq!(week_input(&pool, from).await, 1_000_005, "the old account keeps its spend");
+        assert_eq!(week_input(&pool, to).await, 0, "the new one starts without it");
+
+        record(to, "after").await;
+        assert_eq!(week_input(&pool, from).await, 1_000_005);
+        assert_eq!(week_input(&pool, to).await, 1_000_000);
+
+        let whole: i64 =
+            crate::gateway::usage::model_tallies(&pool, to, "stu.session_id = $2", &session_id)
+                .await
+                .iter()
+                .map(|(_, usage, _)| usage.input)
+                .sum();
+        assert_eq!(whole, 2_000_005, "a session's own cap follows it across accounts");
+    }
+
+    #[tokio::test]
+    async fn a_service_tokens_calls_count_on_its_account() {
+        let Some(url) = cctui_server_kernel::test_support::db_url(
+            "a_service_tokens_calls_count_on_its_account",
+        ) else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let (_, provider, other) = seed_bound_session(&pool).await;
+        let user: Uuid = sqlx::query_scalar("SELECT user_id FROM account_providers WHERE id = $1")
+            .bind(provider)
+            .fetch_one(&pool)
+            .await
+            .expect("provider owner");
+        let (token, _) =
+            cctui_server_kernel::store::tokens::mint_service(&pool, user, provider, "svc")
+                .await
+                .expect("mint");
+        let session_id: String =
+            sqlx::query_scalar("SELECT session_id FROM session_tokens WHERE token_hash = $1")
+                .bind(cctui_server_kernel::auth::sha256_hex(&token))
+                .fetch_one(&pool)
+                .await
+                .expect("service token row");
+        for _ in 0..2 {
+            crate::gateway::usage::record_metered_usage(
+                pool.clone(),
+                provider,
+                crate::gateway::Family::Fireworks,
+                session_id.clone(),
+                None,
+                metered("call"),
+            )
+            .await;
+        }
+        assert_eq!(week_input(&pool, provider).await, 1_000_000, "one answered call, once");
+        assert_eq!(week_input(&pool, other).await, 0);
+    }
 }

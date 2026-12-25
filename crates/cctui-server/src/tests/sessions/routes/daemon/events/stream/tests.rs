@@ -31,9 +31,16 @@ async fn opencode_daemon_usage_is_suppressed_gateway_is_single_source() {
         .await
         .expect("connect test db");
     let (uid, session_id) = seed_session(&pool, "opencode", "fireworks").await;
+    let provider: uuid::Uuid =
+        sqlx::query_scalar("SELECT id FROM account_providers WHERE user_id = $1")
+            .bind(uid)
+            .fetch_one(&pool)
+            .await
+            .expect("seeded provider");
 
     cctui_server_accounts::routes::gateway::record_metered_usage(
         pool.clone(),
+        provider,
         cctui_server_kernel::accounts_types::Family::Fireworks,
         session_id.clone(),
         Some("accounts/fireworks/models/kimi-k3".to_owned()),

@@ -822,7 +822,27 @@ pub fn window_utilization(tokens: i64, budget: i64) -> f64 {
     (tokens as f64 / budget as f64) * 100.0
 }
 
-/// One rolling window's `{utilization, resets_at}` from `session_token_usage`.
+/// An account's usage rows of the last `$2`: what it served itself, a
+/// session's later move to another account notwithstanding, rows without a
+/// recorded provider of the sessions bound to it, and its service tokens' calls.
+const ACCOUNT_USAGE: &str = "\
+    SELECT model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, \
+           created_at \
+      FROM session_token_usage \
+     WHERE provider_id = $1 AND created_at >= now() - $2::interval \
+    UNION ALL \
+    SELECT stu.model, stu.input_tokens, stu.output_tokens, stu.cache_read_tokens, \
+           stu.cache_creation_tokens, stu.created_at \
+      FROM (SELECT DISTINCT session_id FROM session_tokens WHERE account_id = $1) st \
+      JOIN session_token_usage stu ON stu.session_id = st.session_id \
+     WHERE stu.provider_id IS NULL AND stu.created_at >= now() - $2::interval \
+    UNION ALL \
+    SELECT model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, \
+           created_at \
+      FROM service_token_usage \
+     WHERE provider_id = $1 AND created_at >= now() - $2::interval";
+
+/// One rolling window's `{utilization, resets_at}` from `ACCOUNT_USAGE`.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -836,22 +856,22 @@ pub async fn local_window(
 ) -> Result<serde_json::Value, StatusCode> {
     // SUM() over bigint returns NUMERIC; cast back to bigint or sqlx fails to
     // decode into i64. `oldest` is the earliest in-window usage row.
-    let row: (i64, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+    let sql = format!(
         "SELECT COALESCE(SUM(stu.input_tokens + stu.output_tokens \
                 + stu.cache_read_tokens + stu.cache_creation_tokens), 0)::bigint AS tokens, \
                 MIN(stu.created_at) AS oldest \
-         FROM (SELECT DISTINCT session_id FROM session_tokens WHERE account_id = $1) st \
-         JOIN session_token_usage stu ON stu.session_id = st.session_id \
-         WHERE stu.created_at >= now() - $2::interval",
-    )
-    .bind(account_id)
-    .bind(interval)
-    .fetch_one(state.pool())
-    .await
-    .map_err(|e| {
-        tracing::warn!(account = %account_id, "local usage query error: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+         FROM ({ACCOUNT_USAGE}) stu"
+    );
+    let row: (i64, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(account_id)
+            .bind(interval)
+            .fetch_one(state.pool())
+            .await
+            .map_err(|e| {
+                tracing::warn!(account = %account_id, "local usage query error: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
     let (tokens, oldest) = row;
     let utilization = window_utilization(tokens, budget);
     // The window frees up when the oldest contributing row falls out of it.
@@ -889,8 +909,11 @@ pub type TallyRow = (Option<String>, i64, i64, i64, Option<chrono::DateTime<Utc>
 /// One model's tallied usage in a window, with the oldest contributing row.
 pub type ModelTally = (Option<String>, TokenUsage, Option<chrono::DateTime<Utc>>);
 
-/// Per-model token tallies for one account, restricted by an SQL predicate on
-/// `stu` bound to `$2`.
+/// Per-model token tallies of the sessions bound to one account.
+///
+/// Restricted by an SQL predicate on `stu` bound to `$2`. A session counts whole, whichever
+/// account served it: for a session's own cap, not for the account's windows
+/// ([`window_tallies`]).
 #[tracing::instrument(target = "otel", skip_all, fields(account_id = %account_id))]
 pub async fn model_tallies(
     pool: &sqlx::PgPool,
@@ -909,6 +932,34 @@ pub async fn model_tallies(
          WHERE {filter} \
          GROUP BY stu.model"
     );
+    fetch_tallies(pool, account_id, sql, bind).await
+}
+
+/// Per-model token tallies of what `account_id` itself served in `interval`.
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %account_id))]
+pub async fn window_tallies(
+    pool: &sqlx::PgPool,
+    account_id: Uuid,
+    interval: &str,
+) -> Vec<ModelTally> {
+    let sql = format!(
+        "SELECT stu.model, \
+                COALESCE(SUM(stu.input_tokens + stu.cache_creation_tokens), 0)::bigint, \
+                COALESCE(SUM(stu.cache_read_tokens), 0)::bigint, \
+                COALESCE(SUM(stu.output_tokens), 0)::bigint, \
+                MIN(stu.created_at) \
+         FROM ({ACCOUNT_USAGE}) stu \
+         GROUP BY stu.model"
+    );
+    fetch_tallies(pool, account_id, sql, interval).await
+}
+
+async fn fetch_tallies(
+    pool: &sqlx::PgPool,
+    account_id: Uuid,
+    sql: String,
+    bind: &str,
+) -> Vec<ModelTally> {
     let rows: Vec<TallyRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(account_id)
         .bind(bind)
@@ -1130,13 +1181,7 @@ pub async fn fireworks_usd_windows(
         (soft_limit::KEY_USD_5H, "5 hours", 5 * 3600_i64),
         (soft_limit::KEY_USD_7D, "7 days", 7 * 86400),
     ] {
-        let rows = model_tallies(
-            state.pool(),
-            account_id,
-            "stu.created_at >= now() - $2::interval",
-            interval,
-        )
-        .await;
+        let rows = window_tallies(state.pool(), account_id, interval).await;
         let resets_at = rows
             .iter()
             .filter_map(|(_, _, oldest)| *oldest)
@@ -1170,11 +1215,13 @@ pub async fn fireworks_usd_windows(
 
 /// Persist one metered response's usage (Fireworks, Google).
 ///
-/// Idempotent on `(session_id, message_id)`; a response without an upstream id gets a synthetic
-/// one, so a retry of the same call is counted once per response, not per attempt.
+/// Filed under the provider that served it. A service token has no session, so its calls go to
+/// their own table. Idempotent on `(session_id, message_id)`; a response without an upstream id
+/// gets a synthetic one, so a retry of the same call is counted once per response, not per attempt.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn record_metered_usage(
     pool: sqlx::PgPool,
+    provider: Uuid,
     family: Family,
     session_id: String,
     model: Option<String>,
@@ -1185,20 +1232,29 @@ pub async fn record_metered_usage(
         .message_id
         .unwrap_or_else(|| format!("{family}-{}", uuid::Uuid::new_v4().simple()));
     let u = captured.usage;
-    if let Err(e) = sqlx::query(
+    let sql = if cctui_server_kernel::store::tokens::is_service_session(&session_id) {
+        "INSERT INTO service_token_usage \
+             (token_session_id, message_id, input_tokens, output_tokens, cache_read_tokens, \
+              model, provider_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         ON CONFLICT (token_session_id, message_id) DO NOTHING"
+    } else {
         "INSERT INTO session_token_usage \
-             (session_id, message_id, input_tokens, output_tokens, cache_read_tokens, model) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
-         ON CONFLICT (session_id, message_id) DO NOTHING",
-    )
-    .bind(&session_id)
-    .bind(&message_id)
-    .bind(u.input)
-    .bind(u.output)
-    .bind(u.cached_input)
-    .bind(model)
-    .execute(&pool)
-    .await
+             (session_id, message_id, input_tokens, output_tokens, cache_read_tokens, model, \
+              provider_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         ON CONFLICT (session_id, message_id) DO NOTHING"
+    };
+    if let Err(e) = sqlx::query(sql)
+        .bind(&session_id)
+        .bind(&message_id)
+        .bind(u.input)
+        .bind(u.output)
+        .bind(u.cached_input)
+        .bind(model)
+        .bind(provider)
+        .execute(&pool)
+        .await
     {
         // A foreign-key violation here is not transient: the session id the
         // gateway meters under has no `sessions` row, so every request for this
