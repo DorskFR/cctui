@@ -233,11 +233,11 @@ pub(super) fn sandbox_failure_notice(local_id: &str, marker: &str) -> AdapterEve
     codex_notice(local_id, "warning", "sandbox/failed", &text, &json!({ "marker": marker }))
 }
 
-/// Best-effort human summary of a notice: the schema's `message` field where
-/// there is one, else a compact rendering of the params.
+/// Best-effort human summary of a notice: the schema's `message` or `summary`
+/// field where there is one, else a compact rendering of the params.
 fn notice_text(method: &str, params: Option<&Value>) -> String {
     let detail = params.and_then(|p| {
-        for key in ["message", "reason", "name", "status", "state"] {
+        for key in ["message", "summary", "reason", "name", "status", "state"] {
             if let Some(s) = p.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 return Some(s.to_owned());
             }
@@ -275,9 +275,10 @@ pub(in crate::adapters::codex) enum TurnStatus {
 
 /// Status of one `turn/plan/updated` step.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "camelCase")]
 enum PlanStepStatus {
     Pending,
+    #[serde(alias = "in_progress")]
     InProgress,
     Completed,
     #[default]
@@ -518,7 +519,8 @@ fn map_token_usage(local_id: &str, v: &Value) -> Incoming {
 /// name. Adapter-level parity with claude; the web display of the name is
 /// tracked separately.
 fn map_name(local_id: &str, v: &Value) -> Incoming {
-    let Some(name) = v.pointer("/params/name").and_then(Value::as_str) else {
+    let name = v.pointer("/params/threadName").or_else(|| v.pointer("/params/name"));
+    let Some(name) = name.and_then(Value::as_str) else {
         return Incoming::Traced { method: "thread/name/updated".to_owned(), reason: "no name" };
     };
     Incoming::Event(
@@ -526,6 +528,8 @@ fn map_name(local_id: &str, v: &Value) -> Incoming {
     )
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::super::rpc::classify;

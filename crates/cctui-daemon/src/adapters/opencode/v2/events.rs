@@ -224,6 +224,8 @@ impl Event {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::adapters::opencode::events::SseDecoder;
