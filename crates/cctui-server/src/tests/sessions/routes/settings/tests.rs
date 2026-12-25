@@ -882,6 +882,28 @@ async fn a_mistaken_vault_key_seals_no_stored_macro() {
         assert_eq!(seal_stored(&pool).await, None, "the stored credential does not open");
         assert_eq!(stored().await, data, "nothing was touched");
 
+        sqlx::query("UPDATE account_providers SET encrypted_refresh_token = NULL WHERE id = $1")
+            .bind(provider)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (store, undo) in [
+            (
+                "UPDATE accounts SET env_json = $1::jsonb #>> '{encrypted_key}'",
+                "UPDATE accounts SET env_json = NULL",
+            ),
+            (
+                "INSERT INTO instance_settings (key, value) VALUES ('web_push_vapid', $1)",
+                "DELETE FROM instance_settings WHERE key = 'web_push_vapid'",
+            ),
+        ] {
+            let foreign = json!({ "encrypted_key": encrypt("other", &[8; 32]) });
+            sqlx::query(store).bind(foreign).execute(&pool).await.unwrap();
+            assert_eq!(seal_stored(&pool).await, None, "{store}");
+            assert_eq!(stored().await, data, "{store}");
+            sqlx::query(undo).execute(&pool).await.unwrap();
+        }
+
         sqlx::query("UPDATE account_providers SET encrypted_refresh_token = $2 WHERE id = $1")
             .bind(provider)
             .bind(encrypt("token", &[7; 32]))
