@@ -30,6 +30,7 @@ use crate::store::sessions::SessionRowStatus;
 
 pub use cctui_proto::api::session_bindings::{SessionBinding, SwitchOption};
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn register<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -101,6 +102,7 @@ pub async fn register<S: SessionsContext>(
     Ok(Json(RegisterResponse { session_id, ws_url }))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn deregister<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -128,6 +130,7 @@ pub async fn deregister<S: SessionsContext>(
 /// Resolve the owning user for a batch of session ids in one query, then keep
 /// only the ids the caller may act on (admins keep every requested id). Used by
 /// the batch archive/pin routes so a caller can't sweep other users' sessions.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn filter_owned_ids<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -396,6 +399,7 @@ const LAST_TWO_TURNS_SQL: &str = "SELECT s.session_id, u.input_tokens, u.cache_r
 /// `(session_id, preview, cut, created_at)` from [`LAST_MESSAGE_SQL`].
 type LastMessageRow = (String, Option<String>, Option<bool>, DateTime<Utc>);
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_sessions<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -437,6 +441,7 @@ pub async fn list_sessions<S: SessionsContext>(
 }
 
 /// Drops the sessions of the users and machines the admin hides.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn screen_hidden<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -456,6 +461,7 @@ async fn screen_hidden<S: SessionsContext>(
 /// ownership can't be read off the handle directly — resolve it from the DB. A
 /// live session with no resolvable owner is EXCLUDED for non-admins rather
 /// than leaked.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn owned_live_ids<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -477,6 +483,7 @@ async fn owned_live_ids<S: SessionsContext>(
 /// returned (no cap) so live/working sessions are never silently truncated.
 /// The LIMIT 25 cap applies only to the archived tail, and only when archived
 /// history is requested (the webui paginates the archive list separately).
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_listed_rows<S: SessionsContext>(
     state: &S,
     uid: Option<uuid::Uuid>,
@@ -667,6 +674,7 @@ pub fn cap_unread(n: i64) -> u32 {
 
 /// The model catalog each session's usage is priced against, from the provider
 /// row its newest session token binds to. Ungatewayed sessions are absent.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn session_catalogs<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -693,6 +701,7 @@ pub async fn session_catalogs<S: SessionsContext>(
 /// names, aggregate token usage, attach last-message text, apply classifier
 /// signals + display metadata + the in-memory auto-approve flag, then sort
 /// most-recent-first. Returns the finished items ready to serialize.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn enrich_and_sort<S: SessionsContext>(
     state: &S,
     viewer: Option<uuid::Uuid>,
@@ -803,6 +812,7 @@ impl EnrichContext {
     /// One batched query per signal over the listed sessions, in three
     /// concurrent lanes so a page holds at most three pool connections; nothing
     /// is queried for an empty list.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn fetch<S: SessionsContext>(
         state: &S,
         viewer: Option<uuid::Uuid>,
@@ -841,6 +851,7 @@ impl EnrichContext {
 
     /// Machines, the viewer's unread counts, open user actions, follow-up
     /// preferences, auto-approve and queued draft launches.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn fetch_people<S: SessionsContext>(
         state: &S,
         viewer: Option<uuid::Uuid>,
@@ -881,6 +892,7 @@ impl EnrichContext {
     }
 
     /// Token usage, the last message and the last two turns.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn fetch_transcript<S: SessionsContext>(
         state: &S,
         session_ids: &[String],
@@ -894,6 +906,7 @@ impl EnrichContext {
     }
 
     /// Session-row signals, todos, outcomes, context, labels and accounts.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn fetch_rows<S: SessionsContext>(
         state: &S,
         session_ids: &[String],
@@ -919,6 +932,7 @@ impl EnrichContext {
 /// machine UUID, but legacy `/register` callers carry the OS hostname. Match
 /// on either `id` or `name`; historical sessions for purged machines simply
 /// stay unresolved.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_machine_labels<S: SessionsContext>(
     state: &S,
     machine_ids: &[String],
@@ -942,6 +956,7 @@ async fn fetch_machine_labels<S: SessionsContext>(
 
 /// Token usage per session, from the running per-model totals the
 /// `session_token_usage` trigger keeps, priced against each session's catalog.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_token_usage<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -980,6 +995,8 @@ fn fold_token_totals(
     by_session
 }
 
+#[allow(clippy::type_complexity)]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_last_messages<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -995,6 +1012,7 @@ async fn fetch_last_messages<S: SessionsContext>(
 }
 
 /// Unread counts for the viewer, past their `session_reads.last_seen_at`.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_unread_counts<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -1014,6 +1032,7 @@ static UNREAD_INDEXES_READY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Whether both unread turn indexes are valid; remembered once they are.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn unread_indexes_ready(pool: &sqlx::PgPool) -> bool {
     use std::sync::atomic::Ordering;
     if UNREAD_INDEXES_READY.load(Ordering::Relaxed) {
@@ -1034,6 +1053,7 @@ pub async fn unread_indexes_ready(pool: &sqlx::PgPool) -> bool {
 
 /// Agent task lists. A separate round-trip rather than another [`SignalRow`]
 /// column: that struct's select is already past sqlx's tuple ceiling.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_todos<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -1048,6 +1068,7 @@ async fn fetch_todos<S: SessionsContext>(
 
 /// Rules the latest launch delivered and memories held, per session; sessions
 /// with neither are left out.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_context_counts(
     pool: &sqlx::PgPool,
     session_ids: &[String],
@@ -1075,6 +1096,7 @@ async fn fetch_context_counts(
 
 /// Open "needs you" counts, own and rolled up from the session's subagents: a
 /// parent following a child has to see that the child is blocked on the user.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_user_actions<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -1111,6 +1133,7 @@ async fn fetch_user_actions<S: SessionsContext>(
     Ok(out)
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_signals<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -1122,6 +1145,7 @@ async fn fetch_signals<S: SessionsContext>(
 
 /// Session labels: one batched join over the junction table, bucketed per
 /// session, name-sorted.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_labels<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -1148,6 +1172,7 @@ async fn fetch_labels<S: SessionsContext>(
 /// Resolve the most recent non-revoked token per session to its identity's
 /// `accounts.name` (via `account_providers`). Absent for sessions that never
 /// routed through the gateway (e.g. plain local sessions).
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_account_names<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -1170,6 +1195,7 @@ const ACCOUNT_NAMES_SQL: &str = "SELECT DISTINCT ON (st.session_id) st.session_i
 /// account-name join: a token whose `accounts` row was deleted (or that never
 /// resolved a name) still counts. Present iff a non-revoked `session_tokens`
 /// row with a present `encrypted_token` exists.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_token_holders<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -1190,6 +1216,7 @@ async fn fetch_token_holders<S: SessionsContext>(
 ///
 /// An account-bound session missing here was never routed through the
 /// gateway — the webui's "no gateway traffic observed" warning.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn fetch_traffic_observed<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -1206,6 +1233,7 @@ pub async fn fetch_traffic_observed<S: SessionsContext>(
 
 /// The harness need not say that it waits: opencode reports `working` and an ACP
 /// agent `active` while a prompt is open, and no item shows in a status.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_asking(
     pool: &sqlx::PgPool,
     session_ids: &[String],
@@ -1226,6 +1254,7 @@ async fn fetch_asking(
 /// recent rows per session derive `cache_cold`, `last_activity_at` (lets the
 /// client predict cache expiry, Anthropic's ~5-min sliding window, before the
 /// next send) and `estimated_burst_tokens`.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_last_turns<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -1977,6 +2006,7 @@ pub fn snippet_sql(n_patterns: usize) -> String {
 }
 
 /// One `(session id, chunk text, event id)` per session of `ids` with a hit.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn fetch_snippets(
     pool: &sqlx::PgPool,
     ids: &[String],
@@ -2053,6 +2083,7 @@ fn anchored_snippet(text: &str, needles: &[(String, Anchor)]) -> String {
 /// and `include_archived=true` it browses the archive. Returns the same
 /// `SessionListItem` shape as the list (so clients reuse `SessionCard`), each
 /// carrying a `match_snippet` when the hit was in the transcript.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn search_sessions<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -2200,6 +2231,7 @@ const ARCHIVE_KEY_SQL: &str = "COALESCE(s.archived_at, s.registered_at)";
 
 /// Archived sessions, most recently archived first; the cursor is the
 /// [`ARCHIVE_KEY_SQL`] position. `$3` scopes to the caller (NULL = admin).
+#[tracing::instrument(target = "otel", skip_all)]
 async fn browse_archive(pool: &sqlx::PgPool, page: &SearchPage) -> Result<FoundPage, AppError> {
     let sql = format!(
         "{DB_SESSION_SELECT} WHERE s.status = 'archived' \
@@ -2338,6 +2370,7 @@ fn window_end(window: &[(String, DateTime<Utc>)]) -> Option<((DateTime<Utc>, Str
 /// Count `found` plus the matches of the windows from `resume` on, up to
 /// [`SEARCH_COUNT_CAP`] and within [`SEARCH_COUNT_BUDGET`] (never past
 /// `deadline`); either limit makes the total `at_least`.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn count_rest(
     conn: &mut sqlx::PgConnection,
     scan: &Scan<'_>,
@@ -2401,6 +2434,7 @@ pub struct Racer(std::sync::atomic::AtomicI32);
 
 impl Racer {
     /// Sets the transaction's `statement_timeout` and records its backend.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn enlist(
         &self,
         conn: &mut sqlx::PgConnection,
@@ -2414,6 +2448,7 @@ impl Racer {
     /// Cancels the racer's running statement, if any. Must run while the
     /// racer still holds its connection, so the pid cannot have been handed
     /// to another request.
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn cancel(&self, pool: &sqlx::PgPool) -> bool {
         let pid = self.0.load(std::sync::atomic::Ordering::Relaxed);
         if pid == 0 {
@@ -2435,6 +2470,7 @@ impl Racer {
 }
 
 /// Sets `statement_timeout` for the rest of the transaction; returns its backend pid.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn statement_timeout(
     conn: &mut sqlx::PgConnection,
     timeout: std::time::Duration,
@@ -2447,6 +2483,7 @@ async fn statement_timeout(
 
 /// Races the chunk index against [`window_matches`], keeping the first
 /// complete page and cancelling the other racer's statement.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn search_matches(
     pool: &sqlx::PgPool,
     root: &cctui_query::Node,
@@ -2505,6 +2542,7 @@ pub async fn search_matches(
 static JUNCTIONS_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether `idx_search_chunks_junctions` is valid; remembered once it is.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn junctions_ready(pool: &sqlx::PgPool) -> bool {
     use std::sync::atomic::Ordering;
     if JUNCTIONS_READY.load(Ordering::Relaxed) {
@@ -2541,6 +2579,7 @@ impl IndexQuery {
 
     /// Phrases go through their junctions only once that index is valid: a
     /// populated database builds it out of band.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn for_pool(pool: &sqlx::PgPool, root: &cctui_query::Node) -> Self {
         let query = Self::compile(root, true);
         if query.terms.iter().any(|t| t.junction.is_some()) && !junctions_ready(pool).await {
@@ -2558,6 +2597,7 @@ impl IndexQuery {
     }
 
     /// `None` when the statement outlives `timeout` or is cancelled.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn run(
         &self,
         pool: &sqlx::PgPool,
@@ -2609,6 +2649,7 @@ pub fn index_statement(
 
 /// The chunk-index page alone; `None` when a term is too short for the
 /// trigram index or the statement outlives [`SEARCH_BUDGET`].
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn index_matches(
     pool: &sqlx::PgPool,
     root: &cctui_query::Node,
@@ -2676,6 +2717,7 @@ pub async fn window_matches(
     window_scan(pool, root, live_ids, page, deadline, &Racer::default()).await
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn window_scan(
     pool: &sqlx::PgPool,
     root: &cctui_query::Node,
@@ -2778,6 +2820,7 @@ struct ParentStubRow {
     last_heartbeat: DateTime<Utc>,
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_parent_stubs(
     pool: &sqlx::PgPool,
     ids: &[String],
@@ -2900,6 +2943,7 @@ pub fn field_values_sql(field: &str, context: &str) -> Option<(String, Vec<SqlPa
 /// sessions (admin sees all). Machine suggestions exclude ephemeral/dispatch
 /// worker machines and soft-deleted rows — searching them by name still works,
 /// they're just not suggested. Unknown fields → empty list, never an error.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn search_field_values<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -2963,6 +3007,7 @@ pub const END_ROW_SQL: &str = concat!(
 );
 
 #[allow(clippy::too_many_lines)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn get_session<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -3102,6 +3147,7 @@ type ConversationRow = (i64, String, serde_json::Value, DateTime<Utc>, Option<uu
 /// the causal `seq` and a strict total order, so a late-flushed
 /// `AskUserQuestion` card+preamble keep their insert position even when their
 /// `created_at` ties or lands after the user's answer.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn renderable_rows(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -3151,6 +3197,7 @@ const USAGE_LOOKBACK: i64 = 40;
 
 /// Usage rows a conversation page needs: every turn in the time span of the
 /// page's `message_ids`, plus the [`USAGE_LOOKBACK`] turns before it.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn page_usage_rows(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -3184,6 +3231,7 @@ async fn page_usage_rows(
 /// Per-message token usage for a page's `message_ids`, each turn carrying the
 /// cache bust it suffered (if any) against the previous turn of its own agent
 /// stream.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn message_usage<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -3261,6 +3309,7 @@ impl ThreadConversationQuery {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn get_conversation<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -3303,6 +3352,7 @@ pub async fn get_conversation<S: SessionsContext>(
 
 /// `rows` (oldest first) as the conversation route serves them: stamped with
 /// `ts`, `seq`, `turn_id`, the scheduled time and the turn's token usage.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn client_events<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -3391,6 +3441,7 @@ fn final_assistant_text(newest_first: &[RenderableRow]) -> (Option<String>, Opti
 
 use crate::results::ResultRow;
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn get_result<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -3438,6 +3489,7 @@ pub async fn get_result<S: SessionsContext>(
 ///
 /// The route guard has checked who dispatched it. A queue position counts the
 /// same dispatcher and profile's queued records.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn unregistered_dispatch_result(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -3707,6 +3759,7 @@ async fn conv_window(
 /// The candidate rows of a conversation search, scanned in event-id windows
 /// under [`SEARCH_STATEMENT_LIMIT`] each, so a timeout or the budget ends the
 /// scan with the hits found so far instead of none.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn conv_search_rows(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -3758,6 +3811,7 @@ pub async fn conv_search_rows(
 /// `role`/`type`/`tool`/`pinned` are decided on the normalised client payload
 /// so the roles match the webui's `MsgCategory`.
 #[allow(clippy::too_many_lines)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn search_conversation<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -3849,6 +3903,7 @@ pub async fn search_conversation<S: SessionsContext>(
     }))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn send_message<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -3911,6 +3966,7 @@ pub async fn send_message<S: SessionsContext>(
 
 /// Hands a message to the session's daemon under `command_id`. `Some` when it
 /// went elsewhere: into a follow-up, or on hold.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 async fn send_reply<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -3972,6 +4028,7 @@ async fn send_reply<S: SessionsContext>(
 }
 
 /// The answer to a key that is no person's, when its message was held.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn held_cold<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -4010,6 +4067,7 @@ pub fn reply_wakes_worker(status: &str, tempo: Option<&str>) -> bool {
 }
 
 /// A reply that wakes the worker is a launch and gated like a resume.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn authorize_reply<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -4030,6 +4088,7 @@ pub async fn authorize_reply<S: SessionsContext>(
 
 /// Store a user-chosen name and pin it against agent titles. `None` when the
 /// session does not exist, else the name it had before.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn store_rename(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -4048,6 +4107,7 @@ pub async fn store_rename(
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn rename_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -4091,6 +4151,7 @@ pub async fn rename_session<S: SessionsContext>(
 ///
 /// Owner-scoped by the `sess_write` route guard.
 #[allow(clippy::too_long_first_doc_paragraph)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn mark_seen<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -4111,6 +4172,7 @@ pub async fn mark_seen<S: SessionsContext>(
 
 /// `POST /sessions/{id}/kill`. `503`, with the row left as it is, when the
 /// machine could not be told and the session may still run there.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn kill_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -4166,6 +4228,7 @@ pub async fn kill_session<S: SessionsContext>(
 /// One that has ended or never started has nothing to stop. One the server ended
 /// itself, for a machine out of reach, may well be at work there. A revoked
 /// machine never comes back to be told.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn left_running(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -4198,6 +4261,7 @@ async fn left_running(
 /// without terminating, so the DB row stays active and in the registry.
 /// Mints a `command_id` the adapter echoes back in its `CommandResult`, so
 /// the caller can learn whether the agent actually accepted the interrupt.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, session_id = %session_id))]
 pub async fn dispatch_interrupt<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -4235,6 +4299,7 @@ pub async fn dispatch_interrupt<S: SessionsContext>(
     Ok(command_id)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn interrupt_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -4269,6 +4334,7 @@ pub struct SwitchAccountRequest {
 /// Claude side moves). 409 when the session has no binding in the target's
 /// family. Success clears the soft-limit block (`SoftLimitCleared`).
 #[allow(clippy::too_many_lines)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn switch_account<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -4395,6 +4461,7 @@ pub async fn switch_account<S: SessionsContext>(
 ///
 /// `None` when no live row was still bound to `from`. The returned row is
 /// committed but not yet published.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn commit_switch(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -4536,6 +4603,7 @@ async fn switch_options(
 /// `GET /api/v1/sessions/{id}/bindings` — the session's active per-family
 /// credential bindings, one entry per family it carries, each with the
 /// accounts the caller may switch it to.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn session_bindings<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -4567,6 +4635,7 @@ pub async fn session_bindings<S: SessionsContext>(
 /// `POST /api/v1/sessions/{id}/resume` — explicitly revive an exited durable
 /// conversation in place. The adapter reuses the original transcript identity;
 /// this is not a fork.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn resume_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -4617,6 +4686,7 @@ pub async fn resume_session<S: SessionsContext>(
 
 /// Make sure a revived session holds a spawn capability before it relaunches, so
 /// the `CctuiAgent` it is shown is one every replica lets it use.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn regrant_spawn_capability<S: SessionsContext>(state: &S, session_id: &str) {
     if state.spawn_capability_for(session_id).await.is_none() {
         tracing::warn!(%session_id, "no spawn capability could be granted on revival");
@@ -4638,6 +4708,7 @@ async fn regrant_spawn_capability<S: SessionsContext>(state: &S, session_id: &st
 /// `AdapterEvent::CommandResult` → `ServerEvent::CommandResult`; the webui
 /// awaits it before confirming the change.
 /// Returns the id in the response body, mirroring interrupt.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn set_model<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -4694,6 +4765,7 @@ fn fork_detail(
     })
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn fork_service_tier<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -4734,6 +4806,7 @@ fn fork_frame(
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn inherit_fork_context<S: SessionsContext>(state: &S, child_key: &str, parent_id: &str) {
     crate::session_overrides::inherit(state.pool(), child_key, parent_id).await;
     crate::session_voice::inherit(state.pool(), child_key, parent_id).await;
@@ -4755,6 +4828,7 @@ async fn inherit_fork_context<S: SessionsContext>(state: &S, child_key: &str, pa
 /// `SessionStarted` (resolved into `parent_id` server-side) — the parent row is
 /// left untouched, so reopening an archived session as a fork does not revive or
 /// re-flip it. Returns a `command_id` the webui can await like a spawn.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn fork_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -4881,6 +4955,7 @@ async fn auto_approve_shown<S: SessionsContext>(state: &S, session_id: &str) -> 
 /// answered `allow` immediately, by every replica and across restarts.
 ///
 /// On is a person's choice, as with the session's other settings.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn set_auto_approve<S: SessionsContext>(
     State(state): State<S>,
     kind: Option<Extension<crate::auth::KeyKind>>,
@@ -4904,6 +4979,7 @@ pub async fn set_auto_approve<S: SessionsContext>(
 ///
 /// Same guards as a spawn's `auto_archive`: never pinned, never while a child
 /// is live. `enabled: false` cancels it.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn set_auto_archive<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -4930,6 +5006,7 @@ pub async fn set_auto_archive<S: SessionsContext>(
 /// with `409 Conflict` unless the caller passes `?force=true`, which only the
 /// webui's deliberate single-row gesture does. Scripts, macros and sweeps
 /// never force, so a pin is never undone by an automation.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn archive_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -5195,6 +5272,7 @@ struct ArchiveTeardown {
 }
 
 impl ArchiveTeardown {
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn run<S: SessionsContext>(&self, state: &S) {
         // An archived session is over: its gateway credential dies with it, as
         // on a reported end, or its live token keeps counting as load on its
@@ -5253,6 +5331,7 @@ pub fn archived_detail(
 /// Un-archive a session: clear the sticky `archived` state back to
 /// `inactive` so it reappears in the default list and can re-derive its
 /// status from activity.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn unarchive_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -5319,6 +5398,7 @@ async fn unarchive_one<S: SessionsContext>(
 /// and is exempt from the auto-archive reaper regardless of heartbeat age.
 ///
 /// An archived session stays archived; reviving it is an explicit unarchive.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn pin_session<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -5338,6 +5418,7 @@ async fn pin_one<S: SessionsContext>(state: &S, session_id: &str) -> Result<(), 
 
 /// Unpin a session — returns it to normal recency sorting and makes it eligible
 /// for auto-archive again.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn unpin_session<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -5357,6 +5438,7 @@ async fn unpin_one<S: SessionsContext>(state: &S, session_id: &str) -> Result<()
 
 /// `POST /api/v1/sessions/{id}/keepalive` — set or clear the prompt-cache
 /// keep-alive schedule; answers with the stored schedule (`null` when off).
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn set_keepalive<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -5374,6 +5456,7 @@ pub async fn set_keepalive<S: SessionsContext>(
 /// batch archive route; per-id failures are logged but don't abort the batch.
 // Linear batch loop with per-id error handling; complexity is per-id, not nesting.
 #[allow(clippy::cognitive_complexity)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn pin_sessions<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -5400,6 +5483,7 @@ pub async fn pin_sessions<S: SessionsContext>(
 /// `POST /api/v1/sessions/unpin` — the batch mirror of `unpin_session`.
 // Linear batch loop with per-id error handling; complexity is per-id, not nesting.
 #[allow(clippy::cognitive_complexity)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn unpin_sessions<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -5438,6 +5522,7 @@ pub struct BatchIds {
 /// refused because they are pinned.
 // Linear batch loop with per-id error handling; complexity is per-id, not nesting.
 #[allow(clippy::cognitive_complexity)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn archive_sessions<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -5473,6 +5558,7 @@ pub async fn archive_sessions<S: SessionsContext>(
 /// `POST /api/v1/sessions/unarchive` — the batch mirror of `unarchive_session`.
 // Linear batch loop with per-id error handling; complexity is per-id, not nesting.
 #[allow(clippy::cognitive_complexity)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn unarchive_sessions<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -5563,6 +5649,7 @@ pub fn normalize_last_message(s: &str) -> String {
 /// in place, so an edit or autosave never has to discard and recreate the
 /// row. Only `draft` rows are touched. A name in `env_keys` sent without a
 /// value keeps its sealed value; a sealed name in neither is dropped.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn update_draft<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

@@ -217,6 +217,7 @@ const PREFS_SQL: &str = concat!(
     " FROM sessions s LEFT JOIN user_settings us ON us.user_id = s.user_id WHERE s.id = ANY($1)"
 );
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn prefs_for(
     pool: &PgPool,
     session_ids: &[String],
@@ -276,6 +277,7 @@ pub struct Measure {
     pub may_follow_full: bool,
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn measure(pool: &PgPool, session_id: &str) -> sqlx::Result<Option<Measure>> {
     let row: Option<MeasureRow> =
         sqlx::query_as(MEASURE_SQL).bind(session_id).fetch_optional(pool).await?;
@@ -314,6 +316,7 @@ pub async fn measure(pool: &PgPool, session_id: &str) -> sqlx::Result<Option<Mea
     }))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn fill_detail<S: SessionsContext>(
     state: &S,
     item: &mut SessionListItem,
@@ -341,6 +344,7 @@ pub use cctui_server_kernel::sessions_types::Followed;
 
 /// `None` = send plainly, also when the follow-up could not start, so the
 /// message is never lost to it.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn route<S: SessionsContext>(
     state: &S,
     caller: Option<&AuthContext>,
@@ -393,6 +397,7 @@ pub async fn route<S: SessionsContext>(
 }
 
 /// The caller, else the server acting as `owner`.
+#[tracing::instrument(target = "otel", skip_all)]
 pub(crate) async fn acting_ctx<S: SessionsContext>(
     state: &S,
     caller: Option<&AuthContext>,
@@ -406,6 +411,7 @@ pub(crate) async fn acting_ctx<S: SessionsContext>(
 }
 
 /// `None` when the follow-up could not start, so the caller sends in place.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub(crate) async fn start<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -445,6 +451,7 @@ pub fn spawn_response(followed: &Followed) -> cctui_proto::api::SpawnResponse {
 }
 
 /// The profile's override, else a follow-up's source's.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn spawn_override(
     pool: &PgPool,
     req: &cctui_proto::api::SpawnRequest,
@@ -474,6 +481,7 @@ pub async fn spawn_override(
 }
 
 /// Best-effort: a lost intent leaves the session on the user setting.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn remember_intent(
     pool: &PgPool,
     spawn_key: &str,
@@ -523,6 +531,7 @@ pub async fn claim_intent(pool: &PgPool, session_id: &str, spawn_key: Option<&st
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn store_override(
     pool: &PgPool,
     session_id: &str,
@@ -551,6 +560,7 @@ pub async fn store_override(
 }
 
 /// `PUT /sessions/{id}/auto-followup`: both fields null clears the override.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn put_override<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,

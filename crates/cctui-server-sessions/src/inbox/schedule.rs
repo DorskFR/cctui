@@ -172,6 +172,7 @@ impl Parked {
 /// Takes due schedules whose time zone the database no longer knows, as after
 /// an update of its zone data, out of the sweep. [`backfill`] schedules them
 /// again once their zone is known.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn park_unknown_zones(
     pool: &PgPool,
     now: DateTime<Utc>,
@@ -197,6 +198,7 @@ pub async fn fire_due(pool: &PgPool, now: DateTime<Utc>) -> sqlx::Result<Vec<Uui
 }
 
 /// `only` narrows the sweep to one preset.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fire_due_of(
     pool: &PgPool,
     now: DateTime<Utc>,
@@ -231,6 +233,7 @@ pub async fn backfill(pool: &PgPool, now: DateTime<Utc>) -> sqlx::Result<u64> {
     backfill_of(pool, now, None).await
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn backfill_of(pool: &PgPool, now: DateTime<Utc>, only: Option<Uuid>) -> sqlx::Result<u64> {
     let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT id, cron, timezone FROM presets \
@@ -263,6 +266,7 @@ async fn backfill_of(pool: &PgPool, now: DateTime<Utc>, only: Option<Uuid>) -> s
 
 /// A manual run ignores the pause and the overlap policy. `None` when the
 /// caller sees no such preset.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn run_now(
     pool: &PgPool,
     owner: Option<Uuid>,
@@ -293,6 +297,7 @@ pub async fn run_now(
     Ok(Some((lane_id, store::insert_event(pool, &event).await?)))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep<S: SessionsContext>(state: &S) {
     let now = Utc::now();
     if let Err(e) = backfill(state.pool(), now).await {

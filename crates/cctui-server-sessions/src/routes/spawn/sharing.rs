@@ -68,6 +68,7 @@ fn internal(e: &sqlx::Error) -> Refusal {
 
 /// The harness `acting` still has to confirm before starting `adapter_id` on
 /// `owner`'s machine.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn missing_confirmation(
     pool: &sqlx::PgPool,
     acting: Uuid,
@@ -94,6 +95,7 @@ async fn missing_confirmation(
 
 /// Refuse a cross-owner spawn of a personal-entitlement harness that has no
 /// confirmation recorded for this spawner, machine and owner.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 pub async fn refuse_unconfirmed(
     pool: &sqlx::PgPool,
     acting: Uuid,
@@ -107,6 +109,7 @@ pub async fn refuse_unconfirmed(
 
 /// [`refuse_unconfirmed`] for a child of session `parent`. It acts for
 /// whoever started the parent, and no agent can confirm in their place.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn refuse_unconfirmed_child(
     pool: &sqlx::PgPool,
     parent: &str,
@@ -151,6 +154,7 @@ pub async fn confirm<S: SessionsContext>(
 
 /// Record `confirmed_machine`'s confirmation when there is one, then refuse a
 /// launch of `adapter_id` on `machine_id` that still needs one.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, machine_id = %machine_id))]
 pub async fn require_confirmed<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -164,6 +168,7 @@ pub async fn require_confirmed<S: SessionsContext>(
     refuse_unconfirmed(state.pool(), ctx.user_id, machine, owner, adapter).await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, machine_id = %machine_id))]
 async fn record<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,

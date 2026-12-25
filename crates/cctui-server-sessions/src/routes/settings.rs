@@ -348,6 +348,7 @@ pub fn clamp_auto_resume(data: &mut Value) {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn get_settings<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -376,6 +377,7 @@ pub async fn get_settings<S: SessionsContext>(
     Ok(Json(payload))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn clamp_notifications<S: SessionsContext>(
     state: &S,
     data: &mut Value,
@@ -413,6 +415,7 @@ fn carry(into: &mut Value, from: &Value, keys: &[&str]) {
 
 /// A page of 0.35 that is still open saves the whole blob under a current
 /// revision, without what it never knew. It does not mean to clear that.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 async fn keep_what_0_35_drops(
     pool: &sqlx::PgPool,
     user_id: uuid::Uuid,
@@ -431,6 +434,7 @@ async fn keep_what_0_35_drops(
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn put_settings<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -444,6 +448,7 @@ pub async fn put_settings<S: SessionsContext>(
 
 /// Check, clean and store a whole settings blob, and tell the machines when it
 /// changes how they run.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub(super) async fn save<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -541,6 +546,7 @@ pub(super) async fn save<S: SessionsContext>(
 /// Replace the stored blob and keep the one it replaces, both or neither. The
 /// caller's look at the revision can race another write; the condition here
 /// closes that. Without a revision only a first row is written.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 async fn store(
     pool: &sqlx::PgPool,
     user_id: uuid::Uuid,

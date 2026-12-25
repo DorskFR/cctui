@@ -35,6 +35,7 @@ fn validate(key: &str, text: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_drafts<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -52,6 +53,7 @@ pub async fn list_drafts<S: SessionsContext>(
     Ok(Json(DraftList { drafts }))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn get_draft<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -73,6 +75,7 @@ pub async fn get_draft<S: SessionsContext>(
 /// Upsert a draft, or delete it when the body is empty so a cleared composer
 /// leaves no row behind. `<redacted>` spans are stored masked: drafts and
 /// prompt history share this table.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn put_draft<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -101,6 +104,7 @@ pub async fn put_draft<S: SessionsContext>(
 
 /// Puts `text` into the message field of `session_id`, below what is there.
 /// A paragraph that is there already is not added again.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, session_id = %session_id))]
 pub async fn add_to_message(
     pool: &sqlx::PgPool,
     user_id: uuid::Uuid,
@@ -133,6 +137,7 @@ pub async fn add_to_message(
 /// newest, so a put is never the thing evicted and never fails for being over
 /// the cap. `key` breaks ties so concurrent puts in the same statement-timestamp
 /// evict deterministically.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 async fn evict_over_cap(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: uuid::Uuid,
@@ -151,6 +156,7 @@ async fn evict_over_cap(
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn delete_draft<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

@@ -219,6 +219,7 @@ fn retried(retry: &Retry, batch_id: Uuid, err: String) -> Option<String> {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn settle<S: SessionsContext>(
     state: &S,
     lane: &ClaimedLane,
@@ -324,6 +325,7 @@ pub async fn deliver_due<S: SessionsContext>(state: &S, limit: i64, filter: Lane
 }
 
 /// [`deliver_due`] waiting at most `wait` for its lanes.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn deliver_due_within<S: SessionsContext>(
     state: &S,
     limit: i64,
@@ -376,6 +378,7 @@ fn log_step(step: &str, done: sqlx::Result<u64>) {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep<S: SessionsContext>(state: &S) {
     super::store::sweep(state.pool()).await;
     log_step("pruned webhook deliveries", crate::hooks::store::prune(state.pool()).await);

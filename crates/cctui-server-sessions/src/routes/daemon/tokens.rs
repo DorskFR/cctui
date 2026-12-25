@@ -25,6 +25,7 @@ fn authorize_token_mint(ctx: &AuthContext, human: bool, user_id: Uuid) -> Result
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn mint_user_token<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

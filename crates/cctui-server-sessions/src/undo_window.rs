@@ -60,6 +60,7 @@ impl PendingTeardowns {
 /// A restart inside the window loses the teardown. A row is inside the window
 /// while a recent `session.archived` event names it, as subject or descendant;
 /// an archive with no event counts as old.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn revoke_orphaned_tokens<S: SessionsContext>(state: &S) -> usize {
     let ids: Vec<String> = match sqlx::query_scalar(
         "SELECT DISTINCT s.id FROM session_tokens t JOIN sessions s ON s.id = t.session_id \

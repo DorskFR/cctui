@@ -10,6 +10,7 @@ use crate::context::DaemonContext;
 /// handed to the daemon right after Reconcile so it resumes its tail from the
 /// server's stored offset instead of replaying from zero. Only sessions with a
 /// non-zero mark are returned.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn load_resume_marks(
     state: &impl DaemonContext,
     machine_id: Uuid,
@@ -28,6 +29,7 @@ pub async fn load_resume_marks(
 ///
 /// machine has archived. The daemon removes their jobs so `claude agents`
 /// converges on the archive state.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn archived_jobs(
     pool: &sqlx::PgPool,
     machine_id: Uuid,
@@ -79,6 +81,7 @@ fn merge_default_adapters<'a>(
 
 /// The ids of every harness a machine runs: default-on ones without a
 /// disabling row, plus any the machine's rows enable.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn enabled_adapter_ids(
     state: &impl DaemonContext,
     machine_id: Uuid,
@@ -91,6 +94,7 @@ pub async fn enabled_adapter_ids(
         .collect())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn load_reconcile(
     state: &impl DaemonContext,
     machine_id: Uuid,
@@ -149,6 +153,7 @@ pub async fn load_reconcile(
 /// the current list without a restart. Masking is on unless the owner switched
 /// it off, so also for one who never saved a setting. An error is the caller's
 /// to handle: no daemon may be told a guess, which could switch its masking off.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn load_scrub_config(
     state: &impl DaemonContext,
     machine_id: Uuid,

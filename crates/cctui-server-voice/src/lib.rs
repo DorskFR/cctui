@@ -149,6 +149,12 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         self.client.transcribe(wav, "audio/wav", language, None).await.map_err(|e| e.to_string())
     }
 
+    async fn peek(&self, audio: Bytes, language: Option<&str>) -> Result<String, String> {
+        let wav = Bytes::from(pcm16_to_wav(&audio, UTTERANCE_SAMPLE_RATE));
+        let heard = self.client.transcribe_unseen(wav, "audio/wav", language, None).await;
+        heard.map_err(|e| e.to_string())
+    }
+
     async fn warm_up(&self, language: Option<&str>) -> Result<(), String> {
         let wav = Bytes::from(pcm16_to_wav(&WARM_UP_SILENCE, UTTERANCE_SAMPLE_RATE));
         self.client
@@ -242,6 +248,7 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         Some(self.course.desk.clone())
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn roster(&self) -> Vec<Named> {
         self.state.voice_roster(&self.ctx).await.unwrap_or_else(|err| {
             tracing::warn!(%err, "voice: could not list the sessions");
@@ -262,6 +269,7 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         self.state.voice_heir(session).await
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn follow(&self, session: String) {
         if !self.permits(&session).await {
             return;
@@ -273,6 +281,7 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
 }
 
 impl<S: VoiceContext> ServerBackend<S> {
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
     async fn authorize(&self, session_id: &str) -> Result<(), String> {
         cctui_server_kernel::authz::authorize_session_write(
             &self.ctx,
@@ -454,6 +463,7 @@ struct Watched<'a, S> {
 }
 
 impl<'a, S: VoiceContext> Watched<'a, S> {
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
     async fn start(state: &'a S, session_id: String) -> Self {
         if state.bus().text_watch_inc(&session_id) {
             state.set_daemon_text_watch(&session_id, true).await;
@@ -468,6 +478,7 @@ impl<'a, S: VoiceContext> Watched<'a, S> {
         self.state.bus().publish_voice(VoiceEvent::Watch { session_id, watcher: self.watcher, on });
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn end(self) {
         self.beacon(false);
         if self.state.bus().text_watch_dec(&self.session_id) {

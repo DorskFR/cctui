@@ -79,6 +79,7 @@ pub(super) const FACTS_SQL: &str = concat!(
     FROM turn"
 );
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn evaluate<S: SessionsContext>(state: &S, session_id: &str) -> Result<(), AppError> {
     let mut tx = state.pool().begin().await?;
     super::lock_session(&mut tx, session_id).await?;

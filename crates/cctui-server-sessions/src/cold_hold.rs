@@ -97,6 +97,7 @@ fn actions(child: bool) -> serde_json::Value {
         .collect()
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn is_child(pool: &PgPool, session: &str) -> sqlx::Result<bool> {
     sqlx::query_scalar(concat!(
         "SELECT EXISTS (SELECT 1 FROM sessions s \
@@ -110,6 +111,7 @@ async fn is_child(pool: &PgPool, session: &str) -> sqlx::Result<bool> {
 }
 
 /// One of the two started the other and works with it.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn parent_and_child(pool: &PgPool, a: &str, b: &str) -> sqlx::Result<bool> {
     sqlx::query_scalar(concat!(
         "SELECT EXISTS (SELECT 1 FROM sessions s \
@@ -158,6 +160,7 @@ impl Row {
 }
 
 /// Raises the notice of `row`. `why`: what became of the last decision.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn ask<S: SessionsContext>(state: &S, row: &Row, why: Option<&str>) {
     if !row.ask {
         return;
@@ -201,6 +204,7 @@ struct Stored {
     new: bool,
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn store(pool: &PgPool, user: Uuid, msg: &Incoming<'_>, cold: &Cold) -> sqlx::Result<Stored> {
     sqlx::query_as(concat!(
         "INSERT INTO cold_holds (user_id, target_session_id, sender_session_id, source, body, \
@@ -231,6 +235,7 @@ async fn store(pool: &PgPool, user: Uuid, msg: &Incoming<'_>, cold: &Cold) -> sq
 /// Keeps `msg` when its target is cold. `None`: deliver it, which between a
 /// parent and its own child is always so. The same message sent twice is one
 /// hold.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn hold<S: SessionsContext>(
     state: &S,
     msg: &Incoming<'_>,
@@ -277,6 +282,7 @@ pub fn inbox_asks(events: &[crate::inbox::claim::BatchEvent]) -> Option<bool> {
 
 /// [`hold`] for a sender that cannot do better than deliver when the check
 /// itself fails: a message must not be lost to a guard against its price.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn hold_or_deliver<S: SessionsContext>(
     state: &S,
     msg: &Incoming<'_>,
@@ -320,6 +326,7 @@ async fn close<S: SessionsContext>(state: &S, row: &Row, to: &str, what: &str) -
 }
 
 /// Held as before; a decision already made still stands.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn put_back(pool: &PgPool, ids: &[Uuid]) {
     if let Err(e) = sqlx::query(
         "UPDATE cold_holds SET state = 'held', settled_at = NULL \
@@ -510,6 +517,7 @@ async fn settle_one<S: SessionsContext>(state: &S, acting: Acting) -> sqlx::Resu
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn settle_acting<S: SessionsContext>(state: &S) {
     let rows: sqlx::Result<Vec<Acting>> =
         sqlx::query_as(ACTING_SQL).bind(BATCH).fetch_all(state.pool()).await;
@@ -527,6 +535,7 @@ async fn settle_acting<S: SessionsContext>(state: &S) {
 }
 
 /// Carries out the decisions made on the notices.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn answered<S: SessionsContext>(state: &S) {
     let rows: sqlx::Result<Vec<(Uuid, String)>> =
         sqlx::query_as(ANSWERED_SQL).bind(HELD_SUBJECT).bind(BATCH).fetch_all(state.pool()).await;
@@ -542,6 +551,7 @@ pub async fn answered<S: SessionsContext>(state: &S) {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep<S: SessionsContext>(state: &S) {
     settle_acting(state).await;
     answered(state).await;
@@ -561,6 +571,7 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
 }
 
 /// Everything held for `session`, claimed.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn take_all(pool: &PgPool, session: &str) -> sqlx::Result<Vec<Row>> {
     let mut rows: Vec<Row> = sqlx::query_as(concat!(
         "UPDATE cold_holds SET state = 'acting', settled_at = now() \
@@ -609,6 +620,7 @@ pub struct Taken {
 
 /// The user talks to the session, which writes its context again anyway: what
 /// was held goes along. A slash command stays as it is.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn fold<S: SessionsContext>(state: &S, session: &str, text: String) -> (String, Taken) {
     if text.trim_start().starts_with('/') {
         return (text, Taken::default());
@@ -625,6 +637,7 @@ pub async fn fold<S: SessionsContext>(state: &S, session: &str, text: String) ->
 }
 
 /// A turn that was not sent leaves everything held.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn folded<S: SessionsContext>(state: &S, taken: Taken, sent: bool) {
     let Taken { answered, rows } = taken;
     if let Some(session) = answered.filter(|_| sent) {
@@ -642,6 +655,7 @@ pub async fn folded<S: SessionsContext>(state: &S, taken: Taken, sent: bool) {
     state.held_settled(&ids).await;
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn close_all<S: SessionsContext>(state: &S, rows: &[Row], what: &str) {
     for row in rows {
         if let Err(e) = close(state, row, "folded", what).await {

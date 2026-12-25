@@ -38,6 +38,7 @@ pub struct LaunchQuery {
 ///   * bound + unmintable (account gone) → `{true, {}}` (daemon fails closed)
 ///   * transient DB error → 500 (daemon falls back to the pushed env hint, the
 ///     claude adapter under the user's last known deny rules)
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn session_gateway_env<S: SessionsContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,
@@ -49,6 +50,7 @@ pub async fn session_gateway_env<S: SessionsContext>(
 }
 
 /// The user and machine a daemon's bearer key stands for.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn machine_caller<S: SessionsContext>(
     state: &S,
     headers: &axum::http::HeaderMap,
@@ -237,6 +239,7 @@ struct BoundLaunch {
     settings: Option<serde_json::Value>,
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn session_adapter<S: SessionsContext>(state: &S, session_id: &str) -> String {
     crate::store::sessions::adapter_id(state.pool(), session_id)
         .instrument(tracing::info_span!(
@@ -252,6 +255,7 @@ async fn session_adapter<S: SessionsContext>(state: &S, session_id: &str) -> Str
 
 /// `GET /api/v1/daemon/sessions/{id}/context` — [`session_context`] without
 /// minting credentials, for a launch that already holds them.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn session_launch_context<S: SessionsContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,
@@ -265,6 +269,7 @@ pub async fn session_launch_context<S: SessionsContext>(
 
 /// [`session_context`] gated by [`owns_launch`]: both launch pulls serve the
 /// context only when the key is the caller's, and only with `context` on.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, machine_id = %machine_id, session_id = %session_id))]
 pub async fn launch_context<S: SessionsContext>(
     state: &S,
     user_id: Uuid,
@@ -302,6 +307,7 @@ async fn owned_launch_context<S: SessionsContext>(
     })
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, machine_id = %machine_id, session_id = %session_id))]
 pub async fn owns_launch<S: SessionsContext>(
     state: &S,
     user_id: Uuid,
@@ -317,6 +323,7 @@ pub async fn owns_launch<S: SessionsContext>(
 
 /// A key with no session row is the caller's only when its ownership record
 /// names the caller.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, session_id = %session_id))]
 async fn owns_launch_key(
     pool: &sqlx::PgPool,
     user_id: Uuid,
@@ -337,6 +344,7 @@ async fn owns_launch_key(
 /// re-resolved now so an edited rule reaches the next launch, then the memory
 /// notes and prompt template the spawn froze. Read through the spawn key the
 /// adapters echo.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn session_context(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -367,6 +375,7 @@ async fn session_context(
 /// Read from
 /// the DB on the same gateway-env pull that carries the account settings. They
 /// hold the user's deny rules, so a launch must not go on without them.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn user_settings_of<S: SessionsContext>(
     state: &S,
     user_id: Uuid,
@@ -407,6 +416,7 @@ pub struct TokenValidQuery {
 /// kill + cold-resume daemon-side, and the daemon treats any non-200 as
 /// "unknown" (no heal). Transient DB error → 500 for the same reason
 /// (fail-open; the heal kill is destructive).
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn session_token_valid<S: SessionsContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,

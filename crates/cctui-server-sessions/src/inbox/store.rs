@@ -106,6 +106,7 @@ pub struct Lineage<'a> {
 }
 
 /// `Ok(None)`: refused, the event is past [`MAX_HOPS`].
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn insert_traced(
     pool: &PgPool,
     event: &NewEvent<'_>,
@@ -117,6 +118,7 @@ pub async fn insert_traced(
     insert(pool, event, lineage).await.map(Some)
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn insert(
     pool: &PgPool,
     event: &NewEvent<'_>,
@@ -157,6 +159,7 @@ async fn insert(
 }
 
 /// `owner` is [`crate::auth::AuthContext::owner_filter`]; `lane` is a lane id or key.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn list(
     pool: &PgPool,
     owner: Option<Uuid>,
@@ -178,6 +181,7 @@ pub async fn list(
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn get(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result<Option<Event>> {
     sqlx::query_as(concat!(
         select_events!(),
@@ -189,6 +193,7 @@ pub async fn get(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result<O
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn cancel(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result<Cancel> {
     let cancelled: Option<Uuid> = sqlx::query_scalar(
         "UPDATE inbox_events SET status = 'cancelled' \
@@ -221,6 +226,7 @@ pub enum Retry {
 
 /// A scheduled message keeps its batch: it goes out alone, in the user's words
 /// and as the turn it was scheduled as.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn retry(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result<Retry> {
     let lane_id: Option<Uuid> = sqlx::query_scalar(
         "UPDATE inbox_events \
@@ -247,6 +253,7 @@ pub async fn retry(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result
 }
 
 /// Retention doubles as the source-id dedup window.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn prune_delivered(pool: &PgPool) -> sqlx::Result<u64> {
     let done = sqlx::query(
         "DELETE FROM inbox_events WHERE id IN ( \
@@ -261,6 +268,7 @@ pub async fn prune_delivered(pool: &PgPool) -> sqlx::Result<u64> {
     Ok(done.rows_affected())
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep(pool: &PgPool) {
     match prune_delivered(pool).await {
         Ok(0) => {}

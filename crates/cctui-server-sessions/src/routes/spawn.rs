@@ -180,6 +180,7 @@ pub const fn queues_on(error: &cctui_server_kernel::dispatch_types::LaunchError)
 
 /// Store an undelivered spawn as a `queued` session and put it in its inbox
 /// lane, which launches it once the machine's daemon is back.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn queue_spawn<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -193,6 +194,7 @@ pub async fn queue_spawn<S: SessionsContext>(
 }
 
 /// Put a stored `queued` row in its inbox lane.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn enqueue_spawn<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -233,6 +235,7 @@ pub async fn dispatch_spawn<S: SessionsContext>(
 }
 
 /// [`dispatch_spawn`], telling an undelivered spawn apart from every other failure.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn try_dispatch_spawn<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -246,6 +249,7 @@ pub async fn try_dispatch_spawn<S: SessionsContext>(
 
 /// [`try_dispatch_spawn`] under a caller-chosen `command_id`, the key its
 /// `machine_launches` row is recorded under.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn try_dispatch_spawn_as<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -388,6 +392,7 @@ pub async fn validate_spawn<S: SessionsContext>(
 
 /// The right to start a session on a machine is none to the sessions already
 /// there: a follow-up carries its source's words, and may archive it.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn authorize_source(
     pool: &sqlx::PgPool,
     ctx: &AuthContext,
@@ -412,6 +417,7 @@ async fn authorize_source(
 
 /// A working directory the machine's daemon says is absent fails here, before
 /// any intent or session row exists. An unreachable daemon is not a refusal.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn refuse_missing_cwd<S: SessionsContext>(
     state: &S,
     machine_uuid: Uuid,
@@ -433,6 +439,7 @@ const fn requested_labels(
 }
 
 /// The spawn's labels and context set, recorded under `spawn_key`.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn remember_context<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -528,6 +535,7 @@ async fn resolve_spawn_context<S: SessionsContext>(
 /// The notes and templates of an admin who starts a session for `owner`: the
 /// names they picked come from their own library. Never their rules, which are
 /// the session owner's own.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn picked_from(
     pool: &sqlx::PgPool,
     picker: Uuid,
@@ -544,6 +552,7 @@ async fn picked_from(
 /// The ids of the items the request's profile pins. Empty when the request
 /// names no profile — the webui also applies a profile by filling the form,
 /// and doing both is harmless because picks are unioned by id.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn profile_pins<S: SessionsContext>(state: &S, req: &SpawnRequest, uid: Uuid) -> Vec<String> {
     let Some(profile_id) = req.profile_id else { return Vec::new() };
     let pinned: Option<Vec<Uuid>> = traced(
@@ -633,6 +642,7 @@ fn spawn_prompt(
 
 /// A follow-up that takes the place of its source is told about the children it
 /// gets. One launched through [`crate::followup_op`] is told already.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn with_children(
     pool: &sqlx::PgPool,
     req: &SpawnRequest,
@@ -782,6 +792,7 @@ async fn execute_spawn<S: SessionsContext>(
 }
 
 /// The no-daemon wording for `machine`, read only when `error` needs it.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn no_daemon_wording<S: SessionsContext>(
     state: &S,
     machine: Uuid,
@@ -831,6 +842,7 @@ fn dispatch_error(
 
 /// [`authorize_launch`] on the machine `session_id` runs on. A session with no
 /// machine still needs the `spawn` scope.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn authorize_session_launch<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -852,6 +864,7 @@ pub async fn authorize_session_launch<S: SessionsContext>(
 /// Refused when the parent runs on
 /// another user's account (the machine owner forking a spawn grantee's
 /// session), so that account only ever serves the session it was bound to.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn refuse_foreign_account<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -876,6 +889,7 @@ pub async fn refuse_foreign_account<S: SessionsContext>(
 /// sticky `draft` status. Attached files are kept
 /// in the blob store under the draft id so the launch can stage them. Returns
 /// the new draft session id in `command_id` with `status = "draft"`.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn save_draft<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -913,6 +927,7 @@ pub async fn save_draft<S: SessionsContext>(
 /// Insert a session row holding `req` under `metadata.draft` (its env sealed
 /// beside it), with its files in the blob store, for a later launch to rebuild
 /// the spawn.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn store_spawn_row<S: SessionsContext>(
     state: &S,
     req: &SpawnRequest,
@@ -1157,6 +1172,7 @@ type StoredSpawn =
 
 /// The spawn a `draft` or `queued` row stores, with its prompt and env unsealed
 /// and its files read back from the blob store.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn stored_spawn<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -1234,6 +1250,7 @@ pub async fn launch_queued<S: SessionsContext>(
 /// references: any of them absent from the store fails the launch rather than
 /// spawning a prompt that points at files the worker never gets.
 #[allow(clippy::too_long_first_doc_paragraph)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn load_draft_uploads<B: SessionsBlobs>(
     pool: &sqlx::PgPool,
     draft_id: &str,
@@ -1286,6 +1303,7 @@ pub async fn load_draft_uploads<B: SessionsBlobs>(
 /// and caps as `/sessions/spawn`; no file parts clears them). The webui sends
 /// it only when the form's file set changed since the last save, so
 /// `PUT /sessions/{id}/draft` stays a cheap JSON body.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn put_draft_attachments<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -1318,6 +1336,7 @@ pub async fn put_draft_attachments<S: SessionsContext>(
 
 /// Swap a draft's attachment rows for `uploads` in one transaction. Blobs are
 /// content-addressed and shared, so only the rows go.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn replace_draft_attachments<B: SessionsBlobs>(
     pool: &sqlx::PgPool,
     draft_id: &str,
@@ -1337,6 +1356,7 @@ pub async fn replace_draft_attachments<B: SessionsBlobs>(
 
 /// `POST /api/v1/sessions/{id}/schedule-launch`. Queue a draft to launch at
 /// `launch_at`; replaces any schedule already on it.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn schedule_draft_launch<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -1370,6 +1390,7 @@ pub async fn schedule_draft_launch<S: SessionsContext>(
 
 /// `POST /api/v1/sessions/{id}/cancel-launch`. Drop a draft's schedule and
 /// leave the draft itself alone.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn cancel_draft_launch<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -1388,6 +1409,7 @@ const DISCARD_SQL: &str = "DELETE FROM sessions WHERE id = $1 AND status IN ('dr
 
 /// `POST /api/v1/sessions/{id}/discard`. Delete a draft, or cancel a queued
 /// spawn. Only acts on those rows so it can never delete a real session.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn discard_draft<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -1415,6 +1437,7 @@ pub async fn discard_draft<S: SessionsContext>(
 /// forwarded to the owning daemon over the existing WS as a `StageFiles` op and
 /// staged into the same per-session dir used at spawn time. Returns the staged
 /// absolute paths so the client can reference them under the reply prompt.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn stage_session_files<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -1488,6 +1511,7 @@ pub async fn stage_session_files<S: SessionsContext>(
 /// Poll endpoint superseded by WS push; answers an empty list so polling
 /// clients don't get a 404.
 /// Draining the queue consumes it, so only the machine's owner may poll it.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, machine_id = %machine_id))]
 pub async fn get_machine_commands<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

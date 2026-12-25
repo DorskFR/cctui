@@ -78,6 +78,7 @@ pub struct ScheduledMessage {
     pub sent_at: Option<DateTime<Utc>>,
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn schedule<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -121,6 +122,7 @@ pub async fn schedule<S: SessionsContext>(
 }
 
 /// Pending, dead-lettered, and the last day of delivered messages.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn list<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -146,6 +148,7 @@ pub async fn list<S: SessionsContext>(
 
 /// Whether `body` is an edit of the shown text of a sealed message that would
 /// send the mask in place of what it hides.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn loses_hidden_text(
     pool: &sqlx::PgPool,
     queue_id: uuid::Uuid,
@@ -168,6 +171,7 @@ async fn loses_hidden_text(
 /// whoever wrote them. A changed time alone leaves the author.
 ///
 /// So do the words as [`list`] shows them: what they hide stays sealed.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn update<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -216,6 +220,7 @@ pub async fn update<S: SessionsContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn cancel<S: SessionsContext>(
     State(state): State<S>,
     Path((session_id, queue_id)): Path<(String, uuid::Uuid)>,
@@ -236,6 +241,7 @@ pub async fn cancel<S: SessionsContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn send_now<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

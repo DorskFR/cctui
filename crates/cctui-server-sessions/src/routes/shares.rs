@@ -40,6 +40,7 @@ fn grantable_action(resource_type: &str, action: &str) -> bool {
 /// Returns 404 (not 403) for a non-owner OR an unknown type/id so a resource id's
 /// existence never leaks. Share management is owner-only — a grant does NOT
 /// confer the right to manage shares.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn require_owner<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -58,6 +59,7 @@ async fn require_owner<S: SessionsContext>(
 
 /// `GET /api/v1/{resource_type}/{id}/shares` — who the resource is shared with
 /// (owner-scoped). Lists only live grants.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_shares<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -81,6 +83,7 @@ pub async fn list_shares<S: SessionsContext>(
 /// `POST /api/v1/{resource_type}/{id}/shares` — grant `use` (or `spawn` on a
 /// machine) to another user (owner-scoped). Idempotent: re-granting a revoked
 /// share un-revokes it.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn grant_share<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -144,6 +147,7 @@ pub async fn grant_share<S: SessionsContext>(
 
 /// `DELETE /api/v1/{resource_type}/{id}/shares/{user_id}` — revoke a grant
 /// (owner-scoped) by setting `revoked_at`. 404 if there was no live share.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn revoke_share<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

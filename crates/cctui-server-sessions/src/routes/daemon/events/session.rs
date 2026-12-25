@@ -82,6 +82,7 @@ const SESSION_ENDED_SQL: &str = "INSERT INTO stream_events (session_id, event_ty
 struct TranscriptJournal;
 
 impl crate::lifecycle::SessionEndJournal for TranscriptJournal {
+    #[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, machine_id = %machine_id))]
     async fn before_end(
         &self,
         pool: &sqlx::PgPool,

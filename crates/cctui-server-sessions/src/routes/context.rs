@@ -466,6 +466,7 @@ pub fn render_memories(items: &[ContextItem]) -> String {
     out
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn list_for_user(pool: &PgPool, user_id: Uuid) -> Result<Vec<ContextItem>, sqlx::Error> {
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM context_items WHERE user_id = $1 ORDER BY kind, {BY_TITLE}"
@@ -478,6 +479,7 @@ pub async fn list_for_user(pool: &PgPool, user_id: Uuid) -> Result<Vec<ContextIt
 
 /// Other users' rules set to reach every user's machines, from owners who are
 /// still admins.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn list_shared_rules(
     pool: &PgPool,
     user_id: Uuid,
@@ -497,6 +499,7 @@ pub async fn list_shared_rules(
 }
 
 /// The owner of a machine, by its id.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn machine_owner(pool: &PgPool, machine_id: &str) -> Option<Uuid> {
     let id = Uuid::parse_str(machine_id).ok()?;
     let owner = sqlx::query_scalar("SELECT user_id FROM machines WHERE id = $1")
@@ -514,6 +517,7 @@ pub async fn machine_owner(pool: &PgPool, machine_id: &str) -> Option<Uuid> {
 
 /// Fill what a scope recorded before reach existed: the machine's owner, and
 /// the dispatch a dispatched session ran as.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn complete_scope(pool: &PgPool, mut scope: StoredScope) -> StoredScope {
     if scope.dispatched && scope.coords.dispatch.is_none() {
         scope.coords.dispatch =
@@ -528,6 +532,7 @@ pub async fn complete_scope(pool: &PgPool, mut scope: StoredScope) -> StoredScop
 }
 
 /// The rules a launch at `scope` carries, and the ones that do not fit.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn launch_rules(pool: &PgPool, scope: &StoredScope) -> Result<cap::Fit, sqlx::Error> {
     let (own, shared) = tokio::try_join!(
         list_for_user(pool, scope.user_id),
@@ -537,6 +542,7 @@ async fn launch_rules(pool: &PgPool, scope: &StoredScope) -> Result<cap::Fit, sq
     Ok(cap::Fit { kept: fit.kept.into_iter().map(titled).collect(), ..fit })
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn get_many(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<ContextItem>, sqlx::Error> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -550,6 +556,7 @@ pub async fn get_many(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<ContextItem>, s
     Ok(rows.into_iter().map(ContextItem::from).collect())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn get_one(
     pool: &PgPool,
     user_id: Uuid,
@@ -566,6 +573,7 @@ pub async fn get_one(
 }
 
 /// Every user's items, for an admin.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn list_every_owner(pool: &PgPool) -> Result<Vec<ContextItem>, sqlx::Error> {
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM context_items ORDER BY kind, {BY_TITLE}, user_id"
@@ -576,6 +584,7 @@ pub async fn list_every_owner(pool: &PgPool) -> Result<Vec<ContextItem>, sqlx::E
 }
 
 /// The item `id` when the caller may edit it: their own, or any for an admin.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn editable(pool: &PgPool, ctx: &AuthContext, id: Uuid) -> Result<ContextItem, AppError> {
     let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM context_items WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2)"
@@ -587,6 +596,7 @@ pub async fn editable(pool: &PgPool, ctx: &AuthContext, id: Uuid) -> Result<Cont
     row.map(ContextItem::from).ok_or_else(|| AppError::not_found("context item not found"))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn count_for_user(pool: &PgPool, user_id: Uuid) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar("SELECT count(*) FROM context_items WHERE user_id = $1")
         .bind(user_id)
@@ -596,6 +606,7 @@ pub async fn count_for_user(pool: &PgPool, user_id: Uuid) -> Result<i64, sqlx::E
 
 /// `pending` is an agent's proposal awaiting approval; `by_session` records
 /// the agent session that wrote the row.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn insert(
     pool: &PgPool,
     user_id: Uuid,
@@ -646,6 +657,7 @@ pub async fn update(
 }
 
 /// [`update`] of `owner`'s item, saved by `by_user`; the owner never changes.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn update_by(
     pool: &PgPool,
     owner: Uuid,
@@ -680,6 +692,7 @@ async fn update_by(
 }
 
 /// Park an agent's proposed spec beside the live one, which stays untouched.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn propose(
     pool: &PgPool,
     user_id: Uuid,
@@ -715,6 +728,7 @@ pub const fn is_unborn_proposal(item: &ContextItem) -> bool {
 ///
 /// Dropping an unborn proposal deletes the item. `None` when it has nothing
 /// pending or changed since `item` was read.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn settle_pending(
     pool: &PgPool,
     by_user: Uuid,
@@ -783,6 +797,7 @@ pub async fn settle_pending(
 
 /// Approve or reject `item`'s proposal. An approval passes the same reach
 /// checks as a human edit.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn settle_item(
     pool: &PgPool,
     ctx: &AuthContext,
@@ -804,6 +819,7 @@ pub async fn settle_item(
         .ok_or_else(|| AppError::conflict("the item changed; reload and retry"))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn delete(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<bool, sqlx::Error> {
     let done = sqlx::query("DELETE FROM context_items WHERE id = $1 AND user_id = $2")
         .bind(id)
@@ -819,6 +835,7 @@ pub async fn delete(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<bool, sqlx
 ///
 /// Best-effort: a failure costs the session its context, never its launch.
 #[allow(clippy::too_long_first_doc_paragraph)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn remember_intent(
     pool: &PgPool,
     spawn_key: &str,
@@ -843,6 +860,7 @@ pub async fn remember_intent(
 /// not the launch key — still resolves the same kit.
 ///
 /// Idempotent.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn claim_intent(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
     let Some(spawn_key) = spawn_key.filter(|k| *k != session_id) else { return };
     let done = sqlx::query(
@@ -908,6 +926,7 @@ type IntentRow = (
     Jsonb<Vec<AttachedContextRef>>,
 );
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn intent_of(pool: &PgPool, session_id: &str) -> Result<Option<Intent>, sqlx::Error> {
     let row: Option<IntentRow> = sqlx::query_as(
         "SELECT item_ids, scope, rules, memories, dropped FROM session_context \
@@ -927,6 +946,7 @@ async fn intent_of(pool: &PgPool, session_id: &str) -> Result<Option<Intent>, sq
 
 /// Coordinates for a session with none stored (spawned before scopes were
 /// recorded, or adopted), read off its row and labels.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn scope_of_session(
     pool: &PgPool,
     session_id: &str,
@@ -971,6 +991,7 @@ async fn scope_of_session(
 
 /// Never overwrites a scope the spawn stored. A session without one was not
 /// started by cctui, or before scopes were kept: it is long past its first turn.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn adopt_scope(pool: &PgPool, session_id: &str) -> Option<StoredScope> {
     let scope = match scope_of_session(pool, session_id).await {
         Ok(scope) => scope?,
@@ -1008,6 +1029,7 @@ async fn skips_rules(pool: &PgPool, session_id: &str) -> bool {
 ///
 /// `with_rules` is whether the launching daemon can deliver rules; one that
 /// predates them drops them silently, so they are neither sent nor recorded.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn for_launch(pool: &PgPool, session_id: &str, with_rules: bool) -> Vec<ContextItem> {
     let (ids, scope) = match intent_of(pool, session_id).await {
         Ok(Some(intent)) => (intent.item_ids, intent.scope),
@@ -1063,6 +1085,7 @@ fn repeats_context(scope: Option<&StoredScope>) -> bool {
 /// Records the first delivery, and later ones only for a harness that
 /// `repeats` them. The `started` mark lives in the scope, so it follows the set
 /// onto the session's id and onto a fork, which holds what its parent holds.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn record_delivery(
     pool: &PgPool,
     session_id: &str,
@@ -1101,6 +1124,7 @@ pub fn merge_delivered(
     out
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn record_attached(pool: &PgPool, session_id: &str, picked: &[ContextItem]) {
     let delivered = match intent_of(pool, session_id).await {
         Ok(intent) => intent.map(|i| i.memories).unwrap_or_default(),
@@ -1145,6 +1169,7 @@ pub fn held_memories(
 }
 
 /// Add items to a live session's granted set, so a relaunch restages them.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn grant(pool: &PgPool, session_id: &str, ids: &[Uuid]) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO session_context (spawn_key, item_ids) VALUES ($1, $2) \
@@ -1159,6 +1184,7 @@ pub async fn grant(pool: &PgPool, session_id: &str, ids: &[Uuid]) -> Result<(), 
 }
 
 /// The prompt template the launch under `spawn_key` was given, if any.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn template_of(
     pool: &PgPool,
     spawn_key: &str,
@@ -1175,6 +1201,7 @@ pub async fn template_of(
 /// The same [`resolve_for_spawn`] the webui path uses, so a profile means the
 /// same thing from a browser and from the tool. Best-effort throughout: a
 /// child launches without context rather than not at all.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn resolve_for_child(
     pool: &PgPool,
     user_id: Uuid,
@@ -1208,6 +1235,7 @@ pub async fn resolve_for_child(
 
 /// Stage `names` (memories of `owner`) into a live session as one file and
 /// grant them to it. Unknown names are reported, not fatal.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner, session_id = %session_id))]
 pub async fn attach_memories<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -1271,6 +1299,7 @@ pub fn approval_title(kind: &str, name: &str) -> String {
 }
 
 /// Close the proposal's card on the session that filed it. Best-effort.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn close_approval_card<S: SessionsContext>(state: &S, item: &ContextItem, approved: bool) {
     use cctui_proto::api::{UserActionResolver, UserActionStatus};
     let Some(session_id) = item.updated_by_session.as_deref() else { return };
@@ -1299,6 +1328,7 @@ pub struct ListQuery {
 
 /// `GET /context` — every item the caller owns, or with `owners=all` every
 /// user's.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_items<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -1314,6 +1344,7 @@ pub async fn list_items<S: SessionsContext>(
 
 /// `POST /context` — create; 409 on a duplicate `(kind, name)`, 422 when the
 /// rules marked for delivery alone would no longer fit a launch.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create_item<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -1328,6 +1359,7 @@ pub async fn create_item<S: SessionsContext>(
 
 /// `PATCH /context/{id}` — replace the spec of the caller's own item, or for an
 /// admin of anyone's, who stays its owner.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn update_item<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -1348,6 +1380,7 @@ pub async fn update_item<S: SessionsContext>(
 
 /// `DELETE /context/{id}` — the caller's own item, or for an admin anyone's.
 /// Sessions already launched with it keep the copy they were staged.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn delete_item<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -1372,6 +1405,7 @@ fn check_rendered(item: &ContextItem, seen: &SettlePendingRequest) -> Result<(),
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn settle<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -1436,6 +1470,7 @@ pub struct ResolveQuery {
 /// user's machine belongs to that user, its labels are mapped onto that
 /// user's, and a blank adapter is the one the spawn defaults to. With no
 /// machine, a machine of the caller's.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn preview_scope(
     pool: &PgPool,
     ctx: &AuthContext,
@@ -1484,6 +1519,7 @@ pub async fn preview_scope(
 ///
 /// As [`crate::spawn_labels::for_spawn`] maps them, without creating the
 /// owner's copies: a label the owner lacks matches none of its rules yet.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn owner_labels(
     pool: &PgPool,
     label_ids: &[String],
@@ -1514,6 +1550,7 @@ async fn owner_labels(
 }
 
 /// `GET /context/resolve`.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn resolve_items<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -1533,6 +1570,7 @@ pub async fn resolve_items<S: SessionsContext>(
     }))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 async fn require_session_owner<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -1555,6 +1593,7 @@ pub async fn session_context<S: SessionsContext>(
 }
 
 /// What `session_id` received, each entry with its [`ContextSource`].
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn received_context(
     pool: &PgPool,
     session_id: &str,
@@ -1606,6 +1645,7 @@ pub fn sourced_rules(
 
 /// `POST /sessions/{id}/context` — stage memories into a live session and tell
 /// it, in one turn, where they are.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn attach_to_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -1625,6 +1665,7 @@ pub async fn attach_to_session<S: SessionsContext>(
 
 /// The one turn naming the staged file. A failure leaves the file staged and
 /// granted, so it is logged rather than unwinding the attach.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn announce_attached<S: SessionsContext>(
     state: &S,
     session_id: &str,

@@ -29,6 +29,7 @@ pub fn refuse_all_users(ctx: &AuthContext, m: &ContextMatch) -> Result<(), AppEr
 
 /// `spec` as `ctx` may save it for `owner`: names resolve to the owner's
 /// machines, groups and labels whoever saves.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn resolve_owned_spec(
     pool: &PgPool,
     ctx: &AuthContext,
@@ -46,6 +47,7 @@ pub async fn resolve_owned_spec(
 
 /// An all-users item only reaches anyone while its owner is an admin, so
 /// setting it on another user's item would silently do nothing.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn refuse_new_all_users(
     pool: &PgPool,
     owner: Uuid,
@@ -265,6 +267,7 @@ async fn bulk_one(
 
 /// `PATCH /context` — applied directly, no proposal; one item's refusal
 /// leaves the rest applied.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn bulk_update<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

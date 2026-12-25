@@ -157,6 +157,7 @@ pub struct Check {
 
 /// Where `rule`, as given, pushes a launch over the cap. Dispatched workers are
 /// not looked at: what they carry depends on the dispatch.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn check(pool: &PgPool, rule: &ContextItem) -> Result<Check, sqlx::Error> {
     if rule.kind != "rule" || !rule.enabled {
         return Ok(Check::default());
@@ -209,6 +210,7 @@ pub async fn check(pool: &PgPool, rule: &ContextItem) -> Result<Check, sqlx::Err
 }
 
 /// `owner`'s item as `spec` would leave it, to [`check`] before it is written.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 pub async fn as_saved(
     pool: &PgPool,
     owner: Uuid,
@@ -253,6 +255,7 @@ pub async fn as_saved(
 
 /// The overflow a save of `spec` causes, or a refusal when the marked rules
 /// alone no longer fit.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 pub async fn admit(
     pool: &PgPool,
     owner: Uuid,

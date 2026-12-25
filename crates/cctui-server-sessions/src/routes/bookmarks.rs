@@ -62,6 +62,7 @@ fn q_terms(q: Option<&str>) -> Vec<String> {
     if terms.is_empty() { vec![raw.to_owned()] } else { terms }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_bookmarks<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -99,6 +100,7 @@ pub async fn list_bookmarks<S: SessionsContext>(
     Ok(Json(rows))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create_bookmark<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -148,6 +150,7 @@ pub async fn create_bookmark<S: SessionsContext>(
     Ok((StatusCode::CREATED, Json(row)))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn update_bookmark<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -171,6 +174,7 @@ pub async fn update_bookmark<S: SessionsContext>(
     row.map(Json).ok_or(StatusCode::NOT_FOUND)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn delete_bookmark<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

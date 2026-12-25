@@ -135,6 +135,7 @@ fn render_picks(questions: &Value, picks: &[Vec<usize>]) -> Option<String> {
 
 /// The session's open ask, when this message answers it: structured picks,
 /// or a typed answer that quotes the question as the ask form writes it.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn answered_ask<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -192,6 +193,7 @@ const COLD_SQL: &str = concat!(
 );
 
 /// Whether `user`'s rule turns a send into `session_id` into a follow-up now.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn applies(pool: &sqlx::PgPool, session_id: &str, user: Uuid) -> sqlx::Result<bool> {
     let row: Option<ColdRow> =
         sqlx::query_as(COLD_SQL).bind(session_id).bind(user).fetch_optional(pool).await?;
@@ -220,6 +222,7 @@ pub struct Message<'a> {
 
 /// `None` = send in place: warm cache, the user's rule says so, or the
 /// follow-up could not start.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn route<S: SessionsContext>(
     state: &S,
     caller: Option<&AuthContext>,
@@ -261,6 +264,7 @@ pub async fn route<S: SessionsContext>(
 
 /// A live reply from the conversation: an ask answer gets the cold rule (the
 /// composer already judged a typed send), then the context threshold as before.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn route_live<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,

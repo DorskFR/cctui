@@ -32,6 +32,7 @@ fn bad(msg: impl Into<String>) -> AppError {
 }
 
 /// The user the calling machine key and its session both belong to.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn calling_owner<S: SessionsContext>(
     state: &S,
     headers: &HeaderMap,
@@ -100,6 +101,7 @@ pub fn edited_spec(
 }
 
 /// `POST /api/v1/daemon/sessions/{id}/context`.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn context_tool<S: SessionsContext>(
     State(state): State<S>,
     headers: HeaderMap,
@@ -132,6 +134,7 @@ fn known_kind(kind: &str) -> Result<(), AppError> {
     if KINDS.contains(&kind) { Ok(()) } else { Err(bad("kind must be memory, prompt or rule")) }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn list<S: SessionsContext>(
     state: &S,
     owner: Uuid,
@@ -153,6 +156,7 @@ async fn list<S: SessionsContext>(
     })
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn show<S: SessionsContext>(
     state: &S,
     owner: Uuid,
@@ -198,6 +202,7 @@ pub fn shown_body(item: &ContextItem) -> String {
     )
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn saves_this_hour(pool: &sqlx::PgPool, session_id: &str) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT count(*) FROM context_tool_saves \
@@ -208,6 +213,7 @@ async fn saves_this_hour(pool: &sqlx::PgPool, session_id: &str) -> Result<i64, s
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn record_save(pool: &sqlx::PgPool, session_id: &str) {
     let done = sqlx::query(
         "WITH gone AS (DELETE FROM context_tool_saves \
@@ -222,6 +228,7 @@ async fn record_save(pool: &sqlx::PgPool, session_id: &str) {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner, session_id = %session_id))]
 async fn save<S: SessionsContext>(
     state: &S,
     owner: Uuid,
@@ -320,6 +327,7 @@ async fn save<S: SessionsContext>(
 }
 
 /// What a saved rule pushes out of a launch, once approved if it waits for that.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn overflow_warning(pool: &sqlx::PgPool, item: &ContextItem) -> Option<String> {
     let next = match approved_spec(item) {
         Some(spec) => cap::as_saved(pool, item.user_id, Some(item), &spec).await,
@@ -338,6 +346,7 @@ async fn overflow_warning(pool: &sqlx::PgPool, item: &ContextItem) -> Option<Str
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn file_approval_card<S: SessionsContext>(state: &S, session_id: &str, item: &ContextItem) {
     let req = AddUserActionRequest {
         title: approval_title(&item.kind, &item.name),

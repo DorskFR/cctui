@@ -60,6 +60,7 @@ pub async fn next_of(pool: &PgPool, id: &str) -> Result<Option<String>, sqlx::Er
 }
 
 /// The latest follow-up continuing `id` and how many continue it in all.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn followups_of(pool: &PgPool, id: &str) -> Result<(Option<String>, u32), sqlx::Error> {
     let row: Option<(Option<String>, i32)> = sqlx::query_as(concat!(
         "SELECT ",
@@ -136,6 +137,7 @@ const CHAIN_SQL: &str = concat!(
 type ThreadRow = (String, Option<String>, String, DateTime<Utc>, Option<String>, bool);
 
 /// The follow-up tree `id` belongs to, root first; empty when `id` is unknown.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn thread_of(pool: &PgPool, id: &str) -> Result<Vec<ThreadSession>, sqlx::Error> {
     let rows: Vec<ThreadRow> = sqlx::query_as(THREAD_SQL).bind(id).fetch_all(pool).await?;
     Ok(rows
@@ -178,6 +180,7 @@ pub fn parent_of(req: &SpawnRequest) -> Option<&str> {
 
 /// Remember which session the spawn under `spawn_key` follows up on.
 /// Best-effort: a lost intent leaves the session unlinked.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn remember_intent(pool: &PgPool, spawn_key: &str, req: &SpawnRequest) {
     let Some(parent) = parent_of(req) else { return };
     if let Err(e) = cctui_telemetry::db::traced(
@@ -316,6 +319,7 @@ async fn stamp_thread_root(
 }
 
 /// The recorded root of the line through `id`; `None` until a follow-up joins it.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn thread_root_of(pool: &PgPool, id: &str) -> Result<Option<String>, sqlx::Error> {
     let root: Option<Option<String>> =
         sqlx::query_scalar("SELECT thread_root_id FROM sessions WHERE id = $1")
@@ -327,6 +331,7 @@ pub async fn thread_root_of(pool: &PgPool, id: &str) -> Result<Option<String>, s
 
 /// Reaper tick: drop intents whose spawn never registered and finish the
 /// follow-up ops their watcher lost.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep<S: SessionsContext>(state: &S) {
     let cutoff = chrono::Utc::now() - chrono::Duration::seconds(INTENT_TTL_SECS);
     if let Err(e) = sqlx::query("DELETE FROM session_followup_intents WHERE created_at < $1")
@@ -379,6 +384,7 @@ pub async fn followup_for(
     Ok(chain.map(|chain| followup_from_brief(&chain, instruction)))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn chain_brief(
     pool: &PgPool,
     reader: brief::Reader<'_>,

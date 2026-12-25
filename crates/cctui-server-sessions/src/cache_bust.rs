@@ -55,6 +55,7 @@ pub fn one_hour_cache(adapter_id: Option<&str>, model: Option<&str>, short: bool
 
 /// The harness of a session, and whether its account turned the one-hour cache
 /// off, for [`one_hour_cache`].
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn cache_facts(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -211,6 +212,7 @@ const LIVE_LOOKBACK: i64 = 40;
 
 /// Judge a just-completed turn against the session's recent history. `turn` is
 /// not yet in `session_token_usage`, so it is appended to what is.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn judge_latest(pool: &sqlx::PgPool, session_id: &str, mut turn: Turn) -> Option<Bust> {
     type Row = (String, Option<String>, i64, i64, i64, bool, DateTime<Utc>);
     turn.message_id = format!("live-{}", uuid::Uuid::new_v4().simple());
@@ -258,6 +260,7 @@ pub fn status_message(cache_read: i64, bust: &Bust) -> String {
 
 /// Langfuse `(level, statusMessage)` for a just-completed gateway call, so a
 /// bust reads red in the trace view. `(None, None)` when nothing was lost.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn trace_annotation(
     pool: &sqlx::PgPool,
     session_id: Option<&str>,

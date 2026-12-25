@@ -294,6 +294,7 @@ pub struct PendingPermissionView {
 
 /// List all currently-pending permission requests (for web client
 /// reconciliation on (re)connect).
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_pending<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

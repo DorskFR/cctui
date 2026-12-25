@@ -49,6 +49,7 @@ const SELECT_COLS: &str = "id, name, content, description, kind, scope_owner, sc
 /// Owner-scoped list: a non-admin sees only the prompts they own; an admin sees
 /// all (including legacy NULL-owner rows). The `$1::uuid IS NULL` god-view
 /// binding collapses both cases.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_prompts<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -66,6 +67,7 @@ pub async fn list_prompts<S: SessionsContext>(
 
 /// `409` when the caller already has a prompt of that name, or, for any kind
 /// but `general`, one for that scope.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create_prompt<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -97,6 +99,7 @@ pub async fn create_prompt<S: SessionsContext>(
     Ok((StatusCode::CREATED, Json(row)))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn get_prompt<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -115,6 +118,7 @@ pub async fn get_prompt<S: SessionsContext>(
 
 /// Resolve the effective prompt of `kind` (default `review`) for `owner/repo`,
 /// applying most-specific-wins. Returns 404 when no candidate matches.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn resolve_prompt<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -178,6 +182,7 @@ fn most_specific(candidates: Vec<Prompt>, owner: &str, repo: &str) -> Option<Pro
 /// `DELETE /prompts/{id}` — owner-or-admin only. The god-view binding scopes the
 /// `DELETE` so a non-admin can never remove another user's (or a legacy
 /// NULL-owner) prompt; 0 rows affected → 404.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn delete_prompt<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

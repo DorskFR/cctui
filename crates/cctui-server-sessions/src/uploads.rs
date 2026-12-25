@@ -65,6 +65,7 @@ pub struct RawUpload {
 /// Any part with a `filename` is a file; a part
 /// named `request` is captured as `request_json`; other non-file parts are
 /// ignored.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn parse_upload_multipart(
     mut multipart: Multipart,
     caps: UploadCaps,

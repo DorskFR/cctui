@@ -151,6 +151,7 @@ pub async fn claimed(
 }
 
 /// The user sends it now: also one that was given up on.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn claim_one(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -164,6 +165,7 @@ pub async fn claim_one(
         .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn scheduled_turns(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -217,6 +219,7 @@ async fn authorize_author<S: SessionsContext>(state: &S, row: &ClaimedRow) -> Re
 ///
 /// A follow-up starts under the rights of `caller`, who sends it now, else
 /// under those of the message's author.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn deliver<S: SessionsContext>(
     state: &S,
     mut row: ClaimedRow,
@@ -263,6 +266,7 @@ pub async fn deliver<S: SessionsContext>(
 
 /// The cache is judged now, at delivery: by the time a message scheduled
 /// hours ago lands, the session it was typed into has usually gone cold.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn follow_up<S: SessionsContext>(
     state: &S,
     caller: Option<&crate::auth::AuthContext>,
@@ -308,6 +312,7 @@ const SETTLE_LOST_SQL: &str = "\
     RETURNING e.lane_id, e.status, e.last_error, \
               COALESCE(e.payload->>'kind' = 'scheduled_message', false)";
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn settle_lost<S: SessionsContext>(state: &S) -> sqlx::Result<()> {
     let mut settled: Vec<(uuid::Uuid, String, Option<String>, bool)> =
         sqlx::query_as(SETTLE_LOST_SQL)
@@ -354,6 +359,7 @@ struct LostPeer {
 
 /// The sender was told its message arrived. The follow-up's id keeps this to
 /// one event, however often it runs.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn tell_senders<S: SessionsContext>(state: &S) -> sqlx::Result<()> {
     let pool = state.pool();
     let lost: Vec<LostPeer> = sqlx::query_as(LOST_PEER_SQL).fetch_all(pool).await?;
@@ -390,6 +396,7 @@ async fn tell_senders<S: SessionsContext>(state: &S) -> sqlx::Result<()> {
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn record_turn(pool: &sqlx::PgPool, row: &ClaimedRow) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO scheduled_turns (turn_id, session_id, event_id, scheduled_at) \
@@ -405,6 +412,7 @@ async fn record_turn(pool: &sqlx::PgPool, row: &ClaimedRow) -> sqlx::Result<()> 
 }
 
 /// Settle a send-now claim, which no lane worker holds.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn settle(
     pool: &sqlx::PgPool,
     held: claim::Held,

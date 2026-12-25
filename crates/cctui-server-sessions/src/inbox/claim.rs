@@ -140,6 +140,7 @@ const CLAIM_LANES_SQL: &str = concat!(
               l.spawn_command_id, l.claim_token"
 );
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn claim_lanes(
     pool: &PgPool,
     limit: i64,
@@ -221,6 +222,7 @@ pub async fn release_lane(pool: &PgPool, lane_id: Uuid, token: Uuid) -> sqlx::Re
     .map(|done| done.rows_affected())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn mark_delivered(
     pool: &PgPool,
     held: Held,
@@ -242,6 +244,7 @@ pub async fn mark_delivered(
     .map(|done| done.rows_affected())
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn defer(pool: &PgPool, held: Held) -> sqlx::Result<u64> {
     sqlx::query(
         "UPDATE inbox_events SET status = 'pending', next_attempt_at = now(), claim_token = NULL \
@@ -255,6 +258,7 @@ pub async fn defer(pool: &PgPool, held: Held) -> sqlx::Result<u64> {
 }
 
 /// Each event counts the attempt against its own budget.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn mark_dead(
     pool: impl sqlx::PgExecutor<'_>,
     held: Held,
@@ -306,6 +310,7 @@ const RETRY_BATCH_SQL: &str = "\
     WHERE e.batch_id = $1 AND e.status = 'claimed' AND e.claim_token = $2 \
     RETURNING e.attempts, e.status = 'dead'";
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn retry_batch(
     pool: impl sqlx::PgExecutor<'_>,
     held: Held,
@@ -338,6 +343,7 @@ async fn retry_batch(
     })
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn reclaim_stranded(pool: &PgPool) -> sqlx::Result<u64> {
     sqlx::query(
         "UPDATE inbox_events SET status = 'pending', claim_token = NULL \
@@ -348,6 +354,7 @@ pub async fn reclaim_stranded(pool: &PgPool) -> sqlx::Result<u64> {
     .map(|done| done.rows_affected())
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn cancel_expired(pool: &PgPool) -> sqlx::Result<u64> {
     sqlx::query(
         "UPDATE inbox_events SET status = 'cancelled', last_error = 'expired before delivery' \

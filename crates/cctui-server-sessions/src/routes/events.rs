@@ -84,6 +84,7 @@ impl Viewer {
 ///
 /// `subject` narrows to one session or machine on the per-subject routes;
 /// `q` applies the caller's filters on top.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch<S: SessionsContext>(
     state: &S,
     viewer: Viewer,
@@ -179,6 +180,7 @@ pub async fn session_events<S: SessionsContext>(
 }
 
 /// `GET /api/v1/machines/{machine_id}/events`
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, machine_id = %machine_id))]
 pub async fn machine_events<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

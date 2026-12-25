@@ -78,6 +78,7 @@ fn to_outcome(row: Row) -> SessionOutcome {
 }
 
 /// A declaration and the turn-end inference must never both land for one turn.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn lock_session(conn: &mut sqlx::PgConnection, session_id: &str) -> sqlx::Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('session_outcome:' || $1))")
         .bind(session_id)
@@ -86,6 +87,7 @@ async fn lock_session(conn: &mut sqlx::PgConnection, session_id: &str) -> sqlx::
         .map(|_| ())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn insert(
     conn: &mut sqlx::PgConnection,
     session_id: &str,
@@ -103,6 +105,7 @@ async fn insert(
     Ok(to_outcome(row))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn latest_result_file(
     conn: &mut sqlx::PgConnection,
     session_id: &str,
@@ -117,6 +120,7 @@ async fn latest_result_file(
 ///
 /// # Errors
 /// A database failure.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn declare<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -137,6 +141,7 @@ pub async fn declare<S: SessionsContext>(
 }
 
 /// Producers keyed on a stored outcome plug in here.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn on_declared<S: SessionsContext>(state: &S, outcome: &SessionOutcome) -> bool {
     state.bus().publish_server(cctui_proto::ws::ServerEvent::SessionOutcome {
         session_id: outcome.session_id.clone(),
@@ -162,6 +167,7 @@ pub async fn on_declared<S: SessionsContext>(state: &S, outcome: &SessionOutcome
 ///
 /// # Errors
 /// A database failure.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn latest_of(
     pool: &sqlx::PgPool,
     session_ids: &[String],
@@ -198,6 +204,7 @@ const fn refused(error: String) -> DeclareOutcomeResult {
 ///
 /// # Errors
 /// The caller does not own the session, or a database failure.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn daemon_declare<S: SessionsContext>(
     State(state): State<S>,
     headers: HeaderMap,
