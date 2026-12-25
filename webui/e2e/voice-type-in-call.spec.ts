@@ -98,6 +98,11 @@ for (const { width, touch } of [
 				await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
 			).toBeLessThanOrEqual(0);
 
+			const wave = (await c.bar.locator('.wave').boundingBox())!;
+			const said = (await c.bar.locator('.status').boundingBox())!;
+			expect(said.x - wave.x - wave.width, 'the wave stands beside its status').toBeLessThanOrEqual(12);
+			expect(said.x - wave.x - wave.width).toBeGreaterThanOrEqual(0);
+
 			await text.click();
 			await page.keyboard.type('see ');
 			await page.keyboard.insertText('https://acme.test/widgets');

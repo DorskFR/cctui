@@ -62,6 +62,7 @@
 	.live-bar {
 		display: flex;
 		align-items: center;
+		justify-content: flex-end;
 		gap: var(--sp-2);
 		min-width: 0;
 		/* As high with its buttons as without: they come and go with the status. */
