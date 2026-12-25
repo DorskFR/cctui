@@ -67,6 +67,12 @@ impl BusyTurn {
         BUSY_TURNS.fetch_add(1, Ordering::SeqCst);
         Self(())
     }
+
+    /// How many are held in this process.
+    #[must_use]
+    pub fn held() -> usize {
+        BUSY_TURNS.load(Ordering::SeqCst)
+    }
 }
 
 impl Drop for BusyTurn {
