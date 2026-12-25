@@ -6,7 +6,7 @@
 	import EventRow from './EventRow.svelte';
 	import { foldChildCreations } from './eventFold';
 	import { EVENT_PAGE, endpoints, qk, useEvents } from '#lib/queries/index.ts';
-	import { appendPage, filterQuery, matchesFilters, mergeLive, nextCursor, type EventFilters } from '#lib/events.ts';
+	import { appendPage, filterQuery, matchesFilters, mergeLive, nextCursor, pagesJoin, type EventFilters } from '#lib/events.ts';
 	import { ws } from '#lib/ws.svelte.ts';
 	import { errMessage } from '#lib/api.ts';
 	import { m } from '#lib/paraglide/messages.js';
@@ -20,15 +20,17 @@
 	type Extra = {
 		key: string;
 		rows: EventRecord[];
+		/** The row the first of these pages was fetched behind. */
+		from: number | null;
 		state: 'idle' | 'loading' | 'error' | 'done';
 		error: string | null;
 	};
 	const key = $derived(JSON.stringify(query));
-	const fresh = (k: string): Extra => ({ key: k, rows: [], state: 'idle', error: null });
+	const fresh = (k: string): Extra => ({ key: k, rows: [], from: null, state: 'idle', error: null });
 	// Pages past the first hang under the filter key they were fetched for; a
 	// filter change leaves them behind without an effect resetting anything.
 	let fetched = $state<Extra>(fresh(''));
-	const more = $derived(fetched.key === key ? fetched : fresh(key));
+	const more = $derived(fetched.key === key && pagesJoin(first.data, fetched.from) ? fetched : fresh(key));
 
 	const rows = $derived(appendPage(first.data?.events ?? [], more.rows));
 	const items = $derived(foldChildCreations(rows));
@@ -50,11 +52,12 @@
 		const before = nextCursor(rows);
 		const k = key;
 		if (before === null || more.state === 'loading') return;
-		fetched = { ...more, key: k, state: 'loading', error: null };
+		fetched = { ...more, key: k, from: more.from ?? before, state: 'loading', error: null };
 		try {
 			const page = await endpoints.events({ ...query, before: String(before), limit: String(EVENT_PAGE) });
 			if (key !== k) return;
 			fetched = {
+				...fetched,
 				key: k,
 				rows: appendPage(fetched.rows, page.events),
 				state: page.has_more ? 'idle' : 'done',

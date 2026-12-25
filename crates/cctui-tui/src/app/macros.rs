@@ -16,7 +16,7 @@ pub struct Macro {
 #[derive(Debug, Default)]
 pub struct MacroState {
     pub items: Vec<Macro>,
-    /// `data.macros.enabled`: the web UI hides the menu when it is off.
+    /// `data.macros.enabled`: when it is off neither client opens the list.
     pub enabled: bool,
     pub picker: Option<MacrosPicker>,
 }
@@ -108,7 +108,7 @@ pub fn reduce_macros(app: &mut App, action: MacroAction) -> Vec<Effect> {
 }
 
 fn open(app: &mut App) {
-    if app.macros.items.is_empty() {
+    if !app.macros.enabled || app.macros.items.is_empty() {
         let why = if app.macros.enabled {
             "no macros defined — add them in the web UI's settings"
         } else {
@@ -165,6 +165,9 @@ fn insert(app: &mut App) -> Vec<Effect> {
     app.input_active = true;
     super::drafts::on_input(app)
 }
+
+#[cfg(test)]
+mod every_case;
 
 #[cfg(test)]
 mod tests {
