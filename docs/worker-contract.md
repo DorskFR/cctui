@@ -1555,7 +1555,7 @@ The event's `payload`:
 
 ```jsonc
 {
-  "session_id": "…",
+  "session_id": "…", // when deduplicated, the session of the run it joined
   "dispatcher": "k8s",
   "handle": "jobs/cctui-worker-…",
   "namespace": "cctui", // absent when the dispatcher has none
@@ -1617,6 +1617,11 @@ position is a hint from the server's dispatch records). Otherwise it answers
 
 Poll until `done`; `final_assistant_text` is already populated while the
 session runs (the latest completed message), so a service can show progress.
+
+A `deduplicated` answer names the session of the run it joined, so it can be
+polled like the first one. The server finds that run by its dispatch record,
+kept for 7 days; without one a readable id is answered with a new id that never
+runs.
 
 A dispatched session whose turn ends waiting on a Claude Code background task
 that never reports back is re-prompted once after 10 minutes of quiet
