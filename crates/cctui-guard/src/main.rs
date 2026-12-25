@@ -16,7 +16,7 @@ use cctui_guard::engine::WorkflowEngine;
 use cctui_guard::exec::WhyRing;
 use cctui_guard::ir::{NetworkDefault, Workflow};
 use cctui_guard::lint::{Diagnostic, LintReport, Severity};
-use cctui_guard::parser::step_heading_numbers;
+use cctui_guard::parser::{speaks_to_guard, step_heading_numbers};
 use cctui_guard::resolve::{ResolvedSets, resolve_sets};
 use cctui_guard::server::router_with_why;
 
@@ -248,9 +248,15 @@ fn load_workflow(path: &Path) -> anyhow::Result<(Workflow, Vec<u32>)> {
         let ids = workflow.steps.iter().map(|s| s.id).collect();
         Ok((workflow, ids))
     } else {
-        let workflow = Workflow::compile(&text)
+        let mut workflow = Workflow::compile(&text)
             .map_err(|e| anyhow::anyhow!("prompt file {}: {e}", path.display()))?;
-        Ok((workflow, step_heading_numbers(&text)))
+        if speaks_to_guard(&text) {
+            return Ok((workflow, step_heading_numbers(&text)));
+        }
+        // Without a rule a number used twice drops nothing, and no import is needed.
+        workflow.rules.clear();
+        let ids = workflow.steps.iter().map(|s| s.id).collect();
+        Ok((workflow, ids))
     }
 }
 
@@ -587,6 +593,57 @@ mod tests {
         }
         for rest in ["", "# Step 2\n", "```\n# Step 1\n```\n"] {
             assert!(start(rest).is_ok(), "{rest:?}");
+        }
+    }
+
+    /// A prompt without a word to the guard starts whatever its headings say, and one word brings
+    /// the strict reading back: odd headings with nothing, and with each thing one can say.
+    #[test]
+    fn only_a_prompt_that_speaks_to_the_guard_can_be_refused() {
+        let start = |text: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("prompt.md");
+            std::fs::write(&path, text).unwrap();
+            let (workflow, ids) = load_workflow(&path)?;
+            let resolved = resolve_sets(None, &dir.path().join("none.md"), &path, &workflow);
+            preflight(false, &workflow, &ids, &resolved, &LoadedRegistry::default())?;
+            anyhow::Ok(ids)
+        };
+        let said = [
+            "[allowed]: Read",
+            "[disallowed]: git push",
+            "[transition]: Exit",
+            "[network]: *",
+            "[gate]: make test",
+            "[compact]",
+            "[llmjudge]\n- Is it done?",
+            "```guard\nexit: true\n```",
+        ];
+        for heading in [
+            "## Step 1b: Look",
+            "# Step 0",
+            "### Step 1.1: Look",
+            "### Step 1-2",
+            "## Step 1 again",
+        ] {
+            for above in
+                ["", "[docs]: https://h.example\n", "```\n[docs]: x\n```\n", "[rules]: ./x.md\n"]
+            {
+                let alone = format!("{above}Fix it.\n\n{heading}\ntext\n");
+                assert!(start(&alone).is_ok(), "{alone}: {:?}", start(&alone));
+                let text = format!("{above}Fix it.\n\n# Step 1: One\n{heading}\ntext\n# Step 2\n");
+                assert_eq!(start(&text).unwrap(), [1, 2], "{text}");
+            }
+            for rule in said {
+                let text = format!("Fix it.\n\n# Step 1: One\n{rule}\n{heading}\ntext\n");
+                assert!(start(&text).is_err(), "{text}");
+                let fine = format!("Fix it.\n\n# Step 1: One\n{rule}\n# Step 2\ntext\n");
+                assert_eq!(start(&fine).unwrap(), [1, 2], "{fine}");
+            }
+            for header in ["[guard]: v1", "[Network-Default]: deny"] {
+                let text = format!("{header}\n# Step 1: One\n{heading}\ntext\n");
+                assert!(start(&text).is_err(), "{text}");
+            }
         }
     }
 

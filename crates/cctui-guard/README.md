@@ -205,7 +205,10 @@ models — re-injection re-anchors context without discarding it unless a step
 explicitly asks to trim.
 
 Steps are numbered from 1: a `# Step 0` would not be guarded, so it refuses
-startup. The engine starts on the lowest-numbered step.
+startup, as do `# Step 1b` and a number used twice. The engine starts on the
+lowest-numbered step. A prompt that says nothing to the guard (no annotation, no
+`[guard]` or `[network-default]` header, no `guard` block) is never refused,
+whatever its headings are.
 
 ## Compiled IR + JSON schema
 
