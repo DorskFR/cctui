@@ -1777,12 +1777,14 @@ Two parts, surfaced for the daemon to attach as session metadata:
   whether an unenforced ruleset was fatal. `seccomp_blocked` lists the denied
   syscalls: process debugging (`ptrace`, `process_vm_readv`/`writev`), uid/gid
   changes (a no-op to the worker id is allowed), mounts and root changes,
-  kernel/module loading, namespaces (`unshare`, `setns`), kernel attack surface
-  (`bpf`, `perf_event_open`, `userfaultfd`, `io_uring_setup`/`enter`/`register`,
-  `open_by_handle_at`), the keyring (`keyctl`, `add_key`, `request_key`) and
+  kernel/module loading, namespaces (`unshare`, `setns`, `clone` with a
+  namespace flag), kernel attack surface (`bpf`, `perf_event_open`,
+  `userfaultfd`, `io_uring_setup`/`enter`/`register`, `open_by_handle_at`), the keyring (`keyctl`, `add_key`, `request_key`) and
   `personality` except the query and the `PER_LINUX`/`PER_LINUX32`/`UNAME26`
   personas. Denied calls return `EPERM`; libuv (node) and tokio read that as
-  "io_uring unavailable" and use their thread pools.
+  "io_uring unavailable" and use their thread pools. `clone3` returns `ENOSYS`, as
+  under Docker's default profile: a filter can't read its flags, and the C
+  library falls back to `clone`.
   Under `CCTUI_GUARD_EXEC=1` the report also carries `"exec_guarded": true`;
   the key is absent otherwise.
 

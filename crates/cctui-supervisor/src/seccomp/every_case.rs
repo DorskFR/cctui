@@ -4,6 +4,7 @@ use super::*;
 
 const ALLOW: u32 = 0x7fff_0000;
 const EPERM: u32 = 0x0005_0001;
+const ENOSYS: u32 = 0x0005_0026;
 const KILL_PROCESS: u32 = 0x8000_0000;
 const X86_64: u32 = 0xC000_003E;
 const AARCH64: u32 = 0xC000_00B7;
@@ -98,7 +99,11 @@ fn every_call_number_is_judged() {
                 || (cfg!(target_arch = "x86_64") && (512..=547).contains(&call))
                 || (arg == 0 && SETTERS.iter().any(|(setter, _)| *setter == number))
                 || (arg != 0 && number == libc::SYS_personality);
-            let want = if denied { EPERM } else { ALLOW };
+            let want = match number {
+                libc::SYS_clone3 => ENOSYS,
+                _ if denied => EPERM,
+                _ => ALLOW,
+            };
             cases += 1;
             let got = verdict(&filter, HERE, call, args);
             if got != want {
@@ -108,6 +113,30 @@ fn every_call_number_is_judged() {
                 cases += 1;
                 if verdict(&filter, arch, call, args) != KILL_PROCESS {
                     wrong.push(format!("call {call} from {arch:#x}"));
+                }
+            }
+        }
+    }
+    report(cases, &wrong);
+}
+
+/// Every pair of the 32 flags `clone` takes, with the bits above them set and not: it runs only
+/// without a flag for a new namespace.
+#[test]
+fn a_clone_runs_only_without_a_new_namespace() {
+    const NAMESPACES: u32 = 0x7E02_0000;
+    let filter = program(1000);
+    let mut cases = 0;
+    let mut wrong = Vec::new();
+    for one in 0..32 {
+        for two in 0..32 {
+            for high in [0, u64::from(u32::MAX) << 32] {
+                let flags = (1_u32 << one) | (1 << two);
+                let want = if flags & NAMESPACES == 0 { ALLOW } else { EPERM };
+                cases += 1;
+                let args = [u64::from(flags) | high, 0, 0, 0, 0, 0];
+                if verdict(&filter, HERE, libc::SYS_clone as u32, args) != want {
+                    wrong.push(format!("{flags:#x}"));
                 }
             }
         }
