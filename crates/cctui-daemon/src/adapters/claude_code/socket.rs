@@ -1327,18 +1327,23 @@ mod tests {
         let server = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else { return };
-                let (read_half, mut write_half) = stream.into_split();
-                let mut reader = BufReader::new(read_half);
-                let mut req = String::new();
-                if reader.read_line(&mut req).await.unwrap_or(0) == 0 {
-                    continue;
-                }
-                attach_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                write_half.write_all(b"{\"ok\":true,\"op\":\"attach\"}\n").await.unwrap();
-                write_half.write_all(frame.as_bytes()).await.unwrap();
-                let mut rest = Vec::new();
-                reader.read_to_end(&mut rest).await.unwrap();
-                keys_seen.lock().unwrap().extend_from_slice(&rest);
+                let attach_count = std::sync::Arc::clone(&attach_count);
+                let keys_seen = std::sync::Arc::clone(&keys_seen);
+                // A submit keeps its attach while it probes the screen on another one.
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    let mut req = String::new();
+                    if reader.read_line(&mut req).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    attach_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    write_half.write_all(b"{\"ok\":true,\"op\":\"attach\"}\n").await.unwrap();
+                    write_half.write_all(frame.as_bytes()).await.unwrap();
+                    let mut rest = Vec::new();
+                    reader.read_to_end(&mut rest).await.unwrap();
+                    keys_seen.lock().unwrap().extend_from_slice(&rest);
+                });
             }
         });
         (server, attaches, typed)
