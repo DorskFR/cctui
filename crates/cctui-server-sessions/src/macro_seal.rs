@@ -116,11 +116,60 @@ impl Tally {
     }
 }
 
-/// Seals what was stored readable, earlier versions included.
+/// How many stored values prove the vault key.
+const SAMPLE: i64 = 50;
+
+/// Whether the vault key is the one this database was written under. A mistaken key would
+/// seal every macro, and their readable text is the only copy.
+///
+/// The credentials decide, and only without any the macros sealed so far: more of them must
+/// open than not. One may be left from an older key, or be added under a mistaken one.
+async fn key_is_proven(pool: &PgPool, key: &[u8]) -> Result<bool, sqlx::Error> {
+    for sql in [
+        "(SELECT encrypted_key FROM api_keys WHERE encrypted_key LIKE 'v1:%' LIMIT $1) \
+         UNION ALL (SELECT encrypted_refresh_token FROM account_providers \
+                     WHERE encrypted_refresh_token LIKE 'v1:%' LIMIT $1) \
+         UNION ALL (SELECT encrypted_access_token FROM account_providers \
+                     WHERE encrypted_access_token LIKE 'v1:%' LIMIT $1)",
+        "SELECT sealed #>> '{}' FROM user_settings, \
+                jsonb_path_query(data, '$.macros.items[*].sealed_prompt') AS sealed LIMIT $1",
+    ] {
+        let stored: Vec<String> = sqlx::query_scalar(sql).bind(SAMPLE).fetch_all(pool).await?;
+        if stored.is_empty() {
+            continue;
+        }
+        let open = stored.iter().filter(|value| cctui_crypto::opens(value, key)).count();
+        if open * 2 > stored.len() {
+            return Ok(true);
+        }
+        tracing::error!(
+            open,
+            of = stored.len(),
+            "stored macros are not sealed: the vault key does not open what this server has \
+             stored. Check CCTUI_VAULT_KEY"
+        );
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Seals what was stored readable, earlier versions included. `None` when it was not tried,
+/// see [`key_is_proven`].
 ///
 /// One pass over each table in key order, a batch at a time. It keeps no place: a
 /// pass that is cut off starts over, and what it had sealed costs only a read.
-pub async fn seal_stored(pool: &PgPool) -> [Tally; 2] {
+pub async fn seal_stored(pool: &PgPool) -> Option<[Tally; 2]> {
+    let key = vault_key();
+    if !key.is_empty() {
+        match key_is_proven(pool, &key).await {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(err) => {
+                tracing::warn!(%err, "stored macros are not sealed: the vault key was not checked");
+                return None;
+            }
+        }
+    }
     // The text form has a name of its own: ORDER BY would sort by it, not by the
     // column, and the next batch would skip rows.
     let tables = [
@@ -148,7 +197,7 @@ pub async fn seal_stored(pool: &PgPool) -> [Tally; 2] {
         match seal_rows(pool, select, update, again).await {
             Ok(done) => *tally = done,
             Err(err) => {
-                tracing::warn!(%err, table, "sealing stored macros broke off, it goes on in an hour");
+                tracing::warn!(%err, table, "sealing stored macros broke off, it starts over in an hour");
                 continue;
             }
         }
@@ -159,7 +208,7 @@ pub async fn seal_stored(pool: &PgPool) -> [Tally; 2] {
             tracing::info!(table, sealed, unopenable, readable, "stored macros");
         }
     }
-    tallies
+    Some(tallies)
 }
 
 async fn seal_rows(

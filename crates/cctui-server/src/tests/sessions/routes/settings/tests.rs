@@ -624,128 +624,218 @@ async fn a_replaced_copy_is_kept_and_can_be_put_back() {
 async fn a_macros_redacted_text_is_stored_sealed_and_served_real() {
     use cctui_server_sessions::macro_seal::seal_stored;
     use cctui_server_sessions::routes::settings_history::{list, restore};
-    let Some(url) = cctui_server_kernel::test_support::db_url("settings_macro_seal") else {
-        return;
-    };
-    cctui_server_kernel::crypto::install_vault_key(vec![7u8; 32]);
-    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
-    let state = || State(AppState::for_test(pool.clone()));
-    let user_id = a_user(&pool).await;
-    let read = async || get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
-    let sealed_on_disk = async || {
-        let stored: String = sqlx::query_scalar(
-            "SELECT string_agg(data::text, '') FROM (SELECT data FROM user_settings \
+    cctui_server_kernel::test_support::with_isolated_database(
+        "settings_macro_seal",
+        |pool| async move {
+            crate::db::migrate(&pool, false).await.unwrap();
+            cctui_server_kernel::crypto::install_vault_key(vec![7u8; 32]);
+            let state = || State(AppState::for_test(pool.clone()));
+            let user_id = a_user(&pool).await;
+            let read = async || get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+            let sealed_on_disk = async || {
+                let stored: String = sqlx::query_scalar(
+                    "SELECT string_agg(data::text, '') FROM (SELECT data FROM user_settings \
               WHERE user_id = $1 UNION ALL SELECT data FROM user_settings_history \
               WHERE user_id = $1) d",
-        )
-        .bind(user_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert!(!stored.contains("hunter"), "{stored}");
-    };
-    let with = |secret: &str| {
-        let prompt = format!("log in with <redacted>{secret}</redacted>");
-        let mut data = json!({ "macros": { "enabled": true, "items": [
+                )
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert!(!stored.contains("hunter"), "{stored}");
+            };
+            let with = |secret: &str| {
+                let prompt = format!("log in with <redacted>{secret}</redacted>");
+                let mut data = json!({ "macros": { "enabled": true, "items": [
             { "id": "m1", "title": "Log in", "prompt": prompt },
         ] } });
-        clamp_macros(&mut data);
-        data
-    };
+                clamp_macros(&mut data);
+                data
+            };
 
-    // As an older server stored them, with one earlier version.
-    for (table, secret) in [("user_settings_history", "hunter1"), ("user_settings", "hunter2")] {
-        let (more, at) =
-            if table == "user_settings" { ("", "") } else { (", saved_at", ", now()") };
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO {table} (user_id, version, data{more}) VALUES ($1, 1, $2{at})"
+            // As an older server stored them, with one earlier version.
+            for (table, secret) in
+                [("user_settings_history", "hunter1"), ("user_settings", "hunter2")]
+            {
+                let (more, at) =
+                    if table == "user_settings" { ("", "") } else { (", saved_at", ", now()") };
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "INSERT INTO {table} (user_id, version, data{more}) VALUES ($1, 1, $2{at})"
+                )))
+                .bind(user_id)
+                .bind(with(secret))
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            let open_page = read().await;
+            assert_eq!(open_page.data, with("hunter2"));
+            seal_stored(&pool).await;
+            sealed_on_disk().await;
+            let after = read().await;
+            assert_eq!((after.data, after.revision), (open_page.data.clone(), open_page.revision));
+
+            let count = async || list(state(), Extension(ctx(user_id))).await.unwrap().0.versions;
+            let same = save(&pool, user_id, open_page.data.clone()).await;
+            assert_eq!(same.data, open_page.data, "the answer of a save is the real text too");
+            assert_eq!(count().await.len(), 1, "a save of the same adds no version");
+            save(&pool, user_id, with("hunter3")).await;
+            assert_eq!(read().await.data, with("hunter3"));
+            sealed_on_disk().await;
+
+            let oldest = count().await.last().unwrap().id;
+            let back = restore(state(), Extension(ctx(user_id)), Path(oldest)).await.unwrap().0;
+            assert_eq!(back.data, with("hunter1"));
+            sealed_on_disk().await;
+
+            let mut foreign = with("hunter4");
+            foreign["macros"]["items"][0]["prompt"] = json!("log in with [REDACTED:user]");
+            foreign["macros"]["items"][0]["sealed_prompt"] =
+                json!(cctui_server_kernel::crypto::encrypt("log in", &[8; 32]));
+            let unreadable: i64 = sqlx::query_scalar(
+                "INSERT INTO user_settings_history (user_id, version, data, saved_at) \
+         VALUES ($1, 1, $2, now()) RETURNING id",
+            )
+            .bind(user_id)
+            .bind(foreign)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let refused =
+                restore(state(), Extension(ctx(user_id)), Path(unreadable)).await.unwrap_err();
+            assert_eq!(refused.status(), axum::http::StatusCode::CONFLICT);
+            assert_eq!(read().await.data, with("hunter1"), "no bare mask in its place");
+        },
+    )
+    .await;
+}
+
+/// Two servers pass over both tables at once. The ids of the earlier versions cross a
+/// thousand, where numbers and their text sort differently.
+#[tokio::test]
+async fn stored_macros_are_all_sealed_and_counted_by_two_servers_at_once() {
+    use cctui_server_sessions::macro_seal::{Tally, seal_stored};
+    cctui_server_kernel::crypto::install_vault_key(vec![7u8; 32]);
+    cctui_server_kernel::test_support::with_isolated_database(
+        "macro_seal_all",
+        |pool| async move {
+            crate::db::migrate(&pool, false).await.unwrap();
+            let foreign =
+                cctui_server_kernel::crypto::encrypt("<redacted>old</redacted>", &[8; 32]);
+            let user_id = a_user(&pool).await;
+            sqlx::query(
+                "INSERT INTO users (id, name, key_hash) \
+             SELECT u, u::text, u::text FROM (SELECT gen_random_uuid() AS u \
+               FROM generate_series(1, 119)) ids",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let readable = "jsonb_build_object('macros', jsonb_build_object('items', \
+             jsonb_build_array(jsonb_build_object( \
+                 'id', 'm', 'prompt', '<redacted>hunter</redacted>'))))";
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO user_settings (user_id, version, data) SELECT id, 1, {readable} FROM users"
         )))
-        .bind(user_id)
-        .bind(with(secret))
         .execute(&pool)
         .await
         .unwrap();
-    }
-    let open_page = read().await;
-    assert_eq!(open_page.data, with("hunter2"));
-    seal_stored(&pool).await;
-    sealed_on_disk().await;
-    let after = read().await;
-    assert_eq!((after.data, after.revision), (open_page.data.clone(), open_page.revision));
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO user_settings_history (id, user_id, version, data, saved_at) \
+             OVERRIDING SYSTEM VALUE \
+             SELECT n, $1, 1, {readable}, now() FROM generate_series(941, 1060) n"
+            )))
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE user_settings_history SET data = jsonb_set(data, '{macros,items,0}', \
+                 jsonb_build_object('id', 'x', 'prompt', '[REDACTED:user]', \
+                                    'sealed_prompt', $1::text)) WHERE id = 1000",
+            )
+            .bind(&foreign)
+            .execute(&pool)
+            .await
+            .unwrap();
 
-    let count = async || list(state(), Extension(ctx(user_id))).await.unwrap().0.versions;
-    let same = save(&pool, user_id, open_page.data.clone()).await;
-    assert_eq!(same.data, open_page.data, "the answer of a save is the real text too");
-    assert_eq!(count().await.len(), 1, "a save of the same adds no version");
-    save(&pool, user_id, with("hunter3")).await;
-    assert_eq!(read().await.data, with("hunter3"));
-    sealed_on_disk().await;
-
-    let oldest = count().await.last().unwrap().id;
-    let back = restore(state(), Extension(ctx(user_id)), Path(oldest)).await.unwrap().0;
-    assert_eq!(back.data, with("hunter1"));
-    sealed_on_disk().await;
-
-    let mut foreign = with("hunter4");
-    foreign["macros"]["items"][0]["prompt"] = json!("log in with [REDACTED:user]");
-    foreign["macros"]["items"][0]["sealed_prompt"] =
-        json!(cctui_server_kernel::crypto::encrypt("log in", &[8; 32]));
-    let unreadable: i64 = sqlx::query_scalar(
-        "INSERT INTO user_settings_history (user_id, version, data, saved_at) \
-         VALUES ($1, 1, $2, now()) RETURNING id",
+            let users: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM users").fetch_one(&pool).await.unwrap();
+            let current =
+                Tally { sealed: usize::try_from(users).unwrap(), unopenable: 0, readable: 0 };
+            let earlier = Tally { sealed: 119, unopenable: 1, readable: 0 };
+            let both = tokio::join!(seal_stored(&pool), seal_stored(&pool));
+            assert_eq!(both, (Some([current, earlier]), Some([current, earlier])));
+            let left: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM (SELECT data FROM user_settings \
+                 UNION ALL SELECT data FROM user_settings_history) d \
+              WHERE data::text LIKE '%hunter%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(left, 0);
+            let kept: Option<String> = sqlx::query_scalar(
+                "SELECT data #>> '{macros,items,0,sealed_prompt}' FROM user_settings_history \
+              WHERE id = 1000",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(kept.as_ref(), Some(&foreign), "what another key sealed stays as it is");
+        },
     )
-    .bind(user_id)
-    .bind(foreign)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    let refused = restore(state(), Extension(ctx(user_id)), Path(unreadable)).await.unwrap_err();
-    assert_eq!(refused.status(), axum::http::StatusCode::CONFLICT);
-    assert_eq!(read().await.data, with("hunter1"), "no bare mask in its place");
-
-    sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
+    .await;
 }
 
 #[tokio::test]
-async fn stored_macros_are_sealed_past_the_first_batch_and_counted() {
-    let Some(url) = cctui_server_kernel::test_support::db_url("settings_macro_seal_many") else {
-        return;
-    };
+async fn a_mistaken_vault_key_seals_no_stored_macro() {
+    use cctui_server_kernel::crypto::encrypt;
+    use cctui_server_sessions::macro_seal::seal_stored;
     cctui_server_kernel::crypto::install_vault_key(vec![7u8; 32]);
-    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
-    let user_id = a_user(&pool).await;
-    let foreign = cctui_server_kernel::crypto::encrypt("<redacted>old</redacted>", &[8; 32]);
-    sqlx::query(
-        "INSERT INTO user_settings_history (user_id, version, data, saved_at) \
-         SELECT $1, 1, jsonb_build_object('macros', jsonb_build_object('items', \
-             CASE WHEN n = 120 \
-                  THEN jsonb_build_array(jsonb_build_object( \
-                      'id', 'x', 'prompt', '[REDACTED:user]', 'sealed_prompt', $2::text)) \
-                  ELSE jsonb_build_array(jsonb_build_object( \
-                      'id', 'm', 'prompt', '<redacted>hunter' || n || '</redacted>')) END)), now() \
-           FROM generate_series(1, 120) n",
-    )
-    .bind(user_id)
-    .bind(&foreign)
-    .execute(&pool)
-    .await
-    .unwrap();
+    cctui_server_kernel::test_support::with_isolated_database("macro_seal_key", |pool| async move {
+        crate::db::migrate(&pool, false).await.unwrap();
+        let user_id = a_user(&pool).await;
+        let data = json!({ "macros": { "items": [
+            { "id": "m", "prompt": "<redacted>hunter2</redacted>" },
+        ] } });
+        sqlx::query("INSERT INTO user_settings (user_id, version, data) VALUES ($1, 1, $2)")
+            .bind(user_id)
+            .bind(&data)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let provider: Uuid = sqlx::query_scalar(
+            "WITH a AS (INSERT INTO accounts (user_id, name) VALUES ($1, 'work') RETURNING id) \
+             INSERT INTO account_providers (user_id, account_id, provider, encrypted_refresh_token) \
+             SELECT $1, id, 'anthropic', $2 FROM a RETURNING id",
+        )
+        .bind(user_id)
+        .bind(encrypt("token", &[8; 32]))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let stored = async || -> serde_json::Value {
+            sqlx::query_scalar("SELECT data FROM user_settings WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
 
-    let [_, earlier] = cctui_server_sessions::macro_seal::seal_stored(&pool).await;
-    assert!(earlier.sealed >= 119 && earlier.unopenable >= 1, "{earlier:?}");
-    let (readable, sealed, kept): (i64, i64, i64) = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE data::text LIKE '%hunter%'), \
-                count(*) FILTER (WHERE data @? '$.macros.items[*].sealed_prompt'), \
-                count(*) FILTER (WHERE data #>> '{macros,items,0,sealed_prompt}' = $2) \
-           FROM user_settings_history WHERE user_id = $1",
-    )
-    .bind(user_id)
-    .bind(&foreign)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!((readable, sealed, kept), (0, 120, 1), "what another key sealed stays as it is");
-    sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
+        assert_eq!(seal_stored(&pool).await, None, "the stored credential does not open");
+        assert_eq!(stored().await, data, "nothing was touched");
+
+        sqlx::query("UPDATE account_providers SET encrypted_refresh_token = $2 WHERE id = $1")
+            .bind(provider)
+            .bind(encrypt("token", &[7; 32]))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(seal_stored(&pool).await.is_some());
+        assert!(!stored().await.to_string().contains("hunter2"));
+    })
+    .await;
 }
 
 #[tokio::test]

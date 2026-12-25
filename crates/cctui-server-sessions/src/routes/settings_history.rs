@@ -96,7 +96,7 @@ pub async fn list<S: SessionsContext>(
 }
 
 pub const OTHER_KEY: &str = "this version has a macro with a redacted part that this server cannot \
-     read, because it was stored under another vault key. Nothing was put back";
+     read with its vault key. Nothing was put back";
 
 /// Put an earlier copy back. An ordinary save: what it replaces is kept too.
 pub async fn restore<S: SessionsContext>(
