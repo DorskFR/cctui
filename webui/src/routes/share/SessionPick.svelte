@@ -6,6 +6,10 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { sessionLabel } from '#lib/sessionLabel.ts';
 
+	// Rows of a list, as on the Sessions page, not a stack of cards.
+	const ROW =
+		'min-height:48px;padding-inline:0;border-color:transparent transparent var(--border-faint);border-radius:0;background:none;box-shadow:none;font-weight:var(--fw-normal)';
+
 	let {
 		prompt,
 		files,
@@ -30,7 +34,7 @@
 	{#if prompt}<p class="text">{prompt}</p>{/if}
 </div>
 <div class="list">
-	<OptionButton row block align="start" class="share-row" onclick={onnew}>
+	<OptionButton row block align="start" style={ROW} onclick={onnew}>
 		<span class="in">
 			<span class="lead"><Icon name="plus" size={16} /></span>
 			<span class="name">{m.sessions_new()}</span>
@@ -38,7 +42,7 @@
 	</OptionButton>
 	{#each sessions as s (s.id)}
 		{@const ok = takes(s)}
-		<OptionButton row block align="start" class="share-row" disabled={!ok} data-session={s.id} onclick={() => onpick(s)}>
+		<OptionButton row block align="start" style={ROW} disabled={!ok} data-session={s.id} onclick={() => onpick(s)}>
 			<span class="in">
 				<span class="lead"><span class="dot {livenessClass(s)}"></span></span>
 				<span class="name">{sessionLabel(s)}</span>
@@ -77,16 +81,6 @@
 	.list {
 		display: flex;
 		flex-direction: column;
-	}
-	/* Rows of a list, as on the Sessions page, not a stack of cards. */
-	.list :global(.share-row) {
-		min-height: 48px;
-		padding-inline: 0;
-		border-color: transparent transparent var(--border-faint);
-		border-radius: 0;
-		background: none;
-		box-shadow: none;
-		font-weight: var(--fw-normal);
 	}
 	.in {
 		display: flex;
