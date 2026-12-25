@@ -3398,7 +3398,7 @@ pub async fn get_result<S: SessionsContext>(
     .fetch_optional(state.pool())
     .await?;
     let Some(row) = row else {
-        return queued_dispatch_result(state.pool(), &session_id)
+        return unregistered_dispatch_result(state.pool(), &session_id)
             .await?
             .map(Json)
             .ok_or_else(|| AppError::not_found("session not found"));
@@ -3425,16 +3425,19 @@ pub async fn get_result<S: SessionsContext>(
     }))
 }
 
-/// A dispatch still held in its dispatcher's queue has no session row yet.
+/// The result of a dispatch without a session row: held in its dispatcher's
+/// queue, or over because it was refused or its worker never registered. One
+/// that may still register has none yet.
 ///
-/// Its position counts the same dispatcher and profile's queued records.
-async fn queued_dispatch_result(
+/// The route guard has checked who dispatched it. A queue position counts the
+/// same dispatcher and profile's queued records.
+async fn unregistered_dispatch_result(
     pool: &sqlx::PgPool,
     session_id: &str,
 ) -> Result<Option<SessionResult>, sqlx::Error> {
     Ok(crate::results::unregistered_result(pool, session_id, None)
         .await?
-        .filter(|result| result.queued))
+        .filter(|result| result.queued || result.done))
 }
 
 #[derive(Debug, Default, Deserialize)]

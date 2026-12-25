@@ -4,7 +4,7 @@ use super::{GET, sess_read, sess_write};
 use crate::authz::Routes;
 use crate::routes;
 use axum::http::Method;
-use cctui_server_kernel::authz::Authn;
+use cctui_server_kernel::authz::{Action, Authn, Authz, IdFrom, ResourceKind};
 use cctui_server_kernel::routing::{get, patch};
 use cctui_server_sessions::routes::{attachments, diagnose, fs, sessions};
 
@@ -108,7 +108,8 @@ pub(super) fn register_result(r: Routes) -> Routes {
         "/sessions/{id}/result",
         get(sessions::get_result::<crate::state::AppState>),
         Authn::Bearer,
-        sess_read(),
+        // A dispatch has a result before, or without, a session row.
+        Authz::Resource(ResourceKind::SessionResult, Action::Read, IdFrom::Path("id")),
     )
 }
 
