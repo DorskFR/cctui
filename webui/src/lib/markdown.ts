@@ -303,6 +303,8 @@ export function renderMarkdown(
   src = stripAnsi(src);
   // Protect fenced code blocks before escaping the rest.
   const blocks: string[] = [];
+  // The markers of the pictures, which are the first blocks.
+  const markers: string[] = [];
 
   // Protect image markers into the block table so the raw <img> survives the
   // escape + inline passes intact (same mechanism as code blocks). Only when a
@@ -310,14 +312,25 @@ export function renderMarkdown(
   // is left to be escaped as plain text, which degrades safely.
   if (opts.sessionId) {
     const sid = opts.sessionId;
-    src = src.replace(CCTUI_IMG, (_m, alt: string, owner: string | undefined, id: string) => {
+    src = src.replace(CCTUI_IMG, (marker, alt: string, owner: string | undefined, id: string) => {
+      markers.push(marker);
       const i = blocks.push(imageMarkerHtml(alt, id, owner ?? sid)) - 1;
       return `${BLOCK_L}s${i}${BLOCK_R}`;
     });
   }
+  const putBack = (text: string, from: string[]) =>
+    text.replace(
+      new RegExp(`${BLOCK_L}s(\\d+)${BLOCK_R}`, "g"),
+      (_m, i) => from[Number(i)] ?? "",
+    );
+  const restore = (text: string) => putBack(text, blocks);
   let s = src.replace(
-    /```([^\n`]*)\n?([\s\S]*?)```/g,
-    (_m, info: string, code: string) => {
+    /```([^\n`]*)(\n?)([\s\S]*?)```/g,
+    (_m, first: string, newline: string, rest: string) => {
+      // On one line there is no language, only code.
+      const [info, written] = newline ? [first, rest] : ["", first + rest];
+      // In code a picture's marker is text.
+      const code = putBack(written, markers);
       const lang = (info || "").trim().split(/\s+/)[0] ?? "";
       const body = highlightCode(code.replace(/\n$/, ""), lang);
       const cls = lang ? ` data-lang="${escapeHtml(lang)}"` : "";
@@ -377,7 +390,10 @@ export function renderMarkdown(
           .join("");
         const i =
           blocks.push(
-            `<table class="md-table"><thead>${head}</thead><tbody>${rows}</tbody></table>`,
+            // The last pass goes over the text once: what a cell holds goes in now.
+            restore(
+              `<table class="md-table"><thead>${head}</thead><tbody>${rows}</tbody></table>`,
+            ),
           ) - 1;
         return `${BLOCK_L}s${i}${BLOCK_R}`;
       },
@@ -403,11 +419,7 @@ export function renderMarkdown(
   s = s.replace(/\n/g, "<br />");
 
   // restore code blocks
-  s = s.replace(
-    new RegExp(`${BLOCK_L}s(\\d+)${BLOCK_R}`, "g"),
-    (_m, i) => blocks[Number(i)],
-  );
-  return s;
+  return restore(s);
 }
 
 /** Highlight a standalone code/JSON string for a <pre> bubble (tool calls,

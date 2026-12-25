@@ -19,15 +19,18 @@ pub struct SessionSpend {
 /// window, but what the window's sessions have cost in total.
 #[must_use]
 pub fn spend_since(sessions: &[SessionSpend], cutoff_ms: i64) -> f64 {
-    let total: f64 = sessions
+    // In whole billionths: a sum of floats depends on the order of the rows and
+    // on how they are grouped. What is no number counts as nothing.
+    let nanos = sessions
         .iter()
         .filter(|s| s.registered_at_ms.is_some_and(|at| at >= cutoff_ms))
-        .map(|s| s.cost_usd)
-        .sum();
-    // `Sum for f64` folds from -0.0, which formats as "-0.00".
-    total + 0.0
+        .map(|s| (s.cost_usd * 1e9).round() as i128)
+        .fold(0, i128::saturating_add);
+    nanos as f64 / 1e9
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::{SessionSpend, spend_since};
