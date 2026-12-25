@@ -244,6 +244,16 @@ async fn a_new_question_pushes_after_a_read_one_and_a_repeated_one_does_not() {
     let fourth = ask("Which zone?").await;
     assert_eq!(push_states(&state.pool, third.id).await, ["sent"], "to be taken back");
     assert_eq!(push_states(&state.pool, fourth.id).await, ["scheduled"], "in place of that one");
+
+    sqlx::query(
+        "INSERT INTO stream_events (session_id, event_type, payload) VALUES ($1, 'message', $2)",
+    )
+    .bind(&sid)
+    .bind(json!({ "type": "userMessage", "content": [{ "type": "text", "text": "Zone b." }] }))
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    assert_ne!(ask("Which zone?").await.id, fourth.id, "answered in a Codex session");
 }
 
 #[tokio::test]
