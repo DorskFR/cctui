@@ -933,10 +933,43 @@ fn gemini_json_hit(policy: &CompiledPolicy, candidates: &[Value]) -> Option<(Str
         })
 }
 
+fn calls_a_function(chunk: &Value) -> bool {
+    chunk
+        .get("candidates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.pointer("/content/parts").and_then(Value::as_array))
+        .flatten()
+        .any(|part| part.get("functionCall").is_some())
+}
+
+/// `streamGenerateContent` without `alt=sse`: the chunks of the stream as one
+/// JSON array. As in the event stream, a match replaces everything from the
+/// first function call on with one final chunk, which keeps the last tally.
+fn rewrite_gemini_chunks(policy: &CompiledPolicy, chunks: &[Value]) -> Option<(Vec<u8>, Block)> {
+    let (name, hit, input) = chunks.iter().find_map(|chunk| {
+        gemini_json_hit(policy, chunk.get("candidates").and_then(Value::as_array)?)
+    })?;
+    let first = chunks.iter().position(calls_a_function).unwrap_or(0);
+    let (kept, replaced) = chunks.split_at(first);
+    let mut last = serde_json::Map::new();
+    for fields in replaced.iter().filter_map(Value::as_object) {
+        last.extend(fields.clone());
+    }
+    last.insert("candidates".into(), json!([gemini_blocked_candidate(&explanation(&name, &hit))]));
+    let mut out = kept.to_vec();
+    out.push(Value::Object(last));
+    Some((serde_json::to_vec(&out).ok()?, Block::new(&name, &hit, &input)))
+}
+
 /// Rewrite a complete JSON response. `None` = nothing matched; forward the
 /// original bytes.
 pub fn rewrite_json(policy: &CompiledPolicy, body: &[u8]) -> Option<(Vec<u8>, Block)> {
     let mut v: Value = serde_json::from_slice(body).ok()?;
+    if let Some(chunks) = v.as_array() {
+        return rewrite_gemini_chunks(policy, chunks);
+    }
     let block;
     if let Some(candidates) = v.get("candidates").and_then(Value::as_array) {
         let (name, hit, input) = gemini_json_hit(policy, candidates)?;
@@ -2098,6 +2131,60 @@ mod tests {
         );
         assert_eq!(v["candidates"][0]["finishReason"], "STOP");
         assert_eq!(block.tool_name, "run_shell_command");
+    }
+
+    /// The same chunks as [`gemini`], in the array Google sends without `alt=sse`.
+    fn gemini_array(text: &str, tools: &[(&str, Value)]) -> Vec<Value> {
+        events(&gemini(text, tools))
+            .iter()
+            .map(|(_, data)| serde_json::from_str(data).expect("chunk is JSON"))
+            .collect()
+    }
+
+    #[test]
+    fn a_gemini_stream_sent_as_an_array_is_scanned() {
+        let guarded = |kind: BodyKind, body: &[u8], size: usize| {
+            let mut g = Guarded::new(kind, &policy());
+            let mut out: Vec<u8> = body.chunks(size).flat_map(|c| g.push(c)).collect();
+            let (rest, blocks) = g.finish();
+            out.extend(rest);
+            (out, blocks)
+        };
+        let pretty = |chunks: &[Value]| serde_json::to_vec_pretty(chunks).unwrap();
+        let call = |command: &str| ("run_shell_command", json!({ "command": command }));
+        let history = ("mcp__cctui__CctuiHistory", json!({"query": "AcmeCorp"}));
+
+        let clean =
+            pretty(&gemini_array("AcmeCorp is fine in text", &[history.clone(), call("ls")]));
+        let chunks = gemini_array("ok", &[history, call("ls"), call("echo internal-2024")]);
+        let hit = pretty(&chunks);
+        for kind in [BodyKind::Json, BodyKind::Unlabelled] {
+            for size in [1, 7, hit.len()] {
+                assert_eq!(guarded(kind, &clean, size), (clean.clone(), vec![]), "{kind:?} {size}");
+                let (out, blocks) = guarded(kind, &hit, size);
+                assert_eq!(blocks.len(), 1, "{kind:?} {size}");
+                assert_eq!(blocks[0].tool_name, "run_shell_command");
+                let out: Vec<Value> = serde_json::from_slice(&out).unwrap();
+                assert_eq!(out.len(), 2, "the text before the calls stays, one chunk ends it");
+                assert_eq!(out[0], chunks[0]);
+                assert!(!out.iter().any(calls_a_function));
+                let end = &out[1]["candidates"][0];
+                assert_eq!(end["finishReason"], "STOP");
+                let text = end["content"]["parts"][0]["text"].as_str().unwrap();
+                assert!(text.contains("⛔ cctui blocked a run_shell_command call"), "{text}");
+                assert_eq!(out[1]["usageMetadata"], chunks[3]["usageMetadata"], "the last tally");
+                assert_eq!(out[1]["responseId"], "r1");
+            }
+        }
+    }
+
+    #[test]
+    fn an_array_that_is_no_answer_passes() {
+        let p = policy();
+        for body in ["[]", "[1, null, \"internal-2024\"]", "[{\"error\": \"internal-2024\"}]", "[["]
+        {
+            assert!(rewrite_json(&p, body.as_bytes()).is_none(), "{body}");
+        }
     }
 
     // ---- non-streaming JSON ----
