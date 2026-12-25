@@ -10,16 +10,16 @@ cctui is one server, one PostgreSQL database, and a small program called the dae
 
 ## The parts
 
-| Part                      | What it does                                                                              | Where it runs                                 |
-| ------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------------- |
-| Server, `cctui-server`    | HTTP API, live connections, permissions, accounts, and the gateway to the model providers | A container, port 8700                        |
-| PostgreSQL                | Stores all lasting data of the server                                                     | Your database                                 |
-| Web UI                    | The pages in the browser                                                                  | Static files in a second container, port 8080 |
-| Daemon, `cctui-daemon`    | Starts and watches the agents of one machine                                              | Each machine, under your user                 |
-| Terminal client, `cctui`  | Sessions and conversations in a terminal                                                  | Anywhere                                      |
-| Admin tool, `cctui-admin` | Users, machine keys and usage from a shell                                                | Anywhere                                      |
-| Dispatcher                | Starts a throwaway worker for each task                                                   | Your Kubernetes cluster                       |
-| Guard proxy               | Checks and signs the network traffic of a worker                                          | Beside each worker                            |
+| Part                      | What it does                                                                              | Where it runs                                                                 |
+| ------------------------- | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Server, `cctui-server`    | HTTP API, live connections, permissions, accounts, and the gateway to the model providers | A container, port 8700                                                        |
+| PostgreSQL                | Stores all lasting data of the server                                                     | Your database                                                                 |
+| Web UI                    | The pages in the browser                                                                  | Static files in a second container. The local stack publishes it on port 8088 |
+| Daemon, `cctui-daemon`    | Starts and watches the agents of one machine                                              | Each machine, under your user                                                 |
+| Terminal client, `cctui`  | Sessions and conversations in a terminal                                                  | Anywhere                                                                      |
+| Admin tool, `cctui-admin` | Users, machine keys and usage from a shell                                                | Anywhere                                                                      |
+| Dispatcher                | Starts a throwaway worker for each task                                                   | Your Kubernetes cluster                                                       |
+| Guard proxy               | Checks and signs the network traffic of a worker                                          | Beside each worker                                                            |
 
 You need the server, PostgreSQL, the web UI and one daemon. The others are optional. See [Kubernetes](/kubernetes/) for dispatchers and the guard proxy.
 

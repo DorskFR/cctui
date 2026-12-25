@@ -73,7 +73,7 @@ A run that asks for a permission waits until you answer.
 A webhook lets another service start a session with an HTTP request, for example an issue tracker. The server must be reachable from that service.
 
 1. Open **Webhooks** and select **New webhook**.
-2. Pick a preset or create one. A preset holds the machine, folder, profile settings and prompt, like a schedule. Its permission mode must be **Ask** or **Auto**, and it must accept external sources.
+2. Pick a preset or create one. A preset is a saved launch: machine, folder, profile settings and prompt. Every schedule is one too. For a webhook, its permission mode must be **Ask** or **Auto**, and it must accept external sources.
 3. Write the **Prompt template**. The form explains how to insert fields from the request.
 4. Set **Calls per minute**, and a **Spend cap (USD)** if you want one.
 5. Save, and copy the secret. It is shown once.

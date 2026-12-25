@@ -102,10 +102,12 @@ The server offers numbers in the Prometheus format at `/metrics`: usage of accou
 scrape_configs:
   - job_name: cctui
     static_configs:
-      - targets: ["cctui.example.com:8700"]
+      - targets: ["localhost:8700"]
     authorization:
       credentials_file: /etc/prometheus/cctui-token
 ```
+
+In the local stack only this computer reaches port 8700, so run Prometheus there, not in a container.
 
 `CCTUI_METRICS_PUBLIC=1` removes the check. Use it only if nobody outside can reach the address, because the output contains the names of your accounts. The [metrics guide](https://github.com/DorskFR/cctui/blob/main/docs/metrics.md) lists all names.
 

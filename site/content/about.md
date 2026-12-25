@@ -37,7 +37,7 @@ Agents can also run in short-lived Kubernetes pods. That needs a cluster and ext
 - At least one of the agents above, installed on each of those machines. Follow the instructions of the agent's maker.
 - A login or an API key for the agent. An agent that is already signed in on the machine works as it is.
 
-There is no daemon for Windows or for Macs with an Intel processor.
+There is no daemon for Windows or for Macs with an Intel processor. Nobody has tried cctui in WSL yet.
 
 ## State of the project
 

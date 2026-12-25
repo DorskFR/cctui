@@ -243,7 +243,7 @@ The network policy keeps other pods away from the guard proxy. It works only if 
 
 ### Register it in cctui
 
-The **Dispatchers** page is only for administrators. Sign in as an administrator with a user of their own, not with the bootstrap admin token. The dispatcher belongs to that user, and only that user can dispatch to it. Another user needs a **Dispatch policy** that names it. Open **Settings › Dispatchers**, and select **Enroll dispatcher**. Enter the name `kube`, keep the type `kubernetes`, and choose a default account. Copy the key. It is shown once.
+The **Dispatchers** page is only for administrators. Sign in as an administrator with a user of their own, not with the bootstrap admin token. To make one, give a new user the scope `admin`: see [Create a user](/sign-in/#create-a-user). The dispatcher belongs to that user, and only that user can dispatch to it. Another user needs a **Dispatch policy** that names it. Open **Settings › Dispatchers**, and select **Enroll dispatcher**. Enter the name `kube`, keep the type `kubernetes`, and choose a default account. Copy the key. It is shown once.
 
 ### Store its configuration
 

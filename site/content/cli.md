@@ -55,7 +55,7 @@ The daemon reads `daemon.toml`. On Linux it is in `~/.config/cctui/`, on a Mac i
 | `enroll [<user@host>]`          | Register this machine, or another one over SSH                                 |
 | `run`                           | Connect and run agents. The service does this for you                          |
 | `status`                        | Show the configuration without the key, the service and the version            |
-| `update`                        | Install the newest release and keep live sessions                              |
+| `update`                        | Install the version of the server, if it is newer, and keep live sessions      |
 | `doctor`                        | Check folder access, network access and the Claude Code version                |
 | `service install`               | Install and start the service for your user                                    |
 | `service uninstall`             | Stop and remove the service                                                    |
@@ -68,14 +68,13 @@ The daemon reads `daemon.toml`. On Linux it is in `~/.config/cctui/`, on a Mac i
 
 ### Options of enroll
 
-| Option                            | Meaning                                                                                |
-| --------------------------------- | -------------------------------------------------------------------------------------- |
-| `--server-url <address>`          | The server. Required                                                                   |
-| `--token <key>`                   | A key with the `enroll` scope. Required                                                |
-| `--name <name>`                   | Name of the machine. Required for this machine, optional over SSH                      |
-| `--kind <kind>`                   | `persistent` (default), or `ephemeral` for a machine that will disappear               |
-| `--permanent`                     | Ask for a machine key that never expires. This needs a sign-in with all of your scopes |
-| `--verify-timeout-secs <seconds>` | SSH only: how long to wait for the machine to connect. Default 90                      |
+| Option                            | Meaning                                                                  |
+| --------------------------------- | ------------------------------------------------------------------------ |
+| `--server-url <address>`          | The server. Required                                                     |
+| `--token <key>`                   | A key with the `enroll` scope. Required, here or in `CCTUI_ENROLL_TOKEN` |
+| `--name <name>`                   | Name of the machine. Required for this machine, optional over SSH        |
+| `--kind <kind>`                   | `persistent` (default), or `ephemeral` for a machine that will disappear |
+| `--verify-timeout-secs <seconds>` | SSH only: how long to wait for the machine to connect. Default 90        |
 
 ```sh
 cctui-daemon enroll --server-url https://cctui.example.com --token <key> --name laptop

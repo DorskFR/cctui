@@ -111,4 +111,13 @@ echo CCTUI_ADMIN_TOKENS=secret >> "$repo/deploy/local/.env"
 run || fail "another port"
 called "install --server-url http://localhost:8089"
 
+# The images are amd64 only: every service asks for that, whatever this computer is.
+platforms() {
+  env "$@" CCTUI_ADMIN_TOKENS=a CCTUI_VAULT_KEY=b docker compose -f "$here/../deploy/local/docker-compose.yaml" config > "$tmp/out" 2>&1 ||
+    fail "docker compose cannot read the file"
+  grep -E '^    (image|platform):' "$tmp/out" | sed 's/: .*:.*//; s/^ *//' | sort | uniq -c | tr -s ' \n' ' '
+}
+[ "$(platforms -u DOCKER_DEFAULT_PLATFORM)" = " 3 image 3 platform: linux/amd64 " ] || fail "a service without linux/amd64"
+[ "$(platforms DOCKER_DEFAULT_PLATFORM=linux/arm64)" = " 3 image 3 platform: linux/arm64 " ] || fail "it overrides the platform of the user"
+
 echo "quickstart: all cases passed"

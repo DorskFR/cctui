@@ -49,7 +49,7 @@ An admin sets them in **Settings › Instance › Limits › CctuiAgent limits**
 | **Max depth**         | 3         | `CCTUI_SPAWN_MAX_DEPTH`           |
 | **Tree budget (USD)** | unlimited | `CCTUI_SPAWN_MAX_TREE_BUDGET_USD` |
 
-- A value in the settings wins over the environment variable of the server.
+- A value in the settings wins over the environment variable of the server. [Set a variable](/configuration/#set-a-variable) says where the variable goes.
 - **Max live children** counts for each parent. A finished child keeps its place until it is archived. A failed or killed one does not.
 - **Max depth** 3 means children, their children, and one more level.
 - **Tree budget (USD)** is shared by all sessions below the first one. It counts the budgets that were given out, also if a child used less.

@@ -77,7 +77,7 @@ With **Quiet hours**, browser push, ntfy and email wait until the window ends. S
 
 In-app needs no setup, and browser push only HTTPS. The server creates the key for browser push itself.
 
-For email, set both variables in the environment of the server and restart it:
+For email, set both variables for the server. In the local stack they go into `docker-compose.yaml`, not into `.env`: see [Set a variable](/configuration/#set-a-variable).
 
 ```sh
 CCTUI_SMTP_URL=smtps://<user>:<password>@mail.example.com:465

@@ -25,7 +25,7 @@ The second command prints the full path, for example `/home/alice/cctui-test`. Y
 
 In cctui, open **Sessions** and press **+ New session**. On a narrow screen the button shows only **+**.
 
-On a new server, the page also lists "Three things before anything can run". You can skip **Connect a provider account**: the login on the machine is enough.
+On a new server, the page also lists "Three steps to a first session". You can skip **Connect a provider account**: the login on the machine is enough.
 
 If the form says "No machines enrolled", go back to [Enroll a machine](/enroll/).
 
@@ -83,7 +83,7 @@ If the agent writes the file without a question, look at its own settings on the
 
 ## Continue
 
-To send the agent another message, write in the field at the bottom of the conversation and press **Send**. For example: "Translate the greeting into French." The session keeps its context.
+To send the agent another message, write in the field at the bottom of the conversation and press **Send**. For example: "Translate the greeting into French." The session keeps its context. After an hour without a message, **Send** starts a new session with the text of this one: [Conversation](/conversation/#when-the-cache-has-expired) says why and how to change it.
 
 When you are done, press **Archive** at the top of the conversation or in its menu. This stops the session. It leaves the list, and you can still find and read it. See [Sessions](/sessions/).
 

@@ -21,27 +21,52 @@ What an agent may do depends on the permission mode you start it with. cctui add
 
 ## Install
 
-You need Docker with the Compose plugin, `git`, `make` and `openssl`. The images are for x86_64; on an arm64 computer, run `export DOCKER_DEFAULT_PLATFORM=linux/amd64` first.
+### Quick start
+
+You need Linux, or a Mac with Apple silicon, with [Docker](https://docs.docker.com/get-started/get-docker/) and its Compose plugin, `git`, `make`, `openssl` and `curl`, and Claude Code installed and signed in. Run this as your normal user:
 
 ```sh
 git clone https://github.com/DorskFR/cctui && cd cctui
+make quickstart
+```
+
+This starts the server, the web page and PostgreSQL, connects this computer, and starts Claude Code in the new folder `~/cctui-test`. The first run downloads the images, which takes a few minutes. The last two lines show the address, `http://localhost:8088`, and the admin token.
+
+Open the address and sign in with the token. Open **Sessions**, then the session in `cctui-test`. Press **Trust** if Claude asks about the folder, then **Allow** for the file it wants to write.
+
+On a Mac, cctui needs one more step if macOS refuses it a folder: [Full Disk Access](site/content/enroll.md#full-disk-access-on-a-mac).
+
+### Step by step
+
+Take this way for another agent, such as Codex, or for agents on another machine. Start only the server:
+
+```sh
 make local/up
 ```
 
-This starts the server, the web page and PostgreSQL, and prints the address, `http://localhost:8088`, and the admin token you sign in with.
-
-Then connect the machine that runs your agents. This can be the same computer. It must run Linux (x86_64 or arm64) or macOS on Apple silicon:
+The last line shows the address and the admin token. Then connect the machine that runs your agents. It must run Linux (x86_64 or arm64) or macOS on Apple silicon. `http://localhost:8088` works only on the computer that runs the server:
 
 ```sh
 curl -fsSL https://github.com/DorskFR/cctui/releases/latest/download/install.sh |
   sh -s -- --server-url http://localhost:8088 --token <admin-token>
 ```
 
-[Install the server](site/content/install.md) and [Enroll a machine](site/content/enroll.md) describe the same steps with a domain, TLS, backups and removal. `make local/demo` fills a new server with invented data to look around.
+To start a session, sign in and open **Sessions**. Press **+ New session**, pick the machine, type the full path of a folder that exists there and write a prompt. The profile below the prompt sets the agent and how much it may do without asking. Press **Launch**.
+
+`make local/demo` fills a new server with invented data to look around.
 
 ## Documentation
 
-The documentation is in [site/content](site/content/index.md). To read it as a website:
+The documentation is in [site/content](site/content), one file per page. These pages help most at the start:
+
+- [Install the server](site/content/install.md): requirements, a domain with TLS, backups, removal
+- [Enroll a machine](site/content/enroll.md): what the installer does, checks, removal
+- [Start a first session](site/content/first-session.md)
+- [Permissions](site/content/permissions.md) and [Security](site/content/security.md)
+- [Updates](site/content/updates.md)
+- [Troubleshooting](site/content/troubleshooting.md)
+
+The links from one page to another and the pictures work only in the website. To read it on your computer, with Node.js:
 
 ```sh
 cd site && npm ci && npm run dev

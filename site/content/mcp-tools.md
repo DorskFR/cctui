@@ -46,7 +46,7 @@ There are three ways to call it:
 
 | Parameter         | Type    | Default                       | Meaning                                                                                                                                                             |
 | ----------------- | ------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `adapter`         | string  | required for a new child      | Harness: `claude_code`, `codex`, `opencode`, `gemini`, `qwen`, `goose` or `antigravity`. It must be switched on for the machine.                                    |
+| `adapter`         | string  | required for a new child      | Harness: `claude-code`, `codex`, `opencode`, `gemini`, `qwen`, `goose` or `antigravity`. It must be switched on for the machine.                                    |
 | `model`           | string  | required                      | Model id for a new child. A child keeps its model, so with `session_id` the value is ignored. The tool still lists it as required, so agents send it in every call. |
 | `prompt`          | string  | required for a new child      | The task or the message.                                                                                                                                            |
 | `session_id`      | string  | none                          | A child that this session started before.                                                                                                                           |
@@ -253,7 +253,7 @@ Posts a voice note with its text into the conversation. It needs a speech servic
 
 ## CctuiContext
 
-Reads and saves notes for later sessions. See [Context](/context/).
+Reads and saves notes for later sessions. See [Rules, memories and prompts](/context/).
 
 | Parameter | Type            | Default                        | Meaning                                                                                                                                              |
 | --------- | --------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |

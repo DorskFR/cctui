@@ -32,6 +32,15 @@ The new user can do everything except administer the server. To change this, ope
 
 `spawn` or `dispatch` is also needed to send messages and to answer permission requests.
 
+## From the quick start to your own user
+
+The [Quick start](/) signs you in as `admin` and enrolls the computer for that user. If only you use the server, you can stay with it. To work as a normal user:
+
+1. [Create a user](#create-a-user), log out, and sign in with the new key.
+2. Open **Settings › Accounts**. On the card **Enroll a machine**, press **Create token**, then **Copy**.
+3. Run the command on the computer with `--again` at its end. The computer now belongs to the new user.
+4. Sign in with the admin token and [revoke](/enroll/#2-revoke-its-key) the old entry of the machine.
+
 ## Kinds of keys
 
 | Key                                            | Lifetime                      | Use                                            |

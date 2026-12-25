@@ -64,11 +64,11 @@ Redaction works with patterns. It misses secrets that look like normal text, and
 
 Several kinds of rules stop unwanted actions. All of them prevent accidents. None of them stops an agent that tries to get around them.
 
-| Rules          | Where you set them                          | Limits                                                                                                                                                                                       |
-| -------------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Deny rules** | **Settings › Sessions › Launch & profiles** | Claude Code only, also in Yolo. They count from the next start of a session. A script can get around them                                                                                    |
-| **Hooks**      | Page of an account                          | Your commands run at events of a session. Exit code 2 before a tool call blocks it. For Claude Code and Codex. Other agents run without hooks, and the session says so                       |
-| **Tool guard** | Page of an account                          | The gateway stops tool calls that contain forbidden words or patterns. It sees only what the model writes, and only for sessions on that account. You can switch it off for a single session |
+| Rules          | Where you set them                                       | Limits                                                                                                                                                                                       |
+| -------------- | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Deny rules** | **Settings › Sessions › Launch & profiles › Deny rules** | Claude Code only, also in Yolo. They count from the next start of a session. A script can get around them                                                                                    |
+| **Hooks**      | Page of an account                                       | Your commands run at events of a session. Exit code 2 before a tool call blocks it. For Claude Code and Codex. Other agents run without hooks, and the session says so                       |
+| **Tool guard** | Page of an account                                       | The gateway stops tool calls that contain forbidden words or patterns. It sees only what the model writes, and only for sessions on that account. You can switch it off for a single session |
 
 In Claude Code and Codex, cctui adds one hook itself. It refuses shell commands that start Claude Code, Codex, OpenCode or Gemini CLI, because that agent would run outside these rules. Kubernetes workers have a stronger guard with network rules, see [Kubernetes](/kubernetes/).
 

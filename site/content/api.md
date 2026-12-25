@@ -13,7 +13,7 @@ The server describes itself. Both documents need no key:
 
 ## Sign in
 
-Make a key for your program. Open **Settings › Accounts**, and in the **Profile** section open the **Keys** tab and select **New key**. An administrator can do this for every user under **Users & keys**. Give the key only the scopes it needs:
+Make a key for your program. Open **Settings › Accounts**, section **Profile**, tab **Keys**, and select **New key**. An administrator finds the keys of every user, also their own, only under **Settings › Users & keys**. Give the key only the scopes it needs:
 
 | Scope      | Allows                                                                |
 | ---------- | --------------------------------------------------------------------- |
