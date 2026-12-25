@@ -13,6 +13,9 @@ check(){ if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: expected [$2] got [$3]"
 has()  { if grep -qF -- "$2" "$3"; then ok "$1"; else bad "$1: [$2] not in output:"; sed 's/^/       /' "$3"; fi; }
 
 eval "$(awk '/^git_retry\(\)/,/^}/' "$ENTRY")"
+for fn in pack_dir_src pack_put pack_home_dir pack_dir_inside pack_link_roots pack_link_allowed pack_drop_foreign_links; do
+    eval "$(awk "/^$fn\\(\\)/,/^}/" "$ENTRY")"
+done
 eval "$(awk '/^phase_context_pack\(\)/,/^}/' "$ENTRY")"
 log() { echo "cctui-worker: $*"; }
 is_root() { return 1; }

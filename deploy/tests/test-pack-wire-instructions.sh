@@ -12,8 +12,12 @@ bad()  { printf '  FAIL %s\n' "$1"; fail=1; }
 check(){ if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: expected [$2] got [$3]"; fi; }
 
 eval "$(awk '/^pack_dir_src\(\)/,/^}/' "$ENTRY")"
+eval "$(awk '/^pack_put\(\)/,/^}/' "$ENTRY")"
 eval "$(awk '/^pack_wire_instructions\(\)/,/^}/' "$ENTRY")"
+eval "$(awk '/^check_task_repo\(\)/,/^}/' "$ENTRY")"
 log() { :; }
+is_root() { return 1; }
+as_worker() { "$@"; }
 WORKER_UID=$(id -u)
 
 setup() {
@@ -76,6 +80,39 @@ printf 'REPO OWN\n' > "$T/workspace/ownrepo/AGENTS.md"
 _dirs=""; TASK_REPO=ownrepo
 run
 check "repo AGENTS.md untouched" "REPO OWN" "$(cat "$T/workspace/ownrepo/AGENTS.md")"
+
+echo "== 7. a projects path that leaves the pack is not read =="
+setup
+printf 'BASE\n' > "$CONTEXT_DIR/AGENTS.md"
+mkdir -p "$T/workspace/ownrepo"; printf 'ELSEWHERE\n' > "$T/workspace/ownrepo/x.md"
+_dirs="projects ../workspace"; TASK_REPO=ownrepo
+run
+check "nothing appended" "BASE" "$(cat "$T/workspace/AGENTS.md")"
+
+echo "== 8. what is in the way is replaced or left, never written through =="
+setup
+printf 'BASE\n' > "$CONTEXT_DIR/AGENTS.md"; printf 'CLAUDE\n' > "$CONTEXT_DIR/CLAUDE.md"
+printf 'TARGET\n' > "$T/target"
+ln -s "$T/target" "$T/workspace/AGENTS.md"; ln -s "$T/target" "$T/workspace/CLAUDE.md"
+_dirs=""; TASK_REPO=ownrepo
+run
+check "links: the target is untouched" "TARGET" "$(cat "$T/target")"
+check "links: AGENTS.md" "BASE" "$(cat "$T/workspace/AGENTS.md")"
+check "links: CLAUDE.md" "CLAUDE" "$(cat "$T/workspace/CLAUDE.md")"
+check "readable by all" 644 "$(stat -c %a "$T/workspace/AGENTS.md")"
+setup
+printf 'BASE\n' > "$CONTEXT_DIR/AGENTS.md"
+mkdir "$T/workspace/AGENTS.md"; ln -s "$T/target" "$T/workspace/AGENTS.md/AGENTS.md"
+run
+check "a directory: the target is untouched" "TARGET" "$(cat "$T/target")"
+
+echo "== 9. TASK_REPO names a place of its own below /workspace =="
+for repo in "" notes owner/name . .github a..b; do
+    check "[$repo] passes" 0 "$(TASK_REPO=$repo; (check_task_repo) 2>/dev/null; echo $?)"
+done
+for repo in .. ../x a/../../x /etc AGENTS.md CLAUDE.md AGENTS.md/x ./AGENTS.md; do
+    check "[$repo] is refused" 1 "$(TASK_REPO=$repo; (check_task_repo) 2>/dev/null; echo $?)"
+done
 
 echo
 [ "$fail" = 0 ] && echo "ALL PASS" || echo "FAILURES"
