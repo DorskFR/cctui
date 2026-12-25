@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+use crate::runtime::ensure_private_dir;
+
 pub const PROVIDER_ID: &str = "fireworks-ai";
 pub const API_KEY_ENV: &str = "FIREWORKS_API_KEY";
 pub const BASE_URL_ENV: &str = "FIREWORKS_BASE_URL";
@@ -228,6 +230,18 @@ pub fn builder_agent() -> Value {
     })
 }
 
+/// Where the homes were before each user had a folder of their own.
+const SHARED_STATE_ROOT: &str = "/tmp/cctui-opencode";
+
+/// The session homes hold conversations and the config `opencode serve` runs
+/// under, so on a machine with several accounts they sit in a folder only the
+/// daemon's user can enter.
+#[must_use]
+pub fn default_state_root() -> PathBuf {
+    let uid = rustix::process::getuid().as_raw();
+    PathBuf::from(format!("/tmp/cctui-{uid}/opencode"))
+}
+
 /// Layout of the session's ephemeral opencode HOME.
 #[derive(Debug, Clone)]
 pub struct SessionHome {
@@ -238,6 +252,33 @@ pub struct SessionHome {
 }
 
 impl SessionHome {
+    /// The home of `key` below `root`, private to the daemon's user. Refused
+    /// when it, or the default root above it, belongs to somebody else.
+    pub fn open(root: &Path, key: &str) -> Result<Self> {
+        let shared = (root == default_state_root()).then(|| Path::new(SHARED_STATE_ROOT));
+        Self::open_in(root, shared, key)
+    }
+
+    /// `shared` is the earlier root, given when `root` is the default one. A
+    /// home already there stays in use, or its session could not be re-attached.
+    fn open_in(root: &Path, shared: Option<&Path>, key: &str) -> Result<Self> {
+        if let Some(shared) = shared {
+            let earlier = Self::under(shared, key);
+            if earlier.home.is_dir()
+                && ensure_private_dir(shared).is_ok()
+                && ensure_private_dir(&earlier.home).is_ok()
+            {
+                return Ok(earlier);
+            }
+            for dir in [root.parent(), Some(root)].into_iter().flatten() {
+                ensure_private_dir(dir)?;
+            }
+        }
+        let home = Self::under(root, key);
+        ensure_private_dir(&home.home)?;
+        Ok(home)
+    }
+
     #[must_use]
     pub fn under(root: &Path, key: &str) -> Self {
         let home = root.join(sanitize_key(key));
@@ -285,6 +326,46 @@ mod tests {
 
     fn env_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+    }
+
+    fn mode(dir: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(dir).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_session_home_is_closed_to_other_accounts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, shared) = (tmp.path().join("cctui-1/opencode"), tmp.path().join("shared"));
+        let home = SessionHome::open_in(&root, Some(&shared), "k1").unwrap();
+        assert_eq!(home.home, root.join("k1"));
+        for dir in [root.parent().unwrap(), &root, &home.home] {
+            assert_eq!(mode(dir), 0o700, "{}", dir.display());
+        }
+
+        let configured = tmp.path().join("configured");
+        std::fs::create_dir_all(configured.join("k2")).unwrap();
+        let home = SessionHome::open_in(&configured, None, "k2").unwrap();
+        assert_eq!(mode(&home.home), 0o700);
+    }
+
+    #[test]
+    fn a_home_from_the_earlier_shared_root_is_kept_and_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, shared) = (tmp.path().join("cctui-1/opencode"), tmp.path().join("shared"));
+        std::fs::create_dir_all(shared.join("old")).unwrap();
+        let home = SessionHome::open_in(&root, Some(&shared), "old").unwrap();
+        assert_eq!(home.home, shared.join("old"));
+        assert_eq!(mode(&shared), 0o700);
+        assert_eq!(mode(&home.home), 0o700);
+    }
+
+    #[test]
+    fn the_default_root_is_the_users_own() {
+        let root = default_state_root();
+        assert_ne!(root, Path::new(SHARED_STATE_ROOT));
+        let uid = rustix::process::getuid().as_raw().to_string();
+        assert!(root.display().to_string().contains(&uid));
     }
 
     /// Skills reach an opencode session through its own config, never through

@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::backend::{Generation, Incoming, NewSession, Signal};
 use super::client::OpenCodeClient;
-use super::config::{ModelRef, SessionHome, session_config};
+use super::config::{ModelRef, SessionHome, default_state_root, session_config};
 use super::events::{OcEvent, SseDecoder};
 use super::normalize::{self, Kind};
 use super::persist::{self, SessionStore};
@@ -179,7 +179,7 @@ impl Default for OpenCodeConfig {
         Self {
             bin: "opencode".to_owned(),
             hostname: "127.0.0.1".to_owned(),
-            state_root: std::path::PathBuf::from("/tmp/cctui-opencode"),
+            state_root: default_state_root(),
             startup_timeout_ms: 60_000,
             default_agent: None,
             default_model: None,
@@ -388,7 +388,7 @@ impl OpenCodeSession {
             .as_deref()
             .or(self.params.cfg.default_model.as_deref())
             .and_then(ModelRef::parse);
-        let home = SessionHome::under(&self.params.cfg.state_root, &self.params.key);
+        let home = SessionHome::open(&self.params.cfg.state_root, &self.params.key)?;
         home.write_config(&super::config::with_agent_mcp(
             session_config(model.as_ref(), &self.params.env, &self.params.skill_roots),
             self.params.agent_mcp.as_ref(),
