@@ -408,6 +408,47 @@ async fn headless_proxy_preserves_bytes_credentials_status_and_rate_limit() {
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
+async fn a_session_over_its_own_budget_is_not_told_to_switch_account() {
+    let Some(f) = Fixture::new(StatusCode::OK, "{}", false).await else { return };
+    let pool = &f.host.0.pool;
+    sqlx::query("UPDATE account_providers SET models = $2 WHERE id = $1")
+        .bind(f.provider)
+        .bind(serde_json::json!([{ "model": "fixture", "price_input_per_mtok": 1.0 }]))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO session_token_usage (session_id, message_id, model, input_tokens) \
+         VALUES ('run', 'm-1', 'fixture', 2000000)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    cctui_server_accounts::gateway::usage::cache_usage(
+        &f.host.0.usage,
+        f.provider,
+        Some(serde_json::json!({})),
+    );
+    f.host.0.budgets.insert("run".to_owned(), 1.0);
+    let mut events = f.host.0.bus.subscribe_server();
+
+    let reply = f.request("/gateway/anthropic/v1/messages", &f.token).await;
+    assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+    let reason: Option<String> =
+        sqlx::query_scalar("SELECT soft_limit_reason FROM sessions WHERE id = 'run'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(reason.as_deref(), Some("this session's own budget is spent"));
+    let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("the stop is announced")
+        .unwrap();
+    let event: Value = serde_json::from_str(&event.json).unwrap();
+    assert_eq!(event["own_budget"], true, "{event}");
+}
+#[tokio::test]
 async fn headless_proxy_refuses_paths_and_host_denial_before_network_io() {
     let Some(f) = Fixture::new(StatusCode::OK, "{}", true).await else { return };
     assert_eq!(

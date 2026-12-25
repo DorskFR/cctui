@@ -231,6 +231,7 @@ fn fleet_samples() -> Vec<ServerEvent> {
             account_name: "primary".to_owned(),
             reason: "429".to_owned(),
             retry_after_secs: 60,
+            own_budget: false,
         },
         ServerEvent::SoftLimitCleared { session_id: "s-1".to_owned() },
         ServerEvent::LimitResetRedeemed {

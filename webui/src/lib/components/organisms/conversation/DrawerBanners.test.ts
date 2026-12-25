@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import type { ToolGuardState } from '@bindings/ToolGuardState';
+import type { SoftLimitBlock } from '#lib/ws/frames.ts';
 
 const guard = { data: undefined as ToolGuardState | undefined };
 const set = vi.fn();
@@ -31,7 +32,11 @@ const state = (over: Partial<ToolGuardState> = {}): ToolGuardState => ({
 });
 
 let comp: ReturnType<typeof mount> | null = null;
-let stream: { softLimit: null; toolBlock: unknown; dismissToolBlock: ReturnType<typeof vi.fn> };
+let stream: {
+	softLimit: SoftLimitBlock | null;
+	toolBlock: unknown;
+	dismissToolBlock: ReturnType<typeof vi.fn>;
+};
 
 beforeEach(() => {
 	set.mockReset();
@@ -119,5 +124,26 @@ describe('DrawerBanners tool-block bypass', () => {
 		await settle();
 		expect(stream.dismissToolBlock).not.toHaveBeenCalled();
 		expect(toasts.error).toHaveBeenCalledOnce();
+	});
+});
+
+describe('DrawerBanners soft limit', () => {
+	const block = (over: Partial<SoftLimitBlock> = {}): SoftLimitBlock => ({
+		account_id: 'a-1',
+		account_name: 'work',
+		reason: 'cap',
+		retry_after_secs: 60,
+		...over
+	});
+	const labels = (host: HTMLElement) =>
+		[...host.querySelectorAll('button')].map((b) => b.textContent?.trim());
+
+	it('does not send a session over its own budget to another account', () => {
+		stream.toolBlock = null;
+		stream.softLimit = block({ own_budget: true });
+		const host = render();
+		expect(host.textContent).toContain('has spent the budget it was started with');
+		expect(labels(host)).toEqual([]);
+		expect(document.body.querySelector('[role="dialog"]')).toBeNull();
 	});
 });

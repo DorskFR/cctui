@@ -583,6 +583,7 @@
 	"degraded_output_trimmed": "output trimmed",
 	"degraded_output_trimmed_title": "The model looped; repeated output was elided",
 	"conversation_soft_limit_reached": "⏳ Soft limit reached on {account}.",
+	"conversation_own_budget_spent": "⏳ This session has spent the budget it was started with. Another account does not change that.",
 	"conversation_switch_account": "Switch account",
 	"conversation_task_id": "task {id}",
 	"conversation_task_notification": "Background task",

@@ -257,10 +257,7 @@ pub async fn inspect(
 
     let mut windows = usage.as_ref().map(soft_limit::normalize_usage_windows).unwrap_or_default();
 
-    let account_caps = crate::hooks::DispatchUsage::reload_account(state, binding.provider_id)
-        .await
-        .map(|acct| acct.soft_limits)
-        .unwrap_or_default();
+    let account_caps = account_caps(state.child_state().pool(), binding.provider_id).await;
     let budget = child_budget(state, session_id).await;
     let caps = cctui_server_kernel::accounts_types::merge_session_budget(&account_caps, budget);
 
@@ -314,6 +311,23 @@ pub async fn inspect(
         age_secs,
         stale: cache_stale,
     })
+}
+
+/// The soft limits set on the credential the session runs on.
+#[tracing::instrument(target = "otel", skip_all, fields(provider_id = %provider_id))]
+async fn account_caps(pool: &sqlx::PgPool, provider_id: Uuid) -> soft_limit::SoftLimits {
+    let stored: Result<Option<Option<serde_json::Value>>, sqlx::Error> =
+        sqlx::query_scalar("SELECT soft_limits_json FROM account_providers WHERE id = $1")
+            .bind(provider_id)
+            .fetch_optional(pool)
+            .await;
+    match stored {
+        Ok(caps) => soft_limit::SoftLimits::from_json(caps.flatten().as_ref()),
+        Err(e) => {
+            tracing::warn!(%provider_id, error = %e, "reading an account's soft limits failed");
+            soft_limit::SoftLimits::default()
+        }
+    }
 }
 
 /// The budget a `CctuiAgent` parent set, from memory or, in a process that did
@@ -564,6 +578,24 @@ mod tests {
             .ok();
         sqlx::query("DELETE FROM accounts WHERE id = $1").bind(acct).execute(pool).await.ok();
         sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(pool).await.ok();
+    }
+
+    #[tokio::test]
+    async fn the_account_caps_in_force_are_reported() {
+        let Some(url) = test_db_url("limits_account_caps") else { return };
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+        let owner = seed_owner(&pool).await;
+        let provider = owner.2;
+        assert!(account_caps(&pool, provider).await.is_unset());
+        sqlx::query("UPDATE account_providers SET soft_limits_json = $2 WHERE id = $1")
+            .bind(provider)
+            .bind(serde_json::json!({ "session": { "cap_pct": 90 } }))
+            .execute(&pool)
+            .await
+            .expect("set a cap");
+        let caps = account_caps(&pool, provider).await;
+        forget_owner(&pool, owner, &[]).await;
+        assert_eq!(caps.limits[soft_limit::KEY_SESSION].cap_pct, Some(90));
     }
 
     /// A worker asks before its harness registered the session: the dispatch

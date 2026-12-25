@@ -478,8 +478,8 @@ impl Account {
 /// Merge a `CctuiAgent` child's per-session dollar budget into `cap` as a
 /// `session_usd` limit.
 ///
-/// A budget on the child always wins over an account-level
-/// `session_usd`: it is the tighter, purpose-set ceiling.
+/// The lower of the budget and the account's own `session_usd` cap applies: an
+/// agent that names a high budget does not lift what the account's owner set.
 #[must_use]
 pub fn merge_session_budget(
     cap: &cctui_proto::api::soft_limit::SoftLimits,
@@ -491,7 +491,7 @@ pub fn merge_session_budget(
     let mut merged = cap.clone();
     let entry =
         merged.limits.entry(cctui_proto::api::soft_limit::KEY_SESSION_USD.to_owned()).or_default();
-    entry.cap_usd = Some(budget);
+    entry.cap_usd = Some(entry.cap_usd.map_or(budget, |cap| cap.min(budget)));
     merged
 }
 

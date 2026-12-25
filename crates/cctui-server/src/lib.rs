@@ -6,7 +6,7 @@ mod accounts_context;
 mod api_routes;
 mod authz;
 mod background;
-use cctui_server_accounts::auto_redeem;
+use cctui_server_accounts::{auto_redeem, limit_resets};
 use cctui_server_sessions::{auto_archive, auto_resume, bandwidth_watch};
 mod bus;
 pub mod core_state;
@@ -1348,6 +1348,7 @@ fn spawn_reaper_sweeps(state: &AppState) {
         });
     }
     spawn_sweep(state, "usage_history", |state| async move { usage_history::sweep(&state) });
+    spawn_sweep(state, "limit_resets", |state| async move { limit_resets::sweep(&state).await });
     if Task::FollowUp.enabled(features) {
         spawn_sweep(state, "followup", |state| async move { followup::sweep(&state).await });
     }

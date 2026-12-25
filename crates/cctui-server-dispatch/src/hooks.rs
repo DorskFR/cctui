@@ -7,7 +7,7 @@ use cctui_proto::api::account_pools::AccountPool;
 use cctui_proto::api::account_redirects::AccountRedirect;
 use cctui_proto::hook_policy::{HookPolicy, HookRule, SessionHookPolicy};
 use cctui_server_kernel::accounts_types::{
-    Account, AccountRef, Bound, Family, MintSessionEnvError, PolicyError, ProviderRow, ResolveError,
+    AccountRef, Bound, Family, MintSessionEnvError, PolicyError, ProviderRow, ResolveError,
 };
 use cctui_server_kernel::bus::BusError;
 use uuid::Uuid;
@@ -93,7 +93,6 @@ pub trait DispatchMint: Sync {
 }
 
 pub trait DispatchUsage: Sync {
-    fn reload_account(&self, id: Uuid) -> impl Future<Output = Option<Account>> + Send;
     fn session_spend_usd(
         &self,
         account_id: Uuid,

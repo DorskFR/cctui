@@ -583,6 +583,7 @@
 	"degraded_output_trimmed": "sortie tronquée",
 	"degraded_output_trimmed_title": "Le modèle a bouclé ; la sortie répétée a été supprimée",
 	"conversation_soft_limit_reached": "⏳ Limite souple atteinte sur {account}.",
+	"conversation_own_budget_spent": "⏳ Cette session a dépensé le budget reçu à son lancement. Changer de compte n’y change rien.",
 	"conversation_switch_account": "Changer de compte",
 	"conversation_task_id": "tâche {id}",
 	"conversation_task_notification": "Tâche en arrière-plan",

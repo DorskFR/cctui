@@ -71,6 +71,10 @@ pub fn to_actions(event: ServerEvent) -> Vec<Action> {
         ServerEvent::SessionEnded { session_id, reason, detail } => {
             vec![Action::Attention(AttentionAction::SessionEnded { session_id, reason, detail })]
         }
+        ServerEvent::SoftLimitReached { session_id, own_budget: true, .. } => {
+            let toast = format!("{} spent its own budget", short_id(&session_id));
+            soft_limit(session_id, true, Level::Error, toast)
+        }
         ServerEvent::SoftLimitReached { session_id, account_name, retry_after_secs, .. } => {
             let toast = format!(
                 "{} hit the {account_name} soft limit; retry in {retry_after_secs}s",

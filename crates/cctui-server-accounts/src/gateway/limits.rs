@@ -38,6 +38,28 @@ pub fn durable_block_key(account: &SoftLimits, effective: &SoftLimits, key: &str
     key.to_owned()
 }
 
+/// Whether a durable block key names the session's own budget, which no other
+/// account lifts.
+#[must_use]
+pub fn is_own_budget(durable_key: &str) -> bool {
+    durable_key.starts_with(cctui_proto::api::soft_limit::SESSION_SCOPE_PREFIX)
+}
+
+/// The refusal text for a block recorded under `block_key`.
+///
+/// The agent reads it, so a spent budget of its own names whose limit it is and
+/// who decides about more, not a way around it.
+#[must_use]
+pub fn refusal_text(block_key: &str, reason: String) -> String {
+    if !is_own_budget(block_key) {
+        return reason;
+    }
+    format!(
+        "{reason}. This is the budget this session was started with, not a limit of the account, \
+         so another account does not help. Whoever started the session decides about more."
+    )
+}
+
 /// The account's soft limits with any per-session `CctuiAgent` budget applied.
 ///
 /// The map knows only the children this process started since it came up; any
@@ -179,9 +201,15 @@ pub async fn mark_soft_limit_block(
     // Persist a durable block on the session row so the classifier drives the
     // session to `Bucket::Blocked` (✋ needs input) and the block survives a
     // resubscribe. The stored reason is an actionable "continue on
-    // another account" hint; `list_sessions` reads it. Idempotent (overwrite),
+    // another account" hint, unless the session spent its own budget;
+    // `list_sessions` reads it. Idempotent (overwrite),
     // and never clobbers the churning daemon `tempo`/`agent_state` signals.
-    let needs = format!("switch account: {account_name} rate-limited");
+    let own_budget = is_own_budget(block_key);
+    let needs = if own_budget {
+        "this session's own budget is spent".to_owned()
+    } else {
+        format!("switch account: {account_name} rate-limited")
+    };
     let changed = match mark_block_row(state.pool(), session_id, &needs, block_key).await {
         Ok(changed) => changed,
         Err(e) => {
@@ -196,6 +224,7 @@ pub async fn mark_soft_limit_block(
             account_name: account_name.to_owned(),
             reason: reason.to_owned(),
             retry_after_secs,
+            own_budget,
         });
         cctui_server_kernel::events::record(
             state.pool(),
@@ -239,15 +268,36 @@ pub async fn clear_soft_limit_block(state: &impl LimitContext, session_id: &str)
         return;
     }
     match clear_block_row(state.pool(), session_id).await {
-        Ok(true) => {
-            state.limit_bus().publish_server(cctui_proto::ws::ServerEvent::SoftLimitCleared {
-                session_id: session_id.into(),
-            });
-            record_limit_cleared(state, session_id);
-        }
+        Ok(true) => announce_cleared(state, session_id),
         Ok(false) => {}
         Err(e) => tracing::warn!(%session_id, error = %e, "failed to clear soft-limit block"),
     }
+}
+
+/// [`clear_soft_limit_block`], unless the session is blocked under another key
+/// than `key` by now.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn clear_soft_limit_block_under(state: &impl LimitContext, session_id: &str, key: &str) {
+    let cleared = sqlx::query(
+        "UPDATE sessions SET soft_limit_reason = NULL, soft_limit_key = NULL \
+         WHERE id = $1 AND soft_limit_reason IS NOT NULL AND soft_limit_key = $2",
+    )
+    .bind(session_id)
+    .bind(key)
+    .execute(state.pool())
+    .await;
+    match cleared {
+        Ok(done) if done.rows_affected() > 0 => announce_cleared(state, session_id),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(%session_id, error = %e, "failed to clear soft-limit block"),
+    }
+}
+
+fn announce_cleared(state: &impl LimitContext, session_id: &str) {
+    state.limit_bus().publish_server(cctui_proto::ws::ServerEvent::SoftLimitCleared {
+        session_id: session_id.into(),
+    });
+    record_limit_cleared(state, session_id);
 }
 
 /// Clear whatever session a gateway token is bound to, in one statement.
@@ -484,6 +534,24 @@ mod tests {
             "the account's own session_usd cap stays account-scoped"
         );
         assert_eq!(durable_block_key(&account, &from_budget, "session"), "session");
+        let key_of = |budget| {
+            let effective = super::merge_session_budget(&account, Some(budget));
+            durable_block_key(&account, &effective, KEY_SESSION_USD)
+        };
+        assert!(super::is_own_budget(&key_of(2.0)));
+        assert!(!super::is_own_budget(&key_of(20.0)), "the account's cap is the lower one");
+    }
+
+    #[test]
+    fn a_spent_budget_says_whose_limit_it_is() {
+        let reason = "cctui soft limit: Session spend at $2.10 (cap $2.00)";
+        let own = format!("{SESSION_SCOPE_PREFIX}{KEY_SESSION_USD}");
+        let text = super::refusal_text(&own, reason.to_owned());
+        assert!(text.starts_with(reason), "{text}");
+        assert!(text.contains("budget this session was started with"), "{text}");
+        for key in [KEY_SESSION_USD, "session"] {
+            assert_eq!(super::refusal_text(key, reason.to_owned()), reason);
+        }
     }
 
     /// DB-gated: a block this process never observed — set by the other replica,

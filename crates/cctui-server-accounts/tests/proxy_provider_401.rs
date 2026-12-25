@@ -376,6 +376,30 @@ async fn a_second_provider_401_after_the_refresh_flags_the_account() {
 }
 
 #[tokio::test]
+async fn a_used_up_child_budget_is_refused_as_its_own() {
+    let Some(f) = Fixture::new(true).await else { return };
+    f.host.0.budgets.insert("run".into(), 2.0);
+    sqlx::query("UPDATE account_providers SET models = $2 WHERE id = $1")
+        .bind(f.provider)
+        .bind(serde_json::json!([{ "model": "gpt-fixture", "price_input_per_mtok": 1.0 }]))
+        .execute(&f.host.0.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO session_token_usage (session_id,message_id,input_tokens,model) \
+         VALUES ('run','spent',3000000,'gpt-fixture')",
+    )
+    .execute(&f.host.0.pool)
+    .await
+    .unwrap();
+    let reply = f.respond().await;
+    assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("budget this session was started with"), "{text}");
+}
+
+#[tokio::test]
 async fn an_account_flagged_without_a_refresh_still_recovers() {
     let Some(f) = Fixture::new(true).await else { return };
     f.host.0.reauth.insert(f.provider, ());
