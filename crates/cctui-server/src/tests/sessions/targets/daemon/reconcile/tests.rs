@@ -121,3 +121,37 @@ async fn archived_jobs_probes_the_prefix_index_on_a_large_dispatch_machine() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn secrets_are_masked_for_an_owner_who_never_saved_a_setting() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("scrub_without_settings") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let (owner, session) =
+        cctui_server_kernel::test_support::seed_session(&pool, "scrub-default").await;
+    let machine: Uuid = sqlx::query_scalar("SELECT machine_uuid FROM sessions WHERE id = $1")
+        .bind(&session)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let state = crate::state::AppState::for_test(pool.clone());
+    assert!(super::load_scrub_config(&state, machine).await.enabled, "the page says it is on");
+
+    sqlx::query(
+        "INSERT INTO user_settings (user_id, version, data) \
+         VALUES ($1, 1, '{\"secretScrubEnabled\": false}'::jsonb)",
+    )
+    .bind(owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(!super::load_scrub_config(&state, machine).await.enabled, "switched off stays off");
+    for sql in [
+        "DELETE FROM sessions WHERE user_id = $1",
+        "DELETE FROM machines WHERE user_id = $1",
+        "DELETE FROM users WHERE id = $1",
+    ] {
+        sqlx::query(sql).bind(owner).execute(&pool).await.unwrap();
+    }
+}

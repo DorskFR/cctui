@@ -144,7 +144,9 @@ pub async fn load_reconcile(
 ///
 /// `secretScrubEnabled` flag plus the clamped `secretScrubPatterns` list from
 /// `user_settings.data`, carried in every Reconcile so a running daemon applies
-/// the current list without a restart. Best-effort — a DB error scrubs nothing.
+/// the current list without a restart. Masking is on unless the owner switched
+/// it off, so also for one who never saved a setting, and while the database
+/// cannot tell.
 pub async fn load_scrub_config(
     state: &impl DaemonContext,
     machine_id: Uuid,
@@ -161,7 +163,7 @@ pub async fn load_scrub_config(
         None
     })
     .flatten();
-    data.as_ref().map(crate::execution_settings::secret_scrub_of).unwrap_or_default()
+    crate::execution_settings::secret_scrub_of(&data.unwrap_or_default())
 }
 
 #[cfg(test)]
