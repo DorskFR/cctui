@@ -108,8 +108,9 @@ pub async fn arm(pool: &sqlx::PgPool, session_id: &str, enabled: bool) -> sqlx::
 }
 
 /// Arm a session whose follow-up has taken over and that only waits for a
-/// subagent in its process. No reply of its own is still to come, and how its
-/// last turn ended holds nothing back: see [`superseded_is_over`].
+/// subagent in its process.
+///
+/// No reply of its own is still to come, and how its last turn ended holds nothing back: see [`superseded_is_over`].
 pub async fn arm_superseded(pool: &sqlx::PgPool, session_id: &str) -> sqlx::Result<bool> {
     let res = sqlx::query(
         "UPDATE sessions SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'auto_archive_armed_at') \

@@ -629,6 +629,7 @@ mod tests {
             (calling, stalled, true, (0, 1)),
         ] {
             let (mut d, mut rx) = driver();
+            d.cfg.poll_interval = std::time::Duration::from_secs(2);
             write_subagent(&d, "abcd1234", agent, &[line]);
             let parent = transcript::transcript_path(&d.cfg.projects_root, "/tmp", "abcd1234-uuid");
             let path = transcript::subagents_dir(&parent).join(format!("agent-{agent}.jsonl"));
