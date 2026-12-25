@@ -34,6 +34,8 @@ const launchDraft = vi.fn();
 const scheduleDraftLaunch = vi.fn();
 const dispatch = vi.fn();
 const attachLabel = vi.fn();
+const createProfile = vi.fn();
+let poolList: unknown[] | undefined = [];
 const sessionAttachments = vi.fn();
 
 vi.mock('#lib/queries/index.ts', () => {
@@ -44,11 +46,11 @@ vi.mock('#lib/queries/index.ts', () => {
 		useSessions: () => q({ sessions: [] }),
 		useRecentDirs: () => q([]),
 		useAccounts: () => q([]),
-		useAccountPools: () => q([]),
+		useAccountPools: () => q(poolList),
 		useLabels: () => q({ labels: [] }),
 		useProfiles: () => q([]),
 		useProfileActions: () => ({
-			create: async () => ({ id: 'p-1', name: 'Default' }),
+			create: createProfile,
 			update: async () => ({}),
 			remove: async () => {}
 		}),
@@ -138,10 +140,31 @@ beforeEach(async () => {
 	dispatch.mockReset().mockResolvedValue({ dispatcher: 'k8s-a', handle: 'jobs/1' });
 	attachLabel.mockReset().mockResolvedValue(undefined);
 	sessionAttachments.mockReset().mockResolvedValue([]);
+	createProfile.mockReset().mockResolvedValue({ id: 'p-1', name: 'Default' });
+	poolList = [];
 });
 afterEach(() => {
 	stop?.();
 	stop = undefined;
+});
+
+describe('the first profile', () => {
+	const SHARING: Feature[] = ['account_sharing'];
+	afterEach(() => setCapabilitiesForTest(null));
+
+	it('is made without account pools where accounts are not shared', () => {
+		poolList = undefined;
+		setCapabilitiesForTest({ features: [], switchable: SHARING });
+		open();
+		expect(createProfile).toHaveBeenCalledOnce();
+	});
+
+	it('waits for the pools where accounts are shared', () => {
+		poolList = undefined;
+		setCapabilitiesForTest({ features: SHARING, switchable: SHARING });
+		open();
+		expect(createProfile).not.toHaveBeenCalled();
+	});
 });
 
 describe('SpawnForm draft restore', () => {

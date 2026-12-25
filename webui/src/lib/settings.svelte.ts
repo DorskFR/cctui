@@ -51,6 +51,9 @@ import {
 // drivers for those three and are simply MIRRORED into this blob (the Settings
 // panel drives both).
 const KEY = "cctui_settings";
+/** What the cached settings were before changes no server copy was read for.
+ *  Its presence says that such changes are in the cache. */
+const OPEN_KEY = "cctui_settings_open";
 
 // Bumped when the persisted shape changes. v1 is the initial schema.
 export const CURRENT_VERSION = 1;
@@ -960,7 +963,7 @@ class Settings {
       } catch {
         this.state = mergeDefaults(null);
       }
-      this.base = snapshot(this.state);
+      this.base = this.openBase() ?? snapshot(this.state);
       backendHealth.onRecover(() => this.resync());
       auth.onSignOut(() => this.forget());
       notify.applyPersisted(this.state.display.notifyEnabled, this.state.notifications.sound);
@@ -972,6 +975,29 @@ class Settings {
         if (document.visibilityState === "hidden") flush();
         else this.resync();
       });
+    }
+  }
+
+  /** Changes of an earlier page that was closed before it had read the server's
+   *  copy: they are still to be saved, on top of it. */
+  private openBase(): Record<string, unknown> | null {
+    try {
+      const raw = localStorage.getItem(OPEN_KEY);
+      if (!raw) return null;
+      const base = snapshot(mergeDefaults(JSON.parse(raw) as Partial<SettingsState>));
+      this.saveStatus = "error";
+      return base;
+    } catch {
+      return null;
+    }
+  }
+
+  private keepOpen(open: boolean) {
+    try {
+      if (open) localStorage.setItem(OPEN_KEY, JSON.stringify(this.base));
+      else localStorage.removeItem(OPEN_KEY);
+    } catch {
+      /* quota / blocked storage: the change lives as long as the page */
     }
   }
 
@@ -998,8 +1024,17 @@ class Settings {
    *  repeatedly; runs once. */
   load(): Promise<void> {
     if (!browser || !auth.isAuthed) return Promise.resolve();
+    if (!this.loading && this.unsaved) {
+      this.loading = Promise.resolve();
+      this.scheduleSave();
+    }
     this.loading ??= this.fetchServerCopy(this.edits);
     return this.loading;
+  }
+
+  /** A change that could not be saved and was not refused either. */
+  private get unsaved(): boolean {
+    return this.saveStatus === "error" && this.saveError === null;
   }
 
   /** A save PUTs the whole blob, so a tab still holding what it loaded earlier
@@ -1008,7 +1043,7 @@ class Settings {
   private resync() {
     if (!auth.isAuthed || !this.loading) return;
     // A change that could not be saved goes first: the server's copy lacks it.
-    if (this.saveStatus === "error" && this.saveError === null) this.scheduleSave();
+    if (this.unsaved) this.scheduleSave();
     else if (this.saveStatus !== "pending") void this.fetchServerCopy(this.edits);
   }
 
@@ -1069,6 +1104,7 @@ class Settings {
     this.read = true;
     this.revision = revision;
     this.base = snapshot(this.state);
+    this.keepOpen(false);
   }
 
   /** Another tab saved since this one read, or this one never read: put this
@@ -1086,6 +1122,7 @@ class Settings {
     this.read = true;
     this.revision = payload.revision;
     this.base = server;
+    this.keepOpen(true);
     this.writeCache();
     this.applyDisplay();
     return true;
@@ -1124,6 +1161,7 @@ class Settings {
         if (person !== this.person) return;
         this.revision = saved?.revision;
         this.base = sent;
+        this.keepOpen(false);
         // A later mutation re-armed the timer: stay pending for that one.
         if (this.saveTimer) return;
         this.saveStatus = "saved";
@@ -1139,6 +1177,7 @@ class Settings {
         if (this.saveTimer) return;
         this.saveStatus = "error";
         this.saveError = saveErrorMessage(e);
+        if (this.saveError !== null) this.keepOpen(false);
       });
   }
 
@@ -1165,6 +1204,7 @@ class Settings {
   /** Persist after a mutation: cache immediately, debounce the server PUT. */
   private persist() {
     this.edits++;
+    if (!this.read) this.keepOpen(true);
     this.writeCache();
     this.scheduleSave();
   }
