@@ -326,11 +326,13 @@ impl Unconfirmed {
 }
 
 /// What the server stores once however often it arrives. A status or a prompt
-/// is not: sent again, it could bring back a state that has passed.
+/// is not: sent again, it could bring back a state that has passed. The start
+/// of a session is, since the server drops the content of one it never met.
 const fn is_content(event: &AdapterEvent) -> bool {
     matches!(
         event,
-        AdapterEvent::Message { .. }
+        AdapterEvent::SessionStarted { .. }
+            | AdapterEvent::Message { .. }
             | AdapterEvent::ToolUse { .. }
             | AdapterEvent::TokenUsage { .. }
     )
@@ -611,6 +613,9 @@ impl Supervisor {
         let mut unconfirmed = Unconfirmed::default();
 
         let outcome: anyhow::Result<()> = async {
+            if active.is_some() {
+                self.send_ahead(&mut sink, &mut batch, &mut unconfirmed).await?;
+            }
             loop {
                 crate::loopwatch::beat(crate::loopwatch::Phase::Serving);
                 tokio::select! {
@@ -812,6 +817,22 @@ impl Supervisor {
                 }
             }
         }
+    }
+
+    /// Send what is older than an interrupted transfer before that goes on: the
+    /// server keeps the order in which things arrive.
+    async fn send_ahead(
+        &self,
+        sink: &mut WsSink,
+        batch: &mut EventBatch,
+        unconfirmed: &mut Unconfirmed,
+    ) -> anyhow::Result<()> {
+        unconfirmed.sent(std::mem::take(&mut batch.content));
+        for msg in shutdown_messages(batch.take()) {
+            self.counters.add(Subsystem::Forward, msg.len() as u64);
+            send_bounded(sink, msg).await?;
+        }
+        Ok(())
     }
 
     /// Send one coalesced batch: inline when it fits a frame, otherwise it
@@ -3573,6 +3594,11 @@ mod tests {
             payload: serde_json::json!({ "role": "assistant", "text": "swallowed" }),
             turn_id: None,
         };
+        let started = AdapterEvent::SessionStarted {
+            local_id: "begun-in-the-gap".into(),
+            meta: cctui_proto::adapter::SessionMeta::default(),
+        };
+        event_tx.send(("codex".to_owned(), started)).await.unwrap();
         event_tx.send(("codex".to_owned(), message)).await.unwrap();
         event_tx.send(ended("ended-once")).await.unwrap();
 
@@ -3605,6 +3631,61 @@ mod tests {
         .await
         .expect("the message reaches the new connection");
         assert!(!resent.contains("ended-once"), "{resent}");
+        let start = resent.find("begun-in-the-gap").expect("the server must meet the session");
+        assert!(start < resent.find("swallowed").unwrap(), "{resent}");
+    }
+
+    #[tokio::test]
+    async fn what_is_older_than_an_interrupted_transfer_goes_out_before_it() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let supervisor = Supervisor::new(
+            ServerClient::new(format!("http://{addr}")),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let older = AdapterEvent::Message {
+            local_id: "s".into(),
+            payload: serde_json::json!({ "role": "assistant", "text": "older" }),
+            turn_id: None,
+        };
+        supervisor.pending_batch.lock().unwrap().push_event("codex".into(), older).unwrap();
+        let newer = PendingTransfer::new(vec![0; cctui_proto::chunk::CHUNK_THRESHOLD + 1], None);
+        *supervisor.pending_transfer.lock().unwrap() = newer;
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                let Message::Text(text) = msg else { continue };
+                for sent in ["older", "transfer_id"] {
+                    if text.as_str().contains(sent) {
+                        return sent;
+                    }
+                }
+            }
+            panic!("neither arrived");
+        });
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let mut running: std::collections::HashMap<String, AdapterRunning> =
+            std::collections::HashMap::new();
+        let connection = Box::pin(supervisor.run_once(
+            CancellationToken::new(),
+            &mut running,
+            &event_tx,
+            &mut event_rx,
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                first = server => first.unwrap(),
+                _ = connection => panic!("the connection ended first"),
+            }
+        });
+        assert_eq!(first.await.expect("something arrives"), "older");
     }
 
     fn chunk_parts(frame: DaemonFrameUp) -> (String, u32, u32, String) {
