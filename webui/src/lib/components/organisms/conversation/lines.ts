@@ -714,13 +714,13 @@ function reconcileQueued(
 }
 
 // Reset/compact markers are keyed by ts so two back-to-back ones aren't
-// collapsed by the consecutive-duplicate guard. Questions asked at once carry
-// no text of their own, and two refusals read alike: each counts by its call.
+// collapsed by the consecutive-duplicate guard. Two calls or results may read
+// alike, "(no output)" say: each counts by its call.
 function dedupKey(ln: Line, turnId: string): string {
   if (ln.role === "reset" || ln.role === "compact") return `${ln.role}|${ln.ts}`;
   if (ln.tool === "AskUserQuestion")
     return `${ln.role}|${ln.toolUseId ?? ""}|${JSON.stringify(ln.ask ?? ln.text)}`;
-  return `${ln.role}|${ln.tool ?? ""}|${(ln.uploads?.names ?? []).join(",")}|${ln.text ?? ln.html ?? ""}|${
+  return `${ln.role}|${ln.toolUseId ?? ""}|${ln.tool ?? ""}|${(ln.uploads?.names ?? []).join(",")}|${ln.text ?? ln.html ?? ""}|${
     ln.todos ? todoSignature(ln.todos) : ""
   }|${turnId}`;
 }
