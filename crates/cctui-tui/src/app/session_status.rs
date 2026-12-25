@@ -149,6 +149,8 @@ pub struct RowBadges {
     pub prompt: Option<&'static str>,
     /// A permission card is up and nobody has answered it.
     pub pending: bool,
+    /// Open things the agent asked you to do, its subagents' included.
+    pub asked: u32,
     pub unread: u32,
     pub auto_approve: bool,
     /// Auto mode refused the session's last call.
@@ -177,6 +179,7 @@ impl RowBadges {
             labels: label_chips(&s.labels),
             prompt,
             pending,
+            asked: s.user_actions.map_or(0, |a| a.open.saturating_add(a.child_open)),
             unread: s.unread_count,
             auto_approve: s.auto_approve,
             auto_blocked: s.metadata.get("auto_blocks").is_some(),
@@ -199,6 +202,7 @@ impl RowBadges {
     pub const fn glyphs_empty(&self) -> bool {
         self.prompt.is_none()
             && !self.pending
+            && self.asked == 0
             && self.unread == 0
             && !self.auto_approve
             && !self.auto_blocked
@@ -224,6 +228,9 @@ impl RowBadges {
         }
         if let Some(prompt) = self.prompt {
             parts.push(prompt.to_owned());
+        }
+        if self.asked > 0 {
+            parts.push(format!("☐{}", self.asked));
         }
         if self.unread > 0 {
             parts.push(format!("●{}", self.unread));
@@ -345,6 +352,7 @@ pub const GLYPH_LEGEND: &[(&str, &str)] = &[
     ("!", "permission waiting on you"),
     ("?", "question waiting on you"),
     ("P", "plan waiting for approval"),
+    ("☐N", "to-dos for you, see the web"),
     ("●N", "unread messages"),
     ("⚡", "auto-approve on"),
     ("⏸", "account soft-limited"),

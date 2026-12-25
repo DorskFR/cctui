@@ -188,6 +188,27 @@ describe('NotificationBell', () => {
 		expect(order().sort()).toEqual(['a', 'x']);
 	});
 
+	it('offers no answer to a prompt whose machine is away', async () => {
+		const asked = notice('n', {
+			kind: 'needs_input',
+			subject_kind: 'permission',
+			subject_id: 'perm-1',
+			title: 'Approval needed: shop',
+			actions: [
+				{ id: 'allow', label: 'Allow' },
+				{ id: 'deny', label: 'Deny' }
+			]
+		});
+		const waiting = waitingFor([]);
+		setup({}, [asked], undefined, waiting);
+		await openPanel();
+		expect(document.body.textContent).not.toContain('Approval needed: shop');
+		expect(document.querySelector('[data-action="allow"]')).toBeNull();
+		waiting.items = [due('perm-1', { kind: 'permission' })];
+		flushSync();
+		expect(order(), 'it is back with its machine').toEqual(['perm-1']);
+	});
+
 	it('answers a waiting item in place', async () => {
 		const tickAction = vi.fn(async () => ({}));
 		const waiting = waitingFor([due('x')], { tick: tickAction });

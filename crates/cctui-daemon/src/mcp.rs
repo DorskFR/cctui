@@ -463,9 +463,10 @@ pub fn history_tool_schema() -> Value {
     what it did. Works for a live session, an ended one, and an archived one whose machine no \
     longer exists: cctui keeps the transcript. Same addressing rules as CctuiSend (see \
     CctuiPeers). Returns compact markdown by default, newest events first-priority within a size \
-    budget; page backwards with `before` using the oldest seq the previous call reported. The \
-    human running the target session sees that you consulted it. A `remote:<id>` peer can be \
-    read only if its owner shares its transcript; otherwise the call is refused. With `thread: \
+    budget; page backwards with `before` using the oldest seq the previous call reported. The call \
+    is noted in your own transcript, not in the one you read. A `remote:<id>` peer can be read \
+    only if its owner shares its transcript, and there its owner sees that you read it; otherwise \
+    the call is refused. With `thread: \
     true` it reads the whole follow-up line ending at that session (pass your own id for yours): \
     every earlier generation in order, with a marker where each follow-up started, user and \
     assistant turns unless `roles` says otherwise.",
@@ -1791,6 +1792,8 @@ mod tests {
         assert!(desc.contains("no longer exists"), "{desc}");
         assert!(desc.contains("shares its transcript"), "{desc}");
         assert!(desc.contains("follow-up line"), "{desc}");
+        assert!(desc.contains("noted in your own transcript"), "{desc}");
+        assert!(!desc.contains("target session sees"), "{desc}");
     }
 
     #[test]

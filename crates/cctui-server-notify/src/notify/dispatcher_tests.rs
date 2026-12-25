@@ -209,6 +209,44 @@ async fn each_delivery_is_sent_once_when_a_batch_outlasts_its_lease() {
     drop_user(&pool, u).await;
 }
 
+#[tokio::test]
+async fn the_push_of_a_prompt_waits_for_its_machine() {
+    let Some(pool) = db("notify_dispatch_machine_away").await else { return };
+    let (u, sid) = cctui_server_kernel::test_support::seed_session(&pool, "machine-away").await;
+    let about = async |kind: &str| {
+        let (id, _) = fan_out(&pool, u, 1).await;
+        sqlx::query("UPDATE notifications SET session_id = $1, kind = $2 WHERE id = $3")
+            .bind(&sid)
+            .bind(kind)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        id
+    };
+    let session = async |status: &str, end_reason: Option<&str>| {
+        sqlx::query("UPDATE sessions SET status = $2, end_reason = $3 WHERE id = $1")
+            .bind(&sid)
+            .bind(status)
+            .bind(end_reason)
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+    let (prompt, news) = (about("needs_input").await, about("approval").await);
+    let stub = Stalled::new(0);
+    for away in ["daemon_lost", "machine_offline"] {
+        session("ended", Some(away)).await;
+        run(&pool, &stub.channels(), Some(prompt)).await;
+        assert!(stub.sends().is_empty(), "{away}");
+    }
+    run(&pool, &stub.channels(), Some(news)).await;
+    assert_eq!(stub.sends().len(), 1, "other notices go out as before");
+    session("active", None).await;
+    run(&pool, &stub.channels(), Some(prompt)).await;
+    assert_eq!(stub.sends().len(), 2, "it goes out once the machine is back");
+}
+
 type Settled = (String, Option<String>, String, Option<serde_json::Value>, String);
 
 async fn settled(pool: &PgPool, id: Uuid) -> Settled {

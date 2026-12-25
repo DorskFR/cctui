@@ -23,6 +23,8 @@ const fn retry_schedule() -> Backoff {
     Backoff::new(Duration::from_secs(10), Duration::from_hours(1))
 }
 
+/// A prompt cannot be answered while its machine is away: its push waits until
+/// the session is back, or is cancelled with its notice.
 const CLAIM_SQL: &str = "\
     WITH claimed AS ( \
         UPDATE notification_deliveries d \
@@ -33,6 +35,11 @@ const CLAIM_SQL: &str = "\
             WHERE op IS NOT NULL AND next_attempt_at <= now() \
               AND ($3::uuid IS NULL OR notification_id = $3) \
               AND NOT (id = ANY($4)) \
+              AND NOT (op = 'send' AND EXISTS ( \
+                  SELECT 1 FROM notifications a JOIN sessions s ON s.id = a.session_id \
+                  WHERE a.id = notification_id AND a.kind = 'needs_input' \
+                    AND s.status = 'ended' \
+                    AND s.end_reason IN ('daemon_lost', 'machine_offline'))) \
             ORDER BY next_attempt_at \
             LIMIT $2 \
             FOR UPDATE SKIP LOCKED) \
