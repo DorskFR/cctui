@@ -546,7 +546,9 @@ impl ReplyJob {
             if spoken && self.prompt_taken(&confirm, sent_at).await {
                 hop("submitted without an Enter");
                 true
-            } else if let Err(err) = Box::pin(socket::attach_submit(sock, short, &confirm)).await {
+            } else if let Err(err) =
+                Box::pin(socket::attach_submit(sock, short, text, &confirm)).await
+            {
                 tracing::warn!(%err, %short, "failed to submit multiline reply draft");
                 Box::pin(self.see_it_taken(&confirm, err)).await?
             } else {
@@ -580,6 +582,7 @@ impl ReplyJob {
             text: &self.text,
             confirm,
             pressed: question != Some(&socket::QuestionOpen::BeforeEnter),
+            edited: failed.is::<socket::HandEdited>(),
             stop: &patience.stop,
             slow_after: STANDS_LONG,
         };
