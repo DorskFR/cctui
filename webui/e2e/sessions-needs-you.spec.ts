@@ -32,11 +32,13 @@ async function open(page: Page, items: object[], over: object = {}) {
 
 /** Leaves the end of the transcript, as someone reading back does. */
 async function scrollUp(page: Page) {
-	await page.waitForTimeout(500);
-	const box = (await page.locator('[data-journey="activity"]').boundingBox())!;
-	await page.mouse.move(box.x + box.width / 2, box.y - 150);
-	await page.mouse.wheel(0, -900);
-	await expect(page.getByRole('button', { name: 'Jump to bottom' })).toBeVisible();
+	// A wheel before the transcript is laid out has nothing to scroll.
+	await expect(async () => {
+		const box = (await page.locator('[data-journey="activity"]').boundingBox())!;
+		await page.mouse.move(box.x + box.width / 2, box.y - 150);
+		await page.mouse.wheel(0, -900);
+		await expect(page.getByRole('button', { name: 'Jump to bottom' })).toBeVisible({ timeout: 1000 });
+	}).toPass({ timeout: 15_000 });
 }
 const shot = async (page: Page, name: string) => {
 	if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}.png`, animations: 'disabled' });
