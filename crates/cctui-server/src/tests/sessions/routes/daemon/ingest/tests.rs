@@ -113,6 +113,80 @@ async fn a_run_lost_to_an_outage_is_reported_so_its_mark_is_not_confirmed() {
     assert!(ingest_run(&state, &bumps, mid, uid, &mut Vec::new()).await, "nothing was lost");
 }
 
+/// The insert went through and an outage took the rest: the daemon sends the
+/// event again, and the page must open its file.
+#[tokio::test]
+async fn an_event_sent_again_gets_the_file_link_it_lost() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("ingest_link_again") else { return };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let (uid, mid) = seed_machine(&pool, "ingest_link_again").await;
+    let (stranger, elsewhere) = seed_machine(&pool, "ingest_link_other").await;
+    let sid = seed_owned_session(&pool, uid, mid).await;
+    let send = async |machine: Uuid, user: Uuid| {
+        let payload = json!({ "role": "assistant", "text": "see /home/me/report.pdf" });
+        let row = NewEvent::unchunked(&sid, "message", payload, None);
+        insert_events(&pool, machine, user, vec![row]).await.unwrap()[0].is_some()
+    };
+    let links = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM session_file_links WHERE session_id = $1")
+            .bind(&sid)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert!(send(mid, uid).await);
+    assert_eq!(links().await, 1);
+    sqlx::query("DELETE FROM session_file_links WHERE session_id = $1")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!send(elsewhere, stranger).await);
+    assert_eq!(links().await, 0, "another machine links nothing here");
+    assert!(!send(mid, uid).await, "it is stored already");
+    assert_eq!(links().await, 1);
+    sqlx::query("DELETE FROM stream_events WHERE session_id = $1")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .ok();
+    drop_machines(&pool, &[sid], &[(uid, mid), (stranger, elsewhere)]).await;
+}
+
+/// Else its connection would close on it again and again. A session-private copy
+/// of the table is slow for that one row.
+#[tokio::test]
+async fn a_row_that_always_times_out_goes_without_the_others() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("ingest_times_out") else { return };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .expect("connect test db");
+    let (uid, mid) = seed_machine(&pool, "ingest_times_out").await;
+    let sid = seed_owned_session(&pool, uid, mid).await;
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE stream_events (LIKE public.stream_events INCLUDING ALL); \
+         CREATE FUNCTION pg_temp.slow() RETURNS trigger LANGUAGE plpgsql AS \
+           $$ BEGIN PERFORM pg_sleep(30); RETURN NEW; END $$; \
+         CREATE TRIGGER slow BEFORE INSERT ON pg_temp.stream_events FOR EACH ROW \
+           WHEN (NEW.payload->>'text' = 'stuck') EXECUTE FUNCTION pg_temp.slow(); \
+         SET statement_timeout = '1s'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let rows = ["stuck", "fine"]
+        .map(|text| {
+            let payload = json!({ "role": "assistant", "text": text });
+            NewEvent::unchunked(&sid, "message", payload, None)
+        })
+        .into();
+    let stored = insert_events(&pool, mid, uid, rows).await.expect("no outage");
+    assert_eq!(stored.iter().map(Option::is_some).collect::<Vec<_>>(), [false, true]);
+    drop_machines(&pool, &[sid], &[(uid, mid)]).await;
+}
+
 #[tokio::test]
 async fn an_image_result_is_stored_once_by_reference_and_served_to_each_session() {
     let Some(url) = cctui_server_kernel::test_support::db_url("image_ingest") else {

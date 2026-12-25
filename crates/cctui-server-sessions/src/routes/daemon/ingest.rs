@@ -127,6 +127,10 @@ fn has_sqlstate(err: &sqlx::Error, is: impl Fn(&str) -> bool) -> bool {
     err.as_database_error().and_then(sqlx::error::DatabaseError::code).is_some_and(|c| is(&c))
 }
 
+fn timed_out(err: &sqlx::Error) -> bool {
+    has_sqlstate(err, |code| code == QUERY_CANCELED)
+}
+
 /// Whether the same statement may well succeed later.
 pub(super) fn is_outage(err: &sqlx::Error) -> bool {
     match err {
@@ -317,7 +321,7 @@ async fn insert_rows(
     })
     .await;
     match batch {
-        Err(err) if !is_outage(&err) || has_sqlstate(&err, |code| code == QUERY_CANCELED) => {
+        Err(err) if !is_outage(&err) || timed_out(&err) => {
             tracing::warn!(%err, %machine_id, rows = ids.len(), "event batch refused, going row by row");
         }
         done => return done,
@@ -337,7 +341,8 @@ async fn insert_rows(
         .await;
         match row {
             Ok(id) => inserted.extend(id.map(|id| (ord, id))),
-            Err(err) if is_outage(&err) => return Err(err),
+            // One row that runs into the time limit every time would come again for ever.
+            Err(err) if is_outage(&err) && !timed_out(&err) => return Err(err),
             Err(err) => {
                 tracing::error!(%err, session_id = %ids[i], "event dropped, the database refused it");
             }
@@ -381,13 +386,33 @@ pub async fn insert_events(
             }
         }
         for ((seq, local_id), links) in seqs.iter().zip(&ids).zip(&links) {
-            if seq.is_some() {
+            // One that is stored already may have lost its links to an outage.
+            let linked = !links.0.is_empty() || !links.1.is_empty();
+            if linked && (seq.is_some() || owns(pool, local_id, machine_id, user_id).await?) {
                 retrying(|| crate::routes::fs::record_links(pool, local_id, links)).await?;
             }
         }
         out.extend(seqs);
     }
     Ok(out)
+}
+
+/// The guard of [`INSERT_ONE_SQL`] on its own.
+async fn owns(
+    pool: &sqlx::PgPool,
+    session_id: &str,
+    machine_id: Uuid,
+    user_id: Uuid,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions \
+                         WHERE id = $1 AND machine_uuid = $2 AND user_id = $3)",
+    )
+    .bind(session_id)
+    .bind(machine_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
 }
 
 pub const ASSISTANT_TEXT_CAP: usize = 64 * 1024;
