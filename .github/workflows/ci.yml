@@ -145,11 +145,49 @@ jobs:
     name: guards
     needs: changes
     runs-on: ubuntu-latest
+    env:
+      WARM_ONLY: ${{ needs.changes.outputs.check != 'true' }}
+      # The test jobs lint (scripts/lint-rustc.sh), but test targets switch the
+      # test-support features on for the whole build. Only the cargo check here
+      # sees what the release compiles. It runs beside the guards, which keep
+      # one core busy.
+      AS_RELEASED: ${{ needs.changes.outputs.rust == 'true' && (needs.changes.outputs.warm == 'true' || needs.changes.outputs.check == 'true' && contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-server ')) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
+
+      - name: Install Rust toolchain
+        if: env.AS_RELEASED == 'true'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      # Before nightly rustfmt arrives: the cache key hashes every toolchain.
+      - name: Keep only the pinned toolchain
+        if: env.AS_RELEASED == 'true'
+        run: rustup toolchain list --quiet | awk -v pinned="$RUST_VERSION" '$1 != pinned && index($1, pinned "-") != 1 { print $1 }' | while read -r tc; do rustup toolchain uninstall "$tc"; done
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        id: cached
+        if: env.AS_RELEASED == 'true' && env.WARM_ONLY == 'true'
+        with:
+          lookup-only: true
+          save-if: false
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        if: env.AS_RELEASED == 'true' && steps.cached.outputs.cache-hit != 'true'
+        with:
+          save-if: ${{ env.SAVE_RUST_CACHE }}
+
+      - name: Start cargo check (as released)
+        id: released
+        if: env.AS_RELEASED == 'true' && steps.cached.outputs.cache-hit != 'true'
+        run: |
+          (
+            rc=0
+            cargo check -p cctui-server --bins --locked || rc=$?
+            echo "$rc" >"$RUNNER_TEMP/released.rc"
+          ) >"$RUNNER_TEMP/released.log" 2>&1 </dev/null &
 
       # rustfmt.toml enables unstable options, so formatting is nightly-only.
       - name: Install nightly rustfmt
@@ -340,46 +378,17 @@ jobs:
         if: ${{ !cancelled() }}
         run: bash scripts/check-git-untouched.sh
 
-  # The test jobs lint (scripts/lint-rustc.sh), but test targets switch the
-  # test-support features on for the whole build. Only this job sees what the
-  # release compiles.
-  released:
-    name: cargo check (as released)
-    needs: changes
-    if: needs.changes.outputs.rust == 'true' && (needs.changes.outputs.warm == 'true' || needs.changes.outputs.check == 'true' && contains(format(' {0} ', needs.changes.outputs.crates), ' cctui-server '))
-    runs-on: ubuntu-latest
-    env:
-      WARM_ONLY: ${{ needs.changes.outputs.check != 'true' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-
-      - name: Keep only the pinned toolchain
-        run: rustup toolchain list --quiet | awk -v pinned="$RUST_VERSION" '$1 != pinned && index($1, pinned "-") != 1 { print $1 }' | while read -r tc; do rustup toolchain uninstall "$tc"; done
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
-        id: cached
-        if: env.WARM_ONLY == 'true'
-        with:
-          lookup-only: true
-          save-if: false
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
-        if: steps.cached.outputs.cache-hit != 'true'
-        with:
-          save-if: ${{ env.SAVE_RUST_CACHE }}
-
-      - name: cargo check
-        if: steps.cached.outputs.cache-hit != 'true'
-        run: cargo check -p cctui-server --bins --locked
-
       - name: Server crates depend only on the kernel
-        if: env.WARM_ONLY != 'true'
+        if: ${{ !cancelled() && env.AS_RELEASED == 'true' && env.WARM_ONLY != 'true' }}
         run: bash scripts/check-server-crate-deps.test.sh && bash scripts/check-server-crate-deps.sh
+
+      - name: cargo check (as released)
+        if: ${{ !cancelled() && steps.released.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          until [ -s "$RUNNER_TEMP/released.rc" ]; do sleep 0.5; done
+          cat "$RUNNER_TEMP/released.log"
+          exit "$(cat "$RUNNER_TEMP/released.rc")"
 
   # Two runners: one compile of the whole workspace saturates four cores and
   # schedules the server's long lib-test target last.
@@ -863,7 +872,7 @@ jobs:
   # check-ci-green.sh requires to succeed.
   cache-prune:
     name: prune superseded caches
-    needs: [changes, released, test, audit, webui, webui-test, webui-build, e2e]
+    needs: [changes, guards, test, audit, webui, webui-test, webui-build, e2e]
     if: always() && needs.changes.outputs.save == 'true'
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -902,7 +911,6 @@ jobs:
     needs:
       - changes
       - guards
-      - released
       - test
       - webui
       - webui-test
