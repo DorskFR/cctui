@@ -108,6 +108,7 @@ async fn fork(
     cctui_server_sessions::routes::sessions::fork_session(
         State(state.clone()),
         Extension(ctx),
+        None,
         Path(sid.to_owned()),
         Json(cctui_proto::api::ForkRequest::default()),
     )

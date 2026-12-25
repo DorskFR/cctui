@@ -57,6 +57,7 @@ pub mod sharing;
 pub async fn spawn_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     headers: axum::http::HeaderMap,
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
@@ -73,6 +74,7 @@ pub async fn spawn_session<S: SessionsContext>(
             })
         })?;
 
+    log_start("spawn", kind.as_deref(), &ctx, req.permission_mode);
     // Draft: stage the spawn payload as a `draft` session row and stop
     // — no env minted, no daemon dispatch, no model turn. Launched later via
     // `POST /sessions/{id}/launch`, which re-reads the files from the blob store.
@@ -99,6 +101,26 @@ pub async fn spawn_session<S: SessionsContext>(
         tracing::warn!(machine = %req.machine_id, "queueing the undelivered spawn: {e}");
         AppError::new(code, error)
     })
+}
+
+/// One line per start asked for over the API: which kind of key wants a session
+/// of how much freedom. `None`: the request named no mode.
+pub(crate) fn log_start(
+    route: &'static str,
+    kind: Option<&crate::auth::KeyKind>,
+    ctx: &AuthContext,
+    mode: Option<cctui_proto::adapter::PermissionMode>,
+) {
+    use crate::auth::KeyKind;
+    let inferred = KeyKind::inferred(ctx);
+    let key_kind = match kind.unwrap_or(&inferred) {
+        KeyKind::Human => "human",
+        KeyKind::Machine => "machine",
+        KeyKind::Dispatcher => "dispatcher",
+        KeyKind::Worker => "worker",
+        KeyKind::Plugin(_) => "plugin",
+    };
+    tracing::info!(route, key_kind, ?mode, "session start asked for");
 }
 
 pub fn copy_uploads(raw: &[crate::uploads::RawUpload]) -> Vec<crate::uploads::RawUpload> {

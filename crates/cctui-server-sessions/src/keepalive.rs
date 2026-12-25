@@ -235,8 +235,19 @@ pub fn is_human_message(payload: &serde_json::Value) -> bool {
         && !payload.get("text").and_then(serde_json::Value::as_str).is_some_and(is_tick)
 }
 
-/// Called for every persisted `message` event: stamps ticks and resets the
-/// tick budget on human activity. A no-op with `automation` off.
+/// SQL: the message `$2` of session `$1` is stored already. A Codex session sends
+/// its whole history again after a daemon restart, partly without the turn ids by
+/// which the insert would know it.
+macro_rules! seen_before {
+    () => {
+        "EXISTS (SELECT 1 FROM stream_events e \
+                  WHERE e.session_id = $1 AND e.event_type = 'message' \
+                    AND e.content_hash = public.digest(($2::jsonb)::text, 'sha256'))"
+    };
+}
+
+/// Called for every `message` event before it is persisted: stamps ticks and
+/// resets the tick budget on human activity. A no-op with `automation` off.
 pub async fn observe_message<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -248,7 +259,7 @@ pub async fn observe_message<S: SessionsContext>(
     if stamp_tick(payload) || !is_human_message(payload) {
         return;
     }
-    let _ = sqlx::query(
+    let _ = sqlx::query(concat!(
         "UPDATE sessions SET keepalive_json = jsonb_set( \
              jsonb_set(keepalive_json, '{ticks_sent}', '0'::jsonb), \
              '{until}', \
@@ -257,16 +268,21 @@ pub async fn observe_message<S: SessionsContext>(
                        (keepalive_json->>'interval_secs')::int \
                        * (keepalive_json->>'max_ticks')::int)) \
                   ELSE 'null'::jsonb END) \
-         WHERE id = $1 AND keepalive_json IS NOT NULL",
-    )
+         WHERE id = $1 AND keepalive_json IS NOT NULL AND NOT ",
+        seen_before!()
+    ))
     .bind(session_id)
+    .bind(&*payload)
     .execute(state.pool())
     .await
     .map_err(|e| tracing::warn!(%session_id, "keep-alive reset failed: {e}"));
-    let _ = sqlx::query(
-        "UPDATE session_timers SET timer_ticks = 0 WHERE session_id = $1 AND timer_ticks > 0",
-    )
+    let _ = sqlx::query(concat!(
+        "UPDATE session_timers SET timer_ticks = 0 \
+         WHERE session_id = $1 AND timer_ticks > 0 AND NOT ",
+        seen_before!()
+    ))
     .bind(session_id)
+    .bind(&*payload)
     .execute(state.pool())
     .await
     .map_err(|e| tracing::warn!(%session_id, "timer budget reset failed: {e}"));

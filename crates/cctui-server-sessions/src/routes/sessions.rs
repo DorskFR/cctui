@@ -4164,7 +4164,8 @@ pub async fn kill_session<S: SessionsContext>(
 /// Whether a kill that failed with `err` may leave the session running.
 ///
 /// One that has ended or never started has nothing to stop. One the server ended
-/// itself, for a machine out of reach, may well be at work there.
+/// itself, for a machine out of reach, may well be at work there. A revoked
+/// machine never comes back to be told.
 async fn left_running(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -4178,7 +4179,11 @@ async fn left_running(
         "SELECT EXISTS (SELECT 1 FROM sessions \
                          WHERE id = $1 AND status NOT IN ('queued', 'draft') \
                            AND (ended_at IS NULL \
-                                OR end_reason IN ('daemon_lost', 'machine_offline')))",
+                                OR end_reason IN ('daemon_lost', 'machine_offline')) \
+                           AND NOT EXISTS (SELECT 1 FROM machines m \
+                                            WHERE m.id = sessions.machine_uuid \
+                                              AND m.revoked_at IS NOT NULL \
+                                              AND m.kind <> 'dispatch'))",
     )
     .bind(session_id)
     .fetch_one(pool)
@@ -4751,6 +4756,7 @@ async fn inherit_fork_context<S: SessionsContext>(state: &S, child_key: &str, pa
 pub async fn fork_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(session_id): Path<String>,
     Json(req): Json<cctui_proto::api::ForkRequest>,
 ) -> Result<(StatusCode, Json<cctui_proto::api::ForkResponse>), AppError> {
@@ -4775,6 +4781,8 @@ pub async fn fork_session<S: SessionsContext>(
     let Some(machine_uuid) = machine_uuid else {
         return Err(AppError::conflict("session has no machine — cannot fork"));
     };
+    let mode = mode.as_deref().and_then(cctui_proto::adapter::PermissionMode::from_session_label);
+    crate::routes::spawn::log_start("fork", kind.as_deref(), &ctx, mode);
     state.authorize_launch(&ctx, machine_uuid).await?;
     crate::routes::spawn::refuse_foreign_account(&state, &ctx, &session_id).await?;
 
@@ -4800,9 +4808,7 @@ pub async fn fork_session<S: SessionsContext>(
         working_dir: Some(working_dir.clone()),
         prompt: norm(req.prompt),
         name: norm(req.name),
-        permission_mode: mode
-            .as_deref()
-            .and_then(cctui_proto::adapter::PermissionMode::from_session_label),
+        permission_mode: mode,
         effort: norm(req.effort),
         model: norm(req.model),
         service_tier: fork_service_tier(&state, &session_id, &adapter_id).await,
@@ -4965,7 +4971,9 @@ pub async fn dispatch_remove<S: SessionsContext>(
     let command_id = uuid::Uuid::new_v4();
     let command = remove_command(session_id, command_id, initiator);
     match crate::ws::send_tracked(state, session_id, command_id, command).await {
-        Ok(()) => crate::owed_stops::withdraw(state.pool(), session_id).await,
+        Ok(()) => {
+            crate::owed_stops::withdraw(state.pool(), session_id).await;
+        }
         Err(err) => {
             state.pending_commands().remove(&command_id);
             tracing::warn!(%session_id, %err, "archive could not reach the owning daemon");

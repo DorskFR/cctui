@@ -266,7 +266,8 @@ fn reply_content(content: String, dictated: bool) -> String {
 /// frame was queued, the adapter's `CommandResult` under it is the delivery
 /// proof. A caller that reports a failed send itself forgets the id.
 ///
-/// A command that wakes the session first withdraws a stop still owed to it.
+/// A command that wakes the session first withdraws a stop still owed to it. It
+/// is owed again when the command reached no daemon: the session is as it was.
 pub async fn send_tracked<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -274,12 +275,15 @@ pub async fn send_tracked<S: SessionsContext>(
     command: cctui_proto::adapter::AdapterCommand,
 ) -> Result<(), crate::bus::BusError> {
     use cctui_proto::adapter::AdapterCommand::{Reply, Resume};
-    if matches!(command, Reply { .. } | Resume { .. }) {
-        crate::owed_stops::withdraw(state.pool(), session_id).await;
-    }
+    let owed = matches!(command, Reply { .. } | Resume { .. })
+        && crate::owed_stops::withdraw(state.pool(), session_id).await;
     let session = Some(session_id.to_owned());
     crate::commands::track_command(state.pending_commands(), command_id, session, None);
-    crate::bus::dispatch(state, session_id, command).await
+    let sent = crate::bus::dispatch(state, session_id, command).await;
+    if owed && matches!(sent, Err(crate::bus::BusError::NoDaemon(_))) {
+        crate::owed_stops::note(state.pool(), &[session_id.to_owned()]).await;
+    }
+    sent
 }
 
 /// The answer for a command its daemon never got; `what` names it.

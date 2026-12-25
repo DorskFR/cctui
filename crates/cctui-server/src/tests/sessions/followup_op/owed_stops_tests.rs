@@ -2,9 +2,10 @@ use axum::Extension;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use cctui_proto::adapter::{AdapterCommand, RemoveInitiator};
+use cctui_proto::injected::{PEER_MESSAGE, ROOM};
 use cctui_proto::ws::DaemonFrameDown;
 use cctui_server_kernel::state_events::Actor;
-use cctui_server_sessions::owed_stops::sweep;
+use cctui_server_sessions::owed_stops::{machine_back, sweep};
 use cctui_server_sessions::routes::sessions::{archive_one, kill_session, unarchive_session};
 use tokio::sync::mpsc::{Receiver, channel};
 use uuid::Uuid;
@@ -99,9 +100,11 @@ async fn an_archive_that_missed_its_machine_stops_the_session_once_it_is_back() 
         env: std::collections::BTreeMap::new(),
         command_id: None,
     };
-    let sent =
-        cctui_server_sessions::ws::send_tracked(&f.state, &resumed, Uuid::new_v4(), resume).await;
-    assert!(sent.is_err(), "the machine is still away");
+    let wake = async || {
+        let id = Uuid::new_v4();
+        cctui_server_sessions::ws::send_tracked(&f.state, &resumed, id, resume.clone()).await
+    };
+    assert!(wake().await.is_err(), "the machine is still away");
     let undo =
         unarchive_session(State(f.state.clone()), Extension(f.ctx.clone()), Path(undone.clone()));
     assert_eq!(undo.await.unwrap(), StatusCode::NO_CONTENT);
@@ -112,7 +115,7 @@ async fn an_archive_that_missed_its_machine_stops_the_session_once_it_is_back() 
         .unwrap();
     archive(&f, &reused, RemoveInitiator::Automatic).await;
 
-    let left = sorted(vec![codex.clone(), goose.clone()]);
+    let left = sorted(vec![codex.clone(), goose.clone(), resumed.clone()]);
     sweep(&f.state).await;
     assert_eq!(owed(&f).await, left, "kept while the machine is away");
 
@@ -126,6 +129,12 @@ async fn an_archive_that_missed_its_machine_stops_the_session_once_it_is_back() 
     sweep(&f.state).await;
     sweep(&f.state).await;
     assert!(stops(&mut frames).is_empty(), "its backlog comes first");
+    assert!(wake().await.is_ok(), "now it goes on, and owes nothing");
+    assert!(matches!(frames.try_recv(), Ok(DaemonFrameDown::Command { .. })));
+    back(&f).await;
+    machine_back(&f.pool, f.machine).await;
+    sweep(&f.state).await;
+    assert!(stops(&mut frames).is_empty(), "a new connection has a backlog of its own");
     back(&f).await;
     sweep(&f.state).await;
     assert_eq!(stops(&mut frames), sorted(vec![(codex, "kill"), (goose, "kill")]));
@@ -154,16 +163,23 @@ async fn a_late_stop_never_meets_a_session_its_person_goes_on_with() {
         .await
         .unwrap();
     let (codex, opencode) = (session_of(&f, "codex").await, session_of(&f, "opencode").await);
-    for id in [&claude, &watched, &codex, &opencode] {
+    let (told, asked) = (session_of(&f, "codex").await, session_of(&f, "goose").await);
+    for id in [&claude, &watched, &codex, &opencode, &told, &asked] {
         archive(&f, id, RemoveInitiator::User).await;
     }
-    let noted = sorted(vec![codex.clone(), opencode.clone()]);
+    let noted = sorted(vec![codex.clone(), opencode.clone(), told.clone(), asked.clone()]);
     assert_eq!(owed(&f).await, noted, "a session with a terminal of its own is owed nothing");
 
     // What was typed meanwhile arrives with the machine.
     for (id, payload) in [
         (&codex, serde_json::json!({ "type": "userMessage", "text": "go on" })),
         (&opencode, serde_json::json!({ "role": "user", "text": "go on" })),
+        (
+            &told,
+            serde_json::json!({ "type": "userMessage", "content": [{ "type": "text",
+                "text": format!("<{PEER_MESSAGE} from=\"x\">done</{PEER_MESSAGE}>") }] }),
+        ),
+        (&asked, serde_json::json!({ "role": "user", "text": format!("<{ROOM}>hi</{ROOM}>") })),
     ] {
         sqlx::query(
             "INSERT INTO stream_events (session_id, event_type, payload, created_at) \
@@ -179,7 +195,8 @@ async fn a_late_stop_never_meets_a_session_its_person_goes_on_with() {
     f.state.bus.register_daemon(f.machine, Uuid::new_v4(), tx);
     back(&f).await;
     sweep(&f.state).await;
-    assert!(stops(&mut frames).is_empty());
+    let expected = sorted(vec![(told, "kill"), (asked, "kill")]);
+    assert_eq!(stops(&mut frames), expected, "another session or a room is no person");
     assert!(owed(&f).await.is_empty(), "the archive no longer stands for a stop");
     cleanup(&f).await;
 }
@@ -221,6 +238,17 @@ async fn a_kill_that_reaches_no_machine_says_so() {
         assert_eq!(kill().await, Err(StatusCode::SERVICE_UNAVAILABLE), "{lost}");
         assert_eq!(status(&f.pool, &f.source).await, "ended", "{lost}");
     }
+    let revoke = async |at: &str| {
+        sqlx::query("UPDATE machines SET revoked_at = $2::text::timestamptz WHERE id = $1")
+            .bind(f.machine)
+            .bind(Some(at).filter(|at| !at.is_empty()))
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    };
+    revoke("now").await;
+    assert_eq!(kill().await, Ok(StatusCode::NO_CONTENT), "that machine never comes back");
+    revoke("").await;
     set("queued", None).await;
     assert_eq!(kill().await, Ok(StatusCode::NO_CONTENT), "it never started");
     set("active", None).await;
