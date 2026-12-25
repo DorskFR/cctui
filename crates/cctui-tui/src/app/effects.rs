@@ -943,9 +943,21 @@ async fn load_conversation_page(
     actions
 }
 
+/// The path as given when it names something, else the one a terminal quoted.
+async fn named_file(path: &str) -> String {
+    if tokio::fs::metadata(path).await.is_err()
+        && let Some(plain) = crate::app::paste::unquoted(path)
+        && tokio::fs::metadata(&plain).await.is_ok()
+    {
+        return plain;
+    }
+    path.to_owned()
+}
+
 /// Read one path off the local disk into a composer attachment. The name is the
 /// basename, and an image's pixel size is measured here so the chip can show it.
 async fn read_attachment(session_id: &str, path: &str) -> Vec<Action> {
+    let path = &named_file(path).await;
     let failed = |message: String| vec![Action::Attach(AttachAction::ReadFailed(message))];
     let name = path.rsplit('/').next().unwrap_or(path).to_owned();
     if name.is_empty() {
@@ -968,6 +980,7 @@ async fn read_attachment(session_id: &str, path: &str) -> Vec<Action> {
 
 /// The spawn dialog's files section, gated exactly like the composer's.
 async fn read_spawn_file(path: &str) -> Vec<Action> {
+    let path = &named_file(path).await;
     let name = path.rsplit('/').next().unwrap_or(path).to_owned();
     let outcome = if name.is_empty() {
         Err(format!("{path} is not a file"))
@@ -975,7 +988,7 @@ async fn read_spawn_file(path: &str) -> Vec<Action> {
         read_capped(path, &name).await
     };
     vec![Action::Spawn(crate::app::spawn::SpawnAction::FileRead {
-        path: path.to_owned(),
+        path: path.clone(),
         outcome: outcome.map(|bytes| (bytes, guess_content_type(&name))),
     })]
 }
@@ -1291,6 +1304,20 @@ mod tests {
         ));
         let ws = std::sync::Arc::new(cctui_client::WsClient::start(client.ws_connector()).0);
         Effects::start(client, ws, features)
+    }
+
+    #[tokio::test]
+    async fn a_dragged_file_is_found_and_a_literal_name_goes_first() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().display();
+        std::fs::write(tmp.path().join("a b.png"), b"x").expect("write");
+        let plain = format!("{dir}/a b.png");
+        assert_eq!(super::named_file(&format!("'{dir}/a b.png'")).await, plain);
+        assert_eq!(super::named_file(&format!("{dir}/a\\ b.png")).await, plain);
+        let literal = format!("{dir}/a\\ b.png");
+        std::fs::write(&literal, b"y").expect("write");
+        assert_eq!(super::named_file(&literal).await, literal);
+        assert_eq!(super::named_file("'/nope/x y'").await, "'/nope/x y'");
     }
 
     /// The first request to leave is the core one: nothing was asked of the
