@@ -21,7 +21,7 @@ use crate::auth::{GuardAuth, strip_proxy_authorization};
 use crate::denylist::host_is_denied;
 use crate::gate::GatePolicy;
 use crate::inject::Injector;
-use crate::peek::extract_sni;
+use crate::peek::read_sni;
 use crate::policy::PolicyManager;
 use crate::private_allow::PrivateAllow;
 
@@ -333,7 +333,7 @@ fn skip_blank_lines(buf: &[u8]) -> &[u8] {
     &buf[start..]
 }
 
-fn flight_complete(buf: &[u8]) -> bool {
+pub fn flight_complete(buf: &[u8]) -> bool {
     let s = skip_blank_lines(buf);
     if buf.len() >= MAX_FLIGHT {
         return true;
@@ -356,11 +356,11 @@ const fn is_control(b: u8) -> bool {
 fn check_flight(first: &[u8], host: &str) -> Flight {
     let s = skip_blank_lines(first);
     if s.first() == Some(&0x16) {
-        return match extract_sni(s) {
-            Some(sni) if http1::same_host(&sni, host) => Flight::Splice,
-            Some(sni) => Flight::Refuse(format!("TLS SNI {sni:?} is not the CONNECT host")),
-            None if host.parse::<std::net::IpAddr>().is_ok() => Flight::Splice,
-            None => Flight::Refuse("TLS ClientHello without a matching SNI".to_owned()),
+        return match read_sni(s) {
+            Some(Some(sni)) if http1::same_host(&sni, host) => Flight::Splice,
+            Some(Some(sni)) => Flight::Refuse(format!("TLS SNI {sni:?} is not the CONNECT host")),
+            Some(None) if host.parse::<std::net::IpAddr>().is_ok() => Flight::Splice,
+            _ => Flight::Refuse("TLS ClientHello without a matching SNI".to_owned()),
         };
     }
     let line_end = s.iter().position(|&b| b == b'\n').unwrap_or(s.len());
@@ -475,7 +475,7 @@ fn split_absolute_uri(target: &str) -> Option<(String, String)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::io::Write;
     use std::path::PathBuf;
@@ -850,7 +850,7 @@ mod tests {
         assert!(echoed.starts_with("GET http://"), "got: {echoed}");
     }
 
-    fn client_hello(server_name: Option<&str>) -> Vec<u8> {
+    pub fn client_hello(server_name: Option<&str>) -> Vec<u8> {
         let mut ext = Vec::new();
         if let Some(name) = server_name {
             let name = name.as_bytes();
@@ -1008,6 +1008,32 @@ mod tests {
         assert!(flight_complete(b"GET / HTTP/1.1\r\n"));
         assert!(!flight_complete(&client_hello(Some("a"))[..20]));
         assert!(flight_complete(&client_hello(Some("a"))));
+    }
+
+    /// A hello whose name can't be read for certain is refused for an address
+    /// too: cut into two records at every place, or with a second name.
+    #[test]
+    fn an_address_takes_no_hello_that_cannot_be_read() {
+        let hello = client_hello(Some("evil.example"));
+        let message = &hello[5..];
+        let record = |part: &[u8]| {
+            let len = u16::try_from(part.len()).unwrap().to_be_bytes();
+            [&[0x16, 3, 1][..], &len[..], part].concat()
+        };
+        for cut in 1..message.len() {
+            let (one, two) = message.split_at(cut);
+            let flight = check_flight(&[record(one), record(two)].concat(), "10.0.0.1");
+            assert!(matches!(flight, Flight::Refuse(_)), "cut at {cut}: {flight:?}");
+        }
+        // The same extension twice; the three lengths around it grow with it.
+        let extension = &hello[52..];
+        let mut twice = [&hello[..], extension].concat();
+        let more = u8::try_from(extension.len()).unwrap();
+        for low_byte in [4, 8, 51] {
+            twice[low_byte] += more;
+        }
+        let flight = check_flight(&twice, "10.0.0.1");
+        assert!(matches!(flight, Flight::Refuse(_)), "two names: {flight:?}");
     }
 
     async fn socket_pair() -> (TcpStream, TcpStream) {

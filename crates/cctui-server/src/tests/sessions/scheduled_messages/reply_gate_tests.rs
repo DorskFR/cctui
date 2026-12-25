@@ -1,5 +1,5 @@
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::{Extension, Json};
 use cctui_proto::adapter::AdapterCommand;
 use cctui_proto::ws::DaemonFrameDown;
@@ -7,11 +7,14 @@ use tokio::sync::mpsc::Receiver;
 use uuid::Uuid;
 
 use super::{ClaimedRow, claim_one, deliver_due, settle};
+use crate::host_tests::key_management_tx::{call, key};
 use crate::state::AppState;
 use cctui_server_kernel::auth::{AuthContext, Scope};
 
 const READ_ONLY: &[Scope] = &[Scope::Read];
 const SPAWN: &[Scope] = &[Scope::Read, Scope::Spawn];
+const WRITE_NO_WAKE: &[Scope] = &[Scope::Read, Scope::Dispatch];
+const ADMIN: &[Scope] = &[Scope::Read, Scope::Spawn, Scope::Admin];
 
 fn caller(user_id: Uuid, scopes: &[Scope]) -> AuthContext {
     AuthContext {
@@ -315,4 +318,97 @@ async fn a_due_wake_is_refused_once_its_scheduler_lost_spawn() {
     due(&state, row).await;
     assert_eq!(queue_state(&pool, again).await.0, "sent");
     assert!(replied(&mut rx), "with spawn the due message wakes the worker");
+}
+
+async fn set_disabled(pool: &sqlx::PgPool, uid: Uuid, disabled: bool) {
+    sqlx::query("UPDATE users SET disabled_at = CASE WHEN $2 THEN now() END WHERE id = $1")
+        .bind(uid)
+        .bind(disabled)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_disabled_authors_due_message_stays_out_of_a_live_session() {
+    let name = "a_disabled_authors_due_message_stays_out_of_a_live_session";
+    let Some(state) = state(name).await else { return };
+    let pool = state.pool.clone();
+    let (owner, machine) = seed_owner(&pool, SPAWN).await;
+    let mut rx = daemon(&state, machine);
+    let live = seed_session(&pool, owner, machine, "idle").await;
+    let id = queue(&state, &live, owner).await;
+
+    set_disabled(&pool, owner, true).await;
+    let row = claim_one(&pool, &live, id).await.unwrap().expect("claimed");
+    due(&state, row).await;
+    let (st, err) = queue_state(&pool, id).await;
+    assert_eq!(st, "dead");
+    assert_eq!(err.as_deref(), Some(cctui_server_sessions::inbox::queued::OWNER_GONE));
+    assert!(rx.try_recv().is_err(), "nothing reaches the session");
+
+    set_disabled(&pool, owner, false).await;
+    let row = claim_one(&pool, &live, id).await.unwrap().expect("claimed");
+    due(&state, row).await;
+    assert_eq!(queue_state(&pool, id).await.0, "sent");
+    assert!(replied(&mut rx));
+}
+
+async fn author(pool: &sqlx::PgPool, id: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT user_id FROM inbox_events WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_reworded_message_goes_out_under_the_rights_of_whoever_reworded_it() {
+    let name = "a_reworded_message_goes_out_under_the_rights_of_whoever_reworded_it";
+    let Some(state) = state(name).await else { return };
+    let pool = state.pool.clone();
+    let (owner, machine) = seed_owner(&pool, WRITE_NO_WAKE).await;
+    let (admin, _) = seed_owner(&pool, ADMIN).await;
+    let owner_key = key(&pool, owner, WRITE_NO_WAKE).await.token;
+    let admin_key = key(&pool, admin, ADMIN).await.token;
+    let mut rx = daemon(&state, machine);
+    let asleep = seed_session(&pool, owner, machine, "hibernated").await;
+    let at = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    let edit = async |token: &str, method: Method, id: Uuid, body: Option<serde_json::Value>| {
+        let uri = format!("/sessions/{asleep}/messages/scheduled/{id}");
+        call(state.clone(), token.to_owned(), method, uri, body).await.0
+    };
+
+    let id = queue(&state, &asleep, admin).await;
+    let words = serde_json::json!({ "body": "other words", "deliver_at": at });
+    let edited = edit(&owner_key, Method::PATCH, id, Some(words)).await;
+    assert_eq!(edited, StatusCode::NO_CONTENT, "the session's owner may reword it");
+    let row = claim_one(&pool, &asleep, id).await.unwrap().expect("claimed");
+    assert_eq!(row.body, "other words");
+    due(&state, row).await;
+    let (st, err) = queue_state(&pool, id).await;
+    assert_eq!(st, "dead", "the owner may not wake the worker, so not in the admin's name either");
+    assert!(err.is_some_and(|e| e.contains("spawn scope")));
+    assert!(rx.try_recv().is_err());
+
+    let moved = queue(&state, &asleep, admin).await;
+    let time = serde_json::json!({ "body": "later", "deliver_at": at });
+    let edited = edit(&owner_key, Method::PATCH, moved, Some(time)).await;
+    assert_eq!(edited, StatusCode::NO_CONTENT);
+    assert_eq!(author(&pool, moved).await, admin, "the same words keep their author");
+    let row = claim_one(&pool, &asleep, moved).await.unwrap().expect("claimed");
+    due(&state, row).await;
+    assert_eq!(queue_state(&pool, moved).await.0, "sent");
+    assert!(replied(&mut rx));
+
+    let cancelled = queue(&state, &asleep, admin).await;
+    let gone = edit(&owner_key, Method::DELETE, cancelled, None).await;
+    assert_eq!(gone, StatusCode::NO_CONTENT, "the owner cancels anybody's message");
+    assert_eq!(queue_state(&pool, cancelled).await.0, "cancelled");
+
+    let helped = queue(&state, &asleep, owner).await;
+    let words = serde_json::json!({ "body": "an admin's words" });
+    let edited = edit(&admin_key, Method::PATCH, helped, Some(words)).await;
+    assert_eq!(edited, StatusCode::NO_CONTENT);
+    assert_eq!(author(&pool, helped).await, admin);
 }

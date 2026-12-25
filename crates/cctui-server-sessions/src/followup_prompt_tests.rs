@@ -23,7 +23,7 @@ fn the_server_prompt_wraps_the_parent_brief_then_the_instruction() {
     assert_eq!(out.file, None);
     assert_eq!(
         out.prompt,
-        "<cctui-previous-conversation session=\"wave &quot;3&quot; &lt;x>\" id=\"s-a\">\n\
+        "<cctui-previous-conversation session=\"wave &quot;3&quot; &lt;x&gt;\" id=\"s-a\">\n\
          **User:**\n\nq\n\n**Assistant:**\n\na\n</cctui-previous-conversation>\n\nnext step"
     );
     let blank = followup(&[session("s-a", "w", turns)], "  ");
@@ -54,11 +54,14 @@ fn a_lone_parent_over_the_inline_budget_goes_whole_to_the_file() {
 
 #[test]
 fn a_follow_up_of_a_server_rendered_follow_up_collapses_to_one_line() {
-    let parent = [session("s-a", "a", vec![turn(Role::User, "old ask")])];
-    let first = followup(&parent, "Now add tests.");
-    let rows = vec![("message", json!({"role": "user", "text": first.prompt}))];
-    let turns = collect_turns("claude-code", rows);
-    assert_eq!(turns, [turn(Role::User, "(continued from session \"a\" s-a)\n\nNow add tests.")]);
+    for name in ["a", "fix -> <it>"] {
+        let parent = [session("s-a", name, vec![turn(Role::User, "old ask")])];
+        let first = followup(&parent, "Now add tests.");
+        let rows = vec![("message", json!({"role": "user", "text": first.prompt}))];
+        let turns = collect_turns("claude-code", rows);
+        let line = format!("(continued from session \"{name}\" s-a)\n\nNow add tests.");
+        assert_eq!(turns, [turn(Role::User, line)]);
+    }
 }
 
 #[test]

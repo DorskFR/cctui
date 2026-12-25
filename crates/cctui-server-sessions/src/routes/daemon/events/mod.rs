@@ -70,6 +70,7 @@ pub async fn handle_event<S: SessionsContext>(
         | AdapterEvent::SignInLink { .. }
         | AdapterEvent::TextDelta { .. }
         | AdapterEvent::GuardStepState { .. }
+        | AdapterEvent::ReplyHeld { .. }
         | AdapterEvent::CommandResult { .. }) => {
             relay::on_relay_event(state, machine_id, user_id, e).await;
             Inserted::UNSTORED

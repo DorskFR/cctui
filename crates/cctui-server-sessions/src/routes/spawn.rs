@@ -214,10 +214,11 @@ pub async fn dispatch_spawn<S: SessionsContext>(
 pub async fn try_dispatch_spawn<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
-    req: SpawnRequest,
+    mut req: SpawnRequest,
     uploads: Vec<cctui_proto::adapter::BootstrapFile>,
     raw_uploads: Vec<crate::uploads::RawUpload>,
 ) -> Result<(StatusCode, Json<SpawnResponse>), SpawnFailure> {
+    crate::followup_op::keep_limits(state.pool(), &mut req).await.map_err(AppError::from)?;
     try_dispatch_spawn_as(state, ctx, req, uploads, raw_uploads, Uuid::new_v4()).await
 }
 
@@ -1158,8 +1159,9 @@ pub async fn launch_queued<S: SessionsContext>(
     ctx: &AuthContext,
     session_id: &str,
 ) -> Result<SpawnResponse, SpawnFailure> {
-    let (req, uploads, raw_uploads) =
+    let (mut req, uploads, raw_uploads) =
         stored_spawn(state, session_id, SessionRowStatus::Queued).await?;
+    crate::followup_op::keep_limits(state.pool(), &mut req).await.map_err(AppError::from)?;
     let followup =
         crate::followup_op::dequeue(state.pool(), session_id).await.map_err(AppError::from)?;
     let command_id = followup.as_ref().map_or_else(Uuid::new_v4, |op| op.command_id);

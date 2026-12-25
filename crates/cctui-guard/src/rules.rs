@@ -125,8 +125,17 @@ pub fn split_bash_segments(cmd: &str) -> Vec<String> {
 }
 
 /// Git global options that take a separate argument.
-const GIT_ARG_FLAGS: &[&str] =
-    &["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"];
+const GIT_ARG_FLAGS: &[&str] = &[
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--config-env",
+    "--super-prefix",
+    "--attr-source",
+    "--shallow-file",
+];
 
 fn is_git(tok: &str) -> bool {
     tok.rsplit('/').next() == Some("git")

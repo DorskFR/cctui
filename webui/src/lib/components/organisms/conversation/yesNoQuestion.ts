@@ -3,16 +3,20 @@ const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s+/;
 const HEADING = /^#{1,6}\s+/;
 const MAX_QUESTION = 300;
 
+/** What "Can I …" asks for itself in French: a yes hands nothing over. */
+const FRENCH_REQUEST = "(?! (?:(?:te|vous|en) |t['’])?(?:aider|avoir|connaître|demander|savoir|voir)(?![^\\s,?]))";
+
 const OPENERS = [
 	'(?:should|shall) (?:i|we)',
 	'(?:do you )?want (?:me|us) to',
 	'do you want to',
 	'would you like(?: (?:me |us )?to|(?! [^?]*,))',
 	'(?:is it |are you )?(?:ok|okay|fine|alright) (?:to|if (?:i|we)|for me to|with me)',
-	'(?:can|may|could) i(?! (?:get|have|ask|see|know|help)(?!\\S))',
+	'(?:can|may|could) i(?! (?:(?:please|also|just) )?(?:get|have|ask|see|know|help)(?![^\\s,?]))',
 	'(?:are you )?ready (?:to|for me to)',
-	'(?:dois|devrais|puis)-je',
-	'est-ce que je (?:dois|peux)',
+	'(?:dois|devrais)-je',
+	`puis-je${FRENCH_REQUEST}`,
+	`est-ce que je (?:dois|peux${FRENCH_REQUEST})`,
 	'(?:veux-tu|voulez-vous|souhaites-tu|souhaitez-vous|tu veux|vous voulez) que (?:je|nous)',
 	'prête?s? à'
 ].join('|');
@@ -20,11 +24,25 @@ const OPENER = new RegExp(
 	`(?:^(?:(?:so|and|now|then|also|but|alors|donc|et)[,\\s]+)?|[,:;—–]\\s+(?:(?:so|then|alors|donc)\\s+)?|\\s[-—–]\\s+)(?:${OPENERS})(?=[\\s,?])`
 );
 
-const WH = '(?:what|which|how|why|where|when|who|whose|quel(?:le)?s?|quoi|comment|pourquoi|où|quand|qui|combien)';
+const WH = '(?:what|which|how|why|where|when|who|whom|whose|(?:l[ea]s?)?quel(?:le)?s?|quoi|comment|pourquoi|où|quand|qui|combien)';
 const OPEN_QUESTION = new RegExp(`^(?:(?:so|and|but|now|alors|donc|et)[,\\s]+)?(?:${WH}|que|qu['’]\\S+)(?=['’\\s,?])`);
-const SECOND_QUESTION = new RegExp(`(?:\\s(?:and|so|et)|,)\\s+${WH}(?=[\\s,?])`);
-const ALTERNATIVE = /(?:^|[\s,(])(?:or|ou|either|vs\.?|versus|which|whichever)(?=[\s,?])|\s\/\s/;
-const OFFER = /\b(?:anything|something) else\b|\bautre chose\b/;
+const PREPOSITION = "(?:at|by|for|from|in|on|to|under|until|with|à|avec|dans|de|depuis|jusqu['’]à|par|pour|sous)";
+// Dashes and brackets often stand without a space: "it—and when?", "it (or wait)?".
+const SECOND_QUESTION = new RegExp(
+	`(?:(?:\\s|[(;:—–-])(?:and|so|et)\\s+|[,;:(—–]\\s*)(?:${PREPOSITION}\\s+)?${WH}(?=['’\\s,?)])`
+);
+const ALTERNATIVE = /(?:^|[\s,;:(/—–-])(?:or|ou|either|vs\.?|versus|which|whichever)(?=[\s,?)/])|\s\/\s/;
+/** A question anywhere in a line, not only at its end; a lone mark in a table cell is none. */
+const ASKS = /(?:^|[^\s|(]\s?)\?[?!)]*(?:[\s—–]|$)|？/;
+/** A yes to these leaves open what is wanted. */
+const OFFER = new RegExp(
+	[
+		'\\b(?:anything|something) else\\b',
+		'\\b(?:add|adjust|change|clarify|do|explain|tweak) anything\\b',
+		'\\b(?:like|make|want) any (?:other |further |more )?(?:changes|adjustments|edits|tweaks)\\b',
+		'\\b(?:autre|quelque) chose\\b'
+	].join('|')
+);
 
 /** Code spans and URLs become opaque words, so what is inside never reads as
  *  the question; emphasis marks go. */
@@ -85,7 +103,7 @@ function prose(markdown: string): Prose {
 export function asksYesNo(markdown: string): boolean {
 	const { lines, last } = prose(markdown);
 	if (!/[^\s?!]\s?\?$/.test(last) || last.indexOf('?') !== last.length - 1) return false;
-	if (lines.filter((l) => l.endsWith('?')).length !== 1) return false;
+	if (lines.filter((l) => ASKS.test(l)).length !== 1) return false;
 	const question = (last.split(/[.!…]["'’”)]*\s+/).at(-1) ?? '')
 		.toLowerCase()
 		.replace(/\s+/g, ' ')

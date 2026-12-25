@@ -870,6 +870,133 @@ pub fn tool_schemas() -> Vec<Value> {
     ]
 }
 
+/// What a context item's `match` holds beyond the advertised fields; `show` returns them, so a
+/// `save` may bring them back.
+const MATCH_UNADVERTISED: [&str; 5] =
+    ["group_machines", "reach", "dispatch", "dispatchers", "profiles"];
+
+/// Fields a client adds to every call for itself, so that no model can leave them out: Gemini CLI
+/// writes `wait_for_previous` into every schema and passes it on.
+/// The others are habits from the agent tool of Claude Code, and change nothing here.
+const CLIENT_FIELDS: [&str; 4] =
+    ["wait_for_previous", "description", "subagent_type", "run_in_background"];
+
+/// Tools that refuse a field they don't know. Misread, it starts a child that costs money or
+/// saves a rule for everything; the other tools leave it out.
+const STRICT_TOOLS: [&str; 2] = [TOOL_NAME, CONTEXT_TOOL_NAME];
+
+/// The largest whole number a JSON float holds exactly.
+const MAX_WHOLE_FLOAT: f64 = 9_007_199_254_740_992.0;
+
+/// `args` as the tool's schema wants them, or why the call is refused.
+///
+/// The daemon reads an argument it cannot use as one not given, so a misspelt `session_id`
+/// would start a new child. A clean number in quotes and the letter case of a listed word are
+/// put right; null and blank count as not given, and what is missing is the daemon's to refuse.
+/// A tool without arguments has nothing to misread: some clients send it a filler.
+fn fitted_args(name: &str, args: &Value) -> Result<Value, String> {
+    let schema = tool_schemas().into_iter().find(|tool| tool["name"] == name).unwrap_or_default();
+    let takes_none =
+        schema["inputSchema"]["properties"].as_object().is_some_and(serde_json::Map::is_empty);
+    let known = |key: &str| {
+        let own = !schema["inputSchema"]["properties"][key].is_null();
+        own || (STRICT_TOOLS.contains(&name) && !CLIENT_FIELDS.contains(&key))
+    };
+    let blank = args.as_str().is_some_and(|text| text.trim().is_empty())
+        || args.as_array().is_some_and(Vec::is_empty);
+    if takes_none || blank || args.is_null() {
+        return Ok(json!({}));
+    }
+    let read = args.as_object().map(|fields| {
+        fields.iter().filter(|(key, _)| known(key)).map(|(k, v)| (k.clone(), v.clone())).collect()
+    });
+    let args = read.map_or_else(|| args.clone(), Value::Object);
+    fitted_fields("arguments", &schema["inputSchema"], &args)
+        .map_err(|why| format!("{name} was not called: {why}"))
+}
+
+fn fitted_fields(at: &str, schema: &Value, value: &Value) -> Result<Value, String> {
+    let known = &schema["properties"];
+    let fields = value.as_object().ok_or_else(|| format!("{at} must be of type object"))?;
+    fields
+        .iter()
+        .map(|(key, field)| {
+            if at == "match" && MATCH_UNADVERTISED.contains(&key.as_str()) {
+                return Ok((key.clone(), field.clone()));
+            }
+            let Some(want) = known.get(key) else {
+                let names: Vec<&str> = known
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                let takes = if names.is_empty() { "none".to_owned() } else { names.join(", ") };
+                return Err(format!("there is no field `{key}` in {at}; it takes: {takes}"));
+            };
+            let path = if at == "arguments" { key.clone() } else { format!("{key} in {at}") };
+            fitted(&path, want, field).map(|field| (key.clone(), field))
+        })
+        .collect::<Result<serde_json::Map<_, _>, _>>()
+        .map(Value::Object)
+}
+
+fn fitted(at: &str, schema: &Value, value: &Value) -> Result<Value, String> {
+    let text = value.as_str().map(str::trim);
+    if value.is_null() || text == Some("") {
+        return Ok(value.clone());
+    }
+    let misfit = |kind: &str| format!("{at} must be of type {kind}");
+    match (schema["type"].as_str().unwrap_or_default(), value) {
+        ("object", _) => fitted_fields(at, schema, value),
+        ("array", Value::Array(items)) => {
+            let at = format!("an item of {at}");
+            items.iter().map(|item| fitted(&at, &schema["items"], item)).collect()
+        }
+        // The daemon also takes the roles as one comma list.
+        ("array", Value::String(_)) if at == "roles" => Ok(value.clone()),
+        // Not advertised, but the server takes it from a session that has it itself.
+        ("string", _) if at == "permission_mode" && text == Some("whip") => Ok("whip".into()),
+        ("string", Value::String(word)) => listed_word(at, &schema["enum"], word),
+        ("boolean", Value::Bool(_)) => Ok(value.clone()),
+        ("boolean", _) if text == Some("true") => Ok(true.into()),
+        ("boolean", _) if text == Some("false") => Ok(false.into()),
+        // `after: -1` reads a transcript from its start.
+        ("integer", _) if at == "after" && value.as_i64().is_some() => Ok(value.clone()),
+        ("integer", _) => {
+            whole_number(value).map(Value::from).ok_or_else(|| misfit("integer, zero or more"))
+        }
+        ("number", _) => clean_number(value).ok_or_else(|| misfit("number")),
+        (kind, _) => Err(misfit(kind)),
+    }
+}
+
+/// `word` as `listed` spells it, whatever its letter case; free text stays as it is.
+fn listed_word(at: &str, listed: &Value, word: &str) -> Result<Value, String> {
+    let Some(words) = listed.as_array() else { return Ok(word.into()) };
+    words
+        .iter()
+        .find(|one| one.as_str().is_some_and(|one| one.eq_ignore_ascii_case(word.trim())))
+        .cloned()
+        .ok_or_else(|| format!("{at} must be one of {listed}"))
+}
+
+/// A number, or a text that is nothing but a JSON number.
+fn clean_number(value: &Value) -> Option<Value> {
+    value
+        .as_str()
+        .map_or_else(|| Some(value.clone()), |text| serde_json::from_str(text).ok())
+        .filter(Value::is_number)
+}
+
+fn whole_number(value: &Value) -> Option<u64> {
+    let number = clean_number(value)?;
+    number.as_u64().or_else(|| {
+        let float = number.as_f64()?;
+        (float.fract() == 0.0 && (0.0..=MAX_WHOLE_FLOAT).contains(&float)).then_some(float as u64)
+    })
+}
+
 /// Clamp a caller-supplied timeout into the supported range.
 #[must_use]
 pub fn resolve_timeout(requested: Option<u64>) -> Duration {
@@ -986,8 +1113,11 @@ fn handle_request(
                     format!("{name} is not offered: this server has its feature switched off");
                 return Some(tool_result(id, &text, true));
             }
-            let args =
-                params.and_then(|p| p.get("arguments")).cloned().unwrap_or_else(|| json!({}));
+            let args = params.and_then(|p| p.get("arguments")).unwrap_or(&Value::Null);
+            let args = match fitted_args(name, args) {
+                Ok(args) => args,
+                Err(why) => return Some(tool_result(id, &why, true)),
+            };
             let id = id.cloned();
             let token = progress_token(req);
             let session_id = session_id.to_owned();
@@ -1082,8 +1212,10 @@ fn call_daemon_with(
     // reattaching before that would answer with the child's previous turn.
     let follow_up = target.clone().filter(|_| has_prompt);
     let mut child = target.filter(|_| !has_prompt);
+    let detached = args.get("detached").and_then(Value::as_bool) == Some(true);
     let lost = |child: Option<&str>| match (child, follow_up.as_deref()) {
-        (None, Some(target)) => undelivered_error(tool, target),
+        (None, Some(target)) => undelivered_error(tool, target, reattach.peers),
+        (None, None) if detached => detached_error(tool),
         _ => dropped_error(tool, kind, child, reattach.peers),
     };
     let mut progress = Progress { token, outbox, seq: 0 };
@@ -1169,7 +1301,9 @@ fn exchange(
             Ok(_) | Err(_) => return Exchange::Lost { closed: true },
         }
         let Ok(frame) = serde_json::from_str::<Value>(&line) else {
-            return Exchange::Malformed;
+            // A daemon that went away in the middle of a line leaves half of it.
+            let whole = line.ends_with('\n');
+            return if whole { Exchange::Malformed } else { Exchange::Lost { closed: true } };
         };
         if let Some(id) = frame.get("child").and_then(Value::as_str).filter(|id| !id.is_empty()) {
             *child = Some(id.to_owned());
@@ -1242,12 +1376,26 @@ fn dropped_error(tool: &str, kind: &str, child: Option<&str>, peers: bool) -> St
     )
 }
 
-fn undelivered_error(tool: &str, child: &str) -> String {
+fn detached_error(tool: &str) -> String {
+    format!(
+        "{tool} lost its connection to the cctui daemon (most likely a daemon restart or \
+         self-update) before the new session's id was known. If it was started, it runs on as the \
+         user's own session and its answer is not delivered here: ask the user before you start it \
+         again."
+    )
+}
+
+fn undelivered_error(tool: &str, child: &str, peers: bool) -> String {
+    let check = if peers {
+        format!("check its transcript with {HISTORY_TOOL_NAME}")
+    } else {
+        format!("read its last answer by calling {tool} with that session_id and no prompt")
+    };
     format!(
         "{tool} lost its connection to the cctui daemon (most likely a daemon restart or \
          self-update) before the follow-up to {child} was confirmed delivered. It may never have \
-         reached the child: check its transcript with CctuiHistory, and send the prompt again \
-         with session_id {child:?} if it is missing."
+         reached the child: {check}, and send the prompt again with session_id {child:?} if it is \
+         missing."
     )
 }
 
@@ -1290,6 +1438,76 @@ pub fn wait_ready(session_id: &str, sock: &Path, timeout: Duration) {
     let _ = BufReader::new(&stream).read_line(&mut line);
 }
 
+/// One line from the client as a request, or the answer to a line that is no JSON.
+///
+/// The usual cause is half of a cut emoji. Without an answer the client waits for its call until
+/// its own limit.
+fn read_request(line: &[u8]) -> Result<Value, Value> {
+    serde_json::from_slice(line).map_err(|err| {
+        let message = format!(
+            "nothing was done: this message is not readable JSON ({err}). A text with half of an \
+             emoji or another broken character does this; send it again without that character."
+        );
+        json!({
+            "jsonrpc": "2.0",
+            "id": lost_id(&String::from_utf8_lossy(line)),
+            "error": { "code": -32700, "message": message },
+        })
+    })
+}
+
+/// The request id of a line that is no JSON as a whole.
+///
+/// Only the `id` of the outermost object counts, and only with something after it: a number at
+/// the very end may be cut short and belong to another call.
+fn lost_id(line: &str) -> Option<Value> {
+    let (mut depth, mut text_from, mut escaped, mut last_text) = (0_usize, None, false, "");
+    for (at, c) in line.char_indices() {
+        if let Some(from) = text_from {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                last_text = &line[from..at];
+                text_from = None;
+            }
+            continue;
+        }
+        match c {
+            '"' => text_from = Some(at + 1),
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth = depth.saturating_sub(1),
+            ':' if depth == 1 && last_text == "id" => {
+                let rest = line[at + 1..].trim_end();
+                let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+                let id = values.next()?.ok()?;
+                let ended = values.byte_offset() < rest.len();
+                return (ended && (id.is_string() || id.is_number())).then_some(id);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The answer to one line from the client, if it gets one now.
+///
+/// An unreadable line without an id is skipped: no call can be told about it, and a client may
+/// take an error for no request as a broken server.
+fn answer_line(
+    session_id: &str,
+    sock: &Path,
+    offered: &Offered,
+    line: &[u8],
+    outbox: &Outbox,
+) -> Option<Value> {
+    match read_request(line) {
+        Ok(req) => handle_request(session_id, sock, offered, &req, outbox),
+        Err(unreadable) => Some(unreadable).filter(|answer| !answer["id"].is_null()),
+    }
+}
+
 /// Serve MCP on stdio, offering every tool, until the client closes it.
 pub fn run(session_id: &str, sock: &Path) -> anyhow::Result<()> {
     run_offering(session_id, sock, None)
@@ -1297,23 +1515,23 @@ pub fn run(session_id: &str, sock: &Path) -> anyhow::Result<()> {
 
 /// [`run`] offering only the `--tools` list; `None` offers every tool.
 pub fn run_offering(session_id: &str, sock: &Path, tools: Option<&str>) -> anyhow::Result<()> {
-    let stdin = std::io::stdin();
+    let mut stdin = BufReader::new(std::io::stdin());
     let outbox = Outbox::new();
     let offered = Offered::parse(tools);
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
+    let mut line = Vec::new();
+    while stdin.read_until(b'\n', &mut line)? > 0 {
+        if !line.trim_ascii().is_empty()
+            && let Some(answer) = answer_line(session_id, sock, &offered, &line, &outbox)
+        {
+            outbox.send(&answer);
         }
-        let Ok(req) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if let Some(resp) = handle_request(session_id, sock, &offered, &req, &outbox) {
-            outbox.send(&resp);
-        }
+        line.clear();
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod every_case;
 
 #[cfg(test)]
 mod tests {

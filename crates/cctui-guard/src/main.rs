@@ -3,6 +3,7 @@
 //! Parses a prompt markdown file into steps and serves a localhost HTTP API
 //! that Claude Code's `PreToolUse` hook calls before every tool invocation.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -388,8 +389,15 @@ fn run_lint(args: &LintArgs) -> anyhow::Result<bool> {
     Ok(ok)
 }
 
-/// Refuse to start on an unreadable import or registry layer; with `--check`,
-/// on any lint error.
+/// The first step number used twice: the later step would drop the rules of the
+/// earlier one.
+fn repeated_step(ids: &[u32]) -> Option<u32> {
+    let mut seen = HashSet::new();
+    ids.iter().copied().find(|id| !seen.insert(*id))
+}
+
+/// Refuse to start on a repeated step number, an unreadable import or registry
+/// layer; with `--check`, on any lint error.
 fn preflight(
     check: bool,
     workflow: &Workflow,
@@ -404,6 +412,8 @@ fn preflight(
         if !print_lint(&full_lint(workflow, ids, resolved, loaded), false) {
             anyhow::bail!("--check found policy errors; refusing to start");
         }
+    } else if let Some(id) = repeated_step(ids) {
+        anyhow::bail!("step {id} is defined twice; refusing to start (fail closed)");
     } else if !resolved.import_errors.is_empty() {
         anyhow::bail!("unreadable [rules] import(s); refusing to start (fail closed)");
     } else if !loaded.errors.is_empty() {
@@ -559,6 +569,25 @@ mod tests {
         let loaded = args.load(None, &rules, None, None);
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         assert_eq!(loaded.registry.get("git:read").unwrap().defined_in, "--capabilities");
+    }
+
+    /// `### Step 1 (continued)` would replace step 1 and drop what it forbids.
+    #[test]
+    fn a_repeated_step_number_refuses_the_start() {
+        let start = |rest: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("prompt.md");
+            std::fs::write(&path, format!("# Step 1\n[disallowed]: git push\n{rest}")).unwrap();
+            let (workflow, ids) = load_workflow(&path).unwrap();
+            preflight(false, &workflow, &ids, &ResolvedSets::default(), &LoadedRegistry::default())
+        };
+        for rest in ["### Step 1 (continued)\n", "# Step 2\n# Step 1\n"] {
+            let error = start(rest).unwrap_err().to_string();
+            assert!(error.contains("step 1 is defined twice"), "{rest:?}: {error}");
+        }
+        for rest in ["", "# Step 2\n", "```\n# Step 1\n```\n"] {
+            assert!(start(rest).is_ok(), "{rest:?}");
+        }
     }
 
     #[test]

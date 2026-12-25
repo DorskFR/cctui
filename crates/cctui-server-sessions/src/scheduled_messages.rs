@@ -4,11 +4,11 @@
 use cctui_proto::api::auto_followup::SendFollowup;
 use chrono::{DateTime, Duration, Utc};
 
-use crate::auth::AuthContext;
 use crate::context::SessionsContext;
 use crate::error::AppError;
 use crate::inbox::claim;
 use crate::inbox::deliver::Outcome;
+use crate::inbox::queued::{OWNER_GONE, acting_as};
 use crate::outbox::{CLAIM_LEASE_SECS, Retry};
 #[cfg(test)]
 use crate::outbox::{MAX_ATTEMPTS, retry_after_failure};
@@ -174,10 +174,10 @@ pub async fn scheduled_turns(
     Ok(rows.into_iter().collect())
 }
 
-/// The lane worker's delivery: the wake is checked against the scheduler's
-/// scopes at delivery time.
+/// The lane worker's delivery, with what the message's author may do now: a
+/// disabled one sends nothing, and a wake needs the right to start a session.
 pub async fn deliver_due<S: SessionsContext>(state: &S, row: ClaimedRow) -> Outcome {
-    match authorize_wake(state, &row).await {
+    match authorize_author(state, &row).await {
         Ok(()) => deliver(state, row).await,
         Err(e) => {
             let (code, axum::Json(e)) = e.into_parts();
@@ -191,21 +191,17 @@ pub async fn deliver_due<S: SessionsContext>(state: &S, row: ClaimedRow) -> Outc
     }
 }
 
-async fn authorize_wake<S: SessionsContext>(state: &S, row: &ClaimedRow) -> Result<(), AppError> {
+async fn authorize_author<S: SessionsContext>(state: &S, row: &ClaimedRow) -> Result<(), AppError> {
+    let Some(author) = acting_as(state.pool(), row.user_id).await? else {
+        return Err(AppError::forbidden(OWNER_GONE));
+    };
     let Some(status) = row.session_status.as_deref() else { return Ok(()) };
     if undeliverable_reason(Some(status)).is_some()
         || !crate::routes::sessions::reply_wakes_worker(status, row.session_tempo.as_deref())
     {
         return Ok(());
     }
-    let ctx = AuthContext {
-        user_id: row.user_id,
-        key_id: uuid::Uuid::nil(),
-        machine_id: None,
-        scopes: crate::store::acls::user_ceiling(state.pool(), row.user_id).await?,
-        expires_at: None,
-    };
-    crate::routes::spawn::authorize_session_launch(state, &ctx, &row.session_id).await
+    crate::routes::spawn::authorize_session_launch(state, &author, &row.session_id).await
 }
 
 /// Failures keep the batch, so a retry still carries the scheduled turn id.
