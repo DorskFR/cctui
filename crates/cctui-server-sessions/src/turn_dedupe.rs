@@ -50,7 +50,17 @@ pub fn repeatable_id(session_id: &str, what: &str) -> Uuid {
 
 /// Reserves `turn_id` for `session_id`.
 pub async fn claim(pool: &PgPool, session_id: &str, turn_id: Uuid) -> Result<Claim, sqlx::Error> {
-    let token = Uuid::new_v4();
+    claim_for(pool, session_id, turn_id, Uuid::new_v4()).await
+}
+
+/// [`claim`] whose token is the id of the command about to be sent, so that a
+/// refusal which is back before [`confirm`] still finds the claim.
+pub async fn claim_for(
+    pool: &PgPool,
+    session_id: &str,
+    turn_id: Uuid,
+    token: Uuid,
+) -> Result<Claim, sqlx::Error> {
     let inserted = sqlx::query(
         "INSERT INTO dispatched_turns (session_id, turn_id, claim_token) VALUES ($1, $2, $3) \
          ON CONFLICT (session_id, turn_id) DO NOTHING",
@@ -76,7 +86,7 @@ pub async fn claim(pool: &PgPool, session_id: &str, turn_id: Uuid) -> Result<Cla
 
     match existing {
         Some((Some(command_id), _)) => Ok(Claim::AlreadyDispatched { command_id }),
-        Some((None, true)) => take_over(pool, session_id, turn_id).await,
+        Some((None, true)) => take_over(pool, session_id, turn_id, token).await,
         // Still dispatching, or the row was released between the two statements
         // — either way this attempt did not deliver anything.
         Some((None, false)) | None => Ok(Claim::InFlight),
@@ -85,8 +95,12 @@ pub async fn claim(pool: &PgPool, session_id: &str, turn_id: Uuid) -> Result<Cla
 
 /// Steals an abandoned claim. The `command_id IS NULL` guard is what makes the
 /// steal atomic: only one caller can win it.
-async fn take_over(pool: &PgPool, session_id: &str, turn_id: Uuid) -> Result<Claim, sqlx::Error> {
-    let token = Uuid::new_v4();
+async fn take_over(
+    pool: &PgPool,
+    session_id: &str,
+    turn_id: Uuid,
+    token: Uuid,
+) -> Result<Claim, sqlx::Error> {
     let stolen = sqlx::query(
         "UPDATE dispatched_turns SET claimed_at = now(), claim_token = $4 \
          WHERE session_id = $1 AND turn_id = $2 AND command_id IS NULL \
@@ -164,6 +178,8 @@ pub async fn release_refused(
 
 /// Drops the claim of a command its daemon refused, whoever sent it: the page and the terminal app
 /// send the same turn again, and acked as a duplicate it would never reach the agent.
+///
+/// A claim not confirmed yet is found by its token: see [`claim_for`].
 pub async fn release_command(
     pool: &PgPool,
     machine_id: Uuid,
@@ -171,7 +187,8 @@ pub async fn release_command(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "DELETE FROM dispatched_turns t USING sessions s \
-         WHERE s.id = t.session_id AND s.machine_uuid = $1 AND t.command_id = $2",
+         WHERE s.id = t.session_id AND s.machine_uuid = $1 \
+           AND (t.command_id = $2 OR (t.command_id IS NULL AND t.claim_token = $2))",
     )
     .bind(machine_id)
     .bind(command_id)
