@@ -354,6 +354,10 @@ jobs:
         if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
         run: bash scripts/release-ci-bins.test.sh
 
+      - name: A cancelled Mac build is repeated and added to its release
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
+        run: bash scripts/release-mac.test.sh
+
       - name: The installer picks, checks and starts the right daemon
         if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
         run: bash scripts/install.test.sh

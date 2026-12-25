@@ -1,0 +1,31 @@
+name: release-mac
+
+# release.yml publishes without the Mac files when GitHub has no macOS runner
+# free. This repeats that build until it succeeds or the release is too old.
+on:
+  schedule:
+    - cron: "13,43 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  actions: write
+  contents: write
+
+concurrency:
+  group: release-mac
+
+jobs:
+  retry:
+    name: repeat a cancelled Mac build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Repeat it for the newest release of each channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release-mac.sh retry "$GITHUB_REPOSITORY"
