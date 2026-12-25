@@ -2021,8 +2021,9 @@ mod tests {
         assert_eq!(reply.status, "deduplicated");
         assert_eq!(reply.handle, "jobs/worker/first-session");
         assert_eq!(
-            asked.expect("A's dispatcher was asked").unwrap().as_deref(),
-            Some("cct1749-logical")
+            asked.expect("A's dispatcher was asked").unwrap(),
+            Some(format!("{uid}:cct1749-logical")),
+            "the key is the caller's own"
         );
         assert_eq!(left, [0, 0, 0], "no worker key, record or handle row for the session");
     }
