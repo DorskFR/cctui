@@ -473,6 +473,29 @@ async fn a_session_follow_up_keeps_the_account_its_parent_ran_on() {
     assert_eq!(bound.account_name.as_deref(), Some("personal"));
     let req = spawn_request(&bound, &Plan::Followup { parent: sid.clone() }, "go").unwrap();
     assert_eq!((req.account.as_deref(), req.auto_account), (Some("personal"), false));
+
+    let pool_of = |user: Uuid| {
+        sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO account_pools (id, user_id, name) \
+             VALUES (gen_random_uuid(), $1, 'bots') RETURNING id",
+        )
+        .bind(user)
+    };
+    let ran_in = |id: Uuid| {
+        sqlx::query("UPDATE session_tokens SET pool_id = $2 WHERE session_id = $1")
+            .bind(&sid)
+            .bind(id)
+    };
+    let own = pool_of(owner.user).fetch_one(&pool).await.unwrap();
+    ran_in(own).execute(&pool).await.unwrap();
+    let pooled = super::preset::from_session(&pool, owner.user, &sid).await.unwrap().unwrap();
+    assert_eq!((pooled.account_name, pooled.pool_name.as_deref()), (None, Some("bots")));
+
+    let (stranger, _) = super::store_tests::seed_session(&pool, "follow-pool-stranger").await;
+    let foreign = pool_of(stranger).fetch_one(&pool).await.unwrap();
+    ran_in(foreign).execute(&pool).await.unwrap();
+    let kept = super::preset::from_session(&pool, owner.user, &sid).await.unwrap().unwrap();
+    assert_eq!((kept.account_name.as_deref(), kept.pool_name), (Some("personal"), None));
 }
 
 #[tokio::test]

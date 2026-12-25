@@ -10,7 +10,7 @@
 //! The cctui wrappers leading a user turn describe the old session, and a
 //! follow-up wraps this brief in its own: session context is dropped and a
 //! previous conversation shrinks to one line, so chains never nest. An inbox
-//! batch keeps its numbered event lines and loses its header.
+//! batch keeps its numbered event lines behind one that says nobody typed them.
 //!
 //! `?chain=1` renders every turn of every session of the follow-up line ending
 //! at `id`, root first. Only past the chain ceiling ([`CHAIN_MAX_BYTES_ENV`])
@@ -47,6 +47,7 @@ pub const DEFAULT_CHAIN_MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const CHAIN_MAX_BYTES_ENV: &str = "CCTUI_FOLLOWUP_BRIEF_MAX_BYTES";
 const USER_PREFIX: &str = "▷ User: ";
 const CONTINUED_PREFIX: &str = "(continued from session \"";
+const INBOX_LINE: &str = "(events that reached the session's inbox; nobody typed them here)\n\n";
 const DICTATED_LINE: &str = "(dictated: may hold speech-recognition errors)\n\n";
 const MARKER_BYTES: usize = 160;
 const TAIL_NOTE_BYTES: usize = 64;
@@ -199,7 +200,7 @@ fn without_inbox_marker(text: String) -> Option<String> {
         return Some(text);
     }
     let events = events.trim();
-    (!events.is_empty()).then(|| events.to_owned())
+    (!events.is_empty()).then(|| format!("{INBOX_LINE}{events}"))
 }
 
 /// Fold stored rows (oldest first) into speaker turns. A wrapper tag that a turn quotes is defused:
@@ -831,7 +832,7 @@ mod tests {
         assert_eq!(
             turns,
             vec![
-                Turn { role: Role::User, text: events.into() },
+                Turn { role: Role::User, text: format!("{}{events}", super::INBOX_LINE) },
                 Turn { role: Role::Assistant, text: "on it".into() },
             ]
         );

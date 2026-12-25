@@ -27,6 +27,16 @@ const LABEL: &str = "COALESCE(NULLIF(s.session_name, ''), \
                      NULLIF(regexp_replace(rtrim(s.working_dir, '/'), '^.*/', ''), ''), \
                      left(s.id, 8))";
 
+/// SQL: session `s` has a prompt open, or an item it cannot go on without.
+macro_rules! asks_user_sql {
+    () => {
+        "(EXISTS (SELECT 1 FROM open_prompts p WHERE p.session_id = s.id) \
+          OR EXISTS (SELECT 1 FROM session_user_actions a \
+                      WHERE a.session_id = s.id AND a.status = 'open' AND a.blocking))"
+    };
+}
+pub(crate) use asks_user_sql;
+
 fn clip(text: &str) -> (Option<String>, bool) {
     let text = text.trim();
     if text.is_empty() {
@@ -218,7 +228,8 @@ async fn orphans(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
            AND NOT EXISTS (SELECT 1 FROM notifications n \
                             WHERE n.session_id = s.id AND n.kind = 'approval' \
                               AND n.subject_id = o.id::text \
-                              AND n.state IN ('pending', 'delivered', 'read', 'acted')) \
+                              AND (n.state IN ('pending', 'delivered', 'read', 'acted') \
+                                   OR n.resolved_reason = 'superseded')) \
          ORDER BY o.created_at LIMIT {PER_KIND}"
     )))
     .bind(user)

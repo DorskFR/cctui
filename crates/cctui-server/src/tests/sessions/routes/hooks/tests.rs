@@ -666,6 +666,34 @@ async fn a_hook_over_its_dollar_cap_refuses_the_next_delivery_and_logs_why() {
 }
 
 #[tokio::test]
+async fn a_hook_budget_counts_cache_writes() {
+    let Some(state) = state("a_hook_budget_counts_cache_writes").await else { return };
+    let owner = seed_owner(&state.pool, "hookwrites").await;
+    let preset_id = preset(&state, &owner, true).await;
+    let capped = WebhookRequest { max_usd: Some(4.0), ..request(preset_id, None) };
+    let made = create(State(state.clone()), Extension(writer(&owner)), Json(capped));
+    let (_, Json(made)) = made.await.unwrap();
+    let id = made.webhook.id;
+    let session = priced_session(&state, &owner).await;
+    sqlx::query(
+        "INSERT INTO session_token_usage (session_id, message_id, model, cache_creation_tokens) \
+         VALUES ($1, $2, 'claude-x', 500000)",
+    )
+    .bind(&session)
+    .bind(format!("{session}-m2"))
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let first = send(&state, id, &made.secret, Some("w-1"), issue("one")).await.unwrap();
+    reached(&state, first.2.unwrap(), &session).await;
+
+    let over = send(&state, id, &made.secret, Some("w-2"), issue("two")).await;
+    assert_eq!(over, Err(StatusCode::TOO_MANY_REQUESTS));
+    let (_, detail) = log(&state, &owner, id).await.pop().unwrap();
+    assert!(detail.as_deref().is_some_and(|d| d.contains("$4.50")), "{detail:?}");
+}
+
+#[tokio::test]
 async fn the_webhook_response_carries_the_url_the_server_builds() {
     let Some(mut state) = state("the_webhook_response_carries_the_url").await else { return };
     state.config.external_url = "https://hooks.example/cctui/".into();

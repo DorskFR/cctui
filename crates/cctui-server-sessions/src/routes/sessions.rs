@@ -473,7 +473,7 @@ async fn owned_live_ids<S: SessionsContext>(
 }
 
 /// Session rows for the list, scoped to `uid` (NULL for admin) via
-/// `$1::uuid IS NULL OR m.user_id = $1`. ALL non-archived sessions are always
+/// `$1`, by the rule that opens a session. ALL non-archived sessions are always
 /// returned (no cap) so live/working sessions are never silently truncated.
 /// The LIMIT 25 cap applies only to the archived tail, and only when archived
 /// history is requested (the webui paginates the archive list separately).
@@ -487,6 +487,7 @@ async fn fetch_listed_rows<S: SessionsContext>(
                 COALESCE(m.display_name, m.name) AS resolved_machine_name, \
                 m.hue AS resolved_machine_hue, m.kind AS resolved_machine_kind, \
                 s.room_id, rm.name AS room_name, s.archived_at";
+    let agrees = crate::store::sessions::OWNER_AGREES;
     // Archived rooms are joined too: archiving a room archives its sessions, and
     // they keep their room so the archived view still groups by it.
     let non_archived_query = format!(
@@ -495,7 +496,7 @@ async fn fetch_listed_rows<S: SessionsContext>(
          LEFT JOIN machines m ON m.id = s.machine_uuid \
          LEFT JOIN rooms rm ON rm.id = s.room_id \
          WHERE {} \
-         AND ($1::uuid IS NULL OR m.user_id = $1) \
+         AND ($1::uuid IS NULL OR (m.user_id = $1 AND {agrees})) \
          ORDER BY s.registered_at DESC",
         live_sessions_predicate!("s"),
     );
@@ -510,7 +511,7 @@ async fn fetch_listed_rows<S: SessionsContext>(
              LEFT JOIN machines m ON m.id = s.machine_uuid \
              LEFT JOIN rooms rm ON rm.id = s.room_id \
              WHERE s.status = 'archived' \
-             AND ($1::uuid IS NULL OR m.user_id = $1) \
+             AND ($1::uuid IS NULL OR (m.user_id = $1 AND {agrees})) \
              ORDER BY s.registered_at DESC LIMIT 25",
         );
         let archived: Vec<DbSession> = sqlx::query_as(sqlx::AssertSqlSafe(archived_query))
@@ -785,6 +786,8 @@ pub struct EnrichContext {
     account_names: HashMap<String, String>,
     with_credentials: HashSet<String>,
     traffic_observed: HashSet<String>,
+    /// Those that run and ask the user something.
+    asking: HashSet<String>,
     auto_approve: HashSet<String>,
     last_turns: HashMap<String, LastTurn>,
     auto_followup: HashMap<String, crate::auto_followup::Prefs>,
@@ -907,6 +910,7 @@ impl EnrichContext {
             account_names: fetch_account_names(state, session_ids).await?,
             with_credentials: fetch_token_holders(state, session_ids).await?,
             traffic_observed: fetch_traffic_observed(state, session_ids).await?,
+            asking: fetch_asking(state.pool(), session_ids).await?,
             ..Self::default()
         })
     }
@@ -961,7 +965,10 @@ fn fold_token_totals(
             (ti.unwrap_or(0), cr.unwrap_or(0), to.unwrap_or(0), cc.unwrap_or(0));
         let cost = crate::cost::tallies_cost_usd(
             catalogs.get(&sid),
-            &[(model, crate::cost::TokenUsage { input, cached_input, output })],
+            &[(
+                model,
+                crate::cost::TokenUsage::recorded(input, cache_creation, cached_input, output),
+            )],
         );
         let to_u64 = |v: i64| u64::try_from(v).unwrap_or(0);
         let e = by_session.entry(sid).or_default();
@@ -1198,6 +1205,23 @@ pub async fn fetch_traffic_observed<S: SessionsContext>(
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
+/// The harness need not say that it waits: opencode reports `working` and an ACP
+/// agent `active` while a prompt is open, and no item shows in a status.
+async fn fetch_asking(
+    pool: &sqlx::PgPool,
+    session_ids: &[String],
+) -> Result<HashSet<String>, sqlx::Error> {
+    let ids: Vec<String> = sqlx::query_scalar(concat!(
+        "SELECT s.id FROM sessions s WHERE s.id = ANY($1) AND s.ended_at IS NULL \
+           AND s.status NOT IN ('archived', 'ended', 'failed') AND ",
+        crate::waiting::asks_user_sql!()
+    ))
+    .bind(session_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
 /// Cold-cache surfacing. The per-message cache split lives in
 /// `session_token_usage`; the running totals flatten it, so the two most
 /// recent rows per session derive `cache_cold`, `last_activity_at` (lets the
@@ -1260,6 +1284,10 @@ pub fn enrich(
             apply_signals(s, row, &pr_cache, ctx.archive_after_secs);
             held
         });
+        if ctx.asking.contains(&s.id) {
+            s.bucket = Bucket::Blocked;
+            s.attention = attention_from_bucket(s.bucket);
+        }
         if let Some(labels) = ctx.labels.remove(&s.id) {
             s.labels = labels;
         }
@@ -3188,7 +3216,10 @@ async fn message_usage<S: SessionsContext>(
             let to_u64 = |v: i64| u64::try_from(v).unwrap_or(0);
             let cost = crate::cost::tallies_cost_usd(
                 catalog.as_ref(),
-                &[(model, crate::cost::TokenUsage { input, cached_input: cache_read, output })],
+                &[(
+                    model,
+                    crate::cost::TokenUsage::recorded(input, cache_creation, cache_read, output),
+                )],
             );
             let cache_bust = busts.remove(&message_id).map(|b| cctui_proto::models::CacheBust {
                 lost_tokens: b.lost_tokens,
@@ -7570,6 +7601,22 @@ mod tests {
         assert!(s.cost_usd.abs() < f64::EPSILON);
         let t = &folded["t"];
         assert_eq!((t.tokens_in, t.tokens_out), (0, 0));
+    }
+
+    #[test]
+    fn a_session_list_prices_cache_writes_like_the_gateway_does() {
+        let rows = vec![(
+            "s".to_string(),
+            Some("m1".to_string()),
+            Some(1_000_000),
+            Some(0),
+            Some(0),
+            Some(1_000_000),
+        )];
+        let catalog = serde_json::json!([{ "model": "m1", "price_input_per_mtok": 3.0 }]);
+        let catalogs = std::iter::once(("s".to_string(), catalog)).collect();
+        let cost = super::fold_token_totals(rows, &catalogs)["s"].cost_usd;
+        assert!((cost - 6.0).abs() < 1e-9, "{cost}");
     }
 
     #[test]

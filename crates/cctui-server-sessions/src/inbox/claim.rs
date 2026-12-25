@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::keepalive::at_rest_sql;
 use crate::outbox::{CLAIM_LEASE_SECS, MAX_ATTEMPTS, Retry, retry_after_failure};
 
 pub const MAX_BATCH: i64 = 20;
@@ -55,11 +56,51 @@ pub struct LaneFilter {
     pub machine: Option<Uuid>,
 }
 
+/// SQL: session `s` works, or its last reply left something to the user.
+macro_rules! busy_or_asking_sql {
+    () => {
+        "(COALESCE(s.tempo, '') IN ('blocked', 'active') \
+          OR COALESCE(s.agent_state, '') IN ('working', 'running'))"
+    };
+}
+pub(crate) use busy_or_asking_sql;
+
+/// SQL: event `e` of lane `l` need not wait until the user has answered the
+/// question the last reply of session `s` ended with.
+///
+/// So do a message the user scheduled, the wake the agent set itself, and a
+/// scheduled run that starts a session of its own because `s` is past the reuse
+/// window. Any other event would take the session out of the user's sight, with
+/// the question unanswered. A batch taken before goes whole or not at all.
+macro_rules! passes_a_question_sql {
+    () => {
+        "((e.source = 'human' AND e.payload->>'kind' = 'scheduled_message') \
+          OR ((e.source = 'timer' AND e.parent_session_id = s.id \
+               OR e.source = 'schedule' AND EXISTS (SELECT 1 FROM presets p \
+                    WHERE p.id = l.preset_id \
+                      AND s.last_heartbeat < now() - make_interval(secs => p.fresh_secs))) \
+              AND NOT EXISTS (SELECT 1 FROM inbox_events o WHERE o.batch_id = e.batch_id \
+                    AND (o.source, o.parent_session_id) \
+                        IS DISTINCT FROM (e.source, e.parent_session_id))))"
+    };
+}
+
+/// SQL: event `e` is a message the user scheduled, and session `s` only counts as
+/// ended because its machine is away. It is revived when the machine is back, so
+/// the message waits, but not for ever: after a week it fails like any other.
+macro_rules! waits_for_the_machine_sql {
+    () => {
+        "COALESCE(e.source = 'human' AND e.payload->>'kind' = 'scheduled_message' \
+            AND e.not_before > now() - interval '7 days' \
+            AND s.status = 'ended' AND s.end_reason IN ('daemon_lost', 'machine_offline'), false)"
+    };
+}
+
 /// The outer lease predicate is what keeps two replicas from both winning a lane.
 /// The mid-turn gates read only a live session: a dead one keeps whatever
 /// `agent_state` it last reported, and its lane resolves to a fresh run anyway.
-const CLAIM_LANES_SQL: &str = "\
-    WITH due AS ( \
+const CLAIM_LANES_SQL: &str = concat!(
+    "WITH due AS ( \
         SELECT l.id FROM inbox_lanes l \
         LEFT JOIN sessions s ON s.id = l.session_id \
         LEFT JOIN machines m ON m.id = s.machine_uuid \
@@ -69,11 +110,21 @@ const CLAIM_LANES_SQL: &str = "\
           AND (l.claimed_until IS NULL OR l.claimed_until < now()) \
           AND EXISTS (SELECT 1 FROM inbox_events e \
                       WHERE e.lane_id = l.id AND e.status = 'pending' \
-                        AND e.not_before <= now() AND e.next_attempt_at <= now()) \
+                        AND e.not_before <= now() AND e.next_attempt_at <= now() \
+                        AND NOT ",
+    waits_for_the_machine_sql!(),
+    ") \
           AND (s.status IN ('ended', 'archived', 'failed', 'inactive') \
-               OR (COALESCE(s.tempo, '') NOT IN ('blocked', 'active') \
-                   AND COALESCE(s.agent_state, '') NOT IN ('working', 'running') \
-                   AND s.soft_limit_reason IS NULL)) \
+               OR (s.soft_limit_reason IS NULL AND (NOT ",
+    busy_or_asking_sql!(),
+    " OR (EXISTS (SELECT 1 FROM inbox_events e \
+                    WHERE e.lane_id = l.id AND e.status = 'pending' \
+                      AND e.not_before <= now() AND e.next_attempt_at <= now() \
+                      AND ",
+    passes_a_question_sql!(),
+    ") AND ",
+    at_rest_sql!(),
+    ")))) \
           AND (s.status IS DISTINCT FROM 'queued' OR $3::uuid IS NOT NULL \
                OR m.last_seen_at > now() - $4::bigint * interval '1 second') \
         ORDER BY l.claimed_until NULLS FIRST \
@@ -85,7 +136,8 @@ const CLAIM_LANES_SQL: &str = "\
     WHERE l.id = due.id AND (l.claimed_until IS NULL OR l.claimed_until < now()) \
     RETURNING l.id, l.user_id, l.key, l.preset_id, l.session_id, \
               (SELECT status FROM sessions WHERE id = l.session_id) AS session_status, \
-              l.spawn_command_id, l.claim_token";
+              l.spawn_command_id, l.claim_token"
+);
 
 pub async fn claim_lanes(
     pool: &PgPool,
@@ -105,16 +157,28 @@ pub async fn claim_lanes(
 /// A batch stranded by a crashed replica is taken again whole, under its old
 /// `batch_id`, so the turn dedupe absorbs a redelivery. Otherwise every due
 /// event joins a fresh batch.
-const CLAIM_BATCH_SQL: &str = "\
-    WITH stranded AS ( \
-        SELECT batch_id FROM inbox_events \
-        WHERE lane_id = $1 AND status = 'pending' AND batch_id IS NOT NULL \
-          AND not_before <= now() AND next_attempt_at <= now() \
-        ORDER BY seq LIMIT 1), \
+///
+/// Of a session that asks the user something, only the events that need not
+/// wait for the answer.
+const CLAIM_BATCH_SQL: &str = concat!(
+    "WITH due AS ( \
+        SELECT e.id, e.seq, e.batch_id FROM inbox_events e \
+        JOIN inbox_lanes l ON l.id = e.lane_id \
+        LEFT JOIN sessions s ON s.id = l.session_id \
+        WHERE e.lane_id = $1 AND e.status = 'pending' \
+          AND e.not_before <= now() AND e.next_attempt_at <= now() \
+          AND NOT ",
+    waits_for_the_machine_sql!(),
+    " AND (NOT ",
+    busy_or_asking_sql!(),
+    " OR s.status IN ('ended', 'archived', 'failed', 'inactive') OR ",
+    passes_a_question_sql!(),
+    ")), \
+    stranded AS ( \
+        SELECT batch_id FROM due WHERE batch_id IS NOT NULL ORDER BY seq LIMIT 1), \
     pick AS ( \
         SELECT id FROM inbox_events \
-        WHERE lane_id = $1 AND status = 'pending' \
-          AND not_before <= now() AND next_attempt_at <= now() \
+        WHERE id IN (SELECT id FROM due) AND status = 'pending' \
           AND (expires_at IS NULL OR expires_at > now()) \
           AND batch_id IS NOT DISTINCT FROM (SELECT batch_id FROM stranded) \
         ORDER BY seq LIMIT $2 \
@@ -124,7 +188,8 @@ const CLAIM_BATCH_SQL: &str = "\
         next_attempt_at = now() + $4::bigint * interval '1 second' \
     FROM pick WHERE e.id = pick.id \
     RETURNING e.seq, e.user_id, e.source, e.body, e.sealed_body, e.parent_session_id, \
-              e.attempts, e.batch_id, e.created_at, e.claim_token";
+              e.attempts, e.batch_id, e.created_at, e.claim_token"
+);
 
 pub async fn claim_batch(pool: &PgPool, lane_id: Uuid) -> sqlx::Result<Vec<BatchEvent>> {
     let mut events: Vec<BatchEvent> = sqlx::query_as(CLAIM_BATCH_SQL)

@@ -1367,7 +1367,8 @@ agent: the agent reads `body`. A key named `env`, `secret(s)`, `token`,
 `password`, `api_key`, `authorization`, `cookie`, `reply_url`,
 `notify_secret`, or ending in `_secret` / `_token` / `_password`, at any
 depth, is refused with `400`. Credentials come from the preset's dispatch,
-never from the event.
+never from the event. A `kind` of `scheduled_message` is refused too: it marks a
+message a person scheduled.
 
 **Lanes.** `session_id` targets that session's lane. `preset` + `topic`
 targets the lane `preset:<id>:<topic>`: one topic per subject (a ticket, a PR)
@@ -1378,6 +1379,12 @@ a machine preset with it on must run `ask` or `auto`.
 **Scheduling.** An event waits until `not_before`; an event still pending at
 `expires_at` is cancelled instead of delivered. A lane is not claimed while its
 session is working or blocked, so events arriving mid-turn join the next batch.
+A session whose last reply merely ended with a question, with no turn running
+and no prompt open, still takes a message its user scheduled and the wake it set
+itself; on a preset lane a scheduled run starts beside it once it is idle for
+`fresh_secs`. Every other event waits there until the question is answered.
+A scheduled message whose session only counts as ended because its machine is
+away waits for it, for a week at most.
 More than 60 events in an hour pauses the lane and notifies its owner;
 `POST /inbox/lanes/{id}/resume` releases it.
 
@@ -1388,6 +1395,9 @@ More than 60 events in an hour pauses the lane and notifies its owner;
 1. (n8n, 2026-11-16T09:02Z) Ticket 42 moved to In Review.
 2. (timer, 2026-11-16T09:30Z) Check the CI run.
 ```
+
+Only the first line of an event starts at the margin; its further lines are set
+in by three spaces, so no text can pass for another event.
 
 How it lands, by lane target (`delivered_as` on the event):
 
@@ -1486,7 +1496,8 @@ A delivery is accepted when:
   else `429`;
 - with `max_usd` set, the sessions this webhook's dispatched deliveries
   reached in the last `budget_window_hours` cost less than `max_usd`, priced
-  as the session list prices them, else `429` logged as `over_budget` with the
+  as the session list prices them (tokens written to the cache count as input),
+  else `429` logged as `over_budget` with the
   spend in its detail. Spend accrues as sessions run, so a run in flight can
   carry the total past the cap.
 
@@ -1512,7 +1523,9 @@ When a notification that holds a session's run is answered or expires (an
 `approval` notice, or a blocking user action), the decision is written to that
 session's lane as an `approval` event: `source_id` is the notification id,
 `body` is `<decision>: <note or title>` (`expired: …` when nobody answered),
-and the session gets it as its next turn, or a follow-up when it is gone.
+and the session gets it as its next turn, or a follow-up when it is gone. A
+blocking user action stays open after `expired`: when the user settles it later,
+a second event with a `notification_id` of its own carries that answer.
 The event's `payload`:
 
 ```jsonc

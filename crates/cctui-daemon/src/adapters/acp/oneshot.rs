@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cctui_proto::adapter::PermissionMode;
+use cctui_proto::api::SessionContextItem;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -31,6 +32,8 @@ pub struct OneShot {
     pub effort: Option<String>,
     pub timeout: Duration,
     pub agent_mcp: Option<AgentMcp>,
+    /// The rules and notes the server resolved for the worker.
+    pub context: Vec<SessionContextItem>,
 }
 
 impl OneShot {
@@ -68,12 +71,19 @@ impl OneShot {
             effort: string("effort"),
             timeout: Duration::from_secs(dispatch::timeout_secs(DispatchAdapter::Acp(row))),
             agent_mcp: None,
+            context: Vec::new(),
         })
     }
 
     #[must_use]
     pub fn with_agent_mcp(mut self, agent_mcp: Option<AgentMcp>) -> Self {
         self.agent_mcp = agent_mcp;
+        self
+    }
+
+    #[must_use]
+    pub fn with_context(mut self, context: Vec<SessionContextItem>) -> Self {
+        self.context = context;
         self
     }
 
@@ -117,7 +127,7 @@ impl OneShot {
             parent_local_id: None,
             agent_mcp: self.agent_mcp.clone(),
             preflight: None,
-            context: Vec::new(),
+            context: self.context.clone(),
             resume: None,
             claim: None,
         }
@@ -186,5 +196,23 @@ mod tests {
             OneShot::from_payload(&super::super::rows::GEMINI, &json!({ "adapter": "gemini" }))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn the_params_carry_the_workers_rules() {
+        let rules = vec![SessionContextItem {
+            kind: "rule".to_owned(),
+            name: "house".to_owned(),
+            title: "House".to_owned(),
+            body: "be terse".to_owned(),
+            version: 1,
+        }];
+        let one = OneShot::from_payload(
+            &super::super::rows::GEMINI,
+            &json!({ "adapter": "gemini", "prompt": "review" }),
+        )
+        .unwrap()
+        .with_context(rules.clone());
+        assert_eq!(one.params().context, rules);
     }
 }

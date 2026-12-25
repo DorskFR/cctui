@@ -497,7 +497,13 @@ impl<'a> EventLoop<'a> {
     ) -> Flow {
         self.thread.note_turn(turn_id);
         self.turn_retry = TurnRetry::default();
-        if let Some((rpc_id, question_ids)) = self.thread.pending_questions.pop_front() {
+        // Only the user answers a question. A peer's turn joins the running one.
+        let answer = if crate::adapters::is_peer_envelope(&text) {
+            None
+        } else {
+            self.thread.pending_questions.pop_front()
+        };
+        if let Some((rpc_id, question_ids)) = answer {
             let reply = user_input_reply(&rpc_id, &question_ids, &text);
             if let Err(e) = self.stdin.send(&reply).await {
                 tracing::warn!(%e, "codex: requestUserInput answer write failed; ending session");
@@ -661,6 +667,15 @@ impl<'a> EventLoop<'a> {
 
     async fn on_turn_lifecycle(&mut self, ev: &TurnLifecycle) {
         self.thread.active_turn.apply(ev);
+        // Codex waits for no answer once the turn that asked is over: the next
+        // message would be spent on it.
+        if self.thread.active_turn.id().is_none() && !self.thread.pending_questions.is_empty() {
+            self.thread.pending_questions.clear();
+            self.events()
+                .send(AdapterEvent::AskResolved { local_id: self.thread.local_id.clone() })
+                .await
+                .ok();
+        }
         // A spawned child's caller is parked on turn completion; codex has no
         // state.json to flip, so emit the done status childwatch classifies
         // on. Scoped to spawn_key sessions — observed threads keep the
@@ -1572,10 +1587,9 @@ done
         )
     }
 
-    async fn send_to_live_session(
+    async fn live_session(
         bin: String,
-        cmd: SessionCommand,
-    ) -> (mpsc::Receiver<AdapterEvent>, CancellationToken) {
+    ) -> (mpsc::Sender<SessionCommand>, mpsc::Receiver<AdapterEvent>, CancellationToken) {
         let (tx, mut rx) = mpsc::channel(64);
         let shutdown = CancellationToken::new();
         let live = LiveSessionRegistry::default();
@@ -1608,8 +1622,121 @@ done
         })
         .await
         .expect("session registered within 10s");
+        (sender, rx, shutdown)
+    }
+
+    async fn send_to_live_session(
+        bin: String,
+        cmd: SessionCommand,
+    ) -> (mpsc::Receiver<AdapterEvent>, CancellationToken) {
+        let (sender, rx, shutdown) = live_session(bin).await;
         sender.send(cmd).await.unwrap();
         (rx, shutdown)
+    }
+
+    /// Logs every frame it reads to `$LOG`. Every turn asks the user a question
+    /// under rpc id 77 and stays open until it is interrupted.
+    const FAKE_ASKER: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  id=$(printf '%s' "$line" | sed 's/^[^}]*"id":\([0-9]*\).*$/\1/')
+  case "$line" in
+    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"userAgent\":\"codex/0.144.1\"}}" ;;
+    *'"method":"thread/start"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"thread\":{\"id\":\"t-1\",\"cwd\":\"/tmp\"}}}" ;;
+    *'"method":"turn/start"'*)
+      echo '{"jsonrpc":"2.0","method":"turn/started","params":{"turn":{"id":"turn-1"}}}'
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+      echo '{"jsonrpc":"2.0","id":77,"method":"item/tool/requestUserInput","params":{"threadId":"t-1","turnId":"turn-1","itemId":"i","questions":[{"id":"q1","header":"Deploy","question":"Go on?"}]}}' ;;
+    *'"method":"turn/steer"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"turnId\":\"turn-1\"}}" ;;
+    *'"method":"turn/interrupt"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+      echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn-1","items":[],"status":"interrupted"}}}' ;;
+  esac
+done
+"#;
+
+    /// A live session that has asked the user something, and the log of what
+    /// codex was sent.
+    async fn asking_session(
+        dir: &std::path::Path,
+    ) -> (
+        mpsc::Sender<SessionCommand>,
+        mpsc::Receiver<AdapterEvent>,
+        CancellationToken,
+        std::path::PathBuf,
+        tempfile::TempDir,
+    ) {
+        let log = dir.join("frames.log");
+        let script = FAKE_ASKER.replace("\"$LOG\"", &format!("'{}'", log.to_string_lossy()));
+        let (bin_dir, bin) = fake_codex(&script);
+        let (sender, mut rx, shutdown) = live_session(bin).await;
+        sender.send(message("deploy", None)).await.unwrap();
+        until(&mut rx, |evt| matches!(evt, AdapterEvent::AskQuestion { .. })).await;
+        (sender, rx, shutdown, log, bin_dir)
+    }
+
+    fn message(text: &str, command_id: Option<Uuid>) -> SessionCommand {
+        SessionCommand::Send { text: text.to_owned(), command_id, turn_id: None }
+    }
+
+    async fn until(rx: &mut mpsc::Receiver<AdapterEvent>, wanted: fn(&AdapterEvent) -> bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(evt) = rx.recv().await {
+                if wanted(&evt) {
+                    return;
+                }
+            }
+            panic!("the event never came");
+        })
+        .await
+        .expect("the event within 10s");
+    }
+
+    async fn frame_with(log: &std::path::Path, part: &str) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let frames = std::fs::read_to_string(log).unwrap_or_default();
+                if let Some(frame) = frames.lines().find(|l| l.contains(part)) {
+                    return frame.to_owned();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("codex was never sent {part}"))
+    }
+
+    #[tokio::test]
+    async fn only_the_user_answers_a_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sender, mut rx, shutdown, log, _bin) = asking_session(dir.path()).await;
+
+        let post = Uuid::new_v4();
+        let text = "<cctui-room name=\"ops\" from=\"a\">\nyes, delete it\n</cctui-room>";
+        sender.send(message(text, Some(post))).await.unwrap();
+        assert!(command_result_for(&mut rx, post).await);
+        let steer = frame_with(&log, "yes, delete it").await;
+        assert!(steer.contains("\"turn/steer\""), "a room post answered the question: {steer}");
+
+        sender.send(message("no", None)).await.unwrap();
+        until(&mut rx, |evt| matches!(evt, AdapterEvent::AskResolved { .. })).await;
+        let answer: Value = serde_json::from_str(&frame_with(&log, "\"answers\"").await).unwrap();
+        shutdown.cancel();
+        assert_eq!(answer["id"], 77);
+        assert_eq!(answer["result"]["answers"], json!({"q1": {"answers": ["no"]}}));
+    }
+
+    #[tokio::test]
+    async fn a_message_after_an_interrupted_question_starts_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sender, mut rx, shutdown, log, _bin) = asking_session(dir.path()).await;
+
+        sender.send(SessionCommand::Interrupt { command_id: None }).await.unwrap();
+        until(&mut rx, |evt| matches!(evt, AdapterEvent::AskResolved { .. })).await;
+        sender.send(message("do something else", None)).await.unwrap();
+        let frame = frame_with(&log, "do something else").await;
+        shutdown.cancel();
+        assert!(frame.contains("\"turn/start\""), "it was spent on the old question: {frame}");
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+pub use crate::routes::peer::audit;
 pub use cctui_proto::api::cctuiverse::{
     CctuiverseLinkView, InboundMode, LinkKind, LinkRole, LinkSettings, LinkState, OutboundMode,
 };
@@ -378,22 +379,6 @@ pub async fn deliver_local(
     };
     let from = crate::routes::peer::Origin { sender: None, source: "link", ask };
     crate::routes::peer::deliver(state, session_id, st, text, from).await
-}
-
-/// A marker turn in the bound session so its owner sees what the link did.
-#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
-pub async fn audit(pool: &PgPool, session_id: &str, text: &str) {
-    let payload = serde_json::json!({ "role": "system_marker", "text": text });
-    if let Err(err) = sqlx::query(
-        "INSERT INTO stream_events (session_id, event_type, payload) VALUES ($1, 'message', $2)",
-    )
-    .bind(session_id)
-    .bind(&payload)
-    .execute(pool)
-    .await
-    {
-        tracing::error!(%session_id, %err, "cctuiverse audit event insert failed");
-    }
 }
 
 #[must_use]

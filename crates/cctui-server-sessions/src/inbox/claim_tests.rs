@@ -112,6 +112,105 @@ async fn mid_turn_blocked_limited_and_paused_lanes_are_not_claimable() {
     assert_eq!(pending, ["pending"], "a skipped lane costs its events nothing");
 }
 
+const ASKS: &str = "UPDATE sessions SET tempo = 'blocked', agent_state = 'blocked' WHERE id = $1";
+const SAYS: &str = "INSERT INTO stream_events (session_id, event_type, turn_id, payload) \
+     VALUES ($1, 'message', gen_random_uuid(), '{\"role\": \"assistant\", \"text\": \"Shall I go on?\"}')";
+const CALLS_A_TOOL: &str = "INSERT INTO stream_events (session_id, event_type, payload) \
+     VALUES ($1, 'tool_use', '{}'::jsonb)";
+const OPENS_A_PROMPT: &str = "INSERT INTO open_prompts (session_id, kind, request_id, event) \
+     VALUES ($1, 'question', '', '{}'::jsonb)";
+const CLOSES_IT: &str = "DELETE FROM open_prompts WHERE session_id = $1";
+
+/// Queues what the user scheduled and the agent's own wake on `lane`.
+async fn queue_the_users_message_and_a_wake(pool: &PgPool, lane: Uuid, sid: &str) {
+    sqlx::query(
+        "INSERT INTO inbox_events (lane_id, user_id, source, body, payload, batch_id) \
+         SELECT id, user_id, 'human', 'yes, go on', '{\"kind\": \"scheduled_message\"}'::jsonb, \
+                gen_random_uuid() \
+         FROM inbox_lanes WHERE id = $1",
+    )
+    .bind(lane)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO inbox_events (lane_id, user_id, source, body, parent_session_id) \
+         SELECT id, user_id, 'timer', 'look again', $2 FROM inbox_lanes WHERE id = $1",
+    )
+    .bind(lane)
+    .bind(sid)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_question_holds_a_webhook_but_not_the_users_message_or_the_agents_wake() {
+    let Some(pool) = pool("inbox_past_a_question").await else { return };
+    let (lane, sid) = lane_with_events(&pool, "past-a-question", &["ticket moved"]).await;
+    exec(&pool, ASKS, &sid).await;
+    exec(&pool, SAYS, &sid).await;
+    assert!(!claimable(&pool, lane).await, "a webhook waits for the user's answer");
+
+    queue_the_users_message_and_a_wake(&pool, lane, &sid).await;
+    assert!(claimable(&pool, lane).await);
+    exec(&pool, OPENS_A_PROMPT, &sid).await;
+    assert!(!claimable(&pool, lane).await, "everything waits at an open prompt");
+    exec(&pool, CLOSES_IT, &sid).await;
+    exec(&pool, CALLS_A_TOOL, &sid).await;
+    assert!(!claimable(&pool, lane).await, "the block may be a prompt nobody reported");
+    exec(&pool, SAYS, &sid).await;
+    exec(&pool, "UPDATE sessions SET tempo = 'active' WHERE id = $1", &sid).await;
+    assert!(!claimable(&pool, lane).await, "everything waits for a running turn");
+    exec(&pool, ASKS, &sid).await;
+
+    let mut taken = Vec::new();
+    for _ in 0..3 {
+        let batch = claim_batch(&pool, lane).await.unwrap();
+        taken.push(batch.into_iter().map(|e| e.body).collect::<Vec<_>>());
+    }
+    assert_eq!(taken, [vec!["yes, go on".to_owned()], vec!["look again".to_owned()], vec![]]);
+
+    exec(&pool, "UPDATE sessions SET tempo = 'idle', agent_state = 'idle' WHERE id = $1", &sid)
+        .await;
+    assert!(claimable(&pool, lane).await, "the question was answered");
+    assert_eq!(claim_batch(&pool, lane).await.unwrap()[0].body, "ticket moved");
+}
+
+#[tokio::test]
+async fn a_scheduled_message_waits_until_the_machine_of_its_session_is_back() {
+    const BACK: &str = "UPDATE sessions SET status = 'active', ended_at = NULL, end_reason = NULL \
+         WHERE id = $1";
+    let Some(pool) = pool("inbox_machine_away").await else { return };
+    let (lane, sid) = lane_with_events(&pool, "machine-away", &[]).await;
+    queue_the_users_message_and_a_wake(&pool, lane, &sid).await;
+    exec(&pool, "DELETE FROM inbox_events WHERE source = 'timer' AND parent_session_id = $1", &sid)
+        .await;
+    for away in [
+        "UPDATE sessions SET status = 'ended', ended_at = now(), end_reason = 'daemon_lost' \
+         WHERE id = $1",
+        "UPDATE sessions SET status = 'ended', ended_at = now(), end_reason = 'machine_offline' \
+         WHERE id = $1",
+    ] {
+        exec(&pool, away, &sid).await;
+        assert!(!claimable(&pool, lane).await, "it is not given up, nor does it cost a try");
+        assert!(claim_batch(&pool, lane).await.unwrap().is_empty());
+        exec(&pool, BACK, &sid).await;
+        assert!(claimable(&pool, lane).await, "the machine is back");
+    }
+
+    let over = "UPDATE sessions SET status = 'ended', ended_at = now(), end_reason = 'exited' \
+         WHERE id = $1";
+    exec(&pool, over, &sid).await;
+    assert!(claimable(&pool, lane).await, "nothing brings this one back");
+    exec(&pool, "UPDATE sessions SET end_reason = 'daemon_lost' WHERE id = $1", &sid).await;
+    assert!(!claimable(&pool, lane).await);
+    let aged = "UPDATE inbox_events SET not_before = now() - interval '8 days' \
+         WHERE lane_id = $1::uuid";
+    exec(&pool, aged, &lane.to_string()).await;
+    assert!(claimable(&pool, lane).await, "after a week the user hears that it failed");
+}
+
 #[tokio::test]
 async fn a_queued_spawn_is_claimable_only_while_its_machine_is_reachable() {
     let Some(pool) = pool("inbox_queued_claimable").await else { return };

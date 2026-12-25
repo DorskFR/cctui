@@ -175,6 +175,29 @@ impl CodexDispatch {
         self
     }
 
+    /// Put the worker's rules and notes in front of its prompt. Not
+    /// `developer_instructions`: that would replace what the worker's own
+    /// config.toml may set there.
+    #[must_use]
+    pub fn with_context(
+        mut self,
+        session_key: &str,
+        context: &[cctui_proto::api::SessionContextItem],
+    ) -> Self {
+        if context.is_empty() {
+            return self;
+        }
+        let preamble = crate::preamble::for_launch(
+            Some(session_key).filter(|k| !k.is_empty()),
+            context,
+            self.agent_mcp.is_some(),
+        );
+        if let Some(preamble) = preamble {
+            self.prompt = format!("{preamble}\n\n{}", self.prompt);
+        }
+        self
+    }
+
     /// The `codex exec` argument vector (everything after the `codex` program).
     ///
     /// `--skip-git-repo-check` with stdin closed at spawn, plus `--json` for a parseable event stream and `-o` for a robust last-
@@ -683,6 +706,25 @@ mod tests {
             .filter(|w| w[0] == "-c" && w[1].starts_with(&prefix))
             .map(|w| w[1].as_str())
             .collect()
+    }
+
+    #[test]
+    fn the_workers_rules_lead_its_prompt() {
+        let rule = cctui_proto::api::SessionContextItem {
+            kind: "rule".to_owned(),
+            name: "house".to_owned(),
+            title: "House".to_owned(),
+            body: "be terse".to_owned(),
+            version: 1,
+        };
+        let argv = dispatch("go").with_context("sess-1", &[rule]).build_argv();
+        let prompt = argv.last().expect("a prompt");
+        assert!(prompt.starts_with("<cctui-session-context>"), "{prompt}");
+        assert!(prompt.contains("### House\nbe terse"), "{prompt}");
+        assert!(prompt.ends_with("\n\ngo"), "{prompt}");
+
+        let bare = dispatch("go").with_context("sess-1", &[]).build_argv();
+        assert_eq!(bare.last().map(String::as_str), Some("go"));
     }
 
     #[test]

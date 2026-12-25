@@ -69,7 +69,7 @@ describe("notifications settings mapping", () => {
         needs_input: { web_push: { mode: "after", minutes: 1 } },
       },
       quiet_hours: { start: "22:00", end: "07:30", tz: "Europe/Paris" },
-      max_push_per_hour: 0,
+      max_push_per_hour: 1,
     });
   });
 

@@ -210,6 +210,41 @@ async fn unarchiving_a_torn_down_session_reads_stopped() {
     assert_eq!(agent_state.as_deref(), Some("stopped"), "no process is left to be working");
 }
 
+/// The machine changed hands: its new owner cannot open the old sessions, so
+/// they are not listed for him, and a batch does not reach them.
+#[tokio::test]
+async fn a_session_of_another_user_is_neither_listed_nor_archived_in_a_batch() {
+    let Some(f) = Fixture::new("foreign_session_not_listed").await else {
+        return;
+    };
+    let (mine, theirs) = (f.session("active").await, f.session("active").await);
+    let (other, _) = crate::events::tests::seed_user_machine(&f.pool, "foreign_owner").await;
+    sqlx::query("UPDATE sessions SET user_id = $2 WHERE id = $1")
+        .bind(&theirs)
+        .bind(other)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    let response = super::list_sessions(
+        State(f.state.clone()),
+        Extension(f.ctx()),
+        None,
+        axum::extract::Query(super::ListParams { include_archived: true }),
+        axum::http::HeaderMap::new(),
+    )
+    .await
+    .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let list: cctui_proto::api::SessionListResponse = serde_json::from_slice(&body).unwrap();
+    let listed: Vec<&str> = list.sessions.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(listed, [mine.as_str()]);
+
+    let ids = [mine.clone(), theirs];
+    let owned = cctui_server_kernel::store::sessions::visible_session_ids(&f.pool, &ids, f.uid);
+    assert_eq!(owned.await.unwrap(), [mine]);
+}
+
 #[tokio::test]
 async fn the_session_list_returns_an_archived_sessions_archive_time() {
     let Some(f) = Fixture::new("list_returns_archived_at").await else {

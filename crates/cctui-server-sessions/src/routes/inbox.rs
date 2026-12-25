@@ -148,6 +148,13 @@ fn payload(raw: Option<Value>) -> Result<Option<Value>, String> {
     if value.to_string().len() > MAX_PAYLOAD_BYTES {
         return Err(format!("payload must be at most {MAX_PAYLOAD_BYTES} bytes"));
     }
+    if value.get("kind").and_then(Value::as_str) == Some(crate::scheduled_messages::KIND) {
+        return Err(format!(
+            "payload.kind '{}' marks a message a person scheduled: send one with \
+             POST /sessions/{{id}}/message and deliver_at",
+            crate::scheduled_messages::KIND
+        ));
+    }
     if let Some(key) = secret_key(&value) {
         return Err(format!("payload must not carry secrets: drop '{key}'"));
     }

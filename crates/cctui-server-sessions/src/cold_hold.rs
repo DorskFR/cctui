@@ -598,7 +598,11 @@ fn insert(content: &str, block: &str) -> String {
 
 /// What [`fold`] put into a turn, until [`folded`] hears how the turn went.
 #[derive(Debug, Default)]
-pub struct Taken(Vec<Row>);
+pub struct Taken {
+    /// The session the user wrote to, unless with a slash command.
+    answered: Option<String>,
+    rows: Vec<Row>,
+}
 
 /// The user talks to the session, which writes its context again anyway: what
 /// was held goes along. A slash command stays as it is.
@@ -606,19 +610,23 @@ pub async fn fold<S: SessionsContext>(state: &S, session: &str, text: String) ->
     if text.trim_start().starts_with('/') {
         return (text, Taken::default());
     }
+    let answered = Some(session.to_owned());
     match take_all(state.pool(), session).await {
-        Ok(rows) if rows.is_empty() => (text, Taken::default()),
-        Ok(rows) => (insert(&text, &block(&rows)), Taken(rows)),
+        Ok(rows) if rows.is_empty() => (text, Taken { answered, rows }),
+        Ok(rows) => (insert(&text, &block(&rows)), Taken { answered, rows }),
         Err(e) => {
             tracing::warn!(%session, error = %e, "held messages could not go along");
-            (text, Taken::default())
+            (text, Taken { answered, rows: Vec::new() })
         }
     }
 }
 
 /// A turn that was not sent leaves everything held.
 pub async fn folded<S: SessionsContext>(state: &S, taken: Taken, sent: bool) {
-    let Taken(rows) = taken;
+    let Taken { answered, rows } = taken;
+    if let Some(session) = answered.filter(|_| sent) {
+        state.approval_answered(&session).await;
+    }
     if rows.is_empty() {
         return;
     }

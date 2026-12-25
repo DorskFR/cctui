@@ -327,7 +327,8 @@ async fn session_context(
     session_id: &str,
     rules: bool,
 ) -> Vec<cctui_proto::api::SessionContextItem> {
-    crate::routes::context::for_launch(pool, session_id, rules)
+    // Boxed: held in a caller, it makes that future too large for the stack.
+    Box::pin(crate::routes::context::for_launch(pool, session_id, rules))
         .instrument(tracing::info_span!(
             target: "otel",
             "session_context",

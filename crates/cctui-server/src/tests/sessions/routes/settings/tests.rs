@@ -442,6 +442,51 @@ async fn put_settings_refuses_a_copy_read_before_another_write() {
 }
 
 #[tokio::test]
+async fn a_page_of_0_35_keeps_the_settings_it_does_not_know() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("settings_older_page") else {
+        return;
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+    let user_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, 'older page test', $2)")
+        .bind(user_id)
+        .bind(user_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let put = async |data: serde_json::Value, revision: Option<String>| {
+        let state = State(AppState::for_test(pool.clone()));
+        let body = Json(SettingsPayload { version: 1, data, revision });
+        put_settings(state, Extension(ctx(user_id)), body).await.unwrap().0
+    };
+    let voice = json!({
+        "mode": "whisper", "sessions": [{ "id": "s-1", "name": "build", "color": 0 }],
+        "speeds": { "am_onyx": 2 }, "endOfTurnMs": 900, "sentSound": false, "mediaButton": true,
+        "phoneHeadphones": true,
+    });
+    let top = json!({ "coldHold": true, "coldHoldMinTokens": 50_000, "agentAnswers": true });
+    let mut all = top.clone();
+    all["voice"] = voice.clone();
+    let new = put(all, None).await;
+
+    let old = json!({ "voice": { "inputMode": "push", "speed": 2 } });
+    let saved = put(old, new.revision).await;
+    for (kept, of) in [(&top, &saved.data), (&voice, &saved.data["voice"])] {
+        for (key, value) in kept.as_object().unwrap() {
+            assert_eq!(&of[key], value, "{key}");
+        }
+    }
+    assert_eq!(saved.data["voice"]["speed"], 2, "what it does know, it changes");
+
+    let cleared = put(json!({ "voice": { "mode": "mic" } }), saved.revision).await;
+    assert_eq!(cleared.data["voice"], json!({ "mode": "mic" }), "today's page clears on purpose");
+    for key in top.as_object().unwrap().keys() {
+        assert!(cleared.data.get(key).is_none(), "{key}");
+    }
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
+}
+
+#[tokio::test]
 async fn only_a_person_changes_what_keeps_sessions_safe() {
     let Some(url) = cctui_server_kernel::test_support::db_url("settings_person_only") else {
         return;

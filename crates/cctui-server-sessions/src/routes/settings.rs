@@ -367,11 +367,53 @@ async fn clamp_notifications<S: SessionsContext>(
     state.clamp_settings(&mut conn, data).await.map_err(AppError::bad_request)
 }
 
+/// What the web page of 0.35 does not know, at the top and inside `voice`.
+const NEWER_THAN_0_35: [&str; 3] = ["coldHold", "coldHoldMinTokens", "agentAnswers"];
+const VOICE_NEWER_THAN_0_35: [&str; 7] =
+    ["mode", "sessions", "speeds", "endOfTurnMs", "sentSound", "mediaButton", "phoneHeadphones"];
+
+fn sent_by_0_35(data: &Value) -> bool {
+    data.get("voice").is_some_and(|v| v.get("inputMode").is_some() && v.get("mode").is_none())
+}
+
+/// Copies those of `keys` that `into` lacks.
+fn carry(into: &mut Value, from: &Value, keys: &[&str]) {
+    let (Some(into), Some(from)) = (into.as_object_mut(), from.as_object()) else { return };
+    for key in keys {
+        if let Some(kept) = from.get(*key) {
+            into.entry(*key).or_insert_with(|| kept.clone());
+        }
+    }
+}
+
+/// A page of 0.35 that is still open saves the whole blob under a current
+/// revision, without what it never knew. It does not mean to clear that.
+async fn keep_what_0_35_drops(
+    pool: &sqlx::PgPool,
+    user_id: uuid::Uuid,
+    data: &mut Value,
+) -> Result<(), AppError> {
+    let stored: Option<Value> =
+        sqlx::query_scalar("SELECT data FROM user_settings WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(stored) = stored else { return Ok(()) };
+    carry(data, &stored, &NEWER_THAN_0_35);
+    if let (Some(voice), Some(stored)) = (data.get_mut("voice"), stored.get("voice")) {
+        carry(voice, stored, &VOICE_NEWER_THAN_0_35);
+    }
+    Ok(())
+}
+
 pub async fn put_settings<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
-    Json(body): Json<SettingsPayload>,
+    Json(mut body): Json<SettingsPayload>,
 ) -> Result<Json<SettingsPayload>, AppError> {
+    if sent_by_0_35(&body.data) {
+        keep_what_0_35_drops(state.pool(), ctx.user_id, &mut body.data).await?;
+    }
     save(&state, &ctx, body).await.map(Json)
 }
 

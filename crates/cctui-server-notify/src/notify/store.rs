@@ -314,7 +314,7 @@ const UPSERT_SQL: &str = "\
     RETURNING *";
 
 /// A notice the user keeps out of the app is written already read.
-async fn upsert(
+pub(super) async fn upsert(
     conn: &mut PgConnection,
     n: &NewNotification,
     in_app: bool,
@@ -686,7 +686,8 @@ pub async fn list(
     .await
 }
 
-/// Notices with actions stay open until answered and keep their escalations.
+/// Notices with actions and those of open prompts stay open until answered and
+/// keep their escalations.
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn read_all(pool: &PgPool, user_id: Uuid) -> sqlx::Result<Vec<NotificationRecord>> {
     let mut tx = pool.begin().await?;
@@ -699,7 +700,11 @@ pub async fn read_all(pool: &PgPool, user_id: Uuid) -> sqlx::Result<Vec<Notifica
     .bind(user_id)
     .fetch_all(&mut *tx)
     .await?;
-    let informational: Vec<Uuid> = read.iter().filter(|n| !needs_answer(n)).map(|n| n.id).collect();
+    let informational: Vec<Uuid> = read
+        .iter()
+        .filter(|n| !needs_answer(n) && n.kind != super::kind::NEEDS_INPUT)
+        .map(|n| n.id)
+        .collect();
     cancel_escalations(&mut tx, &informational).await?;
     tx.commit().await?;
     if !read.is_empty() {
@@ -722,7 +727,17 @@ const DISMISS_MANY_SQL: &str = "\
     WHERE id = ANY($1) AND state = ANY($3) \
     RETURNING *";
 
-/// Dismisses every listed notice in one transaction, except the ones a run waits on.
+/// Open notices of `$1` about a prompt the agent is still blocked on.
+const PROMPTING_SQL: &str = "\
+    SELECT n.id FROM notifications n JOIN open_prompts p \
+      ON p.session_id = n.session_id AND p.kind = n.subject_kind \
+     AND (p.kind <> 'permission' OR p.request_id = n.subject_id) \
+    WHERE n.user_id = $1 AND n.kind = 'needs_input' \
+      AND n.state IN ('pending', 'delivered', 'read')";
+
+/// Dismisses every listed notice in one transaction, except the ones a run
+/// waits on. That of an open prompt stays too, uncounted: it goes with its
+/// prompt, and dismissed it would never reach a phone.
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn clear_all(pool: &PgPool, user_id: Uuid) -> sqlx::Result<Cleared> {
     let mut tx = pool.begin().await?;
@@ -732,9 +747,11 @@ pub async fn clear_all(pool: &PgPool, user_id: Uuid) -> sqlx::Result<Cleared> {
             .bind(states(LISTED))
             .fetch_all(&mut *tx)
             .await?;
+    let prompting: Vec<Uuid> =
+        sqlx::query_scalar(PROMPTING_SQL).bind(user_id).fetch_all(&mut *tx).await?;
     let mut awaiting = Vec::new();
     let mut dismiss = Vec::new();
-    for n in &listed {
+    for n in listed.iter().filter(|n| !prompting.contains(&n.id)) {
         if is_open(n)
             && (awaits_decision(&mut *tx, n).await? || asked_from_archive(&mut *tx, n).await?)
         {

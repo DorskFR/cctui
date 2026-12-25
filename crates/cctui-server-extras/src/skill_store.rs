@@ -12,6 +12,8 @@ pub enum SkillError {
     InvalidName,
     #[error("skill bundle larger than {MAX_SKILL_BYTES} bytes")]
     TooLarge,
+    #[error("skill bundle does not match its announced sha256")]
+    HashMismatch,
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -169,11 +171,14 @@ impl SkillStore {
         Ok(true)
     }
 
+    /// Replaces the stored bundle only with one that was read in full and, when
+    /// `expected_sha256` is given, hashes to it.
     #[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner, skill = %name))]
     pub async fn write<R: AsyncRead + Unpin>(
         &self,
         owner: Uuid,
         name: &str,
+        expected_sha256: Option<&str>,
         mut body: R,
     ) -> Result<SkillStats, SkillError> {
         validate_name(name)?;
@@ -203,10 +208,11 @@ impl SkillStore {
             }
             file.flush().await?;
             drop(file);
-            Ok::<_, SkillError>(SkillStats {
-                sha256: hex::encode(hasher.finalize()),
-                size_bytes: size,
-            })
+            let sha256 = hex::encode(hasher.finalize());
+            if expected_sha256.is_some_and(|expected| expected != sha256) {
+                return Err(SkillError::HashMismatch);
+            }
+            Ok::<_, SkillError>(SkillStats { sha256, size_bytes: size })
         }
         .await;
 
@@ -296,7 +302,7 @@ mod tests {
         let owner = Uuid::new_v4();
         let body = tokio::io::repeat(0).take(MAX_SKILL_BYTES + 1);
 
-        let outcome = store.write(owner, "too-big", body).await;
+        let outcome = store.write(owner, "too-big", None, body).await;
 
         assert!(outcome.is_err(), "a bundle past the cap is stored: {outcome:?}");
         assert!(!store.path_of(owner, "too-big").exists(), "no stored bundle");
@@ -309,7 +315,7 @@ mod tests {
         let store = SkillStore::new(dir.path().to_path_buf());
         let owner = Uuid::new_v4();
         let body: &[u8] = b"bundle-bytes";
-        let stats = store.write(owner, "my-skill", body).await.unwrap();
+        let stats = store.write(owner, "my-skill", None, body).await.unwrap();
         assert_eq!(stats.sha256, hex::encode(Sha256::digest(body)));
         assert_eq!(stats.size_bytes, body.len() as u64);
         assert!(store.path_of(owner, "my-skill").exists());
@@ -360,9 +366,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SkillStore::new(dir.path().to_path_buf());
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        store.write(a, "kept", b"keep".as_slice()).await.unwrap();
-        store.write(a, "gone", b"drop".as_slice()).await.unwrap();
-        store.write(b, "kept", b"other-owner".as_slice()).await.unwrap();
+        store.write(a, "kept", None, b"keep".as_slice()).await.unwrap();
+        store.write(a, "gone", None, b"drop".as_slice()).await.unwrap();
+        store.write(b, "kept", None, b"other-owner".as_slice()).await.unwrap();
 
         let refs = refs_for(&[(a, "kept"), (b, "kept")]);
         assert_eq!(store.sweep_orphans(&refs).await.unwrap(), 1);
@@ -377,8 +383,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SkillStore::new(dir.path().to_path_buf());
         let (mine, theirs) = (Uuid::new_v4(), Uuid::new_v4());
-        store.write(mine, "s", b"mine".as_slice()).await.unwrap();
-        store.write(theirs, "s", b"theirs".as_slice()).await.unwrap();
+        store.write(mine, "s", None, b"mine".as_slice()).await.unwrap();
+        store.write(theirs, "s", None, b"theirs".as_slice()).await.unwrap();
 
         assert_eq!(store.sweep_orphans(&refs_for(&[(mine, "s")])).await.unwrap(), 1);
         assert!(store.path_of(mine, "s").exists());
@@ -392,7 +398,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SkillStore::new(dir.path().to_path_buf());
         let owner = Uuid::new_v4();
-        store.write(owner, "live", b"v".as_slice()).await.unwrap();
+        store.write(owner, "live", None, b"v".as_slice()).await.unwrap();
 
         let partial = store.path_of(owner, "live").with_extension("zst.abc.partial");
         tokio::fs::write(&partial, b"in flight").await.unwrap();
@@ -433,8 +439,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SkillStore::new(dir.path().to_path_buf());
         let owner = Uuid::new_v4();
-        store.write(owner, "s", b"v1".as_slice()).await.unwrap();
-        let s2 = store.write(owner, "s", b"version-two".as_slice()).await.unwrap();
+        store.write(owner, "s", None, b"v1".as_slice()).await.unwrap();
+        let s2 = store.write(owner, "s", None, b"version-two".as_slice()).await.unwrap();
         assert_eq!(s2.size_bytes, 11);
         let read = tokio::fs::read(store.path_of(owner, "s")).await.unwrap();
         assert_eq!(read, b"version-two");
@@ -445,8 +451,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SkillStore::new(dir.path().to_path_buf());
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        store.write(a, "s", b"alice".as_slice()).await.unwrap();
-        store.write(b, "s", b"mallory".as_slice()).await.unwrap();
+        store.write(a, "s", None, b"alice".as_slice()).await.unwrap();
+        store.write(b, "s", None, b"mallory".as_slice()).await.unwrap();
         assert_eq!(tokio::fs::read(store.path_of(a, "s")).await.unwrap(), b"alice");
         assert_eq!(tokio::fs::read(store.path_of(b, "s")).await.unwrap(), b"mallory");
     }
