@@ -128,7 +128,11 @@ fn parse_step_heading(line: &str) -> Option<(u32, String)> {
     if digits_end == 0 {
         return None;
     }
-    let num: u32 = after_step[..digits_end].parse().ok()?;
+    // Zero stands for a number that can't be read; `open_step` refuses it.
+    let rest = &after_step[digits_end..];
+    let cut = rest.starts_with(char::is_alphanumeric)
+        || rest.strip_prefix('.').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+    let num = if cut { 0 } else { after_step[..digits_end].parse().unwrap_or(0) };
 
     // Title: everything after the number, with leading ':' and whitespace
     // stripped, then trimmed. Matches Python `[:\s]*(.*)` + `.strip()`.
@@ -171,8 +175,10 @@ fn parse_judge_question(item: &str, step: u32) -> Result<JudgeQuestion, ParseErr
     if item.is_empty() {
         return Err(parse_error(step, "[llmjudge] question line is empty"));
     }
+    // Only a `::` that stands alone separates: `std::fs` is part of the question.
+    let padded = format!(" {item} ");
     let (question, violation) =
-        item.split_once("::").map_or((item, ""), |(q, v)| (q.trim_end(), v.trim_start()));
+        padded.split_once(" :: ").map_or((item, ""), |(q, v)| (q.trim(), v.trim()));
     if question.is_empty() {
         return Err(parse_error(step, "[llmjudge] question text is empty"));
     }
@@ -245,15 +251,16 @@ fn split_top_level(s: &str, delim: char) -> Vec<String> {
 }
 
 /// Strip one layer of matching single/double quotes from a scalar, else return
-/// it trimmed.
-fn unquote(s: &str) -> String {
+/// it trimmed. `None` when the same quote is inside: escapes are not read.
+fn unquote(s: &str) -> Option<String> {
     let s = s.trim();
     for q in ['"', '\''] {
         if s.len() >= 2 && s.starts_with(q) && s.ends_with(q) {
-            return s[1..s.len() - 1].to_string();
+            let inner = &s[1..s.len() - 1];
+            return (!inner.contains(q)).then(|| inner.to_string());
         }
     }
-    s.to_string()
+    Some(s.to_string())
 }
 
 /// Set a `to`/`gate` field on the transition item under construction from a
@@ -265,12 +272,17 @@ fn guard_item_fields(
     gate: &mut Option<String>,
     step: u32,
 ) -> Result<(), ParseError> {
-    let inner = raw.trim().trim_start_matches('{').trim_end_matches('}');
+    let raw = raw.trim();
+    let inner = raw.strip_prefix('{').and_then(|r| r.strip_suffix('}')).unwrap_or(raw);
     for pair in split_top_level(inner, ',') {
         let (key, value) = pair.split_once(':').ok_or_else(|| {
             parse_error(step, format!("guard block: transition field `{pair}` is not `key: value`"))
         })?;
-        match key.trim() {
+        let key = key.trim();
+        if (key == "to" && to.is_some()) || (key == "gate" && gate.is_some()) {
+            return Err(parse_error(step, format!("guard block: `{key}` twice in one transition")));
+        }
+        match key {
             "to" => {
                 *to = Some(value.trim().parse().map_err(|_| {
                     parse_error(
@@ -280,7 +292,12 @@ fn guard_item_fields(
                 })?);
             }
             "gate" => {
-                let g = unquote(value);
+                let g = unquote(value).ok_or_else(|| {
+                    parse_error(
+                        step,
+                        format!("guard block: quotes inside a quoted gate are not read: {value}"),
+                    )
+                })?;
                 *gate = if g.trim().is_empty() { None } else { Some(g) };
             }
             other => {
@@ -328,6 +345,7 @@ pub fn parse_guard_block(content: &str, step: u32) -> Result<GuardBlock, ParseEr
 
     let mut block = GuardBlock::default();
     let mut in_block_list = false;
+    let mut keys = HashSet::new();
     let (mut cur_to, mut cur_gate, mut building) = (None, None, false);
 
     let flush = |block: &mut GuardBlock,
@@ -361,6 +379,9 @@ pub fn parse_guard_block(content: &str, step: u32) -> Result<GuardBlock, ParseEr
                 parse_error(step, format!("guard block: `{stripped}` is not `key: value`"))
             })?;
             let value = value.trim();
+            if !keys.insert(key.trim().replace('_', "-")) {
+                return Err(parse_error(step, format!("guard block: `{}` twice", key.trim())));
+            }
             match key.trim() {
                 "max-visits" | "max_visits" => {
                     block.max_visits = Some(value.parse().map_err(|_| {
@@ -412,6 +433,10 @@ pub fn parse_guard_block(content: &str, step: u32) -> Result<GuardBlock, ParseEr
         }
     }
     flush(&mut block, &mut cur_to, &mut cur_gate, &mut building)?;
+    let mut targets = HashSet::new();
+    if let Some(twice) = block.transitions.iter().find(|t| !targets.insert(t.to)) {
+        return Err(parse_error(step, format!("guard block: two transitions to {}", twice.to)));
+    }
     Ok(block)
 }
 
@@ -441,13 +466,13 @@ fn apply_guard_block(step: &mut Step, block: GuardBlock) {
 
 /// A step's `[…]` policy annotation. `[llmjudge]` opens a block instead of
 /// setting a field, and so takes no inline value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Annotation {
     Field(Field),
     LlmJudge,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Field {
     Allowed,
     Disallowed,
@@ -493,10 +518,12 @@ struct ParseState {
     /// Raw lines of each step's `guard` fenced block, parsed at the end.
     guard_raw: BTreeMap<u32, Vec<String>>,
     current: Option<u32>,
-    /// Steps whose `[llmjudge]` block has been seen (duplicate detection).
-    judged: HashSet<u32>,
+    /// The annotations the current step has had (duplicate detection).
+    said: HashSet<Annotation>,
     /// A `[llmjudge]` block is open and collecting `- question` lines.
     judge_open: bool,
+    /// Prose followed the last question directly; another `-` would be lost.
+    judge_cut: bool,
     fence: Option<Fence>,
 }
 
@@ -520,13 +547,18 @@ impl ParseState {
             // Any non-list line closes the block; an empty block is malformed.
             self.close_judge(cur)?;
             self.judge_open = false;
+            self.judge_cut = true;
+        } else if self.judge_cut && stripped.starts_with('-') {
+            return Err(parse_error(cur, "[llmjudge] a question must stay on one line"));
         }
 
         let lower = stripped.to_ascii_lowercase();
         let Some(ann) = Annotation::of(&lower) else {
+            self.judge_cut &= !stripped.is_empty();
             self.push_body(cur, stripped);
             return Ok(());
         };
+        self.judge_cut = false;
         self.apply_annotation(cur, ann, stripped)
     }
 
@@ -542,6 +574,9 @@ impl ParseState {
             let guard = is_guard_fence(&open.info);
             if closes {
                 self.fence = None;
+                if !guard && let Some(cur) = self.current {
+                    self.push_body(cur, stripped);
+                }
             } else if let Some(cur) = self.current {
                 if guard {
                     self.guard_raw.entry(cur).or_default().push(raw.to_string());
@@ -576,6 +611,15 @@ impl ParseState {
             self.close_judge(cur)?;
         }
         self.judge_open = false;
+        if num == 0 {
+            return Err(parse_error(
+                self.current.unwrap_or(0),
+                format!("a step heading needs a whole number from 1 (before `{title}`)"),
+            ));
+        }
+        self.judge_cut = false;
+        self.said.clear();
+        self.guard_raw.remove(&num);
         self.current = Some(num);
         self.steps.insert(num, Step { title, ..Step::default() });
         self.bodies.insert(num, Vec::new());
@@ -595,6 +639,13 @@ impl ParseState {
         ann: Annotation,
         stripped: &str,
     ) -> Result<(), ParseError> {
+        let after_tag = stripped.split_once(']').map_or("", |(_, rest)| rest.trim_start());
+        if !after_tag.is_empty() && !after_tag.starts_with(':') {
+            return Err(parse_error(cur, format!("`{stripped}` needs a `:` after the bracket")));
+        }
+        if !self.said.insert(ann) {
+            return Err(parse_error(cur, format!("duplicate annotation: {stripped}")));
+        }
         let value = annotation_value(stripped);
         let field = match ann {
             Annotation::LlmJudge => return self.open_judge(cur, &value),
@@ -613,9 +664,6 @@ impl ParseState {
     }
 
     fn open_judge(&mut self, cur: u32, value: &str) -> Result<(), ParseError> {
-        if !self.judged.insert(cur) {
-            return Err(parse_error(cur, "duplicate [llmjudge] block"));
-        }
         if !value.is_empty() {
             return Err(parse_error(
                 cur,
@@ -680,7 +728,7 @@ impl ParseState {
 /// [`MAX_JUDGE_QUESTIONS`] questions — is a parse error.
 pub fn parse_steps(markdown: &str) -> Result<BTreeMap<u32, Step>, ParseError> {
     let mut state = ParseState::default();
-    for line in markdown.split('\n') {
+    for line in unmarked(markdown).split('\n') {
         state.feed(line)?;
     }
     state.finish()
@@ -718,7 +766,7 @@ fn apply_guard_blocks(
 pub fn step_heading_numbers(markdown: &str) -> Vec<u32> {
     let mut out = Vec::new();
     let mut fence: Option<Fence> = None;
-    for line in markdown.split('\n') {
+    for line in unmarked(markdown).split('\n') {
         let stripped = line.trim();
         if let Some(open) = &fence {
             let closes = fence_marker(stripped)
@@ -814,6 +862,8 @@ pub(crate) fn expand_set(
             for member in members {
                 expand_set(member, tool_sets, seen, out);
             }
+            // Only a circle meets its own name; a set reached twice expands twice.
+            seen.remove(name);
         }
         _ => out.push(name.to_string()),
     }
@@ -867,7 +917,7 @@ pub fn parse_guard_rules_str(text: &str) -> HashMap<String, Vec<String>> {
 /// pack reuse, extend, or overwrite the base set-by-set.
 #[allow(clippy::implicit_hasher)]
 pub fn parse_guard_rules_into(text: &str, tool_sets: &mut HashMap<String, Vec<String>>) {
-    for line in text.lines() {
+    for line in unmarked(text).lines() {
         let stripped = line.trim();
         if stripped.is_empty() || stripped.starts_with('#') {
             continue;
@@ -918,13 +968,40 @@ const RESERVED_HEADERS: &[&str] = &["guard", "network-default", "rules"];
 #[must_use]
 pub fn rules_definitions(text: &str) -> Vec<(String, Vec<String>, bool)> {
     let mut out = Vec::new();
-    for line in text.lines() {
+    for line in unmarked(text).lines() {
         let stripped = line.trim();
         if stripped.is_empty() || stripped.starts_with('#') {
             continue;
         }
         if let Some(def) = parse_set_definition(stripped) {
             out.push(def);
+        }
+    }
+    out
+}
+
+/// The text without the byte order mark some editors put in front.
+fn unmarked(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// The trimmed lines above the first heading, without code blocks.
+fn prelude(markdown: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut fence: Option<Fence> = None;
+    for line in unmarked(markdown).lines() {
+        let stripped = line.trim();
+        let marker = fence_marker(stripped);
+        if let Some(open) = &fence {
+            if marker.is_some_and(|f| f.ch == open.ch && f.len >= open.len && f.info.is_empty()) {
+                fence = None;
+            }
+        } else if marker.is_some() {
+            fence = marker;
+        } else if stripped.starts_with('#') {
+            break;
+        } else {
+            out.push(stripped);
         }
     }
     out
@@ -937,11 +1014,7 @@ pub fn rules_definitions(text: &str) -> Vec<(String, Vec<String>, bool)> {
 #[must_use]
 pub fn parse_prompt_sets(markdown: &str) -> Vec<(String, Vec<String>, bool)> {
     let mut out = Vec::new();
-    for line in markdown.lines() {
-        let stripped = line.trim();
-        if stripped.starts_with('#') {
-            break;
-        }
+    for stripped in prelude(markdown) {
         if let Some((name, members, extend)) = parse_set_definition(stripped)
             && !RESERVED_HEADERS.contains(&name.as_str())
         {
@@ -956,11 +1029,7 @@ pub fn parse_prompt_sets(markdown: &str) -> Vec<(String, Vec<String>, bool)> {
 #[must_use]
 pub fn parse_rules_imports(markdown: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for line in markdown.lines() {
-        let stripped = line.trim();
-        if stripped.starts_with('#') {
-            break;
-        }
+    for stripped in prelude(markdown) {
         if stripped.to_ascii_lowercase().starts_with("[rules]")
             && let Some((_, value)) = stripped.split_once(':')
         {
@@ -972,6 +1041,9 @@ pub fn parse_rules_imports(markdown: &str) -> Vec<String> {
     }
     out
 }
+
+#[cfg(test)]
+mod every_case;
 
 #[cfg(test)]
 mod prompt_sets_tests {

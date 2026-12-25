@@ -123,15 +123,26 @@ fn basename(s: &str) -> &str {
 /// shell syntax to it (quotes, `$`, `;`, `|`, `&`, redirections, `#`) becomes a
 /// separator, since the kernel's argv carries no shell meaning.
 fn sanitize(arg: &str) -> String {
+    plain(arg, ' ')
+}
+
+/// The argument as one word, as git reads the value of an option.
+fn one_word(arg: &str) -> String {
+    if arg.is_empty() { "_".to_string() } else { plain(arg, '_') }
+}
+
+fn plain(arg: &str, gap: char) -> String {
     arg.chars()
-        .map(|c| if c.is_alphanumeric() || "-_./=:+,@%^~*?[]{}!".contains(c) { c } else { ' ' })
+        .map(|c| if c.is_alphanumeric() || "-_./=:+,@%^~*?[]{}!".contains(c) { c } else { gap })
         .collect()
 }
 
 impl ExecRequest {
     /// The command strings to judge. The program is named by the executed
     /// file's basename (argv[0] is caller-chosen); when argv[0] names a
-    /// different program, that rendering is judged too.
+    /// different program, that rendering is judged too. For git one more
+    /// keeps each argument one word, so that the value of an option before the
+    /// subcommand can't pass for the subcommand.
     #[must_use]
     pub fn match_commands(&self) -> Vec<String> {
         let rest: Vec<String> = self.argv.iter().skip(1).map(|a| sanitize(a.as_str())).collect();
@@ -143,11 +154,19 @@ impl ExecRequest {
                 programs.push(named);
             }
         }
-        programs
-            .into_iter()
-            .filter(|p| !p.trim().is_empty())
+        let mut commands: Vec<String> = programs
+            .iter()
             .map(|p| format!("{} {rest}", p.trim()).trim().to_string())
-            .collect()
+            .filter(|c| !c.is_empty())
+            .collect();
+        if programs.iter().any(|p| p == "git") {
+            let words: Vec<String> = self.argv.iter().skip(1).map(|a| one_word(a)).collect();
+            let whole = format!("git {}", words.join(" ")).trim().to_string();
+            if !commands.contains(&whole) {
+                commands.push(whole);
+            }
+        }
+        commands
     }
 
     /// The argv shell-quoted for humans, capped at [`MAX_DISPLAY`] characters.
@@ -181,6 +200,8 @@ pub fn denial_message(command: Option<&str>, reason: &str) -> String {
     )
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
