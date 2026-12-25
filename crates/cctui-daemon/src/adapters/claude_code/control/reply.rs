@@ -511,12 +511,10 @@ impl ReplyJob {
         // hide that submit from the confirm loop.
         let confirm = self.submit_confirm();
         let sent_at = chrono::Utc::now().timestamp_millis();
-        let resp =
-            socket::one_shot(sock, &json!({"proto":1,"op":"reply","short":short,"text":text}))
-                .await?;
+        let resp: serde_json::Value =
+            socket::call(sock, &json!({"proto":1,"op":"reply","short":short,"text":text})).await?;
         tracing::debug!(?resp, %short, "reply ack");
         hop("reply op acked");
-        let typed = resp.get("ok") != Some(&serde_json::Value::Bool(false));
         let submitted = if text.contains('\n') {
             if spoken && self.prompt_taken(&confirm, sent_at).await {
                 hop("submitted without an Enter");
@@ -531,7 +529,7 @@ impl ReplyJob {
         } else {
             true
         };
-        if typed && submitted {
+        if submitted {
             socket::note_composer_emptied(short, epoch);
         }
         Ok(())
@@ -1454,6 +1452,40 @@ mod submit_tests {
         assert!(!working_since(Some(&state("idle", "2026-10-22T03:20:01.000Z")), sent));
         assert!(!working_since(Some(&state("active", "not a time")), sent));
         assert!(!working_since(None, sent));
+    }
+}
+
+#[cfg(test)]
+mod refused_tests {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    /// The text never reached the worker: no Enter may follow, and the sender
+    /// must not be told that it arrived.
+    #[tokio::test]
+    async fn a_refused_reply_is_an_error_and_gets_no_enter() {
+        let (driver, _events) = super::super::test_support::driver();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let short = format!("s-{}", uuid::Uuid::new_v4());
+        for text in ["one line", "two\nlines"] {
+            let env = std::collections::BTreeMap::default();
+            let mut job = driver.reply_job_for(&sock, &short, "sess", text, None, env);
+            job.busy = true;
+            let refuse = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                tokio::io::BufReader::new(read).read_line(&mut line).await.unwrap();
+                assert!(line.contains("\"reply\""), "{line}");
+                let ack = "{\"ok\":false,\"code\":\"ENOJOB\",\"error\":\"no such job\"}\n";
+                write.write_all(ack.as_bytes()).await.unwrap();
+            };
+            let (sent, ()) = tokio::join!(Box::pin(job.submit_text(false)), refuse);
+            assert!(sent.unwrap_err().to_string().contains("ENOJOB"), "{text:?}");
+            let more = std::time::Duration::from_millis(50);
+            assert!(tokio::time::timeout(more, listener.accept()).await.is_err(), "{text:?}");
+        }
     }
 }
 
