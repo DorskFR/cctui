@@ -17,7 +17,7 @@ use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::MethodRouter;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -26,6 +26,7 @@ use cctui_proto::api::routes;
 use cctui_proto::features::FeatureSet;
 
 use crate::auth::{AuthContext, KeyKind, Scope};
+use crate::error::AppError;
 
 /// How identity is proven for a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +77,9 @@ impl IdFrom {
 #[allow(dead_code)]
 pub enum ResourceKind {
     Session,
+    /// A session's result, which its dispatch already has before the worker
+    /// registers a session row.
+    SessionResult,
     User,
     Machine,
 }
@@ -156,6 +160,25 @@ impl Authz {
                 can_read(ctx) && role_permits(ctx, *resource, *action)
             }
         }
+    }
+
+    /// What a caller refused by [`Self::permits_scopes`] lacks.
+    fn refusal(&self, ctx: &AuthContext, kind: &KeyKind) -> String {
+        if self.human_only() && !(kind.is_human() && ctx.machine_id.is_none()) {
+            return "a person's key is needed: machine, dispatcher, worker and plugin keys are \
+                    refused here"
+                .to_owned();
+        }
+        let reads = if self.human_only() { ctx.has(Scope::Read) } else { can_read(ctx) };
+        let missing = match self {
+            Self::Scope(s) => *s,
+            _ if reads => self.doc_scope(),
+            _ => Scope::Read,
+        };
+        if missing == Scope::Spawn && !matches!(self, Self::Scope(_)) {
+            return "this key needs the `spawn` or `dispatch` scope".to_owned();
+        }
+        format!("this key needs the `{missing}` scope")
     }
 
     /// The object half only: the caller has checked [`Self::permits_scopes`].
@@ -302,6 +325,37 @@ impl Resource for SessionResource {
     }
 }
 
+/// A session's result: the session rules while the row exists, else the user
+/// whose dispatch the id names. Anybody else keeps the `404` of an unknown id.
+struct SessionResultResource;
+impl Resource for SessionResultResource {
+    async fn owner_of(id: &str, pool: &PgPool) -> Result<Option<Uuid>, sqlx::Error> {
+        SessionResource::owner_of(id, pool).await
+    }
+
+    async fn authorize(
+        ctx: &AuthContext,
+        action: Action,
+        id: &str,
+        pool: &PgPool,
+    ) -> Result<Decision, sqlx::Error> {
+        let decision = SessionResource::authorize(ctx, action, id, pool).await?;
+        if decision != Decision::NotFound || action != Action::Read {
+            return Ok(decision);
+        }
+        let dispatched: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM dispatch_records r \
+                            WHERE r.session_id = $1 AND r.user_id = $2 \
+                              AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = r.session_id))",
+        )
+        .bind(id)
+        .bind(ctx.user_id)
+        .fetch_one(pool)
+        .await?;
+        Ok(if dispatched { Decision::Allowed } else { Decision::NotFound })
+    }
+}
+
 pub use crate::resource_owners::{Shareable, shareable_owner};
 
 /// Machines are owned directly (`machines.user_id`). Used by the machine-scoped
@@ -346,6 +400,9 @@ async fn authorize_resource(
     };
     let decision = match kind {
         ResourceKind::Session => SessionResource::authorize(ctx, action, id, pool).await,
+        ResourceKind::SessionResult => {
+            SessionResultResource::authorize(ctx, action, id, pool).await
+        }
         ResourceKind::Machine => MachineResource::authorize(ctx, action, id, pool).await,
         ResourceKind::User => UserResource::authorize(ctx, action, id, pool).await,
     }
@@ -552,7 +609,7 @@ async fn enforce_route(
         request.extensions().get::<KeyKind>().cloned().unwrap_or_else(|| KeyKind::inferred(&ctx));
 
     if !policy.permits_scopes(&ctx, &kind) {
-        return Err(StatusCode::FORBIDDEN);
+        return Ok(AppError::forbidden(policy.refusal(&ctx, &kind)).into_response());
     }
 
     let id = match policy.id_from() {
@@ -1077,6 +1134,44 @@ mod tests {
             Err(StatusCode::FORBIDDEN),
             "an in-handler write gate refuses a read-only key before any lookup"
         );
+    }
+
+    #[test]
+    fn a_refusal_names_what_the_key_lacks() {
+        let write = Authz::Resource(ResourceKind::Session, Action::Write, IdFrom::Path("id"));
+        let write_scopes = "this key needs the `spawn` or `dispatch` scope";
+        let read = "this key needs the `read` scope";
+        for (policy, scopes, said) in [
+            (Authz::Scope(Scope::Admin), &[Scope::Read][..], "this key needs the `admin` scope"),
+            (Authz::Scope(Scope::Spawn), &[Scope::Read], "this key needs the `spawn` scope"),
+            (Authz::Write, &[Scope::Read], write_scopes),
+            (Authz::HumanWrite, &[Scope::Read], write_scopes),
+            (write.clone(), &[Scope::Read], write_scopes),
+            (write, &[Scope::Spawn], read),
+            (Authz::Authenticated, &[Scope::Enroll], read),
+            (Authz::HumanWrite, &[Scope::Admin], read),
+        ] {
+            let ctx = holding(scopes);
+            assert!(!policy.permits_scopes(&ctx, &KeyKind::Human), "{policy:?} {scopes:?}");
+            assert_eq!(policy.refusal(&ctx, &KeyKind::Human), said, "{policy:?} {scopes:?}");
+        }
+        let ctx = holding(&Scope::all());
+        for policy in [Authz::Human, Authz::HumanWrite] {
+            let said = policy.refusal(&ctx, &KeyKind::Dispatcher);
+            assert!(said.starts_with("a person's key is needed"), "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scope_refusal_answers_json() {
+        use tower::ServiceExt;
+        let app = one_route_app(Authz::Scope(Scope::Admin), Some(user(Uuid::new_v4())));
+        let request = Request::builder().uri("/r").body(axum::body::Body::empty()).unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body, serde_json::json!({ "error": "this key needs the `admin` scope" }));
     }
 
     #[test]

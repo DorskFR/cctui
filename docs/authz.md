@@ -55,7 +55,9 @@ Scopes are checked before any object lookup, in one place
 ([`Authz::permits_scopes`]): `Authenticated` and `Resource` need `read`;
 `Write` and `Resource(.., Write | Admin, ..)` also need a write-class scope
 (`spawn` or `dispatch`, [`WRITE_SCOPES`]); `Scope(s)` needs exactly `s`;
-`admin` implies all of them. The `/api/v1/ws` socket applies the same write
+`admin` implies all of them. A refusal at this step is a `403` whose JSON body
+`{"error": "…"}` names the missing scope, or says that a person's key is needed.
+The `/api/v1/ws` socket applies the same write
 rule to messages and permission answers.
 
 For an [`Authz::Resource(kind, action, id)`] route the guard
@@ -70,6 +72,8 @@ no endpoint ever re-implements authorization:
 2. **Resource authorization** ([`Resource::authorize`]): may the principal
    act on THIS object? The default rule is `admin || owner(id) == principal`.
    Share grants compose here (see below).
+   `SessionResult` is the `Session` rule plus one case: while no session row
+   exists, the user of the id's dispatch record may read its result.
 3. (Self-scoped list/search/stats endpoints can't be a yes/no gate; they
    declare [`Authz::Authenticated`] and apply `owner_filter()` in SQL.)
 

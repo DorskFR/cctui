@@ -201,6 +201,54 @@ async fn spawn_key_can_drive_its_sessions() {
     assert_eq!(call(reader, "GET", &path.replace("{id}", &sid)).await, StatusCode::OK);
 }
 
+/// A refused or failed dispatch, or a queued one, has no session row: whoever
+/// dispatched it reads its result and nothing else, and nobody else learns of it.
+#[tokio::test]
+async fn a_dispatch_without_a_session_answers_only_whoever_dispatched_it() {
+    let name = "a_dispatch_without_a_session_answers_only_whoever_dispatched_it";
+    let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let (other, taken) = cctui_server_kernel::test_support::seed_session(&pool, name).await;
+    let (owner, _) = cctui_server_kernel::test_support::seed_session(&pool, name).await;
+    let ownerless = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO sessions (id, machine_id, working_dir) VALUES ($1, 'm', '/w')")
+        .bind(&ownerless)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let failed = Uuid::new_v4().to_string();
+    for sid in [&failed, &taken, &ownerless] {
+        sqlx::query(
+            "INSERT INTO dispatch_records (session_id, user_id, dispatcher_name, outcome) \
+             VALUES ($1, $2, 'k8s', 'failed')",
+        )
+        .bind(sid)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let cfg = cctui_server_kernel::auth::AuthConfig::new(Vec::new(), pool.clone());
+    let ask = async |path: &str, user: Uuid, sid: &str| {
+        let ctx = principal(user, &[Scope::Read]);
+        let app = route_app(path, policy(&Method::GET, path), ctx, KeyKind::Human, cfg.clone());
+        call(app, "GET", &path.replace("{id}", sid)).await
+    };
+    let result = "/sessions/{id}/result";
+    assert_eq!(ask(result, owner, &failed).await, StatusCode::OK);
+    assert_eq!(ask(result, other, &failed).await, StatusCode::NOT_FOUND, "somebody else's");
+    let unknown = Uuid::new_v4().to_string();
+    assert_eq!(ask(result, owner, &unknown).await, StatusCode::NOT_FOUND);
+    for path in ["/sessions/{id}", "/sessions/{id}/conversation", "/sessions/{id}/events"] {
+        assert_eq!(ask(path, owner, &failed).await, StatusCode::NOT_FOUND, "{path}");
+    }
+
+    assert_eq!(ask(result, other, &taken).await, StatusCode::OK, "the session's owner");
+    let stranger = ask(result, owner, &taken).await;
+    assert_eq!(stranger, StatusCode::FORBIDDEN, "a session row decides over the dispatch record");
+    assert_eq!(ask(result, owner, &ownerless).await, StatusCode::NOT_FOUND);
+}
+
 fn reaches(kind: &KeyKind, ctx: &AuthContext, routes: &[(Method, &str)]) {
     for (method, path) in routes {
         assert!(

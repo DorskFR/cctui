@@ -119,7 +119,11 @@ mod tests {
     #[test]
     fn single_session_routes_use_session_guard() {
         for d in descriptors() {
-            if d.path.starts_with("/sessions/{id}") {
+            if d.path == "/sessions/{id}/result" {
+                let result =
+                    Authz::Resource(ResourceKind::SessionResult, Action::Read, IdFrom::Path("id"));
+                assert_eq!(format!("{:?}", d.authz), format!("{result:?}"));
+            } else if d.path.starts_with("/sessions/{id}") {
                 assert!(
                     matches!(
                         d.authz,
