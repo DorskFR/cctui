@@ -997,9 +997,12 @@ impl AcpSession {
         let reply = cx.start_request("session/prompt", params, TURN_TIMEOUT);
         let events = self.events.clone();
         let id = local_id.to_owned();
+        let busy = crate::selfupdate::BusyTurn::hold();
         self.turn_task = Some(tokio::spawn(async move {
             let _ = events.send(status(&id, Some("active".to_owned()), None, None)).await;
-            reply.await
+            let answer = reply.await;
+            drop(busy);
+            answer
         }));
         if let Some(command_id) = command_id {
             let events = self.events.clone();
@@ -1221,7 +1224,7 @@ impl AcpSession {
             self.emit_out(&local_id, out).await;
         }
         self.ending = true;
-        self.turn = None;
+        self.tell_cut_off(&local_id).await;
         if let Some(task) = self.turn_task.take() {
             task.abort();
         }
@@ -1241,6 +1244,31 @@ impl AcpSession {
             super::process::shutdown(&mut connection.child).await;
         }
         self.live.lock().await.remove(&local_id);
+    }
+
+    /// The next process goes on with neither the turn at work nor the prompts
+    /// behind it, whose senders were told that they arrived.
+    async fn tell_cut_off(&mut self, local_id: &str) {
+        let Some(turn) = self.turn.take() else { return };
+        let mut text = "the daemon restarted for an update and ended this turn".to_owned();
+        let waiting = std::mem::take(&mut self.queued);
+        if !waiting.is_empty() {
+            text.push_str("; the agent never got the messages waiting behind it:");
+        }
+        for (prompt, _) in waiting {
+            text.push_str("\n\n");
+            text.push_str(&prompt);
+        }
+        self.send(AdapterEvent::Message {
+            local_id: local_id.to_owned(),
+            payload: serde_json::json!({
+                "type": "text", "content": text, "role": "assistant", "text": text, "meta": true,
+            }),
+            turn_id: turn.turn_id,
+        })
+        .await;
+        let detail = "turn ended by a daemon update".to_owned();
+        self.send(status(local_id, Some("error".to_owned()), Some(detail), None)).await;
     }
 
     /// Commands outrank the inbox in `serve`, so updates the agent already
@@ -1536,6 +1564,29 @@ mod tests {
             event,
             AdapterEvent::CommandResult { command_id, ok: true, .. } if *command_id == id
         )));
+    }
+
+    #[tokio::test]
+    async fn an_update_that_ends_a_turn_says_so_and_names_what_was_never_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, mut rx) = test_session(dir.path(), false);
+        session.queue("and the tests?".to_owned(), None, None).await;
+        session.on_reexec().await;
+        let events = drain(&mut rx);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::Message { payload, .. }
+                if payload["text"].as_str().is_some_and(|t| t.contains("and the tests?"))
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::Status { tempo: Some(tempo), .. } if tempo == "error"
+        )));
+
+        let (mut session, mut rx) = test_session(dir.path(), false);
+        session.turn = None;
+        session.on_reexec().await;
+        assert!(drain(&mut rx).is_empty(), "an idle session has nothing to tell");
     }
 
     #[test]
