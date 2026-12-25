@@ -371,7 +371,11 @@ Environment and flags:
 
 The guard runs as root outside the filtered tree (it is started before
 `cctui-supervisor`), so its own `[gate]` and `[llmjudge]` commands are not
-intercepted. Workspace binaries are withheld by Landlock, which grants no
+intercepted. They run the code of the task, so the guard starts them behind the
+agent's own sandbox (`--gate-wrapper`): uid 1000, no capabilities, the same
+Landlock paths (`CCTUI_WORKER_EXTRA_RO`/`_RW` included) and seccomp list, with the
+environment and the network of the step. A gate can therefore use what the agent
+can use, and nothing only root can. Workspace binaries are withheld by Landlock, which grants no
 `EXECUTE` access on the RW paths: there is no `noexec` mount and no mount or
 user namespace is needed. The guard needs the same pid namespace as the agent
 tree, because it reads `/proc/<pid>/mem` and duplicates the target's fd 2.

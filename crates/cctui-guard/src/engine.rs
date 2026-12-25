@@ -91,6 +91,9 @@ pub struct WorkflowEngine {
     /// print a JSON verdict array on stdout. `None` while a step declares
     /// `[llmjudge]` refuses the transition — fail closed.
     judge_cmd: Option<String>,
+    /// Words put before the `sh -c` of every gate and judge command, so that it
+    /// runs under other rights than the guard's own. Empty = none.
+    gate_wrapper: Vec<String>,
     /// Egress default for a guarded step that omits `[network]`: `false` (the
     /// default) denies, `true` reopens it via a document `[network-default]:
     /// allow`.
@@ -181,6 +184,7 @@ impl WorkflowEngine {
             always_allowed_hosts,
             gate_cwd,
             judge_cmd,
+            gate_wrapper: Vec::new(),
             guarded_default_allow,
             decision_log,
             tally: Tally::default(),
@@ -220,6 +224,23 @@ impl WorkflowEngine {
     pub const fn with_timeouts(mut self, gate: Duration, judge: Duration) -> Self {
         self.gate_timeout = gate;
         self.judge_timeout = judge;
+        self
+    }
+
+    /// Run gate and judge commands through `wrapper`; the entrypoint passes the
+    /// agent's own sandbox.
+    #[must_use]
+    pub fn with_gate_wrapper(mut self, wrapper: Vec<String>) -> Self {
+        let runs_commands = self
+            .steps
+            .values()
+            .any(|s| s.gate.is_some() || !s.transition.gates.is_empty() || !s.judge.is_empty());
+        if wrapper.is_empty() && runs_commands {
+            tracing::warn!(
+                "no --gate-wrapper: [gate] and [llmjudge] commands run with the guard's own rights"
+            );
+        }
+        self.gate_wrapper = wrapper;
         self
     }
 
@@ -448,7 +469,7 @@ impl WorkflowEngine {
             return Ok(());
         }
         tracing::info!("Running transition gate: {gate}");
-        match run_sh_bounded(gate, None, &self.gate_cwd, self.gate_timeout) {
+        match run_sh_bounded(&self.gate_wrapper, gate, None, &self.gate_cwd, self.gate_timeout) {
             Ok(BoundedOutput::Exited(out)) if out.status.success() => Ok(()),
             Ok(BoundedOutput::Exited(out)) => {
                 let mut detail = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -504,8 +525,9 @@ impl WorkflowEngine {
 
         tracing::info!("Running llm judge for Step {step_num}: {} question(s)", questions.len());
         let prompt = judge_prompt(questions);
-        let output = run_with_stdin(cmd, &prompt, &self.gate_cwd, self.judge_timeout)
-            .map_err(|e| (format!("llm judge command `{cmd}` failed: {e}"), None))?;
+        let output =
+            run_with_stdin(&self.gate_wrapper, cmd, &prompt, &self.gate_cwd, self.judge_timeout)
+                .map_err(|e| (format!("llm judge command `{cmd}` failed: {e}"), None))?;
 
         let verdicts = parse_verdicts(&output, questions.len())
             .map_err(|e| (format!("llm judge returned an unusable verdict: {e}"), None))?;
@@ -1071,12 +1093,13 @@ fn judge_prompt(questions: &[JudgeQuestion]) -> String {
 /// Returns stdout on exit 0, an error string otherwise — a timeout is an error
 /// so the caller fails closed.
 fn run_with_stdin(
+    wrapper: &[String],
     cmd: &str,
     input: &str,
     dir: &std::path::Path,
     timeout: Duration,
 ) -> Result<String, String> {
-    match run_sh_bounded(cmd, Some(input), dir, timeout) {
+    match run_sh_bounded(wrapper, cmd, Some(input), dir, timeout) {
         Ok(BoundedOutput::Exited(out)) if out.status.success() => {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         }
@@ -1125,11 +1148,12 @@ enum Pipe {
 /// group is killed and the unfinished output dropped.
 const PIPE_GRACE: Duration = Duration::from_millis(500);
 
-/// Run `sh -c cmd` in `dir` with optional stdin, killing it once it exceeds
-/// `timeout`. The child leads its own process group so a timeout, or a
+/// Run `sh -c cmd` in `dir`, behind the words of `wrapper`, with optional stdin,
+/// killing it once it exceeds `timeout`. The child leads its own process group so a timeout, or a
 /// background grandchild still holding stdout/stderr after `sh` exits, is
 /// killed with the whole group instead of wedging the caller on the pipes.
 fn run_sh_bounded(
+    wrapper: &[String],
     cmd: &str,
     input: Option<&str>,
     dir: &std::path::Path,
@@ -1138,9 +1162,10 @@ fn run_sh_bounded(
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let mut command = Command::new("sh");
+    let mut words = wrapper.iter().map(String::as_str).chain(["sh", "-c"]);
+    let mut command = Command::new(words.next().unwrap_or("sh"));
     command
-        .arg("-c")
+        .args(words)
         .arg(cmd)
         .current_dir(dir)
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -1696,9 +1721,14 @@ mod tests {
 
     #[test]
     fn bounded_command_captures_output_and_status() {
-        let out =
-            run_sh_bounded("printf hello; exit 3", None, Path::new("."), Duration::from_secs(5))
-                .unwrap();
+        let out = run_sh_bounded(
+            &[],
+            "printf hello; exit 3",
+            None,
+            Path::new("."),
+            Duration::from_secs(5),
+        )
+        .unwrap();
         match out {
             BoundedOutput::Exited(o) => {
                 assert_eq!(o.status.code(), Some(3));
@@ -1709,9 +1739,21 @@ mod tests {
     }
 
     #[test]
+    fn a_wrapper_starts_the_command() {
+        let wrapper = ["env", "WRAPPED=a b"].map(String::from);
+        let print = "printf '%s' \"$WRAPPED\"; cat";
+        let out =
+            run_with_stdin(&wrapper, print, " and stdin", Path::new("."), Duration::from_secs(5));
+        assert_eq!(out.as_deref(), Ok("a b and stdin"));
+        let missing = ["/no/such/wrapper".to_string()];
+        let out = run_with_stdin(&missing, "true", "", Path::new("."), Duration::from_secs(5));
+        assert!(out.is_err(), "never without the wrapper");
+    }
+
+    #[test]
     fn bounded_command_pipes_stdin() {
         let out =
-            run_sh_bounded("cat", Some("piped-input"), Path::new("."), Duration::from_secs(5))
+            run_sh_bounded(&[], "cat", Some("piped-input"), Path::new("."), Duration::from_secs(5))
                 .unwrap();
         match out {
             BoundedOutput::Exited(o) => assert_eq!(o.stdout, b"piped-input"),
@@ -1722,8 +1764,8 @@ mod tests {
     #[test]
     fn bounded_command_times_out_and_is_killed() {
         let start = Instant::now();
-        let out =
-            run_sh_bounded("sleep 30", None, Path::new("."), Duration::from_millis(150)).unwrap();
+        let out = run_sh_bounded(&[], "sleep 30", None, Path::new("."), Duration::from_millis(150))
+            .unwrap();
         assert!(matches!(out, BoundedOutput::TimedOut));
         assert!(start.elapsed() < Duration::from_secs(5), "must return promptly after the timeout");
     }
@@ -1732,6 +1774,7 @@ mod tests {
     fn bounded_command_does_not_wait_on_a_backgrounded_pipe_holder() {
         let start = Instant::now();
         let out = run_sh_bounded(
+            &[],
             "(sleep 30 &); printf done; exit 0",
             None,
             Path::new("."),
@@ -1751,9 +1794,14 @@ mod tests {
     #[test]
     fn bounded_command_timeout_kills_background_grandchildren() {
         let start = Instant::now();
-        let out =
-            run_sh_bounded("sleep 30 & sleep 30", None, Path::new("."), Duration::from_millis(150))
-                .unwrap();
+        let out = run_sh_bounded(
+            &[],
+            "sleep 30 & sleep 30",
+            None,
+            Path::new("."),
+            Duration::from_millis(150),
+        )
+        .unwrap();
         assert!(matches!(out, BoundedOutput::TimedOut));
         assert!(start.elapsed() < Duration::from_secs(5));
     }

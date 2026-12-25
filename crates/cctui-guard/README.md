@@ -21,7 +21,8 @@ cctui-guard \
   --policy-out /var/run/guard-proxy/policy.json \
   --always-allow callback.example.com:443 \
   --always-allow cctui.example.com:8700 \
-  --judge-cmd 'accept-judge'
+  --judge-cmd 'accept-judge' \
+  --gate-wrapper=cctui-supervisor --gate-wrapper=--
 ```
 
 `--prompt` accepts either frontend: prompt **markdown** (the default authoring
@@ -38,7 +39,10 @@ unset while a prompt declares `[llmjudge]` refuses that step's transition
 deny-default policy written (the entrypoint seeds the result-callback and
 in-cluster service hosts this way — nothing is hardcoded). The daemon must run
 as a uid the worker cannot write as, so the worker cannot tamper with the state
-file or the proxy policy.
+file or the proxy policy. The `sh -c` of `[gate]` and
+`[llmjudge]` commands is started behind the words of `--gate-wrapper` (repeatable,
+one word each); the worker entrypoint passes the agent's own sandbox there.
+Without it they run as the daemon's own user, and it logs a warning.
 
 ## HTTP API
 
