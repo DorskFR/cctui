@@ -401,7 +401,7 @@ fn holds_phrase(text: &str, keyword: &str) -> bool {
 /// knows no comments, here-documents or `$'…'`, so an apostrophe in one of them opens a quote that
 /// can hide the commands behind it. One that stays open leaves a segment without words; one that a
 /// later apostrophe closes runs over the end of a line.
-fn quotes_may_be_astray(cmd: &str, segments: &[String]) -> bool {
+pub(crate) fn quotes_may_be_astray(cmd: &str, segments: &[String]) -> bool {
     segments.iter().any(|seg| shlex::split(seg).is_none())
         || ((cmd.contains("<<") || cmd.contains('#')) && segments.iter().any(|s| s.contains('\n')))
         || (cmd.contains("$'") && cmd.contains("\\'"))
@@ -423,16 +423,18 @@ fn join_continued(cmd: &str, comments_end: bool) -> String {
     joined
 }
 
-/// Whether a line of the command holds the phrase, whatever its quotes mean.
+/// Whether a line of the command holds the phrase, whatever its quotes mean. The value of a git option
+/// may run over lines.
 fn stands_in_a_line(cmd: &str, keyword: &str) -> bool {
-    [true, false].iter().any(|comments_end| {
-        join_continued(cmd, *comments_end).split(['\n', '\r']).any(|line| {
-            let words = line.replace([';', '&', '|', '(', ')', '{', '}', '<', '>', '`'], " ");
-            holds_phrase(line, keyword)
-                || holds_phrase(&words, keyword)
-                || holds_git_command(&words, keyword)
-        })
-    })
+    let apart = |text: &str| text.replace([';', '&', '|', '(', ')', '{', '}', '<', '>', '`'], " ");
+    let readings =
+        [join_continued(cmd, true), join_continued(cmd, false), cmd.replace("\\\n", " ")];
+    readings.iter().flat_map(|text| text.split(['\n', '\r'])).any(|line| {
+        let words = apart(line);
+        holds_phrase(line, keyword)
+            || holds_phrase(&words, keyword)
+            || holds_git_command(&words, keyword)
+    }) || holds_git_command(&apart(cmd), keyword)
 }
 
 /// `git push` in `git -C "/my repo" push`: where an option's value ends can't be told without the

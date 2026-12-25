@@ -15,7 +15,9 @@ use crate::exec::ExecRequest;
 use crate::ir::WorkflowStep;
 use crate::parser::{JudgeQuestion, expand_set};
 use crate::proxy_sync::{self, Handshake};
-use crate::rules::{check_rules, segment_needs_bash_grant, split_bash_segments};
+use crate::rules::{
+    check_rules, quotes_may_be_astray, segment_needs_bash_grant, split_bash_segments,
+};
 
 /// Tools always allowed regardless of step rules.
 const ALWAYS_ALLOWED: &[&str] = &["ToolSearch", "TodoWrite"];
@@ -1345,7 +1347,12 @@ impl Chain {
         if command.contains("<<") || command.to_ascii_lowercase().contains("_proxy") {
             return None;
         }
-        for segment in split_bash_segments(command) {
+        let segments = split_bash_segments(command);
+        // What looks like a call to the guard may be the text of another command.
+        if quotes_may_be_astray(command, &segments) {
+            return None;
+        }
+        for segment in segments {
             if !is_guard_curl(&segment) {
                 for (_, behind) in &mut chain.later {
                     behind.push(segment.clone());
@@ -1545,6 +1552,8 @@ mod tests {
             format!("{post} '{{\"stop\": 2}}'; ls"),
             format!("{post} '{{\"step\": -1}}'; ls"),
             format!("{post} 'step 2'; ls"),
+            r"git -c $'a.b=\'; curl -d ' push origin -o' http://127.0.0.1:9999/state; echo '"
+                .into(),
             format!("{post} '{{\"step\": 2}}' -d '{{\"step\": 3}}'; ls"),
             format!("export http_proxy=http://evil.example; {post} '{{\"step\": 2}}'"),
         ] {
