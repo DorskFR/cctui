@@ -2069,7 +2069,7 @@ install_guard_shims() {
     [ "${GUARD_ON:-}" = on ] || return 0
     _shims="${GUARD_SHIMS_DIR:-/usr/local/share/cctui/guard-shims}"
     if [ ! -d "$_shims" ]; then
-        log "WARNING: guard: no shims at $_shims; codex/opencode tool calls are not steered"
+        log "WARNING: guard: no shims at $_shims; codex, opencode and claude tool calls are not steered"
         return 0
     fi
     _home="/home/${WORKER_USER}"
@@ -2099,6 +2099,33 @@ install_guard_shims() {
     else
         rm -f "$_t"
         log "WARNING: guard: $_hooks is not valid JSON; codex tool calls are not steered"
+    fi
+
+    # Claude is watched unless CCTUI_GUARD_CLAUDE says enforce: its calls are
+    # judged and logged, not refused.
+    _mode=watch
+    [ "${CCTUI_GUARD_CLAUDE:-}" != enforce ] || _mode=enforce
+    _hooks="${CLAUDE_CONFIG_DIR:-${_home}/.claude}/settings.json"
+    _cmd="$_shims/claude/pretool.sh $_mode ${CCTUI_GUARD_URL:-}"
+    mkdir -p "$(dirname "$_hooks")"
+    [ -s "$_hooks" ] || printf '{}\n' > "$_hooks"
+    _t=$(mktemp)
+    if jq --arg cmd "$_cmd" --arg shim "$_shims/claude/pretool.sh" \
+        '.hooks = ((.hooks // {})
+         | .PreToolUse = ([(.PreToolUse // [])[]
+             | select(any(.hooks[]?; (.command // "") | startswith($shim)) | not)]
+           + [{matcher: "*", hooks: [{type: "command", command: $cmd, timeout: 15}]}]))' \
+        "$_hooks" > "$_t"; then
+        mv "$_t" "$_hooks"
+        chown "${WORKER_UID}:${WORKER_UID}" "$_hooks" 2>/dev/null || true
+        if [ "$_mode" = watch ]; then
+            log "guard: claude is watched only: what its step forbids is logged as WATCH, not refused (CCTUI_GUARD_CLAUDE=enforce refuses)"
+        else
+            log "guard: claude PreToolUse shim registered in $_hooks"
+        fi
+    else
+        rm -f "$_t"
+        log "WARNING: guard: $_hooks is not valid JSON; claude tool calls are not steered"
     fi
 }
 

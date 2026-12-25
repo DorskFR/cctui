@@ -609,3 +609,28 @@ async fn malformed_check_body_fails_closed_in_the_requested_dialect() {
         })
     );
 }
+
+/// `?mode=watch` is what a watching hook sends: the call is judged the same, counted as watched, and
+/// the caller learns which harness asked. Without it a call is not counted.
+#[tokio::test]
+async fn a_watched_check_is_counted_and_an_enforced_one_is_not() {
+    let (base, _dir) = spawn().await;
+    cctui_tls::install_crypto_provider();
+    let client = reqwest::Client::new();
+    let edit = json!({ "tool_name": "Edit", "tool_input": { "file_path": "/tmp/secret" } });
+    let mut answers = Vec::new();
+    for query in ["dialect=codex", "dialect=claude&mode=enforce", "dialect=claude&mode=watch"] {
+        let url = format!("{base}/check?{query}");
+        let answer: Value =
+            client.post(url).json(&edit).send().await.unwrap().json().await.unwrap();
+        answers.push(answer);
+    }
+    assert_eq!(answers[1], answers[2], "the hook decides what a refusal means");
+    let calls: Value =
+        client.get(format!("{base}/calls")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(calls["asking"]["claude"], json!({ "calls": 2, "watched": true }));
+    assert_eq!(calls["asking"]["codex"], json!({ "calls": 1, "watched": false }));
+    assert_eq!(calls["watched"]["judged"], json!({ "1": 1 }));
+    assert_eq!(calls["watched"]["refused"][0]["tool"], "Edit");
+    assert!(!calls.to_string().contains("secret"), "{calls}");
+}

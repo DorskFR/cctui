@@ -59,8 +59,8 @@ pub struct Decision {
     /// `host:port`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub target: String,
-    /// `allow` / `deny` (checks, network), or a transition state
-    /// (`enter`/`allow`/`deny`).
+    /// `allow` / `deny` (checks, network), [`WATCHED`] for a check that would have
+    /// been denied but ran, or a transition state (`enter`/`allow`/`deny`).
     pub verdict: String,
     /// The matched rule or the denial reason; empty on a clean allow.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -86,6 +86,9 @@ impl Decision {
         }
     }
 }
+
+/// The verdict on a call that the rules forbid while its harness is only watched.
+pub const WATCHED: &str = "watch";
 
 const fn verdict(allowed: bool) -> &'static str {
     if allowed { "allow" } else { "deny" }
@@ -166,11 +169,16 @@ impl DecisionLog {
 
     /// Record a tool-call `/check` verdict.
     pub fn check(&self, step: i64, tool: &str, target: &str, allowed: bool, rule: &str) {
+        self.checked(step, tool, target, verdict(allowed), rule);
+    }
+
+    /// [`Self::check`] with the verdict as it is to stand in the log.
+    pub fn checked(&self, step: i64, tool: &str, target: &str, verdict: &str, rule: &str) {
         self.record(&Decision {
             tool: Some(tool.to_string()),
             target: target.to_string(),
             rule: rule.to_string(),
-            ..Decision::new(Source::Guard, Kind::Check, Some(step), verdict(allowed))
+            ..Decision::new(Source::Guard, Kind::Check, Some(step), verdict)
         });
     }
 

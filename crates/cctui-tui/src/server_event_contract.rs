@@ -197,6 +197,7 @@ fn followup_samples() -> Vec<ServerEvent> {
     ]
 }
 
+#[allow(clippy::too_many_lines)]
 fn fleet_samples() -> Vec<ServerEvent> {
     vec![
         ServerEvent::ArchiveManifest { machine_id: uuid(), count: 3 },
@@ -257,6 +258,7 @@ fn fleet_samples() -> Vec<ServerEvent> {
                 disallowed: "remote-write".to_owned(),
                 transitions: vec![3],
                 exit: true,
+                tools: Some(cctui_proto::guard_step::ToolRules::Watches),
             },
         },
         ServerEvent::TextDelta {

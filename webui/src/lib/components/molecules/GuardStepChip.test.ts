@@ -72,6 +72,26 @@ describe('GuardStepChip', () => {
 		expect(exited.querySelector('select')).toBeNull();
 	});
 
+	it('says what the guard does about the tools', () => {
+		const shown = [undefined, 'binds', 'watches', 'unchecked', 'unknown'].map((tools) => {
+			const root = open({ step: step({ tools } as Partial<GuardStepState>) });
+			const got = [text(root.querySelector('.tools') ?? document.createElement('i')), root.getAttribute('title')?.split('\n')[1]];
+			unmount(comp!);
+			comp = null;
+			document.body.innerHTML = '';
+			return got;
+		});
+		expect(shown).toEqual([
+			['', undefined],
+			['enforced', 'The guard refuses a tool or command that the step forbids.'],
+			['watched', 'The guard writes down which tools and commands the step forbids, and they run all the same.'],
+			['unchecked', 'The session used tools and the guard was not asked: what the step allows and forbids has no effect.'],
+			['not known', 'The session was not seen to run a command or change a file yet, so nobody can tell whether the guard is asked.']
+		]);
+		const exited = open({ step: step({ step: -1, tools: 'watches' }) });
+		expect(exited.querySelector('.tools')).toBeNull();
+	});
+
 	it('names an untitled step by number alone', () => {
 		const root = open({ step: step({ title: '' }) });
 		expect(text(root.querySelector('.label')!)).toBe('⛨ Step 2');
