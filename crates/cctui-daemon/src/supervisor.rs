@@ -1639,7 +1639,7 @@ pub(crate) fn scrub_event(event: AdapterEvent, scrub: &CompiledPatterns) -> Adap
         }
         AdapterEvent::TurnEnd { ref local_id, .. }
         | AdapterEvent::SessionEnded { ref local_id, .. } => {
-            held_deltas().remove(local_id);
+            held_deltas().forget(local_id);
             event
         }
         other => other,
@@ -1660,12 +1660,12 @@ pub(crate) fn scrub_event(event: AdapterEvent, scrub: &CompiledPatterns) -> Adap
     serde_json::from_value(value).unwrap_or(event)
 }
 
-/// Raw tail of each session's delta stream, with its item: detectors only
-/// match a whole secret, and the model streams one over several deltas.
-static HELD_DELTAS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (String, String)>>> =
+/// Raw tail of each item's delta stream: detectors only match a whole secret,
+/// and the model streams one over several deltas.
+static HELD_DELTAS: std::sync::OnceLock<std::sync::Mutex<crate::user_redact::Held>> =
     std::sync::OnceLock::new();
 
-fn held_deltas() -> std::sync::MutexGuard<'static, HashMap<String, (String, String)>> {
+fn held_deltas() -> std::sync::MutexGuard<'static, crate::user_redact::Held> {
     HELD_DELTAS
         .get_or_init(Default::default)
         .lock()
@@ -1673,14 +1673,10 @@ fn held_deltas() -> std::sync::MutexGuard<'static, HashMap<String, (String, Stri
 }
 
 fn scrub_delta(local_id: &str, item_id: &str, delta: &str, scrub: &CompiledPatterns) -> String {
-    let previous = held_deltas().remove(local_id);
-    let carry = match previous {
-        Some((item, text)) if item == item_id => text,
-        _ => String::new(),
-    };
+    let carry = held_deltas().take(local_id, item_id);
     let (emit, hold) = redact::split_streamed_secrets(&(carry + delta), scrub);
     if !hold.is_empty() {
-        held_deltas().insert(local_id.to_owned(), (item_id.to_owned(), hold));
+        held_deltas().put(local_id, item_id, hold);
     }
     emit
 }
@@ -2341,6 +2337,32 @@ mod tests {
             panic!("a delta stays a delta");
         };
         assert_eq!(next, "fresh ", "another item's carry is not prepended");
+    }
+
+    #[test]
+    fn scrub_event_never_relays_a_token_split_by_another_items_delta() {
+        let scrub = compile_scrub(&cctui_proto::ws::SecretScrubConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let show = |item: &str, text: &str| {
+            let event = AdapterEvent::TextDelta {
+                local_id: "split-s2".to_owned(),
+                item_id: item.to_owned(),
+                delta: text.to_owned(),
+            };
+            match scrub_event(event, &scrub) {
+                AdapterEvent::TextDelta { delta, .. } => delta,
+                other => panic!("a delta stays a delta: {other:?}"),
+            }
+        };
+        let first = show("m:0", "found ghp_ABCDEFGHIJKL");
+        let aside = show("m:1", "fresh te");
+        let last = show("m:0", "MNOPQRSTUVWX0123 in env ");
+        assert_eq!((first.as_str(), aside.as_str()), ("found ", "fresh "));
+        assert!(last.starts_with("[REDACTED:github_token"), "{last}");
+        assert!(last.ends_with("] in env "), "{last}");
+        assert_eq!(show("m:1", "xt "), "text ");
     }
 
     #[tokio::test]
