@@ -60,7 +60,7 @@ pub(super) fn register(r: Routes) -> Routes {
         "/notifications/clear-all",
         post(cctui_server_notify::routes::notifications::clear_all::<crate::state::AppState>),
         Authn::Bearer,
-        Human,
+        HumanWrite,
     )
     .add(
         &[Method::POST],
@@ -81,6 +81,6 @@ pub(super) fn register(r: Routes) -> Routes {
         "/notifications/{id}/dismiss",
         post(cctui_server_notify::routes::notifications::dismiss::<crate::state::AppState>),
         Authn::Bearer,
-        Human,
+        HumanWrite,
     )
 }

@@ -253,6 +253,8 @@ global CORS layer ahead of the router.
 
 - Authenticates with the normal cctui **cookie or bearer** (`read` scope). No
   new credential exists, so nothing is minted into the browser.
+- `403` for a key that may only read, on any method but `GET` and `HEAD`. The
+  plugin's own host token is not held to this.
 - `404` when the plugin is unknown, instance-disabled, or declares no `backend` —
   the three are deliberately indistinguishable. `403` when the caller has not
   enabled the plugin for themselves.

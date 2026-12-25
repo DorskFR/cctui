@@ -85,23 +85,17 @@ const OPEN_TO_READERS: &[(&str, &str)] = &[
     ("POST /auth/device/{user_code}/decision", "the device gets at most the approver's scopes"),
     ("POST /deenroll", "handler: a machine key, for its own machine"),
     ("POST /hooks/{id}", "public: checked by its signature"),
-    ("POST /machines/{machine_id}/codex-models/refresh", "asks the daemon to report again"),
+    ("POST /machines/{machine_id}/codex-models/refresh", "reads the model lists afresh"),
     ("DELETE /me/key", "a key may always retire itself"),
-    ("POST /notifications/clear-all", "the reader's own bell"),
     ("POST /notifications/read-all", "the reader's own bell"),
-    ("POST /notifications/{id}/dismiss", "the reader's own bell"),
     ("POST /notifications/{id}/read", "the reader's own bell"),
     ("POST /otlp/v1/traces", "the browser's own traces"),
     ("POST /passkeys/register/finish", "handler: a key holding the whole ceiling"),
     ("POST /passkeys/register/start", "handler: a key holding the whole ceiling"),
-    ("POST /passkeys/test/finish", "changes nothing"),
+    ("POST /passkeys/test/finish", "confirms the caller's own sign-in, with their passkey"),
     ("POST /passkeys/test/start", "changes nothing"),
     ("DELETE /passkeys/{id}", "handler: a key holding the whole ceiling"),
     ("PATCH /passkeys/{id}", "handler: a key holding the whole ceiling"),
-    ("DELETE /plugins/{id}/backend/{*path}", "the plugin decides; its own token only reads"),
-    ("PATCH /plugins/{id}/backend/{*path}", "the plugin decides; its own token only reads"),
-    ("POST /plugins/{id}/backend/{*path}", "the plugin decides; its own token only reads"),
-    ("PUT /plugins/{id}/backend/{*path}", "the plugin decides; its own token only reads"),
     ("POST /sessions/register", "handler: a machine key, for its own machine"),
     ("POST /sessions/{id}/previews/{pid}/ticket", "opens a preview the reader may see"),
     ("POST /users/{id}/keys", "handler: at most the caller's scopes"),
@@ -132,6 +126,17 @@ async fn a_read_only_key_is_refused_by_every_writing_route() {
         }
     }
     assert!(open.is_empty(), "ask for a write scope, or name the reason: {open:?}");
+}
+
+/// A plugin's host token holds only `read` by design and writes to its backend.
+#[tokio::test]
+async fn a_plugin_token_still_writes_to_its_backend() {
+    let kind = KeyKind::Plugin("demo".to_owned());
+    let app = real_router(principal(Uuid::new_v4(), &[Scope::Read]), kind);
+    for method in ["POST", "PUT", "PATCH", "DELETE"] {
+        let answer = status(&app, method, "/plugins/demo/backend/v1/items").await;
+        assert_eq!(answer, StatusCode::NOT_FOUND, "{method}: past the scope check, no such plugin");
+    }
 }
 
 #[test]

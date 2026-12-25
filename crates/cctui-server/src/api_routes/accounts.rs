@@ -7,6 +7,7 @@ use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::{Authenticated, Human, HumanWrite};
 use cctui_server_kernel::routing::{delete, erase, get, patch, post, put};
 
+#[allow(clippy::too_many_lines)] // one entry per route
 pub(super) fn register(r: Routes) -> Routes {
     r
         // Accounts: `Human` route policy + owner_filter()/resolve_owner in handler.
