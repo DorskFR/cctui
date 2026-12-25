@@ -1284,9 +1284,9 @@ fn render_timer_result(v: &Value) -> Value {
             "timer queued for {at}: past the cache TTL, so this session will be archived \
              shortly and a follow-up session picks up your prompt then. End your turn now."
         ),
-        Some("event") => format!(
-            "timer queued for {at}: the session is pinned, so it stays and gets the prompt then."
-        ),
+        Some("event") => {
+            format!("timer queued for {at}: the session stays and gets the prompt then.")
+        }
         _ => return error_frame("the server set no timer"),
     };
     ok_frame(text)
@@ -2362,8 +2362,8 @@ mod tests {
         assert!(text(json!({ "mode": "tick", "fires_at": at })).contains("this session wakes at"));
         let archived = json!({ "mode": "event", "fires_at": at, "archives": true });
         assert!(text(archived).contains("will be archived"));
-        let pinned = json!({ "mode": "event", "fires_at": at, "archives": false });
-        assert!(text(pinned).contains("pinned"));
+        let kept = json!({ "mode": "event", "fires_at": at, "archives": false });
+        assert!(text(kept).contains("the session stays"));
         let again = json!({ "mode": "event", "fires_at": at, "deduplicated": true });
         assert!(text(again).contains("already queued"));
         assert_eq!(render_timer_result(&json!({}))["ok"], json!(false));

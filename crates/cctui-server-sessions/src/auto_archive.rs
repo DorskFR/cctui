@@ -36,7 +36,8 @@ const INTENT_TTL_SECS: i64 = 6 * 3600;
 const BATCH: i64 = 100;
 
 /// Whether something would be lost if the row of `sessions` were archived now:
-/// a wake it set itself, or a message or event waiting for it.
+/// a wake it set itself, or a message or event waiting for it. One that was sent
+/// minutes ago counts until it is answered: its turn may not have begun.
 ///
 /// An event that names its parent outlives the session: it comes back as a
 /// follow-up. Not so the long wake of a subagent, which goes on in place. A
@@ -52,7 +53,16 @@ macro_rules! still_to_come_sql {
                         AND NOT l.paused AND e.status IN ('pending', 'claimed') \
                         AND (e.parent_session_id IS NULL OR sessions.parent_id IS NOT NULL AND ",
             crate::followup::nests_under_parent!("sessions"),
-            ")))"
+            ")) \
+          OR EXISTS (SELECT 1 FROM inbox_lanes l JOIN inbox_events e ON e.lane_id = l.id \
+                      WHERE l.session_id = sessions.id AND l.preset_id IS NULL \
+                        AND e.status = 'delivered' AND e.delivered_session_id = sessions.id \
+                        AND e.delivered_at > now() - interval '10 minutes' \
+                        AND NOT EXISTS (SELECT 1 FROM stream_events se \
+                              WHERE se.session_id = sessions.id AND se.event_type = 'message' \
+                                AND (se.payload->>'role' = 'assistant' \
+                                     OR se.payload->>'type' = 'agentMessage') \
+                                AND se.created_at > e.delivered_at)))"
         )
     };
 }

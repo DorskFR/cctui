@@ -1265,6 +1265,7 @@ pub async fn load_draft_uploads<B: SessionsBlobs>(
 /// `PUT /sessions/{id}/draft` stays a cheap JSON body.
 pub async fn put_draft_attachments<S: SessionsContext>(
     State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
     Path(session_id): Path<String>,
     multipart: Multipart,
 ) -> Result<Json<Vec<crate::routes::attachments::SessionAttachment>>, AppError> {
@@ -1281,6 +1282,7 @@ pub async fn put_draft_attachments<S: SessionsContext>(
     if SessionRowStatus::parse(&status) != Some(SessionRowStatus::Draft) {
         return Err(AppError::new(StatusCode::BAD_REQUEST, "session is not a draft"));
     }
+    crate::scheduled_spawns::saved_by(state.pool(), &session_id, ctx.user_id).await?;
     let rows = replace_draft_attachments::<S>(state.pool(), &session_id, &parsed.raw)
         .await
         .map_err(|e| {

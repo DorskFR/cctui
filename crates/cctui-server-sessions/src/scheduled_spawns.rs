@@ -145,6 +145,22 @@ pub async fn schedule(
     Ok(())
 }
 
+/// Whoever saves a scheduled draft becomes its author: it starts under the rights
+/// of the one who wrote what it holds. Called before the new content is stored.
+pub async fn saved_by(pool: &sqlx::PgPool, draft_id: &str, user: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE inbox_events e SET user_id = $3 FROM inbox_lanes l \
+         WHERE l.id = e.lane_id AND l.key = $1 AND e.source = 'timer' AND e.source_id = $2 \
+           AND e.status = 'pending'",
+    )
+    .bind(lane_key(draft_id))
+    .bind(draft_id)
+    .bind(user)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
 /// Drop a draft's schedule, leaving the draft itself in place.
 pub async fn cancel(pool: &sqlx::PgPool, bus: &Bus, draft_id: &str) -> sqlx::Result<bool> {
     let cancelled: Vec<Uuid> = sqlx::query_scalar(

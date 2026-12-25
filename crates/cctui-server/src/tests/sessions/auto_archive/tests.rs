@@ -322,6 +322,18 @@ async fn archive_when_done_waits_for_a_message_or_a_wake_still_to_come() {
     assert_eq!(status_of(&pool, &woken).await, "active", "its wake is still to come");
 
     nothing_to_come(&pool, message, &woken).await;
+    sqlx::query(
+        "UPDATE inbox_events SET status = 'delivered', delivered_at = now(), \
+             delivered_session_id = $2, delivered_as = 'reply' WHERE id = $1",
+    )
+    .bind(message)
+    .bind(&messaged)
+    .execute(&pool)
+    .await
+    .unwrap();
+    run(&state, Some(uid)).await;
+    assert_eq!(status_of(&pool, &messaged).await, "active", "sent, its turn has not begun");
+    reply(&pool, &messaged, "done").await;
     run(&state, Some(uid)).await;
     assert_eq!(status_of(&pool, &messaged).await, "archived");
     assert_eq!(status_of(&pool, &woken).await, "archived");

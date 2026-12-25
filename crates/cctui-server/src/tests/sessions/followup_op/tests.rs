@@ -431,6 +431,41 @@ async fn a_followup_from_the_dialog_keeps_the_limits_of_its_source() {
 }
 
 #[tokio::test]
+async fn a_followup_started_from_the_dialog_is_recorded_with_the_limits_of_its_source() {
+    use cctui_proto::api::SpawnCapability;
+    use cctui_server_kernel::store::spawn_capabilities;
+    let Some(f) = fixture("followup_op_dialog_starts").await else { return };
+    let limits = SpawnCapability { max_children: Some(3), ..SpawnCapability::machine_default() };
+    spawn_capabilities::upsert(&f.pool, &f.source, &limits).await.unwrap();
+    let req = serde_json::from_value(serde_json::json!({
+        "machine_id": f.machine.to_string(),
+        "working_dir": "/w",
+        "permission_mode": "yolo",
+        "no_account": true,
+        "relation": "followup",
+        "parent_session_id": f.source,
+    }))
+    .unwrap();
+    let daemon =
+        cctui_server_sessions::routes::fs::answer_list_dirs(&f.state, f.machine, Ok(Vec::new()));
+    let (_, Json(started)) = cctui_server_sessions::routes::spawn::dispatch_spawn(
+        &f.state,
+        &f.ctx,
+        req,
+        Vec::new(),
+        Vec::new(),
+    )
+    .await
+    .map_err(|(code, Json(e))| (code, e.error))
+    .unwrap();
+    drop(daemon.await.unwrap());
+    let to = started.session_id.expect("claude-code sessions are named at the start").to_string();
+    let kept = spawn_capabilities::get(&f.pool, &to).await.unwrap();
+    assert_eq!(kept.and_then(|c| c.max_children), Some(3));
+    cleanup(&f).await;
+}
+
+#[tokio::test]
 async fn an_undelivered_message_and_its_notice_go_along_to_the_next_followup() {
     use cctui_server_sessions::scheduled_messages::claim_one;
     let Some(f) = fixture("followup_op_dead_goes_along").await else { return };

@@ -5479,6 +5479,7 @@ pub async fn update_draft<S: SessionsContext>(
         crate::routes::spawn::draft_metadata(fields.payload, crate::crypto::vault_key)?;
     metadata["draft_saved_at"] = serde_json::Value::String(Utc::now().to_rfc3339());
     let shown_prompt = metadata["draft"]["prompt"].as_str().map(str::to_owned);
+    crate::scheduled_spawns::saved_by(state.pool(), &session_id, ctx.user_id).await?;
     let res = sqlx::query(
         r"UPDATE sessions
           SET machine_id = $2, machine_uuid = $3, working_dir = $4,

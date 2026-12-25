@@ -298,7 +298,8 @@ async fn a_due_wake_is_refused_once_its_scheduler_lost_spawn() {
     let live = seed_session(&pool, owner, machine, "idle").await;
     let to_asleep = queue(&state, &asleep, owner).await;
     let to_live = queue(&state, &live, owner).await;
-    set_ceiling(&pool, owner, READ_ONLY).await;
+    let from_reader = queue(&state, &live, owner).await;
+    set_ceiling(&pool, owner, WRITE_NO_WAKE).await;
 
     let row = claim_one(&pool, &asleep, to_asleep).await.unwrap().expect("claimed");
     due(&state, row).await;
@@ -311,6 +312,14 @@ async fn a_due_wake_is_refused_once_its_scheduler_lost_spawn() {
     due(&state, row).await;
     assert_eq!(queue_state(&pool, to_live).await.0, "sent", "a live worker still gets it");
     assert!(replied(&mut rx));
+
+    set_ceiling(&pool, owner, READ_ONLY).await;
+    let row = claim_one(&pool, &live, from_reader).await.unwrap().expect("claimed");
+    due(&state, row).await;
+    let (st, err) = queue_state(&pool, from_reader).await;
+    assert_eq!(st, "dead", "who may only read writes to no session");
+    assert!(err.is_some_and(|e| e.contains("may not write")));
+    assert!(rx.try_recv().is_err());
 
     set_ceiling(&pool, owner, SPAWN).await;
     let again = queue(&state, &asleep, owner).await;
@@ -411,4 +420,28 @@ async fn a_reworded_message_goes_out_under_the_rights_of_whoever_reworded_it() {
     let edited = edit(&admin_key, Method::PATCH, helped, Some(words)).await;
     assert_eq!(edited, StatusCode::NO_CONTENT);
     assert_eq!(author(&pool, helped).await, admin);
+}
+
+#[tokio::test]
+async fn a_former_admins_message_stays_out_of_another_users_live_session() {
+    let name = "a_former_admins_message_stays_out_of_another_users_live_session";
+    let Some(state) = state(name).await else { return };
+    let pool = state.pool.clone();
+    let (owner, machine) = seed_owner(&pool, SPAWN).await;
+    let (admin, _) = seed_owner(&pool, ADMIN).await;
+    let mut rx = daemon(&state, machine);
+    let live = seed_session(&pool, owner, machine, "idle").await;
+    let id = queue(&state, &live, admin).await;
+
+    set_ceiling(&pool, admin, SPAWN).await;
+    let row = claim_one(&pool, &live, id).await.unwrap().expect("claimed");
+    due(&state, row).await;
+    assert_eq!(queue_state(&pool, id).await.0, "dead");
+    assert!(rx.try_recv().is_err());
+
+    set_ceiling(&pool, admin, ADMIN).await;
+    let row = claim_one(&pool, &live, id).await.unwrap().expect("claimed");
+    due(&state, row).await;
+    assert_eq!(queue_state(&pool, id).await.0, "sent");
+    assert!(replied(&mut rx));
 }

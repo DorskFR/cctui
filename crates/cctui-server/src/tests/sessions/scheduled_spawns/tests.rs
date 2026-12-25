@@ -1,4 +1,6 @@
 use super::*;
+use crate::host_tests::key_management_tx::{call, key};
+use axum::http::{Method, StatusCode};
 use cctui_server_kernel::auth::Scope;
 use cctui_server_kernel::bus::NoopTransport;
 use cctui_server_sessions::inbox::claim::LaneFilter;
@@ -319,6 +321,45 @@ async fn a_due_draft_starts_only_with_the_rights_its_author_has_then() {
     let (status, error) = deliver(&state, &draft).await;
     drop(answering.await.unwrap());
     assert_eq!((status.as_str(), error), ("delivered", None), "an admin may start it");
+}
+
+#[tokio::test]
+async fn a_scheduled_draft_starts_under_the_rights_of_whoever_saved_it_last() {
+    let name = "scheduled_spawn_saved_by";
+    let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+    cctui_server_kernel::crypto::install_vault_key(vec![7u8; 32]);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .expect("connect test db");
+    let no_spawn = &[Scope::Read, Scope::Dispatch];
+    let (_, owner) = seed_owned_draft(&pool, name).await;
+    set_ceiling(&pool, owner, no_spawn).await;
+    let admin = seed_user(&pool, name, &[Scope::Read, Scope::Spawn, Scope::Admin]).await;
+    let machine: Uuid = sqlx::query_scalar("SELECT id FROM machines WHERE user_id = $1")
+        .bind(owner)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let state = AppState::for_test(pool.clone());
+    let draft = store_draft(&state, machine, false).await;
+    let (tx, mut daemon) = tokio::sync::mpsc::channel(8);
+    state.bus.register_daemon(machine, Uuid::new_v4(), tx);
+    schedule(&pool, &state.bus, &draft, Some(admin), now()).await.unwrap();
+
+    let token = key(&pool, owner, no_spawn).await.token;
+    let words = serde_json::json!({
+        "machine_id": machine.to_string(), "working_dir": "/w", "prompt": "other words",
+        "no_account": true,
+    });
+    let uri = format!("/sessions/{draft}/draft");
+    let (code, _) = call(state.clone(), token, Method::PUT, uri, Some(words)).await;
+    assert_eq!(code, StatusCode::OK, "the machine's owner may edit it");
+    let (status, error) = deliver(&state, &draft).await;
+    assert_eq!(status, "dead", "but not start it in the admin's name");
+    assert!(error.as_deref().is_some_and(|e| e.contains("spawn scope")), "{error:?}");
+    assert!(daemon.try_recv().is_err(), "nothing reached the daemon");
 }
 
 #[tokio::test]
