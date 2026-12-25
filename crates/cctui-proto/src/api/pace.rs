@@ -7,7 +7,8 @@
 use chrono::{DateTime, Duration, Utc};
 
 use crate::api::soft_limit::{
-    KEY_SESSION, KEY_USD_5H, KEY_USD_7D, KEY_USD_MONTHLY, KEY_WEEKLY_ALL, WEEKLY_MODEL_PREFIX,
+    KEY_SESSION, KEY_USD_5H, KEY_USD_7D, KEY_USD_MONTHLY, KEY_WEEKLY_ALL, UsageWindow,
+    WEEKLY_MODEL_PREFIX,
 };
 
 /// Floor on `expected_pct` when forming the ratio so the first minute of a
@@ -58,6 +59,20 @@ pub fn window_duration(key: &str) -> Option<Duration> {
     } else {
         None
     }
+}
+
+/// Length of one reading's window: what upstream reported with it, else the
+/// usual length of its key.
+///
+/// A key names a role, not a length: a plan whose only limit runs 30 days
+/// reports it as `weekly_all`.
+#[must_use]
+pub fn window_length(window: &UsageWindow) -> Option<Duration> {
+    window
+        .window_seconds
+        .filter(|secs| *secs > 0)
+        .and_then(Duration::try_seconds)
+        .or_else(|| window_duration(&window.key))
 }
 
 /// Pace of a window from a single reading (plus an optional earlier one).
@@ -113,14 +128,14 @@ pub fn compute(
     Some(Pace { elapsed_fraction, expected_pct, ratio, projected_wall_at, slope_hours })
 }
 
-/// [`compute`] for a normalized window, keyed off its canonical key.
+/// [`compute`] for a normalized window, over its own length.
 #[must_use]
 pub fn for_window(
     now: DateTime<Utc>,
-    window: &crate::api::soft_limit::UsageWindow,
+    window: &UsageWindow,
     previous: Option<Sample>,
 ) -> Option<Pace> {
-    compute(now, window.utilization, window.resets_at, window_duration(&window.key), previous)
+    compute(now, window.utilization, window.resets_at, window_length(window), previous)
 }
 
 #[cfg(test)]

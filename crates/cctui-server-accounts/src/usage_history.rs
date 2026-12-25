@@ -103,6 +103,7 @@ pub fn agent_windows(
                 utilization: w.used_percent,
                 amount_usd: None,
                 resets_at: Some(resets_at),
+                window_seconds: None,
                 model_id: None,
                 model_display_name: None,
             })
