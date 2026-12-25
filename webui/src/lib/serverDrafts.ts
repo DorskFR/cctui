@@ -66,12 +66,11 @@ class ServerDrafts implements DraftRemote {
 		const stale = () => generation !== this.#generation || this.#pending.has(key) || this.#unsaved.has(key);
 		if (stale()) return;
 		const before = drafts.get(key);
-		let theirs: string;
-		try {
-			theirs = (await api.get<Draft>(draftPath(key))).text;
-		} catch {
-			return;
-		}
+		const theirs = await api.get<Partial<Draft> | null>(draftPath(key)).then(
+			(d) => d?.text,
+			() => undefined
+		);
+		if (typeof theirs !== 'string') return;
 		const known = redactStoredText(before);
 		if (stale() || drafts.get(key) !== before || theirs === known || !theirs.startsWith(known)) return;
 		hydrateLocal(key, before + theirs.slice(known.length));

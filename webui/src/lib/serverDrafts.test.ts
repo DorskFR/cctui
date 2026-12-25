@@ -174,6 +174,20 @@ describe('load', () => {
 describe('refresh', () => {
 	const there = (text: string) => get.mockResolvedValue({ key: 'k', text, updated_at: '2026-01-01T00:00:00Z' });
 
+	it('leaves the draft alone, without a word, when there is no usable answer', async () => {
+		const { drafts, composerKey, serverDrafts } = await fresh();
+		const key = composerKey('s1');
+		drafts.set(key, 'half a thought');
+		serverDrafts.reset();
+		for (const answer of [{}, null]) {
+			get.mockResolvedValueOnce(answer);
+			await expect(serverDrafts.refresh(key)).resolves.toBeUndefined();
+		}
+		get.mockRejectedValueOnce(new Error('offline'));
+		await expect(serverDrafts.refresh(key)).resolves.toBeUndefined();
+		expect(drafts.get(key)).toBe('half a thought');
+	});
+
 	it('adopts words the server added, into an empty field and below a text', async () => {
 		const { drafts, composerKey, serverDrafts, DRAFT_ADDED } = await fresh();
 		const added = vi.fn();
