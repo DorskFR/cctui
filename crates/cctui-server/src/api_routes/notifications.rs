@@ -1,9 +1,9 @@
 use axum::http::Method;
-use cctui_server_kernel::routing::{delete, erase, get, post};
+use cctui_server_kernel::routing::{delete, get, post};
 
 use crate::authz::Routes;
 use cctui_server_kernel::authz::Authn;
-use cctui_server_kernel::authz::Authz::Human;
+use cctui_server_kernel::authz::Authz::{Human, HumanWrite};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add(
@@ -14,26 +14,32 @@ pub(super) fn register(r: Routes) -> Routes {
         Human,
     )
     .add(
-        &[Method::GET, Method::POST],
+        &[Method::GET],
         "/notifications/endpoints",
-        get(cctui_server_notify::routes::notification_endpoints::list::<crate::state::AppState>)
-            .post(erase(cctui_server_notify::routes::notification_endpoints::create::<crate::state::AppState>)),
+        get(cctui_server_notify::routes::notification_endpoints::list::<crate::state::AppState>),
         Authn::Bearer,
         Human,
+    )
+    .add(
+        &[Method::POST],
+        "/notifications/endpoints",
+        post(cctui_server_notify::routes::notification_endpoints::create::<crate::state::AppState>),
+        Authn::Bearer,
+        HumanWrite,
     )
     .add(
         &[Method::DELETE],
         "/notifications/endpoints/{id}",
         delete(cctui_server_notify::routes::notification_endpoints::delete::<crate::state::AppState>),
         Authn::Bearer,
-        Human,
+        HumanWrite,
     )
     .add(
         &[Method::POST],
         "/notifications/endpoints/{id}/test",
         post(cctui_server_notify::routes::notification_endpoints::send_test::<crate::state::AppState>),
         Authn::Bearer,
-        Human,
+        HumanWrite,
     )
     .add(
         &[Method::GET],
@@ -68,7 +74,7 @@ pub(super) fn register(r: Routes) -> Routes {
         "/notifications/{id}/act",
         post(cctui_server_notify::routes::notifications::act::<crate::state::AppState>),
         Authn::Bearer,
-        Human,
+        HumanWrite,
     )
     .add(
         &[Method::POST],

@@ -149,7 +149,7 @@ mod tests {
             if HUMAN_PREFIXES.iter().any(|p| d.path.starts_with(p)) && !EXEMPT.contains(&d.path) {
                 assert!(
                     d.authz.human_only(),
-                    "{} {} must declare Authz::Human, found {:?}",
+                    "{} {} must declare Authz::Human or HumanWrite, found {:?}",
                     d.method.as_str(),
                     d.path,
                     d.authz

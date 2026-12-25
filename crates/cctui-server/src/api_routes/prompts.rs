@@ -4,19 +4,23 @@ use super::GET;
 use crate::authz::Routes;
 use axum::http::Method;
 use cctui_server_kernel::authz::Authn;
-use cctui_server_kernel::authz::Authz::Authenticated;
-use cctui_server_kernel::routing::{erase, get, patch};
+use cctui_server_kernel::authz::Authz::{Authenticated, Write};
+use cctui_server_kernel::routing::{delete, erase, get, patch, post};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add(
-        &[GET, Method::POST],
+        &[GET],
         "/bookmarks",
-        get(cctui_server_sessions::routes::bookmarks::list_bookmarks::<crate::state::AppState>)
-            .post(erase(
-                cctui_server_sessions::routes::bookmarks::create_bookmark::<crate::state::AppState>,
-            )),
+        get(cctui_server_sessions::routes::bookmarks::list_bookmarks::<crate::state::AppState>),
         Authn::Bearer,
         Authenticated,
+    )
+    .add(
+        &[Method::POST],
+        "/bookmarks",
+        post(cctui_server_sessions::routes::bookmarks::create_bookmark::<crate::state::AppState>),
+        Authn::Bearer,
+        Write,
     )
     .add(
         &[Method::PATCH, Method::DELETE],
@@ -26,17 +30,22 @@ pub(super) fn register(r: Routes) -> Routes {
                 cctui_server_sessions::routes::bookmarks::delete_bookmark::<crate::state::AppState>,
             )),
         Authn::Bearer,
-        Authenticated,
+        Write,
     )
     // Prompts: owner_filter() filter in the handler.
     .add(
-        &[GET, Method::POST],
+        &[GET],
         "/prompts",
-        get(cctui_server_sessions::routes::prompts::list_prompts::<crate::state::AppState>).post(
-            erase(cctui_server_sessions::routes::prompts::create_prompt::<crate::state::AppState>),
-        ),
+        get(cctui_server_sessions::routes::prompts::list_prompts::<crate::state::AppState>),
         Authn::Bearer,
         Authenticated,
+    )
+    .add(
+        &[Method::POST],
+        "/prompts",
+        post(cctui_server_sessions::routes::prompts::create_prompt::<crate::state::AppState>),
+        Authn::Bearer,
+        Write,
     )
     .add(
         &[GET],
@@ -46,12 +55,17 @@ pub(super) fn register(r: Routes) -> Routes {
         Authenticated,
     )
     .add(
-        &[GET, Method::DELETE],
+        &[GET],
         "/prompts/{id}",
-        get(cctui_server_sessions::routes::prompts::get_prompt::<crate::state::AppState>).delete(
-            erase(cctui_server_sessions::routes::prompts::delete_prompt::<crate::state::AppState>),
-        ),
+        get(cctui_server_sessions::routes::prompts::get_prompt::<crate::state::AppState>),
         Authn::Bearer,
         Authenticated,
+    )
+    .add(
+        &[Method::DELETE],
+        "/prompts/{id}",
+        delete(cctui_server_sessions::routes::prompts::delete_prompt::<crate::state::AppState>),
+        Authn::Bearer,
+        Write,
     )
 }

@@ -78,6 +78,79 @@ async fn read_only_key_cannot_message_or_kill_a_session() {
     }
 }
 
+/// Writing routes a key with only `read` may call, each with its reason. A new
+/// writing route asks for a write scope or is named here.
+const OPEN_TO_READERS: &[(&str, &str)] = &[
+    ("PATCH /admin/users/{id}/tokens/{token_id}", "handler: a key holding the token's scopes"),
+    ("POST /auth/device/{user_code}/decision", "the device gets at most the approver's scopes"),
+    ("POST /deenroll", "handler: a machine key, for its own machine"),
+    ("POST /hooks/{id}", "public: checked by its signature"),
+    ("POST /machines/{machine_id}/codex-models/refresh", "asks the daemon to report again"),
+    ("DELETE /me/key", "a key may always retire itself"),
+    ("POST /notifications/clear-all", "the reader's own bell"),
+    ("POST /notifications/read-all", "the reader's own bell"),
+    ("POST /notifications/{id}/dismiss", "the reader's own bell"),
+    ("POST /notifications/{id}/read", "the reader's own bell"),
+    ("POST /otlp/v1/traces", "the browser's own traces"),
+    ("POST /passkeys/register/finish", "handler: a key holding the whole ceiling"),
+    ("POST /passkeys/register/start", "handler: a key holding the whole ceiling"),
+    ("POST /passkeys/test/finish", "changes nothing"),
+    ("POST /passkeys/test/start", "changes nothing"),
+    ("DELETE /passkeys/{id}", "handler: a key holding the whole ceiling"),
+    ("PATCH /passkeys/{id}", "handler: a key holding the whole ceiling"),
+    ("DELETE /plugins/{id}/backend/{*path}", "the plugin decides; its own token only reads"),
+    ("PATCH /plugins/{id}/backend/{*path}", "the plugin decides; its own token only reads"),
+    ("POST /plugins/{id}/backend/{*path}", "the plugin decides; its own token only reads"),
+    ("PUT /plugins/{id}/backend/{*path}", "the plugin decides; its own token only reads"),
+    ("POST /sessions/register", "handler: a machine key, for its own machine"),
+    ("POST /sessions/{id}/previews/{pid}/ticket", "opens a preview the reader may see"),
+    ("POST /users/{id}/keys", "handler: at most the caller's scopes"),
+    ("DELETE /users/{id}/keys/{kid}", "handler: itself, or a key holding its scopes"),
+    ("POST /users/{id}/keys/revoke", "handler: itself, or a key holding its scopes"),
+    ("POST /users/{id}/tokens", "handler: at most the caller's scopes"),
+    ("POST /version/refresh", "asks for the newest release"),
+    ("POST /voice/speak", "stores nothing"),
+    ("POST /voice/transcribe", "stores nothing"),
+];
+
+#[tokio::test]
+async fn a_read_only_key_is_refused_by_every_writing_route() {
+    let app = real_router(principal(Uuid::new_v4(), &[Scope::Read]), KeyKind::Human);
+    let mut open = Vec::new();
+    for route in crate::build_api_routes().into_parts().2 {
+        let named = format!("{} {}", route.method, route.path);
+        if route.method == Method::GET || OPEN_TO_READERS.iter().any(|(name, _)| *name == named) {
+            continue;
+        }
+        let uri: Vec<String> = route
+            .path
+            .split('/')
+            .map(|part| if part.starts_with('{') { Uuid::nil().to_string() } else { part.into() })
+            .collect();
+        if status(&app, route.method.as_str(), &uri.join("/")).await != StatusCode::FORBIDDEN {
+            open.push(named);
+        }
+    }
+    assert!(open.is_empty(), "ask for a write scope, or name the reason: {open:?}");
+}
+
+#[test]
+fn routes_open_to_readers_exist() {
+    let routes = crate::build_api_routes().into_parts().2;
+    for (name, _) in OPEN_TO_READERS {
+        assert!(routes.iter().any(|r| format!("{} {}", r.method, r.path) == *name), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_key_that_may_spawn_passes_the_write_policies() {
+    let app = real_router(principal(Uuid::new_v4(), &[Scope::Read, Scope::Spawn]), KeyKind::Human);
+    let id = Uuid::nil();
+    for (method, uri) in [("POST", "/labels".to_owned()), ("DELETE", format!("/profiles/{id}"))] {
+        assert_ne!(status(&app, method, &uri).await, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+}
+
 #[tokio::test]
 async fn enroll_only_key_cannot_read_transcripts() {
     for scopes in [&[][..], &[Scope::Enroll]] {

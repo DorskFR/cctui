@@ -4,7 +4,7 @@ use super::GET;
 use crate::authz::Routes;
 use axum::http::Method;
 use cctui_server_kernel::authz::Authn;
-use cctui_server_kernel::authz::Authz::Human;
+use cctui_server_kernel::authz::Authz::{Human, HumanWrite};
 use cctui_server_kernel::routing::{erase, get, patch, post};
 
 pub(super) fn register(r: Routes) -> Routes {
@@ -16,7 +16,7 @@ pub(super) fn register(r: Routes) -> Routes {
             "/accounts/{id}/providers",
             post(cctui_server_accounts::routes::accounts::add_provider::<crate::state::AppState>),
             Authn::Bearer,
-            Human,
+            HumanWrite,
         )
         .add(
             &[Method::PATCH, Method::DELETE],
@@ -28,14 +28,14 @@ pub(super) fn register(r: Routes) -> Routes {
                 cctui_server_accounts::routes::accounts::delete_provider::<crate::state::AppState>,
             )),
             Authn::Bearer,
-            Human,
+            HumanWrite,
         )
         .add(
             &[Method::POST],
             "/accounts/{id}/providers/{provider_id}/move",
             post(cctui_server_accounts::routes::accounts::move_provider::<crate::state::AppState>),
             Authn::Bearer,
-            Human,
+            HumanWrite,
         )
         .add(
             &[GET],
@@ -94,6 +94,6 @@ pub(super) fn register(r: Routes) -> Routes {
             "/accounts/{id}/limit-reset",
             post(cctui_server_accounts::routes::limit_reset::limit_reset::<crate::state::AppState>),
             Authn::Bearer,
-            Human,
+            HumanWrite,
         )
 }
