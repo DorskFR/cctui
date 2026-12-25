@@ -167,6 +167,8 @@ export interface SocketLike {
 
 export interface LiveVoiceDeps {
 	connect: (url: string) => SocketLike;
+	/** False: what was said waits, nothing is sent. */
+	signedIn?: () => boolean;
 	vad: VadFactory;
 	player: SpeechPlayer;
 	/** Of the line being played. */
@@ -298,6 +300,8 @@ export class LiveVoice {
 	private heirs = new Map<string, string>();
 	/** Delivers the last words of a call that is over. */
 	private closing: SocketLike | null = null;
+	/** Goes up when the person signs out. */
+	private forgotten = 0;
 	/** The microphone is to be opened anew, once nothing is in the way. */
 	private staleMic = false;
 	private opened = false;
@@ -691,11 +695,17 @@ export class LiveVoice {
 		this.deps.left?.(device);
 	}
 
+	/** The person signed out: what still waits for a connection is dropped. */
+	forget() {
+		this.forgotten++;
+	}
+
 	/** Goes on delivering what was said, without a microphone, over `sock` and
 	 *  then new connections. The server knows what it has dealt with already. */
 	private handOver(sock: SocketLike | null) {
 		const left = [...this.undelivered];
-		const until = Date.now() + HAND_OVER_MS;
+		let until = Date.now() + HAND_OVER_MS;
+		const { forgotten } = this;
 		const { answers } = this;
 		const url = voiceSocketUrl(this.sessionId, this.language, this.multi);
 		const hello: VoiceClientMsg[] = [
@@ -724,6 +734,12 @@ export class LiveVoice {
 		};
 		const over = () => {
 			if (!left.length) return;
+			if (forgotten !== this.forgotten) return write(false);
+			if (this.deps.signedIn?.() === false) {
+				until += CHECK_MS;
+				setTimeout(over, CHECK_MS);
+				return;
+			}
 			if (!failed && answers && Date.now() < until) {
 				setTimeout(again, RETRY_MS[Math.min(tries++, RETRY_MS.length - 1)]);
 				return;
@@ -797,6 +813,7 @@ export class LiveVoice {
 			};
 		};
 		const again = () => {
+			if (forgotten !== this.forgotten || this.deps.signedIn?.() === false) return over();
 			const s = this.deps.connect(url);
 			s.binaryType = 'arraybuffer';
 			use(s, 0, true);
@@ -816,11 +833,12 @@ export class LiveVoice {
 	private farewell() {
 		const until = Date.now() + REMEMBERED_MS;
 		const url = voiceSocketUrl(this.sessionId, this.language, this.multi);
-		const { conversation, dealt } = this;
+		const { conversation, dealt, forgotten } = this;
 		let tries = 0;
 		const again = () => {
+			if (forgotten !== this.forgotten) return;
 			if (Date.now() > until || (this.answers && this.conversation !== conversation)) return;
-			if (this.socket) {
+			if (this.socket || this.deps.signedIn?.() === false) {
 				setTimeout(again, CHECK_MS);
 				return;
 			}

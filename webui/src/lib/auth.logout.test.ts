@@ -108,6 +108,19 @@ describe('push notices after a sign-out', () => {
 	});
 });
 
+describe('text of a form that the sign-out closes', () => {
+	it('does not stay in the browser', async () => {
+		apiFetch.mockImplementation(offline);
+		waitUntilUp.mockImplementation(() => new Promise(() => {}));
+		unhook = auth.onSignOut(() => queueMicrotask(() => localStorage.setItem('cctui_spawn_draft', 'the last words')));
+
+		auth.logout();
+
+		await new Promise((r) => setTimeout(r));
+		expect(Object.keys(localStorage).filter((k) => k.startsWith('cctui'))).toEqual(['cctui_logout_pending']);
+	});
+});
+
 describe('unconfirmed logout', () => {
 	it('hides the UI at once, warns on a network error and retries when the backend recovers', async () => {
 		let recover!: () => void;
@@ -214,5 +227,89 @@ describe('startup session check', () => {
 		expect(auth.isAuthed).toBe(true);
 		expect(client.getQueryData(['conversation', 'a-session'])).toEqual({ messages: ['secret'] });
 		expect(disk.has(CACHE_KEY)).toBe(true);
+	});
+});
+
+describe('messages and drafts at the end of a sign-in', () => {
+	const DRAFT = 'cctui_draft_a-session';
+	const MESSAGE = 'cctui_unsent_a-session';
+	const kept = () => [DRAFT, MESSAGE].filter((k) => localStorage.getItem(k) !== null);
+	const signsIn = (user_id: string | null) =>
+		apiFetch.mockImplementation(async (url) => (url.endsWith('/me') ? Response.json({ user_id }) : ok()));
+	const write = () => {
+		for (const k of [DRAFT, MESSAGE]) localStorage.setItem(k, 'words of ann');
+	};
+	const forgotten = vi.fn();
+
+	beforeEach(async () => {
+		forgotten.mockReset();
+		unhook = auth.onForget(forgotten);
+		signsIn('ann');
+		await auth.login('ann');
+		write();
+		forgotten.mockReset();
+	});
+
+	/** The server says 401, and no other way in is offered. */
+	const runsOut = async () => {
+		apiFetch.mockImplementation(async () => new Response('', { status: 401 }));
+		auth.markLoggedOut();
+		await vi.waitFor(() => expect(auth.checking).toBe(false));
+		expect(auth.isAuthed).toBe(false);
+	};
+
+	it('are forgotten when the person signs out', () => {
+		auth.logout();
+		expect(kept()).toEqual([]);
+		expect(forgotten).toHaveBeenCalled();
+	});
+
+	it('wait when the sign-in ran out, and go on for the same person', async () => {
+		await runsOut();
+		expect(kept()).toEqual([DRAFT, MESSAGE]);
+		signsIn('ann');
+		await auth.login('ann');
+		expect(kept()).toEqual([DRAFT, MESSAGE]);
+		expect(forgotten).not.toHaveBeenCalled();
+	});
+
+	it('are forgotten before another person counts as signed in', async () => {
+		await runsOut();
+		signsIn('bob');
+		const seen: unknown[] = [];
+		unhook();
+		unhook = auth.onForget(() => seen.push([auth.isAuthed, kept()]));
+		await auth.login('bob');
+		expect(seen).toEqual([[false, []]]);
+		expect(auth.isAuthed).toBe(true);
+	});
+
+	it('are forgotten when the server does not say who signed in', async () => {
+		await runsOut();
+		signsIn(null);
+		await auth.login('someone');
+		expect(kept()).toEqual([]);
+	});
+
+	it('without a name are those of the person who is signed in all along', async () => {
+		localStorage.removeItem('cctui_owner');
+		await auth.init();
+		expect(kept()).toEqual([DRAFT, MESSAGE]);
+		expect(localStorage.getItem('cctui_owner')).toBe('ann');
+	});
+
+	it('without a name are forgotten when nobody is signed in', async () => {
+		localStorage.removeItem('cctui_owner');
+		await runsOut();
+		expect(kept()).toEqual([]);
+	});
+
+	it('of this page go when another tab signs somebody else in', async () => {
+		signsIn('bob');
+		localStorage.setItem('cctui_owner', 'bob');
+		window.dispatchEvent(new StorageEvent('storage', { key: 'cctui_owner' }));
+		expect(auth.isAuthed).toBe(false);
+		expect(forgotten).toHaveBeenCalledOnce();
+		await vi.waitFor(() => expect(auth.isAuthed).toBe(true));
 	});
 });

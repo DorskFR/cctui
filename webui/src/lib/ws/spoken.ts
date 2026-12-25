@@ -87,7 +87,7 @@ export class SpokenEchoes {
 	/** Stored, or taken over by a follow-up. */
 	private over = new Turns();
 	private received = new Turns();
-	private late = new Map<string, ReturnType<typeof setTimeout>>();
+	private late = new Map<string, { session: string; timer: ReturnType<typeof setTimeout> }>();
 	private lastTs = 0;
 
 	constructor(private host: SpokenHost) {}
@@ -116,10 +116,7 @@ export class SpokenEchoes {
 		if (echo) this.drop(turn, echo, true);
 		writeReturned([...readReturned(), { turn, session, words, at: Date.now() }]);
 		this.host.follow(session);
-		this.late.set(
-			turn,
-			setTimeout(() => this.stopWaiting(turn, session), LATE_MS)
-		);
+		this.late.set(turn, { session, timer: setTimeout(() => this.stopWaiting(turn), LATE_MS) });
 		return true;
 	}
 
@@ -169,6 +166,13 @@ export class SpokenEchoes {
 		for (const r of returned) if (turns.has(r.turn)) this.arrivedLate(r);
 	}
 
+	/** The person signs out. */
+	forgetAll() {
+		for (const [turn, echo] of [...this.echoes]) this.drop(turn, echo, true);
+		for (const turn of [...this.late.keys()]) this.stopWaiting(turn);
+		writeReturned([]);
+	}
+
 	private isReturned(turn: string): boolean {
 		return readReturned().some((r) => r.turn === turn);
 	}
@@ -215,16 +219,16 @@ export class SpokenEchoes {
 	private arrivedLate({ turn, session, words }: Returned) {
 		this.over.add(turn);
 		writeReturned(readReturned().filter((r) => r.turn !== turn));
-		this.stopWaiting(turn, session);
+		this.stopWaiting(turn);
 		this.host.takeBack(session, words);
 	}
 
-	private stopWaiting(turn: string, session: string) {
-		const timer = this.late.get(turn);
-		if (timer === undefined) return;
-		clearTimeout(timer);
+	private stopWaiting(turn: string) {
+		const waiting = this.late.get(turn);
+		if (!waiting) return;
+		clearTimeout(waiting.timer);
 		this.late.delete(turn);
-		this.host.unfollow(session);
+		this.host.unfollow(waiting.session);
 	}
 }
 

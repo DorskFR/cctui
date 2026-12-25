@@ -1,5 +1,6 @@
 import { browser } from '$app/env';
 import { attachmentStore } from './attachmentStore';
+import { owner } from './owner';
 import { redactUserSpans } from './redactTag';
 import type { SpawnRequest } from '@bindings/SpawnRequest';
 
@@ -11,6 +12,8 @@ export interface DraftRemote {
 	del(key: string): void;
 	/** Forget everything queued or in flight for the account signing out. */
 	reset?(): void;
+	/** Send nothing until the next load, but know what is still to be sent. */
+	suspend?(): void;
 }
 
 let remote: DraftRemote | null = null;
@@ -88,7 +91,7 @@ export function draftAdded(key: string) {
 /** Write the local mirror only. Used by `serverDrafts` when applying what the
  *  server already holds, which must not bounce straight back as a write. */
 export function hydrateLocal(key: string, value: string) {
-	if (!browser) return;
+	if (!browser || !owner.holds()) return;
 	try {
 		if (value) localStorage.setItem(key, value);
 		else localStorage.removeItem(key);
@@ -178,6 +181,16 @@ export function clearSpawnSlot(machineId: string, workingDir: string) {
 	void attachmentStore.clear(key);
 }
 
+/** The sign-in ran out: the drafts wait here for the person they belong to. */
+export function suspendDrafts() {
+	remote?.suspend?.();
+}
+
+export function detachDrafts() {
+	remote?.reset?.();
+	setDraftRemote(null);
+}
+
 /** Wipe every `cctui`-namespaced key from both web storages (drafts, sent
  * history, view options, settings mirror, theme/font/notify, gh-review token).
  * Called on logout so a shared browser never hands the next user the previous
@@ -186,8 +199,7 @@ export function clearCctuiStorage() {
 	if (!browser) return;
 	// Detach the remote first: logging out empties this browser, it must not
 	// delete the server-side drafts the user is about to log back in to.
-	remote?.reset?.();
-	setDraftRemote(null);
+	detachDrafts();
 	for (const store of [localStorage, sessionStorage]) {
 		const doomed: string[] = [];
 		for (let i = 0; i < store.length; i++) {

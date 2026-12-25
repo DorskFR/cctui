@@ -129,6 +129,7 @@
 		};
 	});
 	$effect(() => auth.onSignOut(() => liveSession.end()));
+	$effect(() => auth.onForget(() => liveSession.forget()));
 
 	$effect(() => {
 		const state = liveSession.state;

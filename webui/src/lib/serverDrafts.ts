@@ -49,10 +49,12 @@ class ServerDrafts implements DraftRemote {
 	#loading: Promise<void> | null = null;
 	/** Bumped on sign-out, so an answer for the previous account is dropped. */
 	#generation = 0;
+	#suspended = false;
 
 	/** Push a roaming key, debounced per key so a keystroke is not a request. */
 	put(key: string, text: string) {
 		if (!browser || !hasFeature('drafts')) return;
+		if (this.#suspended) return noteUnsaved(key, Date.now());
 		this.#pending.set(key, text);
 		const existing = this.#timers.get(key);
 		if (existing) clearTimeout(existing);
@@ -64,6 +66,7 @@ class ServerDrafts implements DraftRemote {
 
 	del(key: string) {
 		if (!browser || !hasFeature('drafts')) return;
+		if (this.#suspended) return noteUnsaved(key, Date.now());
 		this.#cancel(key);
 		// Offline / already gone: the local mirror is already cleared.
 		this.#write(key, api.del(draftPath(key)));
@@ -111,7 +114,7 @@ class ServerDrafts implements DraftRemote {
 
 	/** Sends again what did not reach the server, unless a newer text is queued. */
 	retry() {
-		if (!browser || !hasFeature('drafts')) return;
+		if (!browser || this.#suspended || !hasFeature('drafts')) return;
 		for (const [key, sentAt] of Object.entries(unsavedTimes())) {
 			if (this.#pending.has(key)) continue;
 			const text = redactStoredText(drafts.get(key));
@@ -138,6 +141,12 @@ class ServerDrafts implements DraftRemote {
 		}
 	}
 
+	suspend() {
+		for (const key of this.#pending.keys()) noteUnsaved(key, Date.now());
+		this.reset();
+		this.#suspended = true;
+	}
+
 	reset() {
 		for (const t of this.#timers.values()) clearTimeout(t);
 		this.#timers.clear();
@@ -152,6 +161,7 @@ class ServerDrafts implements DraftRemote {
 	load(): Promise<void> {
 		if (!browser || !hasFeature('drafts')) return Promise.resolve();
 		setDraftRemote(this);
+		this.#suspended = false;
 		this.#loading ??= this.#pull();
 		return this.#loading;
 	}
