@@ -130,6 +130,7 @@ pub async fn seal_stored(pool: &PgPool) -> [Tally; 2] {
               WHERE ($1::text IS NULL OR user_id > $1::text::uuid) \
                 AND data @? '$.macros.items[0]' ORDER BY user_id LIMIT $2",
             "UPDATE user_settings SET data = $2 WHERE user_id = $1::text::uuid AND data = $3",
+            "SELECT data FROM user_settings WHERE user_id = $1::text::uuid",
         ),
         (
             "user_settings_history",
@@ -137,13 +138,14 @@ pub async fn seal_stored(pool: &PgPool) -> [Tally; 2] {
               WHERE ($1::text IS NULL OR id > $1::text::bigint) \
                 AND data @? '$.macros.items[0]' ORDER BY id LIMIT $2",
             "UPDATE user_settings_history SET data = $2 WHERE id = $1::text::bigint AND data = $3",
+            "SELECT data FROM user_settings_history WHERE id = $1::text::bigint",
         ),
     ];
     let mut tallies = [Tally::default(); 2];
-    for (((table, select, update), tally), warned) in
+    for (((table, select, update, again), tally), warned) in
         tables.into_iter().zip(&mut tallies).zip(&WARNED)
     {
-        match seal_rows(pool, select, update).await {
+        match seal_rows(pool, select, update, again).await {
             Ok(done) => *tally = done,
             Err(err) => {
                 tracing::warn!(%err, table, "sealing stored macros broke off, it goes on in an hour");
@@ -164,6 +166,7 @@ async fn seal_rows(
     pool: &PgPool,
     select: &'static str,
     update: &'static str,
+    again: &'static str,
 ) -> Result<Tally, sqlx::Error> {
     let mut tally = Tally::default();
     let mut after: Option<String> = None;
@@ -174,10 +177,15 @@ async fn seal_rows(
         after = Some(last.clone());
         for (id, mut stored) in rows {
             if let Some(sealed) = sealed_row(&stored, vault_key) {
-                // A row saved meanwhile is left to the next pass.
-                let done = sqlx::query(update).bind(id).bind(&sealed).bind(&stored);
+                let done = sqlx::query(update).bind(&id).bind(&sealed).bind(&stored);
                 if done.execute(pool).await?.rows_affected() == 1 {
                     stored = sealed;
+                } else {
+                    // Saved meanwhile, or sealed by another server: the next pass
+                    // looks at it, this one counts what is there now.
+                    let now = sqlx::query_scalar(again).bind(&id).fetch_optional(pool).await?;
+                    let Some(now) = now else { continue };
+                    stored = now;
                 }
             }
             tally.add(&mut stored);
