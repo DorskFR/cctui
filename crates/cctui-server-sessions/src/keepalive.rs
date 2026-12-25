@@ -96,7 +96,17 @@ pub fn timer_prompt(now: DateTime<Utc>, prompt: &str) -> String {
 /// Whether a user-role message text is one of our ticks.
 #[must_use]
 pub fn is_tick(text: &str) -> bool {
-    text.trim_start().trim_start_matches("▷ User:").trim_start().starts_with(TICK_MARKER)
+    after_marker(text).is_some()
+}
+
+/// Whether a tick is a timer wake: it carries a prompt, so its turn is work.
+#[must_use]
+pub fn is_timer_wake(text: &str) -> bool {
+    after_marker(text).is_some_and(|rest| rest.starts_with(" timer "))
+}
+
+fn after_marker(text: &str) -> Option<&str> {
+    text.trim_start().trim_start_matches("▷ User:").trim_start().strip_prefix(TICK_MARKER)
 }
 
 /// Build the schedule a set request asks for, or `None` to clear it.
@@ -592,7 +602,7 @@ mod tests {
 
     use super::{
         CLAIM_SQL, DEFAULT_MAX_TICKS, MIN_INTERVAL_SECS, Skip, Snapshot, TIMER_CLAIM_SQL,
-        cache_ttl_secs, decide, default_interval_secs, is_human_message, is_tick,
+        cache_ttl_secs, decide, default_interval_secs, is_human_message, is_tick, is_timer_wake,
         schedule_from_request, skip_reason, stamp_tick, tick_prompt, timer_prompt, unique_accounts,
         usage_too_high,
     };
@@ -749,6 +759,7 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 11, 16, 9, 0, 0).unwrap();
         let text = timer_prompt(now, "check the CI run");
         assert_eq!(text, "[cctui keep-alive timer 2026-11-16T09:00:00Z] check the CI run");
+        assert!(is_timer_wake(&text) && !is_timer_wake(&tick_prompt(now)));
         let mut payload = serde_json::json!({ "role": "user", "text": text });
         assert!(stamp_tick(&mut payload));
         assert!(!is_human_message(&payload));
