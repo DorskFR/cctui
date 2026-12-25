@@ -172,19 +172,19 @@ it('finds the worst window', () => {
 	settle();
 });
 
-// The pickers say what the header says: over the cap beats fuller, and a provider with neither a 5h
-// nor a weekly window reads as its fullest. All lists of up to three windows of six, with and without a cap.
+// The pickers say what the header says: over the cap beats fuller, a provider with neither a 5h nor a
+// weekly window reads as its fullest, and one with a spend alone has no number. All lists of up to three windows of six, with and without a cap.
 it('gives a credential one number', () => {
 	const pool = [
 		win('session', 30), win('session', 85), win('weekly_all', 60), win('weekly_all', NaN),
-		win('weekly_model:x', 95), win('usd_5h', 12.5)
+		win('weekly_model:x', 95), { ...win('usd_5h', 0), kind: 'usd' }
 	];
 	for (const windows of lists(pool, 3))
 		for (const cap of [null, 20, 90]) {
 			const first = (key: string) => windows.find((w) => w.key === key)?.utilization ?? NaN;
 			const [five, week] = [first('session'), first('weekly_all')];
 			const quota = [five, week].filter((u) => !Number.isNaN(u));
-			const rest = windows.map((w) => w.utilization).filter((u) => !Number.isNaN(u));
+			const rest = windows.filter((w) => w.kind !== 'usd').map((w) => w.utilization).filter((u) => !Number.isNaN(u));
 			const fiveWarns = five >= (cap ?? 80);
 			const want = fiveWarns ? five : quota.length > 0 ? Math.max(...quota) : rest.length > 0 ? Math.round(Math.max(...rest)) : null;
 			same([windows, cap], headlinePct(windows, (id, w) => (id === 'p' && w === 'session' ? cap : null), 'p'), want);

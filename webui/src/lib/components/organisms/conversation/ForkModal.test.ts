@@ -33,7 +33,7 @@ function render(over: Partial<Record<string, unknown>> = {}) {
 		target: document.body,
 		props: {
 			archived: false,
-			isCodexSession: false,
+			harness: 'claude-code',
 			parentTokens: 12_000,
 			models: [{ v: 'opus', label: 'Opus', disabled: false }],
 			efforts: ['', 'high'],
@@ -54,6 +54,14 @@ describe('ForkModal', () => {
 		expect(document.querySelector('dialog[data-tsu="Modal"]')).not.toBeNull();
 		expect(document.querySelector('.fork-scrim, .fork-modal, [role="dialog"]:not(dialog)')).toBeNull();
 		expect(document.querySelectorAll('.sheet-body select')).toHaveLength(2);
+	});
+
+	it('offers no model where the fork keeps the one it has', () => {
+		render({ harness: 'opencode', picksModel: false });
+		expect(document.querySelector('#fork-model')).toBeNull();
+		expect(document.querySelectorAll('.sheet-body select')).toHaveLength(0);
+		expect(document.querySelector('.sheet-body')?.textContent).toContain('OpenCode');
+		expect(document.querySelector('.sheet-body')?.textContent).not.toContain('Adjust the model');
 	});
 
 	it('routes cancel and submit through the footer buttons', () => {

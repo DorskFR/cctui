@@ -308,6 +308,16 @@ mod tests {
         assert!(is_cold(Some(now - Duration::minutes(61)), now, ttl));
     }
 
+    #[test]
+    fn a_cache_of_minutes_never_replaces_the_session() {
+        let ttl = |adapter, model| lasts(crate::keepalive::ttl_secs(Some(adapter), model, false));
+        assert!(ttl("claude-code", None));
+        assert!(ttl("codex", Some("gpt-5.6")));
+        assert!(!ttl("opencode", Some("kimi-k2.5")));
+        assert!(!ttl("gemini", None));
+        assert!(!lasts(crate::keepalive::ttl_secs(Some("claude-code"), None, true)));
+    }
+
     fn ask(questions: Option<Value>) -> PendingAsk {
         PendingAsk {
             session_id: "s".into(),
