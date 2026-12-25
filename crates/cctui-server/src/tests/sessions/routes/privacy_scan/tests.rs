@@ -318,6 +318,43 @@ async fn an_original_beside_its_masked_copy_does_not_keep_the_secret() {
     cleanup(&pool, uid, machine).await;
 }
 
+/// Only the two indexes over the content of a row prove that a copy exists.
+/// Any other unique index makes the write an error, and the row stays.
+#[tokio::test]
+async fn a_violation_of_another_unique_index_deletes_nothing() {
+    let Some((pool, uid, machine)) = setup("privacy_scan_other_index").await else { return };
+    let sid = seed_session(&pool, uid, machine).await;
+    let index = format!("privacy_scan_test_{}", machine.simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE UNIQUE INDEX {index} ON stream_events ((payload ->> 'mark')) \
+          WHERE session_id = '{sid}' AND payload ->> 'text' LIKE '%[REDACTED:%'"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    for text in ["one", "two"] {
+        sqlx::query(
+            "INSERT INTO stream_events (session_id, event_type, payload) \
+             VALUES ($1, 'message', $2)",
+        )
+        .bind(&sid)
+        .bind(json!({ "role": "user", "mark": "same", "text": format!("{text} {TOKEN}") }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let id = insert_job(&pool, uid, false).await;
+    run(AppState::for_test(pool.clone()), spec(id, uid, false)).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX {index}"))).execute(&pool).await.unwrap();
+
+    let j = job(&pool, id).await;
+    assert_eq!((j.status.as_str(), j.rows_changed), ("failed", 1), "{:?}", j.error);
+    let texts = texts(&pool, uid).await;
+    assert_eq!(texts.len(), 2, "no row is gone: {texts:?}");
+    assert_eq!(texts.iter().filter(|t| t.contains(TOKEN)).count(), 1, "{texts:?}");
+    cleanup(&pool, uid, machine).await;
+}
+
 #[tokio::test]
 async fn one_running_job_per_user() {
     let Some((pool, uid, machine)) = setup("privacy_scan_single").await else { return };

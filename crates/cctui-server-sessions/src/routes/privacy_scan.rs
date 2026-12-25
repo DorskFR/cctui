@@ -564,6 +564,10 @@ async fn write_batch(pool: &PgPool, ids: &[i64], updates: &[(i64, Value)]) -> Ve
     left
 }
 
+/// The unique indexes that hold the content of a row: a violation of one says
+/// that the same row is stored already. No other may lead to a deletion.
+const SAME_ROW: [&str; 2] = ["stream_events_dedup_turn_idx", "stream_events_dedup_line_idx"];
+
 /// Where the redacted row is stored already, the original is a second copy of
 /// it that still holds the secret, so it goes.
 async fn write_row(pool: &PgPool, id: i64, payload: &Value) -> Result<(), sqlx::Error> {
@@ -573,7 +577,10 @@ async fn write_row(pool: &PgPool, id: i64, payload: &Value) -> Result<(), sqlx::
         .execute(pool)
         .await;
     match written {
-        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
+        Err(sqlx::Error::Database(db))
+            if db.is_unique_violation()
+                && db.constraint().is_some_and(|index| SAME_ROW.contains(&index)) =>
+        {
             sqlx::query("DELETE FROM stream_events WHERE id = $1").bind(id).execute(pool).await?;
         }
         written => {
