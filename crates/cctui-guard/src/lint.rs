@@ -13,7 +13,7 @@ use std::fmt;
 
 use crate::ir::{NetworkDefault, Rule, Workflow};
 use crate::parser::expand_set;
-use crate::rules::{is_builtin_tool_keyword, names_only_tools};
+use crate::rules::is_builtin_tool_keyword;
 
 /// Severity of a lint [`Diagnostic`]. Any [`Severity::Error`] fails the lint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,14 +356,6 @@ fn report_contradictions(
             severity: Severity::Warning,
             step: Some(step.id),
             message: "[allowed] names only empty sets, so no tool runs".to_string(),
-        });
-    } else if !disallow_wild && names_only_tools(&allowed) {
-        diagnostics.push(Diagnostic {
-            severity: Severity::Warning,
-            step: Some(step.id),
-            message: "[allowed] names only tools, so every shell command runs — name the \
-                      commands the step needs, such as 'git log', or 'Bash' for all"
-                .to_string(),
         });
     }
 

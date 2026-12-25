@@ -380,7 +380,7 @@ fn a_command_in_a_set_is_no_misspelt_set() {
 fn a_step_without_a_shell_is_named() {
     let sets = "[code-read]: Read, Grep\n[none]:\n";
     let cases: [(&[&str], &[&str], &str); 6] = [
-        (&["code-read", "Write"], &["git push"], "every shell command runs"),
+        (&["code-read", "Write"], &["git push"], ""),
         (&["none"], &[], "no tool runs"),
         (&["code-read", "Bash"], &[], ""),
         (&["code-read", "git log"], &[], ""),

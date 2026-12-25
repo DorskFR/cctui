@@ -299,8 +299,10 @@ sets and are expanded recursively (circular references are broken safely).
 
 > Note: `Bash` is deliberately excluded from `code-read`/`code-write`. Git/GitHub
 > keywords match Bash commands by substring, so steps that omit `Bash`
-> but name a command only permit Bash commands that match one. Add `Bash` explicitly
+> only permit Bash commands that match one, and none at all when the list names
+> only built-in tools (`[allowed]: Read, Grep`). Add `Bash` explicitly
 > to `[allowed]` when a step needs arbitrary shell (e.g. `npm test`, `tsc`).
+> `curl` to the guard itself always works.
 
 ### Inline sets + `[rules]` imports (prompt owns its control surface)
 
