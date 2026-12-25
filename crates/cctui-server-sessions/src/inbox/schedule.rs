@@ -10,6 +10,7 @@ use crate::context::SessionsContext;
 use crate::keepalive::at_rest_sql;
 use crate::presets::tz;
 use crate::routes::inbox::DEFAULT_TOPIC;
+use cctui_server_kernel::notify_types::{self as notify, NewNotification};
 
 const BATCH: i64 = 50;
 pub const SKIPPED: &str = "skipped: the previous run is still working";
@@ -145,6 +146,50 @@ async fn fire(pool: &PgPool, due: &Due, now: DateTime<Utc>) -> sqlx::Result<Opti
     Ok(written.then_some(lane_id))
 }
 
+#[derive(sqlx::FromRow)]
+struct Parked {
+    id: Uuid,
+    user_id: Uuid,
+    name: String,
+    timezone: String,
+}
+
+impl Parked {
+    fn notice(&self) -> NewNotification {
+        let title = format!("Schedule stopped: {}", self.name);
+        let mut n = NewNotification::new(self.user_id, notify::kind::INBOX_STUCK, title);
+        n.severity = "high";
+        n.collapse_key = Some(format!("schedule_zone:{}", self.id));
+        n.body = Some(format!(
+            "The database no longer knows its time zone {}, so it has no next run and the one \
+             due now did not start. Save it with another time zone to start it again.",
+            self.timezone
+        ));
+        n
+    }
+}
+
+/// Takes due schedules whose time zone the database no longer knows, as after
+/// an update of its zone data, out of the sweep. [`backfill`] schedules them
+/// again once their zone is known.
+async fn park_unknown_zones(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    only: Option<Uuid>,
+) -> sqlx::Result<Vec<Parked>> {
+    sqlx::query_as(
+        "UPDATE presets SET next_fire_at = NULL \
+         WHERE cron IS NOT NULL AND enabled AND next_fire_at <= $1 \
+           AND ($2::uuid IS NULL OR id = $2) AND timezone <> 'UTC' \
+           AND timezone NOT IN (SELECT name FROM pg_timezone_names) \
+         RETURNING id, user_id, name, timezone",
+    )
+    .bind(now)
+    .bind(only)
+    .fetch_all(pool)
+    .await
+}
+
 /// A missed window fires once, then the schedule resumes from `now`. Returns
 /// the lanes that got a new event.
 pub async fn fire_due(pool: &PgPool, now: DateTime<Utc>) -> sqlx::Result<Vec<Uuid>> {
@@ -170,8 +215,13 @@ async fn fire_due_of(
     .await?;
     let mut lanes = Vec::new();
     for row in &due {
-        if let Some(lane) = fire(pool, row, now).await? {
-            lanes.push(lane);
+        match fire(pool, row, now).await {
+            Ok(lane) => lanes.extend(lane),
+            // One schedule the database refuses does not hold up the others.
+            Err(e @ sqlx::Error::Database(_)) => {
+                tracing::warn!(preset = %row.id, "schedule not fired: {e}");
+            }
+            Err(e) => return Err(e),
         }
     }
     Ok(lanes)
@@ -185,7 +235,9 @@ async fn backfill_of(pool: &PgPool, now: DateTime<Utc>, only: Option<Uuid>) -> s
     let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT id, cron, timezone FROM presets \
          WHERE cron IS NOT NULL AND enabled AND next_fire_at IS NULL \
-           AND ($2::uuid IS NULL OR id = $2) LIMIT $1",
+           AND ($2::uuid IS NULL OR id = $2) \
+           AND (timezone = 'UTC' OR timezone IN (SELECT name FROM pg_timezone_names)) \
+         LIMIT $1",
     )
     .bind(BATCH)
     .bind(only)
@@ -246,6 +298,14 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
     if let Err(e) = backfill(state.pool(), now).await {
         tracing::warn!("preset schedule backfill failed: {e}");
     }
+    match park_unknown_zones(state.pool(), now, None).await {
+        Ok(parked) => {
+            for schedule in &parked {
+                super::guards::alert(state, schedule.notice());
+            }
+        }
+        Err(e) => tracing::warn!("preset schedule zone check failed: {e}"),
+    }
     match fire_due(state.pool(), now).await {
         Ok(lanes) => {
             for lane in lanes {
@@ -264,8 +324,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        DEFAULT_TOPIC, SKIPPED, STUCK_EVENT_SECS, backfill_of, fire_due_of, preset_lane,
-        run_is_live, run_now, scheduled_body, source_id,
+        DEFAULT_TOPIC, SKIPPED, STUCK_EVENT_SECS, backfill_of, fire_due_of, park_unknown_zones,
+        preset_lane, run_is_live, run_now, scheduled_body, source_id,
     };
     use crate::presets::store_tests::seed_owner;
     use crate::presets::{store, validate};
@@ -668,6 +728,45 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(sources, ["schedule", "schedule"]);
+    }
+
+    #[tokio::test]
+    async fn a_schedule_whose_timezone_is_gone_is_parked_and_fails_no_sweep() {
+        let Some(pool) = pool("a_schedule_whose_timezone_is_gone").await else { return };
+        let owner = seed_owner(&pool, "crongone").await;
+        let req = LaunchPresetRequest {
+            timezone: Some("Asia/Tokyo".into()),
+            ..request(owner.machine, Some("0 7 * * *"))
+        };
+        let preset = store::create(&pool, owner.user, &validate(&req).unwrap()).await.unwrap();
+        let (now, only) = (Utc::now(), Some(preset.id));
+        let due = Utc.with_ymd_and_hms(2020, 1, 6, 9, 5, 0).unwrap();
+        set_tick(&pool, preset.id, due).await;
+        assert!(park_unknown_zones(&pool, now, only).await.unwrap().is_empty(), "a known zone");
+
+        set_zone(&pool, preset.id, "Mars/Olympus").await;
+        assert!(fire_due_of(&pool, now, only).await.unwrap().is_empty(), "the sweep goes on");
+
+        let parked = park_unknown_zones(&pool, now, only).await.unwrap();
+        assert_eq!(parked.len(), 1);
+        let notice = parked[0].notice();
+        assert_eq!(notice.user_id, owner.user);
+        assert!(notice.body.is_some_and(|body| body.contains("Mars/Olympus")));
+        assert_eq!(next_fire_at(&pool, preset.id).await, None);
+        assert!(park_unknown_zones(&pool, now, only).await.unwrap().is_empty(), "told once");
+        assert_eq!(backfill_of(&pool, now, only).await.unwrap(), 0);
+
+        set_zone(&pool, preset.id, "Asia/Tokyo").await;
+        assert_eq!(backfill_of(&pool, now, only).await.unwrap(), 1, "it resumes with its zone");
+    }
+
+    async fn set_zone(pool: &PgPool, id: Uuid, zone: &str) {
+        sqlx::query("UPDATE presets SET timezone = $2 WHERE id = $1")
+            .bind(id)
+            .bind(zone)
+            .execute(pool)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

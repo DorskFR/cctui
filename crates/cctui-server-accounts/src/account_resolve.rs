@@ -410,6 +410,7 @@ mod tests {
                 utilization: five_hour_pct,
                 amount_usd: None,
                 resets_at: Some(chrono::Utc::now() + chrono::Duration::hours(3)),
+                window_seconds: None,
                 model_id: None,
                 model_display_name: None,
             }],
