@@ -676,6 +676,8 @@ impl CommandPump {
         let parent = self.registry.lock().await.get(&parent_local_id).map(|r| r.cfg.clone());
         if spec.permission_mode.is_none() {
             inherit_permissions(&mut cfg, parent.as_ref(), recorded_mode);
+        } else if let Some(parent) = parent.as_ref().filter(|cfg| cfg.hook_policy.is_some()) {
+            cfg.keep_network_of(parent);
         }
         let parent_policy = parent.and_then(|cfg| cfg.hook_policy);
         cfg.hook_policy = inherit_hook_policy(parent_policy, cfg.hook_policy.take());
@@ -1711,6 +1713,41 @@ done
         Forked,
         /// Forked after a restart.
         ForkedRestarted,
+    }
+
+    /// A machine may set the network apart from the mode. A thread this daemon knows keeps it when
+    /// it comes back or is forked in the same mode, and in a stricter one gets no more.
+    #[test]
+    fn a_known_thread_keeps_its_network() {
+        for (own, network, server, want) in [
+            ("on-request", true, "auto", true),
+            ("on-request", false, "auto", false),
+            ("untrusted", true, "ask", true),
+            ("untrusted", false, "ask", false),
+            ("untrusted", false, "yolo", false),
+            ("on-request", false, "ask", false),
+            ("on-request", true, "ask", true),
+        ] {
+            let mut known = AppServerConfig {
+                approval_policy: own.to_owned(),
+                network_access: network,
+                hook_policy: Some(HookPolicy::default()),
+                ..AppServerConfig::default()
+            };
+            let mode = PermissionMode::from_session_label(server).unwrap();
+            let mut fork = AppServerConfig::default();
+            fork.set_permission_mode(mode);
+            fork.keep_network_of(&known);
+            known.restore_permissions(Some(mode), false);
+            let case = format!("{own} with network {network}, the server says {server}");
+            assert_eq!(known.network_access, want, "{case}");
+            if server == "yolo" {
+                assert_eq!(known.approval_policy, own, "{case}");
+            } else {
+                assert_eq!(known.permission_mode(), Some(mode), "{case}");
+                assert_eq!(fork.network_access, want, "fork of {case}");
+            }
+        }
     }
 
     /// The record of the thread as a restarted daemon reads it back, from one

@@ -108,9 +108,24 @@ impl AppServerConfig {
     pub fn restore_permissions(&mut self, recorded: Option<PermissionMode>, rebuilt: bool) {
         if rebuilt {
             self.set_permission_mode(recorded.unwrap_or(PermissionMode::Ask));
-        } else if let (Some(recorded), Some(own)) = (recorded, self.permission_mode()) {
-            self.set_permission_mode(PermissionMode::stricter(own, recorded));
+        } else if let (Some(recorded), Some(own)) = (recorded, self.permission_mode())
+            && recorded.rank() < own.rank()
+        {
+            let own = self.clone();
+            self.set_permission_mode(recorded);
+            self.keep_network_of(&own);
         }
+    }
+
+    /// Gives this thread no more network than `origin` has. In the same mode it
+    /// gets the same: a machine may have its own setting beside the mode's.
+    pub fn keep_network_of(&mut self, origin: &Self) {
+        const FENCED: &str = "workspace-write";
+        if self.sandbox_mode != FENCED || origin.sandbox_mode != FENCED {
+            return;
+        }
+        let same_mode = self.approval_policy == origin.approval_policy;
+        self.network_access = origin.network_access && (same_mode || self.network_access);
     }
 
     /// The string-valued `-c key="value"` overrides passed to `codex
