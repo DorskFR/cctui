@@ -33,6 +33,7 @@
 	import { pluginSpawn } from '#lib/plugins/spawnRequest.svelte.ts';
 	import Login from '#lib/components/organisms/Login.svelte';
 	import FeedbackPanel from '#lib/components/organisms/FeedbackPanel.svelte';
+	import ShareTargetsHost from '#lib/components/organisms/ShareTargetsHost.svelte';
 	import LiveVoiceHost from '#lib/components/organisms/LiveVoiceHost.svelte';
 	import { liveSession } from '#lib/voice/liveSession.svelte.ts';
 	import type { VersionInfo } from '@bindings/VersionInfo';
@@ -284,6 +285,7 @@
 	<!-- Outside the key and the outage screen above: both rebuild the app, and
 	     live voice goes on through them. -->
 	<LiveVoiceHost signedIn={workspaceAvailable === true && auth.isAuthed} />
+	<ShareTargetsHost signedIn={workspaceAvailable === true && auth.isAuthed} />
 	<SlowLoadLine />
 	<div class="toaster-host"><Toaster position={settings.toastPosition} /></div>
 </PersistQueryClientProvider>
