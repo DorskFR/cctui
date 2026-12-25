@@ -563,7 +563,7 @@ no wildcard DNS record and no certificate to issue, and the preview is served
 by the same server on the same port. The local stack (`deploy/local`) sets it
 by default, and its web container passes hosts that start with `cctui-pv-` on to
 the server. A browser also needs the preview origin in the page's
-`frame-src` to frame it — `webui/nginx.conf` allows
+`frame-src` to frame it — `deploy/local/proxy.conf` allows
 `http://*.localhost:*`.
 
 Inside a session, `cctui-daemon preview open --port <n>` registers the port and
