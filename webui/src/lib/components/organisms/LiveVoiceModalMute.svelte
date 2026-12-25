@@ -25,7 +25,8 @@
 		return () => seen.disconnect();
 	});
 
-	const label = $derived(voice.muted ? m.voice_live_unmute() : m.voice_live_mute());
+	const muted = $derived(voice.muted || voice.asleep);
+	const label = $derived(muted ? m.voice_live_unmute() : m.voice_live_mute());
 
 	const into = (to: Element) => (node: HTMLElement) => {
 		to.insertBefore(node, to.lastElementChild);
@@ -37,10 +38,10 @@
 	{#key head}
 		<span class="mute" data-journey="voice-modal-mute" {@attach into(head)}>
 			<IconButton
-				icon={voice.muted ? 'mic-off' : 'mic'}
+				icon={muted ? 'mic-off' : 'mic'}
 				variant="ghost"
-				tone={voice.muted ? 'neutral' : 'accent'}
-				pressed={voice.muted}
+				tone={muted ? 'neutral' : 'accent'}
+				pressed={muted}
 				{label}
 				title={label}
 				onclick={() => voice.toggleMute()}

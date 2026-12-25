@@ -1,6 +1,6 @@
 /** The soft sounds that tell, without looking, what became of a message.
  *  Rendered here, so there is no file to load when one is due. */
-export type VoiceTone = 'sent' | 'unsent' | 'aside';
+export type VoiceTone = 'sent' | 'unsent' | 'aside' | 'mute' | 'unmute';
 
 /** One tap on a small wooden block. */
 export interface Tap {
@@ -13,7 +13,7 @@ export interface Tap {
 }
 
 /** Rising when sent, low and level when not; two light knocks and a lower one when
- *  another session asks to speak. */
+ *  another session asks to speak. Falling when muted by voice, rising after it. */
 export const TONES: Record<VoiceTone, readonly Tap[]> = {
 	sent: [
 		{ hz: 349, atMs: 0, ms: 200, gain: 0.125 },
@@ -27,6 +27,14 @@ export const TONES: Record<VoiceTone, readonly Tap[]> = {
 		{ hz: 392, atMs: 0, ms: 120, gain: 0.11 },
 		{ hz: 392, atMs: 100, ms: 120, gain: 0.11 },
 		{ hz: 330, atMs: 210, ms: 230, gain: 0.14 }
+	],
+	mute: [
+		{ hz: 392, atMs: 0, ms: 160, gain: 0.12 },
+		{ hz: 262, atMs: 110, ms: 260, gain: 0.16 }
+	],
+	unmute: [
+		{ hz: 262, atMs: 0, ms: 160, gain: 0.14 },
+		{ hz: 392, atMs: 110, ms: 260, gain: 0.14 }
 	]
 };
 
@@ -58,7 +66,9 @@ const KNOCK_HZ = 977;
 export const TONE_HZ: Record<VoiceTone, readonly number[]> = {
 	sent: pitches(TONES.sent),
 	unsent: pitches(TONES.unsent),
-	aside: pitches(TONES.aside)
+	aside: pitches(TONES.aside),
+	mute: pitches(TONES.mute),
+	unmute: pitches(TONES.unmute)
 };
 
 function pitches(taps: readonly Tap[]): number[] {

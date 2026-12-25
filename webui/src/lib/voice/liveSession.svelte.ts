@@ -174,7 +174,7 @@ export class LiveSession {
 		return {
 			active: this.active,
 			status: this.voice.status,
-			muted: this.voice.muted,
+			muted: this.voice.muted || !!this.voice.asleep,
 			sessionId: this.active ? this.sessionId : null,
 			sessionName: this.active ? this.sessionName : ''
 		};
