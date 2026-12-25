@@ -3344,7 +3344,7 @@
 	"webhooks_error_rate": "Enter a whole number from {min} to {max}",
 	"webhooks_outcome_over_budget": "Over budget",
 	"webhooks_budget_label": "Spend cap (USD)",
-	"webhooks_budget_hint": "Calls are turned away while the sessions this webhook started in the window cost this much. Empty means no cap.",
+	"webhooks_budget_hint": "Calls are turned away while the sessions this webhook started in the window, with their subagents, cost this much. Empty means no cap.",
 	"webhooks_budget_placeholder": "No cap",
 	"webhooks_window_label": "Window (hours)",
 	"webhooks_error_budget": "Enter an amount above 0 and at most {max}, with up to two decimals",
