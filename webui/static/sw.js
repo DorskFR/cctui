@@ -21,6 +21,12 @@ const SHARE_PATH = '/share';
 const SHARE_CACHE = 'cctui-share';
 const SHARE_STASH = '/__share/';
 const SHARE_FIELDS = ['title', 'text', 'url'];
+/** The session to share to, by id. Only our own page may name one, on behalf of a native shell: a form of another
+ *  site arrives as a navigation, and a link never gets here. */
+const SHARE_TARGET = 'target';
+/** Longer text waits with the files: servers refuse long addresses. */
+const SHARE_TEXT_MAX = 1500;
+const SHARES_KEPT = 3;
 const API = '/api/v1';
 const LOOKUP_MS = 4000;
 
@@ -316,39 +322,62 @@ function isShare(request) {
 	return url.origin === self.location.origin && url.pathname === SHARE_PATH;
 }
 
+/** Shares nobody took. An id starts with its time, so the names sort by age. */
+async function dropOldShares(cache) {
+	const idOf = (req) => new URL(req.url).pathname.slice(SHARE_STASH.length).split('/')[0];
+	const all = await cache.keys();
+	const keep = new Set([...new Set(all.map(idOf))].sort().slice(1 - SHARES_KEPT));
+	await Promise.all(all.filter((req) => !keep.has(idOf(req))).map((req) => cache.delete(req)));
+}
+
 async function receiveShare(request) {
-	const target = new URL(SHARE_PATH, self.location.origin);
+	const page = new URL(SHARE_PATH, self.location.origin);
+	const lost = () => {
+		const url = new URL(page);
+		url.searchParams.set('lost', '1');
+		return Response.redirect(url.href, 303);
+	};
 	let form = null;
 	try {
 		form = await request.formData();
 	} catch {
-		return Response.redirect(target.href, 303);
+		return lost();
 	}
+	/** What waits in the cache, by its last path part. */
+	const stash = new Map();
+	form.getAll('files')
+		.filter((f) => typeof f !== 'string' && f.size > 0)
+		.forEach((f, i) => {
+			const headers = {
+				'content-type': f.type || 'application/octet-stream',
+				'x-share-name': encodeURIComponent(f.name || `shared-${i + 1}`)
+			};
+			stash.set(String(i), new Response(f, { headers }));
+		});
 	for (const key of SHARE_FIELDS) {
 		const v = form.get(key);
-		if (typeof v === 'string' && v.trim()) target.searchParams.set(key, v);
+		if (typeof v !== 'string' || !v.trim()) continue;
+		if (encodeURIComponent(v).length <= SHARE_TEXT_MAX) page.searchParams.set(key, v);
+		else stash.set(key, new Response(v));
 	}
-	const files = form.getAll('files').filter((f) => typeof f !== 'string' && f.size > 0);
-	if (files.length) {
+	const target = form.get(SHARE_TARGET);
+	if (typeof target === 'string' && target && request.mode !== 'navigate') stash.set(SHARE_TARGET, new Response(target));
+	if (stash.size) {
 		const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-		await caches.delete(SHARE_CACHE);
-		const cache = await caches.open(SHARE_CACHE);
-		await Promise.all(
-			files.map((f, i) =>
-				cache.put(
-					new URL(`${SHARE_STASH}${id}/${i}`, self.location.origin).href,
-					new Response(f, {
-						headers: {
-							'content-type': f.type || 'application/octet-stream',
-							'x-share-name': encodeURIComponent(f.name || `shared-${i + 1}`)
-						}
-					})
+		try {
+			const cache = await caches.open(SHARE_CACHE);
+			await dropOldShares(cache);
+			await Promise.all(
+				[...stash].map(([part, res]) =>
+					cache.put(new URL(`${SHARE_STASH}${id}/${part}`, self.location.origin).href, res)
 				)
-			)
-		);
-		target.searchParams.set('files', id);
+			);
+		} catch {
+			return lost();
+		}
+		page.searchParams.set('files', id);
 	}
-	return Response.redirect(target.href, 303);
+	return Response.redirect(page.href, 303);
 }
 
 self.addEventListener('install', () => self.skipWaiting());
