@@ -86,6 +86,8 @@ export const SPOKEN_LANGUAGES: readonly SpokenLanguage[] = ['auto', 'en', 'fr'];
  *  when the socket closes. */
 export const TRANSCRIPT_WAIT_MS = 20_000;
 export const DELIVERY_WAIT_MS = 5_000;
+/** How long the server has a message wait for files still being uploaded. */
+const ATTACH_WAIT_MS = 15_000;
 
 /** How long after voice ended without a connection its last words are tried. */
 export const HAND_OVER_MS = 2 * 60_000;
@@ -185,6 +187,8 @@ export interface LiveVoiceDeps {
 	notSent?: () => void;
 	/** The call ended before these sessions could say what they had to. */
 	unheard?: (sessions: string[]) => void;
+	/** The files of this `attach` went with a message. */
+	attached?: (id: string) => void;
 	/** The user named another session: they speak with it from now on. */
 	moved?: (sessionId: string, name: string) => void;
 	chunker?: Partial<ChunkerOptions>;
@@ -205,7 +209,7 @@ function parse(data: unknown): VoiceServerMsg | null {
 }
 
 /** `randomUUID` exists only on a secure origin. */
-function conversationId(): string {
+export function randomId(): string {
 	return crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
@@ -271,6 +275,12 @@ export class LiveVoice {
 	/** What the server was last told to speak with. */
 	private toldVoice = '';
 	private toldRoster = '';
+	/** Files that wait for the next message, by session. */
+	private staged = new Map<string, Extract<VoiceClientMsg, { type: 'attach' }>>();
+	/** The sessions that continue others, by the one they continue. */
+	private heirs = new Map<string, string>();
+	/** Delivers the last words of a call that is over. */
+	private closing: SocketLike | null = null;
 	/** The microphone is to be opened anew, once nothing is in the way. */
 	private staleMic = false;
 	private opened = false;
@@ -419,7 +429,9 @@ export class LiveVoice {
 		this.othersSpeak = true;
 		this.opened = false;
 		this.ended = false;
-		this.conversation = conversationId();
+		this.conversation = randomId();
+		this.staged = new Map();
+		this.heirs.clear();
 		this.dealt = 0;
 		this.ticket = null;
 		this.heard = [];
@@ -467,6 +479,7 @@ export class LiveVoice {
 			this.heardAt = Date.now();
 			this.sendMode();
 			this.sendRoster();
+			for (const msg of this.staged.values()) this.send(msg);
 			this.send({
 				type: 'resume',
 				conversation: this.conversation,
@@ -659,6 +672,7 @@ export class LiveVoice {
 			this.mode(),
 			...(this.multi ? [{ type: 'roster', sessions: this.roster() } as const] : [])
 		];
+		const { staged } = this;
 		const { conversation } = this;
 		let { dealt } = this;
 		let tries = 0;
@@ -686,8 +700,10 @@ export class LiveVoice {
 		};
 		/** `counted`: utterances this connection has said are dealt with. */
 		const use = (s: SocketLike, counted: number, resuming: boolean) => {
+			this.closing = s;
 			const end = () => {
 				clearTimeout(timer);
+				if (this.closing === s) this.closing = null;
 				this.drop(s);
 				over();
 			};
@@ -725,7 +741,10 @@ export class LiveVoice {
 						this.unsent();
 						break;
 					case 'transcript':
-						wait(DELIVERY_WAIT_MS);
+						wait(DELIVERY_WAIT_MS + ([...staged.values()].some((f) => !f.files) ? ATTACH_WAIT_MS : 0));
+						break;
+					case 'attached':
+						this.attached(msg.id);
 						break;
 				}
 			};
@@ -735,7 +754,7 @@ export class LiveVoice {
 			s.binaryType = 'arraybuffer';
 			use(s, 0, true);
 			s.onopen = () => {
-				for (const m of hello) s.send(JSON.stringify(m));
+				for (const m of [...hello, ...staged.values()]) s.send(JSON.stringify(m));
 				s.send(JSON.stringify({ type: 'resume', conversation, utterances: dealt, again: true, silent: true }));
 				s.send(JSON.stringify({ type: 'end' }));
 				told = true;
@@ -929,6 +948,22 @@ export class LiveVoice {
 		this.lost();
 	}
 
+	/** These uploaded files go with the next message to the session; `null`
+	 *  while they upload, none to take them back. */
+	attach(session: string, id: string, files: string[] | null) {
+		const to = this.heirs.get(session) ?? session;
+		const msg = { type: 'attach', id, session_id: to, files } as const;
+		if (files && !files.length) this.staged.delete(to);
+		else this.staged.set(to, msg);
+		if (!this.socket && this.closing?.readyState === 1) this.closing.send(JSON.stringify(msg));
+		else this.send(msg);
+	}
+
+	private attached(id: string) {
+		for (const [session, msg] of this.staged) if (msg.id === id) this.staged.delete(session);
+		this.deps.attached?.(id);
+	}
+
 	private sendRoster() {
 		if (!this.multi) return;
 		const sessions = this.roster();
@@ -936,6 +971,16 @@ export class LiveVoice {
 		this.tellQueued();
 		this.toldRoster = JSON.stringify(sessions);
 		this.send({ type: 'roster', sessions });
+	}
+
+	/** The files of a session go to the one that continues it. */
+	private passOn(from: string, to: string) {
+		for (const [old, heir] of this.heirs) if (heir === from) this.heirs.set(old, to);
+		this.heirs.set(from, to);
+		const msg = this.staged.get(from);
+		if (!msg || this.staged.has(to)) return;
+		this.staged.delete(from);
+		this.attach(to, msg.id, msg.files);
 	}
 
 	private roster() {
@@ -1475,6 +1520,7 @@ export class LiveVoice {
 			case 'superseded':
 				this.up.renamed(msg.from, msg.to);
 				this.deps.talk?.({ type: 'superseded', from: msg.from, to: msg.to });
+				this.passOn(msg.from, msg.to);
 				break;
 			case 'resumed':
 				this.ticket = msg.ticket ?? null;
@@ -1482,6 +1528,9 @@ export class LiveVoice {
 				break;
 			case 'moved':
 				this.giveWay(msg.device);
+				break;
+			case 'attached':
+				this.attached(msg.id);
 				break;
 			case 'pong':
 				if (this.ping) this.ackedBytes = this.ping.sent;

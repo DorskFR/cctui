@@ -164,6 +164,16 @@ pub enum VoiceClientMsg {
         #[serde(default)]
         queued: Vec<VoiceQueued>,
     },
+    /// These staged files go with the next message to this session, in place
+    /// of those named before; an empty list takes them back. `attached` says
+    /// when they have gone.
+    Attach {
+        id: String,
+        session_id: String,
+        /// `None` while they are being uploaded: the message waits for them.
+        #[serde(default)]
+        files: Option<Vec<String>>,
+    },
     /// Preferences for the rest of the connection; each field keeps its
     /// previous value when absent.
     Mode {
@@ -254,6 +264,10 @@ pub enum VoiceServerMsg {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[cfg_attr(test, ts(as = "Option<bool>", optional))]
         quiet: bool,
+    },
+    /// The files of this `attach` went with a message.
+    Attached {
+        id: String,
     },
     Pong {},
     /// What the user says goes to this session from now on.

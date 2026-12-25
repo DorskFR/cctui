@@ -212,6 +212,9 @@ export function prefixImageTokens(text: string, files: File[], paths: string[]):
 	return text ? `${tokens.join(' ')}\n${text}` : tokens.join(' ');
 }
 
+/** Tells a file from another of its name, also once it was stored and read back. */
+export const fileId = (f: File): string => `${f.name} ${f.size} ${f.lastModified}`;
+
 /** Drop the file with `name` from the list. */
 export function removeFileByName(files: File[], name: string): File[] {
 	return files.filter((f) => f.name !== name);

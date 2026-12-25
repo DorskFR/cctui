@@ -2964,6 +2964,8 @@
 	"voice_menu_default": "Par défaut ({value})",
 	"voice_menu_default_unnamed": "Par défaut",
 	"voice_menu_all": "Tous les réglages de voix",
+	"voice_attach_failed": "La pièce jointe n’est pas partie, elle est toujours dans le champ de message : {message}",
+	"dictated_attach_busy": "La pièce jointe n’est pas encore prête : vos mots sont dans le champ de message, envoyez dans un instant.",
 	"voice_menu_failed": "La voix n’a pas été enregistrée : {error}",
 	"voice_echo_label": "Annulation d’écho",
 	"voice_echo_help": "Évite que le micro entende les réponses. Désactivée, le son peut être meilleur au casque. Enregistré sur cet appareil seulement.",

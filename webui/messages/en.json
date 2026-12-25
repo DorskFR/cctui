@@ -2964,6 +2964,8 @@
 	"voice_menu_default": "Default ({value})",
 	"voice_menu_default_unnamed": "Default",
 	"voice_menu_all": "All voice settings",
+	"voice_attach_failed": "The attachment was not sent and is still in the message field: {message}",
+	"dictated_attach_busy": "The attachment is not ready yet: your words are in the message field, press Send in a moment.",
 	"voice_menu_failed": "The voice was not saved: {error}",
 	"voice_echo_label": "Echo cancelling",
 	"voice_echo_help": "Keeps the microphone from hearing the replies. Off can sound better on headphones. Saved on this device only.",

@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until};
 use tracing::Instrument;
 
+use super::attach::Attachments;
 use super::audio::{MAX_CHUNK_BYTES, split_utterance};
 use super::desk::{Desk, Named, Route, SharedDesk, spoken_name};
 use super::mainline::{Delta, MainThread, squash};
@@ -600,6 +601,7 @@ fn spawn_listener<B: VoiceBackend>(
     claim: SharedClaim,
     out: mpsc::Sender<Outbound>,
     heard: mpsc::Sender<Heard>,
+    attachments: Attachments,
 ) -> Listener {
     let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
     let task = tokio::spawn(async move {
@@ -620,6 +622,7 @@ fn spawn_listener<B: VoiceBackend>(
             refused: false,
             told: (None, None),
             parked: None,
+            attachments,
             overtaken: None,
         };
         let mut job = Job::Warm;
@@ -723,6 +726,7 @@ struct Ear<B> {
     /// The part cadence last asked of the browser: live and batch.
     told: (Option<u32>, Option<u32>),
     parked: Option<Parked>,
+    attachments: Attachments,
     /// As in [`Job::Overtaken`], until the desk may know.
     overtaken: Option<(String, u64)>,
 }
@@ -1076,11 +1080,14 @@ impl<B: VoiceBackend> Ear<B> {
         let claim = claim_of(&self.claim);
         let style =
             self.prefs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).spoken_style;
-        let message = spoken_prompt(&text, style);
+        let named = to.clone();
         let to = match to {
             Some(to) => Some(self.backend.heir(&to).await.map_or(to, |heir| heir.to.id)),
             None => None,
         };
+        let taken = self.attachments.ready(&[named, to.clone()]).await;
+        let text = taken.as_ref().map_or_else(|| text.clone(), |t| t.with(&text));
+        let message = spoken_prompt(&text, style);
         let _ = self.heard.send(Heard::Sending { to: to.clone(), message: message.clone() }).await;
         let backend = self.backend.clone();
         let handed = Arc::new(AtomicBool::new(false));
@@ -1090,7 +1097,13 @@ impl<B: VoiceBackend> Ear<B> {
             told.store(delivery == Delivery::Handed, Ordering::SeqCst);
             Ok(())
         };
-        match claim.deal(utterances, send).await {
+        let dealt = claim.deal(utterances, send).await;
+        if let (Some(Ok(())), Some(taken)) = (&dealt, taken) {
+            self.attachments.gone(&taken.id);
+            let attached = VoiceServerMsg::Attached { id: taken.id };
+            let _ = self.out.send(Outbound::Control(attached)).await;
+        }
+        match dealt {
             Some(Ok(())) if handed.load(Ordering::SeqCst) => Heard::Handed(utterances),
             Some(Ok(())) => Heard::Sent(utterances),
             Some(Err(message)) => {
@@ -1361,6 +1374,7 @@ struct Engine<B: VoiceBackend> {
     behind: bool,
     behind_until: Option<Instant>,
     listener: Listener,
+    attachments: Attachments,
     hearing: Hearing,
     generation: u64,
     /// Times a session spoke up, and up to which one it was stopped.
@@ -1415,8 +1429,15 @@ impl<B: VoiceBackend> Engine<B> {
         };
         let synth = spawn_synth(mouth, notice_tx.clone(), 1);
         let claim: SharedClaim = Arc::new(Mutex::new(Arc::new(Claim::alone())));
-        let listener =
-            spawn_listener(backend.clone(), prefs.clone(), claim.clone(), out.clone(), heard_tx);
+        let attachments = Attachments::default();
+        let listener = spawn_listener(
+            backend.clone(),
+            prefs.clone(),
+            claim.clone(),
+            out.clone(),
+            heard_tx,
+            attachments.clone(),
+        );
         let desk = backend.desk();
         let focus = desk.as_ref().map(|desk| at_desk(desk, |d| d.focus().id.clone()));
         Self {
@@ -1444,6 +1465,7 @@ impl<B: VoiceBackend> Engine<B> {
             behind: false,
             behind_until: None,
             listener,
+            attachments,
             hearing: Hearing::default(),
             generation: 1,
             ups: 0,
@@ -1785,6 +1807,9 @@ impl<B: VoiceBackend> Engine<B> {
             }
             VoiceClientMsg::End {} => self.end(),
             VoiceClientMsg::Unheard { last, queued } => self.unheard(last, queued).await,
+            VoiceClientMsg::Attach { id, session_id, files } => {
+                self.attachments.stage(id, session_id, files);
+            }
             VoiceClientMsg::Interrupt {} => self.barge_in().await,
             VoiceClientMsg::Played { line_id } => self.played(&line_id),
             VoiceClientMsg::SendNow {} => {
@@ -4377,6 +4402,53 @@ mod tests {
     async fn hear(h: &mut Harness, text: &'static str) -> Vec<Outbound> {
         h.inbound.send(Inbound::Audio(Bytes::from_static(text.as_bytes()))).await.unwrap();
         h.collect_until(|f| matches!(f, Outbound::Control(VoiceServerMsg::Delivered { .. }))).await
+    }
+
+    async fn attach(h: &Harness, id: &str, session: &str, files: Option<&[&str]>) {
+        let files = files.map(|f| f.iter().map(|&f| f.to_owned()).collect());
+        let msg = VoiceClientMsg::Attach { id: id.into(), session_id: session.into(), files };
+        h.inbound.send(Inbound::Control(msg)).await.unwrap();
+    }
+
+    fn attached(id: &str) -> Outbound {
+        Outbound::Control(VoiceServerMsg::Attached { id: id.into() })
+    }
+
+    #[tokio::test]
+    async fn attached_files_go_with_the_next_message_to_their_session_only() {
+        let mut h = at_a_desk().await;
+        attach(&h, "1", "b", Some(&["/up/b/shot.png"])).await;
+        let frames = hear(&mut h, "Is it done?").await;
+        assert!(!frames.contains(&attached("1")), "they are for another session: {frames:?}");
+        let frames = hear(&mut h, "Ask backlog what this is.").await;
+        assert!(frames.contains(&attached("1")), "{frames:?}");
+        hear(&mut h, "And this?").await;
+        h.quiet().await;
+        let sent = Mock::log(&h.mock.sent);
+        assert!(sent[0].ends_with("\n\nIs it done?"), "{}", sent[0]);
+        assert!(
+            sent[1].ends_with("\n\n[shot.png]\nwhat this is.\n\nAttached file:\n- /up/b/shot.png"),
+            "{}",
+            sent[1]
+        );
+        assert!(sent[2].ends_with("\n\nAnd this?"), "once only: {}", sent[2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_waits_for_the_upload_of_its_files() {
+        let mut h = at_a_desk().await;
+        attach(&h, "1", "a", None).await;
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b"Look at this."))).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(Mock::log(&h.mock.sent).is_empty());
+        attach(&h, "1", "a", Some(&["/up/a/notes.txt"])).await;
+        h.collect_until(|f| *f == attached("1")).await;
+        let sent = Mock::log(&h.mock.sent);
+        assert!(
+            sent[0].ends_with("Look at this.\n\nAttached file:\n- /up/a/notes.txt"),
+            "{}",
+            sent[0]
+        );
     }
 
     #[tokio::test]

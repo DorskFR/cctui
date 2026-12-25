@@ -38,6 +38,7 @@
 	import ComposerVoiceOverlay from './ComposerVoiceOverlay.svelte';
 	import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 	import { DictationSession } from '#lib/voice/dictationSession.svelte.ts';
+	import { liveSession } from '#lib/voice/liveSession.svelte.ts';
 	import { pushToTalk } from '#lib/voice/pushToTalk.ts';
 	import { CacheColdClock } from './cacheCold.svelte';
 	import { followupDue } from './contextMeter';
@@ -144,13 +145,40 @@
 		() => session.id,
 		() => supportsAttachments && !archived
 	);
+	// Changes only with the session: the list hands over a new object on every refresh.
+	const sid = $derived(session.id);
 	const att = new PromptAttachments({
-		draftKey: () => composerKey(session.id),
+		draftKey: () => composerKey(sid),
 		enabled: () => supportsAttachments && !archived,
 		input: () => input,
 		setInput: (text) => (input = text),
 		stagedNames: () => (stagedQuery.data ?? []).map((a) => a.name),
 		el: () => scroll.textarea
+	});
+	const spoken = $derived(supportsAttachments && !archived && liveSession.reaches(sid));
+	const field = {
+		upload: (files: File[]) => stageFiles(files),
+		failed: (e: unknown) => toasts.error(m.voice_attach_failed({ message: errMessage(e) }))
+	};
+	$effect(() => {
+		if (!spoken || att.restoring) return;
+		void liveSession.calls;
+		// Sent as typed, they are not to go with what is said meanwhile.
+		const files = att.error || att.uploading ? [] : [...att.files];
+		const pending = att.images.pending.length > 0;
+		untrack(() => liveSession.files.show(sid, files, pending, field));
+	});
+	$effect(() => {
+		const id = sid;
+		const end = liveSession.files.onGone((gone, files) => {
+			if (gone !== id) return false;
+			att.drop(files);
+			return true;
+		});
+		return () => {
+			end();
+			liveSession.files.left(id);
+		};
 	});
 	let filePicker = $state<HTMLInputElement>();
 	const pickGuard = filePickGuard(() => toasts.error(m.attach_pick_lost()));
@@ -389,10 +417,31 @@
 	 *  into the draft. */
 	async function dictated(text: string, send: boolean) {
 		const out = send || settings.voice.autoSend;
-		if (out && route === 'send') return sendText(text, true);
+		const attached = att.files.length > 0 || att.images.pending.length > 0;
+		if (out && route === 'send' && !attached) return sendText(text, true);
+		if (out && route === 'send' && (await sendDictatedFiles(text))) return;
 		dictatedDraft = true;
 		await insertText(text);
-		if (out) submit();
+		if (out && route !== 'send') submit();
+	}
+
+	/** Sends what was dictated with what is attached; the typed draft stays.
+	 *  False, and said why, when the files cannot go now. */
+	async function sendDictatedFiles(text: string): Promise<boolean> {
+		if (att.uploading || att.images.pending.length > 0) {
+			toasts.error(m.dictated_attach_busy());
+			return false;
+		}
+		if (att.error) {
+			toasts.error(att.error);
+			return false;
+		}
+		const files = [...att.files];
+		const body = await att.stage(text, stageFiles);
+		if (body === null) return false;
+		att.drop(files);
+		sendText(body, true);
+		return true;
 	}
 
 	const dictation = new DictationSession(
@@ -586,7 +635,6 @@
 						box="md"
 						size={20}
 						variant="ghost"
-						disabled={voiceLive}
 						label={m.composer_attach_files()}
 						title={m.composer_attach_files()}
 						data-journey="attach"

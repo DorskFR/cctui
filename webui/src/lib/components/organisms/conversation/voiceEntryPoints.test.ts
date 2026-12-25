@@ -25,8 +25,8 @@ describe('conversation voice entry points follow the speech capabilities', () =>
 		const body = composer.slice(composer.indexOf('async function dictated('));
 		const fn = body.slice(0, body.indexOf('\n\t}\n'));
 		expect(fn).toContain('const out = send || settings.voice.autoSend;');
-		expect(fn).toContain("if (out && route === 'send') return sendText(text, true);");
-		expect(fn).toContain('if (out) submit();');
+		expect(fn).toContain("if (out && route === 'send' && !attached) return sendText(text, true);");
+		expect(fn).toContain("if (out && route !== 'send') submit();");
 	});
 
 	it('sends a draft that went through the mic as dictated', () => {
