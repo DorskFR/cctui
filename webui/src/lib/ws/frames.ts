@@ -3,6 +3,7 @@ import type { SessionEndReason } from '@bindings/SessionEndReason';
 import type { SessionOutcome } from '@bindings/SessionOutcome';
 import type { ServerEvent } from '@bindings/ServerEvent';
 import type { AccountUsage } from '../queries/types';
+import { splitInjected } from '../injected';
 import { redactUserSpans } from '../redactTag';
 
 export interface CommandOutcome {
@@ -30,16 +31,11 @@ export type PermReq = EventOf<'permission_request'>;
  * events. Shared so both shapes reconcile to one identity. */
 export const USER_PREFIX = '▷ User:';
 
-const INJECTED_HEAD =
-	/^\s*<(cctui-session-context|session-context|cctui-previous-sessions|cctui-previous-conversation|previous-conversation)(?:\s[^>]*)?>[\s\S]*?<\/\1>/;
-
 /** The prose after the wrappers cctui puts ahead of a prompt, or the whole
  *  body when nothing follows them. */
 function withoutInjected(body: string): string {
-	let rest = body;
-	for (let m = INJECTED_HEAD.exec(rest); m; m = INJECTED_HEAD.exec(rest))
-		rest = rest.slice(m[0].length);
-	return rest.trim() ? rest : body;
+	const { prose } = splitInjected(body);
+	return prose.trim() ? prose : body;
 }
 
 /** Mirrors the server's `preview_last_message` (drop the leading wrappers,

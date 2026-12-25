@@ -496,7 +496,7 @@ pub fn assemble(links: &[Link], ceiling: usize) -> BriefResponse {
 
 fn attr(raw: &str) -> String {
     let clipped: String = raw.chars().take(MAX_ATTR_CHARS).collect();
-    clipped.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;")
+    clipped.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 /// A follow-up's previous conversation: what its prompt carries `inline`, and

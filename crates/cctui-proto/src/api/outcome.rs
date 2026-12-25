@@ -111,13 +111,14 @@ pub struct DeclareOutcomeRequest {
 }
 
 impl DeclareOutcomeRequest {
+    /// A headline that is cut, or has more lines than the one kept, also opens the body.
+    ///
     /// # Errors
     /// An empty headline, or `ended_without_outcome` from anything but the
     /// server's inference.
     pub fn normalized(self) -> Result<Self, String> {
-        let headline = cap_headline(
-            self.headline.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default(),
-        );
+        let said = self.headline.trim();
+        let headline = cap_headline(said.lines().next().unwrap_or_default().trim());
         if headline.is_empty() {
             return Err("headline is required and was empty".to_owned());
         }
@@ -130,7 +131,8 @@ impl DeclareOutcomeRequest {
             .as_deref()
             .map(str::trim)
             .filter(|b| !b.is_empty())
-            .map(|b| b.chars().take(OUTCOME_BODY_MAX).collect());
+            .map(|b| b.chars().take(OUTCOME_BODY_MAX).collect::<String>());
+        let body = if headline == said { body } else { Some(opened_with(said, body)) };
         let mut evidence: Vec<String> = Vec::new();
         for item in &self.evidence {
             let item: String = item.trim().chars().take(OUTCOME_EVIDENCE_ITEM_MAX).collect();
@@ -176,8 +178,21 @@ impl DeclareOutcomeRequest {
     }
 }
 
+/// `body` behind all that was `said` in a shortened headline. It gets the room `body` leaves:
+/// a long error log must not push out the message.
+fn opened_with(said: &str, body: Option<String>) -> String {
+    let body = body.unwrap_or_default();
+    let room = OUTCOME_BODY_MAX.saturating_sub(body.chars().count() + 2);
+    if room == 0 || body.starts_with(said) {
+        return body;
+    }
+    let said: String = said.chars().take(room).collect();
+    format!("{said}\n\n{body}").trim_end().to_owned()
+}
+
 /// Cuts an over-long headline at the last word boundary that leaves room for
-/// "…"; a single word longer than that is cut where it must be.
+/// "…"; a word that alone would cost half of it (a long URL, a language written
+/// without spaces) is cut where it must be.
 fn cap_headline(line: &str) -> String {
     if line.chars().count() <= OUTCOME_HEADLINE_MAX {
         return line.to_owned();
@@ -189,7 +204,8 @@ fn cap_headline(line: &str) -> String {
     let cut = if next.is_whitespace() {
         prefix
     } else {
-        prefix.rfind(char::is_whitespace).map_or(prefix, |i| &prefix[..i])
+        let word = prefix.rfind(char::is_whitespace).map_or(prefix, |i| &prefix[..i]);
+        if word.chars().count() * 2 > keep { word } else { prefix }
     };
     let cut = cut.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':'));
     let cut = if cut.is_empty() { prefix } else { cut };
@@ -217,6 +233,35 @@ fn split_message(message: &str) -> (Option<String>, Option<String>) {
     ((!head.is_empty()).then(|| head.to_owned()), (!rest.is_empty()).then(|| rest.to_owned()))
 }
 
+/// The marker and its length when `line` opens a code fence: three or more backticks
+/// or tildes, and after backticks no other one, which would be inline code.
+fn opened_fence(line: &str) -> Option<(char, usize)> {
+    let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let run = line.chars().take_while(|c| *c == mark).count();
+    (run >= 3 && !(mark == '`' && line[run..].contains('`'))).then_some((mark, run))
+}
+
+/// `text` without the emphasis that wraps it: `marks`, opened before the prefix, or a
+/// `**` around all of it. Stars inside the text stay.
+fn unwrap_emphasis<'a>(rest: &'a str, marks: &str) -> &'a str {
+    let text = rest.trim();
+    if text.trim_matches('*').trim().is_empty() {
+        return "";
+    }
+    let text = rest
+        .strip_prefix(marks)
+        .or_else(|| text.strip_prefix(marks).filter(|t| t.starts_with(char::is_whitespace)))
+        .or_else(|| text.strip_suffix(marks))
+        .or_else(|| text.strip_prefix(marks))
+        .unwrap_or(text)
+        .trim();
+    text.strip_prefix("**")
+        .and_then(|t| t.strip_suffix("**"))
+        .filter(|t| !t.contains("**"))
+        .unwrap_or(text)
+        .trim()
+}
+
 /// The outcome a `result:` / `needs input:` / `failed:` line in a turn's final
 /// text declares. The last such line outside a code fence wins; the prefix is
 /// case-insensitive and may be wrapped in `**`.
@@ -228,24 +273,30 @@ pub fn parse_text_outcome(text: &str) -> Option<DeclareOutcomeRequest> {
         ("needs_input:", OutcomeStatus::NeedsInput),
         ("failed:", OutcomeStatus::Failed),
     ];
-    let mut fenced = false;
+    let mut fence: Option<(char, usize)> = None;
     let mut found = None;
     for line in text.lines() {
         let line = line.trim();
-        if line.starts_with("```") {
-            fenced = !fenced;
+        if let Some((mark, run)) = fence {
+            if line.len() >= run && line.chars().all(|c| c == mark) {
+                fence = None;
+            }
             continue;
         }
-        if fenced {
+        fence = opened_fence(line);
+        if fence.is_some() {
             continue;
         }
-        let bare = line.trim_start_matches('*').trim_start();
+        let bare = line.trim_start_matches('*');
+        // The star of a list opens no emphasis.
+        let marks = if line.starts_with("* ") { "" } else { &line[..line.len() - bare.len()] };
+        let bare = bare.trim_start();
         let lower = bare.to_ascii_lowercase();
         for (prefix, status) in PREFIXES {
             if lower.starts_with(prefix)
                 && let Some(rest) = bare.get(prefix.len()..)
             {
-                let headline = rest.trim().trim_start_matches('*').trim_end_matches('*').trim();
+                let headline = unwrap_emphasis(rest, marks);
                 if !headline.is_empty() {
                     found = Some((status, headline.to_owned()));
                 }
@@ -306,6 +357,8 @@ pub struct DeclareOutcomeResult {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -352,7 +405,8 @@ mod tests {
         .unwrap();
         assert_eq!(req.headline.chars().count(), OUTCOME_HEADLINE_MAX);
         assert!(req.headline.ends_with("h…"));
-        assert!(req.body.is_none());
+        let whole = format!("{}\nsecond line", "h".repeat(OUTCOME_HEADLINE_MAX + 5));
+        assert_eq!(req.body, Some(whole), "what the headline drops is in the body");
         assert_eq!(req.evidence, ["a", "b"]);
     }
 
