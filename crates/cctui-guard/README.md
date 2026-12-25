@@ -253,7 +253,10 @@ lint (separate ticket) validates the IR, covering both frontends for free.
   **every** segment must pass. A segment is matched as the text `Bash <segment>`
   after normalizing away git's global flags (`git -C <path> fetch` → `git fetch`,
   `git -c k=v --no-pager log` → `git log`) so allowlist phrases like `git fetch`
-  match however the working dir/config is passed.
+  match however the working dir/config is passed. A quote inside a `#` comment
+  opens nothing. Without a `Bash` grant a segment is refused when it hides another
+  command: substitution, output to a file, a function definition or any other
+  unquoted `(` inside it, `$'…'` with an escaped quote.
 - **Built-in tools** (`Read`, `Edit`, `Write`, `Grep`, …) are matched by tool
   name. These built-in names are *stripped* from the allow/disallow lists when
   evaluating Bash, so the bare keyword `Write` can't substring-collide with shell

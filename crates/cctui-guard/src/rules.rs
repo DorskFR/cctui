@@ -233,6 +233,88 @@ fn is_interpreter(tok: &str) -> bool {
 
 const REDIRECT_TARGET_END: &[char] = &[';', '|', '&', '<', '>', '(', ')'];
 
+/// `cmd` without its shell comments: from an unquoted `#` that begins a word to
+/// the end of the line.
+fn without_comments(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len());
+    let mut chars = cmd.chars().peekable();
+    let mut quote = None;
+    let mut word_start = true;
+    let mut dollar = false;
+    let mut expansions = 0usize;
+    while let Some(c) = chars.next() {
+        if c == '\\' && quote != Some('\'') {
+            out.push(c);
+            if let Some(next) = chars.next() {
+                out.push(next);
+                word_start = word_start && next == '\n';
+            }
+            dollar = false;
+            continue;
+        }
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() {
+            if c == '#' && word_start && expansions == 0 {
+                while chars.next_if(|next| *next != '\n').is_some() {}
+                continue;
+            }
+            if matches!(c, '\'' | '"') {
+                quote = Some(c);
+            } else if c == '{' && dollar {
+                expansions += 1;
+            } else if c == '}' {
+                expansions = expansions.saturating_sub(1);
+            }
+        }
+        word_start = quote.is_none()
+            && matches!(c, ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>');
+        dollar = c == '$' && !dollar;
+        out.push(c);
+    }
+    out
+}
+
+/// Every segment a rule has to judge: those of `cmd` as written and those left
+/// once its comments are gone. A quote in a comment opens nothing for the shell.
+pub(crate) fn segments_to_judge(cmd: &str) -> Vec<String> {
+    let mut segments = split_bash_segments(cmd);
+    let bare = without_comments(cmd);
+    if bare != cmd {
+        segments.extend(split_bash_segments(&bare));
+    }
+    segments
+}
+
+/// An unquoted `(` within a segment, as in the definition `name () {`.
+pub(crate) fn has_inner_paren(seg: &str) -> bool {
+    let bare = without_comments(seg);
+    let mut chars = bare.chars();
+    let mut quote = None;
+    while let Some(c) = chars.next() {
+        if c == '\\' && quote != Some('\'') {
+            chars.next();
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() {
+            if matches!(c, '\'' | '"') {
+                quote = Some(c);
+            } else if c == '(' {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `$'…\'…'`: only in this form does a backslash keep the single quote open.
+fn has_escaped_ansi_quote(seg: &str) -> bool {
+    seg.split("$'").skip(1).any(|rest| {
+        let text = rest.split('\'').next().unwrap_or(rest);
+        text.chars().rev().take_while(|c| *c == '\\').count() % 2 == 1
+    })
+}
+
 fn redirect_target(chars: &[char], mut i: usize) -> (String, bool, usize) {
     if matches!(chars.get(i), Some('>' | '|')) {
         i += 1;
@@ -303,10 +385,10 @@ fn has_file_output_redirect(seg: &str) -> bool {
 /// `python -c`), config-injecting git options, or a risky `NAME=value`
 /// prefix — so only an explicit `Bash`/`*` grant, not a phrase, may clear it.
 pub(crate) fn segment_needs_bash_grant(seg: &str) -> bool {
-    if ["$(", "`", "<<", "<(", ">("].iter().any(|m| seg.contains(*m)) {
+    if ["$(", "`", "<<", "<(", ">(", "${ ", "${\t", "${|"].iter().any(|m| seg.contains(*m)) {
         return true;
     }
-    if has_file_output_redirect(seg) {
+    if has_file_output_redirect(seg) || has_escaped_ansi_quote(seg) {
         return true;
     }
     let toks =
@@ -584,10 +666,11 @@ pub fn check_rules(
             disallowed.iter().filter(|kw| !is_builtin_tool_keyword(kw)).cloned().collect();
         let cmd = tool_input.get("command").and_then(Value::as_str).unwrap_or("");
         let guarded = !allowed.is_empty() || !disallowed.is_empty();
-        let segments = split_bash_segments(cmd);
-        let astray = quotes_may_be_astray(cmd, &segments);
-        for seg in segments {
-            if guarded && segment_needs_bash_grant(&seg) && !grants_full_bash(&allowed) {
+        let astray = quotes_may_be_astray(cmd, &split_bash_segments(cmd));
+        for seg in segments_to_judge(cmd) {
+            let hidden =
+                segment_needs_bash_grant(&seg) || (!allowed.is_empty() && has_inner_paren(&seg));
+            if guarded && hidden && !grants_full_bash(&allowed) {
                 return (
                     false,
                     "shell substitution/indirection/redirection requires 'Bash' in the allowed list"
@@ -745,6 +828,32 @@ mod tests {
         assert_eq!(split_bash_segments("echo '(x)' \"{ y; }\""), vec!["echo '(x)' \"{ y; }\""]);
         assert_eq!(split_bash_segments("echo a)b"), vec!["echo a)b"]);
         assert!(bash("(cd sub && git fetch)", &["cd", "git fetch"], &[]).0);
+    }
+
+    #[test]
+    fn comments_end_where_the_shell_ends_them() {
+        for (cmd, bare) in [
+            ("ls # it's\nls", "ls \nls"),
+            ("# a\nls;#b", "\nls;"),
+            ("ls \\\n# a \\\nls", "ls \\\n\nls"),
+            ("ls a#b '# c' \"# d\" \\# e", "ls a#b '# c' \"# d\" \\# e"),
+            ("ls \\ #a ''#b", "ls \\ #a ''#b"),
+            ("ls ${a- # b} # c", "ls ${a- # b} "),
+            ("ls \\${ # c", "ls \\${ "),
+        ] {
+            assert_eq!(without_comments(cmd), bare, "{cmd:?}");
+        }
+        assert!(bash("git log # what's new; it's fine (really)", &["git log"], &[]).0);
+        assert!(bash("git log # what's new\ngit status", &["git log", "git status"], &[]).0);
+    }
+
+    #[test]
+    fn quoting_that_hides_nothing_still_passes() {
+        for cmd in ["git log --format=$'%h\\t%s'", "git log $'a\\\\' b", "ls '(a)' \"(b)\" \\(c"] {
+            assert!(bash(cmd, &["git log", "ls"], &[]).0, "{cmd}");
+        }
+        assert!(bash("[[ a =~ (b) ]]", &[], &["git push"]).0, "no list of allowed commands");
+        assert!(bash("f () { ls; }; f", &["Bash"], &["git push"]).0);
     }
 
     #[test]

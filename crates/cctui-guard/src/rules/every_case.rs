@@ -36,7 +36,7 @@ const RUNS: [&str; 26] = [
     "perl --check x.pl",
 ];
 
-const REFUSED: [&str; 46] = [
+const REFUSED: [&str; 52] = [
     "rm x",
     "git push",
     "git fetch-pack x",
@@ -83,6 +83,12 @@ const REFUSED: [&str; 46] = [
     "perl -we x",
     "node -e x",
     "git fetch a\\\\;rm x",
+    "ls #'\nrm x #'",
+    "ls # \\\nrm x",
+    "ls () { rm x; }; ls",
+    "ls() { rm x; }",
+    "ls $'\\'' ; rm x #'",
+    "ls \"${ rm x; }\"",
 ];
 
 fn list(words: &[&str]) -> Vec<String> {
