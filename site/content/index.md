@@ -1,60 +1,40 @@
 ---
 
-title: What cctui is
-description: What cctui is, what it runs, what you need, and where to start.
+title: Quick start
+description: From nothing to a first running session on one computer, with one block to copy.
 ---
 
-cctui lets you follow and start coding agent sessions on your own machines from one place. You host it yourself. A session is one conversation with a coding agent, such as Claude Code or Codex, in one folder on one machine.
+cctui lets you follow and start coding agent sessions, such as Claude Code, from a web page that you host yourself. [What cctui is](/about/) says more.
 
-## The parts
+You need Linux or macOS with Docker, `git`, `make`, `openssl` and `curl`, and Claude Code installed and signed in. [Install the server](/install/#requirements) has the details, also for arm64 computers.
 
-- **The server** stores sessions, users and settings in a PostgreSQL database.
-- **The daemon**, `cctui-daemon`, is a background program. It runs once on each machine where agents work, and it starts and follows the agents there.
-- **The web page** shows the sessions of all your machines. You read a session, write to it, answer its questions and start new ones. It works on a phone too.
-- **The terminal client**, `cctui`, does the same work in a terminal.
+Paste this into a terminal (bash or zsh), as your normal user:
 
-The daemon connects to the server. The server never connects to the daemon, so you open no port on the machines where the agents run.
+```sh
+git clone https://github.com/DorskFR/cctui && cd cctui && make local/up &&
+token=$(sed -n 's/^CCTUI_ADMIN_TOKENS=//p' deploy/local/.env) &&
+until curl -fs -o /dev/null localhost:8088/api/v1/version; do sleep 1; done &&
+curl -fsSL https://github.com/DorskFR/cctui/releases/latest/download/install.sh |
+  sh -s -- --server-url http://localhost:8088 --token "$token" &&
+machine=$(~/.local/bin/cctui-daemon status | sed -n 's/^machine_id: //p') &&
+mkdir -p ~/cctui-test &&
+curl -fsS -o /dev/null localhost:8088/api/v1/sessions/spawn \
+  -H "Authorization: Bearer $token" \
+  --form-string 'request={"machine_id": "'"$machine"'", "working_dir": "'"$HOME"'/cctui-test",
+    "permission_mode": "ask", "prompt": "Create hello.txt with one short greeting."}' &&
+echo "Open http://localhost:8088 and sign in with $token"
+```
 
-![The session list with sessions from several machines](shot:home-sessions)
+It starts the server, connects this computer to it and starts a session in the new folder `~/cctui-test`. The first run downloads the images, which takes a few minutes.
 
-## What it runs
+## What you should see
 
-cctui does not contain a coding agent. It uses the command-line agents that you install on your machines. cctui calls such an agent a harness.
+The last line shows the address and the token. Copy the token, open the address and sign in. Open **Sessions**, then the session in `cctui-test`. Press **Trust** if Claude asks about the folder, then **Allow** for the file. The agent writes `hello.txt`.
 
-| Harness                                   | Default                               |
-| ----------------------------------------- | ------------------------------------- |
-| Claude Code, Codex, OpenCode              | On, when the program is installed     |
-| Gemini CLI, Qwen Code, Goose, Antigravity | Off. You turn each one on per machine |
+If the block stops earlier, look up its last message in [Troubleshooting](/troubleshooting/).
 
-An agent works with the files and the rights of the user who runs the daemon. cctui adds no sandbox around it on your own machines. See [Harnesses](/harnesses/) for what each one supports, and [Permissions](/permissions/) for how an agent asks before it acts.
+## Each step explained
 
-Agents can also run in short-lived Kubernetes pods. That needs a cluster and extra setup: see [Kubernetes](/kubernetes/).
-
-## What you need
-
-- A computer with Docker for the server. Linux and macOS work.
-- One or more machines for the agents: Linux on x86_64 or arm64, or a Mac with Apple silicon. This can be the same computer as the server.
-- At least one of the agents above, installed on each of those machines. Follow the instructions of the agent's maker.
-- A login or an API key for the agent. An agent that is already signed in on the machine works as it is.
-
-There is no daemon for Windows or for Macs with an Intel processor.
-
-## State of the project
-
-cctui is at an early stage. It changes often, and a release can change how something works. One person maintains it. Keep a backup, and read the [release notes](https://github.com/DorskFR/cctui/releases) before you update.
-
-The code is public on [GitHub](https://github.com/DorskFR/cctui) under the MIT license.
-
-## Where to go next
-
-1. [Install the server](/install/) with Docker Compose.
-2. [Enroll a machine](/enroll/) so that the server knows it.
-3. [Start a first session](/first-session/) and answer its permission question.
-
-Then, when you need it:
-
-- [Accounts](/accounts/) to use a subscription or an API key on several machines.
-- [Sessions](/sessions/) and [Conversation](/conversation/) for daily use.
-- [Configuration](/configuration/) for all settings of the server and the daemon.
-- [Security](/security/) before you make the server reachable from other computers.
-- [Troubleshooting](/troubleshooting/) when something does not work.
+- [Install the server](/install/): the settings, daily commands, a domain, backups and removal.
+- [Enroll a machine](/enroll/): what the installer adds, the extra step on a Mac, and more machines.
+- [Start a first session](/first-session/): the same session from the web page, and with another agent.
