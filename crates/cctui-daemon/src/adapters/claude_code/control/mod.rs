@@ -1246,8 +1246,26 @@ impl Driver {
         // prompt surfaced only via the legacy `tempo:"blocked"`/`needs`
         // signal). The control socket's `permission-response` op is a
         // no-op stub, so answer the way a human does — attach to the PTY
-        // and inject `1`+Enter (approve) or ESC (deny).
+        // and inject `1`+Enter (approve) or ESC (deny). The keys answer
+        // whatever prompt is on screen, so only the prompt this id was given
+        // out for may get them: the card of a hook that died with an earlier
+        // daemon, or of a prompt already answered, must not.
         let short = self.resolve_short(local_id)?;
+        let asked = self.pending_perms.get(&short).filter(|p| p.request_id == request_id);
+        let on_screen = match asked {
+            Some(p) => reply::still_needs(sock, &short, &p.needs).await,
+            None => false,
+        };
+        if !on_screen {
+            self.emit(AdapterEvent::PermissionResolved {
+                local_id: local_id.to_owned(),
+                request_id: request_id.to_owned(),
+            })
+            .await;
+            anyhow::bail!(
+                "permission {request_id} is not the prompt {short} shows now; no key was sent"
+            );
+        }
         socket::attach_permission_response(sock, &short, allow).await?;
         tracing::info!(%short, %request_id, allow, "answered permission prompt via attach (fallback)");
         Ok(())

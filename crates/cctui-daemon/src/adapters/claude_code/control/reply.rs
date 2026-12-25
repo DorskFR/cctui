@@ -39,10 +39,28 @@ fn is_question(needs: &str) -> bool {
 /// Whether `short`'s live roster entry still shows a question form. Checked
 /// before an ESC, which would abort the turn if the form already closed.
 async fn still_asking(sock: &std::path::Path, short: &str) -> bool {
+    listed(sock, short, asking).await
+}
+
+/// Whether `short`'s live roster entry still waits on the tool prompt `needs`.
+/// The last poll may be two seconds old, and the next prompt already up.
+pub(super) async fn still_needs(sock: &std::path::Path, short: &str, needs: &str) -> bool {
+    listed(sock, short, |job| {
+        job.tempo.as_deref() == Some("blocked")
+            && job.needs.as_deref().is_some_and(|n| n.trim() == needs)
+    })
+    .await
+}
+
+async fn listed(
+    sock: &std::path::Path,
+    short: &str,
+    fits: impl Fn(&super::LiveSnapshot) -> bool + Send,
+) -> bool {
     let list = json!({"proto": 1, "op": "list"});
     socket::call::<super::ListResponse>(sock, &list)
         .await
-        .is_ok_and(|resp| resp.jobs.iter().any(|j| j.short == short && asking(j)))
+        .is_ok_and(|resp| resp.jobs.iter().any(|j| j.short == short && fits(j)))
 }
 
 impl Driver {
@@ -1594,6 +1612,42 @@ mod hookless_form_tests {
         let ops = ops.lock().unwrap().clone();
         let typed = typed.lock().unwrap().clone();
         (result, ops, typed)
+    }
+
+    /// Answer `request` while the last poll saw the prompt for `rm` and the
+    /// screen now shows `live_needs`.
+    async fn approve(request: &str, live_needs: &'static str) -> (anyhow::Result<()>, Vec<u8>) {
+        let (mut driver, _events) = super::super::test_support::driver();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let short = format!("s-{}", uuid::Uuid::new_v4());
+        driver.short_by_session.insert("sess".into(), short.clone());
+        let seen = Some("approve Bash: rm -rf build");
+        driver.reconcile_permission(&short, "sess", Some("blocked"), seen, None).await;
+        let request = request.replace("SHORT", &short);
+        let (server, _ops, typed) = fake_daemon(&sock, short, Some(live_needs));
+        let answered = driver.answer_permission(&sock, "sess", &request, true).await;
+        server.abort();
+        let typed = typed.lock().unwrap().clone();
+        (answered, typed)
+    }
+
+    #[tokio::test]
+    async fn an_approval_only_reaches_the_prompt_it_was_given_for() {
+        let (rm, test) = ("approve Bash: rm -rf build", "approve Bash: cargo test");
+        let (answered, typed) = approve("SHORT#perm1", rm).await;
+        answered.unwrap();
+        assert_eq!(typed, b"1\r");
+
+        // The card of a hook that died with the daemon before this one.
+        let (answered, typed) = approve("sess-4242", rm).await;
+        assert!(answered.unwrap_err().to_string().contains("no key was sent"));
+        assert!(typed.is_empty(), "the click on one card approved another command: {typed:?}");
+
+        // Its own prompt was answered in the terminal a moment ago.
+        let (answered, typed) = approve("SHORT#perm1", test).await;
+        assert!(answered.is_err());
+        assert!(typed.is_empty(), "the next prompt was approved unseen: {typed:?}");
     }
 
     #[tokio::test]
