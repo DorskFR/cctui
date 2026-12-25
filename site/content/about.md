@@ -41,7 +41,7 @@ There is no daemon for Windows or for Macs with an Intel processor. Nobody has t
 
 ## State of the project
 
-cctui is at an early stage. It changes often, and a release can change how something works. One person maintains it. Keep a backup, and read the [release notes](https://github.com/DorskFR/cctui/releases) before you update.
+cctui is at an early stage. It changes often, and a release can change how something works. It is a small project. Keep a backup, and read the [release notes](https://github.com/DorskFR/cctui/releases) before you update.
 
 The code is public on [GitHub](https://github.com/DorskFR/cctui) under the MIT license.
 
