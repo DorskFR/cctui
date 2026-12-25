@@ -176,8 +176,67 @@ async fn a_wake_the_daemon_refuses_is_set_again() {
     assert!(!refused(uuid::Uuid::new_v4()).await, "another machine has no say in it");
     assert!(refused(machine).await);
     let (prompt, soon, ticks) = stored(pool, &timer.id).await;
-    assert_eq!((prompt.as_deref(), soon, ticks), (Some("look again"), Some(true), 1), "counted");
+    assert_eq!((prompt.as_deref(), soon, ticks), (Some("look again"), Some(true), 0));
     assert!(!refused(machine).await, "once");
+    cleanup(pool, user, &timer.id).await;
+}
+
+async fn machine_of(pool: &sqlx::PgPool, id: &str) -> uuid::Uuid {
+    sqlx::query_scalar("SELECT machine_uuid FROM sessions WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_wake_refused_again_and_again_ends_with_a_line_in_the_session() {
+    use cctui_server_sessions::keepalive::{MAX_REFUSALS, wake_refused};
+    let Some(state) = state("keepalive_timer_given_up").await else { return };
+    let pool = &state.pool;
+    let (user, timer) = due(pool, "keepalive-given-up").await;
+    let machine = machine_of(pool, &timer.id).await;
+    let mut rx = connect(&state, &timer.id).await;
+    let lines = async || -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT payload->>'text' FROM stream_events \
+             WHERE session_id = $1 AND payload->>'role' = 'system_marker'",
+        )
+        .bind(&timer.id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    };
+    for _ in 0..MAX_REFUSALS {
+        assert!(lines().await.is_empty());
+        let next = read(pool, &timer.id).await;
+        super::send_timer(&state, &next).await;
+        assert_eq!(replies(&mut rx), [Some(next.wake_id())]);
+        assert!(wake_refused(pool, machine, next.wake_id()).await.unwrap());
+    }
+    assert_eq!(stored(pool, &timer.id).await, (None, None, 0), "none of its own wakes is gone");
+    let lines = lines().await;
+    assert!(matches!(lines.as_slice(), [line] if line.contains("look again")), "{lines:?}");
+    cleanup(pool, user, &timer.id).await;
+}
+
+#[tokio::test]
+async fn a_refused_wake_does_not_wait_in_an_archived_session() {
+    use cctui_server_sessions::keepalive::wake_refused;
+    let Some(state) = state("keepalive_timer_refused_archived").await else { return };
+    let pool = &state.pool;
+    let (user, timer) = due(pool, "keepalive-refused-archived").await;
+    let machine = machine_of(pool, &timer.id).await;
+    let _rx = connect(&state, &timer.id).await;
+    super::send_timer(&state, &timer).await;
+    sqlx::query("UPDATE sessions SET status = 'archived' WHERE id = $1")
+        .bind(&timer.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(!wake_refused(pool, machine, timer.wake_id()).await.unwrap());
+    let (prompt, _, _) = stored(pool, &timer.id).await;
+    assert_eq!(prompt, None, "nothing fires when somebody opens it again");
     cleanup(pool, user, &timer.id).await;
 }
 
