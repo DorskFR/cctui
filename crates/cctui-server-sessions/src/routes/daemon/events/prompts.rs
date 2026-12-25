@@ -86,6 +86,22 @@ pub(super) async fn on_prompt_event<S: SessionsContext>(
     }
 }
 
+/// Longest tool input a permission prompt carries.
+const PREVIEW_MAX_CHARS: usize = 8_000;
+
+/// The tool input as JSON; one that is cut ends in `…`, so nobody takes it for
+/// the whole command.
+fn preview(input: &serde_json::Value) -> String {
+    if input.is_null() {
+        return String::new();
+    }
+    let whole = input.to_string();
+    match whole.char_indices().nth(PREVIEW_MAX_CHARS) {
+        Some((end, _)) => format!("{}…", &whole[..end]),
+        None => whole,
+    }
+}
+
 pub async fn on_permission_request<S: SessionsContext>(
     state: &S,
     bumps: &Bumps,
@@ -98,10 +114,7 @@ pub async fn on_permission_request<S: SessionsContext>(
     // `local_id` is the session id (claude session id / codex rollout
     // id, both used as the sessions PK). Park the request for TUI/web
     // and broadcast so inline prompts appear live.
-    let input_preview = {
-        let s = if input.is_null() { String::new() } else { input.to_string() };
-        s.chars().take(500).collect::<String>()
-    };
+    let input_preview = preview(&input);
     let auto_approve_enabled = auto_approve_on(state, &local_id).await;
     if auto_approve_enabled && is_auto_approve_excluded(&tool) {
         tracing::debug!(
@@ -147,6 +160,19 @@ pub async fn on_permission_request<S: SessionsContext>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_holds_a_long_command_and_says_when_it_is_cut() {
+        assert_eq!(preview(&serde_json::Value::Null), "");
+        let command = |n: usize| serde_json::json!({ "command": "é".repeat(n) });
+        let long = preview(&command(2_000));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&long).unwrap(), command(2_000));
+        let cut = preview(&command(20_000));
+        assert_eq!(cut.chars().count(), PREVIEW_MAX_CHARS + 1);
+        assert!(cut.ends_with("é…"), "a cut preview says so");
+        let edge = "x".repeat(PREVIEW_MAX_CHARS - 2);
+        assert!(!preview(&serde_json::json!(edge)).ends_with('…'), "exactly the limit is whole");
+    }
 
     #[test]
     fn auto_approve_excludes_plan_and_ask_but_allows_tools() {

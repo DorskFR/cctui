@@ -721,11 +721,10 @@ async fn conversation_search_matches_text_copied_from_the_rendered_view() {
         let (pool, sid) = (pool.clone(), sid.clone());
         async move {
             let root = cctui_query::parse(&super::straighten_phrase_quotes(q));
-            let terms = super::Terms::of(&root.free_text_terms());
+            let text = super::ConvText::of(&root);
             let filters = super::conv_filters(&[]);
             let limits = super::ConvScanLimits::DEFAULT;
-            let scan =
-                super::conv_search_rows(&pool, &sid, &terms, &filters, limits).await.unwrap();
+            let scan = super::conv_search_rows(&pool, &sid, &text, &filters, limits).await.unwrap();
             assert!(!scan.partial, "no timeout");
             scan.rows.len()
         }
@@ -1330,8 +1329,8 @@ async fn conv_scan(
     q: &str,
     limits: super::ConvScanLimits,
 ) -> super::ConvScan {
-    let terms = super::Terms::of(&cctui_query::parse(q).free_text_terms());
-    super::conv_search_rows(pool, sid, &terms, &super::conv_filters(&[]), limits).await.unwrap()
+    let text = super::ConvText::of(&cctui_query::parse(q));
+    super::conv_search_rows(pool, sid, &text, &super::conv_filters(&[]), limits).await.unwrap()
 }
 
 #[tokio::test]
@@ -1394,11 +1393,10 @@ async fn search_finds_an_event_through_its_chunks_only() {
     let hits = |q: &'static str| {
         let (pool, sid) = (pool.clone(), sid.clone());
         async move {
-            let terms = super::Terms::of(&cctui_query::parse(q).free_text_terms());
+            let text = super::ConvText::of(&cctui_query::parse(q));
             let filters = super::conv_filters(&[]);
             let limits = super::ConvScanLimits::DEFAULT;
-            let scan =
-                super::conv_search_rows(&pool, &sid, &terms, &filters, limits).await.unwrap();
+            let scan = super::conv_search_rows(&pool, &sid, &text, &filters, limits).await.unwrap();
             scan.rows.into_iter().map(|r| r.0).collect::<Vec<_>>()
         }
     };
@@ -1451,7 +1449,8 @@ async fn conversation_search_sql_ands_terms_and_honours_the_date_window() {
             let (pool, sid) = (pool.clone(), sid.clone());
             async move {
                 let mut q = sqlx::query_as::<_, super::ConvSearchRow>(sqlx::AssertSqlSafe(
-                    super::conv_search_sql(patterns.len()),
+                    super::ConvText::of(&cctui_query::parse(&vec!["x"; patterns.len()].join(" ")))
+                        .sql(),
                 ))
                 .bind(&sid);
                 for p in &patterns {
@@ -1476,6 +1475,17 @@ async fn conversation_search_sql_ands_terms_and_honours_the_date_window() {
     let both = texts(run(vec!["%alpha%".into(), "%beta%".into()], None, None).await);
     assert_eq!(both.len(), 2, "only events carrying BOTH terms: {both:?}");
     assert!(both.iter().all(|t| t.contains("alpha") && t.contains("beta")));
+
+    let found = |q: &'static str| {
+        let (pool, sid) = (pool.clone(), sid.clone());
+        async move {
+            let limits = super::ConvScanLimits::DEFAULT;
+            texts(conv_scan(&pool, &sid, q, limits).await.rows)
+        }
+    };
+    assert_eq!(found("alpha -beta").await, ["alpha only"], "a term after - must be absent");
+    assert_eq!(found("alpha not (beta or only)").await, Vec::<String>::new());
+    assert_eq!(found("only or later").await, ["alpha only", "alpha and beta, but later"]);
 
     let one = run(vec!["%alpha%".into()], None, None).await;
     assert_eq!(one.len(), 3);
