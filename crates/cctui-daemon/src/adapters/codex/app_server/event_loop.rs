@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::config::launch_overrides;
 use super::diagnose::{DiagnoseRings, stderr_tail};
-use super::notifications::{retry_notice, transient_turn_failure};
+use super::notifications::{retry_notice, transient_turn_failure, turn_failed};
 use super::registry::{
     CodexLiveSnapshot, SessionCommand, SessionRecord, claim_for_resume, forget_interrupts,
     register_interrupts, release_live,
@@ -646,7 +646,7 @@ impl<'a> EventLoop<'a> {
             return Ok(Flow::Continue);
         }
         if let Some(ev) = turn_lifecycle(&value) {
-            self.on_turn_lifecycle(&ev).await;
+            self.on_turn_lifecycle(&ev, turn_failed(&value)).await;
             if matches!(ev, TurnLifecycle::Completed { .. }) {
                 self.on_turn_outcome(&value).await;
             }
@@ -676,7 +676,29 @@ impl<'a> EventLoop<'a> {
         self.events().send(AdapterEvent::AskResolved { local_id }).await.ok();
     }
 
-    async fn on_turn_lifecycle(&mut self, ev: &TurnLifecycle) {
+    /// A spawned child whose failed turn is due for a retry is still working for
+    /// its caller. `true` when this said so, in place of the failed `event`: codex
+    /// reports one failure as the turn's and as the thread's status.
+    async fn report_child_retry(&self, event: &AdapterEvent) -> bool {
+        if !matches!(event, AdapterEvent::Status { activity: Some(a), .. } if a == "failure") {
+            return false;
+        }
+        let Some(due) = self.turn_retry.due.filter(|_| self.session.spawn_key.is_some()) else {
+            return false;
+        };
+        let wait = due.saturating_duration_since(Instant::now()).as_secs();
+        self.send_status(StatusFields {
+            tempo: Some("active".to_owned()),
+            state: Some("working".to_owned()),
+            detail: Some(format!("turn failed upstream; retrying in {wait}s")),
+            activity: Some(crate::childwatch::TURN_RETRYING.to_owned()),
+            ..StatusFields::default()
+        })
+        .await;
+        true
+    }
+
+    async fn on_turn_lifecycle(&mut self, ev: &TurnLifecycle, failed: bool) {
         self.thread.active_turn.apply(ev);
         // An answer to a question whose turn is over reaches nobody: the next
         // message has to start a turn.
@@ -685,9 +707,11 @@ impl<'a> EventLoop<'a> {
         }
         // A spawned child's caller is parked on turn completion; codex has no
         // state.json to flip, so emit the done status childwatch classifies
-        // on. Scoped to spawn_key sessions — observed threads keep the
-        // successful-turn-is-ignored behavior.
+        // on. A failed turn has a status of its own. Scoped to spawn_key
+        // sessions — observed threads keep the successful-turn-is-ignored
+        // behavior.
         if matches!(ev, TurnLifecycle::Completed { .. })
+            && !failed
             && self.session.spawn_key.is_some()
             && !self.thread.local_id.is_empty()
         {
@@ -793,6 +817,9 @@ impl<'a> EventLoop<'a> {
     async fn on_notification(&mut self, notification: Incoming) {
         match notification {
             Incoming::Event(evt) => {
+                if self.report_child_retry(&evt).await {
+                    return;
+                }
                 if let Some(notice) = self.sandbox_notice(&evt) {
                     self.events().send(notice).await.ok();
                 }
@@ -1803,6 +1830,50 @@ done
         .expect("a turn/retry notice within 10s");
         shutdown.cancel();
         assert_eq!(notice, PROVIDER_LOGIN_NOTICE);
+    }
+
+    #[tokio::test]
+    async fn a_childs_failed_turn_is_reported_as_working_while_a_retry_is_due() {
+        let (_dir, bin) = fake_codex(&turn_server_script(concat!(
+            r#"echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"t-1","#,
+            r#""turn":{"id":"u","items":[],"status":"failed","error":{"message":"overloaded","#,
+            r#""codexErrorInfo":"serverOverloaded"}}}}'"#,
+        )));
+        let (tx, mut rx) = mpsc::channel(64);
+        let shutdown = CancellationToken::new();
+        let session = CodexSession::new_fresh(
+            AppServerConfig { bin, ..AppServerConfig::default() },
+            "/tmp".to_string(),
+            std::collections::BTreeMap::new(),
+            Some("go".to_owned()),
+            None,
+            Vec::new(),
+            None,
+            Some("spawn-key".to_owned()),
+            Some("parent".to_owned()),
+            tx,
+            LiveSessionRegistry::default(),
+            SessionRegistry::default(),
+            shutdown.clone(),
+        );
+        tokio::spawn(session.run());
+        let state = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(AdapterEvent::Status { state: Some(state), activity, .. }) =
+                    rx.recv().await
+                {
+                    return (state, activity);
+                }
+            }
+        })
+        .await
+        .expect("a status within 10s");
+        shutdown.cancel();
+        assert_eq!(
+            state,
+            ("working".to_owned(), Some(crate::childwatch::TURN_RETRYING.to_owned())),
+            "neither done nor failed while the retry is due"
+        );
     }
 
     /// A daemon shutdown (service stop, machine reboot) must leave the durable
