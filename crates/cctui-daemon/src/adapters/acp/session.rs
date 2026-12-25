@@ -1085,7 +1085,8 @@ impl AcpSession {
         else {
             return;
         };
-        let message_id = format!("{local_id}-turn-{}", self.turns);
+        // The server counts an id once, and `turns` starts again with the process.
+        let message_id = format!("{local_id}-turn-{}", Uuid::new_v4());
         self.send(normalize::token_usage(local_id, message_id, &usage)).await;
     }
 
@@ -1498,6 +1499,24 @@ mod tests {
             _ => None,
         });
         assert_eq!(ended, Some(EndReason::Other { detail: DEGRADED_DETAIL.to_owned() }));
+    }
+
+    #[tokio::test]
+    async fn a_turn_after_a_daemon_restart_is_not_counted_as_an_earlier_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ids = Vec::new();
+        for _process in 0..2 {
+            let (mut session, mut rx) = test_session(dir.path(), false);
+            session.turns = 1;
+            let usage = TurnUsage { input_tokens: 5, ..TurnUsage::default() };
+            session.emit_usage("acp-1", Some(usage)).await;
+            ids.extend(drain(&mut rx).into_iter().filter_map(|event| match event {
+                AdapterEvent::TokenUsage { message_id, .. } => Some(message_id),
+                _ => None,
+            }));
+        }
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
     }
 
     #[tokio::test]
