@@ -40,8 +40,8 @@ static ANSI: LazyLock<Regex> = LazyLock::new(|| {
 });
 static C0: LazyLock<Regex> = LazyLock::new(|| re(r"[\x00-\x08\x0B-\x1F\x7F]"));
 static IMG_MARKER: LazyLock<Regex> =
-    LazyLock::new(|| re(r"!\[[^\]]*\]\(cctui-img://[A-Za-z0-9-]+\)"));
-static FENCE: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)```[^\n`]*\n?(.*?)```"));
+    LazyLock::new(|| re(r"!\[[^\]]*\]\(cctui-img://(?:[A-Za-z0-9_-]+/)?[A-Za-z0-9-]+\)"));
+static FENCE: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)```([^\n`]*)(\n?)(.*?)```"));
 static TABLE: LazyLock<Regex> = LazyLock::new(|| {
     re(
         r"(?:^|\n)([ \t]*\|.+\|[ \t]*)\n[ \t]*\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*\n((?:[ \t]*\|.*\|[ \t]*(?:\n|$))+)",
@@ -61,6 +61,14 @@ static BLOCK_REF: LazyLock<Regex> = LazyLock::new(|| re(r"\x{E000}(\d+)\x{E001}"
 pub fn strip_ansi(s: &str) -> String {
     let s = ANSI.replace_all(s, "");
     C0.replace_all(&s, "").into_owned()
+}
+
+/// `text` with the blocks its placeholders stand for.
+fn restore(text: &str, blocks: &[String]) -> String {
+    let block = |c: &regex::Captures<'_>| {
+        c[1].parse::<usize>().ok().and_then(|i| blocks.get(i)).cloned().unwrap_or_default()
+    };
+    BLOCK_REF.replace_all(text, block).into_owned()
 }
 
 fn stash(blocks: &mut Vec<String>, text: String) -> String {
@@ -110,25 +118,30 @@ fn inline_text(s: &str) -> String {
 /// The visible text of `renderMarkdown(src, { sessionId })`.
 #[must_use]
 pub fn markdown_text(src: &str) -> String {
-    let src = strip_ansi(src);
-    let src = IMG_MARKER.replace_all(&src, "");
+    // A placeholder in the message itself would stand for a block, and tables of
+    // them for ever larger ones.
+    let src = strip_ansi(src).replace([BLOCK_L, BLOCK_R], "");
     let mut blocks: Vec<String> = Vec::new();
     let s = FENCE
         .replace_all(&src, |c: &regex::Captures<'_>| {
-            let code = &c[1];
-            stash(&mut blocks, format!("\n{}\n", code.strip_suffix('\n').unwrap_or(code)))
+            // On one line there is no language, only code.
+            let code = if c[2].is_empty() { [&c[1], &c[3]].concat() } else { c[3].to_owned() };
+            stash(&mut blocks, format!("\n{}\n", code.strip_suffix('\n').unwrap_or(&code)))
         })
         .into_owned();
+    // After the fences: in code a picture's marker is text.
+    let s = IMG_MARKER.replace_all(&s, "");
     let s = TABLE
-        .replace_all(&s, |c: &regex::Captures<'_>| stash(&mut blocks, table_text(&c[1], &c[2])))
+        .replace_all(&s, |c: &regex::Captures<'_>| {
+            let table = restore(&table_text(&c[1], &c[2]), &blocks);
+            stash(&mut blocks, table)
+        })
         .into_owned();
     let s = inline_text(&s);
     let s = HEADING.replace_all(&s, "${1}");
     let s = QUOTE.replace_all(&s, "${1}");
     let s = LIST.replace_all(&s, "• ${1}");
-    let s = BLOCK_REF.replace_all(&s, |c: &regex::Captures<'_>| {
-        c[1].parse::<usize>().ok().and_then(|i| blocks.get(i)).cloned().unwrap_or_default()
-    });
+    let s = restore(&s, &blocks);
     s.chars().filter(|c| *c != CODE_TAG && *c != EMPH_TAG).collect()
 }
 
@@ -198,6 +211,7 @@ fn push_run(out: &mut String, run: &str) {
 fn push_strings(v: &Value, out: &mut Vec<String>) {
     match v {
         Value::String(s) => out.push(s.clone()),
+        Value::Number(n) => out.push(n.to_string()),
         Value::Array(items) => items.iter().for_each(|i| push_strings(i, out)),
         Value::Object(map) => map.values().for_each(|i| push_strings(i, out)),
         _ => {}
@@ -226,14 +240,25 @@ fn push_blocks(v: &Value, out: &mut Vec<String>) {
     }
 }
 
+/// Whether an array holds content blocks rather than data that a tool printed.
+fn is_content(items: &[Value]) -> bool {
+    let kind = |item: &Value| item.get("type").and_then(Value::as_str).map(str::to_owned);
+    let kinds: Vec<Option<String>> = items.iter().map(kind).collect();
+    kinds.iter().all(Option::is_some)
+        && kinds.iter().flatten().any(|k| matches!(k.as_str(), "text" | "image" | "document"))
+}
+
 /// A tool result's `output_summary`: plain text, or a stringified content
 /// array whose text blocks are the readable part.
 fn tool_result_text(summary: &str) -> String {
     if summary.trim_start().starts_with('[')
-        && let Ok(v @ Value::Array(_)) = serde_json::from_str::<Value>(summary)
+        && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(summary)
+        && is_content(&items)
     {
         let mut parts = Vec::new();
-        push_blocks(&v, &mut parts);
+        for item in &items {
+            push_blocks(item, &mut parts);
+        }
         return strip_ansi(&parts.join("\n"));
     }
     strip_ansi(summary)
@@ -306,6 +331,8 @@ pub fn chunks(text: &str) -> Vec<&str> {
     out
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
