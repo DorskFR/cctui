@@ -53,7 +53,7 @@ CCTUI_SERVER_IMAGE=ghcr.io/dorskfr/cctui:<version>
 CCTUI_UI_IMAGE=ghcr.io/dorskfr/cctui-ui:<version>
 ```
 
-A release that changes only the web UI contains the server of the release before. The server then shows the older version number and keeps offering the update. This is normal.
+A release that changes only the web UI contains the server of the release before. The server then keeps showing the older version number. This is normal, and the update is not offered again.
 
 ## Daemons
 

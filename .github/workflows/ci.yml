@@ -47,6 +47,7 @@ jobs:
       deploy: ${{ steps.scope.outputs.deploy }}
       worker: ${{ steps.scope.outputs.worker }}
       scripts: ${{ steps.scope.outputs.scripts }}
+      site: ${{ steps.scope.outputs.site }}
       e2e: ${{ steps.scope.outputs.e2e }}
       playwright: ${{ steps.scope.outputs.playwright }}
       crates: ${{ steps.crates.outputs.crates }}
@@ -769,6 +770,36 @@ jobs:
         continue-on-error: true
         run: npm audit --audit-level=high
 
+  site:
+    name: site
+    needs: changes
+    if: needs.changes.outputs.check == 'true' && needs.changes.outputs.site == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "^26.15.1"
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+
+      - run: npm ci
+      - run: npm run check
+
+      # Under the path it is published at.
+      - run: npm run build
+        env:
+          BASE_PATH: /cctui
+
+      - run: npm test
+
   deploy-tests:
     name: deploy tests
     needs: changes
@@ -942,6 +973,7 @@ jobs:
       - webui-build
       - e2e
       - audit
+      - site
       - deploy-tests
       - worker-agents
     runs-on: ubuntu-latest
