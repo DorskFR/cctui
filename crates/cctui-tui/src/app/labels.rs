@@ -187,10 +187,17 @@ pub fn reduce_labels(app: &mut App, action: LabelAction) -> Vec<Effect> {
             }
         }
         LabelAction::Loaded(labels) => {
+            let held = selected_label(app).map(|l| l.id.clone());
             app.labels.all = labels;
             app.labels.all.sort_by(|a, b| a.name.cmp(&b.name));
+            // What the last run left on: it means nothing before the catalogue
+            // is here to say which of it still exists.
+            app.labels.filter = app.ui.label_filter.clone();
             app.labels.prune_filter();
+            app.ui.label_filter = app.labels.filter.clone();
+            hold_selection(app, held.as_deref());
             clamp_selection(app);
+            clamp_list_selection(app);
             vec![Effect::SaveUiState(app.ui.clone())]
         }
         LabelAction::OpenPicker => open_picker(app),
@@ -438,6 +445,16 @@ fn move_selection(app: &mut App, delta: i32) {
     picker.selected = next.min(len - 1);
 }
 
+/// Keep the cursor on the label it was on: a reload may move it, and the next
+/// key acts on what is under the cursor.
+fn hold_selection(app: &mut App, held: Option<&str>) {
+    let Some(picker) = app.labels.picker.as_ref() else { return };
+    let at = app.labels.matching(&picker.filter).iter().position(|l| Some(l.id.as_str()) == held);
+    if let (Some(at), Some(picker)) = (at, app.labels.picker.as_mut()) {
+        picker.selected = at;
+    }
+}
+
 fn clamp_selection(app: &mut App) {
     let len = visible_len(app);
     if let Some(picker) = app.labels.picker.as_mut() {
@@ -511,19 +528,26 @@ fn commit(app: &mut App) -> Vec<Effect> {
             Vec::new()
         }
         PickerMode::Rename { id, name } => {
+            let index = app.labels.get(&id).map_or_else(auto_index, |l| hue_index(&l.color));
             let name = name.trim().to_owned();
             if name.is_empty() {
                 app.toast(Level::Warn, "a label needs a name");
                 return Vec::new();
             }
             if let Some(picker) = app.labels.picker.as_mut() {
-                picker.mode = PickerMode::Hue { id: id.clone(), index: auto_index() };
+                picker.mode = PickerMode::Hue { id: id.clone(), index };
             }
             vec![Effect::UpdateLabel { id, name: Some(name), color: None }]
         }
         PickerMode::Hue { id, index } => {
             let hue = cctui_clientcore::labels::LABEL_HUES.get(index).copied();
             let color = cctui_clientcore::labels::hue_to_color(hue);
+            // A hue from elsewhere has no preset: left on its nearest one, it stays.
+            let color = app
+                .labels
+                .get(&id)
+                .filter(|l| hue_index(&l.color) == index)
+                .map_or(color, |l| l.color.clone());
             let name = app.labels.picker.as_ref().map(|p| p.filter.clone()).unwrap_or_default();
             if let Some(picker) = app.labels.picker.as_mut() {
                 picker.mode = PickerMode::Browse;
@@ -545,12 +569,23 @@ fn commit(app: &mut App) -> Vec<Effect> {
     }
 }
 
+/// Where the hue picker starts for a stored colour: its preset, or the nearest
+/// one to a hue from elsewhere, or Auto.
+fn hue_index(color: &str) -> usize {
+    let Some(hue) = cctui_clientcore::labels::stored_hue(color) else { return auto_index() };
+    let away = |preset: u32| hue.abs_diff(preset).min(360 - hue.abs_diff(preset));
+    let presets = cctui_clientcore::labels::LABEL_HUES.iter().enumerate();
+    presets.min_by_key(|(_, preset)| away(**preset)).map_or_else(auto_index, |(i, _)| i)
+}
+
 /// The index that means Auto: one past the last preset.
 #[must_use]
 pub const fn auto_index() -> usize {
     cctui_clientcore::labels::LABEL_HUES.len()
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::{LabelAction, PickerMode, fuzzy_matches};

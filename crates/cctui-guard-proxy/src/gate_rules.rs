@@ -205,7 +205,7 @@ impl RuleSet {
     fn extended(mut self, spec: &SetSpec) -> anyhow::Result<Self> {
         self.protect(&spec.protected_branches);
         for (host, hs) in &spec.hosts {
-            let key = host.trim().to_ascii_lowercase();
+            let key = undotted(host.trim()).to_ascii_lowercase();
             if key.is_empty() {
                 bail!("a blank host");
             }
@@ -227,7 +227,12 @@ impl RuleSet {
     }
 
     fn protect(&mut self, branches: &[String]) {
-        for branch in branches.iter().map(String::as_str).map(str::trim).filter(|b| !b.is_empty()) {
+        for branch in branches {
+            let branch = branch.trim();
+            let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+            if branch.is_empty() {
+                continue;
+            }
             if !self.protected.iter().any(|p| p.eq_ignore_ascii_case(branch)) {
                 self.protected.push(branch.to_owned());
             }
@@ -247,8 +252,14 @@ impl RuleSet {
 
     #[must_use]
     pub fn host(&self, host: &str) -> Option<&HostRules> {
+        let host = undotted(host);
         self.hosts.iter().find(|(h, _)| h.eq_ignore_ascii_case(host)).map(|(_, r)| r)
     }
+}
+
+/// `github.com.` is the DNS name `github.com`.
+fn undotted(host: &str) -> &str {
+    host.strip_suffix('.').unwrap_or(host)
 }
 
 impl HostRules {
@@ -387,12 +398,10 @@ fn repo_prefix(lower: &[String]) -> Option<usize> {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn lower(path: &str) -> Vec<String> {
-        path.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect()
-    }
 
     #[test]
     fn builtin_rule_sets_parse() {
@@ -406,69 +415,5 @@ mod tests {
             assert!(set.is_protected("Main") && set.is_protected("trunk"), "{name}");
         }
         assert!(book.get(UNENFORCED).is_none());
-    }
-
-    #[test]
-    fn path_patterns_match_repo_prefix_wildcards_and_tail() {
-        let p = PathPattern::parse(&format!("{REPO_SEGMENT}/git/refs/heads/**")).unwrap();
-        assert_eq!(p.matches(&lower("repos/o/r/git/refs/heads/a/b")), Some(6));
-        assert_eq!(p.matches(&lower("repositories/42/git/refs/heads")), Some(5));
-        assert_eq!(p.matches(&lower("repos/o/git/refs/heads/a")), None);
-        let p = PathPattern::parse("/user-attachments/assets").unwrap();
-        assert!(p.matches(&lower("user-attachments/assets")).is_some());
-        assert!(p.matches(&lower("user-attachments/assets/1")).is_none());
-        let p = PathPattern::parse(&format!("{REPO_SEGMENT}/issues/*/comments")).unwrap();
-        assert!(p.matches(&lower("repos/o/r/issues/3/comments")).is_some());
-        assert!(p.matches(&lower("repos/o/r/issues/comments")).is_none());
-    }
-
-    #[test]
-    fn rules_files_that_do_not_hold_are_refused() {
-        for bad in [
-            "not json",
-            r#"{"gate": {}}"#,
-            r#"{"gates": {"x": {"extends": "nope"}}}"#,
-            r#"{"gates": {"a": {"extends": "b"}, "b": {"extends": "a"}}}"#,
-            r#"{"gates": {"custom": {"extends": "custom"}}}"#,
-            r#"{"gates": {"outwardHeldForApproval": {}}}"#,
-            r#"{"gates": {" padded": {}}}"#,
-            r#"{"gates": {"x": {"hosts": {"example.com": {}}}}}"#,
-            r#"{"gates": {"x": {"hosts": {"example.com": {"kind": "proxy"}}}}}"#,
-            r#"{"gates": {"x": {"hosts": {"e.com": {"kind": "rest", "push": "refuse"}}}}}"#,
-            r#"{"gates": {"x": {"hosts": {"e.com": {"kind": "git",
-                "rest": [{"method": "POST", "path": "/a"}]}}}}}"#,
-            r#"{"gates": {"x": {"hosts": {"e.com": {"kind": "rest", "mutations": ["a"]}}}}}"#,
-            r#"{"gates": {"x": {"hosts": {"e.com": {"kind": "rest",
-                "rest": [{"method": "POST", "path": "/a", "check": "branchInPath"}]}}}}}"#,
-            r#"{"gates": {"x": {"hosts": {"e.com": {"kind": "rest",
-                "rest": [{"method": "POST", "path": "/a/**/b"}]}}}}}"#,
-            r#"{"gates": {"x": {"hosts": {"e.com": {"kind": "rest",
-                "rest": [{"method": [], "path": "/a"}]}}}}}"#,
-            r#"{"gates": {"x": {"hosts": {"e.com": {"kind": "rest",
-                "rest": [{"method": "POST", "path": "/a", "check": "isTrue"}]}}}}}"#,
-            r#"{"gates": {"x": {"hosts": {"e.com": {"kind": "rest",
-                "rest": [{"method": "POST", "path": "/a", "allow": true}]}}}}}"#,
-        ] {
-            assert!(RuleBook::with_file(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn a_file_set_extends_a_builtin_a_file_set_or_itself() {
-        let book = RuleBook::with_file(
-            r#"{"gates": {
-                "draftPrOnly": {"extends": "draftPrOnly", "protectedBranches": ["release"]},
-                "reviewer": {"extends": "draftPrOnly", "protectedBranches": ["dev"]},
-                "scratch": {"hosts": {"example.com": {"kind": "rest"}}}
-            }}"#,
-        )
-        .unwrap();
-        let draft = book.get("draftPrOnly").unwrap();
-        assert!(draft.is_protected("release") && draft.is_protected("main"));
-        let reviewer = book.get("reviewer").unwrap();
-        assert!(reviewer.is_protected("release") && reviewer.is_protected("dev"));
-        let scratch = book.get("scratch").unwrap();
-        assert!(scratch.host("api.github.com").is_none() && scratch.host("Example.com").is_some());
-        assert!(book.get("noPush").is_some(), "built-ins stay");
     }
 }

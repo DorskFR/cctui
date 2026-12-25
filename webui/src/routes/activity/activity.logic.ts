@@ -304,8 +304,13 @@ export function view(entries: ActivityEntry[], f: ActivityFilters): ActivityView
 	};
 }
 
+/** By the calendar: a local day is not always 24 hours long. */
+export function dayBefore(day: string): string {
+	return new Date(Date.parse(`${day}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+}
+
 export function daysAgo(day: string, now: number = Date.now()): number | null {
 	const today = dayKey(now);
 	if (day === today) return 0;
-	return day === dayKey(now - 86_400_000) ? 1 : null;
+	return day === dayBefore(today) ? 1 : null;
 }

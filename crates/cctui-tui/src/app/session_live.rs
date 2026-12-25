@@ -54,6 +54,8 @@ pub struct RefreshCounters {
     pub requested: u64,
     pub sent: u64,
     pub suppressed: u64,
+    /// One was collapsed since the last that went out: a tick makes up for it.
+    pub held: bool,
 }
 
 pub fn reduce_session_live(app: &mut App, action: SessionLiveAction) -> Vec<Effect> {
@@ -144,14 +146,16 @@ const fn poll_period_ms(app: &App) -> i64 {
 }
 
 /// A refresh request, collapsed when one already went out inside the debounce
-/// window. The suppressed one is not retried: the next tick covers it.
+/// window. The suppressed one goes out with the first tick after it.
 pub fn refresh(app: &mut App) -> Vec<Effect> {
     app.refresh.requested += 1;
     if app.refresh.sent > 0 && app.clock_ms - app.last_refresh_ms < REFRESH_DEBOUNCE_MS {
         app.refresh.suppressed += 1;
+        app.refresh.held = true;
         return Vec::new();
     }
     app.refresh.sent += 1;
+    app.refresh.held = false;
     app.last_refresh_ms = app.clock_ms;
     vec![Effect::RefreshSessions]
 }
@@ -168,9 +172,11 @@ pub fn mark_row_ended(s: &mut cctui_proto::api::SessionListItem) {
     s.activity_detail = None;
 }
 
-/// Polls the session list when one is due, given how healthy the socket is.
+/// Polls the session list when one is due, given how healthy the socket is, or
+/// when a refresh was held back.
 pub fn poll_if_due(app: &mut App) -> Vec<Effect> {
-    if app.clock_ms - app.last_refresh_ms >= poll_period_ms(app) {
+    let period = if app.refresh.held { REFRESH_DEBOUNCE_MS } else { poll_period_ms(app) };
+    if app.clock_ms - app.last_refresh_ms >= period {
         return refresh(app);
     }
     Vec::new()
@@ -222,11 +228,13 @@ pub const fn machine_glyph(liveness: MachineLiveness) -> &'static str {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use cctui_proto::classifier::Bucket;
-    use cctui_proto::models::{Liveness, MachineLiveness};
+    use cctui_proto::models::Liveness;
 
-    use super::{POLL_DEGRADED_MS, POLL_HEALTHY_MS, REFRESH_DEBOUNCE_MS, SessionLiveAction};
+    use super::SessionLiveAction;
     use crate::app::action::Effect;
     use crate::app::{Action, App, reduce};
     use crate::testsupport::session;
@@ -243,108 +251,6 @@ mod tests {
 
     fn live(app: &mut App, action: SessionLiveAction) -> Vec<Effect> {
         reduce(app, Action::SessionLive(action))
-    }
-
-    /// The shared 500ms clock tick, which also drives the poll.
-    fn tick(app: &mut App) -> Vec<Effect> {
-        reduce(app, Action::Tick)
-    }
-
-    fn refreshed(effects: &[Effect]) -> bool {
-        effects.iter().any(|e| matches!(e, Effect::RefreshSessions))
-    }
-
-    #[test]
-    fn a_guard_step_report_lands_in_the_header_badge() {
-        let mut app = app();
-        assert_eq!(super::guard_step_badge(&app, "s-a"), None, "no guard, no badge");
-        let state = cctui_proto::guard_step::GuardStepState {
-            step: 2,
-            title: "Implement".into(),
-            transitions: vec![3],
-            ..Default::default()
-        };
-        let effects =
-            live(&mut app, SessionLiveAction::GuardStep { session_id: "s-a".into(), state });
-        assert!(effects.is_empty(), "a mirror update needs no refetch");
-        assert_eq!(super::guard_step_badge(&app, "s-a").as_deref(), Some("step 2: Implement"));
-        assert_eq!(super::guard_step_badge(&app, "s-b"), None);
-
-        let untitled = cctui_proto::guard_step::GuardStepState { step: 3, ..Default::default() };
-        live(&mut app, SessionLiveAction::GuardStep { session_id: "s-a".into(), state: untitled });
-        assert_eq!(super::guard_step_badge(&app, "s-a").as_deref(), Some("step 3"));
-
-        let exited = cctui_proto::guard_step::GuardStepState {
-            step: -1,
-            title: "unknown".into(),
-            ..Default::default()
-        };
-        live(&mut app, SessionLiveAction::GuardStep { session_id: "s-a".into(), state: exited });
-        assert_eq!(super::guard_step_badge(&app, "s-a").as_deref(), Some("guard exited"));
-    }
-
-    fn step(n: i64) -> cctui_proto::guard_step::GuardStepState {
-        cctui_proto::guard_step::GuardStepState {
-            step: n,
-            title: format!("Step{n}"),
-            ..Default::default()
-        }
-    }
-
-    /// Opens the conversation and returns the frame count its guard read carries.
-    fn opened_read(app: &mut App, id: &str) -> u64 {
-        crate::app::conversation::open(app, id.to_owned())
-            .into_iter()
-            .find_map(|e| match e {
-                Effect::FetchGuardStep { session_id, frames } if session_id == id => Some(frames),
-                _ => None,
-            })
-            .expect("opening a conversation reads its guard step")
-    }
-
-    fn answer(app: &mut App, frames: u64, state: Option<cctui_proto::guard_step::GuardStepState>) {
-        live(app, SessionLiveAction::GuardStepRead { session_id: "s-a".into(), frames, state });
-    }
-
-    fn frame(app: &mut App, n: i64) {
-        live(app, SessionLiveAction::GuardStep { session_id: "s-a".into(), state: step(n) });
-    }
-
-    #[test]
-    fn opening_a_session_seeds_the_badge_from_the_guard_read() {
-        let mut app = app();
-        assert_eq!(super::guard_step_badge(&app, "s-a"), None);
-        let frames = opened_read(&mut app, "s-a");
-        answer(&mut app, frames, Some(step(2)));
-        assert_eq!(super::guard_step_badge(&app, "s-a").as_deref(), Some("step 2: Step2"));
-    }
-
-    #[test]
-    fn a_frame_landing_during_the_guard_read_wins_over_its_answer() {
-        let mut app = app();
-        frame(&mut app, 1);
-        let frames = opened_read(&mut app, "s-a");
-        frame(&mut app, 3);
-        answer(&mut app, frames, Some(step(2)));
-        assert_eq!(super::guard_step_badge(&app, "s-a").as_deref(), Some("step 3: Step3"));
-
-        frame(&mut app, 1);
-        let frames = opened_read(&mut app, "s-a");
-        answer(&mut app, frames, Some(step(4)));
-        assert_eq!(
-            super::guard_step_badge(&app, "s-a").as_deref(),
-            Some("step 4: Step4"),
-            "with no frame in between, the read refreshes the held step"
-        );
-    }
-
-    #[test]
-    fn a_session_without_a_guard_shows_no_badge() {
-        let mut app = app();
-        let frames = opened_read(&mut app, "s-a");
-        answer(&mut app, frames, None);
-        assert_eq!(super::guard_step_badge(&app, "s-a"), None);
-        assert!(!app.guard_steps.contains_key("s-a"));
     }
 
     #[test]
@@ -369,52 +275,6 @@ mod tests {
             crate::app::session_list::Group::Bucket(Bucket::Done),
             "the group follows the bucket, so the row moves immediately"
         );
-    }
-
-    #[test]
-    fn machine_liveness_updates_the_dot_and_nothing_else() {
-        let mut app = app();
-        live(
-            &mut app,
-            SessionLiveAction::MachineLiveness {
-                machine_id: "orion".to_owned(),
-                liveness: MachineLiveness::Stale,
-            },
-        );
-        assert_eq!(super::machine_dot(&app, "orion"), Some(MachineLiveness::Stale));
-        assert_eq!(super::machine_dot(&app, "elsewhere"), None);
-        assert_eq!(super::machine_glyph(MachineLiveness::Offline), "✗");
-    }
-
-    #[test]
-    fn refreshes_inside_the_debounce_window_collapse_into_one() {
-        let mut app = app();
-        app.clock_ms = 100_000;
-        assert!(refreshed(&reduce(&mut app, Action::RefreshSessions)));
-        assert!(!refreshed(&reduce(&mut app, Action::RefreshSessions)));
-        assert!(!refreshed(&reduce(&mut app, Action::RefreshSessions)));
-        app.clock_ms += REFRESH_DEBOUNCE_MS;
-        assert!(refreshed(&reduce(&mut app, Action::RefreshSessions)));
-        assert_eq!(app.refresh.requested, 4);
-        assert_eq!(app.refresh.sent, 2);
-        assert_eq!(app.refresh.suppressed, 2);
-    }
-
-    #[test]
-    fn a_healthy_socket_stretches_the_poll_and_a_dead_one_shortens_it() {
-        let mut app = app();
-        app.clock_ms = 100_000;
-        live(&mut app, SessionLiveAction::WsHealth(true));
-        assert!(refreshed(&tick(&mut app)), "the first tick always polls");
-
-        app.clock_ms += POLL_DEGRADED_MS;
-        assert!(!refreshed(&tick(&mut app)));
-        app.clock_ms += POLL_HEALTHY_MS - POLL_DEGRADED_MS;
-        assert!(refreshed(&tick(&mut app)));
-
-        live(&mut app, SessionLiveAction::WsHealth(false));
-        app.clock_ms += POLL_DEGRADED_MS;
-        assert!(refreshed(&tick(&mut app)));
     }
 
     fn with_subagents() -> App {
@@ -499,20 +359,5 @@ mod tests {
         let mut app = App::new();
         assert!(live(&mut app, SessionLiveAction::ToggleFold).is_empty());
         assert!(live(&mut app, SessionLiveAction::ToggleFoldSection).is_empty());
-    }
-
-    #[test]
-    fn a_tick_alone_never_refetches_just_to_re_evaluate_the_clock() {
-        let mut app = app();
-        app.clock_ms = 100_000;
-        app.ws_healthy = true;
-        reduce(&mut app, Action::RefreshSessions);
-        let before = app.refresh.sent;
-        for _ in 0..40 {
-            app.clock_ms += 500;
-            let _ = tick(&mut app);
-        }
-        assert!(app.refresh.sent > before, "the poll still fires eventually");
-        assert!(app.refresh.sent - before <= 2, "40 ticks over 20s poll at most twice");
     }
 }

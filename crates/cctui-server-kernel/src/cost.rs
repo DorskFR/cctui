@@ -142,15 +142,19 @@ pub fn parse_fireworks_usage(
 
 /// Parse the `usageMetadata` a Gemini response reports.
 ///
-/// Handles a `generateContent` JSON body and a `streamGenerateContent?alt=sse` stream, whose every
-/// chunk carries the cumulative tally: the last chunk with one wins.
+/// Handles a `generateContent` JSON body and a `streamGenerateContent` stream, as `alt=sse` or as
+/// one JSON array: every chunk carries the cumulative tally, the last chunk with one wins.
 ///
 /// `cachedContentTokenCount` is the cached share of `promptTokenCount`; `thoughtsTokenCount` is
 /// billed as output on top of `candidatesTokenCount`. Returns `None` when nothing was reported.
 pub fn parse_gemini_usage(body: &[u8]) -> Option<CapturedUsage> {
+    let has_tally = |v: &serde_json::Value| v.get("usageMetadata").is_some();
     let chunk = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
-        .filter(|v| v.get("usageMetadata").is_some())
+        .and_then(|v| match v {
+            serde_json::Value::Array(chunks) => chunks.into_iter().rfind(has_tally),
+            chunk => Some(chunk).filter(has_tally),
+        })
         .or_else(|| {
             let text = std::str::from_utf8(body).ok()?;
             text.lines()
@@ -158,7 +162,7 @@ pub fn parse_gemini_usage(body: &[u8]) -> Option<CapturedUsage> {
                 .filter_map(|payload| {
                     serde_json::from_str::<serde_json::Value>(payload.trim()).ok()
                 })
-                .rfind(|v| v.get("usageMetadata").is_some())
+                .rfind(has_tally)
         })?;
     let meta = chunk.get("usageMetadata")?;
     let num = |k: &str| meta.get(k).and_then(serde_json::Value::as_i64).unwrap_or(0).max(0);
@@ -230,146 +234,4 @@ fn body_usage(v: &serde_json::Value) -> Option<BodyUsage> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn catalog() -> serde_json::Value {
-        json!([{
-            "model": "accounts/fireworks/models/kimi-k3",
-            "label": "Kimi K3",
-            "price_input_per_mtok": 3.0,
-            "price_cached_input_per_mtok": 0.3,
-            "price_output_per_mtok": 15.0,
-        }, {
-            "model": "accounts/fireworks/models/unpriced",
-            "label": "Unpriced",
-        }])
-    }
-
-    #[test]
-    fn price_matches_full_id_and_bare_name() {
-        let c = catalog();
-        let full = price_for_model(Some(&c), "accounts/fireworks/models/kimi-k3").unwrap();
-        let bare = price_for_model(Some(&c), "kimi-k3").unwrap();
-        assert_eq!(full, bare);
-        assert!((full.cached_input - 0.3).abs() < 1e-9);
-    }
-
-    #[test]
-    fn unknown_or_unpriced_model_has_no_price() {
-        let c = catalog();
-        assert!(price_for_model(Some(&c), "nope").is_none());
-        assert!(price_for_model(Some(&c), "accounts/fireworks/models/unpriced").is_none());
-        assert!(price_for_model(None, "kimi-k3").is_none());
-    }
-
-    #[test]
-    fn cost_prices_cached_input_at_the_cached_rate() {
-        let p = price_for_model(Some(&catalog()), "kimi-k3").unwrap();
-        let u = TokenUsage { input: 1_000_000, cached_input: 1_000_000, output: 1_000_000 };
-        // 3.00 + 0.30 + 15.00
-        assert!((usage_cost_usd(&u, &p) - 18.3).abs() < 1e-9);
-    }
-
-    #[test]
-    fn tallies_skip_models_absent_from_the_catalog() {
-        let c = catalog();
-        let rows = vec![
-            (Some("kimi-k3".to_owned()), TokenUsage { input: 2_000_000, ..TokenUsage::default() }),
-            (Some("ghost".to_owned()), TokenUsage { output: 9_000_000, ..TokenUsage::default() }),
-            (None, TokenUsage { output: 9_000_000, ..TokenUsage::default() }),
-        ];
-        assert!((tallies_cost_usd(Some(&c), &rows) - 6.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn json_body_usage_splits_cached_input() {
-        let body = json!({
-            "id": "cmpl-1",
-            "usage": {
-                "prompt_tokens": 1000,
-                "completion_tokens": 200,
-                "prompt_tokens_details": {"cached_tokens": 400},
-            }
-        })
-        .to_string();
-        let got = parse_fireworks_usage(body.as_bytes(), None, None).unwrap();
-        assert_eq!(got.message_id.as_deref(), Some("cmpl-1"));
-        assert_eq!(got.usage, TokenUsage { input: 600, cached_input: 400, output: 200 });
-    }
-
-    #[test]
-    fn sse_final_chunk_wins() {
-        let sse = "data: {\"id\":\"c1\",\"usage\":null,\"choices\":[]}\n\n\
-                   data: {\"id\":\"c1\",\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\n\
-                   data: {\"id\":\"c1\",\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\
-                   \"prompt_tokens_details\":{\"cached_tokens\":30}}}\n\n\
-                   data: [DONE]\n\n";
-        let got = parse_fireworks_usage(sse.as_bytes(), None, None).unwrap();
-        assert_eq!(got.usage, TokenUsage { input: 70, cached_input: 30, output: 50 });
-    }
-
-    #[test]
-    fn headers_override_the_body_split() {
-        let body = json!({"usage": {"prompt_tokens": 100, "completion_tokens": 50}}).to_string();
-        let got = parse_fireworks_usage(body.as_bytes(), Some("120"), Some("90")).unwrap();
-        assert_eq!(got.usage, TokenUsage { input: 30, cached_input: 90, output: 50 });
-    }
-
-    #[test]
-    fn headers_alone_still_record_usage() {
-        let got = parse_fireworks_usage(b"", Some("500"), Some("100")).unwrap();
-        assert_eq!(got.usage, TokenUsage { input: 400, cached_input: 100, output: 0 });
-        assert!(got.message_id.is_none());
-    }
-
-    #[test]
-    fn cached_never_exceeds_prompt_and_nothing_reported_is_none() {
-        let got = parse_fireworks_usage(b"", Some("100"), Some("400")).unwrap();
-        assert_eq!(got.usage, TokenUsage { input: 0, cached_input: 100, output: 0 });
-        assert!(parse_fireworks_usage(b"not json", None, None).is_none());
-        assert!(parse_fireworks_usage(b"{\"usage\":null}", None, None).is_none());
-    }
-
-    #[test]
-    fn gemini_json_body_splits_cached_prompt_and_bills_thoughts_as_output() {
-        let body = json!({
-            "candidates": [{"content": {"parts": [{"text": "hi"}], "role": "model"}, "finishReason": "STOP"}],
-            "usageMetadata": {
-                "promptTokenCount": 1000,
-                "cachedContentTokenCount": 400,
-                "candidatesTokenCount": 200,
-                "thoughtsTokenCount": 50,
-                "totalTokenCount": 1250,
-            },
-            "modelVersion": "gemini-2.5-pro",
-            "responseId": "resp-1",
-        })
-        .to_string();
-        let got = parse_gemini_usage(body.as_bytes()).unwrap();
-        assert_eq!(got.message_id.as_deref(), Some("resp-1"));
-        assert_eq!(got.usage, TokenUsage { input: 600, cached_input: 400, output: 250 });
-    }
-
-    #[test]
-    fn gemini_sse_takes_the_last_cumulative_tally() {
-        let sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"He\"}],\"role\":\"model\"}}],\
-                   \"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":1,\"totalTokenCount\":101},\
-                   \"responseId\":\"r1\"}\r\n\r\n\
-                   data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"llo\"}],\"role\":\"model\"},\"finishReason\":\"STOP\"}],\
-                   \"usageMetadata\":{\"promptTokenCount\":100,\"cachedContentTokenCount\":30,\"candidatesTokenCount\":7,\
-                   \"toolUsePromptTokenCount\":10,\"totalTokenCount\":117},\"responseId\":\"r1\"}\r\n\r\n";
-        let got = parse_gemini_usage(sse.as_bytes()).unwrap();
-        assert_eq!(got.message_id.as_deref(), Some("r1"));
-        assert_eq!(got.usage, TokenUsage { input: 80, cached_input: 30, output: 7 });
-    }
-
-    #[test]
-    fn gemini_nothing_reported_is_none() {
-        assert!(parse_gemini_usage(b"not json").is_none());
-        assert!(parse_gemini_usage(b"{\"candidates\":[]}").is_none());
-        assert!(parse_gemini_usage(b"{\"usageMetadata\":{\"totalTokenCount\":0}}").is_none());
-        assert!(parse_gemini_usage(b"data: {\"candidates\":[]}\n\n").is_none());
-    }
-}
+mod every_case;

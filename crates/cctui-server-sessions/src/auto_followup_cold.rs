@@ -102,8 +102,11 @@ fn render_picks(questions: &Value, picks: &[Vec<usize>]) -> Option<String> {
         .map(|(q, chosen)| {
             let question = q.get("question").and_then(Value::as_str)?;
             let options = q.get("options").and_then(Value::as_array)?;
-            let labels: Vec<&str> =
-                chosen.iter().filter_map(|&i| options.get(i)?.get("label")?.as_str()).collect();
+            // One pick that is not there makes the typed text the safer answer.
+            let labels: Vec<&str> = chosen
+                .iter()
+                .map(|&i| options.get(i)?.get("label")?.as_str())
+                .collect::<Option<_>>()?;
             if labels.is_empty() {
                 return None;
             }
@@ -115,7 +118,7 @@ fn render_picks(questions: &Value, picks: &[Vec<usize>]) -> Option<String> {
             Some(format!("{head}{question}\n→ {}", labels.join(", ")))
         })
         .collect();
-    blocks.map(|b| b.join("\n\n"))
+    blocks.filter(|b| !b.is_empty()).map(|b| b.join("\n\n"))
 }
 
 /// The session's open ask, when this message answers it: structured picks,
@@ -264,6 +267,9 @@ pub async fn route_live<S: SessionsContext>(
     super::route(state, Some(ctx), session_id, followup, msg.text, msg.key).await
 }
 
+#[cfg(test)]
+#[path = "auto_followup_cold/every_case.rs"]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;

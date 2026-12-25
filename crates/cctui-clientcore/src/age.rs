@@ -60,6 +60,8 @@ pub fn age_ago(ms: i64) -> String {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::{AgeUnit, age, age_ago, age_bare};
 

@@ -1,10 +1,12 @@
 //! Rebinding a running session's gateway account.
 
+use cctui_client::usage::{AccountUsageEntry, UsageWindowView};
 use cctui_clientcore::account_switch::{
-    Binding, Credential, LIMITED_PCT, Option_, recommended, switch_options,
+    Binding, Credential, LIMITED_PCT, Option_, Window, recommended, switch_options,
 };
-
 use cctui_clientcore::mention::move_selection;
+use cctui_proto::api::soft_limit::{UsageWindow, window_applies};
+use chrono::{DateTime, Utc};
 
 use super::action::Effect;
 use super::state::{App, View};
@@ -62,7 +64,8 @@ pub async fn load(
 ) -> Result<(Vec<Binding>, Vec<Credential>), cctui_client::ClientError> {
     let bindings = server.session_bindings(session_id).await?;
     let usage = server.accounts_usage().await?;
-    let now = chrono::Utc::now();
+    let model = server.get_session(session_id).await?.model;
+    let now = Utc::now();
     Ok((
         bindings
             .into_iter()
@@ -72,23 +75,41 @@ pub async fn load(
                 account_name: b.account_name,
             })
             .collect(),
-        usage
+        usage.into_iter().map(|entry| credential(entry, model.as_deref(), now)).collect(),
+    ))
+}
+
+/// One usage entry as the ordering reads it: only the windows that count for
+/// `model`, by the rule the server refuses and elects with.
+fn credential(entry: AccountUsageEntry, model: Option<&str>, now: DateTime<Utc>) -> Credential {
+    Credential {
+        account_id: entry.account.to_string(),
+        account_name: entry.account_name,
+        provider: entry.provider,
+        windows: entry
+            .windows
             .into_iter()
-            .map(|entry| Credential {
-                account_id: entry.account.to_string(),
-                account_name: entry.account_name,
-                provider: entry.provider,
-                windows: entry
-                    .windows
-                    .into_iter()
-                    .map(|w| cctui_clientcore::account_switch::Window {
-                        pct: w.utilization.unwrap_or(0.0),
-                        resets_in_secs: w.resets_at.map(|at| (at - now).num_seconds()),
-                    })
-                    .collect(),
+            .map(measured)
+            .filter(|w| window_applies(w, model))
+            .map(|w| Window {
+                pct: w.utilization,
+                resets_in_secs: w.resets_at.map(|at| (at - now).num_seconds()),
             })
             .collect(),
-    ))
+    }
+}
+
+fn measured(w: UsageWindowView) -> UsageWindow {
+    UsageWindow {
+        key: w.key,
+        kind: w.kind,
+        label: w.label,
+        utilization: w.utilization.unwrap_or(0.0),
+        amount_usd: w.amount_usd,
+        resets_at: w.resets_at,
+        model_id: w.model_id,
+        model_display_name: w.model_display_name,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -215,6 +236,8 @@ fn commit(app: &mut App) -> Vec<Effect> {
     }]
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use cctui_clientcore::account_switch::{Binding, Credential, Window};

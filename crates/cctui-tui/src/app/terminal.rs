@@ -34,7 +34,8 @@ pub struct TerminalPane {
     pub chunks: u64,
     /// Chunks that were not valid base64, counted rather than swallowed.
     pub undecodable: u64,
-    /// Rows scrolled back from the live screen; 0 follows it.
+    /// Rows scrolled back from the live screen; 0 follows it. The emulator's
+    /// own count: it stops at the history there is and grows as output arrives.
     pub scrollback: usize,
     /// Cell size of the last render, for the header.
     pub view: (u16, u16),
@@ -66,6 +67,7 @@ impl TerminalPane {
             return false;
         };
         self.parser.process(&bytes);
+        self.scrollback = self.screen().scrollback();
         self.chunks += 1;
         true
     }
@@ -81,10 +83,10 @@ impl TerminalPane {
         let next = if lines < 0 {
             self.scrollback.saturating_sub(lines.unsigned_abs() as usize)
         } else {
-            self.scrollback.saturating_add(lines as usize).min(SCROLLBACK)
+            self.scrollback.saturating_add(lines as usize)
         };
-        self.scrollback = next;
         self.parser.screen_mut().set_scrollback(next);
+        self.scrollback = self.screen().scrollback();
     }
 
     /// `remote 120x40 · view 100x22 · 12 chunks`, plus what is off-screen.
@@ -172,8 +174,10 @@ pub fn reconnect(app: &mut App) {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
-    use super::{REMOTE_COLS, REMOTE_ROWS, TerminalAction, TerminalPane, reconnect};
+    use super::{REMOTE_COLS, TerminalAction};
     use crate::app::action::Effect;
     use crate::app::state::{App, View};
     use crate::app::{Action, reduce};
@@ -208,44 +212,6 @@ mod tests {
     }
 
     #[test]
-    fn toggling_opens_the_pane_and_starts_the_relay() {
-        let mut app = app();
-        let effects = reduce(&mut app, Action::Terminal(TerminalAction::Toggle));
-        assert!(matches!(
-            effects.as_slice(),
-            [Effect::WatchTerminal { session_id, watch: true }] if session_id == "s-a"
-        ));
-        assert_eq!(app.view(), View::Terminal);
-        assert_eq!(app.terminal.as_ref().expect("a pane").session_id, "s-a");
-    }
-
-    #[test]
-    fn closing_stops_the_relay_and_returns_to_the_conversation() {
-        let mut app = app();
-        reduce(&mut app, Action::Terminal(TerminalAction::Toggle));
-        let effects = reduce(&mut app, Action::Terminal(TerminalAction::Close));
-        assert!(matches!(
-            effects.as_slice(),
-            [Effect::WatchTerminal { session_id, watch: false }] if session_id == "s-a"
-        ));
-        assert_eq!(app.view(), View::Conversation);
-        assert!(app.terminal.is_none());
-        assert!(
-            reduce(&mut app, Action::Terminal(TerminalAction::Close)).is_empty(),
-            "the watch is stopped exactly once"
-        );
-    }
-
-    #[test]
-    fn toggling_twice_is_open_then_close() {
-        let mut app = app();
-        reduce(&mut app, Action::Terminal(TerminalAction::Toggle));
-        let effects = reduce(&mut app, Action::Terminal(TerminalAction::Toggle));
-        assert!(matches!(effects.as_slice(), [Effect::WatchTerminal { watch: false, .. }]));
-        assert_eq!(app.view(), View::Conversation);
-    }
-
-    #[test]
     fn leaving_the_conversation_stops_the_relay() {
         let mut app = app();
         reduce(&mut app, Action::Terminal(TerminalAction::Toggle));
@@ -258,17 +224,6 @@ mod tests {
     }
 
     #[test]
-    fn chunks_are_decoded_into_the_emulated_screen() {
-        let mut app = app();
-        reduce(&mut app, Action::Terminal(TerminalAction::Toggle));
-        chunk(&mut app, "s-a", "hello");
-        chunk(&mut app, "s-a", " world\r\nsecond line");
-        assert_eq!(row(&app, 0), "hello world");
-        assert_eq!(row(&app, 1), "second line");
-        assert_eq!(app.terminal.as_ref().expect("a pane").chunks, 2);
-    }
-
-    #[test]
     fn escape_sequences_reach_the_emulator_rather_than_the_screen() {
         let mut app = app();
         reduce(&mut app, Action::Terminal(TerminalAction::Toggle));
@@ -276,66 +231,5 @@ mod tests {
         assert_eq!(row(&app, 2), "    placedbold");
         let screen = app.terminal.as_ref().expect("a pane").screen();
         assert!(screen.cell(2, 10).expect("a cell").bold(), "SGR is applied, not printed");
-    }
-
-    #[test]
-    fn a_chunk_for_another_session_is_ignored() {
-        let mut app = app();
-        reduce(&mut app, Action::Terminal(TerminalAction::Toggle));
-        chunk(&mut app, "s-other", "nope");
-        assert_eq!(row(&app, 0), "");
-        assert_eq!(app.terminal.as_ref().expect("a pane").chunks, 0);
-    }
-
-    #[test]
-    fn a_chunk_with_no_pane_open_is_dropped() {
-        let mut app = app();
-        chunk(&mut app, "s-a", "nobody is watching");
-        assert!(app.terminal.is_none());
-    }
-
-    #[test]
-    fn an_undecodable_payload_is_counted_not_fed() {
-        let mut pane = TerminalPane::new("s-a".to_owned());
-        assert!(!pane.feed("not base64 !!"));
-        assert_eq!(pane.undecodable, 1);
-        assert_eq!(pane.chunks, 0);
-        assert!(pane.header().contains("1 undecodable"));
-    }
-
-    #[test]
-    fn a_reconnect_drops_the_screen_the_old_stream_painted() {
-        let mut app = app();
-        reduce(&mut app, Action::Terminal(TerminalAction::Toggle));
-        chunk(&mut app, "s-a", "stale");
-        reconnect(&mut app);
-        assert_eq!(row(&app, 0), "", "the daemon repaints on the new socket");
-        assert!(app.terminal.is_some(), "the pane stays open across the drop");
-    }
-
-    #[test]
-    fn scrolling_back_is_clamped_at_the_live_screen() {
-        let mut pane = TerminalPane::new("s-a".to_owned());
-        pane.scroll_by(-5);
-        assert_eq!(pane.scrollback, 0);
-        pane.scroll_by(3);
-        assert_eq!(pane.scrollback, 3);
-        pane.scroll_by(-1);
-        assert_eq!(pane.scrollback, 2);
-    }
-
-    #[test]
-    fn the_header_names_both_geometries_and_what_is_clipped() {
-        let mut pane = TerminalPane::new("s-a".to_owned());
-        pane.view = (REMOTE_COLS, REMOTE_ROWS);
-        assert_eq!(pane.header(), "remote 120x40 · view 120x40 · 0 chunks");
-
-        pane.view = (100, 22);
-        pane.feed(&encode("hi"));
-        pane.scroll_by(4);
-        assert_eq!(
-            pane.header(),
-            "remote 120x40 · view 100x22 · 1 chunks · 20 cols clipped · 4 rows back"
-        );
     }
 }

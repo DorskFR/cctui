@@ -12,8 +12,11 @@ export interface ParsedScrubPatterns {
   issues: ScrubPatternIssue[];
 }
 
+/** What the server takes; it refuses the whole save over a longer one. */
+const MAX_REGEX_CHARS = 400;
+
 /** Split the Extra-patterns textarea into savable patterns plus the lines that
- *  don't compile. JS and Rust `regex` syntax differ, so the server stays
+ *  don't compile or are too long. JS and Rust `regex` syntax differ, so the server stays
  *  authoritative; this only keeps a locally-broken line out of the payload so
  *  one bad pattern can't make every later settings PUT fail. */
 export function parseScrubPatterns(text: string): ParsedScrubPatterns {
@@ -23,6 +26,12 @@ export function parseScrubPatterns(text: string): ParsedScrubPatterns {
   text.split("\n").forEach((raw, i) => {
     const regex = raw.trim();
     if (!regex) return;
+    const length = [...regex].length;
+    if (length > MAX_REGEX_CHARS) {
+      const message = `${length} characters, at most ${MAX_REGEX_CHARS} are allowed`;
+      issues.push({ line: i + 1, regex, message });
+      return;
+    }
     try {
       new RegExp(regex);
     } catch (e) {

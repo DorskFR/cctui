@@ -811,7 +811,7 @@ async fn load_drafts(server: &Client, session_id: String) -> Vec<Action> {
     }
     vec![Action::Drafts(DraftAction::Loaded {
         session_id,
-        text: text.unwrap_or_default(),
+        text: text.ok().map(Option::unwrap_or_default),
         history: history.unwrap_or_default(),
     })]
 }
@@ -844,8 +844,15 @@ async fn fetch_pending_permissions(server: &Client) -> Vec<Action> {
                 .collect();
             vec![Action::Attention(AttentionAction::PendingPermissionsLoaded(items))]
         }
-        Err(e) if e.is_unauthorized() => vec![Action::Auth(AuthAction::Rejected)],
-        Err(e) => ignored(&e, "pending permission fetch failed"),
+        Err(e) => {
+            let mut actions = vec![Action::Attention(AttentionAction::PendingPermissionsFailed)];
+            if e.is_unauthorized() {
+                actions.push(Action::Auth(AuthAction::Rejected));
+            } else {
+                actions.extend(ignored(&e, "pending permission fetch failed"));
+            }
+            actions
+        }
     }
 }
 

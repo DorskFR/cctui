@@ -114,76 +114,10 @@ pub fn run(app: &mut App, input: &str) -> Vec<Effect> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Command, parse, run};
-    use crate::app::action::Effect;
-    use crate::app::state::App;
-    use crate::testsupport::session;
-
-    fn app() -> App {
-        let mut app = App::new();
-        app.sessions = vec![session("s-a", "alpha", "active", "working")];
-        app.update_aggregates();
-        app
-    }
-
-    /// `:fork` needs no confirmation — typing it is already deliberate — and
-    /// fires the same effect `Ctrl-f` does once confirmed.
-    #[test]
-    fn fork_takes_no_arguments_and_forks_the_selected_session() {
-        assert_eq!(parse("fork"), Ok(Command::Fork));
-        assert_eq!(parse("harness"), Ok(Command::Harness(None)));
-        assert_eq!(
-            parse("harness sdk"),
-            Ok(Command::Harness(Some(super::super::harness_mode::HarnessMode::Sdk)))
-        );
-        assert!(parse("h oneshot").is_ok());
-        assert!(parse("harness nope").is_err());
-        assert!(parse("harness sdk extra").is_err());
-        assert!(parse("fork now").is_err(), "no arguments to mistype");
-
-        let mut app = app();
-        match run(&mut app, "fork").as_slice() {
-            [Effect::Fork { session_id, .. }] => assert_eq!(session_id, "s-a"),
-            other => panic!("expected one fork effect, got {} effects", other.len()),
-        }
-        assert!(app.controls.armed.is_none(), "the command line does not arm anything");
-    }
-
-    #[test]
-    fn detach_acts_on_a_child_only() {
-        let mut app = app();
-        assert!(run(&mut app, "detach").is_empty());
-        assert!(app.toasts.latest().expect("a toast").text.contains("only a child"));
-        app.sessions[0].parent_id = Some("s-parent".to_owned());
-        match run(&mut app, "detach").as_slice() {
-            [Effect::DetachSession { session_id }] => assert_eq!(session_id, "s-a"),
-            other => panic!("expected one detach effect, got {} effects", other.len()),
-        }
-        app.sessions[0].metadata = serde_json::json!({"relation": "detached"});
-        assert!(run(&mut app, "detach").is_empty(), "it has its own row already");
-    }
-
-    #[test]
-    fn every_way_of_getting_it_wrong_explains_itself() {
-        assert!(parse("").is_err());
-        assert!(parse("resume now").unwrap_err().contains("usage"));
-        assert!(parse("frobnicate").unwrap_err().contains("not a command"));
-    }
-
-    #[test]
-    fn a_bad_command_toasts_instead_of_running() {
-        let mut app = app();
-        assert!(run(&mut app, "export md").is_empty());
-        assert!(app.toasts.latest().expect("a toast").text.contains("not a command"));
-    }
-}
-
+mod every_case;
 #[cfg(test)]
 mod attach_tests {
-    use std::path::PathBuf;
-
-    use super::{Command, parse, run};
+    use super::run;
     use crate::app::action::Effect;
     use crate::app::state::App;
     use crate::testsupport::session;
@@ -193,31 +127,6 @@ mod attach_tests {
         app.sessions = vec![session("s-a", "alpha", "active", "working")];
         app.update_aggregates();
         app
-    }
-
-    #[test]
-    fn attach_takes_a_path_under_either_spelling() {
-        assert_eq!(
-            parse("attach /tmp/a.txt"),
-            Ok(Command::Attach { path: PathBuf::from("/tmp/a.txt") })
-        );
-        assert_eq!(
-            parse("a /tmp/a.txt"),
-            Ok(Command::Attach { path: PathBuf::from("/tmp/a.txt") })
-        );
-    }
-
-    #[test]
-    fn a_path_with_spaces_survives_as_one_path() {
-        assert_eq!(
-            parse("attach /tmp/my notes.txt"),
-            Ok(Command::Attach { path: PathBuf::from("/tmp/my notes.txt") })
-        );
-    }
-
-    #[test]
-    fn attach_without_a_path_says_how_to_use_it() {
-        assert_eq!(parse("attach"), Err("usage: :attach <path>".to_owned()));
     }
 
     #[test]

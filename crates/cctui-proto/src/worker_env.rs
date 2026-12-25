@@ -173,84 +173,12 @@ pub fn check_payload_env(payload: &serde_json::Value) -> Result<(), String> {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
-
-    #[test]
-    fn reserved_names_are_rejected_case_insensitively() {
-        for k in [
-            "CCTUI_URL",
-            "CCTUI_MACHINE_KEY",
-            "SESSION_ID",
-            "TASK_PAYLOAD_JSON",
-            "REPLY_URL",
-            "LD_PRELOAD",
-            "DYLD_INSERT_LIBRARIES",
-            "BASH_ENV",
-            "ENV",
-            "PATH",
-            "HTTPS_PROXY",
-            "no_proxy",
-            "cctui_url",
-        ] {
-            assert!(is_reserved_env_key(k), "{k} must be reserved");
-        }
-        for k in ["FEATURE_FLAG", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "PATHS", "MY_ENV"] {
-            assert!(!is_reserved_env_key(k), "{k} must be allowed");
-        }
-    }
-
-    #[test]
-    fn worker_entrypoint_internals_are_reserved_and_never_exempt() {
-        for k in [
-            "WORKER_UID",
-            "WORKER_USER",
-            "WORKER_HOME",
-            "WORKER_NET_ALLOW",
-            "WORKER_NET_MODE",
-            "PROXY_UID",
-            "PROXY_PORT",
-            "PROXY_HEALTH_PORT",
-            "GUARD_PORT",
-            "GUARD_STATE",
-            "GUARD_RULES_FILE",
-            "GUARD_PROXY_CA_FILE",
-            "POLICY_FILE",
-            "PRIVATE_ALLOW_FILE",
-            "CONTEXT_DIR",
-            "TERMINATION_LOG",
-            "DISPATCH_ENV_URL",
-            "NET_MODE",
-            "ACP_AGENTS",
-            "guard_state",
-            "WARM_REPO_DIR",
-            "PACK_WORKSPACE_DIR",
-            "CODEX_PACKAGE_DIR",
-            "RESOLV_CONF",
-            "DAEMON_PID",
-            "IFS",
-            "CONTEXT_PACK_TOKEN_FROM",
-            "AWS_WEB_IDENTITY_TOKEN_FILE",
-            "KUBERNETES_SERVICE_HOST",
-            "KUBERNETES_SERVICE_PORT",
-        ] {
-            assert!(is_reserved_env_key(k), "{k} must be reserved");
-            let p = json!({ "env": { k: "x" }, SERVER_ENV_KEYS_FIELD: [k] });
-            assert!(check_payload_env(&p).unwrap_err().contains(k), "{k} exempted");
-        }
-        for k in [
-            "CONTEXT_PACK_URL",
-            "CONTEXT_PACK_REF",
-            "CONTEXT_PACK_SUBDIR",
-            "CONTEXT_PACK_TOKEN",
-            "NETWORK_NAME",
-            "MY_WORKER_UID",
-        ] {
-            assert!(!is_reserved_env_key(k), "{k} must be allowed");
-        }
-    }
 
     #[test]
     fn nobody_steers_the_tools_that_run_as_root() {
@@ -353,98 +281,6 @@ mod tests {
                     "{script} reads ${name}: reserve it above, or list it as open to callers"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn check_payload_env_names_the_offending_key() {
-        let err = check_payload_env(&json!({ "env": { "OK": "1", "CCTUI_URL": "https://x" } }))
-            .unwrap_err();
-        assert!(err.contains("CCTUI_URL"), "{err}");
-        assert!(check_payload_env(&json!({ "env": { "OK": "1" } })).is_ok());
-        assert!(check_payload_env(&json!({})).is_ok());
-    }
-
-    #[test]
-    fn confinement_switches_can_never_be_server_exempted() {
-        for k in [
-            "CCTUI_GUARD_EXEC",
-            "CCTUI_LANDLOCK_STRICT",
-            "cctui_landlock_strict",
-            "CCTUI_PREFLIGHT_MODE",
-            "CCTUI_WORKER_EXTRA_RW",
-            "CCTUI_BASE_URL",
-        ] {
-            let p = json!({ "env": { k: "0" }, SERVER_ENV_KEYS_FIELD: [k] });
-            let err = check_payload_env(&p).unwrap_err();
-            assert!(err.contains(k), "{k}: {err}");
-            assert!(check_caller_payload_env(&p).is_err(), "{k}");
-        }
-    }
-
-    #[test]
-    fn server_minted_keys_are_exempt_but_contract_vars_are_not() {
-        let minted = json!({
-            "env": { "CCTUI_CODEX_CONFIG_TOML": "x", "HTTPS_PROXY": "http://p" },
-            SERVER_ENV_KEYS_FIELD: ["CCTUI_CODEX_CONFIG_TOML", "HTTPS_PROXY"],
-        });
-        assert!(check_payload_env(&minted).is_ok());
-        assert!(check_caller_payload_env(&minted).is_err());
-
-        let unlisted = json!({
-            "env": { "CCTUI_CODEX_CONFIG_TOML": "x", "LD_PRELOAD": "/x.so" },
-            SERVER_ENV_KEYS_FIELD: ["CCTUI_CODEX_CONFIG_TOML"],
-        });
-        assert!(check_payload_env(&unlisted).unwrap_err().contains("LD_PRELOAD"));
-
-        for k in [
-            "CCTUI_URL",
-            "CCTUI_MACHINE_KEY",
-            "CCTUI_DISPATCH_ID",
-            "SESSION_ID",
-            "REPLY_URL",
-            "TASK_ID",
-        ] {
-            let p = json!({ "env": { k: "x" }, SERVER_ENV_KEYS_FIELD: [k] });
-            assert!(check_payload_env(&p).unwrap_err().contains(k), "{k}");
-        }
-    }
-
-    #[test]
-    fn plugin_env_names_are_shaped_and_not_reserved() {
-        for ok in ["YUBI_HOST", "X", "A1_B2", &format!("A{}", "B".repeat(63))] {
-            assert!(super::valid_plugin_env_name(ok), "{ok}");
-        }
-        for bad in [
-            "",
-            "yubi_host",
-            "1ABC",
-            "A-B",
-            "A B",
-            &format!("A{}", "B".repeat(64)),
-            "PATH",
-            "HOME",
-            "SHELL",
-            "USER",
-            "NODE_OPTIONS",
-            "LD_PRELOAD",
-            "DYLD_X",
-            "ANTHROPIC_BASE_URL",
-            "CLAUDE_CODE_X",
-            "CCTUI_WEB_ORIGIN",
-            "OPENAI_API_KEY",
-            "FIREWORKS_API_KEY",
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "QWEN_SANDBOX",
-            "GOOSE_PROVIDER",
-            "HTTP_PROXY",
-            "REPLY_URL",
-            "SESSION_ID",
-            "BASH_ENV",
-            "ENV",
-        ] {
-            assert!(!super::valid_plugin_env_name(bad), "{bad}");
         }
     }
 }

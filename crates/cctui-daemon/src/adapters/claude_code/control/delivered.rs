@@ -16,7 +16,7 @@ use cctui_proto::adapter::AdapterEvent;
 use super::Driver;
 
 /// Fingerprints kept per session. Enough for a spawn prompt plus a few replies;
-/// the oldest is dropped past that. Never expired by time: a match can only
+/// the one sent longest ago is dropped past that. Never expired by time: a match can only
 /// force a turn to `meta:false`, and the only text that matches is text a human
 /// sent, so a late or repeated hit is still the right answer.
 const MAX_FINGERPRINTS: usize = 8;
@@ -73,9 +73,7 @@ impl Delivered {
         let Some(fp) = fingerprint(text) else { return };
         let Ok(mut map) = self.0.lock() else { return };
         let seen = map.entry(local_id.to_owned()).or_default();
-        if seen.contains(&fp) {
-            return;
-        }
+        seen.retain(|s| *s != fp);
         seen.push(fp);
         if seen.len() > MAX_FINGERPRINTS {
             seen.remove(0);
@@ -113,74 +111,4 @@ impl Driver {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::test_support::driver;
-    use super::*;
-    use serde_json::json;
-
-    fn meta_of(evt: &AdapterEvent) -> Option<bool> {
-        let AdapterEvent::Message { payload, .. } = evt else { return None };
-        payload.get("meta").and_then(serde_json::Value::as_bool)
-    }
-
-    fn user(text: &str, turn_id: Option<uuid::Uuid>) -> AdapterEvent {
-        AdapterEvent::Message {
-            local_id: "sess-1".into(),
-            payload: json!({"role": "user", "text": text, "meta": true}),
-            turn_id,
-        }
-    }
-
-    #[test]
-    fn a_delivered_spawn_prompt_is_human_even_without_a_turn_id() {
-        let (d, _rx) = driver();
-        let quoted = "line\n".repeat(200);
-        let pasted = format!("**User:** hello\n{quoted}<task-notification>x</task-notification>");
-        d.note_delivered("sess-1", &pasted);
-        assert_eq!(meta_of(&d.unmask_delivered(user(&pasted, None))), Some(false));
-        // Trailing-whitespace / CRLF drift must not break the match.
-        let drifted = format!("{}\r\n\r\n", pasted.replace('\n', "\r\n"));
-        assert_eq!(meta_of(&d.unmask_delivered(user(&drifted, None))), Some(false));
-    }
-
-    #[test]
-    fn a_long_delivered_prompt_matches_on_its_head_when_the_tail_drifts() {
-        let (d, _rx) = driver();
-        let body = "x".repeat(HEAD_CHARS * 2);
-        d.note_delivered("sess-1", &body);
-        let re_encoded = format!("{body}\n[Image #1]");
-        assert_eq!(meta_of(&d.unmask_delivered(user(&re_encoded, None))), Some(false));
-    }
-
-    #[test]
-    fn text_cctui_never_delivered_keeps_its_meta_flag() {
-        let (d, _rx) = driver();
-        d.note_delivered("sess-1", "take over please");
-        // Another session's delivery does not vouch for this one.
-        d.note_delivered("sess-2", "<task-notification>x</task-notification>");
-        let harness = user("<task-notification>x</task-notification>", None);
-        assert_eq!(meta_of(&d.unmask_delivered(harness)), Some(true));
-        // Short bodies must not match on a head prefix they do not have.
-        assert_eq!(meta_of(&d.unmask_delivered(user("take over", None))), Some(true));
-    }
-
-    #[test]
-    fn a_turn_id_alone_proves_the_reply_was_ours() {
-        let (d, _rx) = driver();
-        let quoted = "<task-notification>quoted by a human</task-notification>";
-        let evt = user(quoted, Some(uuid::Uuid::new_v4()));
-        assert_eq!(meta_of(&d.unmask_delivered(evt)), Some(false));
-    }
-
-    #[test]
-    fn non_user_payloads_are_left_alone() {
-        let (d, _rx) = driver();
-        d.note_delivered("sess-1", "hi");
-        let marker = AdapterEvent::Message {
-            local_id: "sess-1".into(),
-            payload: json!({"role": "system_marker", "marker": "interrupted", "meta": true}),
-            turn_id: None,
-        };
-        assert_eq!(meta_of(&d.unmask_delivered(marker)), Some(true));
-    }
-}
+mod every_case;
