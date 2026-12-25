@@ -37,8 +37,10 @@ agent and offers the hook instead.
 When an admin confirms an update, the daemon:
 
 1. runs `CCTUI_UPDATE_COMMAND`, capped by `CCTUI_UPDATE_TIMEOUT_SECS`;
-2. polls the health endpoint until it reports the target version, capped by
-   `CCTUI_UPDATE_HEALTH_TIMEOUT_SECS`;
+2. polls the health endpoint until it reports the version of the server in that
+   release, capped by `CCTUI_UPDATE_HEALTH_TIMEOUT_SECS`. A release that changes
+   only the web page carries the server of an earlier release and names it in its
+   `release-scope.json`;
 3. on any failure, runs `CCTUI_UPDATE_ROLLBACK_COMMAND` if one is set.
 
 Step 2 is not a formality. `kubectl apply` exits 0 against an object that never

@@ -979,8 +979,8 @@ impl Supervisor {
             DaemonFrameDown::TranscriptAudit { request_id, dry_run } => {
                 crate::transcript_scrub::serve_audit(request_id, dry_run, frame_up_tx.clone());
             }
-            DaemonFrameDown::RunUpdateHook { run_id, version, release_url } => {
-                self.spawn_update_hook(run_id, version, release_url);
+            DaemonFrameDown::RunUpdateHook { run_id, version, release_url, serves } => {
+                self.spawn_update_hook(run_id, version, release_url, serves);
             }
             DaemonFrameDown::HarnessUpdatePolicy { policy } => {
                 crate::harness_update::set_policy(policy);
@@ -1007,14 +1007,19 @@ impl Supervisor {
     /// Deliberately not a correlated request: the hook restarts the server that
     /// sent the frame, so there is no reply to send back — progress goes over
     /// HTTP instead, to whichever server process is alive by then.
-    fn spawn_update_hook(&self, run_id: uuid::Uuid, version: String, release_url: String) {
+    fn spawn_update_hook(
+        &self,
+        run_id: uuid::Uuid,
+        version: String,
+        release_url: String,
+        serves: Option<String>,
+    ) {
         crate::updatehook::spawn(
             self.client.http(),
             self.client.base_url().to_owned(),
             self.machine_key.clone(),
             run_id,
-            version,
-            release_url,
+            crate::updatehook::Release { version, url: release_url, serves },
         );
     }
 

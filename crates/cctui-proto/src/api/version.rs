@@ -28,6 +28,9 @@ pub struct VersionInfo {
     pub latest_version: Option<String>,
     /// Release page for `latest_version`.
     pub latest_url: Option<String>,
+    /// The version the server of `latest_version` reports, when the release
+    /// names it. A release of the web page alone carries an earlier server.
+    pub latest_server_version: Option<String>,
     /// Admin-set deployment label (`PUT /admin/instance`); `null` by default,
     /// and always `null` for an unauthenticated caller.
     pub instance_name: Option<String>,

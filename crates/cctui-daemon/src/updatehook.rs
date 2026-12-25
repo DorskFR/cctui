@@ -2,7 +2,7 @@
 //! server never has to know how it is deployed.
 //!
 //! One run: `Running` (the command, capped by `CCTUI_UPDATE_TIMEOUT_SECS`) →
-//! `Verifying` (poll health until it serves the target version, capped by
+//! `Verifying` (poll health until it serves the release's server, capped by
 //! `CCTUI_UPDATE_HEALTH_TIMEOUT_SECS`) → `Succeeded`, or `RollingBack` →
 //! `RolledBack` when `CCTUI_UPDATE_ROLLBACK_COMMAND` is set, else `Failed`.
 //!
@@ -56,6 +56,21 @@ pub struct HookConfig {
     /// URL polled until it reports the target version.
     pub health_url: String,
     pub health_timeout: Duration,
+}
+
+/// The release a run deploys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub version: String,
+    pub url: String,
+    /// What the server reports afterwards, when that is not `version`.
+    pub serves: Option<String>,
+}
+
+impl Release {
+    fn serves(&self) -> &str {
+        self.serves.as_deref().unwrap_or(&self.version)
+    }
 }
 
 fn env_secs(key: &str, default: Duration) -> Duration {
@@ -196,11 +211,11 @@ async fn say<O: Ops>(
 pub async fn run<O: Ops>(
     ops: &O,
     cfg: &HookConfig,
-    version: &str,
-    release_url: &str,
+    release: &Release,
     run_id: &str,
 ) -> UpdateHookPhase {
-    let env = hook_env(version, release_url, run_id);
+    let version = &release.version;
+    let env = hook_env(version, &release.url, run_id);
 
     ops.report(UpdateHookReport {
         phase: UpdateHookPhase::Running,
@@ -216,12 +231,17 @@ pub async fn run<O: Ops>(
         return rollback(ops, cfg, &env, detail, out).await;
     }
 
-    let detail = format!("update command exited 0; waiting for v{version} to answer");
+    let serves = release.serves();
+    let detail = format!("update command exited 0; waiting for v{serves} to answer");
     say(ops, UpdateHookPhase::Verifying, detail, &out).await;
 
-    match verify(ops, cfg, version).await {
+    match verify(ops, cfg, serves).await {
         Ok(()) => {
-            let detail = format!("deployment is serving v{version}");
+            let detail = if serves == version {
+                format!("deployment is serving v{version}")
+            } else {
+                format!("deployed v{version}, which keeps the server of v{serves}")
+            };
             say(ops, UpdateHookPhase::Succeeded, detail, &out).await
         }
         Err(detail) => rollback(ops, cfg, &env, detail, out).await,
@@ -407,8 +427,7 @@ pub fn spawn(
     server_url: String,
     machine_key: String,
     run_id: uuid::Uuid,
-    version: String,
-    release_url: String,
+    release: Release,
 ) {
     tokio::spawn(async move {
         let ops = LiveOps::new(http, &server_url, &machine_key, &run_id.to_string());
@@ -426,8 +445,8 @@ pub fn spawn(
             .await;
             return;
         };
-        tracing::info!(%run_id, %version, "running the deployment's update hook");
-        let phase = run(&ops, &cfg, &version, &release_url, &run_id.to_string()).await;
+        tracing::info!(%run_id, version = %release.version, "running the deployment's update hook");
+        let phase = run(&ops, &cfg, &release, &run_id.to_string()).await;
         tracing::info!(%run_id, ?phase, "update hook finished");
     });
 }
@@ -513,13 +532,21 @@ mod tests {
         }
     }
 
+    fn release(serves: Option<&str>) -> Release {
+        Release {
+            version: "1.2.3".into(),
+            url: "https://x/y".into(),
+            serves: serves.map(str::to_owned),
+        }
+    }
+
     #[tokio::test]
     async fn a_clean_update_verified_by_the_health_check_succeeds() {
         // The deployment answers with the old version twice (restart in
         // progress) before serving the new one.
         let ops =
             FakeOps::new(vec![ok_exec()], vec![None, Some("1.2.2".into()), Some("1.2.3".into())]);
-        let phase = run(&ops, &cfg(Some("undo.sh")), "1.2.3", "https://x/y", "run-1").await;
+        let phase = run(&ops, &cfg(Some("undo.sh")), &release(None), "run-1").await;
         assert_eq!(phase, UpdateHookPhase::Succeeded);
         assert_eq!(
             *ops.phases.borrow(),
@@ -530,9 +557,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_release_of_the_page_alone_is_done_when_the_old_server_answers() {
+        let ops = FakeOps::new(vec![ok_exec()], vec![Some("1.2.0".into())]);
+        let phase = run(&ops, &cfg(Some("undo.sh")), &release(Some("1.2.0")), "run-1").await;
+        assert_eq!(phase, UpdateHookPhase::Succeeded);
+        assert_eq!(*ops.ran.borrow(), vec!["deploy.sh"], "nothing to roll back");
+        assert!(ops.details.borrow().last().unwrap().contains("keeps the server of v1.2.0"));
+    }
+
+    #[tokio::test]
     async fn a_failing_update_command_rolls_back_without_verifying() {
         let ops = FakeOps::new(vec![failed_exec(), ok_exec()], vec![]);
-        let phase = run(&ops, &cfg(Some("undo.sh")), "1.2.3", "https://x/y", "run-1").await;
+        let phase = run(&ops, &cfg(Some("undo.sh")), &release(None), "run-1").await;
         assert_eq!(phase, UpdateHookPhase::RolledBack);
         assert_eq!(
             *ops.phases.borrow(),
@@ -551,7 +587,7 @@ mod tests {
         // The whole point of the health check: `kubectl apply` happily exits 0
         // against an object that never rolled out.
         let ops = FakeOps::new(vec![ok_exec(), ok_exec()], vec![Some("1.2.2".into())]);
-        let phase = run(&ops, &cfg(Some("undo.sh")), "1.2.3", "https://x/y", "run-1").await;
+        let phase = run(&ops, &cfg(Some("undo.sh")), &release(None), "run-1").await;
         assert_eq!(phase, UpdateHookPhase::RolledBack);
         assert_eq!(*ops.ran.borrow(), vec!["deploy.sh", "undo.sh"]);
         assert!(ops.details.borrow().last().unwrap().contains("still reports v1.2.2"));
@@ -560,7 +596,7 @@ mod tests {
     #[tokio::test]
     async fn a_deployment_that_never_answers_fails_when_no_rollback_exists() {
         let ops = FakeOps::new(vec![ok_exec()], vec![]);
-        let phase = run(&ops, &cfg(None), "1.2.3", "https://x/y", "run-1").await;
+        let phase = run(&ops, &cfg(None), &release(None), "run-1").await;
         assert_eq!(phase, UpdateHookPhase::Failed);
         assert!(ops.details.borrow().last().unwrap().contains("never answered"));
         assert!(ops.details.borrow().last().unwrap().contains("no rollback command"));
@@ -569,7 +605,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_rollback_says_a_human_is_needed() {
         let ops = FakeOps::new(vec![failed_exec(), failed_exec()], vec![]);
-        let phase = run(&ops, &cfg(Some("undo.sh")), "1.2.3", "https://x/y", "run-1").await;
+        let phase = run(&ops, &cfg(Some("undo.sh")), &release(None), "run-1").await;
         assert_eq!(phase, UpdateHookPhase::Failed);
         assert!(ops.details.borrow().last().unwrap().contains("needs a human"));
     }

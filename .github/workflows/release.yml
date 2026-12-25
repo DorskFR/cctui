@@ -472,7 +472,8 @@ jobs:
             stable/false/true | stable/false/false | stable/true/false | beta/true/false) ;;
             *) echo "unresolved release channel: '$CHANNEL/$PRERELEASE/$MAKE_LATEST'" >&2; exit 1 ;;
           esac
-      # Read by the infra rollout to bump only the rebuilt components.
+      # Read by the infra rollout to bump only the rebuilt components, and by the
+      # server's update check (crates/cctui-server/src/update_check.rs).
       - name: Record the release scope
         env:
           VERSION: ${{ needs.meta.outputs.version }}
@@ -480,9 +481,13 @@ jobs:
           RUST: ${{ needs.meta.outputs.rust }}
           MODES: ${{ needs.meta.outputs.modes }}
         run: |
-          jq -n --arg version "$VERSION" --arg prev_tag "$PREV_TAG" \
+          # Carried binaries keep the version they were built as: ask one.
+          chmod +x dist/cctui-daemon-linux-amd64
+          server_version="$(dist/cctui-daemon-linux-amd64 --version | awk '{print $2}')"
+          [ -n "$server_version" ] || { echo "the daemon does not say its version" >&2; exit 1; }
+          jq -n --arg version "$VERSION" --arg prev_tag "$PREV_TAG" --arg server_version "$server_version" \
             --argjson rust "$RUST" --argjson modes "$MODES" \
-            '{version: $version, prev_tag: $prev_tag, rust: $rust, modes: $modes}' > dist/release-scope.json
+            '{version: $version, prev_tag: $prev_tag, rust: $rust, modes: $modes, server_version: $server_version}' > dist/release-scope.json
           cat dist/release-scope.json
       # Every release, carried or rebuilt: ci.yml's crdgen drift test passed on this commit.
       - name: Attach the WorkerProfile CRD
