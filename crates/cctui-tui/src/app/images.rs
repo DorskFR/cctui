@@ -46,7 +46,7 @@ impl Support {
     /// protocol: it is only drawn when the user asked for inline previews.
     #[must_use]
     pub const fn is_graphics(self) -> bool {
-        !matches!(self, Self::Text)
+        matches!(self, Self::Sixel | Self::Kitty | Self::Iterm2)
     }
 }
 
@@ -348,9 +348,14 @@ pub fn markers_under_cursor(app: &App) -> Vec<String> {
 fn open_under_cursor(app: &mut App) -> Vec<Effect> {
     let Some(session_id) = app.selected_session_id() else { return Vec::new() };
     let ids = markers_under_cursor(app);
-    let Some(image_id) = ids.into_iter().next() else {
+    let Some(reference) = ids.into_iter().next() else {
         app.toast(Level::Info, "no image on this line");
         return Vec::new();
+    };
+    // `<session>/<id>` names the session that holds the picture.
+    let (session_id, image_id) = match reference.split_once('/') {
+        Some((owner, id)) => (owner.to_owned(), id.to_owned()),
+        None => (session_id, reference),
     };
     vec![Effect::FetchSessionImage { session_id, image_id }]
 }
@@ -366,6 +371,8 @@ pub fn line_placeholder(line: &super::state::ConversationLine) -> String {
     }
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::{Support, clipboard_name, markers_under_cursor};

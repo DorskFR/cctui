@@ -50,7 +50,7 @@
 {/snippet}
 
 {#if isAdmin}
-	<SettingGroup title={m.settings_visibility_title()}>
+	<SettingGroup>
 		{#each rows as u (u.id)}
 			{#if u.shown !== null}
 				<SettingRow

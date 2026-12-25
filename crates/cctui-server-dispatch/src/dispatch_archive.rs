@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use cctui_proto::classifier::Bucket;
+use cctui_server_kernel::events::Actor;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
@@ -158,7 +159,7 @@ const CANDIDATES_SQL: &str = concat!(
          UNION ALL \
          SELECT up.leaf, p.id, p.parent_id, p.metadata->>'relation', up.depth + 1 \
            FROM up JOIN sessions p ON p.id = up.parent_id \
-          WHERE COALESCE(up.relation, '') NOT IN ('fork', 'followup') AND up.depth < $5 \
+          WHERE COALESCE(up.relation, '') NOT IN ('fork', 'followup', 'detached') AND up.depth < $5 \
      ), origin AS ( \
          SELECT DISTINCT ON (up.leaf) up.leaf, r.profile \
            FROM up LEFT JOIN dispatch_records r ON r.session_id = up.node \
@@ -174,11 +175,7 @@ const CANDIDATES_SQL: &str = concat!(
       LIMIT $6"
 );
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "candidates", owner = ?owner),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(owner = ?owner))]
 async fn candidates(
     state: &impl DispatchCore,
     owner: Option<Uuid>,
@@ -196,11 +193,7 @@ async fn candidates(
 
 /// Whether the session or anything nested under it is open in a client,
 /// carries an open user action, or holds a prompt on this replica.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "held", session_id = %id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %id))]
 async fn held(
     state: &(impl DispatchCore + DispatchSessionArchive),
     id: &str,
@@ -230,11 +223,7 @@ async fn held(
 
 /// Marks the session as handled; `false` when another replica got there first
 /// or it was pinned or archived meanwhile.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "claim", session_id = %id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %id))]
 async fn claim(state: &impl DispatchCore, id: &str) -> sqlx::Result<bool> {
     let claimed = sqlx::query(
         "UPDATE sessions \
@@ -249,11 +238,7 @@ async fn claim(state: &impl DispatchCore, id: &str) -> sqlx::Result<bool> {
     Ok(claimed.rows_affected() > 0)
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "unclaim", session_id = %id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %id))]
 async fn unclaim(state: &impl DispatchCore, id: &str) {
     if let Err(err) = sqlx::query(
         "UPDATE sessions SET metadata = metadata - 'dispatch_auto_archived' \
@@ -267,11 +252,7 @@ async fn unclaim(state: &impl DispatchCore, id: &str) {
     }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "archive", session_id = %id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %id))]
 async fn archive(state: &(impl DispatchCore + DispatchSessionArchive), id: &str) {
     match claim(state, id).await {
         Ok(true) => {}
@@ -282,12 +263,7 @@ async fn archive(state: &(impl DispatchCore + DispatchSessionArchive), id: &str)
         }
     }
     match state
-        .archive_one(
-            id,
-            false,
-            cctui_proto::adapter::RemoveInitiator::Automatic,
-            cctui_server_kernel::events::Actor::Reaper,
-        )
+        .archive_one(id, false, cctui_proto::adapter::RemoveInitiator::Automatic, Actor::Reaper)
         .await
     {
         Ok(ArchiveOutcome::Archived) => {
@@ -303,11 +279,7 @@ async fn archive(state: &(impl DispatchCore + DispatchSessionArchive), id: &str)
     }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "run", owner = ?owner),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(owner = ?owner))]
 pub async fn run(state: &(impl DispatchCore + DispatchSessionArchive), owner: Option<Uuid>) {
     let rows = match candidates(state, owner).await {
         Ok(rows) => rows,
@@ -335,7 +307,7 @@ pub async fn run(state: &(impl DispatchCore + DispatchSessionArchive), owner: Op
 }
 
 /// Reaper tick.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep(state: &(impl DispatchCore + DispatchSessionArchive)) {
     run(state, None).await;
 }

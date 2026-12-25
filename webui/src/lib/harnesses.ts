@@ -47,6 +47,13 @@ export const harnessCapabilities = (
 	table: HarnessTable = HARNESSES
 ): HarnessCapabilities => harnessForAdapter(adapterId, table)?.capabilities ?? NO_CAPABILITIES;
 
+/** Claude forks from the transcript file, so a closed conversation and a part
+ *  of one can be forked. The others copy the parent's whole live thread. */
+export const forksFromTranscript = (
+	adapterId: string | null | undefined,
+	table: HarnessTable = HARNESSES
+): boolean => harnessForAdapter(adapterId, table)?.id === 'claude-code';
+
 /** The harnesses a spawn picker lists: the ids `enabled` names when a machine
  *  reports its own set, else every row that runs by default. */
 export const pickableHarnesses = (
@@ -83,16 +90,6 @@ export const brandMark = (
 	const harness = harnessForAdapter(adapter, table);
 	if (!harness) return 'neutral';
 	return isBranded(harness.id) ? harness.id : harness.family;
-};
-
-/** The harness a provider credential runs: the first row of the provider's
- *  family. */
-export const harnessForProvider = (
-	provider: string,
-	table: HarnessTable = HARNESSES
-): string | undefined => {
-	const family = providerInfo(provider)?.family ?? 'anthropic';
-	return table.find((h) => h.family === family)?.id;
 };
 
 /** The harnesses a set of provider credentials can run, in table order. */

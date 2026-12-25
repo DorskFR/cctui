@@ -3,32 +3,24 @@ import type { OAuthAccount } from '#lib/queries/index.ts';
 import {
 	accountAdapters,
 	accountBacksAdapter,
-	adapterForProvider,
 	allAdapters,
 	compatiblePools,
-	effectiveAdapterFor,
-	providerForAdapter,
-	staleAccountPick
+	providerForAdapter
 } from '#lib/components/organisms/spawn/options.ts';
-import { headlinePct } from '#lib/components/molecules/usage-battery.logic.ts';
 import { parityFixture } from './fixtures';
 
 type Providers = string[] | null;
 
 type Fixture = {
 	allAdapters: string[];
-	adapterForProvider: { provider: string; out: string }[];
 	accountAdapters: { providers: string[]; out: string[] }[];
 	accountBacksAdapter: { providers: Providers; adapter: string; out: boolean }[];
-	effectiveAdapterFor: { providers: Providers; adapter: string; out: string }[];
 	providerForAdapter: { providers: string[]; adapter: string; out: string | null }[];
-	staleAccountPick: { value: string; names: string[]; out: boolean }[];
 	compatiblePools: {
 		accounts: { key: string; providers: string[] }[];
 		cases: { pools: string[][]; harness: string; out: number[] }[];
 	};
 	envKeyValid: { key: string; out: boolean }[];
-	headlinePct: { windows: { key: string; utilization: number }[]; out: number | null }[];
 };
 
 const fx = parityFixture<Fixture>('spawnAccounts');
@@ -48,11 +40,6 @@ describe('spawn account parity fixtures', () => {
 		expect(allAdapters).toEqual(fx.allAdapters);
 	});
 
-	it('adapterForProvider', () => {
-		for (const c of fx.adapterForProvider)
-			expect(adapterForProvider(c.provider), JSON.stringify(c)).toBe(c.out);
-	});
-
 	it('accountAdapters', () => {
 		for (const c of fx.accountAdapters)
 			expect(accountAdapters(acct(c.providers)), JSON.stringify(c)).toEqual(c.out);
@@ -65,28 +52,10 @@ describe('spawn account parity fixtures', () => {
 			);
 	});
 
-	it('effectiveAdapterFor', () => {
-		for (const c of fx.effectiveAdapterFor)
-			expect(effectiveAdapterFor(maybeAcct(c.providers), c.adapter), JSON.stringify(c)).toBe(
-				c.out
-			);
-	});
-
 	it('providerForAdapter', () => {
 		for (const c of fx.providerForAdapter)
 			expect(
 				providerForAdapter(acct(c.providers), c.adapter)?.provider ?? null,
-				JSON.stringify(c)
-			).toBe(c.out);
-	});
-
-	it('staleAccountPick', () => {
-		for (const c of fx.staleAccountPick)
-			expect(
-				staleAccountPick(
-					c.value,
-					c.names.map((n) => acct(['anthropic'], n))
-				),
 				JSON.stringify(c)
 			).toBe(c.out);
 	});
@@ -103,11 +72,6 @@ describe('spawn account parity fixtures', () => {
 			);
 			expect(kept, JSON.stringify(c)).toEqual(c.out);
 		}
-	});
-
-	it('headlinePct', () => {
-		for (const c of fx.headlinePct)
-			expect(headlinePct(c.windows as never[]), JSON.stringify(c)).toBe(c.out);
 	});
 
 	it('envKeyValid', () => {

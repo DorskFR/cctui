@@ -112,6 +112,51 @@ describe('PromptAttachments', () => {
 		expect(text()).toContain('[paste-1.txt]');
 	});
 
+	it('puts a masked paste back as text, exactly, and does not mask it again', async () => {
+		let draft = 'read this:';
+		const { a, sync } = await make({ input: () => draft, setInput: (t) => (draft = t) });
+		const long = `\uFEFF  # Título ✨ [paste-1.txt]\n\n\tx  \n${'y'.repeat(2500)}\n\n`;
+		a.onPaste(pasteEvent(long));
+		await flush();
+		expect(draft).toBe('read this: [paste-1.txt]');
+		await a.insertAsText(a.files[0]);
+		await flush();
+		expect(draft).toBe(`read this: ${long}`);
+		expect(a.files).toEqual([]);
+		expect(sync.persist).toHaveBeenLastCalledWith('draft:s1', []);
+		await expect(a.stage(draft, async () => ({ paths: ['/tmp/no'] }))).resolves.toBe(draft);
+	});
+
+	it('inserts a masked paste at the caret and leaves the caret after it', async () => {
+		const el = document.body.appendChild(document.createElement('textarea'));
+		let draft = 'first. second.';
+		const setInput = (t: string) => {
+			draft = t;
+			el.value = t;
+		};
+		const { a } = await make({ input: () => draft, setInput, el: () => el });
+		const long = 'line\n'.repeat(600);
+		a.onPaste(pasteEvent(long));
+		await flush();
+		setInput('first. second. [paste-1.txt]');
+		el.setSelectionRange(7, 7);
+		await a.insertAsText(a.files[0]);
+		expect(draft).toBe(`first. ${long}second.`);
+		expect(el.selectionStart).toBe(7 + long.length);
+		expect(document.activeElement).toBe(el);
+		el.remove();
+	});
+
+	it('inserts a masked paste once when asked twice', async () => {
+		const { a, text } = await make();
+		const long = 'z'.repeat(2500);
+		a.onPaste(pasteEvent(long));
+		await flush();
+		const [paste] = a.files;
+		await Promise.all([a.insertAsText(paste), a.insertAsText(paste)]);
+		expect(text()).toBe(long);
+	});
+
 	it('removes a file and its name from the text', async () => {
 		const { a, text } = await make();
 		a.add([file('a.txt'), file('b.txt')]);

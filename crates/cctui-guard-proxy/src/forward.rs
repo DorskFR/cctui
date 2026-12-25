@@ -21,19 +21,25 @@ use crate::auth::{GuardAuth, strip_proxy_authorization};
 use crate::denylist::host_is_denied;
 use crate::gate::GatePolicy;
 use crate::inject::Injector;
-use crate::peek::extract_sni;
+use crate::peek::read_sni;
 use crate::policy::PolicyManager;
 use crate::private_allow::PrivateAllow;
 
 pub mod http1;
 
-pub struct ForwardListener {
-    listener: TcpListener,
+/// What every connection of the listener needs.
+#[derive(Clone)]
+struct Shared {
     policy: Arc<PolicyManager>,
     injection: Option<Arc<Injector>>,
     private: Arc<PrivateAllow>,
     gate: Arc<GatePolicy>,
     auth: Arc<GuardAuth>,
+}
+
+pub struct ForwardListener {
+    listener: TcpListener,
+    shared: Shared,
 }
 
 impl ForwardListener {
@@ -44,25 +50,25 @@ impl ForwardListener {
         private: Arc<PrivateAllow>,
     ) -> anyhow::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
-        Ok(Self {
-            listener,
+        let shared = Shared {
             policy,
             injection,
             private,
             gate: Arc::new(GatePolicy::default()),
             auth: Arc::new(GuardAuth::default()),
-        })
+        };
+        Ok(Self { listener, shared })
     }
 
     #[must_use]
     pub fn with_auth(mut self, auth: Arc<GuardAuth>) -> Self {
-        self.auth = auth;
+        self.shared.auth = auth;
         self
     }
 
     #[must_use]
     pub fn with_gate(mut self, gate: Arc<GatePolicy>) -> Self {
-        self.gate = gate;
+        self.shared.gate = gate;
         self
     }
 
@@ -76,15 +82,9 @@ impl ForwardListener {
         shutdown: impl std::future::Future<Output = ()>,
         drain: Duration,
     ) -> anyhow::Result<()> {
-        let Self { listener, policy, injection, private, gate, auth } = self;
+        let Self { listener, shared } = self;
         crate::shutdown::serve_until(listener, shutdown, drain, move |stream| {
-            let shared = Shared {
-                policy: policy.clone(),
-                injection: injection.clone(),
-                private: private.clone(),
-                gate: gate.clone(),
-                auth: auth.clone(),
-            };
+            let shared = shared.clone();
             async move {
                 if let Err(e) = handle_connection(stream, shared).await {
                     tracing::debug!("forward connection ended: {e}");
@@ -141,14 +141,6 @@ fn find_header_end(data: &[u8]) -> Option<usize> {
     data.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-struct Shared {
-    policy: Arc<PolicyManager>,
-    injection: Option<Arc<Injector>>,
-    private: Arc<PrivateAllow>,
-    gate: Arc<GatePolicy>,
-    auth: Arc<GuardAuth>,
-}
-
 async fn handle_connection(mut conn: TcpStream, shared: Shared) -> anyhow::Result<()> {
     let Shared { policy, injection, private, gate, auth } = shared;
     let Some(mut req) = read_request(&mut conn).await? else {
@@ -173,9 +165,16 @@ async fn handle_connection(mut conn: TcpStream, shared: Shared) -> anyhow::Resul
     }
 }
 
+/// Answer with a bare status and tell the client the connection closes.
+async fn respond(conn: &mut TcpStream, status: &str) -> anyhow::Result<()> {
+    let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    conn.write_all(answer.as_bytes()).await?;
+    Ok(())
+}
+
 /// `CONNECT host:port` — the target is already a host:port authority.
 // Linear deny/allow + dial + splice flow; the complexity is the per-step HTTP
-// error responses (`write_all().await?`), not nesting. Splitting would scatter
+// error responses, not nesting. Splitting would scatter
 // the security-critical allow/deny control flow across helpers.
 #[allow(clippy::cognitive_complexity)]
 async fn handle_connect(
@@ -193,25 +192,19 @@ async fn handle_connect(
     if let Some(reason) = gate.refuse_connection(&host, intercepted) {
         tracing::warn!("DENY (human gate) CONNECT {host_port}: {reason}");
         policy.record(&host_port, false, &reason);
-        conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await?;
-        return Ok(());
+        return respond(&mut conn, "403 Forbidden").await;
     }
 
     if host_is_denied(&host, private.exempts(&host, port)) {
         tracing::warn!("DENY (builtin) CONNECT {host_port}");
         policy.record(&host_port, false, "builtin denylist");
-        conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await?;
-        return Ok(());
+        return respond(&mut conn, "403 Forbidden").await;
     }
 
     if !policy.is_allowed(&host_port) {
         tracing::info!("DENY CONNECT {host_port}");
         policy.record(&host_port, false, "not in allow-list");
-        conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await?;
-        return Ok(());
+        return respond(&mut conn, "403 Forbidden").await;
     }
     tracing::info!("ALLOW CONNECT {host_port}");
     policy.record(&host_port, true, "");
@@ -219,11 +212,7 @@ async fn handle_connect(
     let Ok(addrs) = private.resolve(&host, port, None).await else {
         tracing::warn!("CONNECT resolve {host_port} denied/failed");
         policy.record(&host_port, false, "resolve/denylist");
-        conn.write_all(
-            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await?;
-        return Ok(());
+        return respond(&mut conn, "502 Bad Gateway").await;
     };
 
     if let Some(injector) = injection
@@ -238,11 +227,7 @@ async fn handle_connect(
         tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addrs.as_slice())).await
     else {
         tracing::warn!("CONNECT dial {host_port} failed");
-        conn.write_all(
-            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await?;
-        return Ok(());
+        return respond(&mut conn, "502 Bad Gateway").await;
     };
 
     conn.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
@@ -348,7 +333,7 @@ fn skip_blank_lines(buf: &[u8]) -> &[u8] {
     &buf[start..]
 }
 
-fn flight_complete(buf: &[u8]) -> bool {
+pub fn flight_complete(buf: &[u8]) -> bool {
     let s = skip_blank_lines(buf);
     if buf.len() >= MAX_FLIGHT {
         return true;
@@ -371,11 +356,11 @@ const fn is_control(b: u8) -> bool {
 fn check_flight(first: &[u8], host: &str) -> Flight {
     let s = skip_blank_lines(first);
     if s.first() == Some(&0x16) {
-        return match extract_sni(s) {
-            Some(sni) if http1::same_host(&sni, host) => Flight::Splice,
-            Some(sni) => Flight::Refuse(format!("TLS SNI {sni:?} is not the CONNECT host")),
-            None if host.parse::<std::net::IpAddr>().is_ok() => Flight::Splice,
-            None => Flight::Refuse("TLS ClientHello without a matching SNI".to_owned()),
+        return match read_sni(s) {
+            Some(Some(sni)) if http1::same_host(&sni, host) => Flight::Splice,
+            Some(Some(sni)) => Flight::Refuse(format!("TLS SNI {sni:?} is not the CONNECT host")),
+            Some(None) if host.parse::<std::net::IpAddr>().is_ok() => Flight::Splice,
+            _ => Flight::Refuse("TLS ClientHello without a matching SNI".to_owned()),
         };
     }
     let line_end = s.iter().position(|&b| b == b'\n').unwrap_or(s.len());
@@ -416,27 +401,19 @@ async fn handle_http(
 ) -> anyhow::Result<()> {
     let Some((host_port, _path)) = split_absolute_uri(&req.target) else {
         tracing::info!("DENY HTTP (non-absolute target {})", req.target);
-        conn.write_all(
-            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await?;
-        return Ok(());
+        return respond(&mut conn, "400 Bad Request").await;
     };
 
     let (host, port) = split_host_port(&host_port, 80);
     if let Some(reason) = gate.refuse_connection(&host, false) {
         tracing::warn!("DENY (human gate) HTTP {} {}: {reason}", req.method, req.target);
         policy.record(&host_port, false, &reason);
-        conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await?;
-        return Ok(());
+        return respond(&mut conn, "403 Forbidden").await;
     }
     if host_is_denied(&host, private.exempts(&host, port)) {
         tracing::warn!("DENY (builtin) HTTP {} {}", req.method, req.target);
         policy.record(&host_port, false, "builtin denylist");
-        conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await?;
-        return Ok(());
+        return respond(&mut conn, "403 Forbidden").await;
     }
 
     let prepared = match http1::prepare(&req.raw, &host, Some(port)) {
@@ -444,11 +421,7 @@ async fn handle_http(
         Err(reason) => {
             tracing::warn!("DENY HTTP {} {}: {reason}", req.method, req.target);
             policy.record(&host_port, false, &reason.to_string());
-            conn.write_all(
-                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await?;
-            return Ok(());
+            return respond(&mut conn, "400 Bad Request").await;
         }
     };
     let prepared = &prepared;
@@ -456,9 +429,7 @@ async fn handle_http(
     if !policy.is_allowed(&host_port) {
         tracing::info!("DENY HTTP {} {}", req.method, req.target);
         policy.record(&host_port, false, "not in allow-list");
-        conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await?;
-        return Ok(());
+        return respond(&mut conn, "403 Forbidden").await;
     }
     tracing::info!("ALLOW HTTP {} {}", req.method, req.target);
     policy.record(&host_port, true, "");
@@ -466,21 +437,13 @@ async fn handle_http(
     let Ok(addrs) = private.resolve(&host, port, None).await else {
         tracing::warn!("HTTP resolve {host_port} denied/failed");
         policy.record(&host_port, false, "resolve/denylist");
-        conn.write_all(
-            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await?;
-        return Ok(());
+        return respond(&mut conn, "502 Bad Gateway").await;
     };
     let Ok(Ok(mut upstream)) =
         tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addrs.as_slice())).await
     else {
         tracing::warn!("HTTP dial {host_port} failed");
-        conn.write_all(
-            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        )
-        .await?;
-        return Ok(());
+        return respond(&mut conn, "502 Bad Gateway").await;
     };
 
     http1::relay_one(&mut conn, &mut upstream, prepared, &req.raw).await
@@ -512,7 +475,7 @@ fn split_absolute_uri(target: &str) -> Option<(String, String)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::io::Write;
     use std::path::PathBuf;
@@ -887,7 +850,7 @@ mod tests {
         assert!(echoed.starts_with("GET http://"), "got: {echoed}");
     }
 
-    fn client_hello(server_name: Option<&str>) -> Vec<u8> {
+    pub fn client_hello(server_name: Option<&str>) -> Vec<u8> {
         let mut ext = Vec::new();
         if let Some(name) = server_name {
             let name = name.as_bytes();
@@ -1045,6 +1008,32 @@ mod tests {
         assert!(flight_complete(b"GET / HTTP/1.1\r\n"));
         assert!(!flight_complete(&client_hello(Some("a"))[..20]));
         assert!(flight_complete(&client_hello(Some("a"))));
+    }
+
+    /// A hello whose name can't be read for certain is refused for an address
+    /// too: cut into two records at every place, or with a second name.
+    #[test]
+    fn an_address_takes_no_hello_that_cannot_be_read() {
+        let hello = client_hello(Some("evil.example"));
+        let message = &hello[5..];
+        let record = |part: &[u8]| {
+            let len = u16::try_from(part.len()).unwrap().to_be_bytes();
+            [&[0x16, 3, 1][..], &len[..], part].concat()
+        };
+        for cut in 1..message.len() {
+            let (one, two) = message.split_at(cut);
+            let flight = check_flight(&[record(one), record(two)].concat(), "10.0.0.1");
+            assert!(matches!(flight, Flight::Refuse(_)), "cut at {cut}: {flight:?}");
+        }
+        // The same extension twice; the three lengths around it grow with it.
+        let extension = &hello[52..];
+        let mut twice = [&hello[..], extension].concat();
+        let more = u8::try_from(extension.len()).unwrap();
+        for low_byte in [4, 8, 51] {
+            twice[low_byte] += more;
+        }
+        let flight = check_flight(&twice, "10.0.0.1");
+        assert!(matches!(flight, Flight::Refuse(_)), "two names: {flight:?}");
     }
 
     async fn socket_pair() -> (TcpStream, TcpStream) {

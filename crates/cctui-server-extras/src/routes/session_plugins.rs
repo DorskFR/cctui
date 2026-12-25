@@ -16,14 +16,18 @@ pub struct SlotRequest {
     pub data: Option<serde_json::Value>,
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_session_plugin", session_id = %session_id, plugin_id = %plugin_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(session_id = %session_id, plugin_id = %plugin_id)
+)]
 pub async fn set_session_plugin<S: ExtrasContext>(
     State(state): State<S>,
     Path((session_id, plugin_id)): Path<(String, String)>,
     Json(req): Json<SlotRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     if !slot_allowed(&plugin_id, state.plugins().get(&plugin_id).is_some()) {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "unknown plugin"));
+        return Err(AppError::not_found("unknown plugin"));
     }
     if req.data.as_ref().is_some_and(|data| slot_size(data) > MAX_SLOT_BYTES) {
         return Err(AppError::new(
@@ -38,7 +42,7 @@ pub async fn set_session_plugin<S: ExtrasContext>(
             .fetch_optional(state.pool())
             .await?;
     let Some((mut metadata,)) = current else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
+        return Err(AppError::not_found("session not found"));
     };
     apply_slot(&mut metadata, &plugin_id, req.data.clone());
 

@@ -1,6 +1,8 @@
 //! Drafts queued to launch later: one `timer` event per draft, on a
 //! `draft:<id>` lane, keyed by the draft id so a reschedule replaces it.
 
+use crate::routes::spawn;
+use axum::http::StatusCode;
 use cctui_proto::ws::{ScheduledLaunchState, ServerEvent};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -8,8 +10,10 @@ use uuid::Uuid;
 use crate::auth::{AuthContext, Scope};
 use crate::bus::Bus;
 use crate::context::SessionsContext;
+use crate::error::AppError;
 use crate::inbox::claim::{BatchEvent, Held};
 use crate::inbox::deliver::Outcome;
+use crate::inbox::queued::{OWNER_GONE, acting_as};
 use crate::store::sessions::SessionRowStatus;
 
 pub const LANE_PREFIX: &str = "draft:";
@@ -62,6 +66,23 @@ pub(crate) fn scheduled_ctx(owner: Uuid) -> AuthContext {
     }
 }
 
+/// The machine owner's context, for as long as `author`, who scheduled the
+/// draft, may start it: never with a scope `author` lacks now.
+async fn launch_ctx<S: SessionsContext>(
+    state: &S,
+    author: Uuid,
+    owner: Uuid,
+    draft_id: &str,
+) -> Result<AuthContext, AppError> {
+    let Some(author) = acting_as(state.pool(), author).await? else {
+        return Err(AppError::forbidden(OWNER_GONE));
+    };
+    spawn::authorize_session_launch(state, &author, draft_id).await?;
+    let mut ctx = scheduled_ctx(owner);
+    ctx.scopes.retain(|scope| author.has(*scope));
+    Ok(ctx)
+}
+
 async fn draft_facts(
     pool: &sqlx::PgPool,
     draft_id: &str,
@@ -75,6 +96,7 @@ async fn draft_facts(
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn lane(pool: &sqlx::PgPool, owner: Uuid, draft_id: &str) -> sqlx::Result<Uuid> {
     sqlx::query_scalar(
         "INSERT INTO inbox_lanes (user_id, key) VALUES ($1, $2) \
@@ -87,6 +109,7 @@ async fn lane(pool: &sqlx::PgPool, owner: Uuid, draft_id: &str) -> sqlx::Result<
 }
 
 /// Queue a draft to launch at `launch_at`, replacing any existing schedule.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn schedule(
     pool: &sqlx::PgPool,
     bus: &Bus,
@@ -124,7 +147,25 @@ pub async fn schedule(
     Ok(())
 }
 
+/// Whoever saves a scheduled draft becomes its author: it starts under the rights
+/// of the one who wrote what it holds. Called before the new content is stored.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn saved_by(pool: &sqlx::PgPool, draft_id: &str, user: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE inbox_events e SET user_id = $3 FROM inbox_lanes l \
+         WHERE l.id = e.lane_id AND l.key = $1 AND e.source = 'timer' AND e.source_id = $2 \
+           AND e.status = 'pending'",
+    )
+    .bind(lane_key(draft_id))
+    .bind(draft_id)
+    .bind(user)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
 /// Drop a draft's schedule, leaving the draft itself in place.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn cancel(pool: &sqlx::PgPool, bus: &Bus, draft_id: &str) -> sqlx::Result<bool> {
     let cancelled: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE inbox_events e SET status = 'cancelled', last_error = 'cancelled by the user' \
@@ -143,6 +184,8 @@ pub async fn cancel(pool: &sqlx::PgPool, bus: &Bus, draft_id: &str) -> sqlx::Res
 }
 
 /// `(launch_at, last_error)` per scheduled draft, for the drafts list.
+#[allow(clippy::type_complexity)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn pending_for(
     pool: &sqlx::PgPool,
     draft_ids: &[String],
@@ -167,13 +210,13 @@ pub async fn launch<S: SessionsContext>(
     draft_id: &str,
     events: &[BatchEvent],
 ) -> Outcome {
-    let Some(held) = events.first().map(BatchEvent::held) else { return Outcome::Skip };
+    let Some(event) = events.first() else { return Outcome::Skip };
     let facts = match draft_facts(state.pool(), draft_id).await {
         Ok(facts) => facts,
         Err(e) => return Outcome::Retry(e.to_string()),
     };
     let Some((status, owner)) = facts else {
-        return match drop_batch(state.pool(), held).await {
+        return match drop_batch(state.pool(), event.held()).await {
             Ok(_) => Outcome::Skip,
             Err(e) => Outcome::Retry(e.to_string()),
         };
@@ -184,14 +227,19 @@ pub async fn launch<S: SessionsContext>(
     let Some(owner) = owner else {
         return Outcome::Dead("draft's machine no longer exists".to_owned());
     };
-    let ctx = scheduled_ctx(owner);
-    match crate::routes::spawn::launch_stored_draft(
-        state,
-        &ctx,
-        draft_id,
-        std::collections::BTreeMap::new(),
-    )
-    .await
+    let ctx = match launch_ctx(state, event.user_id, owner, draft_id).await {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            let (code, axum::Json(e)) = e.into_parts();
+            return if code == StatusCode::FORBIDDEN {
+                tracing::warn!(draft = %draft_id, "scheduled draft refused: {}", e.error);
+                Outcome::Dead(e.error)
+            } else {
+                Outcome::Retry(e.error)
+            };
+        }
+    };
+    match spawn::launch_stored_draft(state, &ctx, draft_id, std::collections::BTreeMap::new()).await
     {
         Ok((_, axum::Json(launched))) => {
             tracing::info!(draft = %draft_id, "scheduled draft launched");

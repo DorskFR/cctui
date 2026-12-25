@@ -3,10 +3,9 @@ import type { UsagePace, UsageWindow } from '#lib/queries/index.ts';
 import {
 	barPct,
 	countdown,
-	headroomTone,
 	paceState,
 	wallInMs
-} from '#lib/components/molecules/usage-battery.logic.ts';
+} from '#lib/stats/accounts.ts';
 import {
 	money,
 	resetIn,
@@ -17,7 +16,6 @@ import {
 import { parityFixture } from './fixtures';
 
 type Fixture = {
-	headroomTone: { utilization: number | null; out: string }[];
 	paceState: { ratio: number | null; out: string | null }[];
 	countdown: { ms: number; out: string }[];
 	resetIn: { resetsAtMs: number | null; nowMs: number; out: string | null }[];
@@ -52,10 +50,6 @@ const window = (utilization: number | null): UsageWindow =>
 	}) as UsageWindow;
 
 describe('usage parity fixtures', () => {
-	it('headroomTone', () => {
-		for (const c of fx.headroomTone)
-			expect(headroomTone(c.utilization), JSON.stringify(c)).toBe(c.out);
-	});
 	it('paceState', () => {
 		for (const c of fx.paceState)
 			expect(

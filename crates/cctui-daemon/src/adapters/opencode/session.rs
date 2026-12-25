@@ -19,24 +19,29 @@ use uuid::Uuid;
 
 use super::backend::{Generation, Incoming, NewSession, Signal};
 use super::client::OpenCodeClient;
-use super::config::{ModelRef, SessionHome, session_config};
+use super::config::{ModelRef, SessionHome, default_state_root, session_config};
 use super::events::{OcEvent, SseDecoder};
 use super::normalize::{self, Kind};
 use super::persist::{self, SessionStore};
 use super::v2;
 use crate::adapter_runtime::InterruptQueue;
 use crate::adapters::degenerate::DEGRADED_DETAIL;
+#[cfg(test)]
+use crate::adapters::process_group::group_alive;
 use crate::adapters::traffic_rings::{TRANSPORT_HTTP, TRANSPORT_SSE, TrafficRings};
+use crate::adapters::{
+    StatusFields, command_result, message, now_unix_ms, process_group, session_ended,
+};
 
 /// A just-started server accepts the connection before its handlers are wired
 /// and never answers that first request; probes are bounded so the startup poll
 /// keeps retrying instead of blocking on it.
 const HEALTH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// A live turn always emits part/step updates well inside this window, so
-/// silence this long means the upstream stream is dead rather than slow.
 const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// A connected server sends a heartbeat well inside this window, also while a
+/// command prints nothing, so silence this long means the stream is dead.
 const STREAM_INACTIVITY: std::time::Duration = std::time::Duration::from_mins(2);
 
 pub type LiveRegistry = Arc<Mutex<HashMap<String, LiveSession>>>;
@@ -145,7 +150,7 @@ impl SseStatus {
     }
 
     fn note_event(&self) {
-        self.last_event_ms.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+        self.last_event_ms.store(now_unix_ms(), std::sync::atomic::Ordering::Relaxed);
     }
 
     fn connected(&self) -> bool {
@@ -156,16 +161,6 @@ impl SseStatus {
         let ms = self.last_event_ms.load(std::sync::atomic::Ordering::Relaxed);
         (ms > 0).then_some(ms)
     }
-}
-
-fn now_ms() -> i64 {
-    i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(i64::MAX)
 }
 
 /// Adapter-level knobs from `adapters_enabled.config`.
@@ -184,7 +179,7 @@ impl Default for OpenCodeConfig {
         Self {
             bin: "opencode".to_owned(),
             hostname: "127.0.0.1".to_owned(),
-            state_root: std::path::PathBuf::from("/tmp/cctui-opencode"),
+            state_root: default_state_root(),
             startup_timeout_ms: 60_000,
             default_agent: None,
             default_model: None,
@@ -286,6 +281,8 @@ pub struct OpenCodeSession {
     oneshot: bool,
     saw_assistant: bool,
     in_flight: bool,
+    /// The sessions among `owned` that work on a turn, child sessions included.
+    working: HashSet<String>,
     rings: Arc<TrafficRings>,
     sse: Arc<SseStatus>,
     server_url: Option<String>,
@@ -300,6 +297,8 @@ pub struct OpenCodeSession {
     client: Option<Arc<OpenCodeClient>>,
     interrupts: InterruptQueue,
     store: Arc<SessionStore>,
+    /// Keeps a daemon update waiting while `in_flight`.
+    busy: Option<crate::selfupdate::BusyTurn>,
     reexeced: bool,
 }
 
@@ -326,6 +325,7 @@ impl OpenCodeSession {
             oneshot,
             saw_assistant: false,
             in_flight: false,
+            working: HashSet::new(),
             rings: Arc::new(TrafficRings::new(TRANSPORT_HTTP)),
             sse: Arc::new(SseStatus::default()),
             server_url: None,
@@ -338,6 +338,7 @@ impl OpenCodeSession {
             client: None,
             interrupts: InterruptQueue::default(),
             store: persist::global(),
+            busy: None,
             reexeced: false,
         }
     }
@@ -362,17 +363,7 @@ impl OpenCodeSession {
             Ok(()) => None,
             Err(err) => {
                 tracing::error!(%err, "opencode session ended in error");
-                if let Some(command_id) = command_id {
-                    crate::adapters::emit(
-                        &self.events,
-                        AdapterEvent::CommandResult {
-                            command_id,
-                            ok: false,
-                            error: Some(err.to_string()),
-                        },
-                    )
-                    .await;
-                }
+                command_result(&self.events, command_id, Some(err.to_string())).await;
                 Some(err.to_string())
             }
         };
@@ -386,11 +377,7 @@ impl OpenCodeSession {
         }
         for id in self.owned.clone() {
             self.unlist(&id).await;
-            crate::adapters::emit(
-                &self.events,
-                AdapterEvent::SessionEnded { local_id: id, reason: EndReason::Completed },
-            )
-            .await;
+            session_ended(&self.events, id, EndReason::Completed).await;
         }
     }
 
@@ -407,7 +394,7 @@ impl OpenCodeSession {
             .as_deref()
             .or(self.params.cfg.default_model.as_deref())
             .and_then(ModelRef::parse);
-        let home = SessionHome::under(&self.params.cfg.state_root, &self.params.key);
+        let home = SessionHome::open(&self.params.cfg.state_root, &self.params.key)?;
         home.write_config(&super::config::with_agent_mcp(
             session_config(model.as_ref(), &self.params.env, &self.params.skill_roots),
             self.params.agent_mcp.as_ref(),
@@ -504,9 +491,13 @@ impl OpenCodeSession {
         }
 
         let mut reattached = false;
+        // The first thing a reconnected stream sends greets any client and does
+        // not show that the server still works.
+        let mut greeting = false;
         let reexec = crate::selfupdate::reexec_prep();
         let interrupts = self.interrupts.clone();
         loop {
+            self.hold_update();
             if !self.in_flight {
                 reattached = false;
             }
@@ -537,8 +528,18 @@ impl OpenCodeSession {
                 }
                 evt = evt_rx.recv() => {
                     let keep = match evt {
-                        Some(Pumped::Event(evt)) => self.on_incoming(&client, *evt).await,
-                        Some(Pumped::Resync) => self.on_resync(&client).await,
+                        Some(Pumped::Event(evt)) => {
+                            reattached &= std::mem::take(&mut greeting);
+                            self.on_incoming(&client, *evt).await
+                        }
+                        Some(Pumped::Alive) => {
+                            reattached &= std::mem::take(&mut greeting);
+                            true
+                        }
+                        Some(Pumped::Resync) => {
+                            greeting = true;
+                            self.on_resync(&client).await
+                        }
                         None => false,
                     };
                     if !keep {
@@ -588,13 +589,7 @@ impl OpenCodeSession {
             .await?;
         let parent = self.params.parent_local_id.clone();
         self.register(&session_id, parent, Some(self.params.cwd.clone())).await;
-        if let Some(command_id) = command_id {
-            crate::adapters::emit(
-                &self.events,
-                AdapterEvent::CommandResult { command_id, ok: true, error: None },
-            )
-            .await;
-        }
+        command_result(&self.events, command_id, None).await;
         self.announce_model(&session_id, model).await;
         Ok(session_id)
     }
@@ -632,13 +627,11 @@ impl OpenCodeSession {
 
     async fn announce_model(&self, local_id: &str, model: Option<&ModelRef>) {
         if let Some(m) = model {
-            let _ = self
-                .events
-                .send(AdapterEvent::SessionModel {
-                    local_id: local_id.to_owned(),
-                    model: m.qualified(),
-                })
-                .await;
+            self.send(AdapterEvent::SessionModel {
+                local_id: local_id.to_owned(),
+                model: m.qualified(),
+            })
+            .await;
         }
     }
 
@@ -656,8 +649,24 @@ impl OpenCodeSession {
         tracing::info!("opencode: daemon re-exec, taking `opencode serve` down");
         self.reexeced = true;
         stream.abort();
+        if self.in_flight {
+            let text = "the daemon restarted for an update and ended the turn at work";
+            for id in self.owned.intersection(&self.working) {
+                self.emit_error(id, text).await;
+                let detail = "turn ended by a daemon update".to_owned();
+                self.send(status(id, Some("error".to_owned()), Some(detail), None)).await;
+            }
+        }
         self.fail_buffered_commands().await;
         shutdown_serve(child).await;
+    }
+
+    fn hold_update(&mut self) {
+        if self.in_flight {
+            self.busy.get_or_insert_with(crate::selfupdate::BusyTurn::hold);
+        } else {
+            self.busy = None;
+        }
     }
 
     async fn fail_buffered_commands(&mut self) {
@@ -665,13 +674,10 @@ impl OpenCodeSession {
         while let Ok(cmd) = self.commands.try_recv() {
             if let Some(command_id) = cmd.command_id() {
                 tracing::warn!(?cmd, "opencode: command dropped, session is ending");
-                crate::adapters::emit(
+                command_result(
                     &self.events,
-                    AdapterEvent::CommandResult {
-                        command_id,
-                        ok: false,
-                        error: Some("opencode session ended before the command ran".to_owned()),
-                    },
+                    Some(command_id),
+                    Some("opencode session ended before the command ran".to_owned()),
                 )
                 .await;
             }
@@ -693,23 +699,25 @@ impl OpenCodeSession {
         self.params.agent.clone().or_else(|| self.params.cfg.default_agent.clone())
     }
 
+    async fn send(&self, event: AdapterEvent) {
+        let _ = self.events.send(event).await;
+    }
+
     /// The spawn prompt, behind the harness-neutral preamble. opencode has no
     /// instruction channel of its own, so the preamble rides the first turn —
     /// and is delivered even when the spawn carried no prompt at all.
     fn first_turn(&self) -> Option<String> {
-        let prompt = self.params.prompt.clone().unwrap_or_default();
-        let body = if self.params.attachments.is_empty() {
-            prompt.trim().to_owned()
-        } else {
-            let files = self.params.attachments.join("\n");
-            format!("{prompt}\n\nAttached files:\n{files}").trim().to_owned()
-        };
+        let files: Vec<&str> = self.params.attachments.iter().map(String::as_str).collect();
+        let body = crate::adapters::uploads::with_file_list(
+            self.params.prompt.as_deref().unwrap_or_default(),
+            &files,
+        );
         let preamble = crate::preamble::for_launch(
             Some(self.params.key.as_str()).filter(|k| !k.is_empty()),
             &self.params.context,
             self.params.agent_mcp.is_some(),
         );
-        crate::preamble::merge(preamble, (!body.is_empty()).then_some(body))
+        crate::preamble::merge(preamble, body)
     }
 
     async fn await_health(&mut self, client: &OpenCodeClient) -> Result<Generation> {
@@ -803,10 +811,7 @@ impl OpenCodeSession {
                 LiveInterrupt { client: Arc::clone(client), queue: self.interrupts.clone() },
             );
         }
-        let _ = self
-            .events
-            .send(AdapterEvent::SessionStarted { local_id: local_id.to_owned(), meta })
-            .await;
+        self.send(AdapterEvent::SessionStarted { local_id: local_id.to_owned(), meta }).await;
     }
 
     /// Returns the failure text when the request never reached the model.
@@ -820,15 +825,14 @@ impl OpenCodeSession {
         match client.send_prompt(session_id, text, model, self.agent()).await {
             Ok(()) => {
                 self.in_flight = true;
+                self.working.insert(session_id.to_owned());
                 None
             }
             Err(err) => {
                 tracing::error!(%err, %session_id, "opencode prompt failed");
                 let detail = format!("prompt rejected by opencode serve: {err}");
                 self.emit_error(session_id, &detail).await;
-                let _ = self
-                    .events
-                    .send(status(session_id, Some("error".to_owned()), Some(detail.clone()), None))
+                self.send(status(session_id, Some("error".to_owned()), Some(detail.clone()), None))
                     .await;
                 Some(detail)
             }
@@ -846,17 +850,7 @@ impl OpenCodeSession {
         command_id: Option<Uuid>,
     ) -> bool {
         let failure = self.prompt(client, session_id, text, model).await;
-        if let Some(command_id) = command_id {
-            crate::adapters::emit(
-                &self.events,
-                AdapterEvent::CommandResult {
-                    command_id,
-                    ok: failure.is_none(),
-                    error: failure.clone(),
-                },
-            )
-            .await;
-        }
+        command_result(&self.events, command_id, failure.clone()).await;
         let Some(detail) = failure else {
             return true;
         };
@@ -907,14 +901,8 @@ impl OpenCodeSession {
                 continue;
             }
             self.unlist(&id).await;
-            crate::adapters::emit(
-                &self.events,
-                AdapterEvent::SessionEnded {
-                    local_id: id,
-                    reason: EndReason::Crashed { detail: detail.to_owned() },
-                },
-            )
-            .await;
+            let reason = EndReason::Crashed { detail: detail.to_owned() };
+            session_ended(&self.events, id, reason).await;
         }
     }
 
@@ -923,14 +911,8 @@ impl OpenCodeSession {
         for id in std::mem::take(&mut self.owned) {
             self.emit_error(&id, detail).await;
             self.unlist(&id).await;
-            crate::adapters::emit(
-                &self.events,
-                AdapterEvent::SessionEnded {
-                    local_id: id,
-                    reason: EndReason::Crashed { detail: detail.to_owned() },
-                },
-            )
-            .await;
+            let reason = EndReason::Crashed { detail: detail.to_owned() };
+            session_ended(&self.events, id, reason).await;
         }
     }
 
@@ -951,13 +933,7 @@ impl OpenCodeSession {
                     tracing::warn!(%err, %session_id, "opencode abort failed");
                 }
                 self.in_flight = false;
-                self.owned.remove(&session_id);
-                self.unlist(&session_id).await;
-                crate::adapters::emit(
-                    &self.events,
-                    AdapterEvent::SessionEnded { local_id: session_id, reason: EndReason::Killed },
-                )
-                .await;
+                self.end_session(session_id, EndReason::Killed).await;
                 if self.owned.is_empty() {
                     return false;
                 }
@@ -970,9 +946,7 @@ impl OpenCodeSession {
                     tracing::warn!(%err, %session_id, "opencode permission response failed");
                 }
                 self.pending_permissions.remove(&request_id);
-                let _ = self
-                    .events
-                    .send(AdapterEvent::PermissionResolved { local_id: session_id, request_id })
+                self.send(AdapterEvent::PermissionResolved { local_id: session_id, request_id })
                     .await;
             }
             SessionCommand::Diagnose { reply } => {
@@ -1018,32 +992,16 @@ impl OpenCodeSession {
             Ok(child) => {
                 self.register(&child, Some(parent.to_owned()), Some(self.params.cwd.clone())).await;
                 if let Some(name) = name {
-                    let _ = self.events.send(status(&child, None, None, Some(name))).await;
+                    self.send(status(&child, None, None, Some(name))).await;
                 }
-                if let Some(command_id) = command_id {
-                    crate::adapters::emit(
-                        &self.events,
-                        AdapterEvent::CommandResult { command_id, ok: true, error: None },
-                    )
-                    .await;
-                }
+                command_result(&self.events, command_id, None).await;
                 if let Some(text) = prompt.filter(|p| !p.trim().is_empty()) {
                     self.prompt(client, &child, &text, model).await;
                 }
             }
             Err(err) => {
                 tracing::error!(%err, %parent, "opencode fork failed");
-                if let Some(command_id) = command_id {
-                    crate::adapters::emit(
-                        &self.events,
-                        AdapterEvent::CommandResult {
-                            command_id,
-                            ok: false,
-                            error: Some(err.to_string()),
-                        },
-                    )
-                    .await;
-                }
+                command_result(&self.events, command_id, Some(err.to_string())).await;
             }
         }
     }
@@ -1053,6 +1011,7 @@ impl OpenCodeSession {
     /// its output is done, since `opencode serve` never exits on its own.
     async fn on_idle(&mut self, session_id: &str) -> bool {
         self.in_flight = false;
+        self.working.remove(session_id);
         self.check_version().await;
         // Sent before the oneshot bail-out so a child's last turn still
         // reports one.
@@ -1065,7 +1024,7 @@ impl OpenCodeSession {
             }
             return false;
         }
-        let _ = self.events.send(status(session_id, Some("idle".to_owned()), degraded, None)).await;
+        self.send(status(session_id, Some("idle".to_owned()), degraded, None)).await;
         true
     }
 
@@ -1179,25 +1138,27 @@ impl OpenCodeSession {
         match signal {
             Signal::Rows(rows) => self.emit_rows(session_id, rows).await,
             Signal::TextDelta { item_id, delta } => {
-                let _ = self
-                    .events
-                    .send(AdapterEvent::TextDelta {
-                        local_id: session_id.to_owned(),
-                        item_id,
-                        delta,
-                    })
-                    .await;
+                self.send(AdapterEvent::TextDelta {
+                    local_id: session_id.to_owned(),
+                    item_id,
+                    delta,
+                })
+                .await;
             }
-            Signal::AssistantActive => self.saw_assistant = true,
+            Signal::AssistantActive => {
+                self.saw_assistant = true;
+                self.working.insert(session_id.to_owned());
+            }
             Signal::Usage(usage) => {
-                let _ = self.events.send(*usage).await;
+                self.send(*usage).await;
             }
             Signal::Tempo { tempo, detail } => {
-                let _ = self.events.send(status(session_id, Some(tempo), detail, None)).await;
+                self.send(status(session_id, Some(tempo), detail, None)).await;
             }
             Signal::TurnEnded => return self.on_idle(session_id).await,
             Signal::Failed(text) => {
                 self.in_flight = false;
+                self.working.remove(session_id);
                 self.degraded.remove(session_id);
                 self.emit_error(session_id, &text).await;
                 if self.oneshot {
@@ -1205,39 +1166,26 @@ impl OpenCodeSession {
                 }
             }
             Signal::Deleted => {
-                self.owned.remove(session_id);
-                self.unlist(session_id).await;
-                crate::adapters::emit(
-                    &self.events,
-                    AdapterEvent::SessionEnded {
-                        local_id: session_id.to_owned(),
-                        reason: EndReason::Completed,
-                    },
-                )
-                .await;
+                self.end_session(session_id.to_owned(), EndReason::Completed).await;
             }
             Signal::PermissionAsked { request_id, tool, input } => {
                 self.pending_permissions.insert(request_id.clone());
-                let _ = self
-                    .events
-                    .send(AdapterEvent::PermissionRequest {
-                        local_id: session_id.to_owned(),
-                        request_id,
-                        tool,
-                        input,
-                        options: Vec::new(),
-                    })
-                    .await;
+                self.send(AdapterEvent::PermissionRequest {
+                    local_id: session_id.to_owned(),
+                    request_id,
+                    tool,
+                    input,
+                    options: Vec::new(),
+                })
+                .await;
             }
             Signal::PermissionReplied { request_id } => {
                 self.pending_permissions.remove(&request_id);
-                let _ = self
-                    .events
-                    .send(AdapterEvent::PermissionResolved {
-                        local_id: session_id.to_owned(),
-                        request_id,
-                    })
-                    .await;
+                self.send(AdapterEvent::PermissionResolved {
+                    local_id: session_id.to_owned(),
+                    request_id,
+                })
+                .await;
             }
         }
         true
@@ -1251,11 +1199,7 @@ impl OpenCodeSession {
     async fn end_session(&mut self, session_id: String, reason: EndReason) {
         self.owned.remove(&session_id);
         self.unlist(&session_id).await;
-        crate::adapters::emit(
-            &self.events,
-            AdapterEvent::SessionEnded { local_id: session_id, reason },
-        )
-        .await;
+        session_ended(&self.events, session_id, reason).await;
     }
 
     async fn emit_rows(&mut self, session_id: &str, rows: Vec<(Kind, serde_json::Value)>) {
@@ -1264,11 +1208,7 @@ impl OpenCodeSession {
                 self.degraded.insert(session_id.to_owned());
             }
             let event = match kind {
-                Kind::Message => AdapterEvent::Message {
-                    local_id: session_id.to_owned(),
-                    payload,
-                    turn_id: None,
-                },
+                Kind::Message => message(session_id, payload),
                 Kind::ToolUse => AdapterEvent::ToolUse { local_id: session_id.to_owned(), payload },
             };
             if self.events.send(event).await.is_err() {
@@ -1278,19 +1218,13 @@ impl OpenCodeSession {
     }
 
     async fn emit_error(&self, session_id: &str, text: &str) {
-        let _ = self
-            .events
-            .send(AdapterEvent::Message {
-                local_id: session_id.to_owned(),
-                payload: serde_json::json!({
-                    "type": "text",
-                    "content": format!("· {text}"),
-                    "role": "assistant",
-                    "text": format!("· {text}"),
-                }),
-                turn_id: None,
-            })
-            .await;
+        let payload = serde_json::json!({
+            "type": "text",
+            "content": format!("· {text}"),
+            "role": "assistant",
+            "text": format!("· {text}"),
+        });
+        self.send(message(session_id, payload)).await;
     }
 }
 
@@ -1327,23 +1261,15 @@ fn status(
     detail: Option<String>,
     name: Option<String>,
 ) -> AdapterEvent {
-    AdapterEvent::Status {
-        local_id: local_id.to_owned(),
-        state: tempo.clone(),
-        tempo,
-        detail,
-        activity: None,
-        name,
-        intent: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        children: Vec::new(),
-    }
+    StatusFields { state: tempo.clone(), tempo, detail, name, ..StatusFields::default() }
+        .event(local_id)
 }
 
 enum Pumped {
     Event(Box<Incoming>),
+    /// Bytes that gave no event: opencode v2 keeps a quiet stream alive with
+    /// `: heartbeat` comments.
+    Alive,
     /// Sent ahead of the first event of a reconnected stream.
     Resync,
 }
@@ -1381,6 +1307,7 @@ async fn pump_sse(
                         chunk = stream.next() => {
                             let Some(chunk) = chunk else { break };
                             let Ok(bytes) = chunk else { break };
+                            let mut alive = true;
                             for data in decoder.push(&bytes) {
                                 sse.note_event();
                                 if let Some(rings) = client.rings() {
@@ -1393,6 +1320,7 @@ async fn pump_sse(
                                 }
                                 match client.decode_event(&data) {
                                     Ok(evt) => {
+                                        alive = false;
                                         if out.send(Pumped::Event(Box::new(evt))).await.is_err() {
                                             sse.set_connected(false);
                                             return;
@@ -1402,6 +1330,10 @@ async fn pump_sse(
                                         tracing::debug!(%err, "undecodable opencode event");
                                     }
                                 }
+                            }
+                            if alive && out.send(Pumped::Alive).await.is_err() {
+                                sse.set_connected(false);
+                                return;
                             }
                         }
                     }
@@ -1432,53 +1364,9 @@ fn sse_label(data: &str) -> String {
         .to_owned()
 }
 
-/// How long `opencode serve` gets to exit on SIGTERM before the group is
-/// `SIGKILL`ed.
-const SERVE_TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// Terminate the serve process *tree*: signal the group (see `process_group`
-/// at spawn), then escalate. Returns once the direct child is reaped.
+/// Terminate the serve process *tree*, see `process_group` at spawn.
 async fn shutdown_serve(child: &mut tokio::process::Child) {
-    let pgid = child.id().and_then(|p| i32::try_from(p).ok());
-    signal_group(child, rustix::process::Signal::TERM);
-    if tokio::time::timeout(SERVE_TERM_GRACE, child.wait()).await.is_err() {
-        signal_group(child, rustix::process::Signal::KILL);
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-    }
-    let Some(pgid) = pgid else { return };
-    for _ in 0..GROUP_REAP_POLLS {
-        if !group_alive(pgid) {
-            return;
-        }
-        signal_group_pid(pgid, rustix::process::Signal::KILL);
-        tokio::time::sleep(GROUP_REAP_POLL_EVERY).await;
-    }
-    if group_alive(pgid) {
-        tracing::error!(pgid, "opencode serve process group survived SIGKILL");
-    }
-}
-
-const GROUP_REAP_POLLS: u32 = 50;
-const GROUP_REAP_POLL_EVERY: std::time::Duration = std::time::Duration::from_millis(20);
-
-/// A fully reaped group yields `ESRCH`.
-fn group_alive(pgid: i32) -> bool {
-    rustix::process::Pid::from_raw(pgid)
-        .is_some_and(|p| rustix::process::test_kill_process_group(p).is_ok())
-}
-
-fn signal_group(child: &tokio::process::Child, signal: rustix::process::Signal) {
-    let Some(pid) = child.id().and_then(|p| i32::try_from(p).ok()) else { return };
-    signal_group_pid(pid, signal);
-}
-
-/// The child leads its own group, so its pid is the pgid. A reaped process
-/// just yields ESRCH.
-fn signal_group_pid(pgid: i32, signal: rustix::process::Signal) {
-    if let Some(pid) = rustix::process::Pid::from_raw(pgid) {
-        let _ = rustix::process::kill_process_group(pid, signal);
-    }
+    process_group::shutdown(child, "opencode serve").await;
 }
 
 fn drain_child_logs(child: &mut tokio::process::Child, rings: &Arc<TrafficRings>) {
@@ -1910,6 +1798,16 @@ mod tests {
         assert!(turn.contains("review the diff"), "the prompt survives: {turn}");
     }
 
+    #[test]
+    fn files_attached_at_the_start_are_listed_with_dashes() {
+        let (mut session, _rx, _client) = test_session(None);
+        session.params.attachments = vec!["/up/a.png".to_owned(), "/up/b c.txt".to_owned()];
+        assert_eq!(
+            session.first_turn().as_deref(),
+            Some("review the diff\n\nAttached files:\n- /up/a.png\n- /up/b c.txt")
+        );
+    }
+
     /// A spawn with no context is sent its prompt and nothing else.
     #[test]
     fn a_spawn_without_context_gets_only_its_prompt() {
@@ -2329,6 +2227,40 @@ mod tests {
         assert!(!session.on_resync(&client).await);
     }
 
+    /// A command that prints nothing for minutes leaves only heartbeats on the
+    /// stream, and they must hold off the stall watchdog.
+    #[tokio::test]
+    async fn a_heartbeat_comment_counts_as_a_live_stream() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = sock.read(&mut request).await.unwrap();
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n: heartbeat\n\n",
+            )
+            .await
+            .unwrap();
+            sock
+        });
+        let (tx, mut rx) = mpsc::channel(4);
+        let pump = tokio::spawn(pump_sse(
+            Arc::new(OpenCodeClient::new(base, "pw".to_owned())),
+            tx,
+            CancellationToken::new(),
+            Arc::new(SseStatus::default()),
+            false,
+        ));
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the heartbeat reaches the driver");
+        assert!(matches!(first, Some(Pumped::Alive)));
+        pump.abort();
+        drop(server.await);
+    }
+
     #[tokio::test]
     async fn a_stalled_stream_reattaches_once_then_crashes_every_session() {
         let (mut session, mut rx, client) = test_session(None);
@@ -2363,6 +2295,19 @@ mod tests {
         assert!(session.in_flight, "assistant output does not end the turn");
         assert!(session.on_event(&client, idle()).await);
         assert!(!session.in_flight, "idle ends the turn — the watchdog must stand down");
+    }
+
+    #[tokio::test]
+    async fn a_turn_in_flight_holds_the_daemon_update() {
+        let (mut session, _rx, client) = test_session(None);
+        session.hold_update();
+        assert!(session.busy.is_none());
+        session.in_flight = true;
+        session.hold_update();
+        assert!(session.busy.is_some());
+        assert!(session.on_event(&client, idle()).await);
+        session.hold_update();
+        assert!(session.busy.is_none());
     }
 
     #[tokio::test]
@@ -2553,6 +2498,34 @@ mod tests {
 
         assert!(session.reexeced, "run() must not report the session ended");
         assert!(persist::load_from(&path).contains_key("ses_1"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_update_tells_only_the_sessions_at_work() {
+        let (mut session, mut rx, _client) = test_session(None);
+        session.owned = HashSet::from(["ses_1".to_owned(), "ses_child".to_owned()]);
+        session.on_signal("ses_1", Signal::AssistantActive).await;
+        session.on_signal("ses_child", Signal::AssistantActive).await;
+        session.on_signal("ses_child", Signal::TurnEnded).await;
+        session.in_flight = true;
+        while rx.try_recv().is_ok() {}
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 300")
+            .stdin(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let stream = tokio::spawn(std::future::pending::<()>());
+        session.on_reexec(&stream, &mut child).await;
+        let mut failed = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AdapterEvent::Status { local_id, .. } = event {
+                failed.push(local_id);
+            }
+        }
+        assert_eq!(failed, ["ses_1"]);
     }
 
     #[tokio::test]

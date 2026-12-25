@@ -7,6 +7,7 @@ use uuid::Uuid;
 use super::kind::{APPROVAL, DISPATCH_FAILED, USER_ACTION};
 use super::store::{self, Edge, NewNotification, NotificationRecord, Routing};
 use cctui_server_kernel::context::KernelContext;
+use cctui_server_kernel::store::sessions::ANSWERS_TO_PARENT;
 
 const SUBJECT_CLOSED: &str = "subject_closed";
 const SUPERSEDED: &str = "superseded";
@@ -16,7 +17,7 @@ pub const DISPATCH_SUBJECT: &str = "dispatch";
 
 pub type Closed = (NotificationRecord, Option<Uuid>);
 
-async fn session_owner<'e>(
+pub(super) async fn session_owner<'e>(
     conn: impl PgExecutor<'e>,
     session_id: &str,
 ) -> sqlx::Result<Option<Uuid>> {
@@ -28,6 +29,15 @@ async fn session_owner<'e>(
     .fetch_optional(conn)
     .await?;
     Ok(owner.flatten())
+}
+
+async fn answers_to_parent(pool: &PgPool, session_id: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COALESCE((SELECT {ANSWERS_TO_PARENT} FROM sessions s WHERE s.id = $1), false)"
+    )))
+    .bind(session_id)
+    .fetch_one(pool)
+    .await
 }
 
 fn user_action_buttons() -> Value {
@@ -50,17 +60,27 @@ pub struct AddedAction<'a> {
     pub blocking: bool,
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "user_action_added", session_id = %added.session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %added.session_id))]
 pub async fn user_action_added(
     pool: &PgPool,
     routing: Routing,
     added: &AddedAction<'_>,
 ) -> sqlx::Result<Option<NotificationRecord>> {
-    let Some(user_id) = session_owner(pool, added.session_id).await? else { return Ok(None) };
+    let notice = {
+        let mut conn = pool.acquire().await?;
+        user_action_notice(&mut conn, added).await?
+    };
+    let Some(n) = notice else { return Ok(None) };
+    store::emit(pool, routing, n).await.map(Some)
+}
+
+async fn user_action_notice(
+    conn: &mut PgConnection,
+    added: &AddedAction<'_>,
+) -> sqlx::Result<Option<NewNotification>> {
+    let Some(user_id) = session_owner(&mut *conn, added.session_id).await? else {
+        return Ok(None);
+    };
     let mut n = NewNotification::new(user_id, USER_ACTION, added.title.to_owned());
     n.severity = if added.blocking { "high" } else { "info" };
     n.blocking = added.blocking;
@@ -69,16 +89,40 @@ pub async fn user_action_added(
     n.subject_id = Some(added.id.to_string());
     n.collapse_key = Some(format!("{USER_ACTION}:{}", added.id));
     n.body = added.detail.map(str::to_owned);
-    n.anchor_seq = latest_seq(pool, added.session_id).await?;
+    n.anchor_seq = latest_seq(conn, added.session_id).await?;
     n.actions = user_action_buttons();
-    store::emit(pool, routing, n).await.map(Some)
+    Ok(Some(n))
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "user_action_ticked", action_id = %action_id),
-)]
+/// The user settles a blocking item whose notice ended before it: the agent has
+/// heard `expired` and still waits, so the answer gets a notice of its own.
+async fn answered_late(
+    conn: &mut PgConnection,
+    action_id: Uuid,
+    edge: Edge<'_>,
+) -> sqlx::Result<Option<Closed>> {
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT a.session_id, a.title, a.detail FROM session_user_actions a \
+         JOIN sessions s ON s.id = a.session_id \
+         WHERE a.id = $1 AND a.blocking AND s.status <> 'archived'",
+    )
+    .bind(action_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((session_id, title, detail)) = row else { return Ok(None) };
+    let added = AddedAction {
+        session_id: &session_id,
+        id: action_id,
+        title: &title,
+        detail: detail.as_deref(),
+        blocking: true,
+    };
+    let Some(n) = user_action_notice(&mut *conn, &added).await? else { return Ok(None) };
+    let id = store::upsert(&mut *conn, &n, true).await?.id;
+    store::close_in(conn, id, edge).await
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(action_id = %action_id))]
 pub async fn user_action_ticked(
     conn: &mut PgConnection,
     action_id: Uuid,
@@ -98,14 +142,20 @@ pub async fn user_action_ticked(
     .bind(action_id.to_string())
     .fetch_optional(&mut *conn)
     .await?;
-    let Some(id) = open else { return Ok(None) };
     let edge = match by {
         UserActionResolver::User => {
             Edge::Act { action: status.as_str(), note, channel: "web", by: None }
         }
         UserActionResolver::Agent => Edge::Resolve { reason: SUBJECT_CLOSED },
     };
-    store::close_in(conn, id, edge).await
+    let closed = match open {
+        Some(id) => store::close_in(&mut *conn, id, edge).await?,
+        None => None,
+    };
+    if closed.is_some() || by == UserActionResolver::Agent {
+        return Ok(closed);
+    }
+    answered_late(conn, action_id, edge).await
 }
 
 async fn approval(
@@ -114,6 +164,9 @@ async fn approval(
     outcome: &SessionOutcome,
 ) -> sqlx::Result<Option<NotificationRecord>> {
     let Some(user_id) = session_owner(pool, &outcome.session_id).await? else { return Ok(None) };
+    if answers_to_parent(pool, &outcome.session_id).await? {
+        return Ok(None);
+    }
     let mut n = NewNotification::new(user_id, APPROVAL, outcome.headline.clone());
     n.severity = "high";
     n.blocking = true;
@@ -124,7 +177,36 @@ async fn approval(
     n.body.clone_from(&outcome.body);
     n.anchor_seq = outcome.turn_seq;
     n.actions = approval_buttons();
-    store::emit(pool, routing, n).await.map(Some)
+    let replaces = outdated_question(pool, &n).await?.map(|id| (id, SUPERSEDED));
+    store::emit_replacing(pool, routing, n, replaces).await.map(Some)
+}
+
+/// An open question told again keeps its notice, read or not. It is another
+/// question when it says something else, or when the user wrote to the session
+/// since the open one was asked.
+const OUTDATED_QUESTION_SQL: &str = "\
+    SELECT n.id FROM notifications n \
+    WHERE n.user_id = $1 AND n.collapse_key = $2 \
+      AND n.state IN ('pending', 'delivered', 'read') \
+      AND n.subject_id IS DISTINCT FROM $3 \
+      AND (n.title <> $4 OR n.body IS DISTINCT FROM $5 OR EXISTS ( \
+        SELECT 1 FROM stream_events e \
+         WHERE e.session_id = n.session_id AND e.id > n.anchor_seq \
+           AND e.event_type = 'message' \
+           AND (e.payload->>'role' = 'user' OR e.payload->>'type' = 'userMessage') \
+           AND (e.payload->'meta') IS DISTINCT FROM 'true'::jsonb))";
+
+/// The open notice of an earlier question than `n`: collapsed onto it, the new
+/// one would stay read, with its push cancelled.
+async fn outdated_question(pool: &PgPool, n: &NewNotification) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(OUTDATED_QUESTION_SQL)
+        .bind(n.user_id)
+        .bind(n.collapse_key.as_deref())
+        .bind(n.subject_id.as_deref())
+        .bind(n.title.as_str())
+        .bind(n.body.as_deref().map(store::clip))
+        .fetch_optional(pool)
+        .await
 }
 
 async fn supersede_approval(
@@ -144,11 +226,7 @@ async fn supersede_approval(
     Ok(store::close_in(conn, id, Edge::Resolve { reason: SUPERSEDED }).await?.map(|(n, _)| n))
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "outcome_declared", session_id = %outcome.session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %outcome.session_id))]
 pub async fn outcome_declared(
     pool: &PgPool,
     routing: Routing,
@@ -160,8 +238,18 @@ pub async fn outcome_declared(
     if !outcome.source.is_declared() {
         return Ok(None);
     }
+    approval_over(pool, &outcome.session_id).await
+}
+
+/// Close the session's open approval: the agent went on, or the user wrote to
+/// it, which is the answer it waited for.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn approval_over(
+    pool: &PgPool,
+    session_id: &str,
+) -> sqlx::Result<Option<NotificationRecord>> {
     let mut tx = pool.begin().await?;
-    let closed = supersede_approval(&mut tx, &outcome.session_id).await?;
+    let closed = supersede_approval(&mut tx, session_id).await?;
     tx.commit().await?;
     if let Some(n) = &closed {
         super::in_app::changed(pool, n).await;
@@ -179,11 +267,7 @@ pub fn failed_dispatch(n: &NotificationRecord) -> Option<&str> {
 }
 
 /// Close `user_id`'s open notices about these failed dispatches.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "dispatch_dismissed", user_id = %user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn dispatch_dismissed(
     pool: &PgPool,
     user_id: Uuid,

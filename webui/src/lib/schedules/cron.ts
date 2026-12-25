@@ -35,7 +35,7 @@ function itemOk(raw: string, min: number, max: number): boolean {
 	if (extra.length) return false;
 	if (step !== undefined) {
 		const n = int(step);
-		if (n === null || n < 1) return false;
+		if (n === null || n < 1 || n > max) return false;
 	}
 	if (range === '*') return true;
 	const bounds = range.split('-');

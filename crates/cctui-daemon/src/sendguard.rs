@@ -46,11 +46,7 @@ impl SendGuard {
 
     #[must_use]
     pub fn open(path: Option<PathBuf>) -> Self {
-        let state = path
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let state = path.as_deref().map(crate::jsonfile::load).unwrap_or_default();
         Self { path, state }
     }
 
@@ -99,17 +95,8 @@ impl SendGuard {
     /// Persist to disk. Best-effort; a missed write only risks re-counting on
     /// the next restart.
     pub fn flush(&self) {
-        let Some(path) = &self.path else { return };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        match serde_json::to_vec_pretty(&self.state) {
-            Ok(bytes) => {
-                if let Err(err) = std::fs::write(path, bytes) {
-                    tracing::warn!(%err, ?path, "failed to persist send attempts");
-                }
-            }
-            Err(err) => tracing::warn!(%err, "failed to serialise send attempts"),
+        if let Some(path) = &self.path {
+            crate::jsonfile::flush(path, &self.state, "send attempts");
         }
     }
 }

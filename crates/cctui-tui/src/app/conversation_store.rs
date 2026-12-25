@@ -6,6 +6,8 @@
 
 use std::collections::HashSet;
 
+pub use cctui_client::Page as PageRequest;
+
 use super::state::{ConversationLine, LineKind, LineStatus};
 
 pub const PAGE_LIMIT: i64 = 200;
@@ -22,33 +24,6 @@ pub const MAX_STORES: usize = 24;
 /// would do anyway.
 pub const MAX_ENTRIES: usize = 5_000;
 
-/// A `before`/`after`/`limit` window over one session's transcript.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PageRequest {
-    /// Exclusive upper `seq` bound — page backwards.
-    pub before: Option<i64>,
-    /// Exclusive lower `seq` bound — catch up on a gap.
-    pub after: Option<i64>,
-    pub limit: Option<i64>,
-}
-
-impl PageRequest {
-    #[must_use]
-    pub const fn latest(limit: i64) -> Self {
-        Self { before: None, after: None, limit: Some(limit) }
-    }
-
-    #[must_use]
-    pub const fn before(seq: i64, limit: i64) -> Self {
-        Self { before: Some(seq), after: None, limit: Some(limit) }
-    }
-
-    #[must_use]
-    pub const fn after(seq: i64) -> Self {
-        Self { before: None, after: Some(seq), limit: None }
-    }
-}
-
 /// Which fetch a page answers. The store applies each differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageKind {
@@ -61,6 +36,7 @@ pub enum PageKind {
 }
 
 /// One rendered transcript entry.
+#[cfg_attr(test, derive(Clone))]
 pub struct Entry {
     /// The server's `seq`. Events that carried none borrow the newest `seq`
     /// held when they arrived, so they keep their arrival position.
@@ -73,6 +49,14 @@ pub struct Entry {
     pub expanded: bool,
 }
 
+/// A request for a page, with the number its answer comes back with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ask {
+    pub kind: PageKind,
+    pub page: PageRequest,
+    pub claim: u64,
+}
+
 /// What a merge changed, for the caller's scroll and cache bookkeeping.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Merge {
@@ -83,6 +67,7 @@ pub struct Merge {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub struct ConversationStore {
     entries: Vec<Entry>,
     seqs: HashSet<i64>,
@@ -100,11 +85,22 @@ pub struct ConversationStore {
     /// nothing is outstanding — including after a reset, which voids whatever
     /// was in flight: its rows belong below a window that is gone.
     older_claim: Option<u64>,
-    /// Minted per claim, so a reply identifies the request it answers and not
-    /// merely the state the store was in when it was issued.
+    /// Minted per request, so a reply identifies the request it answers and not
+    /// merely the state the store was in when it was issued. Requests of one
+    /// store are ordered by it.
     next_claim: u64,
     /// The gap refetch in flight, if any.
-    gap_outstanding: Option<PageRequest>,
+    gap_claim: Option<u64>,
+    /// The newest request for a gap or a newest page.
+    asked: u64,
+    /// `next_claim` when events were last known to be lost: only what was asked
+    /// for later is sure to hold them.
+    lost_at: u64,
+    /// `next_claim` when the oldest rows were last dropped.
+    dropped_at: u64,
+    /// Up to here nothing is missing, above it something may be. `None` while
+    /// the rows held are whole.
+    whole_until: Option<i64>,
     /// Value of the app's access counter when this store was last read or
     /// written: the eviction order.
     pub touched: u64,
@@ -227,27 +223,52 @@ impl ConversationStore {
         PageRequest::latest(PAGE_LIMIT)
     }
 
-    /// The page that closes a reconnect gap: everything after the newest `seq`
-    /// held, or the latest page when nothing is held to anchor on.
+    /// The page that closes a gap: everything after the last `seq` with nothing
+    /// missing below it, or the latest page when nothing is held to anchor on.
     #[must_use]
     pub fn gap_request(&self) -> PageRequest {
-        self.newest_seq().map_or_else(Self::latest_request, PageRequest::after)
+        self.whole_until
+            .or_else(|| self.newest_seq())
+            .map_or_else(Self::latest_request, PageRequest::after)
     }
 
-    /// Claims the gap refetch. `None` while one is already in flight, so a
-    /// burst of resyncs asks once.
-    pub fn begin_gap(&mut self) -> Option<PageRequest> {
-        if self.gap_outstanding.is_some() {
-            return None;
-        }
-        let page = self.gap_request();
-        self.gap_outstanding = Some(page);
-        Some(page)
+    /// Events were lost: rows received from now on may stand above a hole. To be
+    /// called before the first of them, whether the conversation is open or not.
+    pub fn lost(&mut self) {
+        self.whole_until = self.whole_until.or_else(|| self.newest_seq());
+        // An empty page leaves nothing to start from: the next has to bring the first rows.
+        self.loaded &= self.newest_seq().is_some();
+        self.lost_at = self.next_claim;
     }
 
-    /// Forgets an in-flight gap whose reply may never land here.
-    pub const fn release_gap(&mut self) {
-        self.gap_outstanding = None;
+    /// The refetch for the last loss, unless something asked for later than it.
+    /// `None` too while one is in flight, so a burst of losses asks once, and
+    /// once more when that one is answered.
+    pub fn catch_up(&mut self) -> Option<Ask> {
+        (self.gap_claim.is_none() && self.asked <= self.lost_at).then(|| self.ask_gap())
+    }
+
+    /// Asks for the gap whatever is in flight: that reply may never come. Until
+    /// a first page has landed the gap reaches down to it.
+    pub fn ask_gap(&mut self) -> Ask {
+        let page = if self.loaded { self.gap_request() } else { Self::latest_request() };
+        let kind = if page.after.is_some() { PageKind::Gap } else { PageKind::Latest };
+        let claim = self.mint();
+        self.gap_claim = Some(claim);
+        Ask { kind, page, claim }
+    }
+
+    /// Asks for the newest page of a conversation that opens. A gap refetch left
+    /// in flight may never be answered.
+    pub const fn ask_latest(&mut self) -> Ask {
+        self.gap_claim = None;
+        Ask { kind: PageKind::Latest, page: Self::latest_request(), claim: self.mint() }
+    }
+
+    const fn mint(&mut self) -> u64 {
+        self.next_claim += 1;
+        self.asked = self.next_claim;
+        self.next_claim
     }
 
     /// Claims the older-page fetch, returning the window to ask for. `None`
@@ -277,11 +298,26 @@ impl ConversationStore {
         if kind == PageKind::Older && self.older_page_is_stale(claim) {
             return Merge::default();
         }
+        let fresh = claim.is_none_or(|claim| claim > self.lost_at);
+        // An empty page from before a loss does not say that there is nothing.
+        self.loaded |= fresh || !rows.is_empty();
+        if kind != PageKind::Older && !self.reaches(claim, fresh, &rows) {
+            // Older paging finds these rows, and what is between.
+            if fresh {
+                self.whole_until = None;
+            }
+            self.finish_page(kind, claim, self.etag.clone(), true);
+            self.has_more_older = true;
+            return Merge::default();
+        }
         if kind == PageKind::Latest
             && let Some(page_oldest) = rows.iter().map(|(seq, _)| *seq).min()
             && !self.joins_onto_held_history(page_oldest)
         {
             self.drop_history_below(page_oldest);
+        }
+        if kind != PageKind::Older {
+            self.fill(fresh, &rows);
         }
         let epoch_before = self.epoch;
         let mut inserted = 0;
@@ -290,8 +326,27 @@ impl ConversationStore {
                 inserted += 1;
             }
         }
-        self.finish_page(kind, etag, has_more);
+        self.finish_page(kind, claim, etag, has_more);
         Merge { inserted, reordered: self.epoch != epoch_before }
+    }
+
+    /// Whether a page that is older than a loss or a drop reaches up to the rows
+    /// held. Below them it would stand with a hole above it.
+    fn reaches(&self, claim: Option<u64>, fresh: bool, rows: &[(i64, ConversationLine)]) -> bool {
+        let current = fresh && claim.is_none_or(|claim| claim > self.dropped_at);
+        let newest = rows.iter().map(|(seq, _)| *seq).max();
+        current || newest.zip(self.oldest_seq()).is_none_or(|(newest, held)| newest + 1 >= held)
+    }
+
+    /// What a page about to land says about the hole: closed, or closed up to
+    /// its newest row when events were lost after it was asked for.
+    fn fill(&mut self, fresh: bool, rows: &[(i64, ConversationLine)]) {
+        if fresh {
+            self.whole_until = None;
+        } else if self.whole_until.is_some() || self.newest_seq().is_none() {
+            let newest = rows.iter().map(|(seq, _)| *seq).max();
+            self.whole_until = self.whole_until.max(newest);
+        }
     }
 
     /// The seq a newest page has to join onto: whether `page_oldest - 1` is
@@ -302,8 +357,13 @@ impl ConversationStore {
     /// gap (a background session that kept streaming, one event landing between
     /// the open and the page reply) says nothing about whether the history
     /// below the page is contiguous.
+    ///
+    /// With a hole known, the page has to reach down to where it starts.
     fn joins_onto_held_history(&self, page_oldest: i64) -> bool {
-        self.seqs.contains(&(page_oldest - 1))
+        self.whole_until.map_or_else(
+            || self.seqs.contains(&(page_oldest - 1)),
+            |whole_until| page_oldest <= whole_until + 1,
+        )
     }
 
     /// Drop the held rows a newest page cannot be paged back to, keeping the
@@ -321,6 +381,7 @@ impl ConversationStore {
         }
         self.epoch += 1;
         self.has_more_older = false;
+        self.dropped_at = self.next_claim;
         self.older_claim = None;
         self.loading_older = false;
     }
@@ -347,10 +408,14 @@ impl ConversationStore {
     /// returning how many went. The caller owns the viewport, so it has to
     /// shift a cursor that addresses entries by index.
     pub fn trim_to_cap(&mut self) -> usize {
-        if self.entries.len() <= MAX_ENTRIES {
+        self.trim(MAX_ENTRIES)
+    }
+
+    pub(super) fn trim(&mut self, cap: usize) -> usize {
+        if self.entries.len() <= cap {
             return 0;
         }
-        let over = self.entries.len() - MAX_ENTRIES;
+        let over = self.entries.len() - cap;
         for entry in self.entries.drain(..over) {
             if entry.sequenced {
                 self.seqs.remove(&entry.seq);
@@ -360,6 +425,10 @@ impl ConversationStore {
         // There is demonstrably more older than is held now, and paging back
         // re-fetches exactly what was dropped.
         self.has_more_older = true;
+        // A page asked for from below the dropped rows would leave them out.
+        self.dropped_at = self.next_claim;
+        self.older_claim = None;
+        self.loading_older = false;
         over
     }
 
@@ -368,26 +437,40 @@ impl ConversationStore {
         if kind == PageKind::Older && self.older_page_is_stale(claim) {
             return;
         }
-        self.finish_page(kind, self.etag.clone(), self.has_more_older);
+        if kind == PageKind::Latest && claim.is_none_or(|claim| claim > self.lost_at) {
+            self.whole_until = None;
+            self.loaded = true;
+        }
+        self.finish_page(kind, claim, self.etag.clone(), self.has_more_older);
     }
 
     /// A failed fetch releases the in-flight claim so a later scroll retries —
     /// but only its own: a stale request's failure must not release the claim
     /// of the one that replaced it.
-    pub const fn page_failed(&mut self, kind: PageKind, claim: Option<u64>) {
+    pub fn page_failed(&mut self, kind: PageKind, claim: Option<u64>) {
         if matches!(kind, PageKind::Older) && !self.older_page_is_stale(claim) {
             self.loading_older = false;
             self.older_claim = None;
         }
-        if matches!(kind, PageKind::Gap) {
-            self.gap_outstanding = None;
+        self.release_gap(kind, claim);
+    }
+
+    fn release_gap(&mut self, kind: PageKind, claim: Option<u64>) {
+        if kind != PageKind::Older && (claim.is_none() || claim == self.gap_claim) {
+            self.gap_claim = None;
         }
     }
 
-    fn finish_page(&mut self, kind: PageKind, etag: Option<String>, has_more: bool) {
+    fn finish_page(
+        &mut self,
+        kind: PageKind,
+        claim: Option<u64>,
+        etag: Option<String>,
+        has_more: bool,
+    ) {
+        self.release_gap(kind, claim);
         match kind {
             PageKind::Latest => {
-                self.loaded = true;
                 self.etag = etag;
                 // A full latest page means rows exist beyond its oldest row —
                 // but a later page already proved that, so never walk it back.
@@ -398,10 +481,7 @@ impl ConversationStore {
                 self.older_claim = None;
                 self.has_more_older = has_more;
             }
-            PageKind::Gap => {
-                self.loaded = true;
-                self.gap_outstanding = None;
-            }
+            PageKind::Gap => {}
         }
     }
 

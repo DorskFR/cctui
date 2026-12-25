@@ -12,7 +12,6 @@ use cctui_server_accounts::gateway::mint::MintContext;
 use cctui_server_accounts::gateway::proxy::{
     ProxyContext, ResponseTee, TraceCapture, TraceSink, passthrough,
 };
-use cctui_server_accounts::gateway::ratelimit::RateWindow;
 use cctui_server_accounts::gateway::usage::{CachedUsage, UsageContext};
 use cctui_server_accounts::provider_status::ProviderStatusCache;
 use cctui_server_kernel::bus::{Bus, NoopTransport};
@@ -36,7 +35,6 @@ struct Resources {
     usage: DashMap<Uuid, CachedUsage>,
     budgets: DashMap<String, f64>,
     orphans: OrphanSpamMap,
-    windows: Arc<DashMap<Uuid, RateWindow>>,
     status: ProviderStatusCache,
     notices: AtomicUsize,
     refuse_upstream: bool,
@@ -118,9 +116,6 @@ impl FailoverContext for Host {
     }
 }
 impl ProxyContext for Host {
-    fn rate_windows(&self) -> &Arc<DashMap<Uuid, RateWindow>> {
-        &self.0.windows
-    }
     fn upstream_url_permitted(
         &self,
         _: &str,
@@ -205,6 +200,7 @@ impl Fixture {
         for ddl in [
             "CREATE TEMP TABLE users (LIKE public.users INCLUDING ALL)",
             "CREATE TEMP TABLE machines (LIKE public.machines INCLUDING ALL)",
+            "CREATE TEMP TABLE machine_launches (LIKE public.machine_launches INCLUDING ALL)",
             "CREATE TEMP TABLE accounts (LIKE public.accounts INCLUDING ALL)",
             "CREATE TEMP TABLE account_providers (LIKE public.account_providers INCLUDING ALL)",
             "CREATE TEMP TABLE session_tokens (LIKE public.session_tokens INCLUDING ALL)",
@@ -214,6 +210,7 @@ impl Fixture {
             "CREATE TEMP TABLE gateway_blocks (LIKE public.gateway_blocks INCLUDING ALL)",
             "CREATE TEMP TABLE events (LIKE public.events INCLUDING ALL)",
             "CREATE TEMP TABLE session_token_usage (LIKE public.session_token_usage INCLUDING ALL)",
+            "CREATE TEMP TABLE gateway_rate_budget (LIKE public.gateway_rate_budget INCLUDING ALL)",
         ] {
             sqlx::query(ddl).execute(&pool).await.unwrap();
         }
@@ -235,11 +232,12 @@ impl Fixture {
                 calls.fetch_add(1, Ordering::SeqCst);
                 tx.send((headers, body)).unwrap();
                 async move {
-                    (
-                        status,
-                        [("content-type", "application/json"), ("retry-after", "17")],
-                        response,
-                    )
+                    let mime = if response.starts_with("data: ") {
+                        "text/event-stream"
+                    } else {
+                        "application/json"
+                    };
+                    (status, [("content-type", mime), ("retry-after", "17")], response)
                 }
             }
         }));
@@ -260,7 +258,6 @@ impl Fixture {
             usage: DashMap::new(),
             budgets: DashMap::new(),
             orphans: DashMap::new(),
-            windows: Arc::new(DashMap::new()),
             status: ProviderStatusCache::default(),
             notices: AtomicUsize::new(0),
             refuse_upstream,
@@ -322,6 +319,29 @@ impl Fixture {
         .expect("bounded proxy")
         .unwrap_or_else(|status| Response::builder().status(status).body(Body::empty()).unwrap())
     }
+    async fn openai(&self, path: &str, content_type: &str, body: Bytes) -> Response {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/gateway/openai{path}"))
+            .header("authorization", format!("Bearer {}", self.token))
+            .header("x-openai-actor-authorization", "cctui-gateway")
+            .header("content-type", content_type)
+            .body(Body::from(body))
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            passthrough(
+                self.host.clone(),
+                request,
+                Family::Openai,
+                "/gateway/openai",
+                "https://unused.invalid",
+            ),
+        )
+        .await
+        .expect("bounded proxy")
+        .unwrap_or_else(|status| Response::builder().status(status).body(Body::empty()).unwrap())
+    }
     async fn request_as(&self, path: &str, token: &str, family: Family, prefix: &str) -> Response {
         let request = Request::builder()
             .method("POST")
@@ -338,6 +358,20 @@ impl Fixture {
         .await
         .expect("bounded proxy")
         .unwrap_or_else(|status| Response::builder().status(status).body(Body::empty()).unwrap())
+    }
+
+    /// The budget is per clock minute: keeps what is counted so far from
+    /// running out when a new minute begins.
+    async fn hold_rate_window(&self) {
+        let held = sqlx::query(
+            "UPDATE gateway_rate_budget SET window_start = window_start + interval '1 hour' \
+             WHERE provider_id = $1",
+        )
+        .bind(self.provider)
+        .execute(&self.host.0.pool)
+        .await
+        .unwrap();
+        assert_eq!(held.rows_affected(), 1, "the first request was counted");
     }
 }
 
@@ -367,11 +401,53 @@ async fn headless_proxy_preserves_bytes_credentials_status_and_rate_limit() {
     .await
     .expect("usage notice delivered");
     assert_eq!(f.host.0.notices.load(Ordering::SeqCst), 1);
+    f.hold_rate_window().await;
     assert_eq!(
         f.request("/gateway/anthropic/v1/messages", &f.token).await.status(),
         StatusCode::TOO_MANY_REQUESTS
     );
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+}
+#[tokio::test]
+async fn a_session_over_its_own_budget_is_not_told_to_switch_account() {
+    let Some(f) = Fixture::new(StatusCode::OK, "{}", false).await else { return };
+    let pool = &f.host.0.pool;
+    sqlx::query("UPDATE account_providers SET models = $2 WHERE id = $1")
+        .bind(f.provider)
+        .bind(serde_json::json!([{ "model": "fixture", "price_input_per_mtok": 1.0 }]))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO session_token_usage (session_id, message_id, model, input_tokens) \
+         VALUES ('run', 'm-1', 'fixture', 2000000)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    cctui_server_accounts::gateway::usage::cache_usage(
+        &f.host.0.usage,
+        f.provider,
+        Some(serde_json::json!({})),
+    );
+    f.host.0.budgets.insert("run".to_owned(), 1.0);
+    let mut events = f.host.0.bus.subscribe_server();
+
+    let reply = f.request("/gateway/anthropic/v1/messages", &f.token).await;
+    assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+    let reason: Option<String> =
+        sqlx::query_scalar("SELECT soft_limit_reason FROM sessions WHERE id = 'run'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(reason.as_deref(), Some("this session's own budget is spent"));
+    let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("the stop is announced")
+        .unwrap();
+    let event: Value = serde_json::from_str(&event.json).unwrap();
+    assert_eq!(event["own_budget"], true, "{event}");
 }
 #[tokio::test]
 async fn headless_proxy_refuses_paths_and_host_denial_before_network_io() {
@@ -603,6 +679,7 @@ async fn optional_trace_runs_after_metering_and_tpm_accounting() {
     assert_eq!(capture.request.unwrap()["model"], "fixture");
     assert_eq!(capture.response, RAW.as_bytes());
     assert_eq!(trace.samples.load(Ordering::SeqCst), 1);
+    f.hold_rate_window().await;
     assert_eq!(
         f.request_as(
             "/gateway/fireworks/chat/completions",
@@ -615,4 +692,74 @@ async fn optional_trace_runs_after_metering_and_tpm_accounting() {
         StatusCode::TOO_MANY_REQUESTS
     );
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn openai_images_preserve_the_wire_format_and_session_accounting() {
+    const FORM: &str = "multipart/form-data; boundary=fixture";
+    const EDIT: &[u8] = b"--fixture\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nBlue\r\n--fixture\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\n\0\xff\r\n--fixture--\r\n";
+    for (path, mime, body, response) in [
+        (
+            "/images/generations",
+            "application/json",
+            &br#"{"prompt":"Blue"}"#[..],
+            r#"{"data":[{"b64_json":"AAE="}],"usage":{"total_tokens":12}}"#,
+        ),
+        ("/images/edits", FORM, EDIT, r#"{"data":[{"url":"https://example.invalid/image.png"}]}"#),
+        (
+            "/images/edits",
+            "application/json",
+            br#"{"images":[{"image_url":"data:image/png;base64,AAE="}],"prompt":"Blue"}"#,
+            "data: {\"type\":\"image_edit.completed\",\"b64_json\":\"AAE=\"}\n\n",
+        ),
+        (
+            "/responses",
+            "application/json",
+            br#"{"tools":[{"type":"image_generation"}],"stream":true}"#,
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"image_generation_call\",\"result\":\"AAE=\"}}\n\n",
+        ),
+    ] {
+        let Some(mut f) = Fixture::new(StatusCode::OK, response, false).await else { return };
+        sqlx::query("UPDATE account_providers SET provider='openai-compatible', auth_scheme='bearer', provider_account_id='fixture-account' WHERE id=$1")
+            .bind(f.provider).execute(&f.host.0.pool).await.unwrap();
+        let reply = f.openai(path, mime, Bytes::from_static(body)).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        if response.starts_with("data: ") {
+            assert_eq!(reply.headers()["content-type"], "text/event-stream");
+        }
+        assert_eq!(axum::body::to_bytes(reply.into_body(), 4096).await.unwrap(), response);
+        let (headers, received) = f.received.recv().await.unwrap();
+        assert_eq!(received, body);
+        assert_eq!(headers["content-type"], mime);
+        assert_eq!(headers["authorization"], "Bearer upstream-fixture");
+        assert_eq!(headers["chatgpt-account-id"], "fixture-account");
+        assert!(!headers.contains_key("x-openai-actor-authorization"));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while f.host.0.notices.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("usage notice");
+        assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn images_require_a_valid_openai_session_before_contacting_the_provider() {
+    let Some(f) = Fixture::new(StatusCode::OK, "{}", false).await else { return };
+    for token in ["cctui_s_unknown", &f.token] {
+        let reply = f
+            .request_as(
+                "/gateway/openai/images/generations",
+                token,
+                Family::Openai,
+                "/gateway/openai",
+            )
+            .await;
+        let expected =
+            if token == f.token { StatusCode::FORBIDDEN } else { StatusCode::UNAUTHORIZED };
+        assert_eq!(reply.status(), expected);
+    }
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
 }

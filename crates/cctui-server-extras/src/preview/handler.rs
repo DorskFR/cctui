@@ -11,6 +11,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use bytes::Bytes;
 use cctui_proto::ws::{DaemonFrameDown, PREVIEW_CHUNK_BYTES, PreviewChunk, PreviewHeader};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
@@ -33,8 +34,8 @@ const HOP_BY_HOP: &[&str] = &[
     "upgrade",
 ];
 
-/// Outermost layer: requests for a preview host never reach the regular
-/// router; every other host is untouched.
+/// Outermost layer: a host shaped like a preview host never reaches the
+/// regular router, live preview or not; every other host is untouched.
 pub async fn host_gate<S: ExtrasContext>(
     State(state): State<S>,
     request: Request,
@@ -49,13 +50,20 @@ pub async fn host_gate<S: ExtrasContext>(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned)
         .or_else(|| request.uri().host().map(str::to_owned));
-    match host.and_then(|h| pattern.id_from_host(&h)) {
-        Some(id) => Box::pin(handle(state, &id, request)).await,
-        None => next.run(request).await,
+    let Some(host) = host else { return next.run(request).await };
+    if state.preview().is_main_host(&host) {
+        return next.run(request).await;
     }
+    if let Some(id) = pattern.id_from_host(&host) {
+        return Box::pin(handle(state, &id, request)).await;
+    }
+    if pattern.matches_host(&host) {
+        return page(StatusCode::NOT_FOUND, "No such preview", "This preview is not open.");
+    }
+    next.run(request).await
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "handle", preview_id = %preview_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(preview_id = %preview_id))]
 pub async fn handle(state: impl ExtrasContext, preview_id: &str, request: Request) -> Response {
     let Some(preview) = state.preview().get(state.pool(), preview_id).await else {
         return page(StatusCode::NOT_FOUND, "No such preview", "This preview is not open.");
@@ -88,7 +96,11 @@ pub async fn handle(state: impl ExtrasContext, preview_id: &str, request: Reques
 
 /// Tunnel locally when this pod holds the daemon link, else hand the request to
 /// the pod that does. Auth has already happened on the receiving pod.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "serve", preview_id = %preview.id, session_id = %preview.session_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(preview_id = %preview.id, session_id = %preview.session_id)
+)]
 pub async fn serve(state: impl ExtrasContext, preview: Preview, request: Request) -> Response {
     if state.preview().local(&preview.id).is_some() {
         return if is_websocket_upgrade(request.headers()) {
@@ -111,7 +123,11 @@ pub async fn serve(state: impl ExtrasContext, preview: Preview, request: Request
 
 /// Serve a preview request that arrived over the internal hop: this pod must
 /// hold the link, so a stale presence row cannot bounce it onwards.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "serve_local_only", preview_id = %preview.id, session_id = %preview.session_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(preview_id = %preview.id, session_id = %preview.session_id)
+)]
 pub async fn serve_local_only(
     state: impl ExtrasContext,
     preview: Preview,
@@ -127,7 +143,7 @@ pub async fn serve_local_only(
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "redeem", preview_id = %preview.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(preview_id = %preview.id))]
 async fn redeem(
     state: &impl ExtrasContext,
     preview: &Preview,
@@ -250,7 +266,17 @@ fn gateway_error(text: &str) -> Response {
     page(StatusCode::BAD_GATEWAY, "Preview unavailable", text)
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "tunnel_http", preview_id = %preview.id, machine_id = %preview.machine_id))]
+fn open_stream(state: &impl ExtrasContext, preview: &Preview) -> super::OpenedStream {
+    let (bus, machine) = (state.bus(), preview.machine_id);
+    let conn = bus.session_conn(machine, &preview.session_id).or_else(|| bus.machine_conn(machine));
+    state.preview().open_stream(&preview.id, conn)
+}
+
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(preview_id = %preview.id, machine_id = %preview.machine_id)
+)]
 async fn tunnel_http(state: impl ExtrasContext, preview: Preview, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let declared = body.size_hint();
@@ -262,7 +288,7 @@ async fn tunnel_http(state: impl ExtrasContext, preview: Preview, request: Reque
         );
     }
     let has_body = declared.upper() != Some(0);
-    let (stream_id, head_rx, body_rx) = state.preview().open_stream(&preview.id);
+    let (stream_id, head_rx, body_rx) = open_stream(&state, &preview);
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str()).to_owned();
     let open = DaemonFrameDown::PreviewRequest {
         stream_id: stream_id.clone(),
@@ -305,24 +331,28 @@ async fn tunnel_http(state: impl ExtrasContext, preview: Preview, request: Reque
             );
         }
     };
-    let body = Body::from_stream(futures_util::stream::unfold(body_rx, |mut rx| async move {
-        match rx.recv().await? {
-            Ok(Inbound { data, end, .. }) => {
-                if end && data.is_empty() {
-                    None
-                } else {
-                    Some((Ok::<_, std::io::Error>(data), rx))
-                }
-            }
-            Err(error) => Some((Err(std::io::Error::other(error)), rx)),
-        }
-    }));
     response_from_head(&head)
-        .body(body)
+        .body(Body::from_stream(body_stream(body_rx)))
         .unwrap_or_else(|_| gateway_error("Malformed upstream response."))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "pump_request_body", preview_id = %preview.id))]
+/// The relayed body. One cut off before its end is an error, or the browser
+/// would keep half a file as a whole one.
+fn body_stream(
+    body_rx: mpsc::Receiver<Result<Inbound, String>>,
+) -> impl futures_util::Stream<Item = std::io::Result<Bytes>> {
+    futures_util::stream::unfold(Some(body_rx), |rx| async move {
+        let mut rx = rx?;
+        match rx.recv().await {
+            Some(Ok(Inbound { data, end: true, .. })) if data.is_empty() => None,
+            Some(Ok(Inbound { data, end, .. })) => Some((Ok(data), (!end).then_some(rx))),
+            Some(Err(error)) => Some((Err(std::io::Error::other(error)), None)),
+            None => Some((Err(std::io::Error::other("the preview stream was cut off")), None)),
+        }
+    })
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(preview_id = %preview.id))]
 async fn pump_request_body(
     state: &impl ExtrasContext,
     preview: &Preview,
@@ -350,10 +380,14 @@ async fn pump_request_body(
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "tunnel_ws", preview_id = %preview.id, machine_id = %preview.machine_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(preview_id = %preview.id, machine_id = %preview.machine_id)
+)]
 async fn tunnel_ws(state: impl ExtrasContext, preview: Preview, request: Request) -> Response {
     let (mut parts, _) = request.into_parts();
-    let (stream_id, head_rx, body_rx) = state.preview().open_stream(&preview.id);
+    let (stream_id, head_rx, body_rx) = open_stream(&state, &preview);
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str()).to_owned();
     let open = DaemonFrameDown::PreviewRequest {
         stream_id: stream_id.clone(),
@@ -412,7 +446,7 @@ async fn tunnel_ws(state: impl ExtrasContext, preview: Preview, request: Request
     upgrade.on_upgrade(move |socket| pump_ws(state, preview, stream_id, socket, body_rx))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "pump_ws", preview_id = %preview.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(preview_id = %preview.id))]
 async fn pump_ws(
     state: impl ExtrasContext,
     preview: Preview,
@@ -476,6 +510,27 @@ mod tests {
 
         headers.insert("cookie", "cctui_auth=secret".parse().unwrap());
         assert!(forwardable_headers(&headers).iter().all(|h| h.name != "cookie"));
+    }
+
+    #[tokio::test]
+    async fn a_body_cut_off_before_its_end_is_not_passed_off_as_whole() {
+        let piece = |data: &'static [u8], end| {
+            Ok(Inbound { data: Bytes::from_static(data), text: false, end })
+        };
+        for last in [piece(b"", true), piece(b"b", true)] {
+            let (tx, rx) = mpsc::channel(4);
+            tx.send(piece(b"a", false)).await.unwrap();
+            tx.send(last).await.unwrap();
+            drop(tx);
+            let got: Vec<_> = body_stream(rx).collect().await;
+            assert!(got.iter().all(Result::is_ok), "a whole body has no error");
+        }
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(piece(b"a", false)).await.unwrap();
+        drop(tx);
+        let got: Vec<_> = body_stream(rx).collect().await;
+        assert_eq!(got.len(), 2);
+        assert!(got[0].is_ok() && got[1].is_err(), "the browser sees a failed download");
     }
 
     #[test]

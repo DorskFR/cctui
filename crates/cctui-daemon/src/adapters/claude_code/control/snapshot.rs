@@ -1,5 +1,3 @@
-use crate::git::{read_git_branch, read_git_remote};
-
 use super::super::trust_prompt;
 
 use super::{
@@ -7,6 +5,7 @@ use super::{
     Path, PendingPerm, SessionMeta, StateJson, StatusSnapshot, TranscriptLocation, dispatch_done,
     json, transcript,
 };
+use crate::adapters::StatusFields;
 
 /// What one `list` poll means against the last known roster, decided
 /// before any event is emitted.
@@ -160,6 +159,10 @@ impl Driver {
                     |(parent, relation)| (Some(parent), relation),
                 ),
         };
+        let git = match job.cwd.as_deref() {
+            Some(cwd) => self.git_meta.get(cwd).await,
+            None => crate::git::GitMeta::default(),
+        };
         let on_disk = StateJson::read(&self.cfg.jobs_root, &job.short);
         let created_at = on_disk.as_ref().and_then(|s| s.created_at.clone());
         let mut extra = json!({
@@ -176,8 +179,8 @@ impl Driver {
         for (key, value) in [
             ("cli_version", job.cli_version.clone()),
             ("created_at", created_at),
-            ("git_branch", job.cwd.as_deref().and_then(read_git_branch)),
-            ("git_remote", job.cwd.as_deref().and_then(read_git_remote)),
+            ("git_branch", git.branch),
+            ("git_remote", git.remote),
         ] {
             if let Some(value) = value {
                 extra[key] = json!(value);
@@ -196,7 +199,13 @@ impl Driver {
     /// one upsert per session and recovers any `SessionStarted` the previous
     /// connection lost. The next poll re-sends each one's current Status too,
     /// so a turn that ended while the link was down is not left reading busy.
+    ///
+    /// Their subagents follow with that poll.
     pub(super) async fn reannounce_live(&mut self) {
+        self.tell_ends_again().await;
+        for subagent in self.subagents.values_mut() {
+            subagent.reannounce = true;
+        }
         let pending: Vec<(String, SessionMeta)> = {
             let Ok(cache) = self.announced_meta.lock() else { return };
             self.roster
@@ -291,6 +300,8 @@ impl Driver {
             }
         }
 
+        self.raise_sign_in_links(&job.short, &local_id).await;
+
         // Surface (or clear) a tool-permission prompt from the live
         // `tempo`/`needs` signal, before the Status emit below.
         let trust_cwd = self.trust_dialog_cwd(job, on_disk.as_ref());
@@ -305,6 +316,14 @@ impl Driver {
 
         self.pin_transcript(job, &local_id, on_disk.as_ref()).await;
         self.emit_status(job, local_id, on_disk.as_ref(), observed_efforts).await;
+    }
+
+    async fn raise_sign_in_links(&self, short: &str, local_id: &str) {
+        for url in self.attach.take_sign_in_urls(short) {
+            if let Some(link) = crate::signin_link::claim(local_id, &url) {
+                self.emit(link).await;
+            }
+        }
     }
 
     /// Dead-but-still-listed: claude can keep a session in `daemon list`
@@ -335,20 +354,7 @@ impl Driver {
         self.clear_permission(short).await;
         self.drop_stale_ask(local_id).await;
         if state_on_disk {
-            self.emit(AdapterEvent::Status {
-                local_id: local_id.to_owned(),
-                tempo: Some("hibernated".to_owned()),
-                state: Some("stopped".to_owned()),
-                detail: None,
-                activity: None,
-                name: None,
-                intent: None,
-                model: None,
-                effort: None,
-                permission_mode: None,
-                children: Vec::new(),
-            })
-            .await;
+            self.emit(hibernated_status(local_id)).await;
         } else {
             tracing::info!(%short, %local_id, "ending a session listed dead with no job state on disk");
             self.boot_grace.forget(short);
@@ -363,7 +369,7 @@ impl Driver {
                 m.remove(short);
             }
             crate::configsweep::remove_session_files(short);
-            self.deferred_peer.remove(local_id);
+            self.deferred_peer.take(local_id);
         }
         // Drop the cached status so a later revive (worker reports
         // alive again) is detected as a change and re-emitted.
@@ -452,9 +458,9 @@ impl Driver {
                 loc.path = path;
                 sess.clone_into(&mut loc.offset_key);
             }
-            self.emit(AdapterEvent::Message {
-                local_id: local_id.to_owned(),
-                payload: json!({
+            self.emit(crate::adapters::message(
+                local_id,
+                json!({
                     "role": "context_reset",
                     "text": "context reset (/clear · /compact)",
                     // The new session id keys this marker uniquely so a
@@ -463,8 +469,7 @@ impl Driver {
                     // same).
                     "session_id": sess,
                 }),
-                turn_id: None,
-            })
+            ))
             .await;
         }
     }
@@ -545,6 +550,9 @@ impl Driver {
     /// Tail transcripts for every pinned session (and their subagents) and
     /// emit new events.
     async fn tail_transcripts(&mut self) {
+        if self.awaits_marks() {
+            return;
+        }
         let mut dirty_offsets = false;
         let locations: Vec<TranscriptLocation> =
             self.transcript_locations.values().cloned().collect();
@@ -569,6 +577,9 @@ impl Driver {
     /// Tails only the sessions a text watcher waits on, between polls, so a
     /// finished block reaches it without waiting for the next `list`.
     pub(super) async fn tail_watched(&mut self) {
+        if self.awaits_marks() {
+            return;
+        }
         let locations: Vec<TranscriptLocation> = self
             .transcript_locations
             .values()
@@ -610,14 +621,16 @@ impl Driver {
                     );
                 }
                 let short = self.short_by_session.get(&loc.offset_key);
-                for evt in events {
+                for mut evt in events {
+                    if let Some(short) = short.as_deref() {
+                        self.name_whip(short, &mut evt);
+                    }
                     if let Some(text) = short.as_deref().and_then(|s| self.auto_fallback(s, &evt)) {
                         tracing::warn!(local_id = %loc.local_id, %text, "auto mode fallback");
-                        self.emit(AdapterEvent::Message {
-                            local_id: loc.local_id.clone(),
-                            payload: super::super::auto_mode::marker_payload(&text),
-                            turn_id: None,
-                        })
+                        self.emit(crate::adapters::message(
+                            &loc.local_id,
+                            super::super::auto_mode::marker_payload(&text),
+                        ))
                         .await;
                     }
                     self.emit_fresh(evt).await;
@@ -635,6 +648,17 @@ impl Driver {
             }
         }
         dirty
+    }
+
+    /// Whip is ours: Claude's transcript knows it as `bypassPermissions`, and a
+    /// follow-up launches in the mode the server was last told.
+    fn name_whip(&self, short: &str, evt: &mut AdapterEvent) {
+        if let AdapterEvent::Status { permission_mode: Some(mode), .. } = evt
+            && *mode == cctui_proto::adapter::PermissionMode::Yolo
+            && self.permission_mode_fact(Some(short)).value.as_deref() == Some("whip")
+        {
+            *mode = cctui_proto::adapter::PermissionMode::Whip;
+        }
     }
 
     fn auto_fallback(&self, short: &str, evt: &AdapterEvent) -> Option<String> {
@@ -663,23 +687,10 @@ impl Driver {
             let hibernated = StateJson::read(&self.cfg.jobs_root, short).is_some();
             self.drop_stale_ask(&loc.local_id).await;
             if !hibernated {
-                self.deferred_peer.remove(&loc.local_id);
+                self.deferred_peer.take(&loc.local_id);
             }
             if !was_dead && hibernated {
-                self.emit(AdapterEvent::Status {
-                    local_id: loc.local_id.clone(),
-                    tempo: Some("hibernated".to_owned()),
-                    state: Some("stopped".to_owned()),
-                    detail: None,
-                    activity: None,
-                    name: None,
-                    intent: None,
-                    model: None,
-                    effort: None,
-                    permission_mode: None,
-                    children: Vec::new(),
-                })
-                .await;
+                self.emit(hibernated_status(&loc.local_id)).await;
             }
             self.hookless_turn_ends.remove(&loc.local_id);
             self.transcript_reads.remove(&loc.local_id);
@@ -760,6 +771,7 @@ impl Driver {
                         path = %path.display(),
                         "failed to write dispatch_done marker"
                     );
+                    tracker.marker_failed();
                 }
             }
         }
@@ -821,19 +833,18 @@ impl Driver {
 
         match pending_needs {
             Some(n) => {
-                // Already surfaced this exact prompt? Nothing to do.
-                if self.pending_perms.get(short).is_some_and(|p| p.needs == n) {
+                let same = self.pending_perms.get(short).filter(|p| p.needs == n);
+                let known = |p: &PendingPerm| {
+                    let settles = super::ANSWER_SETTLES * 2_u32.pow(p.misses.min(6));
+                    p.answered.is_none_or(|at| at.elapsed() < settles)
+                };
+                if same.is_some_and(known) {
                     return;
                 }
-                // A changed `needs` means the prior prompt was superseded —
-                // resolve it before emitting the new one so no stale card lingers.
-                if let Some(prev) = self.pending_perms.remove(short) {
-                    self.emit(AdapterEvent::PermissionResolved {
-                        local_id: prev.local_id,
-                        request_id: prev.request_id,
-                    })
-                    .await;
-                }
+                let (repeated, misses) = (same.is_some(), same.map_or(0, |p| p.misses));
+                // The prior prompt was answered or superseded: resolve it before
+                // emitting the new one so no stale card lingers.
+                self.resolve_pending_perm(short).await;
                 self.perm_seq += 1;
                 let request_id = format!("{short}#perm{}", self.perm_seq);
                 self.pending_perms.insert(
@@ -842,6 +853,9 @@ impl Driver {
                         request_id: request_id.clone(),
                         local_id: local_id.to_owned(),
                         needs: n.clone(),
+                        answered: None,
+                        repeated,
+                        misses,
                     },
                 );
                 let evt = n.strip_prefix(trust_prompt::NEEDS_PREFIX).map_or_else(
@@ -859,15 +873,7 @@ impl Driver {
                 );
                 self.emit(evt).await;
             }
-            None => {
-                if let Some(prev) = self.pending_perms.remove(short) {
-                    self.emit(AdapterEvent::PermissionResolved {
-                        local_id: prev.local_id,
-                        request_id: prev.request_id,
-                    })
-                    .await;
-                }
-            }
+            None => self.resolve_pending_perm(short).await,
         }
     }
 
@@ -929,6 +935,10 @@ impl Driver {
     /// `PermissionResolved` so clients dismiss a prompt whose session is gone.
     pub(super) async fn clear_permission(&mut self, short: &str) {
         self.trust_baseline.remove(short);
+        self.resolve_pending_perm(short).await;
+    }
+
+    async fn resolve_pending_perm(&mut self, short: &str) {
         if let Some(prev) = self.pending_perms.remove(short) {
             self.emit(AdapterEvent::PermissionResolved {
                 local_id: prev.local_id,
@@ -937,6 +947,16 @@ impl Driver {
             .await;
         }
     }
+}
+
+/// The worker process is gone, its job state survives and a reply revives it.
+fn hibernated_status(local_id: &str) -> AdapterEvent {
+    StatusFields {
+        tempo: Some("hibernated".to_owned()),
+        state: Some("stopped".to_owned()),
+        ..StatusFields::default()
+    }
+    .event(local_id)
 }
 
 fn is_tool_permission(tempo: Option<&str>, needs: &str) -> bool {
@@ -1870,6 +1890,32 @@ mod tests {
         d.cfg.jobs_root.join("abcd1234/dispatch_done")
     }
 
+    #[tokio::test]
+    async fn a_whip_session_is_reported_as_whip_and_leaves_it_with_its_mode() {
+        use cctui_proto::adapter::PermissionMode;
+        let line =
+            |mode: &str| format!(r#"{{"type":"permission-mode","permissionMode":"{mode}"}}"#);
+        for (launched, reported, want) in [
+            ("whip", "bypassPermissions", PermissionMode::Whip),
+            ("whip", "default", PermissionMode::Ask),
+            ("yolo", "bypassPermissions", PermissionMode::Yolo),
+        ] {
+            let (mut d, mut rx) = driver();
+            dispatch_with_transcript(&mut d, &[&line(reported)]);
+            let sid = "abcd1234-5678-90ab-cdef-000000000000";
+            d.short_by_session.insert(sid.into(), "abcd1234".into());
+            d.spawn_permission_mode.lock().unwrap().insert("abcd1234".into(), launched.into());
+            d.tail_transcripts().await;
+            let mut modes = Vec::new();
+            while let Ok(evt) = rx.try_recv() {
+                if let AdapterEvent::Status { permission_mode: Some(mode), .. } = evt {
+                    modes.push(mode);
+                }
+            }
+            assert_eq!(modes, [want], "{launched} reported as {reported}");
+        }
+    }
+
     const PROMPT: &str =
         r#"{"type":"user","message":{"role":"user","content":"What is 17 times 23?"}}"#;
 
@@ -1997,6 +2043,48 @@ mod tests {
         assert!(marker.exists(), "settles once the Monitor stream ended");
     }
 
+    /// The first poll comes before the server's marks. It lists the session, but
+    /// reads neither its transcript nor a subagent's until they are here.
+    #[tokio::test]
+    async fn a_poll_before_the_marks_reads_no_transcript() {
+        let (mut d, mut rx) = driver();
+        let agent = "a0c0ffee000000007";
+        let (stored, fresh) = (text_line("stored"), text_line("not stored yet"));
+        write_main_transcript(&d, "abcd1234", &[&stored, &fresh]);
+        write_subagent(&d, "abcd1234", agent, &[&stored, &fresh]);
+        let mark = u64::try_from(stored.len() + 1).unwrap();
+        d.marks_awaited = Some(Instant::now() + super::super::MARKS_GRACE);
+
+        let (mut listed, mut read) = (false, Vec::new());
+        d.apply_snapshot(vec![snap("abcd1234", "working", None)]).await;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AdapterEvent::SessionStarted { local_id, .. } => listed |= local_id != agent,
+                AdapterEvent::Message { payload, .. } => read.push(payload),
+                _ => {}
+            }
+        }
+        assert!(listed, "the session is known, so commands reach it");
+        assert!(read.is_empty(), "{read:?}");
+
+        d.apply_resume_marks(vec![("abcd1234-uuid".to_owned(), mark), (agent.to_owned(), mark)])
+            .await;
+        d.apply_snapshot(vec![snap("abcd1234", "working", None)]).await;
+        assert_eq!(drain_messages(&mut rx), ["not stored yet", "not stored yet"]);
+    }
+
+    #[tokio::test]
+    async fn marks_for_other_sessions_end_the_wait_and_so_does_time() {
+        let (mut d, _rx) = driver();
+        assert!(!d.awaits_marks(), "a driver without a server waits for nothing");
+        d.marks_awaited = Some(Instant::now() + super::super::MARKS_GRACE);
+        assert!(d.awaits_marks());
+        d.apply_resume_marks(vec![("another".to_owned(), 7)]).await;
+        assert!(!d.awaits_marks());
+        d.marks_awaited = Instant::now().checked_sub(Duration::from_millis(1));
+        assert!(!d.awaits_marks(), "a server without a mark sends none");
+    }
+
     #[tokio::test]
     async fn a_dispatch_with_only_its_prompt_is_not_finished() {
         let (mut d, mut rx) = driver();
@@ -2054,5 +2142,48 @@ mod tests {
             }
         }
         assert_eq!(ended, vec![(sid.to_owned(), EndReason::Completed)]);
+    }
+
+    /// A session folder whose `open()` blocks: the git read never returns
+    /// until the test releases it.
+    #[tokio::test]
+    async fn a_blocked_git_read_leaves_the_poll_and_publishes_no_branch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (mut d, mut rx) = driver();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let blocked = std::sync::Mutex::new(blocked);
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        d.git_meta = crate::git::GitMetaCache::with_reader(
+            move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let _ = blocked.lock().unwrap().recv();
+                crate::git::GitMeta { branch: Some("main".into()), remote: None }
+            },
+            Duration::from_millis(200),
+        );
+        let started = |evt: AdapterEvent| match evt {
+            AdapterEvent::SessionStarted { meta, .. } => Some(meta.extra),
+            _ => None,
+        };
+
+        for short in ["aaaa1111", "bbbb2222"] {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                d.apply_snapshot(vec![snap(short, "working", None)]),
+            )
+            .await
+            .expect("the poll completes while the git read is blocked");
+            let extra = loop {
+                if let Some(extra) = started(rx.recv().await.unwrap()) {
+                    break extra;
+                }
+            };
+            assert_eq!(extra["short"], short);
+            assert!(extra.get("git_branch").is_none(), "{extra}");
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "a stuck folder is not read again per poll");
+        drop(release);
     }
 }

@@ -14,8 +14,9 @@
 
 use std::collections::HashMap;
 
-use axum::Json;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::{Extension, Json};
 use base64::Engine;
 use cctui_telemetry::db::traced;
 use chrono::{DateTime, Duration, Utc};
@@ -34,6 +35,7 @@ use crate::gateway::limits::LimitContext;
 use crate::gateway::usage::UsageContext;
 use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::error::{AppError, err};
+pub use cctui_server_kernel::headers::percent_encode as urlencoding;
 use cctui_server_kernel::resource_owners::{Shareable, shareable_owner};
 
 pub trait AccountsContext: UsageContext + LimitContext {}
@@ -217,16 +219,9 @@ macro_rules! account_select {
     };
 }
 
-/// The SQL of `account_select!`.
-pub const ACCOUNT_SELECT: &str = account_select!();
-
 /// Fetch one account (owner-scoped: `owner` NULL = admin sees all) with its
 /// providers. `Ok(None)` = no such account for that scope.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "fetch_account_info", account_id = %id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %id))]
 pub async fn fetch_account_info(
     state: &impl AccountsContext,
     id: Uuid,
@@ -249,7 +244,7 @@ pub async fn fetch_account_info(
 }
 
 /// Fetch one provider row by id. `Ok(None)` = no such provider.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch_provider_info", provider_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(provider_id = %id))]
 pub async fn fetch_provider_info(
     pool: &sqlx::PgPool,
     id: Uuid,
@@ -293,33 +288,30 @@ pub fn build_soft_limits_json(
         if let Some(c) = cap
             && !(0..=100).contains(&c)
         {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "soft-limit cap must be 0-100"));
+            return Err(AppError::bad_request("soft-limit cap must be 0-100"));
         }
         // Below 1x is a cap tighter than an even spend, which would refuse an
         // idle-then-work account forever; above 100x can never trigger.
         if let Some(p) = pace_cap
             && (!p.is_finite() || !(1.0..=100.0).contains(&p))
         {
-            return Err(AppError::new(
-                StatusCode::BAD_REQUEST,
-                "soft-limit pace_cap must be 1-100",
-            ));
+            return Err(AppError::bad_request("soft-limit pace_cap must be 1-100"));
         }
         if let Some(c) = cap_usd
             && (!c.is_finite() || c < 0.0)
         {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "soft-limit cap_usd must be >= 0"));
+            return Err(AppError::bad_request("soft-limit cap_usd must be >= 0"));
         }
         if let Some(b) = bypass
             && b < 0
         {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "soft-limit bypass must be >= 0"));
+            return Err(AppError::bad_request("soft-limit bypass must be >= 0"));
         }
         if cap.is_none() && cap_usd.is_none() && bypass.is_none() && pace_cap.is_none() {
             return Ok(());
         }
         let Some(canon) = cctui_proto::api::soft_limit::canonicalize_key(key) else {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "unknown soft-limit window key"));
+            return Err(AppError::bad_request("unknown soft-limit window key"));
         };
         // A dollar cap belongs only to a dollar window, and vice versa: storing
         // the wrong one would read as an unenforceable cap in the UI.
@@ -354,7 +346,7 @@ pub fn build_soft_limits_json(
             insert(key, cap, cap_usd, bypass, pace_cap)?;
         }
     } else if map.is_some_and(|v| !v.is_null()) {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "soft_limits must be an object"));
+        return Err(AppError::bad_request("soft_limits must be an object"));
     } else {
         // No map supplied — fold the legacy scalar fields.
         insert(
@@ -385,7 +377,7 @@ pub fn build_rate_limits_json(
 ) -> Result<Option<serde_json::Value>, AppError> {
     let Some(map) = map.filter(|v| !v.is_null()) else { return Ok(None) };
     let Some(obj) = map.as_object() else {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "rate_limits must be an object"));
+        return Err(AppError::bad_request("rate_limits must be an object"));
     };
     let mut out = serde_json::Map::new();
     for key in ["rpm", "tpm"] {
@@ -393,10 +385,7 @@ pub fn build_rate_limits_json(
             None | Some(serde_json::Value::Null) => {}
             Some(v) => {
                 let Some(n) = v.as_u64() else {
-                    return Err(AppError::new(
-                        StatusCode::BAD_REQUEST,
-                        "rate limit must be a whole number >= 0",
-                    ));
+                    return Err(AppError::bad_request("rate limit must be a whole number >= 0"));
                 };
                 if n > 0 {
                     out.insert(key.to_owned(), serde_json::json!(n));
@@ -408,16 +397,13 @@ pub fn build_rate_limits_json(
 }
 
 /// A compatible endpoint's `base_url` must not reach internal addresses.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "check_base_url"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn check_base_url(raw: &str) -> Result<(), AppError> {
     cctui_server_kernel::outbound::validate_upstream_url(raw).await.map_err(|e| {
-        AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "base_url {e}; an admin can allow a trusted host in Settings \
+        AppError::bad_request(format!(
+            "base_url {e}; an admin can allow a trusted host in Settings \
                      (allowed upstream hosts) or with CCTUI_UPSTREAM_ALLOWED_HOSTS"
-            ),
-        )
+        ))
     })
 }
 
@@ -525,9 +511,7 @@ pub fn normalize_emoji(raw: &str) -> Result<Option<String>, &'static str> {
 
 /// [`normalize_emoji`] as an API-level check.
 pub fn emoji_field(raw: Option<&str>) -> Result<Option<String>, AppError> {
-    raw.map_or(Ok(None), |v| {
-        normalize_emoji(v).map_err(|msg| AppError::new(StatusCode::BAD_REQUEST, msg))
-    })
+    raw.map_or(Ok(None), |v| normalize_emoji(v).map_err(AppError::bad_request))
 }
 
 /// Validate a pasted `settings_json` blob before persisting it via the settings catalog:
@@ -541,10 +525,9 @@ pub fn validate_settings_json(provider: &str, value: &serde_json::Value) -> Resu
         return Ok(());
     }
     let detail = report.violations.iter().map(|v| v.key.as_str()).collect::<Vec<_>>().join(", ");
-    Err(AppError::new(
-        StatusCode::BAD_REQUEST,
-        format!("settings_json rejected — not settable per-account: {detail}"),
-    ))
+    Err(AppError::bad_request(format!(
+        "settings_json rejected — not settable per-account: {detail}"
+    )))
 }
 
 /// Validate account environment variables before encryption.
@@ -568,7 +551,7 @@ pub fn validate_env_json<S: std::hash::BuildHasher>(
         .map(|v| format!("{}: {}", v.key, v.reason))
         .collect::<Vec<_>>()
         .join("; ");
-    Err(AppError::new(StatusCode::BAD_REQUEST, format!("env_json rejected — {detail}")))
+    Err(AppError::bad_request(format!("env_json rejected — {detail}")))
 }
 
 /// Decrypt a stored `env_json` blob to its var NAMES only (sorted), never the values.
@@ -629,13 +612,13 @@ pub struct ProviderWrite {
 /// `encrypted_access_token`, no refresh token, `auth_scheme` = `bearer|api_key`.
 // Linear validator: one branch per optional field, no nesting.
 #[allow(clippy::too_many_lines)]
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "prepare_provider_write"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn prepare_provider_write(
     spec: &ProviderSpec,
     key: &[u8],
 ) -> Result<ProviderWrite, AppError> {
     let Some(provider) = spec.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "provider required"));
+        return Err(AppError::bad_request("provider required"));
     };
     if !matches!(
         provider,
@@ -646,8 +629,7 @@ pub async fn prepare_provider_write(
             | "fireworks"
             | "google"
     ) {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
+        return Err(AppError::bad_request(
             "provider must be anthropic|openai|anthropic-compatible|openai-compatible|fireworks|google",
         ));
     }
@@ -672,10 +654,7 @@ pub async fn prepare_provider_write(
             Some(b) => Some(b),
             None if builtin_upstream => None,
             None => {
-                return Err(AppError::new(
-                    StatusCode::BAD_REQUEST,
-                    "base_url required for a compatible endpoint",
-                ));
+                return Err(AppError::bad_request("base_url required for a compatible endpoint"));
             }
         };
         if let Some(b) = base {
@@ -684,10 +663,7 @@ pub async fn prepare_provider_write(
         let scheme = spec.auth_scheme.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let scheme = scheme.unwrap_or(if google { "api_key" } else { "bearer" });
         if !matches!(scheme, "bearer" | "api_key") {
-            return Err(AppError::new(
-                StatusCode::BAD_REQUEST,
-                "auth_scheme must be bearer|api_key",
-            ));
+            return Err(AppError::bad_request("auth_scheme must be bearer|api_key"));
         }
         // A static credential is optional (an open proxy accepts any value); when
         // absent we still store a dummy so the gateway has a bearer to forward.
@@ -704,7 +680,7 @@ pub async fn prepare_provider_write(
     } else {
         let refresh = spec.refresh_token.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let Some(refresh) = refresh else {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "refresh_token required"));
+            return Err(AppError::bad_request("refresh_token required"));
         };
         enc_refresh = Some(cctui_crypto::encrypt(refresh, key));
         enc_access = spec.access_token.as_deref().map(|t| cctui_crypto::encrypt(t, key));
@@ -772,16 +748,13 @@ pub fn validate_usage_probe(
         return Ok(None);
     }
     if !compatible {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            "usage_probe is only settable on a compatible provider",
-        ));
+        return Err(AppError::bad_request("usage_probe is only settable on a compatible provider"));
     }
     if crate::usage_probe::probe(id).is_none() {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("unknown usage_probe; expected one of {}", crate::usage_probe::ids().join("|")),
-        ));
+        return Err(AppError::bad_request(format!(
+            "unknown usage_probe; expected one of {}",
+            crate::usage_probe::ids().join("|")
+        )));
     }
     Ok(Some(id.to_owned()))
 }
@@ -793,7 +766,7 @@ pub fn validate_usage_probe(
 /// `thinking_display` is dropped: the gateway forwards bytes verbatim and cannot apply it.
 pub fn validate_provider_settings(v: &serde_json::Value) -> Result<serde_json::Value, AppError> {
     v.as_object().map_or_else(
-        || Err(AppError::new(StatusCode::BAD_REQUEST, "provider_settings must be a JSON object")),
+        || Err(AppError::bad_request("provider_settings must be a JSON object")),
         |obj| {
             let mut obj = obj.clone();
             obj.remove("thinking_display");
@@ -804,7 +777,11 @@ pub fn validate_provider_settings(v: &serde_json::Value) -> Result<serde_json::V
 
 /// INSERT one provider row under an account. Bubbles the raw `sqlx::Error` so
 /// callers can map a unique violation on `(account_id, family)` to a 409.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "insert_provider", user_id = %user_id, account_id = %account_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %user_id, account_id = %account_id)
+)]
 pub async fn insert_provider(
     conn: &mut sqlx::PgConnection,
     user_id: Uuid,
@@ -841,14 +818,10 @@ pub async fn insert_provider(
 /// `GET /api/v1/accounts` — the caller's own accounts with their providers
 /// (tokens never returned). Admin sees every account, with the owner's name
 /// joined in.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "list_accounts", accounts = Empty, providers = Empty),
-)]
-pub async fn list_accounts(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
+#[tracing::instrument(target = "otel", skip_all, fields(accounts = Empty, providers = Empty))]
+pub async fn list_accounts<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<Vec<AccountInfo>>, AppError> {
     let pool = state.pool();
     let owner = ctx.owner_filter();
@@ -903,31 +876,31 @@ fn group_providers(
 
 /// `GET /api/v1/accounts/{id}` — one account with its providers (owner-scoped;
 /// admin sees any).
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get_account", user_id = %ctx.user_id, account_id = %id))]
-pub async fn get_account(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    id: Uuid,
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
+pub async fn get_account<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
 ) -> Result<Json<AccountInfo>, AppError> {
-    fetch_account_info(state, id, ctx.owner_filter())
+    fetch_account_info(&state, id, ctx.owner_filter())
         .await?
         .map(Json)
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such account"))
+        .ok_or_else(|| AppError::not_found("no such account"))
 }
 
 /// `POST /api/v1/accounts` — register an account identity, optionally with its
 /// first provider credential in the same call (the legacy one-shot shape: a
 /// body carrying `provider` + credential fields).
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "create_account", user_id = %ctx.user_id))]
-pub async fn create_account(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    req: CreateAccount,
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+pub async fn create_account<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Json(req): Json<CreateAccount>,
 ) -> Result<(StatusCode, Json<AccountInfo>), AppError> {
-    let uid = resolve_owner(ctx, req.user_id)
+    let uid = resolve_owner(&ctx, req.user_id)
         .map_err(|(s, Json(v))| AppError::new(s, v["error"].as_str().unwrap_or_default()))?;
     if req.name.trim().is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "name required"));
+        return Err(AppError::bad_request("name required"));
     }
     let emoji = emoji_field(req.emoji.as_deref())?;
     let enc_env = encrypt_env(req.env_json.as_ref(), &state.vault_key())?;
@@ -951,13 +924,7 @@ pub async fn create_account(
     .await
     {
         Ok(id) => id,
-        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
-            return Err(AppError::new(
-                StatusCode::CONFLICT,
-                "an account with that name already exists",
-            ));
-        }
-        Err(e) => return Err(AppError::from(e)),
+        Err(e) => return Err(AppError::or_conflict(e, "an account with that name already exists")),
     };
     if let Some(w) = &provider_write
         && let Err(e) = insert_provider(&mut tx, uid, account_id, w).await
@@ -968,7 +935,7 @@ pub async fn create_account(
     }
     tx.commit().await?;
 
-    let info = fetch_account_info(state, account_id, None).await?.ok_or_else(|| {
+    let info = fetch_account_info(&state, account_id, None).await?.ok_or_else(|| {
         AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "account vanished after create")
     })?;
     Ok((StatusCode::CREATED, Json(info)))
@@ -978,12 +945,12 @@ pub async fn create_account(
 ///
 /// Provider fields moved to the provider routes; sending them here 400s with a pointer.
 /// Accounts holding a managed provider (the litellm shim) are read-only.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "update_account", user_id = %ctx.user_id, account_id = %id))]
-pub async fn update_account(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    id: Uuid,
-    req: UpdateAccount,
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
+pub async fn update_account<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateAccount>,
 ) -> Result<Json<AccountInfo>, AppError> {
     if req.base_url.is_some()
         || req.auth_scheme.is_some()
@@ -994,24 +961,20 @@ pub async fn update_account(
         || req.settings_json.is_some()
         || req.defaults.is_some()
     {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
+        return Err(AppError::bad_request(
             "provider fields moved: use PATCH /api/v1/accounts/:id/providers/:provider_id",
         ));
     }
     if let Some(name) = req.name.as_deref()
         && name.trim().is_empty()
     {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "name required"));
+        return Err(AppError::bad_request("name required"));
     }
     let name = req.name.as_deref().map(str::trim).map(str::to_owned);
     if let Some(w) = req.pool_weight
         && !(w.is_finite() && w > 0.0)
     {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            "pool_weight must be a positive number",
-        ));
+        return Err(AppError::bad_request("pool_weight must be a positive number"));
     }
     // emoji: provided → set (a blank string clears it); absent → unchanged.
     let emoji_provided = req.emoji.is_some();
@@ -1042,19 +1005,19 @@ pub async fn update_account(
     // account out, not of its credentials, so it stays editable on a managed
     // account (which the identity update below refuses to touch).
     if let Some(eligible) = req.pool_eligible {
-        set_pool_eligible(state, id, ctx.owner_filter(), eligible).await?;
+        set_pool_eligible(&state, id, ctx.owner_filter(), eligible).await?;
     }
     // Same for the pool weight: a statement about the plan, not the credential.
     if let Some(weight) = req.pool_weight {
-        set_pool_weight(state, id, ctx.owner_filter(), weight).await?;
+        set_pool_weight(&state, id, ctx.owner_filter(), weight).await?;
     }
     if req.pool_eligible.is_some() || req.pool_weight.is_some() {
         // Nothing else to change: don't run the identity update, whose managed
         // guard would 404 an account the pool fields just applied to cleanly.
         if name.is_none() && !env_provided && !emoji_provided {
-            let info = fetch_account_info(state, id, None)
+            let info = fetch_account_info(&state, id, None)
                 .await?
-                .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such account"))?;
+                .ok_or_else(|| AppError::not_found("no such account"))?;
             return Ok(Json(info));
         }
     }
@@ -1079,24 +1042,19 @@ pub async fn update_account(
     .bind(&emoji)
     .fetch_optional(state.pool())
     .await
-    .map_err(|e| match e {
-        sqlx::Error::Database(db) if db.is_unique_violation() => {
-            AppError::new(StatusCode::CONFLICT, "an account with that name already exists")
-        }
-        other => AppError::from(other),
-    })?;
+    .map_err(|e| AppError::or_conflict(e, "an account with that name already exists"))?;
     if updated.is_none() {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such account"));
+        return Err(AppError::not_found("no such account"));
     }
-    let info = fetch_account_info(state, id, None)
+    let info = fetch_account_info(&state, id, None)
         .await?
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such account"))?;
+        .ok_or_else(|| AppError::not_found("no such account"))?;
     Ok(Json(info))
 }
 
 /// Set an account's relative plan size for pool aggregates (owner-scoped, like
 /// the veto). Validated by the caller: finite and positive.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_pool_weight", account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %id))]
 pub async fn set_pool_weight(
     state: &impl AccountsContext,
     id: Uuid,
@@ -1113,7 +1071,7 @@ pub async fn set_pool_weight(
     .execute(state.pool())
     .await?;
     if touched.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such account"));
+        return Err(AppError::not_found("no such account"));
     }
     Ok(())
 }
@@ -1125,7 +1083,7 @@ pub async fn set_pool_weight(
 /// flipped, which is not what "stop lending this out" means. The prune is
 /// best-effort — [`crate::store::account_pools::usable_members`] re-checks the
 /// flag at every election, so a failed prune costs tidiness, not safety.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_pool_eligible", account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %id))]
 pub async fn set_pool_eligible(
     state: &impl AccountsContext,
     id: Uuid,
@@ -1142,7 +1100,7 @@ pub async fn set_pool_eligible(
     .execute(state.pool())
     .await?;
     if touched.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such account"));
+        return Err(AppError::not_found("no such account"));
     }
     if !eligible
         && let Err(e) = sqlx::query(
@@ -1162,11 +1120,11 @@ pub async fn set_pool_eligible(
 
 /// `DELETE /api/v1/accounts/{id}` — delete the identity (cascades its providers
 /// and their `session_tokens`).
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_account", user_id = %ctx.user_id, account_id = %id))]
-pub async fn delete_account(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    id: Uuid,
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
+pub async fn delete_account<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
     // Admin (`ctx.user_id` = NULL) may delete any account; a user only its own.
     // Accounts holding a managed provider (litellm shim) are read-only.
@@ -1180,7 +1138,7 @@ pub async fn delete_account(
     .execute(state.pool())
     .await?;
     if res.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such account"));
+        return Err(AppError::not_found("no such account"));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1196,27 +1154,20 @@ pub async fn delete_account(
 /// existing account (pasted-token / compatible-endpoint path; the OAuth flows
 /// attach via `oauth/start`'s `account_id`). 409 if the account already has a
 /// provider of that family.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "add_provider", user_id = %ctx.user_id, account_id = %id))]
-pub async fn add_provider(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    id: Uuid,
-    req: ProviderSpec,
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
+pub async fn add_provider<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ProviderSpec>,
 ) -> Result<(StatusCode, Json<ProviderInfo>), AppError> {
-    let owner = require_account_owner(state, ctx, id).await?;
+    let owner = require_account_owner(&state, &ctx, id).await?;
     let w = prepare_provider_write(&req, &state.vault_key()).await?;
 
     let mut conn = state.pool().acquire().await?;
-    let pid = match insert_provider(&mut conn, owner, id, &w).await {
-        Ok(pid) => pid,
-        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
-            return Err(AppError::new(
-                StatusCode::CONFLICT,
-                "the account already has a provider of that family",
-            ));
-        }
-        Err(e) => return Err(AppError::from(e)),
-    };
+    let pid = insert_provider(&mut conn, owner, id, &w).await.map_err(|e| {
+        AppError::or_conflict(e, "the account already has a provider of that family")
+    })?;
     drop(conn);
     let info = fetch_provider_info(state.pool(), pid).await?.ok_or_else(|| {
         AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "provider vanished after create")
@@ -1263,12 +1214,16 @@ pub const UPDATE_PROVIDER_SQL: &str = "UPDATE account_providers SET \
 /// limits, and settings are editable for every provider. Managed providers are read-only.
 // Linear handler: per-field optional updates built into one dynamic UPDATE.
 #[allow(clippy::too_many_lines)]
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "update_provider", user_id = %ctx.user_id, account_id = %id, provider_id = %provider_id))]
-pub async fn update_provider(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    (id, provider_id): (Uuid, Uuid),
-    req: UpdateProvider,
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, account_id = %id, provider_id = %provider_id)
+)]
+pub async fn update_provider<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path((id, provider_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<UpdateProvider>,
 ) -> Result<Json<ProviderInfo>, AppError> {
     // Resolve the target (scoped to the caller; admin sees all) so we can tell a
     // compatible endpoint from a native one and reject editing managed rows.
@@ -1279,16 +1234,13 @@ pub async fn update_provider(
         ctx.owner_filter(),
     )
     .await?;
-    let Some(provider) = provider else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such provider"));
-    };
+    let provider = provider.ok_or_else(|| AppError::not_found("no such provider"))?;
     let compatible = cctui_proto::provider::is_static_credential(&provider);
 
     // Endpoint fields are rejected for native providers so the edit form can't
     // silently no-op against a subscription credential.
     if !compatible && endpoint_fields_present(&req) {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
+        return Err(AppError::bad_request(
             "endpoint fields are only editable for a compatible provider",
         ));
     }
@@ -1307,10 +1259,7 @@ pub async fn update_provider(
     let auth_scheme = match req.auth_scheme.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => {
             if !matches!(s, "bearer" | "api_key") {
-                return Err(AppError::new(
-                    StatusCode::BAD_REQUEST,
-                    "auth_scheme must be bearer|api_key",
-                ));
+                return Err(AppError::bad_request("auth_scheme must be bearer|api_key"));
             }
             Some(s.to_owned())
         }
@@ -1358,7 +1307,7 @@ pub async fn update_provider(
     let usage_notices_provided = req.usage_notices.is_some();
     let usage_notices =
         cctui_proto::api::gateway::UsageNotices::build_json(req.usage_notices.as_ref())
-            .map_err(|m| AppError::new(StatusCode::BAD_REQUEST, m))?;
+            .map_err(AppError::bad_request)?;
 
     let updated: Option<Uuid> = sqlx::query_scalar(UPDATE_PROVIDER_SQL)
         .bind(provider_id)
@@ -1386,21 +1335,21 @@ pub async fn update_provider(
         .fetch_optional(state.pool())
         .await?;
     if updated.is_none() {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such provider"));
+        return Err(AppError::not_found("no such provider"));
     }
     if soft_provided {
         let caps = cctui_proto::api::soft_limit::SoftLimits::from_json(soft_limits_json.as_ref());
-        reevaluate_soft_limit_block(state, provider_id, &caps).await;
+        reevaluate_soft_limit_block(&state, provider_id, &caps).await;
     }
     let info = fetch_provider_info(state.pool(), provider_id)
         .await?
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such provider"))?;
+        .ok_or_else(|| AppError::not_found("no such provider"))?;
     Ok(Json(info))
 }
 
 /// Sessions bound to `provider_id` that currently carry a soft-limit block. The
 /// session row owns the block, so a block another replica set is visible here.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "soft_limit_blocked_sessions", provider_id = %provider_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(provider_id = %provider_id))]
 pub async fn soft_limit_blocked_sessions(
     pool: &sqlx::PgPool,
     provider_id: Uuid,
@@ -1445,7 +1394,7 @@ pub fn soft_limit_blocks_to_clear(
 /// After a provider's soft-limit config is raised, lift the blocks it holds that
 /// are now under cap. Best-effort: any DB/usage error is swallowed so
 /// the surrounding PATCH still succeeds.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reevaluate_soft_limit_block", provider_id = %provider_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(provider_id = %provider_id))]
 pub async fn reevaluate_soft_limit_block(
     state: &impl AccountsContext,
     provider_id: Uuid,
@@ -1475,11 +1424,15 @@ pub async fn reevaluate_soft_limit_block(
 /// `DELETE /api/v1/accounts/{id}/providers/{provider_id}` — remove one provider
 /// credential (cascades its `session_tokens`). The identity and its other
 /// providers stay.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete_provider", user_id = %ctx.user_id, account_id = %id, provider_id = %provider_id))]
-pub async fn delete_provider(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    (id, provider_id): (Uuid, Uuid),
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, account_id = %id, provider_id = %provider_id)
+)]
+pub async fn delete_provider<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path((id, provider_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, AppError> {
     let removed = crate::store::account_providers::delete_owner_scoped(
         state.pool(),
@@ -1489,7 +1442,7 @@ pub async fn delete_provider(
     )
     .await?;
     if removed == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no such provider"));
+        return Err(AppError::not_found("no such provider"));
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1499,7 +1452,11 @@ pub async fn delete_provider(
 ///
 /// "alice (anthropic)" + "alice (openai)" → one "alice". 409 if the target already has a
 /// provider of that family.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "move_provider", user_id = %ctx.user_id, account_id = %id, provider_id = %provider_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, account_id = %id, provider_id = %provider_id)
+)]
 pub async fn move_provider(
     state: &impl AccountsContext,
     ctx: &AuthContext,
@@ -1509,29 +1466,27 @@ pub async fn move_provider(
     let src_owner = require_account_owner(state, ctx, id).await?;
     let tgt_owner = require_account_owner(state, ctx, req.target_account_id)
         .await
-        .map_err(|_| AppError::new(StatusCode::NOT_FOUND, "no such target account"))?;
+        .map_err(|_| AppError::not_found("no such target account"))?;
     // Same-owner only: shares confer `use`, never re-homing a credential onto
     // another user's identity (which would also flip whose sessions bill it).
     if src_owner != tgt_owner {
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
+        return Err(AppError::forbidden(
             "provider can only move between accounts of the same owner",
         ));
     }
     let moved = commit_provider_move(state.pool(), ctx, (id, provider_id), req, src_owner).await;
     match moved {
-        Ok(false) => Err(AppError::new(StatusCode::NOT_FOUND, "no such provider")),
+        Ok(false) => Err(AppError::not_found("no such provider")),
         Ok(true) => {
             let info = fetch_provider_info(state.pool(), provider_id)
                 .await?
-                .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such provider"))?;
+                .ok_or_else(|| AppError::not_found("no such provider"))?;
             Ok(Json(info))
         }
-        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => Err(AppError::new(
-            StatusCode::CONFLICT,
+        Err(e) => Err(AppError::or_conflict(
+            e,
             "the target account already has a provider of that family",
         )),
-        Err(e) => Err(AppError::from(e)),
     }
 }
 
@@ -1660,36 +1615,10 @@ pub fn code_from_callback(input: &str) -> Option<String> {
     Some(input.split('#').next().unwrap_or(input).to_string())
 }
 
-/// Minimal percent-decoding for the `code` query param.
+/// Percent-decoding for the `code` query param, where `+` is a space.
 #[must_use]
 pub fn urldecode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hi = (bytes[i + 1] as char).to_digit(16);
-                let lo = (bytes[i + 2] as char).to_digit(16);
-                if let (Some(hi), Some(lo)) = (hi, lo) {
-                    out.push((hi * 16 + lo) as u8);
-                    i += 3;
-                    continue;
-                }
-                out.push(bytes[i]);
-                i += 1;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    gateway::config::percent_decode(&s.replace('+', " "))
 }
 
 /// PKCE S256 challenge for a verifier: base64url(sha256(verifier)), no padding.
@@ -1716,7 +1645,7 @@ pub fn split_code_state(pasted: &str) -> (String, Option<String>) {
 }
 
 /// Drop pending logins older than the TTL (lazy sweep on start).
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep_expired_logins"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep_expired_logins(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     sqlx::query(
         "DELETE FROM oauth_pending_logins \
@@ -1729,7 +1658,7 @@ pub async fn sweep_expired_logins(pool: &sqlx::PgPool) -> Result<(), sqlx::Error
 }
 
 /// Store a pending login under `nonce`; the database clock stamps it.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "stash_pending_login"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn stash_pending_login(
     pool: &sqlx::PgPool,
     nonce: &str,
@@ -1754,7 +1683,7 @@ pub async fn stash_pending_login(
 /// `claimant` is the caller's user id, or `None` for the admin token, which may finish any
 /// login it started on behalf of an owner. `Ok(None)` covers unknown, expired, already
 /// consumed, and another user's nonce alike.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "claim_pending_login"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn claim_pending_login(
     pool: &sqlx::PgPool,
     nonce: &str,
@@ -1779,24 +1708,24 @@ pub async fn claim_pending_login(
 /// Generates PKCE + a nonce, stashes a pending record, and returns the authorize URL for
 /// the webui to open in a new tab. With `account_id` the finish attaches to that existing
 /// account.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "oauth_start", user_id = %ctx.user_id))]
-pub async fn oauth_start(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    req: OAuthStart,
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+pub async fn oauth_start<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Json(req): Json<OAuthStart>,
 ) -> Result<Json<OAuthStartResponse>, AppError> {
     // The attach target names its owner; otherwise the caller does.
     let uid = if let Some(account_id) = req.account_id {
         let owner = shareable_owner(Shareable::Account, account_id, state.pool()).await?;
         owner
             .filter(|o| ctx.owner_filter().is_none_or(|f| f == *o))
-            .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such account"))?
+            .ok_or_else(|| AppError::not_found("no such account"))?
     } else {
-        resolve_owner(ctx, req.user_id)
+        resolve_owner(&ctx, req.user_id)
             .map_err(|(s, Json(v))| AppError::new(s, v["error"].as_str().unwrap_or_default()))?
     };
     if !matches!(req.provider.as_str(), "anthropic" | "openai") {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "provider must be anthropic|openai"));
+        return Err(AppError::bad_request("provider must be anthropic|openai"));
     }
 
     let pool = state.pool();
@@ -1858,11 +1787,11 @@ pub async fn oauth_start(
 /// same-family credential in place — the Reauthenticate button).
 // Linear handler: consume pending record, exchange code, store per provider.
 #[allow(clippy::too_many_lines)]
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "oauth_finish", user_id = %ctx.user_id))]
-pub async fn oauth_finish(
-    state: &impl AccountsContext,
-    ctx: &AuthContext,
-    req: OAuthFinish,
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+pub async fn oauth_finish<S: AccountsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Json(req): Json<OAuthFinish>,
 ) -> Result<(StatusCode, Json<AccountInfo>), AppError> {
     // Never let one user finish another user's login. Admin started the flow on
     // behalf of the owner stored in the record, so it may finish any pending
@@ -1870,7 +1799,7 @@ pub async fn oauth_finish(
     let claimant = (!ctx.is_admin()).then_some(ctx.user_id);
     let Some(pending) = claim_pending_login(state.pool(), &req.nonce, claimant).await? else {
         tracing::warn!(admin = ctx.is_admin(), "oauth finish: unknown, expired or foreign login");
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "unknown or expired login"));
+        return Err(AppError::bad_request("unknown or expired login"));
     };
     let uid = pending.user_id;
 
@@ -1880,15 +1809,19 @@ pub async fn oauth_finish(
     let attach_target = if let Some(account_id) = pending.account_id {
         let owner = shareable_owner(Shareable::Account, account_id, state.pool()).await?;
         if owner != Some(uid) {
-            return Err(AppError::new(StatusCode::NOT_FOUND, "no such account"));
+            return Err(AppError::not_found("no such account"));
         }
         Some(account_id)
     } else {
         if account_name_missing(req.name.as_deref()) {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "name required"));
+            return Err(AppError::bad_request("name required"));
         }
         None
     };
+    let name = req.name.as_deref().map(str::trim).unwrap_or_default();
+    if sign_in_blocked(state.pool(), uid, attach_target, name, &pending.provider).await? {
+        return Err(AppError::conflict(SIGN_IN_BLOCKED));
+    }
 
     // The token exchange differs per provider: anthropic posts JSON with the
     // pasted `code#state`; openai/Codex posts a form-encoded body with the code
@@ -1898,10 +1831,10 @@ pub async fn oauth_finish(
             .callback_url
             .as_deref()
             .or(req.code.as_deref())
-            .ok_or_else(|| AppError::new(StatusCode::BAD_REQUEST, "callback_url required"))?;
-        let code = code_from_callback(raw).filter(|c| !c.is_empty()).ok_or_else(|| {
-            AppError::new(StatusCode::BAD_REQUEST, "could not find code in callback URL")
-        })?;
+            .ok_or_else(|| AppError::bad_request("callback_url required"))?;
+        let code = code_from_callback(raw)
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| AppError::bad_request("could not find code in callback URL"))?;
 
         let form = [
             ("grant_type", "authorization_code"),
@@ -1912,13 +1845,10 @@ pub async fn oauth_finish(
         ];
         state.http_client().post(gateway::openai_token_url()).form(&form).send().await
     } else {
-        let raw = req
-            .code
-            .as_deref()
-            .ok_or_else(|| AppError::new(StatusCode::BAD_REQUEST, "code required"))?;
+        let raw = req.code.as_deref().ok_or_else(|| AppError::bad_request("code required"))?;
         let (code, state_part) = split_code_state(raw);
         if code.is_empty() {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "code required"));
+            return Err(AppError::bad_request("code required"));
         }
         // claude.ai sends `code#state`; the state must equal the verifier we issued.
         let oauth_state = state_part.unwrap_or_else(|| pending.code_verifier.clone());
@@ -1941,10 +1871,7 @@ pub async fn oauth_finish(
         let status = resp.status();
         let detail = resp.text().await.unwrap_or_default();
         tracing::error!(%status, "oauth token exchange rejected: {detail}");
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            "token exchange rejected — check the pasted code/URL",
-        ));
+        return Err(AppError::bad_request("token exchange rejected — check the pasted code/URL"));
     }
     let tok: OAuthTokenResponse = resp.json().await.map_err(|e| {
         tracing::error!("oauth token exchange decode error: {e}");
@@ -1968,8 +1895,7 @@ pub async fn oauth_finish(
     let account_id: Uuid = if let Some(aid) = attach_target {
         aid
     } else {
-        // Safe unwrap-ish: validated non-empty above when attach_target is None.
-        let name = req.name.as_deref().map(str::trim).unwrap_or_default();
+        // `name` was checked non-empty above when attach_target is None.
         sqlx::query_scalar(
             "INSERT INTO accounts (user_id, name) VALUES ($1, $2) \
              ON CONFLICT (user_id, name) DO UPDATE SET updated_at = now() \
@@ -1981,68 +1907,107 @@ pub async fn oauth_finish(
         .await?
     };
 
-    // Upsert on (account_id, family): a first login inserts; re-running the flow
-    // against the same account (the Reauthenticate button) refreshes the
-    // same-family credential in place and clears any `needs_reauth` flag, instead
-    // of 409ing on the unique index.
-    let pid: Result<Uuid, sqlx::Error> = sqlx::query_scalar(
-        "INSERT INTO account_providers \
+    let signed_in = SignedIn {
+        provider: &pending.provider,
+        enc_refresh: &enc_refresh,
+        enc_access: &enc_access,
+        expires_at,
+        provider_account_id: provider_account_id.as_deref(),
+    };
+    let pid = store_signed_in(state.pool(), uid, account_id, &signed_in)
+        .await?
+        .ok_or_else(|| AppError::conflict(SIGN_IN_BLOCKED))?;
+    // Fresh credentials → drop the in-memory reauth gate too, so
+    // the gateway's success path doesn't think it still needs clearing.
+    state.account_reauth().remove(&pid);
+    let info = fetch_account_info(&state, account_id, None).await?.ok_or_else(|| {
+        AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "account vanished after login")
+    })?;
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+const SIGN_IN_BLOCKED: &str = "this account already holds an endpoint of the same kind — sign in \
+                               under another account name, or remove that endpoint first";
+
+/// The tokens of a finished sign-in, sealed.
+struct SignedIn<'a> {
+    provider: &'a str,
+    enc_refresh: &'a str,
+    enc_access: &'a str,
+    expires_at: Option<DateTime<Utc>>,
+    provider_account_id: Option<&'a str>,
+}
+
+/// Whether the account a sign-in is for (`target`, else `user`'s one called `name`) holds
+/// another kind of credential in that family. Asked before the one-time code is spent;
+/// [`store_signed_in`] decides.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user, provider = provider))]
+async fn sign_in_blocked(
+    pool: &sqlx::PgPool,
+    user: Uuid,
+    target: Option<Uuid>,
+    name: &str,
+    provider: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM account_providers p JOIN accounts a ON a.id = p.account_id \
+              WHERE CASE WHEN $1::uuid IS NULL THEN a.user_id = $2 AND a.name = $3 \
+                         ELSE a.id = $1 END \
+                AND p.family = $4 AND (p.provider <> $5 OR p.managed))",
+    )
+    .bind(target)
+    .bind(user)
+    .bind(name)
+    .bind(gateway::Family::from_provider(provider).label())
+    .bind(provider)
+    .fetch_one(pool)
+    .await
+}
+
+/// Upsert on `(account_id, family)`: a first login inserts; re-running the flow against the
+/// same account (the Reauthenticate button) refreshes the credential in place and clears any
+/// `needs_reauth` flag.
+///
+/// `None` when the family's row is another kind of credential, or managed.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %user, account_id = %account)
+)]
+async fn store_signed_in(
+    pool: &sqlx::PgPool,
+    user: Uuid,
+    account: Uuid,
+    signed_in: &SignedIn<'_>,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO account_providers AS p \
             (user_id, account_id, provider, encrypted_refresh_token, encrypted_access_token, \
              expires_at, provider_account_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \
          ON CONFLICT (account_id, family) DO UPDATE SET \
-             provider                 = EXCLUDED.provider, \
              encrypted_refresh_token  = EXCLUDED.encrypted_refresh_token, \
              encrypted_access_token   = EXCLUDED.encrypted_access_token, \
              expires_at               = EXCLUDED.expires_at, \
              provider_account_id      = EXCLUDED.provider_account_id, \
+             base_url = NULL, auth_scheme = 'oauth', usage_probe = NULL, \
              needs_reauth = false, last_auth_error = NULL, last_auth_error_at = NULL \
-         RETURNING id",
+           WHERE p.provider = EXCLUDED.provider AND NOT p.managed \
+         RETURNING p.id",
     )
-    .bind(uid)
-    .bind(account_id)
-    .bind(&pending.provider)
-    .bind(&enc_refresh)
-    .bind(&enc_access)
-    .bind(expires_at)
-    .bind(&provider_account_id)
-    .fetch_one(state.pool())
-    .await;
-
-    match pid {
-        Ok(pid) => {
-            // Fresh credentials → drop the in-memory reauth gate too, so
-            // the gateway's success path doesn't think it still needs clearing.
-            state.account_reauth().remove(&pid);
-            let info = fetch_account_info(state, account_id, None).await?.ok_or_else(|| {
-                AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "account vanished after login")
-            })?;
-            Ok((StatusCode::CREATED, Json(info)))
-        }
-        Err(e) => Err(AppError::from(e)),
-    }
+    .bind(user)
+    .bind(account)
+    .bind(signed_in.provider)
+    .bind(signed_in.enc_refresh)
+    .bind(signed_in.enc_access)
+    .bind(signed_in.expires_at)
+    .bind(signed_in.provider_account_id)
+    .fetch_optional(pool)
+    .await
 }
 
-/// Minimal percent-encoding for query-string components (no extra deps): encode
-/// everything outside the RFC 3986 unreserved set.
-#[must_use]
-pub fn urlencoding(s: &str) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => {
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-    }
-    out
-}
-
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "require_account_owner", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 pub async fn require_account_owner(
     state: &impl AccountsContext,
     ctx: &AuthContext,
@@ -2056,7 +2021,7 @@ pub async fn require_account_owner(
     .bind(ctx.owner_filter())
     .fetch_optional(state.pool())
     .await?;
-    owner.ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such account"))
+    owner.ok_or_else(|| AppError::not_found("no such account"))
 }
 
 #[cfg(test)]
@@ -2528,6 +2493,127 @@ mod pending_login_tests {
             let admin = claim_pending_login(&b, "n-admin", None).await.unwrap();
             assert_eq!(admin.map(|l| l.user_id), Some(owner), "the admin token may finish it");
             b.close().await;
+        })
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod signed_in_tests {
+    use super::{SignedIn, sign_in_blocked, store_signed_in};
+    use cctui_server_kernel::schema::core::bootstrap;
+    use cctui_server_kernel::test_support::with_isolated_database;
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    type Row = (String, Option<String>, String, Option<String>);
+
+    const fn login(provider: &str) -> SignedIn<'_> {
+        SignedIn {
+            provider,
+            enc_refresh: "new-refresh",
+            enc_access: "new-access",
+            expires_at: None,
+            provider_account_id: None,
+        }
+    }
+
+    async fn user(pool: &PgPool) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO users (id, name, key_hash) \
+             VALUES (gen_random_uuid(), 'signed-in', 'signed-in-hash') RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn account(pool: &PgPool, user: Uuid, name: &str) -> Uuid {
+        sqlx::query_scalar("INSERT INTO accounts (user_id, name) VALUES ($1, $2) RETURNING id")
+            .bind(user)
+            .bind(name)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn endpoint(pool: &PgPool, user: Uuid, account: Uuid, provider: &str, managed: bool) {
+        sqlx::query(
+            "INSERT INTO account_providers \
+                 (user_id, account_id, provider, encrypted_access_token, base_url, auth_scheme, \
+                  managed) \
+             VALUES ($1, $2, $3, 'old-access', 'https://proxy.example', 'bearer', $4)",
+        )
+        .bind(user)
+        .bind(account)
+        .bind(provider)
+        .bind(managed)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn stored(pool: &PgPool, account: Uuid) -> Row {
+        sqlx::query_as(
+            "SELECT provider, base_url, auth_scheme, encrypted_access_token \
+               FROM account_providers WHERE account_id = $1",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    fn row(provider: &str, base_url: Option<&str>, scheme: &str, access: &str) -> Row {
+        (
+            provider.to_owned(),
+            base_url.map(str::to_owned),
+            scheme.to_owned(),
+            Some(access.to_owned()),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_replaces_only_its_own_kind() {
+        with_isolated_database("oauth_sign_in_over_endpoint", |pool| async move {
+            bootstrap(&pool).await.unwrap();
+            let owner = user(&pool).await;
+            for (name, endpoint_kind, managed, native) in [
+                ("claude", "anthropic-compatible", false, "anthropic"),
+                ("chatgpt", "openai-compatible", false, "openai"),
+                ("litellm", "anthropic-compatible", true, "anthropic"),
+            ] {
+                let id = account(&pool, owner, name).await;
+                endpoint(&pool, owner, id, endpoint_kind, managed).await;
+                assert!(sign_in_blocked(&pool, owner, None, name, native).await.unwrap());
+                assert!(sign_in_blocked(&pool, owner, Some(id), "", native).await.unwrap());
+                let landed = store_signed_in(&pool, owner, id, &login(native)).await.unwrap();
+                assert_eq!(landed, None, "{name}");
+                assert_eq!(
+                    stored(&pool, id).await,
+                    row(endpoint_kind, Some("https://proxy.example"), "bearer", "old-access"),
+                    "the endpoint and its key stay as they were"
+                );
+            }
+            assert!(!sign_in_blocked(&pool, owner, None, "claude", "openai").await.unwrap());
+            assert!(!sign_in_blocked(&pool, owner, None, "unused", "anthropic").await.unwrap());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn signing_in_again_renews_the_credential() {
+        with_isolated_database("oauth_sign_in_again", |pool| async move {
+            bootstrap(&pool).await.unwrap();
+            let owner = user(&pool).await;
+            let id = account(&pool, owner, "work").await;
+            endpoint(&pool, owner, id, "anthropic", false).await;
+            assert!(!sign_in_blocked(&pool, owner, None, "work", "anthropic").await.unwrap());
+            let first = store_signed_in(&pool, owner, id, &login("anthropic")).await.unwrap();
+            assert!(first.is_some());
+            assert_eq!(stored(&pool, id).await, row("anthropic", None, "oauth", "new-access"));
+            let again = store_signed_in(&pool, owner, id, &login("anthropic")).await.unwrap();
+            assert_eq!(again, first, "Reauthenticate keeps the row");
         })
         .await;
     }

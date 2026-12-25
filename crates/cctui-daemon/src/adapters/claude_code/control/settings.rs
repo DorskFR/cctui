@@ -5,8 +5,8 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use cctui_proto::hook_policy::{HookPolicy, HookPolicyStatus, SessionHookPolicy};
 use cctui_proto::injected::SESSION_CONTEXT;
 
-use crate::hook_policy::HookPolicySink;
 use crate::hook_policy::claude_code::ClaudeCode;
+use crate::hook_policy::{HookPolicySink, shell_quote};
 
 use super::{PathBuf, json};
 
@@ -287,21 +287,27 @@ pub(in crate::adapters::claude_code) struct LaunchPolicy<'a> {
 /// The per-session `--settings` file, or the hook policy it carries, could
 /// not be put in place. Claude would run unguarded, so every launch path
 /// refuses instead.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(in crate::adapters::claude_code) enum HookSettingsError {
+    #[error(
+        "refusing to launch without cctui's hooks: no config dir for the hook settings file \
+         (neither XDG_CONFIG_HOME nor HOME is set)"
+    )]
     NoConfigDir,
-    Unwritable {
-        path: PathBuf,
-        cause: String,
-    },
-    PolicyNotApplied {
-        cause: String,
-    },
+    #[error(
+        "refusing to launch without cctui's hooks: cannot write the hook settings file {}: {cause}",
+        .path.display()
+    )]
+    Unwritable { path: PathBuf, cause: String },
+    #[error("refusing to launch without cctui's hooks: the hook policy cannot be applied: {cause}")]
+    PolicyNotApplied { cause: String },
     /// A cold resume would find no sealed copy and run without the policy.
-    PolicyNotKept {
-        path: PathBuf,
-        cause: String,
-    },
+    #[error(
+        "refusing to launch without cctui's hooks: cannot keep the sealed hook policy a cold \
+         resume needs at {}: {cause}",
+        .path.display()
+    )]
+    PolicyNotKept { path: PathBuf, cause: String },
 }
 
 impl HookSettingsError {
@@ -309,36 +315,6 @@ impl HookSettingsError {
         Self::Unwritable { path: path.to_path_buf(), cause: cause.to_string() }
     }
 }
-
-impl std::fmt::Display for HookSettingsError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoConfigDir => f.write_str(
-                "refusing to launch without cctui's hooks: no config dir for the hook settings \
-                 file (neither XDG_CONFIG_HOME nor HOME is set)",
-            ),
-            Self::Unwritable { path, cause } => write!(
-                f,
-                "refusing to launch without cctui's hooks: cannot write the hook settings file \
-                 {}: {cause}",
-                path.display()
-            ),
-            Self::PolicyNotApplied { cause } => write!(
-                f,
-                "refusing to launch without cctui's hooks: the hook policy cannot be applied: \
-                 {cause}"
-            ),
-            Self::PolicyNotKept { path, cause } => write!(
-                f,
-                "refusing to launch without cctui's hooks: cannot keep the sealed hook policy a \
-                 cold resume needs at {}: {cause}",
-                path.display()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for HookSettingsError {}
 
 /// Write afresh, on every launch, resume and turn, the
 /// managed Claude Code settings file that registers the `AskUserQuestion`
@@ -447,11 +423,10 @@ fn write_hook_settings_in(
             // Both are single-select PTY prompts answered the same
             // way (digit keystroke / dismiss-then-reply).
             "matcher": "AskUserQuestion|ExitPlanMode",
-            "hooks": [{
-                "type": "command",
-                "command": ask_hook_command(&exe, event, &sock, whip && event == "pre"),
-                "timeout": 5,
-            }],
+            "hooks": command_hook(
+                &ask_hook_command(&exe, event, &sock, whip && event == "pre"),
+                5,
+            ),
         })
     };
     // Bidirectional tool-permission hook. Scoped to the mutating /
@@ -467,11 +442,7 @@ fn write_hook_settings_in(
     let perm_matcher = "Bash|Edit|MultiEdit|Write|NotebookEdit|WebFetch|Task|KillShell|BashOutput";
     let perm_hook = json!({
         "matcher": perm_matcher,
-        "hooks": [{
-            "type": "command",
-            "command": ask_hook_command(&exe, "perm", &sock, false),
-            "timeout": 600,
-        }],
+        "hooks": command_hook(&ask_hook_command(&exe, "perm", &sock, false), 600),
     });
     // EnterPlanMode guard. Registered UNCONDITIONALLY of the whip
     // flag: the deny is decided at runtime from the payload's live
@@ -479,21 +450,13 @@ fn write_hook_settings_in(
     // pre event for both Yolo and Whip; `deny` here only sets the posture label.
     let plan_guard = json!({
         "matcher": "EnterPlanMode",
-        "hooks": [{
-            "type": "command",
-            "command": ask_hook_command(&exe, "pre", &sock, whip),
-            "timeout": 5,
-        }],
+        "hooks": command_hook(&ask_hook_command(&exe, "pre", &sock, whip), 5),
     });
     let mut pre_hooks = vec![hook("pre"), perm_hook, plan_guard];
     if denies_worktrees(account_settings) {
         pre_hooks.push(json!({
             "matcher": "Agent|Task",
-            "hooks": [{
-                "type": "command",
-                "command": ask_hook_command(&exe, "pre", &sock, false),
-                "timeout": 5,
-            }],
+            "hooks": command_hook(&ask_hook_command(&exe, "pre", &sock, false), 5),
         }));
     }
     // The whip Stop hook gets the user's phrase override via a per-session file
@@ -516,14 +479,10 @@ fn write_hook_settings_in(
         );
         let command =
             format!("{} whip-stop-hook --sock {}{arg}", shell_quote(&exe), shell_quote(&sock));
-        json!([{ "hooks": [{ "type": "command", "command": command, "timeout": 10 }] }])
+        json!([{ "hooks": command_hook(&command, 10) }])
     } else {
         json!([{
-            "hooks": [{
-                "type": "command",
-                "command": ask_hook_command(&exe, "stop", &sock, false),
-                "timeout": 5,
-            }],
+            "hooks": command_hook(&ask_hook_command(&exe, "stop", &sock, false), 5),
         }])
     };
     let mut hooks = json!({
@@ -638,25 +597,28 @@ fn posture_mac(key: &str, short: &str, whip: bool) -> [u8; 32] {
     hmac_sha256(key.as_bytes(), &[b"cctui-hook-posture\0", short.as_bytes(), b"\0", mode])
 }
 
-/// The whip posture `short` was launched with. A missing record is not whip;
-/// an unsealed or edited one is refused.
-pub(super) fn recover_whip(short: &str, seal_key: Option<&str>) -> Result<bool, TamperedPolicy> {
-    config_root().map_or(Ok(false), |root| recover_whip_in(&root, short, seal_key))
+/// The whip posture `short` was launched with, `None` without a record. An
+/// unsealed or edited record is refused.
+pub(super) fn recover_whip(
+    short: &str,
+    seal_key: Option<&str>,
+) -> Result<Option<bool>, TamperedPolicy> {
+    config_root().map_or(Ok(None), |root| recover_whip_in(&root, short, seal_key))
 }
 
 fn recover_whip_in(
     root: &std::path::Path,
     short: &str,
     seal_key: Option<&str>,
-) -> Result<bool, TamperedPolicy> {
+) -> Result<Option<bool>, TamperedPolicy> {
     let path = hook_posture_path(root, short);
     let kept = KEPT_WHIPS.lock().unwrap_or_else(PoisonError::into_inner).get(&path).copied();
-    if let Some(whip) = kept {
-        return Ok(whip);
+    if kept.is_some() {
+        return Ok(kept);
     }
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(TamperedPolicy),
     };
     let key = seal_key.ok_or(TamperedPolicy)?;
@@ -666,7 +628,7 @@ fn recover_whip_in(
     if !same_mac(&mac, &posture_mac(key, short, whip)) {
         return Err(TamperedPolicy);
     }
-    Ok(whip)
+    Ok(Some(whip))
 }
 
 fn hook_policy_path(root: &std::path::Path, short: &str) -> PathBuf {
@@ -744,22 +706,16 @@ fn keep_policy(
 
 /// The kept hook policy failed its integrity check: edited, unsealed, or
 /// unreadable.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the kept hook policy failed its integrity check")]
 pub(in crate::adapters::claude_code) struct TamperedPolicy;
 
-impl std::fmt::Display for TamperedPolicy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the kept hook policy failed its integrity check")
-    }
-}
-
-impl std::error::Error for TamperedPolicy {}
-
 /// A cold resume cannot rebuild the posture the session was launched with.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(in crate::adapters::claude_code) enum UnrecoverablePosture {
+    #[error("{}", TamperedPolicy)]
     Tampered,
-    /// The server recorded an applied policy but served no rules.
+    #[error("the server recorded an applied hook policy but served no rules")]
     Withheld,
 }
 
@@ -768,19 +724,6 @@ impl From<TamperedPolicy> for UnrecoverablePosture {
         Self::Tampered
     }
 }
-
-impl std::fmt::Display for UnrecoverablePosture {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Tampered => std::fmt::Display::fmt(&TamperedPolicy, f),
-            Self::Withheld => {
-                f.write_str("the server recorded an applied hook policy but served no rules")
-            }
-        }
-    }
-}
-
-impl std::error::Error for UnrecoverablePosture {}
 
 /// The policy a cold resume relaunches with. The server's record wins; the
 /// kept copy is consulted only when the server has none, or did not answer.
@@ -836,24 +779,14 @@ fn policy_mac(key: &str, short: &str, policy: &serde_json::Value) -> [u8; 32] {
     hmac_sha256(key.as_bytes(), &[b"cctui-hook-policy\0", short.as_bytes(), b"\0", &body])
 }
 
-/// RFC 2104 HMAC over SHA-256.
 fn hmac_sha256(key: &[u8], message: &[&[u8]]) -> [u8; 32] {
-    use sha2::{Digest as _, Sha256};
-    let mut block = [0u8; 64];
-    if key.len() > block.len() {
-        block[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Sha256::new();
-    inner.update(block.map(|b| b ^ 0x36));
+    use hmac::Mac as _;
+    let mut mac =
+        hmac::Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC takes any key length");
     for part in message {
-        inner.update(part);
+        mac.update(part);
     }
-    let mut outer = Sha256::new();
-    outer.update(block.map(|b| b ^ 0x5c));
-    outer.update(inner.finalize());
-    outer.finalize().into()
+    mac.finalize().into_bytes().into()
 }
 
 fn same_mac(a: &[u8], b: &[u8]) -> bool {
@@ -876,16 +809,21 @@ impl HookPosture {
         }
     }
 
-    /// The posture of a session this daemon process did not launch.
-    /// `recorded` is the server's record of the launch, which wins over the
-    /// agent-writable disk copy.
+    /// The posture of a session this daemon process did not launch. The
+    /// server's record of the policy wins over the agent-writable disk copy;
+    /// its permission mode counts only without a sealed record of whip, since
+    /// it follows what the running agent reports.
     pub(in crate::adapters::claude_code) fn recover(
         short: &str,
         seal_key: Option<&str>,
-        recorded: Option<&SessionHookPolicy>,
+        launch: &super::LaunchEnv,
     ) -> Result<Self, UnrecoverablePosture> {
+        let recorded = launch.hook_policy.as_ref();
         let policy = resume_hook_policy(recorded, || recover_hook_policy(short, seal_key))?;
-        Ok(Self { whip: recover_whip(short, seal_key)?, policy })
+        let whip = recover_whip(short, seal_key)?.unwrap_or_else(|| {
+            launch.permission_mode.is_some_and(cctui_proto::adapter::PermissionMode::is_whip)
+        });
+        Ok(Self { whip, policy })
     }
 
     pub(in crate::adapters::claude_code) fn write(
@@ -967,10 +905,8 @@ fn accept_auto_mode_opt_in(settings: &mut serde_json::Value) {
 
 const AUTO_OPT_IN_KEY: &str = "skipAutoPermissionPrompt";
 
-/// Claude Code runs hook commands through a shell; an unquoted macOS
-/// `~/Library/Application Support/...` path would split into two arguments.
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+fn command_hook(command: &str, timeout_secs: u64) -> serde_json::Value {
+    json!([{ "type": "command", "command": command, "timeout": timeout_secs }])
 }
 
 fn ask_hook_command(exe: &str, event: &str, sock: &str, deny: bool) -> String {
@@ -982,11 +918,7 @@ fn ask_hook_command(exe: &str, event: &str, sock: &str, deny: bool) -> String {
 /// hooks. No matcher, so it also runs on resume, `/clear` and compact.
 fn canary_hook(exe: &str, sock: &str) -> serde_json::Value {
     json!({
-        "hooks": [{
-            "type": "command",
-            "command": ask_hook_command(exe, "start", sock, false),
-            "timeout": 5,
-        }],
+        "hooks": command_hook(&ask_hook_command(exe, "start", sock, false), 5),
     })
 }
 
@@ -1002,20 +934,13 @@ pub(super) fn mcp_ready_hook(
     sock: &str,
     wait_secs: u64,
 ) -> Option<serde_json::Value> {
-    (wait_secs > 0).then(|| {
-        json!([{
-            "hooks": [{
-                "type": "command",
-                "command": format!(
-                    "{} mcp-wait --session {} --sock {} --timeout {wait_secs}",
-                    shell_quote(exe),
-                    shell_quote(session),
-                    shell_quote(sock),
-                ),
-                "timeout": wait_secs + 5,
-            }],
-        }])
-    })
+    let command = format!(
+        "{} mcp-wait --session {} --sock {} --timeout {wait_secs}",
+        shell_quote(exe),
+        shell_quote(session),
+        shell_quote(sock),
+    );
+    (wait_secs > 0).then(|| json!([{ "hooks": command_hook(&command, wait_secs + 5) }]))
 }
 
 /// Write the per-session MCP config registering the `CctuiAgent` tool, and
@@ -1896,7 +1821,7 @@ mod tests {
                 .filter(|c| c.starts_with("p-"))
                 .collect()
         };
-        assert_eq!(only("PreToolUse", "Bash"), ["p-shell"]);
+        assert_eq!(only("PreToolUse", "Bash|Monitor"), ["p-shell"]);
         assert_eq!(only("PreToolUse", "Edit|MultiEdit|NotebookEdit"), ["p-edit"]);
         assert_eq!(only("PreToolUse", "Write"), ["p-write"]);
         assert_eq!(only("PreToolUse", "*"), ["p-any"]);
@@ -2651,10 +2576,12 @@ mod tests {
         assert_eq!(resume_hook_policy(None, kept), Ok(None));
 
         let _root = ConfigRootOverride::set(tmp.path());
-        let posture = HookPosture::recover("gone0001", Some(SEAL_KEY), Some(&recorded)).unwrap();
+        let served =
+            |policy| super::super::LaunchEnv { hook_policy: Some(policy), ..Default::default() };
+        let posture = HookPosture::recover("gone0001", Some(SEAL_KEY), &served(recorded)).unwrap();
         assert_eq!(posture.policy, Some(stop_policy()));
         assert_eq!(
-            HookPosture::recover("gone0001", Some(SEAL_KEY), Some(&withheld)).unwrap_err(),
+            HookPosture::recover("gone0001", Some(SEAL_KEY), &served(withheld)).unwrap_err(),
             UnrecoverablePosture::Withheld,
             "the resume is refused"
         );
@@ -2684,7 +2611,11 @@ mod tests {
         let whip = HookPosture { whip: true, policy: None };
         let path = whip.write_in(tmp.path(), sock, "whip0001", &launch, Some(SEAL_KEY)).unwrap();
         std::fs::write(&path, br#"{"hooks":{"Stop":[]}}"#).unwrap();
-        assert_eq!(restart("whip0001"), Ok(true), "stripping the whip hook does not downgrade");
+        assert_eq!(
+            restart("whip0001"),
+            Ok(Some(true)),
+            "stripping the whip hook does not downgrade"
+        );
 
         let calm = HookPosture::default();
         let path = calm.write_in(tmp.path(), sock, "calm0001", &launch, Some(SEAL_KEY)).unwrap();
@@ -2693,7 +2624,11 @@ mod tests {
             br#"{"hooks":{"Stop":[{"hooks":[{"command":"x whip-stop-hook"}]}]}}"#,
         )
         .unwrap();
-        assert_eq!(restart("calm0001"), Ok(false), "the settings file is never read for whip");
+        assert_eq!(
+            restart("calm0001"),
+            Ok(Some(false)),
+            "the settings file is never read for whip"
+        );
 
         let sealed = hook_posture_path(tmp.path(), "calm0001");
         let mut doc: serde_json::Value =
@@ -2703,8 +2638,33 @@ mod tests {
         assert_eq!(restart("calm0001"), Err(TamperedPolicy), "a forged posture is refused");
 
         std::fs::remove_file(&sealed).unwrap();
-        assert_eq!(restart("calm0001"), Ok(false));
-        assert_eq!(recover_whip_in(tmp.path(), "none0001", None), Ok(false));
+        assert_eq!(restart("calm0001"), Ok(None));
+        assert_eq!(recover_whip_in(tmp.path(), "none0001", None), Ok(None));
+    }
+
+    #[test]
+    fn a_lost_whip_record_is_filled_in_from_the_server_and_a_kept_one_is_not() {
+        use cctui_proto::adapter::PermissionMode;
+        let tmp = tempfile::tempdir().unwrap();
+        let _root = ConfigRootOverride::set(tmp.path());
+        let sock = std::path::Path::new("/run/c.sock");
+        let served =
+            |permission_mode| super::super::LaunchEnv { permission_mode, ..Default::default() };
+        let whip = |short: &str, mode| {
+            HookPosture::recover(short, Some(SEAL_KEY), &served(mode)).map(|p| p.whip)
+        };
+        assert!(whip("lost0001", Some(PermissionMode::Whip)).unwrap());
+        assert!(!whip("lost0001", Some(PermissionMode::Yolo)).unwrap());
+        assert!(!whip("lost0001", None).unwrap(), "a server that predates the field");
+
+        HookPosture::default()
+            .write_in(tmp.path(), sock, "calm0002", &served(None), Some(SEAL_KEY))
+            .unwrap();
+        forget_session_file(&hook_posture_path(tmp.path(), "calm0002"));
+        assert!(
+            !whip("calm0002", Some(PermissionMode::Whip)).unwrap(),
+            "the sealed record decides"
+        );
     }
 
     #[test]
@@ -2767,11 +2727,17 @@ mod tests {
         assert!(KEPT_WHIPS.lock().unwrap().contains_key(&posture));
         assert!(PINNED_SETTINGS.lock().unwrap().contains_key(&settings));
 
-        let later = std::time::SystemTime::now() + std::time::Duration::from_hours(2);
+        let later = std::time::SystemTime::now()
+            + crate::configsweep::MAX_AGE
+            + std::time::Duration::from_hours(1);
         let live = std::collections::HashSet::<String>::new();
-        let removed =
-            crate::configsweep::sweep_dir(tmp.path(), &live, later, crate::configsweep::MAX_AGE)
-                .unwrap();
+        let removed = crate::configsweep::sweep_dir(
+            tmp.path(),
+            Some(&live),
+            later,
+            crate::configsweep::MAX_AGE,
+        )
+        .unwrap();
         assert_eq!(removed, 3);
 
         assert!(!KEPT_POLICIES.lock().unwrap().contains_key(&policy));

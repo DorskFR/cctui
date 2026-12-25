@@ -16,18 +16,20 @@
 //!    names a gate with a rule set, and, when the operator requires it, a
 //!    profile exposed to all three Rule of Two legs names one.
 
+#[cfg(test)]
+use crate::LABEL_WORKER_PROFILE;
 use crate::envelope::{
     EXTERNAL_GUARD_WORKER_VOLUMES, GUARD_ENV_HUMAN_GATE, GUARD_ENV_IDENTITY,
     GUARD_ENV_PER_DISPATCH, GUARD_PROXY_CONTAINER, NET_INIT_CONTAINER, PROXY_UID, VOL_GPG_AGENT,
     VOL_GUARD_PROXY_CA, VOL_GUARD_PROXY_INJECT, VOL_GUARD_PROXY_SA_TOKEN, VOL_GUARD_STATE,
     VOL_HOME, VOL_OVERLAY, VOL_PROXY_POLICY, WARM_REPO_DIR_ENV, WORKER_UID, has_overlay,
-    worker_added_caps, worker_envelope_mounts,
+    is_eligible, profile_name, worker_added_caps, worker_envelope_mounts,
 };
 use crate::{
     ANNOTATION_ENVELOPE_INJECTED, ANNOTATION_GUARD_SERVICE, ANNOTATION_POSTURE,
     ANNOTATION_WORKER_CONTAINER, DEFAULT_WORKER_CONTAINER, EXEC_INTERCEPTION_CAP, GUARD_EXEC_ENV,
-    GuardPlacement, GuardSpec, HumanGate, LABEL_WORKER_PROFILE, Posture, RESERVED_POD_KEY_PREFIXES,
-    RESERVED_POD_LABELS, WorkerPodSpec, WorkerProfileSpec,
+    GuardPlacement, GuardSpec, HumanGate, Posture, RESERVED_POD_KEY_PREFIXES, RESERVED_POD_LABELS,
+    WorkerPodSpec, WorkerProfileSpec,
 };
 use k8s_openapi::api::core::v1::{
     Affinity, Container, NodeSelectorTerm, Pod, PodSpec, PodTemplateSpec, SecurityContext,
@@ -36,6 +38,13 @@ use k8s_openapi::api::core::v1::{
 use std::collections::{BTreeMap, BTreeSet};
 
 const SECRET_REF_PREFIXES: [&str; 4] = ["vault:", "bao:", "k8s:", "aws-sm:"];
+
+/// The secret-reference scheme `value` starts with. A pod whose worker env
+/// carries such a literal is refused.
+#[must_use]
+pub fn secret_ref_prefix(value: &str) -> Option<&'static str> {
+    SECRET_REF_PREFIXES.into_iter().find(|prefix| value.starts_with(prefix))
+}
 
 const GUARD_ENV_PREFIX: &str = "GUARD_PROXY_";
 const GUARD_ENV_ALLOW_PRIVATE_IPS: &str = "GUARD_PROXY_ALLOW_PRIVATE_IPS";
@@ -56,14 +65,6 @@ pub trait ProfileSource: Send + Sync {
     /// The profile's spec, or `None` if it does not exist. `Err` is a lookup
     /// failure (denies fail-closed with the message).
     async fn get(&self, namespace: &str, name: &str) -> anyhow::Result<Option<WorkerProfileSpec>>;
-}
-
-fn is_eligible(pod: &Pod) -> bool {
-    pod.metadata.labels.as_ref().is_some_and(|l| l.contains_key(LABEL_WORKER_PROFILE))
-}
-
-fn profile_name(pod: &Pod) -> Option<&str> {
-    pod.metadata.labels.as_ref().and_then(|l| l.get(LABEL_WORKER_PROFILE)).map(String::as_str)
 }
 
 fn worker_container_name(pod: &Pod) -> &str {
@@ -1122,7 +1123,7 @@ fn check_worker_env(
             }
         }
         if let Some(value) = &env.value
-            && let Some(prefix) = SECRET_REF_PREFIXES.iter().find(|p| value.starts_with(**p))
+            && let Some(prefix) = secret_ref_prefix(value)
         {
             return Err(format!(
                 "worker env `{}` is a secret-ref-shaped literal (`{prefix}…`) — secret refs are \

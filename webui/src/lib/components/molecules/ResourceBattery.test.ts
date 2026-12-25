@@ -33,8 +33,6 @@ vi.mock('#lib/queries/index.ts', () => ({
 	qk: { machineResources: ['machine-resources'] },
 	useMachineResources: () => machines
 }));
-vi.mock('@tanstack/svelte-query', () => ({ useQueryClient: () => ({ setQueryData: vi.fn() }) }));
-vi.mock('#lib/ws.svelte.ts', () => ({ ws: { onMachineResources: () => () => {} } }));
 vi.mock('#lib/settings.svelte.ts', () => ({ settings: { monitoredMachines: ['m1'] } }));
 
 import ResourceBattery from './ResourceBattery.svelte';

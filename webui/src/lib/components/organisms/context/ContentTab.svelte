@@ -7,18 +7,20 @@
 	let {
 		body = $bindable(),
 		kind,
-		item
+		item,
+		ownerName = null
 	}: {
 		body: string;
 		kind: string;
 		item: ContextItem | null;
+		ownerName?: string | null;
 	} = $props();
 
 	const bytes = $derived(bodyBytes(body));
 	const max = $derived(bodyMax(kind));
 	const author = $derived.by(() => {
 		const by = item?.updated_by_session ?? item?.created_by_session;
-		return by ? m.context_page_by_session({ session: by.slice(0, 8) }) : m.context_page_by_you();
+		return by ? m.context_page_by_session({ session: by.slice(0, 8) }) : (ownerName ?? m.context_page_by_you());
 	});
 </script>
 

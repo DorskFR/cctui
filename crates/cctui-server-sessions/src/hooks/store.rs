@@ -105,6 +105,7 @@ pub enum Claim {
 
 /// The preset must be the owner's and take external sources: a webhook body is
 /// external text.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn check_preset(pool: &PgPool, owner: Uuid, preset_id: Uuid) -> Result<(), WriteError> {
     let external: Option<bool> =
         sqlx::query_scalar("SELECT external_sources FROM presets WHERE id = $1 AND user_id = $2")
@@ -126,6 +127,7 @@ fn seal(secret: &str) -> String {
 }
 
 /// `owner` is [`crate::auth::AuthContext::owner_filter`].
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn list(pool: &PgPool, owner: Option<Uuid>) -> sqlx::Result<Vec<Webhook>> {
     let rows: Vec<Row> = sqlx::query_as(concat!(
         "SELECT ",
@@ -138,6 +140,7 @@ pub async fn list(pool: &PgPool, owner: Option<Uuid>) -> sqlx::Result<Vec<Webhoo
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn get(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result<Option<Webhook>> {
     let row: Option<Row> = sqlx::query_as(concat!(
         "SELECT ",
@@ -152,6 +155,7 @@ pub async fn get(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result<O
 }
 
 /// Returns the hook with its secret, which is stored sealed and not shown again.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn create(
     pool: &PgPool,
     user_id: Uuid,
@@ -181,6 +185,7 @@ pub async fn create(
 }
 
 /// `Ok(None)` when the caller sees no hook with that id. The secret is kept.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn update(
     pool: &PgPool,
     owner: Option<Uuid>,
@@ -218,6 +223,7 @@ pub async fn update(
 }
 
 /// Replaces the secret; deliveries signed with the old one are refused.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn rotate(
     pool: &PgPool,
     owner: Option<Uuid>,
@@ -237,6 +243,7 @@ pub async fn rotate(
     Ok(row.map(|row| (row.into(), secret)))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn delete(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result<bool> {
     let done = sqlx::query(
         "DELETE FROM preset_hooks WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2)",
@@ -250,6 +257,7 @@ pub async fn delete(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Resul
 
 /// `None` for an unknown or disabled hook, one whose secret no longer opens,
 /// or one whose preset is paused or no longer takes external text guarded.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn receiver(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Receiver>> {
     let row: Option<ReceiverRow> = sqlx::query_as(
         "SELECT h.user_id, h.preset_id, h.sealed_secret, h.prompt_template, h.rate_per_minute, \
@@ -276,18 +284,44 @@ pub async fn receiver(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Receiver>>
     }))
 }
 
+/// Cap on the recursion, so a `parent_id` cycle cannot spin the query.
+const MAX_RUN_DEPTH: i32 = 32;
+
 /// The sessions this hook's dispatched deliveries reached within its budget
-/// window.
+/// window, with what those started themselves.
+///
+/// That is their subagents, and the follow-ups that carry on one of their own
+/// wakes or approvals. Not the follow-ups a person asked for, nor those of
+/// another delivery. A harness that picks its own session id was delivered to
+/// under its launch key.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn budget_sessions(pool: &PgPool, hook: &Receiver) -> sqlx::Result<Vec<String>> {
-    sqlx::query_scalar(
-        "SELECT DISTINCT e.delivered_session_id FROM preset_hook_deliveries d \
-         JOIN inbox_events e ON e.id = d.event_id \
-         WHERE d.hook_id = $1 AND d.outcome = 'dispatched' \
-           AND d.received_at > now() - make_interval(hours => $2) \
-           AND e.delivered_session_id IS NOT NULL",
-    )
+    sqlx::query_scalar(concat!(
+        "WITH RECURSIVE run AS ( \
+             SELECT COALESCE(ml.registered_session_id, r.session_id, e.delivered_session_id) AS id, \
+                    0 AS depth \
+               FROM preset_hook_deliveries d \
+               JOIN inbox_events e ON e.id = d.event_id \
+               LEFT JOIN machine_launches ml ON ml.command_id = e.batch_id \
+               LEFT JOIN session_runs r ON r.spawn_key = e.batch_id::text \
+              WHERE d.hook_id = $1 AND d.outcome = 'dispatched' \
+                AND d.received_at > now() - make_interval(hours => $2) \
+                AND e.delivered_session_id IS NOT NULL \
+             UNION \
+             SELECT s.id, run.depth + 1 FROM run JOIN sessions s ON s.parent_id = run.id \
+              WHERE run.depth < $3 AND s.user_id = $4 AND (",
+        crate::followup::nests_under_parent!("s"),
+        " OR s.metadata->>'relation' = 'followup' AND EXISTS ( \
+                 SELECT 1 FROM session_followup_ops o \
+                   JOIN inbox_events w ON w.batch_id = o.command_id AND w.user_id = $4 \
+                  WHERE o.source_session_id = run.id AND o.target_session_id = s.id \
+                    AND o.reason = 'inbox' AND w.parent_session_id = run.id))) \
+         SELECT DISTINCT id FROM run"
+    ))
     .bind(hook.id)
     .bind(hook.budget_window_hours)
+    .bind(MAX_RUN_DEPTH)
+    .bind(hook.user_id)
     .fetch_all(pool)
     .await
 }
@@ -303,6 +337,7 @@ struct ReceiverRow {
     budget_window_hours: i32,
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn lock(tx: &mut sqlx::PgConnection, hook_id: Uuid) -> sqlx::Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
         .bind(hook_id)
@@ -316,6 +351,7 @@ async fn lock(tx: &mut sqlx::PgConnection, hook_id: Uuid) -> sqlx::Result<()> {
 ///
 /// The sender's id is not signed, so a delivery
 /// is also a replay when its signed body was already dispatched.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn claim(
     pool: &PgPool,
     hook: &Receiver,
@@ -361,6 +397,7 @@ pub async fn claim(
     Ok(Claim::Granted(row))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn set_event(pool: &PgPool, row: i64, event_id: Uuid) -> sqlx::Result<()> {
     sqlx::query("UPDATE preset_hook_deliveries SET event_id = $2 WHERE id = $1")
         .bind(row)
@@ -371,6 +408,7 @@ pub async fn set_event(pool: &PgPool, row: i64, event_id: Uuid) -> sqlx::Result<
 }
 
 /// Frees a delivery id whose event could not be queued, so a retry is accepted.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn unclaim(pool: &PgPool, row: i64) -> sqlx::Result<()> {
     sqlx::query("DELETE FROM preset_hook_deliveries WHERE id = $1")
         .bind(row)
@@ -379,6 +417,7 @@ pub async fn unclaim(pool: &PgPool, row: i64) -> sqlx::Result<()> {
         .map(|_| ())
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn log_refusal(
     pool: &PgPool,
     hook_id: Uuid,
@@ -417,6 +456,7 @@ struct DeliveryRow {
 }
 
 /// Newest first; `None` when the caller sees no hook with that id.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn deliveries(
     pool: &PgPool,
     owner: Option<Uuid>,
@@ -451,6 +491,7 @@ pub async fn deliveries(
 }
 
 /// A dispatched delivery is kept for the replay window, a refusal for a day.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn prune(pool: &PgPool) -> sqlx::Result<u64> {
     let done = sqlx::query(
         "DELETE FROM preset_hook_deliveries WHERE id IN ( \

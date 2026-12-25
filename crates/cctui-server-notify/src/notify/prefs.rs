@@ -150,17 +150,9 @@ pub fn parse(data: &Value) -> NotificationSettings {
     s
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "load", user_id = %user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn load(conn: &mut PgConnection, user_id: Uuid) -> sqlx::Result<NotificationSettings> {
-    let data: Option<Value> =
-        sqlx::query_scalar("SELECT data FROM user_settings WHERE user_id = $1")
-            .bind(user_id)
-            .fetch_optional(conn)
-            .await?;
+    let data = cctui_server_kernel::store::settings::user_settings(conn, user_id).await?;
     Ok(data.as_ref().map_or_else(NotificationSettings::default, parse))
 }
 
@@ -233,7 +225,7 @@ pub async fn tz_known(conn: &mut PgConnection, tz: &str) -> sqlx::Result<bool> {
         .await
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "clamp_settings"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn clamp_settings(conn: &mut PgConnection, data: &mut Value) -> Result<(), String> {
     migrate_sound(data);
     let Some(raw) = data.get("notifications") else { return Ok(()) };

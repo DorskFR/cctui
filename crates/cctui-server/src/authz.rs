@@ -119,7 +119,11 @@ mod tests {
     #[test]
     fn single_session_routes_use_session_guard() {
         for d in descriptors() {
-            if d.path.starts_with("/sessions/{id}") {
+            if d.path == "/sessions/{id}/result" {
+                let result =
+                    Authz::Resource(ResourceKind::SessionResult, Action::Read, IdFrom::Path("id"));
+                assert_eq!(format!("{:?}", d.authz), format!("{result:?}"));
+            } else if d.path.starts_with("/sessions/{id}") {
                 assert!(
                     matches!(
                         d.authz,
@@ -149,7 +153,7 @@ mod tests {
             if HUMAN_PREFIXES.iter().any(|p| d.path.starts_with(p)) && !EXEMPT.contains(&d.path) {
                 assert!(
                     d.authz.human_only(),
-                    "{} {} must declare Authz::Human, found {:?}",
+                    "{} {} must declare Authz::Human or HumanWrite, found {:?}",
                     d.method.as_str(),
                     d.path,
                     d.authz
@@ -248,13 +252,14 @@ mod tests {
     /// new route whose handler SQL must be read for an owner filter, and a
     /// route that gains a `Resource` policy should leave the list.
     #[test]
-    fn id_taking_authenticated_routes_are_enumerated() {
+    fn id_taking_routes_without_an_object_policy_are_enumerated() {
         const FILTERED_IN_HANDLER: &[&str] = &[
             // The caller IS the id: the handler matches it against the principal.
             "/auth/device/{user_code}",
             "/auth/device/{user_code}/decision",
             "/users/{id}/acls",
             "/users/{id}/keys",
+            "/users/{id}/keys/revoke",
             "/users/{id}/keys/{kid}",
             "/users/{id}/tokens",
             // `user_id`-filtered SQL in the handler.
@@ -273,6 +278,7 @@ mod tests {
             "/webhooks/{id}/secret",
             "/prompts/{id}",
             "/rooms/{id}",
+            "/settings/history/{id}/restore",
             "/plugins/{id}/backend/{*path}",
             // Machine-scoped, owner-checked inside the handler.
             "/machines/{machine_id}/commands/pending",
@@ -283,7 +289,9 @@ mod tests {
         ];
         let mut found: Vec<&str> = descriptors()
             .iter()
-            .filter(|d| matches!(d.authz, Authz::Authenticated) && d.path.contains('{'))
+            .filter(|d| {
+                matches!(d.authz, Authz::Authenticated | Authz::Write) && d.path.contains('{')
+            })
             .map(|d| d.path)
             .collect();
         found.sort_unstable();
@@ -292,7 +300,7 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(
             found, expected,
-            "an id-taking Authenticated route changed: give it an Authz::Resource policy, or \
+            "an id-taking route without an object policy changed: give it an Authz::Resource, or \
              list it here once its handler filters by owner"
         );
     }

@@ -9,9 +9,14 @@
 	import { Button, Icon, Menu, Modal, Text, type MenuItem } from '@dorsk/tsumikit';
 	import { nameOf } from '#lib/sessionName.ts';
 	import HeaderLabels from './HeaderLabels.svelte';
+	import SessionSettingsModal from './SessionSettingsModal.svelte';
 	import type { LabelHandlers } from './headerLabels';
 	import { m } from '#lib/paraglide/messages.js';
 	import { hasFeature } from '#lib/features.svelte.ts';
+	import { canDetach } from '#lib/followup.ts';
+	import { useSessionActions } from '#lib/queries/index.ts';
+	import { toasts } from '#lib/toast.svelte.ts';
+	import { errMessage } from '#lib/api.ts';
 
 	let {
 		session,
@@ -47,8 +52,12 @@
 		onfollowup?: () => void;
 		onforkselect?: () => void;
 		forkSelectActive?: boolean;
-		onsetroom?: (sessionId: string, pick: { id: string } | { name: string }) => void;
-		onclearroom?: (sessionId: string) => void;
+		onsetroom?: (
+			sessionId: string,
+			pick: { id: string } | { name: string },
+			add?: boolean
+		) => void | Promise<void>;
+		onclearroom?: (sessionId: string, roomId?: string) => void | Promise<void>;
 		/** Omitted → no pin entry. */
 		onpin?: () => void;
 		/** Omitted, or without `onAttachLabel` → no labels entry. */
@@ -58,6 +67,7 @@
 	const plainTitle = $derived(nameOf(session) || session.working_dir);
 
 	let keepaliveOpen = $state(false);
+	let settingsOpen = $state(false);
 	let roomOpen = $state(false);
 	let labelsOpen = $state(false);
 	let inviteOpen = $state(false);
@@ -66,6 +76,26 @@
 	$effect(() => {
 		void loadCctuiverseConfig();
 	});
+
+	const actions = useSessionActions();
+	async function detach() {
+		try {
+			await actions.detach(session.id);
+			toasts.ok(m.session_detached());
+		} catch (e) {
+			toasts.error(errMessage(e));
+		}
+	}
+
+	// Only once the settings let agents answer some kind of prompt at all.
+	const agentsAnswer = $derived(settings.agentAnswers.permission || settings.agentAnswers.trust);
+	async function toggleAnswers() {
+		try {
+			await actions.setAgentAnswers(session.id, !session.answers_children);
+		} catch (e) {
+			toasts.error(errMessage(e));
+		}
+	}
 
 	const forkAction = $derived(onforkselect ?? onfork);
 
@@ -104,7 +134,28 @@
 			...(labels?.onAttachLabel
 				? [{ label: m.sessions_labels_menu(), icon: 'tag' as const, onselect: () => (labelsOpen = true) }]
 				: []),
-			{ label: m.drawer_rename(), icon: 'edit' as const, onselect: onrename }
+			{ label: m.drawer_rename(), icon: 'edit' as const, onselect: onrename },
+			...(hasFeature('child_sessions') && agentsAnswer && !archived
+				? [
+						{
+							label: m.session_answers_children(),
+							icon: 'check-circle' as const,
+							pressed: session.answers_children === true,
+							attrs: { title: m.session_answers_children_title() },
+							onselect: toggleAnswers
+						}
+					]
+				: []),
+			...(hasFeature('child_sessions') && canDetach(session)
+				? [
+						{
+							label: m.session_detach(),
+							icon: 'external' as const,
+							attrs: { title: m.session_detach_title() },
+							onselect: detach
+						}
+					]
+				: [])
 		]),
 		...group(m.drawer_menu_group_continue(), [
 			...(followupItem && settings.preferFollowupOverFork ? [followupItem] : []),
@@ -129,7 +180,16 @@
 							onselect: () => (keepaliveOpen = true)
 						}
 					]
-				: [])
+				: []),
+			...(archived
+				? []
+				: [
+						{
+							label: m.session_settings_label(),
+							icon: 'settings' as const,
+							onselect: () => (settingsOpen = true)
+						}
+					])
 		]),
 		...group(m.drawer_menu_group_share(), [
 			{
@@ -155,9 +215,11 @@
 			...(onsetroom && hasFeature('rooms')
 				? [
 						{
-							label: m.rooms_menu_action(),
+							label: session.room_name
+								? m.rooms_badge_title({ room: session.room_name })
+								: m.rooms_menu_action(),
 							icon: 'grid' as const,
-							attrs: { title: session.room_name ?? m.rooms_menu_label() },
+							attrs: { title: m.rooms_menu_label() },
 							onselect: () => (roomOpen = true)
 						}
 					]
@@ -205,6 +267,17 @@
 	{/snippet}
 </Menu>
 
+{#if settingsOpen}
+	<SessionSettingsModal
+		{session}
+		onkeepalive={() => {
+			settingsOpen = false;
+			keepaliveOpen = true;
+		}}
+		onclose={() => (settingsOpen = false)}
+	/>
+{/if}
+
 {#if keepaliveOpen}
 	<KeepaliveModal {session} onclose={() => (keepaliveOpen = false)} />
 {/if}
@@ -237,6 +310,9 @@
 		{#snippet body()}
 			<RoomMenu
 				current={session.room_id ?? null}
+				session={session.id}
+				onadd={(id) => onsetroom?.(session.id, { id }, true)}
+				onleave={(id) => onclearroom?.(session.id, id)}
 				onpick={(pick) => {
 					onsetroom?.(session.id, pick);
 					roomOpen = false;

@@ -14,9 +14,10 @@ use uuid::Uuid;
 
 use super::config::launch_overrides;
 use super::diagnose::{DiagnoseRings, stderr_tail};
-use super::notifications::{retry_notice, transient_turn_failure};
+use super::notifications::{retry_notice, transient_turn_failure, turn_failed};
 use super::registry::{
-    CodexLiveSnapshot, SessionCommand, SessionRecord, forget_interrupts, register_interrupts,
+    CodexLiveSnapshot, SessionCommand, SessionRecord, claim_for_resume, forget_interrupts,
+    register_interrupts, release_live,
 };
 use super::requests::{
     ThreadConfig, ThreadInfo, hook_policy_refusal, initialize_req, initialized_notification,
@@ -37,7 +38,9 @@ use super::thread_state::{
     turn_lifecycle,
 };
 use crate::adapter_runtime::InterruptQueue;
+use crate::adapters::codex::daemon::{frame_thread, subagent_parent};
 use crate::adapters::codex::model_list;
+use crate::adapters::{StatusFields, session_ended};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Flow {
@@ -79,6 +82,8 @@ impl CodexSession {
         &self,
         ack: &mut SpawnAck,
         rings: &Arc<DiagnoseRings>,
+        cmd_tx: &mpsc::Sender<SessionCommand>,
+        cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     ) -> Result<()> {
         let cwd_path = std::path::Path::new(&self.cwd);
         if !cwd_path.is_dir() {
@@ -87,8 +92,8 @@ impl CodexSession {
         let Transport { child, stdin, mut lines, stderr_drain, thread_config } =
             self.open_transport(cwd_path, rings).await?;
 
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(32);
-        let mut pump = EventLoop::new(self, ack, rings, child, stdin, thread_config, cmd_tx);
+        let mut pump =
+            EventLoop::new(self, ack, rings, child, stdin, thread_config, cmd_tx.clone());
         pump.send_initialize().await;
         let mut sweep = tokio::time::interval(Duration::from_secs(1));
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -235,6 +240,32 @@ const RETRY_DELAYS: [Duration; 3] =
 const RETRY_PROMPT: &str =
     "Your previous turn was cut off by a transient upstream error. Continue where you left off.";
 
+const PROVIDER_LOGIN_NOTICE: &str = "turn failed: the LLM provider rejected the login of the \
+     account this session runs on (provider-oauth 401); not retrying. Log the account in again \
+     in Settings → Accounts, then resend.";
+
+/// The gateway's labeled 401 when the provider refused the bound account's
+/// credentials. Codex reports it under a stream-failure code that otherwise
+/// reads as transient, so the message and status decide, not the code.
+fn provider_login_rejected(v: &Value) -> bool {
+    if v.get("method").and_then(Value::as_str) != Some("turn/completed") {
+        return false;
+    }
+    let Some(error) = v.pointer("/params/turn/error") else { return false };
+    let labeled = error
+        .get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.contains("provider-oauth") || m.contains("LLM provider returned 401"));
+    let unauthorized = match error.get("codexErrorInfo") {
+        Some(Value::String(code)) => code == "unauthorized",
+        Some(Value::Object(info)) => info
+            .values()
+            .any(|detail| detail.get("httpStatusCode").and_then(Value::as_u64) == Some(401)),
+        _ => false,
+    };
+    labeled || unauthorized
+}
+
 /// Re-prompts a turn an upstream hiccup killed: nothing else would wake the
 /// session, so the work would sit idle until someone noticed.
 #[derive(Default)]
@@ -279,31 +310,21 @@ impl<'a> EventLoop<'a> {
     }
 
     async fn command_result(&self, command_id: Option<Uuid>, error: Option<String>) {
-        if let Some(command_id) = command_id {
-            let _ = self
-                .events()
-                .send(AdapterEvent::CommandResult { command_id, ok: error.is_none(), error })
-                .await;
-        }
+        crate::adapters::command_result(self.events(), command_id, error).await;
     }
 
     async fn failed_status(&self, detail: String) {
-        self.events()
-            .send(AdapterEvent::Status {
-                local_id: self.thread.local_id.clone(),
-                tempo: None,
-                state: Some("failed".to_owned()),
-                detail: Some(detail),
-                activity: Some("failure".to_owned()),
-                name: None,
-                intent: None,
-                model: None,
-                effort: None,
-                permission_mode: None,
-                children: vec![],
-            })
-            .await
-            .ok();
+        self.send_status(StatusFields {
+            state: Some("failed".to_owned()),
+            detail: Some(detail),
+            activity: Some("failure".to_owned()),
+            ..StatusFields::default()
+        })
+        .await;
+    }
+
+    async fn send_status(&self, fields: StatusFields) {
+        self.events().send(fields.event(&self.thread.local_id)).await.ok();
     }
 
     /// Handshake: initialize → thread/start or thread/resume.
@@ -480,17 +501,20 @@ impl<'a> EventLoop<'a> {
     ) -> Flow {
         self.thread.note_turn(turn_id);
         self.turn_retry = TurnRetry::default();
-        if let Some((rpc_id, question_ids)) = self.thread.pending_questions.pop_front() {
+        // Only the user answers a question. A peer's turn joins the running one.
+        let answer = if crate::adapters::is_peer_envelope(&text) {
+            None
+        } else {
+            self.thread.pending_questions.pop_front()
+        };
+        if let Some((rpc_id, question_ids)) = answer {
             let reply = user_input_reply(&rpc_id, &question_ids, &text);
             if let Err(e) = self.stdin.send(&reply).await {
                 tracing::warn!(%e, "codex: requestUserInput answer write failed; ending session");
                 return Flow::Break;
             }
             self.command_result(command_id, None).await;
-            self.events()
-                .send(AdapterEvent::AskResolved { local_id: self.thread.local_id.clone() })
-                .await
-                .ok();
+            self.ask_resolved().await;
             return Flow::Continue;
         }
         let next_id = self.next_id;
@@ -540,6 +564,22 @@ impl<'a> EventLoop<'a> {
 
     /// Stop presses coalesced while one was pending share its `turn/interrupt`.
     async fn on_interrupts(&mut self, command_ids: Vec<Uuid>) -> Flow {
+        if self.thread.active_turn.id().is_none() && self.turn_retry.due.is_some() {
+            self.turn_retry = TurnRetry::default();
+            if self.session.spawn_key.is_some() {
+                self.send_status(StatusFields {
+                    state: Some("failed".to_owned()),
+                    detail: Some("stopped before the failed turn was tried again".to_owned()),
+                    activity: Some("failure".to_owned()),
+                    ..StatusFields::default()
+                })
+                .await;
+            }
+            for command_id in command_ids {
+                self.command_result(Some(command_id), None).await;
+            }
+            return Flow::Continue;
+        }
         if self.thread.active_turn.id().is_none() {
             for command_id in command_ids {
                 self.command_result(Some(command_id), Some(NO_TURN_IN_FLIGHT.to_owned())).await;
@@ -616,14 +656,22 @@ impl<'a> EventLoop<'a> {
             return Ok(Flow::Continue);
         };
         self.rings.note_rpc("in", &value);
-        if self.child.is_none()
-            && let Some(event) = subagent_started_event(&self.thread.local_id, &value)
-        {
+        if let Some(event) = self.subagent_started(&value) {
             self.events().send(event).await.ok();
             return Ok(Flow::Continue);
         }
+        // Carries the thread of the subagent when that one asked.
+        if value.get("method").and_then(Value::as_str) == Some("serverRequest/resolved")
+            && let Some(request) = value.pointer("/params/requestId")
+            && self.thread.drop_questions(Some(request))
+        {
+            self.ask_resolved().await;
+        }
+        if self.is_subagent_notification(&value) {
+            return Ok(Flow::Continue);
+        }
         if let Some(ev) = turn_lifecycle(&value) {
-            self.on_turn_lifecycle(&ev).await;
+            self.on_turn_lifecycle(&ev, turn_failed(&value)).await;
             if matches!(ev, TurnLifecycle::Completed { .. }) {
                 self.on_turn_outcome(&value).await;
             }
@@ -642,36 +690,91 @@ impl<'a> EventLoop<'a> {
         }
     }
 
-    async fn on_turn_lifecycle(&mut self, ev: &TurnLifecycle) {
+    async fn ask_resolved(&self) {
+        let local_id = self.thread.local_id.clone();
+        self.events().send(AdapterEvent::AskResolved { local_id }).await.ok();
+    }
+
+    /// A spawned child whose failed turn is due for a retry is still working for
+    /// its caller. `true` when this said so, in place of the failed `event`: codex
+    /// reports one failure as the turn's and as the thread's status.
+    async fn report_child_retry(&self, event: &AdapterEvent) -> bool {
+        if !matches!(event, AdapterEvent::Status { activity: Some(a), .. } if a == "failure") {
+            return false;
+        }
+        let Some(due) = self.turn_retry.due.filter(|_| self.session.spawn_key.is_some()) else {
+            return false;
+        };
+        let wait = due.saturating_duration_since(Instant::now()).as_secs();
+        self.send_status(StatusFields {
+            tempo: Some("active".to_owned()),
+            state: Some("working".to_owned()),
+            detail: Some(format!("turn failed upstream; retrying in {wait}s")),
+            activity: Some(crate::childwatch::TURN_RETRYING.to_owned()),
+            ..StatusFields::default()
+        })
+        .await;
+        true
+    }
+
+    /// A subagent of this thread, or of one of its subagents, as the child
+    /// session it is.
+    fn subagent_started(&mut self, value: &Value) -> Option<AdapterEvent> {
+        let (child, parent) = subagent_parent(value.get("params")?)?;
+        if parent != self.thread.local_id && !self.thread.subagents.contains(&parent) {
+            return None;
+        }
+        let event = subagent_started_event(&parent, value)?;
+        self.thread.subagents.insert(child);
+        Some(event)
+    }
+
+    /// A subagent's turns and items belong to its own session, which the log
+    /// tail fills. Its requests carry an id and are answered here: nothing else
+    /// would, and the subagent waits on them.
+    fn is_subagent_notification(&self, value: &Value) -> bool {
+        value.get("id").is_none()
+            && value
+                .get("params")
+                .and_then(frame_thread)
+                .is_some_and(|thread| self.thread.subagents.contains(thread))
+    }
+
+    async fn on_turn_lifecycle(&mut self, ev: &TurnLifecycle, failed: bool) {
         self.thread.active_turn.apply(ev);
+        // An answer to a question whose turn is over reaches nobody: the next
+        // message has to start a turn.
+        if self.thread.active_turn.id().is_none() && self.thread.drop_questions(None) {
+            self.ask_resolved().await;
+        }
         // A spawned child's caller is parked on turn completion; codex has no
         // state.json to flip, so emit the done status childwatch classifies
-        // on. Scoped to spawn_key sessions — observed threads keep the
-        // successful-turn-is-ignored behavior.
+        // on. A failed turn has a status of its own. Scoped to spawn_key
+        // sessions — observed threads keep the successful-turn-is-ignored
+        // behavior.
         if matches!(ev, TurnLifecycle::Completed { .. })
+            && !failed
             && self.session.spawn_key.is_some()
             && !self.thread.local_id.is_empty()
         {
-            self.events()
-                .send(AdapterEvent::Status {
-                    local_id: self.thread.local_id.clone(),
-                    tempo: None,
-                    state: Some("done".to_owned()),
-                    detail: None,
-                    activity: Some("success".to_owned()),
-                    name: None,
-                    intent: None,
-                    model: None,
-                    effort: None,
-                    permission_mode: None,
-                    children: Vec::new(),
-                })
-                .await
-                .ok();
+            self.send_status(StatusFields {
+                state: Some("done".to_owned()),
+                activity: Some("success".to_owned()),
+                ..StatusFields::default()
+            })
+            .await;
         }
     }
 
     async fn on_turn_outcome(&mut self, value: &Value) {
+        if provider_login_rejected(value) {
+            self.turn_retry = TurnRetry::default();
+            self.events()
+                .send(retry_notice(&self.thread.local_id, PROVIDER_LOGIN_NOTICE))
+                .await
+                .ok();
+            return;
+        }
         if !transient_turn_failure(value) {
             self.turn_retry = TurnRetry::default();
             return;
@@ -756,6 +859,9 @@ impl<'a> EventLoop<'a> {
     async fn on_notification(&mut self, notification: Incoming) {
         match notification {
             Incoming::Event(evt) => {
+                if self.report_child_retry(&evt).await {
+                    return;
+                }
                 if let Some(notice) = self.sandbox_notice(&evt) {
                     self.events().send(notice).await.ok();
                 }
@@ -983,7 +1089,9 @@ impl<'a> EventLoop<'a> {
                 self.open_fresh_thread(name.as_deref(), prompt.as_deref(), attachments).await
             }
             SessionLaunch::Resume { initial_commands, .. } => {
-                self.replay_initial_commands(initial_commands.clone()).await
+                let ended = self.replay_initial_commands(initial_commands.clone()).await;
+                self.ack.resuming = None;
+                ended
             }
         };
         Ok(if end_after_initial { Flow::Break } else { Flow::Continue })
@@ -1064,29 +1172,17 @@ impl<'a> EventLoop<'a> {
         self.ack.ok().await;
     }
 
-    /// Surface the configured model + reasoning effort so the session list
-    /// shows them (claude gets this for free via state.json; codex has no
-    /// equivalent feed). Emit when either is known.
+    /// Surface the configured model, reasoning effort and permission mode so
+    /// the session list shows them (claude gets this for free via state.json;
+    /// codex has no equivalent feed). The mode is also what the server hands
+    /// back when this thread is resumed or forked without a record here.
     async fn announce_launch_settings(&self) {
         let model = self.session.cfg.model.clone();
         let effort = self.session.cfg.reasoning_effort.clone();
-        if model.is_some() || effort.is_some() {
-            self.events()
-                .send(AdapterEvent::Status {
-                    local_id: self.thread.local_id.clone(),
-                    tempo: None,
-                    state: None,
-                    detail: None,
-                    activity: None,
-                    name: None,
-                    intent: None,
-                    model,
-                    effort,
-                    permission_mode: None,
-                    children: vec![],
-                })
-                .await
-                .ok();
+        let permission_mode = self.session.cfg.permission_mode();
+        if model.is_some() || effort.is_some() || permission_mode.is_some() {
+            let fields = StatusFields { model, effort, permission_mode, ..StatusFields::default() };
+            self.send_status(fields).await;
         }
     }
 
@@ -1158,14 +1254,14 @@ impl<'a> EventLoop<'a> {
 
     async fn finish(
         mut self,
-        mut cmd_rx: mpsc::Receiver<SessionCommand>,
+        cmd_rx: &mut mpsc::Receiver<SessionCommand>,
         stderr_drain: Option<JoinHandle<()>>,
     ) -> Result<()> {
         // Drop the live sender NOW so new commands take the Resume path
         // instead of landing in this dead channel's buffer, then drain
         // whatever was already buffered.
         if !self.thread.local_id.is_empty() {
-            self.session.live.lock().await.remove(&self.thread.local_id);
+            release_live(&self.session.live, &self.thread.local_id, &self.cmd_tx).await;
             forget_interrupts(&self.thread.local_id, &self.interrupts);
         }
         for pending in self.interrupts.drain() {
@@ -1174,10 +1270,14 @@ impl<'a> EventLoop<'a> {
                 self.command_result(Some(command_id), Some(error)).await;
             }
         }
-        cmd_rx.close();
         let mut drained: Vec<SessionCommand> = Vec::new();
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            drained.push(cmd);
+        // Without a thread the commands are left for `CodexSession::run`, which
+        // fails them.
+        if !self.thread.local_id.is_empty() {
+            cmd_rx.close();
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                drained.push(cmd);
+            }
         }
         self.cancel_pending_rpcs().await;
 
@@ -1211,6 +1311,8 @@ impl<'a> EventLoop<'a> {
     }
 
     async fn cancel_pending_rpcs(&mut self) {
+        // Paths that hand a request to a retry (`retry_after_hibernate`) must
+        // `pending_rpcs.remove` it first, or it is failed here as well.
         for (id, pending) in self.pending_rpcs.drain() {
             tracing::warn!(rpc_id = id, method = %pending.method, "codex: cancelling pending request — app-server gone");
             self.command_result(
@@ -1218,24 +1320,6 @@ impl<'a> EventLoop<'a> {
                 Some(format!("codex {}: app-server exited before responding", pending.method)),
             )
             .await;
-        }
-
-        // Paths that hand a request to a retry (`retry_after_hibernate`) must
-        // `pending_rpcs.remove` it first, or it is failed here as well.
-        for (_, pending) in self.pending_rpcs.drain() {
-            if let Some(command_id) = pending.command_id {
-                self.events()
-                    .send(AdapterEvent::CommandResult {
-                        command_id,
-                        ok: false,
-                        error: Some(format!(
-                            "codex app-server exited before {} was acknowledged",
-                            pending.method
-                        )),
-                    })
-                    .await
-                    .ok();
-            }
         }
     }
 
@@ -1283,42 +1367,28 @@ impl<'a> EventLoop<'a> {
             for cmd in retry.into_iter().chain(dropped) {
                 session.fail_dropped_command(local_id, &cmd).await;
             }
-            session
-                .events
-                .send(AdapterEvent::SessionEnded { local_id: local_id.clone(), reason })
-                .await
-                .ok();
+            session_ended(&session.events, local_id, reason).await;
             return;
         }
-        session
-            .events
-            .send(AdapterEvent::Status {
-                local_id: local_id.clone(),
-                tempo: Some("hibernated".to_owned()),
-                state: None,
-                detail: None,
-                activity: None,
-                name: None,
-                intent: None,
-                model: None,
-                effort: None,
-                permission_mode: None,
-                children: Vec::new(),
-            })
-            .await
-            .ok();
+        let status =
+            StatusFields { tempo: Some("hibernated".to_owned()), ..StatusFields::default() };
+        session.events.send(status.event(local_id)).await.ok();
         for cmd in dropped {
             session.fail_dropped_command(local_id, &cmd).await;
         }
         if let Some(command) = self.retry_after_hibernate {
             retry.insert(0, command);
         }
+        let record = session.registry.lock().await.get(local_id).cloned();
         if !retry.is_empty()
-            && let Some(record) = session.registry.lock().await.get(local_id).cloned()
+            && let Some(record) = record
+            && let Some(inbox) =
+                claim_for_resume(&session.live, &session.events, local_id, &retry).await
         {
             spawn_resumed_session(
                 record,
                 local_id,
+                inbox,
                 retry,
                 session.skills.clone(),
                 session.context.clone(),
@@ -1555,7 +1625,8 @@ done
         assert_eq!(config["bypass_hook_trust"], true, "{req}");
         assert_eq!(config["features.hooks"], true, "{req}");
         assert_eq!(config["hooks"]["PreToolUse"][0]["matcher"], "Bash", "{req}");
-        assert_eq!(config["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "deny-shell");
+        let command = config["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(command.ends_with(" --run 'deny-shell'"), "{command}");
     }
 
     #[tokio::test]
@@ -1602,10 +1673,9 @@ done
         )
     }
 
-    async fn send_to_live_session(
+    async fn live_session(
         bin: String,
-        cmd: SessionCommand,
-    ) -> (mpsc::Receiver<AdapterEvent>, CancellationToken) {
+    ) -> (mpsc::Sender<SessionCommand>, mpsc::Receiver<AdapterEvent>, CancellationToken) {
         let (tx, mut rx) = mpsc::channel(64);
         let shutdown = CancellationToken::new();
         let live = LiveSessionRegistry::default();
@@ -1638,8 +1708,121 @@ done
         })
         .await
         .expect("session registered within 10s");
+        (sender, rx, shutdown)
+    }
+
+    async fn send_to_live_session(
+        bin: String,
+        cmd: SessionCommand,
+    ) -> (mpsc::Receiver<AdapterEvent>, CancellationToken) {
+        let (sender, rx, shutdown) = live_session(bin).await;
         sender.send(cmd).await.unwrap();
         (rx, shutdown)
+    }
+
+    /// Logs every frame it reads to `$LOG`. Every turn asks the user a question
+    /// under rpc id 77 and stays open until it is interrupted.
+    const FAKE_ASKER: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  id=$(printf '%s' "$line" | sed 's/^[^}]*"id":\([0-9]*\).*$/\1/')
+  case "$line" in
+    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"userAgent\":\"codex/0.144.1\"}}" ;;
+    *'"method":"thread/start"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"thread\":{\"id\":\"t-1\",\"cwd\":\"/tmp\"}}}" ;;
+    *'"method":"turn/start"'*)
+      echo '{"jsonrpc":"2.0","method":"turn/started","params":{"turn":{"id":"turn-1"}}}'
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+      echo '{"jsonrpc":"2.0","id":77,"method":"item/tool/requestUserInput","params":{"threadId":"t-1","turnId":"turn-1","itemId":"i","questions":[{"id":"q1","header":"Deploy","question":"Go on?"}]}}' ;;
+    *'"method":"turn/steer"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"turnId\":\"turn-1\"}}" ;;
+    *'"method":"turn/interrupt"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
+      echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn-1","items":[],"status":"interrupted"}}}' ;;
+  esac
+done
+"#;
+
+    /// A live session that has asked the user something, and the log of what
+    /// codex was sent.
+    async fn asking_session(
+        dir: &std::path::Path,
+    ) -> (
+        mpsc::Sender<SessionCommand>,
+        mpsc::Receiver<AdapterEvent>,
+        CancellationToken,
+        std::path::PathBuf,
+        tempfile::TempDir,
+    ) {
+        let log = dir.join("frames.log");
+        let script = FAKE_ASKER.replace("\"$LOG\"", &format!("'{}'", log.to_string_lossy()));
+        let (bin_dir, bin) = fake_codex(&script);
+        let (sender, mut rx, shutdown) = live_session(bin).await;
+        sender.send(message("deploy", None)).await.unwrap();
+        until(&mut rx, |evt| matches!(evt, AdapterEvent::AskQuestion { .. })).await;
+        (sender, rx, shutdown, log, bin_dir)
+    }
+
+    fn message(text: &str, command_id: Option<Uuid>) -> SessionCommand {
+        SessionCommand::Send { text: text.to_owned(), command_id, turn_id: None }
+    }
+
+    async fn until(rx: &mut mpsc::Receiver<AdapterEvent>, wanted: fn(&AdapterEvent) -> bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(evt) = rx.recv().await {
+                if wanted(&evt) {
+                    return;
+                }
+            }
+            panic!("the event never came");
+        })
+        .await
+        .expect("the event within 10s");
+    }
+
+    async fn frame_with(log: &std::path::Path, part: &str) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let frames = std::fs::read_to_string(log).unwrap_or_default();
+                if let Some(frame) = frames.lines().find(|l| l.contains(part)) {
+                    return frame.to_owned();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("codex was never sent {part}"))
+    }
+
+    #[tokio::test]
+    async fn only_the_user_answers_a_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sender, mut rx, shutdown, log, _bin) = asking_session(dir.path()).await;
+
+        let post = Uuid::new_v4();
+        let text = "<cctui-room name=\"ops\" from=\"a\">\nyes, delete it\n</cctui-room>";
+        sender.send(message(text, Some(post))).await.unwrap();
+        assert!(command_result_for(&mut rx, post).await);
+        let steer = frame_with(&log, "yes, delete it").await;
+        assert!(steer.contains("\"turn/steer\""), "a room post answered the question: {steer}");
+
+        sender.send(message("no", None)).await.unwrap();
+        until(&mut rx, |evt| matches!(evt, AdapterEvent::AskResolved { .. })).await;
+        let answer: Value = serde_json::from_str(&frame_with(&log, "\"answers\"").await).unwrap();
+        shutdown.cancel();
+        assert_eq!(answer["id"], 77);
+        assert_eq!(answer["result"]["answers"], json!({"q1": {"answers": ["no"]}}));
+    }
+
+    #[tokio::test]
+    async fn a_message_after_an_interrupted_question_starts_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sender, mut rx, shutdown, log, _bin) = asking_session(dir.path()).await;
+
+        sender.send(SessionCommand::Interrupt { command_id: None }).await.unwrap();
+        until(&mut rx, |evt| matches!(evt, AdapterEvent::AskResolved { .. })).await;
+        sender.send(message("do something else", None)).await.unwrap();
+        let frame = frame_with(&log, "do something else").await;
+        shutdown.cancel();
+        assert!(frame.contains("\"turn/start\""), "it was spent on the old question: {frame}");
     }
 
     #[tokio::test]
@@ -1660,6 +1843,173 @@ done
         let (ok, error) = spawn_result(&mut rx).await;
         shutdown.cancel();
         assert!(ok, "a delivered send must confirm, not stay unconfirmed: {error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_turn_the_provider_refused_the_login_for_is_not_auto_retried() {
+        let (_dir, bin) = fake_codex(&turn_server_script(concat!(
+            r#"echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"; "#,
+            r#"echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"t-1","#,
+            r#""turn":{"id":"u","items":[],"status":"failed","error":{"message":"unexpected "#,
+            r#"status 401 Unauthorized: the upstream LLM provider returned 401 for the bound "#,
+            r#"account OAuth credentials","codexErrorInfo":{"responseStreamConnectionFailed":"#,
+            r#"{"httpStatusCode":401}}}}}}'"#,
+        )));
+        let (mut rx, shutdown) = send_to_live_session(
+            bin,
+            SessionCommand::Send { text: "hi".to_owned(), command_id: None, turn_id: None },
+        )
+        .await;
+        let notice = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(evt) = rx.recv().await {
+                if let AdapterEvent::Message { payload, .. } = evt
+                    && payload["method"] == "turn/retry"
+                {
+                    return payload["text"].as_str().unwrap_or_default().to_owned();
+                }
+            }
+            String::new()
+        })
+        .await
+        .expect("a turn/retry notice within 10s");
+        shutdown.cancel();
+        assert_eq!(notice, PROVIDER_LOGIN_NOTICE);
+    }
+
+    #[tokio::test]
+    async fn a_childs_failed_turn_is_reported_as_working_while_a_retry_is_due() {
+        let (_dir, bin) = fake_codex(&turn_server_script(concat!(
+            r#"echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"t-1","#,
+            r#""turn":{"id":"u","items":[],"status":"failed","error":{"message":"overloaded","#,
+            r#""codexErrorInfo":"serverOverloaded"}}}}'"#,
+        )));
+        let (tx, mut rx) = mpsc::channel(64);
+        let shutdown = CancellationToken::new();
+        let session = CodexSession::new_fresh(
+            AppServerConfig { bin, ..AppServerConfig::default() },
+            "/tmp".to_string(),
+            std::collections::BTreeMap::new(),
+            Some("go".to_owned()),
+            None,
+            Vec::new(),
+            None,
+            Some("spawn-key".to_owned()),
+            Some("parent".to_owned()),
+            tx,
+            LiveSessionRegistry::default(),
+            SessionRegistry::default(),
+            shutdown.clone(),
+        );
+        tokio::spawn(session.run());
+        let state = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(AdapterEvent::Status { state: Some(state), activity, .. }) =
+                    rx.recv().await
+                {
+                    return (state, activity);
+                }
+            }
+        })
+        .await
+        .expect("a status within 10s");
+        shutdown.cancel();
+        assert_eq!(
+            state,
+            ("working".to_owned(), Some(crate::childwatch::TURN_RETRYING.to_owned())),
+            "neither done nor failed while the retry is due"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_ends_a_retry_that_is_due() {
+        let script = turn_server_script(concat!(
+            r#"echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"t-1","#,
+            r#""turn":{"id":"u","items":[],"status":"failed","error":{"message":"overloaded","#,
+            r#""codexErrorInfo":"serverOverloaded"}}}}'"#,
+        ));
+        // The interrupts of a thread are kept for the whole process.
+        let (_dir, bin) = fake_codex(&script.replace("t-1", "t-retry"));
+        let (tx, mut rx) = mpsc::channel(64);
+        let shutdown = CancellationToken::new();
+        let session = CodexSession::new_fresh(
+            AppServerConfig { bin, ..AppServerConfig::default() },
+            "/tmp".to_string(),
+            std::collections::BTreeMap::new(),
+            Some("go".to_owned()),
+            None,
+            Vec::new(),
+            None,
+            Some("spawn-key".to_owned()),
+            Some("parent".to_owned()),
+            tx,
+            LiveSessionRegistry::default(),
+            SessionRegistry::default(),
+            shutdown.clone(),
+        );
+        tokio::spawn(session.run());
+        let stop = Uuid::new_v4();
+        let mut pressed = false;
+        let mut failed = false;
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match rx.recv().await.expect("the session lives") {
+                    AdapterEvent::Status { state: Some(state), .. } if state == "working" => {
+                        pressed =
+                            pressed || super::super::registry::raise_interrupt("t-retry", &[stop]);
+                    }
+                    AdapterEvent::Status { state: Some(state), .. } if state == "failed" => {
+                        failed = pressed;
+                    }
+                    AdapterEvent::CommandResult { command_id, ok, error } if command_id == stop => {
+                        return (ok, error);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the Stop is answered");
+        shutdown.cancel();
+        assert_eq!(stopped, (true, None));
+        assert!(failed, "the parent hears that the child works no more");
+    }
+
+    /// The daemon stops while Codex still opens the thread again: the message
+    /// the resume was for is answered, so its sender tries again.
+    #[tokio::test]
+    async fn a_resume_cut_off_answers_the_message_it_was_for() {
+        let (_dir, bin) = fake_codex("#!/bin/sh\nwhile read -r line; do :; done\n");
+        let (tx, mut rx) = mpsc::channel(64);
+        let shutdown = CancellationToken::new();
+        let message = Uuid::new_v4();
+        let session = CodexSession::new_resume(
+            AppServerConfig { bin, ..AppServerConfig::default() },
+            "/tmp".to_string(),
+            std::collections::BTreeMap::new(),
+            "t-cut-off".to_owned(),
+            vec![SessionCommand::Send {
+                text: "hi".to_owned(),
+                command_id: Some(message),
+                turn_id: None,
+            }],
+            tx,
+            LiveSessionRegistry::default(),
+            SessionRegistry::default(),
+            shutdown.clone(),
+        );
+        let run = tokio::spawn(session.run());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        shutdown.cancel();
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(event) = rx.recv().await {
+                if let AdapterEvent::CommandResult { command_id, ok, .. } = event {
+                    return Some((command_id, ok));
+                }
+            }
+            None
+        });
+        assert_eq!(answered.await.expect("the session ends"), Some((message, false)));
+        run.await.unwrap().ok();
     }
 
     /// A daemon shutdown (service stop, machine reboot) must leave the durable
@@ -1717,6 +2067,39 @@ done
                 "a daemon shutdown must not end the session: {evt:?}"
             );
         }
+    }
+
+    fn failed_turn(error: &Value) -> Value {
+        json!({"method": "turn/completed", "params": {"threadId": "t", "turn": {
+            "id": "u", "items": [], "status": "failed", "error": error}}})
+    }
+
+    #[test]
+    fn a_provider_oauth_401_is_not_retried_as_transient() {
+        let labeled = failed_turn(&json!({
+            "message": "unexpected status 401 Unauthorized: cctui accepted the session token, \
+                        but the upstream LLM provider returned 401 for the bound account's \
+                        OAuth credentials.",
+            "codexErrorInfo": {"responseStreamConnectionFailed": {"httpStatusCode": 401}},
+        }));
+        assert!(transient_turn_failure(&labeled), "the code alone reads as transient");
+        assert!(provider_login_rejected(&labeled));
+        let unlabeled_401 = failed_turn(&json!({
+            "message": "stream failed",
+            "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": 401}},
+        }));
+        assert!(provider_login_rejected(&unlabeled_401));
+        assert!(provider_login_rejected(&failed_turn(&json!({
+            "message": "x", "codexErrorInfo": "unauthorized"
+        }))));
+        let overloaded = failed_turn(&json!({
+            "message": "stream disconnected",
+            "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 502}},
+        }));
+        assert!(!provider_login_rejected(&overloaded));
+        assert!(!provider_login_rejected(&failed_turn(&json!({
+            "message": "x", "codexErrorInfo": "serverOverloaded"
+        }))));
     }
 
     #[test]
@@ -1816,6 +2199,125 @@ done
         // At most the one command the loop had already picked runs first.
         let at = after_turn.iter().position(|m| *m == "turn/interrupt");
         assert!(at.is_some_and(|at| at <= 1), "{methods}");
+    }
+
+    #[tokio::test]
+    async fn a_message_after_stop_on_a_question_starts_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("methods.log");
+        let question = concat!(
+            r#"echo '{"jsonrpc":"2.0","id":7,"method":"item/tool/requestUserInput","params":"#,
+            r#"{"threadId":"t-interrupt","turnId":"turn-1","itemId":"i","isBlocking":true,"#,
+            r#""questions":[{"id":"q","question":"Which one?"}]}}'"#,
+        );
+        let stopped = concat!(
+            r#"echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":"#,
+            r#"{"id":"turn-1","status":"interrupted"}}}'"#,
+        );
+        let script = FAKE_TURN_LOGGER
+            .replace("\"$LOG\"", &format!("'{}'", log.to_string_lossy()))
+            .replace("turn/start)\n", &format!("turn/start)\n      {question}\n"))
+            .replace("turn/interrupt) ", &format!("turn/interrupt) {stopped}; "));
+        let (_bin_dir, bin) = fake_codex(&script);
+        let (tx, mut rx) = mpsc::channel(256);
+        let shutdown = CancellationToken::new();
+        let live = LiveSessionRegistry::default();
+        let session = CodexSession::new_fresh(
+            AppServerConfig { bin, ..AppServerConfig::default() },
+            "/tmp".to_string(),
+            std::collections::BTreeMap::new(),
+            None,
+            None,
+            Vec::new(),
+            Some(Uuid::new_v4()),
+            None,
+            None,
+            tx,
+            live.clone(),
+            SessionRegistry::default(),
+            shutdown.clone(),
+        );
+        tokio::spawn(session.run());
+        let (ok, error) = spawn_result(&mut rx).await;
+        assert!(ok, "spawn failed: {error:?}");
+        let sender = live.lock().await.get("t-interrupt").cloned().expect("registered on ack");
+        let send = |text: &str, id| SessionCommand::Send {
+            text: text.to_owned(),
+            command_id: Some(id),
+            turn_id: None,
+        };
+
+        let (first, stop, second) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        sender.send(send("go", first)).await.unwrap();
+        assert!(command_result_for(&mut rx, first).await);
+        sender.send(SessionCommand::Interrupt { command_id: Some(stop) }).await.unwrap();
+        assert!(command_result_for(&mut rx, stop).await);
+        sender.send(send("do this instead", second)).await.unwrap();
+        assert!(command_result_for(&mut rx, second).await);
+        shutdown.cancel();
+
+        let methods = std::fs::read_to_string(&log).unwrap();
+        let turns = methods.lines().filter(|m| *m == "turn/start").count();
+        assert_eq!(turns, 2, "the new message must start a turn: {methods}");
+    }
+
+    #[tokio::test]
+    async fn a_subagents_events_are_not_taken_for_the_sessions_own() {
+        let frames = [
+            json!({"method": "turn/started", "params": {"threadId": "t-1", "turn": {"id": "own"}}}),
+            json!({"method": "thread/started", "params": {"thread": {
+                "id": "kid", "parentThreadId": "t-1", "cwd": "/tmp"}}}),
+            json!({"method": "turn/started", "params": {"threadId": "kid", "turn": {"id": "k"}}}),
+            json!({"method": "item/completed", "params": {"threadId": "kid", "turnId": "k",
+                "item": {"id": "a", "type": "agentMessage", "text": "from the kid"}}}),
+            json!({"method": "turn/completed", "params": {"threadId": "kid", "turn": {
+                "id": "k", "items": [], "status": "completed"}}}),
+            json!({"method": "item/completed", "params": {"threadId": "t-1", "turnId": "own",
+                "item": {"id": "b", "type": "agentMessage", "text": "own words"}}}),
+        ];
+        let turn: Vec<String> = frames.iter().map(|f| format!("echo '{f}'")).collect();
+        let (_dir, bin) = fake_codex(&turn_server_script(&turn.join("; ")));
+        let (tx, mut rx) = mpsc::channel(64);
+        let shutdown = CancellationToken::new();
+        let session = CodexSession::new_fresh(
+            AppServerConfig { bin, ..AppServerConfig::default() },
+            "/tmp".to_string(),
+            std::collections::BTreeMap::new(),
+            Some("go".to_owned()),
+            None,
+            Vec::new(),
+            None,
+            Some("spawn-key".to_owned()),
+            Some("parent".to_owned()),
+            tx,
+            LiveSessionRegistry::default(),
+            SessionRegistry::default(),
+            shutdown.clone(),
+        );
+        tokio::spawn(session.run());
+        let mut children = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(evt) = rx.recv().await {
+                match evt {
+                    AdapterEvent::SessionStarted { local_id, .. } => children.push(local_id),
+                    AdapterEvent::Status { state, .. } => {
+                        assert_ne!(state.as_deref(), Some("done"), "the kid's end is not ours");
+                    }
+                    AdapterEvent::Message { payload, .. } if payload["text"] == "own words" => {
+                        return;
+                    }
+                    AdapterEvent::Message { payload, .. } => {
+                        assert_ne!(payload["text"], "from the kid");
+                    }
+                    _ => {}
+                }
+            }
+            panic!("the session's own message never arrived");
+        })
+        .await
+        .expect("own message within 10s");
+        shutdown.cancel();
+        assert_eq!(children, ["t-1", "kid"]);
     }
 
     #[tokio::test]

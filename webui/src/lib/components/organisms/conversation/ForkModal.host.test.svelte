@@ -16,7 +16,7 @@
 
 <ForkModal
 	archived={false}
-	isCodexSession={false}
+	harness="claude-code"
 	parentTokens={0}
 	{models}
 	efforts={['', 'high']}

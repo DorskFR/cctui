@@ -4,6 +4,7 @@ import {
 	dropLast,
 	fuzzyRank,
 	sameList,
+	shownTitle,
 	togglePick,
 	type Pickable
 } from './context.logic';
@@ -49,6 +50,15 @@ describe('fuzzyRank', () => {
 	it('keeps every item in title order for an empty query', () => {
 		expect(names(fuzzyRank('', all))).toEqual(['alpha', 'rubber', 'rust-backend', 'worktrees', 'deploy']);
 		expect(names(fuzzyRank('   ', all))).toHaveLength(all.length);
+	});
+
+	it('sorts and matches an untitled item by its slug', () => {
+		const untitled = item('mango', '');
+		const list = [item('zebra', 'Zebra'), untitled, item('apple', 'Apple')];
+		expect(shownTitle(untitled)).toBe('mango');
+		expect(shownTitle(item('kiwi', '  '))).toBe('kiwi');
+		expect(names(fuzzyRank('', list))).toEqual(['apple', 'mango', 'zebra']);
+		expect(names(fuzzyRank('mango', list))).toEqual(['mango']);
 	});
 
 	it('returns nothing when nothing matches', () => {

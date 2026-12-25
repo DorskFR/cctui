@@ -290,6 +290,10 @@ pub enum DaemonFrameDown {
         run_id: uuid::Uuid,
         version: String,
         release_url: String,
+        /// What the server reports afterwards, when that is not `version`: a
+        /// release of the web page alone carries an earlier server.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        serves: Option<String>,
     },
     /// Sent only to daemons that report `harness`.
     PreviewOpened {
@@ -334,6 +338,13 @@ pub enum DaemonFrameDown {
     DrainRestart {
         harness: String,
     },
+    /// `child` now answers to `parent`; `None`: it is detached and reports to
+    /// nobody. A daemon that does not know the frame ignores it.
+    ChildOwner {
+        child: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+    },
     /// Switchable features that are off, sent on connect before [`Self::Reconcile`].
     ///
     /// Plain names so an unknown one cannot fail the frame; no frame means
@@ -359,6 +370,7 @@ impl DaemonFrameDown {
             Self::RunUpdateHook { .. }
             | Self::HarnessUpdatePolicy { .. }
             | Self::DrainRestart { .. } => &[Feature::SelfUpdate],
+            Self::ChildOwner { .. } => &[Feature::ChildSessions],
             Self::PreviewOpened { .. }
             | Self::PreviewClosed { .. }
             | Self::PreviewRequest { .. }
@@ -934,6 +946,10 @@ pub enum ServerEvent {
         account_name: String,
         reason: String,
         retry_after_secs: i64,
+        /// The session's own budget is spent, not the account's: it goes with
+        /// the session to every account.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        own_budget: bool,
     },
     SoftLimitCleared {
         session_id: String,
@@ -1043,6 +1059,9 @@ pub enum ServerEvent {
         instruction: String,
         archived: bool,
         archive_error: Option<String>,
+        /// What became of the children of `from`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        children: Option<crate::thread::ChildrenHandedOver>,
         at: chrono::DateTime<chrono::Utc>,
     },
     /// The follow-up of `from` never started; `from` is untouched.
@@ -1174,6 +1193,7 @@ mod tests {
             instruction: "go on".into(),
             archived: false,
             archive_error: Some("pinned".into()),
+            children: None,
             at,
         };
         let json = serde_json::to_value(&superseded).unwrap();
@@ -1544,9 +1564,11 @@ mod tests {
             run_id: uuid::Uuid::nil(),
             version: "0.7.319".into(),
             release_url: "https://github.com/DorskFR/cctui/releases/tag/v0.7.319".into(),
+            serves: None,
         };
         let json = serde_json::to_string(&f).unwrap();
         assert!(json.contains(r#""type":"run_update_hook""#), "{json}");
+        assert!(!json.contains("serves"), "{json}");
         let back: DaemonFrameDown = serde_json::from_str(&json).unwrap();
         match back {
             DaemonFrameDown::RunUpdateHook { version, .. } => assert_eq!(version, "0.7.319"),

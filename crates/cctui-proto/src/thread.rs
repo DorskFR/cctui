@@ -25,6 +25,23 @@ impl FollowupReason {
     }
 }
 
+/// The child sessions a follow-up took over from its source, and those
+/// archived with it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct ChildrenHandedOver {
+    pub moved: u32,
+    pub archived: u32,
+}
+
+impl ChildrenHandedOver {
+    /// `None` when there was nothing to hand over.
+    #[must_use]
+    pub const fn shown(self) -> Option<Self> {
+        if self.moved == 0 && self.archived == 0 { None } else { Some(self) }
+    }
+}
+
 /// A block cctui injected into a generation's first turn. The history above
 /// it already shows that content, so clients hide it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +73,8 @@ pub enum ThreadEntry {
         reason: Option<FollowupReason>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instruction: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        children: Option<ChildrenHandedOver>,
     },
     Unreadable {
         session_id: String,
@@ -147,22 +166,10 @@ impl std::fmt::Display for ThreadCursor {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_cursor_round_trips_and_rejects_garbage() {
-        let c = ThreadCursor { generation: 3, seq: 4_242 };
-        assert_eq!(ThreadCursor::parse(&c.to_string()), Some(c));
-        assert_eq!(
-            ThreadCursor::parse("2:-1"),
-            Some(ThreadCursor { generation: 2, seq: ThreadCursor::MARKER_SEQ })
-        );
-        for bad in ["", "3", "0:5", "x:1", "2:-2", "2:y", "-1:3"] {
-            assert_eq!(ThreadCursor::parse(bad), None, "{bad}");
-        }
-        assert!(ThreadCursor { generation: 2, seq: 9 } < ThreadCursor { generation: 3, seq: -1 });
-    }
 
     #[test]
     fn entries_are_tagged_by_kind_and_omit_absent_fields() {
@@ -185,6 +192,7 @@ mod tests {
             at,
             reason: None,
             instruction: None,
+            children: None,
         };
         let v = serde_json::to_value(&marker).unwrap();
         assert_eq!(v["entry"], "followup_marker");

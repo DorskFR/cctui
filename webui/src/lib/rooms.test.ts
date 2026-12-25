@@ -4,7 +4,9 @@ import {
 	canCreate,
 	matchByName,
 	pickable,
+	postReaches,
 	remoteMembers,
+	roomsOf,
 	type Room,
 	type RoomMember
 } from './rooms';
@@ -20,13 +22,28 @@ function member(id: string, state: RoomMember['state'] = 'live'): RoomMember {
 }
 
 function room(id: string, name: string, archived = false): Room {
-	return { id, name, archived, members: [member('a')] };
+	return { id, name, archived, max_members: 32, members: [member('a')] };
 }
 
 describe('pickable', () => {
 	it('offers only live rooms', () => {
 		const rooms = [room('r1', 'wave 23'), room('r2', 'old', true)];
 		expect(pickable(rooms).map((r) => r.id)).toEqual(['r1']);
+	});
+});
+
+describe('a session in several rooms', () => {
+	const both = [room('r1', 'one'), room('r2', 'two'), room('r3', 'old', true)];
+	it('lists its live rooms', () => {
+		expect(roomsOf(both, 'a').map((r) => r.id)).toEqual(['r1', 'r2']);
+	});
+	it('is not archived with one of them', () => {
+		expect(archivableMembers(both[0], both)).toEqual([]);
+		expect(archivableMembers(both[0], [both[0], both[2]])).toHaveLength(1);
+	});
+	it('counts only live sessions as reached by a post', () => {
+		const r = { ...both[0], members: [member('a'), member('b', 'ended')] };
+		expect(postReaches(r)).toBe(1);
 	});
 });
 
@@ -64,6 +81,7 @@ describe('archivableMembers', () => {
 		id: 'r-1',
 		name: 'wave 23',
 		archived: false,
+		max_members: 32,
 		members
 	});
 
@@ -80,7 +98,7 @@ describe('archivableMembers', () => {
 
 describe('remote members', () => {
 	const remote: RoomMember = { ...member('remote:1'), adapter: null, remote: true };
-	const r: Room = { id: 'r', name: 'x', archived: false, members: [member('a'), remote] };
+	const r: Room = { id: 'r', name: 'x', archived: false, max_members: 32, members: [member('a'), remote] };
 
 	it('are listed apart', () => {
 		expect(remoteMembers(r).map((x) => x.session_id)).toEqual(['remote:1']);

@@ -75,6 +75,18 @@ describe('TrustCard', () => {
 		expect(button(m.trust_accept())?.disabled).toBe(true);
 	});
 
+	it('can be answered again when the answer was not sent', async () => {
+		const onrespond = await render();
+		onrespond.mockReturnValueOnce(false);
+		button(m.trust_accept())?.click();
+		await flush();
+		expect(button(m.trust_accept())?.disabled).toBe(false);
+		button(m.trust_accept())?.click();
+		await flush();
+		expect(onrespond).toHaveBeenCalledTimes(2);
+		expect(button(m.trust_accept())?.disabled).toBe(true);
+	});
+
 	it('Cancel stops the session only after the confirm', async () => {
 		const onrespond = await render();
 		button(m.common_cancel())?.click();

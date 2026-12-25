@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -360,7 +360,7 @@ pub fn plugin_backend_route(path: &str) -> Option<&str> {
 }
 
 /// Whether `id` was spawned, directly or further down, by session `root`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_descends_from", session_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %id))]
 pub async fn session_descends_from(
     pool: &PgPool,
     id: &str,
@@ -488,6 +488,8 @@ pub struct AuthConfig {
     misses: Arc<MissCache>,
     failures: Arc<crate::peer_limits::Limiter>,
     trusted_hops: usize,
+    /// Shared by the clones: known only once the relying party is built.
+    asks_for_passkeys: Arc<AtomicBool>,
     lookups: Arc<AtomicU64>,
     db_lookups: Arc<AtomicU64>,
 }
@@ -509,6 +511,7 @@ impl AuthConfig {
             misses,
             failures: Arc::default(),
             trusted_hops: 0,
+            asks_for_passkeys: Arc::default(),
             lookups: Arc::default(),
             db_lookups: Arc::default(),
         }
@@ -522,6 +525,16 @@ impl AuthConfig {
         self
     }
 
+    /// This server can verify passkeys, so [`crate::step_up`] applies.
+    pub fn ask_for_passkeys(&self) {
+        self.asks_for_passkeys.store(true, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn asks_for_passkeys(&self) -> bool {
+        self.asks_for_passkeys.load(Ordering::Relaxed)
+    }
+
     fn admin(&self) -> Arc<AdminTokens> {
         Arc::clone(&self.admin.read().unwrap_or_else(PoisonError::into_inner))
     }
@@ -533,7 +546,7 @@ impl AuthConfig {
     /// Replaces the env admin tokens. The new set authenticates from the swap
     /// on (seeded on first use if seeding here fails); tokens no longer in it
     /// are revoked and purged afterwards, so one of the two always works.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_admin_tokens"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn set_admin_tokens(&self, tokens: Vec<String>) {
         let next = Arc::new(AdminTokens::new(tokens));
         let previous = std::mem::replace(
@@ -548,7 +561,7 @@ impl AuthConfig {
         }
     }
 
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "retire_env_admin", count = hashes.len()))]
+    #[tracing::instrument(target = "otel", skip_all, fields(count = hashes.len()))]
     async fn retire_env_admin(&self, hashes: &[String]) {
         if let Err(e) = sqlx::query(
             "UPDATE auth_keys SET revoked_at = now() \
@@ -593,7 +606,7 @@ impl AuthConfig {
     /// Idempotent: re-run safe on every startup. Best-effort — a transient DB error is
     /// logged, never fatal, because env-token validation also still works through the cheap
     /// env short-circuit in `validate()`.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "seed_admin"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn seed_admin(&self) {
         let admin = self.admin();
         if admin.tokens.is_empty() {
@@ -955,7 +968,7 @@ impl AuthConfig {
 
     /// An env admin token with no `auth_keys` row at all was never seeded (DB
     /// unavailable at startup): seed it and retry. A revoked row is final.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reseed_env_admin"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn reseed_env_admin(&self, hash: &str) -> Result<Option<Lookup>, sqlx::Error> {
         let seeded: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM auth_keys WHERE key_hash = $1)")
@@ -973,7 +986,7 @@ impl AuthConfig {
     ///
     /// A hash with an `auth_keys` row in any state never falls back to the
     /// legacy tables, so a revoked or expired key stays dead.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn resolve(&self, hash: &str) -> Result<Option<Lookup>, sqlx::Error> {
         if let Some(resolved) = self.validate_api_key(hash).await? {
             return Ok(Some(resolved));
@@ -995,7 +1008,8 @@ impl AuthConfig {
     /// A worker key ends no later than its issuer's key and its dispatcher's key.
     ///
     /// Scopes = `key_acls` ∩ `user_acls`, narrowed to [`worker_key_scopes`] for a
-    /// session-bound worker key.
+    /// session-bound worker key. An env admin's row counts only while its token
+    /// is configured.
     async fn validate_api_key(&self, hash: &str) -> Result<Option<Lookup>, sqlx::Error> {
         #[derive(sqlx::FromRow)]
         struct KeyRow {
@@ -1044,6 +1058,14 @@ impl AuthConfig {
         else {
             return Ok(None);
         };
+        // A restart has no previous token list to retire from: a row left by a
+        // token no longer configured is refused here.
+        if kind == crate::key_authority::ENV_ADMIN_KIND
+            && user_id.is_nil()
+            && !self.is_env_admin(hash)
+        {
+            return Ok(None);
+        }
         #[cfg(test)]
         if let Ok(pause) = SLOW_GRANTS.try_with(|pause| *pause) {
             tokio::time::sleep(pause).await;
@@ -1257,7 +1279,11 @@ pub struct NewKey<'a> {
 
 /// Register a freshly-minted key and its grant. Returns the key id; a hash
 /// that is already registered is an error, never merged into the existing key.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "register_key", user_id = %key.user_id, machine_id = ?key.machine_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %key.user_id, machine_id = ?key.machine_id)
+)]
 pub async fn register_key<'c>(
     exec: impl sqlx::Acquire<'c, Database = sqlx::Postgres>,
     key: NewKey<'_>,
@@ -1295,7 +1321,11 @@ pub async fn register_key<'c>(
 
 /// Whether the credential behind `ctx` belongs to a person rather than a
 /// machine or dispatcher. Only a human credential may mint human tokens.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "is_human_credential", user_id = %ctx.user_id, key_id = %ctx.key_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, key_id = %ctx.key_id)
+)]
 pub async fn is_human_credential(pool: &PgPool, ctx: &AuthContext) -> Result<bool, sqlx::Error> {
     if ctx.machine_id.is_some() {
         return Ok(false);
@@ -1360,12 +1390,13 @@ pub fn token_from_cookies(headers: &http::HeaderMap) -> Option<String> {
 /// transports never diverge.
 #[must_use]
 pub fn bearer_or_cookie(headers: &http::HeaderMap) -> Option<String> {
-    headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_string)
-        .or_else(|| token_from_cookies(headers))
+    bearer(headers).map(str::to_string).or_else(|| token_from_cookies(headers))
+}
+
+/// The token of an `Authorization: Bearer` header.
+#[must_use]
+pub fn bearer(headers: &http::HeaderMap) -> Option<&str> {
+    headers.get(http::header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
 }
 
 /// Whether the request reached us over TLS, so the `Secure` cookie attribute is safe to set.
@@ -1698,8 +1729,23 @@ mod tests {
             seeded.push((uid, key));
         }
 
+        // It reads every user while other tests delete theirs.
+        let rerun = async || {
+            for _ in 0..50 {
+                match sqlx::raw_sql(sql).execute(&pool).await {
+                    Err(e)
+                        if e.as_database_error()
+                            .is_some_and(sqlx::error::DatabaseError::is_foreign_key_violation) =>
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    done => return done.map(drop),
+                }
+            }
+            panic!("a user went away during every one of 50 runs");
+        };
         for _ in 0..2 {
-            sqlx::raw_sql(sql).execute(&pool).await.expect("the migration reruns cleanly");
+            rerun().await.expect("the migration reruns cleanly");
         }
 
         let both: BTreeSet<Scope> = [Scope::Read, Scope::Spawn, Scope::Dispatch].into();
@@ -1890,6 +1936,41 @@ mod tests {
 
         sqlx::query("DELETE FROM auth_keys WHERE key_hash = $1")
             .bind(&hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    /// A restart with a new `CCTUI_ADMIN_TOKENS` never sees the old list, so
+    /// nothing revoked the old token's row.
+    #[tokio::test]
+    async fn an_env_admin_token_dropped_by_a_restart_stops_authenticating() {
+        let name = "an_env_admin_token_dropped_by_a_restart_stops_authenticating";
+        let Some(url) = crate::test_support::db_url(name) else { return };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let old = format!("{TOKEN_PREFIX}old-{}", Uuid::new_v4());
+        let new = format!("{TOKEN_PREFIX}new-{}", Uuid::new_v4());
+        let before = AuthConfig::new(vec![old.clone()], pool.clone());
+        before.seed_admin().await;
+        assert!(before.validate(&old).await.is_some_and(|c| c.is_admin()));
+
+        for tokens in [vec![new.clone()], Vec::new()] {
+            let restarted = AuthConfig::new(tokens.clone(), pool.clone());
+            restarted.seed_admin().await;
+            assert!(restarted.validate(&old).await.is_none(), "{} configured", tokens.len());
+            for token in &tokens {
+                assert!(restarted.validate(token).await.is_some_and(|c| c.is_admin()));
+            }
+        }
+        let rolled_back = AuthConfig::new(vec![old.clone()], pool.clone());
+        assert!(rolled_back.validate(&old).await.is_some_and(|c| c.is_admin()));
+
+        sqlx::query("DELETE FROM auth_keys WHERE key_hash = ANY($1)")
+            .bind(vec![sha256_hex(&old), sha256_hex(&new)])
             .execute(&pool)
             .await
             .unwrap();

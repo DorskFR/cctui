@@ -1,5 +1,6 @@
-//! Rooms: a field on `sessions` that groups them, and the permission boundary
-//! [`crate::peer_policy`] reads. A session belongs to at most one room.
+//! Rooms: named groups of sessions, and the permission boundary
+//! [`crate::peer_policy`] reads. A session may be in several; `sessions.room_id`
+//! is the first, the one lists group by.
 //!
 //! On top of that, `CctuiRoom post` broadcasts to the room: one message, delivered
 //! to every other live session in it.
@@ -36,7 +37,31 @@ pub struct Room {
     pub id: Uuid,
     pub name: String,
     pub archived: bool,
+    /// Sessions this room may hold, from the server setting.
+    pub max_members: usize,
     pub members: Vec<Member>,
+}
+
+/// Instance setting: sessions a room may hold.
+pub const MEMBER_LIMIT_KEY: &str = "room_max_members";
+pub const DEFAULT_MEMBER_LIMIT: u32 = 32;
+/// Every post starts a turn in each member, so the setting is bounded too.
+pub const MEMBER_LIMIT_CEILING: u32 = 100;
+
+/// `None` for a saved value that is not a usable limit.
+#[must_use]
+pub fn parse_member_limit(saved: &serde_json::Value) -> Option<u32> {
+    saved
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| (2..=MEMBER_LIMIT_CEILING).contains(n))
+}
+
+pub async fn member_limit(pool: &sqlx::PgPool) -> Result<usize, sqlx::Error> {
+    let saved =
+        cctui_server_kernel::store::settings::instance_setting(pool, MEMBER_LIMIT_KEY).await?;
+    let limit = saved.as_ref().and_then(parse_member_limit).unwrap_or(DEFAULT_MEMBER_LIMIT);
+    Ok(usize::try_from(limit).unwrap_or(usize::MAX))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -138,6 +163,12 @@ fn claims_human(label: &str) -> bool {
     l == "human" || l == "you" || l.ends_with("(human)") || l.ends_with(" human")
 }
 
+/// How many sessions a post by `sender` would reach now.
+#[must_use]
+pub fn recipients(room: &Room, sender: &str) -> usize {
+    room.members.iter().filter(|m| m.state == "live" && m.session_id != sender).count()
+}
+
 /// Who a post is attributed to on the far side of a room link: never a machine
 /// or adapter name, and never "you".
 #[derive(Debug, Clone, Copy)]
@@ -162,7 +193,7 @@ fn wire_name(member: &Member) -> &str {
 /// The standing block a session is told when it joins, delivered through the
 /// same neutral primitive as a post so no harness needs to know about rooms.
 #[must_use]
-pub fn join_preamble(room_name: &str, members: &[Member]) -> String {
+pub fn join_preamble(room_name: &str, room_id: Uuid, members: &[Member]) -> String {
     let roster = if members.is_empty() {
         "nobody else yet".to_owned()
     } else {
@@ -173,21 +204,25 @@ pub fn join_preamble(room_name: &str, members: &[Member]) -> String {
          Members: {roster}.\n\
          Being in a room means you may address these sessions with CctuiPeers, CctuiSend and \
          CctuiHistory, across machines and harnesses, and they may address you.\n\
-         To say something to the whole room at once, call CctuiRoom with action \"post\". Nothing \
+         To say something to the whole room at once, call CctuiRoom with action \"post\" (room_id \
+         {room_id}, needed once you are in more than one room). A post starts a turn in each of \
+         the other live sessions ({} now), so post what they all need to know. Nothing \
          else you write reaches the room — your ordinary replies stay in your own conversation, so \
          you will not echo yourself by working normally. Messages wrapped in <cctui-room> come \
          from another session in this room, not from the human who runs you.\n\
          </cctui-room-joined>",
         attr(room_name),
         attr(room_name),
+        members.iter().filter(|m| m.state == "live").count(),
     )
 }
 
 const MEMBERS_SQL: &str = "\
 SELECT s.id, s.session_name, s.adapter_id, m.name, s.status \
-  FROM sessions s \
+  FROM session_rooms sr \
+  JOIN sessions s ON s.id = sr.session_id \
   LEFT JOIN machines m ON m.id = s.machine_uuid \
- WHERE s.room_id = $1 \
+ WHERE sr.room_id = $1 AND (s.status IS DISTINCT FROM 'archived' OR s.id = $2) \
  ORDER BY s.registered_at, s.id";
 
 type MemberRow = (String, Option<String>, Option<String>, Option<String>, Option<String>);
@@ -204,15 +239,26 @@ fn member_of(r: MemberRow) -> Member {
     }
 }
 
-/// Local sessions in the room.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "members", room_id = %room_id))]
+/// Local sessions in the room. An archived one keeps its place on record, so the
+/// archived list still groups by room, but it is no longer a member.
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room_id))]
 pub async fn members(pool: &sqlx::PgPool, room_id: Uuid) -> Result<Vec<Member>, sqlx::Error> {
-    let rows: Vec<MemberRow> = sqlx::query_as(MEMBERS_SQL).bind(room_id).fetch_all(pool).await?;
+    members_and(pool, room_id, None).await
+}
+
+/// [`members`], plus the session `also` when it is in the room but archived.
+async fn members_and(
+    pool: &sqlx::PgPool,
+    room_id: Uuid,
+    also: Option<&str>,
+) -> Result<Vec<Member>, sqlx::Error> {
+    let rows: Vec<MemberRow> =
+        sqlx::query_as(MEMBERS_SQL).bind(room_id).bind(also).fetch_all(pool).await?;
     Ok(rows.into_iter().map(member_of).collect())
 }
 
 /// Sessions on other cctuis that joined the room through an active link.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "remote_members", room_id = %room_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room_id))]
 pub async fn remote_members(
     pool: &sqlx::PgPool,
     room_id: Uuid,
@@ -233,7 +279,7 @@ pub async fn remote_members(
         .collect())
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "all_members", room_id = %room_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room_id))]
 async fn all_members(pool: &sqlx::PgPool, room_id: Uuid) -> Result<Vec<Member>, sqlx::Error> {
     let mut out = members(pool, room_id).await?;
     out.extend(remote_members(pool, room_id).await?);
@@ -242,7 +288,7 @@ async fn all_members(pool: &sqlx::PgPool, room_id: Uuid) -> Result<Vec<Member>, 
 
 /// A room the caller owns, with its members. `None` for another owner's room or
 /// an unknown id — the same answer, so an id's existence never leaks.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "load", room_id = %room_id, user_id = %owner))]
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room_id, user_id = %owner))]
 pub async fn load(
     pool: &sqlx::PgPool,
     room_id: Uuid,
@@ -259,11 +305,12 @@ pub async fn load(
         id,
         name,
         archived: archived_at.is_some(),
+        max_members: member_limit(pool).await?,
         members: all_members(pool, room_id).await?,
     }))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list", user_id = %owner))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 pub async fn list(pool: &sqlx::PgPool, owner: Uuid) -> Result<Vec<Room>, sqlx::Error> {
     let rows: Vec<(Uuid, String, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
         "SELECT id, name, archived_at FROM rooms WHERE user_id = $1 \
@@ -272,36 +319,38 @@ pub async fn list(pool: &sqlx::PgPool, owner: Uuid) -> Result<Vec<Room>, sqlx::E
     .bind(owner)
     .fetch_all(pool)
     .await?;
+    let max_members = member_limit(pool).await?;
     let mut out = Vec::with_capacity(rows.len());
     for (id, name, archived_at) in rows {
         out.push(Room {
             id,
             name,
             archived: archived_at.is_some(),
+            max_members,
             members: all_members(pool, id).await?,
         });
     }
     Ok(out)
 }
 
-/// The live room a session is in, if any. One row by construction: the room is
-/// a column, so a tool call never has to disambiguate between several.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "room_of_session", session_id = %session_id))]
-pub async fn room_of_session(
+/// The live rooms a session is in, in the order it joined them.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn rooms_of_session(
     pool: &sqlx::PgPool,
     session_id: &str,
-) -> Result<Option<(Uuid, String)>, sqlx::Error> {
+) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT r.id, r.name FROM sessions s \
-           JOIN rooms r ON r.id = s.room_id AND r.archived_at IS NULL \
-          WHERE s.id = $1",
+        "SELECT r.id, r.name FROM session_rooms sr \
+           JOIN rooms r ON r.id = sr.room_id AND r.archived_at IS NULL \
+          WHERE sr.session_id = $1 ORDER BY sr.joined_at, r.id",
     )
     .bind(session_id)
-    .fetch_optional(pool)
+    .fetch_all(pool)
     .await
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "timeline", room_id = %room_id))]
+/// The posts after `after`, or the newest ones without it, oldest first.
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room_id))]
 pub async fn timeline(
     pool: &sqlx::PgPool,
     room_id: Uuid,
@@ -309,16 +358,22 @@ pub async fn timeline(
     limit: i64,
 ) -> Result<Vec<RoomMessage>, sqlx::Error> {
     type Row = (i64, Option<String>, String, String, chrono::DateTime<chrono::Utc>);
-    let rows: Vec<Row> = sqlx::query_as(
+    let page = if after.is_some() {
         "SELECT seq, sender_session_id, sender_label, body, created_at FROM room_messages \
-         WHERE room_id = $1 AND ($2::bigint IS NULL OR seq > $2) \
-         ORDER BY seq LIMIT $3",
-    )
-    .bind(room_id)
-    .bind(after)
-    .bind(limit.clamp(1, 500))
-    .fetch_all(pool)
-    .await?;
+         WHERE room_id = $1 AND seq > $2 ORDER BY seq LIMIT $3"
+    } else {
+        "SELECT seq, sender_session_id, sender_label, body, created_at FROM room_messages \
+         WHERE room_id = $1 AND $2::bigint IS NULL ORDER BY seq DESC LIMIT $3"
+    };
+    let mut rows: Vec<Row> = sqlx::query_as(page)
+        .bind(room_id)
+        .bind(after)
+        .bind(limit.clamp(1, 500))
+        .fetch_all(pool)
+        .await?;
+    if after.is_none() {
+        rows.reverse();
+    }
     Ok(rows
         .into_iter()
         .map(|(seq, sender_session_id, sender_label, body, created_at)| RoomMessage {
@@ -426,7 +481,8 @@ pub fn check_sender(room: &Room, sender: Option<&str>) -> Result<(), PostRefusal
 pub struct Receipt {
     pub session_id: String,
     pub label: String,
-    /// `delivered` | `archived` | `ended` | `offline`.
+    /// `delivered` | `archived` | `ended` | `offline` | `followup_starting`
+    /// | `held_cold`.
     pub outcome: &'static str,
 }
 
@@ -439,7 +495,11 @@ pub struct Broadcast {
 
 /// Append a row to the room's timeline under the room's row lock, so concurrent
 /// posts get distinct, ordered `seq`s.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record", room_id = %room_id, session_id = ?sender_session_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(room_id = %room_id, session_id = ?sender_session_id)
+)]
 async fn record(
     state: &impl ExtrasContext,
     room_id: Uuid,
@@ -477,7 +537,7 @@ async fn record(
 
 /// Deliver an already-recorded post to every live local member except
 /// `skip_session`, and forward it to every active room link except `skip_link`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "deliver_all", room_id = %room.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room.id))]
 async fn deliver_all(
     state: &impl ExtrasContext,
     room: &Room,
@@ -488,14 +548,28 @@ async fn deliver_all(
     skip_link: Option<Uuid>,
 ) -> Vec<Receipt> {
     use crate::cctuiverse::{Payload, SendOutcome};
+    let from = crate::routes::peer::Origin {
+        sender: skip_session,
+        source: if matches!(wire_sender, WireSender::Human) {
+            crate::routes::peer::PERSON
+        } else {
+            "room"
+        },
+        ask: true,
+    };
     let mut receipts = Vec::with_capacity(room.members.len());
     for member in room.members.iter().filter(|m| !m.remote) {
         if Some(member.session_id.as_str()) == skip_session {
             continue;
         }
-        let outcome =
-            crate::routes::peer::deliver(state, &member.session_id, member.state, text.clone())
-                .await;
+        let outcome = crate::routes::peer::deliver(
+            state,
+            &member.session_id,
+            member.state,
+            text.clone(),
+            from,
+        )
+        .await;
         receipts.push(Receipt {
             session_id: member.session_id.clone(),
             label: member.label(),
@@ -544,7 +618,7 @@ impl Broadcast {
 /// distinct, ordered numbers in the timeline `peek` reads. Delivery then happens
 /// right here, one [`crate::routes::peer::deliver`] per member: best effort, never
 /// retried, every outcome reported back to the caller.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "post", room_id = %room.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room.id))]
 pub async fn post(
     state: &impl ExtrasContext,
     room: &Room,
@@ -587,7 +661,7 @@ pub async fn post(
 ///
 /// Never forwarded back to `from_link`, and a joiner side only delivers what it
 /// receives into its own session, so a post cannot loop between servers.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fanout_remote_post", room_id = %room_id, link_id = %from_link))]
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room_id, link_id = %from_link))]
 pub async fn fanout_remote_post(
     state: &impl ExtrasContext,
     room_id: Uuid,
@@ -602,12 +676,13 @@ pub async fn fanout_remote_post(
             .fetch_optional(state.pool())
             .await?;
     let Some((name, archived_at)) = row else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "not found"));
+        return Err(AppError::not_found("not found"));
     };
     let room = Room {
         id: room_id,
         name,
         archived: archived_at.is_some(),
+        max_members: member_limit(state.pool()).await?,
         members: members(state.pool(), room_id).await?,
     };
     check_sender(&room, None)?;
@@ -615,7 +690,7 @@ pub async fn fanout_remote_post(
         .await?
         .into_iter()
         .find(|l| l.id == from_link)
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "not found"))?;
+        .ok_or_else(|| AppError::not_found("not found"))?;
     let host = link.peer_label.as_deref().unwrap_or("remote peer");
     let sender = sender_label.strip_suffix(" (remote)").unwrap_or(sender_label);
     let message = record(state, room_id, None, sender_label, body).await?;
@@ -632,41 +707,88 @@ pub async fn fanout_remote_post(
     Ok(())
 }
 
-/// Put `session_id` in `room`, moving it out of whatever room it was in, then
-/// greet it with the standing preamble.
+/// Rooms one session may be in. Every post to any of them starts a turn in it.
+pub const MAX_ROOMS_PER_SESSION: usize = 10;
+
+/// Write that `session_id` is in `room`: beside its other rooms with `add`,
+/// else instead of them. Whether it is new there, and the rooms it left.
+async fn enter(
+    pool: &sqlx::PgPool,
+    room_id: Uuid,
+    session_id: &str,
+    add: bool,
+) -> Result<(bool, Vec<Uuid>), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let new = sqlx::query(
+        "INSERT INTO session_rooms (session_id, room_id) \
+         SELECT id, $2 FROM sessions WHERE id = $1 ON CONFLICT DO NOTHING",
+    )
+    .bind(session_id)
+    .bind(room_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    let left: Vec<Uuid> = if add {
+        Vec::new()
+    } else {
+        sqlx::query_scalar(
+            "DELETE FROM session_rooms WHERE session_id = $1 AND room_id <> $2 RETURNING room_id",
+        )
+        .bind(session_id)
+        .bind(room_id)
+        .fetch_all(&mut *tx)
+        .await?
+    };
+    sqlx::query(
+        "UPDATE sessions SET room_id = $2 \
+         WHERE id = $1 AND room_id IS DISTINCT FROM $2 AND (NOT $3 OR room_id IS NULL)",
+    )
+    .bind(session_id)
+    .bind(room_id)
+    .bind(add)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((new, left))
+}
+
+/// Put `session_id` in `room`, beside its other rooms with `add` and out of
+/// them without, then greet it with the standing preamble.
 ///
 /// A newcomer is not handed the room's past posts — only what is broadcast from
 /// now on reaches it. `CctuiRoom peek` is how it reads what came before.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_room", room_id = %room.id, user_id = %owner, session_id = %session_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(room_id = %room.id, user_id = %owner, session_id = %session_id)
+)]
 pub async fn set_room(
     state: &impl ExtrasContext,
     room: &Room,
     owner: Uuid,
     session_id: &str,
+    add: bool,
 ) -> Result<Member, AppError> {
-    let moved = sqlx::query(
-        "UPDATE sessions SET room_id = $1 WHERE id = $2 AND (room_id IS DISTINCT FROM $1)",
-    )
-    .bind(room.id)
-    .bind(session_id)
-    .execute(state.pool())
-    .await?
-    .rows_affected()
-        > 0;
-    let joined = members(state.pool(), room.id)
+    let (new, left) = enter(state.pool(), room.id, session_id, add).await?;
+    let joined = members_and(state.pool(), room.id, Some(session_id))
         .await?
         .into_iter()
         .find(|m| m.session_id == session_id)
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "session not found"))?;
-    announce_members(state, room.id, owner);
+        .ok_or_else(|| AppError::not_found("session not found"))?;
+    for id in left.into_iter().chain([room.id]) {
+        announce_members(state, id, owner);
+    }
     // A session already in this room is not greeted again.
-    if !moved {
+    if !new {
         return Ok(joined);
     }
     let others: Vec<Member> =
         room.members.iter().filter(|m| m.session_id != session_id).cloned().collect();
-    let text = join_preamble(&room.name, &others);
-    let outcome = crate::routes::peer::deliver(state, session_id, joined.state, text).await;
+    let text = join_preamble(&room.name, room.id, &others);
+    let greeting = crate::routes::peer::Origin { sender: None, source: "room", ask: false };
+    let outcome =
+        crate::routes::peer::deliver(state, session_id, joined.state, text, greeting).await;
     if outcome != crate::routes::peer::Delivery::Delivered {
         tracing::info!(
             room = %room.id, session = %session_id, outcome = outcome.as_str(),
@@ -676,25 +798,52 @@ pub async fn set_room(
     Ok(joined)
 }
 
-/// Take `session_id` out of whatever room it is in.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "clear_room", user_id = %owner, session_id = %session_id))]
+/// Take `session_id` out of `room`, or out of every room without one.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %owner, session_id = %session_id)
+)]
 pub async fn clear_room(
     state: &impl ExtrasContext,
     owner: Uuid,
     session_id: &str,
-) -> Result<Option<Uuid>, AppError> {
-    let was: Option<Uuid> = sqlx::query_scalar(
-        "UPDATE sessions SET room_id = NULL \
-         WHERE id = $1 AND room_id IS NOT NULL RETURNING room_id",
+    room: Option<Uuid>,
+) -> Result<Vec<Uuid>, AppError> {
+    let mut tx = state.pool().begin().await?;
+    let left = leave(&mut tx, session_id, room).await?;
+    tx.commit().await?;
+    for id in &left {
+        announce_members(state, *id, owner);
+    }
+    Ok(left)
+}
+
+/// The rooms left. The next live one the session is still in becomes its first.
+pub async fn leave(
+    conn: &mut sqlx::PgConnection,
+    session_id: &str,
+    room: Option<Uuid>,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let left: Vec<Uuid> = sqlx::query_scalar(
+        "DELETE FROM session_rooms WHERE session_id = $1 AND ($2::uuid IS NULL OR room_id = $2) \
+         RETURNING room_id",
     )
     .bind(session_id)
-    .fetch_optional(state.pool())
-    .await?
-    .flatten();
-    if let Some(room_id) = was {
-        announce_members(state, room_id, owner);
-    }
-    Ok(was)
+    .bind(room)
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE sessions SET room_id = (SELECT sr.room_id FROM session_rooms sr \
+             JOIN rooms r ON r.id = sr.room_id AND r.archived_at IS NULL \
+            WHERE sr.session_id = $1 ORDER BY sr.joined_at, sr.room_id LIMIT 1) \
+         WHERE id = $1 AND room_id = ANY($2)",
+    )
+    .bind(session_id)
+    .bind(&left)
+    .execute(conn)
+    .await?;
+    Ok(left)
 }
 
 fn announce_members(state: &impl ExtrasContext, room_id: Uuid, owner: Uuid) {
@@ -719,7 +868,17 @@ mod tests {
     }
 
     fn room(members: Vec<Member>) -> Room {
-        Room { id: Uuid::nil(), name: "wave 23".into(), archived: false, members }
+        Room { id: Uuid::nil(), name: "wave 23".into(), archived: false, max_members: 32, members }
+    }
+
+    #[test]
+    fn the_member_limit_takes_only_sane_numbers() {
+        use serde_json::json;
+        assert_eq!(parse_member_limit(&json!(2)), Some(2));
+        assert_eq!(parse_member_limit(&json!(MEMBER_LIMIT_CEILING)), Some(MEMBER_LIMIT_CEILING));
+        for bad in [json!(0), json!(1), json!(MEMBER_LIMIT_CEILING + 1), json!(-4), json!("32")] {
+            assert_eq!(parse_member_limit(&bad), None, "{bad}");
+        }
     }
 
     /// The room envelope must be in the family the webui already detects, and
@@ -836,14 +995,14 @@ mod tests {
     /// preamble still tells the agent so, because that is what stops it echoing.
     #[test]
     fn the_loop_guard_is_stated_where_the_agent_will_read_it() {
-        let text = join_preamble("wave 23", &[member("a")]);
+        let text = join_preamble("wave 23", Uuid::nil(), &[member("a")]);
         assert!(text.contains("stay in your own conversation"), "{text}");
         assert!(text.contains("action \"post\""), "{text}");
     }
 
     #[test]
     fn the_join_preamble_names_the_room_its_sessions_the_permissions_and_the_guard() {
-        let text = join_preamble("wave 23", &[member("a"), member("b")]);
+        let text = join_preamble("wave 23", Uuid::nil(), &[member("a"), member("b")]);
         assert!(text.contains("name=\"wave 23\""), "{text}");
         assert!(text.contains("lane a (claude-code on box-a)"), "{text}");
         assert!(text.contains("lane b (claude-code on box-a)"), "{text}");
@@ -860,7 +1019,7 @@ mod tests {
 
     #[test]
     fn an_empty_room_says_so_rather_than_listing_nothing() {
-        let alone = join_preamble("wave 23", &[]);
+        let alone = join_preamble("wave 23", Uuid::nil(), &[]);
         assert!(alone.contains("nobody else yet"), "{alone}");
     }
 

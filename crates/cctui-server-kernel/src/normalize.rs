@@ -29,18 +29,12 @@ use serde_json::{Value, json};
 pub fn to_agent_event(adapter_id: &str, event_type: &str, payload: &Value) -> Option<AgentEvent> {
     let ts = chrono::Utc::now().timestamp_millis();
     if event_type == "session_ended" {
-        return Some(AgentEvent::Text {
-            content: session_ended_line(payload),
-            meta: true,
-            kind: Some("system_marker".to_owned()),
-            operation: None,
+        return Some(text_event(
+            session_ended_line(payload),
+            true,
+            Some("system_marker".to_owned()),
             ts,
-            message_id: None,
-            usage: None,
-            seq: None,
-            turn_id: None,
-            degraded: false,
-        });
+        ));
     }
     if is_voice_note(event_type, payload) {
         return message_event(payload, ts);
@@ -97,18 +91,7 @@ fn message_event(payload: &Value, ts: i64) -> Option<AgentEvent> {
     match role {
         "user" => {
             let meta = payload.get("meta").and_then(Value::as_bool).unwrap_or(false);
-            Some(AgentEvent::Text {
-                content: format!("▷ User: {text}"),
-                meta,
-                kind: None,
-                operation: None,
-                ts,
-                message_id: None,
-                usage: None,
-                seq: None,
-                turn_id: None,
-                degraded: false,
-            })
+            Some(text_event(format!("▷ User: {text}"), meta, None, ts))
         }
         "assistant"
         | "assistant_thinking"
@@ -130,19 +113,19 @@ fn message_event(payload: &Value, ts: i64) -> Option<AgentEvent> {
                 degraded,
             })
         }
-        "turn_annotation" => Some(AgentEvent::Text {
-            content: text.to_owned(),
-            meta: true,
-            kind: text_kind(role),
-            operation: None,
-            ts,
-            message_id: None,
-            usage: None,
-            seq: None,
-            turn_id: None,
-            degraded: false,
-        }),
+        "turn_annotation" => Some(text_event(text.to_owned(), true, text_kind(role), ts)),
         "system_marker" => {
+            if let Some(id) = notice_id(payload) {
+                return Some(AgentEvent::ToolResult {
+                    tool: String::new(),
+                    output_summary: text.to_owned(),
+                    kind: None,
+                    tool_use_id: Some(id),
+                    error: true,
+                    ts,
+                    seq: None,
+                });
+            }
             if let Some(op) = queue_operation(payload) {
                 return Some(AgentEvent::Text {
                     content: queue_op_text(payload, text),
@@ -157,18 +140,7 @@ fn message_event(payload: &Value, ts: i64) -> Option<AgentEvent> {
                     degraded: false,
                 });
             }
-            Some(AgentEvent::Text {
-                content: format!("· {text}"),
-                meta: true,
-                kind: text_kind(role),
-                operation: None,
-                ts,
-                message_id: None,
-                usage: None,
-                seq: None,
-                turn_id: None,
-                degraded: false,
-            })
+            Some(text_event(format!("· {text}"), true, text_kind(role), ts))
         }
         "summary" => turn_summary_parts(payload).map(|(detail, category, needs_action)| {
             AgentEvent::TurnSummary {
@@ -184,6 +156,21 @@ fn message_event(payload: &Value, ts: i64) -> Option<AgentEvent> {
             Some(AgentEvent::CompactSummary { content: text.to_owned(), ts, seq: None })
         }
         _ => None,
+    }
+}
+
+const fn text_event(content: String, meta: bool, kind: Option<String>, ts: i64) -> AgentEvent {
+    AgentEvent::Text {
+        content,
+        meta,
+        kind,
+        operation: None,
+        ts,
+        message_id: None,
+        usage: None,
+        seq: None,
+        turn_id: None,
+        degraded: false,
     }
 }
 
@@ -207,6 +194,16 @@ fn queue_op_text(payload: &Value, text: &str) -> String {
         }
     }
     text.split_once(": ").map_or_else(String::new, |(_, body)| body.trim().to_owned())
+}
+
+/// A marker the user has to see. Both clients hide markers by default and show what failed, so it
+/// goes out as a failed result of a call of its own.
+fn notice_id(payload: &Value) -> Option<String> {
+    if payload.get("notice").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let at = payload.get("at").and_then(Value::as_i64).unwrap_or_default();
+    Some(format!("cctui-notice-{at}"))
 }
 
 /// Voice notes are written by the server itself, in one shape whatever the
@@ -670,6 +667,14 @@ fn map_daemon_message(payload: &Value) -> Option<Value> {
             "message_id": payload.get("message_id"),
         })),
         "system_marker" => {
+            if let Some(id) = notice_id(payload) {
+                return Some(json!({
+                    "type": "tool_result",
+                    "output_summary": text,
+                    "error": true,
+                    "tool_use_id": id,
+                }));
+            }
             if let Some(op) = queue_operation(payload) {
                 return Some(json!({
                     "type": "text",
@@ -849,6 +854,8 @@ pub fn client_category(v: &Value) -> (&'static str, Option<String>) {
     }
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1123,22 +1130,6 @@ mod tests {
     }
 
     #[test]
-    fn daemon_tool_result_surfaces_is_error_on_live_path() {
-        for (payload, want) in [
-            (json!({ "kind": "tool_result", "content": "boom", "is_error": true }), true),
-            (json!({ "kind": "tool_result", "content": "ok" }), false),
-        ] {
-            match to_agent_event("claude-code", "tool_use", &payload).unwrap() {
-                AgentEvent::ToolResult { error, kind, .. } => {
-                    assert_eq!(error, want);
-                    assert_eq!(kind, None);
-                }
-                other => panic!("expected ToolResult, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
     fn daemon_server_tool_result_maps_to_tagged_tool_result() {
         let p =
             json!({ "kind": "server_tool_result", "tool_use_id": "srv_1", "content": "results" });
@@ -1280,6 +1271,20 @@ mod tests {
         assert_eq!(n["content"], "turn_duration:1234");
         assert_eq!(n["meta"], true);
         assert_eq!(n["kind"], "turn_annotation");
+    }
+
+    #[test]
+    fn a_notice_is_shown_like_a_failure_live_and_stored() {
+        let p =
+            json!({ "role": "system_marker", "text": "Not taken yet", "notice": true, "at": 7 });
+        let stored = for_client("claude-code", "message", p.clone()).unwrap();
+        assert_eq!(stored["type"], "tool_result");
+        assert_eq!(stored["error"], true);
+        let live = serde_json::to_value(to_agent_event("claude-code", "message", &p).unwrap());
+        let live = live.unwrap();
+        for key in ["type", "output_summary", "error", "tool_use_id"] {
+            assert_eq!(live[key], stored[key], "{key}");
+        }
     }
 
     #[test]
@@ -1689,32 +1694,6 @@ mod tests {
     }
 
     #[test]
-    fn claude_tool_call_and_result_carry_the_tool_use_id_on_both_paths() {
-        let call = json!({ "id": "toolu_1", "tool": "Bash", "input": {} });
-        let result = json!({ "kind": "tool_result", "tool_use_id": "toolu_1", "content": "ok" });
-        assert_eq!(
-            for_client("claude-code", "tool_use", call.clone()).unwrap()["tool_use_id"],
-            "toolu_1"
-        );
-        assert_eq!(
-            for_client("claude-code", "tool_use", result.clone()).unwrap()["tool_use_id"],
-            "toolu_1"
-        );
-        match to_agent_event("claude-code", "tool_use", &call) {
-            Some(AgentEvent::ToolCall { tool_use_id, .. }) => {
-                assert_eq!(tool_use_id.as_deref(), Some("toolu_1"));
-            }
-            other => panic!("expected ToolCall, got {other:?}"),
-        }
-        match to_agent_event("claude-code", "tool_use", &result) {
-            Some(AgentEvent::ToolResult { tool_use_id, .. }) => {
-                assert_eq!(tool_use_id.as_deref(), Some("toolu_1"));
-            }
-            other => panic!("expected ToolResult, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn a_tool_payload_without_an_id_maps_without_one() {
         let call = json!({ "tool": "Bash", "input": {} });
         assert!(
@@ -1777,15 +1756,6 @@ mod tests {
         match to_agent_event("codex", "tool_use", &p) {
             Some(AgentEvent::ToolCall { tool, .. }) => assert_eq!(tool, "shell"),
             other => panic!("expected ToolCall, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn claude_live_path_unaffected() {
-        let p = json!({ "role": "assistant", "text": "hello" });
-        match to_agent_event("claude-code", "message", &p) {
-            Some(AgentEvent::Text { content, .. }) => assert_eq!(content, "hello"),
-            other => panic!("expected Text, got {other:?}"),
         }
     }
 

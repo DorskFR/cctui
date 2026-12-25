@@ -36,7 +36,7 @@ function setup(sections: Section[]) {
 			flushSync();
 		},
 		options: () =>
-			[...document.querySelectorAll<HTMLButtonElement>('[role="menuitemcheckbox"]')].map((el) => ({
+			[...document.querySelectorAll<HTMLButtonElement>('[role="menuitemcheckbox"][data-journey]')].map((el) => ({
 				el,
 				key: el.getAttribute('data-journey-key'),
 				checked: el.getAttribute('aria-checked') === 'true'
@@ -82,6 +82,17 @@ it('never lets the last enabled section be turned off', async () => {
 	menu.option('live').el.click();
 	flushSync();
 	expect(menu.option('live').checked).toBe(true);
+});
+
+it('starts on sessions started by anyone and narrows to the scheduled ones', async () => {
+	const menu = setup(SECTIONS.map((s) => s.value));
+	await menu.open();
+	const on = () => document.querySelector('[data-started-by][aria-checked="true"]')?.getAttribute('data-started-by');
+	expect(on()).toBe('all');
+	document.querySelector<HTMLElement>('[data-started-by="scheduled"]')?.click();
+	flushSync();
+	expect(on()).toBe('scheduled');
+	expect(document.querySelector('[data-tsu="Badge"]')).not.toBeNull();
 });
 
 it('counts the enabled sections on the trigger while any section is off', () => {

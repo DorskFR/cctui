@@ -57,7 +57,6 @@ async function stub(page: Page) {
 		const req = route.request();
 		const path = new URL(req.url()).pathname.replace('/api/v1', '');
 		if (path === '/accounts') return route.fulfill({ json: state });
-		if (path === '/accounts/usage/closes') return route.fulfill({ json: { closes: [], summary: [] } });
 		const one = /^\/accounts\/([^/]+)$/.exec(path);
 		if (one && req.method() === 'PATCH') {
 			const body = req.postDataJSON() as { pool_eligible?: boolean };

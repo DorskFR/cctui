@@ -1,10 +1,11 @@
 import { expect, test } from '@playwright/test';
 import { ACCT, crumbs, stub } from './account-page.fixture';
+import { resize } from './tiles.fixture';
 
 const SHOTS = process.env.ACCOUNT_PAGE_SHOTS;
 
 test.describe('account page', () => {
-	test('the gear opens the provider page and the breadcrumb walks back up', async ({ page }) => {
+	test('the gear and the card menu open the owner\'s pages, and the breadcrumb walks back up', async ({ page }) => {
 		await page.setViewportSize({ width: 1400, height: 1000 });
 		await stub(page);
 		await page.goto('/accounts', { waitUntil: 'domcontentloaded' });
@@ -34,18 +35,13 @@ test.describe('account page', () => {
 
 		await crumbs(page).getByRole('link', { name: 'Accounts' }).click();
 		await expect(page).toHaveURL('/accounts');
-	});
 
-	test('deep links land on the tab and picking a tab updates the URL', async ({ page }) => {
-		await page.setViewportSize({ width: 1400, height: 1000 });
-		await stub(page);
-		await page.goto(`/accounts/${ACCT}/providers/p-claude/aliases`, { waitUntil: 'domcontentloaded' });
-		const settings = page.locator('#provider-settings');
-		await expect(settings).toBeVisible({ timeout: 30_000 });
-		await expect(settings.locator('[aria-current="page"], .active').first()).toContainText('Aliases');
-
-		await settings.getByRole('button', { name: 'Limits', exact: true }).click();
-		await expect(page).toHaveURL(`/accounts/${ACCT}/providers/p-claude/limits`);
+		await test.step('from the card menu', async () => {
+			await card.locator('[data-journey="account-menu"]').getByRole('button').click();
+			await page.getByRole('menuitem', { name: 'Edit', exact: true }).click();
+			await expect(page).toHaveURL(`/accounts/${ACCT}`);
+			await expect(page.locator('[data-journey="account-provider-row"]')).toHaveCount(2);
+		});
 	});
 
 	test('the old provider query forwards to the provider page', async ({ page }) => {
@@ -55,7 +51,7 @@ test.describe('account page', () => {
 		await expect(crumbs(page)).toContainText(/alpha.*Codex/);
 	});
 
-	test('provider rows span the panel: header and bars on its left padding, chevron on its right', async ({ page }) => {
+	test('provider rows span the panel, and on a phone the page is at most two screens', async ({ page }) => {
 		await page.setViewportSize({ width: 1680, height: 1000 });
 		await stub(page);
 		await page.goto(`/accounts/${ACCT}`, { waitUntil: 'domcontentloaded' });
@@ -92,6 +88,33 @@ test.describe('account page', () => {
 			expect(b.bars.width, dump).toBeGreaterThanOrEqual((inner.right - inner.left) * 0.9);
 		}
 		if (SHOTS) await page.screenshot({ path: `${SHOTS}/account-1680.png`, fullPage: true });
+
+		await test.step('390px', async () => {
+			await resize(page, { width: 390, height: 844 });
+			await expect(page.locator('[data-journey="account-provider-row"]')).toHaveCount(2, { timeout: 30_000 });
+			await expect(page.locator('[data-journey="account-summary-env"]')).toContainText('2 variable');
+			await expect(page.locator('[data-journey="account-summary-guard"]')).toContainText('On, 1 rule');
+			await expect(page.locator('[data-journey="account-summary-tokens"]')).toBeVisible();
+			await expect(page.getByRole('button', { name: 'Delete account' })).toBeVisible();
+			if (SHOTS) await page.screenshot({ path: `${SHOTS}/account-390.png`, fullPage: true });
+
+			const m = await page.evaluate(() => {
+				const doc = document.scrollingElement ?? document.documentElement;
+				const main = document.querySelector('main.content') as HTMLElement;
+				return { h: Math.max(main.scrollHeight, doc.scrollHeight), w: doc.scrollWidth, winH: window.innerHeight };
+			});
+			console.log('account page at 390px', JSON.stringify(m));
+			expect(m.h).toBeLessThanOrEqual(2 * m.winH);
+			expect(m.w).toBeLessThanOrEqual(390);
+
+			await expect(page.locator('[data-journey="account-summary-env"]').getByRole('link')).toHaveAttribute(
+				'href',
+				`/accounts/${ACCT}/env`
+			);
+			await page.getByRole('link', { name: 'Open Claude' }).click();
+			await expect(page).toHaveURL(`/accounts/${ACCT}/providers/p-claude`);
+			if (SHOTS) await page.screenshot({ path: `${SHOTS}/provider-390.png`, fullPage: true });
+		});
 	});
 
 	test('a user the account is shared with gets no way to its page, and a direct link goes back to Accounts', async ({
@@ -110,46 +133,5 @@ test.describe('account page', () => {
 		await page.goto(`/accounts/${ACCT}`, { waitUntil: 'domcontentloaded' });
 		await expect(page).toHaveURL('/accounts', { timeout: 30_000 });
 		await expect(page.locator('[data-journey="account-provider-row"]')).toHaveCount(0);
-	});
-
-	test('the owner still reaches the account page from the card menu', async ({ page }) => {
-		await page.setViewportSize({ width: 1400, height: 1000 });
-		await stub(page);
-		await page.goto('/accounts', { waitUntil: 'domcontentloaded' });
-		const card = page.locator('main article.acct').first();
-		await expect(card).toBeVisible({ timeout: 30_000 });
-		await card.locator('[data-journey="account-menu"]').getByRole('button').click();
-		await page.getByRole('menuitem', { name: 'Edit', exact: true }).click();
-		await expect(page).toHaveURL(`/accounts/${ACCT}`);
-		await expect(page.locator('[data-journey="account-provider-row"]')).toHaveCount(2);
-	});
-
-	test('the account page summarises the account in at most two phone screens', async ({ page }) => {
-		await page.setViewportSize({ width: 390, height: 844 });
-		await stub(page);
-		await page.goto(`/accounts/${ACCT}`, { waitUntil: 'domcontentloaded' });
-		await expect(page.locator('[data-journey="account-provider-row"]')).toHaveCount(2, { timeout: 30_000 });
-		await expect(page.locator('[data-journey="account-summary-env"]')).toContainText('2 variable');
-		await expect(page.locator('[data-journey="account-summary-guard"]')).toContainText('On, 1 rule');
-		await expect(page.locator('[data-journey="account-summary-tokens"]')).toBeVisible();
-		await expect(page.getByRole('button', { name: 'Delete account' })).toBeVisible();
-		if (SHOTS) await page.screenshot({ path: `${SHOTS}/account-390.png`, fullPage: true });
-
-		const m = await page.evaluate(() => {
-			const doc = document.scrollingElement ?? document.documentElement;
-			const main = document.querySelector('main.content') as HTMLElement;
-			return { h: Math.max(main.scrollHeight, doc.scrollHeight), w: doc.scrollWidth, winH: window.innerHeight };
-		});
-		console.log('account page at 390px', JSON.stringify(m));
-		expect(m.h).toBeLessThanOrEqual(2 * m.winH);
-		expect(m.w).toBeLessThanOrEqual(390);
-
-		await expect(page.locator('[data-journey="account-summary-env"]').getByRole('link')).toHaveAttribute(
-			'href',
-			`/accounts/${ACCT}/env`
-		);
-		await page.getByRole('link', { name: 'Open Claude' }).click();
-		await expect(page).toHaveURL(`/accounts/${ACCT}/providers/p-claude`);
-		if (SHOTS) await page.screenshot({ path: `${SHOTS}/provider-390.png`, fullPage: true });
 	});
 });

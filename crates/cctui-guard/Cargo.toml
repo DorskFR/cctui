@@ -15,7 +15,7 @@ name = "cctui-guard"
 path = "src/main.rs"
 
 [dependencies]
-rustls.workspace = true
+cctui-tls.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true

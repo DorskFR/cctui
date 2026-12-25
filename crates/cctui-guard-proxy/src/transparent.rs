@@ -14,9 +14,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::denylist::{host_is_denied, ip_is_denied};
+use crate::forward::flight_complete;
 use crate::gate::GatePolicy;
 use crate::inject::Injector;
-use crate::peek::{extract_http_host, extract_sni};
+use crate::peek::{extract_http_host, extract_sni, read_sni};
 use crate::policy::PolicyManager;
 use crate::private_allow::PrivateAllow;
 use crate::server_inject::ServerInjector;
@@ -31,14 +32,20 @@ fn original_dst(stream: &TcpStream) -> anyhow::Result<SocketAddrV4> {
     Ok(SocketAddrV4::new(ip, port))
 }
 
-/// Listens for `REDIRECT`ed connections and enforces policy on each.
-pub struct TransparentListener {
-    listener: TcpListener,
+/// What every connection of the listener needs.
+#[derive(Clone)]
+struct Shared {
     policy: Arc<PolicyManager>,
     injection: Option<Arc<Injector>>,
     private: Arc<PrivateAllow>,
     server: Option<Arc<ServerInjector>>,
     gate: Arc<GatePolicy>,
+}
+
+/// Listens for `REDIRECT`ed connections and enforces policy on each.
+pub struct TransparentListener {
+    listener: TcpListener,
+    shared: Shared,
 }
 
 impl TransparentListener {
@@ -49,25 +56,25 @@ impl TransparentListener {
         private: Arc<PrivateAllow>,
     ) -> anyhow::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
-        Ok(Self {
-            listener,
+        let shared = Shared {
             policy,
             injection,
             private,
             server: None,
             gate: Arc::new(GatePolicy::default()),
-        })
+        };
+        Ok(Self { listener, shared })
     }
 
     #[must_use]
     pub fn with_server(mut self, server: Option<Arc<ServerInjector>>) -> Self {
-        self.server = server;
+        self.shared.server = server;
         self
     }
 
     #[must_use]
     pub fn with_gate(mut self, gate: Arc<GatePolicy>) -> Self {
-        self.gate = gate;
+        self.shared.gate = gate;
         self
     }
 
@@ -81,15 +88,9 @@ impl TransparentListener {
         shutdown: impl std::future::Future<Output = ()>,
         drain: Duration,
     ) -> anyhow::Result<()> {
-        let Self { listener, policy, injection, private, server, gate } = self;
+        let Self { listener, shared } = self;
         crate::shutdown::serve_until(listener, shutdown, drain, move |stream| {
-            let shared = Shared {
-                policy: policy.clone(),
-                injection: injection.clone(),
-                private: private.clone(),
-                server: server.clone(),
-                gate: gate.clone(),
-            };
+            let shared = shared.clone();
             async move {
                 if let Err(e) = handle_connection(stream, shared).await {
                     tracing::debug!("transparent connection ended: {e}");
@@ -111,24 +112,24 @@ struct Peeked {
 /// Peeks the first bytes to recover the intended hostname: the policy is a
 /// hostname allow-list, so matching on the `SO_ORIGINAL_DST` IP would never hit.
 async fn peek_name(conn: &mut TcpStream) -> anyhow::Result<Peeked> {
-    let mut buf = vec![0u8; 4096];
-    let n = match tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf)).await {
-        Ok(Ok(n)) => n,
-        Ok(Err(e)) => return Err(e.into()),
-        Err(_) => 0, // read timed out: no name recovered, fall through to deny
-    };
-    buf.truncate(n);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    while !flight_complete(&buf) {
+        match tokio::time::timeout_at(deadline, conn.read(&mut chunk)).await {
+            Ok(Ok(0)) | Err(_) => break, // no name recovered, fall through to deny
+            Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+            Ok(Err(e)) => return Err(e.into()),
+        }
+    }
+    // Judged by its address alone, such a hello would reach a name no rule saw.
+    if buf.first() == Some(&0x16) && read_sni(&buf).is_none() {
+        tracing::warn!("DENY transparent: unreadable TLS ClientHello");
+        anyhow::bail!("unreadable TLS ClientHello");
+    }
     let sni = extract_sni(&buf);
     let http_host = if sni.is_none() { extract_http_host(&buf) } else { None };
     Ok(Peeked { buf, sni, http_host })
-}
-
-struct Shared {
-    policy: Arc<PolicyManager>,
-    injection: Option<Arc<Injector>>,
-    private: Arc<PrivateAllow>,
-    server: Option<Arc<ServerInjector>>,
-    gate: Arc<GatePolicy>,
 }
 
 // Linear name-recovery → fail-closed policy check → dial → splice flow; the
@@ -277,6 +278,33 @@ mod tests {
         client.write_all(b"x").await.unwrap();
         server.await.unwrap();
         drop(client);
+    }
+
+    /// A whole TLS record that holds one byte of a hello: no name, and no
+    /// connection judged by its address either.
+    #[tokio::test]
+    async fn an_unreadable_hello_ends_the_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        client.write_all(&[0x16, 3, 1, 0, 1, 1]).await.unwrap();
+        let (mut conn, _) = listener.accept().await.unwrap();
+        assert!(peek_name(&mut conn).await.is_err());
+    }
+
+    /// An honest hello may arrive in two packets.
+    #[tokio::test]
+    async fn a_hello_in_two_packets_keeps_its_name() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let hello = crate::forward::tests::client_hello(Some("a.example"));
+        let send = async {
+            client.write_all(&hello[..20]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            client.write_all(&hello[20..]).await.unwrap();
+        };
+        let (peeked, ()) = tokio::join!(peek_name(&mut conn), send);
+        assert_eq!(peeked.unwrap().sni.as_deref(), Some("a.example"));
     }
 
     /// End-to-end-ish: the deny path closes the connection without forwarding.

@@ -10,6 +10,7 @@
 		type LimitResetEntry,
 		type OAuthAccount
 	} from '#lib/queries/index.ts';
+	import { Busy } from '#lib/busy.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { MasterDetail, NavItem, Text } from '@dorsk/tsumikit';
@@ -17,9 +18,10 @@
 	import UsageNoticesEditor from '#lib/components/molecules/UsageNoticesEditor.svelte';
 	import AutoLimitResetEditor from '#lib/components/molecules/AutoLimitResetEditor.svelte';
 	import FireworksProviderEditor from '#lib/components/organisms/FireworksProviderEditor.svelte';
+	import { paceOk } from '#lib/components/molecules/cap-bar.logic.ts';
 	import { editorWindowKeys } from '#lib/components/molecules/usage-windows.ts';
 	import { pagesFor, type PageId } from './pages.logic';
-	import { knobGroups, knobKeyNames } from './knobs.logic';
+	import { claimedKeys, knobGroups } from './knobs.logic';
 	import { ProviderEdit } from './editor.svelte';
 	import AliasesPage from './AliasesPage.svelte';
 	import LimitsPage from './LimitsPage.svelte';
@@ -27,6 +29,7 @@
 	import ModelsPage from './ModelsPage.svelte';
 	import SettingsPage from './SettingsPage.svelte';
 	import AdvancedPage from './AdvancedPage.svelte';
+	import AutoModePage from './AutoModePage.svelte';
 
 	let {
 		account,
@@ -80,12 +83,31 @@
 
 	const groups = $derived(knobGroups(catalog.data));
 	const groupsOn = (id: PageId) => (edit.hasCatalog ? groups.filter((g) => g.page === id) : []);
-	const claimed = $derived(new Set(groups.flatMap((g) => knobKeyNames(g.knobs)).concat(['env'])));
+	const claimed = $derived(claimedKeys(groups));
 	const settableKeys = $derived(new Set((catalog.data?.keys ?? []).map((k) => k.name)));
 	const blockedKeys = $derived(new Set(catalog.data?.blocked ?? []));
 	const catalogLoading = $derived(edit.hasCatalog && !catalog.data && !catalog.error);
 	const catalogFailed = $derived(edit.hasCatalog && !!catalog.error);
-	const changes = $derived(pages.reduce((n, id) => n + edit.changes(groupsOn(id), id), 0));
+	const changes = $derived(
+		pages.reduce((n, id) => n + edit.changes(groupsOn(id), id), 0) +
+			(catalog.data ? edit.unclaimedDiff(groups) : 0)
+	);
+
+	// The account list may be old when the page opens and is fetched again
+	// behind it: an untouched form takes the newer row, an edited one keeps its
+	// values until it is saved or discarded.
+	let adopted = untrack(() => provider);
+	$effect(() => {
+		const row = provider;
+		if (row === adopted || changes > 0 || edit.hasOpenAliasRow) return;
+		adopted = row;
+		untrack(() => {
+			p = row;
+			edit = seed(row, edit.page);
+		});
+	});
+
+	const invalid = $derived(Object.values(edit.soft).some((s) => !paceOk(s.paceCap)));
 
 	const LABELS: Record<PageId, () => string> = {
 		aliases: m.provider_page_aliases,
@@ -94,6 +116,7 @@
 		ui: m.provider_page_ui,
 		privacy: m.provider_page_privacy,
 		tools: m.provider_page_tools,
+		auto: m.provider_page_auto,
 		speed: m.provider_page_speed,
 		reasoning: m.provider_page_reasoning,
 		gateway: m.provider_page_gateway,
@@ -140,18 +163,15 @@
 		}
 	}
 
-	let saving = $state(false);
+	const saving = new Busy();
 	async function save() {
-		saving = true;
-		try {
+		await saving.run(async () => {
 			p = await actions.updateProvider(account.id, p.id, edit.body());
+			// The answer is newer than the row the list still holds.
+			adopted = provider;
 			edit = seed(p, edit.page);
 			toasts.ok(m.accounts_provider_updated());
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			saving = false;
-		}
+		});
 	}
 
 	const discard = () => (edit = seed(p, edit.page));
@@ -202,6 +222,8 @@
 					{/if}
 				{:else if edit.page === 'resets'}
 					<LimitResetsPage entries={usage.data?.limit_resets ?? []} {claiming} onclaim={claim} />
+				{:else if edit.page === 'auto'}
+					<AutoModePage bind:settings={edit.settings} />
 				{:else if edit.page === 'models'}
 					<ModelsPage
 						fireworks={edit.isFireworks}
@@ -248,7 +270,7 @@
 		{/snippet}
 	</MasterDetail>
 
-	<SaveBar dirty={changes > 0} {changes} {saving} onsave={save} ondiscard={discard} {stays} />
+	<SaveBar dirty={changes > 0} {changes} saving={saving.on} {invalid} onsave={save} ondiscard={discard} {stays} />
 </div>
 
 <style>

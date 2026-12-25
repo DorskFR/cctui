@@ -202,6 +202,17 @@ describe('outage view', () => {
 		expect(health.outage).toBe('reconnecting');
 	});
 
+	it('silence is an outage at once, and the probe right after ends it when it is answered', async () => {
+		const { health, probe } = healthWith([false, true]);
+		health.reportSilence();
+		expect(health.outage).toBe('offline');
+		await vi.advanceTimersByTimeAsync(0);
+		expect(probe).toHaveBeenCalledTimes(1);
+		expect(health.outage).toBe('offline');
+		await vi.advanceTimersByTimeAsync(retryDelay(0));
+		expect(health.outage).toBe('none');
+	});
+
 	it('a good probe counts as contact even without a prior request', async () => {
 		const { health } = healthWith([true, false]);
 		health.reportFailure();

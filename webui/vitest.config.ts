@@ -17,6 +17,14 @@ const isolated = include
 		);
 	});
 
+// These need a process of their own: in a VM context OpenTelemetry finds no file
+// name for its require, and stubbing `location` replaces the window's own.
+const ownProcess = [
+	'src/lib/telemetry.tracing.test.ts',
+	'src/lib/ws/client.traceparent.test.ts',
+	'src/lib/components/organisms/Header.test.ts'
+];
+
 // Tests run under node; files that need a DOM opt in with
 // `// @vitest-environment happy-dom`.
 export default defineConfig({
@@ -41,7 +49,17 @@ export default defineConfig({
 		projects: [
 			{
 				extends: true,
-				test: { name: 'isolated', include: isolated }
+				// One VM context per file: isolated like a process, without starting one.
+				test: {
+					name: 'isolated',
+					include: isolated,
+					exclude: ownProcess,
+					pool: 'vmThreads'
+				}
+			},
+			{
+				extends: true,
+				test: { name: 'process', include: ownProcess }
 			},
 			{
 				extends: true,

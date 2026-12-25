@@ -297,7 +297,7 @@ async fn sequential_gateway_env(
         mint_session_env_for_account, resolve_session_accounts, resolve_session_settings,
     };
     assert!(gateway_env_allowed(&state.pool, user_id, machine_id, session_id).await.unwrap());
-    let user_settings = user_settings_of(state, user_id).await;
+    let user_settings = user_settings_of(state, user_id).await.unwrap();
     let whip_phrases = user_settings
         .as_ref()
         .and_then(cctui_server_sessions::routes::settings::whip_stop_phrases_of);
@@ -343,6 +343,10 @@ async fn sequential_gateway_env(
         hook_policy: Some(
             cctui_server_accounts::hook_policy::for_session(&state.pool, session_id).await.unwrap(),
         ),
+        permission_mode: None,
+        model: None,
+        effort: None,
+        deny_rules: Some(Vec::new()),
     }
 }
 
@@ -483,6 +487,100 @@ async fn an_unbound_gateway_env_answers_as_the_sequential_chain_did() {
     assert!(after.env.is_empty());
     assert_eq!(serde_json::to_value(&after).unwrap(), serde_json::to_value(&before).unwrap());
     assert_eq!(session_status(&pool, &sid).await, "ended", "only a bound relaunch un-ends");
+
+    sqlx::query("DELETE FROM session_spawn_capabilities WHERE session_id = $1")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .ok();
+    drop_machines(&pool, &[sid], &[(uid, mid)]).await;
+}
+
+/// A thread codex started itself has no launch on record: it is told the rules of the nearest
+/// session above it that has one. A session of another harness is told that there is none.
+#[tokio::test]
+async fn a_codex_thread_without_a_launch_is_told_the_rules_above_it() {
+    use cctui_proto::hook_policy::SessionHookPolicy;
+    let Some(url) = cctui_server_kernel::test_support::db_url("gateway_env_parent_policy") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+    let state = AppState::for_test(pool.clone());
+    let (uid, mid) = seed_machine(&pool, "genv-parent").await;
+    let mut line = Vec::new();
+    for _ in 0..3 {
+        line.push(seed_owned_session(&pool, uid, mid).await);
+    }
+    for (id, parent) in line.iter().skip(1).zip(&line) {
+        sqlx::query("UPDATE sessions SET parent_id = $2, adapter_id = 'codex' WHERE id = $1")
+            .bind(id)
+            .bind(parent)
+            .execute(&pool)
+            .await
+            .expect("link");
+    }
+    let carried = cctui_server_accounts::hook_policy::carry("claude-code", Vec::new()).unwrap();
+    cctui_server_accounts::hook_policy::record_for_session(&pool, &line[0], &carried)
+        .await
+        .expect("record");
+    for (adapter, want) in [("codex", carried), ("claude-code", SessionHookPolicy::default())] {
+        sqlx::query("UPDATE sessions SET adapter_id = $2 WHERE id = $1")
+            .bind(&line[2])
+            .bind(adapter)
+            .execute(&pool)
+            .await
+            .expect("adapter");
+        let told = super::gateway_env_for(&state, uid, mid, &line[2], true).await.expect("pull");
+        assert_eq!(told.hook_policy, Some(want), "{adapter}");
+    }
+
+    for sql in [
+        "DELETE FROM session_hook_policies WHERE session_id = ANY($1)",
+        "DELETE FROM session_spawn_capabilities WHERE session_id = ANY($1)",
+    ] {
+        sqlx::query(sql).bind(&line).execute(&pool).await.ok();
+    }
+    drop_machines(&pool, &line, &[(uid, mid)]).await;
+}
+
+/// How a session says it runs is what its next launch is told; one that never said has none.
+#[tokio::test]
+async fn gateway_env_serves_the_mode_and_model_the_session_last_reported() {
+    use cctui_proto::adapter::{AdapterEvent, PermissionMode};
+    let Some(url) = cctui_server_kernel::test_support::db_url("gateway_env_mode") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+    let state = AppState::for_test(pool.clone());
+    let (uid, mid) = seed_machine(&pool, "genv-mode").await;
+    let sid = seed_owned_session(&pool, uid, mid).await;
+    let mut served = vec![super::gateway_env_for(&state, uid, mid, &sid, true).await];
+    for mode in [PermissionMode::Ask, PermissionMode::Yolo] {
+        let status = AdapterEvent::Status {
+            local_id: sid.clone(),
+            tempo: None,
+            state: None,
+            detail: None,
+            activity: None,
+            name: None,
+            intent: None,
+            model: Some("flash".to_owned()),
+            effort: Some("high".to_owned()),
+            permission_mode: Some(mode),
+            children: Vec::new(),
+        };
+        cctui_server_sessions::routes::daemon::events::status::on_status_event(&state, status)
+            .await
+            .expect("status stored");
+        served.push(super::gateway_env_for(&state, uid, mid, &sid, true).await);
+    }
+    let served: Vec<_> = served.into_iter().map(|r| r.expect("pull")).collect();
+    let modes: Vec<_> = served.iter().map(|r| r.permission_mode).collect();
+    assert_eq!(modes, [None, Some(PermissionMode::Ask), Some(PermissionMode::Yolo)]);
+    let named: Vec<_> = served.iter().map(|r| r.model.as_deref()).collect();
+    assert_eq!(named, [None, Some("flash"), Some("flash")]);
+    let efforts: Vec<_> = served.iter().map(|r| r.effort.as_deref()).collect();
+    assert_eq!(efforts, [None, Some("high"), Some("high")]);
 
     sqlx::query("DELETE FROM session_spawn_capabilities WHERE session_id = $1")
         .bind(&sid)
@@ -647,4 +745,131 @@ async fn with_plugins_off_a_launch_carries_no_plugins_and_syncs_none() {
         .await
         .ok();
     drop_machines(&pool, &[sid], &[(uid, mid)]).await;
+}
+
+async fn capability_session(test: &str) -> Option<(sqlx::PgPool, Uuid, Uuid, String)> {
+    let url = cctui_server_kernel::test_support::db_url(test)?;
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+    let (uid, mid) = seed_machine(&pool, test).await;
+    let sid = seed_owned_session(&pool, uid, mid).await;
+    Some((pool, uid, mid, sid))
+}
+
+async fn drop_capability_session(pool: &sqlx::PgPool, uid: Uuid, mid: Uuid, sid: String) {
+    cctui_server_kernel::store::spawn_capabilities::delete(pool, &sid).await.ok();
+    drop_machines(pool, &[sid], &[(uid, mid)]).await;
+}
+
+fn narrow_capability(max_children: u32) -> cctui_proto::api::SpawnCapability {
+    cctui_proto::api::SpawnCapability {
+        adapters: vec!["claude-code".into()],
+        max_children: Some(max_children),
+        ..cctui_proto::api::SpawnCapability::default()
+    }
+}
+
+/// With no durable row, the spawn check answers what the launch pull advertised:
+/// the session shown `CctuiAgent` is never refused for lacking a capability.
+#[tokio::test]
+async fn the_spawn_check_and_the_launch_pull_agree_on_a_missing_row() {
+    let Some((pool, uid, mid, sid)) = capability_session("spawn_check_agrees_on_missing_row").await
+    else {
+        return;
+    };
+    let state = AppState::for_test(pool.clone());
+    let default = crate::routes::server_settings::spawn_default_capability(&state).await;
+
+    let checked = cctui_server_dispatch::child_exec::capability_for(&state, &sid).await;
+    let advertised = spawn_capability_for(&state, &sid).await;
+    assert_eq!(checked, Some(default), "the spawn check grants the default");
+    assert_eq!(checked, advertised, "both lookups give one answer");
+
+    drop_capability_session(&pool, uid, mid, sid).await;
+}
+
+/// Archive teardown keeps the capability, and unarchiving a session whose row a
+/// past teardown deleted grants it again, so the resumed session can spawn.
+#[tokio::test]
+async fn a_session_revived_after_archive_can_still_spawn() {
+    use axum::extract::{Path, State};
+    let Some((pool, uid, mid, sid)) = capability_session("revived_session_can_spawn").await else {
+        return;
+    };
+    let granted = narrow_capability(3);
+    cctui_server_kernel::store::spawn_capabilities::upsert(&pool, &sid, &granted).await.unwrap();
+    let state = AppState::for_test(pool.clone());
+    cctui_server_accounts::session_credentials::revoke_session_tokens(&state, &sid).await;
+    let fresh_replica = AppState::for_test(pool.clone());
+    assert_eq!(
+        cctui_server_dispatch::child_exec::capability_for(&fresh_replica, &sid).await,
+        Some(granted),
+        "the teardown kept the session's own grant"
+    );
+
+    cctui_server_kernel::store::spawn_capabilities::delete(&pool, &sid).await.unwrap();
+    sqlx::query("UPDATE sessions SET status = 'archived' WHERE id = $1")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ctx = cctui_server_kernel::auth::AuthContext {
+        user_id: uid,
+        key_id: Uuid::new_v4(),
+        machine_id: None,
+        scopes: std::collections::BTreeSet::new(),
+        expires_at: None,
+    };
+    cctui_server_sessions::routes::sessions::unarchive_session(
+        State(state.clone()),
+        axum::Extension(ctx),
+        Path(sid.clone()),
+    )
+    .await
+    .expect("unarchive");
+    let stored = cctui_server_kernel::store::spawn_capabilities::get(&pool, &sid).await.unwrap();
+    assert!(stored.is_some(), "unarchive re-granted the capability");
+    let cap = cctui_server_dispatch::child_exec::capability_for(&fresh_replica, &sid).await;
+    let req = cctui_proto::api::SpawnChildRequest {
+        adapter: "claude-code".into(),
+        prompt: "go".into(),
+        ..Default::default()
+    };
+    let usage = cctui_server_dispatch::child_policy::Usage::default();
+    assert!(
+        cctui_server_dispatch::child_policy::authorize(cap.as_ref(), &req, &usage).is_ok(),
+        "the revived session may spawn: {cap:?}"
+    );
+
+    drop_capability_session(&pool, uid, mid, sid).await;
+}
+
+/// Two replicas share the database but not memory: a grant one replica read
+/// must not outlive a change the other one wrote.
+#[tokio::test]
+async fn a_capability_read_on_one_replica_does_not_outlive_a_change_on_another() {
+    let Some((pool, uid, mid, sid)) = capability_session("capability_across_replicas").await else {
+        return;
+    };
+    let (replica_1, replica_2) =
+        (AppState::for_test(pool.clone()), AppState::for_test(pool.clone()));
+    cctui_server_kernel::store::spawn_capabilities::upsert(&pool, &sid, &narrow_capability(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        cctui_server_dispatch::child_exec::capability_for(&replica_1, &sid).await,
+        Some(narrow_capability(5))
+    );
+
+    let revoked = narrow_capability(0);
+    cctui_server_kernel::store::spawn_capabilities::upsert(&replica_2.pool, &sid, &revoked)
+        .await
+        .unwrap();
+    assert_eq!(
+        cctui_server_dispatch::child_exec::capability_for(&replica_1, &sid).await,
+        Some(revoked.clone()),
+        "the spawn check sees replica 2's change"
+    );
+    assert_eq!(spawn_capability_for(&replica_1, &sid).await, Some(revoked));
+
+    drop_capability_session(&pool, uid, mid, sid).await;
 }

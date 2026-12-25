@@ -2,6 +2,7 @@ import type { LocalTranscriptsScan } from "@bindings/LocalTranscriptsScan";
 import type { MachineTranscriptScan } from "@bindings/MachineTranscriptScan";
 import type { NotScannedReason } from "@bindings/NotScannedReason";
 import type { PrivacyScanJob } from "@bindings/PrivacyScanJob";
+import type { RescrubRequest } from "@bindings/RescrubRequest";
 import type { ScanCategory } from "@bindings/ScanCategory";
 import type { TranscriptAuditReport } from "@bindings/TranscriptAuditReport";
 
@@ -43,10 +44,6 @@ export function rescrubIdentifierWarnings(job: PrivacyScanJob | null): string[] 
   return (job?.categories ?? []).filter((c) => c.identifier_warning).map((c) => c.category);
 }
 
-export function rescrubSampleLines(category: ScanCategory): string[] {
-  return category.samples.map((s) => `${s.text}   ${s.context}`);
-}
-
 export type RescrubNotice = "failed" | "done" | null;
 
 /** A finished job only notifies the panel that watched it run: the server keeps
@@ -68,6 +65,23 @@ export function rescrubLocal(job: PrivacyScanJob | null): LocalTranscriptsScan |
 /** Stored messages or local transcripts: either has something to mask. */
 export function rescrubHasFindings(job: PrivacyScanJob): boolean {
   return job.substitutions > 0 || (job.local_transcripts?.substitutions ?? 0) > 0;
+}
+
+/** The finished preview an apply can follow. An older server does not say what
+ *  its preview covered, and applying that would reach the whole history. */
+export function rescrubPreview(job: PrivacyScanJob | null): PrivacyScanJob | null {
+  if (job?.status !== "completed" || !job.dry_run || job.since === undefined) return null;
+  return rescrubHasFindings(job) ? job : null;
+}
+
+/** Rewrites what the preview covered, whatever the scope control says now. */
+export function rescrubApplyRequest(preview: PrivacyScanJob): RescrubRequest {
+  return {
+    dry_run: false,
+    session_ids: preview.session_ids,
+    since: preview.since,
+    preview: preview.id,
+  };
 }
 
 export type RescrubMachineNote =

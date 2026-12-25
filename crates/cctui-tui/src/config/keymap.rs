@@ -310,7 +310,7 @@ actions! {
     CopyMessage => "copy-message", "Copy the focused line as Markdown";
     CopyCodeBlock => "copy-code-block", "Copy the code under the cursor";
     CopySessionLink => "copy-session-link", "Copy a link to this session";
-    Command => "command", "Run a command (:fork, :resume, :attach)";
+    Command => "command", "Run a command (:fork, :resume, :detach, :attach)";
     FilterCycle => "filter-cycle", "Cycle assistant / you / tools";
     FilterMenu => "filter-menu", "Choose which lines to show";
     FilterShowAll => "filter-show-all", "Show every category";
@@ -517,7 +517,8 @@ const CONVERSATION: &[BindingSpec] = &[
     spec(Context::Conversation, "k, up", ActionId::ScrollUp),
     spec(Context::Conversation, "pagedown", ActionId::PageDown),
     spec(Context::Conversation, "pageup", ActionId::PageUp),
-    spec(Context::Conversation, "g", ActionId::ScrollToTop),
+    // `g` leads `g i` and `g f`, so on its own it would never be reached.
+    spec(Context::Conversation, "g g", ActionId::ScrollToTop),
     spec(Context::Conversation, "G", ActionId::ScrollToBottom),
     spec(Context::Conversation, "t", ActionId::ToggleTimestamps),
     spec(Context::Conversation, "v", ActionId::LineCursor),
@@ -613,7 +614,8 @@ const LIST_SEARCH: &[BindingSpec] = &[
     spec(Context::ListSearch, "ctrl+a", ActionId::ListSearchArchived),
     spec(Context::ListSearch, "ctrl+n", ActionId::SearchNext),
     spec(Context::ListSearch, "ctrl+p", ActionId::SearchPrev),
-    spec(Context::ListSearch, "ctrl+m", ActionId::ListSearchMore),
+    // Not `ctrl+m`: a terminal sends that as Enter.
+    spec(Context::ListSearch, "pagedown", ActionId::ListSearchMore),
 ];
 
 const HISTORY: &[BindingSpec] = &[
@@ -877,6 +879,12 @@ pub const DEFAULT_BINDINGS: &[&[BindingSpec]] = &[
     PLAN_TEXT,
 ];
 
+/// The two chords of `"g f"`; `None` when `keys` is a plain list of chords.
+fn two_chords(keys: &str) -> Option<Result<(Chord, Chord), String>> {
+    let (lead, second) = keys.trim().split_once(' ').filter(|_| !keys.contains(','))?;
+    Some(Chord::parse(lead).and_then(|lead| Ok((lead, Chord::parse(second.trim())?))))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keymap {
     bindings: HashMap<(Context, Chord), ActionId>,
@@ -906,19 +914,14 @@ impl Keymap {
     fn load_defaults(&mut self, problems: &mut Vec<String>) {
         for group in DEFAULT_BINDINGS {
             for spec in *group {
-                if let Some((lead, rest)) = spec.keys.split_once(' ')
-                    && !rest.trim().is_empty()
-                    && !lead.trim().is_empty()
-                    && !spec.keys.contains(',')
-                {
-                    match (Chord::parse(lead.trim()), Chord::parse(rest.trim())) {
-                        (Ok(lead), Ok(second)) => {
+                if let Some(sequence) = two_chords(spec.keys) {
+                    match sequence {
+                        Ok((lead, second)) => {
                             self.sequences.insert((spec.context, lead, second), spec.action);
                         }
-                        _ => problems.push(format!(
-                            "default sequence for `{}`: `{}` is not two chords",
-                            spec.action, spec.keys
-                        )),
+                        Err(err) => {
+                            problems.push(format!("default sequence for `{}`: {err}", spec.action));
+                        }
                     }
                     continue;
                 }
@@ -945,9 +948,11 @@ impl Keymap {
         }
     }
 
-    /// One user entry, merged over the defaults. `none` unbinds.
+    /// One user entry, merged over the defaults: chords, or one two-chord
+    /// sequence (`"g f"`). `none` unbinds.
     pub fn set(&mut self, context: Context, keys: &str, action: &str) -> Result<(), String> {
-        let chords = Chord::parse_list(keys)?;
+        let sequence = two_chords(keys).transpose()?;
+        let chords = if sequence.is_some() { Vec::new() } else { Chord::parse_list(keys)? };
         let action = if action == "none" {
             None
         } else {
@@ -956,6 +961,12 @@ impl Keymap {
                     .ok_or_else(|| format!("`{action}` is not a known action"))?,
             )
         };
+        if let Some((lead, second)) = sequence {
+            match action {
+                Some(action) => self.sequences.insert((context, lead, second), action),
+                None => self.sequences.remove(&(context, lead, second)),
+            };
+        }
         for chord in chords {
             match action {
                 Some(action) => self.bindings.insert((context, chord), action),
@@ -963,6 +974,12 @@ impl Keymap {
             };
         }
         Ok(())
+    }
+
+    /// Drop every binding, the user's included, whose action `keep` refuses.
+    pub fn retain(&mut self, keep: impl Fn(ActionId) -> bool) {
+        self.bindings.retain(|_, action| keep(*action));
+        self.sequences.retain(|_, action| keep(*action));
     }
 
     /// The context's own binding, then its fallbacks. A permission card sits
@@ -1078,6 +1095,8 @@ impl Keymap {
     }
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};

@@ -5,7 +5,6 @@
 //! are admin-only everywhere.
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
 use axum::{Extension, Json};
 use cctui_proto::api::events::{EventPage, EventRecord};
 use chrono::{DateTime, Utc};
@@ -85,6 +84,7 @@ impl Viewer {
 ///
 /// `subject` narrows to one session or machine on the per-subject routes;
 /// `q` applies the caller's filters on top.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch<S: SessionsContext>(
     state: &S,
     viewer: Viewer,
@@ -180,6 +180,7 @@ pub async fn session_events<S: SessionsContext>(
 }
 
 /// `GET /api/v1/machines/{machine_id}/events`
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, machine_id = %machine_id))]
 pub async fn machine_events<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -187,7 +188,7 @@ pub async fn machine_events<S: SessionsContext>(
     Query(q): Query<EventQuery>,
 ) -> Result<Json<EventPage>, AppError> {
     if Uuid::parse_str(&machine_id).is_err() {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
+        return Err(AppError::not_found("machine not found"));
     }
     Ok(Json(fetch(&state, Viewer::of(&ctx), Some(("machine", &machine_id)), &q).await?))
 }

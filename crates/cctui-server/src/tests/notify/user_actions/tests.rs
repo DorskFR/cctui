@@ -140,6 +140,52 @@ async fn two_concurrent_ticks_resolve_the_item_once() {
 }
 
 #[tokio::test]
+async fn only_open_items_count_against_the_limit() {
+    use cctui_proto::api::{AddUserActionRequest, USER_ACTION_LIMIT, UserActionKind};
+    let Some(pool) = test_pool("user_action_limit_counts_open").await else { return };
+    let sid = seed(&pool, "ua-limit").await;
+    let state = AppState::for_test(pool.clone());
+    let fill = async |status: &str, resolved: bool| {
+        sqlx::query(
+            "INSERT INTO session_user_actions (session_id, title, status, resolved_at) \
+             SELECT $1, $2::text || n, $2::text, CASE WHEN $3::bool THEN now() - make_interval(secs => 100 - n) END \
+             FROM generate_series(1, 60) n",
+        )
+        .bind(&sid)
+        .bind(status)
+        .bind(resolved)
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    let ask = async |title: &str| {
+        let req = AddUserActionRequest {
+            title: title.into(),
+            detail: None,
+            kind: UserActionKind::Action,
+            blocking: false,
+        };
+        add(&state, &sid, &req).await.unwrap()
+    };
+    fill("done", true).await;
+    let added = ask("Plug the yubikey").await;
+    assert!(added.error.is_none(), "{:?}", added.error);
+    let shown = &added.list.items;
+    assert_eq!(shown.len(), 1 + USER_ACTION_LIMIT, "the list stays short");
+    assert!(shown.iter().any(|i| i.title == "done60") && shown.iter().all(|i| i.title != "done1"));
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM session_user_actions WHERE session_id = $1")
+            .bind(&sid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, 61, "nothing is deleted");
+
+    fill("open", false).await;
+    assert!(ask("One more").await.error.unwrap().contains("open user actions"));
+}
+
+#[tokio::test]
 async fn a_tick_on_an_unknown_id_is_missing() {
     let Some(pool) = test_pool("a_tick_on_an_unknown_id_is_missing").await else { return };
     let sid = seed(&pool, "ua-missing").await;

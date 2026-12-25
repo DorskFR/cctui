@@ -666,6 +666,156 @@ async fn a_hook_over_its_dollar_cap_refuses_the_next_delivery_and_logs_why() {
 }
 
 #[tokio::test]
+async fn a_hook_budget_counts_cache_writes() {
+    let Some(state) = state("a_hook_budget_counts_cache_writes").await else { return };
+    let owner = seed_owner(&state.pool, "hookwrites").await;
+    let preset_id = preset(&state, &owner, true).await;
+    let capped = WebhookRequest { max_usd: Some(4.0), ..request(preset_id, None) };
+    let made = create(State(state.clone()), Extension(writer(&owner)), Json(capped));
+    let (_, Json(made)) = made.await.unwrap();
+    let id = made.webhook.id;
+    let session = priced_session(&state, &owner).await;
+    sqlx::query(
+        "INSERT INTO session_token_usage (session_id, message_id, model, cache_creation_tokens) \
+         VALUES ($1, $2, 'claude-x', 500000)",
+    )
+    .bind(&session)
+    .bind(format!("{session}-m2"))
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let first = send(&state, id, &made.secret, Some("w-1"), issue("one")).await.unwrap();
+    reached(&state, first.2.unwrap(), &session).await;
+
+    let over = send(&state, id, &made.secret, Some("w-2"), issue("two")).await;
+    assert_eq!(over, Err(StatusCode::TOO_MANY_REQUESTS));
+    let (_, detail) = log(&state, &owner, id).await.pop().unwrap();
+    assert!(detail.as_deref().is_some_and(|d| d.contains("$4.50")), "{detail:?}");
+}
+
+/// `child` goes on from `parent` under `relation`; `None` nests it.
+async fn started_by(state: &AppState, child: &str, parent: &str, relation: Option<&str>) {
+    sqlx::query(
+        "UPDATE sessions SET parent_id = $2, metadata = jsonb_build_object('relation', $3::text) \
+         WHERE id = $1",
+    )
+    .bind(child)
+    .bind(parent)
+    .bind(relation)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+}
+
+/// The follow-up `to` of `from`, launched for the inbox event `event`. The lane is
+/// at work in the background, so its events here are delivered already.
+async fn followed_up(state: &AppState, owner: &Owner, from: &str, to: &str, event: Uuid) {
+    started_by(state, to, from, Some("followup")).await;
+    sqlx::query(
+        "WITH e AS (UPDATE inbox_events SET batch_id = gen_random_uuid() WHERE id = $4 \
+                    RETURNING batch_id) \
+         INSERT INTO session_followup_ops (source_session_id, owner_id, idempotency_key, reason, \
+             command_id, target_session_id, state) \
+         SELECT $1, $2, batch_id::text, 'inbox', batch_id, $3, 'registered' FROM e",
+    )
+    .bind(from)
+    .bind(owner.user)
+    .bind(to)
+    .bind(event)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+}
+
+async fn event_of(state: &AppState, preset_id: Uuid, source: &str, parent: Option<&str>) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO inbox_events (lane_id, user_id, source, body, parent_session_id, status, \
+             delivered_at) \
+         SELECT id, user_id, $2, 'go on', $3, 'delivered', now() FROM inbox_lanes \
+          WHERE preset_id = $1 RETURNING id",
+    )
+    .bind(preset_id)
+    .bind(source)
+    .bind(parent)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_hook_budget_counts_what_its_runs_started_and_nothing_else() {
+    let Some(state) = state("a_hook_budget_counts_what_its_runs_started").await else { return };
+    let owner = seed_owner(&state.pool, "hooktree").await;
+    let preset_id = preset(&state, &owner, true).await;
+    let capped = WebhookRequest { max_usd: Some(12.0), ..request(preset_id, None) };
+    let made = create(State(state.clone()), Extension(writer(&owner)), Json(capped));
+    let (_, Json(made)) = made.await.unwrap();
+    let id = made.webhook.id;
+    let first = send(&state, id, &made.secret, Some("t-1"), issue("one")).await.unwrap();
+    let run = priced_session(&state, &owner).await;
+    reached(&state, first.2.unwrap(), &run).await;
+
+    let child = priced_session(&state, &owner).await;
+    started_by(&state, &child, &run, None).await;
+    for relation in ["fork", "detached", "followup"] {
+        let own = priced_session(&state, &owner).await;
+        started_by(&state, &own, &run, Some(relation)).await;
+    }
+    let nightly = priced_session(&state, &owner).await;
+    let fired = event_of(&state, preset_id, "schedule", None).await;
+    followed_up(&state, &owner, &run, &nightly, fired).await;
+    let six = send(&state, id, &made.secret, Some("t-2"), issue("two")).await;
+    assert_eq!(six.unwrap().1, WebhookOutcome::Dispatched, "$6 of $12: the run and its subagent");
+
+    let woken = priced_session(&state, &owner).await;
+    let wake = event_of(&state, preset_id, "timer", Some(&run)).await;
+    followed_up(&state, &owner, &run, &woken, wake).await;
+    let grandchild = priced_session(&state, &owner).await;
+    started_by(&state, &grandchild, &woken, None).await;
+    let over = send(&state, id, &made.secret, Some("t-3"), issue("three")).await;
+    assert_eq!(over, Err(StatusCode::TOO_MANY_REQUESTS));
+    let (_, detail) = log(&state, &owner, id).await.pop().unwrap();
+    assert!(detail.as_deref().is_some_and(|d| d.contains("$12.00")), "{detail:?}");
+}
+
+/// Codex, Gemini and opencode register under an id of their own.
+#[tokio::test]
+async fn a_hook_budget_finds_a_run_that_picked_its_own_session_id() {
+    let Some(state) = state("a_hook_budget_finds_a_run_that_picked").await else { return };
+    let owner = seed_owner(&state.pool, "hookownid").await;
+    let preset_id = preset(&state, &owner, true).await;
+    let capped = WebhookRequest { max_usd: Some(3.0), ..request(preset_id, None) };
+    let made = create(State(state.clone()), Extension(writer(&owner)), Json(capped));
+    let (_, Json(made)) = made.await.unwrap();
+    let id = made.webhook.id;
+    let first = send(&state, id, &made.secret, Some("o-1"), issue("one")).await.unwrap();
+    let batch = Uuid::new_v4();
+    sqlx::query("UPDATE inbox_events SET batch_id = $2, status = 'delivered' WHERE id = $1")
+        .bind(first.2.unwrap())
+        .bind(batch)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    reached(&state, first.2.unwrap(), &batch.to_string()).await;
+    let run = priced_session(&state, &owner).await;
+    sqlx::query(
+        "INSERT INTO machine_launches (command_id, session_id, registered_session_id, machine_id, \
+             user_id, acting_user_id, adapter_id, working_dir, state) \
+         VALUES ($1, $1::text, $2, $3, $4, $4, 'codex', '/w', 'registered')",
+    )
+    .bind(batch)
+    .bind(&run)
+    .bind(owner.machine)
+    .bind(owner.user)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    let over = send(&state, id, &made.secret, Some("o-2"), issue("two")).await;
+    assert_eq!(over, Err(StatusCode::TOO_MANY_REQUESTS));
+}
+
+#[tokio::test]
 async fn the_webhook_response_carries_the_url_the_server_builds() {
     let Some(mut state) = state("the_webhook_response_carries_the_url").await else { return };
     state.config.external_url = "https://hooks.example/cctui/".into();

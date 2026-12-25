@@ -41,12 +41,8 @@ macro_rules! columns {
     };
 }
 
-fn bad_request(msg: impl Into<String>) -> AppError {
-    AppError::new(StatusCode::BAD_REQUEST, msg)
-}
-
 fn not_found() -> AppError {
-    AppError::new(StatusCode::NOT_FOUND, "no notification endpoint with that id")
+    AppError::not_found("no notification endpoint with that id")
 }
 
 fn is_env(config: &Value) -> bool {
@@ -137,11 +133,7 @@ fn email_config(config: &Value) -> Result<Value, String> {
     Ok(json!({ "address": address }))
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "validate", channel = %channel_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(channel = %channel_id))]
 pub async fn validate(
     state: &impl KernelContext,
     channel_id: &str,
@@ -178,11 +170,7 @@ async fn owns_env(state: &impl KernelContext, user_id: Uuid) -> ApiResult<bool> 
 }
 
 /// Seeds the server's ntfy endpoint for its owner; `false` for everyone else.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "seed_env", user_id = %user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 async fn seed_env(state: &impl KernelContext, user_id: Uuid) -> ApiResult<bool> {
     let routing = Routing::from_config(state.config());
     let mut conn = state.pool().acquire().await?;
@@ -195,11 +183,7 @@ async fn seed_env(state: &impl KernelContext, user_id: Uuid) -> ApiResult<bool> 
     Ok(true)
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "list", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -219,28 +203,29 @@ pub async fn list<S: KernelContext>(
 }
 
 /// A browser subscribing again replaces its earlier row rather than doubling every push.
+///
+/// Also the row of another user who had the browser before: the same secret
+/// proves that it is the same subscription.
 const DROP_SAME_PUSH_SQL: &str = "\
     DELETE FROM notification_endpoints \
-    WHERE user_id = $1 AND channel = 'web_push' AND config ->> 'endpoint' = $2";
+    WHERE channel = 'web_push' AND config ->> 'endpoint' = $2 \
+      AND (user_id = $1 OR config -> 'keys' ->> 'auth' = $3)";
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "create", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Json(req): Json<CreateNotificationEndpoint>,
 ) -> ApiResult<(StatusCode, Json<NotificationEndpoint>)> {
     let channel_id = req.channel.trim();
-    let config = validate(&state, channel_id, &req.config).await.map_err(bad_request)?;
-    let label = label(req.label.as_deref()).map_err(bad_request)?;
+    let config = validate(&state, channel_id, &req.config).await.map_err(AppError::bad_request)?;
+    let label = label(req.label.as_deref()).map_err(AppError::bad_request)?;
     let mut tx = state.pool().begin().await?;
     if channel_id == channel::WEB_PUSH {
         sqlx::query(DROP_SAME_PUSH_SQL)
             .bind(ctx.user_id)
             .bind(config.get("endpoint").and_then(Value::as_str))
+            .bind(config.pointer("/keys/auth").and_then(Value::as_str))
             .execute(&mut *tx)
             .await?;
     }
@@ -276,11 +261,7 @@ async fn owned(state: &impl KernelContext, user_id: Uuid, id: Uuid) -> ApiResult
     Ok(row)
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "delete", user_id = %ctx.user_id, endpoint_id = %id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, endpoint_id = %id))]
 pub async fn delete<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -288,8 +269,7 @@ pub async fn delete<S: KernelContext>(
 ) -> ApiResult<StatusCode> {
     let row = owned(&state, ctx.user_id, id).await?;
     if is_env(&row.config) {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
+        return Err(AppError::conflict(
             "the server's ntfy endpoint comes from CCTUI_NTFY_URL: turn the ntfy channel off \
              in the notification settings instead",
         ));
@@ -302,11 +282,7 @@ pub async fn delete<S: KernelContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "send_test", user_id = %ctx.user_id, endpoint_id = %id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, endpoint_id = %id))]
 pub async fn send_test<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -314,7 +290,7 @@ pub async fn send_test<S: KernelContext>(
 ) -> ApiResult<(StatusCode, Json<NotificationTestSent>)> {
     let row = owned(&state, ctx.user_id, id).await?;
     if !row.enabled {
-        return Err(AppError::new(StatusCode::CONFLICT, "this endpoint is disabled"));
+        return Err(AppError::conflict("this endpoint is disabled"));
     }
     let (record, delivery_id) =
         store::emit_test(state.pool(), ctx.user_id, &row.channel, row.id).await?;

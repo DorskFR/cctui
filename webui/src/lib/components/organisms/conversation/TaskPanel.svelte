@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Disclosure, Text } from '@dorsk/tsumikit';
+	import StripHeader from './StripHeader.svelte';
 	import type { TodoItem, TodoProgress, TodoStatus } from './types';
 	import { taskPanelOpen, setTaskPanelOpen } from './taskPanel';
 	import { m } from '#lib/paraglide/messages.js';
@@ -51,15 +52,11 @@
 			}}
 		>
 			{#snippet header()}
-				<span class="strip-text">
-					<span class="title">{m.tasks_heading()}</span>
-					<span class="count">{progress.done}/{progress.total}</span>
-					{#if progress.inProgress}
-						<span class="now" title={progress.inProgress.activeForm ?? progress.inProgress.content}>
-							{progress.inProgress.activeForm ?? progress.inProgress.content}
-						</span>
-					{/if}
-				</span>
+				<StripHeader
+					title={m.tasks_heading()}
+					count="{progress.done}/{progress.total}"
+					now={progress.inProgress?.activeForm ?? progress.inProgress?.content}
+				/>
 			{/snippet}
 			{#if open}
 				<ul class="list">
@@ -105,31 +102,6 @@
 		border-bottom: 1px solid var(--border-subtle, var(--border));
 		font-size: var(--fs-xs);
 		overflow: hidden;
-	}
-	.strip-text {
-		display: flex;
-		align-items: baseline;
-		gap: var(--sp-2);
-		min-width: 0;
-		color: var(--text-muted);
-		font-size: var(--fs-xs);
-		font-weight: var(--fw-normal);
-	}
-	.title {
-		flex: none;
-	}
-	.count {
-		flex: none;
-		color: var(--text-faint);
-		font-variant-numeric: tabular-nums;
-	}
-	.now {
-		flex: 1;
-		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-		color: var(--text-faint);
 	}
 	.list {
 		display: flex;

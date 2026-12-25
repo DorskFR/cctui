@@ -151,6 +151,17 @@ describe('renderMarkdown local path links', () => {
 		).toEqual(['~/Documents/My Report v2.pdf']);
 	});
 
+	// The server serves what its own scan found, which ends at the first extension.
+	it.each([
+		['/a/my shot.png and b.txt', ['/a/my shot.png']],
+		['/a/my shot.png, then the b.txt', ['/a/my shot.png']],
+		['/a/my e.g. thing.txt', ['/a/my e.g']],
+		['~/x y v1.2 z.tar.gz or w.zip', ['~/x y v1.2 z.tar.gz']],
+		['/a/b c.png and /d/e f.txt or g.txt', ['/a/b c.png', '/d/e f.txt']]
+	])('ends a name with spaces at its first extension: %s', (text, want) => {
+		expect(anchors(renderMarkdown(text, opts)).map((a) => a.text)).toEqual(want);
+	});
+
 	it('does not join two paths or a dotted version into one spaced name', () => {
 		expect(anchors(renderMarkdown('wrote /tmp/a.png and /tmp/b.png', opts)).map((a) => a.text)).toEqual([
 			'/tmp/a.png',

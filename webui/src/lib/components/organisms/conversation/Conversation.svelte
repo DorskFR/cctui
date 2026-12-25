@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { spokenLineKey } from '#lib/voice/spokenLine.ts';
 	import AskQuestionCard from '#lib/components/organisms/AskQuestionCard.svelte';
 	import PlanCard from '#lib/components/organisms/PlanCard.svelte';
 	import TodoCard from '#lib/components/organisms/TodoCard.svelte';
@@ -8,11 +9,13 @@
 	import FollowupMarker from './FollowupMarker.svelte';
 	import { THREAD_START_KEY } from './threadView';
 	import LivePrompts from './LivePrompts.svelte';
+	import MessageBubble from './MessageBubble.svelte';
 	import TurnSummaryFooter from './TurnSummaryFooter.svelte';
 	import { latestTodoLineKey } from './format';
+	import { askLineKey, pairAskAnswers } from './askAnswer';
 	import { NO_HEAD_HIDDEN, atHeadOfTranscript, type HeadHidden } from './headHidden';
 	import { copyLineMarkdown, saveLineImage } from './lineActions';
-	import type { ScrollController } from './scroll.svelte';
+	import { setBubbleExpansions, type ScrollController } from './scroll.svelte';
 	import type { ConversationStream } from './stream.svelte';
 	import type { RenderWindow } from './jump';
 	import type { Line } from './types';
@@ -36,6 +39,8 @@
 		archived,
 		askPreambleHtml,
 		planPreambleHtml,
+		promptsDocked = false,
+		scope,
 		onedit,
 		onrespondperm,
 		onopenterminal,
@@ -54,10 +59,12 @@
 		pluginActionsFor,
 		onspeak,
 		speakingKey = null,
+		sounding = null,
 		onpluginaction,
 		onquote,
 		anchor = null,
 		onopengeneration,
+		writing = false,
 		tail
 	}: {
 		/** Live-stream controller. Passed whole rather than as a dozen
@@ -79,6 +86,9 @@
 		archived: boolean;
 		askPreambleHtml: string | null;
 		planPreambleHtml: string | null;
+		/** The open prompts show above the composer, so not here as well. */
+		promptsDocked?: boolean;
+		scope?: string;
 		onedit: (text: string, ts: number) => void;
 		onrespondperm: (requestId: string, allow: boolean, optionId?: string) => void;
 		onopenterminal?: () => void;
@@ -108,12 +118,18 @@
 		onspeak?: (ln: Line) => void;
 		/** `lineKey` of the line being read aloud, if any. */
 		speakingKey?: string | null;
+		/** The sentence live voice is saying. */
+		sounding?: string | null;
 		/** Scroll this row to the top once; a new `tick` scrolls again. */
 		anchor?: { key: string; tick: number } | null;
 		onopengeneration?: (sessionId: string) => void;
+		/** What the user just said is being written down. */
+		writing?: boolean;
 		/** Rendered after the last line, inside the scroller. */
 		tail?: Snippet;
 	} = $props();
+
+	setBubbleExpansions(untrack(() => scroll.expansions));
 
 	const followTail: Attachment<HTMLElement> = (node) => {
 		if (typeof ResizeObserver === 'undefined') return;
@@ -146,6 +162,7 @@
 	const visibleLines = $derived(hiddenOlder > 0 ? lines.slice(hiddenOlder) : lines);
 	const atStart = $derived(atHeadOfTranscript(hiddenOlder, canFetchOlder));
 	const latestTodoKey = $derived(latestTodoLineKey(lines));
+	const asks = $derived(pairAskAnswers(lines));
 	export async function loadOlder() {
 		if (hiddenOlder === 0 && canFetchOlder && onfetcholder) await onfetcholder();
 		scroll.holdForPrepend(() => (renderLimit += RENDER_CHUNK));
@@ -207,6 +224,11 @@
 		);
 	});
 
+	let readKey: string | null = null;
+	const soundingKey = $derived.by(() => {
+		readKey = sounding === null ? null : spokenLineKey(lines, sounding, readKey);
+		return readKey;
+	});
 	const latestAssistant = $derived(lines.findLast((l) => l.role === 'assistant'));
 
 	let scrolledToTs = $state<number | null>(null);
@@ -245,6 +267,7 @@
 		{onquote}
 		{onspeak}
 		speaking={speakingKey !== null && speakingKey === ln.key}
+		aloud={ln.key !== undefined && (ln.key === speakingKey || ln.key === soundingKey)}
 		latest={ln === latestAssistant}
 	/>
 {/snippet}
@@ -262,7 +285,7 @@
 	>
 		{#if isLoading}
 			<EmptyState loading />
-		{:else if lines.length === 0 && stream.perms.length === 0 && !stream.ask && !stream.plan}
+		{:else if lines.length === 0 && !writing && stream.perms.length === 0 && !stream.ask && !stream.plan}
 			<EmptyState size="inline" title={m.conversation_no_events()} />
 		{/if}
 
@@ -291,18 +314,26 @@
 			</div>
 		{/if}
 		{#each visibleLines as ln, i (ln.key)}
+			{@const lk = askLineKey(ln, hiddenOlder + i)}
+			{@const askOutcome = ln.ask ? asks.outcomes.get(lk) : undefined}
 			{#if ln.followup}
 				<div data-anchor-key={ln.key}>
 					<FollowupMarker mark={ln.followup} onopen={onopengeneration} />
 				</div>
 			{:else if ln.unreadable}
 				<div class="older-row"><Text tone="faint" size="xs">{m.followup_thread_unreadable()}</Text></div>
+			{:else if asks.consumed.has(lk)}
+				<!-- Folded into its question's answered record. -->
+			{:else if ln.ask && askOutcome && askOutcome.kind !== 'none'}
+				<AskQuestionCard questions={ln.ask} interactive={false} outcome={askOutcome} onsubmit={() => {}} />
 			{:else if ln.ask && stream.isDupeOfLiveAsk(ln.ask)}
 				<!-- Suppressed: same question is rendered live below. -->
+			{:else if ln.ask && (asks.settled.has(lk) || archived)}
+				<AskQuestionCard questions={ln.ask} interactive={false} outcome={{ kind: 'none' }} onsubmit={() => {}} />
 			{:else if ln.ask}
 				<AskQuestionCard
 					questions={ln.ask}
-					interactive={i === visibleLines.length - 1 && !archived && !stream.answering && !stream.ask}
+					interactive={!archived && !stream.answering && !stream.ask}
 					onsubmit={(t, p) => stream.answerQuestion(t, p, ln.ask)}
 				/>
 			{:else if ln.plan && stream.plan}
@@ -335,19 +366,29 @@
 			{/if}
 		{/each}
 
+		{#if writing && !isLoading}
+			<div class="writing" role="status" data-journey="voice-writing" {@attach followTail}>
+				<MessageBubble role="user" html={m.conversation_voice_writing()} />
+			</div>
+		{/if}
 		{#if tail && !isLoading}
 			<div class="conv-tail" {@attach followTail}>{@render tail()}</div>
 		{/if}
 
-		<LivePrompts
-			{stream}
-			{lines}
-			{archived}
-			{askPreambleHtml}
-			{planPreambleHtml}
-			{onrespondperm}
-			{onopenterminal}
-		/>
+		{#if promptsDocked}
+			{#if stream.todos}<TodoCard todos={stream.todos} />{/if}
+		{:else}
+			<LivePrompts
+				{stream}
+				{lines}
+				{archived}
+				{askPreambleHtml}
+				{planPreambleHtml}
+				{onrespondperm}
+				{onopenterminal}
+				{scope}
+			/>
+		{/if}
 	</div>
 
 	{#if !scroll.stuck}
@@ -405,6 +446,11 @@
 		.focus-wrap {
 			transition: none;
 		}
+	}
+	.writing {
+		display: flex;
+		flex-direction: column;
+		opacity: 0.6;
 	}
 	.conv-tail {
 		display: flex;

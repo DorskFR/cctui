@@ -17,9 +17,10 @@ use uuid::Uuid;
 /// shell commands authored for its owner's machines, so they are withheld.
 ///
 /// # Errors
-/// The lookup failed: the caller must not launch without the rules.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "account_rules", session_id = %session_id))]
-pub async fn account_rules(pool: &PgPool, session_id: &str) -> Result<Vec<HookRule>, sqlx::Error> {
+/// The lookup failed, or the rules are too many: the caller must not launch
+/// without them.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn account_rules(pool: &PgPool, session_id: &str) -> Result<Vec<HookRule>, PolicyError> {
     let rows: Vec<(Uuid, Uuid, Option<Uuid>, serde_json::Value)> = sqlx::query_as(
         "SELECT DISTINCT ON (p.account_id) p.account_id, a.user_id, st.user_id, p.hooks \
          FROM session_tokens st \
@@ -49,10 +50,13 @@ pub async fn account_rules(pool: &PgPool, session_id: &str) -> Result<Vec<HookRu
             );
         }
     }
-    Ok(merge_rules(stored))
+    merge_rules(stored)
 }
 
-fn merge_rules(stored: Vec<serde_json::Value>) -> Vec<HookRule> {
+/// # Errors
+/// The accounts hold more rules together than one session may carry. It must
+/// not start with fewer, or with none.
+fn merge_rules(stored: Vec<serde_json::Value>) -> Result<Vec<HookRule>, PolicyError> {
     let mut rules = Vec::new();
     for value in stored {
         match serde_json::from_value::<Vec<HookRule>>(value) {
@@ -60,15 +64,15 @@ fn merge_rules(stored: Vec<serde_json::Value>) -> Vec<HookRule> {
             Err(error) => tracing::warn!(%error, "unreadable account hook rules skipped"),
         }
     }
-    normalize_rules(rules).unwrap_or_else(|error| {
-        tracing::warn!(%error, "account hook rules over the limits; launching without them");
-        Vec::new()
+    normalize_rules(rules).map_err(|error| {
+        tracing::error!(%error, "the hook rules of the session's accounts together: no launch");
+        PolicyError::Rejected(format!("the session's accounts together: {error}"))
     })
 }
 
 /// # Errors
 /// The launch row could not be updated.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record", command_id = %command))]
+#[tracing::instrument(target = "otel", skip_all, fields(command_id = %command))]
 pub async fn record(
     pool: &PgPool,
     command: Uuid,
@@ -86,7 +90,7 @@ pub async fn record(
 ///
 /// # Errors
 /// The row could not be written.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_for_session", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn record_for_session(
     pool: &PgPool,
     session_id: &str,
@@ -103,11 +107,30 @@ pub async fn record_for_session(
     Ok(())
 }
 
+/// Records the policy of the launch `launch_key` for `session_id` too: a harness
+/// that names its own forks runs them under an id the launch could not know.
+///
+/// # Errors
+/// The row could not be written.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn adopt(pool: &PgPool, launch_key: &str, session_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO session_hook_policies (session_id, policy, created_at) \
+         SELECT $2, policy, created_at FROM session_hook_policies WHERE session_id = $1 \
+         ON CONFLICT (session_id) DO NOTHING",
+    )
+    .bind(launch_key)
+    .bind(session_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// The policy the session's newest launch carried; empty when none did.
 ///
 /// # Errors
 /// The lookup failed.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "for_session", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn for_session(
     pool: &PgPool,
     session_id: &str,
@@ -126,16 +149,52 @@ pub async fn for_session(
     Ok(stored.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
 }
 
+/// The policy a session is relaunched with.
+///
+/// A thread that codex started itself, or forked before its rules were kept, has
+/// no launch of its own: it runs under the rules of the nearest session above it
+/// that has. Other harnesses keep a copy on their machine, which must not lose
+/// against a guess.
+///
+/// # Errors
+/// A lookup failed.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn for_relaunch(
+    pool: &PgPool,
+    session_id: &str,
+) -> Result<SessionHookPolicy, sqlx::Error> {
+    const GENERATIONS: usize = 16;
+    let own = for_session(pool, session_id).await?;
+    let mut id = session_id.to_owned();
+    let mut found = own.clone();
+    for generation in 0..GENERATIONS {
+        if found != SessionHookPolicy::default() {
+            return Ok(found);
+        }
+        let parent: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT parent_id FROM sessions WHERE id = $1 AND ($2 OR adapter_id = 'codex')",
+        )
+        .bind(&id)
+        .bind(generation > 0)
+        .fetch_optional(pool)
+        .await?;
+        let Some(parent) = parent.flatten() else { break };
+        found = for_session(pool, &parent).await?;
+        id = parent;
+    }
+    Ok(own)
+}
+
 /// What a session spawned from `parent` inherits: the policy the parent was
 /// launched with, plus its accounts' rules in case it predates that record.
 ///
 /// # Errors
 /// A lookup failed: the caller must not launch without the parent's rules.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "inherited_rules", parent_session_id = %parent_session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(parent_session_id = %parent_session_id))]
 pub async fn inherited_rules(
     pool: &PgPool,
     parent_session_id: &str,
-) -> Result<Vec<HookRule>, sqlx::Error> {
+) -> Result<Vec<HookRule>, PolicyError> {
     let mut rules = vec![no_direct_harness_rule()];
     rules.extend(for_session(pool, parent_session_id).await?.rules);
     rules.extend(account_rules(pool, parent_session_id).await?);
@@ -146,7 +205,7 @@ pub async fn inherited_rules(
 ///
 /// # Errors
 /// [`PolicyError::Rejected`] when an addition would weaken an inherited rule.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "for_child", parent_session_id = %parent_session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(parent_session_id = %parent_session_id))]
 pub async fn for_child(
     pool: &PgPool,
     parent_session_id: &str,
@@ -161,7 +220,7 @@ pub async fn for_child(
 ///
 /// # Errors
 /// The parent's policy could not be read or recorded.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "inherit_for_launch", parent_session_id = %parent_session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(parent_session_id = %parent_session_id))]
 pub async fn inherit_for_launch(
     pool: &PgPool,
     parent_session_id: &str,
@@ -182,7 +241,11 @@ pub async fn inherit_for_launch(
 ///
 /// # Errors
 /// Unreadable or weakening additions, or a failed lookup or record.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "for_dispatch", session_id = %session_id, adapter = %adapter))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(session_id = %session_id, adapter = %adapter)
+)]
 pub async fn for_dispatch(
     pool: &PgPool,
     session_id: &str,
@@ -307,7 +370,18 @@ mod tests {
             serde_json::json!("garbage"),
             serde_json::json!([{"event": "PreToolUse", "tool": "shell", "command": "deny"}]),
         ];
-        assert_eq!(merge_rules(stored), vec![deny_shell()]);
+        assert_eq!(merge_rules(stored).unwrap(), vec![deny_shell()]);
+    }
+
+    #[test]
+    fn accounts_with_too_many_rules_together_stop_the_launch() {
+        let rules = |from: usize, to: usize| {
+            let all: Vec<HookRule> = (from..to).map(|i| shell(&format!("r{i}"), None)).collect();
+            serde_json::to_value(all).unwrap()
+        };
+        assert_eq!(merge_rules(vec![rules(0, 40), rules(30, 64)]).unwrap().len(), 64);
+        let error = merge_rules(vec![rules(0, 40), rules(40, 65)]).unwrap_err();
+        assert!(error.to_string().contains("at most 64 hook rules"), "{error}");
     }
 
     async fn fixture(pool: &PgPool) -> (Uuid, Uuid) {

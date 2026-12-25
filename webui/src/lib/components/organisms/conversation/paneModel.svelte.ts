@@ -44,7 +44,9 @@ import { PENDING_MARK_KEY, generationEvents, instructionEvent, markerLine, ownLi
 import { MessagePins } from './messagePins.svelte';
 import { BookmarkSaver } from './bookmarkSave.svelte';
 import { ownsSession } from './ownership';
+import { sessionLabel } from '#lib/sessionLabel.ts';
 import { PaneVoice } from './paneVoice.svelte';
+import { QuickReplies } from './quickReplies.svelte';
 import { ThreadLanding } from './threadLanding.svelte';
 
 export interface PaneInputs {
@@ -156,6 +158,7 @@ export class PaneModel extends PaneInputsHolder {
 		prior: () => (this.threadShown ? this.line.segments : []),
 		scheduledTurns: () => this.#scheduledTurns,
 		pending: () => this.stream.pendingReplies,
+		handed: () => this.stream.handedReplies,
 		failed: () => this.stream.failedReplies,
 		retrying: () => this.stream.retryingReplies,
 		askPreamble: () => this.stream.ask?.preamble,
@@ -205,7 +208,6 @@ export class PaneModel extends PaneInputsHolder {
 	readonly fork = new ForkController({
 		id: () => this.id,
 		archived: () => this.archived,
-		isCodex: () => this.isCodexSession,
 		session: () => this.session,
 		fork: (sid, body) => this.actions.fork(sid, body),
 		// Jump to the new conversation when claude returned its id; otherwise
@@ -221,6 +223,14 @@ export class PaneModel extends PaneInputsHolder {
 		hasFeature('uploads') && adapterSupportsAttachments(this.session.adapter_id)
 	);
 	composer = $state<ConversationComposer>();
+	readonly quickReplies = new QuickReplies({
+		session: () => this.session,
+		events: () => this.events,
+		stream: this.stream,
+		busy: () =>
+			this.line.pending !== null || this.lines.some((l) => l.queued && !l.queuedAt && !l.cancelled),
+		composer: () => this.composer
+	});
 	readonly bookmarks = new BookmarkSaver({ id: () => this.id, sessionName: () => this.session.name ?? null });
 	readonly voice: PaneVoice;
 	readonly voiceEnabled = $derived.by(() => this.voice.caps.stt && !this.archived);
@@ -232,7 +242,11 @@ export class PaneModel extends PaneInputsHolder {
 		this.viewKey = untrack(() => inputs.opened.id);
 		useHarnesses();
 		this.#effects();
-		this.voice = new PaneVoice(() => this.id);
+		this.voice = new PaneVoice(
+			() => this.id,
+			() => sessionLabel(this.session),
+			() => this.session.voice_override
+		);
 		this.thread = new ThreadLanding({
 			line: this.line,
 			earlier: this.earlier,
@@ -243,7 +257,6 @@ export class PaneModel extends PaneInputsHolder {
 			headComplete: () => this.headComplete,
 			historyLoaded: () => this.history.data !== undefined,
 			viewKey: () => this.viewKey,
-			keepUrl: () => this.props.chrome === 'tile',
 			jumpToBottom: () => this.scroll.jumpToBottom(),
 			restoreDraft: (text) => this.composer?.restoreDraft(text)
 		});
@@ -272,6 +285,10 @@ export class PaneModel extends PaneInputsHolder {
 			return this.stream.subscribe(sid);
 		});
 		$effect(() => this.stream.installVisibilityRefresh());
+		$effect(() => {
+			const history = this.history.data;
+			if (history) untrack(() => void this.stream.restoreUnsent(history));
+		});
 		$effect(() => notify.holdOpen(this.id));
 		$effect(() => {
 			const seq = this.props.focusSeq;
@@ -331,9 +348,9 @@ export class PaneModel extends PaneInputsHolder {
 
 	togglePin = (s: SessionListItem) => (s.pinned ? this.actions.unpin(s.id) : this.actions.pin(s.id));
 
-	setRoom = async (sessionId: string, pick: { id: string } | { name: string }) => {
+	setRoom = async (sessionId: string, pick: { id: string } | { name: string }, add = false) => {
 		try {
-			if ('id' in pick) await setSessionRoom(sessionId, pick.id);
+			if ('id' in pick) await setSessionRoom(sessionId, pick.id, add);
 			else await setSessionRoomByName(sessionId, pick.name);
 			void this.#qc.invalidateQueries({ queryKey: qk.sessionsAll });
 		} catch (e) {
@@ -341,9 +358,9 @@ export class PaneModel extends PaneInputsHolder {
 		}
 	};
 
-	clearRoom = async (sessionId: string) => {
+	clearRoom = async (sessionId: string, roomId?: string) => {
 		try {
-			await clearSessionRoom(sessionId);
+			await clearSessionRoom(sessionId, roomId);
 			void this.#qc.invalidateQueries({ queryKey: qk.sessionsAll });
 		} catch (e) {
 			toasts.error(errMessage(e));

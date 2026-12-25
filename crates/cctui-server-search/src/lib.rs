@@ -32,14 +32,14 @@ const COMMIT_LAG: Duration = Duration::from_secs(30);
 pub use cctui_server_kernel::search_types::Chunked;
 
 /// The chunks of one stored event, from the canonical shape the webui renders.
-/// Only user and assistant messages and thinking are indexed.
+/// Only user and assistant messages, those of other agents, and thinking are indexed.
 #[must_use]
 pub fn chunk_event(adapter_id: &str, event_type: &str, payload: Value) -> Vec<String> {
     cctui_server_kernel::normalize::for_client(adapter_id, event_type, payload)
         .filter(is_searchable)
         .map_or_else(Vec::new, |client| {
             let text = text::client_text(&client);
-            text::chunks(&text).into_iter().map(str::to_owned).collect()
+            text::chunks(words(&client, &text)).into_iter().map(str::to_owned).collect()
         })
 }
 
@@ -47,8 +47,18 @@ fn is_searchable(client: &Value) -> bool {
     matches!(client.get("kind").and_then(Value::as_str), None | Some("thinking"))
         && matches!(
             cctui_server_kernel::normalize::client_category(client).0,
-            "user" | "assistant" | "thinking"
+            "user" | "assistant" | "peer" | "thinking"
         )
+}
+
+/// `text` without the envelope a message of another agent comes in.
+fn words<'a>(client: &Value, text: &'a str) -> &'a str {
+    if cctui_server_kernel::normalize::client_category(client).0 != "peer" {
+        return text;
+    }
+    let inner = text.split_once('>').map_or(text, |(_, inner)| inner);
+    let body = inner.strip_suffix('>').and_then(|t| t.rsplit_once("</"));
+    body.map_or(inner, |(body, _)| body).trim()
 }
 
 /// Insert chunks, skipping any already present and any whose event is gone.
@@ -153,6 +163,7 @@ fn chunk_rows(rows: Vec<SourceRow>) -> Vec<Chunked> {
 
 /// Rebuild the chunks of events whose payload was rewritten in place (privacy
 /// redaction), so the old text stops matching and stops showing in snippets.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn reindex(pool: &PgPool, ids: &[i64]) -> Result<(), sqlx::Error> {
     if ids.is_empty() {
         return Ok(());
@@ -283,6 +294,7 @@ impl Backfill {
 
     /// Index the next batch in one short transaction. Returns how many events
     /// it read; 0 when caught up or another replica holds the walk.
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn step(&mut self, pool: &PgPool) -> Result<usize, sqlx::Error> {
         let max_id: i64 = sqlx::query_scalar("SELECT COALESCE(max(id), 0) FROM stream_events")
             .fetch_one(pool)
@@ -547,6 +559,21 @@ mod tests {
             ),
             ["go"]
         );
+    }
+
+    #[test]
+    fn a_message_of_another_agent_is_chunked_without_its_envelope() {
+        for text in [
+            "<cctui-peer-message from=\"s-1\" from-name=\"lane a (claude-code on box)\">\n\
+             check the **tests**\n</cctui-peer-message>",
+            "<agent-message from=\"a-1\">check the tests</agent-message>",
+        ] {
+            let chunks =
+                chunk_event("claude-code", "message", json!({"role": "user", "text": text}));
+            assert_eq!(chunks, ["check the tests"], "{text}");
+        }
+        let cut = json!({"role": "user", "text": "<cctui-peer-message from=\"s-1\">\nlonely"});
+        assert_eq!(chunk_event("claude-code", "message", cut), ["lonely"]);
     }
 
     async fn seeded(name: &str) -> Option<(PgPool, String)> {

@@ -84,11 +84,11 @@ pub struct ListQuery {
 }
 
 fn bad_request(msg: impl Into<String>) -> AppError {
-    AppError::new(StatusCode::BAD_REQUEST, msg)
+    AppError::bad_request(msg)
 }
 
 fn not_found() -> AppError {
-    AppError::new(StatusCode::NOT_FOUND, "no inbox event with that id")
+    AppError::not_found("no inbox event with that id")
 }
 
 fn non_blank(raw: Option<&str>) -> Option<&str> {
@@ -148,6 +148,13 @@ fn payload(raw: Option<Value>) -> Result<Option<Value>, String> {
     if value.to_string().len() > MAX_PAYLOAD_BYTES {
         return Err(format!("payload must be at most {MAX_PAYLOAD_BYTES} bytes"));
     }
+    if value.get("kind").and_then(Value::as_str) == Some(crate::scheduled_messages::KIND) {
+        return Err(format!(
+            "payload.kind '{}' marks a message a person scheduled: send one with \
+             POST /sessions/{{id}}/message and deliver_at",
+            crate::scheduled_messages::KIND
+        ));
+    }
     if let Some(key) = secret_key(&value) {
         return Err(format!("payload must not carry secrets: drop '{key}'"));
     }
@@ -203,6 +210,7 @@ pub fn validate(req: CreateEvent, now: DateTime<Utc>) -> Result<ValidEvent, Stri
     })
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -236,6 +244,7 @@ pub async fn create<S: SessionsContext>(
     Ok((StatusCode::ACCEPTED, Json(CreateEventResponse { id: inserted.id, status: status.into() })))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 async fn session_target<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -246,11 +255,12 @@ async fn session_target<S: SessionsContext>(
         .map_err(|code| AppError::new(code, "no session you can write to with that id"))?;
     let owner = store::session_lane_owner(state.pool(), session_id)
         .await?
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no session with that id"))?
+        .ok_or_else(|| AppError::not_found("no session with that id"))?
         .unwrap_or(ctx.user_id);
     Ok(store::session_lane(state.pool(), owner, session_id).await?)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn preset_target<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -258,19 +268,19 @@ async fn preset_target<S: SessionsContext>(
     topic: &str,
     source: Source,
 ) -> ApiResult<Uuid> {
-    let missing = || AppError::new(StatusCode::NOT_FOUND, "no preset of yours by that id or name");
+    let missing = || AppError::not_found("no preset of yours by that id or name");
     let found = crate::inbox::preset::find(state.pool(), ctx.owner_filter(), preset)
         .await?
         .ok_or_else(missing)?;
     if source.requires_source_id() && !found.external_sources {
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
+        return Err(AppError::forbidden(
             "this preset does not accept external sources: set external_sources on it",
         ));
     }
     Ok(crate::inbox::preset::lane(state.pool(), found.user_id, found.id, topic).await?)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -293,6 +303,7 @@ pub async fn get_one<S: SessionsContext>(
     store::get(state.pool(), ctx.owner_filter(), id).await?.map(Json).ok_or_else(not_found)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn set_lane_paused<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -303,7 +314,7 @@ async fn set_lane_paused<S: SessionsContext>(
         .map_err(|code| AppError::new(code, "pausing an inbox lane needs the dispatch scope"))?;
     let lane = guards::set_paused(state.pool(), ctx.owner_filter(), lane_id, paused)
         .await?
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no inbox lane with that id"))?;
+        .ok_or_else(|| AppError::not_found("no inbox lane with that id"))?;
     if !paused {
         crate::inbox::deliver::wake_lane(state, lane_id);
     }
@@ -326,6 +337,7 @@ pub async fn resume_lane<S: SessionsContext>(
     set_lane_paused(&state, &ctx, id, false).await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn cancel<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -337,13 +349,13 @@ pub async fn cancel<S: SessionsContext>(
     match store::cancel(state.pool(), ctx.owner_filter(), id).await? {
         Cancel::Cancelled => Ok(StatusCode::NO_CONTENT),
         Cancel::NotFound => Err(not_found()),
-        Cancel::NotCancellable(status) => Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!("the event is {status}: only a pending or dead event can be cancelled"),
-        )),
+        Cancel::NotCancellable(status) => Err(AppError::conflict(format!(
+            "the event is {status}: only a pending or dead event can be cancelled"
+        ))),
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn retry<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -355,10 +367,9 @@ pub async fn retry<S: SessionsContext>(
             Ok(StatusCode::NO_CONTENT)
         }
         Retry::NotFound => Err(not_found()),
-        Retry::NotDead(status) => Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!("the event is {status}: only a dead event can be retried"),
-        )),
+        Retry::NotDead(status) => Err(AppError::conflict(format!(
+            "the event is {status}: only a dead event can be retried"
+        ))),
     }
 }
 

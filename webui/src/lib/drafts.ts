@@ -1,6 +1,8 @@
 import { browser } from '$app/env';
 import { attachmentStore } from './attachmentStore';
+import { owner } from './owner';
 import { redactUserSpans } from './redactTag';
+import type { SpawnRequest } from '@bindings/SpawnRequest';
 
 /** Where a roaming key's value is mirrored to, once `serverDrafts` installs
  *  itself. Kept as an injected hook rather than an import so this module stays
@@ -10,6 +12,8 @@ export interface DraftRemote {
 	del(key: string): void;
 	/** Forget everything queued or in flight for the account signing out. */
 	reset?(): void;
+	/** Send nothing until the next load, but know what is still to be sent. */
+	suspend?(): void;
 }
 
 let remote: DraftRemote | null = null;
@@ -40,8 +44,10 @@ export const drafts = {
 		return browser ? localStorage.getItem(key) ?? '' : '';
 	},
 	set(key: string, value: string) {
+		const same = !!value && value === drafts.get(key);
 		hydrateLocal(key, value);
-		if (!isRoamingKey(key)) return;
+		// Sent again, a text nobody changed would undo what another device wrote.
+		if (same || !isRoamingKey(key)) return;
 		if (value) remote?.put(key, value);
 		else remote?.del(key);
 	},
@@ -51,10 +57,41 @@ export const drafts = {
 	}
 };
 
+/** Text was added to a message field from elsewhere; `detail` is its key. */
+export const DRAFT_ADDED = 'cctui:draft-added';
+
+/** Puts words the user would miss into the message field of a session, below
+ *  what is there. A paragraph that is there already is not added again: the
+ *  server may have done it. */
+export function addToMessage(sessionId: string, text: string) {
+	const key = composerKey(sessionId);
+	const now = drafts.get(key);
+	if (`\n\n${now}\n\n`.includes(`\n\n${text}\n\n`)) return;
+	drafts.set(key, now.trim() ? `${now}\n\n${text}` : text);
+	draftAdded(key);
+}
+
+/** Takes a paragraph out of the message field of a session again, unless it was
+ *  changed since. */
+export function takeFromMessage(sessionId: string, text: string) {
+	const key = composerKey(sessionId);
+	const now = drafts.get(key);
+	const at = `\n\n${now}\n\n`.lastIndexOf(`\n\n${text}\n\n`);
+	if (!text || at < 0) return;
+	const before = now.slice(0, Math.max(0, at - 2));
+	const after = now.slice(at + text.length + 2);
+	drafts.set(key, before && after ? `${before}\n\n${after}` : before || after);
+	draftAdded(key);
+}
+
+export function draftAdded(key: string) {
+	window.dispatchEvent(new CustomEvent(DRAFT_ADDED, { detail: key }));
+}
+
 /** Write the local mirror only. Used by `serverDrafts` when applying what the
  *  server already holds, which must not bounce straight back as a write. */
 export function hydrateLocal(key: string, value: string) {
-	if (!browser) return;
+	if (!browser || !owner.holds()) return;
 	try {
 		if (value) localStorage.setItem(key, value);
 		else localStorage.removeItem(key);
@@ -144,6 +181,16 @@ export function clearSpawnSlot(machineId: string, workingDir: string) {
 	void attachmentStore.clear(key);
 }
 
+/** The sign-in ran out: the drafts wait here for the person they belong to. */
+export function suspendDrafts() {
+	remote?.suspend?.();
+}
+
+export function detachDrafts() {
+	remote?.reset?.();
+	setDraftRemote(null);
+}
+
 /** Wipe every `cctui`-namespaced key from both web storages (drafts, sent
  * history, view options, settings mirror, theme/font/notify, gh-review token).
  * Called on logout so a shared browser never hands the next user the previous
@@ -152,8 +199,7 @@ export function clearCctuiStorage() {
 	if (!browser) return;
 	// Detach the remote first: logging out empties this browser, it must not
 	// delete the server-side drafts the user is about to log back in to.
-	remote?.reset?.();
-	setDraftRemote(null);
+	detachDrafts();
 	for (const store of [localStorage, sessionStorage]) {
 		const doomed: string[] = [];
 		for (let i = 0; i < store.length; i++) {
@@ -210,6 +256,12 @@ export interface SpawnSlotPayload {
 	/** Server draft row this slot autosaves into, once created. */
 	draftId?: string | null;
 	attachmentNames?: string[];
+	/** The files stored with the draft are among this browser's. */
+	draftFilesLoaded?: boolean;
+	/** The machine launch the form stands for, without prompt, name and env values. */
+	request?: SpawnRequest;
+	/** `request` holds a kit of its own rather than its profile's. */
+	ownKit?: boolean;
 	[k: string]: unknown;
 }
 
@@ -257,16 +309,15 @@ export const VIEW_OPTS = 'cctui_view_opts';
 // Sessions screen reopens it instead of an empty column. Device-local; an
 // explicit close clears it.
 export const LAST_DOCKED_SESSION = 'cctui_last_docked_session';
-export const LIST_DENSITY = 'cctui_list_density';
-// Main session list layout: 'list' (rows, default), 'card' (responsive grid of
-// detailed cards) or 'tiles' (live conversation panes filling the window).
+// Main session list layout: 'list' (rows, default) or 'card' (responsive grid
+// of detailed cards).
 export const LIST_VIEW = 'cctui_list_view';
 // Which session section is in view: 'starred' | 'live' | 'dispatched'
 // | 'archived'.
 export const LIST_SECTION = 'cctui_list_section';
-// The same, for tiles mode, which owns its own defaults.
-export const LIST_TILE_SECTION = 'cctui_list_tile_section';
 // Section headers hidden by their eye toggle, comma-joined section keys.
 export const LIST_HIDDEN = 'cctui_list_hidden';
 // Selected label-filter ids, comma-joined. Empty = show all.
 export const LIST_LABELS = 'cctui_list_labels';
+// Whose sessions the list shows: 'all', 'mine' or 'scheduled'.
+export const LIST_STARTED_BY = 'cctui_list_started_by';

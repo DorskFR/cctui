@@ -34,7 +34,7 @@
 
 {#snippet card(entry: DeckCard)}
 	<div class="deck-card">
-		<Stack gap="sm">
+		<Stack gap="var(--sp-2)">
 			<Heading level={2} size="lg">{entry.title}</Heading>
 			<Text tone="muted">{entry.body}</Text>
 		</Stack>

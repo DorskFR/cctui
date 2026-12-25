@@ -45,6 +45,18 @@ impl Dialect {
         }
     }
 
+    /// The name [`Self::parse`] reads.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+            Self::Acp => "acp",
+        }
+    }
+
     /// Resolve the dialect from the query parameter, then the header, then
     /// the default.
     #[must_use]
@@ -61,28 +73,19 @@ impl Dialect {
                 Verdict::Deny { reason } => json!({ "decision": "deny", "reason": reason }),
                 Verdict::Ask { reason } => json!({ "decision": "ask", "reason": reason }),
             },
-            Self::Claude => match verdict {
-                Verdict::Allow => json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "allow",
-                    }
-                }),
-                Verdict::Deny { reason } => json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": reason,
-                    }
-                }),
-                Verdict::Ask { reason } => json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "ask",
-                        "permissionDecisionReason": reason,
-                    }
-                }),
-            },
+            Self::Claude => {
+                let (decision, reason) = match verdict {
+                    Verdict::Allow => ("allow", None),
+                    Verdict::Deny { reason } => ("deny", Some(reason)),
+                    Verdict::Ask { reason } => ("ask", Some(reason)),
+                };
+                let mut output =
+                    json!({ "hookEventName": "PreToolUse", "permissionDecision": decision });
+                if let Some(reason) = reason {
+                    output["permissionDecisionReason"] = json!(reason);
+                }
+                json!({ "hookSpecificOutput": output })
+            }
             Self::Codex => match verdict {
                 Verdict::Allow => json!({ "decision": "allow" }),
                 Verdict::Deny { reason } => json!({ "decision": "block", "reason": reason }),
@@ -117,6 +120,8 @@ impl Dialect {
     }
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;

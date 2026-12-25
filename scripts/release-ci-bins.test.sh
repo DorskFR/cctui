@@ -29,7 +29,9 @@ case "$1 $2" in
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac
 STUB
-chmod +x "$tmp/bin/gh"
+# The scripts count the seconds they asked for, not the clock.
+printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/sleep"
+chmod +x "$tmp/bin/gh" "$tmp/bin/sleep"
 
 all="release-bins-linux-amd64|release-bins-linux-arm64|release-image-bins|release-image-bins-server"
 reset() {

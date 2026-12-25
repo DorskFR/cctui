@@ -67,6 +67,7 @@ pub struct HarnessDescriptor {
     pub permission_modes: Vec<PermissionMode>,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct HarnessRow {
     id: &'static str,
     label: &'static str,
@@ -81,6 +82,12 @@ struct HarnessRow {
     /// The gateway meters the harness's usage from the responses it proxies,
     /// so what the agent reports itself would double count.
     gateway_metered: bool,
+    /// The binary's name, as a shell would start it.
+    program: &'static str,
+    /// Its npm package.
+    package: Option<&'static str>,
+    /// The daemon's adapter converts a hook policy into native hooks.
+    takes_hooks: bool,
 }
 
 impl HarnessRow {
@@ -118,13 +125,16 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         permission_modes: &PermissionMode::ALL,
         needs_model: false,
         gateway_metered: false,
+        program: "claude",
+        package: Some("@anthropic-ai/claude-code"),
+        takes_hooks: true,
     },
     HarnessRow {
         id: "codex",
         label: "Codex",
         family: crate::provider::ProviderFamily::Openai,
         capabilities: HarnessCapabilities {
-            fork: false,
+            fork: true,
             rename: true,
             resume: true,
             set_model: true,
@@ -138,13 +148,16 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         permission_modes: &PermissionMode::ALL,
         needs_model: false,
         gateway_metered: false,
+        program: "codex",
+        package: Some("@openai/codex"),
+        takes_hooks: true,
     },
     HarnessRow {
         id: "opencode",
         label: "OpenCode",
         family: crate::provider::ProviderFamily::Fireworks,
         capabilities: HarnessCapabilities {
-            fork: false,
+            fork: true,
             rename: true,
             resume: false,
             set_model: false,
@@ -158,6 +171,9 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         permission_modes: &PermissionMode::ALL,
         needs_model: true,
         gateway_metered: true,
+        program: "opencode",
+        package: Some("opencode-ai"),
+        takes_hooks: false,
     },
     HarnessRow {
         id: "gemini",
@@ -169,6 +185,9 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         permission_modes: ACP_PERMISSION_MODES,
         needs_model: false,
         gateway_metered: true,
+        program: "gemini",
+        package: Some("@google/gemini-cli"),
+        takes_hooks: false,
     },
     HarnessRow {
         id: "qwen",
@@ -180,6 +199,9 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         permission_modes: ACP_PERMISSION_MODES,
         needs_model: true,
         gateway_metered: false,
+        program: "qwen",
+        package: Some("@qwen-code/qwen-code"),
+        takes_hooks: false,
     },
     HarnessRow {
         id: "goose",
@@ -191,6 +213,9 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         permission_modes: ACP_PERMISSION_MODES,
         needs_model: true,
         gateway_metered: false,
+        program: "goose",
+        package: None,
+        takes_hooks: false,
     },
     HarnessRow {
         id: "antigravity",
@@ -202,6 +227,9 @@ const HARNESS_ROWS: &[HarnessRow] = &[
         permission_modes: ACP_PERMISSION_MODES,
         needs_model: false,
         gateway_metered: true,
+        program: "agy",
+        package: None,
+        takes_hooks: false,
     },
 ];
 
@@ -287,6 +315,30 @@ pub fn needs_model(adapter_id: &str) -> bool {
 #[must_use]
 pub fn gateway_metered_harness_ids() -> Vec<&'static str> {
     HARNESS_ROWS.iter().filter(|r| r.gateway_metered).map(|r| r.id).collect()
+}
+
+/// Whether `name` is the binary of a harness.
+#[must_use]
+pub fn is_harness_program(name: &str) -> bool {
+    HARNESS_ROWS.iter().any(|r| r.program == name)
+}
+
+/// The harness binaries, in table order.
+#[must_use]
+pub fn harness_programs() -> Vec<&'static str> {
+    HARNESS_ROWS.iter().map(|r| r.program).collect()
+}
+
+/// Whether `name` is the npm package of a harness.
+#[must_use]
+pub fn is_harness_package(name: &str) -> bool {
+    HARNESS_ROWS.iter().any(|r| r.package == Some(name))
+}
+
+/// Whether the harness with exactly this id runs hook rules.
+#[must_use]
+pub fn takes_hooks(id: &str) -> bool {
+    HARNESS_ROWS.iter().any(|r| r.id == id && r.takes_hooks)
 }
 
 /// The harness ids whose family is `family`, in table order.
@@ -638,6 +690,13 @@ pub enum AdapterEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ts: Option<i64>,
     },
+    /// The reply `command_id` is with the daemon and waits for its worker to take it, for as long
+    /// as that needs; its [`Self::CommandResult`] follows. Send only to a server that advertises
+    /// [`crate::capability::REPLY_HELD`].
+    ReplyHeld {
+        local_id: String,
+        command_id: Uuid,
+    },
     /// Rate-limit windows the agent reported for its bound credential.
     RateLimits {
         local_id: String,
@@ -689,17 +748,16 @@ pub struct SessionChild {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AdapterCommand {
     /// `local_id` → stored transcript byte offset; tail cursors clamp forward.
-    ResumeMarks {
-        marks: Vec<(String, u64)>,
-    },
+    ResumeMarks { marks: Vec<(String, u64)> },
     /// `local_id` → offset the server has durably stored; nothing behind it is
     /// ever re-sent again.
-    AckMarks {
-        marks: Vec<(String, u64)>,
-    },
+    AckMarks { marks: Vec<(String, u64)> },
     SendMessage {
         local_id: String,
         text: String,
+        /// The daemon drops a repeat of a message it already took.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<Uuid>,
     },
     Kill {
         local_id: String,
@@ -767,6 +825,8 @@ pub enum AdapterCommand {
         /// Fresh gateway env for the revived worker.
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         env: std::collections::BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_id: Option<Uuid>,
     },
     PermissionResponse {
         local_id: String,
@@ -778,10 +838,7 @@ pub enum AdapterCommand {
         option_id: Option<String>,
     },
     /// Persist the name to the adapter's own source of truth.
-    Rename {
-        local_id: String,
-        name: String,
-    },
+    Rename { local_id: String, name: String },
     /// Stop the worker and delete its job metadata (`claude rm`); the transcript
     /// stays resumable. Adapters without one treat it as a kill.
     Remove {
@@ -803,22 +860,13 @@ pub enum AdapterCommand {
         command_id: Option<Uuid>,
     },
     /// Read-only snapshot, answered by [`AdapterEvent::Diagnose`].
-    Diagnose {
-        local_id: String,
-        request_id: Uuid,
-    },
+    Diagnose { local_id: String, request_id: Uuid },
     /// Start or stop relaying [`AdapterEvent::PtyChunk`]. Never injects input;
     /// ignored by adapters without a PTY.
-    WatchPty {
-        local_id: String,
-        watch: bool,
-    },
+    WatchPty { local_id: String, watch: bool },
     /// Start or stop relaying [`AdapterEvent::TextDelta`]. Adapters without
     /// partial text (claude `bg`) stay silent and the final blocks carry it.
-    WatchText {
-        local_id: String,
-        watch: bool,
-    },
+    WatchText { local_id: String, watch: bool },
     /// Ask the pod's workflow guard to move to `step` (a number or `exit`).
     /// The guard decides; the outcome comes back as [`AdapterEvent::CommandResult`]
     /// and the new state as [`AdapterEvent::GuardStepState`].
@@ -861,6 +909,7 @@ impl AdapterCommand {
             | Self::Fork { command_id, .. }
             | Self::Reply { command_id, .. }
             | Self::Interrupt { command_id, .. }
+            | Self::Resume { command_id, .. }
             | Self::Remove { command_id, .. }
             | Self::SetModel { command_id, .. }
             | Self::GuardTransition { command_id, .. } => *command_id,
@@ -1027,6 +1076,16 @@ impl PermissionMode {
             Self::Auto => ("workspace-write", "on-request", false),
             Self::Ask => ("workspace-write", "untrusted", true),
         }
+    }
+
+    /// The mode a codex thread with this sandbox and approval policy runs in, if
+    /// it is one of ours; whip runs as yolo there.
+    #[must_use]
+    pub fn from_codex(sandbox: &str, approval: &str) -> Option<Self> {
+        [Self::Ask, Self::Auto, Self::Yolo].into_iter().find(|mode| {
+            let (own_sandbox, own_approval, _) = mode.codex_sandbox_approval();
+            own_sandbox == sandbox && own_approval == approval
+        })
     }
 
     #[must_use]
@@ -1252,6 +1311,17 @@ mod tests {
             assert_eq!(back.rank(), mode.rank(), "{mode:?}");
         }
         assert_eq!(PermissionMode::from_session_label("acceptEdits"), Some(PermissionMode::Auto));
+    }
+
+    #[test]
+    fn a_codex_posture_reads_back_as_its_mode() {
+        for mode in PermissionMode::ALL {
+            let (sandbox, approval, _) = mode.codex_sandbox_approval();
+            let back = PermissionMode::from_codex(sandbox, approval).unwrap();
+            assert_eq!(back.rank(), mode.rank(), "{mode:?}");
+        }
+        assert_eq!(PermissionMode::from_codex("danger-full-access", "on-request"), None);
+        assert_eq!(PermissionMode::from_codex("read-only", "never"), None);
     }
 
     #[test]
@@ -1556,7 +1626,11 @@ mod tests {
 
     #[test]
     fn adapter_command_roundtrips() {
-        let cmd = AdapterCommand::SendMessage { local_id: "s1".into(), text: "hello".into() };
+        let cmd = AdapterCommand::SendMessage {
+            local_id: "s1".into(),
+            text: "hello".into(),
+            message_id: None,
+        };
         let json = serde_json::to_string(&cmd).unwrap();
         assert!(json.contains(r#""kind":"send_message""#));
         let back: AdapterCommand = serde_json::from_str(&json).unwrap();

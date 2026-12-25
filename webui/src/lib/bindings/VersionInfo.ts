@@ -13,6 +13,11 @@ latest_version: string | null,
  */
 latest_url: string | null, 
 /**
+ * The version the server of `latest_version` reports, when the release
+ * names it. A release of the web page alone carries an earlier server.
+ */
+latest_server_version: string | null, 
+/**
  * Admin-set deployment label (`PUT /admin/instance`); `null` by default,
  * and always `null` for an unauthenticated caller.
  */

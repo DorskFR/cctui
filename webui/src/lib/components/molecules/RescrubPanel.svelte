@@ -11,18 +11,23 @@
 	} from '@dorsk/tsumikit';
 	import SettingRow from './SettingRow.svelte';
 	import { useRescrub } from '#lib/queries/settings.ts';
+	import { ApiError } from '#lib/api.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
+	import { getLocale } from '#lib/paraglide/runtime.js';
 	import type { PrivacyScanJob } from '@bindings/PrivacyScanJob';
+	import type { RescrubRequest } from '@bindings/RescrubRequest';
 	import type { ScanCategory } from '@bindings/ScanCategory';
 	import {
+		rescrubApplyRequest,
 		rescrubCategoryRows,
 		rescrubHasFindings,
 		rescrubIdentifierWarnings,
 		rescrubIsRunning,
 		rescrubLocal,
 		rescrubMachineLine,
+		rescrubPreview,
 		rescrubProgress,
 		rescrubScopeSince,
 		rescrubSettleNotice,
@@ -43,9 +48,7 @@
 	const progress = $derived(rescrubProgress(job));
 	const categories = $derived(rescrubCategoryRows(job));
 	const warnings = $derived(rescrubIdentifierWarnings(job));
-	const preview = $derived(
-		job?.status === 'completed' && job.dry_run && rescrubHasFindings(job) ? job : null
-	);
+	const preview = $derived(rescrubPreview(job));
 	const local = $derived(rescrubLocal(job));
 
 	function machineText(line: RescrubMachineLine): string {
@@ -129,13 +132,35 @@
 		return () => clearInterval(timer);
 	});
 
-	async function startScan(dry_run: boolean) {
+	const scan = () =>
+		startScan({ dry_run: true, session_ids: null, since: rescrubScopeSince(scope), preview: null });
+
+	function pickScope(next: RescrubScope) {
+		if (next === scope) return;
+		scope = next;
+		if (preview) dismiss();
+	}
+
+	function refusal(code: string | undefined): string {
+		if (code === 'preview_updated') return m.settings_rescrub_preview_updated();
+		if (code === 'scan_running') return m.settings_rescrub_running_elsewhere();
+		return m.settings_rescrub_preview_again();
+	}
+
+	async function startScan(req: RescrubRequest) {
 		starting = true;
 		try {
-			job = await rescrub.start({ dry_run, session_ids: null, since: rescrubScopeSince(scope) });
+			job = await rescrub.start(req);
 			watched = job.id;
 			if (job.status !== 'running') settle(job);
 		} catch (e) {
+			if (!req.dry_run && e instanceof ApiError && e.status === 409) {
+				toasts.error(refusal(e.code));
+				const stale = job?.id;
+				await refresh();
+				if (job?.id === stale) dismiss();
+				return;
+			}
 			toasts.error(e instanceof Error ? e.message : String(e));
 		} finally {
 			starting = false;
@@ -153,7 +178,7 @@
 
 	function apply() {
 		confirming = false;
-		void startScan(false);
+		if (preview) void startScan(rescrubApplyRequest(preview));
 	}
 
 	function dismiss() {
@@ -173,14 +198,14 @@
 			<SegmentedControl
 				options={scopeOptions}
 				value={scope}
-				onchange={(v) => (scope = v as RescrubScope)}
+				onchange={(v) => pickScope(v as RescrubScope)}
 				label={m.settings_rescrub_scope_label()}
 			/>
 			<Button
 				tone="accent"
 				loading={starting}
 				disabled={running || starting}
-				onclick={() => startScan(true)}
+				onclick={scan}
 			>
 				{m.settings_rescrub_scan()}
 			</Button>
@@ -224,6 +249,11 @@
 			<Button onclick={dismiss}>{m.common_close()}</Button>
 		{/if}
 
+		{#if job?.status === 'completed' && !job.dry_run && job.error}
+			<Callout tone="warn" title={m.settings_rescrub_note_title()}>{job.error}</Callout>
+			<Button onclick={dismiss}>{m.common_close()}</Button>
+		{/if}
+
 		{#if job?.status === 'completed' && job.dry_run && !rescrubHasFindings(job)}
 			<EmptyState size="compact" title={m.settings_rescrub_empty()} />
 			<Button onclick={dismiss}>{m.common_close()}</Button>
@@ -236,6 +266,15 @@
 					changed: preview.rows_changed,
 					values: preview.substitutions
 				})}
+				{m.settings_rescrub_preview_copies()}
+				{#if preview.since}
+					{m.settings_rescrub_preview_since({
+						date: new Date(preview.since).toLocaleString(getLocale())
+					})}
+					{#if preview.local_transcripts}
+						{m.settings_rescrub_preview_local()}
+					{/if}
+				{/if}
 			</Callout>
 			{#if warnings.length > 0}
 				<Callout tone="warn" title={m.settings_rescrub_identifier_title()}>
@@ -354,8 +393,8 @@
 		flex-direction: column;
 		gap: var(--sp-1);
 		padding: var(--sp-2);
-		border: 1px solid var(--border-subtle);
-		border-radius: var(--radius-sm);
+		border: 1px solid var(--border);
+		border-radius: var(--r-sm);
 	}
 	.head {
 		display: flex;

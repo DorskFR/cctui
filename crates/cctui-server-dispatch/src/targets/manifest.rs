@@ -97,7 +97,7 @@ fn offered_to(version: &str, requested: Option<&str>) -> bool {
 }
 
 #[allow(clippy::unused_async)] // Axum handlers return futures.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "daemon_manifest"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn daemon_manifest<S: DistributionContext>(
     State(state): State<S>,
     Query(query): Query<ManifestQuery>,
@@ -141,11 +141,7 @@ struct GhRelease {
 
 /// `GET /api/v1/daemon/binary/{target}` — stream the release asset (PAT set)
 /// or redirect to GitHub (no PAT).
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "download_daemon_binary", target = %target),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(target = %target))]
 pub async fn download_daemon_binary<S: DistributionContext>(
     State(state): State<S>,
     Path(target): Path<String>,

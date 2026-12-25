@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { releaseChannel, versionLine } from './releaseChannel';
+import { offeredUpdate, releaseChannel, versionLine } from './releaseChannel';
 
 describe('releaseChannel', () => {
 	it('treats plain versions as stable', () => {
@@ -23,5 +23,29 @@ describe('versionLine', () => {
 	});
 	it('falls back to the UI version before /version answers', () => {
 		expect(versionLine('0.24.0', undefined)).toBe('v0.24.0');
+	});
+});
+
+describe('offeredUpdate', () => {
+	const info = (version: string, latest_version: string | null, latest_server_version: string | null = null) => ({
+		version,
+		latest_version,
+		latest_server_version
+	});
+
+	it('offers a release until the page and the server run it', () => {
+		expect(offeredUpdate(info('1.0.0', '1.1.0', '1.1.0'), '1.0.0')).toBe('1.1.0');
+		expect(offeredUpdate(info('1.0.0', '1.1.0', '1.1.0'), '1.1.0')).toBe('1.1.0');
+		expect(offeredUpdate(info('1.1.0', null), '1.1.0')).toBeNull();
+	});
+
+	it('is done with a release of the page alone once the page runs it', () => {
+		expect(offeredUpdate(info('1.0.0', '1.0.1', '1.0.0'), '1.0.0')).toBe('1.0.1');
+		expect(offeredUpdate(info('1.0.0', '1.0.1', '1.0.0'), '1.0.1')).toBeNull();
+	});
+
+	it('keeps offering a release that does not name its server', () => {
+		expect(offeredUpdate(info('1.0.0', '1.0.1'), '1.0.1')).toBe('1.0.1');
+		expect(offeredUpdate(undefined, '1.0.0')).toBeNull();
 	});
 });

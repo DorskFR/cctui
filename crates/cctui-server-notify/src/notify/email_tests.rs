@@ -29,6 +29,7 @@ fn rendered() -> Rendered {
         tags: None,
         link: Some("https://cctui.example/sessions/s1".into()),
         buttons: vec![Button { label: "Approve".into(), url: confirm(TOKEN), press: Press::Open }],
+        prompt: None,
     }
 }
 

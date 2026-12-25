@@ -17,7 +17,7 @@ describe('ws session subscriptions are ref-counted', () => {
 		expect(ws.subscriberCount(S)).toBe(2);
 
 		ws.unsubscribe(S);
-		expect(ws.subscriberCount(S), 'the drawer closing must not drop the tile').toBe(1);
+		expect(ws.subscriberCount(S), 'one holder closing must not drop the other').toBe(1);
 		ws.unsubscribe(S);
 		expect(ws.subscriberCount(S)).toBe(0);
 	});
@@ -43,7 +43,7 @@ describe('ws.onRefocus', () => {
 		try {
 			const offA = ws.onRefocus(() => {});
 			const offB = ws.onRefocus(() => {});
-			expect(focusAdds(), 'N tiles must not mean N window listeners').toBe(1);
+			expect(focusAdds(), 'N subscribers must not mean N window listeners').toBe(1);
 			offA();
 			offB();
 			const offC = ws.onRefocus(() => {});

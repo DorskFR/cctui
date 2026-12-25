@@ -243,9 +243,9 @@ async function followUpFromComposer(page: Page, stub: Stub, submit: () => Promis
 test.describe('desktop', () => {
 	test.use({ viewport: { width: 1536, height: 900 } });
 
-	test('A→B→C opens as one scroll with two markers and no previous-conversation block', async ({ page }) => {
+	test('A→B→C opens as one scroll with two markers and no previous-conversation block; a follow-up swaps the head in place, under a new marker', async ({ page }) => {
 		test.setTimeout(60_000);
-		await stubLine(page);
+		const stub = await stubLine(page);
 		await openLine(page);
 		await expect(markers(page).nth(0)).toHaveAttribute('data-followup-to', B.id);
 		await expect(markers(page).nth(1)).toHaveAttribute('data-followup-to', C.id);
@@ -258,15 +258,13 @@ test.describe('desktop', () => {
 		await expect(drawer(page).getByText('THE WHOLE BRIEF')).toHaveCount(0);
 		await expect(drawer(page).getByText('Carry on in B.')).toHaveCount(1);
 		await expect(drawer(page).getByText('Carry on in C.')).toHaveCount(1);
-	});
 
-	test('a follow-up from the composer swaps the head in place, under a new marker', async ({ page }) => {
-		test.setTimeout(60_000);
-		const stub = await stubLine(page);
-		await openLine(page);
-		await expect(send(page)).toContainText('Follow-up');
-		await followUpFromComposer(page, stub, () => message(page).press('Enter'));
-		await expect(message(page)).toHaveValue('');
+		await test.step('a follow-up from the composer', async () => {
+			await scroller(page).evaluate((el) => (el.scrollTop = el.scrollHeight));
+			await expect(send(page)).toContainText('Follow-up');
+			await followUpFromComposer(page, stub, () => message(page).press('Enter'));
+			await expect(message(page)).toHaveValue('');
+		});
 	});
 
 	test('scroll position and an unsent draft survive the swap', async ({ page }) => {

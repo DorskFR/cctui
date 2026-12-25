@@ -49,6 +49,19 @@ pub struct SpawnOutcome {
     pub exposure: Option<cctui_proto::api::DispatchExposure>,
 }
 
+impl SpawnOutcome {
+    /// The outcome of a dispatch to the container `name` on this host.
+    #[must_use]
+    pub fn container(name: &str, status: &str) -> Self {
+        Self {
+            handle: format!("container/{name}"),
+            status: status.to_owned(),
+            namespace: None,
+            exposure: None,
+        }
+    }
+}
+
 /// A platform executor: a running worker reported/cancelled by opaque handle.
 ///
 /// `dispatch` builds the platform-specific workload (`HostConfig` / `PodSpec` /

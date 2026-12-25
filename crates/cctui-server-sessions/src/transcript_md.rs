@@ -46,7 +46,9 @@ fn text_of(payload: &Value) -> Option<String> {
             });
             Some(snippet(out.trim(), TOOL_SNIPPET))
         }
-        "turn_summary" | "compact_summary" => s("content").or_else(|| s("text")).map(str::to_owned),
+        "turn_summary" => s("detail").or_else(|| s("status_category")).map(str::to_owned),
+        "context_reset" => Some("context reset".to_owned()),
+        "compact_summary" => s("content").or_else(|| s("text")).map(str::to_owned),
         _ => None,
     }
 }
@@ -61,6 +63,120 @@ pub fn snippet(raw: &str, max: usize) -> String {
     format!("{kept}…")
 }
 
+/// The categories [`crate::normalize::client_category`] gives, which head the blocks.
+const ROLES: [&str; 18] = [
+    "assistant",
+    "thinking",
+    "redacted",
+    "attachment",
+    "user",
+    "context",
+    "peer",
+    "system",
+    "tool",
+    "mcp",
+    "server_tool",
+    "result",
+    "server_result",
+    "error",
+    "marker",
+    "summary",
+    "compact",
+    "reset",
+];
+
+/// Whether a line of a body reads as something this module writes between them.
+fn reads_as_ours(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with("--- generation ")
+        || line.starts_with("[older entries: ")
+        || line.strip_prefix("**").and_then(|l| l.strip_suffix("**")).is_some_and(|head| {
+            let role = head.split_once(':').map_or(head, |(role, _)| role);
+            ROLES.contains(&role.trim())
+        })
+}
+
+/// A code fence left open.
+#[derive(Clone, Copy)]
+struct Fence {
+    mark: char,
+    len: usize,
+    /// Spaces before it, which its end takes too to stay in the same list item.
+    indent: usize,
+    /// Where the text of the list item begins whose first line opened it.
+    column: usize,
+}
+
+/// Where the text of `line` begins behind the markers of the list items it opens.
+fn behind_markers(line: &str) -> usize {
+    let mut at = 0;
+    loop {
+        let item = line[at..].trim_start_matches(' ');
+        let digits = item.bytes().take_while(u8::is_ascii_digit).count();
+        let marker = match item.as_bytes().get(digits) {
+            Some(b'-' | b'*' | b'+') if digits == 0 => 1,
+            Some(b'.' | b')') if (1..=9).contains(&digits) => digits + 1,
+            _ => return at,
+        };
+        let text = item[marker..].trim_start_matches(' ');
+        if text.len() == item.len() - marker {
+            return at;
+        }
+        at = line.len() - text.len();
+    }
+}
+
+/// The code fence open after `line`.
+fn fence_after(open: Option<Fence>, line: &str) -> Option<Fence> {
+    let spaces = line.len() - line.trim_start_matches(' ').len();
+    // A list item ends, and its fence with it, at a line that is not indented like it.
+    let open = open.filter(|fence| line.trim().is_empty() || spaces >= fence.column);
+    let column = open.map_or_else(|| behind_markers(line), |fence| fence.column);
+    let text = line.get(column..).unwrap_or_default().trim_start_matches(' ');
+    let Some(mark) = text.chars().next().filter(|c| matches!(*c, '`' | '~')) else { return open };
+    let run = text.chars().take_while(|c| *c == mark).count();
+    let indent = line.len() - text.len();
+    if run < 3 || indent - column > 3 {
+        return open;
+    }
+    let rest = &text[run..];
+    match open {
+        Some(fence) if fence.mark == mark && run >= fence.len && rest.trim().is_empty() => None,
+        None if mark == '~' || !rest.contains('`') => {
+            Some(Fence { mark, len: run, indent, column })
+        }
+        _ => open,
+    }
+}
+
+/// `body` as it can stand between others: a line that reads as one of our
+/// headings is escaped, so no text speaks as another turn, and a code fence
+/// left open is closed, so it does not take the rest of the document with it.
+fn contained(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut open = None;
+    // A lone carriage return ends a line in markdown too.
+    for piece in body.split_inclusive(['\n', '\r']) {
+        let line = piece.trim_end_matches(['\n', '\r']);
+        if reads_as_ours(line) {
+            out.push('\\');
+        }
+        out.push_str(piece);
+        open = fence_after(open, line);
+    }
+    if let Some(fence) = open {
+        out.push('\n');
+        out.extend(std::iter::repeat_n(' ', fence.indent));
+        out.extend(std::iter::repeat_n(fence.mark, fence.len));
+    }
+    out
+}
+
+/// `text` as it can stand in a heading.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// One event as a markdown block, or `None` when it renders to nothing.
 #[must_use]
 pub fn block(payload: &Value) -> Option<(&'static str, String)> {
@@ -69,12 +185,13 @@ pub fn block(payload: &Value) -> Option<(&'static str, String)> {
         return None;
     }
     let body = text_of(payload)?;
-    if body.is_empty() {
+    if body.trim().is_empty() {
         return None;
     }
+    let body = contained(&body);
     let rendered = tool.map_or_else(
         || format!("**{role}**\n\n{body}"),
-        |tool| format!("**{role}: {tool}**\n\n{body}"),
+        |tool| format!("**{role}: {}**\n\n{body}", one_line(&tool)),
     );
     Some((role, rendered))
 }
@@ -187,17 +304,20 @@ pub fn render_thread(
 }
 
 fn head(h: &Header) -> String {
-    let title = h.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&h.session_id);
+    let name = one_line(h.name.as_deref().unwrap_or_default());
+    let title = if name.is_empty() { h.session_id.clone() } else { name };
     let mut bits = vec![format!("session: `{}`", h.session_id), format!("state: {}", h.state)];
     if let Some(adapter) = h.adapter.as_deref() {
-        bits.push(format!("adapter: {adapter}"));
+        bits.push(format!("adapter: {}", one_line(adapter)));
     }
     if let Some(machine) = h.machine.as_deref() {
-        bits.push(format!("machine: {machine}"));
+        bits.push(format!("machine: {}", one_line(machine)));
     }
     format!("# {title}\n\n{}\n\n", bits.join(" · "))
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;

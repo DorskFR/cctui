@@ -1,9 +1,14 @@
-use super::credentials::{Account, current_access_token, reload_account};
+use super::credentials::{
+    Account, current_access_token, forced_refresh_held, hold_forced_refresh,
+    refresh_after_rejection, reload_account,
+};
 use super::{Family, FireworksSettings};
+use cctui_proto::api::soft_limit;
 pub use cctui_server_kernel::accounts_types::{
     AccountUsageCache, CachedUsage, USAGE_CACHE_TTL, UsageContext, anthropic_reset_status_url,
     anthropic_usage_url, openai_reset_credits_url, openai_usage_url, usage_cache_stale,
 };
+use cctui_server_kernel::cost::TokenUsage;
 
 use axum::http::StatusCode;
 use chrono::Utc;
@@ -51,20 +56,47 @@ pub fn merge_reset_status(usage: &mut serde_json::Value, status: &serde_json::Va
     }
 }
 
-/// The account's limit-reset programs, from the per-account cache unless `force`
-/// or the entry is older than [`RESET_STATUS_CACHE_TTL`].
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reset_status", account_id = %acct.id))]
+/// A status read this soon after a claim was sent may still offer the claimed reset.
+const CLAIM_SETTLES_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether a reset was claimed, on any server, since a status that is `age` old was read.
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %account_id))]
+async fn claimed_since(
+    state: &impl UsageContext,
+    account_id: Uuid,
+    age: std::time::Duration,
+) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM account_limit_resets \
+         WHERE provider_id = $1 AND outcome <> 'pending' \
+           AND at >= now() - make_interval(secs => $2))",
+    )
+    .bind(account_id)
+    .bind((age + CLAIM_SETTLES_WITHIN).as_secs_f64())
+    .fetch_one(state.pool())
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(account = %account_id, "looking up claimed resets failed: {e}");
+        false
+    })
+}
+
+/// The account's limit-reset programs, from the per-account cache unless `force`,
+/// the entry is older than [`RESET_STATUS_CACHE_TTL`], or a claim came after it.
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
 pub async fn reset_status(
     state: &impl UsageContext,
     acct: &Account,
     access_token: &str,
     force: bool,
 ) -> Option<serde_json::Value> {
+    let hit = reset_status_cache().get(&acct.id).map(|hit| hit.clone());
     if !force
-        && let Some(hit) = reset_status_cache().get(&acct.id)
+        && let Some(hit) = hit
         && hit.fetched_at.elapsed() < RESET_STATUS_CACHE_TTL
+        && !claimed_since(state, acct.id, hit.fetched_at.elapsed()).await
     {
-        return hit.status.clone();
+        return hit.status;
     }
     let status = fetch_reset_status(state, acct, access_token).await;
     reset_status_cache().insert(
@@ -74,7 +106,7 @@ pub async fn reset_status(
     status
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch_reset_status", account_id = %acct.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
 async fn fetch_reset_status(
     state: &impl UsageContext,
     acct: &Account,
@@ -200,7 +232,7 @@ pub fn map_wham_usage(body: &serde_json::Value) -> Option<serde_json::Value> {
 
 /// Standalone read of the account's reset credits, for a `wham/usage` body
 /// that did not embed them. Best-effort: `None` on any failure.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch_openai_reset_credits", account_id = %acct.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
 pub async fn fetch_openai_reset_credits(
     state: &impl UsageContext,
     acct: &Account,
@@ -227,21 +259,13 @@ pub async fn fetch_openai_reset_credits(
     map_reset_credits(&body)
 }
 
-/// Fetch an OpenAI/codex account's real 5h/7d usage from `wham/usage`.
-///
-/// Uses only stored OAuth data: a fresh Bearer via [`current_access_token`] and the account's
-/// `chatgpt-account-id`.
-///
-/// Errs when the token can't be refreshed, the call fails, or the body has no rate-limit windows,
-/// logging the reason in each case. No inference request, costs no tokens.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch_openai_usage", account_id = %acct.id))]
-pub async fn fetch_openai_usage(
+async fn send_openai_usage(
     state: &impl UsageContext,
     acct: &Account,
     account_id: &str,
-) -> Result<serde_json::Value, StatusCode> {
-    let access_token = current_access_token(state, acct).await?;
-    let resp = state
+    access_token: &str,
+) -> Result<reqwest::Response, StatusCode> {
+    state
         .http_client()
         .get(state.openai_usage_url())
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {access_token}"))
@@ -252,7 +276,29 @@ pub async fn fetch_openai_usage(
         .map_err(|e| {
             tracing::warn!(account = %acct.id, "openai usage transport error: {e}");
             StatusCode::BAD_GATEWAY
-        })?;
+        })
+}
+
+/// Fetch an OpenAI/codex account's real 5h/7d usage from `wham/usage`.
+///
+/// Uses only stored OAuth data: a fresh Bearer via [`current_access_token`] and the account's
+/// `chatgpt-account-id`.
+///
+/// Errs when the token can't be refreshed, the call fails, or the body has no rate-limit windows,
+/// logging the reason in each case. No inference request, costs no tokens.
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
+pub async fn fetch_openai_usage(
+    state: &impl UsageContext,
+    acct: &Account,
+    account_id: &str,
+) -> Result<serde_json::Value, StatusCode> {
+    let mut access_token = current_access_token(state, acct).await?;
+    let mut resp = send_openai_usage(state, acct, account_id, &access_token).await?;
+    if let Some(fresh) = refreshed_after(state, acct, &access_token, resp.status()).await {
+        access_token = fresh;
+        resp = send_openai_usage(state, acct, account_id, &access_token).await?;
+        note_refreshed_read(acct, &access_token, resp.status());
+    }
     if !resp.status().is_success() {
         tracing::warn!(account = %acct.id, status = %resp.status(), "openai usage rejected");
         usage_rejected(state, acct, &resp);
@@ -394,7 +440,7 @@ async fn refresh_and_report(
 ///
 /// On a fetch error it falls back to the last cached value, else `None` (fail open). Unlike the
 /// accounts-page route, this exists so the cap holds even when no human is viewing the account.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "usage_for_soft_limit", account_id = %account_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %account_id))]
 pub async fn usage_for_soft_limit(
     state: &impl UsageContext,
     account_id: Uuid,
@@ -469,7 +515,7 @@ where
 ///
 /// This makes NO inference request and costs no tokens. Upstream reads go through
 /// [`super::usage_gate::ReadGate`]; a closed gate answers `Err(429)` without a request.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch_account_usage", account_id = %account_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %account_id))]
 pub async fn fetch_account_usage(
     state: &impl UsageContext,
     account_id: Uuid,
@@ -479,7 +525,7 @@ pub async fn fetch_account_usage(
 
 /// [`fetch_account_usage`] plus the provider it resolved, which the broadcast
 /// needs to normalize the windows without decrypting the account a second time.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch_usage_with_provider", account_id = %account_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %account_id))]
 pub async fn fetch_usage_with_provider(
     state: &impl UsageContext,
     account_id: Uuid,
@@ -611,6 +657,29 @@ async fn settle_read(
     }
 }
 
+/// A usage read is often the first to meet a revoked access token, on an idle
+/// account: refresh it like the proxy does instead of asking for a new login.
+async fn refreshed_after(
+    state: &impl UsageContext,
+    acct: &Account,
+    refused: &str,
+    status: reqwest::StatusCode,
+) -> Option<String> {
+    if status != reqwest::StatusCode::UNAUTHORIZED
+        || acct.is_static()
+        || forced_refresh_held(acct.id, refused)
+    {
+        return None;
+    }
+    refresh_after_rejection(state, acct, refused).await.ok()
+}
+
+fn note_refreshed_read(acct: &Account, fresh: &str, status: reqwest::StatusCode) {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        hold_forced_refresh(acct.id, fresh);
+    }
+}
+
 fn usage_rejected(state: &impl UsageContext, acct: &Account, resp: &reqwest::Response) {
     if let Some(wait) = super::usage_gate::parse_retry_after(resp.headers()) {
         super::usage_gate::ReadGate::global().retry_after(acct.id, wait);
@@ -624,14 +693,12 @@ fn usage_rejected(state: &impl UsageContext, acct: &Account, resp: &reqwest::Res
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fetch_anthropic_usage", account_id = %acct.id))]
-async fn fetch_anthropic_usage(
+async fn send_anthropic_usage(
     state: &impl UsageContext,
     acct: &Account,
-) -> Result<Option<serde_json::Value>, StatusCode> {
-    let account_id = acct.id;
-    let access_token = current_access_token(state, acct).await?;
-    let resp = state
+    access_token: &str,
+) -> Result<reqwest::Response, StatusCode> {
+    state
         .http_client()
         .get(state.anthropic_usage_url())
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {access_token}"))
@@ -640,9 +707,24 @@ async fn fetch_anthropic_usage(
         .send()
         .await
         .map_err(|e| {
-            tracing::warn!(account = %account_id, "usage fetch transport error: {e}");
+            tracing::warn!(account = %acct.id, "usage fetch transport error: {e}");
             StatusCode::BAD_GATEWAY
-        })?;
+        })
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
+async fn fetch_anthropic_usage(
+    state: &impl UsageContext,
+    acct: &Account,
+) -> Result<Option<serde_json::Value>, StatusCode> {
+    let account_id = acct.id;
+    let mut access_token = current_access_token(state, acct).await?;
+    let mut resp = send_anthropic_usage(state, acct, &access_token).await?;
+    if let Some(fresh) = refreshed_after(state, acct, &access_token, resp.status()).await {
+        access_token = fresh;
+        resp = send_anthropic_usage(state, acct, &access_token).await?;
+        note_refreshed_read(acct, &access_token, resp.status());
+    }
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     if !status.is_success() {
         tracing::warn!(account = %account_id, %status, "usage fetch rejected");
@@ -681,7 +763,11 @@ async fn usage_probe_id(state: &impl UsageContext, account_id: Uuid) -> Option<S
 /// Run a named probe for a credential and shape its windows like an upstream
 /// usage payload, so the cache, the history samples and the soft limit consume
 /// it unchanged.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "probe_usage_windows", account_id = %acct.id, probe_id = %probe_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(account_id = %acct.id, probe_id = %probe_id)
+)]
 async fn probe_usage_windows(
     state: &impl UsageContext,
     acct: &Account,
@@ -745,7 +831,7 @@ pub fn openai_7d_token_budget() -> i64 {
 /// usage ages out of the window (i.e. when capacity frees up). Emits the same JSON shape as the
 /// Anthropic usage endpoint so [`cctui_proto::api::soft_limit`] and the accounts UI consume it
 /// unchanged.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "local_usage_windows", account_id = %account_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %account_id))]
 pub async fn local_usage_windows(
     state: &impl UsageContext,
     account_id: Uuid,
@@ -763,8 +849,32 @@ pub fn window_utilization(tokens: i64, budget: i64) -> f64 {
     (tokens as f64 / budget as f64) * 100.0
 }
 
-/// One rolling window's `{utilization, resets_at}` from `session_token_usage`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "local_window", account_id = %account_id, interval = %interval))]
+/// An account's usage rows of the last `$2`: what it served itself, a
+/// session's later move to another account notwithstanding, rows without a
+/// recorded provider of the sessions bound to it, and its service tokens' calls.
+const ACCOUNT_USAGE: &str = "\
+    SELECT model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, \
+           created_at \
+      FROM session_token_usage \
+     WHERE provider_id = $1 AND created_at >= now() - $2::interval \
+    UNION ALL \
+    SELECT stu.model, stu.input_tokens, stu.output_tokens, stu.cache_read_tokens, \
+           stu.cache_creation_tokens, stu.created_at \
+      FROM (SELECT DISTINCT session_id FROM session_tokens WHERE account_id = $1) st \
+      JOIN session_token_usage stu ON stu.session_id = st.session_id \
+     WHERE stu.provider_id IS NULL AND stu.created_at >= now() - $2::interval \
+    UNION ALL \
+    SELECT model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, \
+           created_at \
+      FROM service_token_usage \
+     WHERE provider_id = $1 AND created_at >= now() - $2::interval";
+
+/// One rolling window's `{utilization, resets_at}` from `ACCOUNT_USAGE`.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(account_id = %account_id, interval = %interval)
+)]
 pub async fn local_window(
     state: &impl UsageContext,
     account_id: Uuid,
@@ -773,22 +883,22 @@ pub async fn local_window(
 ) -> Result<serde_json::Value, StatusCode> {
     // SUM() over bigint returns NUMERIC; cast back to bigint or sqlx fails to
     // decode into i64. `oldest` is the earliest in-window usage row.
-    let row: (i64, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+    let sql = format!(
         "SELECT COALESCE(SUM(stu.input_tokens + stu.output_tokens \
                 + stu.cache_read_tokens + stu.cache_creation_tokens), 0)::bigint AS tokens, \
                 MIN(stu.created_at) AS oldest \
-         FROM (SELECT DISTINCT session_id FROM session_tokens WHERE account_id = $1) st \
-         JOIN session_token_usage stu ON stu.session_id = st.session_id \
-         WHERE stu.created_at >= now() - $2::interval",
-    )
-    .bind(account_id)
-    .bind(interval)
-    .fetch_one(state.pool())
-    .await
-    .map_err(|e| {
-        tracing::warn!(account = %account_id, "local usage query error: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+         FROM ({ACCOUNT_USAGE}) stu"
+    );
+    let row: (i64, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(account_id)
+            .bind(interval)
+            .fetch_one(state.pool())
+            .await
+            .map_err(|e| {
+                tracing::warn!(account = %account_id, "local usage query error: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
     let (tokens, oldest) = row;
     let utilization = window_utilization(tokens, budget);
     // The window frees up when the oldest contributing row falls out of it.
@@ -803,7 +913,7 @@ pub async fn local_window(
 }
 
 /// The provider row's model catalog — the only source of prices.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "account_catalog", account_id = %account_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %account_id))]
 pub async fn account_catalog(
     state: &impl UsageContext,
     account_id: Uuid,
@@ -824,12 +934,14 @@ pub async fn account_catalog(
 pub type TallyRow = (Option<String>, i64, i64, i64, Option<chrono::DateTime<Utc>>);
 
 /// One model's tallied usage in a window, with the oldest contributing row.
-pub type ModelTally =
-    (Option<String>, cctui_server_kernel::cost::TokenUsage, Option<chrono::DateTime<Utc>>);
+pub type ModelTally = (Option<String>, TokenUsage, Option<chrono::DateTime<Utc>>);
 
-/// Per-model token tallies for one account, restricted by an SQL predicate on
-/// `stu` bound to `$2`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "model_tallies", account_id = %account_id))]
+/// Per-model token tallies of the sessions bound to one account.
+///
+/// Restricted by an SQL predicate on `stu` bound to `$2`. A session counts whole, whichever
+/// account served it: for a session's own cap, not for the account's windows
+/// ([`window_tallies`]).
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %account_id))]
 pub async fn model_tallies(
     pool: &sqlx::PgPool,
     account_id: Uuid,
@@ -847,6 +959,34 @@ pub async fn model_tallies(
          WHERE {filter} \
          GROUP BY stu.model"
     );
+    fetch_tallies(pool, account_id, sql, bind).await
+}
+
+/// Per-model token tallies of what `account_id` itself served in `interval`.
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %account_id))]
+pub async fn window_tallies(
+    pool: &sqlx::PgPool,
+    account_id: Uuid,
+    interval: &str,
+) -> Vec<ModelTally> {
+    let sql = format!(
+        "SELECT stu.model, \
+                COALESCE(SUM(stu.input_tokens + stu.cache_creation_tokens), 0)::bigint, \
+                COALESCE(SUM(stu.cache_read_tokens), 0)::bigint, \
+                COALESCE(SUM(stu.output_tokens), 0)::bigint, \
+                MIN(stu.created_at) \
+         FROM ({ACCOUNT_USAGE}) stu \
+         GROUP BY stu.model"
+    );
+    fetch_tallies(pool, account_id, sql, interval).await
+}
+
+async fn fetch_tallies(
+    pool: &sqlx::PgPool,
+    account_id: Uuid,
+    sql: String,
+    bind: &str,
+) -> Vec<ModelTally> {
     let rows: Vec<TallyRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(account_id)
         .bind(bind)
@@ -858,11 +998,7 @@ pub async fn model_tallies(
         });
     rows.into_iter()
         .map(|(model, input, cached, output, oldest)| {
-            (
-                model,
-                cctui_server_kernel::cost::TokenUsage { input, cached_input: cached, output },
-                oldest,
-            )
+            (model, TokenUsage { input, cached_input: cached, output }, oldest)
         })
         .collect()
 }
@@ -879,7 +1015,7 @@ pub fn priced(catalog: Option<&serde_json::Value>, rows: &[ModelTally]) -> f64 {
 /// `session_usd` caps a session, not the account, so the account-level figure
 /// that means anything is the session closest to that cap. Windowed so the scan
 /// stays bounded; `None` when nothing was metered.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "max_session_spend_usd", account_id = %account_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %account_id))]
 pub async fn max_session_spend_usd(
     pool: &sqlx::PgPool,
     account_id: Uuid,
@@ -910,10 +1046,10 @@ pub async fn max_session_spend_usd(
     let mut per_session: std::collections::HashMap<String, Vec<(Option<String>, _)>> =
         std::collections::HashMap::new();
     for (session_id, model, input, cached, output) in rows {
-        per_session.entry(session_id).or_default().push((
-            model,
-            cctui_server_kernel::cost::TokenUsage { input, cached_input: cached, output },
-        ));
+        per_session
+            .entry(session_id)
+            .or_default()
+            .push((model, TokenUsage { input, cached_input: cached, output }));
     }
     per_session
         .into_values()
@@ -922,7 +1058,11 @@ pub async fn max_session_spend_usd(
 }
 
 /// USD spent by one session under this account, priced from the catalog.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_spend_usd", account_id = %account_id, session_id = %session_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(account_id = %account_id, session_id = %session_id)
+)]
 pub async fn session_spend_usd(
     state: &impl UsageContext,
     account_id: Uuid,
@@ -970,7 +1110,7 @@ pub async fn session_spend_usd_cached(
 ///
 /// A reconciliation that cannot be attributed must never fall back to the whole account: the spend
 /// would be someone else's.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fireworks_upstream_7d_usd", account_id = %acct.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
 pub async fn fireworks_upstream_7d_usd(
     state: &impl UsageContext,
     acct: &Account,
@@ -1019,7 +1159,7 @@ pub async fn fireworks_upstream_7d_usd(
 /// A Fireworks API key does not name its account, so the first call resolves it from `/accounts`
 /// and persists it; an ambiguous listing resolves to nothing rather than guessing which account to
 /// bill against.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fireworks_account_slug", account_id = %acct.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
 pub async fn fireworks_account_slug(
     state: &impl UsageContext,
     acct: &Account,
@@ -1054,7 +1194,7 @@ pub async fn fireworks_account_slug(
 ///
 /// Price recorded usage against the catalog and reconcile upward against billing,
 /// so each window reads at least what was billed. Use the common usage shape.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fireworks_usd_windows", account_id = %acct.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
 pub async fn fireworks_usd_windows(
     state: &impl UsageContext,
     acct: &Account,
@@ -1065,16 +1205,10 @@ pub async fn fireworks_usd_windows(
     let mut local = std::collections::BTreeMap::new();
     let mut out = serde_json::Map::new();
     for (key, interval, secs) in [
-        (cctui_proto::api::soft_limit::KEY_USD_5H, "5 hours", 5 * 3600_i64),
-        (cctui_proto::api::soft_limit::KEY_USD_7D, "7 days", 7 * 86400),
+        (soft_limit::KEY_USD_5H, "5 hours", 5 * 3600_i64),
+        (soft_limit::KEY_USD_7D, "7 days", 7 * 86400),
     ] {
-        let rows = model_tallies(
-            state.pool(),
-            account_id,
-            "stu.created_at >= now() - $2::interval",
-            interval,
-        )
-        .await;
+        let rows = window_tallies(state.pool(), account_id, interval).await;
         let resets_at = rows
             .iter()
             .filter_map(|(_, _, oldest)| *oldest)
@@ -1083,17 +1217,11 @@ pub async fn fireworks_usd_windows(
         local.insert(key, priced(catalog.as_ref(), &rows));
         out.insert(key.to_owned(), serde_json::json!({ "resets_at": resets_at }));
     }
-    let recent = local.get(cctui_proto::api::soft_limit::KEY_USD_5H).copied().unwrap_or_default();
-    let week = local.get(cctui_proto::api::soft_limit::KEY_USD_7D).copied().unwrap_or_default();
+    let recent = local.get(soft_limit::KEY_USD_5H).copied().unwrap_or_default();
+    let week = local.get(soft_limit::KEY_USD_7D).copied().unwrap_or_default();
     for (key, amount) in [
-        (
-            cctui_proto::api::soft_limit::KEY_USD_5H,
-            crate::fireworks_billing::reconcile_5h(recent, week, upstream_7d),
-        ),
-        (
-            cctui_proto::api::soft_limit::KEY_USD_7D,
-            crate::fireworks_billing::reconcile_7d(week, upstream_7d),
-        ),
+        (soft_limit::KEY_USD_5H, crate::fireworks_billing::reconcile_5h(recent, week, upstream_7d)),
+        (soft_limit::KEY_USD_7D, crate::fireworks_billing::reconcile_7d(week, upstream_7d)),
     ] {
         if let Some(w) = out.get_mut(key).and_then(serde_json::Value::as_object_mut) {
             w.insert("amount_usd".into(), serde_json::json!(amount));
@@ -1106,7 +1234,7 @@ pub async fn fireworks_usd_windows(
         .await
         .unwrap_or(0.0);
     out.insert(
-        cctui_proto::api::soft_limit::KEY_SESSION_USD.to_owned(),
+        soft_limit::KEY_SESSION_USD.to_owned(),
         serde_json::json!({ "amount_usd": top, "resets_at": serde_json::Value::Null }),
     );
     Ok(Some(serde_json::Value::Object(out)))
@@ -1114,11 +1242,13 @@ pub async fn fireworks_usd_windows(
 
 /// Persist one metered response's usage (Fireworks, Google).
 ///
-/// Idempotent on `(session_id, message_id)`; a response without an upstream id gets a synthetic
-/// one, so a retry of the same call is counted once per response, not per attempt.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_metered_usage", session_id = %session_id))]
+/// Filed under the provider that served it. A service token has no session, so its calls go to
+/// their own table. Idempotent on `(session_id, message_id)`; a response without an upstream id
+/// gets a synthetic one, so a retry of the same call is counted once per response, not per attempt.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn record_metered_usage(
     pool: sqlx::PgPool,
+    provider: Uuid,
     family: Family,
     session_id: String,
     model: Option<String>,
@@ -1129,20 +1259,29 @@ pub async fn record_metered_usage(
         .message_id
         .unwrap_or_else(|| format!("{family}-{}", uuid::Uuid::new_v4().simple()));
     let u = captured.usage;
-    if let Err(e) = sqlx::query(
+    let sql = if cctui_server_kernel::store::tokens::is_service_session(&session_id) {
+        "INSERT INTO service_token_usage \
+             (token_session_id, message_id, input_tokens, output_tokens, cache_read_tokens, \
+              model, provider_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         ON CONFLICT (token_session_id, message_id) DO NOTHING"
+    } else {
         "INSERT INTO session_token_usage \
-             (session_id, message_id, input_tokens, output_tokens, cache_read_tokens, model) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
-         ON CONFLICT (session_id, message_id) DO NOTHING",
-    )
-    .bind(&session_id)
-    .bind(&message_id)
-    .bind(u.input)
-    .bind(u.output)
-    .bind(u.cached_input)
-    .bind(model)
-    .execute(&pool)
-    .await
+             (session_id, message_id, input_tokens, output_tokens, cache_read_tokens, model, \
+              provider_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         ON CONFLICT (session_id, message_id) DO NOTHING"
+    };
+    if let Err(e) = sqlx::query(sql)
+        .bind(&session_id)
+        .bind(&message_id)
+        .bind(u.input)
+        .bind(u.output)
+        .bind(u.cached_input)
+        .bind(model)
+        .bind(provider)
+        .execute(&pool)
+        .await
     {
         // A foreign-key violation here is not transient: the session id the
         // gateway meters under has no `sessions` row, so every request for this

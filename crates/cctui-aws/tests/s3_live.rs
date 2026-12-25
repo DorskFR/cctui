@@ -13,7 +13,7 @@ fn live_client() -> Option<S3Client> {
     let key_id = var("CCTUI_TEST_S3_ACCESS_KEY_ID").expect("CCTUI_TEST_S3_ACCESS_KEY_ID");
     let secret = var("CCTUI_TEST_S3_SECRET_ACCESS_KEY").expect("CCTUI_TEST_S3_SECRET_ACCESS_KEY");
     let region = var("CCTUI_TEST_S3_REGION").unwrap_or_else(|| "us-east-1".to_owned());
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
     Some(S3Client::new(&endpoint, &bucket, &region, AwsCredentials::new(key_id, secret)).unwrap())
 }
 

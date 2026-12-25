@@ -7,7 +7,6 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
 use cctui_proto::harness_models::{HarnessModels, harness_models};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -26,6 +25,7 @@ pub struct ModelsQuery {
 }
 
 #[allow(clippy::unused_async)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn get_harness_models<S: SessionsContext>(
     State(state): State<S>,
     Path(harness): Path<String>,
@@ -33,8 +33,7 @@ pub async fn get_harness_models<S: SessionsContext>(
 ) -> Result<Json<HarnessModels>, AppError> {
     let machine = match query.machine_id.as_deref().filter(|m| !m.is_empty()) {
         Some(raw) => Some(
-            Uuid::parse_str(raw)
-                .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "machine_id must be a uuid"))?,
+            Uuid::parse_str(raw).map_err(|_| AppError::bad_request("machine_id must be a uuid"))?,
         ),
         None => None,
     };

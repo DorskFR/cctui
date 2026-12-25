@@ -87,7 +87,7 @@ impl SessionRowStatus {
 
 /// Mark the row `inactive`: with `unarchive` only an archived row, without it
 /// only a row that is not archived. Whether a row changed.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_inactive", session_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %id))]
 pub async fn set_inactive(
     exec: impl PgExecutor<'_>,
     id: &str,
@@ -110,7 +110,11 @@ pub async fn set_inactive(
 /// `machine_uuid`, and a parent of another user is dropped; `None` when
 /// nothing was written, otherwise whether the row was inserted rather than
 /// reset.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "upsert_registered", session_id = %session.id, machine_id = %machine_uuid, user_id = %user_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(session_id = %session.id, machine_id = %machine_uuid, user_id = %user_id)
+)]
 pub async fn upsert_registered(
     exec: impl PgExecutor<'_>,
     session: &cctui_proto::models::Session,
@@ -139,25 +143,30 @@ pub async fn upsert_registered(
     Ok(written)
 }
 
-/// The subset of `ids` whose session runs on a machine owned by `user_id`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "visible_session_ids", user_id = %user_id, count = ids.len()))]
+/// SQL: session `s` belongs to the owner of its machine `m`. A row that names
+/// another user has no owner (`authz::session_owner`), so it is neither opened
+/// nor listed; an old row names nobody.
+pub const OWNER_AGREES: &str = "(s.user_id IS NULL OR s.user_id = m.user_id)";
+
+/// The subset of `ids` whose session `user_id` owns.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, count = ids.len()))]
 pub async fn visible_session_ids(
     exec: impl PgExecutor<'_>,
     ids: &[String],
     user_id: uuid::Uuid,
 ) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT s.id FROM sessions s \
          LEFT JOIN machines m ON m.id = s.machine_uuid \
-         WHERE s.id = ANY($1) AND m.user_id = $2",
-    )
+         WHERE s.id = ANY($1) AND m.user_id = $2 AND {OWNER_AGREES}"
+    )))
     .bind(ids)
     .bind(user_id)
     .fetch_all(exec)
     .await
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "adapter_id", session_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %id))]
 pub async fn adapter_id(
     exec: impl PgExecutor<'_>,
     id: &str,
@@ -168,7 +177,7 @@ pub async fn adapter_id(
         .await
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "working_dir", session_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %id))]
 pub async fn working_dir(
     exec: impl PgExecutor<'_>,
     id: &str,
@@ -177,6 +186,35 @@ pub async fn working_dir(
         .bind(id)
         .fetch_optional(exec)
         .await
+}
+
+/// The relation of a session that another one started, or let go of, and that is
+/// the user's own: `parent_id` is only its origin.
+pub const DETACHED: &str = "detached";
+
+/// SQL: the session nests under its `parent_id` as a child. A fork, a
+/// follow-up or a detached session only links to the session it came from.
+///
+/// Mirrored by `nests_under_parent` in the TUI's `session_list.rs` and by
+/// `nestsUnderParent` in the webui's `followup.ts`.
+#[macro_export]
+macro_rules! nests_under_parent {
+    ($alias:literal) => {
+        concat!(
+            "COALESCE(",
+            $alias,
+            ".metadata->>'relation', '') NOT IN ('fork', 'followup', 'detached')"
+        )
+    };
+}
+
+/// SQL: the session takes one of its parent's child slots. A detached one still
+/// does, or detaching would be a way around the limit.
+#[macro_export]
+macro_rules! takes_child_slot {
+    ($alias:literal) => {
+        concat!("COALESCE(", $alias, ".metadata->>'relation', '') NOT IN ('fork', 'followup')")
+    };
 }
 
 /// A session nested under a parent.
@@ -195,22 +233,22 @@ pub struct Child {
 /// Cap on the recursion, so a `parent_id` cycle cannot spin the query.
 const MAX_DESCENDANT_DEPTH: i32 = 32;
 
-/// Every session nested under `root`, at any depth, deepest first. Forks and
-/// follow-ups are linked, not nested, so they and their own trees are left out.
+/// Every session nested under `root`, at any depth, deepest first. Forks,
+/// follow-ups and detached sessions are linked, not nested, so they and their own trees are left out.
 ///
 /// Depth order is what the caller needs: a live grandchild holds its parent's
 /// worktree, so it must be removed before that parent is.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "descendants", session_id = %root))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %root))]
 pub async fn descendants(exec: impl PgExecutor<'_>, root: &str) -> Result<Vec<Child>, sqlx::Error> {
     sqlx::query_as(concat!(
         "WITH RECURSIVE tree AS ( \
              SELECT c.id, 1 AS depth FROM sessions c WHERE c.parent_id = $1 AND ",
-        "COALESCE(c.metadata->>'relation', '') NOT IN ('fork', 'followup')",
+        nests_under_parent!("c"),
         " UNION ALL \
              SELECT s.id, t.depth + 1 FROM sessions s \
                JOIN tree t ON s.parent_id = t.id \
               WHERE t.depth < $2 AND ",
-        "COALESCE(s.metadata->>'relation', '') NOT IN ('fork', 'followup')",
+        nests_under_parent!("s"),
         " ) \
          SELECT t.id, \
                 COALESCE((s.metadata->>'subagent')::boolean, false) AS observe_only, \
@@ -223,6 +261,15 @@ pub async fn descendants(exec: impl PgExecutor<'_>, root: &str) -> Result<Vec<Ch
     .fetch_all(exec)
     .await
 }
+
+/// SQL: session `s` is the child of a session that can still answer it. What such
+/// a child waits for is its parent's to give, not the user's.
+pub const ANSWERS_TO_PARENT: &str = concat!(
+    "EXISTS (SELECT 1 FROM sessions p WHERE p.id = s.parent_id \
+     AND p.status NOT IN ('archived', 'ended', 'failed') AND ",
+    nests_under_parent!("s"),
+    ")"
+);
 
 /// Archived descendants that own a claude job and so need a `Remove` of their
 /// own, keeping the deepest-first order of [`descendants`].

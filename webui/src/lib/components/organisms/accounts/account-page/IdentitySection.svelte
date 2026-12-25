@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { errMessage } from '#lib/api.ts';
 	import { useAccountActions, type OAuthAccount, type UpdateAccount } from '#lib/queries/index.ts';
+	import { Busy } from '#lib/busy.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { isValidAccountEmoji } from '#lib/components/molecules/avatar.ts';
@@ -24,7 +24,7 @@
 	// percentages, so the operator states the ratio. Kept as a string so a
 	// half-typed "0." never snaps back to a number under the cursor.
 	let weight = $state(untrack(() => String(account.pool_weight ?? 1)));
-	let saving = $state(false);
+	const saving = new Busy();
 
 	const emojiOk = $derived(isValidAccountEmoji(emoji));
 	const weightValue = $derived(Number.parseFloat(weight));
@@ -53,17 +53,12 @@
 			toasts.error(m.account_emoji_invalid());
 			return;
 		}
-		saving = true;
-		try {
+		await saving.run(async () => {
 			const body: UpdateAccount = { name: name.trim(), emoji: emoji.trim() };
 			if (weightChanged) body.pool_weight = weightValue;
 			await actions.update(account.id, body);
 			toasts.ok(m.accounts_account_updated());
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			saving = false;
-		}
+		});
 	}
 </script>
 
@@ -137,7 +132,7 @@
 </Card>
 
 {#if owned}
-	<SaveBar dirty={changed} {saving} invalid={!name.trim() || !emojiOk} onsave={save} ondiscard={discard} />
+	<SaveBar dirty={changed} saving={saving.on} invalid={!name.trim() || !emojiOk} onsave={save} ondiscard={discard} />
 {/if}
 
 <style>

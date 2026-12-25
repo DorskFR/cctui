@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -19,13 +20,14 @@ use crate::context::SessionsContext;
 use crate::error::AppError;
 use crate::events::Actor;
 use crate::followup::FollowupPrompt;
+use crate::handover::Superseded;
 use crate::inbox::preset::{MACHINE_GONE, Plan, REGISTER_WAIT_SECS};
 use crate::ports::SessionsBlobs;
-use crate::routes::sessions::ArchiveOutcome;
 use crate::routes::spawn::SpawnFailure;
 
 pub const BUSY: &str = "a follow-up of this session is in progress";
 pub const NOT_REGISTERED: &str = "the follow-up session did not register in time";
+pub const CANCELLED: &str = "the queued follow-up was cancelled";
 pub const PINNED: &str = "the session is pinned, so it was not archived";
 const WATCH_EVERY: Duration = Duration::from_millis(500);
 const SWEEP_GRACE_SECS: i64 = 60;
@@ -35,6 +37,16 @@ macro_rules! op_columns {
         "id, source_session_id, owner_id, reason, instruction, archive_source, command_id, \
          target_session_id, state, error, archive_error, archived, registered_at, \
          queued_session_id"
+    };
+}
+
+/// Claimed, and neither archived nor told why not: its holder is gone. After an
+/// hour the user has seen the open session and may be using it.
+macro_rules! half_settled {
+    () => {
+        "archive_source AND NOT archived AND archive_error IS NULL \
+         AND settled_at < now() - interval '5 minutes' \
+         AND registered_at > now() - interval '1 hour'"
     };
 }
 
@@ -142,6 +154,7 @@ pub async fn load(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Op>> {
         .await
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn begin(pool: &PgPool, new: &NewOp<'_>) -> sqlx::Result<Begun> {
     for _ in 0..3 {
         let inserted: Option<Op> = sqlx::query_as(concat!(
@@ -182,6 +195,7 @@ pub async fn begin(pool: &PgPool, new: &NewOp<'_>) -> sqlx::Result<Begun> {
     Err(sqlx::Error::Protocol("the follow-up kept racing another one of its session".into()))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn in_progress(pool: &PgPool, session_id: &str) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM session_followup_ops \
@@ -192,13 +206,15 @@ pub async fn in_progress(pool: &PgPool, session_id: &str) -> sqlx::Result<bool> 
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn refuse_while_pending(pool: &PgPool, session_id: &str) -> Result<(), AppError> {
     if in_progress(pool, session_id).await? {
-        return Err(AppError::new(StatusCode::CONFLICT, BUSY));
+        return Err(AppError::conflict(BUSY));
     }
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn launched<S: SessionsContext>(
     state: &S,
     id: Uuid,
@@ -280,6 +296,7 @@ pub async fn fail<S: SessionsContext>(
     .await?;
     if let Some(op) = &failed {
         publish_failed(state, op);
+        settle_messages(state).await;
     }
     Ok(failed)
 }
@@ -304,6 +321,7 @@ pub async fn fail_launch<S: SessionsContext>(
 }
 
 /// The queued follow-ups `queued_session_ids` hold, failed with `error`.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn fail_queued<S: SessionsContext>(
     state: &S,
     queued_session_ids: &[String],
@@ -325,6 +343,7 @@ pub async fn fail_queued<S: SessionsContext>(
     for op in &failed {
         publish_failed(state, op);
     }
+    settle_messages(state).await;
     Ok(())
 }
 
@@ -375,41 +394,35 @@ fn publish_failed<S: SessionsContext>(state: &S, op: &Op) {
     });
 }
 
-async fn archive_source<S: SessionsContext>(state: &S, op: &Op) -> (bool, Option<String>) {
+async fn archive_source<S: SessionsContext>(state: &S, op: &Op) -> Superseded {
     let (initiator, actor) = match (op.reason(), op.owner_id) {
         (FollowupReason::Cold | FollowupReason::Manual, Some(owner)) => {
             (RemoveInitiator::User, Actor::User(owner))
         }
         _ => (RemoveInitiator::Automatic, Actor::System),
     };
-    match crate::routes::sessions::archive_one(
-        state,
-        &op.source_session_id,
-        false,
-        initiator,
-        actor,
-    )
-    .await
-    {
-        Ok(ArchiveOutcome::Archived) => (true, None),
-        Ok(ArchiveOutcome::SkippedPinned) => (false, Some(PINNED.to_owned())),
-        Err(e) => (false, Some(e.to_string())),
-    }
+    let to = op.target_session_id.as_deref().unwrap_or_default();
+    crate::handover::archive_superseded(state, &op.source_session_id, to, initiator, actor).await
 }
 
 /// Claims the op first, so a watcher and the sweep never both archive or announce.
+///
+/// A claim whose holder died before it left a result runs out.
 pub async fn settle<S: SessionsContext>(state: &S, id: Uuid) -> sqlx::Result<bool> {
     let claimed: Option<Op> = sqlx::query_as(concat!(
         "UPDATE session_followup_ops SET settled_at = now(), updated_at = now() \
-         WHERE id = $1 AND state = 'registered' AND settled_at IS NULL RETURNING ",
+         WHERE id = $1 AND state = 'registered' \
+           AND (settled_at IS NULL OR (",
+        half_settled!(),
+        ")) RETURNING ",
         op_columns!()
     ))
     .bind(id)
     .fetch_optional(state.pool())
     .await?;
     let Some(op) = claimed else { return Ok(false) };
-    let (archived, archive_error) =
-        if op.archive_source { archive_source(state, &op).await } else { (false, None) };
+    let Superseded { archived, error: archive_error, children } =
+        if op.archive_source { archive_source(state, &op).await } else { Superseded::default() };
     sqlx::query(
         "UPDATE session_followup_ops SET archived = $2, archive_error = $3, updated_at = now() \
          WHERE id = $1",
@@ -421,6 +434,7 @@ pub async fn settle<S: SessionsContext>(state: &S, id: Uuid) -> sqlx::Result<boo
     .await?;
     let to = op.target_session_id.clone().unwrap_or_default();
     tracing::info!(followup = %op.id, from = %op.source_session_id, %to, archived, "superseded");
+    announce_room(state, &to).await;
     state.bus().publish_server(ServerEvent::SessionSuperseded {
         followup_id: op.id,
         from: op.source_session_id.clone(),
@@ -429,9 +443,42 @@ pub async fn settle<S: SessionsContext>(state: &S, id: Uuid) -> sqlx::Result<boo
         instruction: op.instruction.clone(),
         archived,
         archive_error,
+        children,
         at: op.registered_at.unwrap_or_else(Utc::now),
     });
     Ok(true)
+}
+
+async fn announce_room<S: SessionsContext>(state: &S, session: &str) {
+    let rooms: sqlx::Result<Vec<(Uuid, Uuid)>> = sqlx::query_as(
+        "SELECT sr.room_id, s.user_id FROM sessions s \
+           JOIN session_rooms sr ON sr.session_id = s.id \
+          WHERE s.id = $1 AND s.user_id IS NOT NULL",
+    )
+    .bind(session)
+    .fetch_all(state.pool())
+    .await;
+    match rooms {
+        Ok(rooms) => {
+            for (room_id, user_id) in rooms {
+                state.bus().publish_server(ServerEvent::RoomMembers { room_id, user_id });
+            }
+        }
+        Err(e) => tracing::warn!(%session, error = %e, "follow-up room lookup failed"),
+    }
+}
+
+/// The follow-up the spawn dialog launched is there: archive its source.
+///
+/// Not awaited: the caller is the daemon's event loop.
+/// [`sweep`] finishes it when this process ends first.
+pub fn launched_from_dialog<S: SessionsContext>(state: &S, op: Uuid) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = settle(&state, op).await {
+            tracing::warn!(followup = %op, error = %e, "settling the dialog's follow-up failed");
+        }
+    });
 }
 
 /// Poll the op until it registers or the spawn timeout passes. The daemon may
@@ -464,7 +511,15 @@ pub fn watch<S: SessionsContext>(state: &S, id: Uuid) {
     });
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
+async fn settle_messages<S: SessionsContext>(state: &S) {
+    if let Err(e) = crate::scheduled_messages::settle_lost(state).await {
+        tracing::warn!(error = %e, "scheduled messages of failed follow-ups");
+    }
+}
+
 /// Finishes the ops whose watcher died with its replica.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep<S: SessionsContext>(state: &S) {
     let timed_out: sqlx::Result<Vec<Op>> = sqlx::query_as(concat!(
         "UPDATE session_followup_ops SET state = 'failed', error = $2, settled_at = now(), \
@@ -486,11 +541,16 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
         }
         Err(e) => tracing::warn!(error = %e, "follow-up op sweep failed"),
     }
-    let unsettled: sqlx::Result<Vec<Uuid>> = sqlx::query_scalar(
+    settle_messages(state).await;
+    let unsettled: sqlx::Result<Vec<Uuid>> = sqlx::query_scalar(concat!(
         "SELECT id FROM session_followup_ops \
-         WHERE state = 'registered' AND settled_at IS NULL \
-           AND registered_at < now() - $1::bigint * interval '1 second'",
-    )
+         WHERE state = 'registered' \
+           AND ((settled_at IS NULL \
+                 AND registered_at < now() - $1::bigint * interval '1 second') \
+                OR (",
+        half_settled!(),
+        "))"
+    ))
     .bind(SWEEP_GRACE_SECS)
     .fetch_all(state.pool())
     .await;
@@ -519,18 +579,66 @@ pub fn followup_name(name: Option<&str>, user_named: bool) -> Option<String> {
     Some(format!("{name} 2"))
 }
 
+/// [`followup_name`], counted on past the names of the owner's open sessions.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
+async fn free_name(
+    pool: &PgPool,
+    owner: Uuid,
+    name: Option<&str>,
+    user_named: bool,
+) -> sqlx::Result<Option<String>> {
+    let Some(mut next) = followup_name(name, user_named) else { return Ok(None) };
+    let taken: HashSet<String> = sqlx::query_scalar(
+        "SELECT session_name FROM sessions WHERE user_id = $1 AND session_name IS NOT NULL \
+           AND status <> 'archived' AND ended_at IS NULL",
+    )
+    .bind(owner)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    while taken.contains(&next) {
+        let Some(after) = followup_name(Some(&next), true) else { break };
+        next = after;
+    }
+    Ok(Some(next))
+}
+
 #[derive(Debug, Default, sqlx::FromRow)]
 struct Carried {
     session_name: Option<String>,
     user_named: bool,
     effort: Option<String>,
+    service_tier: Option<String>,
+    archive_when_done: bool,
     label_ids: Vec<String>,
 }
 
+impl Carried {
+    /// `automatic`: cctui goes on by itself. A session a person goes on with is
+    /// theirs again and must not vanish once it is done.
+    fn onto(self, req: &mut cctui_proto::api::SpawnRequest, automatic: bool) {
+        req.effort = self.effort;
+        req.service_tier = self.service_tier;
+        req.auto_archive = automatic && self.archive_when_done;
+        req.label_ids = self.label_ids;
+    }
+}
+
+/// A session is to be archived when done only while the wish of its launch
+/// stands: not once it was, not when armed later for one more turn, and not when
+/// cctui itself waits to archive it behind its follow-up.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn carried(pool: &PgPool, source: &str) -> sqlx::Result<Carried> {
     let found: Option<Carried> = sqlx::query_as(
         "SELECT s.session_name, COALESCE(s.metadata->>'name_source', '') = 'user' AS user_named, \
                 s.effort, \
+                (SELECT o.service_tier FROM session_overrides o WHERE o.session_key = s.id) \
+                    AS service_tier, \
+                COALESCE(s.metadata->>'auto_archive' = 'true' \
+                         AND s.metadata->>'auto_archive_armed_at' IS NULL \
+                         AND s.metadata->>'superseded' IS NULL, false) \
+                    AS archive_when_done, \
                 ARRAY(SELECT l.label_id::text FROM session_labels l \
                       WHERE l.session_id = s.id ORDER BY l.created_at) AS label_ids \
          FROM sessions s WHERE s.id = $1",
@@ -539,6 +647,62 @@ async fn carried(pool: &PgPool, source: &str) -> sqlx::Result<Carried> {
     .fetch_optional(pool)
     .await?;
     Ok(found.unwrap_or_default())
+}
+
+/// The effort, speed and labels of `source`, for a follow-up with no settings of
+/// its own, and for an `automatic` one whether it is archived when done.
+pub async fn carry_settings(
+    pool: &PgPool,
+    source: &str,
+    req: &mut cctui_proto::api::SpawnRequest,
+    automatic: bool,
+) -> sqlx::Result<()> {
+    carried(pool, source).await?.onto(req, automatic);
+    Ok(())
+}
+
+/// The source's spawn limits, if it runs under any: a follow-up is no way out of
+/// them. A session without any gets what the machine grants now.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn limits_of(
+    pool: &PgPool,
+    source: &str,
+) -> sqlx::Result<Option<cctui_proto::api::SpawnCapability>> {
+    let cap = cctui_server_kernel::store::spawn_capabilities::get(pool, source).await?;
+    Ok(cap
+        .filter(|c| {
+            c.tree_root.is_some()
+                || c.max_children.is_some()
+                || c.max_budget_usd.is_some()
+                || c.max_tree_budget_usd.is_some()
+                || c.max_depth != Some(cctui_proto::api::DEFAULT_MAX_DEPTH)
+        })
+        .map(|mut c| {
+            // Of a root it only repeats the mode it was launched in, which the
+            // user may have changed since; the launch sets it anew.
+            if c.tree_root.is_none() {
+                c.max_permission_mode = None;
+            }
+            // Granted to the source for its own work, not to the user's follow-up.
+            c.budget_usd = None;
+            c
+        }))
+}
+
+/// Gives a follow-up whose request names no limits those of its source: the
+/// dialog has no field for them.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn keep_limits(
+    pool: &PgPool,
+    req: &mut cctui_proto::api::SpawnRequest,
+) -> sqlx::Result<()> {
+    if req.spawn_capability.is_none()
+        && let Some(source) = crate::followup::parent_of(req)
+    {
+        let limits = limits_of(pool, source).await?;
+        req.spawn_capability = limits;
+    }
+    Ok(())
 }
 
 fn ask(instruction: &str) -> String {
@@ -599,6 +763,7 @@ async fn stored_upload<B: SessionsBlobs>(
 }
 
 /// `None` when the instruction lists no attachments.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn collect_attachments<B: SessionsBlobs>(
     pool: &PgPool,
     source: &str,
@@ -672,19 +837,22 @@ pub fn fit_attachments(
     carry
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn prepare<B: SessionsBlobs>(
     pool: &PgPool,
     ctx: &AuthContext,
-    source: &str,
-    instruction: &str,
+    op: &Op,
     caps: crate::uploads::UploadCaps,
 ) -> Result<Prepared, AppError> {
+    let (source, instruction) = (op.source_session_id.as_str(), op.instruction.as_str());
     let owner = crate::authz::session_owner(source, pool).await?.unwrap_or(ctx.user_id);
-    let Some(target) = crate::inbox::preset::from_session(pool, owner, source).await? else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
+    // Whose pools and accounts the launch looks up.
+    let launcher = ctx.owner_filter().unwrap_or(owner);
+    let Some(target) = crate::inbox::preset::from_session(pool, launcher, source).await? else {
+        return Err(AppError::not_found("session not found"));
     };
     if !target.machine_live {
-        return Err(AppError::new(StatusCode::CONFLICT, MACHINE_GONE));
+        return Err(AppError::conflict(MACHINE_GONE));
     }
     let chain =
         crate::followup::chain_brief(pool, crate::brief::Reader::Caller(ctx), source).await?;
@@ -697,18 +865,22 @@ async fn prepare<B: SessionsBlobs>(
         || Carry { instruction: instruction.to_owned(), ..Carry::default() },
         |collected| fit_attachments(collected, caps, brief_bytes),
     );
-    let FollowupPrompt { prompt, file } = chain.map_or_else(
-        || FollowupPrompt { prompt: ask(&carry.instruction), file: None },
-        |chain| crate::followup::followup_from_brief(&chain, &carry.instruction),
-    );
+    let mut ask = ask(&carry.instruction);
+    if op.archive_source {
+        ask = crate::handover::brief::in_front(pool, source, &ask).await;
+    }
+    let FollowupPrompt { prompt, file } = match chain {
+        Some(chain) => crate::followup::followup_from_brief(&chain, &ask),
+        None => FollowupPrompt { prompt: ask, file: None },
+    };
     let plan = Plan::Followup { parent: source.to_owned() };
     let Some(mut req) = crate::inbox::preset::spawn_request(&target, &plan, &prompt) else {
-        return Err(AppError::new(StatusCode::CONFLICT, MACHINE_GONE));
+        return Err(AppError::conflict(MACHINE_GONE));
     };
     let carried = carried(pool, source).await?;
-    req.name = followup_name(carried.session_name.as_deref(), carried.user_named);
-    req.effort = carried.effort;
-    req.label_ids = carried.label_ids;
+    req.name = free_name(pool, owner, carried.session_name.as_deref(), carried.user_named).await?;
+    carried.onto(&mut req, op.reason() == FollowupReason::Auto);
+    req.spawn_capability = limits_of(pool, source).await?;
     let (mut files, mut raw): (Vec<_>, Vec<_>) =
         file.map(crate::inbox::preset::brief_upload).into_iter().unzip();
     files.extend(carry.files);
@@ -726,14 +898,14 @@ enum Launch {
     Queued(Op),
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn launch<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
     op: &Op,
 ) -> Result<Launch, SpawnFailure> {
     let caps = state.cached_upload_caps();
-    let (req, files, raw) =
-        prepare::<S>(state.pool(), ctx, &op.source_session_id, &op.instruction, caps).await?;
+    let (req, files, raw) = prepare::<S>(state.pool(), ctx, op, caps).await?;
     let queueable = queues_offline(op.reason())
         .then(|| (req.clone(), crate::routes::spawn::copy_uploads(&raw)));
     let failure = match crate::routes::spawn::try_dispatch_spawn_as(
@@ -762,6 +934,7 @@ async fn launch<S: SessionsContext>(
 /// Holds the follow-up's spawn as a `queued` session the machine's inbox lane
 /// launches once its daemon is back. The op points at the row before the lane
 /// can deliver it.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn queue<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -801,14 +974,14 @@ async fn queue<S: SessionsContext>(
 fn validated_key(raw: &str) -> Result<&str, AppError> {
     let key = raw.trim();
     if key.is_empty() || key.len() > IDEMPOTENCY_KEY_MAX {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("idempotency_key must be 1 to {IDEMPOTENCY_KEY_MAX} characters"),
-        ));
+        return Err(AppError::bad_request(format!(
+            "idempotency_key must be 1 to {IDEMPOTENCY_KEY_MAX} characters"
+        )));
     }
     Ok(key)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn start<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -829,7 +1002,7 @@ pub async fn start<S: SessionsContext>(
         Begun::Started(op) => op,
         Begun::Existing(op) => return Ok((StatusCode::OK, op.response())),
         Begun::Busy(op) => return Ok((StatusCode::CONFLICT, op.response())),
-        Begun::NoSource => return Err(AppError::new(StatusCode::NOT_FOUND, "session not found")),
+        Begun::NoSource => return Err(AppError::not_found("session not found")),
     };
     match launch(state, ctx, &op).await {
         Ok(Launch::Spawned(spawned)) => {
@@ -847,6 +1020,7 @@ pub async fn start<S: SessionsContext>(
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

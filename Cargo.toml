@@ -29,11 +29,12 @@ members = [
     "crates/cctui-server-voice",
     "crates/cctui-supervisor",
     "crates/cctui-telemetry",
+    "crates/cctui-tls",
     "crates/cctui-tui",
 ]
 
 [workspace.package]
-version = "0.36.0-beta.1"
+version = "0.36.0"
 edition = "2024"
 license = "MIT"
 authors = ["DorskFR"]
@@ -53,6 +54,7 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 
 [workspace.dependencies]
+kagi = { git = "https://github.com/DorskFR/kagi", tag = "v0.7.0", features = ["serde"] }
 cctui-aws = { path = "crates/cctui-aws" }
 cctui-server-accounts = { path = "crates/cctui-server-accounts" }
 cctui-server-blobs = { path = "crates/cctui-server-blobs" }
@@ -70,6 +72,7 @@ cctui-crypto = { path = "crates/cctui-crypto" }
 cctui-query = { path = "crates/cctui-query" }
 cctui-secrets = { path = "crates/cctui-secrets", default-features = false }
 cctui-telemetry = { path = "crates/cctui-telemetry" }
+cctui-tls = { path = "crates/cctui-tls" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -127,3 +130,35 @@ opt-level = 2
 
 [profile.dev.package.aho-corasick]
 opt-level = 2
+
+# The server's own crates: a third less to compile, up to a tenth more CPU per
+# request. Crates that the daemon or the terminal app use too stay at level 3.
+[profile.release.package.cctui-server]
+opt-level = 1
+
+[profile.release.package.cctui-server-accounts]
+opt-level = 1
+
+[profile.release.package.cctui-server-blobs]
+opt-level = 1
+
+[profile.release.package.cctui-server-dispatch]
+opt-level = 1
+
+[profile.release.package.cctui-server-extras]
+opt-level = 1
+
+[profile.release.package.cctui-server-kernel]
+opt-level = 1
+
+[profile.release.package.cctui-server-notify]
+opt-level = 1
+
+[profile.release.package.cctui-server-search]
+opt-level = 1
+
+[profile.release.package.cctui-server-sessions]
+opt-level = 1
+
+[profile.release.package.cctui-server-voice]
+opt-level = 1

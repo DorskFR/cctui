@@ -2,6 +2,7 @@
 // they live outside the component and are unit-testable on their own. Anything
 // that reads $state (e.g. the section toggles, the expand set) stays in the
 // component; only data-shape transforms and static config live here.
+import { presetRunOf } from '#lib/presetRun.ts';
 import type { Feature } from '@bindings/Feature';
 import type { MachineLiveness } from '@bindings/MachineLiveness';
 import type { SessionListItem } from '@bindings/SessionListItem';
@@ -10,20 +11,14 @@ import type { SessionParentStub } from '@bindings/SessionParentStub';
 import type { SearchTotal } from '@bindings/SearchTotal';
 import type { SpawnRequest } from '@bindings/SpawnRequest';
 import { normalizeDir, spawnSlotDirty, type SpawnSlotPayload } from '#lib/drafts.ts';
-import { NO_ACCOUNT } from '#lib/components/organisms/spawn/options.ts';
+import { NO_ACCOUNT, poolName } from '#lib/components/organisms/spawn/options.ts';
+import { requestPrefill } from '#lib/components/organisms/spawn/requestKit.ts';
 import { SYSTEM_MACHINE_KINDS } from '#lib/queries/index.ts';
 import { hashHue } from '#lib/format.ts';
 import { labelHue } from '#lib/labels.ts';
 import { m } from '#lib/paraglide/messages.js';
 import { nestsUnderParent } from '#lib/followup.ts';
 import { outcomeBucket } from '#lib/outcome.ts';
-
-// ── View picker ───────────────────────────────────────────────────
-export type ViewMode = 'list' | 'card';
-export const VIEW_OPTIONS: { value: ViewMode; label: string }[] = [
-	{ value: 'list', get label() { return m.sessions_view_list(); } },
-	{ value: 'card', get label() { return m.sessions_view_card(); } }
-];
 
 // ── Section filter ──────────────────────────────────────
 export type Section = 'starred' | 'live' | 'dispatched' | 'drafts' | 'archived' | 'unread';
@@ -48,11 +43,16 @@ export const isSection = (v: string): v is Section =>
 
 // Unread section is a predicate over rendered rows, not a bucket: a
 // row survives when the filter is off, or when it has unread messages.
+export type StartedBy = 'all' | 'mine' | 'scheduled';
+export const STARTED_BY: readonly StartedBy[] = ['all', 'mine', 'scheduled'];
+export const parseStartedBy = (raw: string | null): StartedBy =>
+	STARTED_BY.find((v) => v === raw) ?? 'all';
+export const matchesStartedBy = (s: SessionListItem, by: StartedBy): boolean =>
+	by === 'all' || (presetRunOf(s) !== null) === (by === 'scheduled');
+
 export const matchesUnreadFilter = (s: SessionListItem, sections: Set<Section>): boolean =>
 	!sections.has('unread') || (s.unread_count ?? 0) > 0;
 export const DEFAULT_SECTIONS: Section[] = ['starred', 'live', 'dispatched'];
-// Tiles put every match on screen at once, so the dispatched swarm starts off.
-export const DEFAULT_TILE_SECTIONS: Section[] = ['starred', 'live'];
 const SECTION_FEATURE: Partial<Record<Section, Feature>> = { starred: 'organising', drafts: 'drafts' };
 
 const sectionOffered = (v: Section, has: (f: Feature) => boolean): boolean => {
@@ -146,10 +146,6 @@ export function metaStr(s: SessionListItem, key: string): string | null {
 	const m = s.metadata as Record<string, unknown> | null;
 	const v = m?.[key];
 	return typeof v === 'string' ? v : null;
-}
-export function metaBool(s: SessionListItem, key: string): boolean {
-	const m = s.metadata as Record<string, unknown> | null;
-	return m?.[key] === true;
 }
 export const branchOf = (s: SessionListItem) => metaStr(s, 'git_branch');
 export const remoteOf = (s: SessionListItem) => metaStr(s, 'git_remote');
@@ -711,19 +707,36 @@ export const withSectionSort = (
 	next: SessionSortState
 ): SectionSorts => ({ ...sorts, [key]: next });
 
-// 'activity' desc is the server order and returns the input untouched; every
-// other combination reorders a copy.
+const sortTs = (v: string | null | undefined) => (v ? new Date(v).getTime() : 0);
+
+// Archiving writes no message, so an archived row's latest activity is its
+// archive whenever that came after its last message.
+const activityAt = (s: SessionListItem) =>
+	Math.max(sortTs(s.last_message_at ?? s.registered_at), sortTs(s.archived_at));
+
+/** The time a row shows: the same latest activity the list sorts by. */
+export function shownActivityAt(s: SessionListItem): string | null {
+	const archived = s.archived_at ?? null;
+	const message = s.last_message_at ?? null;
+	if (!archived || !message) return archived ?? message;
+	return sortTs(archived) > sortTs(message) ? archived : message;
+}
+
+// 'activity' desc is the server order and returns the input untouched unless
+// a row was archived; every other combination reorders a copy.
 export function sortSessions(
 	rows: SessionListItem[],
 	sort: SessionSort,
 	dir: SessionSortDir = naturalSortDir(sort)
 ): SessionListItem[] {
-	if (sort === 'activity') return dir === 'desc' ? rows : [...rows].reverse();
-	const ts = (v: string | null | undefined) => (v ? new Date(v).getTime() : 0);
-	const sorted = [...rows];
 	const sign = dir === 'asc' ? 1 : -1;
+	if (sort === 'activity') {
+		if (!rows.some((s) => s.archived_at)) return dir === 'desc' ? rows : [...rows].reverse();
+		return [...rows].sort((a, b) => sign * (activityAt(a) - activityAt(b)));
+	}
+	const sorted = [...rows];
 	if (sort === 'created') {
-		sorted.sort((a, b) => sign * (ts(a.registered_at) - ts(b.registered_at)));
+		sorted.sort((a, b) => sign * (sortTs(a.registered_at) - sortTs(b.registered_at)));
 	} else if (sort === 'name') {
 		const label = (s: SessionListItem) =>
 			(s.name || s.working_dir?.split('/').filter(Boolean).pop() || s.id).toLowerCase();
@@ -780,17 +793,6 @@ export function sectionVisibility(i: SectionVisibilityInput): SectionVisibility 
 	return { groups, drafts, archived, empty: groups.size === 0 && !drafts && !archived };
 }
 
-// ── Draft payload + spawn prefills ─────────────────────────────────
-/** What a docked spawn form's prefill keeps across a fold: the follow-up link,
- *  which only the prefill carries. The form fields are dropped so the remount
- *  reads them back from the autosave slot, edits included; `null` when nothing
- *  is left. */
-const FOLD_KEEP = ['relation', 'parent_session_id', 'followup_file', 'archive_source'];
-export function foldedPrefill(p: Record<string, string> | null): Record<string, string> | null {
-	if (!p) return null;
-	const kept = Object.fromEntries(Object.entries(p).filter(([k]) => FOLD_KEEP.includes(k)));
-	return Object.keys(kept).length > 0 ? kept : null;
-}
 export function draftPayload(s: SessionListItem): Record<string, unknown> {
 	const m = s.metadata as Record<string, unknown> | null;
 	const d = m?.draft;
@@ -851,28 +853,20 @@ export function draftRowSession(s: SessionListItem, accounts: { id: string; name
 }
 
 /** Prefill for editing a draft: its stored payload, falling back to the row.
- * Only carries what the draft actually holds, so a blank draft field never
- * wipes what the open form has; `draft_id` ties the form back to the row,
+ * Only carries what the draft actually holds; `draft_id` ties the form back to the row,
  * `env_keys` re-proposes the env var names (values are re-entered) and
  * `label_ids` the labels, from the payload and the draft card alike. */
 export function draftEditPrefill(s: SessionListItem): Record<string, string> {
 	const d = draftPayload(s);
 	const adapter = (typeof d.adapter_id === 'string' && d.adapter_id) || s.adapter_id || 'claude-code';
-	const modelField = adapter === 'codex' ? 'model_codex' : 'model_claude';
-	const effortField = adapter === 'codex' ? 'effort_codex' : 'effort_claude';
 	const str = (v: unknown) => (typeof v === 'string' ? v : '');
 	const full: Record<string, string> = {
 		draft_id: s.id,
 		machine_id: str(d.machine_id) || s.machine_id,
 		working_dir: str(d.working_dir) || s.working_dir,
-		adapter_id: adapter,
 		name: str(d.name),
 		prompt: str(d.prompt),
-		account: str(d.account),
-		account_provider: str(d.provider),
-		permission_mode: str(d.permission_mode),
-		[modelField]: str(d.model),
-		[effortField]: str(d.effort),
+		...requestPrefill(d, adapter),
 		env_keys: Array.isArray(d.env_keys) ? d.env_keys.filter((k) => typeof k === 'string').join(',') : '',
 		label_ids: draftLabelIds(d, s).join(','),
 		auto_archive: d.auto_archive === true ? '1' : '0'
@@ -910,8 +904,24 @@ export function spawnRequestFromSlot(p: SpawnSlotPayload): SpawnRequest | null {
 	const working_dir = normalizeDir(p.working_dir?.trim() ?? '');
 	const prompt = p.prompt?.trim() ?? '';
 	if (!machine_id || !working_dir || !prompt) return null;
+	const envKeys = (p.envRows ?? []).map((r) => r.key.trim()).filter(Boolean);
+	if (p.request) {
+		return {
+			...p.request,
+			machine_id,
+			working_dir,
+			name: p.name?.trim() || null,
+			prompt,
+			env: {},
+			env_keys: envKeys,
+			attachment_names: p.attachmentNames ?? [],
+			label_ids: p.labels ?? []
+		};
+	}
 	const adapter = p.adapter_id || 'claude-code';
+	const pool = poolName(p.account ?? '') ?? null;
 	const noAccount = p.account === NO_ACCOUNT;
+	const account = noAccount || pool ? null : p.account?.trim() || null;
 	const model = p.model_account || (adapter === 'codex' ? p.model_codex : p.model_claude) || null;
 	const effort = (adapter === 'codex' ? p.effort_codex : p.effort_claude) || null;
 	return {
@@ -925,12 +935,13 @@ export function spawnRequestFromSlot(p: SpawnSlotPayload): SpawnRequest | null {
 		effort,
 		model,
 		env: {},
-		account: noAccount ? null : p.account?.trim() || null,
-		provider: noAccount ? null : p.account_provider || null,
+		account,
+		provider: noAccount || pool ? null : p.account_provider || null,
 		no_account: noAccount,
-		auto_account: !noAccount && !p.account?.trim(),
+		auto_account: !noAccount && !pool && !account,
+		pool,
 		save_draft: false,
-		env_keys: (p.envRows ?? []).map((r) => r.key.trim()).filter(Boolean),
+		env_keys: envKeys,
 		attachment_names: p.attachmentNames ?? [],
 		label_ids: p.labels ?? []
 	};

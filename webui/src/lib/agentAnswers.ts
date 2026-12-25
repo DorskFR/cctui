@@ -1,0 +1,11 @@
+/** The prompts of a child session its parent may answer, read by the server's
+ *  `child_answers.rs`. The parent needs a grant of its own besides. */
+export interface AgentAnswers {
+	permission: boolean;
+	trust: boolean;
+}
+
+export function clampAgentAnswers(v: unknown): AgentAnswers {
+	const raw = (typeof v === 'object' && v !== null ? v : {}) as Partial<AgentAnswers>;
+	return { permission: raw.permission === true, trust: raw.trust === true };
+}

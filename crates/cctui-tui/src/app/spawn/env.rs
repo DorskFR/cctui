@@ -194,6 +194,15 @@ impl SpawnSection for EnvSection {
         self.own_handle(key)
     }
 
+    fn paste(&mut self, _row: usize, text: &str, _fields: &mut SpawnFields) {
+        let Some(row) = self.rows.get_mut(self.cursor) else { return };
+        let line = crate::app::paste::one_line(text);
+        match self.field {
+            Field::Key => row.key.push_str(&line.to_ascii_uppercase()),
+            Field::Value => row.value.push_str(&line),
+        }
+    }
+
     /// The values never reach the fields, so they cannot reach a draft: the
     /// request carries them, in memory, and nothing else does.
     fn apply(&self, request: &mut cctui_proto::api::SpawnRequest) {

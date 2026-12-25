@@ -290,6 +290,9 @@ pub enum Effect {
     KillSession {
         session_id: String,
     },
+    DetachSession {
+        session_id: String,
+    },
     Fork {
         session_id: String,
         request: Box<cctui_proto::api::ForkRequest>,
@@ -431,9 +434,10 @@ pub enum Effect {
     },
     FetchRecentDirs,
     FetchSpawnMemory,
-    /// The whole map; the server replaces what it holds with it.
-    PutSpawnMemory {
-        entries: std::collections::BTreeMap<String, cctui_proto::drafts::SpawnMemoryEntry>,
+    /// One target's configuration, filed into the map the server holds now.
+    RememberSpawn {
+        key: String,
+        entry: Box<cctui_proto::drafts::SpawnMemoryEntry>,
     },
     /// Re-reads the machine's codex catalog upstream; refetch the lists after.
     RefreshCodexModels {

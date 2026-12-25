@@ -1,12 +1,8 @@
 //! Capability checks and atomic reservations for child execution trees.
-use crate::context::DispatchCore;
 use axum::http::StatusCode;
 use cctui_proto::adapter::PermissionMode;
 use cctui_proto::api::{SpawnCapability, SpawnChildRequest};
 use cctui_server_kernel::error::AppError;
-fn deny(code: StatusCode, msg: impl Into<String>) -> AppError {
-    AppError::new(code, msg)
-}
 /// What the parent's tree has already consumed when a child is requested.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Usage {
@@ -132,6 +128,8 @@ pub fn authorize(
             return Err(Denied::PermissionMode { requested: m, max: ceiling });
         }
         Some(m) => m,
+        // Whip keeps the user's own session going; a child ends with its answer.
+        None if ceiling.is_whip() => PermissionMode::Yolo,
         None => ceiling,
     };
     let budget = match req.budget_usd {
@@ -165,11 +163,7 @@ pub fn authorize(
 
 /// Reservations for `parent_id` whose child has not registered yet: its
 /// capability is still keyed by the spawn key and no session row exists.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "pending_child_count", parent_id = parent_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(parent_id = parent_id))]
 pub async fn pending_child_count(
     exec: impl sqlx::PgExecutor<'_>,
     parent_id: &str,
@@ -187,11 +181,7 @@ pub async fn pending_child_count(
 }
 
 /// Sum of the budgets ever granted to descendants of `root`.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "tree_granted_usd", root = root),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(root = root))]
 pub async fn tree_granted_usd(
     exec: impl sqlx::PgExecutor<'_>,
     root: &str,
@@ -205,11 +195,7 @@ pub async fn tree_granted_usd(
 }
 
 /// Return a reservation whose child never launched to the tree budget.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "release_child", child_key = child_key),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(child_key = child_key))]
 pub async fn release_child(pool: &sqlx::PgPool, child_key: &str) {
     let released = async {
         cctui_server_kernel::store::spawn_capabilities::delete(pool, child_key).await?;
@@ -231,7 +217,7 @@ pub async fn release_child(pool: &sqlx::PgPool, child_key: &str) {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "reserve_child", parent_id = parent_id, child_key = child_key),
+    fields(parent_id = parent_id, child_key = child_key)
 )]
 pub async fn reserve_child(
     counter: &impl ChildCount,
@@ -254,8 +240,8 @@ pub async fn reserve_child(
         .await?
         .saturating_add(pending_child_count(&mut *tx, parent_id).await?);
     let authorized = authorize(cap, req, &usage).map_err(|d| match d {
-        Denied::BadRequest(_) => deny(StatusCode::BAD_REQUEST, d.to_string()),
-        _ => deny(StatusCode::FORBIDDEN, d.to_string()),
+        Denied::BadRequest(_) => AppError::new(StatusCode::BAD_REQUEST, d.to_string()),
+        _ => AppError::new(StatusCode::FORBIDDEN, d.to_string()),
     })?;
     let child_cap = cap.map_or_else(SpawnCapability::machine_default, |c| {
         c.inherited(parent_id, authorized.budget_usd, Some(authorized.permission_mode))
@@ -303,12 +289,12 @@ impl ChildCount for ExecutionChildCount {
         conn: &mut sqlx::PgConnection,
         parent_id: &str,
     ) -> Result<u32, sqlx::Error> {
-        let n: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM sessions s WHERE s.parent_id = $1 \
-             AND COALESCE(s.metadata->>'relation', '') NOT IN ('fork', 'followup') \
-             AND s.status <> 'archived' \
+        let n: i64 = sqlx::query_scalar(concat!(
+            "SELECT count(*) FROM sessions s WHERE s.parent_id = $1 AND ",
+            cctui_server_kernel::takes_child_slot!("s"),
+            " AND s.status <> 'archived' \
              AND (s.end_reason IS NULL OR s.end_reason = 'completed')",
-        )
+        ))
         .bind(parent_id)
         .fetch_one(conn)
         .await?;
@@ -318,25 +304,3 @@ impl ChildCount for ExecutionChildCount {
 
 #[cfg(test)]
 mod tests;
-
-pub use cctui_server_kernel::dispatch_types::ChildSlots;
-
-/// Count registered and pending execution children without workspace storage.
-pub async fn child_slots(
-    state: &impl crate::child_exec::ChildExecutionContext,
-    session_id: &str,
-) -> Result<Option<ChildSlots>, sqlx::Error> {
-    let Some(cap) =
-        crate::child_exec::capability_for(state, session_id).await.filter(|cap| !cap.is_empty())
-    else {
-        return Ok(None);
-    };
-    let mut conn = state.child_state().pool().acquire().await?;
-    let live = state.live_child_count(&mut conn, session_id).await?;
-    let pending = pending_child_count(&mut *conn, session_id).await?;
-    Ok(Some(ChildSlots {
-        used: live.saturating_add(pending),
-        max: cap.max_children,
-        depth_left: cap.max_depth,
-    }))
-}

@@ -13,6 +13,10 @@ export default defineConfig({
 	fullyParallel: false,
 	workers: 3,
 	reporter: [['list']],
+	// Allowed, each fresh context downloads the whole build into the worker's
+	// cache, and a page with `page.route` never uses it. Specs about the worker
+	// allow it themselves.
+	use: { serviceWorkers: 'block' },
 	// A server already on the default port may be serving another build.
 	webServer: process.env.HEADER_E2E_URL
 		? undefined
@@ -25,6 +29,14 @@ export default defineConfig({
 				env: { CCTUI_PROXY: process.env.CCTUI_PROXY ?? 'http://localhost:8700' }
 			},
 	projects: [
+		// Tests start in the order of this list. These are the longest by far:
+		// started last, one worker is left with them while the others are done.
+		{
+			name: 'voice',
+			fullyParallel: true,
+			testMatch: /(^|[\\/])voice-[^\\/]*\.spec\.ts$/,
+			use: { baseURL: headerUrl }
+		},
 		{
 			name: 'header',
 			workers: 1,
@@ -67,7 +79,7 @@ export default defineConfig({
 			],
 			use: { baseURL: headerUrl }
 		},
-		// CI runs this and the two drawer projects: every request is stubbed
+		// CI runs this, the voice and the two drawer projects: every request is stubbed
 		// through page.route, so they need no server, no seeded database and no
 		// journeys/.auth/state.json, and any test can run beside any other. Keep
 		// them that way.
@@ -75,8 +87,8 @@ export default defineConfig({
 			name: 'hermetic',
 			fullyParallel: true,
 			// Anchored to the filename: testMatch sees the absolute path, so a bare
-			// `tiles-` also matches every spec under a directory whose name starts with it.
-			testMatch: /(^|[\\/])(tiles-|fontscale-|voice-|settings-|redacted-|sessions-|schedules-|webhooks-|usage-|context-)[^\\/]*\.spec\.ts$/,
+			// `context-` also matches every spec under a directory whose name starts with it.
+			testMatch: /(^|[\\/])(fontscale-|settings-|redacted-|sessions-|schedules-|webhooks-|usage-|context-)[^\\/]*\.spec\.ts$/,
 			use: { baseURL: headerUrl }
 		},
 		{

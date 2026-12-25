@@ -4,6 +4,7 @@ import type { Attention } from "./Attention";
 import type { AutoFollowupOverride } from "./AutoFollowupOverride";
 import type { Bucket } from "./Bucket";
 import type { ContextCounts } from "./ContextCounts";
+import type { FollowupHold } from "./FollowupHold";
 import type { KeepaliveState } from "./KeepaliveState";
 import type { Label } from "./Label";
 import type { Liveness } from "./Liveness";
@@ -15,6 +16,7 @@ import type { SessionStatus } from "./SessionStatus";
 import type { TodoEntry } from "./TodoEntry";
 import type { TokenUsage } from "./TokenUsage";
 import type { UserActionCounts } from "./UserActionCounts";
+import type { VoiceOverride } from "./VoiceOverride";
 import type { JsonValue } from "./serde_json/JsonValue";
 
 export type SessionListItem = { id: string, parent_id: string | null, machine_id: string, working_dir: string, status: SessionStatus, liveness: Liveness, attention?: Attention | null, bucket: Bucket, token_usage: TokenUsage, metadata: JsonValue, adapter_id: AdapterId | null, 
@@ -45,7 +47,15 @@ user_actions?: UserActionCounts | null, latest_outcome?: SessionOutcome | null,
 /**
  * Absent when the session was delivered no rules and holds no memories.
  */
-context_counts?: ContextCounts | null, has_token_credentials: boolean, account_traffic_observed: boolean, pr_links?: Array<string>, end_reason?: SessionEndReason | null, end_detail?: string | null, ended_at?: string | null, auto_archive_at?: string | null, archived_by?: RemoveInitiator | null, keepalive?: KeepaliveState | null, last_keepalive_at?: string | null, 
+context_counts?: ContextCounts | null, has_token_credentials: boolean, account_traffic_observed: boolean, pr_links?: Array<string>, end_reason?: SessionEndReason | null, end_detail?: string | null, ended_at?: string | null, auto_archive_at?: string | null, archived_by?: RemoveInitiator | null, 
+/**
+ * When the session was last archived; absent while it is not archived.
+ */
+archived_at?: string | null, 
+/**
+ * The session archives itself once its current turn ends.
+ */
+archive_when_done?: boolean, keepalive?: KeepaliveState | null, last_keepalive_at?: string | null, 
 /**
  * Draft only: when the queued launch is due.
  */
@@ -79,4 +89,16 @@ context_tokens: number | null, context_window: number | null,
 /**
  * The effective auto follow-up threshold in tokens; `None` when it can never fire.
  */
-auto_followup_at: number | null, auto_followup_override: AutoFollowupOverride | null, };
+auto_followup_at: number | null, auto_followup_override: AutoFollowupOverride | null, 
+/**
+ * Set when a threshold applies but nothing would start now.
+ */
+auto_followup_held?: FollowupHold | null, 
+/**
+ * The voice and speed this session speaks with, over its owner's settings.
+ */
+voice_override?: VoiceOverride | null, 
+/**
+ * A person allowed this session to answer its children's permission prompts.
+ */
+answers_children?: boolean, };

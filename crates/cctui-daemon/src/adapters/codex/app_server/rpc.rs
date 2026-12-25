@@ -125,10 +125,11 @@ fn classify_server_request(method: &str, v: &Value) -> Incoming {
         }
         _ => return Incoming::Decline { reply: request_not_supported(&rpc_id, method) },
     };
-    let request_id = params
-        .get("itemId")
-        .and_then(Value::as_str)
-        .map_or_else(|| format!("codex-approval-{rpc_id}"), std::string::ToString::to_string);
+    // One item may ask several times at once; only `approvalId` tells those apart.
+    let request_id = ["approvalId", "itemId"]
+        .into_iter()
+        .find_map(|key| params.get(key)?.as_str())
+        .map_or_else(|| format!("codex-approval-{rpc_id}"), str::to_owned);
     Incoming::Approval { rpc_id, request_id, tool: tool.to_string(), kind, input: params }
 }
 
@@ -329,7 +330,10 @@ impl RpcSource {
     }
 }
 
-pub(super) async fn write_json<W: AsyncWriteExt + Unpin>(w: &mut W, v: &Value) -> Result<()> {
+pub(in crate::adapters::codex) async fn write_json<W: AsyncWriteExt + Unpin>(
+    w: &mut W,
+    v: &Value,
+) -> Result<()> {
     let mut line = serde_json::to_string(v)?;
     line.push('\n');
     w.write_all(line.as_bytes()).await?;
@@ -337,6 +341,8 @@ pub(super) async fn write_json<W: AsyncWriteExt + Unpin>(w: &mut W, v: &Value) -
     Ok(())
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;

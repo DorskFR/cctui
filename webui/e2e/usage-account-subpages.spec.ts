@@ -13,44 +13,68 @@ async function openAccount(page: Page) {
 }
 
 test.describe('account sub-pages', () => {
-	test('each summary row opens its own sub-page and the breadcrumb walks back', async ({ page }) => {
+	test('from the account page: every sub-page and back, unsaved edits held by Back and by the pencil', async ({ page }) => {
 		await page.setViewportSize({ width: 1400, height: 1000 });
 		await openAccount(page);
 
-		const rows = [
-			{ journey: 'env', path: 'env', title: 'Environment' },
-			{ journey: 'guard', path: 'guard', title: 'Tool guard' },
-			{ journey: 'hooks', path: 'hooks', title: 'Hooks' },
-			{ journey: 'tokens', path: 'tokens', title: 'Service tokens' }
-		];
-		for (const r of rows) {
-			await page.locator(`[data-journey="account-summary-${r.journey}"]`).getByRole('link').click();
-			await expect(page).toHaveURL(`/accounts/${ACCT}/${r.path}`);
-			await expect(crumbs(page)).toContainText(new RegExp(`Accounts.*alpha.*${r.title}`));
-			await expect(page.getByRole('heading', { level: 1, name: r.title })).toBeVisible();
-			await expect(page.locator('[data-journey="account-provider-row"]')).toHaveCount(0);
+		await test.step('each summary row opens its own sub-page and the breadcrumb walks back', async () => {
+			const rows = [
+				{ journey: 'env', path: 'env', title: 'Environment' },
+				{ journey: 'guard', path: 'guard', title: 'Tool guard' },
+				{ journey: 'hooks', path: 'hooks', title: 'Hooks' },
+				{ journey: 'tokens', path: 'tokens', title: 'Service tokens' }
+			];
+			for (const r of rows) {
+				await page.locator(`[data-journey="account-summary-${r.journey}"]`).getByRole('link').click();
+				await expect(page).toHaveURL(`/accounts/${ACCT}/${r.path}`);
+				await expect(crumbs(page)).toContainText(new RegExp(`Accounts.*alpha.*${r.title}`));
+				await expect(page.getByRole('heading', { level: 1, name: r.title })).toBeVisible();
+				await expect(page.locator('[data-journey="account-provider-row"]')).toHaveCount(0);
+				await expect(saveBar(page)).toHaveCount(0);
+
+				await crumbs(page).getByRole('link', { name: 'alpha' }).click();
+				await expect(page).toHaveURL(`/accounts/${ACCT}`);
+			}
+		});
+
+		await test.step('closing the identity pencil over unsaved edits asks first', async () => {
+			const pencil = page.getByRole('button', { name: 'Edit name and emoji' });
+			await pencil.click();
+			const name = page.getByRole('textbox', { name: 'Name' });
+			await name.fill('renamed');
+			await expect(saveBar(page)).toBeVisible();
+
+			await pencil.click();
+			await expect(prompt(page)).toBeVisible();
+			await prompt(page).getByRole('button', { name: 'Keep editing' }).click();
+			await expect(name).toHaveValue('renamed');
+
+			await pencil.click();
+			await prompt(page).getByRole('button', { name: 'Discard' }).click();
+			await expect(name).toHaveCount(0);
 			await expect(saveBar(page)).toHaveCount(0);
+		});
 
-			await crumbs(page).getByRole('link', { name: 'alpha' }).click();
+		await test.step('the back button is held behind the same prompt', async () => {
+			await page.locator('[data-journey="account-summary-guard"]').getByRole('link').click();
+			await expect(page).toHaveURL(`/accounts/${ACCT}/guard`);
+			const terms = page.locator('textarea').first();
+			await expect(terms).toHaveValue('secret', { timeout: 30_000 });
+			await terms.fill('changed');
+
+			await page.evaluate(() => history.back());
+			await expect(prompt(page)).toBeVisible();
+			await expect(page).toHaveURL(`/accounts/${ACCT}/guard`);
+			await prompt(page).getByRole('button', { name: 'Leave without saving' }).click();
 			await expect(page).toHaveURL(`/accounts/${ACCT}`);
-		}
-	});
-
-	test('sub-pages deep link and keep guard rules and hooks apart', async ({ page }) => {
-		await stub(page);
-		await page.goto(`/accounts/${ACCT}/guard`, { waitUntil: 'domcontentloaded' });
-		await expect(page.locator('textarea').first()).toHaveValue('secret', { timeout: 30_000 });
-		await expect(page.getByTestId('hook-policy-editor')).toHaveCount(0);
-
-		await page.goto(`/accounts/${ACCT}/hooks`, { waitUntil: 'domcontentloaded' });
-		await expect(page.getByTestId('hook-policy-editor')).toBeVisible({ timeout: 30_000 });
-		await expect(page.locator('textarea')).toHaveCount(0);
+		});
 	});
 
 	test('one save bar appears on edit, saves the whole policy and then lets you leave', async ({ page }) => {
 		const seen = await stub(page);
 		await page.goto(`/accounts/${ACCT}/hooks`, { waitUntil: 'domcontentloaded' });
 		await expect(page.getByTestId('hook-policy-editor')).toBeVisible({ timeout: 30_000 });
+		await expect(page.locator('textarea'), 'no guard rules among the hooks').toHaveCount(0);
 		await expect(saveBar(page)).toHaveCount(0);
 
 		await page.getByRole('button', { name: 'Add hook' }).click();
@@ -77,6 +101,7 @@ test.describe('account sub-pages', () => {
 		await page.goto(`/accounts/${ACCT}/guard`, { waitUntil: 'domcontentloaded' });
 		const terms = page.locator('textarea').first();
 		await expect(terms).toHaveValue('secret', { timeout: 30_000 });
+		await expect(page.getByTestId('hook-policy-editor'), 'no hooks among the guard rules').toHaveCount(0);
 		await terms.fill('secret\nfalcon');
 		await expect(saveBar(page)).toBeVisible();
 
@@ -92,27 +117,13 @@ test.describe('account sub-pages', () => {
 		await expect(page).toHaveURL(`/accounts/${ACCT}`);
 	});
 
-	test('the back button is held behind the same prompt', async ({ page }) => {
-		await openAccount(page);
-		await page.locator('[data-journey="account-summary-guard"]').getByRole('link').click();
-		await expect(page).toHaveURL(`/accounts/${ACCT}/guard`);
-		const terms = page.locator('textarea').first();
-		await expect(terms).toHaveValue('secret', { timeout: 30_000 });
-		await terms.fill('changed');
-
-		await page.evaluate(() => history.back());
-		await expect(prompt(page)).toBeVisible();
-		await expect(page).toHaveURL(`/accounts/${ACCT}/guard`);
-		await prompt(page).getByRole('button', { name: 'Leave without saving' }).click();
-		await expect(page).toHaveURL(`/accounts/${ACCT}`);
-	});
-
 	test('provider page: no save bar on load, tab changes keep the edit, Discard clears it', async ({ page }) => {
 		await page.setViewportSize({ width: 1400, height: 1000 });
 		await stub(page);
 		await page.goto(`/accounts/${ACCT}/providers/p-claude/aliases`, { waitUntil: 'domcontentloaded' });
 		const settings = page.locator('#provider-settings');
 		await expect(settings).toBeVisible({ timeout: 30_000 });
+		await expect(settings.locator('[aria-current="page"], .active').first()).toContainText('Aliases');
 		await expect(saveBar(page)).toHaveCount(0);
 
 		await settings.getByRole('button', { name: 'Add alias' }).click();
@@ -129,25 +140,6 @@ test.describe('account sub-pages', () => {
 		await expect(saveBar(page)).toHaveCount(0);
 		await crumbs(page).getByRole('link', { name: 'alpha' }).click();
 		await expect(page).toHaveURL(`/accounts/${ACCT}`);
-	});
-
-	test('closing the identity pencil over unsaved edits asks first', async ({ page }) => {
-		await openAccount(page);
-		const pencil = page.getByRole('button', { name: 'Edit name and emoji' });
-		await pencil.click();
-		const name = page.getByRole('textbox', { name: 'Name' });
-		await name.fill('renamed');
-		await expect(saveBar(page)).toBeVisible();
-
-		await pencil.click();
-		await expect(prompt(page)).toBeVisible();
-		await prompt(page).getByRole('button', { name: 'Keep editing' }).click();
-		await expect(name).toHaveValue('renamed');
-
-		await pencil.click();
-		await prompt(page).getByRole('button', { name: 'Discard' }).click();
-		await expect(name).toHaveCount(0);
-		await expect(saveBar(page)).toHaveCount(0);
 	});
 
 	test('the summary rows are links even on a phone', async ({ page }) => {

@@ -10,6 +10,7 @@
 //!
 //! Other OSes: not yet supported.
 
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -20,48 +21,35 @@ pub(crate) const UNIT_TEMPLATE: &str =
 const PLIST_LABEL: &str = "dev.cctui.daemon";
 const PLIST_TEMPLATE: &str = include_str!("../../../packaging/launchd/dev.cctui.daemon.plist");
 
-pub fn install() -> Result<()> {
+/// Run the action of the platform this is: `mac` or `linux`.
+fn on_os<T>(what: &str, mac: fn() -> T, linux: fn() -> T) -> Result<T> {
     if cfg!(target_os = "macos") {
-        macos::install()
+        Ok(mac())
     } else if cfg!(target_os = "linux") {
-        linux::install()
+        Ok(linux())
     } else {
-        bail!("service install: unsupported OS")
+        bail!("service {what}: unsupported OS")
     }
 }
 
+pub fn install() -> Result<()> {
+    on_os("install", macos::install, linux::install)?
+}
+
 pub fn uninstall() -> Result<()> {
-    if cfg!(target_os = "macos") {
-        macos::uninstall()
-    } else if cfg!(target_os = "linux") {
-        linux::uninstall()
-    } else {
-        bail!("service uninstall: unsupported OS")
-    }
+    on_os("uninstall", macos::uninstall, linux::uninstall)?
 }
 
 /// Explicitly restart the daemon service (the `service restart` subcommand).
 /// Errors if the service manager rejects the request (e.g. no unit installed).
 pub fn restart() -> Result<()> {
-    if cfg!(target_os = "macos") {
-        macos::restart()
-    } else if cfg!(target_os = "linux") {
-        linux::restart()
-    } else {
-        bail!("service restart: unsupported OS")
-    }
+    on_os("restart", macos::restart, linux::restart)?
 }
 
 /// Whether a managed cctui-daemon service is currently running.
 #[must_use]
 pub fn is_active() -> bool {
-    if cfg!(target_os = "macos") {
-        macos::is_active()
-    } else if cfg!(target_os = "linux") {
-        linux::is_active()
-    } else {
-        false
-    }
+    on_os("status", macos::is_active, || linux::is_active(UNIT_NAME)).unwrap_or(false)
 }
 
 /// Print the service manager's status plus recent daemon logs to stdout.
@@ -70,13 +58,7 @@ pub fn is_active() -> bool {
 /// the underlying tools; a stopped or absent service is reported, not an
 /// error.
 pub fn status() -> Result<()> {
-    if cfg!(target_os = "macos") {
-        macos::status();
-    } else if cfg!(target_os = "linux") {
-        linux::status();
-    } else {
-        bail!("service status: unsupported OS")
-    }
+    on_os("status", macos::status, linux::status)?;
     print_running_version();
     Ok(())
 }
@@ -105,13 +87,26 @@ pub fn print_unit() {
     if cfg!(target_os = "macos") {
         print!("{}", macos::rendered_plist().unwrap_or_else(|_| PLIST_TEMPLATE.into()));
     } else {
-        print!("{UNIT_TEMPLATE}");
+        print!("{}", linux::render_unit(&crate::childenv::child_path()));
     }
 }
 
 fn current_exe_string() -> Result<String> {
     let path = std::env::current_exe().context("locate current executable")?;
     Ok(path.to_string_lossy().into_owned())
+}
+
+const PLIST_PROGRAM: &str = "<string>/usr/local/bin/cctui-daemon</string>";
+
+fn fill_plist(exe: &str, launcher: Option<&Path>, path: &str, log_dir: &str) -> String {
+    let program = launcher.map_or_else(
+        || format!("<string>{exe}</string>"),
+        |l| format!("<string>{}</string>\n    <string>{exe}</string>", l.display()),
+    );
+    PLIST_TEMPLATE
+        .replace(PLIST_PROGRAM, &program)
+        .replace("__CCTUI_DAEMON_PATH__", path)
+        .replace("__CCTUI_LOG_DIR__", log_dir)
 }
 
 fn tail_lines(text: &str, n: usize) -> String {
@@ -142,7 +137,7 @@ const fn restart_plan(loaded: bool) -> RestartPlan {
     if loaded { RestartPlan::Kickstart } else { RestartPlan::Install }
 }
 
-fn run(cmd: &str, args: &[&str]) -> Result<()> {
+pub(crate) fn run(cmd: &str, args: &[&str]) -> Result<()> {
     let out = Command::new(cmd)
         .args(args)
         .output()
@@ -153,11 +148,11 @@ fn run(cmd: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-mod linux {
+pub(crate) mod linux {
     use super::{Context, Result, UNIT_NAME, UNIT_TEMPLATE, run};
     use std::path::{Path, PathBuf};
 
-    fn unit_dir() -> Result<PathBuf> {
+    pub fn unit_dir() -> Result<PathBuf> {
         let base = dirs::config_dir().context("no $XDG_CONFIG_HOME / $HOME")?;
         Ok(base.join("systemd").join("user"))
     }
@@ -166,7 +161,7 @@ mod linux {
         Ok(unit_dir()?.join(UNIT_NAME))
     }
 
-    fn systemctl(args: &[&str]) -> Result<()> {
+    pub fn systemctl(args: &[&str]) -> Result<()> {
         let mut all = vec!["--user"];
         all.extend_from_slice(args);
         run("systemctl", &all)
@@ -196,9 +191,9 @@ mod linux {
 
     /// `is-active --quiet` exits 0 only while the unit is running. Use a raw
     /// status check rather than `run` (which treats non-zero as an error).
-    pub fn is_active() -> bool {
+    pub fn is_active(unit: &str) -> bool {
         std::process::Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", UNIT_NAME])
+            .args(["--user", "is-active", "--quiet", unit])
             .status()
             .is_ok_and(|s| s.success())
     }
@@ -219,20 +214,34 @@ mod linux {
             .status();
     }
 
+    /// systemd starts a user unit with a `PATH` of its own, which misses what
+    /// a shell's startup files add (nvm, mise). `service install` runs in the
+    /// user's terminal, so the unit takes over that one, as the plist does.
+    pub fn render_unit(path: &str) -> String {
+        let path = path.replace('\\', r"\\").replace('"', "\\\"").replace('%', "%%");
+        UNIT_TEMPLATE.replacen(
+            "[Service]\n",
+            &format!("[Service]\nEnvironment=\"PATH={path}\"\n"),
+            1,
+        )
+    }
+
     fn write_unit(path: &Path) -> Result<()> {
-        std::fs::write(path, UNIT_TEMPLATE).with_context(|| format!("write {}", path.display()))?;
+        std::fs::write(path, render_unit(&crate::childenv::child_path()))
+            .with_context(|| format!("write {}", path.display()))?;
         Ok(())
     }
 }
 
-mod macos {
+pub(crate) mod macos {
     use super::{
-        Context, PLIST_LABEL, PLIST_TEMPLATE, RestartPlan, Result, bail, current_exe_string,
-        restart_plan, run,
+        Context, PLIST_LABEL, RestartPlan, Result, bail, current_exe_string, restart_plan, run,
     };
     use std::path::PathBuf;
     use std::process::Command;
     use std::time::Duration;
+
+    use crate::launcher;
 
     /// Earlier builds shipped a plist whose `Label` was `com.cctui.daemon`
     /// while the code drove `bootout`/`kickstart` against
@@ -241,7 +250,7 @@ mod macos {
     /// out too so upgrades from a broken install heal themselves.
     const LEGACY_LABEL: &str = "com.cctui.daemon";
 
-    fn agents_dir() -> Result<PathBuf> {
+    pub fn agents_dir() -> Result<PathBuf> {
         let home = dirs::home_dir().context("no $HOME")?;
         Ok(home.join("Library").join("LaunchAgents"))
     }
@@ -250,22 +259,22 @@ mod macos {
         Ok(agents_dir()?.join(format!("{PLIST_LABEL}.plist")))
     }
 
-    fn uid() -> u32 {
+    pub fn uid() -> u32 {
         rustix::process::getuid().as_raw()
     }
 
     /// launchd "gui/<uid>" domain matches the user's logged-in session —
     /// required for an agent that needs to read ~/.claude.
-    fn gui_domain() -> String {
+    pub fn gui_domain() -> String {
         format!("gui/{}", uid())
     }
 
-    fn service_target(label: &str) -> String {
+    pub fn service_target(label: &str) -> String {
         format!("gui/{}/{label}", uid())
     }
 
     /// Whether launchd currently knows about a service in our gui domain.
-    fn is_loaded(label: &str) -> bool {
+    pub fn is_loaded(label: &str) -> bool {
         Command::new("launchctl")
             .args(["print", &service_target(label)])
             .output()
@@ -297,15 +306,38 @@ mod macos {
     /// `Command::new("claude")` exec'd children fail with ENOENT.
     /// `service install` runs from the user's interactive shell, so its
     /// `$PATH` resolves the tools the daemon will need to spawn.
+    ///
+    /// The launcher goes first in `ProgramArguments` once its bundle is
+    /// installed, so macOS checks folder access against it.
     pub fn rendered_plist() -> Result<String> {
         let exe = current_exe_string()?;
         let home = std::env::var("HOME").context("HOME not set")?;
         let log_dir = format!("{home}/Library/Logs");
         std::fs::create_dir_all(&log_dir).with_context(|| format!("create {log_dir}"))?;
-        Ok(PLIST_TEMPLATE
-            .replace("/usr/local/bin/cctui-daemon", &exe)
-            .replace("__CCTUI_DAEMON_PATH__", &crate::childenv::child_path())
-            .replace("__CCTUI_LOG_DIR__", &log_dir))
+        let launcher = launcher::bundle_path().filter(|b| launcher::is_current(b));
+        Ok(super::fill_plist(
+            &exe,
+            launcher.map(|b| launcher::executable(&b)).as_deref(),
+            &crate::childenv::child_path(),
+            &log_dir,
+        ))
+    }
+
+    /// The service must come up without the launcher too: only the lasting
+    /// Full Disk Access grant depends on it.
+    /// Returns what is left for the user to do.
+    fn install_launcher() -> Option<String> {
+        let bundle = launcher::bundle_path()?;
+        match launcher::install(&bundle) {
+            Ok(()) => {
+                println!("installed {}", bundle.display());
+                Some(launcher::full_disk_access_fix(&bundle))
+            }
+            Err(err) => {
+                println!("launcher not installed, starting the daemon directly: {err:#}");
+                None
+            }
+        }
     }
 
     pub fn install() -> Result<()> {
@@ -323,6 +355,7 @@ mod macos {
         let dir = agents_dir()?;
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         let path = plist_path()?;
+        let left_to_do = install_launcher();
         let content = rendered_plist()?;
         std::fs::write(&path, content).with_context(|| format!("write {}", path.display()))?;
 
@@ -347,6 +380,9 @@ mod macos {
         }
         run("launchctl", &["kickstart", "-k", &service_target(PLIST_LABEL)])?;
         println!("installed {} and started {PLIST_LABEL}", path.display());
+        if let Some(steps) = left_to_do {
+            println!("\n{steps}");
+        }
         Ok(())
     }
 
@@ -357,6 +393,9 @@ mod macos {
         if path.exists() {
             std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
             println!("removed {}", path.display());
+        }
+        if let Some(bundle) = launcher::bundle_path() {
+            launcher::uninstall(&bundle)?;
         }
         Ok(())
     }
@@ -436,6 +475,15 @@ mod tests {
     }
 
     #[test]
+    fn the_linux_service_searches_where_the_terminal_does() {
+        let unit = linux::render_unit("/home/u/.nvm/versions/node/v22/bin:/a \"b\" 100%:/bin");
+        let service = unit.split("[Service]\n").nth(1).unwrap();
+        let want = r#"Environment="PATH=/home/u/.nvm/versions/node/v22/bin:/a \"b\" 100%%:/bin""#;
+        assert_eq!(service.lines().next(), Some(want));
+        assert_eq!(unit.lines().count(), UNIT_TEMPLATE.lines().count() + 1);
+    }
+
+    #[test]
     fn reload_re_execs_in_place_instead_of_restarting() {
         assert!(
             UNIT_TEMPLATE.lines().any(|l| l.trim() == "ExecReload=/bin/kill -HUP $MAINPID"),
@@ -453,6 +501,27 @@ mod tests {
             keepalive.trim_start().starts_with("<dict>"),
             "KeepAlive must be the SuccessfulExit dict, not a bare <true/>"
         );
+    }
+
+    #[test]
+    fn launchd_starts_the_launcher_which_starts_the_daemon() {
+        let args = |plist: &str| {
+            let array = plist.split("<array>").nth(1).unwrap().split("</array>").next().unwrap();
+            array
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix("<string>")?.strip_suffix("</string>"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let launcher = Path::new("/Users/u/Applications/cctui-launcher.app/launcher");
+        let plist = fill_plist("/Users/u/.local/bin/cctui-daemon", Some(launcher), "/bin", "/l");
+        assert_eq!(
+            args(&plist),
+            [launcher.to_str().unwrap(), "/Users/u/.local/bin/cctui-daemon", "run"]
+        );
+        let direct = fill_plist("/opt/cctui-daemon", None, "/bin", "/l");
+        assert_eq!(args(&direct), ["/opt/cctui-daemon", "run"]);
+        assert!(!plist.contains("__CCTUI"));
     }
 
     #[test]

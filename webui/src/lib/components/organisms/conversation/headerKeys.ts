@@ -3,8 +3,6 @@ import { isArchiveChord, isFindChord } from '#lib/platform.ts';
 export type HeaderKeyAction = 'search' | 'archive' | 'escape';
 
 export type HeaderKeyState = {
-	/** False for every tile but the active one, so N tiles fire one handler. */
-	active: boolean;
 	renaming: boolean;
 	archived: boolean;
 	canSearch: boolean;
@@ -12,7 +10,7 @@ export type HeaderKeyState = {
 };
 
 export function headerKeyAction(e: KeyboardEvent, s: HeaderKeyState): HeaderKeyAction | null {
-	if (!s.active || s.renaming) return null;
+	if (s.renaming) return null;
 	if (s.canSearch && isFindChord(e)) return 'search';
 	if (!s.archived && s.archiveShortcut && isArchiveChord(e)) return 'archive';
 	if (e.key === 'Escape') return 'escape';
@@ -24,7 +22,7 @@ export type HeaderKeyHandlers = {
 	onstoparchive: () => void;
 	/** First refusal on Escape: true when it consumed the key. */
 	onescape?: () => boolean;
-	/** What an unconsumed Escape does: close the drawer, or interrupt a tile. */
+	/** What an unconsumed Escape does: close the drawer. */
 	onescapeaction?: () => void;
 };
 

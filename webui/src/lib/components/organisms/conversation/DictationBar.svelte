@@ -20,6 +20,7 @@
 	class="dictation-bar"
 	data-journey="voice-recording"
 	data-phase={dictation.phase}
+	data-mic={dictation.mic}
 	role="status"
 	aria-live="polite"
 >
@@ -38,7 +39,13 @@
 			<span class="transcribing">{m.composer_voice_transcribing()}</span>
 		</span>
 	{:else}
-		<VoiceWave levels={dictation.levels} />
+		{#if dictation.mic === 'live'}
+			<VoiceWave levels={dictation.levels} />
+		{:else}
+			<span class="mic-state" class:silent={dictation.mic === 'silent'}>
+				{dictation.mic === 'silent' ? m.voice_dictate_no_audio() : m.voice_dictate_starting()}
+			</span>
+		{/if}
 		<span class="timer" aria-label={m.voice_dictate_recording()}>{dictation.timer}</span>
 	{/if}
 	{#if confirm}
@@ -67,6 +74,18 @@
 		font-variant-numeric: tabular-nums;
 		color: var(--text-muted);
 		min-width: 3ch;
+	}
+	.mic-state {
+		flex: 1;
+		min-width: 0;
+		text-align: center;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		color: var(--text-muted);
+	}
+	.mic-state.silent {
+		color: var(--warn);
 	}
 	.busy {
 		flex: 1;

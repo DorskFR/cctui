@@ -139,6 +139,7 @@ fn replay_of(req: &DispatchRequest, name: Option<&str>) -> Option<serde_json::Va
         account: req.account.clone(),
         provider: req.provider.clone(),
         accounts: req.accounts.clone(),
+        label_ids: req.label_ids.clone(),
     };
     let value = serde_json::to_value(&replay).ok()?;
     (value.to_string().len() <= REPLAY_MAX_BYTES).then_some(value)
@@ -194,12 +195,7 @@ impl NewRecord {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "insert",
-        session_id = %r.session_id,
-        user_id = ?r.user_id,
-        dispatcher = %r.dispatcher,
-    ),
+    fields(session_id = %r.session_id, user_id = ?r.user_id, dispatcher = %r.dispatcher)
 )]
 pub async fn insert(exec: impl PgExecutor<'_>, r: &NewRecord) -> Result<(), sqlx::Error> {
     sqlx::query(
@@ -237,7 +233,7 @@ pub async fn insert(exec: impl PgExecutor<'_>, r: &NewRecord) -> Result<(), sqlx
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "set_outcome", session_id = %session_id, outcome = outcome),
+    fields(session_id = %session_id, outcome = outcome)
 )]
 pub async fn set_outcome(
     exec: impl PgExecutor<'_>,
@@ -254,11 +250,7 @@ pub async fn set_outcome(
     Ok(())
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "delete", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn delete(exec: impl PgExecutor<'_>, session_id: &str) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM dispatch_records WHERE session_id = $1")
         .bind(session_id)
@@ -267,14 +259,40 @@ pub async fn delete(exec: impl PgExecutor<'_>, session_id: &str) -> Result<(), s
     Ok(())
 }
 
-/// Whether a forwarded, unregistered worker waits in its dispatcher's queue.
+/// The session `user_id` dispatched that runs, or last ran, on `handle`.
 ///
-/// Leaving the queue starts its registration clock.
+/// A repeat that joined the run leaves a handle row too: its record is deleted
+/// once the dispatcher answered, and `pending` until then.
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "set_queued", session_id = %session_id, queued = queued),
+    fields(user_id = ?user_id, dispatcher = dispatcher_name, handle = handle)
 )]
+pub async fn session_holding(
+    exec: impl PgExecutor<'_>,
+    user_id: Option<Uuid>,
+    dispatcher_name: &str,
+    handle: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT dh.session_id FROM dispatch_handles dh \
+         JOIN dispatch_records r ON r.session_id = dh.session_id \
+         WHERE dh.handle = $1 AND dh.dispatcher_name = $2 \
+           AND r.user_id IS NOT DISTINCT FROM $3 AND r.outcome <> 'pending' \
+         ORDER BY (dh.gone_at IS NULL) DESC, dh.created_at DESC \
+         LIMIT 1",
+    )
+    .bind(handle)
+    .bind(dispatcher_name)
+    .bind(user_id)
+    .fetch_optional(exec)
+    .await
+}
+
+/// Whether a forwarded, unregistered worker waits in its dispatcher's queue.
+///
+/// Leaving the queue starts its registration clock.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, queued = queued))]
 pub async fn set_queued(
     exec: impl PgExecutor<'_>,
     session_id: &str,
@@ -297,7 +315,7 @@ pub async fn set_queued(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "mark_failed", session_id = %session_id, end_reason = end_reason),
+    fields(session_id = %session_id, end_reason = end_reason)
 )]
 pub async fn mark_failed(
     exec: impl PgExecutor<'_>,
@@ -354,11 +372,7 @@ pub fn scrub_worker_exit(exit: &WorkerExit) -> WorkerExit {
     }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "set_worker_exit", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn set_worker_exit(
     exec: impl PgExecutor<'_>,
     session_id: &str,
@@ -372,11 +386,7 @@ pub async fn set_worker_exit(
     Ok(())
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "set_exposure", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn set_exposure(
     exec: impl PgExecutor<'_>,
     session_id: &str,
@@ -392,7 +402,7 @@ pub async fn set_exposure(
 
 /// Marks records whose session registered, so a later session purge does not
 /// read as a worker that never came up.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mark_registered"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn mark_registered(exec: impl PgExecutor<'_>) -> Result<u64, sqlx::Error> {
     let done = sqlx::query(
         "UPDATE dispatch_records r SET outcome = 'registered' FROM sessions s \
@@ -403,7 +413,7 @@ pub async fn mark_registered(exec: impl PgExecutor<'_>) -> Result<u64, sqlx::Err
     Ok(done.rows_affected())
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "prune"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn prune(exec: impl PgExecutor<'_>) -> Result<u64, sqlx::Error> {
     let done =
         sqlx::query("DELETE FROM dispatch_records WHERE created_at < now() - interval '7 days'")
@@ -421,11 +431,7 @@ pub struct UnregisteredHandle {
 }
 
 /// Forwarded workers with no session yet, for the liveness probe.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "unregistered_handles"),
-)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn unregistered_handles(
     exec: impl PgExecutor<'_>,
     max_age_hours: i64,
@@ -555,7 +561,7 @@ pub struct Listing {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "list", owner = ?listing.owner, viewer = ?listing.viewer),
+    fields(owner = ?listing.owner, viewer = ?listing.viewer)
 )]
 pub async fn list(
     exec: impl PgExecutor<'_>,
@@ -571,11 +577,7 @@ pub async fn list(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "list_with_completed",
-        owner = ?listing.owner,
-        viewer = ?listing.viewer,
-    ),
+    fields(owner = ?listing.owner, viewer = ?listing.viewer)
 )]
 pub async fn list_with_completed(
     exec: impl PgExecutor<'_>,
@@ -633,11 +635,7 @@ pub async fn list_with_completed(
 
 /// [`list`] with no dismissals applied.
 #[cfg(any(test, feature = "test-support"))]
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "list_failed", owner = ?owner),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(owner = ?owner))]
 pub async fn list_failed(
     exec: impl PgExecutor<'_>,
     owner: Option<Uuid>,
@@ -651,12 +649,7 @@ pub async fn list_failed(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "dismiss",
-        user_id = %viewer,
-        owner = ?owner,
-        session_id = %session_id,
-    ),
+    fields(user_id = %viewer, owner = ?owner, session_id = %session_id)
 )]
 pub async fn dismiss(
     exec: impl PgExecutor<'_>,
@@ -681,11 +674,7 @@ pub async fn dismiss(
 }
 
 /// Dismiss everything `viewer`'s list shows now; how many were dismissed.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "dismiss_all", user_id = %viewer, owner = ?owner),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %viewer, owner = ?owner))]
 pub async fn dismiss_all(
     pool: &sqlx::PgPool,
     viewer: Uuid,
@@ -698,11 +687,7 @@ pub async fn dismiss_all(
 }
 
 /// Persist dismissals for the exact failure list selected by a host.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "dismiss_many", user_id = %viewer, count = ids.len()),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %viewer, count = ids.len()))]
 pub async fn dismiss_many(
     pool: &sqlx::PgPool,
     viewer: Uuid,
@@ -768,11 +753,7 @@ impl StoredRecord {
     }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "get", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn get(
     exec: impl PgExecutor<'_>,
     session_id: &str,
@@ -787,11 +768,7 @@ pub async fn get(
 }
 
 /// Claim the record for one re-run; `false` when another already took it.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "claim_redispatch", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn claim_redispatch(
     exec: impl PgExecutor<'_>,
     session_id: &str,
@@ -810,11 +787,7 @@ pub async fn claim_redispatch(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "finish_redispatch",
-        session_id = %session_id,
-        new_session_id = ?new_session_id,
-    ),
+    fields(session_id = %session_id, new_session_id = ?new_session_id)
 )]
 pub async fn finish_redispatch(
     exec: impl PgExecutor<'_>,
@@ -893,6 +866,15 @@ mod tests {
         assert_eq!(replay["payload"]["context"]["owner"], "o");
         assert_eq!(stored(&rec).rerun_blocker(), Some(RerunBlocker::Env));
         assert!(stored(&rec).replay_request().is_none());
+    }
+
+    #[test]
+    fn a_re_run_keeps_the_labels() {
+        let mut labelled = req(&serde_json::json!({ "prompt": "fix the build" }));
+        labelled.label_ids = vec!["l1".into()];
+        let rec = NewRecord::from_request("s1", None, &labelled, None, None);
+        let rerun = stored(&rec).replay_request().expect("it re-runs");
+        assert_eq!(rerun.label_ids, ["l1"]);
     }
 
     #[test]

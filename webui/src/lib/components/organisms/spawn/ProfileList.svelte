@@ -50,6 +50,8 @@
 		return f?.mode === 'edit' ? (profiles.find((p) => p.id === f.id) ?? null) : null;
 	});
 	const creating = $derived(form?.mode === 'create');
+	/** The kit this run uses while no profile is selected. */
+	const looseKit = $derived(current ? null : oneOff);
 
 	// The list and the form are exclusive: opening the list discards the form.
 	$effect(() => {
@@ -87,6 +89,10 @@
 		form = null;
 	}
 	function toggleEdit() {
+		if (looseKit) {
+			openCreate();
+			return;
+		}
 		if (form?.mode === 'edit' || !current) {
 			form = null;
 			return;
@@ -150,6 +156,7 @@
 			<ProfilePicker
 				profiles={sorted}
 				{selectedId}
+				{looseKit}
 				bind:open={listOpen}
 				attached={!!editing}
 				editing={!!editing}

@@ -14,7 +14,8 @@ export function buildSpawnBody(
 	spawnProvider: string | undefined,
 	env: Record<string, string>,
 	followupParent: string | null,
-	profileId: string | null = null
+	profileId: string | null = null,
+	archiveSource = false
 ): SpawnRequest {
 	const adapter = f.adapter_id;
 	const noAccount = f.account === NO_ACCOUNT;
@@ -60,7 +61,9 @@ export function buildSpawnBody(
 		// profile knob is already written into the form above.
 		profile_id: profileId,
 		relation: followupParent ? FOLLOWUP_RELATION : null,
-		parent_session_id: followupParent
+		parent_session_id: followupParent,
+		// The server archives it once the new session has taken its children over.
+		...(followupParent && archiveSource ? { archive_source: true } : {})
 	};
 }
 

@@ -152,7 +152,14 @@ pub fn model_call(family: Family, method: &axum::http::Method, tail: &str) -> bo
     let path = decoded.strip_suffix('/').unwrap_or(&decoded);
     match family {
         Family::Anthropic => matches!(path, "/v1/messages" | "/v1/messages/count_tokens"),
-        Family::Openai => matches!(path, "/responses" | "/responses/compact" | "/chat/completions"),
+        Family::Openai => matches!(
+            path,
+            "/responses"
+                | "/responses/compact"
+                | "/chat/completions"
+                | "/images/generations"
+                | "/images/edits"
+        ),
         Family::Fireworks => path == "/chat/completions",
         Family::Google => ["/v1beta/models/", "/v1/models/"]
             .iter()
@@ -416,6 +423,9 @@ const TOOL_OUTPUT_ITEMS: [&str; 3] =
 
 fn collect_targets(root: &Node, src: &str, out: &mut Vec<Range<usize>>) {
     let Node::Obj(top) = root else { return };
+    if let Some(Node::Str(prompt)) = get(top, src, "prompt") {
+        out.push(prompt.clone());
+    }
     if let Some(Node::Arr(messages)) = get(top, src, "messages") {
         for message in messages {
             let Node::Obj(m) = message else { continue };
@@ -683,6 +693,8 @@ mod tests {
         assert!(yes(Family::Anthropic, "/v1/messages/count_tokens"));
         assert!(!yes(Family::Anthropic, "/v1/complete"));
         assert!(!yes(Family::Anthropic, "/v1/files"));
+        assert!(yes(Family::Openai, "/images/generations"));
+        assert!(yes(Family::Openai, "/images/edits"));
         assert!(yes(Family::Openai, "/responses"));
         assert!(yes(Family::Openai, "/responses/compact"));
         assert!(yes(Family::Openai, "/chat/completions"));

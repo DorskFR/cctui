@@ -6,7 +6,6 @@
 
 use crate::gateway::toolguard::{CompiledPolicy, ToolPolicy};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::{Extension, Json};
 use cctui_proto::api::tool_guard::{ToolGuardRequest, ToolGuardState};
 use chrono::{DateTime, Utc};
@@ -39,7 +38,7 @@ impl SessionAccount {
 
 type BypassRow = (String, Option<DateTime<Utc>>, Option<Uuid>, Option<String>);
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_accounts", session_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %id))]
 async fn session_accounts(
     state: &impl KernelContext,
     id: &str,
@@ -67,7 +66,7 @@ fn may_toggle(ctx: &AuthContext, accounts: &[SessionAccount]) -> bool {
     is_human(ctx) && (ctx.is_admin() || accounts.iter().all(|a| a.owner == ctx.user_id))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "load_state", user_id = %ctx.user_id, session_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %id))]
 async fn load_state(
     state: &impl KernelContext,
     ctx: &AuthContext,
@@ -82,7 +81,7 @@ async fn load_state(
     .fetch_optional(state.pool())
     .await?;
     let Some((cwd, at, by_id, by)) = row else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
+        return Err(AppError::not_found("session not found"));
     };
     let accounts = session_accounts(state, id).await?;
     let bypass = by_id.is_some();
@@ -95,7 +94,7 @@ async fn load_state(
     })
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get_tool_guard", user_id = %ctx.user_id, session_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %id))]
 pub async fn get_tool_guard<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -104,7 +103,7 @@ pub async fn get_tool_guard<S: KernelContext>(
     Ok(Json(load_state(&state, &ctx, &id).await?))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "put_tool_guard", user_id = %ctx.user_id, session_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %id))]
 pub async fn put_tool_guard<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -112,17 +111,11 @@ pub async fn put_tool_guard<S: KernelContext>(
     Json(req): Json<ToolGuardRequest>,
 ) -> Result<Json<ToolGuardState>, AppError> {
     if !is_human(&ctx) {
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
-            "only a person can toggle the tool guard",
-        ));
+        return Err(AppError::forbidden("only a person can toggle the tool guard"));
     }
     let accounts = session_accounts(&state, &id).await?;
     if !may_toggle(&ctx, &accounts) {
-        return Err(AppError::new(
-            StatusCode::FORBIDDEN,
-            "the account's tool policy belongs to its owner",
-        ));
+        return Err(AppError::forbidden("the account's tool policy belongs to its owner"));
     }
     let updated = sqlx::query(
         "UPDATE sessions SET \
@@ -136,7 +129,7 @@ pub async fn put_tool_guard<S: KernelContext>(
     .execute(state.pool())
     .await?;
     if updated.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
+        return Err(AppError::not_found("session not found"));
     }
     state.auth_config().purge_tool_guard_session(&id);
     tracing::info!(

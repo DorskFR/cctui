@@ -58,9 +58,14 @@ pub const BG_TASK_QUIET_CAP: Duration = Duration::from_mins(20);
 pub const BG_TASK_TURN_END_HOLD: Duration = Duration::from_mins(3);
 /// How long a roster sighting keeps a child's process counted as alive.
 pub const ALIVE_FRESH: Duration = Duration::from_secs(30);
+/// The `activity` of a child whose failed turn its driver runs again by itself.
+pub const TURN_RETRYING: &str = "retrying";
 /// The one `stop_reason` that means the model handed back rather than lining up
 /// another tool call.
 const TURN_END_STOP_REASON: &str = "end_turn";
+/// Why a turn the user stopped has no answer.
+const STOPPED: &str = "the user stopped its turn before it was done. Ask them before you let it \
+                       go on";
 
 /// How a finished child is reported to the parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +136,8 @@ struct WatchState {
     done_since: Option<Instant>,
     ended: bool,
     error: Option<String>,
+    /// When the turn was reported failed, and why.
+    failed: Option<(Instant, String)>,
     /// Reset by anything proving the turn carried on.
     tail: Tail,
     /// When a `Stop` hook reported the turn over. Authoritative, unlike the
@@ -141,11 +148,16 @@ struct WatchState {
     /// A follow-up's prompt head, held until a user message carrying it lands:
     /// until then every turn the child runs is an earlier one.
     awaiting_prompt: Option<String>,
+    /// The child had a prompt open when the follow-up was sent.
+    prompt_open: bool,
     /// Background tasks started and not yet notified as completed.
     bg_tasks: BTreeSet<String>,
     monitors: BTreeSet<String>,
     last_event_at: Option<Instant>,
     alive_at: Option<Instant>,
+    /// When the user pressed Stop. The turn still ends by the usual signs; the
+    /// next one clears it.
+    stopped_at: Option<Instant>,
 }
 
 struct Watch {
@@ -169,16 +181,19 @@ pub struct ChildSnapshot {
     done_since: Option<Instant>,
     ended: bool,
     error: Option<String>,
+    failed: Option<(Instant, String)>,
     registered_at: Instant,
     tail: Tail,
     turn_end_at: Option<Instant>,
     tool_errors: u32,
     tokens: u64,
-    awaiting_prompt: bool,
+    /// What a follow-up not yet begun waits behind.
+    queued_behind: Option<&'static str>,
     bg_tasks: usize,
     monitors: usize,
     last_event_at: Option<Instant>,
     alive_at: Option<Instant>,
+    stopped_at: Option<Instant>,
 }
 
 /// What the tool handler should do with the current snapshot.
@@ -194,7 +209,11 @@ impl ChildSnapshot {
     fn outcome(&self) -> ChildOutcome {
         ChildOutcome {
             final_text: self.final_text.clone(),
-            error: self.error.clone(),
+            error: self
+                .error
+                .clone()
+                .or_else(|| self.stopped_at.map(|_| STOPPED.to_owned()))
+                .or_else(|| self.failed.as_ref().map(|(_, detail)| detail.clone())),
             local_id: self.local_id.clone(),
             tail_is_thinking: self.tail == Tail::Thinking,
         }
@@ -205,6 +224,13 @@ impl ChildSnapshot {
     /// on its parent, which is a turn that ended.
     const fn prompt_pending(&self) -> bool {
         matches!(self.blocked_kind, Some(BlockKind::Ask | BlockKind::Plan | BlockKind::Permission))
+    }
+
+    /// What the child cannot go on without: a tool to allow, a folder to trust, a
+    /// question or a plan to answer.
+    #[must_use]
+    pub fn pending_prompt(&self) -> Option<&str> {
+        self.blocked.as_deref().filter(|_| self.prompt_pending())
     }
 
     /// Decide whether the child counts as finished right now.
@@ -225,8 +251,16 @@ impl ChildSnapshot {
         if self.ended || self.error.is_some() {
             return Assessment::Finished(self.outcome());
         }
-        if self.awaiting_prompt || self.waits_on_background(now) {
+        if self.queued_behind.is_some() || self.waits_on_background(now) {
             return Assessment::Running(self.progress_line());
+        }
+        // The grace covers a driver that says next that it tries again.
+        if let Some((at, _)) = &self.failed {
+            return if now.duration_since(*at) >= DONE_TEXT_GRACE {
+                Assessment::Finished(self.outcome())
+            } else {
+                Assessment::Running(self.progress_line())
+            };
         }
         // A `Stop` hook is the harness itself saying the turn is over, so it
         // outranks every inference below. It can beat the transcript poll that
@@ -284,6 +318,12 @@ impl ChildSnapshot {
         self.last_event_at.is_some() || self.tokens > 0
     }
 
+    /// How long ago the child last gave any event, or was registered.
+    #[must_use]
+    pub fn quiet_for(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.last_event_at.unwrap_or(self.registered_at))
+    }
+
     /// Whether the adapter listed the child's process alive within [`ALIVE_FRESH`].
     #[must_use]
     pub fn process_alive(&self, now: Instant) -> bool {
@@ -299,8 +339,8 @@ impl ChildSnapshot {
     /// One line describing what the child is doing, streamed to the parent.
     fn progress_line(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
-        if self.awaiting_prompt {
-            parts.push("follow-up queued behind the child's current turn".to_owned());
+        if let Some(what) = self.queued_behind {
+            parts.push(format!("follow-up queued behind {what}"));
         } else if let Some(blocked) = &self.blocked {
             parts.push(format!("child needs input: {blocked}"));
         } else if let Some(status) = &self.status_line {
@@ -344,6 +384,20 @@ fn humanize_tokens(n: u64) -> String {
     }
 }
 
+fn queued_behind(state: &WatchState) -> Option<&'static str> {
+    state.awaiting_prompt.as_ref()?;
+    let asks = state.prompt_open
+        || matches!(
+            state.blocked_kind,
+            Some(BlockKind::Ask | BlockKind::Plan | BlockKind::Permission)
+        );
+    Some(if asks {
+        "a prompt the child has open: it goes on once that is answered, a question only by the user"
+    } else {
+        "the child's current turn"
+    })
+}
+
 /// A registered watch: snapshot on demand, woken on every observed change.
 ///
 /// A newer registration for the same child supersedes it: the stale handle
@@ -359,6 +413,14 @@ impl WatchHandle {
     #[must_use]
     pub fn snapshot(&self) -> Option<ChildSnapshot> {
         self.watch.snapshot_of(&self.key, Some(self.generation))
+    }
+
+    /// The child took the follow-up of [`ChildWatch::register_follow_up`]: from
+    /// here on this is its watch, and the one it had is superseded.
+    pub fn take_over(&self) {
+        let Ok(mut watches) = self.watch.watches.lock() else { return };
+        let Ok(mut proposed) = self.watch.proposed.lock() else { return };
+        watches.extend(proposed.remove(&self.generation).unwrap_or_default());
     }
 
     /// Wait for the next observed change, or until `timeout` elapses.
@@ -380,6 +442,10 @@ const UNCLAIMED_BIND_TTL: Duration = Duration::from_mins(5);
 #[derive(Default)]
 pub struct ChildWatch {
     watches: Mutex<HashMap<String, Watch>>,
+    /// Watches of follow-ups the server has not taken yet, by generation. They
+    /// see every event, and leave the child's own watch as it is.
+    /// Whoever holds it never waits for `watches`.
+    proposed: Mutex<HashMap<u64, HashMap<String, Watch>>>,
     generations: std::sync::atomic::AtomicU64,
     /// `spawn_key → (local_id, seen)` binds that arrived before `register`.
     /// Locked only while `watches` is held.
@@ -410,19 +476,30 @@ impl ChildWatch {
     /// [`Self::register_bound`] for a follow-up `prompt`: a turn already in
     /// flight (a peer message, a queued prompt) cannot answer it; only the turn
     /// its own user message opens can.
+    ///
+    /// The child's present watch stands until [`WatchHandle::take_over`]: a
+    /// follow-up the server refuses must not end the follow of a running turn.
     pub fn register_follow_up(self: &Arc<Self>, key: &str, prompt: &str) -> WatchHandle {
-        self.insert(
-            key,
-            WatchState {
-                local_id: Some(key.to_owned()),
-                awaiting_prompt: Some(prompt_head(prompt)),
-                ..WatchState::default()
-            },
-        )
+        let state = WatchState {
+            local_id: Some(key.to_owned()),
+            awaiting_prompt: Some(prompt_head(prompt)),
+            ..WatchState::default()
+        };
+        let (watch, handle) = self.watch_of(key, state);
+        let own = HashMap::from([(key.to_owned(), watch)]);
+        self.proposed.lock().unwrap().insert(handle.generation, own);
+        handle
+    }
+
+    fn watch_of(self: &Arc<Self>, key: &str, state: WatchState) -> (Watch, WatchHandle) {
+        let notify = Arc::new(Notify::new());
+        let generation = self.generations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let watch =
+            Watch { state, registered_at: Instant::now(), notify: notify.clone(), generation };
+        (watch, WatchHandle { key: key.to_owned(), watch: self.clone(), notify, generation })
     }
 
     fn insert(self: &Arc<Self>, key: &str, mut state: WatchState) -> WatchHandle {
-        let notify = Arc::new(Notify::new());
         let mut watches = self.watches.lock().unwrap();
         let mut unclaimed = self.unclaimed.lock().unwrap();
         if let Some((local_id, _)) = unclaimed.remove(key)
@@ -431,18 +508,28 @@ impl ChildWatch {
             state.local_id = Some(local_id);
         }
         drop(unclaimed);
-        let generation = self.generations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let watch =
-            Watch { state, registered_at: Instant::now(), notify: notify.clone(), generation };
+        let (watch, handle) = self.watch_of(key, state);
         watches.insert(key.to_owned(), watch);
         drop(watches);
-        WatchHandle { key: key.to_owned(), watch: self.clone(), notify, generation }
+        handle
     }
 
     fn remove(&self, key: &str, generation: u64) {
         let mut watches = self.watches.lock().unwrap();
         if watches.get(key).is_some_and(|w| w.generation == generation) {
             watches.remove(key);
+        }
+        self.proposed.lock().unwrap().remove(&generation);
+        drop(watches);
+    }
+
+    /// Dates the last event of `key`: tests with a paused clock cannot make the
+    /// child act at a later hour.
+    #[cfg(test)]
+    pub fn seen_at(&self, key: &str, at: Instant) {
+        let Ok(mut guard) = self.watches.lock() else { return };
+        if let Some(w) = guard.get_mut(key) {
+            w.state.last_event_at = Some(at);
         }
     }
 
@@ -454,7 +541,11 @@ impl ChildWatch {
     #[allow(clippy::significant_drop_tightening)]
     fn snapshot_of(&self, key: &str, generation: Option<u64>) -> Option<ChildSnapshot> {
         let guard = self.watches.lock().ok()?;
-        let w = guard.get(key).filter(|w| generation.is_none_or(|g| w.generation == g))?;
+        let proposed = self.proposed.lock().ok()?;
+        let w = guard
+            .get(key)
+            .filter(|w| generation.is_none_or(|g| w.generation == g))
+            .or_else(|| proposed.get(&generation?)?.get(key))?;
         Some(ChildSnapshot {
             local_id: w.state.local_id.clone(),
             final_text: w.state.final_text.clone(),
@@ -466,17 +557,28 @@ impl ChildWatch {
             done_since: w.state.done_since,
             ended: w.state.ended,
             error: w.state.error.clone(),
+            failed: w.state.failed.clone(),
             registered_at: w.registered_at,
             tail: w.state.tail,
             turn_end_at: w.state.turn_end_at,
             tool_errors: w.state.tool_errors,
             tokens: w.state.tokens,
-            awaiting_prompt: w.state.awaiting_prompt.is_some(),
+            queued_behind: queued_behind(&w.state),
             bg_tasks: w.state.bg_tasks.len(),
             monitors: w.state.monitors.len(),
             last_event_at: w.state.last_event_at,
             alive_at: w.state.alive_at,
+            stopped_at: w.state.stopped_at,
         })
+    }
+
+    /// The user stopped the turn `local_id` is on: however it ends, it is no
+    /// answer, and nobody may tell the child to go on.
+    pub fn note_stopped(&self, local_id: &str) {
+        let Ok(mut guard) = self.watches.lock() else { return };
+        if let Some(w) = find_mut(&mut guard, local_id) {
+            w.state.stopped_at = Some(Instant::now());
+        }
     }
 
     fn on_started(
@@ -496,48 +598,77 @@ impl ChildWatch {
     /// the hook socket rather than as an adapter event. No-op for a session
     /// nothing is watching.
     pub fn note_turn_end(&self, local_id: &str) {
-        let Ok(mut guard) = self.watches.lock() else { return };
-        if let Some(w) = find_mut(&mut guard, local_id) {
-            w.state.turn_end_at = Some(Instant::now());
-            w.notify.notify_waiters();
-        }
+        self.each(|watches| {
+            if let Some(w) = find_mut(watches, local_id) {
+                w.state.turn_end_at = Some(Instant::now());
+                w.notify.notify_waiters();
+            }
+        });
+    }
+
+    /// Run `f` on the children's watches and on each proposed one. Both locks
+    /// are held throughout, so a watch that takes over misses nothing.
+    #[allow(clippy::significant_drop_tightening)]
+    fn each(&self, mut f: impl FnMut(&mut HashMap<String, Watch>)) {
+        let Ok(mut watches) = self.watches.lock() else { return };
+        let Ok(mut proposed) = self.proposed.lock() else { return };
+        f(&mut watches);
+        proposed.values_mut().for_each(f);
+    }
+
+    /// The server says that `local_id` had a prompt open when its follow-up was
+    /// sent. This watch began too late to see it.
+    pub fn note_prompt_open(&self, local_id: &str) {
+        self.each(|watches| {
+            if let Some(w) = find_mut(watches, local_id) {
+                w.state.prompt_open = true;
+                w.notify.notify_waiters();
+            }
+        });
     }
 
     /// The adapter lists one of `ids` as a live process. Not activity: a hookless
     /// or idle worker is alive without producing anything.
     pub fn note_alive(&self, ids: &[&str]) {
-        let Ok(mut guard) = self.watches.lock() else { return };
         let now = Instant::now();
-        for (key, w) in guard.iter_mut() {
-            let id = w.state.local_id.as_deref();
-            if ids.iter().any(|i| *i == key.as_str() || Some(*i) == id) {
-                w.state.alive_at = Some(now);
+        self.each(|watches| {
+            for (key, w) in watches {
+                let id = w.state.local_id.as_deref();
+                if ids.iter().any(|i| *i == key.as_str() || Some(*i) == id) {
+                    w.state.alive_at = Some(now);
+                }
             }
-        }
+        });
     }
 
     /// Feed one adapter event. Cheap while nothing is being watched: only a
     /// `SessionStarted` is kept, for a watch registered just after it.
-    #[allow(clippy::cognitive_complexity, clippy::match_same_arms)]
     pub fn observe(&self, event: &AdapterEvent) {
-        let Ok(mut guard) = self.watches.lock() else { return };
-        if guard.is_empty() && !matches!(event, AdapterEvent::SessionStarted { .. }) {
+        // A follow-up names a session that has started already.
+        if matches!(event, AdapterEvent::SessionStarted { .. }) {
+            if let Ok(mut watches) = self.watches.lock() {
+                self.feed(&mut watches, event);
+            }
             return;
         }
-        let watches = &mut *guard;
+        self.each(|watches| {
+            if !watches.is_empty() {
+                self.feed(watches, event);
+            }
+        });
+    }
+
+    #[allow(clippy::cognitive_complexity, clippy::match_same_arms)]
+    fn feed(&self, watches: &mut HashMap<String, Watch>, event: &AdapterEvent) {
         match event {
             AdapterEvent::SessionStarted { local_id, meta } => {
                 self.on_started(watches, local_id, &meta.extra);
             }
             AdapterEvent::Message { local_id, payload, .. } => {
-                if let Some(w) = find_mut(watches, local_id) {
-                    apply_message(w, local_id, payload);
-                }
+                update(watches, local_id, |w| apply_message(w, local_id, payload));
             }
             AdapterEvent::ToolUse { local_id, payload } => {
-                if let Some(w) = find_mut(watches, local_id) {
-                    apply_tool_use(w, payload);
-                }
+                update(watches, local_id, |w| apply_tool_use(w, payload));
             }
             AdapterEvent::TokenUsage { local_id, input_tokens, output_tokens, .. } => {
                 if let Some(w) = find_mut(watches, local_id) {
@@ -557,9 +688,9 @@ impl ChildWatch {
                 }
             }
             AdapterEvent::AskQuestion { local_id, question, .. } => {
-                if let Some(w) = find_mut(watches, local_id) {
+                update(watches, local_id, |w| {
                     set_blocked(w, BlockKind::Ask, snippet(question, 200));
-                }
+                });
             }
             AdapterEvent::PlanRequest { local_id, .. } => {
                 if let Some(w) = find_mut(watches, local_id) {
@@ -572,19 +703,13 @@ impl ChildWatch {
                 }
             }
             AdapterEvent::AskResolved { local_id } => {
-                if let Some(w) = find_mut(watches, local_id) {
-                    clear_blocked(w, BlockKind::Ask);
-                }
+                update(watches, local_id, |w| clear_blocked(w, BlockKind::Ask));
             }
             AdapterEvent::PlanResolved { local_id } => {
-                if let Some(w) = find_mut(watches, local_id) {
-                    clear_blocked(w, BlockKind::Plan);
-                }
+                update(watches, local_id, |w| clear_blocked(w, BlockKind::Plan));
             }
             AdapterEvent::PermissionResolved { local_id, .. } => {
-                if let Some(w) = find_mut(watches, local_id) {
-                    clear_blocked(w, BlockKind::Permission);
-                }
+                update(watches, local_id, |w| clear_blocked(w, BlockKind::Permission));
             }
             AdapterEvent::SessionEnded { local_id, reason } => {
                 if let Some(w) = find_mut(watches, local_id) {
@@ -625,6 +750,12 @@ impl ChildWatch {
     }
 }
 
+fn update(watches: &mut HashMap<String, Watch>, local_id: &str, apply: impl FnOnce(&mut Watch)) {
+    if let Some(w) = find_mut(watches, local_id) {
+        apply(w);
+    }
+}
+
 /// Fold a status update into the watch: classify it with the shared bucket
 /// classifier so every adapter's "my turn is over" spelling lands the same way.
 fn apply_status(
@@ -641,6 +772,16 @@ fn apply_status(
         Bucket::Done if !reports_finished(state, activity) => Bucket::Working,
         bucket => bucket,
     };
+    if activity == Some(TURN_RETRYING) {
+        w.state.failed = None;
+        clear_text_tail(w);
+    } else if state == Some("failed") && activity == Some("failure") {
+        let why = detail.unwrap_or("the child's turn failed").to_owned();
+        w.state.failed.get_or_insert_with(|| (Instant::now(), why));
+    } else if activity == Some("success") {
+        // A rejected steer also reads as failed while the turn goes on.
+        w.state.failed = None;
+    }
     match bucket {
         // A `working` reading is self-reported and can stand long after the
         // turn's last word, so it must not reopen a turn the text already
@@ -731,6 +872,7 @@ fn apply_task_notification(w: &mut Watch, text: &str) {
         w.state.done_since = None;
         w.state.tail = Tail::Other;
         w.state.turn_end_at = None;
+        w.state.stopped_at = None;
     }
     w.notify.notify_waiters();
 }
@@ -740,8 +882,10 @@ fn apply_task_notification(w: &mut Watch, text: &str) {
 fn start_turn(w: &mut Watch) {
     w.state.final_text = None;
     w.state.done_since = None;
+    w.state.failed = None;
     w.state.tail = Tail::Other;
     w.state.turn_end_at = None;
+    w.state.stopped_at = None;
     w.state.tool_errors = 0;
 }
 
@@ -772,6 +916,7 @@ fn apply_tool_use(w: &mut Watch, payload: &serde_json::Value) {
     // Tool traffic is proof of an in-flight turn.
     w.state.saw_working = true;
     w.state.done_since = None;
+    w.state.failed = None;
     w.state.turn_end_at = None;
     clear_text_tail(w);
     w.notify.notify_waiters();
@@ -856,7 +1001,15 @@ fn tool_result_texts(payload: &serde_json::Value) -> Vec<&str> {
 
 /// The text of an assistant message, ignoring thinking blocks and user turns.
 fn assistant_text(payload: &serde_json::Value) -> Option<String> {
-    let assistant = payload.get("role").and_then(serde_json::Value::as_str).map_or_else(
+    if !is_assistant(payload) {
+        return None;
+    }
+    let text = payload.get("text").and_then(serde_json::Value::as_str)?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+pub(crate) fn is_assistant(payload: &serde_json::Value) -> bool {
+    payload.get("role").and_then(serde_json::Value::as_str).map_or_else(
         || {
             matches!(
                 payload.get("type").and_then(serde_json::Value::as_str),
@@ -864,12 +1017,7 @@ fn assistant_text(payload: &serde_json::Value) -> Option<String> {
             )
         },
         |role| role == "assistant",
-    );
-    if !assistant {
-        return None;
-    }
-    let text = payload.get("text").and_then(serde_json::Value::as_str)?.trim();
-    (!text.is_empty()).then(|| text.to_owned())
+    )
 }
 
 /// A human-authored message (a follow-up prompt landing in the child).
@@ -880,7 +1028,7 @@ fn is_user_message(payload: &serde_json::Value) -> bool {
         && is_user_role(payload)
 }
 
-fn is_user_role(payload: &serde_json::Value) -> bool {
+pub(crate) fn is_user_role(payload: &serde_json::Value) -> bool {
     payload.get("role").and_then(serde_json::Value::as_str) == Some("user")
         || matches!(
             payload.get("type").and_then(serde_json::Value::as_str),
@@ -1941,6 +2089,49 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_turn_reaches_the_parent_as_a_failure() {
+        let watch = Arc::new(ChildWatch::default());
+        let h = watch.register_bound("child-1");
+        watch.observe(&msg("child-1", "assistant", "Looking at the tests first."));
+        watch.observe(&status("child-1", None, Some("failed"), Some("failure")));
+        // Codex says next that the thread is idle.
+        watch.observe(&status("child-1", None, Some("idle"), None));
+        let snap = h.snapshot().unwrap();
+        let Assessment::Finished(out) = snap.assess(Instant::now() + DONE_TEXT_GRACE) else {
+            panic!("a failed turn ends the wait");
+        };
+        assert!(out.error.is_some(), "narration is not the result of a failed turn");
+    }
+
+    #[test]
+    fn a_turn_that_ends_well_after_a_failed_reading_is_no_failure() {
+        let watch = Arc::new(ChildWatch::default());
+        let h = watch.register_bound("child-1");
+        watch.observe(&status("child-1", None, Some("failed"), Some("failure")));
+        watch.observe(&msg("child-1", "assistant", "all green"));
+        watch.observe(&status("child-1", None, Some("done"), Some("success")));
+        let out = finished(&h).expect("the turn is over");
+        assert_eq!((out.final_text.as_deref(), out.error), (Some("all green"), None));
+    }
+
+    #[test]
+    fn a_failed_turn_with_a_retry_due_keeps_the_parent_waiting() {
+        let watch = Arc::new(ChildWatch::default());
+        let h = watch.register_bound("child-1");
+        watch.observe(&msg("child-1", "assistant", "Looking at the tests first."));
+        watch.observe(&status("child-1", None, Some("failed"), Some("failure")));
+        watch.observe(&status("child-1", Some("active"), Some("working"), Some(TURN_RETRYING)));
+        let snap = h.snapshot().unwrap();
+        let before_the_last_retry = Instant::now() + Duration::from_mins(10);
+        assert!(matches!(snap.assess(before_the_last_retry), Assessment::Running(_)));
+
+        watch.observe(&msg("child-1", "user", "Continue where you left off."));
+        watch.observe(&msg_stopping("child-1", "all green", "end_turn"));
+        let out = finished(&h).expect("the retried turn answers");
+        assert_eq!((out.final_text.as_deref(), out.error), (Some("all green"), None));
+    }
+
+    #[test]
     fn failed_spawn_command_finishes_immediately() {
         let watch = Arc::new(ChildWatch::default());
         let id = uuid::Uuid::new_v4();
@@ -1951,6 +2142,24 @@ mod tests {
             error: Some("adapter offline".into()),
         });
         assert_eq!(finished(&h).unwrap().error.as_deref(), Some("adapter offline"));
+    }
+
+    #[test]
+    fn a_stopped_turn_ends_as_stopped_and_the_next_one_does_not() {
+        let watch = Arc::new(ChildWatch::default());
+        let h = watch.register_bound("child-1");
+        watch.observe(&msg("child-1", "assistant", "Now let me check the callers:"));
+        watch.note_stopped("child-1");
+        watch.note_turn_end("child-1");
+        let stopped = finished(&h).unwrap();
+        assert_eq!(stopped.error.as_deref(), Some(STOPPED));
+        assert_eq!(stopped.final_text.as_deref(), Some("Now let me check the callers:"));
+
+        watch.observe(&msg("child-1", "user", "only the tests, please"));
+        watch.observe(&msg_stopping("child-1", "all green", "end_turn"));
+        let next = finished(&h).unwrap();
+        assert_eq!(next.error, None);
+        assert_eq!(next.final_text.as_deref(), Some("all green"));
     }
 
     #[test]
@@ -1970,6 +2179,27 @@ mod tests {
         drop(old);
         assert!(new.snapshot().is_some(), "dropping the stale handle removed the newer watch");
         drop(new);
+        assert!(watch.snapshot("child-1").is_none());
+    }
+
+    #[test]
+    fn a_follow_up_leaves_the_running_watch_alone_until_it_takes_over() {
+        let watch = Arc::new(ChildWatch::default());
+        let running = watch.register_bound("child-1");
+        let refused = watch.register_follow_up("child-1", "say ping");
+        let taken = watch.register_follow_up("child-1", "say pong");
+        watch.observe(&msg_stopping("child-1", "the first answer", "end_turn"));
+        assert_eq!(finished(&running).unwrap().final_text.as_deref(), Some("the first answer"));
+        drop(refused);
+        assert!(running.snapshot().is_some(), "a refused follow-up ended the running follow");
+
+        watch.observe(&msg("child-1", "user", "say pong"));
+        taken.take_over();
+        assert!(running.snapshot().is_none());
+        drop(running);
+        watch.observe(&msg_stopping("child-1", "pong", "end_turn"));
+        assert_eq!(finished(&taken).unwrap().final_text.as_deref(), Some("pong"));
+        drop(taken);
         assert!(watch.snapshot("child-1").is_none());
     }
 
@@ -2039,6 +2269,19 @@ mod tests {
     }
 
     #[test]
+    fn a_follow_up_behind_an_open_prompt_says_so_until_its_turn_opens() {
+        let watch = Arc::new(ChildWatch::default());
+        let h = watch.register_follow_up("child-1", "say pong");
+        assert!(running_line(&h).contains("the child's current turn"));
+        watch.note_prompt_open("child-1");
+        assert!(running_line(&h).contains("a question only by the user"));
+        watch.observe(&msg("child-1", "user", "say pong"));
+        assert!(!running_line(&h).contains("queued"), "its turn has begun");
+        watch.observe(&msg_stopping("child-1", "pong", "end_turn"));
+        assert_eq!(finished(&h).unwrap().final_text.as_deref(), Some("pong"));
+    }
+
+    #[test]
     fn a_peer_message_landing_after_the_follow_up_does_not_open_its_turn() {
         let watch = Arc::new(ChildWatch::default());
         let h = watch.register_follow_up("child-1", "say pong");
@@ -2052,6 +2295,17 @@ mod tests {
         watch.observe(&msg("child-1", "user", "say pong"));
         watch.observe(&msg_stopping("child-1", "pong", "end_turn"));
         assert_eq!(finished(&h).unwrap().final_text.as_deref(), Some("pong"));
+    }
+
+    #[test]
+    fn a_follow_up_is_recognised_inside_the_envelope_the_server_puts_around_it() {
+        let watch = Arc::new(ChildWatch::default());
+        let h = watch.register_follow_up("child-1", "say pong\n\ntwice");
+        let sent = "<cctui-peer-message from=\"p\" from-name=\"lead (codex on box)\">\n\
+                    say pong\n\ntwice\n</cctui-peer-message>";
+        watch.observe(&msg("child-1", "user", sent));
+        watch.observe(&msg_stopping("child-1", "pong pong", "end_turn"));
+        assert_eq!(finished(&h).unwrap().final_text.as_deref(), Some("pong pong"));
     }
 
     #[test]

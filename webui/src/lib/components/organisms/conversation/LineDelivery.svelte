@@ -40,7 +40,7 @@
 	{/if}
 {:else if ln.pending}
 	<span class="meta-end">
-		{#if ln.retrying}
+		{#if ln.retrying && ln.retrying.attempt > 1}
 			<Text tone="warn" size="xs" title={m.conversation_retrying_title()}
 				>{m.conversation_retrying({ attempt: ln.retrying.attempt, max: ln.retrying.max })}</Text
 			>
@@ -48,7 +48,7 @@
 			<Text tone="warn" size="xs">{m.conversation_sending()}</Text>
 		{/if}
 	</span>
-	{#if !archived}
+	{#if !archived && !ln.handed}
 		<IconButton
 			inline
 			icon="edit"

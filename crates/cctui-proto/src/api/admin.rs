@@ -72,7 +72,6 @@ pub struct RenameMachineRequest {
     pub display_name: Option<String>,
     /// Badge hue override (0-359). `None` clears it (hash fallback).
     /// The PATCH replaces both fields, so callers send the full pair.
-    #[serde(default)]
     pub hue: Option<i16>,
 }
 
@@ -156,6 +155,28 @@ pub struct MintKeyRequest {
     /// Scopes to grant — must be ⊆ the owner's ceiling (enforced server-side).
     pub scopes: Vec<String>,
     pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct RevokeKeysRequest {
+    pub ids: Vec<Uuid>,
+}
+
+/// One key's result in a bulk revoke: each key is revoked on its own, so a
+/// refused key leaves the others revoked.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct KeyRevokeOutcome {
+    pub id: Uuid,
+    pub revoked: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct RevokeKeysResponse {
+    pub outcomes: Vec<KeyRevokeOutcome>,
 }
 
 #[derive(Serialize)]

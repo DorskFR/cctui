@@ -139,7 +139,7 @@ instances. `CCTUI_PLUGIN_CATALOG_URL=off` uses only that embedded copy.
   needs none of this — it is injected at mount.
 - `settings` (optional): each entry declares a per-user string value. `env`
   must match `^[A-Z][A-Z0-9_]{0,63}$` and may not be a reserved name
-  (`PATH`, `HOME`, `SHELL`, `USER`, `NODE_OPTIONS`, `LD_*`, `DYLD_*`,
+  (`PATH`, `HOME`, `SHELL`, `USER`, `NODE_OPTIONS`, `LD_*`, `DYLD_*`, `GIT_*`,
   `ANTHROPIC_*`, `CLAUDE_*`, `CCTUI_*`, `OPENAI_*`, `FIREWORKS_*`, `*_PROXY`,
   and the daemon's own contract vars).
 - `instanceSettings` (optional): see below.
@@ -335,7 +335,7 @@ responsible for its own fan-out; cctui does not broadcast between them.
 
 ### Admin UI
 
-Settings › Plugins, **Manage** block: a row that declares `instanceSettings` or a
+Settings › Instance › Plugins: a row that declares `instanceSettings` or a
 `backend` gets a **Configure** button, and the form is only fetched while it is
 open. Non-secret fields show their stored value; a secret field is write-only —
 always blank, typed values are sent, and a badge says "set" or "not set" with a
@@ -552,8 +552,8 @@ that can never appear. Routing in front of the server must send `*.example.com`
 to it (exact hostnames still win), and the wildcard TLS cert must cover it.
 
 The pattern is a bare host, without scheme or port; the port comes from
-`CCTUI_EXTERNAL_URL`, so a server reached at `http://localhost:8700` hands out
-`http://cctui-pv-<id>.localhost:8700`.
+`CCTUI_EXTERNAL_URL`, so a server reached at `http://localhost:8088` hands out
+`http://cctui-pv-<id>.localhost:8088`.
 
 ### Previews on localhost (self-hosted, no DNS, no TLS)
 
@@ -561,8 +561,9 @@ The pattern is a bare host, without scheme or port; the port comes from
 browsers resolve every `*.localhost` name to loopback themselves, so there is
 no wildcard DNS record and no certificate to issue, and the preview is served
 by the same server on the same port. The local stack (`deploy/local`) sets it
-by default. A browser also needs the preview origin in the page's
-`frame-src` to frame it — `deploy/local/nginx.conf` allows
+by default, and its web container passes hosts that start with `cctui-pv-` on to
+the server. A browser also needs the preview origin in the page's
+`frame-src` to frame it — `deploy/local/proxy.conf` allows
 `http://*.localhost:*`.
 
 Inside a session, `cctui-daemon preview open --port <n>` registers the port and

@@ -145,6 +145,7 @@ jobs:
         id: fetch
         env:
           GH_TOKEN: ${{ github.token }}
+          CI_WORKFLOW: release-prebuild.yml
           SHA: ${{ needs.meta.outputs.sha }}
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
@@ -189,10 +190,11 @@ jobs:
           retention-days: 1
           path: ci-bins/release-image-bins-server/
 
+  # Runs the server binary this release ships, through its own archive check.
   plugin-catalog:
     name: plugin catalog resolves
-    needs: [meta]
-    if: needs.meta.outputs.rust == 'true'
+    needs: [meta, ci-bins, build-server]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.meta.outputs.rust == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -201,24 +203,19 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.meta.outputs.sha }}
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - name: Keep only the pinned toolchain
-        run: rustup toolchain list --quiet | awk -v pinned="$RUST_VERSION" '$1 != pinned && index($1, pinned "-") != 1 { print $1 }' | while read -r tc; do rustup toolchain uninstall "$tc"; done
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
-        with:
-          shared-key: release-server
-          save-if: false
+          name: image-bins-server
+          path: image-bins
 
       - name: Guard its own schema rules
         run: bash scripts/check-plugin-catalog.test.sh
 
       - name: Every entry resolves, matches its sha256 and installs
-        env:
-          SQLX_OFFLINE: "true"
-        run: bash scripts/check-plugin-catalog.sh
+        run: |
+          chmod 0755 image-bins/cctui-server
+          CCTUI_ARCHIVE_CHECK="$PWD/image-bins/cctui-server check-plugin-archive" bash scripts/check-plugin-catalog.sh
 
   build:
     name: build ${{ matrix.os }}-${{ matrix.arch }}
@@ -244,7 +241,7 @@ jobs:
           ref: ${{ needs.meta.outputs.sha }}
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: ${{ matrix.target }}
@@ -259,7 +256,7 @@ jobs:
       - name: Keep only the pinned toolchain
         run: rustup toolchain list --quiet | awk -v pinned="$RUST_VERSION" '$1 != pinned && index($1, pinned "-") != 1 { print $1 }' | while read -r tc; do rustup toolchain uninstall "$tc"; done
       # Tag refs can only restore caches saved on the default branch, so the
-      # `release-*` shared keys are populated by ci.yml on pushes to main (and by
+      # `release-*` shared keys are populated by release-prebuild.yml on pushes (and by
       # candidate runs dispatched from main); a tag run then restores them.
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
@@ -278,7 +275,7 @@ jobs:
         if: matrix.os == 'linux'
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
-          tool: cargo-zigbuild
+          tool: cargo-zigbuild,cargo-auditable
 
       # One invocation for every musl binary: separate `-p` runs unify features
       # differently and rebuild most of the dependency graph twice.
@@ -318,7 +315,7 @@ jobs:
           ref: ${{ needs.meta.outputs.sha }}
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: aarch64-apple-darwin
@@ -330,6 +327,9 @@ jobs:
           shared-key: release-aarch64-apple-darwin
           save-if: ${{ env.SAVE_RUST_CACHE }}
 
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        with:
+          tool: cargo-auditable
       - name: Build binaries (offline sqlx)
         env:
           SQLX_OFFLINE: "true"
@@ -369,7 +369,7 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.meta.outputs.sha }}
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
       - name: Keep only the pinned toolchain
@@ -378,6 +378,9 @@ jobs:
         with:
           shared-key: release-server
           save-if: ${{ env.SAVE_RUST_CACHE }}
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        with:
+          tool: cargo-auditable
       - name: Build cctui-server for the image
         env:
           SQLX_OFFLINE: "true"
@@ -389,12 +392,20 @@ jobs:
           retention-days: 1
           path: image-bins/
 
-
   # Published last, once every image passed its scan and is tagged: a published
   # release is what the next one carries unchanged components from. A failed
   # scan skips images-push rather than failing it, hence the explicit success.
   release:
-    needs: [meta, ci-green, plugin-catalog, ci-bins, build, build-darwin, images-push]
+    needs:
+      [
+        meta,
+        ci-green,
+        plugin-catalog,
+        ci-bins,
+        build,
+        build-darwin,
+        images-push,
+      ]
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.ci-green.result == 'success' && needs.images-push.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
@@ -461,7 +472,8 @@ jobs:
             stable/false/true | stable/false/false | stable/true/false | beta/true/false) ;;
             *) echo "unresolved release channel: '$CHANNEL/$PRERELEASE/$MAKE_LATEST'" >&2; exit 1 ;;
           esac
-      # Read by the infra rollout to bump only the rebuilt components.
+      # Read by the infra rollout to bump only the rebuilt components, and by the
+      # server's update check (crates/cctui-server/src/update_check.rs).
       - name: Record the release scope
         env:
           VERSION: ${{ needs.meta.outputs.version }}
@@ -469,26 +481,63 @@ jobs:
           RUST: ${{ needs.meta.outputs.rust }}
           MODES: ${{ needs.meta.outputs.modes }}
         run: |
-          jq -n --arg version "$VERSION" --arg prev_tag "$PREV_TAG" \
+          # Carried binaries keep the version they were built as: ask one.
+          chmod +x dist/cctui-daemon-linux-amd64
+          server_version="$(dist/cctui-daemon-linux-amd64 --version | awk '{print $2}')"
+          [ -n "$server_version" ] || { echo "the daemon does not say its version" >&2; exit 1; }
+          jq -n --arg version "$VERSION" --arg prev_tag "$PREV_TAG" --arg server_version "$server_version" \
             --argjson rust "$RUST" --argjson modes "$MODES" \
-            '{version: $version, prev_tag: $prev_tag, rust: $rust, modes: $modes}' > dist/release-scope.json
+            '{version: $version, prev_tag: $prev_tag, rust: $rust, modes: $modes, server_version: $server_version}' > dist/release-scope.json
           cat dist/release-scope.json
       # Every release, carried or rebuilt: ci.yml's crdgen drift test passed on this commit.
       - name: Attach the WorkerProfile CRD
         run: cp deploy/workerprofile-crd.yaml dist/workerprofile-crd.yaml
+      - name: Attach the installer, bound to this tag
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: sed "s/@TAG@/$TAG/" packaging/install.sh > dist/install.sh
+      # release-mac.yml repeats a cancelled Mac build, and this job after it. The
+      # notes of a published release are edited by hand: only add what it lacks.
+      - name: Add to a release that is already published
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          SUMMARY: ${{ needs.meta.outputs.summary }}
+          MAC_MISSING: ${{ needs.meta.outputs.rust == 'true' && needs.build-darwin.result != 'success' }}
+        run: |
+          if draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>&1)"; then
+            [ "$draft" = false ] || { echo "$TAG is a draft: publish or delete it" >&2; exit 1; }
+            bash scripts/release-mac.sh attach "$GITHUB_REPOSITORY" "$TAG" dist/cctui-* dist/SHA256SUMS* \
+              dist/release-scope.json dist/workerprofile-crd.yaml dist/install.sh
+            exit 0
+          fi
+          [ "$draft" = "release not found" ] || { echo "$draft" >&2; exit 1; }
+          {
+            echo "new=true"
+            echo "body<<END_OF_BODY"
+            if [ "$MAC_MISSING" = true ]; then
+              bash scripts/release-mac.sh note missing <<<"$SUMMARY"
+            else
+              echo "$SUMMARY"
+            fi
+            echo "END_OF_BODY"
+          } >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        if: steps.publish.outputs.new == 'true'
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
           target_commitish: ${{ needs.meta.outputs.sha }}
           prerelease: ${{ needs.meta.outputs.prerelease }}
           make_latest: ${{ needs.meta.outputs.make_latest }}
-          body: ${{ needs.meta.outputs.summary }}
+          body: ${{ steps.publish.outputs.body }}
           generate_release_notes: true
           files: |
             dist/cctui-*
             dist/SHA256SUMS*
             dist/release-scope.json
             dist/workerprofile-crd.yaml
+            dist/install.sh
 
   # Every image is pushed by digest only, so nothing is tagged before ci-green;
   # `images-push` then just tags those digests (or the previous release's image
@@ -761,7 +810,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [cctui, cctui-worker, cctui-dispatcher-kube, cctui-orchestrator, cctui-ui]
+        image:
+          [
+            cctui,
+            cctui-worker,
+            cctui-dispatcher-kube,
+            cctui-orchestrator,
+            cctui-ui,
+          ]
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:

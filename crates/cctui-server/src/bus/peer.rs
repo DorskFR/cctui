@@ -14,7 +14,7 @@
 //! a shared secret minted once into `cluster_secrets`, compared in constant
 //! time; no user or machine token can reach these endpoints.
 
-use cctui_proto::adapter::BootstrapFile;
+use cctui_proto::adapter::{AdapterCommand, BootstrapFile};
 use cctui_proto::git::GitInfo;
 use cctui_proto::ws::{
     AgentEvent, DaemonFrameDown, DispatcherFrameDown, DispatcherFrameUp, ReadFileErrorKind,
@@ -71,6 +71,8 @@ const RELAY_BATCH: usize = 64;
 /// Capacity of the relay ingress and of each peer's queue. Overflow is
 /// dropped: peers recover dropped events from the DB on resubscribe.
 const RELAY_QUEUE: usize = 4096;
+/// How long a pod that did not answer may take to accept a connection.
+const LISTENS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a fetched peer-pod list is reused before re-querying `pods`.
 const PEER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 /// Timeout for one auth-cache purge or guard forget POST to one peer.
@@ -91,6 +93,17 @@ const REOWN_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 /// Marks a route request sent to a peer no presence row named, so a peer that
 /// does hold the connection restores its own row.
 pub const PROBE_HEADER: &str = "x-cctui-bus-probe";
+
+/// A reply sent again reaches the agent twice, so its caller must know that the
+/// first one may have arrived. Launches are queued on a miss and keep it.
+const fn is_reply(request: &RouteRequest) -> bool {
+    let RouteRequest::DaemonCommand { frame: DaemonFrameDown::Command { command, .. }, .. } =
+        request
+    else {
+        return false;
+    };
+    matches!(**command, AdapterCommand::Reply { .. })
+}
 
 const fn is_miss(err: &BusError) -> bool {
     matches!(err, BusError::NoDaemon(_) | BusError::NoDispatcher(_))
@@ -264,6 +277,7 @@ pub fn encode_error(err: &BusError) -> (WireErrorCode, String) {
         | BusError::NoMachine
         | BusError::Db(_)
         | BusError::Reconcile(_)
+        | BusError::Unanswered
         | BusError::Transport(_) => (WireErrorCode::Other, err.to_string()),
     }
 }
@@ -303,6 +317,15 @@ pub enum WireBusEvent {
     Session { session_id: String, event: AgentEvent },
     Server { event: ServerEvent },
     Voice { event: VoiceEvent },
+}
+
+/// An event as a peer receives it: a newer pod may send a kind this one has
+/// never heard of, which must not cost the rest of its batch.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum RelayedEvent {
+    Known(Box<WireBusEvent>),
+    Unknown(serde::de::IgnoredAny),
 }
 
 impl From<&BusEvent> for WireBusEvent {
@@ -510,6 +533,12 @@ impl PeerHttpTransport {
         await_replacement(stale, REOWN_WAIT, REOWN_POLL, || self.resolve(target)).await
     }
 
+    /// Whether anything takes a new connection at `ip`.
+    async fn listens(&self, ip: &str) -> bool {
+        let connect = tokio::net::TcpStream::connect((ip, self.port));
+        matches!(tokio::time::timeout(LISTENS_WAIT, connect).await, Ok(Ok(_)))
+    }
+
     /// One POST to one owner. `Err` is a final bus error; `Ok(None)` is a
     /// connection-level failure (nothing listens at the owner's IP) the caller
     /// may retry elsewhere. A `probe` tells the peer no presence row named it.
@@ -538,6 +567,14 @@ impl PeerHttpTransport {
                     kind = target.kind.as_str(),
                     "peer bus route failed"
                 );
+                if err.is_timeout() && is_reply(request) {
+                    // A pod that died without a word has passed nothing on.
+                    return if self.listens(&owner.ip).await {
+                        Err(BusError::Unanswered)
+                    } else {
+                        Ok(None)
+                    };
+                }
                 return Err(Self::miss(target.kind, target.id));
             }
         };
@@ -819,7 +856,18 @@ fn spawn_peer_relay(
     tx
 }
 
+/// The body of one publish: a JSON array of events that are JSON already.
+fn batch_body(events: &[Arc<str>]) -> String {
+    format!("[{}]", events.join(","))
+}
+
 /// Drain one peer's queue in batches, `POSTing` each as a JSON array.
+///
+/// While old and new pods run side by side, an old one cannot read a kind of
+/// event added since, and a release up to 0.36.0-beta.46 then refuses the whole
+/// batch without taking anything of it. So a refused batch goes again with each
+/// event in a batch of its own: only what the old pod does not know is lost. A
+/// new kind of event needs nothing more, as long as old pods can do without it.
 async fn peer_relay(
     client: reqwest::Client,
     base: String,
@@ -828,31 +876,38 @@ async fn peer_relay(
 ) {
     let url = format!("{base}/internal/bus/publish");
     let mut batch = Vec::with_capacity(RELAY_BATCH);
-    while rx.recv_many(&mut batch, RELAY_BATCH).await > 0 {
-        let mut body = String::from("[");
-        for (i, event) in batch.iter().enumerate() {
-            if i > 0 {
-                body.push(',');
-            }
-            body.push_str(event);
-        }
-        body.push(']');
-        batch.clear();
-        let sent = client
+    let post = |events: &[Arc<str>]| {
+        client
             .post(&url)
             .bearer_auth(&secret)
             .timeout(RELAY_TIMEOUT)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body)
+            .body(batch_body(events))
             .send()
-            .await;
-        match sent {
+    };
+    while rx.recv_many(&mut batch, RELAY_BATCH).await > 0 {
+        match post(&batch).await {
             Ok(r) if r.status().is_success() => {}
+            Ok(r) if r.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY => {
+                let mut unread = 0;
+                for event in batch.chunks(1) {
+                    match post(event).await {
+                        Ok(r) if r.status().is_success() => {}
+                        Ok(_) => unread += 1,
+                        Err(err) => {
+                            tracing::warn!(peer = %base, %err, "peer bus publish failed");
+                            break;
+                        }
+                    }
+                }
+                tracing::info!(peer = %base, unread, "peer pod does not know some events");
+            }
             Ok(r) => {
                 tracing::warn!(peer = %base, status = %r.status(), "peer bus publish rejected");
             }
             Err(err) => tracing::warn!(peer = %base, %err, "peer bus publish failed"),
         }
+        batch.clear();
     }
 }
 
@@ -1138,6 +1193,71 @@ mod tests {
 
         fanout.sync_peers(std::slice::from_ref(&fast), |_| unreachable!());
         assert!(!fanout.peers.contains_key(&slow));
+    }
+
+    /// A pod of an older version refuses a batch with a kind of event it does not
+    /// know, and still gets all the others.
+    #[tokio::test]
+    async fn an_event_an_old_pod_does_not_know_costs_it_no_other() {
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Old {
+            Server { event: ServerEvent },
+        }
+        let (tx, mut got) = mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/internal/bus/publish",
+            axum::routing::post(move |axum::Json(batch): axum::Json<Vec<Old>>| {
+                for Old::Server { event } in batch {
+                    let ServerEvent::AskResolved { session_id } = event else { continue };
+                    tx.send(session_id).unwrap();
+                }
+                std::future::ready(())
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let resolved =
+            |id: &str| BusEvent::Server(ServerEvent::AskResolved { session_id: id.into() });
+        let speaks = BusEvent::Voice(VoiceEvent::Speaks {
+            from: Uuid::nil(),
+            scope: "me".into(),
+            conversation: "c".into(),
+            ticket: 1,
+            device: None,
+        });
+        let (queue, rx) = mpsc::channel(8);
+        for event in [resolved("a"), speaks, resolved("b"), resolved("c")] {
+            let json = serde_json::to_string(&WireBusEvent::from(&event)).unwrap();
+            queue.try_send(Arc::from(json)).unwrap();
+        }
+        drop(queue);
+        peer_relay(crate::build_http_client(), format!("http://{addr}"), "s".into(), rx).await;
+        let mut ids = Vec::new();
+        while let Ok(id) = got.try_recv() {
+            ids.push(id);
+        }
+        assert_eq!(ids, ["a", "b", "c"], "each once and in order");
+    }
+
+    #[test]
+    fn a_batch_with_an_unknown_event_is_read_but_for_that_one() {
+        let known = WireBusEvent::from(&BusEvent::Server(ServerEvent::AskResolved {
+            session_id: "a".into(),
+        }));
+        let known = serde_json::to_string(&known).unwrap();
+        let body = batch_body(&[
+            r#"{"kind":"voice","event":{"type":"of_next_year","x":[1]}}"#.into(),
+            known.into(),
+            r#"{"kind":"weather"}"#.into(),
+        ]);
+        let events: Vec<RelayedEvent> = serde_json::from_str(&body).unwrap();
+        assert!(matches!(
+            events[..],
+            [RelayedEvent::Unknown(_), RelayedEvent::Known(_), RelayedEvent::Unknown(_)]
+        ));
     }
 
     /// Cross-replica forwarding keys on the session, so a machine-scoped
@@ -1571,6 +1691,79 @@ mod tests {
             .unwrap();
     }
 
+    fn reply_frame() -> DaemonFrameDown {
+        DaemonFrameDown::Command {
+            adapter_id: "claude-code".into(),
+            command: Box::new(AdapterCommand::Reply {
+                local_id: "s1".into(),
+                recover_auth: false,
+                text: "water the plants".into(),
+                ask_picks: None,
+                env: std::collections::BTreeMap::new(),
+                command_id: None,
+                turn_id: None,
+            }),
+            trace: None,
+        }
+    }
+
+    /// It has the frame and may have passed it on: a caller that hears "no
+    /// daemon" would send the words a second time.
+    #[tokio::test]
+    async fn a_reply_the_owner_took_without_answering_is_no_miss() {
+        let Some(pool) = presence_pool().await else { return };
+        let silent = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let transport = PeerHttpTransport::new(
+            pool,
+            crate::build_http_client(),
+            "unanswered-self".into(),
+            port,
+            "s".into(),
+        );
+        let machine = Uuid::new_v4();
+        let owner = Owner { kind: Kind::Daemon, id: machine, ip: "127.0.0.1".into() };
+        let soon = std::time::Duration::from_millis(300);
+        let mut got = Vec::new();
+        for frame in [reply_frame(), reconcile()] {
+            let request = RouteRequest::DaemonCommand { machine, frame };
+            let target = Target::machine(machine, None);
+            got.push(transport.post(&owner, target, &request, soon, false).await);
+        }
+        assert!(matches!(got[0], Err(BusError::Unanswered)), "{:?}", got[0]);
+        assert!(matches!(got[1], Err(BusError::NoDaemon(_))), "{:?}", got[1]);
+    }
+
+    /// The pod took the request and died: what it held goes to the pod the
+    /// daemon has moved to.
+    #[tokio::test]
+    async fn a_reply_to_an_owner_that_died_meanwhile_is_no_answer_lost() {
+        let Some(pool) = presence_pool().await else { return };
+        let dying = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = dying.local_addr().unwrap().port();
+        let taken = tokio::spawn(async move {
+            let (stream, _) = dying.accept().await.unwrap();
+            drop(dying);
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            drop(stream);
+        });
+        let transport = PeerHttpTransport::new(
+            pool,
+            crate::build_http_client(),
+            "died-self".into(),
+            port,
+            "s".into(),
+        );
+        let machine = Uuid::new_v4();
+        let owner = Owner { kind: Kind::Daemon, id: machine, ip: "127.0.0.1".into() };
+        let request = RouteRequest::DaemonCommand { machine, frame: reply_frame() };
+        let soon = std::time::Duration::from_millis(300);
+        let got =
+            transport.post(&owner, Target::machine(machine, None), &request, soon, false).await;
+        assert!(matches!(got, Ok(None)), "{got:?}");
+        taken.abort();
+    }
+
     /// No reconnect within the wait: the stale row is still dropped and the
     /// caller gets the same `NoDaemon` miss a local registry miss yields.
     #[tokio::test]
@@ -1797,6 +1990,7 @@ mod tests {
             account: None,
             provider: None,
             accounts: Vec::new(),
+            label_ids: Vec::new(),
         };
         let outcome = execute_dispatch(&replica_b, &ctx, Credential::Server, request).await;
         let asked = tokio::time::timeout(std::time::Duration::from_secs(5), fake).await;
@@ -1828,8 +2022,9 @@ mod tests {
         assert_eq!(reply.status, "deduplicated");
         assert_eq!(reply.handle, "jobs/worker/first-session");
         assert_eq!(
-            asked.expect("A's dispatcher was asked").unwrap().as_deref(),
-            Some("cct1749-logical")
+            asked.expect("A's dispatcher was asked").unwrap(),
+            Some(format!("{uid}:cct1749-logical")),
+            "the key is the caller's own"
         );
         assert_eq!(left, [0, 0, 0], "no worker key, record or handle row for the session");
     }

@@ -273,8 +273,17 @@ pub mod tests {
         })
     }
 
-    async fn settle() {
+    /// The rows of `sid` once there are `want`, which are written in the
+    /// background, and a moment later, so one too many shows as well.
+    async fn settled(pool: &sqlx::PgPool, sid: &str, want: usize) -> Vec<Row> {
+        for _ in 0..200 {
+            if rows_for_session(pool, sid).await.len() >= want {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        rows_for_session(pool, sid).await
     }
 
     fn kinds(rows: &[Row]) -> Vec<&str> {
@@ -300,6 +309,7 @@ pub mod tests {
         let (uid, machine) = seed_user_machine(&pool, "ev-kill").await;
         let sid = seed_session(&pool, uid, machine, Some("ship it")).await;
         let state = AppState::for_test(pool.clone());
+        let _daemon = fake_daemon(&state, machine);
         cctui_server_sessions::routes::sessions::kill_session(
             State(state),
             user_ctx(uid),
@@ -307,8 +317,7 @@ pub mod tests {
         )
         .await
         .expect("kill");
-        settle().await;
-        let rows = rows_for_session(&pool, &sid).await;
+        let rows = settled(&pool, &sid, 1).await;
         assert_eq!(kinds(&rows), vec![kind::SESSION_KILLED]);
         assert_eq!(rows[0].actor, format!("user:{uid}"));
         assert_eq!(rows[0].summary, "ship it killed");
@@ -331,8 +340,7 @@ pub mod tests {
         )
         .await
         .expect("archive");
-        settle().await;
-        let rows = rows_for_session(&pool, &sid).await;
+        let rows = settled(&pool, &sid, 1).await;
         assert_eq!(kinds(&rows), vec![kind::SESSION_ARCHIVED]);
         assert_eq!(rows[0].summary, "old work archived");
         assert_eq!(rows[0].detail["initiator"], "user");
@@ -351,8 +359,7 @@ pub mod tests {
         )
         .await
         .expect("unarchive again");
-        settle().await;
-        let rows = rows_for_session(&pool, &sid).await;
+        let rows = settled(&pool, &sid, 2).await;
         assert_eq!(
             kinds(&rows),
             vec![kind::SESSION_ARCHIVED, kind::SESSION_UNARCHIVED],
@@ -371,13 +378,13 @@ pub mod tests {
         let (_, axum::Json(res)) = cctui_server_sessions::routes::sessions::fork_session(
             State(state),
             user_ctx(uid),
+            None,
             Path(sid.clone()),
             axum::Json(cctui_proto::api::ForkRequest::default()),
         )
         .await
         .expect("fork");
-        settle().await;
-        let rows = rows_for_session(&pool, &sid).await;
+        let rows = settled(&pool, &sid, 1).await;
         assert_eq!(kinds(&rows), vec![kind::SESSION_FORKED]);
         assert_eq!(rows[0].detail["child_session_id"], res.session_id.expect("claude pre-mints"));
         assert_eq!(rows[0].detail["parent_session_id"], sid);
@@ -397,15 +404,15 @@ pub mod tests {
             .unwrap();
         let state = AppState::for_test(pool.clone());
         let _daemon = fake_daemon(&state, machine);
-        cctui_server_sessions::routes::sessions::resume_session(
+        let (status, _answer) = cctui_server_sessions::routes::sessions::resume_session(
             State(state),
             user_ctx(uid),
             Path(sid.clone()),
         )
         .await
         .expect("resume");
-        settle().await;
-        let rows = rows_for_session(&pool, &sid).await;
+        assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+        let rows = settled(&pool, &sid, 1).await;
         assert_eq!(kinds(&rows), vec![kind::SESSION_RESUMED]);
         assert_eq!(rows[0].detail["origin"], "manual");
         assert_eq!(rows[0].summary, "paused resumed (manual)");

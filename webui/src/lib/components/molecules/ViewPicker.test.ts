@@ -12,21 +12,15 @@ afterEach(() => {
 });
 
 describe('square toolbar pickers ride the kit Button control/square contract', () => {
-	it('ViewPicker is the kit icon toggle — list, cards, tiles, no native select', () => {
+	it('ViewPicker is the kit icon toggle — list and cards, no native select', () => {
 		comp = mount(ViewPicker, { target: document.body, props: { view: 'list' } });
 		const segments = [...document.querySelectorAll('button')];
-		expect(segments).toHaveLength(3);
+		expect(segments).toHaveLength(2);
 		expect(document.querySelector('select')).toBeNull();
 		expect(segments[0].getAttribute('aria-checked') ?? segments[0].getAttribute('aria-pressed')).toBe(
 			'true'
 		);
 	});
-
-	it('ViewPicker drops the tiles segment where tiles are not offered', () => {
-		comp = mount(ViewPicker, { target: document.body, props: { view: 'list', tiles: false } });
-		expect(document.querySelectorAll('button')).toHaveLength(2);
-	});
-
 
 	it('ViewPicker in the menu is one full-width kit Button row that cycles the view', () => {
 		comp = mount(ViewPicker, { target: document.body, props: { view: 'list', menu: true } });
@@ -40,7 +34,7 @@ describe('square toolbar pickers ride the kit Button control/square contract', (
 		expect(row.textContent).toContain('Cards');
 		row.click();
 		flushSync();
-		expect(row.textContent).toContain('Tiles');
+		expect(row.textContent).toContain('List');
 	});
 	it('menu rows stay plain full-width rows without a Button', () => {
 		comp = mount(DimensionPicker, {

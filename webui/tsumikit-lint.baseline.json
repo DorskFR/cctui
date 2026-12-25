@@ -1,0 +1,321 @@
+{
+	"version": 1,
+	"findings": {
+		"src/lib/components/atoms/Swatch.svelte": {
+			"no-raw-control": 1
+		},
+		"src/lib/components/molecules/ContextPicker.svelte": {
+			"no-raw-font": 1
+		},
+		"src/lib/components/molecules/DiagnoseBlocks.svelte": {
+			"no-raw-font": 1
+		},
+		"src/lib/components/molecules/DimensionPicker.svelte": {
+			"no-deprecated-token": 1
+		},
+		"src/lib/components/molecules/FailedDispatchCard.svelte": {
+			"no-raw-font": 1
+		},
+		"src/lib/components/molecules/LabelEditModal.svelte": {
+			"spacing-scale": 1
+		},
+		"src/lib/components/molecules/LabelList.svelte": {
+			"spacing-scale": 1
+		},
+		"src/lib/components/molecules/MachinePicker.svelte": {
+			"no-deprecated-token": 2,
+			"spacing-scale": 2
+		},
+		"src/lib/components/molecules/NetStatsChip.svelte": {
+			"no-raw-font": 1
+		},
+		"src/lib/components/molecules/ProviderPill.svelte": {
+			"no-deprecated-token": 1,
+			"no-raw-font": 1
+		},
+		"src/lib/components/molecules/ResourceBattery.svelte": {
+			"spacing-scale": 5
+		},
+		"src/lib/components/molecules/RowActions.svelte": {
+			"spacing-scale": 1
+		},
+		"src/lib/components/molecules/SectionFilter.svelte": {
+			"spacing-scale": 2
+		},
+		"src/lib/components/molecules/SessionDot.svelte": {
+			"no-raw-font": 3,
+			"spacing-scale": 1
+		},
+		"src/lib/components/molecules/SessionGlyphs.svelte": {
+			"no-deprecated-token": 1,
+			"no-raw-font": 1
+		},
+		"src/lib/components/molecules/SessionMention.host.test.svelte": {
+			"no-raw-control": 1
+		},
+		"src/lib/components/molecules/SessionMention.svelte": {
+			"no-raw-control": 1,
+			"no-raw-font": 1,
+			"spacing-scale": 1
+		},
+		"src/lib/components/molecules/SessionSortMenu.svelte": {
+			"spacing-scale": 1
+		},
+		"src/lib/components/molecules/SettingRow.svelte": {
+			"no-raw-control": 1
+		},
+		"src/lib/components/molecules/UsageBattery.svelte": {
+			"spacing-scale": 2
+		},
+		"src/lib/components/organisms/AskQuestionCard.svelte": {
+			"no-raw-font": 1,
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/ConversationDrawer.svelte": {
+			"no-raw-color": 1
+		},
+		"src/lib/components/organisms/ConversationPane.svelte": {
+			"breakpoints": 1
+		},
+		"src/lib/components/organisms/DispatchersPanel.svelte": {
+			"no-raw-font": 1
+		},
+		"src/lib/components/organisms/DockGrip.svelte": {
+			"spacing-scale": 5
+		},
+		"src/lib/components/organisms/Header.svelte": {
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/MainNav.svelte": {
+			"no-deprecated-token": 1,
+			"spacing-scale": 2
+		},
+		"src/lib/components/organisms/SessionControls.svelte": {
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/access/AccessAccountsTab.svelte": {
+			"no-deprecated-token": 1
+		},
+		"src/lib/components/organisms/access/AccessDetail.svelte": {
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/access/AccessKeysTab.svelte": {
+			"no-deprecated-token": 1
+		},
+		"src/lib/components/organisms/access/AccessUserList.svelte": {
+			"no-deprecated-token": 1,
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/accounts/provider-drawer/SettingsPage.svelte": {
+			"no-raw-font": 1
+		},
+		"src/lib/components/organisms/bookmarks/BookmarkCard.svelte": {
+			"no-deprecated-token": 1,
+			"no-raw-font": 1
+		},
+		"src/lib/components/organisms/context/AppliesToTab.svelte": {
+			"no-deprecated-token": 1
+		},
+		"src/lib/components/organisms/context/Chip.svelte": {
+			"no-raw-control": 1
+		},
+		"src/lib/components/organisms/context/ContextDetail.svelte": {
+			"no-deprecated-token": 2,
+			"no-raw-control": 1,
+			"no-raw-font": 1
+		},
+		"src/lib/components/organisms/context/ContextHeader.svelte": {
+			"no-deprecated-token": 1
+		},
+		"src/lib/components/organisms/context/ContextMatrix.svelte": {
+			"no-deprecated-token": 1,
+			"no-raw-control": 3
+		},
+		"src/lib/components/organisms/context/ContextRail.svelte": {
+			"no-deprecated-token": 2,
+			"no-raw-control": 1
+		},
+		"src/lib/components/organisms/context/ContextTable.svelte": {
+			"no-deprecated-token": 2,
+			"no-raw-control": 3
+		},
+		"src/lib/components/organisms/context/DetailTabs.svelte": {
+			"no-raw-control": 1
+		},
+		"src/lib/components/organisms/context/EntryLabel.svelte": {
+			"no-deprecated-token": 1,
+			"no-raw-font": 1
+		},
+		"src/lib/components/organisms/context/Pill.svelte": {
+			"no-deprecated-token": 2,
+			"no-raw-font": 1
+		},
+		"src/lib/components/organisms/context/RevisionsTab.svelte": {
+			"no-deprecated-token": 1,
+			"no-raw-control": 2,
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/context/Segments.svelte": {
+			"no-raw-control": 1,
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/context/TargetBand.svelte": {
+			"no-deprecated-token": 2
+		},
+		"src/lib/components/organisms/conversation/ActivityBanner.svelte": {
+			"no-raw-font": 1
+		},
+		"src/lib/components/organisms/conversation/BoundaryLine.svelte": {
+			"no-deprecated-token": 1
+		},
+		"src/lib/components/organisms/conversation/ContextMeter.svelte": {
+			"no-raw-control": 1
+		},
+		"src/lib/components/organisms/conversation/ConversationComposer.svelte": {
+			"breakpoints": 1,
+			"no-raw-control": 1
+		},
+		"src/lib/components/organisms/conversation/ConversationLine.svelte": {
+			"no-deprecated-token": 4,
+			"no-raw-font": 1,
+			"spacing-scale": 4
+		},
+		"src/lib/components/organisms/conversation/ConversationSearchBar.svelte": {
+			"breakpoints": 1
+		},
+		"src/lib/components/organisms/conversation/DrawerBanners.svelte": {
+			"no-deprecated-token": 1
+		},
+		"src/lib/components/organisms/conversation/DrawerTitle.svelte": {
+			"no-raw-control": 1
+		},
+		"src/lib/components/organisms/conversation/ForkSelectBar.svelte": {
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/conversation/HarnessCommandCard.svelte": {
+			"no-raw-font": 1
+		},
+		"src/lib/components/organisms/conversation/HeaderMeta.svelte": {
+			"no-deprecated-token": 1,
+			"spacing-scale": 3
+		},
+		"src/lib/components/organisms/conversation/LivePrompts.svelte": {
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/conversation/MessageBubble.svelte": {
+			"spacing-scale": 2
+		},
+		"src/lib/components/organisms/conversation/PinsPanel.svelte": {
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/conversation/PluginPaneHost.svelte": {
+			"spacing-scale": 4
+		},
+		"src/lib/components/organisms/conversation/RedactedChips.svelte": {
+			"no-raw-font": 1
+		},
+		"src/lib/components/organisms/conversation/TerminalPane.svelte": {
+			"breakpoints": 1
+		},
+		"src/lib/components/organisms/conversation/ThinkingBubble.svelte": {
+			"no-raw-color": 1,
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/conversation/ThreadMenu.svelte": {
+			"no-raw-font": 1
+		},
+		"src/lib/components/organisms/conversation/TurnSummaryFooter.svelte": {
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/conversation/UserAttachments.svelte": {
+			"no-raw-control": 1,
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/conversation/VoiceNote.svelte": {
+			"no-raw-control": 1,
+			"spacing-scale": 5
+		},
+		"src/lib/components/organisms/conversation/VoiceWave.svelte": {
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/conversation/bubble.css": {
+			"no-raw-font": 3,
+			"spacing-scale": 6
+		},
+		"src/lib/components/organisms/header/AccountMenu.svelte": {
+			"no-deprecated-token": 1
+		},
+		"src/lib/components/organisms/header/HeaderStatus.svelte": {
+			"spacing-scale": 2
+		},
+		"src/lib/components/organisms/overview/ActivityHeatmap.svelte": {
+			"spacing-scale": 2
+		},
+		"src/lib/components/organisms/overview/TokensOverTime.svelte": {
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/sessioncard/CompactRow.svelte": {
+			"no-deprecated-token": 3,
+			"no-raw-control": 1,
+			"no-raw-font": 3,
+			"spacing-scale": 7
+		},
+		"src/lib/components/organisms/sessioncard/Gutter.svelte": {
+			"no-deprecated-token": 1
+		},
+		"src/lib/components/organisms/sessioncard/Lead.svelte": {
+			"no-deprecated-token": 1
+		},
+		"src/lib/components/organisms/settings/MacrosGroup.svelte": {
+			"one-primary": 1
+		},
+		"src/lib/components/organisms/settings/SecuritySection.svelte": {
+			"one-primary": 1,
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/settings/SettingsToc.svelte": {
+			"spacing-scale": 2
+		},
+		"src/lib/components/organisms/settings/notifications/EndpointsGroup.svelte": {
+			"one-primary": 1
+		},
+		"src/lib/components/organisms/spawn/AccountBadge.svelte": {
+			"no-deprecated-token": 1
+		},
+		"src/lib/components/organisms/spawn/EffortSlider.svelte": {
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/spawn/MachineFields.svelte": {
+			"no-raw-font": 1
+		},
+		"src/lib/components/organisms/spawn/PermissionModes.svelte": {
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/spawn/ProfileRow.svelte": {
+			"spacing-scale": 1
+		},
+		"src/lib/components/organisms/spawn/SpawnDock.host.test.svelte": {
+			"no-raw-control": 3
+		},
+		"src/lib/components/organisms/spawn/SpawnFooter.svelte": {
+			"no-raw-control": 1,
+			"no-raw-font": 1
+		},
+		"src/lib/styles/app.css": {
+			"no-raw-color": 4,
+			"no-raw-font": 1,
+			"spacing-scale": 7
+		},
+		"src/routes/+page.svelte": {
+			"no-deprecated-token": 1
+		},
+		"src/routes/activity/ActivityRow.svelte": {
+			"no-raw-font": 1
+		},
+		"src/routes/sessions/ParentGroupHeader.svelte": {
+			"no-deprecated-token": 2,
+			"no-raw-control": 2,
+			"spacing-scale": 8
+		}
+	}
+}

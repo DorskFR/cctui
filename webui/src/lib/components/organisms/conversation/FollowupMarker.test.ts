@@ -26,4 +26,18 @@ describe('FollowupMarker', () => {
 		flushSync();
 		expect(document.querySelector('[data-journey="followup-marker"]')?.textContent).toContain('context limit');
 	});
+
+	it('counts the children taken over and those archived, and leaves a zero out', () => {
+		const text = () => document.querySelector('[data-journey="followup-marker"]')?.textContent;
+		const show = (children: FollowupMark['children']) => {
+			if (comp) unmount(comp);
+			comp = mount(FollowupMarker, { target: document.body, props: { mark: { ...mark('auto'), children } } });
+			flushSync();
+		};
+		show({ moved: 2, archived: 3 });
+		expect(text()).toContain('2 children moved, 3 archived');
+		show({ moved: 1, archived: 0 });
+		expect(text()).toContain('1 child moved');
+		expect(text()).not.toContain('archived');
+	});
 });

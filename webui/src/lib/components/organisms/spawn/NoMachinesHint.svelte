@@ -11,7 +11,7 @@
 <Callout tone="warn" icon="info">
 	{m.spawn_no_machines_hint()}
 	{#if isAdmin}
-		<Link href={settingsHref('instance', 'instance-users')}>{m.access_title()}</Link>
+		<Link href={settingsHref('users')}>{m.access_title()}</Link>
 	{:else}
 		<Link href={settingsHref('accounts', 'profile')}>{m.settings_sec_profile()}</Link>
 	{/if}

@@ -6,12 +6,14 @@
 //! to `RESULT_FILE`, the envelope the entrypoint's callback trap posts. An
 //! adapter the table does not know is an error, never a claude fallback.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use cctui_proto::adapter::{AdapterEvent, EndReason};
+use cctui_proto::api::SessionContextItem;
 use cctui_proto::api::outcome::{DeclareOutcomeRequest, DeclareOutcomeResult};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -206,7 +208,7 @@ pub fn write_result(
     Ok(())
 }
 
-fn write_verdict(path: &str, verdict: &Value) -> anyhow::Result<()> {
+pub(crate) fn write_verdict(path: &str, verdict: &Value) -> anyhow::Result<()> {
     let body = serde_json::to_string(verdict).unwrap_or_else(|_| "{}".to_owned());
     std::fs::write(path, body).with_context(|| format!("writing result file {path}"))
 }
@@ -299,7 +301,9 @@ pub async fn collect(
 pub struct Reducer {
     message: String,
     stop_reason: Option<String>,
-    usage: Option<Value>,
+    /// Input, output, cache read and cache creation tokens by message: opencode
+    /// reports each step of a turn as a message of its own.
+    usage: HashMap<String, [u64; 4]>,
     error: Option<String>,
     end: Option<EndReason>,
 }
@@ -324,18 +328,16 @@ impl Reducer {
                 _ => {}
             },
             AdapterEvent::TokenUsage {
+                message_id,
                 input_tokens,
                 output_tokens,
                 cache_read_tokens,
                 cache_creation_tokens,
                 ..
             } => {
-                self.usage = Some(json!({
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens,
-                    "cached_input_tokens": cache_read_tokens,
-                    "cache_creation_tokens": cache_creation_tokens,
-                }));
+                let counts =
+                    [*input_tokens, *output_tokens, *cache_read_tokens, *cache_creation_tokens];
+                self.usage.insert(message_id.clone(), counts);
             }
             AdapterEvent::SessionEnded { reason, .. } => {
                 self.end = Some(reason.clone());
@@ -372,9 +374,22 @@ impl Reducer {
         let mut outcome = failure.map_or_else(|| Outcome::success(String::new()), Outcome::failed);
         outcome.message = message;
         outcome.stop_reason = stop_reason;
-        outcome.usage = usage;
+        outcome.usage = total_usage(&usage);
         outcome
     }
+}
+
+fn total_usage(by_message: &HashMap<String, [u64; 4]>) -> Option<Value> {
+    if by_message.is_empty() {
+        return None;
+    }
+    let sum = |i: usize| by_message.values().map(|counts| counts[i]).sum::<u64>();
+    Some(json!({
+        "input_tokens": sum(0),
+        "output_tokens": sum(1),
+        "cached_input_tokens": sum(2),
+        "cache_creation_tokens": sum(3),
+    }))
 }
 
 fn message_text(payload: &Value) -> Option<&str> {
@@ -405,23 +420,41 @@ fn register_server(server: &ServerClient, machine_key: &str) {
     let _ = SERVER_LINK.set((server.clone(), machine_key.to_owned()));
 }
 
-/// The `CctuiAgent` relay for the dispatched session `session_key`: present
-/// only when the server grants it a spawn capability.
-pub async fn agent_relay(session_key: &str) -> Option<AgentMcp> {
-    let (server, machine_key) = SERVER_LINK.get()?;
+/// What the server grants a dispatched session at its start.
+#[derive(Debug, Default)]
+pub struct LaunchGrant {
+    /// The `CctuiAgent` relay, only with a spawn capability.
+    pub relay: Option<AgentMcp>,
+    /// The rules and notes the worker is to follow.
+    pub context: Vec<SessionContextItem>,
+}
+
+/// The grant of the dispatched session `session_key`, empty when no server is
+/// linked.
+pub async fn launch_grant(session_key: &str) -> LaunchGrant {
+    let Some((server, machine_key)) = SERVER_LINK.get() else { return LaunchGrant::default() };
+    pull_grant(server, machine_key, session_key).await
+}
+
+async fn pull_grant(server: &ServerClient, machine_key: &str, session_key: &str) -> LaunchGrant {
     if session_key.trim().is_empty() || !crate::agenttool::is_available(machine_key) {
-        return None;
+        return LaunchGrant::default();
     }
-    let capability = match server.gateway_env(machine_key, session_key).await {
-        Ok(resp) => resp.spawn_capability,
+    let resp = match server.gateway_env(machine_key, session_key).await {
+        Ok(resp) => resp,
         Err(err) => {
-            tracing::warn!(%err, session_key, "dispatch: spawn grant unavailable, no CctuiAgent");
-            None
+            tracing::warn!(%err, session_key, "dispatch: launch grant unavailable");
+            return LaunchGrant::default();
         }
     };
-    let relay = AgentMcp::for_capability(session_key, capability.as_ref());
-    tracing::info!(session_key, relay = relay.is_some(), "dispatch: resolved the CctuiAgent relay");
-    relay
+    let relay = AgentMcp::for_capability(session_key, resp.spawn_capability.as_ref());
+    tracing::info!(
+        session_key,
+        relay = relay.is_some(),
+        context = resp.context.len(),
+        "dispatch: resolved the launch grant"
+    );
+    LaunchGrant { relay, context: resp.context }
 }
 
 /// Run one dispatched turn on a one-shot adapter and write its verdict.
@@ -435,23 +468,25 @@ pub async fn run_one_shot(adapter: DispatchAdapter, payload: &Value) -> anyhow::
         anyhow::bail!(NOT_ONE_SHOT);
     }
     let flow = format!("{}-dispatch", adapter.id());
-    let relay = agent_relay(&std::env::var("SESSION_ID").unwrap_or_default()).await;
+    let session_key = std::env::var("SESSION_ID").unwrap_or_default();
+    let LaunchGrant { relay, context } = launch_grant(&session_key).await;
     let outcome = match adapter {
         DispatchAdapter::ClaudeCode => anyhow::bail!(NOT_ONE_SHOT),
         DispatchAdapter::Codex => {
-            let dispatch =
-                crate::dispatch_codex::CodexDispatch::from_payload(payload)?.with_agent_mcp(relay);
+            let dispatch = crate::dispatch_codex::CodexDispatch::from_payload(payload)?
+                .with_agent_mcp(relay)
+                .with_context(&session_key, &context);
             return dispatch.run().await;
         }
         DispatchAdapter::OpenCode => {
             match crate::adapters::opencode::oneshot::OneShot::from_payload(payload) {
-                Ok(one) => one.with_agent_mcp(relay).run(event_sink()).await,
+                Ok(one) => one.with_agent_mcp(relay).with_context(context).run(event_sink()).await,
                 Err(err) => Outcome::failed(err.to_string()),
             }
         }
         DispatchAdapter::Acp(row) => {
             match crate::adapters::acp::oneshot::OneShot::from_payload(row, payload) {
-                Ok(one) => one.with_agent_mcp(relay).run(event_sink()).await,
+                Ok(one) => one.with_agent_mcp(relay).with_context(context).run(event_sink()).await,
                 Err(err) => Outcome::failed(err.to_string()),
             }
         }
@@ -549,6 +584,43 @@ pub fn start_result_relay(server: ServerClient, machine_key: String, shutdown: C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_dispatched_worker_is_granted_the_rules_the_server_sends() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = ServerClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let body = json!({
+            "account_bound": false,
+            "env": {},
+            "context": [{
+                "kind": "rule", "name": "house", "title": "House", "body": "be terse", "version": 4,
+            }],
+        })
+        .to_string();
+        let answer = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(body.as_bytes()).await.unwrap();
+            sock.shutdown().await.ok();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+
+        let grant = pull_grant(&server, "mk-1", "sess-1").await;
+
+        assert!(grant.relay.is_none(), "no spawn capability, no relay");
+        let got: Vec<_> = grant.context.iter().map(|i| (i.body.as_str(), i.version)).collect();
+        assert_eq!(got, [("be terse", 4)]);
+        let head = answer.await.unwrap();
+        assert!(head.starts_with("GET /api/v1/daemon/sessions/sess-1/gateway-env"), "{head}");
+    }
 
     #[test]
     fn only_a_valid_json_object_is_a_verdict() {
@@ -691,6 +763,34 @@ mod tests {
         assert_eq!(out.message, "final");
         assert_eq!(out.stop_reason.as_deref(), Some("max_tokens"));
         assert_eq!(out.usage.unwrap()["input_tokens"], json!(100));
+    }
+
+    #[test]
+    fn the_verdict_carries_the_tokens_of_every_step() {
+        let step = |message_id: &str, input_tokens, output_tokens| AdapterEvent::TokenUsage {
+            local_id: "s".to_owned(),
+            message_id: message_id.to_owned(),
+            input_tokens,
+            output_tokens,
+            cache_read_tokens: 1_000,
+            cache_creation_tokens: 7,
+        };
+        let mut r = Reducer::default();
+        r.observe(&step("m1", 100, 30));
+        r.observe(&step("m2", 20, 5));
+        r.observe(&step("m2", 25, 6));
+        assert!(r.observe(&ended(EndReason::Completed)));
+        assert_eq!(
+            r.outcome().usage.unwrap(),
+            json!({
+                "input_tokens": 125,
+                "output_tokens": 36,
+                "cached_input_tokens": 2_000,
+                "cache_creation_tokens": 14,
+            }),
+            "the last report of each message counts, once"
+        );
+        assert_eq!(Reducer::default().outcome().usage, None);
     }
 
     #[test]

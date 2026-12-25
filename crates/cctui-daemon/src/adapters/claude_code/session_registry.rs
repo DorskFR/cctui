@@ -13,11 +13,8 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
-    #[serde(default)]
     pub pid: Option<i32>,
-    #[serde(default)]
     pub job_id: Option<String>,
-    #[serde(default)]
     pub proc_start: Option<String>,
 }
 

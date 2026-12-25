@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { errMessage } from '#lib/api.ts';
 	import { useToolPolicy, useToolPolicyActions, type OAuthAccount } from '#lib/queries/index.ts';
+	import { Busy } from '#lib/busy.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import SaveBar from '#lib/components/molecules/SaveBar.svelte';
 	import {
@@ -21,7 +21,9 @@
 		HOOK_EVENTS,
 		TOOL_CLASSES,
 		blankHook,
+		checksHook,
 		fromDraft,
+		hasChecksHook,
 		hooksOf,
 		policyActive,
 		sameDraft,
@@ -41,7 +43,7 @@
 	const storedHooks = $derived(toHookDrafts(hooksOf(policy.data)));
 	let edits = $state<Partial<PolicyDraft>>({});
 	let hookEdits = $state<HookDraft[] | null>(null);
-	let saving = $state(false);
+	const saving = new Busy();
 
 	const draft = $derived<PolicyDraft>({ ...stored, ...edits });
 	const hooks = $derived(hookEdits ?? storedHooks);
@@ -95,16 +97,11 @@
 	}
 
 	async function save() {
-		saving = true;
-		try {
+		await saving.run(async () => {
 			await actions.put(account.id, fromDraft(draft, hooks));
 			discard();
 			toasts.ok(m.tool_policy_saved());
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			saving = false;
-		}
+		});
 	}
 </script>
 
@@ -179,9 +176,21 @@
 				<Button size="sm" onclick={() => (hookEdits = [...hooks, blankHook()])}>
 					{m.hook_policy_add()}
 				</Button>
+				{#if !hasChecksHook(hooks)}
+					<Button
+						size="sm"
+						variant="ghost"
+						title={m.hook_policy_checks_help()}
+						data-testid="hook-policy-checks"
+						onclick={() => (hookEdits = [...hooks, checksHook()])}
+					>
+						{m.hook_policy_checks()}
+					</Button>
+				{/if}
 			</Cluster>
 		</Stack>
 	{/if}
 </Stack>
 
-<SaveBar {dirty} {saving} onsave={save} ondiscard={discard} />
+<!-- Saving replaces the whole policy, so not before the stored one is here. -->
+<SaveBar {dirty} invalid={!policy.data} saving={saving.on} onsave={save} ondiscard={discard} />

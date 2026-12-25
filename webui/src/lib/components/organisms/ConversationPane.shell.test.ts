@@ -1,9 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import drawer from './ConversationDrawer.svelte?raw';
 import pane from './ConversationPane.svelte?raw';
-import header from './conversation/DrawerHeader.svelte?raw';
-import forkbar from './conversation/ForkSelectBar.svelte?raw';
-import overlays from './conversation/PaneOverlays.svelte?raw';
 import model from './conversation/paneModel.svelte.ts?raw';
 
 describe('ConversationDrawer is only the panel', () => {
@@ -26,30 +23,15 @@ describe('ConversationDrawer is only the panel', () => {
 		expect(drawer).toContain('fullWidthBelow="959px"');
 		expect(drawer).toContain('widthKey="cctui_drawer_width"');
 		expect(drawer).toContain('lockDocumentScroll()');
-		expect(pane, 'a tile must not lock the page scroll').not.toContain('lockDocumentScroll');
+		expect(pane, 'the pane must not lock the page scroll').not.toContain('lockDocumentScroll');
 		expect(pane).not.toContain('ResizablePanel');
 	});
 });
 
 describe('ConversationPane chrome', () => {
-	it('is positioned so nothing inside it centres on the viewport', () => {
+	it('is the positioning context of its overlays', () => {
 		const css = pane.slice(pane.indexOf('<style>'));
 		expect(css).toMatch(/\.conv-pane \{[^}]*position: relative;/);
-		expect(forkbar).toContain('.fork-select-bar.contained');
-		expect(forkbar).toContain('position: absolute');
-		expect(pane).toContain('<PaneOverlays {p} {canFork} contained={tile} />');
-		expect(overlays).toContain('<ForkSelectBar\n\t\t{contained}');
-	});
-
-	it('drops the back control and adds maximize when the shell asks for them', () => {
-		expect(header).toContain('{#if onclose}');
-		expect(header).toContain('{#if onmaximize}');
-	});
-
-	it('has no "open in tiles" entry: tiles are a Sessions view mode', () => {
-		expect(pane).not.toContain('onopenintiles');
-		expect(header).not.toContain('tiles_open_here');
-		expect(pane).not.toContain('tilesHref');
 	});
 
 	it('holds the session open for the notifier while it is mounted', () => {

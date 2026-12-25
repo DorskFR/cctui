@@ -7,7 +7,8 @@
 use cctui_server_search::schema::{SEARCH, SEARCH_COMPAT, SEARCH_PACKAGE};
 use std::sync::LazyLock;
 
-use cctui_server_kernel::schema::{Compat, Migration, MigrationConnection, Origin};
+use cctui_server_kernel::migration;
+use cctui_server_kernel::schema::{Compat, Migration, MigrationConnection, Origin, Renumbered};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 
@@ -81,263 +82,94 @@ pub const COMPAT: &[(i64, Compat)] = &[
     (31, Compat::Breaking),
     (34, Compat::Breaking),
     (40, Compat::Additive),
-    (53, Compat::Breaking),
+    (54, Compat::Breaking),
+    (61, Compat::Additive),
+    (65, Compat::Additive),
 ];
+
+/// Another released line numbered `drop_redteam_runs` 53. Migration 53 here
+/// only adds a column to `notification_deliveries`, which the drop never
+/// touches, so the two commute.
+pub const RENUMBERED: &[Renumbered] = &[Renumbered {
+    recorded_as: 53,
+    checksum: "b6fe10b71a394aee091b366d570aa5fc45ec6e1a6d76dbb936c4e683839075b1",
+    moved_to: 54,
+}];
 
 pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 1, name: "workspace", sql: BOOTSTRAP },
-    Migration {
-        version: 2,
-        name: "dispatch_identities",
-        sql: include_str!("../schema/0002_dispatch_identities.sql"),
-    },
-    Migration {
-        version: 3,
-        name: "scheduled_message_sealed_body",
-        sql: include_str!("../schema/0003_scheduled_message_sealed_body.sql"),
-    },
-    Migration {
-        version: 4,
-        name: "user_hidden_owners",
-        sql: include_str!("../schema/0004_user_hidden_owners.sql"),
-    },
-    Migration {
-        version: 5,
-        name: "search_chunks_gin_fastupdate_off",
-        sql: include_str!("../schema/0005_search_chunks_gin_fastupdate_off.sql"),
-    },
-    Migration {
-        version: 6,
-        name: "stream_events_search_text_on_insert",
-        sql: include_str!("../schema/0006_stream_events_search_text_on_insert.sql"),
-    },
-    Migration {
-        version: 7,
-        name: "notifications",
-        sql: include_str!("../schema/0007_notifications.sql"),
-    },
-    Migration { version: 8, name: "inbox", sql: include_str!("../schema/0008_inbox.sql") },
-    Migration {
-        version: 9,
-        name: "session_outcomes",
-        sql: include_str!("../schema/0009_session_outcomes.sql"),
-    },
-    Migration {
-        version: 10,
-        name: "queued_sessions",
-        sql: include_str!("../schema/0010_queued_sessions.sql"),
-    },
-    Migration { version: 11, name: "presets", sql: include_str!("../schema/0011_presets.sql") },
-    Migration {
-        version: 12,
-        name: "inbox_preset_lanes",
-        sql: include_str!("../schema/0012_inbox_preset_lanes.sql"),
-    },
-    Migration {
-        version: 13,
-        name: "timers_and_hops",
-        sql: include_str!("../schema/0013_timers_and_hops.sql"),
-    },
-    Migration {
-        version: 14,
-        name: "fold_outboxes",
-        sql: include_str!("../schema/0014_fold_outboxes.sql"),
-    },
-    Migration {
-        version: 15,
-        name: "env_endpoint_owner_only",
-        sql: include_str!("../schema/0015_env_endpoint_owner_only.sql"),
-    },
-    Migration {
-        version: 16,
-        name: "drop_outboxes",
-        sql: include_str!("../schema/0016_drop_outboxes.sql"),
-    },
-    Migration {
-        version: 17,
-        name: "search_text_without_base64",
-        sql: include_str!("../schema/0017_search_text_without_base64.sql"),
-    },
-    Migration {
-        version: 18,
-        name: "storage_lifecycle",
-        sql: include_str!("../schema/0018_storage_lifecycle.sql"),
-    },
-    Migration {
-        version: 19,
-        name: "redteam_runs",
-        sql: include_str!("../schema/0019_redteam_runs.sql"),
-    },
-    Migration {
-        version: 20,
-        name: "preset_schedules",
-        sql: include_str!("../schema/0020_preset_schedules.sql"),
-    },
-    Migration {
-        version: 21,
-        name: "preset_hooks",
-        sql: include_str!("../schema/0021_preset_hooks.sql"),
-    },
-    Migration {
-        version: 22,
-        name: "preset_accounts",
-        sql: include_str!("../schema/0022_preset_accounts.sql"),
-    },
-    Migration {
-        version: 23,
-        name: "preset_env",
-        sql: include_str!("../schema/0023_preset_env.sql"),
-    },
-    Migration {
-        version: 24,
-        name: "preset_hook_budget",
-        sql: include_str!("../schema/0024_preset_hook_budget.sql"),
-    },
-    Migration {
-        version: 25,
-        name: "notification_anchor",
-        sql: include_str!("../schema/0025_notification_anchor.sql"),
-    },
-    Migration {
-        version: 26,
-        name: "preset_template",
-        sql: include_str!("../schema/0026_preset_template.sql"),
-    },
-    Migration {
-        version: 27,
-        name: "session_thread_root",
-        sql: include_str!("../schema/0027_session_thread_root.sql"),
-    },
-    Migration {
-        version: 28,
-        name: "session_followup_ops",
-        sql: include_str!("../schema/0028_session_followup_ops.sql"),
-    },
-    Migration {
-        version: 29,
-        name: "profile_auto_followup",
-        sql: include_str!("../schema/0029_profile_auto_followup.sql"),
-    },
-    Migration {
-        version: 30,
-        name: "retire_search_text_trigger",
-        sql: include_str!("../schema/0030_retire_search_text_trigger.sql"),
-    },
-    Migration {
-        version: 31,
-        name: "drop_stream_events_search_text",
-        sql: include_str!("../schema/0031_drop_stream_events_search_text.sql"),
-    },
-    Migration {
-        version: 32,
-        name: "context_reach_foreign_machines",
-        sql: include_str!("../schema/0032_context_reach_foreign_machines.sql"),
-    },
-    Migration {
-        version: 33,
-        name: "privacy_scan_local_transcripts",
-        sql: include_str!("../schema/0033_privacy_scan_local_transcripts.sql"),
-    },
-    Migration {
-        version: 34,
-        name: "webauthn_ceremonies",
-        sql: include_str!("../schema/0034_webauthn_ceremonies.sql"),
-    },
-    Migration {
-        version: 35,
-        name: "session_webhook_death_only",
-        sql: include_str!("../schema/0035_session_webhook_death_only.sql"),
-    },
-    Migration {
-        version: 36,
-        name: "account_usage_reads",
-        sql: include_str!("../schema/0036_account_usage_reads.sql"),
-    },
-    Migration {
-        version: 37,
-        name: "blob_uploaders",
-        sql: include_str!("../schema/0037_blob_uploaders.sql"),
-    },
-    Migration {
-        version: 38,
-        name: "harness_sharing_confirmations",
-        sql: include_str!("../schema/0038_harness_sharing_confirmations.sql"),
-    },
-    Migration {
-        version: 39,
-        name: "unread_turn_indexes",
-        sql: include_str!("../schema/0039_unread_turn_indexes.sql"),
-    },
-    Migration {
-        version: 40,
-        name: "followup_queued",
-        sql: include_str!("../schema/0040_followup_queued.sql"),
-    },
-    Migration {
-        version: 41,
-        name: "context_revisions_and_groups",
-        sql: include_str!("../schema/0041_context_revisions_and_groups.sql"),
-    },
-    Migration {
-        version: 42,
-        name: "context_revision_authors",
-        sql: include_str!("../schema/0042_context_revision_authors.sql"),
-    },
-    Migration {
-        version: 43,
-        name: "inbox_delivery_verdicts",
-        sql: include_str!("../schema/0043_inbox_delivery_verdicts.sql"),
-    },
-    Migration {
-        version: 44,
-        name: "claim_tokens",
-        sql: include_str!("../schema/0044_claim_tokens.sql"),
-    },
-    Migration {
-        version: 45,
-        name: "blob_reference_hash_indexes",
-        sql: include_str!("../schema/0045_blob_reference_hash_indexes.sql"),
-    },
-    Migration {
-        version: 46,
-        name: "device_auth_approver_expiry",
-        sql: include_str!("../schema/0046_device_auth_approver_expiry.sql"),
-    },
-    Migration {
-        version: 47,
-        name: "device_auth_approved_authority",
-        sql: include_str!("../schema/0047_device_auth_approved_authority.sql"),
-    },
-    Migration {
-        version: 48,
-        name: "retire_dispatch_machine_keys",
-        sql: include_str!("../schema/0048_retire_dispatch_machine_keys.sql"),
-    },
-    Migration {
-        version: 49,
-        name: "revoke_dispatch_machine_auth_keys",
-        sql: include_str!("../schema/0049_revoke_dispatch_machine_auth_keys.sql"),
-    },
-    Migration {
-        version: 50,
-        name: "preset_writer_key",
-        sql: include_str!("../schema/0050_preset_writer_key.sql"),
-    },
-    Migration {
-        version: 51,
-        name: "blob_sweep_order_index",
-        sql: include_str!("../schema/0051_blob_sweep_order_index.sql"),
-    },
-    Migration {
-        version: 52,
-        name: "preset_writer_scopes",
-        sql: include_str!("../schema/0052_preset_writer_scopes.sql"),
-    },
-    Migration {
-        version: 53,
-        name: "drop_redteam_runs",
-        sql: include_str!("../schema/0053_drop_redteam_runs.sql"),
-    },
+    migration!(version: 2, include_str!("../schema/0002_dispatch_identities.sql")),
+    migration!(version: 3, include_str!("../schema/0003_scheduled_message_sealed_body.sql")),
+    migration!(version: 4, include_str!("../schema/0004_user_hidden_owners.sql")),
+    migration!(version: 5, include_str!("../schema/0005_search_chunks_gin_fastupdate_off.sql")),
+    migration!(version: 6, include_str!("../schema/0006_stream_events_search_text_on_insert.sql")),
+    migration!(version: 7, include_str!("../schema/0007_notifications.sql")),
+    migration!(version: 8, include_str!("../schema/0008_inbox.sql")),
+    migration!(version: 9, include_str!("../schema/0009_session_outcomes.sql")),
+    migration!(version: 10, include_str!("../schema/0010_queued_sessions.sql")),
+    migration!(version: 11, include_str!("../schema/0011_presets.sql")),
+    migration!(version: 12, include_str!("../schema/0012_inbox_preset_lanes.sql")),
+    migration!(version: 13, include_str!("../schema/0013_timers_and_hops.sql")),
+    migration!(version: 14, include_str!("../schema/0014_fold_outboxes.sql")),
+    migration!(version: 15, include_str!("../schema/0015_env_endpoint_owner_only.sql")),
+    migration!(version: 16, include_str!("../schema/0016_drop_outboxes.sql")),
+    migration!(version: 17, include_str!("../schema/0017_search_text_without_base64.sql")),
+    migration!(version: 18, include_str!("../schema/0018_storage_lifecycle.sql")),
+    migration!(version: 19, include_str!("../schema/0019_redteam_runs.sql")),
+    migration!(version: 20, include_str!("../schema/0020_preset_schedules.sql")),
+    migration!(version: 21, include_str!("../schema/0021_preset_hooks.sql")),
+    migration!(version: 22, include_str!("../schema/0022_preset_accounts.sql")),
+    migration!(version: 23, include_str!("../schema/0023_preset_env.sql")),
+    migration!(version: 24, include_str!("../schema/0024_preset_hook_budget.sql")),
+    migration!(version: 25, include_str!("../schema/0025_notification_anchor.sql")),
+    migration!(version: 26, include_str!("../schema/0026_preset_template.sql")),
+    migration!(version: 27, include_str!("../schema/0027_session_thread_root.sql")),
+    migration!(version: 28, include_str!("../schema/0028_session_followup_ops.sql")),
+    migration!(version: 29, include_str!("../schema/0029_profile_auto_followup.sql")),
+    migration!(version: 30, include_str!("../schema/0030_retire_search_text_trigger.sql")),
+    migration!(version: 31, include_str!("../schema/0031_drop_stream_events_search_text.sql")),
+    migration!(version: 32, include_str!("../schema/0032_context_reach_foreign_machines.sql")),
+    migration!(version: 33, include_str!("../schema/0033_privacy_scan_local_transcripts.sql")),
+    migration!(version: 34, include_str!("../schema/0034_webauthn_ceremonies.sql")),
+    migration!(version: 35, include_str!("../schema/0035_session_webhook_death_only.sql")),
+    migration!(version: 36, include_str!("../schema/0036_account_usage_reads.sql")),
+    migration!(version: 37, include_str!("../schema/0037_blob_uploaders.sql")),
+    migration!(version: 38, include_str!("../schema/0038_harness_sharing_confirmations.sql")),
+    migration!(version: 39, include_str!("../schema/0039_unread_turn_indexes.sql")),
+    migration!(version: 40, include_str!("../schema/0040_followup_queued.sql")),
+    migration!(version: 41, include_str!("../schema/0041_context_revisions_and_groups.sql")),
+    migration!(version: 42, include_str!("../schema/0042_context_revision_authors.sql")),
+    migration!(version: 43, include_str!("../schema/0043_inbox_delivery_verdicts.sql")),
+    migration!(version: 44, include_str!("../schema/0044_claim_tokens.sql")),
+    migration!(version: 45, include_str!("../schema/0045_blob_reference_hash_indexes.sql")),
+    migration!(version: 46, include_str!("../schema/0046_device_auth_approver_expiry.sql")),
+    migration!(version: 47, include_str!("../schema/0047_device_auth_approved_authority.sql")),
+    migration!(version: 48, include_str!("../schema/0048_retire_dispatch_machine_keys.sql")),
+    migration!(version: 49, include_str!("../schema/0049_revoke_dispatch_machine_auth_keys.sql")),
+    migration!(version: 50, include_str!("../schema/0050_preset_writer_key.sql")),
+    migration!(version: 51, include_str!("../schema/0051_blob_sweep_order_index.sql")),
+    migration!(version: 52, include_str!("../schema/0052_preset_writer_scopes.sql")),
+    migration!(version: 53, include_str!("../schema/0053_notification_claim_token.sql")),
+    migration!(version: 54, include_str!("../schema/0054_drop_redteam_runs.sql")),
+    migration!(version: 55, include_str!("../schema/0055_session_archived_at.sql")),
+    migration!(version: 56, include_str!("../schema/0056_open_prompts.sql")),
+    migration!(version: 57, include_str!("../schema/0057_followup_handover.sql")),
+    migration!(version: 58, include_str!("../schema/0058_context_must_deliver.sql")),
+    migration!(version: 59, include_str!("../schema/0059_session_rooms.sql")),
+    migration!(version: 60, include_str!("../schema/0060_session_runs.sql")),
+    migration!(version: 61, include_str!("../schema/0061_cold_holds.sql")),
+    migration!(version: 62, include_str!("../schema/0062_session_overrides.sql")),
+    migration!(version: 63, include_str!("../schema/0063_session_voice.sql")),
+    migration!(version: 64, include_str!("../schema/0064_user_settings_history.sql")),
+    migration!(version: 65, include_str!("../schema/0065_prompts_per_user.sql")),
+    migration!(version: 66, include_str!("../schema/0066_privacy_scan_preview.sql")),
+    migration!(version: 67, include_str!("../schema/0067_session_launch_choices.sql")),
+    migration!(version: 68, include_str!("../schema/0068_timer_wakes.sql")),
+    migration!(version: 69, include_str!("../schema/0069_timer_refusals.sql")),
+    migration!(version: 70, include_str!("../schema/0070_session_auto_approve.sql")),
+    migration!(version: 71, include_str!("../schema/0071_owed_stops.sql")),
+    migration!(version: 72, include_str!("../schema/0072_blob_store_claims.sql")),
+    migration!(version: 73, include_str!("../schema/0073_storage_lifecycle_originals.sql")),
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -350,6 +182,15 @@ pub async fn provision(conn: &mut MigrationConnection, search: bool) -> Result<(
             .await?;
         cctui_server_kernel::schema::adopt(conn, "workspace", migrations[1]).await?;
     }
+    cctui_server_kernel::schema::realign(
+        conn,
+        "workspace",
+        &migrations,
+        SUPERSEDED,
+        COMPAT,
+        RENUMBERED,
+    )
+    .await?;
     cctui_server_kernel::schema::install_package_accepting(
         conn,
         "workspace",
@@ -555,7 +396,27 @@ mod tests {
                     (50, "bootstrap".to_owned()),
                     (51, "bootstrap".to_owned()),
                     (52, "bootstrap".to_owned()),
-                    (53, "bootstrap".to_owned())
+                    (53, "bootstrap".to_owned()),
+                    (54, "bootstrap".to_owned()),
+                    (55, "bootstrap".to_owned()),
+                    (56, "bootstrap".to_owned()),
+                    (57, "bootstrap".to_owned()),
+                    (58, "bootstrap".to_owned()),
+                    (59, "bootstrap".to_owned()),
+                    (60, "bootstrap".to_owned()),
+                    (61, "bootstrap".to_owned()),
+                    (62, "bootstrap".to_owned()),
+                    (63, "bootstrap".to_owned()),
+                    (64, "bootstrap".to_owned()),
+                    (65, "bootstrap".to_owned()),
+                    (66, "bootstrap".to_owned()),
+                    (67, "bootstrap".to_owned()),
+                    (68, "bootstrap".to_owned()),
+                    (69, "bootstrap".to_owned()),
+                    (70, "bootstrap".to_owned()),
+                    (71, "bootstrap".to_owned()),
+                    (72, "bootstrap".to_owned()),
+                    (73, "bootstrap".to_owned())
                 ]
             );
 
@@ -669,7 +530,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&53));
+            assert_eq!(versions.last(), Some(&73));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1206,66 +1067,13 @@ mod tests {
                 installations(&pool, "core").await.into_iter().map(|(v, _)| v).collect();
             assert_eq!(
                 core,
-                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
-            );
-            assert_eq!(
-                installations(&pool, "workspace").await,
                 [
-                    (1, "bootstrap".to_owned()),
-                    (2, "bootstrap".to_owned()),
-                    (3, "bootstrap".to_owned()),
-                    (4, "bootstrap".to_owned()),
-                    (5, "bootstrap".to_owned()),
-                    (6, "bootstrap".to_owned()),
-                    (7, "bootstrap".to_owned()),
-                    (8, "bootstrap".to_owned()),
-                    (9, "bootstrap".to_owned()),
-                    (10, "bootstrap".to_owned()),
-                    (11, "bootstrap".to_owned()),
-                    (12, "bootstrap".to_owned()),
-                    (13, "bootstrap".to_owned()),
-                    (14, "bootstrap".to_owned()),
-                    (15, "bootstrap".to_owned()),
-                    (16, "bootstrap".to_owned()),
-                    (17, "bootstrap".to_owned()),
-                    (18, "bootstrap".to_owned()),
-                    (19, "bootstrap".to_owned()),
-                    (20, "bootstrap".to_owned()),
-                    (21, "bootstrap".to_owned()),
-                    (22, "bootstrap".to_owned()),
-                    (23, "bootstrap".to_owned()),
-                    (24, "bootstrap".to_owned()),
-                    (25, "bootstrap".to_owned()),
-                    (26, "bootstrap".to_owned()),
-                    (27, "bootstrap".to_owned()),
-                    (28, "bootstrap".to_owned()),
-                    (29, "bootstrap".to_owned()),
-                    (30, "bootstrap".to_owned()),
-                    (31, "bootstrap".to_owned()),
-                    (32, "bootstrap".to_owned()),
-                    (33, "bootstrap".to_owned()),
-                    (34, "bootstrap".to_owned()),
-                    (35, "bootstrap".to_owned()),
-                    (36, "bootstrap".to_owned()),
-                    (37, "bootstrap".to_owned()),
-                    (38, "bootstrap".to_owned()),
-                    (39, "bootstrap".to_owned()),
-                    (40, "bootstrap".to_owned()),
-                    (41, "bootstrap".to_owned()),
-                    (42, "bootstrap".to_owned()),
-                    (43, "bootstrap".to_owned()),
-                    (44, "bootstrap".to_owned()),
-                    (45, "bootstrap".to_owned()),
-                    (46, "bootstrap".to_owned()),
-                    (47, "bootstrap".to_owned()),
-                    (48, "bootstrap".to_owned()),
-                    (49, "bootstrap".to_owned()),
-                    (50, "bootstrap".to_owned()),
-                    (51, "bootstrap".to_owned()),
-                    (52, "bootstrap".to_owned()),
-                    (53, "bootstrap".to_owned())
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                    23, 24, 25, 26
                 ]
             );
+            let every: Vec<_> = (1..=73).map(|v| (v, "bootstrap".to_owned())).collect();
+            assert_eq!(installations(&pool, "workspace").await, every);
             let rows: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM dispatch_identities WHERE dispatch_id=$1")
                     .bind(kept)
@@ -1273,6 +1081,82 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(rows, 1);
+        })
+        .await;
+    }
+
+    async fn archived_at(pool: &sqlx::PgPool, id: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        sqlx::query_scalar("SELECT archived_at FROM sessions WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn set_status(pool: &sqlx::PgPool, id: &str, status: &str) {
+        sqlx::query("UPDATE sessions SET status = $2 WHERE id = $1")
+            .bind(id)
+            .bind(status)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn archived_at_is_stamped_on_archive_and_cleared_on_unarchive() {
+        with_isolated_database("session_archived_at_trigger", |pool| async move {
+            provisioned(&pool).await;
+            sqlx::raw_sql(
+                "INSERT INTO sessions (id, machine_id, working_dir, status) \
+                 VALUES ('arch', 'm', '/w', 'inactive')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert_eq!(archived_at(&pool, "arch").await, None);
+
+            set_status(&pool, "arch", "archived").await;
+            let first = archived_at(&pool, "arch").await.expect("stamped on archive");
+
+            set_status(&pool, "arch", "archived").await;
+            assert_eq!(archived_at(&pool, "arch").await, Some(first), "a re-write keeps it");
+
+            set_status(&pool, "arch", "inactive").await;
+            assert_eq!(archived_at(&pool, "arch").await, None, "cleared on unarchive");
+
+            set_status(&pool, "arch", "archived").await;
+            let second = archived_at(&pool, "arch").await.expect("stamped on re-archive");
+            assert!(second > first, "{second} > {first}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn archived_at_is_backfilled_from_the_archive_events() {
+        with_isolated_database("session_archived_at_backfill", |pool| async move {
+            provisioned(&pool).await;
+            sqlx::raw_sql(
+                "INSERT INTO sessions (id, machine_id, working_dir, status) VALUES \
+                   ('root', 'm', '/w', 'archived'), ('kid', 'm', '/w', 'archived'), \
+                   ('none', 'm', '/w', 'archived'), ('live', 'm', '/w', 'inactive'); \
+                 UPDATE sessions SET archived_at = NULL; \
+                 INSERT INTO events (occurred_at, kind, session_id, actor, summary, detail) VALUES \
+                   ('2026-01-01T00:00:00Z', 'session.archived', 'root', 'user', 's', '{}'), \
+                   ('2026-01-02T00:00:00Z', 'session.archived', 'root', 'user', 's', \
+                    '{\"descendants\": [\"kid\"]}'), \
+                   ('2026-01-03T00:00:00Z', 'session.archived', 'live', 'user', 's', '{}');",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let migration = super::MIGRATIONS.iter().find(|m| m.version == 55).unwrap();
+            sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
+
+            let day2 = chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z").unwrap();
+            assert_eq!(archived_at(&pool, "root").await, Some(day2.into()));
+            assert_eq!(archived_at(&pool, "kid").await, Some(day2.into()));
+            assert_eq!(archived_at(&pool, "none").await, None);
+            assert_eq!(archived_at(&pool, "live").await, None);
         })
         .await;
     }

@@ -272,6 +272,8 @@ impl Filter {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::{CATEGORIES, Category, Filter, Quick, category_of};
     use crate::app::state::{ConversationLine, LineKind, LineStatus, ToolCategory};

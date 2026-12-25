@@ -17,6 +17,12 @@ describe('splitInjected', () => {
 			'fix the bug'
 		],
 		[
+			'the children a follow-up takes over',
+			'<cctui-children as-of="14:02 UTC">\nYours now:\n- "a" 1 working\n</cctui-children>\n\ngo on',
+			[['session-context', CCTUI_TAGS.children]],
+			'go on'
+		],
+		[
 			'leading legacy name',
 			'<session-context>\ncwd: /w\n</session-context>\n\nfix the bug',
 			[['session-context', LEGACY_TAGS.sessionContext]],
@@ -87,6 +93,22 @@ describe('splitInjected', () => {
 		expect(blocks[0].attrs).toEqual({ session: 'my "run" & co', id: 's1' });
 		expect(blocks[0].body).toBe('b');
 		expect(splitInjected(LEGACY_FOLLOWUP).blocks[1].body).toBe('**User:**\n\nq');
+	});
+
+	it.each([
+		['a > in a stored name', 'session="fix -> it" id="s1"', { session: 'fix -> it', id: 's1' }],
+		['a > written as an entity', 'session="fix -&gt; it" id="s1"', { session: 'fix -> it', id: 's1' }],
+		['a name that looks like an attribute', 'session="the id=" id="s1"', { session: 'the id=', id: 's1' }],
+		['the first of a name given twice', 'id="s1" id="s2"', { id: 's1' }],
+		['a quote left open', 'session="5" disk" id="s1"', { session: '5' }]
+	])('reads the tag to its end: %s', (_name, head, want) => {
+		const body = 'a "so > b';
+		const { blocks, prose } = splitInjected(
+			`<previous-conversation ${head}>\n${body}\n</previous-conversation>\n\nhi`
+		);
+		expect(blocks).toHaveLength(1);
+		expect(blocks[0].attrs).toMatchObject(want);
+		expect([blocks[0].body, prose]).toEqual([body, 'hi']);
 	});
 
 	it('keeps a nested legacy follow-up as one block', () => {

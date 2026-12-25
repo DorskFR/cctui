@@ -65,12 +65,13 @@ pub fn openai_oauth_redirect_uri() -> String {
     std::env::var("CCTUI_OPENAI_OAUTH_REDIRECT_URI")
         .unwrap_or_else(|_| "http://localhost:1455/auth/callback".into())
 }
+pub(super) const CODEX_UPSTREAM: &str = "https://chatgpt.com/backend-api/codex";
+
 #[must_use]
 pub fn openai_upstream() -> String {
     // Codex ChatGPT-backed accounts talk to the chatgpt backend, NOT
     // api.openai.com (matches what the codex CLI + CLIProxyAPI do).
-    std::env::var("CCTUI_OPENAI_UPSTREAM")
-        .unwrap_or_else(|_| "https://chatgpt.com/backend-api/codex".into())
+    std::env::var("CCTUI_OPENAI_UPSTREAM").unwrap_or_else(|_| CODEX_UPSTREAM.into())
 }
 
 /// Fireworks' OpenAI-compatible inference base. A provider row's `base_url`
@@ -202,6 +203,8 @@ const fn rules(family: Family) -> &'static [PathRule] {
     ];
     const OPENAI: &[PathRule] = &[
         rule(&["POST", "GET"], "/responses", true),
+        rule(&["POST"], "/images/generations", false),
+        rule(&["POST"], "/images/edits", false),
         rule(&["POST"], "/chat/completions", false),
         rule(&["POST"], "/completions", false),
         rule(&["GET"], "/models", true),
@@ -225,12 +228,12 @@ const fn rules(family: Family) -> &'static [PathRule] {
 }
 
 /// The model a Gemini call names in its path (`/v1beta/models/<model>:<rpc>`),
-/// which the request body never carries.
+/// which the request body never carries. Read decoded, as the upstream reads it.
 #[must_use]
 pub fn google_path_model(tail: &str) -> Option<String> {
-    let rest = ["/v1beta/models/", "/v1/models/"].iter().find_map(|p| tail.strip_prefix(*p))?;
-    let model = rest.split(['?', '/']).next().unwrap_or_default();
-    let model = model.split(':').next().unwrap_or_default();
+    let path = percent_decode(tail.split('?').next().unwrap_or_default());
+    let rest = ["/v1beta/models/", "/v1/models/"].iter().find_map(|p| path.strip_prefix(*p))?;
+    let model = rest.split(['/', ':']).next().unwrap_or_default();
     (!model.is_empty()).then(|| model.to_owned())
 }
 
@@ -329,140 +332,10 @@ pub fn gateway_path_permitted(
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
-    use super::{Family, GatewayPathError, gateway_path_permitted as permitted};
-
-    #[test]
-    fn the_paths_each_harness_calls_are_forwarded() {
-        for (family, method, tail) in [
-            (Family::Anthropic, "POST", "/v1/messages"),
-            (Family::Anthropic, "POST", "/v1/messages/count_tokens"),
-            (Family::Anthropic, "GET", "/v1/models"),
-            (Family::Anthropic, "GET", "/v1/models/claude-opus-5"),
-            (Family::Openai, "POST", "/responses"),
-            (Family::Openai, "POST", "/responses/compact"),
-            (Family::Openai, "GET", "/responses"),
-            (Family::Openai, "GET", "/models"),
-            (Family::Openai, "POST", "/chat/completions"),
-            (Family::Fireworks, "POST", "/chat/completions"),
-            (Family::Fireworks, "GET", "/models"),
-            (Family::Google, "POST", "/v1beta/models/gemini-2.5-pro:generateContent"),
-            (Family::Google, "POST", "/v1beta/models/gemini-2.5-pro:streamGenerateContent"),
-            (Family::Google, "POST", "/v1beta/models/gemini-2.5-flash:countTokens"),
-            (Family::Google, "GET", "/v1beta/models"),
-            (Family::Google, "GET", "/v1/models/gemini-2.5-pro"),
-        ] {
-            permitted(family, method, tail).unwrap_or_else(|e| panic!("{method} {tail}: {e}"));
-        }
-        permitted(Family::Anthropic, "post", "/v1/messages").unwrap();
-        permitted(Family::Anthropic, "POST", "/v1/messages/").unwrap();
-    }
-
-    #[test]
-    fn dot_segments_cannot_escape_the_upstream_base_path() {
-        for tail in [
-            "/../v1/organizations",
-            "/responses/../../me",
-            "/%2e%2e/me",
-            "/%2E%2E/me",
-            "/responses/%2e%2e%2fme",
-            "/./responses",
-            "/%2e/responses",
-        ] {
-            assert_eq!(
-                permitted(Family::Openai, "POST", tail),
-                Err(GatewayPathError::DotSegment),
-                "{tail} must be refused as a dot segment"
-            );
-        }
-    }
-
-    #[test]
-    fn empty_segments_are_refused() {
-        for tail in ["//me", "/responses//x", "/%2f%2fme"] {
-            assert_eq!(
-                permitted(Family::Openai, "POST", tail),
-                Err(GatewayPathError::EmptySegment),
-                "{tail}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_known_path_with_the_wrong_method_is_refused() {
-        assert_eq!(
-            permitted(Family::Anthropic, "DELETE", "/v1/messages"),
-            Err(GatewayPathError::MethodNotAllowed)
-        );
-        assert_eq!(
-            permitted(Family::Anthropic, "GET", "/v1/messages"),
-            Err(GatewayPathError::MethodNotAllowed)
-        );
-        assert_eq!(
-            permitted(Family::Openai, "DELETE", "/responses/resp_1"),
-            Err(GatewayPathError::MethodNotAllowed)
-        );
-    }
-
-    #[test]
-    fn administrative_and_cross_family_paths_are_not_forwarded() {
-        for (family, method, tail) in [
-            (Family::Openai, "GET", "/me"),
-            (Family::Openai, "GET", "/accounts"),
-            (Family::Anthropic, "GET", "/api/oauth/usage"),
-            (Family::Anthropic, "POST", "/v1/organizations/x/invites"),
-            (Family::Anthropic, "POST", "/responses"),
-            (Family::Anthropic, "GET", "/v1/files"),
-            (Family::Fireworks, "POST", "/v1/messages"),
-            (Family::Google, "POST", "/v1beta/cachedContents"),
-            (Family::Google, "GET", "/v1beta/files"),
-            (Family::Google, "POST", "/v1/messages"),
-        ] {
-            assert_eq!(
-                permitted(family, method, tail),
-                Err(GatewayPathError::NotAllowed),
-                "{method} {tail}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_malformed_or_control_laden_tail_is_refused() {
-        for tail in [
-            "v1/messages",
-            "/v1/\u{0}messages",
-            "/v1\\messages",
-            "/v1/messages%5c..%5cx",
-            "/v1/messages%00",
-        ] {
-            assert_eq!(
-                permitted(Family::Anthropic, "POST", tail),
-                Err(GatewayPathError::NotAllowed)
-            );
-        }
-    }
-
-    #[test]
-    fn the_gemini_model_is_read_from_the_path() {
-        use super::google_path_model as model;
-        assert_eq!(
-            model("/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse").as_deref(),
-            Some("gemini-2.5-pro")
-        );
-        assert_eq!(
-            model("/v1/models/gemini-2.5-flash:generateContent").as_deref(),
-            Some("gemini-2.5-flash")
-        );
-        assert_eq!(model("/v1beta/models/gemini-2.5-pro").as_deref(), Some("gemini-2.5-pro"));
-        for none in [
-            "/v1beta/models",
-            "/v1beta/models/",
-            "/v1beta/models/:generateContent",
-            "/chat/completions",
-        ] {
-            assert_eq!(model(none), None, "{none}");
-        }
-    }
+    use super::Family;
 
     #[test]
     fn google_is_a_metered_family_like_fireworks() {

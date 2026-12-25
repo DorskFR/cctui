@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, Input } from '@dorsk/tsumikit';
+	import { Button, Input, Select } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import type { RailOwner } from './coverage.logic';
 	import type { TargetColumn } from './targets.logic';
@@ -11,7 +11,8 @@
 		owners,
 		count,
 		onpick,
-		oncreate
+		oncreate,
+		narrow = false
 	}: {
 		total: number;
 		target: string | null;
@@ -21,7 +22,12 @@
 		count: (target: string) => number;
 		onpick: (target: string | null) => void;
 		oncreate: (name: string) => Promise<boolean>;
+		/** One-line scope dropdown instead of the rail. */
+		narrow?: boolean;
 	} = $props();
+
+	const ALL = '__all__';
+	const NEW = '__new__';
 
 	let adding = $state(false);
 	let draft = $state('');
@@ -37,6 +43,14 @@
 			adding = false;
 			draft = '';
 		}
+	}
+	let scopeEl = $state<HTMLElement | null>(null);
+
+	function pickScope(v: string) {
+		if (v !== NEW) return onpick(v === ALL ? null : v);
+		adding = true;
+		const el = scopeEl?.querySelector('select');
+		if (el) el.value = target ?? ALL;
 	}
 </script>
 
@@ -56,6 +70,53 @@
 	</button>
 {/snippet}
 
+{#snippet addGroup()}
+	<div class="add">
+		<Input
+			size="sm"
+			autofocus
+			bind:value={draft}
+			disabled={saving}
+			aria-label={m.context_page_group_name()}
+			placeholder={m.context_page_group_name_placeholder()}
+			onenter={create}
+			onkeydown={(e) => {
+				if (e.key === 'Escape') adding = false;
+			}}
+		/>
+	</div>
+{/snippet}
+
+{#if narrow}
+	<div class="scope" data-context-rail data-context-scope bind:this={scopeEl}>
+		<Select size="sm" aria-label={m.context_page_rail_label()} bind:value={() => target ?? ALL, pickScope}>
+			<option value={ALL}>{m.l3_context_scope_option({ name: m.context_page_all_entries(), count: total })}</option>
+			{#if groups.length}
+				<optgroup label={m.context_page_groups()}>
+					{#each groups as g (g.id)}
+						<option value={g.id}>{m.l3_context_scope_option({ name: g.name, count: count(g.id) })}</option>
+					{/each}
+					<option value={NEW}>{m.l3_context_scope_new_group()}</option>
+				</optgroup>
+			{/if}
+			{#each owners as o (o.owner)}
+				<optgroup label={o.label}>
+					{#each o.machines as mc (mc.id)}
+						<option value={mc.id}
+							>{m.l3_context_scope_option({
+								name: mc.online ? mc.name : m.l3_context_scope_offline({ name: mc.name }),
+								count: count(mc.id)
+							})}</option
+						>
+					{/each}
+				</optgroup>
+			{/each}
+		</Select>
+		{#if adding}
+			{@render addGroup()}
+		{/if}
+	</div>
+{:else}
 <nav class="rail" aria-label={m.context_page_rail_label()} data-context-rail>
 	{@render row(null, m.context_page_all_entries(), total, null)}
 	{#if groups.length}
@@ -66,24 +127,8 @@
 		{#each groups as g (g.id)}
 			{@render row(g.id, g.name, count(g.id), 'group')}
 		{/each}
-		{#if !adding}
-			<button type="button" class="t newg" onclick={() => (adding = true)}>{m.context_page_new_group()}</button>
-		{/if}
 		{#if adding}
-			<div class="add">
-				<Input
-					size="sm"
-					autofocus
-					bind:value={draft}
-					disabled={saving}
-					aria-label={m.context_page_group_name()}
-					placeholder={m.context_page_group_name_placeholder()}
-					onenter={create}
-					onkeydown={(e) => {
-						if (e.key === 'Escape') adding = false;
-					}}
-				/>
-			</div>
+			{@render addGroup()}
 		{/if}
 	{/if}
 	{#each owners as o (o.owner)}
@@ -93,6 +138,7 @@
 		{/each}
 	{/each}
 </nav>
+{/if}
 
 <style>
 	.rail {
@@ -177,39 +223,13 @@
 	.add {
 		padding: var(--sp-1) var(--sp-3);
 	}
-	.newg {
-		display: none;
+	.scope {
+		display: flex;
+		flex-direction: column;
+		gap: var(--sp-1);
+		min-width: 0;
 	}
-	@media (max-width: 63.999rem) {
-		.rail {
-			flex-direction: row;
-			overflow-x: auto;
-			overflow-y: hidden;
-			gap: var(--sp-1);
-			padding: var(--sp-1);
-		}
-		h2 {
-			display: none;
-		}
-		.t {
-			width: auto;
-			flex: none;
-			max-width: 14rem;
-			min-height: 2.75rem;
-			border-radius: var(--r-pill);
-			background: var(--bg-elevated-2);
-		}
-		.t.on {
-			box-shadow: inset 0 0 0 1px var(--accent);
-		}
-		.newg {
-			display: flex;
-			color: var(--accent);
-		}
-		.add {
-			flex: none;
-			width: 12rem;
-			align-self: center;
-		}
+	.scope .add {
+		padding: 0;
 	}
 </style>

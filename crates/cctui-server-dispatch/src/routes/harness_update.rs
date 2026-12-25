@@ -35,7 +35,7 @@ fn parse(v: Option<serde_json::Value>) -> Option<HarnessUpdatePolicy> {
         .map(HarnessUpdatePolicy::normalized)
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "instance_policy"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn instance_policy(pool: &sqlx::PgPool) -> Option<HarnessUpdatePolicy> {
     parse(
         sqlx::query_scalar::<_, serde_json::Value>(
@@ -49,11 +49,7 @@ async fn instance_policy(pool: &sqlx::PgPool) -> Option<HarnessUpdatePolicy> {
     )
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "machine_policy", machine_id = %machine_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 async fn machine_policy(pool: &sqlx::PgPool, machine_id: Uuid) -> Option<HarnessUpdatePolicy> {
     parse(
         sqlx::query_scalar::<_, Option<serde_json::Value>>(
@@ -68,11 +64,7 @@ async fn machine_policy(pool: &sqlx::PgPool, machine_id: Uuid) -> Option<Harness
     )
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "effective_policy", machine_id = %machine_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn effective_policy(pool: &sqlx::PgPool, machine_id: Uuid) -> HarnessUpdatePolicy {
     let instance = instance_policy(pool).await;
     let machine = machine_policy(pool, machine_id).await;
@@ -81,11 +73,7 @@ pub async fn effective_policy(pool: &sqlx::PgPool, machine_id: Uuid) -> HarnessU
 
 /// Persist the heartbeat's report and resend the policy if the daemon holds
 /// a different one.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "on_heartbeat", machine_id = %machine_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn on_heartbeat(state: &impl DispatchCore, machine_id: Uuid, report: &HarnessReport) {
     let stored = HarnessReport { policy: None, ..report.clone() };
     if let Err(err) = sqlx::query(
@@ -112,7 +100,7 @@ pub async fn on_heartbeat(state: &impl DispatchCore, machine_id: Uuid, report: &
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "read_info"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn read_info(pool: &sqlx::PgPool) -> Result<HarnessAutoupdateInfo, sqlx::Error> {
     type Row = (
         Uuid,
@@ -147,11 +135,7 @@ async fn read_info(pool: &sqlx::PgPool) -> Result<HarnessAutoupdateInfo, sqlx::E
     Ok(HarnessAutoupdateInfo { instance, machines })
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "read", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn read<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -160,11 +144,7 @@ pub async fn read<S: DispatchCore>(
     Ok(Json(read_info(state.pool()).await?))
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "set_instance", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn set_instance<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -195,7 +175,7 @@ pub async fn set_instance<S: DispatchCore>(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "set_machine", user_id = %ctx.user_id, machine_id = %machine_id),
+    fields(user_id = %ctx.user_id, machine_id = %machine_id)
 )]
 pub async fn set_machine<S: DispatchCore>(
     State(state): State<S>,
@@ -213,7 +193,7 @@ pub async fn set_machine<S: DispatchCore>(
     .execute(state.pool())
     .await?;
     if res.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
+        return Err(AppError::not_found("machine not found"));
     }
     Ok(Json(read_info(state.pool()).await?))
 }
@@ -244,11 +224,7 @@ fn daemon_too_old(machine: &str) -> String {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "restart_harness",
-        user_id = %ctx.user_id,
-        machine_id = %machine_id,
-    ),
+    fields(user_id = %ctx.user_id, machine_id = %machine_id)
 )]
 pub async fn restart_harness<S: DispatchCore>(
     State(state): State<S>,
@@ -258,10 +234,7 @@ pub async fn restart_harness<S: DispatchCore>(
 ) -> Result<StatusCode, AppError> {
     admin(&ctx)?;
     if !drain_restartable(&req.harness) {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("{} has no drain restart", req.harness),
-        ));
+        return Err(AppError::bad_request(format!("{} has no drain restart", req.harness)));
     }
     let online: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM machines WHERE id = $1 AND revoked_at IS NULL)",
@@ -270,11 +243,11 @@ pub async fn restart_harness<S: DispatchCore>(
     .fetch_one(state.pool())
     .await?;
     if !online {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
+        return Err(AppError::not_found("machine not found"));
     }
     let (name, report) = crate::machine_adapters::machine_report(state.pool(), machine_id).await?;
     if !drain_supported(report.as_ref()) {
-        return Err(AppError::new(StatusCode::CONFLICT, daemon_too_old(&name)));
+        return Err(AppError::conflict(daemon_too_old(&name)));
     }
     state
         .bus()

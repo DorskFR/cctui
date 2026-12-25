@@ -103,3 +103,77 @@ describe('ScrollController.centerOnSeq', () => {
 		expect(classes.has('line-focus')).toBe(true);
 	});
 });
+
+describe('ScrollController while the reader is scrolled up', () => {
+	function scrolledUp() {
+		const c = new ScrollController();
+		const el = attach(c, { scrollHeight: 2000, clientHeight: 800, scrollTop: 400 });
+		c.unstick();
+		return { c, el };
+	}
+
+	it('an appended message neither moves scrollTop nor re-sticks', () => {
+		const { c, el } = scrolledUp();
+		el.scrollHeight = 2600;
+		c.followIfStuck();
+		c.onScroll();
+		expect(el.scrollTop).toBe(400);
+		expect(c.stuck).toBe(false);
+	});
+
+	it('content shrinking under the reader onto the bottom does not re-stick', () => {
+		const { c, el } = scrolledUp();
+		// A bubble above re-clamps; the browser clamps scrollTop to the new max.
+		el.scrollHeight = 1200;
+		c.onScroll();
+		expect(el.scrollTop).toBe(400);
+		expect(c.stuck).toBe(false);
+	});
+
+	it('a scrollbar drag down to the bottom still re-pins', () => {
+		const { c, el } = scrolledUp();
+		el.scrollTop = 1200;
+		c.onScroll();
+		expect(c.stuck).toBe(true);
+	});
+
+	it('the user’s own send re-pins', () => {
+		const { c } = scrolledUp();
+		c.stickToBottom();
+		expect(c.stuck).toBe(true);
+	});
+});
+
+describe('ScrollController at the bottom', () => {
+	it('follows an appended message', async () => {
+		const c = new ScrollController();
+		const el = attach(c, { scrollHeight: 2000, clientHeight: 800, scrollTop: 1200 });
+		c.resetForSession();
+		el.scrollHeight = 2600;
+		c.followIfStuck();
+		await new Promise((r) => requestAnimationFrame(r));
+		expect(el.scrollTop).toBe(2600);
+		expect(c.stuck).toBe(true);
+	});
+});
+
+describe('ScrollController.expansions', () => {
+	it('keeps bubbles open by seq and reports reading from the pin', () => {
+		const c = new ScrollController();
+		attach(c, { scrollHeight: 2000, clientHeight: 800, scrollTop: 400 });
+		expect(c.expansions.reading()).toBe(false);
+		c.unstick();
+		expect(c.expansions.reading()).toBe(true);
+		c.expansions.set(7, true);
+		expect(c.expansions.isOpen(7)).toBe(true);
+		c.expansions.set(7, false);
+		expect(c.expansions.isOpen(7)).toBe(false);
+	});
+
+	it('forgets open bubbles on a session switch', () => {
+		const c = new ScrollController();
+		c.expansions.set(7, true);
+		c.resetForSession();
+		expect(c.expansions.isOpen(7)).toBe(false);
+	});
+});

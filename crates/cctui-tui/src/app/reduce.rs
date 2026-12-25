@@ -18,7 +18,7 @@ pub fn reduce(app: &mut App, action: Action) -> Vec<Effect> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn reduce_action(app: &mut App, action: Action) -> Vec<Effect> {
+pub(super) fn reduce_action(app: &mut App, action: Action) -> Vec<Effect> {
     match action {
         Action::Auth(auth) => super::identity::reduce_auth(app, auth),
         Action::RowAction(action) => row_actions::reduce_row_actions(app, action),
@@ -47,6 +47,9 @@ fn reduce_action(app: &mut App, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::PasteText(text) => {
+            if let Some(effects) = super::paste::into_field(app, &text) {
+                return effects;
+            }
             app.input_active = true;
             app.message_input.insert_str(&text);
             super::drafts::on_input(app)
@@ -510,6 +513,8 @@ fn register_session(app: &mut App, session: cctui_proto::models::Session) {
         ended_at: None,
         auto_archive_at: None,
         archived_by: None,
+        archived_at: None,
+        archive_when_done: false,
         keepalive: None,
         last_keepalive_at: None,
         launch_at: None,
@@ -521,7 +526,10 @@ fn register_session(app: &mut App, session: cctui_proto::models::Session) {
         context_tokens: None,
         context_window: None,
         auto_followup_at: None,
+        auto_followup_held: None,
         auto_followup_override: None,
+        voice_override: None,
+        answers_children: false,
     });
     app.update_aggregates();
 }

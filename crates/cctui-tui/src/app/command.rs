@@ -16,6 +16,8 @@ pub enum Command {
     Fork,
     /// Resume an ended session.
     Resume,
+    /// Give a child session its own place in the list.
+    Detach,
     /// `None` opens the picker; a named mode is applied outright.
     Harness(Option<super::harness_mode::HarnessMode>),
 }
@@ -27,11 +29,12 @@ pub fn parse(input: &str) -> Result<Command, String> {
     let verb = words.next().ok_or_else(|| "type a command".to_owned())?;
     match verb {
         "attach" | "a" => {
-            let rest: Vec<&str> = words.collect();
-            if rest.is_empty() {
+            // As typed, not word by word: a name may hold two blanks in a row.
+            let path = input.trim_start()[verb.len()..].trim();
+            if path.is_empty() {
                 return Err("usage: :attach <path>".to_owned());
             }
-            Ok(Command::Attach { path: PathBuf::from(rest.join(" ")) })
+            Ok(Command::Attach { path: PathBuf::from(path) })
         }
         // `:fork` takes no options yet; refusing them beats silently dropping them.
         "fork" => {
@@ -45,6 +48,12 @@ pub fn parse(input: &str) -> Result<Command, String> {
                 return Err("usage: :resume".to_owned());
             }
             Ok(Command::Resume)
+        }
+        "detach" => {
+            if words.next().is_some() {
+                return Err("usage: :detach".to_owned());
+            }
+            Ok(Command::Detach)
         }
         // Session-independent: the harness mode is a user setting, so unlike
         // the others this one works with nothing selected.
@@ -71,6 +80,10 @@ pub fn run(app: &mut App, input: &str) -> Vec<Effect> {
             return Vec::new();
         }
     };
+    if !app.features.allows(crate::features::of_command(&command)) {
+        app.toast(Level::Warn, "this server has that turned off");
+        return Vec::new();
+    }
     match command {
         Command::Fork => return super::controls::fork_now(app),
         Command::Resume => {
@@ -87,6 +100,13 @@ pub fn run(app: &mut App, input: &str) -> Vec<Effect> {
     let Some(session) = app.selected_session().cloned() else { return Vec::new() };
     match command {
         Command::Fork | Command::Resume | Command::Harness(_) => Vec::new(),
+        Command::Detach if super::session_list::nests_under_parent(&session) => {
+            vec![Effect::DetachSession { session_id: session.id }]
+        }
+        Command::Detach => {
+            app.toast(Level::Warn, "only a child session can be detached");
+            Vec::new()
+        }
         Command::Attach { path } => {
             let path = super::cmdline::expand_home(&path.to_string_lossy());
             vec![Effect::ReadAttachment { session_id: session.id, path }]
@@ -95,62 +115,10 @@ pub fn run(app: &mut App, input: &str) -> Vec<Effect> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Command, parse, run};
-    use crate::app::action::Effect;
-    use crate::app::state::App;
-    use crate::testsupport::session;
-
-    fn app() -> App {
-        let mut app = App::new();
-        app.sessions = vec![session("s-a", "alpha", "active", "working")];
-        app.update_aggregates();
-        app
-    }
-
-    /// `:fork` needs no confirmation — typing it is already deliberate — and
-    /// fires the same effect `Ctrl-f` does once confirmed.
-    #[test]
-    fn fork_takes_no_arguments_and_forks_the_selected_session() {
-        assert_eq!(parse("fork"), Ok(Command::Fork));
-        assert_eq!(parse("harness"), Ok(Command::Harness(None)));
-        assert_eq!(
-            parse("harness sdk"),
-            Ok(Command::Harness(Some(super::super::harness_mode::HarnessMode::Sdk)))
-        );
-        assert!(parse("h oneshot").is_ok());
-        assert!(parse("harness nope").is_err());
-        assert!(parse("harness sdk extra").is_err());
-        assert!(parse("fork now").is_err(), "no arguments to mistype");
-
-        let mut app = app();
-        match run(&mut app, "fork").as_slice() {
-            [Effect::Fork { session_id, .. }] => assert_eq!(session_id, "s-a"),
-            other => panic!("expected one fork effect, got {} effects", other.len()),
-        }
-        assert!(app.controls.armed.is_none(), "the command line does not arm anything");
-    }
-
-    #[test]
-    fn every_way_of_getting_it_wrong_explains_itself() {
-        assert!(parse("").is_err());
-        assert!(parse("resume now").unwrap_err().contains("usage"));
-        assert!(parse("frobnicate").unwrap_err().contains("not a command"));
-    }
-
-    #[test]
-    fn a_bad_command_toasts_instead_of_running() {
-        let mut app = app();
-        assert!(run(&mut app, "export md").is_empty());
-        assert!(app.toasts.latest().expect("a toast").text.contains("not a command"));
-    }
-}
-
+mod every_case;
 #[cfg(test)]
 mod attach_tests {
-    use std::path::PathBuf;
-
-    use super::{Command, parse, run};
+    use super::run;
     use crate::app::action::Effect;
     use crate::app::state::App;
     use crate::testsupport::session;
@@ -160,31 +128,6 @@ mod attach_tests {
         app.sessions = vec![session("s-a", "alpha", "active", "working")];
         app.update_aggregates();
         app
-    }
-
-    #[test]
-    fn attach_takes_a_path_under_either_spelling() {
-        assert_eq!(
-            parse("attach /tmp/a.txt"),
-            Ok(Command::Attach { path: PathBuf::from("/tmp/a.txt") })
-        );
-        assert_eq!(
-            parse("a /tmp/a.txt"),
-            Ok(Command::Attach { path: PathBuf::from("/tmp/a.txt") })
-        );
-    }
-
-    #[test]
-    fn a_path_with_spaces_survives_as_one_path() {
-        assert_eq!(
-            parse("attach /tmp/my notes.txt"),
-            Ok(Command::Attach { path: PathBuf::from("/tmp/my notes.txt") })
-        );
-    }
-
-    #[test]
-    fn attach_without_a_path_says_how_to_use_it() {
-        assert_eq!(parse("attach"), Err("usage: :attach <path>".to_owned()));
     }
 
     #[test]

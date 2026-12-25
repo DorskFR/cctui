@@ -44,7 +44,8 @@ export function toSpec(item: Pick<ContextItem, keyof ContextItemSpec>): ContextI
 		scope_ref: item.scope_ref ?? null,
 		match: cleanMatch(item.match),
 		tags: item.tags ?? [],
-		enabled: item.enabled
+		enabled: item.enabled,
+		must_deliver: item.must_deliver ?? false
 	};
 }
 
@@ -88,11 +89,16 @@ export const parsePaths = (text: string) =>
 		.map((p) => p.trim())
 		.filter(Boolean);
 
+/** `title` is a title past the server's cap; a blank one is fine. */
 export type Problem = 'title' | 'name' | 'abs_path' | 'body' | 'body_size';
+
+export const TITLE_MAX = 120;
+
+export { shownTitle } from '#lib/components/molecules/context.logic.ts';
 
 export function contextProblems(spec: ContextItemSpec): Problem[] {
 	const out: Problem[] = [];
-	if (!spec.title?.trim()) out.push('title');
+	if ([...(spec.title ?? '').trim()].length > TITLE_MAX) out.push('title');
 	if (!NAME_RE.test(spec.name ?? '')) out.push('name');
 	if ((spec.match?.paths ?? []).some((p) => !p.startsWith('/'))) out.push('abs_path');
 	if (!spec.body?.trim()) out.push('body');
@@ -267,6 +273,7 @@ export function sameSpec(a: ContextItemSpec, b: ContextItemSpec): boolean {
 		const m = cleanMatch(s.match);
 		return JSON.stringify({
 			...s,
+			must_deliver: !!s.must_deliver,
 			scope_ref: s.scope_ref ?? null,
 			match: {
 				...m,

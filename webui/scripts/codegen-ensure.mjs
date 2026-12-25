@@ -5,6 +5,7 @@ import { execSync } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkMessages } from './check-messages.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -12,7 +13,9 @@ export const STEPS = [
 	{
 		script: 'paraglide',
 		output: 'src/lib/paraglide/runtime.js',
-		inputs: ['messages', 'project.inlang/settings.json']
+		inputs: ['messages', 'project.inlang/settings.json', 'vendor/inlang-plugin-message-format'],
+		// An empty catalogue is newer than its inputs, too.
+		check: checkMessages
 	},
 	{
 		script: 'journey:compile',
@@ -34,7 +37,13 @@ export function isStale(step, dir = root) {
 	const out = join(dir, step.output);
 	if (!existsSync(out)) return true;
 	const built = statSync(out).mtimeMs;
-	return step.inputs.some((input) => newestMtime(join(dir, input)) > built);
+	if (step.inputs.some((input) => newestMtime(join(dir, input)) > built)) return true;
+	try {
+		step.check?.(dir);
+		return false;
+	} catch {
+		return true;
+	}
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

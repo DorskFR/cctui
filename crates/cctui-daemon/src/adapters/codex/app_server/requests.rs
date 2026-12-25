@@ -20,11 +20,9 @@ pub struct ThreadInfo {
 #[must_use]
 pub fn thread_info(result: &Value) -> Option<ThreadInfo> {
     let t = result.get("thread")?;
-    let thread_id = t
-        .get("sessionId")
-        .or_else(|| t.get("id"))
-        .and_then(Value::as_str)
-        .map(std::string::ToString::to_string)?;
+    // `sessionId` is shared by a whole tree of threads.
+    let thread_id =
+        ["id", "sessionId"].into_iter().find_map(|key| t.get(key)?.as_str())?.to_owned();
     Some(ThreadInfo {
         thread_id,
         cwd: t.get("cwd").and_then(Value::as_str).map(std::string::ToString::to_string),
@@ -32,23 +30,25 @@ pub fn thread_info(result: &Value) -> Option<ThreadInfo> {
     })
 }
 
+pub(in crate::adapters::codex) fn rpc_req(id: i64, method: &str, params: Value) -> Value {
+    let mut req = json!({"jsonrpc": "2.0", "id": id, "method": method});
+    req["params"] = params;
+    req
+}
+
 /// Build the documented `initialize` request. Capabilities are
 /// declared explicitly rather than left to defaults so a protocol change that
 /// flips a default is visible here: cctui speaks the stable (non-experimental)
 /// API and does not participate in upstream attestation.
 pub(super) fn initialize_req() -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": ID_INITIALIZE,
-        "method": "initialize",
-        "params": {
-            "clientInfo": {"name": "cctui", "version": env!("CARGO_PKG_VERSION")},
-            "capabilities": {
-                "experimentalApi": false,
-                "requestAttestation": false,
-            },
+    let params = json!({
+        "clientInfo": {"name": "cctui", "version": env!("CARGO_PKG_VERSION")},
+        "capabilities": {
+            "experimentalApi": false,
+            "requestAttestation": false,
         },
-    })
+    });
+    rpc_req(ID_INITIALIZE, "initialize", params)
 }
 
 /// The `initialized` notification that completes the handshake. Codex expects
@@ -352,12 +352,7 @@ fn thread_fork_req(
 }
 
 pub(super) fn thread_name_set_req(id: i64, thread_id: &str, name: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "thread/name/set",
-        "params": {"threadId": thread_id, "name": name},
-    })
+    rpc_req(id, "thread/name/set", json!({"threadId": thread_id, "name": name}))
 }
 
 /// Build the `input` array for a turn. Staged image attachments ride
@@ -420,7 +415,7 @@ pub(super) fn turn_start_req(
     if let Some(effort) = effort {
         params.insert("effort".to_owned(), json!(effort));
     }
-    json!({"jsonrpc": "2.0", "id": id, "method": "turn/start", "params": params})
+    rpc_req(id, "turn/start", Value::Object(params))
 }
 
 /// Steer a user message into the currently active turn. Unlike
@@ -436,39 +431,32 @@ pub(super) fn turn_steer_req(
     text: &str,
     attachments: &[String],
 ) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "turn/steer",
-        "params": {
-            "threadId": thread_id,
-            "expectedTurnId": expected_turn_id,
-            "input": turn_input_items(text, attachments),
-        },
-    })
+    let params = json!({
+        "threadId": thread_id,
+        "expectedTurnId": expected_turn_id,
+        "input": turn_input_items(text, attachments),
+    });
+    rpc_req(id, "turn/steer", params)
 }
 
 /// Interrupt the active turn. `TurnInterruptParams` requires both
 /// `threadId` and `turnId`; codex rejects the request with `-32602` otherwise.
 pub(super) fn turn_interrupt_req(id: i64, thread_id: &str, turn_id: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "turn/interrupt",
-        "params": {"threadId": thread_id, "turnId": turn_id},
-    })
+    rpc_req(id, "turn/interrupt", json!({"threadId": thread_id, "turnId": turn_id}))
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::super::lifecycle::{LifecycleOp, thread_lifecycle_req};
     use super::*;
 
     #[test]
-    fn thread_info_reads_session_id_and_path() {
+    fn thread_info_reads_the_threads_own_id_and_path() {
         let result = json!({"thread": {
             "id": "019e6628-af3f-7131",
-            "sessionId": "019e6628-af3f-7131",
+            "sessionId": "019e6628-0000-7000",
             "cwd": "/tmp",
             "path": "/home/u/.codex/sessions/2026/05/27/rollout-x-019e6628.jsonl",
         }});
@@ -979,7 +967,8 @@ mod tests {
             let pre = config["hooks"]["PreToolUse"].as_array().unwrap();
             assert_eq!(pre.len(), 3, "{params}");
             assert_eq!(pre[0]["matcher"], "Bash");
-            assert_eq!(pre[0]["hooks"][0]["command"], "deny-shell");
+            let shell = pre[0]["hooks"][0]["command"].as_str().unwrap();
+            assert!(shell.ends_with("apply-patch --tools any --run 'deny-shell'"), "{shell}");
             assert_eq!(pre[1]["matcher"], "apply_patch");
             let edit = pre[1]["hooks"][0]["command"].as_str().unwrap();
             assert!(

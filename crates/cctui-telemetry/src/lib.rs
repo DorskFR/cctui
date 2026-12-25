@@ -10,16 +10,21 @@ use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
+use tracing::level_filters::LevelFilter;
+use tracing::subscriber::Interest;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
 pub mod db;
+mod function_name;
 #[cfg(feature = "http")]
 pub mod http;
 #[doc(hidden)]
 pub mod testing;
+
+use function_name::NameFunctions;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const TRACEPARENT: &str = "traceparent";
@@ -79,6 +84,7 @@ pub fn init(
     let _ = tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_filter(env_filter(default_filter)))
         .with(otel)
+        .with(AskForEach)
         .try_init();
     if let Some(err) = build_error {
         tracing::warn!(%err, "OTLP trace exporter could not be built; tracing export disabled");
@@ -145,7 +151,8 @@ fn build_provider(
 ) -> Result<SdkTracerProvider, opentelemetry_otlp::ExporterBuildError> {
     let exporter = opentelemetry_otlp::SpanExporter::builder().with_http().build()?;
     let processor =
-        BatchSpanProcessor::builder(exporter, opentelemetry_sdk::runtime::Tokio).build();
+        BatchSpanProcessor::builder(NameFunctions(exporter), opentelemetry_sdk::runtime::Tokio)
+            .build();
     Ok(SdkTracerProvider::builder()
         .with_span_processor(processor)
         .with_resource(resource(service_name, service_version))
@@ -166,6 +173,25 @@ fn resource(service_name: &'static str, service_version: &'static str) -> Resour
     builder.build()
 }
 
+/// Has the filters asked for every single event.
+///
+/// Layers with a filter of their own keep its last answer until an event takes
+/// it. The `log` bridge asks without sending one, as sqlx makes it do before
+/// each query, and an event whose filters are not asked again then goes by that
+/// answer: it is lost, whatever its level.
+struct AskForEach;
+
+impl<S: tracing::Subscriber> Layer<S> for AskForEach {
+    fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> Interest {
+        Interest::sometimes()
+    }
+
+    /// Leaves the level to the filters; `None` would let every trace event in.
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(LevelFilter::OFF)
+    }
+}
+
 fn env_filter(default_filter: &str) -> EnvFilter {
     EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter))
 }
@@ -180,6 +206,9 @@ const EXPORTED_TARGETS: &[&str] = &[
     "otel=info",
 ];
 
+/// Holds what the user said aloud: for the log only, where it is turned on.
+const NEVER_EXPORTED: &str = "cctui_voice_route=off";
+
 /// The log filter, widened so request, WS-frame and daemon spans are exported
 /// whatever the log targets are.
 fn otel_filter(default_filter: &str) -> EnvFilter {
@@ -187,7 +216,7 @@ fn otel_filter(default_filter: &str) -> EnvFilter {
 }
 
 fn widen(filter: EnvFilter) -> EnvFilter {
-    EXPORTED_TARGETS.iter().fold(filter, |filter, directive| {
+    EXPORTED_TARGETS.iter().chain([&NEVER_EXPORTED]).fold(filter, |filter, directive| {
         filter.add_directive(directive.parse().expect("static directive parses"))
     })
 }

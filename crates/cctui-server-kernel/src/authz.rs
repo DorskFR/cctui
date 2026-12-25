@@ -17,7 +17,7 @@ use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::MethodRouter;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -26,6 +26,7 @@ use cctui_proto::api::routes;
 use cctui_proto::features::FeatureSet;
 
 use crate::auth::{AuthContext, KeyKind, Scope};
+use crate::error::AppError;
 
 /// How identity is proven for a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,12 +77,11 @@ impl IdFrom {
 #[allow(dead_code)]
 pub enum ResourceKind {
     Session,
-    Dispatcher,
+    /// A session's result, which its dispatch already has before the worker
+    /// registers a session row.
+    SessionResult,
     User,
-    Account,
     Machine,
-    Prompt,
-    ApiKey,
 }
 
 /// The escape-hatch signature: receives the principal and the resolved id (if any).
@@ -101,6 +101,9 @@ pub enum Authz {
     /// A human principal: a user or admin token with `Read`, never a machine,
     /// dispatcher, worker or plugin key.
     Human,
+    /// [`Authz::Human`] plus a write-class scope ([`WRITE_SCOPES`]): a person's
+    /// route that changes accounts, profiles, context or other settings.
+    HumanWrite,
     /// A capability gate, no object: `ctx.requires(scope)`.
     Scope(Scope),
     /// A per-object gate checked by [`authorize_resource`].
@@ -115,6 +118,7 @@ impl std::fmt::Debug for Authz {
             Self::Authenticated => write!(f, "Authenticated"),
             Self::Write => write!(f, "Write"),
             Self::Human => write!(f, "Human"),
+            Self::HumanWrite => write!(f, "HumanWrite"),
             Self::Scope(s) => write!(f, "Scope({s:?})"),
             Self::Resource(k, a, i) => write!(f, "Resource({k:?}, {a:?}, {i:?})"),
             Self::Custom(_) => write!(f, "Custom(..)"),
@@ -123,7 +127,7 @@ impl std::fmt::Debug for Authz {
 }
 
 /// The scopes that let a principal message, kill, fork or reconfigure a
-/// session, or edit settings.
+/// session, or edit settings, accounts and what else a person configures.
 ///
 /// Both already confer making an agent run: `spawn` starts sessions,
 /// `dispatch` routes work into them.
@@ -150,11 +154,31 @@ impl Authz {
             Self::Authenticated => can_read(ctx),
             Self::Write => can_read(ctx) && can_write(ctx),
             Self::Human => crate::auth::human_reader(ctx, kind),
+            Self::HumanWrite => crate::auth::human_reader(ctx, kind) && can_write(ctx),
             Self::Scope(s) => ctx.has(*s),
             Self::Resource(resource, action, _) => {
                 can_read(ctx) && role_permits(ctx, *resource, *action)
             }
         }
+    }
+
+    /// What a caller refused by [`Self::permits_scopes`] lacks.
+    fn refusal(&self, ctx: &AuthContext, kind: &KeyKind) -> String {
+        if self.human_only() && !(kind.is_human() && ctx.machine_id.is_none()) {
+            return "a person's key is needed: machine, dispatcher, worker and plugin keys are \
+                    refused here"
+                .to_owned();
+        }
+        let reads = if self.human_only() { ctx.has(Scope::Read) } else { can_read(ctx) };
+        let missing = match self {
+            Self::Scope(s) => *s,
+            _ if reads => self.doc_scope(),
+            _ => Scope::Read,
+        };
+        if missing == Scope::Spawn && !matches!(self, Self::Scope(_)) {
+            return "this key needs the `spawn` or `dispatch` scope".to_owned();
+        }
+        format!("this key needs the `{missing}` scope")
     }
 
     /// The object half only: the caller has checked [`Self::permits_scopes`].
@@ -166,9 +190,12 @@ impl Authz {
         pool: Option<&PgPool>,
     ) -> Result<(), StatusCode> {
         match self {
-            Self::Public | Self::Authenticated | Self::Write | Self::Human | Self::Scope(_) => {
-                Ok(())
-            }
+            Self::Public
+            | Self::Authenticated
+            | Self::Write
+            | Self::Human
+            | Self::HumanWrite
+            | Self::Scope(_) => Ok(()),
             Self::Resource(kind, action, _id_from) => {
                 // The caller supplies the pool for every `Resource` policy; its
                 // absence is a wiring bug, not a client error.
@@ -188,7 +215,7 @@ impl Authz {
 
     #[must_use]
     pub const fn human_only(&self) -> bool {
-        matches!(self, Self::Human)
+        matches!(self, Self::Human | Self::HumanWrite)
     }
 
     /// The minimum [`Scope`] advertised in `OpenAPI`/`llms.txt`: `s` for
@@ -198,7 +225,9 @@ impl Authz {
     pub const fn doc_scope(&self) -> Scope {
         match self {
             Self::Scope(s) => *s,
-            Self::Write | Self::Resource(_, Action::Write | Action::Admin, _) => Scope::Spawn,
+            Self::Write
+            | Self::HumanWrite
+            | Self::Resource(_, Action::Write | Action::Admin, _) => Scope::Spawn,
             _ => Scope::Read,
         }
     }
@@ -296,17 +325,38 @@ impl Resource for SessionResource {
     }
 }
 
-pub use crate::resource_owners::{Shareable, shareable_owner};
+/// A session's result: the session rules while the row exists, else the user
+/// whose dispatch the id names. Anybody else keeps the `404` of an unknown id.
+struct SessionResultResource;
+impl Resource for SessionResultResource {
+    async fn owner_of(id: &str, pool: &PgPool) -> Result<Option<Uuid>, sqlx::Error> {
+        SessionResource::owner_of(id, pool).await
+    }
 
-async fn shareable_owner_str(
-    kind: Shareable,
-    id: &str,
-    pool: &PgPool,
-) -> Result<Option<Uuid>, sqlx::Error> {
-    // A non-UUID id can never name a real row → absent (404).
-    let Ok(uuid) = Uuid::parse_str(id) else { return Ok(None) };
-    shareable_owner(kind, uuid, pool).await
+    async fn authorize(
+        ctx: &AuthContext,
+        action: Action,
+        id: &str,
+        pool: &PgPool,
+    ) -> Result<Decision, sqlx::Error> {
+        let decision = SessionResource::authorize(ctx, action, id, pool).await?;
+        if decision != Decision::NotFound || action != Action::Read {
+            return Ok(decision);
+        }
+        let dispatched: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM dispatch_records r \
+                            WHERE r.session_id = $1 AND r.user_id = $2 \
+                              AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = r.session_id))",
+        )
+        .bind(id)
+        .bind(ctx.user_id)
+        .fetch_one(pool)
+        .await?;
+        Ok(if dispatched { Decision::Allowed } else { Decision::NotFound })
+    }
 }
+
+pub use crate::resource_owners::{Shareable, shareable_owner};
 
 /// Machines are owned directly (`machines.user_id`). Used by the machine-scoped
 /// filesystem route (`fs::list_dirs`). The id is the machine UUID as text.
@@ -314,15 +364,9 @@ struct MachineResource;
 impl Resource for MachineResource {
     const SHARE_TYPE: Option<&'static str> = Some(Shareable::Machine.as_share_type());
     async fn owner_of(id: &str, pool: &PgPool) -> Result<Option<Uuid>, sqlx::Error> {
-        shareable_owner_str(Shareable::Machine, id, pool).await
-    }
-}
-
-struct DispatcherResource;
-impl Resource for DispatcherResource {
-    const SHARE_TYPE: Option<&'static str> = Some(Shareable::Dispatcher.as_share_type());
-    async fn owner_of(id: &str, pool: &PgPool) -> Result<Option<Uuid>, sqlx::Error> {
-        shareable_owner_str(Shareable::Dispatcher, id, pool).await
+        // A non-UUID id can never name a real row → absent (404).
+        let Ok(uuid) = Uuid::parse_str(id) else { return Ok(None) };
+        shareable_owner(Shareable::Machine, uuid, pool).await
     }
 }
 
@@ -331,44 +375,6 @@ struct UserResource;
 impl Resource for UserResource {
     async fn owner_of(id: &str, _pool: &PgPool) -> Result<Option<Uuid>, sqlx::Error> {
         Ok(Uuid::parse_str(id).ok())
-    }
-}
-
-/// Accounts may be shared via `resource_shares`; a grant only confers use/read
-/// because the edit/delete handlers fold ownership into their SQL.
-struct AccountResource;
-impl Resource for AccountResource {
-    const SHARE_TYPE: Option<&'static str> = Some(Shareable::Account.as_share_type());
-    async fn owner_of(id: &str, pool: &PgPool) -> Result<Option<Uuid>, sqlx::Error> {
-        shareable_owner_str(Shareable::Account, id, pool).await
-    }
-}
-
-/// Prompts are owned directly (`prompts.user_id`). A legacy NULL-owner
-/// row resolves to `None` → 404 for non-admins (admins short-circuit earlier).
-struct PromptResource;
-impl Resource for PromptResource {
-    async fn owner_of(id: &str, pool: &PgPool) -> Result<Option<Uuid>, sqlx::Error> {
-        let Ok(uuid) = Uuid::parse_str(id) else { return Ok(None) };
-        let owner: Option<Option<Uuid>> =
-            sqlx::query_scalar("SELECT user_id FROM prompts WHERE id = $1")
-                .bind(uuid)
-                .fetch_optional(pool)
-                .await?;
-        Ok(owner.flatten())
-    }
-}
-
-struct ApiKeyResource;
-impl Resource for ApiKeyResource {
-    async fn owner_of(id: &str, pool: &PgPool) -> Result<Option<Uuid>, sqlx::Error> {
-        let Ok(uuid) = Uuid::parse_str(id) else { return Ok(None) };
-        let owner: Option<Option<Uuid>> =
-            sqlx::query_scalar("SELECT user_id FROM api_keys WHERE id = $1")
-                .bind(uuid)
-                .fetch_optional(pool)
-                .await?;
-        Ok(owner.flatten())
     }
 }
 
@@ -394,12 +400,11 @@ async fn authorize_resource(
     };
     let decision = match kind {
         ResourceKind::Session => SessionResource::authorize(ctx, action, id, pool).await,
+        ResourceKind::SessionResult => {
+            SessionResultResource::authorize(ctx, action, id, pool).await
+        }
         ResourceKind::Machine => MachineResource::authorize(ctx, action, id, pool).await,
-        ResourceKind::Dispatcher => DispatcherResource::authorize(ctx, action, id, pool).await,
         ResourceKind::User => UserResource::authorize(ctx, action, id, pool).await,
-        ResourceKind::Account => AccountResource::authorize(ctx, action, id, pool).await,
-        ResourceKind::Prompt => PromptResource::authorize(ctx, action, id, pool).await,
-        ResourceKind::ApiKey => ApiKeyResource::authorize(ctx, action, id, pool).await,
     }
     .map_err(|e| {
         tracing::error!("db error (authz {kind:?}): {e}");
@@ -444,7 +449,7 @@ pub async fn authorize_machine_read(
 }
 
 /// The session owner lookup shared by the HTTP guard and the WS path.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "session_owner", session_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %id))]
 pub async fn session_owner(id: &str, pool: &PgPool) -> Result<Option<Uuid>, sqlx::Error> {
     SessionResource::owner_of(id, pool).await
 }
@@ -458,8 +463,10 @@ pub struct RouteDescriptor {
     pub path: &'static str,
     pub authn: Authn,
     pub authz: Authz,
-    /// One-line description emitted into the `OpenAPI` `summary` and `llms.txt`.
+    /// From the proto route table; emitted into the `OpenAPI` `summary` and `llms.txt`.
     pub summary: &'static str,
+    /// Registered by [`Routes::add_step_up`], for a method it guards.
+    pub step_up: bool,
 }
 
 /// Public base prefix every descriptor path nests under.
@@ -471,6 +478,11 @@ pub const API_PREFIX: &str = "/api/v1";
 /// mounted outside `auth_middleware`, which 401s a tokenless request before any
 /// route layer runs.
 pub const PUBLIC_PATHS: &[&str] = &["/hooks/{id}", "/version"];
+
+/// The proto route table's entry for a registered route.
+fn tabled(method: &Method, path: &str) -> Option<&'static routes::Route> {
+    routes::find(routes::Method::parse(method.as_str())?, path)
+}
 
 pub struct Routes<S> {
     router: Router<S>,
@@ -499,9 +511,7 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
 
     fn mounted(&self, methods: &[Method], path: &str) -> bool {
         methods.iter().all(|method| {
-            routes::Method::parse(method.as_str())
-                .and_then(|m| routes::find(m, path))
-                .is_none_or(|route| self.features.allows(route.feature))
+            tabled(method, path).is_none_or(|route| self.features.allows(route.feature))
         })
     }
 
@@ -514,7 +524,6 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
         mut self,
         methods: &[Method],
         path: &'static str,
-        summary: &'static str,
         handler: MethodRouter<S>,
         authn: Authn,
         authz: Authz,
@@ -546,10 +555,35 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
                 path,
                 authn,
                 authz: authz.clone(),
-                summary,
+                summary: tabled(method, path).map_or("", |route| route.summary),
+                step_up: false,
             });
         }
         self
+    }
+
+    /// [`Routes::add`] for a route whose POST hands out a credential that
+    /// outlives a browser session, whose PATCH widens one, or whose DELETE
+    /// takes a passkey away: see [`crate::step_up`]. The policy runs first, so nobody is asked for a
+    /// passkey to be refused afterwards.
+    #[must_use]
+    #[allow(clippy::similar_names)]
+    pub fn add_step_up(
+        self,
+        methods: &[Method],
+        path: &'static str,
+        handler: MethodRouter<S>,
+        authn: Authn,
+        authz: Authz,
+    ) -> Self {
+        let handler =
+            handler.route_layer(middleware::from_fn(crate::step_up::require_recent_sign_in));
+        let mut routes = self.add(methods, path, handler, authn, authz);
+        let added = |d: &&mut RouteDescriptor| d.path == path && methods.contains(&d.method);
+        for route in routes.descriptors.iter_mut().filter(added) {
+            route.step_up = crate::step_up::guards(&route.method);
+        }
+        routes
     }
 
     pub fn into_parts(self) -> (Router<S>, Router<S>, Vec<RouteDescriptor>) {
@@ -575,7 +609,7 @@ async fn enforce_route(
         request.extensions().get::<KeyKind>().cloned().unwrap_or_else(|| KeyKind::inferred(&ctx));
 
     if !policy.permits_scopes(&ctx, &kind) {
-        return Err(StatusCode::FORBIDDEN);
+        return Ok(AppError::forbidden(policy.refusal(&ctx, &kind)).into_response());
     }
 
     let id = match policy.id_from() {
@@ -751,15 +785,7 @@ mod tests {
     async fn resource_guard_admin_bypasses_every_kind() {
         let pool = sqlx::PgPool::connect_lazy("postgres://invalid").unwrap();
         let admin = admin();
-        for kind in [
-            ResourceKind::Session,
-            ResourceKind::Machine,
-            ResourceKind::Dispatcher,
-            ResourceKind::User,
-            ResourceKind::Account,
-            ResourceKind::Prompt,
-            ResourceKind::ApiKey,
-        ] {
+        for kind in [ResourceKind::Session, ResourceKind::Machine, ResourceKind::User] {
             assert!(
                 authorize_resource(kind, &admin, Action::Write, Some("any-id"), &pool)
                     .await
@@ -790,13 +816,7 @@ mod tests {
     async fn resource_guard_unknown_id_is_404() {
         let pool = sqlx::PgPool::connect_lazy("postgres://invalid").unwrap();
         let u = user(Uuid::new_v4());
-        for kind in [
-            ResourceKind::Machine,
-            ResourceKind::Dispatcher,
-            ResourceKind::Account,
-            ResourceKind::Prompt,
-            ResourceKind::ApiKey,
-        ] {
+        for kind in [ResourceKind::Machine, ResourceKind::User] {
             assert_eq!(
                 authorize_resource(kind, &u, Action::Read, Some("not-a-uuid"), &pool).await,
                 Err(StatusCode::NOT_FOUND),
@@ -839,13 +859,13 @@ mod tests {
     #[tokio::test]
     async fn role_seam_denies_with_403_before_object_lookup() {
         fn test_role_permits(_ctx: &AuthContext, kind: ResourceKind, action: Action) -> bool {
-            !(kind == ResourceKind::Account && action == Action::Write)
+            !(kind == ResourceKind::Machine && action == Action::Write)
         }
 
         let mut writer = user(Uuid::new_v4());
-        assert!(!role_permits(&writer, ResourceKind::Account, Action::Write));
+        assert!(!role_permits(&writer, ResourceKind::Machine, Action::Write));
         writer.scopes.insert(Scope::Spawn);
-        assert!(role_permits(&writer, ResourceKind::Account, Action::Write));
+        assert!(role_permits(&writer, ResourceKind::Machine, Action::Write));
 
         let pool = sqlx::PgPool::connect_lazy("postgres://invalid").unwrap();
         let me = user(Uuid::new_v4());
@@ -853,9 +873,9 @@ mod tests {
         let gate = |kind, action| -> Result<(), StatusCode> {
             if test_role_permits(&me, kind, action) { Ok(()) } else { Err(StatusCode::FORBIDDEN) }
         };
-        assert_eq!(gate(ResourceKind::Account, Action::Write), Err(StatusCode::FORBIDDEN));
+        assert_eq!(gate(ResourceKind::Machine, Action::Write), Err(StatusCode::FORBIDDEN));
         // Permitted capabilities pass step 1; the object rule would hit the pool.
-        assert!(gate(ResourceKind::Account, Action::Read).is_ok());
+        assert!(gate(ResourceKind::Machine, Action::Read).is_ok());
         let _ = &pool;
     }
 
@@ -963,7 +983,7 @@ mod tests {
         assert_eq!(session_owner(&ids[2], &pool).await.unwrap(), Some(owner));
     }
 
-    /// A live grant lets the grantee read the shared account and nothing more:
+    /// A live grant lets the grantee read the shared machine and nothing more:
     /// editing and administering it stay with the owner.
     #[tokio::test]
     async fn a_grant_confers_read_only() {
@@ -981,38 +1001,40 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let account: Uuid =
-            sqlx::query_scalar("INSERT INTO accounts (user_id, name) VALUES ($1, $2) RETURNING id")
-                .bind(owner)
-                .bind(format!("gr-account-{owner}"))
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let machine = Uuid::new_v4();
+        sqlx::query("INSERT INTO machines (id, user_id, name, key_hash) VALUES ($1, $2, $3, $4)")
+            .bind(machine)
+            .bind(owner)
+            .bind(format!("gr-machine-{owner}"))
+            .bind(format!("kh-{machine}"))
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO resource_shares (resource_type, resource_id, grantee_id) \
-             VALUES ('account', $1, $2)",
+             VALUES ('machine', $1, $2)",
         )
-        .bind(account)
+        .bind(machine)
         .bind(grantee)
         .execute(&pool)
         .await
         .unwrap();
 
-        let id = account.to_string();
+        let id = machine.to_string();
         let them = user(grantee);
         assert_eq!(
-            AccountResource::authorize(&them, Action::Read, &id, &pool).await.unwrap(),
+            MachineResource::authorize(&them, Action::Read, &id, &pool).await.unwrap(),
             Decision::Allowed
         );
         for action in [Action::Write, Action::Admin] {
             assert_eq!(
-                AccountResource::authorize(&them, action, &id, &pool).await.unwrap(),
+                MachineResource::authorize(&them, action, &id, &pool).await.unwrap(),
                 Decision::Denied,
                 "a grant must not confer {action:?}"
             );
         }
         assert_eq!(
-            AccountResource::authorize(&user(owner), Action::Admin, &id, &pool).await.unwrap(),
+            MachineResource::authorize(&user(owner), Action::Admin, &id, &pool).await.unwrap(),
             Decision::Allowed
         );
     }
@@ -1058,26 +1080,9 @@ mod tests {
 
     #[test]
     fn shareable_kinds_declare_share_type() {
-        assert_eq!(AccountResource::SHARE_TYPE, Some("account"));
         assert_eq!(MachineResource::SHARE_TYPE, Some("machine"));
-        assert_eq!(DispatcherResource::SHARE_TYPE, Some("dispatcher"));
         assert_eq!(SessionResource::SHARE_TYPE, None);
         assert_eq!(UserResource::SHARE_TYPE, None);
-        assert_eq!(PromptResource::SHARE_TYPE, None);
-        assert_eq!(ApiKeyResource::SHARE_TYPE, None);
-        for st in [
-            AccountResource::SHARE_TYPE,
-            MachineResource::SHARE_TYPE,
-            DispatcherResource::SHARE_TYPE,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            assert!(
-                st.parse::<Shareable>().is_ok(),
-                "authz SHARE_TYPE {st:?} must be a shares CRUD/table shareable type"
-            );
-        }
     }
 
     fn holding(scopes: &[Scope]) -> AuthContext {
@@ -1106,6 +1111,9 @@ mod tests {
             assert_eq!(read.permits_scopes(&ctx, &kind), reads, "{scopes:?}");
             assert_eq!(write.permits_scopes(&ctx, &kind), writes, "{scopes:?}");
             assert_eq!(Authz::Write.permits_scopes(&ctx, &kind), writes, "{scopes:?}");
+            let human = Authz::Human.permits_scopes(&ctx, &kind) && writes;
+            assert_eq!(Authz::HumanWrite.permits_scopes(&ctx, &kind), human, "{scopes:?}");
+            assert!(!Authz::HumanWrite.permits_scopes(&ctx, &KeyKind::Machine), "{scopes:?}");
         }
         let enroll = holding(&[Scope::Enroll]);
         assert!(
@@ -1129,11 +1137,50 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_names_what_the_key_lacks() {
+        let write = Authz::Resource(ResourceKind::Session, Action::Write, IdFrom::Path("id"));
+        let write_scopes = "this key needs the `spawn` or `dispatch` scope";
+        let read = "this key needs the `read` scope";
+        for (policy, scopes, said) in [
+            (Authz::Scope(Scope::Admin), &[Scope::Read][..], "this key needs the `admin` scope"),
+            (Authz::Scope(Scope::Spawn), &[Scope::Read], "this key needs the `spawn` scope"),
+            (Authz::Write, &[Scope::Read], write_scopes),
+            (Authz::HumanWrite, &[Scope::Read], write_scopes),
+            (write.clone(), &[Scope::Read], write_scopes),
+            (write, &[Scope::Spawn], read),
+            (Authz::Authenticated, &[Scope::Enroll], read),
+            (Authz::HumanWrite, &[Scope::Admin], read),
+        ] {
+            let ctx = holding(scopes);
+            assert!(!policy.permits_scopes(&ctx, &KeyKind::Human), "{policy:?} {scopes:?}");
+            assert_eq!(policy.refusal(&ctx, &KeyKind::Human), said, "{policy:?} {scopes:?}");
+        }
+        let ctx = holding(&Scope::all());
+        for policy in [Authz::Human, Authz::HumanWrite] {
+            let said = policy.refusal(&ctx, &KeyKind::Dispatcher);
+            assert!(said.starts_with("a person's key is needed"), "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scope_refusal_answers_json() {
+        use tower::ServiceExt;
+        let app = one_route_app(Authz::Scope(Scope::Admin), Some(user(Uuid::new_v4())));
+        let request = Request::builder().uri("/r").body(axum::body::Body::empty()).unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body, serde_json::json!({ "error": "this key needs the `admin` scope" }));
+    }
+
+    #[test]
     fn write_policies_document_spawn() {
         let write = Authz::Resource(ResourceKind::Session, Action::Write, IdFrom::Path("id"));
         let read = Authz::Resource(ResourceKind::Session, Action::Read, IdFrom::Path("id"));
         assert_eq!(write.doc_scope(), Scope::Spawn);
         assert_eq!(Authz::Write.doc_scope(), Scope::Spawn);
+        assert_eq!(Authz::HumanWrite.doc_scope(), Scope::Spawn);
         assert_eq!(read.doc_scope(), Scope::Read);
         assert_eq!(Authz::Authenticated.doc_scope(), Scope::Read);
     }

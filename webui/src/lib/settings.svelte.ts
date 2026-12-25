@@ -1,6 +1,7 @@
 import { browser } from "$app/env";
 import { api, ApiError } from "./api";
 import { auth } from "./auth.svelte";
+import { backendHealth } from "./backendHealth.svelte";
 import {
   clampLocale,
   locale as localeStore,
@@ -10,6 +11,7 @@ import { theme } from "./theme.svelte";
 import { preferenceFrom, type ThemeChoice } from "@dorsk/tsumikit";
 import { fontScale, nearestLevel } from "./fontscale.svelte";
 import { notify } from "./notify.svelte";
+import type { SettingsHistory } from "@bindings/SettingsHistory";
 import type { SettingsPayload } from "@bindings/SettingsPayload";
 import type { NotificationSettings } from "@bindings/NotificationSettings";
 import type { NotificationStage } from "@bindings/NotificationStage";
@@ -20,13 +22,17 @@ import {
 } from "./notificationPrefs";
 import { clampDockWidth } from "./dock";
 import { saveErrorMessage } from "./saveError";
+import { mergeEdits } from "./settingsMerge";
 import {
   clampFollowupWhenCold,
   resolveFollowupWhenCold,
   type FollowupWhenCold,
 } from "./followup";
 import { isPluginId } from "./plugins/discovery";
-import { clampAutoFollowup, DEFAULT_AUTO_FOLLOWUP } from "./autoFollowup";
+import { clampAutoFollowup } from "./autoFollowup";
+import { type DenyRule, clampDenyRules } from "./denyRules";
+import { type AgentAnswers, clampAgentAnswers } from "./agentAnswers";
+import { clampColdHoldMinTokens } from "./coldHold";
 import type { AutoFollowupSetting } from "@bindings/AutoFollowupSetting";
 import {
   latestDirFor,
@@ -45,9 +51,11 @@ import {
 // drivers for those three and are simply MIRRORED into this blob (the Settings
 // panel drives both).
 const KEY = "cctui_settings";
+/** What the cached settings were before changes no server copy was read for.
+ *  Its presence says that such changes are in the cache. */
+const OPEN_KEY = "cctui_settings_open";
 
-// Bumped when the persisted shape changes; `migrate()` walks an older payload up
-// to this version. v1 is the initial schema (no migrations yet).
+// Bumped when the persisted shape changes. v1 is the initial schema.
 export const CURRENT_VERSION = 1;
 
 // Debounce window for the PUT — coalesces a burst of toggles into one write.
@@ -75,12 +83,17 @@ export interface SessionListSettings {
   accountNames: boolean;
 }
 
+/** A clamp onto known values: what an older or corrupt blob holds otherwise
+ *  becomes the fallback. */
+const oneOf =
+  <T>(known: readonly T[], fallback: T) =>
+  (v: unknown): T =>
+    (known as readonly unknown[]).includes(v) ? (v as T) : fallback;
+
 export const SORT_DIRS = ["asc", "desc"] as const;
 export type SortDir = (typeof SORT_DIRS)[number];
 export const DEFAULT_SORT_DIR: SortDir = "desc";
-export function clampSortDir(v: unknown): SortDir {
-  return (SORT_DIRS as readonly unknown[]).includes(v) ? v as SortDir : DEFAULT_SORT_DIR;
-}
+export const clampSortDir = oneOf<SortDir>(SORT_DIRS, DEFAULT_SORT_DIR);
 export const SESSION_SORT_FIELDS = ["activity", "created", "name"] as const;
 export type SessionSortField = (typeof SESSION_SORT_FIELDS)[number];
 export function clampSectionSorts(v: unknown): SessionListSettings["sectionSorts"] {
@@ -108,14 +121,10 @@ export const DEFAULT_SESSION_LIST_WIDTH: SessionListWidth = "default";
 const GROUP_BY_VALUES = ["status", "label", "working_dir", "machine", "room"] as const;
 const COLOR_BY_VALUES = ["none", "label", "working_dir", "machine", "room"] as const;
 
-export function clampColorBy(v: unknown): SessionListSettings["colorBy"] {
-  return (COLOR_BY_VALUES as readonly unknown[]).includes(v) ? v as SessionListSettings["colorBy"] : "none";
-}
+export const clampColorBy = oneOf<SessionListSettings["colorBy"]>(COLOR_BY_VALUES, "none");
 
 /** Blobs written before grouping had a status mode stored 'none' for it. */
-export function clampGroupBy(v: unknown): SessionListSettings["groupBy"] {
-  return (GROUP_BY_VALUES as readonly unknown[]).includes(v) ? v as SessionListSettings["groupBy"] : "status";
-}
+export const clampGroupBy = oneOf<SessionListSettings["groupBy"]>(GROUP_BY_VALUES, "status");
 
 /** The CSS length for a width choice, or `undefined` to keep --content-wide. */
 export function sessionListWidthSize(w: SessionListWidth): string | undefined {
@@ -133,9 +142,7 @@ export function sessionListWidthSize(w: SessionListWidth): string | undefined {
 
 /** Clamp an arbitrary stored value to a known width (an older/corrupt blob must
  *  not leak an invalid length into the Container's inline style). */
-export function clampSessionListWidth(v: unknown): SessionListWidth {
-  return SESSION_LIST_WIDTHS.includes(v as SessionListWidth) ? v as SessionListWidth : DEFAULT_SESSION_LIST_WIDTH;
-}
+export const clampSessionListWidth = oneOf<SessionListWidth>(SESSION_LIST_WIDTHS, DEFAULT_SESSION_LIST_WIDTH);
 
 // Docked spawn panel: instead of the "+ New" button opening a modal, the whole
 // new-session form stays pinned to one edge of the Sessions screen so a serial
@@ -198,9 +205,7 @@ export function clampMonitoredMachines(v: unknown): string[] {
 
 /** Clamp a stored side to a known one (an older/corrupt blob must not pin the
  *  panel nowhere). */
-export function clampSpawnDockSide(v: unknown): SpawnDockSide {
-  return SPAWN_DOCK_SIDES.includes(v as SpawnDockSide) ? v as SpawnDockSide : DEFAULT_SPAWN_DOCK_SIDE;
-}
+export const clampSpawnDockSide = oneOf<SpawnDockSide>(SPAWN_DOCK_SIDES, DEFAULT_SPAWN_DOCK_SIDE);
 
 // Horizontal placement of the toast stack (the "Archived" confirmation and
 // friends). Centered by default, which is where the stack has always been;
@@ -242,9 +247,7 @@ export const DEFAULT_TOAST_POSITION: ToastPosition = "center";
 
 /** Clamp a stored position to a known one, so an older/corrupt blob leaves the
  *  toast centered rather than unplaced. */
-export function clampToastPosition(v: unknown): ToastPosition {
-  return TOAST_POSITIONS.includes(v as ToastPosition) ? v as ToastPosition : DEFAULT_TOAST_POSITION;
-}
+export const clampToastPosition = oneOf<ToastPosition>(TOAST_POSITIONS, DEFAULT_TOAST_POSITION);
 
 export interface DisplaySettings {
   /** The theme currently painted (resolved from the preference below). Kept
@@ -290,9 +293,7 @@ export const NAV_POSITIONS = ["top", "bottom"] as const;
 export type NavPosition = (typeof NAV_POSITIONS)[number];
 export const DEFAULT_NAV_POSITION: NavPosition = "top";
 
-export function clampNavPosition(v: unknown): NavPosition {
-  return (NAV_POSITIONS as readonly unknown[]).includes(v) ? v as NavPosition : DEFAULT_NAV_POSITION;
-}
+export const clampNavPosition = oneOf<NavPosition>(NAV_POSITIONS, DEFAULT_NAV_POSITION);
 
 // The claude-code execution harness modes. Stored top-level in the settings
 // blob as `data.harnessMode` because the server reads it from there
@@ -304,9 +305,7 @@ export const DEFAULT_HARNESS_MODE: HarnessMode = "bg";
 
 /** Clamp an arbitrary stored value to a known harness mode (mirrors the server's
  *  clamp so an unknown/missing value renders as `bg`). */
-export function clampHarnessMode(v: unknown): HarnessMode {
-  return HARNESS_MODES.includes(v as HarnessMode) ? v as HarnessMode : DEFAULT_HARNESS_MODE;
-}
+export const clampHarnessMode = oneOf<HarnessMode>(HARNESS_MODES, DEFAULT_HARNESS_MODE);
 
 // Whip-mode stall-phrase override. Stored top-level as
 // `data.whipStopPhrases` because the server clamps it there and serves it to the
@@ -347,9 +346,7 @@ export interface MacrosSettings {
 }
 
 /** Clamp a stored value to a known whip mode (mirrors the server's clamp). */
-export function clampWhipMode(v: unknown): WhipMode {
-  return WHIP_MODES.includes(v as WhipMode) ? v as WhipMode : DEFAULT_WHIP_MODE;
-}
+export const clampWhipMode = oneOf<WhipMode>(WHIP_MODES, DEFAULT_WHIP_MODE);
 
 // Daemon-side secret redaction. `secretScrubEnabled` toggles live
 // scrubbing; `secretScrubPatterns` are extra user regexes layered on the daemon's
@@ -520,22 +517,68 @@ export function clampPluginsConfig(
   return out;
 }
 
-export type VoiceInputMode = "push" | "handsfree";
+/** What one tap on the voice button starts: dictation, live voice, or live
+ *  voice tuned for whispers. */
+export type VoiceMode = "mic" | "voice" | "whisper";
+export const VOICE_MODES: readonly VoiceMode[] = ["mic", "voice", "whisper"];
 export type VoiceSpokenStyle = "brief" | "normal" | "verbose";
 export type VoiceLanguage = "auto" | "en" | "fr";
+
+/** A session the user talks with, under the name they call it. */
+export interface VoiceCall {
+  id: string;
+  name: string;
+  /** One of `VOICE_COLORS`. */
+  color: number;
+  /** A voice of its own; the user's voice without one. */
+  voice?: string;
+}
+/** Theme colours that stay apart from each other. */
+export const VOICE_COLORS: readonly string[] = [
+  "var(--c-amber)", "var(--c-accent)", "var(--c-violet)", "var(--c-green)", "var(--c-red)",
+];
+export const MAX_VOICE_CALLS = VOICE_COLORS.length;
+
+export function mergeVoiceCalls(raw: unknown): VoiceCall[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  return raw.flatMap((c: Partial<VoiceCall> | null) => {
+    const id = typeof c?.id === "string" ? c.id : "";
+    const name = typeof c?.name === "string" ? c.name.trim() : "";
+    if (!id || !name || seen.has(id)) return [];
+    seen.add(id);
+    const color = Number.isInteger(c?.color) ? Number(c?.color) % VOICE_COLORS.length : 0;
+    return [{ id, name, color: Math.abs(color), ...typeof c?.voice === "string" && c.voice ? { voice: c.voice } : {} }];
+  }).slice(0, MAX_VOICE_CALLS);
+}
 
 export interface VoiceSettings {
   voice?: string;
   micId?: string;
   speakerId?: string;
+  /** On Android, replies go to the phone's media output, not to the microphone's device. */
+  phoneHeadphones: boolean;
   language: VoiceLanguage;
   speed: number;
+  /** Voices had a speed each once. Only until `settleSpeeds`. */
+  speeds?: Record<string, number>;
   autoPlayVoiceNotes: boolean;
-  inputMode: VoiceInputMode;
+  /** The last mode picked. */
+  mode: VoiceMode;
   autoSend: boolean;
+  /** A headset, media or pen button starts dictation and sends it. */
+  mediaButton: boolean;
   bargeIn: boolean;
+  /** Live voice plays a soft sound once a message is sent, another when not. */
+  sentSound: boolean;
+  /** Saying "mute" in a call mutes it, "unmute" ends that. */
+  voiceMute: boolean;
+  /** The sessions the user talks with, each a bubble on every page. */
+  sessions: VoiceCall[];
   /** How long after the user stops talking a held live reply starts. */
   replyDelayMs: number;
+  /** Silence that ends a live voice utterance; one of `END_OF_TURN_MS`. */
+  endOfTurnMs: number;
   spokenStyle: VoiceSpokenStyle;
   /** The first tap on a line's play control reads a summary instead of the full text. */
   summarizeLong: boolean;
@@ -543,43 +586,71 @@ export interface VoiceSettings {
 
 export const DEFAULT_VOICE: VoiceSettings = {
   speed: 1,
+  phoneHeadphones: false,
   language: "auto",
   autoPlayVoiceNotes: false,
-  inputMode: "push",
+  mode: "mic",
   autoSend: false,
+  mediaButton: false,
   bargeIn: false,
+  sentSound: true,
+  voiceMute: true,
+  sessions: [],
   replyDelayMs: 1000,
+  endOfTurnMs: 2000,
   spokenStyle: "brief",
   summarizeLong: true,
 };
 
 export const MAX_REPLY_DELAY_MS = 5000;
+export const END_OF_TURN_MS: readonly number[] = [1500, 2000, 3000, 4000];
 
-export function mergeVoice(v: Partial<VoiceSettings> | undefined): VoiceSettings {
+const playable = (speed: unknown): speed is number =>
+  typeof speed === "number" && speed >= 0.25 && speed <= 4;
+
+function mergeSpeeds(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  return Object.fromEntries(
+    Object.entries(raw).filter(([voice, speed]) => voice.trim() && playable(speed)),
+  );
+}
+
+/** `whisper` is how 0.36.0 betas stored whisper mode. */
+export function mergeVoice(
+  v: (Partial<VoiceSettings> & { whisper?: boolean }) | undefined,
+): VoiceSettings {
   const raw = v ?? {};
   const speed = Number(raw.speed);
   const replyDelayMs = Number(raw.replyDelayMs);
+  const endOfTurnMs = Number(raw.endOfTurnMs);
   const id = (v: unknown) => typeof v === "string" ? v.trim() : "";
   const voice = id(raw.voice);
   const micId = id(raw.micId);
   const speakerId = id(raw.speakerId);
+  const speeds = mergeSpeeds(raw.speeds);
   return {
     ...voice ? { voice } : {},
     ...micId ? { micId } : {},
     ...speakerId ? { speakerId } : {},
+    phoneHeadphones: raw.phoneHeadphones === true,
     language: raw.language === "en" || raw.language === "fr" ? raw.language : "auto",
-    speed:
-      Number.isFinite(speed) && speed >= 0.25 && speed <= 4
-        ? speed
-        : DEFAULT_VOICE.speed,
+    speed: playable(speed) ? speed : DEFAULT_VOICE.speed,
+    ...Object.keys(speeds).length ? { speeds } : {},
     autoPlayVoiceNotes: raw.autoPlayVoiceNotes === true,
-    inputMode: raw.inputMode === "handsfree" ? "handsfree" : "push",
+    mode: VOICE_MODES.includes(raw.mode as VoiceMode)
+      ? (raw.mode as VoiceMode)
+      : raw.whisper === true ? "whisper" : "mic",
     autoSend: raw.autoSend === true,
+    mediaButton: raw.mediaButton === true,
     bargeIn: raw.bargeIn === true,
+    sentSound: raw.sentSound !== false,
+    voiceMute: raw.voiceMute !== false,
+    sessions: mergeVoiceCalls(raw.sessions),
     replyDelayMs:
       Number.isInteger(replyDelayMs) && replyDelayMs >= 0 && replyDelayMs <= MAX_REPLY_DELAY_MS
         ? replyDelayMs
         : DEFAULT_VOICE.replyDelayMs,
+    endOfTurnMs: END_OF_TURN_MS.includes(endOfTurnMs) ? endOfTurnMs : DEFAULT_VOICE.endOfTurnMs,
     spokenStyle:
       raw.spokenStyle === "normal" || raw.spokenStyle === "verbose"
         ? raw.spokenStyle
@@ -625,6 +696,14 @@ export interface SettingsState {
   // "continue" reply (1, 5 then 10 minutes) when this is on.
   autoResumeOnConnectionLoss: boolean;
   autoFollowup: AutoFollowupSetting;
+  // Server-read: agents' messages to a session with an expired cache wait for
+  // the user, when its context has at least that many tokens.
+  coldHold: boolean;
+  coldHoldMinTokens: number;
+  // Server-read: the prompts of a child session its parent may answer.
+  agentAnswers: AgentAnswers;
+  // Server-read: what every Claude Code session is denied beside its account's rules.
+  denyRules: DenyRule[];
   // Server-read: archive a dispatched session once its run ends, after the
   // grace, unless its worker profile is listed.
   dispatchAutoArchive: boolean;
@@ -655,66 +734,33 @@ export interface SettingsState {
   notifications: NotificationSettings;
 }
 
-const DEFAULTS: SettingsState = {
-  sessionList: {
-    sort: "activity",
-    sortDir: DEFAULT_SORT_DIR,
-    sectionSorts: {},
-    density: "normal",
-    section: "",
-    labelFilter: [],
-    colorBy: "none",
-    groupBy: "status",
-    width: DEFAULT_SESSION_LIST_WIDTH,
-    accountNames: false,
-  },
-  display: {
-    theme: "dark",
-    fontScale: 1,
-    archiveShortcut: true,
-    archiveDoneButton: true,
-    pinFirstMessage: true,
-    roleTintedBackground: false,
-    notifyEnabled: false,
-    nav: DEFAULT_NAV_POSITION,
-  },
-  spawnDock: { enabled: false, side: DEFAULT_SPAWN_DOCK_SIDE, foldOnChat: true, minified: false },
-  statsDock: { enabled: false, side: DEFAULT_SPAWN_DOCK_SIDE },
-  conversationDock: { enabled: false, side: DEFAULT_SPAWN_DOCK_SIDE },
-  resourceMonitor: { machines: [] },
-  harnessMode: DEFAULT_HARNESS_MODE,
-  whipStopPhrases: { mode: DEFAULT_WHIP_MODE, phrases: [], guidance: "" },
-  secretScrubEnabled: true,
-  secretScrubPatterns: [],
-  secretScrubOutbound: false,
-  secretScrubLocalTranscripts: false,
-  sessionEmojiPrefix: false,
-  autoResumeOnConnectionLoss: false,
-  autoFollowup: DEFAULT_AUTO_FOLLOWUP,
-  dispatchAutoArchive: true,
-  dispatchAutoArchiveGraceSecs: DISPATCH_ARCHIVE_GRACE_DEFAULT,
-  dispatchAutoArchiveKeepProfiles: [],
-  limitResetWarnDays: LIMIT_RESET_WARN_DAYS_DEFAULT,
-  macros: { enabled: false, items: [] },
-  plugins: { enabled: {}, config: {} },
-  toastPosition: DEFAULT_TOAST_POSITION,
-  spawnMemory: {},
-  shortcutsEnabled: false,
-  keymap: {},
-  locale: null,
-  onboarding: {
-    seenVersion: {},
-    progress: null,
-    stepProgress: {},
-    probeOptOut: [],
-  },
-  voice: DEFAULT_VOICE,
-  notifications: mergeNotifications(null),
+const LIST_DEFAULTS: SessionListSettings = {
+  sort: "activity",
+  sortDir: DEFAULT_SORT_DIR,
+  sectionSorts: {},
+  density: "normal",
+  section: "",
+  labelFilter: [],
+  colorBy: "none",
+  groupBy: "status",
+  width: DEFAULT_SESSION_LIST_WIDTH,
+  accountNames: false,
 };
 
-// Deep-merge a partial saved blob over DEFAULTS so a value missing from an older
-// payload (a field added in a later release) falls back to its default rather
-// than becoming undefined. One level of nesting covers the catalogue shape.
+const DISPLAY_DEFAULTS: DisplaySettings = {
+  theme: "dark",
+  fontScale: 1,
+  archiveShortcut: true,
+  archiveDoneButton: true,
+  pinFirstMessage: true,
+  roleTintedBackground: false,
+  notifyEnabled: false,
+  nav: DEFAULT_NAV_POSITION,
+};
+
+// Deep-merge a partial saved blob over the defaults so a value missing from an
+// older payload (a field added in a later release) falls back to its default
+// rather than becoming undefined. One level of nesting covers the catalogue shape.
 // Stale keys in an older blob (e.g. a retired setting) are simply not copied
 // over, and get pruned on the next save.
 // The list view is the toolbar's own (`cctui_list_view`); a stored copy was never read.
@@ -726,13 +772,25 @@ function withoutRetiredListKeys(
   return rest;
 }
 
+const mergeDock = (d: Partial<StatsDockSettings> | undefined): StatsDockSettings => ({
+  enabled: d?.enabled === true,
+  side: clampSpawnDockSide(d?.side),
+  width: clampDockWidth(d?.width),
+});
+
+const mergeSpawnDock = (d: Partial<SpawnDockSettings> | undefined): SpawnDockSettings => ({
+  ...mergeDock(d),
+  foldOnChat: d?.foldOnChat !== false,
+  minified: d?.minified === true,
+});
+
 export function mergeDefaults(
   partial: Partial<SettingsState> | null | undefined,
 ): SettingsState {
   const p = partial ?? {};
   return {
     sessionList: {
-      ...DEFAULTS.sessionList,
+      ...LIST_DEFAULTS,
       ...withoutRetiredListKeys(p.sessionList),
       // Clamp so a stale/unknown stored value renders as the default column
       // width rather than an invalid CSS length.
@@ -744,7 +802,7 @@ export function mergeDefaults(
       accountNames: p.sessionList?.accountNames === true,
     },
     display: {
-      ...DEFAULTS.display,
+      ...DISPLAY_DEFAULTS,
       ...p.display ?? {},
       archiveDoneButton: p.display?.archiveDoneButton !== false,
       pinFirstMessage: p.display?.pinFirstMessage !== false,
@@ -758,23 +816,9 @@ export function mergeDefaults(
       nav: clampNavPosition(p.display?.nav),
       notifySound: undefined,
     },
-    spawnDock: {
-      enabled: p.spawnDock?.enabled === true,
-      side: clampSpawnDockSide(p.spawnDock?.side),
-      width: clampDockWidth(p.spawnDock?.width),
-      foldOnChat: p.spawnDock?.foldOnChat !== false,
-      minified: p.spawnDock?.minified === true,
-    },
-    statsDock: {
-      enabled: p.statsDock?.enabled === true,
-      side: clampSpawnDockSide(p.statsDock?.side),
-      width: clampDockWidth(p.statsDock?.width),
-    },
-    conversationDock: {
-      enabled: p.conversationDock?.enabled === true,
-      side: clampSpawnDockSide(p.conversationDock?.side),
-      width: clampDockWidth(p.conversationDock?.width),
-    },
+    spawnDock: mergeSpawnDock(p.spawnDock),
+    statsDock: mergeDock(p.statsDock),
+    conversationDock: mergeDock(p.conversationDock),
     resourceMonitor: {
       machines: clampMonitoredMachines(p.resourceMonitor?.machines),
     },
@@ -789,6 +833,10 @@ export function mergeDefaults(
     sessionEmojiPrefix: p.sessionEmojiPrefix === true,
     autoResumeOnConnectionLoss: p.autoResumeOnConnectionLoss === true,
     autoFollowup: clampAutoFollowup(p.autoFollowup),
+    coldHold: p.coldHold === true,
+    coldHoldMinTokens: clampColdHoldMinTokens(p.coldHoldMinTokens),
+    agentAnswers: clampAgentAnswers(p.agentAnswers),
+    denyRules: clampDenyRules(p.denyRules),
     dispatchAutoArchive: p.dispatchAutoArchive !== false,
     dispatchAutoArchiveGraceSecs: clampDispatchArchiveGrace(
       p.dispatchAutoArchiveGraceSecs,
@@ -804,8 +852,8 @@ export function mergeDefaults(
     },
     toastPosition: clampToastPosition(p.toastPosition),
     spawnMemory: storableSpawnMemory(p.spawnMemory ?? {}),
-    shortcutsEnabled: p.shortcutsEnabled ?? DEFAULTS.shortcutsEnabled,
-    keymap: p.keymap ?? DEFAULTS.keymap,
+    shortcutsEnabled: p.shortcutsEnabled ?? false,
+    keymap: p.keymap ?? {},
     locale: clampLocale(p.locale),
     onboarding: mergeOnboarding(p.onboarding),
     voice: mergeVoice(p.voice),
@@ -873,16 +921,9 @@ function mergeMacros(v: unknown): MacrosSettings {
   return { enabled: raw.enabled === true, items };
 }
 
-// Client-side payload migration chain, mirroring the server's idea: walk an
-// older `data` blob up to CURRENT_VERSION. v1 is a passthrough — add a `case`
-// per version bump. Pure; never throws.
-function migrate(data: unknown, version: number): Partial<SettingsState> {
-  const d = (data ?? {}) as Partial<SettingsState>;
-  const v = version;
-  // while (v < CURRENT_VERSION) { switch (v) { case 1: d = …; v = 2; break; } }
-  void v;
-  return d;
-}
+/** How long after a failed read the settings are read again. */
+const RELOAD_FIRST_MS = 5_000;
+const RELOAD_LAST_MS = 60_000;
 
 function snapshot(state: object): Record<string, unknown> {
   return JSON.parse(JSON.stringify(state)) as Record<string, unknown>;
@@ -894,9 +935,17 @@ class Settings {
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private loading: Promise<void> | null = null;
   private edits = 0;
+  /** Goes up at every sign-out: an answer asked for before it is not for the
+   *  person signed in now. */
+  private person = 0;
   /** The server row this tab last read or wrote, and what it held then. */
   private revision: string | undefined;
   private base: Record<string, unknown> | null = null;
+  /** The server's copy was read here. Until then `base` is the cached copy this
+   *  page started with, and nothing is saved over a row nobody has seen. */
+  private read = false;
+  private retryIn = RELOAD_FIRST_MS;
+  private reload: ReturnType<typeof setTimeout> | null = null;
   // Save indicator for the Settings screen: `pending` while a debounced PUT is
   // queued or in flight, `saved` once the server acknowledged it (with the
   // time), `error` when the PUT failed (the local cache still holds the value).
@@ -918,6 +967,9 @@ class Settings {
       } catch {
         this.state = mergeDefaults(null);
       }
+      this.base = this.openBase() ?? snapshot(this.state);
+      backendHealth.onRecover(() => this.resync());
+      auth.onSignOut(() => this.forget());
       notify.applyPersisted(this.state.display.notifyEnabled, this.state.notifications.sound);
       const flush = () => this.flush();
       window.addEventListener("pagehide", flush);
@@ -930,39 +982,116 @@ class Settings {
     }
   }
 
-  /** Pull the server copy once auth is known, run the migration chain, merge
-   *  over defaults, and refresh the cache. Tolerates failure (401/offline) by
-   *  keeping the cached/default state. Safe to call repeatedly; runs once. */
+  /** Changes of an earlier page that was closed before it had read the server's
+   *  copy: they are still to be saved, on top of it. */
+  private openBase(): Record<string, unknown> | null {
+    try {
+      const raw = localStorage.getItem(OPEN_KEY);
+      if (!raw) return null;
+      const base = snapshot(mergeDefaults(JSON.parse(raw) as Partial<SettingsState>));
+      this.saveStatus = "error";
+      return base;
+    } catch {
+      return null;
+    }
+  }
+
+  private keepOpen(open: boolean) {
+    try {
+      if (open) localStorage.setItem(OPEN_KEY, JSON.stringify(this.base));
+      else localStorage.removeItem(OPEN_KEY);
+    } catch {
+      /* quota / blocked storage: the change lives as long as the page */
+    }
+  }
+
+  /** The next person to sign in on this page starts from nothing of this one. */
+  private forget() {
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    if (this.reload) clearTimeout(this.reload);
+    this.saveTimer = this.reload = this.loading = null;
+    this.person++;
+    this.edits++;
+    this.state = mergeDefaults(null);
+    this.base = snapshot(this.state);
+    this.read = false;
+    this.revision = undefined;
+    this.retryIn = RELOAD_FIRST_MS;
+    this.saveStatus = "idle";
+    this.savedAt = null;
+    this.saveError = null;
+  }
+
+  /** Pull the server copy once auth is known, merge it over the
+   *  defaults, and refresh the cache. Tolerates failure (401/offline) by
+   *  keeping the cached/default state and trying again later. Safe to call
+   *  repeatedly; runs once. */
   load(): Promise<void> {
     if (!browser || !auth.isAuthed) return Promise.resolve();
-    this.loading ??= this.fetchServerCopy();
+    if (!this.loading && this.unsaved) {
+      this.loading = Promise.resolve();
+      this.scheduleSave();
+    }
+    this.loading ??= this.fetchServerCopy(this.edits);
     return this.loading;
+  }
+
+  /** A change that could not be saved and was not refused either. */
+  private get unsaved(): boolean {
+    return this.saveStatus === "error" && this.saveError === null;
   }
 
   /** A save PUTs the whole blob, so a tab still holding what it loaded earlier
    *  would write that back over another tab's changes. Coming back to a tab
    *  re-reads the server copy, unless this tab has a write of its own pending. */
   private resync() {
-    if (!auth.isAuthed || !this.loading || this.saveStatus === "pending") return;
-    void this.fetchServerCopy(this.edits);
+    if (!auth.isAuthed || !this.loading) return;
+    // A change that could not be saved goes first: the server's copy lacks it.
+    if (this.unsaved) this.scheduleSave();
+    else if (this.saveStatus !== "pending") void this.fetchServerCopy(this.edits);
   }
 
-  private async fetchServerCopy(edits?: number): Promise<void> {
+  private catchUpLater() {
+    if (this.read || this.reload) return;
+    this.reload = setTimeout(() => {
+      this.reload = null;
+      if (!this.read) this.resync();
+    }, this.retryIn);
+    this.retryIn = Math.min(this.retryIn * 2, RELOAD_LAST_MS);
+  }
+
+  /** `edits` is how many changes this page had made when it asked: one made
+   *  since is saved on top of the server's copy instead. */
+  private async fetchServerCopy(edits: number): Promise<void> {
     try {
       const payload = await api.get<SettingsPayload>("/settings");
-      if (edits !== undefined && (edits !== this.edits || this.saveStatus === "pending")) return;
-      const migrated = migrate(
-        payload.data,
-        payload.version ?? CURRENT_VERSION,
-      );
-      this.state = mergeDefaults(migrated);
-      this.agree(payload.revision);
-      this.writeCache();
-      this.applyDisplay();
-      if (this.state.locale) localeStore.set(this.state.locale);
+      if (edits !== this.edits || this.saveStatus === "pending") return;
+      this.adopt(payload);
     } catch {
       // 401 / offline / decode error — keep the cached or default state.
+      if (auth.isAuthed) this.catchUpLater();
     }
+  }
+
+  private adopt(payload: SettingsPayload) {
+    this.state = mergeDefaults(payload.data as Partial<SettingsState> | null);
+    this.agree(payload.revision);
+    this.writeCache();
+    this.applyDisplay();
+    if (this.state.locale) localeStore.set(this.state.locale);
+  }
+
+  /** What these settings were before each change, newest first. */
+  history(): Promise<SettingsHistory> {
+    return api.get<SettingsHistory>("/settings/history");
+  }
+
+  /** Put an earlier version back. A change made while it is on its way is saved
+   *  on top of it. */
+  async restore(id: number): Promise<void> {
+    const edits = this.edits;
+    const payload = await api.post<SettingsPayload>(`/settings/history/${id}/restore`);
+    if (edits === this.edits) this.adopt(payload);
   }
 
   private writeCache() {
@@ -976,31 +1105,53 @@ class Settings {
   }
 
   private agree(revision: string | undefined) {
+    this.read = true;
     this.revision = revision;
     this.base = snapshot(this.state);
+    this.keepOpen(false);
   }
 
-  /** Another tab saved since this one read. Keep this tab's own changes, take
-   *  the server's copy of every section this tab left alone. */
-  private async rebase(): Promise<void> {
+  /** Another tab saved since this one read, or this one never read: put this
+   *  tab's own changes on top of the server's copy. False when the person who
+   *  made them signed out meanwhile. */
+  private async rebase(): Promise<boolean> {
+    const person = this.person;
     const payload = await api.get<SettingsPayload>("/settings");
+    if (person !== this.person) return false;
     const server = snapshot(
-      mergeDefaults(migrate(payload.data, payload.version ?? CURRENT_VERSION)),
+      mergeDefaults(payload.data as Partial<SettingsState> | null),
     );
-    const local = snapshot(this.state);
-    const base = this.base ?? {};
-    const merged: Record<string, unknown> = { ...server };
-    for (const key of Object.keys(local)) {
-      if (JSON.stringify(local[key]) !== JSON.stringify(base[key])) merged[key] = local[key];
-    }
+    const merged = mergeEdits(this.base ?? {}, snapshot(this.state), server);
     this.state = mergeDefaults(merged as Partial<SettingsState>);
+    this.read = true;
     this.revision = payload.revision;
     this.base = server;
+    this.keepOpen(true);
     this.writeCache();
     this.applyDisplay();
+    return true;
+  }
+
+  private saveOnServerCopy(keepalive: boolean) {
+    const person = this.person;
+    void this.rebase()
+      .then((mine) => {
+        if (mine) this.sendSave(keepalive, true);
+      })
+      .catch((err: unknown) => {
+        if (this.saveTimer || person !== this.person) return;
+        this.saveStatus = "error";
+        this.saveError = saveErrorMessage(err);
+        this.catchUpLater();
+      });
   }
 
   private sendSave(keepalive = false, rebased = false) {
+    if (!this.read) {
+      this.saveOnServerCopy(keepalive);
+      return;
+    }
+    const person = this.person;
     const sent = snapshot(this.state);
     const body: SettingsPayload = {
       version: CURRENT_VERSION,
@@ -1011,8 +1162,10 @@ class Settings {
     void api
       .put<SettingsPayload | undefined>("/settings", body, keepalive ? { keepalive: true } : undefined)
       .then((saved) => {
+        if (person !== this.person) return;
         this.revision = saved?.revision;
         this.base = sent;
+        this.keepOpen(false);
         // A later mutation re-armed the timer: stay pending for that one.
         if (this.saveTimer) return;
         this.saveStatus = "saved";
@@ -1020,18 +1173,15 @@ class Settings {
         this.saveError = null;
       })
       .catch((e: unknown) => {
-        if (e instanceof ApiError && e.status === 409 && !rebased) {
-          void this.rebase()
-            .then(() => this.sendSave(keepalive, true))
-            .catch((err: unknown) => {
-              this.saveStatus = "error";
-              this.saveError = saveErrorMessage(err);
-            });
+        if (person !== this.person) return;
+        if (e instanceof ApiError && (e.status === 409 || e.status === 428) && !rebased) {
+          this.saveOnServerCopy(keepalive);
           return;
         }
         if (this.saveTimer) return;
         this.saveStatus = "error";
         this.saveError = saveErrorMessage(e);
+        if (this.saveError !== null) this.keepOpen(false);
       });
   }
 
@@ -1058,16 +1208,21 @@ class Settings {
   /** Persist after a mutation: cache immediately, debounce the server PUT. */
   private persist() {
     this.edits++;
+    if (!this.read) this.keepOpen(true);
     this.writeCache();
     this.scheduleSave();
+  }
+
+  private put<K extends keyof SettingsState>(key: K, value: SettingsState[K]) {
+    this.state[key] = value;
+    this.persist();
   }
 
   // Section setters — replace a whole group (or a subset of its fields) and
   // persist. Components mutate via these so every write goes through the cache +
   // debounced save path.
   setSessionList(patch: Partial<SessionListSettings>) {
-    this.state.sessionList = { ...this.state.sessionList, ...patch };
-    this.persist();
+    this.put("sessionList", { ...this.state.sessionList, ...patch });
   }
 
   get voice(): VoiceSettings {
@@ -1075,7 +1230,15 @@ class Settings {
   }
 
   setVoice(patch: Partial<VoiceSettings>) {
-    this.state.voice = mergeVoice({ ...this.state.voice, ...patch });
+    this.put("voice", mergeVoice({ ...this.state.voice, ...patch }));
+  }
+
+  /** The speed the default voice had becomes the speed of all, those of other
+   *  voices go. */
+  settleSpeeds(defaultVoice: string) {
+    const { speeds, ...voice } = this.state.voice;
+    if (!speeds) return;
+    this.state.voice = { ...voice, speed: speeds[defaultVoice] ?? voice.speed };
     this.persist();
   }
 
@@ -1091,18 +1254,11 @@ class Settings {
   }
   // Docked spawn panel: on/off and which edge it pins to.
   setSpawnDock(patch: Partial<SpawnDockSettings>) {
-    this.state.spawnDock = { ...this.state.spawnDock, ...patch };
-    this.persist();
+    this.put("spawnDock", { ...this.state.spawnDock, ...patch });
   }
 
   get spawnDock(): SpawnDockSettings {
-    return {
-      enabled: this.state.spawnDock.enabled === true,
-      side: clampSpawnDockSide(this.state.spawnDock.side),
-      width: clampDockWidth(this.state.spawnDock.width),
-      foldOnChat: this.state.spawnDock.foldOnChat !== false,
-      minified: this.state.spawnDock.minified === true,
-    };
+    return mergeSpawnDock(this.state.spawnDock);
   }
 
   // Docked stats panel: on/off and which edge it pins to.
@@ -1120,40 +1276,28 @@ class Settings {
       : cur.filter((id) => id !== machineId);
     if (next.length === cur.length && next.every((id, i) => id === cur[i]))
       return;
-    this.state.resourceMonitor = { machines: next };
-    this.persist();
+    this.put("resourceMonitor", { machines: next });
   }
 
   setStatsDock(patch: Partial<StatsDockSettings>) {
-    this.state.statsDock = { ...this.state.statsDock, ...patch };
-    this.persist();
+    this.put("statsDock", { ...this.state.statsDock, ...patch });
   }
 
   get statsDock(): StatsDockSettings {
-    return {
-      enabled: this.state.statsDock.enabled === true,
-      side: clampSpawnDockSide(this.state.statsDock.side),
-      width: clampDockWidth(this.state.statsDock.width),
-    };
+    return mergeDock(this.state.statsDock);
   }
 
   // Docked conversation: on/off, which edge it pins to and its dragged width.
   setConversationDock(patch: Partial<ConversationDockSettings>) {
-    this.state.conversationDock = { ...this.state.conversationDock, ...patch };
-    this.persist();
+    this.put("conversationDock", { ...this.state.conversationDock, ...patch });
   }
 
   get conversationDock(): ConversationDockSettings {
-    return {
-      enabled: this.state.conversationDock?.enabled === true,
-      side: clampSpawnDockSide(this.state.conversationDock?.side),
-      width: clampDockWidth(this.state.conversationDock?.width),
-    };
+    return mergeDock(this.state.conversationDock);
   }
 
   setDisplay(patch: Partial<DisplaySettings>) {
-    this.state.display = { ...this.state.display, ...patch };
-    this.persist();
+    this.put("display", { ...this.state.display, ...patch });
   }
 
   // Display drivers routed through the blob so theme/font/notify round-trip
@@ -1177,20 +1321,16 @@ class Settings {
   }
 
   setNotifications(patch: Partial<NotificationSettings>) {
-    this.state.notifications = mergeNotifications({ ...this.state.notifications, ...patch });
-    this.persist();
+    this.put("notifications", mergeNotifications({ ...this.state.notifications, ...patch }));
   }
 
   setNotificationChannel(channel: string, enabled: boolean) {
-    this.state.notifications = withChannel(this.state.notifications, channel, enabled);
-    this.persist();
+    this.put("notifications", withChannel(this.state.notifications, channel, enabled));
   }
 
   setNotificationStage(kind: string, channel: string, stage: NotificationStage) {
-    this.state.notifications = mergeNotifications(
-      withStage(this.state.notifications, kind, channel, stage),
-    );
-    this.persist();
+    const next = withStage(this.state.notifications, kind, channel, stage);
+    this.put("notifications", mergeNotifications(next));
   }
 
   /** `display.notifyEnabled` is the one stored value: every toggle goes
@@ -1221,8 +1361,7 @@ class Settings {
   // `data.harnessMode`; the server clamps unknown values on PUT and pushes a
   // fresh Reconcile to the user's connected daemons within ~1s.
   setHarnessMode(mode: HarnessMode) {
-    this.state.harnessMode = clampHarnessMode(mode);
-    this.persist();
+    this.put("harnessMode", clampHarnessMode(mode));
   }
 
   get harnessMode(): HarnessMode {
@@ -1232,8 +1371,7 @@ class Settings {
   // Whip stall-phrase override. Persisted top-level; the server clamps
   // (trim/lowercase/dedupe/cap) and serves it to the whip Stop hook on next spawn.
   setWhipStopPhrases(patch: Partial<WhipStopPhrases>) {
-    this.state.whipStopPhrases = { ...this.state.whipStopPhrases, ...patch };
-    this.persist();
+    this.put("whipStopPhrases", { ...this.state.whipStopPhrases, ...patch });
   }
 
   get whipStopPhrases(): WhipStopPhrases {
@@ -1243,13 +1381,11 @@ class Settings {
   // Secret redaction. The server validates each regex on PUT and syncs
   // the effective list to the daemon via Reconcile.
   setSecretScrubEnabled(on: boolean) {
-    this.state.secretScrubEnabled = on;
-    this.persist();
+    this.put("secretScrubEnabled", on);
   }
 
   setSecretScrubPatterns(patterns: SecretScrubPattern[]) {
-    this.state.secretScrubPatterns = patterns;
-    this.persist();
+    this.put("secretScrubPatterns", patterns);
   }
 
   get secretScrubEnabled(): boolean {
@@ -1261,8 +1397,7 @@ class Settings {
   }
 
   setSecretScrubOutbound(on: boolean) {
-    this.state.secretScrubOutbound = on;
-    this.persist();
+    this.put("secretScrubOutbound", on);
   }
 
   get secretScrubOutbound(): boolean {
@@ -1270,8 +1405,7 @@ class Settings {
   }
 
   setSecretScrubLocalTranscripts(on: boolean) {
-    this.state.secretScrubLocalTranscripts = on;
-    this.persist();
+    this.put("secretScrubLocalTranscripts", on);
   }
 
   get secretScrubLocalTranscripts(): boolean {
@@ -1282,8 +1416,7 @@ class Settings {
   // the name lands, so it shows up everywhere the name does (list, cards,
   // notifications), not just in this browser.
   setSessionEmojiPrefix(on: boolean) {
-    this.state.sessionEmojiPrefix = on;
-    this.persist();
+    this.put("sessionEmojiPrefix", on);
   }
 
   get sessionEmojiPrefix(): boolean {
@@ -1291,8 +1424,7 @@ class Settings {
   }
 
   setAutoResumeOnConnectionLoss(on: boolean) {
-    this.state.autoResumeOnConnectionLoss = on;
-    this.persist();
+    this.put("autoResumeOnConnectionLoss", on);
   }
   get autoResumeOnConnectionLoss(): boolean {
     return this.state.autoResumeOnConnectionLoss;
@@ -1302,37 +1434,59 @@ class Settings {
     return this.state.autoFollowup;
   }
   setAutoFollowup(patch: Partial<AutoFollowupSetting>) {
-    this.state.autoFollowup = clampAutoFollowup({ ...this.state.autoFollowup, ...patch });
-    this.persist();
+    this.put("autoFollowup", clampAutoFollowup({ ...this.state.autoFollowup, ...patch }));
+  }
+
+  get coldHold(): boolean {
+    return this.state.coldHold;
+  }
+  setColdHold(on: boolean) {
+    this.put("coldHold", on);
+  }
+  get coldHoldMinTokens(): number {
+    return this.state.coldHoldMinTokens;
+  }
+  setColdHoldMinTokens(tokens: number) {
+    this.put("coldHoldMinTokens", clampColdHoldMinTokens(tokens));
+  }
+
+  get agentAnswers(): AgentAnswers {
+    return this.state.agentAnswers;
+  }
+  setAgentAnswers(patch: Partial<AgentAnswers>) {
+    this.put("agentAnswers", clampAgentAnswers({ ...this.state.agentAnswers, ...patch }));
+  }
+
+  get denyRules(): DenyRule[] {
+    return this.state.denyRules;
+  }
+  setDenyRules(rules: DenyRule[]) {
+    this.put("denyRules", rules);
   }
 
   setDispatchAutoArchive(on: boolean) {
-    this.state.dispatchAutoArchive = on;
-    this.persist();
+    this.put("dispatchAutoArchive", on);
   }
   get dispatchAutoArchive(): boolean {
     return this.state.dispatchAutoArchive;
   }
 
   setDispatchAutoArchiveGraceSecs(secs: number) {
-    this.state.dispatchAutoArchiveGraceSecs = clampDispatchArchiveGrace(secs);
-    this.persist();
+    this.put("dispatchAutoArchiveGraceSecs", clampDispatchArchiveGrace(secs));
   }
   get dispatchAutoArchiveGraceSecs(): number {
     return this.state.dispatchAutoArchiveGraceSecs;
   }
 
   setDispatchAutoArchiveKeepProfiles(names: string[]) {
-    this.state.dispatchAutoArchiveKeepProfiles = clampProfileNames(names);
-    this.persist();
+    this.put("dispatchAutoArchiveKeepProfiles", clampProfileNames(names));
   }
   get dispatchAutoArchiveKeepProfiles(): string[] {
     return this.state.dispatchAutoArchiveKeepProfiles;
   }
 
   setLimitResetWarnDays(days: number) {
-    this.state.limitResetWarnDays = clampLimitResetWarnDays(days);
-    this.persist();
+    this.put("limitResetWarnDays", clampLimitResetWarnDays(days));
   }
   get limitResetWarnDays(): number {
     return this.state.limitResetWarnDays;
@@ -1351,38 +1505,33 @@ class Settings {
     const config = { ...this.state.plugins.config };
     if (Object.keys(cfg).length) config[id] = cfg;
     else delete config[id];
-    this.state.plugins = { ...this.state.plugins, config };
-    this.persist();
+    this.put("plugins", { ...this.state.plugins, config });
   }
   setPluginEnabled(id: string, on: boolean) {
-    this.state.plugins = {
+    this.put("plugins", {
       ...this.state.plugins,
       enabled: { ...this.state.plugins.enabled, [id]: on },
-    };
-    this.persist();
+    });
   }
 
   get macrosEnabled(): boolean {
     return this.state.macros.enabled;
   }
   setMacrosEnabled(on: boolean) {
-    this.state.macros = { ...this.state.macros, enabled: on };
-    this.persist();
+    this.put("macros", { ...this.state.macros, enabled: on });
   }
   get macros(): MacroSpec[] {
     return this.state.macros.items;
   }
   /** Replace the whole list (add, edit, delete, reorder all go through here). */
   setMacros(items: MacroSpec[]) {
-    this.state.macros = { ...this.state.macros, items };
-    this.persist();
+    this.put("macros", { ...this.state.macros, items });
   }
 
   // Horizontal placement of the toast stack. Clamped on read so a blob written
   // by another build can never feed the Toaster an unknown `position`.
   setToastPosition(pos: ToastPosition) {
-    this.state.toastPosition = pos;
-    this.persist();
+    this.put("toastPosition", pos);
   }
 
   get toastPosition(): ToastPosition {
@@ -1392,11 +1541,8 @@ class Settings {
   // Spawn memory: write on spawn submit, recall on machine/cwd (or
   // dispatcher/repo) change in the spawn modal. Keys come from spawnMemory.ts.
   rememberSpawn(key: string, entry: Omit<SpawnMemoryEntry, "at">) {
-    this.state.spawnMemory = putSpawnMemory(this.state.spawnMemory, key, {
-      ...entry,
-      at: Date.now(),
-    });
-    this.persist();
+    const stamped = { ...entry, at: Date.now() };
+    this.put("spawnMemory", putSpawnMemory(this.state.spawnMemory, key, stamped));
   }
 
   recallSpawn(key: string): SpawnMemoryEntry | null {
@@ -1450,8 +1596,7 @@ class Settings {
         patch.progress,
       );
     }
-    this.state.onboarding = next;
-    this.persist();
+    this.put("onboarding", next);
   }
 
   toggleArchiveShortcut() {

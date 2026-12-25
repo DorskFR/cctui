@@ -16,7 +16,7 @@ echo "$CCTUI_CLAUDE_CLI_VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' \
 export CCTUI_CLAUDE_CLI_VERSION
 echo "Claude Code User-Agent version: $CCTUI_CLAUDE_CLI_VERSION"
 
-cargo build --release --locked -p cctui-server
+cargo auditable build --release --locked -p cctui-server
 
 bin="target/release/cctui-server"
 mkdir -p image-bins

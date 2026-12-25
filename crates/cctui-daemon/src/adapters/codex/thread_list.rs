@@ -16,17 +16,21 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use tokio::sync::Mutex;
 
 use cctui_proto::adapter::{AdapterEvent, SessionMeta};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::Command;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::app_server::{AppServerConfig, SessionRecord, SessionRegistry};
+use super::app_server::{AppServerConfig, SessionRecord, SessionRegistry, rpc_req, write_json};
+use super::daemon::DaemonHandle;
+use super::model_list::next_cursor;
+use crate::adapters::{StatusFields, message};
 
 /// Set of thread ids the inventory has surfaced (id → last seen
 /// `status.type`). Not shared with the log-tail, which keeps tailing rollout
@@ -108,9 +112,10 @@ pub fn parse_parent(v: &Value) -> Option<String> {
 #[must_use]
 pub fn parse_thread(v: &Value) -> Option<ThreadEntry> {
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    // `sessionId` is shared by a whole tree of threads.
     let id = v
-        .get("sessionId")
-        .or_else(|| v.get("id"))
+        .get("id")
+        .or_else(|| v.get("sessionId"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(canonical_id)?;
@@ -138,12 +143,7 @@ pub fn parse_thread_list(result: &Value) -> Vec<ThreadEntry> {
 }
 
 pub fn initialize_req() -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {"clientInfo": {"name": "cctui", "version": env!("CARGO_PKG_VERSION")}},
-    })
+    super::daemon::initialize_req(1)
 }
 
 /// Every codex `ThreadSourceKind`. Omitting `sourceKinds` makes the app-server
@@ -182,17 +182,7 @@ pub fn thread_list_params(limit: u32, cursor: Option<&str>, archived: bool) -> V
 }
 
 fn thread_list_req(id: i64, limit: u32, cursor: Option<&str>) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "thread/list",
-        "params": thread_list_params(limit, cursor, false),
-    })
-}
-
-#[must_use]
-fn next_cursor(result: &Value) -> Option<String> {
-    result.get("nextCursor").and_then(Value::as_str).filter(|c| !c.is_empty()).map(str::to_owned)
+    rpc_req(id, "thread/list", thread_list_params(limit, cursor, false))
 }
 
 /// String `SubAgentSource`s (`review`/`compact`/`memory_consolidation`) carry
@@ -206,9 +196,13 @@ pub fn is_orphan_subagent(entry: &ThreadEntry) -> bool {
 /// a first user `Message` separately; here we record cwd + source so the list
 /// row renders like a claude-observed session.
 fn started_meta(entry: &ThreadEntry) -> SessionMeta {
-    let parent_local_id = entry.parent_id.as_ref().map(|parent| {
-        crate::dispatch_codex::dispatch_session_for(parent).unwrap_or_else(|| parent.clone())
-    });
+    let parent_local_id = entry
+        .parent_id
+        .as_ref()
+        .map(|parent| {
+            crate::dispatch_codex::dispatch_session_for(parent).unwrap_or_else(|| parent.clone())
+        })
+        .filter(|parent| *parent != entry.id);
     let mut extra = json!({
         "source": format!("codex-thread-list:{}", entry.source.as_deref().unwrap_or("unknown")),
         "observed_at": entry.updated_at,
@@ -399,7 +393,14 @@ impl ThreadListInventory {
             })
             .await;
         if let Some(name) = entry.name.clone() {
-            let _ = self.events.send(status_name(&entry.id, name)).await;
+            let status = StatusFields { name: Some(name), ..StatusFields::default() };
+            let _ = self.events.send(status.event(&entry.id)).await;
+        }
+        // A subagent mostly turns up while it runs, and history marks a thread as
+        // served, which stops the log-tail: its transcript would end right here.
+        if entry.parent_id.is_some() {
+            self.emit_status(entry).await;
+            return;
         }
         // Structured history is the primary transcript source; the log-tail's
         // JSONL scrape stays the fallback for threads the server won't serve.
@@ -413,17 +414,11 @@ impl ThreadListInventory {
             // keys off the codex `type` discriminant and drops payloads without
             // one). A claude-style `{role,text}` payload would render on the
             // list card but vanish in the conversation drawer.
-            let _ = self
-                .events
-                .send(AdapterEvent::Message {
-                    local_id: entry.id.clone(),
-                    payload: json!({
-                        "type": "userMessage",
-                        "content": [{"type": "text", "text": preview}],
-                    }),
-                    turn_id: None,
-                })
-                .await;
+            let payload = json!({
+                "type": "userMessage",
+                "content": [{"type": "text", "text": preview}],
+            });
+            let _ = self.events.send(message(&entry.id, payload)).await;
         }
         self.emit_status(entry).await;
     }
@@ -474,83 +469,105 @@ pub async fn poll_threads_any(
     if let Some(shared) = daemon
         && let Some(handle) = shared.handle().await
     {
-        match poll_threads_shared(&handle, limit).await {
+        match list_threads(&mut Peer::Shared(&handle), limit).await {
             Ok(entries) => return Ok(entries),
             Err(err) => tracing::debug!(%err, "codex: shared thread/list failed, using stdio"),
         }
     }
-    poll_threads(app, limit).await
+    let mut child = OneShot::spawn(app)?;
+    let entries = tokio::time::timeout(Duration::from_secs(30), async {
+        child.send(&initialize_req()).await?;
+        list_threads(&mut Peer::Child(&mut child), limit).await
+    })
+    .await;
+    child.close().await;
+    entries.map_err(|_| anyhow::anyhow!("thread/list timed out"))?
 }
 
-async fn poll_threads_shared(
-    handle: &super::daemon::DaemonHandle,
-    limit: u32,
-) -> anyhow::Result<Vec<ThreadEntry>> {
+async fn list_threads(peer: &mut Peer<'_>, limit: u32) -> anyhow::Result<Vec<ThreadEntry>> {
     let mut entries = Vec::new();
     let mut cursor: Option<String> = None;
-    for _ in 0..MAX_PAGES {
-        let params = thread_list_params(limit, cursor.as_deref(), false);
-        let result = handle.request("thread/list", params).await?;
+    for id in (2..).take(MAX_PAGES) {
+        let result = peer.request(thread_list_req(id, limit, cursor.as_deref())).await?;
         entries.extend(parse_thread_list(&result));
-        match next_cursor(&result) {
-            Some(next) => cursor = Some(next),
-            None => break,
+        cursor = next_cursor(&result);
+        if cursor.is_none() {
+            break;
         }
     }
     Ok(entries)
 }
 
-/// Spawn a short-lived stdio `codex app-server`, run initialize →
-/// `thread/list`, and return the parsed entries. The process is reaped before
-/// returning. Shared by the periodic inventory poll and the startup
-/// rediscovery.
-async fn poll_threads(app: &AppServerConfig, limit: u32) -> anyhow::Result<Vec<ThreadEntry>> {
-    let mut cmd = Command::new(&app.bin);
-    cmd.arg("app-server")
-        // No turn is started, so sandbox mode only matters because codex
-        // refuses to boot when it cannot create the bwrap namespace on
-        // some kernels — pass the configured (host-default) mode through.
-        .arg("-c")
-        .arg(format!("sandbox_mode=\"{}\"", app.sandbox_mode))
-        .env("PATH", crate::childenv::child_path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    crate::childenv::ScrubChildEnv::scrub_child_env(&mut cmd);
-    let mut child = cmd.spawn()?;
-    let mut stdin = child.stdin.take().context_stdin()?;
-    let stdout = child.stdout.take().context_stdout()?;
-
-    let entries = tokio::time::timeout(Duration::from_secs(30), async {
-        let mut lines = BufReader::new(stdout).lines();
-        write_line(&mut stdin, &initialize_req()).await?;
-
-        let mut entries = Vec::new();
-        let mut cursor: Option<String> = None;
-        for page in 0..MAX_PAGES {
-            let req_id = 2 + i64::try_from(page).unwrap_or(i64::MAX);
-            write_line(&mut stdin, &thread_list_req(req_id, limit, cursor.as_deref())).await?;
-            let result = read_response(&mut lines, req_id).await?;
-            entries.extend(parse_thread_list(&result));
-            match next_cursor(&result) {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
-        }
-        anyhow::Ok(entries)
-    })
-    .await;
-
-    // Close stdin and reap regardless of how the read went.
-    drop(stdin);
-    let _ = child.start_kill();
-    let _ = child.wait().await;
-
-    entries.map_err(|_| anyhow::anyhow!("thread/list timed out"))?
+/// Who answers a one-off request.
+pub enum Peer<'a> {
+    Shared(&'a DaemonHandle),
+    Child(&'a mut OneShot),
 }
 
-/// Read stdout until the JSON-RPC response with `id` arrives, skipping
-/// notifications and unrelated responses. Errors on a JSON-RPC `error` object.
+impl Peer<'_> {
+    /// Send a request frame and wait for its `result`. The shared connection
+    /// numbers the request itself.
+    pub async fn request(&mut self, mut req: Value) -> anyhow::Result<Value> {
+        let method = req["method"].as_str().unwrap_or_default().to_owned();
+        match self {
+            Self::Shared(handle) => handle.request(&method, req["params"].take()).await,
+            Self::Child(child) => {
+                child.send(&req).await?;
+                let id = req["id"].as_i64().unwrap_or_default();
+                read_response_for(&mut child.lines, id, &method).await
+            }
+        }
+    }
+}
+
+/// A short-lived stdio `codex app-server`, for when no shared daemon is
+/// reachable. [`Self::close`] it however the exchange went.
+pub struct OneShot {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Lines<BufReader<ChildStdout>>,
+}
+
+impl OneShot {
+    pub fn spawn(app: &AppServerConfig) -> anyhow::Result<Self> {
+        let mut cmd = Command::new(&app.bin);
+        cmd.arg("app-server")
+            // No turn is started, so sandbox mode only matters because codex
+            // refuses to boot when it cannot create the bwrap namespace on
+            // some kernels — pass the configured (host-default) mode through.
+            // Never `approval_policy` here: `"untrusted"` as config aborts
+            // startup.
+            .arg("-c")
+            .arg(format!("sandbox_mode=\"{}\"", app.sandbox_mode))
+            .env("PATH", crate::childenv::child_path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        crate::childenv::ScrubChildEnv::scrub_child_env(&mut cmd);
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take().context("codex app-server stdin missing")?;
+        let stdout = child.stdout.take().context("codex app-server stdout missing")?;
+        Ok(Self { child, stdin, lines: BufReader::new(stdout).lines() })
+    }
+
+    pub async fn send(&mut self, frame: &Value) -> anyhow::Result<()> {
+        write_json(&mut self.stdin, frame).await
+    }
+
+    /// The whole response envelope with `id`; `None` at EOF.
+    pub async fn response(&mut self, id: i64) -> anyhow::Result<Option<Value>> {
+        next_response(&mut self.lines, id).await
+    }
+
+    /// Close stdin and reap the process.
+    pub async fn close(mut self) {
+        drop(self.stdin);
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
+}
+
+#[cfg(test)]
 async fn read_response<R: AsyncBufRead + Unpin>(
     lines: &mut Lines<R>,
     id: i64,
@@ -558,28 +575,35 @@ async fn read_response<R: AsyncBufRead + Unpin>(
     read_response_for(lines, id, "thread/list").await
 }
 
-/// Read stdout until the JSON-RPC response with `id` arrives, skipping
-/// notifications and unrelated responses. `label` names the method in the
+/// The `result` of the response with `id`. `label` names the method in the
 /// error paths. Errors on a JSON-RPC `error` object.
-pub async fn read_response_for<R: AsyncBufRead + Unpin>(
+async fn read_response_for<R: AsyncBufRead + Unpin>(
     lines: &mut Lines<R>,
     id: i64,
     label: &str,
 ) -> anyhow::Result<Value> {
+    let Some(v) = next_response(lines, id).await? else {
+        anyhow::bail!("{label} response {id} not received before EOF");
+    };
+    if let Some(err) = v.get("error") {
+        anyhow::bail!("{label} error: {err}");
+    }
+    Ok(v.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// Read until the JSON-RPC response with `id` arrives, skipping notifications
+/// and unrelated responses. `None` at EOF.
+async fn next_response<R: AsyncBufRead + Unpin>(
+    lines: &mut Lines<R>,
+    id: i64,
+) -> anyhow::Result<Option<Value>> {
     while let Some(line) = lines.next_line().await? {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
         if v.get("id").and_then(Value::as_i64) == Some(id) {
-            if let Some(err) = v.get("error") {
-                anyhow::bail!("{label} error: {err}");
-            }
-            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+            return Ok(Some(v));
         }
     }
-    anyhow::bail!("{label} response {id} not received before EOF")
+    Ok(None)
 }
 
 /// The client name cctui announces in `initialize`; codex stamps it into
@@ -603,6 +627,10 @@ pub fn is_cctui_owned(entry: &ThreadEntry) -> bool {
 /// (send/rename/set-model) revives the thread via `thread/resume` instead of
 /// reporting `Missing`. Picks `cfg`/cwd from the resolved entry so the
 /// resume relaunches in the right directory under the daemon's current config.
+///
+/// Subagents stay out although they carry our `originator`: codex drives them,
+/// and a record here would hide them from the inventory and the log-tail. A
+/// message to one still finds it through [`recover_record`].
 #[must_use]
 pub fn owned_records(
     entries: &[ThreadEntry],
@@ -610,27 +638,8 @@ pub fn owned_records(
 ) -> Vec<(String, SessionRecord)> {
     entries
         .iter()
-        .filter(|e| is_cctui_owned(e))
-        .map(|e| {
-            (
-                e.id.clone(),
-                SessionRecord {
-                    cfg: app.clone(),
-                    cwd: e.cwd.clone().unwrap_or_default(),
-                    name: e.name.clone(),
-                    // Gateway env isn't persisted to codex's on-disk
-                    // thread state, so a registry seeded from `thread/list`
-                    // after a daemon restart starts env-less. The fresh spawn /
-                    // fork launch chokepoint in `mod.rs` pulls + stores it; a
-                    // resume reuses the stored value, so a rediscovered thread's
-                    // first resume can still be env-less for the narrow
-                    // restart-then-resume window. See.
-                    env: std::collections::BTreeMap::new(),
-                    spawn_relay: false,
-                    started_at_ms: None,
-                },
-            )
-        })
+        .filter(|e| e.parent_id.is_none() && is_cctui_owned(e))
+        .map(|e| (e.id.clone(), record_from_entry(e, app)))
         .collect()
 }
 
@@ -651,19 +660,8 @@ pub async fn rediscover_owned(
             return;
         }
     };
-    let records = owned_records(&entries, &cfg.app);
-    let mut count = 0_usize;
-    {
-        let mut guard = registry.lock().await;
-        for (id, record) in records {
-            // Don't clobber a record a live session already inserted in the race
-            // between rediscovery and a freshly spawned session.
-            guard.entry(id).or_insert_with(|| {
-                count += 1;
-                record
-            });
-        }
-    }
+    let records = owned_records(&entries, &cfg.app).into_iter().collect();
+    let count = super::persist::merge(registry, records).await;
     tracing::info!(count, "codex: rediscovered owned threads, seeded for resume");
 }
 
@@ -680,6 +678,8 @@ pub fn record_for(
     Some(record_from_entry(entry, app))
 }
 
+/// Codex's on-disk thread state holds no gateway env and no hook rules, so the
+/// record starts without them and its first resume pulls both.
 fn record_from_entry(entry: &ThreadEntry, app: &AppServerConfig) -> SessionRecord {
     SessionRecord {
         cfg: app.clone(),
@@ -775,58 +775,12 @@ fn status_event(local_id: &str, status: Option<&str>) -> Option<AdapterEvent> {
         Some("systemError") => (None, Some("failed")),
         _ => return None,
     };
-    Some(AdapterEvent::Status {
-        local_id: local_id.to_owned(),
+    let fields = StatusFields {
         tempo: tempo.map(str::to_owned),
         state: state.map(str::to_owned),
-        detail: None,
-        activity: None,
-        name: None,
-        intent: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        children: vec![],
-    })
-}
-
-fn status_name(local_id: &str, name: String) -> AdapterEvent {
-    AdapterEvent::Status {
-        local_id: local_id.to_owned(),
-        tempo: None,
-        state: None,
-        detail: None,
-        activity: None,
-        name: Some(name),
-        intent: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        children: vec![],
-    }
-}
-
-pub async fn write_line<W: AsyncWriteExt + Unpin>(w: &mut W, v: &Value) -> anyhow::Result<()> {
-    let mut line = serde_json::to_string(v)?;
-    line.push('\n');
-    w.write_all(line.as_bytes()).await?;
-    w.flush().await?;
-    Ok(())
-}
-
-/// Tiny helpers so `take()`-of-`None` reads as a clear error rather than an
-/// `unwrap`.
-pub trait OptionStdioExt<T> {
-    fn context_stdin(self) -> anyhow::Result<T>;
-    fn context_stdout(self) -> anyhow::Result<T>;
-}
-impl<T> OptionStdioExt<T> for Option<T> {
-    fn context_stdin(self) -> anyhow::Result<T> {
-        self.ok_or_else(|| anyhow::anyhow!("codex app-server stdin missing"))
-    }
-    fn context_stdout(self) -> anyhow::Result<T> {
-        self.ok_or_else(|| anyhow::anyhow!("codex app-server stdout missing"))
-    }
+        ..StatusFields::default()
+    };
+    Some(fields.event(local_id))
 }
 
 #[cfg(test)]
@@ -855,6 +809,17 @@ mod tests {
         ], "nextCursor": null})
     }
 
+    /// A subagent carries its parent's `sessionId`, as in the rollouts of codex 0.153.
+    #[test]
+    fn a_subagent_is_listed_under_its_own_id() {
+        let entry = parse_thread(&json!({
+            "id": "child", "sessionId": "parent", "parentThreadId": "parent",
+            "source": { "subAgent": { "thread_spawn": { "parent_thread_id": "parent", "depth": 1 } } },
+        }))
+        .unwrap();
+        assert_eq!((entry.id.as_str(), entry.parent_id.as_deref()), ("child", Some("parent")));
+    }
+
     #[test]
     fn parses_threads_and_skips_idless() {
         let entries = parse_thread_list(&sample());
@@ -866,7 +831,7 @@ mod tests {
         assert_eq!(first.cwd.as_deref(), Some("/home/u/proj"));
         assert_eq!(first.source.as_deref(), Some("vscode"));
         assert_eq!(first.status.as_deref(), Some("notLoaded"));
-        // Empty preview is dropped; id falls back from `id` when no sessionId.
+        // Empty preview is dropped.
         assert_eq!(entries[1].id, "no-session-id-but-id");
         assert_eq!(entries[1].preview, None);
     }
@@ -1006,6 +971,23 @@ mod tests {
         .unwrap();
         assert_eq!(entry.id, "019ea66a-cf6e-73b1-8000-0000000000ab");
         assert_eq!(entry.source.as_deref(), Some("subAgent"));
+    }
+
+    #[test]
+    fn a_subagent_keeps_its_own_id_and_is_never_its_own_parent() {
+        let root = "019ea66a-cf6e-73b1-8000-000000000001";
+        let kid = "019ea66a-cf6e-73b1-8000-000000000002";
+        let entry = parse_thread(&json!({
+            "id": kid,
+            "sessionId": root,
+            "source": {"subAgent": {"thread_spawn": {"depth": 1, "parent_thread_id": root}}},
+        }))
+        .unwrap();
+        assert_eq!(entry.id, kid);
+        assert_eq!(started_meta(&entry).parent_local_id.as_deref(), Some(root));
+
+        let looped = ThreadEntry { id: root.to_owned(), ..entry };
+        assert_eq!(started_meta(&looped).parent_local_id, None);
     }
 
     #[test]
@@ -1295,6 +1277,76 @@ mod tests {
         };
         assert_eq!(local_id, "child");
         assert_eq!(meta.parent_local_id.as_deref(), Some("parent"));
+    }
+
+    /// The log-tail skips every served thread, so serving a subagent that still
+    /// runs would end its transcript.
+    #[tokio::test]
+    async fn a_subagent_is_announced_and_left_to_the_log_tail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("app-server.sock");
+        let _srv = super::super::daemon::testserver::spawn(&sock, |method, _| match method {
+            "thread/turns/list" => json!({"data": [{"items": [
+                {"type": "userMessage", "id": "i", "content": [{"type": "text", "text": "go"}]},
+            ]}], "nextCursor": null}),
+            _ => json!({"thread": {"id": "t"}}),
+        });
+        let shutdown = CancellationToken::new();
+        let shared = super::super::daemon::SharedDaemon::from_endpoint(
+            super::super::daemon::DaemonEndpoint { socket: sock },
+            shutdown.clone(),
+        );
+        let mut cfg = ThreadListConfig::from_value(&json!({}));
+        cfg.app.bin = "/nonexistent/codex-must-not-be-spawned".to_owned();
+        let served = crate::adapters::codex::thread_read::ServedIds::default();
+        let (tx, mut rx) = mpsc::channel(64);
+        let inv = ThreadListInventory::new(
+            cfg,
+            tx,
+            shutdown.clone(),
+            SessionRegistry::default(),
+            SeenIds::default(),
+            served.clone(),
+            Some(shared),
+        );
+        let threads = json!({"data": [
+            {"id": "child", "sessionId": "root", "parentThreadId": "root", "preview": "go",
+             "source": {"subAgent": {"thread_spawn": {"parent_thread_id": "root", "depth": 1}}},
+             "status": {"type": "active"}},
+            {"id": "root", "sessionId": "root", "source": "cli", "status": {"type": "active"}},
+        ]});
+        inv.reconcile(parse_thread_list(&threads)).await;
+        let mut started = Vec::new();
+        let mut spoke = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AdapterEvent::SessionStarted { local_id, .. } => started.push(local_id),
+                AdapterEvent::Status { .. } => {}
+                other => spoke.push(serde_json::to_value(other).unwrap()["local_id"].clone()),
+            }
+        }
+        assert_eq!(started, ["child", "root"]);
+        assert_eq!(spoke, ["root"]);
+        let served: Vec<String> = served.lock().await.iter().cloned().collect();
+        assert_eq!(served, ["root"]);
+        shutdown.cancel();
+    }
+
+    /// A record would keep the log-tail and the inventory away from it.
+    #[test]
+    fn a_subagent_of_ours_is_not_seeded_but_can_be_recovered() {
+        let threads = parse_thread_list(&json!({"data": [
+            {"id": "child", "sessionId": "root", "parentThreadId": "root", "cwd": "/child",
+             "source": {"subAgent": {"thread_spawn": {"parent_thread_id": "root", "depth": 1}}},
+             "originator": "cctui"},
+            {"id": "root", "sessionId": "root", "cwd": "/root", "source": "vscode",
+             "originator": "cctui"},
+        ]}));
+        let app = AppServerConfig::default();
+        let seeded: Vec<(String, String)> =
+            owned_records(&threads, &app).into_iter().map(|(id, r)| (id, r.cwd)).collect();
+        assert_eq!(seeded, [("root".to_owned(), "/root".to_owned())]);
+        assert_eq!(record_for(&threads, &app, "child").map(|r| r.cwd).as_deref(), Some("/child"));
     }
 
     #[test]

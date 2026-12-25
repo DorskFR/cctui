@@ -95,11 +95,12 @@ fn meta_str<'a>(s: &'a SessionListItem, key: &str) -> Option<&'a str> {
     s.metadata.get(key).and_then(serde_json::Value::as_str).filter(|v| !v.is_empty())
 }
 
-/// A child of its `parent_id`. A fork or follow-up only links to its source
+/// A child of its `parent_id`. A fork, follow-up or detached session only links to its source
 /// and keeps its own top-level row.
 #[must_use]
 pub fn nests_under_parent(s: &SessionListItem) -> bool {
-    s.parent_id.is_some() && !matches!(meta_str(s, "relation"), Some("fork" | "followup"))
+    s.parent_id.is_some()
+        && !matches!(meta_str(s, "relation"), Some("fork" | "followup" | "detached"))
 }
 
 /// The session this follow-up continues.

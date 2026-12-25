@@ -127,7 +127,7 @@ else
 fi
 
 publish="$(awk '/^  release:$/ { p = 1; next } p && /^  [a-z-]+:$/ { exit } p' "$here/../.github/workflows/release.yml")"
-if grep -Eq '^    needs: \[.*\bimages-push\b.*\]$' <<<"$publish" &&
+if tr -d '\n ' <<<"$publish" | grep -Eq 'needs:\[[^]]*\bimages-push\b[^]]*\]' &&
   grep -Fq "needs.images-push.result == 'success'" <<<"$publish"; then
   echo "ok   — the release is published only once every image is scanned and tagged"
 else

@@ -163,14 +163,18 @@ pub fn masked_spans(original: &str, redacted: &str, out: &mut Vec<(String, Strin
             last += 1;
         }
         let next = literals[last + 1];
-        let end = if next.is_empty() {
-            tail.len()
+        let group: String = markers[k..=last].iter().map(|m| m.0).collect();
+        let already_masked =
+            tail.strip_prefix(group.as_str()).is_some_and(|rest| rest.starts_with(next));
+        let end = if already_masked {
+            Some(group.len())
+        } else if last + 1 == markers.len() {
+            tail.strip_suffix(next).map(str::len)
         } else {
-            let Some(end) = tail.find(next) else { return };
-            end
+            tail.find(next)
         };
+        let Some(end) = end else { return };
         let value = &tail[..end];
-        let already_masked = last == k && value == markers[k].0;
         if !value.is_empty() && !already_masked {
             out.push((markers[k].1.to_owned(), value.to_owned()));
         }
@@ -185,14 +189,19 @@ fn split_markers(s: &str) -> (Vec<&str>, Vec<(&str, &str)>) {
     let mut markers = Vec::new();
     let mut rest = s;
     while let Some(start) = rest.find(MARKER_OPEN) {
-        let Some(len) = rest[start..].find(']') else { break };
-        let marker = &rest[start..=start + len];
+        let Some(end) = rest[start..].find(']').map(|len| start + len) else { break };
+        // An opening that another one follows before the bracket is plain text.
+        let start = rest[..end].rfind(MARKER_OPEN).unwrap_or(start);
+        let marker = &rest[start..=end];
         let inner = &marker[MARKER_OPEN.len()..marker.len() - 1];
         let category = inner.split(':').next().unwrap_or(inner);
         literals.push(&rest[..start]);
         markers.push((marker, category));
-        rest = &rest[start + len + 1..];
+        rest = &rest[end + 1..];
     }
     literals.push(rest);
     (literals, markers)
 }
+
+#[cfg(test)]
+mod every_case;

@@ -5,7 +5,6 @@
 //! without a reconnect. Running sessions are never touched.
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::{Extension, Json};
 use uuid::Uuid;
 
@@ -62,11 +61,7 @@ fn merge(
     out
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "rows", machine_id = %machine_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 async fn rows(
     pool: &sqlx::PgPool,
     machine_id: Uuid,
@@ -83,11 +78,7 @@ pub use crate::machine_adapters::{machine_report, reported_binaries};
 #[cfg(test)]
 use crate::machine_adapters::{missing_binary, spawn_refusal};
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "machine_exists", machine_id = %machine_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 async fn machine_exists(pool: &sqlx::PgPool, machine_id: Uuid) -> Result<(), AppError> {
     let found: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM machines WHERE id = $1 AND revoked_at IS NULL)",
@@ -95,14 +86,10 @@ async fn machine_exists(pool: &sqlx::PgPool, machine_id: Uuid) -> Result<(), App
     .bind(machine_id)
     .fetch_one(pool)
     .await?;
-    if found { Ok(()) } else { Err(AppError::new(StatusCode::NOT_FOUND, "machine not found")) }
+    if found { Ok(()) } else { Err(AppError::not_found("machine not found")) }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "read_all", machine_id = %machine_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 async fn read_all(
     state: &impl DispatchCore,
     machine_id: Uuid,
@@ -120,7 +107,7 @@ fn clean_adapter(adapter: &str) -> Result<String, AppError> {
     if ok {
         Ok(id.to_owned())
     } else {
-        Err(AppError::new(StatusCode::BAD_REQUEST, "adapter id must be lowercase [a-z0-9-]"))
+        Err(AppError::bad_request("adapter id must be lowercase [a-z0-9-]"))
     }
 }
 
@@ -128,26 +115,18 @@ fn clean_config(config: serde_json::Value) -> Result<serde_json::Value, AppError
     if config.is_object() {
         Ok(config)
     } else {
-        Err(AppError::new(StatusCode::BAD_REQUEST, "config must be a JSON object"))
+        Err(AppError::bad_request("config must be a JSON object"))
     }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "push", machine_id = %machine_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 async fn push(state: &(impl DispatchCore + DispatchSessions), machine_id: Uuid) {
     if let Err(e) = crate::hooks::DispatchSessions::push_reconcile(state, machine_id).await {
         tracing::debug!(%machine_id, error = %e, "adapter change: no live daemon to reconcile");
     }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "list", machine_id = %machine_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn list<S: DispatchCore>(
     State(state): State<S>,
     Path(machine_id): Path<Uuid>,
@@ -158,12 +137,7 @@ pub async fn list<S: DispatchCore>(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "set",
-        user_id = %ctx.user_id,
-        machine_id = %machine_id,
-        adapter = %adapter,
-    ),
+    fields(user_id = %ctx.user_id, machine_id = %machine_id, adapter = %adapter)
 )]
 pub async fn set<S: DispatchCore + DispatchSessions>(
     State(state): State<S>,
@@ -203,12 +177,7 @@ pub async fn set<S: DispatchCore + DispatchSessions>(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "reset",
-        user_id = %ctx.user_id,
-        machine_id = %machine_id,
-        adapter = %adapter,
-    ),
+    fields(user_id = %ctx.user_id, machine_id = %machine_id, adapter = %adapter)
 )]
 pub async fn reset<S: DispatchCore + DispatchSessions>(
     State(state): State<S>,

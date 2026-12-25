@@ -61,7 +61,7 @@ impl Walk {
         }
     }
 
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "step"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn step(
         &self,
         pool: &PgPool,
@@ -80,7 +80,7 @@ impl Walk {
                 continue;
             }
             let (next, step, unindexed) =
-                self.batch(&mut tx, rule, cursor, ceiling, cutoff).await?;
+                self.batch(pool, &mut tx, rule, cursor, ceiling, cutoff).await?;
             save(&mut tx, &self.name, rule, next, &step).await?;
             tx.commit().await?;
             if step.trimmed + step.dropped > 0 {
@@ -103,9 +103,14 @@ impl Walk {
     }
 
     /// Also returns the rewritten events whose search chunks it deleted.
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "batch", rule = ?rule, cursor = cursor, ceiling = ceiling))]
+    #[tracing::instrument(
+        target = "otel",
+        skip_all,
+        fields(rule = ?rule, cursor = cursor, ceiling = ceiling)
+    )]
     async fn batch(
         &self,
+        pool: &PgPool,
         conn: &mut PgConnection,
         rule: Rule,
         cursor: i64,
@@ -136,8 +141,14 @@ impl Walk {
         .await?;
         let mut step = Step { scanned: rows.len() as u64, ..Step::default() };
         let (mut updated, mut before) = (Vec::new(), 0i64);
-        for (id, event_type, payload, hash, size) in rows {
-            let Some(next) = lifecycle::apply(rule, &event_type, &payload) else { continue };
+        let shorter: Vec<(i64, Value, Vec<u8>, i32)> = rows
+            .into_iter()
+            .filter_map(|(id, event_type, payload, hash, size)| {
+                Some((id, lifecycle::apply(rule, &event_type, &payload)?, hash, size))
+            })
+            .collect();
+        note_originals(pool, &shorter).await?;
+        for (id, next, hash, size) in shorter {
             if rewrite(conn, id, &next, &hash).await? {
                 updated.push(id);
                 before += i64::from(size);
@@ -170,7 +181,7 @@ impl Walk {
 }
 
 /// Bisects the primary key: no index covers `created_at` alone, and ids grow with it.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ceiling_by_search"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn ceiling_by_search(
     pool: &PgPool,
     cutoff: DateTime<Utc>,
@@ -220,9 +231,34 @@ async fn rewrite(
     .bind(id)
     .bind(payload)
     .bind(hash)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
-    Ok(done.rows_affected() == 1)
+    Ok(done.rows_affected() > 0)
+}
+
+/// Keeps the hash each row came in with, by which the ingest knows the full
+/// output when a daemon sends it again.
+///
+/// Committed before the rows are shortened: an ingest that waits for that
+/// transaction has looked for the hash already. One of a row that stays in full
+/// does no harm, the row itself refuses the same event.
+async fn note_originals(
+    pool: &PgPool,
+    rows: &[(i64, Value, Vec<u8>, i32)],
+) -> Result<(), sqlx::Error> {
+    let ids: Vec<i64> = rows.iter().map(|(id, ..)| *id).collect();
+    let hashes: Vec<&[u8]> = rows.iter().map(|(_, _, hash, _)| hash.as_slice()).collect();
+    sqlx::query(
+        "INSERT INTO storage_lifecycle_originals (event_id, session_id, content_hash) \
+         SELECT e.id, e.session_id, n.hash FROM unnest($1::int8[], $2::bytea[]) AS n(id, hash) \
+           JOIN stream_events e ON e.id = n.id \
+         ON CONFLICT (event_id) DO NOTHING",
+    )
+    .bind(ids)
+    .bind(hashes)
+    .execute(pool)
+    .await
+    .map(drop)
 }
 
 async fn locked(conn: &mut PgConnection, name: &str) -> Result<bool, sqlx::Error> {
@@ -286,7 +322,7 @@ async fn save(
 
 type Totals = (i64, i64, i64, i64, i64);
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "finish"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn finish(conn: &mut PgConnection, name: &str) -> Result<(), sqlx::Error> {
     let closed: Option<Totals> = sqlx::query_as(
         "UPDATE storage_lifecycle_runs SET finished_at = now() \
@@ -302,7 +338,7 @@ async fn finish(conn: &mut PgConnection, name: &str) -> Result<(), sqlx::Error> 
     Ok(())
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "note_error"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn note_error(pool: &PgPool, name: &str, err: &sqlx::Error) {
     let noted = sqlx::query(
         "WITH open AS (SELECT id FROM storage_lifecycle_runs \
@@ -323,7 +359,7 @@ async fn note_error(pool: &PgPool, name: &str, err: &sqlx::Error) {
 
 /// Best effort: the old chunks are already gone, so a failure only leaves the
 /// events unindexed.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reindex", count = ids.len()))]
+#[tracing::instrument(target = "otel", skip_all, fields(count = ids.len()))]
 async fn reindex(pool: &PgPool, search: &impl SearchReindex, ids: &[i64]) {
     if ids.is_empty() {
         return;
@@ -352,7 +388,7 @@ pub async fn task(pool: PgPool, search: impl SearchReindex) {
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "tick"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn tick(
     pool: &PgPool,
     search: &impl SearchReindex,

@@ -14,8 +14,7 @@ import {
 	nextCursor,
 	sessionHref,
 	sessionIdOf,
-	severityDot,
-	severityTone
+	severityDot
 } from './events';
 
 const MACHINE = '0b6f2c1e-8a4d-4e2b-9f3a-5c7d1e2f3a4b';
@@ -51,14 +50,11 @@ describe('kind rendering', () => {
 		expect(formatRow(row({ kind: 'plugin.installed' })).verb).toBe('installed');
 	});
 
-	it('maps severity onto the dot and badge tones', () => {
+	it('maps severity onto the dot tones', () => {
 		expect(severityDot('info')).toBe('active');
 		expect(severityDot('warn')).toBe('stale');
 		expect(severityDot('error')).toBe('dead');
 		expect(severityDot('loud')).toBe('active');
-		expect(severityTone('error')).toBe('danger');
-		expect(severityTone('warn')).toBe('warn');
-		expect(severityTone('info')).toBe('info');
 	});
 
 	it('classifies actors by their prefix', () => {

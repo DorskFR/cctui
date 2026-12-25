@@ -7,7 +7,7 @@
 	// these checks are fast feedback). Saving replaces the whole stored blob;
 	// stored names can also be deleted individually via `env_remove` (the server
 	// drops them from the decrypted blob without the other values round-tripping).
-	import { Badge, Button, IconButton, Input, Text } from '@dorsk/tsumikit';
+	import { Badge, Button, IconButton, Input, Stack, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import Error from '#lib/components/atoms/Error.svelte';
 
@@ -130,7 +130,7 @@
 	</Text>
 
 	{#if envRows.length}
-		<div class="env-rows">
+		<Stack gap="var(--sp-2)">
 			{#each envRows as row, i (i)}
 				<div class="env-row">
 					<Input
@@ -156,7 +156,7 @@
 					<IconButton icon="x" variant="danger" label={m.providers_env_remove_aria()} onclick={() => removeEnvRow(i)} />
 				</div>
 			{/each}
-		</div>
+		</Stack>
 	{/if}
 	{#each nameErrors as e (e)}<Error>{e}</Error>{/each}
 	<Button onclick={addEnvRow}>{m.providers_env_add()}</Button>
@@ -179,11 +179,6 @@
 		display: flex;
 		flex-wrap: wrap;
 		gap: var(--sp-1);
-	}
-	.env-rows {
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-2);
 	}
 	.env-row {
 		display: grid;

@@ -82,7 +82,7 @@ struct LiveHandle {
     running: bool,
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "live_handles"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn live_handles(pool: &sqlx::PgPool) -> sqlx::Result<Vec<LiveHandle>> {
     sqlx::query_as(
         "SELECT dh.session_id, s.user_id, s.machine_uuid, dh.dispatcher_name, dh.handle, \
@@ -104,7 +104,7 @@ async fn live_handles(pool: &sqlx::PgPool) -> sqlx::Result<Vec<LiveHandle>> {
 }
 
 /// The sweep on whichever replica takes the lock; the others skip this tick.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep(state: &impl DispatchLivenessContext) {
     sweep_with_lock(state, SWEEP_LOCK_KEY).await;
 }
@@ -115,7 +115,7 @@ pub async fn sweep(state: &impl DispatchLivenessContext) {
 /// The lock lives on a connection of its own, outside the pool, so holding it
 /// never takes a pooled connection from the sweep or anything else. Closing
 /// that connection, or dropping it mid-sweep, ends its session and the lock.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep_with_lock"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep_with_lock(state: &impl DispatchLivenessContext, key: i64) {
     use sqlx::Connection;
     let pool = state.dispatch_pool();
@@ -141,7 +141,7 @@ pub async fn sweep_with_lock(state: &impl DispatchLivenessContext, key: i64) {
 }
 
 /// [`sweep`] without the cross-replica lock.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sweep_unlocked"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep_unlocked(state: &impl DispatchLivenessContext) {
     use futures_util::StreamExt;
     if let Err(err) = crate::store::dispatch_policies::prune_uses(state.dispatch_pool()).await {
@@ -182,12 +182,7 @@ pub async fn sweep_unlocked(state: &impl DispatchLivenessContext) {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "status_of",
-        user_id = ?user_id,
-        dispatcher = dispatcher_name,
-        session_id = %session_id,
-    ),
+    fields(user_id = ?user_id, dispatcher = dispatcher_name, session_id = %session_id)
 )]
 async fn status_of(
     state: &impl DispatchLivenessContext,
@@ -211,13 +206,9 @@ async fn status_of(
 /// The dispatcher a handle was forwarded to. An admin dispatch resolves the
 /// name across owners while its record keeps the caller's own user, so a name
 /// that user does not own resolves the way the dispatch did.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "dispatcher_for", user_id = ?user_id, dispatcher = name),
-)]
-async fn dispatcher_for(
-    state: &impl DispatchLivenessContext,
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = ?user_id, dispatcher = name))]
+pub(crate) async fn dispatcher_for(
+    state: &impl DispatchContext,
     user_id: Option<Uuid>,
     name: &str,
 ) -> Option<Arc<dyn Dispatcher>> {
@@ -247,11 +238,7 @@ fn failure_text(reason: Option<String>, exit: Option<&WorkerExit>) -> String {
 
 /// How the session ends for a failed workload: `completed` when it already
 /// finished its work, else the cause the failure names.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "verdict", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn verdict(
     state: &impl DispatchLivenessContext,
     session_id: &str,
@@ -267,11 +254,7 @@ async fn verdict(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "probe",
-        session_id = %row.session_id,
-        dispatcher = %row.dispatcher_name,
-    ),
+    fields(session_id = %row.session_id, dispatcher = %row.dispatcher_name)
 )]
 async fn probe(state: &impl DispatchLivenessContext, row: LiveHandle) {
     let Some((status, exit)) =
@@ -315,11 +298,7 @@ const fn is_failure(end_reason: SessionEndReason) -> bool {
 }
 
 /// The dispatch's name, else its session's, else the short session id.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "dispatch_label", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn dispatch_label(pool: &sqlx::PgPool, session_id: &str) -> String {
     let name: Option<String> = sqlx::query_scalar(
         "SELECT COALESCE((SELECT name FROM dispatch_records WHERE session_id = $1), \
@@ -362,11 +341,7 @@ impl Failure<'_> {
 
 /// A vanished workload never answers again: its handle leaves the sweep, and
 /// a session still running on it ends lost unless it already did its work.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "gone", session_id = %row.session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %row.session_id))]
 async fn gone(
     state: &impl DispatchLivenessContext,
     row: &LiveHandle,
@@ -432,11 +407,7 @@ fn record_end(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "probe_unregistered",
-        session_id = %row.session_id,
-        dispatcher = %row.dispatcher_name,
-    ),
+    fields(session_id = %row.session_id, dispatcher = %row.dispatcher_name)
 )]
 async fn probe_unregistered(
     state: &impl DispatchLivenessContext,
@@ -478,7 +449,7 @@ struct Unregistered<'a> {
 }
 
 /// One notice per record: only the transition out of `forwarded` raises it.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mark_failed"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn mark_failed(state: &impl DispatchLivenessContext, dead: &Unregistered<'_>, detail: &str) {
     let Unregistered { session_id, user_id, dispatcher_name, handle } = *dead;
     let end_reason = end_reason_for(detail);
@@ -507,11 +478,7 @@ async fn mark_failed(state: &impl DispatchLivenessContext, dead: &Unregistered<'
     }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "end_session", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn end_session(
     pool: &sqlx::PgPool,
     session_id: &str,

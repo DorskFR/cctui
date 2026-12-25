@@ -19,7 +19,7 @@
 	import { purgeQueryCache, shouldPersistQuery } from '#lib/queries/persist.ts';
 	import { attachmentStore } from '#lib/attachmentStore.ts';
 	import type { SessionListResponse } from '@bindings/SessionListResponse';
-	import { page, updated } from '$app/state';
+	import { page } from '$app/state';
 	import { auth } from '#lib/auth.svelte.ts';
 	import { serverDrafts } from '#lib/serverDrafts.ts';
 	import { settings, sessionListWidthSize } from '#lib/settings.svelte.ts';
@@ -33,32 +33,46 @@
 	import { pluginSpawn } from '#lib/plugins/spawnRequest.svelte.ts';
 	import Login from '#lib/components/organisms/Login.svelte';
 	import FeedbackPanel from '#lib/components/organisms/FeedbackPanel.svelte';
+	import ShareTargetsHost from '#lib/components/organisms/ShareTargetsHost.svelte';
+	import LiveVoiceHost from '#lib/components/organisms/LiveVoiceHost.svelte';
+	import { liveSession } from '#lib/voice/liveSession.svelte.ts';
 	import type { VersionInfo } from '@bindings/VersionInfo';
 	import { installCodeCopy } from '#lib/codecopy.ts';
 	import { installImageLightbox } from '#lib/imagelightbox.ts';
-	import { Container, Toaster } from '@dorsk/tsumikit';
+	import { Container, Toaster, setLabels } from '@dorsk/tsumikit';
 	import { dockLayout } from '#lib/spawnDock.svelte.ts';
-	import { sessionsView } from '#lib/sessionsView.svelte.ts';
+	import { shell } from '#lib/shell.svelte.ts';
+	import SlowLoadLine from '#lib/components/molecules/SlowLoadLine.svelte';
 	import { mountJourneys } from '#lib/journey.ts';
+	import { m } from '#lib/paraglide/messages.js';
 
 	let { children } = $props();
+
+	// The kit's own strings are English unless given; functions follow a language change.
+	setLabels({
+		cancel: () => m.common_cancel(),
+		close: () => m.common_close(),
+		copied: () => m.common_copied(),
+		copy: () => m.common_copy(),
+		remove: () => m.common_remove()
+	});
+	const START_PATIENCE_MS = 4000;
 	let workspaceAvailable = $state<boolean | null>(null);
 
 	// A deploy replaced the content-hashed chunks this tab knows, so the next
-	// navigation goes through the server instead of importing a 404.
+	// navigation loads the new version, once the device has it. Not while live
+	// voice runs, which a page load would end.
+	shell.watch();
 	beforeNavigate(({ willUnload, to, shallow, type }) => {
 		if (shallow && type === 'goto') return;
-		if (updated.current && !willUnload && to?.url) location.href = to.url.href;
+		if (shell.fresh && !liveSession.active && !willUnload && to?.url) location.href = to.url.href;
 	});
 
-	// A plugin's full page, the Context page and the Sessions tiles mode manage their own
-	// full-height layout, so they render outside the width-capped Container and
+	// A plugin's full page and the Context page manage their own full-height layout, so they render outside the width-capped Container and
 	// without content padding.
 	const isApp = $derived(page.url.pathname.startsWith('/apps/'));
 	const isContext = $derived(/^\/context\/?$/.test(page.url.pathname));
 	const isFullPage = $derived(isApp || isContext);
-	const isTiles = $derived(page.url.pathname.startsWith('/sessions') && sessionsView.tiles);
-	const bleed = $derived(isFullPage || isTiles);
 
 	// Every route renders in the --content-wide column; only the session list's
 	// width is user-settable (Settings › Session list), and the cap only bites
@@ -74,16 +88,6 @@
 	// for fixed panels wherever they sit in the tree.
 	$effect(() => {
 		document.documentElement.dataset.nav = topNav ? 'top' : 'bottom';
-	});
-
-	// Tiles fill the viewport exactly, so the document must not be a scroll
-	// container at all: `main`'s own `overflow` cannot stop a body-level portal
-	// or a sibling from growing it. Published here, where the view mode's owner
-	// is already read, rather than raised from inside the Sessions subtree.
-	$effect(() => {
-		const root = document.documentElement;
-		if (isTiles) root.dataset.tiles = 'on';
-		else delete root.dataset.tiles;
 	});
 
 	// Docked panels (Settings › New session / Stats panel): the Sessions screen
@@ -147,6 +151,8 @@
 	};
 
 	$effect(() => auth.onSignOut(() => void purgeQueryCache(queryClient, persister)));
+	$effect(() => auth.onSignOut(() => ws.holdMessages()));
+	$effect(() => auth.onForget(() => ws.forgetMessages()));
 
 	// Restore-time reconciliation: drop persisted conversations, and IndexedDB
 	// attachment records, whose session is archived or no longer in the
@@ -190,10 +196,21 @@
 		};
 	});
 
+	// A request that hangs is no failure to the browser: say so instead of
+	// showing an empty page.
+	const starting = $derived(workspaceAvailable === null || (workspaceAvailable && auth.checking));
+	$effect(() => {
+		if (!starting) return;
+		const timer = setTimeout(() => backendHealth.reportSilence(), START_PATIENCE_MS);
+		return () => clearTimeout(timer);
+	});
+
 	// Keep the websocket alive whenever we hold a valid cookie session.
 	$effect(() => {
-		if (workspaceAvailable === true && auth.isAuthed) ws.connect();
-		else ws.disconnect();
+		if (workspaceAvailable === true && auth.isAuthed) {
+			ws.resumeMessages();
+			ws.connect();
+		} else ws.disconnect();
 	});
 
 	$effect(() => ws.onSessionEnded((ev) => sessionFailureToast(ev, (href) => void goto(href))));
@@ -234,19 +251,18 @@
 		{:else if workspaceAvailable === false}
 			<HeadlessServerNotice />
 		{:else if workspaceAvailable === true && auth.isAuthed}
-			<div class="app" class:tiles={isTiles}>
+			<div class="app">
 				<Header />
 				<main
 					class="content"
 					class:app={isFullPage}
-					class:tiles={isTiles}
 					class:fit={isContext}
 					class:dock-left={!!docks?.left}
 					class:dock-right={!!docks?.right}
 					style:--dock-left-w={docks?.left ?? undefined}
 					style:--dock-right-w={docks?.right ?? undefined}
 				>
-					{#if bleed}
+					{#if isFullPage}
 						{@render children?.()}
 					{:else}
 						<Container size={contentSize}>
@@ -270,27 +286,27 @@
 			<Login />
 		{/if}
 	{/key}
+	<!-- Outside the key and the outage screen above: both rebuild the app, and
+	     live voice goes on through them. -->
+	<LiveVoiceHost signedIn={workspaceAvailable === true && auth.isAuthed} />
+	<ShareTargetsHost signedIn={workspaceAvailable === true && auth.isAuthed} />
+	<SlowLoadLine />
 	<div class="toaster-host"><Toaster position={settings.toastPosition} /></div>
 </PersistQueryClientProvider>
 
 <style>
 	/* The kit Toaster already adds --safe-bottom; the offset lifts it over the
-	   bottom nav or the composer, whichever reaches higher. */
+	   bottom nav or the composer, whichever reaches higher, and over the live
+	   voice bubble while it shows. */
 	.toaster-host {
-		--toaster-offset: calc(max(var(--bottom-chrome), var(--composer-clear, 0px)) - var(--safe-bottom));
+		--toaster-offset: calc(
+			max(var(--bottom-chrome), var(--composer-clear, 0px)) - var(--safe-bottom)
+		);
 	}
 	.app {
 		min-height: 100dvh;
 		display: flex;
 		flex-direction: column;
-	}
-	/* `min-height` would let anything rendered beside the tiles push the shell
-	   past the window; `clip` rather than `hidden` keeps it off the scroll-
-	   container path so nothing below turns sticky-positioned. */
-	.app.tiles {
-		height: 100dvh;
-		min-height: 0;
-		overflow: clip;
 	}
 	.content {
 		flex: 1;
@@ -307,8 +323,7 @@
 	}
 	/* A full-page plugin fills the viewport between header and nav and scrolls
 	   internally, so drop the content padding and pin a definite height. */
-	.content.app,
-	.content.tiles {
+	.content.app {
 		display: flex;
 		flex-direction: column;
 		height: 100dvh;
@@ -316,9 +331,8 @@
 		padding-bottom: var(--bottom-chrome);
 	}
 	/* `flex: 1` would make the flex basis 0 and let the automatic minimum size
-	   floor this at the tiles' min-content height — the window height is the
-	   whole point here, so opt out of flexing and let the panes scroll inside. */
-	.content.tiles,
+	   floor this at the page's min-content height — the window height is the
+	   whole point here, so opt out of flexing and let the page scroll inside. */
 	.content.fit {
 		flex: none;
 		min-height: 0;

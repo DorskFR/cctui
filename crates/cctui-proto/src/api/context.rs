@@ -104,13 +104,14 @@ pub struct ContextItem {
     pub match_: ContextMatch,
     pub tags: Vec<String>,
     pub enabled: bool,
+    /// A rule that goes into a launch before the unmarked ones, so it is not
+    /// the one dropped when they do not all fit.
+    #[serde(default)]
+    pub must_deliver: bool,
     pub version: i32,
     /// An agent's proposed replacement spec, awaiting the owner's approval.
-    #[serde(default)]
     pub pending: Option<ContextItemSpec>,
-    #[serde(default)]
     pub created_by_session: Option<String>,
-    #[serde(default)]
     pub updated_by_session: Option<String>,
     #[cfg_attr(test, ts(type = "string"))]
     pub created_at: DateTime<Utc>,
@@ -129,7 +130,6 @@ pub struct ContextItemSpec {
     pub body: String,
     #[serde(default = "user_scope")]
     pub scope: String,
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string | null", optional))]
     pub scope_ref: Option<String>,
     /// Wins over `scope`/`scope_ref` when non-empty.
@@ -139,6 +139,10 @@ pub struct ContextItemSpec {
     pub tags: Vec<String>,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Absent leaves the item's mark as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub must_deliver: Option<bool>,
 }
 
 /// The same defaults a body omitting the fields decodes to.
@@ -154,6 +158,7 @@ impl Default for ContextItemSpec {
             match_: ContextMatch::default(),
             tags: Vec::new(),
             enabled: yes(),
+            must_deliver: None,
         }
     }
 }
@@ -161,7 +166,6 @@ impl Default for ContextItemSpec {
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 pub struct UpdateContextItemRequest {
-    #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub spec: Option<ContextItemSpec>,
 }
@@ -171,10 +175,8 @@ pub struct UpdateContextItemRequest {
 #[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 pub struct SettlePendingRequest {
-    #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub version: Option<i32>,
-    #[serde(default)]
     #[cfg_attr(test, ts(type = "string", optional))]
     pub updated_at: Option<DateTime<Utc>>,
 }
@@ -187,6 +189,42 @@ pub struct ResolvedContextResponse {
     pub rules: Vec<ContextItem>,
     /// Enabled memories whose filter matches; pre-checked, not forced.
     pub memories: Vec<ContextItem>,
+    /// Matching rules that do not fit the launch.
+    #[serde(default)]
+    pub dropped: Vec<AttachedContextRef>,
+    /// Bytes of every matching rule, dropped ones included.
+    #[serde(default)]
+    pub total_bytes: u32,
+    /// Rule bytes one launch carries.
+    #[serde(default)]
+    pub max_bytes: u32,
+}
+
+/// The worst launch a saved rule takes part in, when its rules no longer fit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+pub struct RuleOverflow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub path: Option<String>,
+    pub total_bytes: u32,
+    pub max_bytes: u32,
+    /// Names of the rules sessions there start without.
+    pub dropped: Vec<String>,
+}
+
+/// What `POST /context`, `PATCH /context/{id}` and an approval answer.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+pub struct SavedContextItem {
+    #[serde(flatten)]
+    pub item: ContextItem,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub overflow: Option<RuleOverflow>,
 }
 
 /// `POST /sessions/{id}/context`.
@@ -241,6 +279,9 @@ pub struct SessionContextResponse {
     pub rules: Vec<AttachedContextRef>,
     /// The memories granted at spawn or attached since.
     pub memories: Vec<AttachedContextRef>,
+    /// Rules that applied to the latest launch but did not fit.
+    #[serde(default)]
+    pub dropped: Vec<AttachedContextRef>,
 }
 
 /// The `CctuiContext` tool call the daemon relays to
@@ -279,9 +320,7 @@ pub struct ContextToolEntry {
     pub version: i32,
     #[serde(default)]
     pub pending: bool,
-    #[serde(default)]
     pub created_by_session: Option<String>,
-    #[serde(default)]
     pub updated_by_session: Option<String>,
 }
 
@@ -299,6 +338,9 @@ pub struct ContextToolResponse {
     /// `save`: the change awaits the owner's approval.
     #[serde(default)]
     pub pending: bool,
+    /// `save`: which rules no longer fit once it applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// `attach`: the staged file the memories were written to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -413,7 +455,6 @@ pub struct ContextRevision {
     pub version: i32,
     pub spec: ContextItemSpec,
     /// The agent session that wrote it; `None` for a human edit.
-    #[serde(default)]
     pub by_session: Option<String>,
     /// The user who saved or approved it; `None` for an agent's own write.
     #[serde(default, skip_serializing_if = "Option::is_none")]

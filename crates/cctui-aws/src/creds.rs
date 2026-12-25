@@ -159,13 +159,16 @@ impl DefaultChain {
             .send()
             .await
             .context("sts AssumeRoleWithWebIdentity")?;
-        let status = resp.status();
+        let refused = resp.error_for_status_ref().err();
         let body = resp.text().await?;
-        anyhow::ensure!(
-            status.is_success(),
-            "sts AssumeRoleWithWebIdentity: {status}: {}",
-            xml_tag(&body, "Message").unwrap_or_default()
-        );
+        // The status stays in the error chain: a caller may retry a 5xx.
+        if let Some(e) = refused {
+            let message = crate::s3::xml_element(&body, "Message").map(str::trim);
+            return Err(anyhow::Error::new(e).context(format!(
+                "sts AssumeRoleWithWebIdentity: {}",
+                message.unwrap_or_default()
+            )));
+        }
         parse_sts_credentials(&body)
     }
 
@@ -199,9 +202,11 @@ impl DefaultChain {
         if let Some(token) = self.container_token().await? {
             req = req.header(reqwest::header::AUTHORIZATION, token);
         }
-        let resp = req.send().await.context("container credentials endpoint")?;
-        let status = resp.status();
-        anyhow::ensure!(status.is_success(), "container credentials endpoint: {status}");
+        let resp = req
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .context("container credentials endpoint")?;
         parse_json_credentials(&resp.text().await?)
     }
 
@@ -293,11 +298,8 @@ fn container_http_host(url: &reqwest::Url) -> bool {
 struct JsonCredentials {
     access_key_id: String,
     secret_access_key: String,
-    #[serde(default)]
     token: Option<String>,
-    #[serde(default)]
     expiration: Option<String>,
-    #[serde(default)]
     code: Option<String>,
 }
 
@@ -323,7 +325,9 @@ fn parse_json_credentials(body: &str) -> anyhow::Result<AwsCredentials> {
 
 fn parse_sts_credentials(xml: &str) -> anyhow::Result<AwsCredentials> {
     let tag = |name: &str| {
-        xml_tag(xml, name).ok_or_else(|| anyhow::anyhow!("sts response is missing {name}"))
+        crate::s3::xml_element(xml, name)
+            .map(str::trim)
+            .ok_or_else(|| anyhow::anyhow!("sts response is missing {name}"))
     };
     Ok(AwsCredentials {
         key_id: tag("AccessKeyId")?.to_owned(),
@@ -331,12 +335,6 @@ fn parse_sts_credentials(xml: &str) -> anyhow::Result<AwsCredentials> {
         session_token: Some(tag("SessionToken")?.to_owned()),
         expiry: Some(parse_expiry(tag("Expiration")?)?),
     })
-}
-
-fn xml_tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
-    let start = xml.find(&format!("<{name}>"))? + name.len() + 2;
-    let len = xml[start..].find(&format!("</{name}>"))?;
-    Some(xml[start..start + len].trim())
 }
 
 fn parse_expiry(s: &str) -> anyhow::Result<SystemTime> {
@@ -374,7 +372,7 @@ mod tests {
     }"#;
 
     fn chain(vars: &[(&str, &str)]) -> DefaultChain {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        cctui_tls::install_crypto_provider();
         let vars: HashMap<String, String> =
             vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
         DefaultChain::with_env(Arc::new(move |k: &str| vars.get(k).cloned())).unwrap()

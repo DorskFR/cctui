@@ -2,11 +2,12 @@
 	import { CapBar, Input, Text, Timestamp } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import type { UsagePace } from '#lib/queries/index.ts';
-	import { countdown, paceState, wallInMs } from '#lib/components/molecules/usage-battery.logic.ts';
+	import { countdown, paceState, wallInMs } from '#lib/stats/accounts.ts';
 	import {
 		capFromBar,
 		capToBar,
 		isDenseWidth,
+		paceOk,
 		resetIn,
 		resetInShort,
 		USAGE_LABEL_W,
@@ -172,6 +173,7 @@
 						mono
 						width="5rem"
 						bind:value={paceCap}
+						invalid={!paceOk(paceCap)}
 						placeholder="e.g. 1.5"
 					/>
 				</label>

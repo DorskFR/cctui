@@ -1,5 +1,6 @@
 use super::credentials::Account;
 use super::mint::session_id_for_token;
+use cctui_proto::api::soft_limit::SoftLimits;
 
 use uuid::Uuid;
 
@@ -28,35 +29,69 @@ pub struct OrphanSpam {
 /// cap came from the child's own budget rather than the account configuration:
 /// raising an account cap must not lift it.
 #[must_use]
-pub fn durable_block_key(
-    account: &cctui_proto::api::soft_limit::SoftLimits,
-    effective: &cctui_proto::api::soft_limit::SoftLimits,
-    key: &str,
-) -> String {
+pub fn durable_block_key(account: &SoftLimits, effective: &SoftLimits, key: &str) -> String {
     let usd = cctui_proto::api::soft_limit::KEY_SESSION_USD;
-    let cap_of =
-        |c: &cctui_proto::api::soft_limit::SoftLimits| c.limits.get(usd).and_then(|l| l.cap_usd);
+    let cap_of = |c: &SoftLimits| c.limits.get(usd).and_then(|l| l.cap_usd);
     if key == usd && cap_of(effective) != cap_of(account) {
         return format!("{}{key}", cctui_proto::api::soft_limit::SESSION_SCOPE_PREFIX);
     }
     key.to_owned()
 }
 
+/// Whether a durable block key names the session's own budget, which no other
+/// account lifts.
+#[must_use]
+pub fn is_own_budget(durable_key: &str) -> bool {
+    durable_key.starts_with(cctui_proto::api::soft_limit::SESSION_SCOPE_PREFIX)
+}
+
+/// The refusal text for a block recorded under `block_key`.
+///
+/// The agent reads it, so a spent budget of its own names whose limit it is and
+/// who decides about more, not a way around it.
+#[must_use]
+pub fn refusal_text(block_key: &str, reason: String) -> String {
+    if !is_own_budget(block_key) {
+        return reason;
+    }
+    format!(
+        "{reason}. This is the budget this session was started with, not a limit of the account, \
+         so another account does not help. Whoever started the session decides about more."
+    )
+}
+
 /// The account's soft limits with any per-session `CctuiAgent` budget applied.
-/// Skips the token→session lookup entirely while no child budget is live.
+///
+/// The map knows only the children this process started since it came up; any
+/// other child's budget is read from its spawn record.
 pub async fn session_budget_limits(
     state: &impl LimitContext,
     acct: &Account,
     session_token: &str,
-) -> cctui_proto::api::soft_limit::SoftLimits {
-    if state.session_usd_budgets().is_empty() {
-        return acct.soft_limits.clone();
-    }
-    let Some(session_id) = session_id_for_token(state, session_token).await else {
-        return acct.soft_limits.clone();
+) -> SoftLimits {
+    let budget = match budget_in_memory(state, session_token).await {
+        Some(budget) => Some(budget),
+        None => recorded_budget(state, session_token).await,
     };
-    let budget = state.session_usd_budgets().get(&session_id).map(|b| *b);
     merge_session_budget(&acct.soft_limits, budget)
+}
+
+async fn budget_in_memory(state: &impl LimitContext, session_token: &str) -> Option<f64> {
+    if state.session_usd_budgets().is_empty() {
+        return None;
+    }
+    let session_id = session_id_for_token(state, session_token).await?;
+    state.session_usd_budgets().get(&session_id).map(|b| *b)
+}
+
+async fn recorded_budget(state: &impl LimitContext, session_token: &str) -> Option<f64> {
+    let hash = cctui_server_kernel::auth::sha256_hex(session_token);
+    cctui_server_kernel::store::spawn_capabilities::budget_by_token_hash(state.pool(), &hash)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "reading a child's budget failed; only account limits apply");
+            None
+        })
 }
 
 /// Resolve a session token to its `(session_id, account_name)`.
@@ -146,7 +181,11 @@ async fn clear_block_row_for_token(
 /// retries (still blocked) are no-ops on any pod. The webui shows the banner;
 /// the matching clear arrives from [`clear_soft_limit_block`] on the next
 /// success or an account switch.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "mark_soft_limit_block", session_id = %session_id, account_id = %account_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(session_id = %session_id, account_id = %account_id)
+)]
 pub async fn mark_soft_limit_block(
     state: &impl LimitContext,
     session_id: &str,
@@ -162,9 +201,15 @@ pub async fn mark_soft_limit_block(
     // Persist a durable block on the session row so the classifier drives the
     // session to `Bucket::Blocked` (✋ needs input) and the block survives a
     // resubscribe. The stored reason is an actionable "continue on
-    // another account" hint; `list_sessions` reads it. Idempotent (overwrite),
+    // another account" hint, unless the session spent its own budget;
+    // `list_sessions` reads it. Idempotent (overwrite),
     // and never clobbers the churning daemon `tempo`/`agent_state` signals.
-    let needs = format!("switch account: {account_name} rate-limited");
+    let own_budget = is_own_budget(block_key);
+    let needs = if own_budget {
+        "this session's own budget is spent".to_owned()
+    } else {
+        format!("switch account: {account_name} rate-limited")
+    };
     let changed = match mark_block_row(state.pool(), session_id, &needs, block_key).await {
         Ok(changed) => changed,
         Err(e) => {
@@ -179,6 +224,7 @@ pub async fn mark_soft_limit_block(
             account_name: account_name.to_owned(),
             reason: reason.to_owned(),
             retry_after_secs,
+            own_budget,
         });
         cctui_server_kernel::events::record(
             state.pool(),
@@ -216,28 +262,49 @@ fn record_limit_cleared(state: &impl LimitContext, session_id: &str) {
 /// The session row is the only source of truth: the UPDATE reports whether it
 /// really flipped, so exactly one pod emits [`cctui_proto::ws::ServerEvent::SoftLimitCleared`]
 /// however many replicas race, and a block set before a rollout still clears.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "clear_soft_limit_block", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn clear_soft_limit_block(state: &impl LimitContext, session_id: &str) {
     if session_id.is_empty() {
         return;
     }
     match clear_block_row(state.pool(), session_id).await {
-        Ok(true) => {
-            state.limit_bus().publish_server(cctui_proto::ws::ServerEvent::SoftLimitCleared {
-                session_id: session_id.into(),
-            });
-            record_limit_cleared(state, session_id);
-        }
+        Ok(true) => announce_cleared(state, session_id),
         Ok(false) => {}
         Err(e) => tracing::warn!(%session_id, error = %e, "failed to clear soft-limit block"),
     }
+}
+
+/// [`clear_soft_limit_block`], unless the session is blocked under another key
+/// than `key` by now.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn clear_soft_limit_block_under(state: &impl LimitContext, session_id: &str, key: &str) {
+    let cleared = sqlx::query(
+        "UPDATE sessions SET soft_limit_reason = NULL, soft_limit_key = NULL \
+         WHERE id = $1 AND soft_limit_reason IS NOT NULL AND soft_limit_key = $2",
+    )
+    .bind(session_id)
+    .bind(key)
+    .execute(state.pool())
+    .await;
+    match cleared {
+        Ok(done) if done.rows_affected() > 0 => announce_cleared(state, session_id),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(%session_id, error = %e, "failed to clear soft-limit block"),
+    }
+}
+
+fn announce_cleared(state: &impl LimitContext, session_id: &str) {
+    state.limit_bus().publish_server(cctui_proto::ws::ServerEvent::SoftLimitCleared {
+        session_id: session_id.into(),
+    });
+    record_limit_cleared(state, session_id);
 }
 
 /// Clear whatever session a gateway token is bound to, in one statement.
 ///
 /// The success path runs on every proxied 2xx, so it resolves the token inside
 /// the UPDATE rather than paying a separate lookup per request.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "clear_soft_limit_block_for_token"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn clear_soft_limit_block_for_token(state: &impl LimitContext, session_token: &str) {
     let hash = cctui_server_kernel::auth::sha256_hex(session_token);
     match clear_block_row_for_token(state.pool(), &hash).await {
@@ -334,7 +401,7 @@ pub fn clear_orphan_fingerprint(map: &OrphanSpamMap, token_fp: &str) {
 /// are the sha256 hex of the token string), so clearing by stored hash needs no
 /// token material. Best-effort: a failed lookup just leaves the block to
 /// expire on its own.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "clear_orphan_block_for_session", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn clear_orphan_block_for_session(state: &impl LimitContext, session_id: &str) {
     let hashes: Vec<String> =
         cctui_server_kernel::store::tokens::token_hashes_by_session(state.pool(), session_id)
@@ -467,6 +534,24 @@ mod tests {
             "the account's own session_usd cap stays account-scoped"
         );
         assert_eq!(durable_block_key(&account, &from_budget, "session"), "session");
+        let key_of = |budget| {
+            let effective = super::merge_session_budget(&account, Some(budget));
+            durable_block_key(&account, &effective, KEY_SESSION_USD)
+        };
+        assert!(super::is_own_budget(&key_of(2.0)));
+        assert!(!super::is_own_budget(&key_of(20.0)), "the account's cap is the lower one");
+    }
+
+    #[test]
+    fn a_spent_budget_says_whose_limit_it_is() {
+        let reason = "cctui soft limit: Session spend at $2.10 (cap $2.00)";
+        let own = format!("{SESSION_SCOPE_PREFIX}{KEY_SESSION_USD}");
+        let text = super::refusal_text(&own, reason.to_owned());
+        assert!(text.starts_with(reason), "{text}");
+        assert!(text.contains("budget this session was started with"), "{text}");
+        for key in [KEY_SESSION_USD, "session"] {
+            assert_eq!(super::refusal_text(key, reason.to_owned()), reason);
+        }
     }
 
     /// DB-gated: a block this process never observed — set by the other replica,
@@ -576,6 +661,70 @@ mod tests {
             .execute(&pool)
             .await
             .expect("cleanup");
+    }
+
+    /// A child's budget outlives the process that started it, and its session's end.
+    #[tokio::test]
+    async fn a_child_keeps_its_budget_in_a_process_that_did_not_start_it() {
+        use crate::gateway::credentials::resolve_account;
+        use crate::gateway::mint::mint_env_for_account;
+        use cctui_proto::api::SpawnCapability;
+        use cctui_server_kernel::store::{spawn_capabilities, tokens};
+
+        cctui_server_kernel::test_support::with_isolated_database(
+            "child_budget",
+            |pool| async move {
+                cctui_server_kernel::schema::core::bootstrap(&pool).await.unwrap();
+                let (uid, child) =
+                    cctui_server_kernel::test_support::seed_session(&pool, "child-budget").await;
+                let acct: uuid::Uuid = sqlx::query_scalar(
+                    "INSERT INTO accounts (user_id, name) VALUES ($1, 'priced') RETURNING id",
+                )
+                .bind(uid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let provider: uuid::Uuid = sqlx::query_scalar(
+                    "INSERT INTO account_providers (user_id, account_id, provider, auth_scheme) \
+                 VALUES ($1, $2, 'fireworks', 'bearer') RETURNING id",
+                )
+                .bind(uid)
+                .bind(acct)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let granted =
+                    SpawnCapability::machine_default().inherited("parent", Some(5.0), None);
+                spawn_capabilities::upsert(&pool, &child, &granted).await.unwrap();
+
+                let host = crate::test_host::Host::new(pool.clone());
+                let cap_of = async |session: &str| {
+                    let env =
+                        mint_env_for_account(&host, provider, "fireworks", session, Some(uid))
+                            .await
+                            .unwrap();
+                    let token = &env["FIREWORKS_API_KEY"];
+                    let acct = resolve_account(&host, token).await.unwrap().unwrap();
+                    let limits = super::session_budget_limits(&host, &acct, token).await;
+                    limits.limits.get(KEY_SESSION_USD).and_then(|l| l.cap_usd)
+                };
+                assert_eq!(cap_of(&child).await, Some(5.0));
+                tokens::revoke_by_session(&pool, &child).await.unwrap();
+                assert_eq!(cap_of(&child).await, Some(5.0), "a resumed child keeps it");
+
+                let root = SpawnCapability {
+                    max_budget_usd: Some(2.0),
+                    ..SpawnCapability::machine_default()
+                };
+                spawn_capabilities::upsert(&pool, "root", &root).await.unwrap();
+                assert_eq!(
+                    cap_of("root").await,
+                    None,
+                    "a ceiling for children is not its own budget"
+                );
+            },
+        )
+        .await;
     }
 
     #[test]

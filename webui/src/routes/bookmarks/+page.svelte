@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { Bookmark } from '@bindings/Bookmark';
 	import { goto } from '$app/navigation';
-	import { ConfirmModal, Input, Spinner, Text } from '@dorsk/tsumikit';
+	import { ConfirmModal, Input, Spinner, Stack, Text } from '@dorsk/tsumikit';
 	import PageHead from '#lib/components/molecules/PageHead.svelte';
 	import BookmarkCard from '#lib/components/organisms/bookmarks/BookmarkCard.svelte';
 	import BookmarkSaveModal from '#lib/components/organisms/bookmarks/BookmarkSaveModal.svelte';
@@ -85,7 +85,7 @@
 			</Text>
 		</div>
 	{:else}
-		<div class="cards">
+		<Stack>
 			{#each rows as b (b.id)}
 				<BookmarkCard
 					bookmark={b}
@@ -97,7 +97,7 @@
 					ondelete={(x) => (deleting = x)}
 				/>
 			{/each}
-		</div>
+		</Stack>
 	{/if}
 </div>
 
@@ -125,11 +125,6 @@
 
 <style>
 	.page {
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-3);
-	}
-	.cards {
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-3);

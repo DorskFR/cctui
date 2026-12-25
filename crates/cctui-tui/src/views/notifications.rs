@@ -2,10 +2,12 @@ use cctui_proto::api::notifications::Notification;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::app::notifications::{NotificationState, Panel, actions, is_unread, outcome};
 use crate::theme;
+use crate::widgets::overlay::frame_in;
+use crate::widgets::picker::footer;
 
 const HOTKEYS: &[(&str, &str)] =
     &[("↑↓", "Pick"), ("1-9", "Answer"), ("d", "Dismiss"), ("R", "All read"), ("Esc", "Close")];
@@ -69,13 +71,8 @@ fn list(panel: &Panel, items: &[Notification], height: usize) -> Vec<Line<'stati
 pub fn draw(frame: &mut Frame, state: &NotificationState) {
     let Some(panel) = state.panel.as_ref() else { return };
     let area = frame.area().inner(Margin { horizontal: 4, vertical: 3 });
-    frame.render_widget(Clear, area);
-
     let title = format!(" Notifications · {} unread ", state.unread);
-    let block =
-        Block::default().borders(Borders::ALL).border_style(theme::border_focused()).title(title);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = frame_in(frame, area, &title);
 
     let [list_area, detail_area, note_area, hotkeys_area] = Layout::vertical([
         Constraint::Fill(1),
@@ -99,10 +96,5 @@ pub fn draw(frame: &mut Frame, state: &NotificationState) {
         frame.render_widget(Paragraph::new(Span::styled(note, theme::dim())), note_area);
     }
 
-    let mut footer = Vec::new();
-    for (keys, label) in HOTKEYS {
-        footer.push(Span::styled(format!(" {keys} "), theme::hotkey()));
-        footer.push(Span::raw(format!("{label} ")));
-    }
-    frame.render_widget(Paragraph::new(Line::from(footer)), hotkeys_area);
+    frame.render_widget(Paragraph::new(footer(HOTKEYS)), hotkeys_area);
 }

@@ -25,6 +25,7 @@ use crate::error::AppError;
 ///
 /// Feeds both the per-session
 /// label picker and the sessions-page filter.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_labels<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -57,6 +58,7 @@ pub async fn list_labels<S: SessionsContext>(
 /// The label joins the caller's vocabulary. An admin sees every user's labels
 /// and may name the session or machine the label is meant for: it then joins
 /// that owner's vocabulary, the one a session's labels always live in.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create_label<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -64,7 +66,7 @@ pub async fn create_label<S: SessionsContext>(
 ) -> Result<(StatusCode, Json<Label>), AppError> {
     let name = req.name.trim();
     if name.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "label name is required"));
+        return Err(AppError::bad_request("label name is required"));
     }
     let owner = match ctx.owner_filter() {
         Some(uid) => uid,
@@ -85,6 +87,7 @@ pub async fn create_label<S: SessionsContext>(
 
 /// The owner of the session, else of the machine, an admin's label request
 /// names. `None` when it names neither (or neither resolves).
+#[tracing::instrument(target = "otel", skip_all)]
 async fn admin_label_owner<S: SessionsContext>(
     state: &S,
     req: &CreateLabelRequest,
@@ -111,6 +114,7 @@ async fn admin_label_owner<S: SessionsContext>(
 /// label in place so the picker's edit dialog can rename without orphaning the
 /// old name. A rename that collides with another label's (case-insensitive) name
 /// is rejected with 409.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn update_label<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -120,7 +124,7 @@ pub async fn update_label<S: SessionsContext>(
     let id = parse_label_id(&label_id)?;
     let name = match req.name.as_deref().map(str::trim) {
         Some("") => {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, "label name is required"));
+            return Err(AppError::bad_request("label name is required"));
         }
         other => other,
     };
@@ -137,23 +141,16 @@ pub async fn update_label<S: SessionsContext>(
     .bind(ctx.owner_filter())
     .fetch_optional(state.pool())
     .await
-    .map_err(|e| {
-        // Unique violation on labels_user_name_lower_key → name collides with another.
-        if let sqlx::Error::Database(dbe) = &e
-            && dbe.code().as_deref() == Some("23505")
-        {
-            return AppError::new(StatusCode::CONFLICT, "a label with that name already exists");
-        }
-        AppError::from(e)
-    })?;
+    .map_err(|e| AppError::or_conflict(e, "a label with that name already exists"))?;
     match row {
         Some(r) => Ok(Json(Label { id: r.0.to_string(), name: r.1, color: r.2 })),
-        None => Err(AppError::new(StatusCode::NOT_FOUND, "label not found")),
+        None => Err(AppError::not_found("label not found")),
     }
 }
 
 /// `DELETE /api/v1/labels/{id}` — delete one of the caller's labels; cascades
 /// to detach it from every session carrying it.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn delete_label<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -174,6 +171,7 @@ pub async fn delete_label<S: SessionsContext>(
 /// the caller sees; another user's label (an admin's pick, or the caller's own
 /// on a session it may write but does not own) lands as the session owner's
 /// label of the same name, so a session only ever carries its owner's labels.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn attach_label<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -190,7 +188,7 @@ pub async fn attach_label<S: SessionsContext>(
     .fetch_one(state.pool())
     .await?;
     if !visible {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "label not found"));
+        return Err(AppError::not_found("label not found"));
     }
     let mut tx = state.pool().begin().await?;
     crate::spawn_labels::attach_to_session(&mut tx, &session_id, &[label_id]).await?;
@@ -200,6 +198,7 @@ pub async fn attach_label<S: SessionsContext>(
 
 /// `DELETE /api/v1/sessions/{id}/labels/{label_id}` — detach a label from a
 /// session (leaves the label definition intact for other sessions).
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn detach_label<S: SessionsContext>(
     State(state): State<S>,
     Path((session_id, label_id)): Path<(String, String)>,
@@ -214,6 +213,5 @@ pub async fn detach_label<S: SessionsContext>(
 }
 
 fn parse_label_id(raw: &str) -> Result<uuid::Uuid, AppError> {
-    uuid::Uuid::parse_str(raw)
-        .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "invalid label id"))
+    uuid::Uuid::parse_str(raw).map_err(|_| AppError::bad_request("invalid label id"))
 }

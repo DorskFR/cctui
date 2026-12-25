@@ -85,9 +85,18 @@ fn a_stale_session_is_followed_up_from_the_lane_session_or_the_events_parent() {
 #[test]
 fn stale_with_on_stale_new_or_no_parent_is_a_plain_spawn() {
     let stale = session("active", "claude-code", 5000);
-    assert_eq!(plan(900, OnStale::New, Some(&stale), Some("asker")), Plan::Spawn);
+    assert_eq!(plan(900, OnStale::New, Some(&stale), None), Plan::Spawn);
     assert_eq!(plan(900, OnStale::Followup, None, None), Plan::Spawn);
     assert_eq!(plan(900, OnStale::New, None, None), Plan::Spawn);
+}
+
+#[test]
+fn a_wake_follows_up_its_session_even_if_every_run_starts_a_new_one() {
+    let archived = session("archived", "claude-code", 5000);
+    assert_eq!(
+        plan(900, OnStale::New, Some(&archived), Some("asker")),
+        Plan::Followup { parent: "asker".into() }
+    );
 }
 
 #[test]
@@ -435,6 +444,15 @@ async fn a_session_follow_up_keeps_the_account_its_parent_ran_on() {
     let unbound = super::preset::from_session(&pool, owner.user, &sid).await.unwrap().unwrap();
     assert_eq!((unbound.account_name, unbound.pool_name, unbound.no_account), (None, None, false));
 
+    sqlx::query("INSERT INTO session_overrides (session_key, own_login) VALUES ($1, true)")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let own = super::preset::from_session(&pool, owner.user, &sid).await.unwrap().unwrap();
+    let req = spawn_request(&own, &Plan::Followup { parent: sid.clone() }, "go").unwrap();
+    assert!(req.no_account, "it was started without an account");
+
     let account: Uuid = sqlx::query_scalar(
         "INSERT INTO accounts (user_id, name) VALUES ($1, 'personal') RETURNING id",
     )
@@ -462,8 +480,32 @@ async fn a_session_follow_up_keeps_the_account_its_parent_ran_on() {
     .unwrap();
     let bound = super::preset::from_session(&pool, owner.user, &sid).await.unwrap().unwrap();
     assert_eq!(bound.account_name.as_deref(), Some("personal"));
+    assert!(!bound.no_account, "moved to an account since");
     let req = spawn_request(&bound, &Plan::Followup { parent: sid.clone() }, "go").unwrap();
     assert_eq!((req.account.as_deref(), req.auto_account), (Some("personal"), false));
+
+    let pool_of = |user: Uuid| {
+        sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO account_pools (id, user_id, name) \
+             VALUES (gen_random_uuid(), $1, 'bots') RETURNING id",
+        )
+        .bind(user)
+    };
+    let ran_in = |id: Uuid| {
+        sqlx::query("UPDATE session_tokens SET pool_id = $2 WHERE session_id = $1")
+            .bind(&sid)
+            .bind(id)
+    };
+    let own = pool_of(owner.user).fetch_one(&pool).await.unwrap();
+    ran_in(own).execute(&pool).await.unwrap();
+    let pooled = super::preset::from_session(&pool, owner.user, &sid).await.unwrap().unwrap();
+    assert_eq!((pooled.account_name, pooled.pool_name.as_deref()), (None, Some("bots")));
+
+    let (stranger, _) = super::store_tests::seed_session(&pool, "follow-pool-stranger").await;
+    let foreign = pool_of(stranger).fetch_one(&pool).await.unwrap();
+    ran_in(foreign).execute(&pool).await.unwrap();
+    let kept = super::preset::from_session(&pool, owner.user, &sid).await.unwrap().unwrap();
+    assert_eq!((kept.account_name.as_deref(), kept.pool_name), (Some("personal"), None));
 }
 
 #[tokio::test]
@@ -497,4 +539,42 @@ async fn a_session_follow_up_keeps_the_1m_model_its_parent_launched_with() {
     set_model("claude-sonnet-5-5").execute(&pool).await.unwrap();
     let switched = super::preset::from_session(&pool, owner.user, &sid).await.unwrap().unwrap();
     assert_eq!(switched.model.as_deref(), Some("claude-sonnet-5-5"), "a /model switch wins");
+}
+
+#[tokio::test]
+async fn a_preset_lane_bound_to_a_dead_working_session_is_claimed_for_a_fresh_spawn() {
+    let Some(pool) = pool("inbox_preset_dead_working_session").await else { return };
+    let owner = seed_owner(&pool, "preset-dead-working").await;
+    let preset_id = machine_preset(&pool, &owner).await;
+    let lane_id = lane(&pool, owner.user, preset_id, "ci").await.unwrap();
+    let session_id = format!("dead-{preset_id}");
+    sqlx::query(
+        "INSERT INTO sessions (id, machine_id, machine_uuid, user_id, working_dir, status, \
+         adapter_id, tempo, agent_state, last_heartbeat) \
+         VALUES ($1, $2, $2, $3, '/w', 'archived', 'claude-code', 'active', 'working', \
+                 now() - interval '30 days')",
+    )
+    .bind(&session_id)
+    .bind(owner.machine)
+    .bind(owner.user)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE inbox_lanes SET session_id = $2 WHERE id = $1")
+        .bind(lane_id)
+        .bind(&session_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    add_event(&pool, lane_id, owner.user).await;
+
+    let claimed = claim_lanes(&pool, 10, only(lane_id)).await.unwrap();
+    assert_eq!(claimed.len(), 1, "a stale agent_state on a dead session must not hold the lane");
+    let held = claimed[0].clone();
+    assert_eq!(held.session_status.as_deref(), Some("archived"));
+    let Resolved::Session(Some(current)) = resolve(&pool, &held).await.unwrap() else {
+        panic!("the lane still names its archived session");
+    };
+    assert_eq!(plan(3600, OnStale::New, Some(&current), None), Plan::Spawn);
+    release_lane(&pool, lane_id, held.claim_token).await.unwrap();
 }

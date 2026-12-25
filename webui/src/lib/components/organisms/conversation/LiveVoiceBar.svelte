@@ -1,47 +1,11 @@
 <script lang="ts">
 	import { IconButton } from '@dorsk/tsumikit';
 	import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
-	import { WAVE_BARS, barHeight } from '#lib/voice/dictationSession.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import VoiceWave from './VoiceWave.svelte';
+	import LiveVoiceWave from './LiveVoiceWave.svelte';
+	import { liveLabel } from './liveLabel';
 
-	let { voice, onstop }: { voice: LiveVoice; onstop: () => void } = $props();
-
-	const TICK_MS = 80;
-	/** `LiveVoice.level` is the frame RMS times this. */
-	const LEVEL_GAIN = 4;
-
-	const label = $derived.by(() => {
-		if (voice.muted && voice.status === 'listening') return m.composer_voice_muted();
-		switch (voice.status) {
-			case 'warming':
-				return m.voice_live_warming();
-			case 'listening':
-				return m.voice_live_listening();
-			case 'thinking':
-				return m.voice_live_thinking();
-			case 'speaking':
-				return m.voice_live_speaking();
-			default:
-				return m.voice_live_connecting();
-		}
-	});
-	const color = $derived(
-		voice.status === 'speaking'
-			? 'var(--role-assistant)'
-			: voice.status === 'thinking' || voice.status === 'warming'
-				? 'var(--warn)'
-				: 'var(--ok)'
-	);
-
-	let levels = $state<number[]>([]);
-	$effect(() => {
-		const ticker = setInterval(() => {
-			const height = voice.muted ? 0 : barHeight(voice.level / LEVEL_GAIN);
-			levels = [...levels, height].slice(-WAVE_BARS);
-		}, TICK_MS);
-		return () => clearInterval(ticker);
-	});
+	let { voice }: { voice: LiveVoice } = $props();
 </script>
 
 <div
@@ -51,28 +15,36 @@
 	role="status"
 	aria-live="polite"
 >
-	<IconButton
-		icon="x"
-		box="md"
-		size={20}
-		variant="ghost"
-		label={m.voice_live_stop()}
-		title={m.voice_live_stop()}
-		onclick={onstop}
-	/>
-	<VoiceWave {levels} {color} dim={voice.muted} />
-	<span class="status">{label}</span>
-	{#if voice.status === 'speaking'}
-		<IconButton
-			icon="pause"
-			box="md"
-			size={20}
-			variant="ghost"
-			label={m.voice_live_interrupt()}
-			title={m.voice_live_interrupt()}
-			onclick={() => voice.interrupt()}
-		/>
+	{#if voice.error}
+		<span class="status error" title={voice.error}>{voice.error}</span>
+	{:else}
+		<LiveVoiceWave {voice} />
+		<span class="status">{liveLabel(voice)}</span>
 	{/if}
+	<span class="press">
+		{#if voice.status === 'listening' && !voice.muted && voice.hearing && !voice.error}
+			<IconButton
+				icon="send"
+				box="md"
+				size={18}
+				variant="ghost"
+				label={m.voice_live_send_now()}
+				title={m.voice_live_send_now()}
+				onclick={() => voice.sendNow()}
+			/>
+		{/if}
+		{#if voice.status === 'speaking'}
+			<IconButton
+				icon="pause"
+				box="md"
+				size={20}
+				variant="ghost"
+				label={m.voice_live_interrupt()}
+				title={m.voice_live_interrupt()}
+				onclick={() => voice.interrupt()}
+			/>
+		{/if}
+	</span>
 </div>
 
 <style>
@@ -82,9 +54,22 @@
 		gap: var(--sp-2);
 		min-width: 0;
 		flex: 1;
+		/* Over the button that opens the field: only its own buttons take a press. */
+		position: relative;
+		pointer-events: none;
+	}
+	.press {
+		display: contents;
+		pointer-events: auto;
 	}
 	.status {
 		color: var(--text-muted);
 		white-space: nowrap;
+	}
+	.error {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		color: var(--danger);
 	}
 </style>

@@ -21,7 +21,6 @@ function render(props: Record<string, unknown> = {}) {
 			model: 'claude-opus-5-5',
 			effort: 'high',
 			context: { fill: 0.28, text: '28%' },
-			cost: '$2.38',
 			label: 'Session details',
 			children: details,
 			'data-journey': 'head-details',
@@ -35,7 +34,7 @@ function render(props: Record<string, unknown> = {}) {
 const byId = (id: string) => document.querySelector(`[data-testid="${id}"]`);
 
 describe('ProviderPill', () => {
-	it('shows logo, short model, effort, context and cost in one trigger', () => {
+	it('shows logo, short model, effort and context in one trigger, and no cost', () => {
 		const trigger = render();
 		expect(trigger.tagName).toBe('BUTTON');
 		expect(trigger.getAttribute('aria-label')).toBe('Session details');
@@ -43,7 +42,7 @@ describe('ProviderPill', () => {
 		expect(byId('provider-pill-model')?.textContent).toBe('opus-5-5 · high');
 		expect(byId('provider-pill-context')?.textContent?.trim()).toBe('28%');
 		expect(byId('provider-pill-context')?.querySelector('svg.ring')).not.toBeNull();
-		expect(byId('provider-pill-cost')?.textContent).toBe('$2.38');
+		expect(trigger.textContent).not.toMatch(/[$Σ]/);
 	});
 
 	it('draws the ring arc as the context fill', () => {
@@ -53,11 +52,15 @@ describe('ProviderPill', () => {
 		expect(dash / gap).toBeCloseTo(0.5, 5);
 	});
 
-	it('keeps a visible arc at low fill', () => {
-		render({ context: { fill: 0.03, text: '3%' } });
+	it.each([
+		[0, 0.02],
+		[0.03, 0.03],
+		[0.05, 0.05]
+	])('draws the true arc at low fill: %d', (fill, shown) => {
+		render({ context: { fill, text: '3%' } });
 		const arc = document.querySelector('svg.ring .arc') as SVGCircleElement;
 		const [dash, gap] = (arc.getAttribute('stroke-dasharray') ?? '').split(' ').map(Number);
-		expect(dash / gap).toBeGreaterThanOrEqual(0.1);
+		expect(dash / gap).toBeCloseTo(shown, 5);
 		expect(byId('provider-pill-context')?.textContent?.trim()).toBe('3%');
 	});
 
@@ -82,19 +85,59 @@ describe('ProviderPill', () => {
 		expect(document.querySelector('svg.ring')).toBeNull();
 	});
 
+	it.each([
+		[0.01, 'tone-ok', 14.75],
+		[0.05, 'tone-ok', 16.25],
+		[0.2, 'tone-ok', 27.5],
+		[0.75, 'tone-warn', 68.75],
+		[0.95, 'tone-danger', 83.75],
+		[1.4, 'tone-danger', 87.5]
+	])('fills the logo and the edge on a phone: %d, %s', (fill, tone, level) => {
+		const trigger = render({ adapter: 'claude-code', brief: true, ringOnly: true, context: { fill, text: 'x%' } });
+		expect(trigger.getAttribute('aria-label')).toBe('Session details, x%');
+		const style = document.querySelector('.glass .ink')?.getAttribute('style') ?? '';
+		expect(style).toContain('var(--c-amber)');
+		expect(document.querySelector('.edge')?.classList.contains(tone)).toBe(true);
+		expect(Number(/inset\(([\d.]+)%/.exec(style)?.[1])).toBeCloseTo(100 - level, 1);
+		expect(document.querySelector('svg.ring')).toBeNull();
+	});
+
+	it.each([
+		['claude-code', '--c-amber'],
+		['codex', '--c-blue']
+	])('gives the edge the colour of the logo until it warns: %s', (adapter, colour) => {
+		for (const [fill, tone] of [
+			[0.26, 'tone-ok'],
+			[0.69, 'tone-ok'],
+			[0.7, 'tone-warn'],
+			[0.9, 'tone-danger']
+		] as const) {
+			render({ adapter, ringOnly: true, context: { fill, text: 'x%' } });
+			const edge = document.querySelector('.edge') as HTMLElement;
+			expect(document.querySelector('.glass .ink')?.getAttribute('style')).toContain(`color: var(${colour})`);
+			expect(edge.style.getPropertyValue('--ink')).toBe(`var(${colour})`);
+			expect(edge.style.getPropertyValue('--edge')).toBe('');
+			expect([...edge.classList].filter((c) => c.startsWith('tone-'))).toEqual([tone]);
+			if (comp) unmount(comp);
+			comp = null;
+		}
+		// happy-dom does not resolve scoped CSS.
+		expect(pillSource).toMatch(/\.edge \{[^}]*--edge: var\(--ink\);/);
+		expect(pillSource).toMatch(/\.edge\.tone-warn \{\s*--edge: var\(--warn\);/);
+		expect(pillSource).toMatch(/\.edge\.tone-danger \{\s*--edge: var\(--danger\);/);
+	});
+
 	it('keeps only the logo and context when brief', () => {
 		render({ brief: true });
 		expect(document.querySelector('.adapter')).not.toBeNull();
 		expect(byId('provider-pill-context')).not.toBeNull();
 		expect(byId('provider-pill-model')).toBeNull();
-		expect(byId('provider-pill-cost')).toBeNull();
 	});
 
 	it('drops what the session does not have', () => {
-		render({ model: null, effort: null, context: null, cost: null });
+		render({ model: null, effort: null, context: null });
 		expect(byId('provider-pill-model')).toBeNull();
 		expect(byId('provider-pill-context')).toBeNull();
-		expect(byId('provider-pill-cost')).toBeNull();
 	});
 
 	it('opens a popover holding the details', async () => {

@@ -175,6 +175,7 @@ async fn threshold_150k_at_160k_routes_the_send_through_an_auto_followup() {
     let (code, Json(res)) = cctui_server_sessions::routes::sessions::send_message(
         State(f.state.clone()),
         Extension(f.ctx.clone()),
+        None,
         Path(sid.clone()),
         Json(serde_json::from_value(json!({"content": "carry on", "turn_id": turn})).unwrap()),
     )
@@ -230,6 +231,25 @@ fn scheduled_row(
     }
 }
 
+#[tokio::test]
+async fn a_message_sent_now_starts_no_session_the_sender_may_not_start() {
+    use cctui_server_sessions::inbox::deliver::Outcome;
+    let Some(f) = fixture("auto_followup_sent_now", on_150k()).await else { return };
+    let sid = session_at(&f, 160_000).await;
+    let _daemon =
+        cctui_server_sessions::routes::fs::answer_list_dirs(&f.state, f.machine, Ok(Vec::new()));
+    let mut reader = f.ctx.clone();
+    reader.scopes.retain(|scope| *scope == cctui_server_kernel::auth::Scope::Read);
+    let row = scheduled_row(&f, &sid, Uuid::new_v4());
+    let sent =
+        cctui_server_sessions::scheduled_messages::deliver(&f.state, row, Some(&reader)).await;
+    assert!(
+        !matches!(sent, Outcome::Delivered { delivered_as: "followup", .. }),
+        "the author's right to spawn is not the sender's: {sent:?}"
+    );
+    cleanup(&f).await;
+}
+
 fn inbox_event(f: &Fixture, batch: Uuid) -> cctui_server_sessions::inbox::claim::BatchEvent {
     cctui_server_sessions::inbox::claim::BatchEvent {
         seq: 1,
@@ -258,6 +278,7 @@ async fn a_scheduled_message_and_an_inbox_event_above_the_threshold_follow_up() 
     let sent = cctui_server_sessions::scheduled_messages::deliver(
         &f.state,
         scheduled_row(&f, &scheduled, turn),
+        None,
     )
     .await;
     assert!(
@@ -376,6 +397,27 @@ async fn a_profile_spawn_copies_the_override_and_a_followup_inherits_it() {
 
     let (_, plain) = override_after_registering(&f, &spawn(json!({}))).await;
     assert_eq!(plain, None, "no profile, no override: the user setting applies");
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn put_voice_shows_on_the_session_and_clears() {
+    use cctui_proto::voice::VoiceOverride;
+    use cctui_server_sessions::session_voice;
+
+    let Some(f) = fixture("session_voice_put_override", on_150k()).await else { return };
+    let sid = session_at(&f, 1_000).await;
+    let put = |over: VoiceOverride, id: &str| {
+        session_voice::put_override(State(f.state.clone()), Path(id.to_owned()), Json(over))
+    };
+    let harper = VoiceOverride { voice: Some("harper".into()), speed: Some(1.5) };
+    let Json(set) = put(harper.clone(), &sid).await.unwrap();
+    assert_eq!(set.voice_override, Some(harper.clone()));
+    let Json(cleared) = put(VoiceOverride::default(), &sid).await.unwrap();
+    assert_eq!(cleared.voice_override, None);
+    let fast = VoiceOverride { voice: None, speed: Some(9.0) };
+    assert_eq!(put(fast, &sid).await.unwrap_err().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(put(harper, "nope").await.unwrap_err().status(), StatusCode::NOT_FOUND);
     cleanup(&f).await;
 }
 

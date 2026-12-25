@@ -4,9 +4,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
-use cctui_server_accounts::gateway::credentials::CredentialContext;
+use cctui_server_accounts::gateway::credentials::{CredentialContext, reload_account};
 use cctui_server_accounts::gateway::usage::{
-    CachedUsage, USAGE_CACHE_TTL, UsageContext, fetch_account_usage, usage_for_soft_limit,
+    CachedUsage, USAGE_CACHE_TTL, UsageContext, fetch_account_usage, reset_status,
+    usage_for_soft_limit,
 };
 use dashmap::DashMap;
 use serde_json::{Value, json};
@@ -84,6 +85,7 @@ struct Fixture {
     host: Arc<Host>,
     provider: Uuid,
     calls: Arc<AtomicUsize>,
+    status_calls: Arc<AtomicUsize>,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -111,7 +113,10 @@ impl Fixture {
             .unwrap();
         sqlx::query("CREATE TEMP TABLE account_providers (LIKE public.account_providers INCLUDING DEFAULTS INCLUDING GENERATED)")
             .execute(&pool).await.unwrap();
+        sqlx::query("CREATE TEMP TABLE account_limit_resets (LIKE public.account_limit_resets INCLUDING DEFAULTS INCLUDING GENERATED)")
+            .execute(&pool).await.unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
+        let status_calls = Arc::new(AtomicUsize::new(0));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/usage", listener.local_addr().unwrap());
         let app = axum::Router::new().route(
@@ -124,9 +129,18 @@ impl Fixture {
                 }
             }),
         );
-        let app = app.route("/reset", axum::routing::get(|| async { axum::Json(json!({})) }));
+        let app = app.route(
+            "/reset",
+            axum::routing::get({
+                let status_calls = status_calls.clone();
+                move || {
+                    status_calls.fetch_add(1, Ordering::SeqCst);
+                    async { axum::Json(json!({})) }
+                }
+            }),
+        );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        cctui_tls::install_crypto_provider();
         let host = Arc::new(Host {
             pool,
             url,
@@ -150,7 +164,7 @@ impl Fixture {
             .bind(provider).bind(Uuid::new_v4()).bind(Uuid::new_v4())
             .bind(cctui_crypto::encrypt("test-credential", &[42; 32]))
             .execute(&host.pool).await.unwrap();
-        Some(Self { host, provider, calls, server })
+        Some(Self { host, provider, calls, status_calls, server })
     }
 
     async fn close(self) {
@@ -274,5 +288,27 @@ async fn a_credential_the_usage_endpoint_refuses_is_flagged_for_reauth() {
         Err(StatusCode::UNAUTHORIZED)
     );
     assert!(fixture.host.reauth.contains_key(&fixture.provider));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_reset_status_older_than_a_claim_is_read_again() {
+    let Some(fixture) = Fixture::new(StatusCode::OK, false).await else { return };
+    let host = fixture.host.as_ref();
+    let acct = reload_account(host, fixture.provider).await.expect("the seeded account");
+    let reads = async || {
+        reset_status(host, &acct, "token", false).await.expect("a status");
+        fixture.status_calls.load(Ordering::SeqCst)
+    };
+    assert_eq!(reads().await, 1);
+    assert_eq!(reads().await, 1, "a status without a later claim is served from the cache");
+    sqlx::query("INSERT INTO account_limit_resets (provider_id, idempotency_key, outcome) VALUES ($1, 'key', 'reset')")
+        .bind(fixture.provider).execute(&host.pool).await.unwrap();
+    assert_eq!(reads().await, 2, "a claim makes the status before it stale");
+    sqlx::query("UPDATE account_limit_resets SET at = now() - interval '10 minutes'")
+        .execute(&host.pool)
+        .await
+        .unwrap();
+    assert_eq!(reads().await, 2, "an old claim is already in the status read after it");
     fixture.close().await;
 }

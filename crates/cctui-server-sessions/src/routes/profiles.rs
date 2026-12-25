@@ -14,6 +14,7 @@ pub use cctui_proto::api::profiles::{
 };
 
 use cctui_proto::api::auto_followup::AutoFollowupOverride;
+use cctui_proto::api::profiles::AutoModeRules;
 
 use crate::auth::AuthContext;
 use crate::context::SessionsContext;
@@ -21,18 +22,23 @@ use crate::error::AppError;
 
 const COLS: &str = "id, user_id, name, harness, account_id, pool_id, no_account, model_alias, \
                     effort, permission_mode, service_tier, context_items, auto_followup, \
-                    sort_order, created_at, updated_at";
+                    auto_mode, sort_order, created_at, updated_at";
 
 #[derive(sqlx::FromRow)]
 struct ProfileRow {
     #[sqlx(flatten)]
     profile: SessionProfile,
     auto_followup: Option<sqlx::types::Json<AutoFollowupOverride>>,
+    auto_mode: Option<sqlx::types::Json<AutoModeRules>>,
 }
 
 impl From<ProfileRow> for SessionProfile {
     fn from(row: ProfileRow) -> Self {
-        Self { auto_followup: row.auto_followup.map(|j| j.0), ..row.profile }
+        Self {
+            auto_followup: row.auto_followup.map(|j| j.0),
+            auto_mode: row.auto_mode.map(|j| j.0),
+            ..row.profile
+        }
     }
 }
 
@@ -41,21 +47,16 @@ fn stored_override(spec: &ProfileSpec) -> Option<sqlx::types::Json<AutoFollowupO
 }
 
 fn db_err(e: sqlx::Error) -> AppError {
-    if let sqlx::Error::Database(dbe) = &e
-        && dbe.code().as_deref() == Some("23505")
-    {
-        return AppError::new(StatusCode::CONFLICT, "a profile with that name already exists");
-    }
-    AppError::from(e)
+    AppError::or_conflict(e, "a profile with that name already exists")
 }
 
 fn clean_name(raw: &str) -> Result<String, AppError> {
     let name = raw.trim();
     if name.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "profile name is required"));
+        return Err(AppError::bad_request("profile name is required"));
     }
     if name.chars().count() > 64 {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "profile name is too long (max 64)"));
+        return Err(AppError::bad_request("profile name is too long (max 64)"));
     }
     Ok(name.to_string())
 }
@@ -65,7 +66,7 @@ fn clean_name(raw: &str) -> Result<String, AppError> {
 fn clean_spec(spec: ProfileSpec) -> Result<ProfileSpec, AppError> {
     let harness = spec.harness.trim().to_string();
     let Some(descriptor) = cctui_proto::adapter::harness(&harness) else {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "unknown harness"));
+        return Err(AppError::bad_request("unknown harness"));
     };
     let opt = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let permission_mode = opt(spec.permission_mode);
@@ -75,20 +76,14 @@ fn clean_spec(spec: ProfileSpec) -> Result<ProfileSpec, AppError> {
         )
         .is_ok_and(|m| descriptor.permission_modes.contains(&m))
     {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "unknown permission mode"));
+        return Err(AppError::bad_request("unknown permission mode"));
     }
     if spec.auto_followup.is_some_and(|o| !o.valid()) {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            crate::auto_followup::THRESHOLD_OUT_OF_RANGE,
-        ));
+        return Err(AppError::bad_request(crate::auto_followup::THRESHOLD_OUT_OF_RANGE));
     }
     let picks = [spec.account_id.is_some(), spec.pool_id.is_some(), spec.no_account];
     if picks.iter().filter(|p| **p).count() > 1 {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            "pick one of account, pool or no account",
-        ));
+        return Err(AppError::bad_request("pick one of account, pool or no account"));
     }
     Ok(ProfileSpec {
         harness,
@@ -103,10 +98,16 @@ fn clean_spec(spec: ProfileSpec) -> Result<ProfileSpec, AppError> {
         ),
         context_items: spec.context_items,
         auto_followup: spec.auto_followup.filter(|o| !o.is_empty()),
+        auto_mode: spec
+            .auto_mode
+            .map(|r| crate::session_overrides::clean(r).map(Option::unwrap_or_default))
+            .transpose()
+            .map_err(AppError::bad_request)?,
     })
 }
 
 /// The account must be one the caller can launch on: owned, or shared to them.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn account_usable(
     pool: &PgPool,
     user_id: Option<Uuid>,
@@ -126,6 +127,7 @@ async fn account_usable(
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn pool_owned(
     pool: &PgPool,
     user_id: Option<Uuid>,
@@ -143,6 +145,7 @@ async fn pool_owned(
 
 /// `user_id` is the caller's owner filter: `None` (admin) matches the account
 /// list's own scoping, so the picker cannot offer what this then rejects.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn check_account(
     pool: &PgPool,
     user_id: Option<Uuid>,
@@ -151,16 +154,17 @@ async fn check_account(
     if let Some(account) = spec.account_id
         && !account_usable(pool, user_id, account).await?
     {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "unknown account"));
+        return Err(AppError::bad_request("unknown account"));
     }
     if let Some(id) = spec.pool_id
         && !pool_owned(pool, user_id, id).await?
     {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "unknown pool"));
+        return Err(AppError::bad_request("unknown pool"));
     }
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn list_for_user(
     pool: &PgPool,
     user_id: Uuid,
@@ -175,6 +179,7 @@ pub async fn list_for_user(
     Ok(rows.into_iter().map(SessionProfile::from).collect())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn insert(
     pool: &PgPool,
     user_id: Uuid,
@@ -184,8 +189,10 @@ pub async fn insert(
     let row: ProfileRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO session_profiles \
             (user_id, name, harness, account_id, pool_id, no_account, model_alias, effort, \
-             permission_mode, service_tier, context_items, auto_followup, sort_order) \
+             permission_mode, service_tier, context_items, auto_followup, auto_mode, \
+             sort_order) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, \
+                 NULLIF($13::jsonb, '{{}}'::jsonb), \
                  (SELECT COALESCE(MAX(sort_order) + 1, 0) FROM session_profiles WHERE user_id = $1)) \
          RETURNING {COLS}"
     )))
@@ -201,11 +208,13 @@ pub async fn insert(
     .bind(spec.service_tier.as_deref())
     .bind(&spec.context_items)
     .bind(stored_override(spec))
+    .bind(crate::session_overrides::stored(spec.auto_mode.as_ref()))
     .fetch_one(pool)
     .await?;
     Ok(row.into())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn update(
     pool: &PgPool,
     user_id: Uuid,
@@ -226,6 +235,7 @@ pub async fn update(
             service_tier = CASE WHEN $4 THEN $12 ELSE service_tier END, \
             context_items = CASE WHEN $4 THEN $13 ELSE context_items END, \
             auto_followup = CASE WHEN $4 THEN $14 ELSE auto_followup END, \
+            auto_mode = NULLIF(COALESCE($15::jsonb, auto_mode), '{{}}'::jsonb), \
             updated_at = now() \
          WHERE id = $1 AND user_id = $2 RETURNING {COLS}"
     )))
@@ -243,6 +253,7 @@ pub async fn update(
     .bind(spec.and_then(|s| s.service_tier.as_deref()))
     .bind(spec.map(|s| s.context_items.clone()).unwrap_or_default())
     .bind(spec.and_then(stored_override))
+    .bind(crate::session_overrides::stored(spec.and_then(|s| s.auto_mode.as_ref())))
     .fetch_optional(pool)
     .await?;
     Ok(row.map(SessionProfile::from))
@@ -250,6 +261,7 @@ pub async fn update(
 
 /// `ids` must be a permutation of the caller's current set; anything else
 /// (duplicate, stale, foreign or missing id) fails the whole call.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn reorder(pool: &PgPool, user_id: Uuid, ids: &[Uuid]) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let current: Vec<Uuid> = sqlx::query_scalar(
@@ -282,6 +294,7 @@ pub async fn reorder(pool: &PgPool, user_id: Uuid, ids: &[Uuid]) -> Result<bool,
     Ok(true)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn delete(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<bool, sqlx::Error> {
     let done = sqlx::query("DELETE FROM session_profiles WHERE id = $1 AND user_id = $2")
         .bind(id)
@@ -292,6 +305,7 @@ pub async fn delete(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<bool, sqlx
 }
 
 /// `GET /profiles` — the caller's profiles in their chosen order.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_profiles<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -301,6 +315,7 @@ pub async fn list_profiles<S: SessionsContext>(
 }
 
 /// `POST /profiles` — create; 409 when the caller already has that name.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create_profile<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -314,6 +329,7 @@ pub async fn create_profile<S: SessionsContext>(
 }
 
 /// `PATCH /profiles/{id}` — rename and/or replace the kit.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn update_profile<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -328,21 +344,19 @@ pub async fn update_profile<S: SessionsContext>(
     let row = update(state.pool(), ctx.user_id, id, name.as_deref(), spec.as_ref())
         .await
         .map_err(db_err)?;
-    row.map(Json).ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "profile not found"))
+    row.map(Json).ok_or_else(|| AppError::not_found("profile not found"))
 }
 
 /// `PUT /profiles/order` — persist the panel order; body is the caller's full
 /// id list, most-preferred first.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn reorder_profiles<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Json(req): Json<ReorderProfilesRequest>,
 ) -> Result<Json<Vec<SessionProfile>>, AppError> {
     if !reorder(state.pool(), ctx.user_id, &req.ids).await? {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            "order must list each of your profiles exactly once",
-        ));
+        return Err(AppError::bad_request("order must list each of your profiles exactly once"));
     }
     let rows = list_for_user(state.pool(), ctx.user_id).await?;
     Ok(Json(rows))
@@ -350,6 +364,7 @@ pub async fn reorder_profiles<S: SessionsContext>(
 
 /// `DELETE /profiles/{id}` — the caller's own profile only; sessions spawned
 /// from it are untouched.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn delete_profile<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -358,7 +373,7 @@ pub async fn delete_profile<S: SessionsContext>(
     if delete(state.pool(), ctx.user_id, id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
-        Err(AppError::new(StatusCode::NOT_FOUND, "profile not found"))
+        Err(AppError::not_found("profile not found"))
     }
 }
 
@@ -380,6 +395,7 @@ mod tests {
             permission_mode: mode.map(str::to_string),
             context_items: Vec::new(),
             auto_followup: None,
+            auto_mode: None,
         }
     }
 
@@ -493,6 +509,20 @@ mod tests {
         let cleared = update(&pool, owner, created.id, None, Some(&plain)).await.unwrap();
         assert_eq!(cleared.unwrap().auto_followup, None, "the kit replaces the override");
 
+        let rules = AutoModeRules {
+            allow: Some(vec!["$defaults".into(), "Push to acme".into()]),
+            ..AutoModeRules::default()
+        };
+        let with = |auto_mode| ProfileSpec { auto_mode, ..plain.clone() };
+        for (sent, kept) in [
+            (Some(rules.clone()), Some(rules.clone())),
+            (None, Some(rules)),
+            (Some(AutoModeRules::default()), None),
+        ] {
+            let saved = update(&pool, owner, created.id, None, Some(&with(sent))).await.unwrap();
+            assert_eq!(saved.unwrap().auto_mode, kept);
+        }
+
         sqlx::query("DELETE FROM users WHERE id = $1").bind(owner).execute(&pool).await.ok();
     }
 
@@ -561,8 +591,7 @@ mod tests {
             service_tier: None,
             effort: Some("medium".into()),
             permission_mode: Some("yolo".into()),
-            context_items: Vec::new(),
-            auto_followup: None,
+            ..ProfileSpec::default()
         };
         let created = insert(&pool, owner, "Orchestrator", &kit).await.expect("insert");
         assert_eq!(created.account_id, Some(account));

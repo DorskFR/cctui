@@ -12,6 +12,7 @@
 //! The server only forwards a [`cctui_proto::ws::WireDispatchSpec`]; the
 //! executor binary lifts the machine key / payload semantics on its side.
 
+use crate::dispatchers::enrolled;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
@@ -90,11 +91,7 @@ pub struct EnrollRequest {
 /// `POST /api/v1/dispatcher/enroll` — user token mints a dispatcher identity.
 /// The key is returned ONCE and only its hash + a preview are persisted (same
 /// discipline as the machine enroll).
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "enroll", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -107,9 +104,13 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
 
     let name = req.name.trim();
     if name.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "name required"));
+        return Err(AppError::bad_request("name required"));
     }
-    reject_live_name(state.pool(), name).await?;
+    // Checked here for an early answer; the insert checks it again under the lock.
+    {
+        let mut conn = state.pool().acquire().await?;
+        refuse_taken_name(&mut conn, state.dispatcher_registry(), &ctx, name).await?;
+    }
 
     let dispatcher_id = Uuid::new_v4();
     let secret = mint_secret();
@@ -141,6 +142,7 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
     let enroller = crate::targets::enrollment::Enroller { ctx: &ctx, credential: &credential };
     let expires_at = insert_dispatcher(
         state.pool(),
+        state.dispatcher_registry(),
         NewDispatcher {
             id: dispatcher_id,
             user_id,
@@ -166,6 +168,36 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
     }))
 }
 
+/// Keeps these advisory-lock keys apart from every other user of the space.
+const NAME_LOCK_CLASS: i32 = 0x6470_6e6d;
+
+/// Hold `name` until the transaction ends: what [`refuse_taken_name`] finds
+/// under the lock still stands when the name is written.
+#[tracing::instrument(target = "otel", skip_all)]
+pub(crate) async fn lock_name(conn: &mut sqlx::PgConnection, name: &str) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(NAME_LOCK_CLASS)
+        .bind(name)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Refuse a name another dispatcher has, or that is reserved for somebody else.
+///
+/// The live name comes first: once that is ruled out, whoever had the name last
+/// is on record for the second check.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+pub(crate) async fn refuse_taken_name(
+    conn: &mut sqlx::PgConnection,
+    registry: &crate::dispatchers::Registry,
+    ctx: &AuthContext,
+    name: &str,
+) -> Result<(), AppError> {
+    reject_live_name(conn, name).await?;
+    refuse_reserved_name(conn, registry, ctx, name).await
+}
+
 /// Dispatcher names are globally unique among live (non-deleted)
 /// dispatchers. Reject a name already in use up-front with a clear message,
 /// rather than letting a re-enrollment under a DIFFERENT principal create a
@@ -173,21 +205,71 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
 /// while the live WS connection is on the other → "dispatcher offline" 502 on
 /// every dispatch. Matches the `dispatchers_name_live` unique index; the INSERT
 /// still catches the race via 23505.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "reject_live_name"))]
-async fn reject_live_name(pool: &sqlx::PgPool, name: &str) -> Result<(), AppError> {
+#[tracing::instrument(target = "otel", skip_all)]
+async fn reject_live_name(conn: &mut sqlx::PgConnection, name: &str) -> Result<(), AppError> {
     let name_taken: Option<(Uuid,)> = sqlx::query_as(
         "SELECT user_id FROM dispatchers WHERE name = $1 AND deleted_at IS NULL LIMIT 1",
     )
     .bind(name)
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await?;
     if name_taken.is_some() {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!(
-                "a dispatcher named {name:?} is already enrolled; revoke or delete it before re-enrolling"
-            ),
-        ));
+        return Err(AppError::conflict(format!(
+            "a dispatcher named {name:?} is already enrolled; delete it first or choose another name"
+        )));
+    }
+    Ok(())
+}
+
+/// How long after a delete its owner may enroll a configured name again.
+/// Longer ago, the name may have been configured since for something else.
+const RENEWAL_WINDOW: std::time::Duration = std::time::Duration::from_hours(1);
+
+/// Refuse a name that is already spoken for: a configured dispatcher's, or one
+/// another user's dispatch policy lists. The last owner may use a listed name
+/// again, and a configured one shortly after giving it up, as a renewal of the
+/// key does; an admin may take any.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+async fn refuse_reserved_name(
+    conn: &mut sqlx::PgConnection,
+    registry: &crate::dispatchers::Registry,
+    ctx: &AuthContext,
+    name: &str,
+) -> Result<(), AppError> {
+    let Some(uid) = ctx.owner_filter() else { return Ok(()) };
+    // Whether the caller had the name last, and whether that is only just over.
+    let had_it: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT user_id = $2, deleted_at > now() - make_interval(secs => $3) FROM dispatchers \
+         WHERE name = $1 AND deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT 1",
+    )
+    .bind(name)
+    .bind(uid)
+    .bind(RENEWAL_WINDOW.as_secs_f64())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (last_owner, renewing) = had_it.unwrap_or_default();
+    if registry.get(name).is_ok() && !(last_owner && renewing) {
+        return Err(AppError::conflict(format!(
+            "{name:?} is a dispatcher this server is configured with; choose another name or ask \
+             an admin to enroll it"
+        )));
+    }
+    if last_owner {
+        return Ok(());
+    }
+    let granted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM dispatch_policies \
+                         WHERE $1 = ANY(dispatchers) AND user_id <> $2)",
+    )
+    .bind(name)
+    .bind(uid)
+    .fetch_one(conn)
+    .await?;
+    if granted {
+        return Err(AppError::conflict(format!(
+            "another user's dispatch policy names {name:?}; choose another name or ask an admin \
+             to enroll it"
+        )));
     }
     Ok(())
 }
@@ -197,15 +279,7 @@ async fn reject_live_name(pool: &sqlx::PgPool, name: &str) -> Result<(), AppErro
 /// absent it, we take the single matching row and 409 on ambiguity so the
 /// binding is never silently wrong. A named account that doesn't resolve is
 /// a 404 — the operator typo'd it.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(
-        code.function.name = "resolve_default_account",
-        user_id = %user_id,
-        provider = ?provider,
-    ),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, provider = ?provider))]
 async fn resolve_default_account(
     pool: &sqlx::PgPool,
     user_id: Uuid,
@@ -227,20 +301,15 @@ async fn resolve_default_account(
     .fetch_all(pool)
     .await?;
     match rows.as_slice() {
-        [] => Err(AppError::new(StatusCode::NOT_FOUND, format!("no account named {name:?}"))),
+        [] => Err(AppError::not_found(format!("no account named {name:?}"))),
         [(id,)] => Ok(*id),
-        _ => Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!("account {name:?} exists for multiple providers; pass --provider"),
-        )),
+        _ => Err(AppError::conflict(format!(
+            "account {name:?} exists for multiple providers; pass --provider"
+        ))),
     }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "resolve_default_pool", user_id = %user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 async fn resolve_default_pool(
     state: &impl crate::hooks::DispatchAccountStore,
     user_id: Uuid,
@@ -248,9 +317,7 @@ async fn resolve_default_pool(
 ) -> Result<Uuid, AppError> {
     Ok(crate::hooks::DispatchAccountStore::account_pool_by_name(state, user_id, pool_name)
         .await?
-        .ok_or_else(|| {
-            AppError::new(StatusCode::NOT_FOUND, format!("no account pool named {pool_name:?}"))
-        })?
+        .ok_or_else(|| AppError::not_found(format!("no account pool named {pool_name:?}")))?
         .id)
 }
 
@@ -269,20 +336,19 @@ struct NewDispatcher<'a> {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "insert_dispatcher",
-        dispatcher_id = %row.id,
-        user_id = %row.user_id,
-    ),
+    fields(dispatcher_id = %row.id, user_id = %row.user_id)
 )]
 /// Write the dispatcher and its key in one transaction with the grant;
 /// returns the key's expiry.
 async fn insert_dispatcher(
     pool: &sqlx::PgPool,
+    registry: &crate::dispatchers::Registry,
     row: NewDispatcher<'_>,
     enroller: &crate::targets::enrollment::Enroller<'_>,
 ) -> Result<Option<DateTime<Utc>>, AppError> {
     let mut tx = pool.begin().await?;
+    lock_name(&mut tx, row.name).await?;
+    refuse_taken_name(&mut tx, registry, enroller.ctx, row.name).await?;
     let grant = crate::targets::enrollment::enrollment_grant(
         &mut tx,
         enroller,
@@ -307,17 +373,7 @@ async fn insert_dispatcher(
     .bind(row.default_pool_id)
     .execute(&mut *tx)
     .await
-    .map_err(|e| {
-        if let sqlx::Error::Database(dbe) = &e
-            && dbe.code().as_deref() == Some("23505")
-        {
-            return AppError::new(
-                StatusCode::CONFLICT,
-                "a dispatcher with that name already exists",
-            );
-        }
-        AppError::from(e)
-    })?;
+    .map_err(|e| AppError::or_conflict(e, "a dispatcher with that name already exists"))?;
     cctui_server_kernel::auth::register_key(
         &mut *tx,
         cctui_server_kernel::auth::NewKey {
@@ -343,7 +399,7 @@ async fn insert_dispatcher(
 /// Authenticate an enrolled dispatcher before opening its WebSocket.
 ///
 /// Reuses the daemon auth shapes; the dispatcher id is returned in `machine_id`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "auth"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn auth<S: DispatchCore>(
     State(state): State<S>,
     Json(req): Json<DaemonAuthRequest>,
@@ -369,7 +425,7 @@ pub async fn auth<S: DispatchCore>(
 
 // ---- /api/v1/dispatcher/ws ----
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ws"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn ws<C: DispatcherContext>(
     ws: WebSocketUpgrade,
     State(state): State<C>,
@@ -404,12 +460,7 @@ impl CredentialCheck for DispatcherKey {
 /// The dispatcher key from `Authorization: Bearer`. Header only — a `?token=`
 /// query parameter leaks the key into proxy and access logs.
 fn ws_credential(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .filter(|t| !t.is_empty())
-        .map(str::to_string)
+    cctui_server_kernel::auth::bearer(headers).filter(|t| !t.is_empty()).map(str::to_string)
 }
 
 async fn resolve_dispatcher_key(state: &impl DispatchCore, key: &str) -> Option<(Uuid, Uuid)> {
@@ -421,7 +472,7 @@ async fn resolve_dispatcher_key(state: &impl DispatchCore, key: &str) -> Option<
 /// It reads `dispatchers` rather than `AuthConfig::validate`, so a key whose
 /// `auth_keys` row was revoked or has expired is refused here too, as are revoked dispatchers
 /// and disabled or revoked owners.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "live_dispatcher"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub(crate) async fn live_dispatcher(
     pool: &sqlx::PgPool,
     key: &str,
@@ -480,11 +531,7 @@ where
 }
 
 #[allow(clippy::cognitive_complexity)]
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "handle", dispatcher_id = %key.dispatcher_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(dispatcher_id = %key.dispatcher_id))]
 async fn handle(socket: WebSocket, state: impl DispatcherContext, key: DispatcherKey) {
     let dispatcher_id = key.dispatcher_id;
     let (mut sink, stream) = socket.split();
@@ -498,7 +545,7 @@ async fn handle(socket: WebSocket, state: impl DispatcherContext, key: Dispatche
     // What an earlier connection announced must not outlive it: this one
     // re-announces right after its hello.
     let pool = state.pool();
-    if let Err(err) = crate::dispatchers::enrolled::clear_features(pool, dispatcher_id).await {
+    if let Err(err) = enrolled::clear_features(pool, dispatcher_id).await {
         tracing::warn!(%dispatcher_id, %err, "dispatcher features not cleared");
     }
     // Replica-aware presence: record this pod as the WS owner so a
@@ -576,11 +623,7 @@ async fn handle(socket: WebSocket, state: impl DispatcherContext, key: Dispatche
     outbound.abort();
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "process_frame", dispatcher_id = %dispatcher_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(dispatcher_id = %dispatcher_id))]
 async fn process_frame(
     state: &impl DispatcherContext,
     dispatcher_id: Uuid,
@@ -608,11 +651,7 @@ async fn process_frame(
         }
         DispatcherFrameUp::Capabilities { features } => {
             tracing::info!(%dispatcher_id, ?features, "dispatcher capabilities");
-            let recorded = crate::dispatchers::enrolled::record_features(
-                state.pool(),
-                dispatcher_id,
-                &features,
-            );
+            let recorded = enrolled::record_features(state.pool(), dispatcher_id, &features);
             if let Err(err) = recorded.await {
                 tracing::warn!(%dispatcher_id, %err, "dispatcher features not recorded");
             }
@@ -637,11 +676,7 @@ async fn process_frame(
     }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "reconcile_reply", dispatcher_id = %dispatcher_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(dispatcher_id = %dispatcher_id))]
 async fn reconcile_reply(
     state: &impl DispatcherContext,
     dispatcher_id: Uuid,
@@ -670,11 +705,7 @@ async fn reconcile_reply(
     }
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "bump_last_seen", dispatcher_id = %dispatcher_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(dispatcher_id = %dispatcher_id))]
 async fn bump_last_seen(state: &impl DispatchCore, dispatcher_id: Uuid) {
     if let Err(err) = sqlx::query("UPDATE dispatchers SET last_seen_at = now() WHERE id = $1")
         .bind(dispatcher_id)

@@ -70,7 +70,7 @@
 		<Input
 			type="number"
 			size="sm"
-			min="0"
+			min="1"
 			max={MAX_PUSH_PER_HOUR_LIMIT}
 			aria-label={m.notif_set_cap_label()}
 			value={String(prefs.max_push_per_hour)}

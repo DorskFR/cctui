@@ -326,19 +326,20 @@ fn mask_key(body: &[u8], machine_key: &str) -> Vec<u8> {
 }
 
 fn with_content_length(head: &[u8], len: usize) -> Vec<u8> {
-    let text = String::from_utf8_lossy(head);
-    let mut out = String::with_capacity(head.len() + 8);
-    for line in text.split_inclusive("\r\n") {
-        let name = line.split(':').next().unwrap_or_default().trim();
-        if name.eq_ignore_ascii_case("content-length") {
-            out.push_str("Content-Length: ");
-            out.push_str(&len.to_string());
-            out.push_str("\r\n");
+    replace_header(&String::from_utf8_lossy(head), "Content-Length", &len.to_string()).into_bytes()
+}
+
+/// `lines` with the value of every `name` header replaced.
+pub fn replace_header(lines: &str, name: &str, value: &str) -> String {
+    let mut out = String::with_capacity(lines.len() + 8);
+    for line in lines.split_inclusive("\r\n") {
+        if line.split(':').next().unwrap_or_default().trim().eq_ignore_ascii_case(name) {
+            out.extend([name, ": ", value, "\r\n"]);
         } else {
             out.push_str(line);
         }
     }
-    out.into_bytes()
+    out
 }
 
 #[cfg(test)]

@@ -170,6 +170,114 @@ async fn a_needs_input_outcome_creates_an_approval_notification() {
     assert!(decision_events(&state.pool, n.id).await.is_empty());
 }
 
+async fn says(pool: &PgPool, sid: &str, role: &str) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO stream_events (session_id, event_type, payload) \
+         VALUES ($1, 'message', $2) RETURNING id",
+    )
+    .bind(sid)
+    .bind(json!({ "role": role, "text": format!("{role} {}", Uuid::new_v4()) }))
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn push_states(pool: &PgPool, notification: Uuid) -> Vec<String> {
+    sqlx::query_scalar("SELECT state FROM notification_deliveries WHERE notification_id = $1")
+        .bind(notification)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_new_question_pushes_after_a_read_one_and_a_repeated_one_does_not() {
+    let Some(state) = state("producer_second_question").await else { return };
+    let (owner, sid) = seed_session(&state.pool, "producer-second-question").await;
+    let routing = Routing { ntfy: true, env_owner: Some(owner) };
+    let ask = async |headline: &str| {
+        let mut outcome = needs_input(&sid);
+        outcome.headline = headline.to_owned();
+        outcome.turn_seq = Some(says(&state.pool, &sid, "assistant").await);
+        outcome_declared(&state.pool, routing, &outcome).await.unwrap().unwrap()
+    };
+    let first = ask("Ship it?").await;
+    assert_eq!(push_states(&state.pool, first.id).await, ["scheduled"]);
+    store::transition(&state.pool, first.id, Edge::Read).await.unwrap().unwrap();
+    assert_eq!(push_states(&state.pool, first.id).await, ["cancelled"]);
+
+    let repeated = ask("Ship it?").await;
+    assert_eq!((repeated.id, repeated.state.as_str()), (first.id, "read"), "seen already");
+    assert_eq!(push_states(&state.pool, first.id).await, ["cancelled"]);
+
+    says(&state.pool, &sid, "user").await;
+    let second = ask("Ship it?").await;
+    assert_ne!(second.id, first.id, "the user answered the first one in the chat");
+    assert_eq!(second.state, "pending");
+    assert_eq!(push_states(&state.pool, second.id).await, ["scheduled"]);
+    let closed = store::get(&state.pool, first.id).await.unwrap().unwrap();
+    assert_eq!(closed.resolved_reason.as_deref(), Some("superseded"));
+
+    let third = ask("Which region?").await;
+    assert_ne!(third.id, second.id, "another question");
+    assert_eq!(push_states(&state.pool, third.id).await, ["scheduled"]);
+
+    sqlx::query("INSERT INTO user_settings (user_id, version, data) VALUES ($1, 1, $2)")
+        .bind(owner)
+        .bind(json!({ "notifications": { "max_push_per_hour": 1 } }))
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE notification_deliveries SET state = 'sent', op = NULL, sent_at = now() \
+         WHERE notification_id = $1",
+    )
+    .bind(third.id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let mut elsewhere =
+        store::NewNotification::new(owner, "approval", "Another session asks".to_owned());
+    elsewhere.blocking = true;
+    let capped = store::emit(&state.pool, routing, elsewhere).await.unwrap();
+    assert!(push_states(&state.pool, capped.id).await.is_empty(), "the hour's pushes are spent");
+    let fourth = ask("Which zone?").await;
+    assert_eq!(push_states(&state.pool, third.id).await, ["sent"], "to be taken back");
+    assert_eq!(push_states(&state.pool, fourth.id).await, ["scheduled"], "in place of that one");
+
+    sqlx::query(
+        "INSERT INTO stream_events (session_id, event_type, payload) VALUES ($1, 'message', $2)",
+    )
+    .bind(&sid)
+    .bind(json!({ "type": "userMessage", "content": [{ "type": "text", "text": "Zone b." }] }))
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    assert_ne!(ask("Which zone?").await.id, fourth.id, "answered in a Codex session");
+}
+
+#[tokio::test]
+async fn a_child_asks_its_live_parent_and_the_user_only_without_one() {
+    let Some(state) = state("producer_child_outcome").await else { return };
+    let (_, parent) = seed_session(&state.pool, "producer-parent").await;
+    let (_, child) = seed_session(&state.pool, "producer-child").await;
+    sqlx::query("UPDATE sessions SET parent_id = $2 WHERE id = $1")
+        .bind(&child)
+        .bind(&parent)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let asked = needs_input(&child);
+    let told = outcome_declared(&state.pool, Routing::default(), &asked).await.unwrap();
+    assert!(told.is_none(), "its parent answers it");
+    sqlx::query("UPDATE sessions SET status = 'archived' WHERE id = $1")
+        .bind(&parent)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    assert_eq!(approval_for(&state.pool, &child).await.kind, "approval");
+}
+
 #[tokio::test]
 async fn approving_writes_exactly_one_inbox_event_with_the_contract_payload() {
     let Some(state) = state("producer_approve_event").await else { return };

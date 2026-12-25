@@ -20,12 +20,15 @@
 	import VoiceSection from './VoiceSection.svelte';
 	import PluginsSection from './PluginsSection.svelte';
 	import InstanceSection from './InstanceSection.svelte';
-	import UsersAccessSection from './UsersAccessSection.svelte';
+	import SessionVisibilityGroup from './SessionVisibilityGroup.svelte';
+	import UsersSection from './UsersSection.svelte';
+	import DispatchersSection from './DispatchersSection.svelte';
 	import MachineAdaptersGroup from './MachineAdaptersGroup.svelte';
 	import HarnessUpdateGroup from './HarnessUpdateGroup.svelte';
 	import SpawnLimitsGroup from './SpawnLimitsGroup.svelte';
 	import UploadsSection from './UploadsSection.svelte';
 	import EventRetentionGroup from './EventRetentionGroup.svelte';
+	import RoomLimitGroup from './RoomLimitGroup.svelte';
 	import UpstreamHostsGroup from './UpstreamHostsGroup.svelte';
 	import SpeechGroup from './SpeechGroup.svelte';
 	import PluginsAdminGroup from './PluginsAdminGroup.svelte';
@@ -90,7 +93,9 @@
 {#if isAdmin}
 	<div class="pg" class:on={current === 'instance'} data-settings-page="instance" data-journey="page" data-journey-key="instance">
 		<InstanceSection {isAdmin} />
-		<UsersAccessSection {isAdmin} active={current === 'instance'} />
+		<SettingSection id="instance-visibility" icon="◎" title={m.settings_visibility_title()} admin>
+			<SessionVisibilityGroup {isAdmin} />
+		</SettingSection>
 		<SettingSection id="instance-machines" icon="▣" title={m.settings_sec_instance_machines()} admin>
 			<SettingGroup>
 				{#if hasFeature('machine_spawn')}
@@ -115,6 +120,11 @@
 				{#if hasFeature('uploads')}
 					<EditorRow label={m.settings_nav_uploads()} help={m.settings_limits_desc()} admin>
 						<UploadsSection {isAdmin} />
+					</EditorRow>
+				{/if}
+				{#if hasFeature('rooms')}
+					<EditorRow label={m.settings_room_limit_title()} help={m.settings_sheet_room_limit_help()} server admin>
+						<RoomLimitGroup />
 					</EditorRow>
 				{/if}
 				<EditorRow
@@ -160,6 +170,14 @@
 				</EditorRow>
 			</SettingGroup>
 		</SettingSection>
+	</div>
+
+	<div class="pg" class:on={current === 'users'} data-settings-page="users" data-journey="page" data-journey-key="users">
+		<UsersSection active={current === 'users'} />
+	</div>
+
+	<div class="pg" class:on={current === 'dispatchers'} data-settings-page="dispatchers" data-journey="page" data-journey-key="dispatchers">
+		<DispatchersSection active={current === 'dispatchers'} />
 	</div>
 {/if}
 

@@ -35,12 +35,13 @@ flate2 = "1"
 zstd.workspace = true
 axum.workspace = true
 http = "1"
+multer = "3"
 sha2.workspace = true
 hex.workspace = true
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json"] }
-kagi = { git = "https://github.com/DorskFR/kagi", tag = "v0.2.0", features = ["serde"] }
+kagi.workspace = true
 
 [dev-dependencies]
 cctui-server-kernel = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
-rustls.workspace = true
+cctui-tls.workspace = true

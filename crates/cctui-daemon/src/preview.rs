@@ -101,20 +101,8 @@ fn persist_to(path: &Path, open: &HashMap<(String, u16), Opened>) -> std::io::Re
         })
         .collect();
     rows.sort_by(|a, b| (&a.session_id, a.port).cmp(&(&b.session_id, b.port)));
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let json = serde_json::to_string_pretty(&rows).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(tmp, path)
-}
-
-fn load_from(path: &Path) -> Vec<PersistedPreview> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    crate::jsonfile::replace(path, &json)
 }
 
 type Snapshot = (PathBuf, HashMap<(String, u16), Opened>);
@@ -151,7 +139,7 @@ fn restore(reg: &mut Registry) {
     reg.restored = true;
     let Some(path) = reg.store.as_deref() else { return };
     let mut restored = 0_usize;
-    for row in load_from(path) {
+    for row in crate::jsonfile::load::<Vec<PersistedPreview>>(path) {
         reg.open.entry((row.session_id, row.port)).or_insert_with(|| {
             restored += 1;
             Opened { preview_id: row.preview_id, url: row.url }
@@ -504,6 +492,17 @@ fn decode_chunk(chunk: &PreviewChunk) -> Result<Vec<u8>, String> {
     BASE64.decode(&chunk.data).map_err(|e| format!("malformed preview chunk: {e}"))
 }
 
+async fn push(up: &mpsc::Sender<DaemonFrameUp>, frame: DaemonFrameUp) -> Result<(), String> {
+    up.send(frame).await.map_err(|_| "daemon link closed".to_owned())
+}
+
+/// `None` for a value that is not text.
+fn preview_header(
+    (name, value): (&reqwest::header::HeaderName, &reqwest::header::HeaderValue),
+) -> Option<PreviewHeader> {
+    Some(PreviewHeader { name: name.as_str().to_owned(), value: value.to_str().ok()?.to_owned() })
+}
+
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     crate::install_crypto_provider();
     reqwest::Client::builder()
@@ -547,31 +546,22 @@ async fn run_http(
         .filter(|(name, _)| {
             !HOP_BY_HOP.contains(&name.as_str()) || name.as_str() == "content-length"
         })
-        .filter_map(|(name, value)| {
-            Some(PreviewHeader {
-                name: name.as_str().to_owned(),
-                value: value.to_str().ok()?.to_owned(),
-            })
-        })
+        .filter_map(preview_header)
         .collect();
     let head = DaemonFrameUp::PreviewResponse {
         stream_id: req.stream_id.clone(),
         status: resp.status().as_u16(),
         headers,
     };
-    up.send(head).await.map_err(|_| "daemon link closed".to_owned())?;
+    push(up, head).await?;
     let mut body = resp.bytes_stream();
     while let Some(piece) = body.next().await {
         let piece = piece.map_err(|e| format!("upstream body failed: {e}"))?;
         for part in piece.chunks(PREVIEW_CHUNK_BYTES) {
-            up.send(encode_chunk(&req.stream_id, part, false, false))
-                .await
-                .map_err(|_| "daemon link closed".to_owned())?;
+            push(up, encode_chunk(&req.stream_id, part, false, false)).await?;
         }
     }
-    up.send(encode_chunk(&req.stream_id, &[], false, true))
-        .await
-        .map_err(|_| "daemon link closed".to_owned())
+    push(up, encode_chunk(&req.stream_id, &[], false, true)).await
 }
 
 async fn run_ws(
@@ -612,20 +602,11 @@ async fn run_ws(
         .headers()
         .iter()
         .filter(|(name, _)| name.as_str() == "sec-websocket-protocol")
-        .filter_map(|(name, value)| {
-            Some(PreviewHeader {
-                name: name.as_str().to_owned(),
-                value: value.to_str().ok()?.to_owned(),
-            })
-        })
+        .filter_map(preview_header)
         .collect();
-    up.send(DaemonFrameUp::PreviewResponse {
-        stream_id: req.stream_id.clone(),
-        status: 101,
-        headers,
-    })
-    .await
-    .map_err(|_| "daemon link closed".to_owned())?;
+    let head =
+        DaemonFrameUp::PreviewResponse { stream_id: req.stream_id.clone(), status: 101, headers };
+    push(up, head).await?;
     let (mut sink, mut stream) = ws.split();
     loop {
         tokio::select! {
@@ -639,7 +620,7 @@ async fn run_ws(
                     Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
                 };
                 let is_close = matches!(&frame, DaemonFrameUp::PreviewChunk(c) if c.end);
-                up.send(frame).await.map_err(|_| "daemon link closed".to_owned())?;
+                push(up, frame).await?;
                 if is_close {
                     break;
                 }
@@ -1046,10 +1027,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::result_large_err,
-        reason = "tungstenite's accept_hdr_async callback signature"
-    )]
     async fn websocket_upgrade_rewrites_host_and_origin_to_the_loopback_dev_server() {
         let _serial = SERIAL.lock().await;
         fresh_registry();

@@ -1,7 +1,7 @@
 import type { ILinkProvider, Terminal } from '@xterm/xterm';
 
 const URL_RE = /https?:\/\/[^\s"'<>`]+/g;
-const TRAILING = /[.,;:!?)\]]+$/;
+const OPENS: Record<string, string> = { ')': '(', ']': '[' };
 
 export interface UrlHit {
 	url: string;
@@ -15,10 +15,21 @@ export interface CellRange {
 	end: { x: number; y: number };
 }
 
+/** Without the punctuation of the sentence around it; a bracket the URL opened
+ *  itself stays. */
+function withoutTrailing(url: string): string {
+	const last = url.slice(-1);
+	const open = OPENS[last];
+	const own = open
+		? url.split(last).length <= url.split(open).length
+		: !['.', ',', ';', ':', '!', '?'].includes(last);
+	return own ? url : withoutTrailing(url.slice(0, -1));
+}
+
 export function findUrls(text: string): UrlHit[] {
 	const hits: UrlHit[] = [];
 	for (const m of text.matchAll(URL_RE)) {
-		const url = m[0].replace(TRAILING, '');
+		const url = withoutTrailing(m[0]);
 		if (isOpenableUrl(url)) hits.push({ url, from: m.index, to: m.index + url.length });
 	}
 	return hits;
@@ -37,36 +48,56 @@ export function openUrl(url: string) {
 	if (isOpenableUrl(url)) window.open(url, '_blank', 'noopener,noreferrer');
 }
 
-/** `firstRow` and `row` are 1-based, like xterm's link ranges. */
-export function rowLinks(rows: string[], cols: number, firstRow: number, row: number): CellRange[] {
-	const text = rows.map((r, i) => (i < rows.length - 1 ? r.padEnd(cols).slice(0, cols) : r)).join('');
-	const at = (i: number) => ({ x: (i % cols) + 1, y: firstRow + Math.floor(i / cols) });
+/** `rows` hold the text of each cell, empty for the second half of a wide one.
+ *  `firstRow` and `row` are 1-based, like xterm's link ranges. */
+export function rowLinks(rows: Iterable<string>[], cols: number, firstRow: number, row: number): CellRange[] {
+	let text = '';
+	const cellOf: number[] = [];
+	rows.forEach((r, i) => {
+		const cells = [...r].slice(0, cols);
+		while (i < rows.length - 1 && cells.length < cols) cells.push(' ');
+		cells.forEach((cell, x) => {
+			text += cell;
+			for (let unit = 0; unit < cell.length; unit++) cellOf.push(i * cols + x);
+		});
+	});
+	const at = (i: number) => ({ x: (cellOf[i] % cols) + 1, y: firstRow + Math.floor(cellOf[i] / cols) });
 	const lo = (row - firstRow) * cols;
 	const hi = lo + cols;
 	return findUrls(text)
-		.filter((h) => h.from < hi && h.to > lo)
+		.filter((h) => cellOf[h.from] < hi && cellOf[h.to - 1] >= lo)
 		.map((h) => ({ url: h.url, start: at(h.from), end: at(h.to - 1) }));
 }
 
-function logicalRows(term: Terminal, index: number): { first: number; rows: string[] } {
+function logicalRows(term: Terminal, index: number): { first: number; last: number } {
 	const buf = term.buffer.active;
 	let first = index;
 	while (first > 0 && buf.getLine(first)?.isWrapped) first--;
 	let last = index;
 	while (buf.getLine(last + 1)?.isWrapped) last++;
-	const rows: string[] = [];
-	for (let i = first; i <= last; i++) rows.push(buf.getLine(i)?.translateToString(i === last) ?? '');
-	return { first, rows };
+	return { first, last };
+}
+
+function cells(term: Terminal, index: number): string[] {
+	const line = term.buffer.active.getLine(index);
+	return Array.from({ length: term.cols }, (_, x) => {
+		const cell = line?.getCell(x);
+		return cell?.getWidth() === 0 ? '' : cell?.getChars() || ' ';
+	});
 }
 
 export function logicalLine(term: Terminal, index: number): string {
-	return logicalRows(term, index).rows.join('').trimEnd();
+	const { first, last } = logicalRows(term, index);
+	let text = '';
+	for (let i = first; i <= last; i++) text += term.buffer.active.getLine(i)?.translateToString(i === last) ?? '';
+	return text.trimEnd();
 }
 
 export function linkProvider(term: Terminal, open: (url: string) => void = openUrl): ILinkProvider {
 	return {
 		provideLinks(y, callback) {
-			const { first, rows } = logicalRows(term, y - 1);
+			const { first, last } = logicalRows(term, y - 1);
+			const rows = Array.from({ length: last - first + 1 }, (_, i) => cells(term, first + i));
 			const links = rowLinks(rows, term.cols, first + 1, y).map((l) => ({
 				range: { start: l.start, end: l.end },
 				text: l.url,

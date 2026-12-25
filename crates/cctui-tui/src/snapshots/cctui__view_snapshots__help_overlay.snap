@@ -5,25 +5,25 @@ expression: render_screen(&mut app)
 ---
  cctui  v0.0.0-test  ● ~3 live  ▪ 0/0 machines  $0.00 today  ! 1 need input — Ctrl+g
  1┌ Keys · j/k to scroll ────────────────────────────────────────────────────────────────────────┐
-  │Anywhere                                         q / Esc     Close the file viewer            │
-▸ │  /           Search the current view            o           Open in the desktop viewer       │
-  │  D           Diagnose the selected session    Machines                                       │
-  │  C           Rules, memories and the session…   j / ↓       Next machine                     │
-  │  Ctrl+g      Jump to the next session needin…   k / ↑       Previous machine                 │
-  │Anywhere a view does not rebind it               r           Refresh the machine list         │
-  │  ?           Toggle this cheat sheet            Enter       Aim a spawn at this machine      │
-  │  q           Quit cctui                         Esc         Back to the sessions             │
-  │  1-9         Switch view                      Labels                                         │
-  │  n           Next search hit                    Esc         Close the label list             │
-  │  N           Previous search hit                Ctrl+n / ↓  Next label                       │
-  │  i           Session info                       Ctrl+p / ↑  Previous label                   │
-  │  M           Machines and daemons               Space       Attach or detach this label      │
-  │  B           Notifications                      Ctrl+c      Create a label                   │
-  │Session list                                     Ctrl+e      Rename or recolor                │
-  │  j / ↓       Next session                       Ctrl+d      Delete this label                │
-  │  k / ↑       Previous session                   Enter       Confirm                          │
-  │  g           First session                    Label filter                                   │
-  │  G           Last session                       Esc         Close the label list             │
-  │  Enter       Open the conversation              Ctrl+n / ↓  Next label                       │
+  │Anywhere                                         o           Open in the desktop viewer       │
+▸ │  /           Search the current view          Machines                                       │
+  │  D           Diagnose the selected session      j / ↓       Next machine                     │
+  │  C           Rules, memories and the session…   k / ↑       Previous machine                 │
+  │  Ctrl+g      Jump to the next session needin…   r           Refresh the machine list         │
+  │Anywhere a view does not rebind it               Enter       Aim a spawn at this machine      │
+  │  ?           Toggle this cheat sheet            Esc         Back to the sessions             │
+  │  q           Quit cctui                       Labels                                         │
+  │  1-9         Switch view                        Esc         Close the label list             │
+  │  n           Next search hit                    Ctrl+n / ↓  Next label                       │
+  │  N           Previous search hit                Ctrl+p / ↑  Previous label                   │
+  │  i           Session info                       Space       Attach or detach this label      │
+  │  M           Machines and daemons               Ctrl+c      Create a label                   │
+  │  B           Notifications                      Ctrl+e      Rename or recolor                │
+  │Session list                                     Ctrl+d      Delete this label                │
+  │  j / ↓       Next session                       Enter       Confirm                          │
+  │  k / ↑       Previous session                 Label filter                                   │
+  │  g           First session                      Esc         Close the label list             │
+  │  G           Last session                       Ctrl+n / ↓  Next label                       │
+  │  Enter       Open the conversation              Ctrl+p / ↑  Previous label                   │
   └──────────────────────────────────────────────────────────────────────────────────────────────┘
  j/k:nav  Enter:open  g/G:top/bottom  ?:help  q:quit

@@ -3,6 +3,7 @@ import type { SessionEndReason } from '@bindings/SessionEndReason';
 import type { SessionOutcome } from '@bindings/SessionOutcome';
 import type { ServerEvent } from '@bindings/ServerEvent';
 import type { AccountUsage } from '../queries/types';
+import { splitInjected } from '../injected';
 import { redactUserSpans } from '../redactTag';
 
 export interface CommandOutcome {
@@ -30,16 +31,25 @@ export type PermReq = EventOf<'permission_request'>;
  * events. Shared so both shapes reconcile to one identity. */
 export const USER_PREFIX = '▷ User:';
 
-const INJECTED_HEAD =
-	/^\s*<(cctui-session-context|session-context|cctui-previous-sessions|cctui-previous-conversation|previous-conversation)(?:\s[^>]*)?>[\s\S]*?<\/\1>/;
-
 /** The prose after the wrappers cctui puts ahead of a prompt, or the whole
  *  body when nothing follows them. */
 function withoutInjected(body: string): string {
-	let rest = body;
-	for (let m = INJECTED_HEAD.exec(rest); m; m = INJECTED_HEAD.exec(rest))
-		rest = rest.slice(m[0].length);
-	return rest.trim() ? rest : body;
+	const { prose } = splitInjected(body);
+	return prose.trim() ? prose : body;
+}
+
+const AGENT_MESSAGE =
+	/^\s*<(cctui-peer-message|cross-session-message|cctui-room)\s([^>]*)>([\s\S]*?)(?:<\/\1>|$)/;
+
+/** `sender: words` of a message from another session or a room, out of its
+ *  envelope; any other body as it is. */
+function namedAgentMessage(body: string): string {
+	const found = AGENT_MESSAGE.exec(body);
+	if (!found) return body;
+	const [, , attrs, words] = found;
+	const sender =
+		/(?:^|\s)from-name="([^"]*)"/.exec(attrs) ?? /(?:^|\s)from="([^"]*)"/.exec(attrs);
+	return sender ? `${sender[1].split(' (')[0]}: ${words.trim()}` : body;
 }
 
 /** Mirrors the server's `preview_last_message` (drop the leading wrappers,
@@ -47,8 +57,9 @@ function withoutInjected(body: string): string {
  *  poll's. */
 export function lastMessageExcerpt(content: string): string {
 	const body = content.startsWith(USER_PREFIX) ? content.slice(USER_PREFIX.length) : content;
-	const collapsed = withoutInjected(body).split(/\s+/).filter(Boolean).join(' ');
-	return collapsed.length > 200 ? `${[...collapsed].slice(0, 200).join('')}…` : collapsed;
+	const collapsed = namedAgentMessage(withoutInjected(body)).split(/\s+/).filter(Boolean).join(' ');
+	const chars = [...collapsed];
+	return chars.length > 200 ? `${chars.slice(0, 200).join('')}…` : collapsed;
 }
 
 const NO_PREVIEW_KINDS = new Set(['turn_annotation', 'system_marker', 'queue_op']);
@@ -104,10 +115,21 @@ export function turnIdOf(ev: AgentEvent): string | null {
 }
 
 export function userMsgKey(ev: AgentEvent): string | null {
-	if (ev.type === 'reply') return canonUserBody(ev.content);
-	if (ev.type === 'text' && ev.content.startsWith(USER_PREFIX))
-		return canonUserBody(ev.content.slice(USER_PREFIX.length));
+	const body = userBody(ev);
+	return body === null ? null : canonUserBody(body);
+}
+
+function userBody(ev: AgentEvent): string | null {
+	if (ev.type === 'reply') return ev.content;
+	if (ev.type === 'text' && ev.content.startsWith(USER_PREFIX)) return ev.content.slice(USER_PREFIX.length);
 	return null;
+}
+
+/** `userMsgKey` of the user's own words: the server may wrap more around a
+ * message on its way than its echo knows of. */
+export function userWordsKey(ev: AgentEvent): string | null {
+	const body = userBody(ev);
+	return body === null ? null : canonUserBody(withoutInjected(body));
 }
 
 /** A live GitHub inbox nudge: "something about a tracked PR changed" — the
@@ -115,7 +137,10 @@ export function userMsgKey(ev: AgentEvent): string | null {
 export type GithubEvent = EventOf<'github_event'>;
 /** A live AskUserQuestion. `questions` is the raw `tool_input.questions` array
  * when the daemon's hook forwarded it, for the interactive option-card form. */
-export type LiveAsk = Omit<EventOf<'ask_question'>, 'session_id'>;
+export type LiveAsk = Omit<EventOf<'ask_question'>, 'session_id'> & {
+	/** Sent again on a subscribe: it may have been answered since. */
+	replayed?: true;
+};
 /** A live ExitPlanMode plan-approval prompt. */
 export type LivePlan = Omit<EventOf<'plan_request'>, 'session_id'>;
 /** The gateway refused a request because cctui's share of `account_name`'s
@@ -220,6 +245,62 @@ export class KeyedListeners<T> {
 
 	has(key: string): boolean {
 		return (this.cbs.get(key)?.size ?? 0) > 0;
+	}
+}
+
+/** A set of callbacks for one app-wide event. `add` returns an unsubscribe fn. */
+export class Listeners<T> {
+	private cbs = new Set<(v: T) => void>();
+
+	add = (cb: (v: T) => void): (() => void) => {
+		this.cbs.add(cb);
+		return () => this.cbs.delete(cb);
+	};
+
+	emit(value: T) {
+		for (const cb of this.cbs) cb(value);
+	}
+}
+
+/** One held value per key, pushed to that key's listeners. Setting `empty`
+ * itself drops the key. `onSet` runs before the listeners do. Not reactive. */
+export class Slot<T> {
+	private values = new Map<string, T>();
+	private listeners = new KeyedListeners<T>();
+
+	constructor(
+		private empty: T,
+		private onSet: (key: string, value: T) => void = () => {}
+	) {}
+
+	keys(): Iterable<string> {
+		return this.values.keys();
+	}
+
+	get = (key: string): T => this.values.get(key) ?? this.empty;
+
+	set = (key: string, value: T) => {
+		if (value === this.empty) this.values.delete(key);
+		else this.values.set(key, value);
+		this.onSet(key, value);
+		this.listeners.emit(key, value);
+	};
+
+	/** Back to `empty`; silent when nothing is held. */
+	clear = (key: string) => {
+		if (this.values.has(key)) this.set(key, this.empty);
+	};
+
+	/** Fires with the held value at once and on every change. Returns an unsubscribe fn. */
+	on = (key: string, cb: (value: T) => void): (() => void) => {
+		const off = this.onChange(key, cb);
+		cb(this.get(key));
+		return off;
+	};
+
+	/** Fires on every change only. Returns an unsubscribe fn. */
+	onChange(key: string, cb: (value: T) => void): () => void {
+		return this.listeners.add(key, cb);
 	}
 }
 

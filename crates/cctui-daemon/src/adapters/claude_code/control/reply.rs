@@ -5,6 +5,22 @@ use super::{AdapterEvent, Driver, json, socket, transcript};
 const TAKEN_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 const TAKEN_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// How long a message may stand in the input line before the session's timeline says so.
+const STANDS_LONG: std::time::Duration = std::time::Duration::from_mins(1);
+const STANDS_LONG_TEXT: &str = "Not taken yet: the last message still stands in Claude Code's \
+     input line. cctui presses Enter again until it is taken, unless a question is open there.";
+const ENDED_TEXT: &str = "Not taken: the session ended while the last message stood in Claude \
+     Code's input line.";
+const QUESTION_TEXT: &str = "Not taken yet: Claude Code asks something in its terminal, and the \
+     last message waits for the answer.";
+const OUT_OF_SIGHT_TEXT: &str = "cctui cannot see whether the last message was taken. Look into \
+     the terminal before you send it again.";
+
+/// The worker ended with the message still in its input line.
+#[derive(Debug, thiserror::Error)]
+#[error("message not sent: the session ended while it stood in the input line")]
+pub(super) struct NotTaken;
+
 /// Whether `job` sits on an open `AskUserQuestion` form. Without hooks such a
 /// form is invisible to cctui except through the roster.
 pub(super) fn asking(job: &super::LiveSnapshot) -> bool {
@@ -23,10 +39,28 @@ fn is_question(needs: &str) -> bool {
 /// Whether `short`'s live roster entry still shows a question form. Checked
 /// before an ESC, which would abort the turn if the form already closed.
 async fn still_asking(sock: &std::path::Path, short: &str) -> bool {
+    listed(sock, short, asking).await
+}
+
+/// Whether `short`'s live roster entry still waits on the tool prompt `needs`.
+/// The last poll may be two seconds old, and the next prompt already up.
+pub(super) async fn still_needs(sock: &std::path::Path, short: &str, needs: &str) -> bool {
+    listed(sock, short, |job| {
+        job.tempo.as_deref() == Some("blocked")
+            && job.needs.as_deref().is_some_and(|n| n.trim() == needs)
+    })
+    .await
+}
+
+async fn listed(
+    sock: &std::path::Path,
+    short: &str,
+    fits: impl Fn(&super::LiveSnapshot) -> bool + Send,
+) -> bool {
     let list = json!({"proto": 1, "op": "list"});
     socket::call::<super::ListResponse>(sock, &list)
         .await
-        .is_ok_and(|resp| resp.jobs.iter().any(|j| j.short == short && asking(j)))
+        .is_ok_and(|resp| resp.jobs.iter().any(|j| j.short == short && fits(j)))
 }
 
 impl Driver {
@@ -205,7 +239,7 @@ impl Driver {
         env: std::collections::BTreeMap<String, String>,
         turn_id: Option<uuid::Uuid>,
     ) -> anyhow::Result<ReplyJob> {
-        self.note_turn(local_id, turn_id);
+        self.note_turn(local_id, text, turn_id);
         self.note_delivered(local_id, text);
         // A hibernated session has left `short_by_session`, so derive the short
         // from the session id. That resolves on any machine, so without the
@@ -244,8 +278,13 @@ impl Driver {
             pinned_transcript: self.transcript_locations.get(short).map(|loc| loc.path.clone()),
             pending_asks: self.pending_asks.clone(),
             form_open: self.last_status.get(short).is_some_and(|s| s.asking),
+            blocked: self
+                .last_status
+                .get(short)
+                .is_some_and(|s| s.tempo.as_deref() == Some("blocked")),
             voice: std::sync::Arc::clone(&self.voice),
             launcher: self.launcher(),
+            patience: None,
         }
     }
 
@@ -271,6 +310,70 @@ impl Driver {
     }
 }
 
+/// An open question form, to be answered past a message that waits.
+pub(super) struct OpenForm {
+    sock: std::path::PathBuf,
+    short: String,
+    local_id: String,
+    events: tokio::sync::mpsc::Sender<AdapterEvent>,
+    pending_asks: super::super::PendingAsks,
+    asked: Option<serde_json::Value>,
+    /// The keys that pick the options; without them the form is closed.
+    keys: Option<Vec<Vec<u8>>>,
+}
+
+impl OpenForm {
+    pub(super) const fn picked(&self) -> bool {
+        self.keys.is_some()
+    }
+
+    pub(super) async fn answer(self) -> anyhow::Result<()> {
+        let done = match &self.keys {
+            Some(keys) => socket::attach_answer_keys(&self.sock, &self.short, keys).await,
+            None => socket::attach_interrupt(&self.sock, &self.short).await,
+        };
+        if let Err(err) = done {
+            // Still open: the next try finds it again.
+            if let Ok(mut asks) = self.pending_asks.lock() {
+                asks.entry(self.local_id).or_insert(self.asked);
+            }
+            return Err(err);
+        }
+        let local_id = self.local_id;
+        let _ = self.events.send(AdapterEvent::AskResolved { local_id: local_id.clone() }).await;
+        let _ = self.events.send(AdapterEvent::PlanResolved { local_id }).await;
+        Ok(())
+    }
+}
+
+impl Driver {
+    /// The form `local_id` has open: `asked` from its hook, else what the roster last showed.
+    #[allow(clippy::option_option)]
+    pub(super) fn open_form(
+        &self,
+        local_id: &str,
+        asked: Option<Option<serde_json::Value>>,
+        picks: Option<&[Vec<usize>]>,
+    ) -> Option<OpenForm> {
+        let short = self.resolve_short(local_id).ok()?;
+        if asked.is_none() && !self.last_status.get(&short).is_some_and(|s| s.asking) {
+            return None;
+        }
+        let asked = asked.flatten();
+        let keys =
+            asked.as_ref().zip(picks).and_then(|(asked, picks)| ask_keystrokes(asked, picks));
+        Some(OpenForm {
+            sock: self.cfg.discovery.locate()?,
+            short,
+            local_id: local_id.to_owned(),
+            events: self.events.clone(),
+            pending_asks: self.pending_asks.clone(),
+            asked,
+            keys,
+        })
+    }
+}
+
 /// One reply on its way into a worker. The loop-owned state it needs is
 /// read when the job is built: the session's lane keeps every other command
 /// for it waiting until the job is done.
@@ -286,13 +389,23 @@ pub(super) struct ReplyJob {
     pending_asks: super::super::PendingAsks,
     /// The last roster poll showed a question form no hook reported.
     form_open: bool,
+    /// The last roster poll showed the worker waiting for somebody.
+    blocked: bool,
     voice: std::sync::Arc<super::voice::VoiceClocks>,
     launcher: super::spawn::Launcher,
+    /// Without it a message that is not taken at once is let go.
+    pub(super) patience: Option<super::lanes::Patience>,
 }
 
 impl ReplyJob {
     pub(super) fn local_id(&self) -> &str {
         &self.local_id
+    }
+
+    pub(super) async fn report_lost(&self, turn: &super::PeerTurn, err: &anyhow::Error) {
+        let payload = super::peer_queue::lost_payload(turn, &err.to_string());
+        let lost = crate::adapters::message(&self.local_id, payload);
+        let _ = self.launcher.events.send(lost).await;
     }
 
     async fn resolved(&self) {
@@ -314,7 +427,10 @@ impl ReplyJob {
     pub(super) async fn deliver(&self) -> anyhow::Result<()> {
         let (sock, short, local_id) = (self.sock.as_path(), self.short.as_str(), &self.local_id);
         // A reply to an exited worker is ENOJOB'd and lost: revive it first.
-        self.launcher.resume_if_hibernated(sock, short, local_id, &self.env).await?;
+        self.launcher
+            .resume_if_hibernated(sock, short, local_id, &self.env)
+            .await
+            .map_err(WorkerDown)?;
         // A bare `reply` into an open AskUserQuestion form presses Enter on the
         // highlighted option and swallows the text.
         let peer = crate::adapters::is_peer_envelope(&self.text);
@@ -370,7 +486,9 @@ impl ReplyJob {
         Box::pin(self.submit_text(had_pending_ask)).await
     }
 
-    /// Type the text into the worker's composer and see it submitted.
+    /// Type the text into the worker's composer and see it submitted. Fails
+    /// with [`socket::QuestionOpen`] when a menu is in the way.
+    #[allow(clippy::cognitive_complexity)]
     async fn submit_text(&self, had_pending_ask: bool) -> anyhow::Result<()> {
         let (sock, short, local_id, text) =
             (self.sock.as_path(), self.short.as_str(), self.local_id.as_str(), self.text.as_str());
@@ -392,7 +510,15 @@ impl ReplyJob {
             tracing::debug!(%short, composer_clear = "skipped_known_empty", "pre-reply clear");
             hop("composer clear skipped");
         } else if may_clear {
-            let clear = socket::attach_clear_composer_unless_empty(sock, short).await;
+            let mut clear = socket::attach_clear_composer_unless_empty(sock, short).await;
+            if matches!(&clear, Err(err) if err.is::<socket::QuestionOpen>()) {
+                self.wait_for_answer().await?;
+                clear = socket::attach_clear_composer_unless_empty(sock, short).await;
+            }
+            let clear = match clear {
+                Err(err) if err.is::<socket::QuestionOpen>() => return Err(err),
+                clear => clear,
+            };
             let outcome = clear.unwrap_or_else(|err| {
                 tracing::warn!(%err, %short, "failed to clear composer before reply");
                 socket::ComposerClear::Cleared
@@ -403,24 +529,28 @@ impl ReplyJob {
                 socket::ComposerClear::Cleared => "composer cleared",
             });
         }
+        // Typed into an open prompt, the text would choose an option.
+        if self.blocked && !had_pending_ask && socket::menu_is_open(sock, short).await {
+            self.wait_for_answer().await?;
+        }
         // Baseline before the reply op: a build that auto-submits multiline
         // replies grows the transcript immediately, and a later baseline would
         // hide that submit from the confirm loop.
         let confirm = self.submit_confirm();
         let sent_at = chrono::Utc::now().timestamp_millis();
-        let resp =
-            socket::one_shot(sock, &json!({"proto":1,"op":"reply","short":short,"text":text}))
-                .await?;
+        let resp: serde_json::Value =
+            socket::call(sock, &json!({"proto":1,"op":"reply","short":short,"text":text})).await?;
         tracing::debug!(?resp, %short, "reply ack");
         hop("reply op acked");
-        let typed = resp.get("ok") != Some(&serde_json::Value::Bool(false));
         let submitted = if text.contains('\n') {
             if spoken && self.prompt_taken(&confirm, sent_at).await {
                 hop("submitted without an Enter");
                 true
-            } else if let Err(err) = Box::pin(socket::attach_submit(sock, short, &confirm)).await {
+            } else if let Err(err) =
+                Box::pin(socket::attach_submit(sock, short, text, &confirm)).await
+            {
                 tracing::warn!(%err, %short, "failed to submit multiline reply draft");
-                false
+                Box::pin(self.see_it_taken(&confirm, err)).await?
             } else {
                 hop("draft submitted");
                 true
@@ -428,10 +558,104 @@ impl ReplyJob {
         } else {
             true
         };
-        if typed && submitted {
+        if submitted {
             socket::note_composer_emptied(short, epoch);
         }
         Ok(())
+    }
+
+    /// Wait for a message that `failed` to submit: no confirmation while it stands in the input
+    /// line, and no failure either, since a sender told of one sends it again and it would stand
+    /// there twice. `false` when nothing shows where it is.
+    async fn see_it_taken(
+        &self,
+        confirm: &socket::SubmitConfirm,
+        failed: anyhow::Error,
+    ) -> anyhow::Result<bool> {
+        let question = failed.downcast_ref::<socket::QuestionOpen>();
+        let Some(patience) = &self.patience else {
+            return if question.is_some() { Err(failed) } else { Ok(false) };
+        };
+        self.begin_waiting(patience).await;
+        let since = tokio::time::Instant::now();
+        let message = socket::Standing {
+            text: &self.text,
+            confirm,
+            pressed: question != Some(&socket::QuestionOpen::BeforeEnter),
+            edited: failed.is::<socket::HandEdited>(),
+            stop: &patience.stop,
+            slow_after: STANDS_LONG,
+        };
+        let say = |menu| self.say_in_timeline(if menu { QUESTION_TEXT } else { STANDS_LONG_TEXT });
+        let wait = socket::attach_submit_patiently(&self.sock, &self.short, &message, say);
+        let stood = Box::pin(wait).await;
+        patience.end();
+        match stood {
+            socket::Stood::Taken => {
+                tracing::info!(short = %self.short, "a message that stood in the input line was taken");
+                Ok(true)
+            }
+            socket::Stood::Unclear => Ok(false),
+            socket::Stood::OutOfSight => {
+                self.say_in_timeline(OUT_OF_SIGHT_TEXT).await;
+                Ok(false)
+            }
+            socket::Stood::Lost if patience.stop.is_cancelled() => {
+                Err(super::lanes::CalledOff.into())
+            }
+            socket::Stood::Lost => {
+                // The page and the terminal app stopped listening for the result long ago.
+                if since.elapsed() >= STANDS_LONG {
+                    self.say_in_timeline(ENDED_TEXT).await;
+                }
+                Err(NotTaken.into())
+            }
+        }
+    }
+
+    async fn begin_waiting(&self, patience: &super::lanes::Patience) {
+        patience.begin();
+        if let Some(held) = patience.held() {
+            let _ = self.launcher.events.send(held).await;
+        }
+    }
+
+    /// Nothing is typed while a question or a permission prompt is open: wait until somebody has
+    /// answered it.
+    async fn wait_for_answer(&self) -> anyhow::Result<()> {
+        const LOOK: std::time::Duration =
+            std::time::Duration::from_millis(if cfg!(test) { 100 } else { 3000 });
+        let Some(patience) = &self.patience else {
+            return Err(socket::QuestionOpen::BeforeTyping.into());
+        };
+        self.begin_waiting(patience).await;
+        let since = tokio::time::Instant::now();
+        let mut said = false;
+        while !socket::menu_is_over(&self.sock, &self.short).await {
+            if !said && since.elapsed() >= STANDS_LONG {
+                said = true;
+                self.say_in_timeline(QUESTION_TEXT).await;
+            }
+            tokio::select! {
+                () = patience.stop.cancelled() => return Err(super::lanes::CalledOff.into()),
+                () = tokio::time::sleep(LOOK) => {}
+            }
+        }
+        patience.end();
+        Ok(())
+    }
+
+    async fn say_in_timeline(&self, text: &str) {
+        let payload = json!({
+            "role": "system_marker",
+            "marker": "cctui/message-stands",
+            "text": text,
+            "notice": true,
+            "at": chrono::Utc::now().timestamp_millis(),
+        });
+        let local_id = self.local_id.clone();
+        let said = AdapterEvent::Message { local_id, payload, turn_id: None };
+        let _ = self.launcher.events.send(said).await;
     }
 
     /// Whether an idle worker took a reply sent at `sent_at` (epoch ms) on its
@@ -481,12 +705,7 @@ impl ReplyJob {
 /// Read a bounded tail, ignoring metadata but refusing to restart after a new
 /// user message, a tool call, or a successful assistant response.
 fn tail_has_gateway_auth_error(path: &std::path::Path) -> anyhow::Result<bool> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
-    let start = file.metadata()?.len().saturating_sub(256 * 1024);
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    let (bytes, _) = transcript::read_tail(path, 256 * 1024)?;
     Ok(gateway_auth_at_tail(&String::from_utf8_lossy(&bytes)))
 }
 
@@ -549,16 +768,9 @@ fn working_since(state: Option<&super::StateJson>, since_ms: i64) -> bool {
 }
 
 /// A refusal that leaves the worker as it is and lets the reply through.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("auth recovery refused: {0}")]
 struct RecoveryDeferred(&'static str);
-
-impl std::fmt::Display for RecoveryDeferred {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "auth recovery refused: {}", self.0)
-    }
-}
-
-impl std::error::Error for RecoveryDeferred {}
 
 /// The gateway token the worker was launched with, from its managed settings.
 fn held_gateway_token(short: &str) -> Option<String> {
@@ -643,16 +855,15 @@ pub(super) fn ask_keystrokes(
 
 /// A peer turn reached the reply path while an ask form was up: it was not
 /// delivered, and the form was left alone.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("an ask form is open; the peer turn waits for it")]
 pub(super) struct AskOpened;
 
-impl std::fmt::Display for AskOpened {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("an ask form is open; the peer turn waits for it")
-    }
-}
-
-impl std::error::Error for AskOpened {}
+/// The worker could not be started, so nothing was typed: trying again later
+/// cannot deliver the text twice.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct WorkerDown(anyhow::Error);
 
 #[cfg(test)]
 mod tests {
@@ -1281,6 +1492,40 @@ mod submit_tests {
 }
 
 #[cfg(test)]
+mod refused_tests {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    /// The text never reached the worker: no Enter may follow, and the sender
+    /// must not be told that it arrived.
+    #[tokio::test]
+    async fn a_refused_reply_is_an_error_and_gets_no_enter() {
+        let (driver, _events) = super::super::test_support::driver();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let short = format!("s-{}", uuid::Uuid::new_v4());
+        for text in ["one line", "two\nlines"] {
+            let env = std::collections::BTreeMap::default();
+            let mut job = driver.reply_job_for(&sock, &short, "sess", text, None, env);
+            job.busy = true;
+            let refuse = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                tokio::io::BufReader::new(read).read_line(&mut line).await.unwrap();
+                assert!(line.contains("\"reply\""), "{line}");
+                let ack = "{\"ok\":false,\"code\":\"ENOJOB\",\"error\":\"no such job\"}\n";
+                write.write_all(ack.as_bytes()).await.unwrap();
+            };
+            let (sent, ()) = tokio::join!(Box::pin(job.submit_text(false)), refuse);
+            assert!(sent.unwrap_err().to_string().contains("ENOJOB"), "{text:?}");
+            let more = std::time::Duration::from_millis(50);
+            assert!(tokio::time::timeout(more, listener.accept()).await.is_err(), "{text:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod hookless_form_tests {
     use std::sync::{Arc, Mutex};
 
@@ -1296,6 +1541,16 @@ mod hookless_form_tests {
         sock: &std::path::Path,
         short: String,
         live_needs: Option<&'static str>,
+    ) -> (tokio::task::JoinHandle<()>, Log<String>, Log<u8>) {
+        fake_screen(sock, short, live_needs, "")
+    }
+
+    /// The same daemon with `screen` drawn on every attach.
+    fn fake_screen(
+        sock: &std::path::Path,
+        short: String,
+        live_needs: Option<&'static str>,
+        screen: &'static str,
     ) -> (tokio::task::JoinHandle<()>, Log<String>, Log<u8>) {
         let listener = tokio::net::UnixListener::bind(sock).unwrap();
         let (ops, typed) = (Log::default(), Log::default());
@@ -1322,6 +1577,7 @@ mod hookless_form_tests {
                 if op != "attach" {
                     continue;
                 }
+                let _ = write.write_all(screen.as_bytes()).await;
                 let mut keys = [0_u8; 64];
                 while let Ok(n) = reader.read(&mut keys).await {
                     if n == 0 {
@@ -1372,6 +1628,131 @@ mod hookless_form_tests {
         (result, ops, typed)
     }
 
+    /// Answer `request` while the last poll saw the prompt for `rm` and the
+    /// screen now shows `live_needs`.
+    async fn approve(request: &str, live_needs: &'static str) -> (anyhow::Result<()>, Vec<u8>) {
+        let (mut driver, _events) = super::super::test_support::driver();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let short = format!("s-{}", uuid::Uuid::new_v4());
+        driver.short_by_session.insert("sess".into(), short.clone());
+        let seen = Some("approve Bash: rm -rf build");
+        driver.reconcile_permission(&short, "sess", Some("blocked"), seen, None).await;
+        let request = request.replace("SHORT", &short);
+        let (server, _ops, typed) = fake_daemon(&sock, short, Some(live_needs));
+        let answered = driver.answer_permission(&sock, "sess", &request, true).await;
+        server.abort();
+        let typed = typed.lock().unwrap().clone();
+        (answered, typed)
+    }
+
+    #[tokio::test]
+    async fn an_approval_only_reaches_the_prompt_it_was_given_for() {
+        let (rm, test) = ("approve Bash: rm -rf build", "approve Bash: cargo test");
+        let (answered, typed) = approve("SHORT#perm1", rm).await;
+        answered.unwrap();
+        assert_eq!(typed, b"1\r");
+
+        // The card of a hook that died with the daemon before this one.
+        let (answered, typed) = approve("sess-4242", rm).await;
+        assert!(answered.unwrap_err().to_string().contains("no key was sent"));
+        assert!(typed.is_empty(), "the click on one card approved another command: {typed:?}");
+
+        // Its own prompt was answered in the terminal a moment ago.
+        let (answered, typed) = approve("SHORT#perm1", test).await;
+        assert!(answered.is_err());
+        assert!(typed.is_empty(), "the next prompt was approved unseen: {typed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_card_of_an_earlier_daemon_answers_no_prompt_of_the_next_one() {
+        let prompts = ["approve Bash: rm -rf build", "approve Bash: cargo test"];
+        let (old, _old_events) = super::super::test_support::driver();
+        let mut ids = Vec::new();
+        for needs in prompts {
+            let (events, _rx) = tokio::sync::mpsc::channel(8);
+            let (_tx, commands) = tokio::sync::mpsc::channel(8);
+            let stop = tokio_util::sync::CancellationToken::new();
+            let mut daemon = super::super::Driver::new(old.cfg.clone(), events, commands, stop);
+            daemon.reconcile_permission("s", "sess", Some("blocked"), Some(needs), None).await;
+            ids.push(daemon.pending_perms["s"].request_id.clone());
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_ne!(ids[0], ids[1], "the page would show one prompt and approve the other");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_whose_answer_did_not_get_through_is_raised_again() {
+        let (mut driver, mut events) = super::super::test_support::driver();
+        let needs = Some("approve Bash: rm -rf build");
+        driver.short_by_session.insert("sess".into(), "s".to_owned());
+        driver.reconcile_permission("s", "sess", Some("blocked"), needs, None).await;
+        let nowhere = std::path::Path::new("/nonexistent/control.sock");
+        driver.answer_permission(nowhere, "sess", "s#perm1", true).await.unwrap_err();
+        driver.reconcile_permission("s", "sess", Some("blocked"), needs, None).await;
+        let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                cctui_proto::adapter::AdapterEvent::PermissionRequest { request_id, .. } => {
+                    Some(("asked", request_id))
+                }
+                cctui_proto::adapter::AdapterEvent::PermissionResolved { request_id, .. } => {
+                    Some(("closed", request_id))
+                }
+                _ => None,
+            })
+            .collect();
+        let id = |n: u8| format!("s#perm{n}");
+        assert_eq!(seen, [("asked", id(1)), ("closed", id(1)), ("asked", id(2))]);
+    }
+
+    #[tokio::test]
+    async fn an_answered_prompt_takes_no_second_answer() {
+        let (mut driver, _events) = super::super::test_support::driver();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let short = format!("s-{}", uuid::Uuid::new_v4());
+        driver.short_by_session.insert("sess".into(), short.clone());
+        let needs = Some("approve Write: notes.md");
+        let (server, _ops, typed) = fake_daemon(&sock, short.clone(), needs);
+        let id = format!("{short}#perm1");
+        driver.reconcile_permission(&short, "sess", Some("blocked"), needs, None).await;
+        driver.answer_permission(&sock, "sess", &id, true).await.unwrap();
+        let again = driver.answer_permission(&sock, "sess", &id, true).await;
+        server.abort();
+        assert!(again.unwrap_err().to_string().contains("answered already"));
+        assert_eq!(*typed.lock().unwrap(), b"1\r", "a second device approved the next prompt");
+    }
+
+    #[tokio::test]
+    async fn the_next_prompt_with_the_same_text_gets_a_card_and_keys_only_on_a_menu() {
+        let menu = " Do you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. No\r\n";
+        let input = "\x1b[2J\x1b[1;1H\u{256d}\x1b[2;1H\u{2502} > a draft \u{2502}\x1b[3;1H\u{2570}";
+        for (screen, open) in [(menu, true), (input, false), ("  Read(foo.rs)\r\n", false)] {
+            let (mut driver, _events) = super::super::test_support::driver();
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("control.sock");
+            let short = format!("s-{}", uuid::Uuid::new_v4());
+            driver.short_by_session.insert("sess".into(), short.clone());
+            let needs = Some("approve Write: notes.md");
+            let (server, _ops, typed) = fake_screen(&sock, short.clone(), needs, screen);
+            let id = |n: u8| format!("{short}#perm{n}");
+
+            driver.reconcile_permission(&short, "sess", Some("blocked"), needs, None).await;
+            driver.answer_permission(&sock, "sess", &id(1), true).await.unwrap();
+            tokio::time::sleep(super::super::ANSWER_SETTLES * 2).await;
+            driver.reconcile_permission(&short, "sess", Some("blocked"), needs, None).await;
+            let answered = driver.answer_permission(&sock, "sess", &id(2), true).await;
+            assert_eq!(answered.is_ok(), open, "{screen:?}: {answered:?}");
+            let keys: &[u8] = if open { b"1\r1\r" } else { b"1\r" };
+            assert_eq!(*typed.lock().unwrap(), keys, "{screen:?}");
+
+            tokio::time::sleep(super::super::ANSWER_SETTLES * 3).await;
+            driver.reconcile_permission(&short, "sess", Some("blocked"), needs, None).await;
+            assert_eq!(driver.pending_perms[&short].request_id, id(3), "{screen:?}");
+            server.abort();
+        }
+    }
+
     #[tokio::test]
     async fn a_reply_dismisses_a_question_form_no_hook_reported() {
         let (result, ops, typed) =
@@ -1385,7 +1766,11 @@ mod hookless_form_tests {
     async fn a_form_already_closed_on_screen_gets_no_escape() {
         let (result, ops, typed) = deliver("B2, ship it", None).await;
         result.unwrap();
-        assert_eq!(ops, ["has", "list", "reply"]);
+        assert_eq!(
+            ops,
+            ["has", "list", "attach", "attach", "attach", "reply"],
+            "looks for another prompt"
+        );
         assert!(typed.is_empty(), "an ESC would abort the running turn: {typed:?}");
     }
 

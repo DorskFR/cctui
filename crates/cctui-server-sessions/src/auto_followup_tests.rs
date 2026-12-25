@@ -1,10 +1,9 @@
 use cctui_proto::api::auto_followup::{
-    AutoFollowupSetting, AutoFollowupThreshold, ContextWindow, SendFollowup, ThresholdUnit,
-    WindowSource,
+    AutoFollowupSetting, AutoFollowupThreshold, ContextWindow, ThresholdUnit, WindowSource,
 };
 use serde_json::json;
 
-use super::{Hold, Signals, fires, hold, key_for, setting_of, threshold_at, window_of};
+use super::{key_for, threshold_at, window_of};
 
 const fn tokens(value: u64) -> AutoFollowupThreshold {
     AutoFollowupThreshold { unit: ThresholdUnit::Tokens, value }
@@ -16,21 +15,6 @@ const fn percent(value: u64) -> AutoFollowupThreshold {
 
 const ON_150K: AutoFollowupSetting =
     AutoFollowupSetting { enabled: true, threshold: tokens(150_000) };
-
-const IDLE: Signals<'static> = Signals {
-    status: "active",
-    ended: false,
-    pinned: false,
-    child: false,
-    tempo: None,
-    agent_state: Some("idle"),
-    activity: Some("success"),
-    soft_limit: None,
-};
-
-fn on_150k() -> serde_json::Value {
-    json!({"enabled": true, "threshold": {"unit": "tokens", "value": 150_000}})
-}
 
 #[test]
 fn context_tokens_sums_input_and_cache_of_the_newest_turn() {
@@ -117,55 +101,6 @@ fn a_plain_claude_session_stays_at_200k() {
     assert_eq!(threshold_at(pct, launched, None), None, "never a percent of a guessed window");
     assert_eq!(threshold_at(pct, guessed, None), None);
     assert_eq!(threshold_at(ON_150K, guessed, None), Some(150_000), "tokens need no window");
-}
-
-#[test]
-fn a_malformed_setting_falls_back_to_the_default() {
-    let off = AutoFollowupSetting::default();
-    assert_eq!(setting_of(&json!({})), off);
-    assert_eq!(setting_of(&json!({"autoFollowup": "yes"})), off);
-    assert_eq!(setting_of(&json!({"autoFollowup": {"enabled": true}})), off);
-    let out_of_range = json!({"autoFollowup": {"enabled": true,
-        "threshold": {"unit": "percent", "value": 250}}});
-    assert_eq!(setting_of(&out_of_range), off);
-    assert_eq!(setting_of(&json!({"autoFollowup": on_150k()})), ON_150K);
-}
-
-#[test]
-fn under_the_threshold_or_setting_off_is_a_plain_send() {
-    let at = threshold_at(ON_150K, None, None);
-    assert_eq!(at, Some(150_000));
-    assert!(fires(SendFollowup::Auto, "go on", Some(150_000), at));
-    assert!(!fires(SendFollowup::Auto, "go on", Some(149_999), at));
-    assert!(!fires(SendFollowup::Auto, "go on", None, at));
-    assert!(!fires(SendFollowup::Auto, "  ", Some(200_000), at), "nothing to say");
-    let off = AutoFollowupSetting { enabled: false, ..ON_150K };
-    assert_eq!(threshold_at(off, Some(window(200_000, WindowSource::Known)), None), None);
-}
-
-#[test]
-fn a_percent_threshold_without_a_known_window_never_fires() {
-    let pct = AutoFollowupSetting { enabled: true, threshold: percent(80) };
-    assert_eq!(threshold_at(pct, Some(window(200_000, WindowSource::Known)), None), Some(160_000));
-    let unknown = window_of(Some("opencode"), Some("big"), None, &json!({}), None);
-    assert_eq!(threshold_at(pct, unknown, None), None);
-    assert!(!fires(SendFollowup::Auto, "go on", Some(u64::MAX), None));
-}
-
-#[test]
-fn exclusions_children_pinned_waiting_and_mid_turn_never_fire() {
-    assert_eq!(hold(&IDLE), None);
-    assert_eq!(hold(&Signals { pinned: true, ..IDLE }), Some(Hold::Pinned));
-    assert_eq!(hold(&Signals { child: true, ..IDLE }), Some(Hold::Child));
-    assert_eq!(hold(&Signals { status: "archived", ..IDLE }), Some(Hold::Closed));
-    assert_eq!(hold(&Signals { ended: true, ..IDLE }), Some(Hold::Closed));
-    let working = Signals { agent_state: Some("working"), activity: None, ..IDLE };
-    assert_eq!(hold(&working), Some(Hold::Busy));
-    let asking = Signals { tempo: Some("blocked"), activity: None, ..IDLE };
-    assert_eq!(hold(&asking), Some(Hold::Waiting));
-    for held in [Hold::Pinned, Hold::Child, Hold::Closed, Hold::Busy, Hold::Waiting] {
-        assert_eq!(threshold_at(ON_150K, None, Some(held)), None, "{held:?}");
-    }
 }
 
 #[test]

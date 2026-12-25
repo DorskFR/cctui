@@ -60,11 +60,15 @@ pub struct Option_ {
     pub limited: bool,
 }
 
-/// The credential's worst window: an unknown utilization cannot be "fine".
+/// The credential's worst window: the fullest, and of equally full ones the one
+/// that lasts longest, an unknown reset counting as longest.
 fn worst(windows: &[Window]) -> (Option<f64>, Option<i64>) {
     windows
         .iter()
-        .max_by(|a, b| a.pct.total_cmp(&b.pct))
+        .max_by(|a, b| {
+            let lasts = |w: &Window| w.resets_in_secs.unwrap_or(i64::MAX);
+            a.pct.total_cmp(&b.pct).then(lasts(a).cmp(&lasts(b)))
+        })
         .map_or((None, None), |w| (Some(w.pct), w.resets_in_secs))
 }
 
@@ -114,6 +118,8 @@ pub fn recommended(options: &[Option_]) -> std::option::Option<usize> {
         .or_else(|| options.iter().position(|o| !o.current))
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::{Binding, Credential, LIMITED_PCT, Option_, Window, recommended, switch_options};

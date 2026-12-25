@@ -30,7 +30,7 @@ pub async fn dispatch<S: KernelContext>(
 /// Same session
 /// resolution as [`dispatch`]; the correlated round-trip (request id, parked
 /// oneshot, timeout) lives inside [`Bus::request_daemon`].
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "stage_files", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn stage_files<S: KernelContext>(
     state: &S,
     session_id: &str,
@@ -60,7 +60,7 @@ pub async fn stage_files<S: KernelContext>(
 /// Same session resolution as [`dispatch`]; the correlated
 /// round-trip (request id, parked oneshot, timeout) lives inside
 /// [`Bus::request_daemon`].
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "diagnose", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn diagnose<S: KernelContext>(
     state: &S,
     session_id: &str,
@@ -82,7 +82,7 @@ pub async fn diagnose<S: KernelContext>(
 
 /// Ask the daemon on `machine_uuid` for the sub-directories of `path`
 /// (working-directory autocomplete). Machine-addressed — no session involved.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_dirs", machine_id = %machine_uuid))]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_uuid))]
 pub async fn list_dirs<S: KernelContext>(
     state: &S,
     machine_uuid: Uuid,
@@ -96,7 +96,7 @@ pub async fn list_dirs<S: KernelContext>(
 
 /// Ask the daemon on `machine_uuid` for the git facts of `path` (spawn
 /// dialog branch badge). Machine-addressed — no session involved.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "git_info", machine_id = %machine_uuid))]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_uuid))]
 pub async fn git_info<S: KernelContext>(
     state: &S,
     machine_uuid: Uuid,
@@ -113,7 +113,7 @@ pub async fn git_info<S: KernelContext>(
 /// Ask the daemon on `machine_uuid` for the bytes of `path` (a file an agent
 /// linked in a message). `cwd` widens the daemon's allow-list to the
 /// session's working directory.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "read_file", machine_id = %machine_uuid))]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_uuid))]
 pub async fn read_file<S: KernelContext>(
     state: &S,
     machine_uuid: Uuid,

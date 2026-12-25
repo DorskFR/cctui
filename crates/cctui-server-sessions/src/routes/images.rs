@@ -18,6 +18,7 @@ use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use cctui_proto::api::SessionImageUploadResponse;
+use cctui_server_kernel::logged;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -58,14 +59,12 @@ pub fn sniff_image_media_type(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn machine_user<S: SessionsContext>(
     state: &S,
     headers: &header::HeaderMap,
 ) -> Result<Uuid, ApiErr> {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+    let token = cctui_server_kernel::auth::bearer(headers)
         .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "missing bearer token"))?;
     let ctx = state
         .auth_config()
@@ -89,6 +88,7 @@ impl<S: SessionsContext> FromRequestParts<S> for MachineUser {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn upload_session_image<S: SessionsContext>(
     State(state): State<S>,
     MachineUser(user_id): MachineUser,
@@ -160,6 +160,7 @@ pub async fn upload_session_image<S: SessionsContext>(
     Ok(axum::Json(SessionImageUploadResponse { image_id: id.to_string() }))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn get_session_image<S: SessionsContext>(
     State(state): State<S>,
     Path((session_id, image_id)): Path<(String, Uuid)>,
@@ -174,10 +175,7 @@ pub async fn get_session_image<S: SessionsContext>(
     .bind(&session_id)
     .fetch_optional(state.pool())
     .await
-    .map_err(|e| {
-        tracing::error!("image get: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    .map_err(logged!("image get", StatusCode::INTERNAL_SERVER_ERROR))?;
     let (media_type, bytes) = row.ok_or(StatusCode::NOT_FOUND)?;
 
     let mut resp = Response::new(axum::body::Body::from(bytes));

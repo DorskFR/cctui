@@ -36,7 +36,9 @@ enum Cmd {
         ssh_target: Option<String>,
         #[arg(long)]
         server_url: String,
-        #[arg(long)]
+        /// Token that may enroll machines. In the environment it stays out of
+        /// the process list and the shell history.
+        #[arg(long, env = "CCTUI_ENROLL_TOKEN", hide_env_values = true)]
         token: String,
         /// Machine name. Required for local enrolment; defaults to the remote
         /// hostname for remote enrolment.
@@ -47,9 +49,7 @@ enum Cmd {
         /// picker and reaped once stale;).
         #[arg(long, default_value = "persistent")]
         kind: String,
-        /// Ask for a machine key that never expires. Needs a sign-in holding
-        /// all of your scopes (primary key, passkey session or device login);
-        /// without it the key expires with the token that enrolls it.
+        /// Has no effect: a machine key never expires. Kept for old scripts.
         #[arg(long)]
         permanent: bool,
         /// Seconds to wait for the remote daemon to connect before failing
@@ -147,6 +147,8 @@ enum Cmd {
         /// Also relaunch cctui-daemon, ending live codex and opencode sessions.
         #[arg(long)]
         yes: bool,
+        #[arg(long, hide = true)]
+        folders_only: bool,
     },
     /// Exercise start-up paths that `--version` skips (TLS client setup) and
     /// exit 0; release builds run it before publishing.
@@ -355,6 +357,16 @@ async fn run_daemon(path: &std::path::Path, no_auto_update: bool) -> anyhow::Res
 
 /// Swap in the latest release, then hand the running daemon over to it.
 async fn run_update(path: &std::path::Path) -> anyhow::Result<()> {
+    update_now(path).await?;
+    if cctui_daemon::launcher::bundle_path().is_some()
+        && cctui_daemon::doctor::daemon_runs_under_the_launcher().await == Some(false)
+    {
+        println!("{}", cctui_daemon::launcher::INSTALL_ONCE_MORE);
+    }
+    Ok(())
+}
+
+async fn update_now(path: &std::path::Path) -> anyhow::Result<()> {
     let cfg = Config::load_from(&path.to_path_buf())?;
     let channel = cfg.update_channel();
     if selfupdate::check_and_apply(&cfg.server_url, &cfg.machine_key, channel).await?.is_none() {
@@ -497,7 +509,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
     let _telemetry = cctui_daemon::telemetry::init();
 
     let path = cli.config.unwrap_or_else(Config::default_path);
@@ -560,8 +572,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Update => run_update(&path).await,
-        Cmd::Doctor { grant, yes } => {
-            cctui_daemon::doctor::run_doctor(&path, cctui_daemon::doctor::Opts { grant, yes }).await
+        Cmd::Doctor { grant, yes, folders_only } => {
+            let opts = cctui_daemon::doctor::Opts { grant, yes, folders_only };
+            cctui_daemon::doctor::run_doctor(&path, opts).await
         }
         Cmd::Service { cmd } => match cmd {
             ServiceCmd::Install => service::install(),
@@ -603,6 +616,17 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn the_enrolment_token_can_come_from_the_environment() {
+        use clap::CommandFactory;
+        let cli = Cli::command();
+        let enroll = cli.find_subcommand("enroll").unwrap();
+        let token = enroll.get_arguments().find(|arg| arg.get_id() == "token").unwrap();
+        assert_eq!(token.get_env(), Some(std::ffi::OsStr::new("CCTUI_ENROLL_TOKEN")));
+        assert!(token.is_hide_env_values_set(), "--help must not print it");
+        assert_eq!(token.get_long(), Some("token"));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn auth_retry_returns_promptly_on_shutdown() {

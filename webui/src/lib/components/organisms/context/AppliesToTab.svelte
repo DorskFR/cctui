@@ -1,14 +1,17 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { Button, Input, SegmentedControl, Switch, Text, Textarea } from '@dorsk/tsumikit';
+	import { Input, Switch, Text, Textarea } from '@dorsk/tsumikit';
 	import type { ContextMatch } from '@bindings/ContextMatch';
 	import { m } from '#lib/paraglide/messages.js';
 	import { foreignMachines, parsePaths, reachOf, toggleIn } from './context.logic';
-	import { reachedMachines, targetsOf, type RailOwner, type World } from './coverage.logic';
+	import { MINE, reachedMachines, targetsOf, type RailOwner, type World } from './coverage.logic';
 	import { setReach, toggleTarget, type TargetColumn } from './targets.logic';
+	import Chip from './Chip.svelte';
+	import Segments from './Segments.svelte';
 
 	let {
 		match = $bindable(),
+		kind,
 		owner,
 		world,
 		isAdmin,
@@ -17,9 +20,11 @@
 		labels,
 		harnesses,
 		showMachines,
-		showLabels
+		showLabels,
+		name = (id) => id
 	}: {
 		match: ContextMatch;
+		kind: string;
 		/** The entry's owner, whose machines the default reach covers. */
 		owner: string;
 		world: World;
@@ -30,35 +35,39 @@
 		harnesses: { id: string; label: string }[];
 		showMachines: boolean;
 		showLabels: boolean;
+		name?: (id: string) => string;
 	} = $props();
 
 	const wide = $derived(reachOf(match) === 'all_users');
 	const picked = $derived(targetsOf(match));
-	const visibleOwners = $derived(owners.filter((o) => o.owner === world.me || wide));
-	const foreign = $derived(wide ? [] : foreignMachines(match, world.machines, world.me));
-	const reached = $derived(reachedMachines({ user_id: owner, match }, world));
+	const visibleOwners = $derived(owners.filter((o) => o.owner === owner || wide));
+	const foreign = $derived(wide ? [] : foreignMachines(match, world.machines, owner));
+	const reached = $derived(reachedMachines({ user_id: owner, match, kind }, world));
 	let pathsText = $state(untrack(() => match.paths.join('\n')));
 	const commaList = (text: string) =>
 		text
 			.split(',')
 			.map((v) => v.trim())
 			.filter(Boolean);
+	const others = $derived(owner !== world.me);
+	/** A group is its maker's own, so another user's entry cannot name mine. */
+	const usable = $derived(others ? groups.filter((g) => g.kind === 'builtin' || picked.includes(g.id)) : groups);
 	const reachOptions = $derived([
-		{ value: 'owner', label: m.context_page_reach_mine() },
+		{ value: 'owner', label: others ? name(MINE) : m.context_page_reach_mine() },
 		{ value: 'all_users', label: m.context_page_reach_all() }
 	]);
 </script>
 
 {#snippet chip(id: string, label: string, on: boolean, toggle: () => void)}
-	<Button size="sm" chip pressed={on} title={label} data-chip={id} onclick={toggle}><span class="nm">{label}</span></Button>
+	<Chip {id} {label} pressed={on} onclick={toggle} />
 {/snippet}
 
 <div class="tab" data-applies>
 	{#if showMachines}
 		{#if isAdmin}
 			<div class="sec">{m.context_page_reach_label()}</div>
-			<SegmentedControl
-				size="sm"
+			<Segments
+				accent
 				options={reachOptions}
 				label={m.context_page_reach_label()}
 				bind:value={() => reachOf(match), (v) => (match = setReach(match, v as 'owner' | 'all_users'))}
@@ -66,8 +75,8 @@
 		{/if}
 		<div class="sec">{m.context_page_groups()}</div>
 		<div class="chips">
-			{#each groups as g (g.id)}
-				{@render chip(g.id, g.name, picked.includes(g.id), () => (match = toggleTarget(match, g.id, g.kind)))}
+			{#each usable as g (g.id)}
+				{@render chip(g.id, others ? name(g.id) : g.name, picked.includes(g.id), () => (match = toggleTarget(match, g.id, g.kind)))}
 			{/each}
 		</div>
 		{#each visibleOwners as o (o.owner)}
@@ -162,12 +171,5 @@
 		flex-wrap: wrap;
 		gap: var(--sp-1);
 		min-width: 0;
-	}
-	.nm {
-		display: block;
-		max-width: 14rem;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
 	}
 </style>

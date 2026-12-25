@@ -15,7 +15,11 @@ fn disabled() -> CompiledPatterns {
 }
 
 fn send(local_id: &str, text: &str) {
-    note_command(&AdapterCommand::SendMessage { local_id: local_id.to_owned(), text: text.into() });
+    note_command(&AdapterCommand::SendMessage {
+        local_id: local_id.to_owned(),
+        text: text.into(),
+        message_id: None,
+    });
 }
 
 fn message(local_id: &str, payload: Value) -> AdapterEvent {
@@ -182,6 +186,28 @@ fn a_pty_frame_echoing_the_value_is_masked() {
     let AdapterEvent::PtyChunk { data, .. } = out else { panic!("not a pty chunk") };
     let text = String::from_utf8(engine.decode(data).unwrap()).unwrap();
     assert_eq!(text, "$ echo [REDACTED:user]\r\n");
+}
+
+/// The box lines of a terminal screen are three bytes each, and a frame ends wherever it is full.
+#[test]
+fn a_value_in_a_pty_frame_cut_inside_a_letter_is_masked() {
+    use base64::Engine as _;
+    let engine = base64::engine::general_purpose::STANDARD;
+    let sid = "user-redact-pty-cut";
+    send(sid, "log in with <redacted>Zq7-kv9-secret</redacted>");
+    let ends: [(&[u8], &[u8]); 3] =
+        [("\u{2500}".as_bytes(), b"\xe2\x94"), (b"\x94\x80", b""), (b"\x80", b"\xe2")];
+    for (front, back) in ends {
+        let frame = [front, b" Zq7-kv9-secret ", back].concat();
+        let event =
+            AdapterEvent::PtyChunk { local_id: sid.to_owned(), data: engine.encode(&frame) };
+        let AdapterEvent::PtyChunk { data, .. } = scrub_event(event, &disabled()) else {
+            panic!("not a pty chunk")
+        };
+        let shown = engine.decode(data).unwrap();
+        assert!(!String::from_utf8_lossy(&shown).contains("Zq7"), "{shown:?}");
+        assert!(shown.starts_with(front) && shown.ends_with(back), "{shown:?}");
+    }
 }
 
 #[test]

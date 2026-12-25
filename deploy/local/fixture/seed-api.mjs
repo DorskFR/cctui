@@ -121,5 +121,5 @@ data.plugins = {
 if (themeArg) {
 	data.display = { ...(data.display ?? {}), theme: themeArg };
 }
-await call('PUT', '/settings', { version: settings.version ?? 1, data });
+await call('PUT', '/settings', { version: settings.version ?? 1, data, revision: settings.revision });
 console.log('fixture: spawn memory points at', DIR, themeArg ? `· theme ${themeArg}` : '');

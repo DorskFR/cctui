@@ -36,6 +36,7 @@ import type { NotificationTestSent } from "@bindings/NotificationTestSent";
 import type { ConversationSearchResponse } from "@bindings/ConversationSearchResponse";
 import type { SpawnRequest } from "@bindings/SpawnRequest";
 import type { ContextItem } from "@bindings/ContextItem";
+import type { SavedContextItem } from "@bindings/SavedContextItem";
 import type { ContextItemSpec } from "@bindings/ContextItemSpec";
 import type { ContextRevision } from "@bindings/ContextRevision";
 import type { MachineGroup } from "@bindings/MachineGroup";
@@ -79,7 +80,6 @@ import type { PasskeyListResponse } from "@bindings/PasskeyListResponse";
 import type { PasskeyRegisterFinish } from "@bindings/PasskeyRegisterFinish";
 import type { PasskeyRow } from "@bindings/PasskeyRow";
 import type { PasskeyTestResult } from "@bindings/PasskeyTestResult";
-import type { RelabelPasskeyRequest } from "@bindings/RelabelPasskeyRequest";
 import type { VersionInfo } from "@bindings/VersionInfo";
 import type { VoiceConfigInfo } from "@bindings/VoiceConfigInfo";
 import type { VoiceVoices } from "@bindings/VoiceVoices";
@@ -114,7 +114,6 @@ import type { HarnessDescriptor } from "@bindings/HarnessDescriptor";
 import type { MachineAdapterInfo } from "@bindings/MachineAdapterInfo";
 import type { SetMachineAdapterRequest } from "@bindings/SetMachineAdapterRequest";
 import type { UsageProbeInfo } from "@bindings/UsageProbeInfo";
-import type { CodexModelCatalog } from "@bindings/CodexModelCatalog";
 import type { LabelListResponse } from "@bindings/LabelListResponse";
 import type { RescrubRequest } from "@bindings/RescrubRequest";
 import type { PrivacyScanJob } from "@bindings/PrivacyScanJob";
@@ -153,7 +152,6 @@ import type {
   ResourceShareInfo,
   SessionAttachment,
   SessionBinding,
-  ShareInfo,
   UpdateAccount,
   UpdateProvider,
 } from "./types";
@@ -225,7 +223,11 @@ export const endpoints = {
   /** `api_key` replaces the stored key, `clear_key` drops it; neither keeps it (admin). */
   setSpeechSettings: (req: SpeechSettingsRequest) =>
     api.put<SpeechSettingsInfo>("/admin/instance/speech", req),
-  speechCatalog: () => api.get<SpeechCatalog>("/admin/instance/speech/catalog"),
+  /** The service's models and the voices of `ttsModel`, default the saved one (admin). */
+  speechCatalog: (ttsModel?: string) =>
+    api.get<SpeechCatalog>(
+      `/admin/instance/speech/catalog${ttsModel ? `?tts_model=${encodeURIComponent(ttsModel)}` : ""}`,
+    ),
   /** Health check plus a short synthesized sample (admin). */
   testSpeech: () => api.postBlob("/admin/instance/speech/test"),
   /** Harness auto-update: instance default plus every machine's override and report (admin). */
@@ -271,8 +273,6 @@ export const endpoints = {
   passkeyTestStart: () => api.post<PasskeyChallenge>("/passkeys/test/start"),
   passkeyTestFinish: (body: PasskeyAssertion) =>
     api.post<PasskeyTestResult>("/passkeys/test/finish", body),
-  renamePasskey: (id: string, label: string) =>
-    api.patch<void>(`/passkeys/${id}`, { label } satisfies RelabelPasskeyRequest),
   revokePasskey: (id: string) => api.del<void>(`/passkeys/${id}`),
   /** Server-wide (admin): read the passkey ceremony as soon as the login
    *  screen opens, instead of waiting for a click. */
@@ -388,11 +388,13 @@ export const endpoints = {
   rotatePluginProxySecret: (id: string) =>
     api.post<PluginProxySecret>(`/admin/plugins/${encodeURIComponent(id)}/proxy-secret`, {}),
   /** The caller's reusable context items (memory notes, prompt templates). */
-  contextItems: () => api.get<ContextItem[]>("/context"),
+  /** `everyone`: every user's items (admin). */
+  contextItems: (everyone = false) =>
+    api.get<ContextItem[]>(everyone ? "/context?owners=all" : "/context"),
   createContextItem: (body: ContextItemSpec) =>
-    api.post<ContextItem>("/context", body),
+    api.post<SavedContextItem>("/context", body),
   updateContextItem: (id: string, body: UpdateContextItemRequest) =>
-    api.patch<ContextItem>(`/context/${id}`, body),
+    api.patch<SavedContextItem>(`/context/${id}`, body),
   deleteContextItem: (id: string) => api.del<void>(`/context/${id}`),
   /** One match edit over many items; each answers for itself. */
   bulkUpdateContext: (body: BulkContextUpdate) =>
@@ -415,9 +417,9 @@ export const endpoints = {
   deleteMachineGroup: (id: string) =>
     api.del<void>(`/context/groups/${encodeURIComponent(id)}`),
   approveContextPending: (id: string, seen: SettlePendingRequest = {}) =>
-    api.post<ContextItem>(`/context/${id}/pending/approve`, seen),
+    api.post<SavedContextItem>(`/context/${id}/pending/approve`, seen),
   rejectContextPending: (id: string, seen: SettlePendingRequest = {}) =>
-    api.post<ContextItem>(`/context/${id}/pending/reject`, seen),
+    api.post<SavedContextItem>(`/context/${id}/pending/reject`, seen),
   sessionContext: (sessionId: string) =>
     api.get<SessionContextResponse>(
       `/sessions/${encodeURIComponent(sessionId)}/context`,
@@ -464,6 +466,7 @@ export const endpoints = {
     signal?: AbortSignal,
     showHidden?: boolean,
     excludeDispatched?: boolean,
+    startedBy?: "mine" | "scheduled",
   ) =>
     api.get<SessionListResponse>(
       "/sessions/search",
@@ -472,6 +475,7 @@ export const endpoints = {
         include_archived: includeArchived || undefined,
         show_hidden: showHidden || undefined,
         exclude_dispatched: excludeDispatched || undefined,
+        started_by: startedBy,
         limit,
         offset: cursor ? undefined : offset,
         cursor: cursor ?? undefined,
@@ -518,6 +522,8 @@ export const endpoints = {
   followup: (id: string, body: FollowupRequest) =>
     api.post<FollowupResponse>(`/sessions/${id}/followup`, body),
   /** Both fields null clears this session's override. */
+  putSessionVoice: (id: string, body: import("@bindings/VoiceOverride").VoiceOverride) =>
+    api.put<SessionListItem>(path("put_sessions_by_id_voice", { id }), body),
   setAutoFollowup: (id: string, body: AutoFollowupOverride) =>
     api.put<SessionListItem>(`/sessions/${id}/auto-followup`, body),
   /** Find-in-conversation hit list for ONE session, oldest → newest. The
@@ -590,6 +596,19 @@ export const endpoints = {
       path("put_sessions_by_id_tool_guard", { id }),
       { bypass } satisfies import("@bindings/ToolGuardRequest").ToolGuardRequest,
     ),
+  /** What this session may have differently, and the safety settings it may not. */
+  sessionSettings: (id: string) =>
+    api.get<import("@bindings/SessionSettings").SessionSettings>(
+      path("get_sessions_by_id_settings", { id }),
+    ),
+  putSessionSettings: (
+    id: string,
+    body: import("@bindings/SessionSettingsRequest").SessionSettingsRequest,
+  ) =>
+    api.put<import("@bindings/SessionSettings").SessionSettings>(
+      path("put_sessions_by_id_settings", { id }),
+      body,
+    ),
   events: (query: Record<string, string>) => api.get<EventPage>("/events", query),
   sessionEvents: (id: string, query: Record<string, string> = {}) =>
     api.get<EventPage>(`/sessions/${encodeURIComponent(id)}/events`, query),
@@ -606,13 +625,6 @@ export const endpoints = {
   /** Branch / detached HEAD of `path` on a machine (spawn dialog badge). */
   machineGitInfo: (machineId: string, path: string) =>
     api.get<GitInfo>(`/machines/${machineId}/fs/gitinfo`, { path }),
-  /** Machine/account-scoped codex model catalog. Empty `models`
-   *  when none is cached yet — the picker falls back to its static list. */
-  codexModels: (machineId: string) =>
-    api.get<CodexModelCatalog>(`/machines/${machineId}/codex-models`),
-  /** Codex catalog merged across every machine (newest report wins) for
-   *  pickers with no machine in hand (dispatch, fork). */
-  codexModelsMerged: () => api.get<CodexModelCatalog>("/models/codex/catalog"),
   /** Model + effort options for a harness picker, derived server-side. */
   harnessModels: (harness: string, machineId?: string, model?: string) =>
     api.get<HarnessModels>(`/models/${harness}`, {
@@ -692,7 +704,7 @@ export const endpoints = {
     return api.get<BriefResponse>(`/sessions/${sessionId}/brief${qs ? `?${qs}` : ""}`);
   },
   resume: (sessionId: string) =>
-    api.post<void>(`/sessions/${sessionId}/resume`, {}),
+    api.post<SpawnResponse | undefined>(`/sessions/${sessionId}/resume`, {}),
   /** Rebind one of a session's per-family gateway bindings.
    *  Pure server-side rebind: the worker keeps running and its next upstream
    *  call in the target credential's family lands on `account` (a name or id);
@@ -828,12 +840,6 @@ export const endpoints = {
   accountUsage: (id: string) => api.get<AccountUsage>(`/accounts/${id}/usage`),
   accountLimitReset: (id: string, creditId?: string | null) =>
     api.post<LimitResetResponse>(`/accounts/${id}/limit-reset`, { credit_id: creditId ?? null }),
-  /** Who an account is shared with. Owner-scoped server-side. */
-  accountShares: (id: string) => api.get<ShareInfo[]>(`/accounts/${id}/shares`),
-  grantShare: (id: string, body: GrantShare) =>
-    api.post<ShareInfo>(`/accounts/${id}/shares`, body),
-  revokeShare: (id: string, userId: string) =>
-    api.del<void>(`/accounts/${id}/shares/${userId}`),
   /** Generic resource sharing. `resourceType` is the DB kind
    *  (`account` | `machine` | `dispatcher` | `context_pack`); owner-scoped. */
   resourceShares: (resourceType: string, id: string) =>

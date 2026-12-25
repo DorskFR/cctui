@@ -25,7 +25,7 @@ describe('drawer header subtitle', () => {
 	it('nests the subtitle in the title block, so the chevron centres on both lines', () => {
 		const block = hostMarkup.slice(hostMarkup.indexOf('<div class="tblock">'));
 		expect(block.indexOf('<div class="tline">')).toBeLessThan(block.indexOf('<HeaderSubtitle'));
-		expect(block.indexOf('<HeaderSubtitle')).toBeLessThan(block.indexOf('{#if onmaximize}'));
+		expect(block.indexOf('<HeaderSubtitle')).toBeLessThan(block.indexOf('<HeaderMeta'));
 		expect(hostMarkup.indexOf('icon="chevron-left"')).toBeLessThan(hostMarkup.indexOf('<div class="tblock">'));
 		expect(host).toMatch(/\.tblock \{[^}]*flex-direction: column;/);
 	});
@@ -37,8 +37,18 @@ describe('drawer header subtitle', () => {
 
 	it('reads as one muted line on a narrow header: machine · branch · folder leaf', () => {
 		expect(subtitle).toMatch(/\{#if collapsed\}\s*<span class="subtext"/);
-		expect(sub).toContain("[machine, branch, showDir ? session.working_dir.split('/').filter(Boolean).pop() : null].filter(Boolean).join(' · ')");
-		expect(hostMarkup).toContain('showMachine={!collapsed}');
+		const parts = sub.slice(sub.indexOf('const subLine'), sub.indexOf(".join(' · ')"));
+		const at = ['machine,', 'branch,', 'showDir ?'].map((part) => parts.indexOf(part));
+		expect(at).not.toContain(-1);
+		expect(at).toEqual([...at].sort((a, b) => a - b));
+	});
+
+	it('names the machine once, as plain text before the branch on a wide header', () => {
+		const wide = subtitle.slice(subtitle.indexOf('{:else}'));
+		expect(wide.indexOf('class="machine"')).toBeGreaterThan(-1);
+		expect(wide.indexOf('class="machine"')).toBeLessThan(wide.indexOf('class="branch"'));
+		expect(subtitle).not.toContain('MachineBadge');
+		expect(hostMarkup).toContain('showMachine={false}');
 	});
 
 	it('keeps the subtitle on one line', () => {
@@ -67,16 +77,16 @@ describe('provider pill', () => {
 		for (const msgs of [en, fr]) expect(JSON.parse(msgs).drawer_meta_details).toBeTruthy();
 	});
 
-	it('feeds the pill logo, model, effort, context and cost', () => {
+	it('feeds the pill logo, model, effort and context, not the cost', () => {
 		for (const p of [
 			'adapter={session.adapter_id}',
 			'model={session.model}',
 			'effort={session.effort}',
 			'context={pillContext}',
-			'cost={pillCost(cost, totals.total)}',
 			'{brief}'
 		])
 			expect(pill, p).toContain(p);
+		expect(pill).not.toContain('cost={');
 		expect(script).toContain('const cost = $derived(headerCost(totals.cost, totals.total, lf.data));');
 	});
 
@@ -114,6 +124,8 @@ describe('provider pill', () => {
 		expect(row).toContain('<AdapterIcon adapter={session.adapter_id} size={14} />');
 		expect(row).toContain('<AccountBadge name={session.account_name} />');
 		expect(row.indexOf('<AdapterIcon')).toBeLessThan(row.indexOf('{@render modelMeta()}'));
+		expect(row).toContain('<RebindTrail sessionId={session.id} />');
+		expect(host).not.toContain('RebindTrail');
 	});
 
 	it('separates the readout sections with the kit Divider', () => {

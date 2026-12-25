@@ -41,7 +41,6 @@ pub struct ExecSpec {
 struct CapabilityDef {
     #[serde(default)]
     extend: bool,
-    #[serde(default)]
     description: Option<String>,
     #[serde(default)]
     requires: Vec<String>,
@@ -488,5 +487,7 @@ pub fn resolve_registry(
     loaded
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests;

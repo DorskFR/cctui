@@ -1,0 +1,21 @@
+/* The second half outweighs the rule of `AppShell`, which leaves no gap below the header. */
+html:root:has([data-tsu='AppShell']) {
+	scroll-padding-top: calc(var(--header-h) + var(--sp-4));
+}
+
+/* `Prose` resets the margin of its paragraphs, which also takes the gap between
+   them; the class selectors outweigh that rule. */
+article[class] [data-tsu='Prose'][class] > * + * {
+	margin-top: var(--sp-3);
+}
+
+/* Names of variables and files stay whole; a table scrolls instead. */
+article[class] [data-tsu='Prose'][class] code {
+	word-break: normal;
+}
+article[class] [data-tsu='Prose'][class] td code {
+	overflow-wrap: break-word;
+}
+article[class] [data-tsu='Prose'][class] td:first-child code {
+	white-space: nowrap;
+}

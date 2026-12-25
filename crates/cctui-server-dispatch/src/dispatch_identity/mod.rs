@@ -96,7 +96,7 @@ struct Registration<'a> {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "insert", dispatcher_id = %r.dispatcher_id, user_id = %r.user_id),
+    fields(dispatcher_id = %r.dispatcher_id, user_id = %r.user_id)
 )]
 async fn insert(pool: &PgPool, r: &Registration<'_>) -> Result<bool, sqlx::Error> {
     sqlx::query("DELETE FROM dispatch_identities WHERE expires_at < now()").execute(pool).await?;
@@ -175,11 +175,7 @@ async fn locked_worker(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "hold_queued",
-        dispatch_id = %dispatch_id,
-        dispatcher_id = %dispatcher_id,
-    ),
+    fields(dispatch_id = %dispatch_id, dispatcher_id = %dispatcher_id)
 )]
 async fn hold_queued(
     pool: &PgPool,
@@ -220,11 +216,7 @@ async fn hold_queued(
 
 /// Give a held registration's key back its own lifetime, counted from redeem,
 /// no longer than [`locked_worker`] allows.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "rearm_held_key", dispatch_id = %dispatch_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(dispatch_id = %dispatch_id))]
 async fn rearm_held_key(pool: &PgPool, dispatch_id: Uuid) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let held: Option<(String, Uuid, f64)> = sqlx::query_as(
@@ -260,11 +252,7 @@ struct Binding {
     expired: bool,
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "binding", dispatch_id = %dispatch_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(dispatch_id = %dispatch_id))]
 async fn binding(pool: &PgPool, dispatch_id: Uuid) -> Result<Option<Binding>, sqlx::Error> {
     let row: Option<(String, String, String, bool, bool)> = sqlx::query_as(
         "SELECT namespace, job_name, session_id, redeemed_at IS NOT NULL, expires_at <= now() \
@@ -284,11 +272,7 @@ async fn binding(pool: &PgPool, dispatch_id: Uuid) -> Result<Option<Binding>, sq
 
 /// Single use: the first redeem takes the encrypted key and clears it; any
 /// later one finds nothing.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "claim", dispatch_id = %dispatch_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(dispatch_id = %dispatch_id))]
 async fn claim(
     pool: &PgPool,
     dispatch_id: Uuid,
@@ -313,11 +297,7 @@ async fn claim(
 
 /// Single read, by the holder of the redeemed key only, while that key
 /// still authenticates.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "take_env", dispatch_id = %dispatch_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(dispatch_id = %dispatch_id))]
 async fn take_env(
     pool: &PgPool,
     dispatch_id: Uuid,
@@ -361,7 +341,7 @@ async fn minted_for(
 
 /// `POST /api/v1/dispatch/register`: a dispatcher records the Job it is about
 /// to create, before creating it.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "register"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn register<S: CredentialContext + Clone + Send + Sync + 'static>(
     State(state): State<S>,
     headers: HeaderMap,
@@ -405,11 +385,7 @@ pub async fn register<S: CredentialContext + Clone + Send + Sync + 'static>(
 ///
 /// The dispatcher still holds this dispatch's Job in its queue, so its
 /// registration must not expire yet.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "hold", dispatch_id = %id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(dispatch_id = %id))]
 pub async fn hold<S: CredentialContext + Clone + Send + Sync + 'static>(
     State(state): State<S>,
     Path(id): Path<Uuid>,
@@ -442,7 +418,7 @@ fn rejected(dispatch_id: Uuid, why: &jwt::Rejection) -> (StatusCode, Json<ApiErr
 
 /// `POST /api/v1/dispatch/redeem`: the guard-proxy trades its pod's projected
 /// service-account token for the dispatch's machine key, once.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "redeem"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn redeem<S: CredentialContext + Clone + Send + Sync + 'static>(
     State(state): State<S>,
     Json(req): Json<RedeemRequest>,
@@ -485,11 +461,7 @@ pub async fn redeem<S: CredentialContext + Clone + Send + Sync + 'static>(
 }
 
 /// `GET /api/v1/dispatch/{id}/env`: the payload env, once, to the redeemed key.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "env", dispatch_id = %id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(dispatch_id = %id))]
 pub async fn env<S: CredentialContext + Clone + Send + Sync + 'static>(
     State(state): State<S>,
     Path(id): Path<Uuid>,

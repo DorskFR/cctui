@@ -25,17 +25,19 @@ use crate::error::AppError;
 use crate::events::{self, Actor, Event, kind};
 use crate::followup::{followup_count_sql, nests_under_parent, next_session_sql};
 use crate::live_sessions::live_sessions_predicate;
+use crate::preset_runs::StartedBy;
 use crate::store::sessions::SessionRowStatus;
 
 pub use cctui_proto::api::session_bindings::{SessionBinding, SwitchOption};
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn register<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Json(req): Json<RegisterRequest>,
 ) -> Result<Json<RegisterResponse>, AppError> {
     let Some(machine_uuid) = ctx.machine_id else {
-        return Err(AppError::new(StatusCode::FORBIDDEN, "a machine key is required"));
+        return Err(AppError::forbidden("a machine key is required"));
     };
     // Use Claude's session_id directly — it's our primary key now
     let session_id = req.claude_session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -66,7 +68,7 @@ pub async fn register<S: SessionsContext>(
     )
     .await?
     else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
+        return Err(AppError::not_found("session not found"));
     };
     if inserted {
         events::record(
@@ -100,6 +102,7 @@ pub async fn register<S: SessionsContext>(
     Ok(Json(RegisterResponse { session_id, ws_url }))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn deregister<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -127,6 +130,7 @@ pub async fn deregister<S: SessionsContext>(
 /// Resolve the owning user for a batch of session ids in one query, then keep
 /// only the ids the caller may act on (admins keep every requested id). Used by
 /// the batch archive/pin routes so a caller can't sweep other users' sessions.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn filter_owned_ids<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -174,6 +178,7 @@ pub struct DbSession {
     resolved_machine_kind: Option<String>,
     room_id: Option<uuid::Uuid>,
     room_name: Option<String>,
+    archived_at: Option<DateTime<Utc>>,
 }
 
 #[must_use]
@@ -252,6 +257,8 @@ pub const fn attention_from_bucket(bucket: Bucket) -> Option<Attention> {
 
 /// Newest `message` event per listed session that is not a turn annotation or
 /// a system marker (queue operations included): those never preview a row.
+/// Codex notices stored before the daemon tagged them `system_marker` carry no
+/// role, so they are excluded by their `codexNotice` type.
 ///
 /// `event_type = 'message'` must stay character-identical to the predicate of
 /// `idx_stream_events_latest_message` (migration 118). The role filter rides
@@ -277,6 +284,7 @@ const LAST_MESSAGE_SQL: &str = "SELECT s.session_id, left(e.body, c.n), length(e
          FROM stream_events se \
          WHERE se.session_id = s.session_id AND se.event_type = 'message' \
            AND COALESCE(se.payload->>'role', '') NOT IN ('turn_annotation', 'system_marker') \
+           AND se.payload->>'type' IS DISTINCT FROM 'codexNotice' \
          ORDER BY se.created_at DESC \
          LIMIT 1 \
      ) e ON true \
@@ -391,6 +399,7 @@ const LAST_TWO_TURNS_SQL: &str = "SELECT s.session_id, u.input_tokens, u.cache_r
 /// `(session_id, preview, cut, created_at)` from [`LAST_MESSAGE_SQL`].
 type LastMessageRow = (String, Option<String>, Option<bool>, DateTime<Utc>);
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_sessions<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -432,6 +441,7 @@ pub async fn list_sessions<S: SessionsContext>(
 }
 
 /// Drops the sessions of the users and machines the admin hides.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn screen_hidden<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -451,6 +461,7 @@ async fn screen_hidden<S: SessionsContext>(
 /// ownership can't be read off the handle directly — resolve it from the DB. A
 /// live session with no resolvable owner is EXCLUDED for non-admins rather
 /// than leaked.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn owned_live_ids<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -468,10 +479,11 @@ async fn owned_live_ids<S: SessionsContext>(
 }
 
 /// Session rows for the list, scoped to `uid` (NULL for admin) via
-/// `$1::uuid IS NULL OR m.user_id = $1`. ALL non-archived sessions are always
+/// `$1`, by the rule that opens a session. ALL non-archived sessions are always
 /// returned (no cap) so live/working sessions are never silently truncated.
 /// The LIMIT 25 cap applies only to the archived tail, and only when archived
 /// history is requested (the webui paginates the archive list separately).
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_listed_rows<S: SessionsContext>(
     state: &S,
     uid: Option<uuid::Uuid>,
@@ -481,7 +493,8 @@ async fn fetch_listed_rows<S: SessionsContext>(
                 s.registered_at, s.last_heartbeat, s.metadata, s.adapter_id, \
                 COALESCE(m.display_name, m.name) AS resolved_machine_name, \
                 m.hue AS resolved_machine_hue, m.kind AS resolved_machine_kind, \
-                s.room_id, rm.name AS room_name";
+                s.room_id, rm.name AS room_name, s.archived_at";
+    let agrees = crate::store::sessions::OWNER_AGREES;
     // Archived rooms are joined too: archiving a room archives its sessions, and
     // they keep their room so the archived view still groups by it.
     let non_archived_query = format!(
@@ -490,7 +503,7 @@ async fn fetch_listed_rows<S: SessionsContext>(
          LEFT JOIN machines m ON m.id = s.machine_uuid \
          LEFT JOIN rooms rm ON rm.id = s.room_id \
          WHERE {} \
-         AND ($1::uuid IS NULL OR m.user_id = $1) \
+         AND ($1::uuid IS NULL OR (m.user_id = $1 AND {agrees})) \
          ORDER BY s.registered_at DESC",
         live_sessions_predicate!("s"),
     );
@@ -505,7 +518,7 @@ async fn fetch_listed_rows<S: SessionsContext>(
              LEFT JOIN machines m ON m.id = s.machine_uuid \
              LEFT JOIN rooms rm ON rm.id = s.room_id \
              WHERE s.status = 'archived' \
-             AND ($1::uuid IS NULL OR m.user_id = $1) \
+             AND ($1::uuid IS NULL OR (m.user_id = $1 AND {agrees})) \
              ORDER BY s.registered_at DESC LIMIT 25",
         );
         let archived: Vec<DbSession> = sqlx::query_as(sqlx::AssertSqlSafe(archived_query))
@@ -585,6 +598,8 @@ fn skeleton_list_item(
         ended_at: None,
         auto_archive_at: None,
         archived_by: None,
+        archived_at: None,
+        archive_when_done: false,
         keepalive: None,
         last_keepalive_at: None,
         launch_at: None,
@@ -596,7 +611,10 @@ fn skeleton_list_item(
         context_tokens: None,
         context_window: None,
         auto_followup_at: None,
+        auto_followup_held: None,
         auto_followup_override: None,
+        voice_override: None,
+        answers_children: false,
     }
 }
 
@@ -643,6 +661,7 @@ fn db_list_item(row: DbSession) -> SessionListItem {
     item.machine_kind = row.resolved_machine_kind;
     item.room_id = row.room_id.map(|id| id.to_string());
     item.room_name = row.room_name;
+    item.archived_at = row.archived_at;
     item
 }
 
@@ -655,6 +674,7 @@ pub fn cap_unread(n: i64) -> u32 {
 
 /// The model catalog each session's usage is priced against, from the provider
 /// row its newest session token binds to. Ungatewayed sessions are absent.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn session_catalogs<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -681,6 +701,7 @@ pub async fn session_catalogs<S: SessionsContext>(
 /// names, aggregate token usage, attach last-message text, apply classifier
 /// signals + display metadata + the in-memory auto-approve flag, then sort
 /// most-recent-first. Returns the finished items ready to serialize.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn enrich_and_sort<S: SessionsContext>(
     state: &S,
     viewer: Option<uuid::Uuid>,
@@ -702,6 +723,7 @@ type TokenTotalsRow = (String, Option<String>, Option<i64>, Option<i64>, Option<
 /// tuple: sqlx only implements `FromRow` for tuples up to 16 columns and this
 /// select is past that.
 #[derive(Debug, Default, sqlx::FromRow)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SignalRow {
     pub id: String,
     pub status: String,
@@ -722,6 +744,10 @@ pub struct SignalRow {
     pub ended_at: Option<DateTime<Utc>>,
     pub permission_mode: Option<String>,
     pub archived_by: Option<String>,
+    pub archived_at: Option<DateTime<Utc>>,
+    pub archive_when_done: bool,
+    /// See [`crate::auto_archive::still_to_come`].
+    pub still_to_come: bool,
     pub keepalive_json: Option<serde_json::Value>,
     pub last_keepalive_at: Option<DateTime<Utc>>,
     pub next_session_id: Option<String>,
@@ -733,8 +759,11 @@ const SIGNAL_SQL: &str = concat!(
     "SELECT id, status, tempo, agent_state, activity, session_name, model, effort, pinned, \
             soft_limit_reason, last_tool_at, last_tool_name, tool_use_count, \
             children, end_reason, end_detail, ended_at, permission_mode, archived_by, \
-            keepalive_json, last_keepalive_at, \
+            archived_at, keepalive_json, last_keepalive_at, \
+            COALESCE(metadata->>'auto_archive' = 'true', false) AS archive_when_done, \
             tool_guard_bypass_by IS NOT NULL AS tool_guard_bypass, ",
+    crate::auto_archive::still_to_come_sql!(),
+    " AS still_to_come, ",
     next_session_sql!(),
     " AS next_session_id, ",
     followup_count_sql!(),
@@ -758,15 +787,21 @@ pub struct EnrichContext {
     user_actions: HashMap<String, cctui_proto::api::UserActionCounts>,
     latest_outcomes: HashMap<String, cctui_proto::api::outcome::SessionOutcome>,
     context_counts: HashMap<String, cctui_proto::api::ContextCounts>,
+    preset_runs: HashMap<String, serde_json::Value>,
+    auto_blocks: HashMap<String, usize>,
     pub signals: HashMap<String, SignalRow>,
     pr_snapshot: HashMap<String, cctui_proto::classifier::OwnedPrStatus>,
     labels: HashMap<String, Vec<Label>>,
     account_names: HashMap<String, String>,
     with_credentials: HashSet<String>,
     traffic_observed: HashSet<String>,
+    /// Those that run and ask the user something.
+    asking: HashSet<String>,
     auto_approve: HashSet<String>,
     last_turns: HashMap<String, LastTurn>,
     auto_followup: HashMap<String, crate::auto_followup::Prefs>,
+    voices: HashMap<String, cctui_proto::voice::VoiceOverride>,
+    answer_children: HashSet<String>,
     automation: bool,
     /// Queued draft launches: `(launch_at, last_error)` by draft id.
     scheduled_launches: HashMap<String, (DateTime<Utc>, Option<String>)>,
@@ -777,6 +812,7 @@ impl EnrichContext {
     /// One batched query per signal over the listed sessions, in three
     /// concurrent lanes so a page holds at most three pool connections; nothing
     /// is queried for an empty list.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn fetch<S: SessionsContext>(
         state: &S,
         viewer: Option<uuid::Uuid>,
@@ -794,11 +830,14 @@ impl EnrichContext {
             Self::fetch_transcript(state, &session_ids),
             Self::fetch_rows(state, &session_ids),
         )?;
-        let mut ctx = Self {
+        Ok(Self {
             machines: people.machines,
             unread: people.unread,
             user_actions: people.user_actions,
             auto_followup: people.auto_followup,
+            voices: people.voices,
+            answer_children: people.answer_children,
+            auto_approve: people.auto_approve,
             scheduled_launches: people.scheduled_launches,
             token_usage: transcript.token_usage,
             last_messages: transcript.last_messages,
@@ -807,17 +846,12 @@ impl EnrichContext {
             automation: state.config().features.contains(Feature::Automation),
             archive_after_secs: state.config().archive_after_secs,
             ..rows
-        };
-        if state.config().features.contains(Feature::AutoApprove) {
-            let store = state.permission_store().read().await;
-            ctx.auto_approve =
-                session_ids.iter().filter(|id| store.is_auto_approve(id)).cloned().collect();
-        }
-        Ok(ctx)
+        })
     }
 
     /// Machines, the viewer's unread counts, open user actions, follow-up
-    /// preferences and queued draft launches.
+    /// preferences, auto-approve and queued draft launches.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn fetch_people<S: SessionsContext>(
         state: &S,
         viewer: Option<uuid::Uuid>,
@@ -837,6 +871,14 @@ impl EnrichContext {
         }
         ctx.user_actions = fetch_user_actions(state, session_ids).await?;
         ctx.auto_followup = crate::auto_followup::prefs_for(state.pool(), session_ids).await?;
+        ctx.answer_children = crate::child_answers::granted(state.pool(), session_ids).await?;
+        if state.config().features.contains(Feature::AutoApprove) {
+            ctx.auto_approve =
+                crate::session_overrides::auto_approving(state.pool(), session_ids).await?;
+        }
+        if state.config().features.contains(Feature::Voice) {
+            ctx.voices = crate::session_voice::of_all(state.pool(), session_ids).await?;
+        }
         let draft_ids: Vec<String> = with_ts
             .iter()
             .filter(|(_, s)| s.status == SessionStatus::Draft)
@@ -850,6 +892,7 @@ impl EnrichContext {
     }
 
     /// Token usage, the last message and the last two turns.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn fetch_transcript<S: SessionsContext>(
         state: &S,
         session_ids: &[String],
@@ -863,6 +906,7 @@ impl EnrichContext {
     }
 
     /// Session-row signals, todos, outcomes, context, labels and accounts.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn fetch_rows<S: SessionsContext>(
         state: &S,
         session_ids: &[String],
@@ -872,10 +916,13 @@ impl EnrichContext {
             todos: fetch_todos(state, session_ids).await?,
             latest_outcomes: crate::outcome::latest_of(state.pool(), session_ids).await?,
             context_counts: fetch_context_counts(state.pool(), session_ids).await?,
+            preset_runs: crate::preset_runs::of_sessions(state.pool(), session_ids).await?,
+            auto_blocks: crate::auto_blocks::of_sessions(state.pool(), session_ids).await?,
             labels: fetch_labels(state, session_ids).await?,
             account_names: fetch_account_names(state, session_ids).await?,
             with_credentials: fetch_token_holders(state, session_ids).await?,
             traffic_observed: fetch_traffic_observed(state, session_ids).await?,
+            asking: fetch_asking(state.pool(), session_ids).await?,
             ..Self::default()
         })
     }
@@ -885,6 +932,7 @@ impl EnrichContext {
 /// machine UUID, but legacy `/register` callers carry the OS hostname. Match
 /// on either `id` or `name`; historical sessions for purged machines simply
 /// stay unresolved.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_machine_labels<S: SessionsContext>(
     state: &S,
     machine_ids: &[String],
@@ -908,6 +956,7 @@ async fn fetch_machine_labels<S: SessionsContext>(
 
 /// Token usage per session, from the running per-model totals the
 /// `session_token_usage` trigger keeps, priced against each session's catalog.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_token_usage<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -930,7 +979,10 @@ fn fold_token_totals(
             (ti.unwrap_or(0), cr.unwrap_or(0), to.unwrap_or(0), cc.unwrap_or(0));
         let cost = crate::cost::tallies_cost_usd(
             catalogs.get(&sid),
-            &[(model, crate::cost::TokenUsage { input, cached_input, output })],
+            &[(
+                model,
+                crate::cost::TokenUsage::recorded(input, cache_creation, cached_input, output),
+            )],
         );
         let to_u64 = |v: i64| u64::try_from(v).unwrap_or(0);
         let e = by_session.entry(sid).or_default();
@@ -943,6 +995,8 @@ fn fold_token_totals(
     by_session
 }
 
+#[allow(clippy::type_complexity)]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_last_messages<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -958,6 +1012,7 @@ async fn fetch_last_messages<S: SessionsContext>(
 }
 
 /// Unread counts for the viewer, past their `session_reads.last_seen_at`.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_unread_counts<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -977,6 +1032,7 @@ static UNREAD_INDEXES_READY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Whether both unread turn indexes are valid; remembered once they are.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn unread_indexes_ready(pool: &sqlx::PgPool) -> bool {
     use std::sync::atomic::Ordering;
     if UNREAD_INDEXES_READY.load(Ordering::Relaxed) {
@@ -997,6 +1053,7 @@ pub async fn unread_indexes_ready(pool: &sqlx::PgPool) -> bool {
 
 /// Agent task lists. A separate round-trip rather than another [`SignalRow`]
 /// column: that struct's select is already past sqlx's tuple ceiling.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_todos<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -1011,6 +1068,7 @@ async fn fetch_todos<S: SessionsContext>(
 
 /// Rules the latest launch delivered and memories held, per session; sessions
 /// with neither are left out.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_context_counts(
     pool: &sqlx::PgPool,
     session_ids: &[String],
@@ -1038,6 +1096,7 @@ async fn fetch_context_counts(
 
 /// Open "needs you" counts, own and rolled up from the session's subagents: a
 /// parent following a child has to see that the child is blocked on the user.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_user_actions<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -1074,6 +1133,7 @@ async fn fetch_user_actions<S: SessionsContext>(
     Ok(out)
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_signals<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -1085,6 +1145,7 @@ async fn fetch_signals<S: SessionsContext>(
 
 /// Session labels: one batched join over the junction table, bucketed per
 /// session, name-sorted.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_labels<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -1111,6 +1172,7 @@ async fn fetch_labels<S: SessionsContext>(
 /// Resolve the most recent non-revoked token per session to its identity's
 /// `accounts.name` (via `account_providers`). Absent for sessions that never
 /// routed through the gateway (e.g. plain local sessions).
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_account_names<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -1133,6 +1195,7 @@ const ACCOUNT_NAMES_SQL: &str = "SELECT DISTINCT ON (st.session_id) st.session_i
 /// account-name join: a token whose `accounts` row was deleted (or that never
 /// resolved a name) still counts. Present iff a non-revoked `session_tokens`
 /// row with a present `encrypted_token` exists.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_token_holders<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -1153,6 +1216,7 @@ async fn fetch_token_holders<S: SessionsContext>(
 ///
 /// An account-bound session missing here was never routed through the
 /// gateway — the webui's "no gateway traffic observed" warning.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn fetch_traffic_observed<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -1167,11 +1231,30 @@ pub async fn fetch_traffic_observed<S: SessionsContext>(
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
+/// The harness need not say that it waits: opencode reports `working` and an ACP
+/// agent `active` while a prompt is open, and no item shows in a status.
+#[tracing::instrument(target = "otel", skip_all)]
+async fn fetch_asking(
+    pool: &sqlx::PgPool,
+    session_ids: &[String],
+) -> Result<HashSet<String>, sqlx::Error> {
+    let ids: Vec<String> = sqlx::query_scalar(concat!(
+        "SELECT s.id FROM sessions s WHERE s.id = ANY($1) AND s.ended_at IS NULL \
+           AND s.status NOT IN ('archived', 'ended', 'failed') AND ",
+        crate::waiting::asks_user_sql!()
+    ))
+    .bind(session_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
 /// Cold-cache surfacing. The per-message cache split lives in
 /// `session_token_usage`; the running totals flatten it, so the two most
 /// recent rows per session derive `cache_cold`, `last_activity_at` (lets the
 /// client predict cache expiry, Anthropic's ~5-min sliding window, before the
 /// next send) and `estimated_burst_tokens`.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_last_turns<S: SessionsContext>(
     state: &S,
     session_ids: &[String],
@@ -1213,11 +1296,26 @@ pub fn enrich(
         s.user_actions = ctx.user_actions.remove(&s.id);
         s.latest_outcome = ctx.latest_outcomes.remove(&s.id);
         s.context_counts = ctx.context_counts.remove(&s.id);
+        if let Some(run) = ctx.preset_runs.remove(&s.id)
+            && let Some(metadata) = s.metadata.as_object_mut()
+        {
+            metadata.insert(crate::preset_runs::METADATA_KEY.to_owned(), run);
+        }
+        if let Some(blocks) = ctx.auto_blocks.remove(&s.id)
+            && let Some(metadata) = s.metadata.as_object_mut()
+        {
+            metadata.insert(crate::auto_blocks::METADATA_KEY.to_owned(), blocks.into());
+        }
         let turn_hold = ctx.signals.remove(&s.id).and_then(|row| {
-            let held = followup_hold(&row);
+            let over = ctx.auto_followup.get(&s.id).and_then(|p| p.over.as_ref());
+            let held = followup_hold(&row, over);
             apply_signals(s, row, &pr_cache, ctx.archive_after_secs);
             held
         });
+        if ctx.asking.contains(&s.id) {
+            s.bucket = Bucket::Blocked;
+            s.attention = attention_from_bucket(s.bucket);
+        }
         if let Some(labels) = ctx.labels.remove(&s.id) {
             s.labels = labels;
         }
@@ -1237,6 +1335,8 @@ pub fn enrich(
             s.estimated_burst_tokens = turn.estimated_burst_tokens();
             s.context_tokens = turn.context_tokens();
         }
+        s.voice_override = ctx.voices.remove(&s.id);
+        s.answers_children = ctx.answer_children.contains(&s.id);
         let prefs = ctx.auto_followup.remove(&s.id);
         crate::auto_followup::fill(s, prefs, turn_hold, ctx.automation);
     }
@@ -1244,11 +1344,14 @@ pub fn enrich(
 }
 
 /// The row's own turn state, without the PR attention a listed bucket adds.
-fn followup_hold(row: &SignalRow) -> Option<crate::auto_followup::Hold> {
+fn followup_hold(
+    row: &SignalRow,
+    over: Option<&cctui_proto::api::auto_followup::AutoFollowupOverride>,
+) -> Option<crate::auto_followup::Hold> {
     crate::auto_followup::hold(&crate::auto_followup::Signals {
         status: &row.status,
         ended: row.ended_at.is_some(),
-        pinned: row.pinned,
+        pinned: crate::auto_followup::pin_holds(row.pinned, over),
         child: false,
         tempo: row.tempo.as_deref(),
         agent_state: row.agent_state.as_deref(),
@@ -1284,12 +1387,15 @@ fn apply_signals(
     s.permission_mode = row.permission_mode;
     s.pinned = row.pinned;
     s.archived_by = row.archived_by.as_deref().and_then(RemoveInitiator::parse);
+    s.archived_at = row.archived_at;
+    s.archive_when_done = row.archive_when_done && s.status != SessionStatus::Archived;
     s.auto_archive_at = crate::auto_archive::stale_archive_due(
         s.status,
         s.pinned,
         s.last_heartbeat,
         archive_after_secs,
-    );
+    )
+    .filter(|_| !row.still_to_come);
     s.keepalive = row.keepalive_json.and_then(|v| serde_json::from_value(v).ok());
     s.last_keepalive_at = row.last_keepalive_at;
     s.next_session_id = row.next_session_id;
@@ -1406,6 +1512,9 @@ pub struct SearchParams {
     pub cursor: Option<String>,
     #[serde(default)]
     pub exclude_dispatched: bool,
+    /// `mine` leaves out what presets started, `scheduled` keeps only that.
+    #[serde(default)]
+    pub started_by: StartedBy,
 }
 
 /// Shared SELECT + machine-name and room joins: the full `DbSession`
@@ -1415,7 +1524,7 @@ pub const DB_SESSION_SELECT: &str = "SELECT s.id, s.parent_id, s.machine_id, s.w
             s.registered_at, s.last_heartbeat, s.metadata, s.adapter_id, \
             COALESCE(m.display_name, m.name) AS resolved_machine_name, \
             m.hue AS resolved_machine_hue, m.kind AS resolved_machine_kind, \
-            s.room_id, rm.name AS room_name \
+            s.room_id, rm.name AS room_name, s.archived_at \
      FROM sessions s \
      LEFT JOIN machines m ON m.id = s.machine_uuid \
      LEFT JOIN rooms rm ON rm.id = s.room_id";
@@ -1658,6 +1767,13 @@ fn leaf_predicate(field: &str, value: &str, params: &mut Vec<SqlParam>) -> Optio
             params.push(SqlParam::Bool(value.eq_ignore_ascii_case("true")));
             format!("s.pinned = ${}", params.len())
         }
+        "schedule" => {
+            let p = ph_text(params, value.to_string());
+            format!(
+                "EXISTS (SELECT 1 FROM session_runs sr \
+                  WHERE sr.session_id = s.id AND lower(sr.preset_name) = lower(${p}))"
+            )
+        }
         "dir" => {
             let p = ph_text(params, ilike_contains(value));
             format!("s.working_dir ILIKE ${p}")
@@ -1837,10 +1953,10 @@ fn join_children(
 /// 400 for a raw search query too long to parse.
 fn check_query_len(q: &str) -> Result<(), AppError> {
     if q.len() > cctui_query::MAX_QUERY_LEN {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("query too long (max {} bytes)", cctui_query::MAX_QUERY_LEN),
-        ));
+        return Err(AppError::bad_request(format!(
+            "query too long (max {} bytes)",
+            cctui_query::MAX_QUERY_LEN
+        )));
     }
     Ok(())
 }
@@ -1890,6 +2006,7 @@ pub fn snippet_sql(n_patterns: usize) -> String {
 }
 
 /// One `(session id, chunk text, event id)` per session of `ids` with a hit.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn fetch_snippets(
     pool: &sqlx::PgPool,
     ids: &[String],
@@ -1966,6 +2083,7 @@ fn anchored_snippet(text: &str, needles: &[(String, Anchor)]) -> String {
 /// and `include_archived=true` it browses the archive. Returns the same
 /// `SessionListItem` shape as the list (so clients reuse `SessionCard`), each
 /// carrying a `match_snippet` when the hit was in the transcript.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn search_sessions<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -1978,7 +2096,7 @@ pub async fn search_sessions<S: SessionsContext>(
     let root = cctui_query::parse(&straighten_phrase_quotes(params.q.trim()));
     let browse = root.is_empty();
     if !browse && !state.config().features.contains(Feature::TranscriptSearch) {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, TRANSCRIPT_SEARCH_OFF));
+        return Err(AppError::bad_request(TRANSCRIPT_SEARCH_OFF));
     }
     if browse && !params.include_archived {
         return Ok(Json(SessionListResponse::default()));
@@ -1989,6 +2107,7 @@ pub async fn search_sessions<S: SessionsContext>(
         cursor: params.cursor.as_deref().and_then(parse_search_cursor),
         uid,
         exclude_dispatched: params.exclude_dispatched,
+        started_by: params.started_by,
     };
     let found = if browse {
         browse_archive(state.pool(), &page).await?
@@ -2045,6 +2164,7 @@ pub struct SearchPage {
     pub cursor: Option<(DateTime<Utc>, String)>,
     pub uid: Option<uuid::Uuid>,
     pub exclude_dispatched: bool,
+    pub started_by: StartedBy,
 }
 
 impl SearchPage {
@@ -2076,14 +2196,20 @@ fn search_total(count: usize, at_least: bool) -> SearchTotal {
 /// `s` (joined to its machine as `m`) runs on a dispatch/ephemeral machine and
 /// is not pinned, or nests under such a parent. Forks and follow-ups list as
 /// their own rows, so their parent does not decide.
-const DISPATCHED_SQL: &str = "((NOT s.pinned AND COALESCE(m.kind, '') IN ('dispatch', 'ephemeral')) \
-     OR (COALESCE(s.metadata->>'relation', '') NOT IN ('fork', 'followup') \
+const DISPATCHED_SQL: &str = concat!(
+    "((NOT s.pinned AND COALESCE(m.kind, '') IN ('dispatch', 'ephemeral')) \
+     OR (",
+    nests_under_parent!("s"),
+    " \
          AND EXISTS (SELECT 1 FROM sessions p JOIN machines pm ON pm.id = p.machine_uuid \
                      WHERE p.id = s.parent_id AND NOT p.pinned \
-                       AND pm.kind IN ('dispatch', 'ephemeral'))))";
+                       AND pm.kind IN ('dispatch', 'ephemeral'))))"
+);
 
-fn dispatched_filter(exclude: bool) -> String {
-    if exclude { format!(" AND NOT {DISPATCHED_SQL}") } else { String::new() }
+fn row_filter(page: &SearchPage) -> String {
+    let dispatched =
+        if page.exclude_dispatched { format!(" AND NOT {DISPATCHED_SQL}") } else { String::new() };
+    dispatched + page.started_by.filter()
 }
 
 /// `<registered_at µs>:<session id>`, the keyset position of a row in the
@@ -2099,14 +2225,20 @@ pub fn parse_search_cursor(raw: &str) -> Option<(DateTime<Utc>, String)> {
     (!id.is_empty()).then(|| (at, id.to_owned()))
 }
 
-/// Archived sessions, newest first. `$3` scopes to the caller (NULL = admin).
+/// When a row of the archive browse was archived; rows archived before the
+/// time was recorded fall back to their registration.
+const ARCHIVE_KEY_SQL: &str = "COALESCE(s.archived_at, s.registered_at)";
+
+/// Archived sessions, most recently archived first; the cursor is the
+/// [`ARCHIVE_KEY_SQL`] position. `$3` scopes to the caller (NULL = admin).
+#[tracing::instrument(target = "otel", skip_all)]
 async fn browse_archive(pool: &sqlx::PgPool, page: &SearchPage) -> Result<FoundPage, AppError> {
     let sql = format!(
         "{DB_SESSION_SELECT} WHERE s.status = 'archived' \
          AND ($3::uuid IS NULL OR m.user_id = $3) \
-         AND ($4::timestamptz IS NULL OR (s.registered_at, s.id) < ($4, $5)){} \
-         ORDER BY s.registered_at DESC, s.id DESC LIMIT $1 OFFSET $2",
-        dispatched_filter(page.exclude_dispatched)
+         AND ($4::timestamptz IS NULL OR ({ARCHIVE_KEY_SQL}, s.id) < ($4, $5)){} \
+         ORDER BY {ARCHIVE_KEY_SQL} DESC, s.id DESC LIMIT $1 OFFSET $2",
+        row_filter(page)
     );
     let offset = if page.cursor.is_some() { 0 } else { page.offset };
     let rows: Vec<DbSession> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
@@ -2118,13 +2250,16 @@ async fn browse_archive(pool: &sqlx::PgPool, page: &SearchPage) -> Result<FoundP
         .fetch_all(pool)
         .await?;
     let full = usize::try_from(page.limit).is_ok_and(|l| rows.len() >= l);
-    let next_cursor = rows.last().filter(|_| full).map(|r| search_cursor(r.registered_at, &r.id));
+    let next_cursor = rows
+        .last()
+        .filter(|_| full)
+        .map(|r| search_cursor(r.archived_at.unwrap_or(r.registered_at), &r.id));
     Ok(FoundPage { rows, next_cursor, partial: false, total: None })
 }
 
 /// The next [`SEARCH_WINDOW`] in-scope sessions after `$2/$3`, newest first.
 /// `$1` owner, `$4` window size, `$5` live registry ids when live-only.
-fn search_window_sql(live_only: bool, exclude_dispatched: bool) -> String {
+fn search_window_sql(live_only: bool, page: &SearchPage) -> String {
     let scope = if live_only {
         format!("({} OR s.id = ANY($5))", live_sessions_predicate!("s"))
     } else {
@@ -2136,7 +2271,7 @@ fn search_window_sql(live_only: bool, exclude_dispatched: bool) -> String {
          WHERE ({scope}) AND ($1::uuid IS NULL OR m.user_id = $1) \
            AND ($2::timestamptz IS NULL OR (s.registered_at, s.id) < ($2, $3)){} \
          ORDER BY s.registered_at DESC, s.id DESC LIMIT $4",
-        dispatched_filter(exclude_dispatched)
+        row_filter(page)
     )
 }
 
@@ -2163,7 +2298,7 @@ impl<'a> Scan<'a> {
         let where_sql = compile_node(root, &mut params);
         let ids = params.len() + 1;
         Self {
-            window_sql: search_window_sql(live_ids.is_some(), page.exclude_dispatched),
+            window_sql: search_window_sql(live_ids.is_some(), page),
             match_sql: format!(
                 "{DB_SESSION_SELECT} WHERE s.id = ANY(${ids}) AND ({where_sql}) \
                  ORDER BY s.registered_at DESC, s.id DESC"
@@ -2235,6 +2370,7 @@ fn window_end(window: &[(String, DateTime<Utc>)]) -> Option<((DateTime<Utc>, Str
 /// Count `found` plus the matches of the windows from `resume` on, up to
 /// [`SEARCH_COUNT_CAP`] and within [`SEARCH_COUNT_BUDGET`] (never past
 /// `deadline`); either limit makes the total `at_least`.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn count_rest(
     conn: &mut sqlx::PgConnection,
     scan: &Scan<'_>,
@@ -2298,6 +2434,7 @@ pub struct Racer(std::sync::atomic::AtomicI32);
 
 impl Racer {
     /// Sets the transaction's `statement_timeout` and records its backend.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn enlist(
         &self,
         conn: &mut sqlx::PgConnection,
@@ -2311,6 +2448,7 @@ impl Racer {
     /// Cancels the racer's running statement, if any. Must run while the
     /// racer still holds its connection, so the pid cannot have been handed
     /// to another request.
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn cancel(&self, pool: &sqlx::PgPool) -> bool {
         let pid = self.0.load(std::sync::atomic::Ordering::Relaxed);
         if pid == 0 {
@@ -2332,6 +2470,7 @@ impl Racer {
 }
 
 /// Sets `statement_timeout` for the rest of the transaction; returns its backend pid.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn statement_timeout(
     conn: &mut sqlx::PgConnection,
     timeout: std::time::Duration,
@@ -2344,6 +2483,7 @@ async fn statement_timeout(
 
 /// Races the chunk index against [`window_matches`], keeping the first
 /// complete page and cancelling the other racer's statement.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn search_matches(
     pool: &sqlx::PgPool,
     root: &cctui_query::Node,
@@ -2402,6 +2542,7 @@ pub async fn search_matches(
 static JUNCTIONS_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether `idx_search_chunks_junctions` is valid; remembered once it is.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn junctions_ready(pool: &sqlx::PgPool) -> bool {
     use std::sync::atomic::Ordering;
     if JUNCTIONS_READY.load(Ordering::Relaxed) {
@@ -2438,6 +2579,7 @@ impl IndexQuery {
 
     /// Phrases go through their junctions only once that index is valid: a
     /// populated database builds it out of band.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn for_pool(pool: &sqlx::PgPool, root: &cctui_query::Node) -> Self {
         let query = Self::compile(root, true);
         if query.terms.iter().any(|t| t.junction.is_some()) && !junctions_ready(pool).await {
@@ -2455,6 +2597,7 @@ impl IndexQuery {
     }
 
     /// `None` when the statement outlives `timeout` or is cancelled.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn run(
         &self,
         pool: &sqlx::PgPool,
@@ -2506,6 +2649,7 @@ pub fn index_statement(
 
 /// The chunk-index page alone; `None` when a term is too short for the
 /// trigram index or the statement outlives [`SEARCH_BUDGET`].
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn index_matches(
     pool: &sqlx::PgPool,
     root: &cctui_query::Node,
@@ -2534,7 +2678,7 @@ fn index_sql(ctes: &str, where_sql: &str, n: usize, live_only: bool, page: &Sear
            AND (${at}::timestamptz IS NULL OR (s.registered_at, s.id) < (${at}, ${id})){} \
            AND ({where_sql})) q \
          ORDER BY q.registered_at DESC, q.id DESC LIMIT ${limit} OFFSET ${offset}",
-        dispatched_filter(page.exclude_dispatched)
+        row_filter(page)
     )
 }
 
@@ -2573,6 +2717,7 @@ pub async fn window_matches(
     window_scan(pool, root, live_ids, page, deadline, &Racer::default()).await
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn window_scan(
     pool: &sqlx::PgPool,
     root: &cctui_query::Node,
@@ -2655,7 +2800,7 @@ fn missing_parent_ids(sessions: &[SessionListItem]) -> Vec<String> {
         let Some(pid) = s.parent_id.as_deref() else {
             continue;
         };
-        if matches!(relation, Some("fork" | "followup")) || here.contains(pid) {
+        if matches!(relation, Some("fork" | "followup" | "detached")) || here.contains(pid) {
             continue;
         }
         if !out.iter().any(|p| p == pid) {
@@ -2675,6 +2820,7 @@ struct ParentStubRow {
     last_heartbeat: DateTime<Utc>,
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_parent_stubs(
     pool: &sqlx::PgPool,
     ids: &[String],
@@ -2759,6 +2905,11 @@ pub fn field_values_sql(field: &str, context: &str) -> Option<(String, Vec<SqlPa
             "l.name",
             "TRUE",
         ),
+        "schedule" => (
+            "JOIN session_runs sr ON sr.session_id = s.id",
+            "sr.preset_name",
+            "sr.preset_name <> ''",
+        ),
         "model" => (
             "",
             "COALESCE(s.model, s.metadata->>'model')",
@@ -2792,6 +2943,7 @@ pub fn field_values_sql(field: &str, context: &str) -> Option<(String, Vec<SqlPa
 /// sessions (admin sees all). Machine suggestions exclude ephemeral/dispatch
 /// worker machines and soft-deleted rows — searching them by name still works,
 /// they're just not suggested. Unknown fields → empty list, never an error.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn search_field_values<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -2841,13 +2993,21 @@ pub type EndRow = (
     bool,
     Option<String>,
     bool,
+    Option<DateTime<Utc>>,
+    bool,
+    bool,
 );
 
-pub const END_ROW_SQL: &str = "SELECT end_reason, end_detail, ended_at, todos, permission_mode, \
-                                  pinned, archived_by, tool_guard_bypass_by IS NOT NULL \
-                           FROM sessions WHERE id = $1";
+pub const END_ROW_SQL: &str = concat!(
+    "SELECT end_reason, end_detail, ended_at, todos, permission_mode, \
+            pinned, archived_by, tool_guard_bypass_by IS NOT NULL, \
+            archived_at, COALESCE(metadata->>'auto_archive' = 'true', false), ",
+    crate::auto_archive::still_to_come_sql!(),
+    " FROM sessions WHERE id = $1"
+);
 
 #[allow(clippy::too_many_lines)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn get_session<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -2856,8 +3016,9 @@ pub async fn get_session<S: SessionsContext>(
     {
         let registry = state.registry().read().await;
         if let Some(handle) = registry.get(&session_id) {
-            let row: Option<(Option<String>, bool)> = sqlx::query_as(
-                "SELECT permission_mode, tool_guard_bypass_by IS NOT NULL \
+            let row: Option<(Option<String>, bool, bool)> = sqlx::query_as(
+                "SELECT permission_mode, tool_guard_bypass_by IS NOT NULL, \
+                        COALESCE(metadata->>'auto_archive' = 'true', false) \
                  FROM sessions WHERE id = $1",
             )
             .bind(&session_id)
@@ -2865,79 +3026,20 @@ pub async fn get_session<S: SessionsContext>(
             .await
             .ok()
             .flatten();
-            let (permission_mode, tool_guard_bypass) = row.unwrap_or_default();
-            let mut item = SessionListItem {
-                id: handle.session.id.clone(),
-                parent_id: handle.session.parent_id.clone(),
-                machine_id: handle.session.machine_id.clone(),
-                working_dir: handle.session.working_dir.clone(),
-                status: derive_status(handle.session.registered_at, handle.session.last_heartbeat),
-                liveness: derive_liveness(handle.session.last_heartbeat),
-                attention: None,
-                bucket: Bucket::Working,
-                token_usage: handle.token_usage.clone(),
-                origin: cctui_proto::api::SessionOrigin::from_metadata(&handle.session.metadata),
-                metadata: handle.session.metadata.clone(),
-                adapter_id: handle.session.adapter_id.clone(),
-                machine_name: None,
-                machine_hue: None,
-                machine_kind: None,
-                last_message_text: None,
-                last_message_at: None,
-                registered_at: Some(handle.session.registered_at),
-                name: None,
-                model: None,
-                effort: None,
-                permission_mode,
-                auto_approve: auto_approve_shown(&state, &handle.session.id).await,
-                match_snippet: None,
-                match_seq: None,
-                last_activity_at: None,
-                cache_cold: false,
-                estimated_burst_tokens: None,
-                hibernated: false,
-                pinned: false,
-                labels: Vec::new(),
-                room_id: None,
-                room_name: None,
-                last_heartbeat: Some(handle.session.last_heartbeat),
-                account_name: None,
-                unread_count: 0,
-                activity_detail: None,
-                last_tool_at: None,
-                last_tool_name: None,
-                tool_use_count: 0,
-                todos: Vec::new(),
-                user_actions: None,
-                latest_outcome: None,
-                context_counts: None,
-                has_token_credentials: false,
-                account_traffic_observed: false,
-                pr_links: Vec::new(),
-                end_reason: None,
-                end_detail: None,
-                ended_at: None,
-                auto_archive_at: None,
-                archived_by: None,
-                keepalive: None,
-                last_keepalive_at: None,
-                launch_at: None,
-                launch_error: None,
-                next_session_id: None,
-                followup_count: 0,
-                tool_guard_bypass,
-                hidden: false,
-                context_tokens: None,
-                context_window: None,
-                auto_followup_at: None,
-                auto_followup_override: None,
-            };
+            let (permission_mode, tool_guard_bypass, archive_when_done) = row.unwrap_or_default();
+            let mut item = live_list_item(handle);
+            item.permission_mode = permission_mode;
+            item.auto_approve = auto_approve_shown(&state, &item.id).await;
+            item.archive_when_done = archive_when_done;
+            item.tool_guard_bypass = tool_guard_bypass;
             item.user_actions =
                 fetch_user_actions(&state, std::slice::from_ref(&item.id)).await?.remove(&item.id);
             item.latest_outcome = crate::outcome::latest(state.pool(), &item.id).await?;
             (item.next_session_id, item.followup_count) =
                 crate::followup::followups_of(state.pool(), &item.id).await?;
             crate::auto_followup::fill_detail(&state, &mut item).await?;
+            item.voice_override = crate::session_voice::of(state.pool(), &item.id).await?;
+            item.answers_children = answers_children(state.pool(), &item.id).await?;
             return Ok(Json(item));
         }
     }
@@ -2949,76 +3051,10 @@ pub async fn get_session<S: SessionsContext>(
     let row: Option<DbSession> =
         crate::store::sessions::fetch_by_id(state.pool(), &session_id).await?;
 
-    let row = row.ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "session not found"))?;
+    let row = row.ok_or_else(|| AppError::not_found("session not found"))?;
 
-    let (status, liveness) =
-        resolve_status_liveness(&row.status, row.registered_at, row.last_heartbeat);
-    let mut item = SessionListItem {
-        id: row.id.clone(),
-        parent_id: row.parent_id,
-        machine_id: row.machine_id,
-        working_dir: row.working_dir,
-        status,
-        liveness,
-        attention: None,
-        bucket: Bucket::Working,
-        token_usage: cctui_proto::models::TokenUsage::default(),
-        origin: cctui_proto::api::SessionOrigin::from_metadata(&row.metadata),
-        metadata: row.metadata,
-        adapter_id: row.adapter_id.map(cctui_proto::adapter::AdapterId::new),
-        machine_name: row.resolved_machine_name,
-        machine_hue: row.resolved_machine_hue,
-        machine_kind: row.resolved_machine_kind,
-        last_message_text: None,
-        last_message_at: None,
-        registered_at: Some(row.registered_at),
-        name: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        auto_approve: auto_approve_shown(&state, &row.id).await,
-        match_snippet: None,
-        match_seq: None,
-        last_activity_at: None,
-        cache_cold: false,
-        estimated_burst_tokens: None,
-        hibernated: false,
-        pinned: false,
-        labels: Vec::new(),
-        room_id: row.room_id.map(|id| id.to_string()),
-        room_name: row.room_name,
-        last_heartbeat: Some(row.last_heartbeat),
-        account_name: None,
-        unread_count: 0,
-        activity_detail: None,
-        last_tool_at: None,
-        last_tool_name: None,
-        tool_use_count: 0,
-        todos: Vec::new(),
-        user_actions: None,
-        latest_outcome: None,
-        context_counts: None,
-        has_token_credentials: false,
-        account_traffic_observed: false,
-        pr_links: Vec::new(),
-        end_reason: None,
-        end_detail: None,
-        ended_at: None,
-        auto_archive_at: None,
-        archived_by: None,
-        keepalive: None,
-        last_keepalive_at: None,
-        launch_at: None,
-        launch_error: None,
-        next_session_id: None,
-        followup_count: 0,
-        tool_guard_bypass: false,
-        hidden: false,
-        context_tokens: None,
-        context_window: None,
-        auto_followup_at: None,
-        auto_followup_override: None,
-    };
+    let mut item = db_list_item(row);
+    item.auto_approve = auto_approve_shown(&state, &item.id).await;
     let end: Option<EndRow> =
         sqlx::query_as(END_ROW_SQL).bind(&item.id).fetch_optional(state.pool()).await?;
     if let Some((
@@ -3030,6 +3066,9 @@ pub async fn get_session<S: SessionsContext>(
         pinned,
         archived_by,
         tool_guard_bypass,
+        archived_at,
+        archive_when_done,
+        still_to_come,
     )) = end
     {
         item.end_reason = end_reason.as_deref().map(SessionEndReason::parse);
@@ -3039,13 +3078,16 @@ pub async fn get_session<S: SessionsContext>(
         item.permission_mode = permission_mode;
         item.pinned = pinned;
         item.archived_by = archived_by.as_deref().and_then(RemoveInitiator::parse);
+        item.archived_at = archived_at;
+        item.archive_when_done = archive_when_done && item.status != SessionStatus::Archived;
         item.tool_guard_bypass = tool_guard_bypass;
         item.auto_archive_at = crate::auto_archive::stale_archive_due(
             item.status,
             pinned,
             item.last_heartbeat,
             state.config().archive_after_secs,
-        );
+        )
+        .filter(|_| !still_to_come);
     }
     item.user_actions =
         fetch_user_actions(&state, std::slice::from_ref(&item.id)).await?.remove(&item.id);
@@ -3053,7 +3095,13 @@ pub async fn get_session<S: SessionsContext>(
     (item.next_session_id, item.followup_count) =
         crate::followup::followups_of(state.pool(), &item.id).await?;
     crate::auto_followup::fill_detail(&state, &mut item).await?;
+    item.voice_override = crate::session_voice::of(state.pool(), &item.id).await?;
+    item.answers_children = answers_children(state.pool(), &item.id).await?;
     Ok(Json(item))
+}
+
+async fn answers_children(pool: &sqlx::PgPool, id: &str) -> sqlx::Result<bool> {
+    Ok(!crate::child_answers::granted(pool, &[id.to_owned()]).await?.is_empty())
 }
 
 /// `inline_images=true`: tool result images come back as base64 `source`s
@@ -3099,6 +3147,7 @@ type ConversationRow = (i64, String, serde_json::Value, DateTime<Utc>, Option<uu
 /// the causal `seq` and a strict total order, so a late-flushed
 /// `AskUserQuestion` card+preamble keep their insert position even when their
 /// `created_at` ties or lands after the user's answer.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn renderable_rows(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -3148,6 +3197,7 @@ const USAGE_LOOKBACK: i64 = 40;
 
 /// Usage rows a conversation page needs: every turn in the time span of the
 /// page's `message_ids`, plus the [`USAGE_LOOKBACK`] turns before it.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn page_usage_rows(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -3181,6 +3231,7 @@ async fn page_usage_rows(
 /// Per-message token usage for a page's `message_ids`, each turn carrying the
 /// cache bust it suffered (if any) against the previous turn of its own agent
 /// stream.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn message_usage<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -3190,6 +3241,8 @@ async fn message_usage<S: SessionsContext>(
     let wanted: HashSet<&str> = message_ids.iter().map(String::as_str).collect();
     let owned_id = session_id.to_owned();
     let catalog = session_catalogs(state, std::slice::from_ref(&owned_id)).await.remove(session_id);
+    let (adapter_id, short_cache) =
+        crate::cache_bust::cache_facts(state.pool(), session_id).await?;
     let turns: Vec<crate::cache_bust::Turn> = usage_rows
         .iter()
         .map(|(message_id, model, input, _, cache_read, cache_creation, rewrote, at)| {
@@ -3201,6 +3254,11 @@ async fn message_usage<S: SessionsContext>(
                 cache_creation: *cache_creation,
                 created_at: *at,
                 gateway_rewrote_body: *rewrote,
+                one_hour_cache: crate::cache_bust::one_hour_cache(
+                    adapter_id.as_deref(),
+                    model.as_deref(),
+                    short_cache,
+                ),
             }
         })
         .collect();
@@ -3212,7 +3270,10 @@ async fn message_usage<S: SessionsContext>(
             let to_u64 = |v: i64| u64::try_from(v).unwrap_or(0);
             let cost = crate::cost::tallies_cost_usd(
                 catalog.as_ref(),
-                &[(model, crate::cost::TokenUsage { input, cached_input: cache_read, output })],
+                &[(
+                    model,
+                    crate::cost::TokenUsage::recorded(input, cache_creation, cache_read, output),
+                )],
             );
             let cache_bust = busts.remove(&message_id).map(|b| cctui_proto::models::CacheBust {
                 lost_tokens: b.lost_tokens,
@@ -3248,6 +3309,7 @@ impl ThreadConversationQuery {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn get_conversation<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -3264,7 +3326,7 @@ pub async fn get_conversation<S: SessionsContext>(
         let page =
             crate::followup::thread::conversation(&state, reader, &session_id, cursor, limit)
                 .await?
-                .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "session not found"))?;
+                .ok_or_else(|| AppError::not_found("session not found"))?;
         return Ok(crate::http_cache::json_with_etag(&req_headers, &page));
     }
     let adapter: Option<String> =
@@ -3290,6 +3352,7 @@ pub async fn get_conversation<S: SessionsContext>(
 
 /// `rows` (oldest first) as the conversation route serves them: stamped with
 /// `ts`, `seq`, `turn_id`, the scheduled time and the turn's token usage.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn client_events<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -3378,6 +3441,7 @@ fn final_assistant_text(newest_first: &[RenderableRow]) -> (Option<String>, Opti
 
 use crate::results::ResultRow;
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn get_result<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -3392,10 +3456,10 @@ pub async fn get_result<S: SessionsContext>(
     .fetch_optional(state.pool())
     .await?;
     let Some(row) = row else {
-        return queued_dispatch_result(state.pool(), &session_id)
+        return unregistered_dispatch_result(state.pool(), &session_id)
             .await?
             .map(Json)
-            .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "session not found"));
+            .ok_or_else(|| AppError::not_found("session not found"));
     };
     let params = ConversationQuery { limit: Some(RESULT_SCAN_LIMIT), ..Default::default() };
     let rows = renderable_rows(
@@ -3419,16 +3483,20 @@ pub async fn get_result<S: SessionsContext>(
     }))
 }
 
-/// A dispatch still held in its dispatcher's queue has no session row yet.
+/// The result of a dispatch without a session row: held in its dispatcher's
+/// queue, or over because it was refused or its worker never registered. One
+/// that may still register has none yet.
 ///
-/// Its position counts the same dispatcher and profile's queued records.
-async fn queued_dispatch_result(
+/// The route guard has checked who dispatched it. A queue position counts the
+/// same dispatcher and profile's queued records.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn unregistered_dispatch_result(
     pool: &sqlx::PgPool,
     session_id: &str,
 ) -> Result<Option<SessionResult>, sqlx::Error> {
     Ok(crate::results::unregistered_result(pool, session_id, None)
         .await?
-        .filter(|result| result.queued))
+        .filter(|result| result.queued || result.done))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3446,27 +3514,93 @@ const CONV_SEARCH_MAX_HITS: usize = 500;
 /// a `role`/`tool`/`pinned` clause, none of which SQL can decide.
 const CONV_SEARCH_SCAN_CAP: i64 = 20_000;
 
-/// The in-conversation bar composes its clauses as one conjunction, so the AST
-/// is flattened to `(every term) AND (every clause)`; `OR` nesting a user types
-/// by hand collapses into that same conjunction.
+/// Collects the property clauses of a find-in-conversation query. The bar
+/// composes them as one conjunction, so nesting them by hand collapses into it;
+/// free text keeps its structure, see [`ConvText`].
 ///
 /// `-role:x` / `role!:x` parse as a `Not` around the leaf (the parser never
 /// emits `FilterOp::Ne`), so the wrapper is what carries negation down here.
 fn flatten_conv_query(
     node: &cctui_query::Node,
     negated: bool,
-    terms: &mut Vec<String>,
     out: &mut Vec<(bool, cctui_query::Filter)>,
 ) {
     use cctui_query::Node;
     match node {
-        Node::Empty => {}
-        Node::Text { value, .. } => terms.push(value.clone()),
+        Node::Empty | Node::Text { .. } => {}
         Node::Filter { filter } => out.push((negated, filter.clone())),
-        Node::Not { child } => flatten_conv_query(child, !negated, terms, out),
+        Node::Not { child } => flatten_conv_query(child, !negated, out),
         Node::And { children } | Node::Or { children } => {
             for c in children {
-                flatten_conv_query(c, negated, terms, out);
+                flatten_conv_query(c, negated, out);
+            }
+        }
+    }
+}
+
+/// The free text of a find-in-conversation query: its terms, and the condition
+/// on one event's chunks they stand in, with term `n` bound as `$n+2`.
+pub struct ConvText {
+    terms: Terms,
+    clause: Option<String>,
+}
+
+impl ConvText {
+    #[must_use]
+    pub fn of(root: &cctui_query::Node) -> Self {
+        let mut terms = Vec::new();
+        let clause = conv_text_clause(root, &mut terms);
+        Self { terms: Terms::of(&terms), clause }
+    }
+
+    /// The statement for one window of events, see [`conv_search_sql`].
+    #[must_use]
+    pub fn sql(&self) -> String {
+        conv_search_sql(self.terms.len(), self.clause.as_deref())
+    }
+}
+
+fn conv_text_probe(term: usize) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM search_chunks c \
+         WHERE c.event_id = e.id AND c.body ILIKE ${})",
+        term + 2
+    )
+}
+
+fn has_filter(node: &cctui_query::Node) -> bool {
+    use cctui_query::Node;
+    match node {
+        Node::Empty | Node::Text { .. } => false,
+        Node::Filter { .. } => true,
+        Node::Not { child } => has_filter(child),
+        Node::And { children } | Node::Or { children } => children.iter().any(has_filter),
+    }
+}
+
+/// An `OR` that names a property is read as `AND`: those are decided on the
+/// normalised payload, after SQL chose the rows.
+fn conv_text_clause(node: &cctui_query::Node, terms: &mut Vec<String>) -> Option<String> {
+    use cctui_query::Node;
+    match node {
+        Node::Empty | Node::Filter { .. } => None,
+        Node::Text { value, .. } => {
+            // [`Terms`] drops what folds to nothing, which would shift the binds.
+            if cctui_server_kernel::search_text::fold(value).is_empty() {
+                return None;
+            }
+            terms.push(value.clone());
+            Some(conv_text_probe(terms.len() - 1))
+        }
+        Node::Not { child } => conv_text_clause(child, terms).map(|c| format!("NOT ({c})")),
+        Node::And { children } | Node::Or { children } => {
+            let either = matches!(node, Node::Or { .. }) && !has_filter(node);
+            let parts: Vec<String> =
+                children.iter().filter_map(|c| conv_text_clause(c, terms)).collect();
+            match parts.len() {
+                0 | 1 => parts.into_iter().next(),
+                _ if either => Some(format!("({})", parts.join(" OR "))),
+                _ => Some(parts.join(" AND ")),
             }
         }
     }
@@ -3561,8 +3695,8 @@ impl ConvSearchFilters {
 /// `(id, event_type, payload, created_at)`.
 pub type ConvSearchRow = (i64, String, serde_json::Value, DateTime<Utc>);
 
-/// `$1` the session id, `$2…$n+1` the folded ILIKE patterns — all of them
-/// required of one and the same event, each in any of its chunks — then
+/// `$1` the session id, `$2…$n+1` the folded ILIKE patterns that `clause`
+/// combines, each looked for in any chunk of one and the same event — then
 /// `after`, `before` and the row cap; last, the event-id window `(lo, hi]`.
 ///
 /// Every pattern is a correlated probe of the event's own chunks, so a window
@@ -3570,22 +3704,10 @@ pub type ConvSearchRow = (i64, String, serde_json::Value, DateTime<Utc>);
 /// whole session.
 #[allow(clippy::too_long_first_doc_paragraph)]
 #[must_use]
-pub fn conv_search_sql(n_patterns: usize) -> String {
+fn conv_search_sql(n_patterns: usize, clause: Option<&str>) -> String {
     let (a, b, l) = (n_patterns + 2, n_patterns + 3, n_patterns + 4);
     let (lo, hi) = (l + 1, l + 2);
-    let text_where = if n_patterns == 0 {
-        "TRUE".to_string()
-    } else {
-        (2..=n_patterns + 1)
-            .map(|i| {
-                format!(
-                    "EXISTS (SELECT 1 FROM search_chunks c \
-                     WHERE c.event_id = e.id AND c.body ILIKE ${i})"
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" AND ")
-    };
+    let text_where = clause.unwrap_or("TRUE");
     format!(
         "SELECT e.id, e.event_type, e.payload, e.created_at \
          FROM stream_events e \
@@ -3637,17 +3759,18 @@ async fn conv_window(
 /// The candidate rows of a conversation search, scanned in event-id windows
 /// under [`SEARCH_STATEMENT_LIMIT`] each, so a timeout or the budget ends the
 /// scan with the hits found so far instead of none.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn conv_search_rows(
     pool: &sqlx::PgPool,
     session_id: &str,
-    terms: &Terms,
+    text: &ConvText,
     filters: &ConvSearchFilters,
     limits: ConvScanLimits,
 ) -> Result<ConvScan, sqlx::Error> {
     let deadline = std::time::Instant::now() + limits.budget;
     let mut tx = pool.begin().await?;
     statement_timeout(&mut tx, SEARCH_STATEMENT_LIMIT).await?;
-    let sql = conv_search_sql(terms.len());
+    let sql = text.sql();
     let mut rows: Vec<ConvSearchRow> = Vec::new();
     let mut after = 0_i64;
     loop {
@@ -3660,7 +3783,7 @@ pub async fn conv_search_rows(
         let cap = CONV_SEARCH_SCAN_CAP - i64::try_from(rows.len()).unwrap_or(i64::MAX);
         let mut query =
             sqlx::query_as::<_, ConvSearchRow>(sqlx::AssertSqlSafe(sql.clone())).bind(session_id);
-        for t in &terms.folded {
+        for t in &text.terms.folded {
             query = query.bind(ilike_contains(t));
         }
         query = query.bind(filters.after).bind(filters.before).bind(cap);
@@ -3683,11 +3806,12 @@ pub async fn conv_search_rows(
 /// `GET /sessions/{id}/search?q=…&limit=…`: the hit list for a find-in-
 /// conversation bar, oldest → newest.
 ///
-/// Every free-text term, folded like the
-/// rendered transcript, must match the same event's search chunks;
+/// Free text, folded like the rendered transcript, matches one event's search
+/// chunks: every term, unless `or` or `not` says otherwise;
 /// `role`/`type`/`tool`/`pinned` are decided on the normalised client payload
 /// so the roles match the webui's `MsgCategory`.
 #[allow(clippy::too_many_lines)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn search_conversation<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -3710,15 +3834,14 @@ pub async fn search_conversation<S: SessionsContext>(
         }));
     }
 
-    let mut terms = Vec::new();
     let mut raw_filters = Vec::new();
-    flatten_conv_query(&root, false, &mut terms, &mut raw_filters);
+    flatten_conv_query(&root, false, &mut raw_filters);
     let filters = conv_filters(&raw_filters);
-    let terms = Terms::of(&terms);
-    let needles = terms.needles();
+    let text = ConvText::of(&root);
+    let needles = text.terms.needles();
 
     let ConvScan { rows, partial } =
-        conv_search_rows(state.pool(), &session_id, &terms, &filters, ConvScanLimits::DEFAULT)
+        conv_search_rows(state.pool(), &session_id, &text, &filters, ConvScanLimits::DEFAULT)
             .await?;
     let scanned = i64::try_from(rows.len()).unwrap_or(i64::MAX);
 
@@ -3780,15 +3903,17 @@ pub async fn search_conversation<S: SessionsContext>(
     }))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn send_message<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(session_id): Path<String>,
     Json(req): Json<MessageRequest>,
 ) -> Result<(StatusCode, Json<cctui_proto::api::SpawnResponse>), AppError> {
     if let Some(raw) = req.deliver_at.as_deref() {
         if !state.config().features.contains(Feature::Scheduling) {
-            return Err(AppError::new(StatusCode::BAD_REQUEST, SCHEDULING_OFF));
+            return Err(AppError::bad_request(SCHEDULING_OFF));
         }
         return crate::routes::scheduled_messages::schedule(
             &state,
@@ -3801,37 +3926,87 @@ pub async fn send_message<S: SessionsContext>(
     }
     crate::followup_op::refuse_while_pending(state.pool(), &session_id).await?;
     authorize_reply(&state, &ctx, &session_id).await?;
+    let command_id = req.turn_id.map_or_else(uuid::Uuid::new_v4, |turn_id| {
+        crate::turn_dedupe::repeatable_id(&session_id, &turn_id.to_string())
+    });
+    let mut reserved = None;
+    if let Some(turn_id) = req.turn_id {
+        use crate::turn_dedupe::Claim;
+        let pool = state.pool();
+        match crate::turn_dedupe::claim_for(pool, &session_id, turn_id, command_id).await {
+            Ok(Claim::Granted { token }) => reserved = Some((turn_id, token)),
+            Ok(Claim::AlreadyDispatched { command_id }) => {
+                return Ok(crate::ws::dispatched(command_id));
+            }
+            Ok(Claim::InFlight) => {
+                return Err(AppError::conflict("that message is still being delivered"));
+            }
+            // A guard against a second copy must not cost the message itself.
+            Err(e) => tracing::warn!(%e, %session_id, "claiming the turn failed"),
+        }
+    }
+    let person = kind.is_none_or(|Extension(kind)| kind.is_human());
+    let sent = send_reply(&state, &ctx, &session_id, req, person, command_id).await;
+    if let Some((turn_id, token)) = reserved {
+        let pool = state.pool();
+        let settled = if matches!(sent, Ok(None)) {
+            crate::turn_dedupe::confirm(pool, &session_id, turn_id, token, command_id).await
+        } else {
+            crate::turn_dedupe::release(pool, &session_id, turn_id, token).await
+        };
+        if let Err(e) = settled {
+            tracing::warn!(%e, %session_id, "settling the turn failed");
+        }
+    }
+    Ok(sent?.map_or_else(
+        || crate::ws::dispatched(command_id),
+        |elsewhere| (StatusCode::ACCEPTED, Json(elsewhere)),
+    ))
+}
+
+/// Hands a message to the session's daemon under `command_id`. `Some` when it
+/// went elsewhere: into a follow-up, or on hold.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
+async fn send_reply<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    session_id: &str,
+    req: MessageRequest,
+    person: bool,
+    command_id: uuid::Uuid,
+) -> Result<Option<cctui_proto::api::SpawnResponse>, AppError> {
     let turn_key = req.turn_id.map(|t| t.to_string());
     if let Some(followed) = crate::auto_followup::route(
-        &state,
-        Some(&ctx),
-        &session_id,
+        state,
+        Some(ctx),
+        session_id,
         req.followup,
         &req.content,
         turn_key.as_deref(),
     )
     .await?
     {
-        return Ok((StatusCode::ACCEPTED, Json(crate::auto_followup::spawn_response(&followed))));
+        return Ok(Some(crate::auto_followup::spawn_response(&followed)));
     }
+    if !person && let Some(held) = held_cold(state, session_id, &req.content).await {
+        return Ok(Some(held));
+    }
+    let (content, taken) = if person {
+        crate::cold_hold::fold(state, session_id, req.content).await
+    } else {
+        (req.content, crate::cold_hold::Taken::default())
+    };
     // Carry re-minted gateway env so a reply-driven cold-resume revives the
     // worker with a fresh valid token rather than empty env.
-    let env = state.resume_env_for_session(&session_id).await;
-    let command_id = uuid::Uuid::new_v4();
-    crate::commands::track_command(
-        state.pending_commands(),
+    let env = state.resume_env_for_session(session_id).await;
+    let dispatch = crate::ws::send_tracked(
+        state,
+        session_id,
         command_id,
-        Some(session_id.clone()),
-        None,
-    );
-    let dispatch = crate::bus::dispatch(
-        &state,
-        &session_id,
         cctui_proto::adapter::AdapterCommand::Reply {
-            local_id: session_id.clone(),
-            recover_auth: crate::auto_resume::should_recover_gateway_auth(&state, &session_id)
-                .await,
-            text: req.content,
+            local_id: session_id.to_owned(),
+            recover_auth: crate::auto_resume::should_recover_gateway_auth(state, session_id).await,
+            text: content,
             ask_picks: None,
             env,
             command_id: Some(command_id),
@@ -3839,6 +4014,7 @@ pub async fn send_message<S: SessionsContext>(
         },
     )
     .await;
+    crate::cold_hold::folded(state, taken, dispatch.is_ok()).await;
     if let Err(err) = dispatch {
         use crate::bus::BusError;
         let status = match err {
@@ -3848,15 +4024,30 @@ pub async fn send_message<S: SessionsContext>(
         tracing::warn!(%session_id, %err, "message dispatch failed");
         return Err(AppError::new(status, err.to_string()));
     }
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(cctui_proto::api::SpawnResponse {
-            command_id,
-            status: "dispatched".into(),
-            account: None,
-            session_id: None,
-        }),
-    ))
+    Ok(None)
+}
+
+/// The answer to a key that is no person's, when its message was held.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn held_cold<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    text: &str,
+) -> Option<cctui_proto::api::SpawnResponse> {
+    let message = cctui_server_kernel::sessions_types::Incoming {
+        target: session_id,
+        sender: None,
+        source: "api",
+        text,
+        ask: true,
+    };
+    let held = crate::cold_hold::hold_or_deliver(state, &message).await?;
+    Some(cctui_proto::api::SpawnResponse {
+        command_id: held.id,
+        status: "held_cold".into(),
+        account: None,
+        session_id: None,
+    })
 }
 
 pub const SCHEDULING_OFF: &str =
@@ -3876,6 +4067,7 @@ pub fn reply_wakes_worker(status: &str, tempo: Option<&str>) -> bool {
 }
 
 /// A reply that wakes the worker is a launch and gated like a resume.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn authorize_reply<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -3896,6 +4088,7 @@ pub async fn authorize_reply<S: SessionsContext>(
 
 /// Store a user-chosen name and pin it against agent titles. `None` when the
 /// session does not exist, else the name it had before.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn store_rename(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -3914,6 +4107,7 @@ pub async fn store_rename(
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn rename_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -3922,7 +4116,7 @@ pub async fn rename_session<S: SessionsContext>(
 ) -> Result<StatusCode, AppError> {
     let name = req.name.trim();
     if name.is_empty() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "name must not be empty"));
+        return Err(AppError::bad_request("name must not be empty"));
     }
     // Persist immediately so the UI reflects the rename without waiting for
     // the daemon round-trip. The daemon write-through (below) keeps the
@@ -3957,6 +4151,7 @@ pub async fn rename_session<S: SessionsContext>(
 ///
 /// Owner-scoped by the `sess_write` route guard.
 #[allow(clippy::too_long_first_doc_paragraph)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn mark_seen<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -3975,33 +4170,45 @@ pub async fn mark_seen<S: SessionsContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `POST /sessions/{id}/kill`. `503`, with the row left as it is, when the
+/// machine could not be told and the session may still run there.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn kill_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(session_id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     // Recorded before dispatch so the recovery reaper cannot revive the same
-    // failed turn while the native worker is stopping.
-    if let Err(err) = events::record_now(
-        &state,
-        Event::new(kind::SESSION_KILLED, Actor::User(ctx.user_id)).session(&session_id),
-    )
-    .await
-    {
+    // failed turn while the native worker is stopping. Told once it is true.
+    let event = Event::new(kind::SESSION_KILLED, Actor::User(ctx.user_id)).session(&session_id);
+    let recorded = cctui_server_kernel::events::insert(state.pool(), state.pool(), event).await;
+    if let Err(err) = &recorded {
         tracing::warn!(%err, session_id = %session_id, "lifecycle event insert failed");
     }
 
-    // Best-effort: also dispatch to the daemon so the running worker is
-    // actually killed via the `claude daemon` socket. The DB update
-    // below remains source-of-truth.
+    // The running worker is killed by its daemon, or with its pod.
     let delivered = crate::bus::dispatch(
         &state,
         &session_id,
         cctui_proto::adapter::AdapterCommand::Kill { local_id: session_id.clone(), signal: None },
     )
     .await;
-    if delivered.is_err() {
-        let _ = state.cancel_dispatched_workload(&session_id).await;
+    if let Err(err) = delivered
+        && !state.cancel_dispatched_workload(&session_id).await
+        && left_running(state.pool(), &session_id, &err).await?
+    {
+        tracing::warn!(%session_id, %err, "kill dispatch failed");
+        // It was not killed: the event would also keep it from resuming itself.
+        if let Ok(event) = recorded {
+            sqlx::query("DELETE FROM events WHERE id = $1")
+                .bind(event.id)
+                .execute(state.pool())
+                .await?;
+        }
+        return Err(crate::ws::undelivered(&err, "kill"));
+    }
+    if let Ok(event) = recorded {
+        state.bus().publish_server(cctui_proto::ws::ServerEvent::Event { event });
     }
     // Kill drops the in-memory handle and marks the DB row inactive. The
     // session isn't archived — later activity can revive it.
@@ -4016,6 +4223,36 @@ pub async fn kill_session<S: SessionsContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Whether a kill that failed with `err` may leave the session running.
+///
+/// One that has ended or never started has nothing to stop. One the server ended
+/// itself, for a machine out of reach, may well be at work there. A revoked
+/// machine never comes back to be told.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn left_running(
+    pool: &sqlx::PgPool,
+    session_id: &str,
+    err: &crate::bus::BusError,
+) -> Result<bool, sqlx::Error> {
+    use crate::bus::BusError::{NoAdapter, NoMachine, NotFound};
+    if matches!(err, NotFound | NoAdapter | NoMachine) {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions \
+                         WHERE id = $1 AND status NOT IN ('queued', 'draft') \
+                           AND (ended_at IS NULL \
+                                OR end_reason IN ('daemon_lost', 'machine_offline')) \
+                           AND NOT EXISTS (SELECT 1 FROM machines m \
+                                            WHERE m.id = sessions.machine_uuid \
+                                              AND m.revoked_at IS NOT NULL \
+                                              AND m.kind <> 'dispatch'))",
+    )
+    .bind(session_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// Stop the in-flight turn of `session_id` without tearing the session down,
 /// for the interrupt route and the live voice loop alike.
 ///
@@ -4024,6 +4261,7 @@ pub async fn kill_session<S: SessionsContext>(
 /// without terminating, so the DB row stays active and in the registry.
 /// Mints a `command_id` the adapter echoes back in its `CommandResult`, so
 /// the caller can learn whether the agent actually accepted the interrupt.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, session_id = %session_id))]
 pub async fn dispatch_interrupt<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -4042,15 +4280,10 @@ pub async fn dispatch_interrupt<S: SessionsContext>(
     {
         tracing::warn!(%err, session_id = %session_id, "lifecycle event insert failed");
     }
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(session_id.to_owned()),
-        None,
-    );
-    let dispatch = crate::bus::dispatch(
+    let dispatch = crate::ws::send_tracked(
         state,
         session_id,
+        command_id,
         cctui_proto::adapter::AdapterCommand::Interrupt {
             local_id: session_id.to_owned(),
             command_id: Some(command_id),
@@ -4058,39 +4291,22 @@ pub async fn dispatch_interrupt<S: SessionsContext>(
     )
     .await;
     if let Err(err) = dispatch {
-        use crate::bus::BusError;
         state.pending_commands().remove(&command_id);
         tracing::warn!(%session_id, %err, "interrupt dispatch failed");
-        let (status, message) = match err {
-            BusError::NotFound => (StatusCode::NOT_FOUND, err.to_string()),
-            BusError::Timeout => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "the daemon is not reading its connection; the interrupt was not delivered"
-                    .to_owned(),
-            ),
-            _ => (StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
-        };
-        return Err(AppError::new(status, message));
+        return Err(crate::ws::undelivered(&err, "interrupt"));
     }
     tracing::info!(session_id = %session_id, %command_id, "session interrupted");
     Ok(command_id)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn interrupt_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(session_id): Path<String>,
 ) -> Result<(StatusCode, Json<cctui_proto::api::SpawnResponse>), AppError> {
     let command_id = dispatch_interrupt(&state, &session_id, ctx.user_id).await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(cctui_proto::api::SpawnResponse {
-            command_id,
-            status: "dispatched".into(),
-            account: None,
-            session_id: None,
-        }),
-    ))
+    Ok(crate::ws::dispatched(command_id))
 }
 
 /// Body of `POST /sessions/{id}/switch-account`. `account` is an
@@ -4118,6 +4334,7 @@ pub struct SwitchAccountRequest {
 /// Claude side moves). 409 when the session has no binding in the target's
 /// family. Success clears the soft-limit block (`SoftLimitCleared`).
 #[allow(clippy::too_many_lines)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn switch_account<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -4138,10 +4355,7 @@ pub async fn switch_account<S: SessionsContext>(
     .fetch_optional(state.pool())
     .await?;
     let Some((bound_account_owner, adapter_id)) = meta else {
-        return Err(AppError::new(
-            StatusCode::NOT_FOUND,
-            "session has no active gateway account binding to switch",
-        ));
+        return Err(AppError::not_found("session has no active gateway account binding to switch"));
     };
     // The user the session runs for, not the bound account's owner: on a shared
     // account the two differ, and resolving the target against the owner lets a
@@ -4152,17 +4366,15 @@ pub async fn switch_account<S: SessionsContext>(
         None | Some("") => {
             let adapter = adapter_id.as_deref().unwrap_or("claude-code");
             Family::try_from_adapter(adapter).ok_or_else(|| {
-                AppError::new(
-                    StatusCode::BAD_REQUEST,
-                    format!("adapter {adapter:?} has no provider family; name one"),
-                )
+                AppError::bad_request(format!(
+                    "adapter {adapter:?} has no provider family; name one"
+                ))
             })?
         }
         Some(label) => match Family::from_label(label) {
             Some(f) => f,
             None => {
-                return Err(AppError::new(
-                    StatusCode::BAD_REQUEST,
+                return Err(AppError::bad_request(
                     "family must be `anthropic`, `openai` or `fireworks`",
                 ));
             }
@@ -4179,14 +4391,11 @@ pub async fn switch_account<S: SessionsContext>(
         }
     }
     let Some(((target_id, target_family), bind_to, takeover)) = target else {
-        return Err(AppError::new(
-            StatusCode::NOT_FOUND,
-            format!(
-                "{} account {} is not available to this session",
-                default_family.label(),
-                req.account.trim()
-            ),
-        ));
+        return Err(AppError::not_found(format!(
+            "{} account {} is not available to this session",
+            default_family.label(),
+            req.account.trim()
+        )));
     };
 
     let current: Option<(uuid::Uuid,)> = sqlx::query_as(
@@ -4200,19 +4409,15 @@ pub async fn switch_account<S: SessionsContext>(
     .fetch_optional(state.pool())
     .await?;
     let Some((current_account_id,)) = current else {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!(
-                "session has no {target_family} binding; cross-provider switching is not supported"
-            ),
-        ));
+        return Err(AppError::conflict(format!(
+            "session has no {target_family} binding; cross-provider switching is not supported"
+        )));
     };
 
     if target_id == current_account_id {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!("the {target_family} binding is already on that account"),
-        ));
+        return Err(AppError::conflict(format!(
+            "the {target_family} binding is already on that account"
+        )));
     }
 
     // Repoint only this family's row: touching the other family's would hand
@@ -4230,7 +4435,7 @@ pub async fn switch_account<S: SessionsContext>(
         commit_switch(state.pool(), &session_id, current_account_id, target_id, bind_to, event)
             .await?
     else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no active token row to rebind"));
+        return Err(AppError::not_found("no active token row to rebind"));
     };
     state.bus().publish_server(cctui_proto::ws::ServerEvent::Event { event: recorded });
 
@@ -4256,6 +4461,7 @@ pub async fn switch_account<S: SessionsContext>(
 ///
 /// `None` when no live row was still bound to `from`. The returned row is
 /// committed but not yet published.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn commit_switch(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -4397,6 +4603,7 @@ async fn switch_options(
 /// `GET /api/v1/sessions/{id}/bindings` — the session's active per-family
 /// credential bindings, one entry per family it carries, each with the
 /// accounts the caller may switch it to.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn session_bindings<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -4428,11 +4635,12 @@ pub async fn session_bindings<S: SessionsContext>(
 /// `POST /api/v1/sessions/{id}/resume` — explicitly revive an exited durable
 /// conversation in place. The adapter reuses the original transcript identity;
 /// this is not a fork.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn resume_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(session_id): Path<String>,
-) -> Result<StatusCode, AppError> {
+) -> Result<(StatusCode, Json<cctui_proto::api::SpawnResponse>), AppError> {
     crate::routes::spawn::authorize_session_launch(&state, &ctx, &session_id).await?;
     // Pass the working_dir so the daemon can resume even after archiving ran
     // `claude rm` (which deletes the on-disk job state.json but keeps the
@@ -4444,18 +4652,23 @@ pub async fn resume_session<S: SessionsContext>(
     // revived worker keeps routing through the gateway instead of hitting the
     // default upstream with no credential and 401ing.
     let env = state.resume_env_for_session(&session_id).await;
+    regrant_spawn_capability(&state, &session_id).await;
 
-    crate::bus::dispatch(
+    let command_id = uuid::Uuid::new_v4();
+    crate::ws::send_tracked(
         &state,
         &session_id,
+        command_id,
         cctui_proto::adapter::AdapterCommand::Resume {
             local_id: session_id.clone(),
             working_dir,
             env,
+            command_id: Some(command_id),
         },
     )
     .await
     .map_err(|e| {
+        state.pending_commands().remove(&command_id);
         tracing::warn!(%session_id, error = %e, "resume dispatch failed");
         AppError::new(StatusCode::SERVICE_UNAVAILABLE, format!("resume failed: {e}"))
     })?;
@@ -4468,7 +4681,16 @@ pub async fn resume_session<S: SessionsContext>(
             .session(&session_id)
             .detail(serde_json::json!({ "origin": "manual" })),
     );
-    Ok(StatusCode::ACCEPTED)
+    Ok(crate::ws::dispatched(command_id))
+}
+
+/// Make sure a revived session holds a spawn capability before it relaunches, so
+/// the `CctuiAgent` it is shown is one every replica lets it use.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn regrant_spawn_capability<S: SessionsContext>(state: &S, session_id: &str) {
+    if state.spawn_capability_for(session_id).await.is_none() {
+        tracing::warn!(%session_id, "no spawn capability could be granted on revival");
+    }
 }
 
 /// `POST /api/v1/sessions/{id}/set-model` — change the model and/or reasoning
@@ -4486,6 +4708,7 @@ pub async fn resume_session<S: SessionsContext>(
 /// `AdapterEvent::CommandResult` → `ServerEvent::CommandResult`; the webui
 /// awaits it before confirming the change.
 /// Returns the id in the response body, mirroring interrupt.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn set_model<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -4496,18 +4719,13 @@ pub async fn set_model<S: SessionsContext>(
     let model = norm(req.model);
     let effort = norm(req.effort);
     if model.is_none() && effort.is_none() {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "model or effort must be set"));
+        return Err(AppError::bad_request("model or effort must be set"));
     }
     let command_id = uuid::Uuid::new_v4();
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(session_id.clone()),
-        None,
-    );
-    let _ = crate::bus::dispatch(
+    let _ = crate::ws::send_tracked(
         &state,
         &session_id,
+        command_id,
         cctui_proto::adapter::AdapterCommand::SetModel {
             local_id: session_id.clone(),
             model: model.clone(),
@@ -4525,19 +4743,13 @@ pub async fn set_model<S: SessionsContext>(
                 serde_json::json!({ "model": model, "effort": effort, "command_id": command_id }),
             ),
     );
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(cctui_proto::api::SpawnResponse {
-            command_id,
-            status: "dispatched".into(),
-            account: None,
-            session_id: None,
-        }),
-    ))
+    Ok(crate::ws::dispatched(command_id))
 }
 
-/// `adapter_id, machine_uuid, working_dir, user_id` of the session a fork copies.
-type ForkParentRow = (Option<String>, Option<uuid::Uuid>, String, Option<uuid::Uuid>);
+/// `adapter_id, machine_uuid, working_dir, user_id, permission_mode` of the
+/// session a fork copies.
+type ForkParentRow =
+    (Option<String>, Option<uuid::Uuid>, String, Option<uuid::Uuid>, Option<String>);
 
 fn fork_detail(
     parent: &str,
@@ -4553,9 +4765,11 @@ fn fork_detail(
     })
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn fork_service_tier<S: SessionsContext>(
     state: &S,
     session_id: &str,
+    child_key: &str,
     adapter_id: &str,
 ) -> Option<String> {
     if cctui_server_kernel::accounts_types::Family::from_adapter(adapter_id)
@@ -4563,9 +4777,10 @@ async fn fork_service_tier<S: SessionsContext>(
     {
         return None;
     }
+    let chosen = crate::session_overrides::inherit_speed(state.pool(), child_key, session_id).await;
     let account_settings = state.resolve_session_settings(session_id).await;
     Some(cctui_server_kernel::execution_settings::resolve_service_tier(
-        None,
+        chosen.as_deref(),
         account_settings.as_ref(),
     ))
 }
@@ -4591,7 +4806,10 @@ fn fork_frame(
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn inherit_fork_context<S: SessionsContext>(state: &S, child_key: &str, parent_id: &str) {
+    crate::session_overrides::inherit(state.pool(), child_key, parent_id).await;
+    crate::session_voice::inherit(state.pool(), child_key, parent_id).await;
     if state.config().features.contains(cctui_proto::features::Feature::Context) {
         crate::routes::context::inherit_intent(state.pool(), child_key, parent_id).await;
     } else {
@@ -4610,35 +4828,37 @@ async fn inherit_fork_context<S: SessionsContext>(state: &S, child_key: &str, pa
 /// `SessionStarted` (resolved into `parent_id` server-side) — the parent row is
 /// left untouched, so reopening an archived session as a fork does not revive or
 /// re-flip it. Returns a `command_id` the webui can await like a spawn.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn fork_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(session_id): Path<String>,
     Json(req): Json<cctui_proto::api::ForkRequest>,
 ) -> Result<(StatusCode, Json<cctui_proto::api::ForkResponse>), AppError> {
     let norm = |s: Option<String>| s.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
 
     // Resolve the parent: adapter + machine + cwd. The fork inherits the
-    // parent's working directory and adapter; only model/effort/name/prompt can
+    // parent's working directory, adapter and permission mode; only model/effort/name/prompt can
     // be overridden by the caller.
     let row: Option<ForkParentRow> = sqlx::query_as(
-        "SELECT adapter_id, machine_uuid, working_dir, user_id FROM sessions WHERE id = $1",
+        "SELECT adapter_id, machine_uuid, working_dir, user_id, permission_mode \
+         FROM sessions WHERE id = $1",
     )
     .bind(&session_id)
     .fetch_optional(state.pool())
     .await?;
-    let Some((adapter_id, machine_uuid, working_dir, owner)) = row else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "session not found"));
+    let Some((adapter_id, machine_uuid, working_dir, owner, mode)) = row else {
+        return Err(AppError::not_found("session not found"));
     };
     let Some(adapter_id) = adapter_id else {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            "session has no adapter (legacy) — cannot fork",
-        ));
+        return Err(AppError::conflict("session has no adapter (legacy) — cannot fork"));
     };
     let Some(machine_uuid) = machine_uuid else {
-        return Err(AppError::new(StatusCode::CONFLICT, "session has no machine — cannot fork"));
+        return Err(AppError::conflict("session has no machine — cannot fork"));
     };
+    let mode = mode.as_deref().and_then(cctui_proto::adapter::PermissionMode::from_session_label);
+    crate::routes::spawn::log_start("fork", kind.as_deref(), &ctx, mode);
     state.authorize_launch(&ctx, machine_uuid).await?;
     crate::routes::spawn::refuse_foreign_account(&state, &ctx, &session_id).await?;
 
@@ -4646,8 +4866,7 @@ pub async fn fork_session<S: SessionsContext>(
     // primitive only. Codex has no partial-fork mechanism, so reject it here
     // rather than let the daemon silently full-fork.
     if req.extract.is_some() && adapter_id != "claude-code" {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
+        return Err(AppError::conflict(
             "partial fork (from/after/selected messages) is only supported for claude sessions",
         ));
     }
@@ -4665,10 +4884,10 @@ pub async fn fork_session<S: SessionsContext>(
         working_dir: Some(working_dir.clone()),
         prompt: norm(req.prompt),
         name: norm(req.name),
-        permission_mode: None,
+        permission_mode: mode,
         effort: norm(req.effort),
         model: norm(req.model),
-        service_tier: fork_service_tier(&state, &session_id, &adapter_id).await,
+        service_tier: fork_service_tier(&state, &session_id, &child_key, &adapter_id).await,
         env: if is_claude {
             state.fork_env_for_session(&session_id, &child_key).await?
         } else {
@@ -4727,23 +4946,49 @@ pub async fn fork_session<S: SessionsContext>(
 
 /// The session's auto-approve toggle as shown to clients; off with the feature off.
 async fn auto_approve_shown<S: SessionsContext>(state: &S, session_id: &str) -> bool {
-    state.config().features.contains(Feature::AutoApprove)
-        && state.permission_store().read().await.is_auto_approve(session_id)
+    crate::routes::daemon::events::prompts::auto_approve_on(state, session_id).await
 }
 
 /// `POST /api/v1/sessions/{id}/auto-approve` — toggle cctui-side auto-approve.
+///
 /// When on, incoming permission requests for this session are
-/// answered `allow` immediately. In-memory; reset on server restart.
+/// answered `allow` immediately, by every replica and across restarts.
+///
+/// On is a person's choice, as with the session's other settings.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn set_auto_approve<S: SessionsContext>(
     State(state): State<S>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(session_id): Path<String>,
     Json(req): Json<cctui_proto::api::AutoApproveRequest>,
 ) -> Result<StatusCode, AppError> {
     if !state.config().features.contains(Feature::AutoApprove) {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "auto-approve is turned off"));
+        return Err(AppError::not_found("auto-approve is turned off"));
     }
-    state.permission_store().write().await.set_auto_approve(&session_id, req.enabled);
+    if req.enabled && !kind.is_some_and(|Extension(kind)| kind.is_human()) {
+        return Err(AppError::forbidden("only a person may turn this on"));
+    }
+    if !crate::session_overrides::set_auto_approve(state.pool(), &session_id, req.enabled).await? {
+        return Err(AppError::not_found("session not found"));
+    }
     tracing::info!(session_id = %session_id, enabled = req.enabled, "auto-approve toggled");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /api/v1/sessions/{id}/auto-archive`: archive when the next turn ends.
+///
+/// Same guards as a spawn's `auto_archive`: never pinned, never while a child
+/// is live. `enabled: false` cancels it.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn set_auto_archive<S: SessionsContext>(
+    State(state): State<S>,
+    Path(session_id): Path<String>,
+    Json(req): Json<cctui_proto::api::AutoArchiveRequest>,
+) -> Result<StatusCode, AppError> {
+    if !crate::auto_archive::arm(state.pool(), &session_id, req.enabled).await? {
+        return Err(AppError::not_found("no such session, or it is archived"));
+    }
+    tracing::info!(%session_id, enabled = req.enabled, "archive when done toggled");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4761,6 +5006,7 @@ pub async fn set_auto_approve<S: SessionsContext>(
 /// with `409 Conflict` unless the caller passes `?force=true`, which only the
 /// webui's deliberate single-row gesture does. Scripts, macros and sweeps
 /// never force, so a pin is never undone by an automation.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn archive_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -4772,10 +5018,9 @@ pub async fn archive_session<S: SessionsContext>(
             .await?;
     match outcome {
         ArchiveOutcome::Archived => Ok(StatusCode::NO_CONTENT),
-        ArchiveOutcome::SkippedPinned => Err(AppError::new(
-            StatusCode::CONFLICT,
-            "session is pinned; unpin it or pass ?force=true",
-        )),
+        ArchiveOutcome::SkippedPinned => {
+            Err(AppError::conflict("session is pinned; unpin it or pass ?force=true"))
+        }
     }
 }
 
@@ -4792,8 +5037,8 @@ pub struct ArchiveQuery {
 ///
 /// Tracked so a
 /// refusal surfaces as a `ServerEvent::CommandResult` rather than reading as a
-/// clean archive; an undeliverable dispatch leaves the job for the daemon's
-/// `ResumeMarks` reconcile to remove on reconnect.
+/// clean archive; one that cannot be delivered is repeated by
+/// [`crate::owed_stops`] when a person archived the session.
 ///
 /// `initiator` decides whether a claude job cctui did not start is removed at
 /// all: only a human's archive may, an automatic sweep leaves it running.
@@ -4803,22 +5048,15 @@ pub async fn dispatch_remove<S: SessionsContext>(
     initiator: RemoveInitiator,
 ) {
     let command_id = uuid::Uuid::new_v4();
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(session_id.to_owned()),
-        None,
-    );
-    if let Err(err) =
-        crate::bus::dispatch(state, session_id, remove_command(session_id, command_id, initiator))
-            .await
-    {
-        state.pending_commands().remove(&command_id);
-        tracing::warn!(
-            %session_id,
-            %err,
-            "archive could not reach the owning daemon; job removal deferred to reconcile"
-        );
+    let command = remove_command(session_id, command_id, initiator);
+    match crate::ws::send_tracked(state, session_id, command_id, command).await {
+        Ok(()) => {
+            crate::owed_stops::withdraw(state.pool(), session_id).await;
+        }
+        Err(err) => {
+            state.pending_commands().remove(&command_id);
+            tracing::warn!(%session_id, %err, "archive could not reach the owning daemon");
+        }
     }
 }
 
@@ -4855,7 +5093,22 @@ pub async fn archive_one<S: SessionsContext>(
     initiator: RemoveInitiator,
     actor: Actor,
 ) -> Result<ArchiveOutcome, sqlx::Error> {
-    let outcome = archive_single(state, session_id, force, initiator, actor.clone()).await?;
+    let outcome = archive_single(state, session_id, force, false, initiator, actor.clone()).await?;
+    if outcome == ArchiveOutcome::Archived {
+        archive_ended_thread_root(state, session_id, initiator, actor).await;
+    }
+    Ok(outcome)
+}
+
+/// [`archive_one`] for a session another one takes over from: whoever asked for
+/// that did not ask to stop a child that works at this moment.
+pub async fn archive_replaced<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    initiator: RemoveInitiator,
+    actor: Actor,
+) -> Result<ArchiveOutcome, sqlx::Error> {
+    let outcome = archive_single(state, session_id, false, true, initiator, actor.clone()).await?;
     if outcome == ArchiveOutcome::Archived {
         archive_ended_thread_root(state, session_id, initiator, actor).await;
     }
@@ -4900,7 +5153,7 @@ async fn archive_ended_thread_root<S: SessionsContext>(
             return;
         }
     }
-    if let Err(err) = archive_single(state, &root.id, false, initiator, actor).await {
+    if let Err(err) = archive_single(state, &root.id, false, false, initiator, actor).await {
         tracing::warn!(%session_id, root = %root.id, %err, "thread root archive failed");
     }
 }
@@ -4909,6 +5162,7 @@ async fn archive_single<S: SessionsContext>(
     state: &S,
     session_id: &str,
     force: bool,
+    spare_live: bool,
     initiator: RemoveInitiator,
     actor: Actor,
 ) -> Result<ArchiveOutcome, sqlx::Error> {
@@ -4924,11 +5178,17 @@ async fn archive_single<S: SessionsContext>(
     }
     // Archive the session AND every descendant nested under it, at any depth.
     // Archiving a *child* does not touch the parent (no `parent_id` cascade
-    // upward), a pinned descendant is never swept along unless forced, and a
-    // sweep leaves every live descendant running and listed.
+    // upward), a pinned descendant is never swept along unless forced, and only
+    // someone else's explicit archive stops a live descendant: a sweep, a
+    // follow-up and a session's own timer leave it running and listed.
     let children =
         crate::store::sessions::descendants(state.pool(), session_id).await.unwrap_or_default();
-    let swept = matches!(actor, Actor::Reaper);
+    let swept = spare_live
+        || match &actor {
+            Actor::Reaper | Actor::System => true,
+            Actor::Agent(by) => by == session_id,
+            _ => false,
+        };
     let kept = if swept {
         crate::auto_archive::kept_alive_under(state.pool(), &children).await
     } else {
@@ -4977,6 +5237,13 @@ async fn archive_single<S: SessionsContext>(
         initiator,
     };
     let children = teardown.children.clone();
+    // A sweep archives a session for its silence, which a machine that is away
+    // explains just as well, so only a person's archive is made up for later.
+    if initiator == RemoveInitiator::User {
+        let mut stops = teardown.job_children.clone();
+        stops.push(session_id.to_owned());
+        crate::owed_stops::note(state.pool(), &stops).await;
+    }
     if parent_archived && matches!(actor, Actor::User(_)) {
         let state = state.clone();
         crate::undo_window::PendingTeardowns::global().schedule(
@@ -5005,6 +5272,7 @@ struct ArchiveTeardown {
 }
 
 impl ArchiveTeardown {
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn run<S: SessionsContext>(&self, state: &S) {
         // An archived session is over: its gateway credential dies with it, as
         // on a reported end, or its live token keeps counting as load on its
@@ -5022,22 +5290,18 @@ impl ArchiveTeardown {
             dispatch_remove(state, child, self.initiator).await;
         }
         dispatch_remove(state, &self.session_id, self.initiator).await;
-        {
-            let mut registry = state.registry().write().await;
-            registry.deregister(&self.session_id);
-            for child in &self.children {
-                registry.deregister(child);
-            }
-        }
-        crate::guard_step::forget(&self.session_id);
+        forget_live_state(state, &self.session_id).await;
         for child in &self.children {
-            crate::guard_step::forget(child);
-        }
-        state.bus().deregister_session_stream(&self.session_id);
-        for child in &self.children {
-            state.bus().deregister_session_stream(child);
+            forget_live_state(state, child).await;
         }
     }
+}
+
+/// Drops what the server keeps in memory of a session that is over.
+pub async fn forget_live_state<S: SessionsContext>(state: &S, session_id: &str) {
+    state.registry().write().await.deregister(session_id);
+    crate::guard_step::forget(session_id);
+    state.bus().deregister_session_stream(session_id);
 }
 
 /// A DB error counts as archived, so the teardown runs as it would have.
@@ -5067,6 +5331,7 @@ pub fn archived_detail(
 /// Un-archive a session: clear the sticky `archived` state back to
 /// `inactive` so it reappears in the default list and can re-derive its
 /// status from activity.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn unarchive_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -5103,8 +5368,10 @@ async fn unarchive_one<S: SessionsContext>(
     let descendants = crate::undo_window::archived_with(state, session_id).await?;
     let torn_down = !undone && !archived_within_undo_window(state, session_id).await?;
     for child in &descendants {
+        crate::owed_stops::withdraw(state.pool(), child).await;
         crate::store::sessions::set_inactive(state.pool(), child, true).await?;
     }
+    crate::owed_stops::withdraw(state.pool(), session_id).await;
     if crate::store::sessions::set_inactive(state.pool(), session_id, true).await? {
         if torn_down && state.registry().read().await.get(session_id).is_none() {
             sqlx::query("UPDATE sessions SET agent_state = 'stopped' WHERE id = $1")
@@ -5112,6 +5379,7 @@ async fn unarchive_one<S: SessionsContext>(
                 .execute(state.pool())
                 .await?;
         }
+        regrant_spawn_capability(state, session_id).await;
         tracing::info!(
             session_id = %session_id,
             undone,
@@ -5130,6 +5398,7 @@ async fn unarchive_one<S: SessionsContext>(
 /// and is exempt from the auto-archive reaper regardless of heartbeat age.
 ///
 /// An archived session stays archived; reviving it is an explicit unarchive.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn pin_session<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -5149,6 +5418,7 @@ async fn pin_one<S: SessionsContext>(state: &S, session_id: &str) -> Result<(), 
 
 /// Unpin a session — returns it to normal recency sorting and makes it eligible
 /// for auto-archive again.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn unpin_session<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -5168,6 +5438,7 @@ async fn unpin_one<S: SessionsContext>(state: &S, session_id: &str) -> Result<()
 
 /// `POST /api/v1/sessions/{id}/keepalive` — set or clear the prompt-cache
 /// keep-alive schedule; answers with the stored schedule (`null` when off).
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn set_keepalive<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -5175,8 +5446,8 @@ pub async fn set_keepalive<S: SessionsContext>(
 ) -> Result<Json<Option<cctui_proto::api::KeepaliveState>>, AppError> {
     match crate::keepalive::apply(&state, &session_id, &req).await {
         Ok(Some(Ok(schedule))) => Ok(Json(schedule)),
-        Ok(Some(Err(msg))) => Err(AppError::new(StatusCode::BAD_REQUEST, msg)),
-        Ok(None) => Err(AppError::new(StatusCode::NOT_FOUND, "session not found")),
+        Ok(Some(Err(msg))) => Err(AppError::bad_request(msg)),
+        Ok(None) => Err(AppError::not_found("session not found")),
         Err(e) => Err(AppError::from(e)),
     }
 }
@@ -5185,6 +5456,7 @@ pub async fn set_keepalive<S: SessionsContext>(
 /// batch archive route; per-id failures are logged but don't abort the batch.
 // Linear batch loop with per-id error handling; complexity is per-id, not nesting.
 #[allow(clippy::cognitive_complexity)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn pin_sessions<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -5211,6 +5483,7 @@ pub async fn pin_sessions<S: SessionsContext>(
 /// `POST /api/v1/sessions/unpin` — the batch mirror of `unpin_session`.
 // Linear batch loop with per-id error handling; complexity is per-id, not nesting.
 #[allow(clippy::cognitive_complexity)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn unpin_sessions<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -5249,6 +5522,7 @@ pub struct BatchIds {
 /// refused because they are pinned.
 // Linear batch loop with per-id error handling; complexity is per-id, not nesting.
 #[allow(clippy::cognitive_complexity)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn archive_sessions<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -5284,6 +5558,7 @@ pub async fn archive_sessions<S: SessionsContext>(
 /// `POST /api/v1/sessions/unarchive` — the batch mirror of `unarchive_session`.
 // Linear batch loop with per-id error handling; complexity is per-id, not nesting.
 #[allow(clippy::cognitive_complexity)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn unarchive_sessions<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -5320,8 +5595,25 @@ pub fn preview_last_message(prefix: &str, cut: bool) -> String {
     if cut && ((!blocks.is_empty() && prose.is_empty()) || opens_on_wrapper(prose)) {
         return String::new();
     }
-    let preview = normalize_last_message(if prose.is_empty() { prefix } else { prose });
+    let shown = if prose.is_empty() { prefix } else { prose };
+    let preview = named_agent_message(shown)
+        .map_or_else(|| normalize_last_message(shown), |named| normalize_last_message(&named));
     if cut && !preview.ends_with('…') { format!("{preview}…") } else { preview }
+}
+
+/// `sender: words` of a message from another session or a room, out of its envelope.
+fn named_agent_message(text: &str) -> Option<String> {
+    use cctui_proto::injected::{PEER_TAGS, ROOM, attr_value};
+    let rest = text.trim_start().strip_prefix('<')?;
+    let tag = PEER_TAGS
+        .into_iter()
+        .chain([ROOM])
+        .find(|tag| rest.strip_prefix(tag).is_some_and(|r| r.starts_with(char::is_whitespace)))?;
+    let (attrs, inner) = rest[tag.len()..].split_once('>')?;
+    let sender = attr_value(attrs, "from-name").or_else(|| attr_value(attrs, "from"))?;
+    let name = sender.split(" (").next().unwrap_or_default();
+    let words = inner.split(&format!("</{tag}>")).next().unwrap_or_default();
+    Some(format!("{name}: {}", words.trim()))
 }
 
 /// Whether `text` opens on a wrapper tag cctui injects, closed or not.
@@ -5357,6 +5649,7 @@ pub fn normalize_last_message(s: &str) -> String {
 /// in place, so an edit or autosave never has to discard and recreate the
 /// row. Only `draft` rows are touched. A name in `env_keys` sent without a
 /// value keeps its sealed value; a sealed name in neither is dropped.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn update_draft<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -5364,11 +5657,8 @@ pub async fn update_draft<S: SessionsContext>(
     Json(req): Json<SpawnRequest>,
 ) -> Result<Json<SpawnResponse>, AppError> {
     let draft_id = uuid::Uuid::parse_str(&session_id)
-        .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "session id must be a uuid"))?;
-    let (machine_uuid, _) = state
-        .resolve_owned_machine(&ctx, &req.machine_id)
-        .await
-        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+        .map_err(|_| AppError::bad_request("session id must be a uuid"))?;
+    let (machine_uuid, _) = state.resolve_owned_machine(&ctx, &req.machine_id).await?;
     let mut fields = DraftRowFields::from_request(&req);
     let stored_env: Option<Option<String>> = sqlx::query_scalar(
         "SELECT metadata->>'draft_sealed_env' FROM sessions WHERE id = $1 AND status = 'draft'",
@@ -5376,9 +5666,7 @@ pub async fn update_draft<S: SessionsContext>(
     .bind(&session_id)
     .fetch_optional(state.pool())
     .await?;
-    let Some(stored_env) = stored_env else {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "draft not found"));
-    };
+    let stored_env = stored_env.ok_or_else(|| AppError::not_found("draft not found"))?;
     fields.payload.env = crate::routes::spawn::edited_draft_env(
         stored_env.as_deref(),
         &req.env_keys,
@@ -5389,6 +5677,7 @@ pub async fn update_draft<S: SessionsContext>(
         crate::routes::spawn::draft_metadata(fields.payload, crate::crypto::vault_key)?;
     metadata["draft_saved_at"] = serde_json::Value::String(Utc::now().to_rfc3339());
     let shown_prompt = metadata["draft"]["prompt"].as_str().map(str::to_owned);
+    crate::scheduled_spawns::saved_by(state.pool(), &session_id, ctx.user_id).await?;
     let res = sqlx::query(
         r"UPDATE sessions
           SET machine_id = $2, machine_uuid = $3, working_dir = $4,
@@ -5415,7 +5704,7 @@ pub async fn update_draft<S: SessionsContext>(
     .execute(state.pool())
     .await?;
     if res.rows_affected() == 0 {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "draft not found"));
+        return Err(AppError::not_found("draft not found"));
     }
     crate::spawn_labels::sync_draft(state.pool(), &session_id, &req.label_ids, ctx.owner_filter())
         .await;
@@ -5958,6 +6247,21 @@ mod tests {
              </cctui-previous-conversation>\n\nnext ask"
         );
         assert_eq!(super::preview_last_message(&stacked, false), "next ask");
+    }
+
+    #[test]
+    fn a_message_of_another_agent_previews_its_sender_and_words() {
+        let peer = "<cctui-peer-message from=\"s1\" from-name=\"lead (codex on box)\">\n\
+                    use the\nblue one\n</cctui-peer-message>";
+        assert_eq!(super::preview_last_message(peer, false), "lead: use the blue one");
+        let old = "<cross-session-message from=\"s1\">\nhi\n</cross-session-message>";
+        assert_eq!(super::preview_last_message(old, false), "s1: hi");
+        let room = "<cctui-room name=\"ops\" from=\"bob (remote)\">\nhi\n</cctui-room>";
+        assert_eq!(super::preview_last_message(room, false), "bob: hi");
+        let cut = "<cctui-peer-message from=\"s1\" from-name=\"lead\">\nand so on";
+        assert_eq!(super::preview_last_message(cut, true), "lead: and so on…");
+        let quoted = "what is <cctui-peer-message from=\"s1\"> for?";
+        assert_eq!(super::preview_last_message(quoted, false), quoted);
     }
 
     #[test]
@@ -6646,21 +6950,37 @@ mod tests {
 
     fn conv_filters_of(q: &str) -> super::ConvSearchFilters {
         let root = cctui_query::parse(q);
-        let (mut terms, mut raw) = (Vec::new(), Vec::new());
-        super::flatten_conv_query(&root, false, &mut terms, &mut raw);
+        let mut raw = Vec::new();
+        super::flatten_conv_query(&root, false, &mut raw);
         super::conv_filters(&raw)
     }
 
     fn conv_terms_of(q: &str) -> Vec<String> {
-        let root = cctui_query::parse(q);
-        let (mut terms, mut raw) = (Vec::new(), Vec::new());
-        super::flatten_conv_query(&root, false, &mut terms, &mut raw);
-        terms
+        super::ConvText::of(&cctui_query::parse(q)).terms.raw
+    }
+
+    /// The condition a query puts on the text, each probe written as its bind.
+    fn conv_clause_of(q: &str) -> String {
+        let clause = super::ConvText::of(&cctui_query::parse(q)).clause.unwrap_or_default();
+        (0..9).fold(clause, |c, i| c.replace(&super::conv_text_probe(i), &format!("${}", i + 2)))
+    }
+
+    #[test]
+    fn conversation_search_keeps_or_and_not() {
+        assert_eq!(conv_clause_of("alpha beta"), "$2 AND $3");
+        assert_eq!(conv_clause_of("alpha or beta"), "($2 OR $3)");
+        assert_eq!(conv_clause_of("alpha -beta"), "$2 AND NOT ($3)");
+        assert_eq!(conv_clause_of("(alpha or beta) gamma"), "($2 OR $3) AND $4");
+        assert_eq!(conv_clause_of("not (alpha or beta)"), "NOT (($2 OR $3))");
+        assert_eq!(conv_clause_of("role:user alpha"), "$2", "a property is no text");
+        assert_eq!(conv_clause_of("-role:user"), "");
+        assert_eq!(conv_clause_of("alpha beta or role:user"), "$2 AND $3", "properties narrow");
+        assert_eq!(conv_terms_of("alpha -beta"), ["alpha", "beta"]);
     }
 
     #[test]
     fn conversation_search_ands_every_term_over_the_session_chunks() {
-        let sql = super::conv_search_sql(3);
+        let sql = super::ConvText::of(&cctui_query::parse("alpha beta gamma")).sql();
         assert_eq!(sql.matches("c.body ILIKE $").count(), 3);
         assert!(sql.contains("$2") && sql.contains("$3") && sql.contains("$4"));
         assert_eq!(sql.matches(" AND EXISTS ").count(), 2, "terms are ANDed per event: {sql}");
@@ -6670,7 +6990,7 @@ mod tests {
         assert!(sql.ends_with("ORDER BY e.id ASC LIMIT $7"), "oldest first: {sql}");
         assert!(sql.contains("WHERE e.session_id = $1 AND e.id > $8 AND e.id <= $9"), "{sql}");
 
-        let none = super::conv_search_sql(0);
+        let none = super::ConvText::of(&cctui_query::parse("role:user")).sql();
         assert!(none.contains("AND (TRUE)"));
         assert!(none.contains("e.id > $5 AND e.id <= $6"), "{none}");
         assert!(none.ends_with("ORDER BY e.id ASC LIMIT $4"));
@@ -6728,7 +7048,14 @@ mod tests {
     }
 
     const fn search_page(limit: i64, uid: Option<uuid::Uuid>) -> super::SearchPage {
-        super::SearchPage { limit, offset: 0, cursor: None, uid, exclude_dispatched: false }
+        super::SearchPage {
+            limit,
+            offset: 0,
+            cursor: None,
+            uid,
+            exclude_dispatched: false,
+            started_by: super::StartedBy::All,
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -6903,6 +7230,79 @@ mod tests {
         drop_owner(&pool, uid).await;
     }
 
+    #[tokio::test]
+    async fn the_archive_browse_lists_the_most_recently_archived_first() {
+        let Some((pool, uid)) = search_owner("archive_browse_by_archived_at").await else {
+            return;
+        };
+        let own = add_machine(&pool, uid, "persistent").await;
+        let token = format!("zq{}", uuid::Uuid::new_v4().simple());
+        let dir = format!("/w/{token}");
+        let id = |n: &str| format!("{token}-{n}");
+        let (old, legacy, recent) = (id("old"), id("legacy"), id("recent"));
+        for (sid, minutes_ago) in [(&old, 600), (&legacy, 30), (&recent, 5)] {
+            add_session(&pool, uid, &dir, Seed::on(sid, own, minutes_ago)).await;
+        }
+        sqlx::query("UPDATE sessions SET status = 'archived' WHERE user_id = $1")
+            .bind(uid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (sid, archived) in [(&old, Some(1)), (&recent, Some(20)), (&legacy, None)] {
+            sqlx::query(
+                "UPDATE sessions SET archived_at = now() - make_interval(mins => $2::int) \
+                 WHERE id = $1",
+            )
+            .bind(sid)
+            .bind(archived)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let mut page = SearchPageOpts { limit: 2, uid, exclude: false }.page();
+        let mut pages: Vec<Vec<String>> = Vec::new();
+        loop {
+            let found = super::browse_archive(&pool, &page).await.unwrap();
+            pages.push(found.rows.into_iter().map(|r| r.id).collect());
+            let Some(next) = found.next_cursor else { break };
+            page.cursor = super::parse_search_cursor(&next);
+        }
+        assert_eq!(pages, [vec![old, recent], vec![legacy]]);
+
+        drop_owner(&pool, uid).await;
+    }
+
+    #[tokio::test]
+    async fn a_listed_archived_row_carries_its_archive_time() {
+        let Some((pool, uid)) = search_owner("list_item_archived_at").await else {
+            return;
+        };
+        let own = add_machine(&pool, uid, "persistent").await;
+        let sid = format!("zq{}-archived", uuid::Uuid::new_v4().simple());
+        add_session(&pool, uid, "/w", Seed::on(&sid, own, 60)).await;
+        let archived_at: DateTime<Utc> = sqlx::query_scalar(
+            "UPDATE sessions SET status = 'archived', archived_at = now() - interval '7 minutes' \
+             WHERE id = $1 RETURNING archived_at",
+        )
+        .bind(&sid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let sql = format!("{} WHERE s.id = $1", super::DB_SESSION_SELECT);
+        let row = sqlx::query_as::<_, super::DbSession>(sqlx::AssertSqlSafe(sql))
+            .bind(&sid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let item = super::db_list_item(row);
+        assert_eq!(item.status, cctui_proto::models::SessionStatus::Archived);
+        assert_eq!(item.archived_at, Some(archived_at));
+
+        drop_owner(&pool, uid).await;
+    }
+
     #[derive(Clone, Copy)]
     struct SearchPageOpts {
         limit: i64,
@@ -6932,9 +7332,7 @@ mod tests {
             "title:x dir:y model:z -tag:t",
         ];
         let mut sqls: Vec<String> = queries.iter().map(|q| compile(q).0).collect();
-        for n in 0..4 {
-            sqls.push(super::conv_search_sql(n));
-        }
+        sqls.extend(queries.iter().map(|q| super::ConvText::of(&cctui_query::parse(q)).sql()));
         for n in 1..4 {
             sqls.push(snippet_sql(n));
         }
@@ -7334,6 +7732,7 @@ mod tests {
                 ended_at: Some(ts(9)),
                 permission_mode: Some("yolo".into()),
                 archived_by: Some("user".into()),
+                archived_at: Some(ts(10)),
                 keepalive_json: Some(serde_json::json!({"interval_secs": 5, "max_ticks": 2})),
                 last_keepalive_at: Some(ts(8)),
                 ..Default::default()
@@ -7374,6 +7773,7 @@ mod tests {
         assert_eq!(s.end_detail.as_deref(), Some("done"));
         assert_eq!(s.ended_at, Some(ts(9)));
         assert_eq!(s.archived_by, Some(RemoveInitiator::User));
+        assert_eq!(s.archived_at, Some(ts(10)));
         assert_eq!(s.auto_archive_at, Some(ts(60)));
         assert_eq!(s.keepalive.as_ref().map(|k| k.max_ticks), Some(2));
         assert_eq!(s.last_keepalive_at, Some(ts(8)));
@@ -7432,6 +7832,22 @@ mod tests {
         assert!(s.cost_usd.abs() < f64::EPSILON);
         let t = &folded["t"];
         assert_eq!((t.tokens_in, t.tokens_out), (0, 0));
+    }
+
+    #[test]
+    fn a_session_list_prices_cache_writes_like_the_gateway_does() {
+        let rows = vec![(
+            "s".to_string(),
+            Some("m1".to_string()),
+            Some(1_000_000),
+            Some(0),
+            Some(0),
+            Some(1_000_000),
+        )];
+        let catalog = serde_json::json!([{ "model": "m1", "price_input_per_mtok": 3.0 }]);
+        let catalogs = std::iter::once(("s".to_string(), catalog)).collect();
+        let cost = super::fold_token_totals(rows, &catalogs)["s"].cost_usd;
+        assert!((cost - 6.0).abs() < 1e-9, "{cost}");
     }
 
     #[test]
@@ -7719,6 +8135,25 @@ mod tests {
     }
 
     #[test]
+    fn a_session_with_something_still_to_come_announces_no_archive() {
+        let archive_at = |still_to_come: bool| {
+            let mut item = bare_session("s");
+            item.last_heartbeat = Some(ts(0));
+            let mut ctx = super::EnrichContext { archive_after_secs: 60, ..Default::default() };
+            let row = super::SignalRow {
+                id: "s".into(),
+                children: serde_json::json!([]),
+                still_to_come,
+                ..Default::default()
+            };
+            ctx.signals.insert("s".into(), row);
+            super::enrich(vec![(ts(0), item)], ctx)[0].1.auto_archive_at
+        };
+        assert_eq!(archive_at(false), Some(ts(60)));
+        assert_eq!(archive_at(true), None);
+    }
+
+    #[test]
     fn a_working_row_without_a_recent_heartbeat_stays_working() {
         let stale = 24 * 60 * 60;
         assert_eq!(listed("active", "active", "adopted", stale), Bucket::Working);
@@ -7975,6 +8410,7 @@ mod tests {
             cursor: None,
             uid: None,
             exclude_dispatched: false,
+            started_by: super::StartedBy::All,
         };
         let root = cctui_query::parse("\"context pack\" migration");
         let (sql, params) = super::index_statement(&root, false, &page);

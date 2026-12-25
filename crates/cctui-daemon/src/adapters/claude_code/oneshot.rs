@@ -8,10 +8,9 @@
 //! Permissions, Ask and Plan flow through the shared `--settings` hook
 //! listener; `SetModel` is unsupported in place.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
-use std::sync::Arc;
 
 use anyhow::Context as _;
 use cctui_proto::adapter::{AdapterCommand, AdapterEvent, EndReason, SessionMeta, SessionSpec};
@@ -20,12 +19,178 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::control::DriverConfig;
+use super::hooked::{Hooked, first_turn, idle_status, short_of, spawn_dir};
 use super::launch::LaunchArgs;
-use super::{PendingAsks, PendingPermHooks, SessionMap, streamjson};
+use super::streamjson;
 use crate::adapter_runtime::{
     AdapterCtx, CommandOutcome, Handled, SessionDriver, run_command_loop,
 };
+
+/// The two ends of a turn on its own task.
+#[derive(Clone)]
+struct TurnSlot {
+    /// Cancelled to end the turn, or to drop it before it starts.
+    stop: CancellationToken,
+    /// Cancelled by the turn once it is over.
+    done: CancellationToken,
+}
+
+impl TurnSlot {
+    async fn end(&self) {
+        self.stop.cancel();
+        self.done.cancelled().await;
+    }
+}
+
+/// One `claude -p` turn, run by [`Turn::run`] on its own task.
+struct Turn {
+    local_id: String,
+    command: Command,
+    /// Names the launch in the error of a `claude` that does not start.
+    launched: String,
+    /// The end of the turn this one waits for.
+    before: Option<CancellationToken>,
+    slot: TurnSlot,
+    /// Reported once the child runs.
+    command_id: Option<uuid::Uuid>,
+    prompt: String,
+    events: mpsc::Sender<AdapterEvent>,
+    shutdown: CancellationToken,
+}
+
+impl Turn {
+    async fn run(mut self) {
+        // Also on a panic, or the turns behind this one would wait forever.
+        let _done = self.slot.done.clone().drop_guard();
+        let _own = crate::ownchild::OwnChild::hold(&self.local_id);
+        let _busy = crate::selfupdate::BusyTurn::hold();
+        if let Some(before) = &self.before {
+            before.cancelled().await;
+        }
+        if self.slot.stop.is_cancelled() {
+            if self.command_id.is_none() && !self.prompt.is_empty() {
+                self.emit(crate::adapters::message(&self.local_id, dropped(&self.prompt))).await;
+            }
+            self.report(Err(anyhow::anyhow!("stopped before the turn started"))).await;
+            return;
+        }
+        match self.command.spawn().with_context(|| self.launched.clone()) {
+            Ok(child) => {
+                self.report(Ok(())).await;
+                self.stream(child).await;
+            }
+            Err(err) if self.command_id.is_some() => self.report(Err(err)).await,
+            // The message was taken long ago: the session has to say it.
+            Err(err) => {
+                let reason = EndReason::Crashed { detail: format!("{err:#}") };
+                self.emit(AdapterEvent::SessionEnded { local_id: self.local_id.clone(), reason })
+                    .await;
+            }
+        }
+    }
+
+    async fn emit(&self, evt: AdapterEvent) {
+        let _ = self.events.send(evt).await;
+    }
+
+    async fn report(&self, started: anyhow::Result<()>) {
+        let Some(command_id) = self.command_id else { return };
+        let error = started.err().map(|err| err.to_string());
+        self.emit(AdapterEvent::CommandResult { command_id, ok: error.is_none(), error }).await;
+    }
+
+    async fn end_child(&self, mut child: Child) {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        if !self.shutdown.is_cancelled() {
+            self.emit(idle_status(&self.local_id)).await;
+        }
+    }
+
+    /// Stream the child's stdout through the shared codec, forward the events,
+    /// and on the terminal frame emit an idle `Status` so the session stays
+    /// resumable.
+    #[allow(clippy::cognitive_complexity)]
+    async fn stream(&self, mut child: Child) {
+        let local_id = self.local_id.as_str();
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr_ring =
+            child.stderr.take().map(|stderr| streamjson::spawn_stderr_ring(stderr, "oneshot"));
+        let mut reader = BufReader::new(stdout).lines();
+        let mut cursor = streamjson::StreamCursor::default();
+        let mut crashed: Option<EndReason> = None;
+        loop {
+            tokio::select! {
+                () = self.slot.stop.cancelled() => return self.end_child(child).await,
+                line = reader.next_line() => match line {
+                    Ok(Some(line)) => {
+                        let mut out = Vec::new();
+                        let outcome =
+                            streamjson::parse_stream_line(local_id, &line, &mut cursor, &mut out);
+                        for evt in out {
+                            self.emit(evt).await;
+                        }
+                        if let Some(end) = outcome.end {
+                            if let EndReason::Crashed { .. } = end {
+                                crashed = Some(end);
+                            }
+                            break;
+                        }
+                    }
+                    // EOF: child closed stdout — turn done.
+                    Ok(None) => break,
+                    Err(err) => {
+                        tracing::warn!(%err, %local_id, "oneshot stdout read error");
+                        break;
+                    }
+                }
+            }
+        }
+
+        // A `claude` can linger after its last frame; Stop must reach it still.
+        let exited = tokio::select! {
+            () = self.slot.stop.cancelled() => return self.end_child(child).await,
+            exited = child.wait() => exited,
+        };
+        match exited {
+            Ok(status) if !status.success() && crashed.is_none() => {
+                let tail = match &stderr_ring {
+                    Some(ring) => streamjson::stderr_tail(ring).await,
+                    None => String::new(),
+                };
+                crashed = Some(EndReason::Crashed {
+                    detail: streamjson::exit_detail("claude -p", status, &tail),
+                });
+            }
+            Ok(_) => {}
+            Err(err) => tracing::warn!(%err, %local_id, "oneshot child wait failed"),
+        }
+
+        if let Some(reason) = crashed {
+            // A failed turn ends the session; the transcript still resumes, but
+            // surface the failure rather than masking it as idle.
+            self.emit(AdapterEvent::SessionEnded { local_id: local_id.to_owned(), reason }).await;
+        } else {
+            // Successful turn: keep the session resumable (do NOT SessionEnded).
+            // Mirror how --bg idles awaiting input.
+            self.emit(idle_status(local_id)).await;
+        }
+    }
+}
+
+/// The line the timeline gets for a message that was taken and never ran.
+fn dropped(prompt: &str) -> serde_json::Value {
+    const SHOWN: usize = 300;
+    let mut text: String = prompt.chars().take(SHOWN).collect();
+    if text.len() < prompt.len() {
+        text.push('\u{2026}');
+    }
+    serde_json::json!({
+        "role": "system_marker",
+        "marker": "cctui/message-dropped",
+        "text": format!("The session was stopped before it read this message:\n{text}"),
+    })
+}
 
 /// A single-shot `claude -p` driver.
 ///
@@ -34,50 +199,33 @@ use crate::adapter_runtime::{
 /// -p` per turn. It keeps no roster poll — session liveness is "is a child
 /// currently running for this id".
 pub(super) struct OneshotDriver {
-    cfg: DriverConfig,
-    events: mpsc::Sender<AdapterEvent>,
-    shutdown: CancellationToken,
-    server: Option<crate::client::ServerClient>,
-    machine_key: Option<String>,
-    /// `session_id → live child` for sessions with a turn in flight, so
-    /// `Kill`/`Interrupt` can terminate the running `-p` process.
-    running: HashMap<String, Child>,
-    /// Daemon-side names (oneshot has no PTY/state.json to persist into).
-    names: HashMap<String, String>,
+    hooked: Hooked,
+    /// The turns of each session that are not over, oldest first: one runs, the
+    /// others wait for it. `Kill`/`Interrupt` end them through their slots.
+    running: HashMap<String, Vec<TurnSlot>>,
     /// Working dir per session, captured at spawn so a later `Resume`/`Reply`
     /// re-invokes in the right place even without an on-disk job state.
     cwds: HashMap<String, String>,
     /// Hook posture captured at spawn: every turn regenerates its
     /// `--settings` file from it.
     hook_postures: HashMap<String, super::control::HookPosture>,
-    /// Shared maps for the ask/permission hook listener. The listener resolves
-    /// the live `session_id` a hook reports through [`SessionMap`]; oneshot keys
-    /// on the full session id so we register an identity mapping per session.
-    session_map: SessionMap,
-    pending_asks: PendingAsks,
-    pending_perm_hooks: PendingPermHooks,
 }
 
-fn short_of(session_id: &str) -> &str {
-    &session_id[..8.min(session_id.len())]
+impl std::ops::Deref for OneshotDriver {
+    type Target = Hooked;
+
+    fn deref(&self) -> &Hooked {
+        &self.hooked
+    }
 }
 
 impl OneshotDriver {
     pub(super) fn new(ctx: AdapterCtx) -> (Self, mpsc::Receiver<AdapterCommand>) {
-        let cfg = DriverConfig::from_value(&ctx.config);
         let driver = Self {
-            cfg,
-            events: ctx.events,
-            shutdown: ctx.shutdown,
-            server: ctx.server,
-            machine_key: ctx.machine_key,
+            hooked: Hooked::new("oneshot", &ctx),
             running: HashMap::new(),
-            names: HashMap::new(),
             cwds: HashMap::new(),
             hook_postures: HashMap::new(),
-            session_map: Arc::default(),
-            pending_asks: Arc::default(),
-            pending_perm_hooks: Arc::default(),
         };
         (driver, ctx.commands)
     }
@@ -87,11 +235,6 @@ impl OneshotDriver {
         mut commands: mpsc::Receiver<AdapterCommand>,
     ) -> anyhow::Result<()> {
         tracing::info!("claude-code adapter starting in oneshot mode");
-        // The same ask/permission hook listener the bg driver uses: headless
-        // `-p` runs fire PreToolUse/AskUserQuestion hooks, so
-        // bind the local socket the injected `--settings` file targets and route
-        // deliveries through the shared maps. Spawned as a sibling task; it
-        // exits on the shared shutdown token.
         self.spawn_hook_listener()?;
 
         let (events, shutdown) = (self.events.clone(), self.shutdown.clone());
@@ -101,53 +244,15 @@ impl OneshotDriver {
         Ok(())
     }
 
-    /// Bind the shared ask/permission hook socket and route deliveries through
-    /// the same handler the bg driver uses.
-    fn spawn_hook_listener(&self) -> anyhow::Result<()> {
-        let sock = &self.cfg.hook_socket_path;
-        let listener = crate::runtime::bind_private_socket(sock).inspect_err(
-            |err| tracing::error!(%err, "claude-code oneshot ask-hook socket unavailable"),
-        )?;
-        let events = self.events.clone();
-        let shutdown = self.shutdown.clone();
-        let session_map = self.session_map.clone();
-        let pending_asks = self.pending_asks.clone();
-        let pending_perm_hooks = self.pending_perm_hooks.clone();
-        tokio::spawn(async move {
-            if let Err(err) = super::run_hook_listener(
-                listener,
-                events,
-                shutdown,
-                session_map,
-                pending_asks,
-                pending_perm_hooks,
-                // These drivers don't serve the diagnose aggregation
-                // (is bg-only); a fresh log satisfies the listener.
-                super::HookLog::default(),
-            )
-            .await
-            {
-                tracing::warn!(%err, "claude-code oneshot ask-hook listener exited");
-            }
-        });
-        Ok(())
-    }
-
     /// Spawn a brand-new (or forked) conversation as a first `-p` turn.
     async fn spawn(
         &mut self,
         spec: &SessionSpec,
         session_id: String,
         fork_parent: Option<String>,
-    ) -> anyhow::Result<()> {
-        let cwd = spec
-            .working_dir
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("spawn: working_dir required"))?
-            .to_owned();
-        if !std::path::Path::new(&cwd).is_dir() {
-            anyhow::bail!("spawn: working_dir does not exist or is not a directory: {cwd}");
-        }
+        command_id: Option<uuid::Uuid>,
+    ) -> CommandOutcome {
+        let cwd = spawn_dir(spec)?;
 
         // Resolve gateway env + per-account settings (539/540) BEFORE
         // writing the hook-settings file, so the account settings can be
@@ -162,6 +267,7 @@ impl OneshotDriver {
             &launch_env,
             self.machine_key.as_deref(),
         )?;
+        let first = first_turn(&session_id, spec, &launch_env.context, fork_parent.is_some())?;
         self.hook_postures.insert(session_id.clone(), posture);
 
         let mut launch = LaunchArgs::from_spec(spec, Some(settings));
@@ -185,8 +291,8 @@ impl OneshotDriver {
         .await;
 
         let env = launch_env.env;
-        let prompt = spec.prompt.clone().unwrap_or_default();
-        self.launch_turn(&session_id, &cwd, launch.to_argv(), &prompt, &env).await
+        let prompt = first.unwrap_or_default();
+        Ok(self.start_turn(&session_id, &cwd, &launch.to_argv(), &prompt, &env, command_id))
     }
 
     /// Continue a conversation with another `-p` turn (`--resume <id>`).
@@ -194,8 +300,9 @@ impl OneshotDriver {
         &mut self,
         local_id: &str,
         text: &str,
-        env_hint: std::collections::BTreeMap<String, String>,
-    ) -> anyhow::Result<()> {
+        env_hint: BTreeMap<String, String>,
+        command_id: Option<uuid::Uuid>,
+    ) -> CommandOutcome {
         let cwd = self
             .cwds
             .get(local_id)
@@ -208,25 +315,29 @@ impl OneshotDriver {
             plugin_dirs: launch_env.plugin_dirs,
             ..LaunchArgs::default()
         };
-        self.launch_turn(local_id, &cwd, launch.to_argv(), text, &launch_env.env).await
+        Ok(self.start_turn(local_id, &cwd, &launch.to_argv(), text, &launch_env.env, command_id))
     }
 
     /// Revive an exited-but-resumable conversation without a reply: a no-op
     /// `--resume` turn with an empty prompt.
-    async fn resume(&mut self, local_id: &str, working_dir: Option<String>) -> anyhow::Result<()> {
+    async fn resume(
+        &mut self,
+        local_id: &str,
+        working_dir: Option<String>,
+        command_id: Option<uuid::Uuid>,
+    ) -> CommandOutcome {
         let cwd = working_dir
             .or_else(|| self.cwds.get(local_id).cloned())
             .ok_or_else(|| anyhow::anyhow!("resume: no working_dir for {local_id}"))?;
         self.register(local_id, &cwd);
-        let launch_env =
-            self.resolve_launch_env(local_id, &std::collections::BTreeMap::new()).await?;
+        let launch_env = self.resolve_launch_env(local_id, &BTreeMap::new()).await?;
         let launch = LaunchArgs {
             resume_from: Some(local_id.to_owned()),
             settings_path: self.turn_settings(local_id, &launch_env)?,
             plugin_dirs: launch_env.plugin_dirs,
             ..LaunchArgs::default()
         };
-        self.launch_turn(local_id, &cwd, launch.to_argv(), "", &launch_env.env).await
+        Ok(self.start_turn(local_id, &cwd, &launch.to_argv(), "", &launch_env.env, command_id))
     }
 
     /// Regenerate `local_id`'s `--settings` file for its next turn. A session
@@ -238,36 +349,33 @@ impl OneshotDriver {
         launch_env: &super::control::LaunchEnv,
     ) -> anyhow::Result<Option<String>> {
         let short = short_of(local_id);
-        let seal_key = self.machine_key.as_deref();
+        let seal_key = self.hooked.machine_key.as_deref();
         let posture = match self.hook_postures.entry(local_id.to_owned()) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(slot) => {
-                let recorded = launch_env.hook_policy.as_ref();
-                let recovered = super::control::HookPosture::recover(short, seal_key, recorded)
+                let recovered = super::control::HookPosture::recover(short, seal_key, launch_env)
                     .with_context(|| {
-                        format!("refusing a turn for {local_id} without its hook policy")
-                    })?;
+                    format!("refusing a turn for {local_id} without its hook policy")
+                })?;
                 slot.insert(recovered)
             }
         };
-        Ok(Some(posture.write(&self.cfg.hook_socket_path, short, launch_env, seal_key)?))
+        let sock = &self.hooked.cfg.hook_socket_path;
+        Ok(Some(posture.write(sock, short, launch_env, seal_key)?))
     }
 
-    /// Spawn one `claude -p` child, stream its stdout through the shared codec,
-    /// forward events, and on the terminal frame emit an idle `Status` so the
-    /// session stays resumable. Blocks until the turn completes (or shutdown).
-    // Linear spawn → stream → forward → terminal-frame pipeline with a select over
-    // shutdown / child output; complexity is the per-line/per-event handling, not
-    // nesting. Splitting would fragment the single-turn lifecycle.
-    #[allow(clippy::cognitive_complexity)]
-    async fn launch_turn(
+    /// Start one `claude -p` turn on a task of its own, behind the turns of the
+    /// session that are not over yet. The command loop must stay free: the
+    /// answer to a permission prompt and a Stop arrive on it while the turn runs.
+    fn start_turn(
         &mut self,
         local_id: &str,
         cwd: &str,
-        shared_args: Vec<String>,
+        shared_args: &[String],
         prompt: &str,
-        env: &std::collections::BTreeMap<String, String>,
-    ) -> anyhow::Result<()> {
+        env: &BTreeMap<String, String>,
+        command_id: Option<uuid::Uuid>,
+    ) -> Handled {
         let mut command = Command::new(&self.cfg.claude_bin);
         command
             .current_dir(cwd)
@@ -276,7 +384,7 @@ impl OneshotDriver {
             .arg("stream-json")
             .arg("--verbose")
             .arg("--include-partial-messages")
-            .args(&shared_args)
+            .args(shared_args)
             .arg("--")
             .arg(prompt)
             .envs(env)
@@ -286,113 +394,55 @@ impl OneshotDriver {
             .kill_on_drop(true);
         crate::childenv::ScrubChildEnv::scrub_child_env(&mut command);
 
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("spawning `{} -p` in {cwd}", self.cfg.claude_bin))?;
-        let stdout = child.stdout.take().expect("piped stdout");
-        let stderr_ring =
-            child.stderr.take().map(|stderr| streamjson::spawn_stderr_ring(stderr, "oneshot"));
-        // Register so Kill/Interrupt can terminate this turn.
-        self.running.insert(local_id.to_owned(), child);
-
-        let mut reader = BufReader::new(stdout).lines();
-        let mut cursor = streamjson::StreamCursor::default();
-        let mut crashed: Option<EndReason> = None;
-        loop {
-            tokio::select! {
-                () = self.shutdown.cancelled() => {
-                    self.kill(local_id).await;
-                    return Ok(());
-                }
-                line = reader.next_line() => {
-                    match line {
-                        Ok(Some(line)) => {
-                            let mut out = Vec::new();
-                            let outcome = streamjson::parse_stream_line(
-                                local_id,
-                                &line,
-                                &mut cursor,
-                                &mut out,
-                            );
-                            for evt in out {
-                                self.emit(evt).await;
-                            }
-                            if let Some(end) = outcome.end {
-                                if let EndReason::Crashed { .. } = end {
-                                    crashed = Some(end);
-                                }
-                                break;
-                            }
-                        }
-                        // EOF: child closed stdout — turn done.
-                        Ok(None) => break,
-                        Err(err) => {
-                            tracing::warn!(%err, %local_id, "oneshot stdout read error");
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Reap the child and clear the running slot.
-        if let Some(mut child) = self.running.remove(local_id) {
-            match child.wait().await {
-                Ok(status) if !status.success() && crashed.is_none() => {
-                    let tail = match &stderr_ring {
-                        Some(ring) => streamjson::stderr_tail(ring).await,
-                        None => String::new(),
-                    };
-                    crashed = Some(EndReason::Crashed {
-                        detail: streamjson::exit_detail("claude -p", status, &tail),
-                    });
-                }
-                Ok(_) => {}
-                Err(err) => tracing::warn!(%err, %local_id, "oneshot child wait failed"),
-            }
-        }
-
-        if let Some(reason) = crashed {
-            // A failed turn ends the session; the transcript still resumes, but
-            // surface the failure rather than masking it as idle.
-            self.emit(AdapterEvent::SessionEnded { local_id: local_id.to_owned(), reason }).await;
-        } else {
-            // Successful turn: keep the session resumable (do NOT SessionEnded).
-            // Mirror how --bg idles awaiting input.
-            self.emit(idle_status(local_id)).await;
-        }
-        Ok(())
+        let slot = TurnSlot { stop: self.shutdown.child_token(), done: CancellationToken::new() };
+        let turns = self.running.entry(local_id.to_owned()).or_default();
+        turns.retain(|t| !t.done.is_cancelled());
+        let before = turns.last().map(|t| t.done.clone());
+        turns.push(slot.clone());
+        // A message that has to wait counts as taken now: its sender does not
+        // wait for the turns before it.
+        let (handled, command_id) =
+            if before.is_some() { (Handled::Done, None) } else { (Handled::Deferred, command_id) };
+        let turn = Turn {
+            local_id: local_id.to_owned(),
+            command,
+            launched: format!("spawning `{} -p` in {cwd}", self.cfg.claude_bin),
+            before,
+            slot,
+            command_id,
+            prompt: prompt.to_owned(),
+            events: self.events.clone(),
+            shutdown: self.shutdown.clone(),
+        };
+        tokio::spawn(turn.run());
+        handled
     }
 
-    /// Pull the session's gateway-routing env from the server,
-    /// merging the carried `hint`. Fail-closed when account-bound but
-    /// unmintable; best-effort hint when no server is configured.
-    async fn resolve_launch_env(
-        &self,
-        local_id: &str,
-        hint: &std::collections::BTreeMap<String, String>,
-    ) -> anyhow::Result<super::control::LaunchEnv> {
-        let mut launch = super::control::resolve_launch_env_for(
-            self.server.as_ref(),
-            self.machine_key.as_ref(),
-            local_id,
-            hint,
-        )
-        .await?;
-        super::control::with_daemon_path(
-            &mut launch.env,
-            &crate::childenv::child_path(),
-            launch.settings.as_ref(),
-        );
-        Ok(launch)
+    /// End the turn in flight for `local_id`, if any; the ones waiting behind
+    /// it still run.
+    async fn end_current(&self, local_id: &str) {
+        let current = self
+            .running
+            .get(local_id)
+            .and_then(|turns| turns.iter().find(|t| !t.done.is_cancelled()))
+            .cloned();
+        if let Some(turn) = current {
+            turn.end().await;
+            tracing::info!(%local_id, "oneshot stopped the in-flight turn");
+        }
     }
 
-    /// Terminate the in-flight child for `local_id`, if any.
+    /// End the turn in flight for `local_id` and drop the ones behind it.
     async fn kill(&mut self, local_id: &str) {
-        if let Some(mut child) = self.running.remove(local_id) {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            tracing::info!(%local_id, "oneshot killed in-flight turn");
+        let turns = self.running.remove(local_id).unwrap_or_default();
+        for turn in &turns {
+            turn.stop.cancel();
+        }
+        for turn in &turns {
+            turn.done.cancelled().await;
+        }
+        if !turns.is_empty() {
+            tracing::info!(%local_id, "oneshot killed the session's turns");
         }
     }
 
@@ -406,19 +456,7 @@ impl OneshotDriver {
     /// Register a session id in the hook map (identity mapping) and pin its cwd.
     fn register(&mut self, session_id: &str, cwd: &str) {
         self.cwds.insert(session_id.to_owned(), cwd.to_owned());
-        if let Ok(mut m) = self.session_map.lock() {
-            m.insert(session_id.to_owned(), session_id.to_owned());
-        }
-    }
-
-    fn forget(&self, session_id: &str) {
-        if let Ok(mut m) = self.session_map.lock() {
-            m.remove(session_id);
-        }
-    }
-
-    async fn emit(&self, evt: AdapterEvent) {
-        let _ = self.events.send(evt).await;
+        self.hooked.register(session_id);
     }
 }
 
@@ -431,26 +469,24 @@ impl SessionDriver for OneshotDriver {
     async fn spawn(
         &mut self,
         spec: SessionSpec,
-        _command_id: Option<uuid::Uuid>,
+        command_id: Option<uuid::Uuid>,
         session_id: Option<uuid::Uuid>,
     ) -> CommandOutcome {
         let session_id =
             session_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), |id| id.to_string());
-        self.spawn(&spec, session_id, None).await?;
-        Ok(Handled::Done)
+        self.spawn(&spec, session_id, None, command_id).await
     }
 
     async fn fork(
         &mut self,
         parent_local_id: String,
         spec: SessionSpec,
-        _command_id: Option<uuid::Uuid>,
+        command_id: Option<uuid::Uuid>,
         session_id: Option<String>,
         _extract: Option<cctui_proto::adapter::ForkExtract>,
     ) -> CommandOutcome {
         let child_id = session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        self.spawn(&spec, child_id, Some(parent_local_id)).await?;
-        Ok(Handled::Done)
+        self.spawn(&spec, child_id, Some(parent_local_id), command_id).await
     }
 
     async fn reply(
@@ -458,27 +494,25 @@ impl SessionDriver for OneshotDriver {
         local_id: String,
         text: String,
         _ask_picks: Option<Vec<Vec<usize>>>,
-        env: std::collections::BTreeMap<String, String>,
-        _command_id: Option<uuid::Uuid>,
+        env: BTreeMap<String, String>,
+        command_id: Option<uuid::Uuid>,
         _turn_id: Option<uuid::Uuid>,
     ) -> CommandOutcome {
-        self.reply(&local_id, &text, env).await?;
-        Ok(Handled::Done)
+        self.reply(&local_id, &text, env, command_id).await
     }
 
     async fn send_message(&mut self, local_id: String, text: String) -> CommandOutcome {
-        self.reply(&local_id, &text, std::collections::BTreeMap::new()).await?;
-        Ok(Handled::Done)
+        self.reply(&local_id, &text, BTreeMap::new(), None).await
     }
 
     async fn resume(
         &mut self,
         local_id: String,
         working_dir: Option<String>,
-        _env: std::collections::BTreeMap<String, String>,
+        _env: BTreeMap<String, String>,
+        command_id: Option<uuid::Uuid>,
     ) -> CommandOutcome {
-        self.resume(&local_id, working_dir).await?;
-        Ok(Handled::Done)
+        self.resume(&local_id, working_dir, command_id).await
     }
 
     async fn kill(&mut self, local_id: String, _signal: Option<i32>) -> CommandOutcome {
@@ -491,7 +525,7 @@ impl SessionDriver for OneshotDriver {
         local_id: String,
         _command_id: Option<uuid::Uuid>,
     ) -> CommandOutcome {
-        self.kill(&local_id).await;
+        self.end_current(&local_id).await;
         Ok(Handled::Done)
     }
 
@@ -502,7 +536,6 @@ impl SessionDriver for OneshotDriver {
         _initiator: cctui_proto::adapter::RemoveInitiator,
     ) -> CommandOutcome {
         self.kill(&local_id).await;
-        self.names.remove(&local_id);
         self.cwds.remove(&local_id);
         self.hook_postures.remove(&local_id);
         self.forget(&local_id);
@@ -516,24 +549,11 @@ impl SessionDriver for OneshotDriver {
         request_id: String,
         allow: bool,
     ) -> CommandOutcome {
-        // Headless: the only carrier is the bidirectional PreToolUse hook
-        // long-polling in the listener; there is no PTY keystroke fallback.
-        let key = (local_id.clone(), request_id.clone());
-        let hook = self.pending_perm_hooks.lock().ok().and_then(|mut m| m.remove(&key));
-        if let Some(tx) = hook {
-            if tx.send(allow).is_ok() {
-                tracing::info!(%local_id, %request_id, allow, "oneshot answered permission via hook");
-                return Ok(Handled::Done);
-            }
-            tracing::debug!(%local_id, %request_id, "oneshot perm hook receiver gone");
-        } else {
-            tracing::warn!(%local_id, %request_id, "oneshot: no pending permission hook to answer");
-        }
+        self.answer_permission(local_id, request_id, allow);
         Ok(Handled::Done)
     }
 
-    async fn rename(&mut self, local_id: String, name: String) -> CommandOutcome {
-        self.names.insert(local_id, name);
+    async fn rename(&mut self, _local_id: String, _name: String) -> CommandOutcome {
         Ok(Handled::Done)
     }
 
@@ -571,25 +591,6 @@ fn started_meta(
     }
 }
 
-/// The idle [`AdapterEvent::Status`] emitted after a successful oneshot turn:
-/// the conversation is done with this turn but stays resumable (mirrors how the
-/// bg worker idles awaiting input).
-fn idle_status(local_id: &str) -> AdapterEvent {
-    AdapterEvent::Status {
-        local_id: local_id.to_owned(),
-        tempo: Some("idle".to_owned()),
-        state: Some("done".to_owned()),
-        detail: None,
-        activity: None,
-        name: None,
-        intent: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        children: Vec::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::control::{ConfigRootOverride, HookPosture, HookSettingsError};
@@ -624,8 +625,8 @@ mod tests {
         .unwrap()
     }
 
-    fn refused_for_hook_settings(launched: anyhow::Result<()>) {
-        let err = launched.expect_err("the launch was not refused");
+    fn refused_for_hook_settings(launched: CommandOutcome) {
+        let Err(err) = launched else { panic!("the launch was not refused") };
         assert!(err.downcast_ref::<HookSettingsError>().is_some(), "{err:#}");
     }
 
@@ -635,7 +636,7 @@ mod tests {
         let _root = ConfigRootOverride::unwritable(tmp.path());
         let (mut d, mut events) = refusing_driver(tmp.path());
         let id = "5e550001-0000-4000-8000-000000000000".to_owned();
-        refused_for_hook_settings(d.spawn(&policy_spec(tmp.path()), id, None).await);
+        refused_for_hook_settings(d.spawn(&policy_spec(tmp.path()), id, None, None).await);
         assert!(d.running.is_empty(), "no `claude -p` child was started");
         assert!(d.cwds.is_empty() && d.hook_postures.is_empty());
         assert!(events.try_recv().is_err(), "no SessionStarted for a refused spawn");
@@ -649,9 +650,91 @@ mod tests {
         let id = "5e550002-0000-4000-8000-000000000000";
         d.cwds.insert(id.to_owned(), tmp.path().to_string_lossy().into_owned());
         d.hook_postures.insert(id.to_owned(), HookPosture::default());
-        refused_for_hook_settings(d.reply(id, "next", std::collections::BTreeMap::new()).await);
+        refused_for_hook_settings(d.reply(id, "next", BTreeMap::new(), None).await);
         assert!(d.running.is_empty(), "no `claude -p` child was started");
         assert!(events.try_recv().is_err());
+    }
+
+    async fn next(events: &mut mpsc::Receiver<AdapterEvent>) -> AdapterEvent {
+        tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .expect("the event arrives within the bound")
+            .expect("event stream open")
+    }
+
+    /// A `claude` that logs its prompt and then works until `finish` exists. A
+    /// child process writes it: a write handle of this one, copied into the
+    /// fork of another test, would make the run fail with ETXTBSY.
+    fn working_driver(tmp: &std::path::Path) -> (OneshotDriver, mpsc::Receiver<AdapterEvent>) {
+        let (d, events) = refusing_driver(tmp);
+        let script = format!(
+            "#!/bin/sh\ncd '{}'\nfor prompt; do :; done\necho \"$prompt\" >> prompts\n\
+             while [ ! -e finish ]; do sleep 0.05; done\n",
+            tmp.display()
+        );
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf %s \"$1\" > \"$2\" && chmod +x \"$2\"", "sh"])
+            .args([&script, &d.cfg.claude_bin])
+            .status()
+            .unwrap();
+        assert!(written.success());
+        (d, events)
+    }
+
+    #[tokio::test]
+    async fn a_running_turn_leaves_the_driver_free_to_stop_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _root = ConfigRootOverride::set(tmp.path());
+        let (mut d, mut events) = working_driver(tmp.path());
+        let id = "5e550005-0000-4000-8000-000000000000";
+        d.register(id, &tmp.path().to_string_lossy());
+
+        let command = uuid::Uuid::new_v4();
+        let sent = d.reply(id, "first", BTreeMap::new(), Some(command));
+        let bound = std::time::Duration::from_secs(10);
+        let sent = tokio::time::timeout(bound, sent).await.expect("not until the turn is over");
+        assert!(matches!(sent, Ok(Handled::Deferred)));
+        let started = next(&mut events).await;
+        assert!(
+            matches!(started, AdapterEvent::CommandResult { command_id, ok: true, .. } if command_id == command),
+            "{started:?}"
+        );
+
+        // A second message is taken at once and runs after the first.
+        let sent = d.reply(id, "second", BTreeMap::new(), Some(uuid::Uuid::new_v4())).await;
+        assert!(matches!(sent, Ok(Handled::Done)));
+
+        let stop = d.interrupt(id.to_owned(), None);
+        let stopped = tokio::time::timeout(bound, stop).await.expect("Stop ends the turn");
+        assert!(matches!(stopped, Ok(Handled::Done)));
+        let stopped = next(&mut events).await;
+        assert!(matches!(stopped, AdapterEvent::Status { .. }), "{stopped:?}");
+        std::fs::write(tmp.path().join("finish"), b"").unwrap();
+        let finished = next(&mut events).await;
+        assert!(matches!(finished, AdapterEvent::Status { .. }), "{finished:?}");
+        let prompts = std::fs::read_to_string(tmp.path().join("prompts")).unwrap();
+        assert!(prompts.ends_with("second\n"), "{prompts}");
+    }
+
+    #[tokio::test]
+    async fn a_message_dropped_behind_a_running_turn_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _root = ConfigRootOverride::set(tmp.path());
+        let (mut d, mut events) = working_driver(tmp.path());
+        let id = "5e550006-0000-4000-8000-000000000000";
+        d.register(id, &tmp.path().to_string_lossy());
+        for text in ["first", "second"] {
+            let sent = d.reply(id, text, BTreeMap::new(), Some(uuid::Uuid::new_v4())).await;
+            assert!(sent.is_ok());
+        }
+        d.kill(id).await;
+        let said = loop {
+            if let AdapterEvent::Message { payload, .. } = next(&mut events).await {
+                break payload;
+            }
+        };
+        assert_eq!(said["role"], "system_marker");
+        assert!(said["text"].as_str().unwrap().ends_with("\nsecond"), "{said}");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 	// The one route navigation: icon over label with the Sessions badge. At the
 	// bottom it is the fixed phone bar; in the header it is the same items laid
 	// out the same way. Which one shows is the nav position setting.
-	import { page } from '$app/state';
+	import { navigating, page } from '$app/state';
 	import { Badge, Icon } from '@dorsk/tsumikit';
 	import NavLink from '#lib/components/atoms/NavLink.svelte';
 	import { usePlugins, useSessions } from '#lib/queries/index.ts';
@@ -21,6 +21,8 @@
 		(sessions.data?.sessions ?? []).filter((s) => !nestsUnderParent(s) && (s.unread_count ?? 0) > 0)
 			.length
 	);
+	/** The tapped entry is marked at once, before its page has loaded. */
+	const pathname = $derived((navigating.to?.url ?? page.url).pathname);
 	const plugins = usePlugins();
 	const items = $derived(
 		navItems({
@@ -38,7 +40,7 @@
 >
 	<div class="nav-inner">
 		{#each items as it (it.href)}
-			{@const active = isNavActive(it.href, page.url.pathname)}
+			{@const active = isNavActive(it.href, pathname)}
 			<NavLink
 				href={it.href}
 				aria-current={active ? 'page' : undefined}
@@ -111,10 +113,29 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
+	/* Seven names do not fit a phone: only the open page keeps its own, the
+	   others are read out but not seen. */
+	@media (max-width: 40rem) {
+		.nav.bar .lbl {
+			position: absolute;
+			width: 1px;
+			height: 1px;
+			clip-path: inset(50%);
+		}
+		.nav.bar .active .lbl {
+			position: static;
+			width: auto;
+			height: auto;
+			max-width: none;
+			overflow: visible;
+			clip-path: none;
+		}
+	}
 	/* In the header the nav takes what the brand and the account cluster leave,
 	   so a label gives way inside its own cell rather than running over whatever
 	   sits beside it. */
 	.cell {
+		position: relative;
 		display: flex;
 		width: 100%;
 		height: 100%;

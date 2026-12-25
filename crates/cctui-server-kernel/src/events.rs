@@ -25,6 +25,7 @@ pub mod kind {
     pub const SESSION_ARCHIVED: &str = "session.archived";
     pub const SESSION_UNARCHIVED: &str = "session.unarchived";
     pub const SESSION_FORKED: &str = "session.forked";
+    pub const SESSION_DETACHED: &str = "session.detached";
     pub const SESSION_RESUMED: &str = "session.resumed";
     pub const SESSION_AUTO_RESUMED: &str = "session.auto_resumed";
     pub const SESSION_KILLED: &str = "session.killed";
@@ -234,6 +235,7 @@ pub fn render_summary(kind_name: &str, event: &Event) -> String {
             _ => format!("{} archived", session()),
         },
         kind::SESSION_UNARCHIVED => format!("{} unarchived", session()),
+        kind::SESSION_DETACHED => format!("{} detached from its parent", session()),
         kind::SESSION_FORKED => str_of(d, "child_session_id").map_or_else(
             || format!("{} forked", session()),
             |child| format!("{} forked into {}", session(), short_id(child)),
@@ -382,7 +384,11 @@ pub use cctui_proto::api::events::EventRecord;
 /// detached path only logs.
 ///
 /// [`ServerEvent::Event`]: cctui_proto::ws::ServerEvent::Event
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_now", kind = %event.kind, session_id = ?event.session_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(kind = %event.kind, session_id = ?event.session_id)
+)]
 pub async fn record_now(
     pool: &sqlx::PgPool,
     bus: &Bus,
@@ -468,11 +474,9 @@ async fn enrich(pool: &sqlx::PgPool, event: &mut Event) {
 pub const RETENTION_KEY: &str = "event_retention_days";
 pub const DEFAULT_RETENTION_DAYS: i64 = 90;
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "retention_days"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn retention_days(pool: &sqlx::PgPool) -> i64 {
-    sqlx::query_scalar::<_, Value>("SELECT value FROM instance_settings WHERE key = $1")
-        .bind(RETENTION_KEY)
-        .fetch_optional(pool)
+    crate::store::settings::instance_setting(pool, RETENTION_KEY)
         .await
         .ok()
         .flatten()
@@ -482,7 +486,7 @@ pub async fn retention_days(pool: &sqlx::PgPool) -> i64 {
 }
 
 /// Delete rows older than the retention window; the number removed.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "prune"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn prune(pool: &sqlx::PgPool) -> u64 {
     let days = retention_days(pool).await;
     if days == 0 {

@@ -11,7 +11,7 @@ use crate::state::AppState;
 use cctui_server_kernel::auth::{AuthContext, Scope};
 use cctui_server_kernel::error::AppError;
 use cctui_server_notify::notify::prefs::NotificationStage;
-use cctui_server_sessions::routes::settings::{SettingsPayload, put_settings};
+use cctui_server_sessions::routes::settings::{SettingsPayload, get_settings, put_settings};
 
 fn caller(user_id: Uuid) -> AuthContext {
     AuthContext {
@@ -111,7 +111,8 @@ async fn the_server_endpoint_is_offered_to_the_instance_owner_only() {
 }
 
 async fn put(state: &AppState, who: Uuid, data: Value) -> Result<SettingsPayload, AppError> {
-    let body = SettingsPayload { version: 1, data, revision: None };
+    let read = get_settings(State(state.clone()), Extension(caller(who))).await.unwrap().0;
+    let body = SettingsPayload { version: 1, data, revision: read.revision };
     put_settings(State(state.clone()), Extension(caller(who)), Json(body)).await.map(|j| j.0)
 }
 

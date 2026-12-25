@@ -24,12 +24,15 @@ macro_rules! legacy_state {
 }
 
 fn not_pending() -> AppError {
-    AppError::new(StatusCode::NOT_FOUND, "no pending scheduled message with that id")
+    AppError::not_found("no pending scheduled message with that id")
 }
 
 fn validate_body(body: &str) -> Result<(), &'static str> {
     if body.trim().is_empty() { Err("message must not be empty") } else { Ok(()) }
 }
+
+const HIDDEN_TEXT_LOST: &str = "this message has a redacted part that is not shown here: write it \
+     again between <redacted> and </redacted>, or leave the text as it is";
 
 #[derive(Debug, Deserialize)]
 pub struct PatchScheduled {
@@ -75,6 +78,7 @@ pub struct ScheduledMessage {
     pub sent_at: Option<DateTime<Utc>>,
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn schedule<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -82,14 +86,14 @@ pub async fn schedule<S: SessionsContext>(
     content: &str,
     raw_deliver_at: &str,
 ) -> ApiResult<(StatusCode, Json<SpawnResponse>)> {
-    validate_body(content).map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e))?;
+    validate_body(content).map_err(AppError::bad_request)?;
     let deliver_at = parse_deliver_at(raw_deliver_at, Utc::now())
-        .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let (body, sealed_body) = seal(content, crate::crypto::vault_key)
-        .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| AppError::bad_request(e.to_string()))?;
+    let (body, sealed_body) =
+        seal(content, crate::crypto::vault_key).map_err(AppError::bad_request)?;
     let owner = crate::inbox::store::session_lane_owner(state.pool(), session_id)
         .await?
-        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no session with that id"))?
+        .ok_or_else(|| AppError::not_found("no session with that id"))?
         .unwrap_or(ctx.user_id);
     let lane_id = crate::inbox::store::session_lane(state.pool(), owner, session_id).await?;
     let id: uuid::Uuid = sqlx::query_scalar(
@@ -118,6 +122,7 @@ pub async fn schedule<S: SessionsContext>(
 }
 
 /// Pending, dead-lettered, and the last day of delivered messages.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn list<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -141,25 +146,59 @@ pub async fn list<S: SessionsContext>(
     Ok(Json(rows))
 }
 
+/// Whether `body` is an edit of the shown text of a sealed message that would
+/// send the mask in place of what it hides.
+#[tracing::instrument(target = "otel", skip_all)]
+async fn loses_hidden_text(
+    pool: &sqlx::PgPool,
+    queue_id: uuid::Uuid,
+    body: &str,
+) -> sqlx::Result<bool> {
+    if !body.contains(cctui_crypto::redact::USER_PLACEHOLDER) {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM inbox_events \
+                         WHERE id = $1 AND sealed_body IS NOT NULL AND body <> $2)",
+    )
+    .bind(queue_id)
+    .bind(body)
+    .fetch_one(pool)
+    .await
+}
+
+/// New words make the caller the author: they go out under the rights of
+/// whoever wrote them. A changed time alone leaves the author.
+///
+/// So do the words as [`list`] shows them: what they hide stays sealed.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn update<S: SessionsContext>(
     State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
     Path((session_id, queue_id)): Path<(String, uuid::Uuid)>,
     Json(patch): Json<PatchScheduled>,
 ) -> ApiResult<StatusCode> {
-    let patch =
-        validate_patch(patch, Utc::now()).map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e))?;
+    let patch = validate_patch(patch, Utc::now()).map_err(AppError::bad_request)?;
+    if let Some(body) = patch.body.as_deref()
+        && loses_hidden_text(state.pool(), queue_id, body).await?
+    {
+        return Err(AppError::bad_request(HIDDEN_TEXT_LOST));
+    }
     let (body, sealed_body) = match patch.body.as_deref() {
         None => (None, None),
         Some(body) => {
-            let (body, sealed) = seal(body, crate::crypto::vault_key)
-                .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e))?;
+            let (body, sealed) =
+                seal(body, crate::crypto::vault_key).map_err(AppError::bad_request)?;
             (Some(body), sealed)
         }
     };
     let res = sqlx::query(
         "UPDATE inbox_events e SET \
            body = COALESCE($3, e.body), \
-           sealed_body = CASE WHEN $3::text IS NULL THEN e.sealed_body ELSE $5 END, \
+           sealed_body = CASE WHEN $3::text IS NULL OR ($3 = e.body AND $5::text IS NULL) \
+                              THEN e.sealed_body ELSE $5 END, \
+           user_id = CASE WHEN $3::text IS NULL OR ($3 = e.body AND $5::text IS NULL) \
+                          THEN e.user_id ELSE $6 END, \
            not_before = COALESCE($4, e.not_before), \
            next_attempt_at = COALESCE($4, e.next_attempt_at), \
            attempts = CASE WHEN $4 IS NULL THEN e.attempts ELSE 0 END \
@@ -172,6 +211,7 @@ pub async fn update<S: SessionsContext>(
     .bind(body)
     .bind(patch.deliver_at)
     .bind(sealed_body)
+    .bind(ctx.user_id)
     .execute(state.pool())
     .await?;
     if res.rows_affected() == 0 {
@@ -180,6 +220,7 @@ pub async fn update<S: SessionsContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn cancel<S: SessionsContext>(
     State(state): State<S>,
     Path((session_id, queue_id)): Path<(String, uuid::Uuid)>,
@@ -200,6 +241,7 @@ pub async fn cancel<S: SessionsContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn send_now<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -208,7 +250,7 @@ pub async fn send_now<S: SessionsContext>(
     crate::routes::sessions::authorize_reply(&state, &ctx, &session_id).await?;
     let row = claim_one(state.pool(), &session_id, queue_id).await?.ok_or_else(not_pending)?;
     let held = row.held();
-    let outcome = deliver(&state, row).await;
+    let outcome = deliver(&state, row, Some(&ctx)).await;
     settle(state.pool(), held, outcome)
         .await?
         .map_err(|e| AppError::new(StatusCode::SERVICE_UNAVAILABLE, e))?;

@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
+	import { pushState } from '$app/navigation';
 	import { page } from '$app/state';
 	import { ConfirmModal, Spinner, Text, maxWidth, media } from '@dorsk/tsumikit';
 	import type { ContextItem } from '@bindings/ContextItem';
@@ -13,6 +14,7 @@
 		filterCounts,
 		isBuiltin,
 		membersOf,
+		ownersOf,
 		stepEntry,
 		visibleItems,
 		type Filter,
@@ -29,9 +31,12 @@
 	import ContextDetail from './ContextDetail.svelte';
 
 	const NEW = '__new__';
-	const itemsQ = useContextItems();
-	useHarnesses();
 	const w = useContextWorld();
+	const itemsQ = useContextItems(
+		() => true,
+		() => w.isAdmin
+	);
+	useHarnesses();
 	const ops = useContextOps();
 	const narrow = media(maxWidth('lg'));
 
@@ -40,17 +45,24 @@
 	let view = $state<'list' | 'matrix'>('list');
 	let sort = $state<SortKey>('enforced');
 	let target = $state<string | null>(null);
+	let owner = $state<string | null>(null);
 	let selected = $state<string | null>(null);
 	let tab = $state<DetailTab>('content');
 	let dirty = $state(false);
 	let checked = $state<Set<string>>(new Set());
 	let leaving = $state<{ id: string | null; tab: DetailTab } | null>(null);
 	let searchEl = $state<HTMLInputElement | null>(null);
+	// True while the open entry owns a history entry that Back should pop.
+	let pushed = false;
 
-	const items = $derived(itemsQ.data ?? []);
+	const loaded = $derived(itemsQ.data ?? []);
+	const itemOwners = $derived(ownersOf(loaded, w.meId, w.ownerName));
+	const items = $derived(
+		owner && itemOwners.some((o) => o.id === owner) ? loaded.filter((i) => i.user_id === owner) : loaded
+	);
 	const rows = $derived(visibleItems(items, { filter, q, target, sort }, w.world));
 	const counts = $derived(filterCounts(items));
-	const current = $derived(selected && selected !== NEW ? (items.find((i) => i.id === selected) ?? null) : null);
+	const current = $derived(selected && selected !== NEW ? (loaded.find((i) => i.id === selected) ?? null) : null);
 	const open = $derived(selected === NEW || current !== null);
 	const matrix = $derived(view === 'matrix' && !narrow.matches);
 	const harnesses = $derived(harnessTable().map((h) => ({ id: h.id, label: h.label })));
@@ -67,10 +79,34 @@
 		}
 	});
 
+	const entryInHistory = $derived(!!(page.state as { contextEntry?: boolean }).contextEntry);
+	$effect(() => {
+		if (!entryInHistory) untrack(onHistoryBack);
+	});
+
+	function onHistoryBack() {
+		if (!pushed) return;
+		pushed = false;
+		if (selected === null) return;
+		if (dirty) {
+			remember();
+			leaving = { id: null, tab };
+		} else show(null, 'content');
+	}
+	function remember() {
+		pushState('', { contextEntry: true });
+		pushed = true;
+	}
 	function show(id: string | null, next: DetailTab) {
+		const wasOpen = selected !== null;
 		selected = id;
 		tab = id === NEW ? 'content' : next;
 		dirty = false;
+		if (id !== null && !wasOpen) remember();
+		else if (id === null && pushed) {
+			pushed = false;
+			history.back();
+		}
 	}
 	function request(id: string | null, next: DetailTab = tab) {
 		if (id === selected) return;
@@ -126,7 +162,9 @@
 		bind:q
 		bind:filter
 		bind:view
+		bind:owner
 		bind:searchEl
+		owners={itemOwners}
 		{counts}
 		checked={checked.size}
 		narrow={narrow.matches}
@@ -147,6 +185,7 @@
 				count={(id) => appliedTo(items, id, w.world).length}
 				onpick={pickTarget}
 				oncreate={newGroup}
+				narrow={narrow.matches}
 			/>
 		{/if}
 		<section class="mid" aria-label={m.context_page_entries()}>
@@ -199,6 +238,8 @@
 					isGroup={w.isGroup}
 					name={w.name}
 					labelName={w.labelName}
+					owner={w.foreignOwner}
+					nameOn={w.nameOn}
 					onopen={(id) => request(id)}
 					{oncheck}
 					onenforce={(item: ContextItem, on: boolean) => ops.enforced(item, on)}
@@ -209,6 +250,7 @@
 			{#key selected}
 				<ContextDetail
 					item={current}
+					ownerName={w.foreignOwner(current)}
 					world={w.world}
 					isAdmin={w.isAdmin}
 					groups={w.groupCols}
@@ -218,7 +260,7 @@
 					showMachines={w.spawn}
 					showLabels={hasFeature('organising')}
 					isGroup={w.isGroup}
-					name={w.name}
+					name={w.nameOn(current)}
 					labelName={w.labelName}
 					summary={w.summary}
 					bind:tab

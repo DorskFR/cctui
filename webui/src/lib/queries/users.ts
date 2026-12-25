@@ -3,9 +3,11 @@ import { api } from "../api";
 import { endpoints } from "./endpoints";
 import { qk } from "./keys";
 import { hasFeature } from "#lib/features.svelte.ts";
+import { path } from "@bindings/routes";
 import type { CreateUserResponse } from "@bindings/CreateUserResponse";
 import type { MintTokenResponse } from "@bindings/MintTokenResponse";
 import type { MintKeyResponse } from "@bindings/MintKeyResponse";
+import type { RevokeKeysResponse } from "@bindings/RevokeKeysResponse";
 import type { DispatchPolicy } from "@bindings/DispatchPolicy";
 import type { DispatchPolicyRules } from "@bindings/DispatchPolicyRules";
 
@@ -154,6 +156,12 @@ export function useUserActions() {
       await api.del<void>(`/admin/machines/${id}`);
       invalUser(userId);
     },
+    // One of the caller's own machines; needs no admin.
+    revokeOwnMachine: async (id: string) => {
+      await api.del<void>(path("delete_machines_by_machine", { machine_id: id }));
+      qc.invalidateQueries({ queryKey: qk.machineResources });
+      invalUsers();
+    },
     purgeMachine: async (userId: string, id: string) => {
       await api.del<void>(`/admin/machines/${id}/purge`);
       invalUser(userId);
@@ -171,11 +179,12 @@ export function useUserActions() {
       userId: string,
       label: string | null,
       scopes: string[],
+      expires: Date | null = null,
     ): Promise<MintKeyResponse> => {
       const r = await api.post<MintKeyResponse>(`/users/${userId}/keys`, {
         label,
         scopes,
-        expires_at: null,
+        expires_at: expires?.toISOString() ?? null,
       });
       invalUser(userId);
       return r;
@@ -189,6 +198,21 @@ export function useUserActions() {
     revokeKey: async (userId: string, keyId: string) => {
       await api.del<void>(`/users/${userId}/keys/${keyId}`);
       invalUser(userId);
+    },
+    // Each key is revoked on its own: the reply carries one outcome per key,
+    // so a refused key is reported instead of silently left active.
+    revokeKeys: async (
+      userId: string,
+      ids: string[],
+    ): Promise<RevokeKeysResponse> => {
+      try {
+        return await api.post<RevokeKeysResponse>(
+          `/users/${userId}/keys/revoke`,
+          { ids },
+        );
+      } finally {
+        invalUser(userId);
+      }
     },
     setDispatchPolicy: async (
       userId: string,

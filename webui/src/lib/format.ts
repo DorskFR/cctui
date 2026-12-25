@@ -19,16 +19,6 @@ export function compact(n: number): string {
 	return `${v.toFixed(TIERS[i].digits(v))}${TIERS[i].suffix}`;
 }
 
-/** Human uptime from seconds: "2d 3h", "4h 10m", "12m". */
-export function uptime(secs: number): string {
-	const d = Math.floor(secs / 86400);
-	const h = Math.floor((secs % 86400) / 3600);
-	const m = Math.floor((secs % 3600) / 60);
-	if (d > 0) return `${d}d ${h}h`;
-	if (h > 0) return `${h}h ${m}m`;
-	return `${m}m`;
-}
-
 /** Map a session status to a badge color class (active = green, etc.). */
 export function statusBadgeTone(status: string): 'ok' | 'info' | 'danger' | 'neutral' {
 	switch (status) {
@@ -59,9 +49,10 @@ export function modelShort(model: string): string {
 const FAMILIES = ['opus', 'sonnet', 'haiku', 'fable', 'gpt', 'o1', 'o3', 'o4', 'gemini', 'grok'];
 
 export function modelFamily(model: string): string {
-	const m = model.toLowerCase();
+	const m = modelShort(model).toLowerCase();
 	for (const fam of FAMILIES) {
-		if (m.includes(fam)) return fam;
+		// `o1` and its kin are short enough to turn up inside other words.
+		if (/^o\d$/.test(fam) ? new RegExp(`(^|[^a-z0-9])${fam}`).test(m) : m.includes(fam)) return fam;
 	}
 	return modelShort(model).split(/[-\s]/)[0] || model;
 }
@@ -83,7 +74,7 @@ function distinctPrefix(word: string): string {
 /** The narrowest a model can still be named in ("claude-opus-4-8" → "Op.",
  *  "gpt-5.6-terra" → "Te.", "claude-sonnet-5" → "Son."). */
 export function modelAbbrev(model: string): string {
-	const m = model.toLowerCase();
+	const m = modelShort(model).toLowerCase();
 	const word = CODENAMES.find((c) => new RegExp(`(^|[^a-z])${c}([^a-z]|$)`).test(m)) ?? modelFamily(model);
 	if (word === 'gpt') return 'GPT';
 	return `${distinctPrefix(word).replace(/^./, (c) => c.toUpperCase())}.`;
@@ -93,7 +84,7 @@ export function modelAbbrev(model: string): string {
  *  (`ci-runner-01`, `dev2`), so a bare first letter renders them identically;
  *  any trailing number is kept, without its padding. */
 export function machineInitial(label: string): string {
-	const head = label.match(/[a-z0-9]/i)?.[0];
+	const head = label.match(/[\p{L}\p{N}]/u)?.[0];
 	if (!head) return '?';
 	const tail = label.match(/(\d+)\s*$/)?.[1];
 	return tail === undefined ? head.toUpperCase() : `${head.toUpperCase()}${Number(tail)}`;
@@ -122,4 +113,23 @@ export function machineTint(label: string, hue?: number | null): string {
 		'color:hsl(var(--mh) var(--mach-fg-sl));' +
 		'border-color:hsl(var(--mh) var(--mach-border-sl))'
 	);
+}
+
+const HOME = /^\/(?:home|Users)\/[^/]+(?=\/|$)/;
+const GLOB = /[*?[\]{}]/;
+
+/** Fish `prompt_pwd` style: `/Users/me/Documents/Dev/x` → `~/D/D/x`. */
+export function fishPath(path: string): string {
+	const trimmed = path.length > 1 ? path.replace(/\/+$/, '') : path;
+	if (trimmed === '' || trimmed === '/') return path === '' ? '' : '/';
+	const homed = trimmed.replace(HOME, '~');
+	const segs = homed.split('/');
+	const last = segs.length - 1;
+	return segs
+		.map((seg, i) => {
+			if (i === last || seg === '' || seg === '~' || GLOB.test(seg)) return seg;
+			const chars = [...seg];
+			return chars.slice(0, seg.startsWith('.') ? 2 : 1).join('');
+		})
+		.join('/');
 }

@@ -55,6 +55,8 @@ pub(super) struct DispatchDoneTracker {
     seen_busy: bool,
     idle_since: Option<Instant>,
     done: bool,
+    /// Done, and the marker is still to be written.
+    unwritten: bool,
     last_transcript_offset: Option<u64>,
 }
 
@@ -72,6 +74,7 @@ impl DispatchDoneTracker {
             seen_busy: false,
             idle_since: None,
             done: false,
+            unwritten: false,
             last_transcript_offset: None,
         }
     }
@@ -131,13 +134,20 @@ impl DispatchDoneTracker {
         self.seen_busy = true;
     }
 
-    /// Feed one poll observation. Returns `true` exactly once: when the
+    /// The marker could not be written: the next idle poll asks for it again.
+    /// The session stays finished.
+    pub const fn marker_failed(&mut self) {
+        self.unwritten = true;
+    }
+
+    /// Feed one poll observation. Returns `true` when the marker is to be
+    /// written, once unless [`Self::marker_failed`] says it was not: when the
     /// session has been busy at least once (so a slow cold start is never
     /// mistaken for completion) and has then stayed non-busy for the full
     /// settle window.
     pub fn observe(&mut self, busy: bool, now: Instant) -> bool {
         if self.done {
-            return false;
+            return !busy && std::mem::take(&mut self.unwritten);
         }
         if busy {
             self.seen_busy = true;
@@ -157,6 +167,8 @@ impl DispatchDoneTracker {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -166,107 +178,6 @@ mod tests {
             Path::new("/tmp/jobs"),
             Duration::from_secs(settle_secs),
         )
-    }
-
-    #[test]
-    fn short_and_marker_path_derive_from_session_id() {
-        let t = tracker(60);
-        assert_eq!(t.short(), "abcd1234");
-        assert_eq!(t.marker_path(), Path::new("/tmp/jobs/abcd1234/dispatch_done"));
-    }
-
-    #[test]
-    fn idle_before_any_busy_never_fires() {
-        // A slow cold start (never seen busy) must not be read as done.
-        let mut t = tracker(60);
-        let start = Instant::now();
-        assert!(!t.observe(false, start));
-        assert!(!t.observe(false, start + Duration::from_hours(1)));
-        assert!(!t.seen_busy());
-    }
-
-    #[test]
-    fn fires_once_after_busy_then_settled_idle() {
-        let mut t = tracker(60);
-        let start = Instant::now();
-        assert!(!t.observe(true, start));
-        assert!(t.seen_busy());
-        assert!(!t.observe(false, start + Duration::from_secs(10)), "idle < settle");
-        assert!(!t.observe(false, start + Duration::from_secs(69)), "59s idle < settle");
-        assert!(t.observe(false, start + Duration::from_secs(71)), "61s idle >= settle");
-        assert!(!t.observe(false, start + Duration::from_secs(200)), "fires exactly once");
-    }
-
-    #[test]
-    fn busy_flicker_resets_the_settle_clock() {
-        // A pause between tool calls (idle for less than the settle window,
-        // then busy again) must not fire.
-        let mut t = tracker(60);
-        let start = Instant::now();
-        assert!(!t.observe(true, start));
-        assert!(!t.observe(false, start + Duration::from_secs(30)));
-        assert!(!t.observe(true, start + Duration::from_secs(50)), "back to work");
-        assert!(
-            !t.observe(false, start + Duration::from_secs(70)),
-            "clock restarted at the second idle"
-        );
-        assert!(t.observe(false, start + Duration::from_secs(131)));
-    }
-
-    #[test]
-    fn a_reply_between_polls_counts_as_work() {
-        let mut t = tracker(60);
-        let start = Instant::now();
-        assert!(!t.observe(false, start), "idle before the answer landed");
-        t.note_reply();
-        assert!(t.seen_busy());
-        assert!(!t.observe(false, start + Duration::from_secs(2)), "idle < settle");
-        assert!(t.observe(false, start + Duration::from_secs(63)), "settled idle after the reply");
-        assert!(t.finished(false));
-    }
-
-    #[test]
-    fn a_reply_does_not_end_a_session_still_working_or_blocked() {
-        let mut t = tracker(60);
-        let start = Instant::now();
-        t.note_reply();
-        for (secs, tempo, state) in [
-            (100, Some("active"), "working"),
-            (200, Some("blocked"), "done"),
-            (300, None, "running"),
-        ] {
-            let busy = DispatchDoneTracker::is_busy(tempo, Some(state));
-            assert!(!t.observe(busy, start + Duration::from_secs(secs)));
-        }
-        assert!(!t.finished(false), "the settle clock never ran");
-        assert!(!t.observe(false, start + Duration::from_secs(301)));
-        assert!(t.observe(false, start + Duration::from_secs(361)));
-    }
-
-    #[test]
-    fn reply_classification() {
-        let msg = |role: &str| AdapterEvent::Message {
-            local_id: "s".into(),
-            payload: serde_json::json!({ "role": role, "text": "391" }),
-            turn_id: None,
-        };
-        assert!(is_reply(&msg("assistant")));
-        assert!(is_reply(&AdapterEvent::ToolUse {
-            local_id: "s".into(),
-            payload: serde_json::json!({}),
-        }));
-        assert!(!is_reply(&msg("user")), "the dispatched prompt is not work");
-        assert!(!is_reply(&msg("system_marker")));
-    }
-
-    #[test]
-    fn transcript_growth_reports_only_on_increase() {
-        let mut t = tracker(60);
-        assert!(!t.transcript_grew(0), "first observation sets the baseline, no growth");
-        assert!(!t.transcript_grew(0), "unchanged offset is not growth");
-        assert!(t.transcript_grew(128), "offset advanced");
-        assert!(!t.transcript_grew(128), "held after advancing");
-        assert!(t.transcript_grew(256), "advanced again");
     }
 
     #[test]
@@ -294,24 +205,6 @@ mod tests {
     }
 
     #[test]
-    fn finished_needs_settled_idle_or_a_verdict_after_work() {
-        let mut t = tracker(60);
-        let start = Instant::now();
-        assert_eq!(t.session_id(), "abcd1234-5678-90ab-cdef-000000000000");
-        assert!(!t.finished(false));
-        assert!(!t.finished(true), "a verdict before any work is a failed start, not a finish");
-
-        assert!(!t.observe(true, start));
-        assert!(!t.finished(false), "working, no verdict yet");
-        assert!(t.finished(true), "wrote its verdict after working");
-
-        assert!(!t.observe(false, start + Duration::from_secs(1)));
-        assert!(!t.finished(false), "idle, not yet settled");
-        assert!(t.observe(false, start + Duration::from_secs(62)));
-        assert!(t.finished(false), "settled idle after work");
-    }
-
-    #[test]
     fn result_written_requires_a_json_verdict() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("result.json");
@@ -322,28 +215,5 @@ mod tests {
         assert!(!result_written(&path), "truncated");
         std::fs::write(&path, br#"{"task_id":"t","status":"success"}"#).unwrap();
         assert!(result_written(&path));
-    }
-
-    #[test]
-    fn busy_classification() {
-        assert!(DispatchDoneTracker::is_busy(Some("active"), None));
-        assert!(DispatchDoneTracker::is_busy(Some("blocked"), Some("done")));
-        assert!(
-            !DispatchDoneTracker::is_busy(Some("idle"), Some("working")),
-            "a stale working label must not outlive an idle turn"
-        );
-        assert!(DispatchDoneTracker::is_busy(None, Some("running")));
-        assert!(DispatchDoneTracker::is_busy(None, Some("working")));
-        assert!(!DispatchDoneTracker::is_busy(Some("idle"), Some("done")));
-        assert!(!DispatchDoneTracker::is_busy(None, None));
-        assert!(!DispatchDoneTracker::is_busy(Some("hibernated"), Some("failed")));
-    }
-
-    #[test]
-    fn settle_env_parsing() {
-        assert_eq!(settle_from_env(None), Duration::from_mins(1));
-        assert_eq!(settle_from_env(Some("15")), Duration::from_secs(15));
-        assert_eq!(settle_from_env(Some(" 90 ")), Duration::from_secs(90));
-        assert_eq!(settle_from_env(Some("nope")), Duration::from_mins(1));
     }
 }

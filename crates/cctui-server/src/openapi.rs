@@ -197,8 +197,9 @@ pub fn build_llms_txt() -> String {
          machines + dispatchers), `Admin` (user/machine/token management, ACLs).\n\
          - Effective scope = key ACL ∩ user ACL: a key can only ever exercise scopes its \
          owning user also holds.\n\
-         - A route with no named scope needs `Read`; one that changes or drives a session or \
-         your settings also needs `Spawn` or `Dispatch` (`x-required-scope` shows `spawn`).\n\
+         - A route with no named scope needs `Read`; one that changes or drives a session, \
+         your settings or your accounts also needs `Spawn` or `Dispatch` \
+         (`x-required-scope` shows `spawn`).\n\
          - Per-object routes (e.g. `/sessions/{id}`) additionally require you to own (or \
          be granted/admin over) that object — otherwise 404 (unknown) or 403.\n\
          - Operations marked `x-human-only` reject machine keys with 403.\n\n",
@@ -262,6 +263,10 @@ mod tests {
         assert_eq!(paths["/api/v1/accounts"]["get"]["x-human-only"], true);
         assert_eq!(paths["/api/v1/profiles"]["get"]["x-human-only"], true);
         assert_eq!(kill["x-human-only"], false);
+        let rules = &paths["/api/v1/accounts/{id}/tool-policy"];
+        assert_eq!(rules["get"]["x-required-scope"], "read");
+        assert_eq!(rules["put"]["x-required-scope"], "spawn");
+        assert_eq!(rules["put"]["x-human-only"], true);
     }
 
     #[test]

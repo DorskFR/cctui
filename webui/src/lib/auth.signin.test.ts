@@ -30,7 +30,8 @@ function holdRefresh() {
 }
 
 beforeEach(() => {
-	apiFetch.mockReset();
+	localStorage.clear();
+	apiFetch.mockReset().mockImplementation(async () => Response.json({ user_id: 'u1' }));
 	bootCapabilities.mockReset().mockResolvedValue(null);
 	refreshCapabilities.mockReset().mockResolvedValue(core);
 	auth.isAuthed = false;

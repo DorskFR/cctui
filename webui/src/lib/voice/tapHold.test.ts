@@ -135,4 +135,16 @@ describe('TapHold', () => {
 		g.up(100);
 		expect(g.down(SILENT_CLIP_MS + 2000)).toBe('stop');
 	});
+
+	it('a whispered hold stops on release, while a whispered tap still counts as silent', () => {
+		const g = new TapHold(
+			() => false,
+			() => true
+		);
+		g.down(0);
+		expect(g.up(HOLD_MS + 50)).toBe('stop');
+		g.down(5000);
+		g.up(5100);
+		expect(g.down(5900)).toBe('cancel');
+	});
 });

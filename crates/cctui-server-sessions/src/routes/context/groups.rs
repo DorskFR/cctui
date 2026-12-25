@@ -34,21 +34,16 @@ fn group((id, user_id, name, machines, created_at, updated_at): Row) -> MachineG
 }
 
 fn db_err(e: sqlx::Error) -> AppError {
-    if let sqlx::Error::Database(dbe) = &e
-        && dbe.code().as_deref() == Some("23505")
-    {
-        return AppError::new(StatusCode::CONFLICT, "a group of that name already exists");
-    }
-    AppError::from(e)
+    AppError::or_conflict(e, "a group of that name already exists")
 }
 
 fn not_found() -> AppError {
-    AppError::new(StatusCode::NOT_FOUND, "machine group not found")
+    AppError::not_found("machine group not found")
 }
 
 /// The name trimmed and the members as sorted, distinct machine ids.
 pub fn clean(spec: &MachineGroupSpec) -> Result<(String, Vec<Uuid>), AppError> {
-    let bad = |m: &'static str| AppError::new(StatusCode::BAD_REQUEST, m);
+    let bad = |m: &'static str| AppError::bad_request(m);
     let name = spec.name.trim().to_owned();
     if name.is_empty() || name.chars().count() > 64 {
         return Err(bad("a group name is required (max 64)"));
@@ -68,6 +63,7 @@ pub fn clean(spec: &MachineGroupSpec) -> Result<(String, Vec<Uuid>), AppError> {
 }
 
 /// 422 unless every id is a live machine, and the caller's own unless an admin.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn check_members(pool: &PgPool, ctx: &AuthContext, ids: &[Uuid]) -> Result<(), AppError> {
     if ids.is_empty() {
         return Ok(());
@@ -94,6 +90,7 @@ async fn check_members(pool: &PgPool, ctx: &AuthContext, ids: &[Uuid]) -> Result
     ))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn list(pool: &PgPool, user_id: Uuid) -> Result<Vec<MachineGroup>, sqlx::Error> {
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM machine_groups WHERE user_id = $1 ORDER BY lower(name), id"
@@ -104,6 +101,7 @@ pub async fn list(pool: &PgPool, user_id: Uuid) -> Result<Vec<MachineGroup>, sql
     Ok(rows.into_iter().map(group).collect())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create(
     pool: &PgPool,
     ctx: &AuthContext,
@@ -116,7 +114,7 @@ pub async fn create(
         .fetch_one(pool)
         .await?;
     if held >= MAX_GROUPS {
-        return Err(AppError::new(StatusCode::CONFLICT, "too many machine groups (max 200)"));
+        return Err(AppError::conflict("too many machine groups (max 200)"));
     }
     let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO machine_groups (user_id, name, machine_ids) VALUES ($1, $2, $3) \
@@ -131,6 +129,7 @@ pub async fn create(
     Ok(group(row))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn update(
     pool: &PgPool,
     ctx: &AuthContext,
@@ -155,6 +154,7 @@ pub async fn update(
 
 /// 409 while an item of the owner's still names the group: dropping the key
 /// would silently widen that item to every machine in its reach.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn delete(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<(), AppError> {
     let users: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM context_items \
@@ -167,10 +167,10 @@ pub async fn delete(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<(), AppErr
     .fetch_all(pool)
     .await?;
     if !users.is_empty() {
-        return Err(AppError::new(
-            StatusCode::CONFLICT,
-            format!("still used by: {}. Remove the group from them first", users.join(", ")),
-        ));
+        return Err(AppError::conflict(format!(
+            "still used by: {}. Remove the group from them first",
+            users.join(", ")
+        )));
     }
     let done = sqlx::query("DELETE FROM machine_groups WHERE id = $1 AND user_id = $2")
         .bind(id)
@@ -211,6 +211,7 @@ pub async fn update_group<S: SessionsContext>(
 }
 
 /// `DELETE /context/groups/{id}`.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn delete_group<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -343,13 +344,14 @@ mod tests {
         let foreign =
             create(&pool, &human(other, false), named("Theirs", &[theirs])).await.unwrap();
 
-        let spec = reach::resolve_owned_spec(&pool, &me, rule("by-name", &["workers"]), &[])
+        let spec = reach::resolve_owned_spec(&pool, &me, uid, rule("by-name", &["workers"]), &[])
             .await
             .expect("a group resolves by name");
         assert_eq!(spec.match_.groups, [workers.id.to_string()]);
-        let err = reach::resolve_owned_spec(&pool, &me, rule("x", &[&foreign.id.to_string()]), &[])
-            .await
-            .expect_err("another user's group is unknown");
+        let err =
+            reach::resolve_owned_spec(&pool, &me, uid, rule("x", &[&foreign.id.to_string()]), &[])
+                .await
+                .expect_err("another user's group is unknown");
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
 
         let item = insert(&pool, uid, &spec, None, None).await.unwrap();

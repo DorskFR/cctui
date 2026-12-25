@@ -4,6 +4,7 @@ use crate::context::DispatchCore;
 use cctui_proto::adapter::AdapterCommand;
 use cctui_proto::models::MachineLiveness;
 use cctui_proto::ws::DaemonFrameDown;
+use cctui_server_kernel::accounts_types::PolicyError;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use uuid::Uuid;
@@ -38,11 +39,7 @@ impl Drop for LaunchWaiter<'_> {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "launch_machine",
-        machine_id = %spawn.machine_id,
-        command_id = %spawn.command_id,
-    ),
+    fields(machine_id = %spawn.machine_id, command_id = %spawn.command_id)
 )]
 pub async fn launch_machine(
     bus: &Bus,
@@ -81,12 +78,7 @@ pub async fn launch_machine(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "launch_durable",
-        user_id = %actor,
-        machine_id = %spawn.machine_id,
-        command_id = %spawn.command_id,
-    ),
+    fields(user_id = %actor, machine_id = %spawn.machine_id, command_id = %spawn.command_id)
 )]
 pub async fn launch_durable(
     state: &(impl DispatchCore + crate::hooks::DispatchAccountStore),
@@ -94,8 +86,12 @@ pub async fn launch_durable(
     mut spawn: MachineSpawn,
 ) -> Result<(), LaunchError> {
     let command = spawn.command_id;
-    let rules =
-        crate::hooks::DispatchAccountStore::account_rules(state, &spawn.failed.session_id).await?;
+    let rules = crate::hooks::DispatchAccountStore::account_rules(state, &spawn.failed.session_id)
+        .await
+        .map_err(|error| match error {
+            PolicyError::Db(error) => LaunchError::Storage(error),
+            PolicyError::Rejected(reason) => LaunchError::Policy(reason),
+        })?;
     let carried = cctui_server_kernel::accounts_types::attach(&mut spawn.spec, rules)
         .map_err(LaunchError::Policy)?;
     crate::machine_launches::prepare(state.pool(), command, actor, &spawn.failed).await?;
@@ -131,11 +127,7 @@ pub const fn no_daemon_message(liveness: Option<MachineLiveness>) -> &'static st
 ///
 /// A heartbeat inside the online window means a live daemon some replica
 /// holds, so the miss is cross-replica routing, not the daemon being down.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "no_daemon_detail", machine_id = %machine),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine))]
 pub async fn no_daemon_detail(pool: &sqlx::PgPool, machine: Uuid) -> &'static str {
     let last_seen =
         sqlx::query_scalar::<_, DateTime<Utc>>("SELECT last_seen_at FROM machines WHERE id = $1")
@@ -153,11 +145,7 @@ pub async fn no_daemon_detail(pool: &sqlx::PgPool, machine: Uuid) -> &'static st
 pub const DAEMON_DISCONNECTED: &str = "daemon disconnected mid-dispatch";
 
 /// The detail for a delivery to `machine` that failed with `error`.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "delivery_detail", machine_id = %machine),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine))]
 pub async fn delivery_detail(pool: &sqlx::PgPool, machine: Uuid, error: &BusError) -> &'static str {
     match error {
         BusError::NoDaemon(_) => no_daemon_detail(pool, machine).await,

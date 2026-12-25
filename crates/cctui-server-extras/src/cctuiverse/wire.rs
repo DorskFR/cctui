@@ -24,7 +24,7 @@ const ROOM_SNAPSHOT: i64 = 50;
 
 type RoomRow = (i64, String, String, chrono::DateTime<chrono::Utc>);
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fresh_nonce", link_id = %link_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %link_id))]
 pub async fn fresh_nonce(
     pool: &sqlx::PgPool,
     link_id: Uuid,
@@ -59,7 +59,7 @@ struct Request<'a> {
 
 /// IP gate, then the signature, then the link's own budget: an unsigned
 /// caller can neither spend a link's budget nor mint per-link limiter keys.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "verified"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn verified(
     state: &impl ExtrasContext,
     req: &Request<'_>,
@@ -111,7 +111,7 @@ async fn verified(
 }
 
 /// `POST /cctuiverse/v1/join`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "join"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn join<S: ExtrasContext>(
     State(state): State<S>,
     PeerAddr(peer): PeerAddr,
@@ -136,10 +136,6 @@ struct MessageIn {
     room_name: Option<String>,
     #[serde(default)]
     sender_label: Option<String>,
-}
-
-fn bad_request(msg: impl Into<String>) -> AppError {
-    AppError::new(StatusCode::BAD_REQUEST, msg)
 }
 
 fn accepted() -> (StatusCode, Json<Value>) {
@@ -173,18 +169,19 @@ pub fn inbound_turn(link: &Link, kind: &str, body: &Value) -> Option<String> {
 /// 503 is retried.
 fn delivery_status(d: Delivery) -> Result<(), AppError> {
     match d {
-        Delivery::Delivered => Ok(()),
-        Delivery::Archived | Delivery::Ended => {
-            Err(AppError::new(StatusCode::CONFLICT, "peer session unavailable"))
-        }
+        Delivery::Delivered | Delivery::HeldCold => Ok(()),
+        Delivery::Archived | Delivery::Ended => Err(AppError::conflict("peer session unavailable")),
         Delivery::Offline => {
             Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, "peer session offline"))
+        }
+        Delivery::FollowupStarting => {
+            Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, "peer session is being continued"))
         }
     }
 }
 
 /// Settle a claimed inbound row: `queued` lets the sender's retry redeliver.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "settle", row = row))]
+#[tracing::instrument(target = "otel", skip_all, fields(row = row))]
 async fn settle(pool: &sqlx::PgPool, row: i64, status: &str) {
     let _ = sqlx::query(
         "UPDATE cctuiverse_messages SET status = $2, next_attempt_at = NULL, \
@@ -205,7 +202,7 @@ enum Claim {
 /// Record an inbound message and claim its delivery. A duplicate whose earlier
 /// delivery failed transiently (`queued`) or whose claim went stale is claimed
 /// again; any other duplicate reports how it ended.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "claim", link_id = %link_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %link_id))]
 async fn claim(
     pool: &sqlx::PgPool,
     link_id: Uuid,
@@ -261,7 +258,7 @@ enum Inbound {
 }
 
 /// `POST /cctuiverse/v1/links/{id}/messages`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "messages", link_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %id))]
 pub async fn messages<S: ExtrasContext>(
     State(state): State<S>,
     PeerAddr(peer): PeerAddr,
@@ -273,11 +270,11 @@ pub async fn messages<S: ExtrasContext>(
     let req = Request { peer, raw_id: &id, uri: &uri, headers: &headers, body: &body };
     let link = verified(&state, &req, false, Budget::Inbound).await?;
     let msg: MessageIn =
-        serde_json::from_slice(&body).map_err(|_| bad_request("malformed message"))?;
+        serde_json::from_slice(&body).map_err(|_| AppError::bad_request("malformed message"))?;
     if msg.text.trim().is_empty() || msg.text.len() > MAX_TEXT_BYTES {
-        return Err(bad_request(format!("text must be 1..={MAX_TEXT_BYTES} bytes")));
+        return Err(AppError::bad_request(format!("text must be 1..={MAX_TEXT_BYTES} bytes")));
     }
-    cctui_server_kernel::envelope_guard::check_remote(&msg.text).map_err(bad_request)?;
+    cctui_server_kernel::envelope_guard::check_remote(&msg.text).map_err(AppError::bad_request)?;
     let route = match (link.kind, link.role, msg.kind.as_str(), link.room_id, &link.session_id) {
         (LinkKind::Session, _, "direct", _, Some(_)) => Inbound::Session,
         (LinkKind::Room, LinkRole::Joiner, "room_post", _, Some(_)) => Inbound::JoinerRoom,
@@ -289,7 +286,7 @@ pub async fn messages<S: ExtrasContext>(
             let room = msg.room_name.as_deref().and_then(super::sanitize_label);
             let sender = msg.sender_label.as_deref().and_then(super::sanitize_label);
             let (Some(room), Some(sender)) = (room, sender) else {
-                return Err(bad_request("room_name and sender_label are required"));
+                return Err(AppError::bad_request("room_name and sender_label are required"));
             };
             json!({ "room_name": room, "sender_label": sender, "text": msg.text })
         }
@@ -307,7 +304,7 @@ pub async fn messages<S: ExtrasContext>(
                 "delivering" => {
                     Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, "delivery in progress"))
                 }
-                "failed" => Err(AppError::new(StatusCode::CONFLICT, "peer session unavailable")),
+                "failed" => Err(AppError::conflict("peer session unavailable")),
                 _ => Ok(accepted()),
             };
         }
@@ -333,12 +330,12 @@ pub async fn messages<S: ExtrasContext>(
             if link.preamble_pending {
                 super::flush_preamble(&state, link.id).await;
             }
-            super::deliver_local(&state, sid, turn).await
+            super::deliver_local(&state, sid, turn, true).await
         }
     };
     let status = match delivery {
-        Delivery::Delivered => "delivered",
-        Delivery::Offline => "queued",
+        Delivery::Delivered | Delivery::HeldCold => "delivered",
+        Delivery::Offline | Delivery::FollowupStarting => "queued",
         Delivery::Archived | Delivery::Ended => "failed",
     };
     settle(state.pool(), row, status).await;
@@ -347,7 +344,7 @@ pub async fn messages<S: ExtrasContext>(
 }
 
 /// `POST /cctuiverse/v1/links/{id}/close`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "close", link_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %id))]
 pub async fn close<S: ExtrasContext>(
     State(state): State<S>,
     PeerAddr(peer): PeerAddr,
@@ -371,7 +368,7 @@ struct HistoryIn {
 }
 
 /// `POST /cctuiverse/v1/links/{id}/history`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "history", link_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %id))]
 pub async fn history<S: ExtrasContext>(
     State(state): State<S>,
     PeerAddr(peer): PeerAddr,
@@ -386,7 +383,7 @@ pub async fn history<S: ExtrasContext>(
         return Err(not_found());
     };
     if !link.settings.share_transcript {
-        return Err(AppError::new(StatusCode::FORBIDDEN, "transcript not shared"));
+        return Err(AppError::forbidden("transcript not shared"));
     }
     let req: HistoryIn = serde_json::from_slice(&body).unwrap_or_default();
     let adapter: Option<String> =
@@ -438,7 +435,7 @@ pub async fn history<S: ExtrasContext>(
 }
 
 /// `POST /cctuiverse/v1/links/{id}/room`.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "room", link_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %id))]
 pub async fn room<S: ExtrasContext>(
     State(state): State<S>,
     PeerAddr(peer): PeerAddr,
@@ -496,7 +493,7 @@ pub async fn room<S: ExtrasContext>(
     Ok(Json(json!({ "room_name": name, "members": members, "messages": messages })))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "ask_peer", link_id = %link.id, route = %route))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %link.id, route = %route))]
 async fn ask_peer(
     state: &impl ExtrasContext,
     link: &Link,
@@ -504,25 +501,25 @@ async fn ask_peer(
     body: &Value,
 ) -> Result<Value, AppError> {
     if !super::enabled(state) {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "cctuiverse is disabled on this server"));
+        return Err(AppError::not_found("cctuiverse is disabled on this server"));
     }
     if !link.usable() {
-        return Err(AppError::new(StatusCode::CONFLICT, "the cctuiverse link is closed"));
+        return Err(AppError::conflict("the cctuiverse link is closed"));
     }
     let (Some(seed), Some(url), Some(peer_id)) =
         (link.seed(), link.peer_url.as_deref(), link.peer_link_id)
     else {
-        return Err(AppError::new(StatusCode::CONFLICT, "the cctuiverse link is closed"));
+        return Err(AppError::conflict("the cctuiverse link is closed"));
     };
     let path = format!("/cctuiverse/v1/links/{peer_id}/{route}");
     match client::post_signed(state, &seed, link.id, url, &path, body).await {
         Ok((status, bytes)) if status.is_success() => serde_json::from_slice(&bytes)
             .map_err(|_| AppError::new(StatusCode::BAD_GATEWAY, "the peer answered garbage")),
         Ok((StatusCode::FORBIDDEN, _)) => {
-            Err(AppError::new(StatusCode::FORBIDDEN, "the peer does not share its transcript"))
+            Err(AppError::forbidden("the peer does not share its transcript"))
         }
         Ok((StatusCode::NOT_FOUND, _)) => {
-            Err(AppError::new(StatusCode::CONFLICT, "the peer no longer recognises this link"))
+            Err(AppError::conflict("the peer no longer recognises this link"))
         }
         Ok((status, _)) => {
             Err(AppError::new(StatusCode::BAD_GATEWAY, format!("the peer answered {status}")))
@@ -535,7 +532,7 @@ async fn ask_peer(
 }
 
 /// Signed history read from the peer (session links). Err carries the peer's refusal.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "peer_history", link_id = %link.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %link.id))]
 pub async fn peer_history(
     state: &impl ExtrasContext,
     link: &Link,
@@ -543,10 +540,7 @@ pub async fn peer_history(
     limit: Option<i64>,
 ) -> Result<Value, AppError> {
     if link.kind != LinkKind::Session {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            "this is a room link: use CctuiRoom peek",
-        ));
+        return Err(AppError::bad_request("this is a room link: use CctuiRoom peek"));
     }
     let mut out =
         ask_peer(state, link, "history", &json!({ "before": before, "limit": limit })).await?;
@@ -557,10 +551,10 @@ pub async fn peer_history(
 }
 
 /// Signed room snapshot from the host (joiner side of a room link).
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "peer_room", link_id = %link.id))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %link.id))]
 pub async fn peer_room(state: &impl ExtrasContext, link: &Link) -> Result<Value, AppError> {
     if link.kind != LinkKind::Room || link.role != LinkRole::Joiner {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "this link is not a remote room"));
+        return Err(AppError::bad_request("this link is not a remote room"));
     }
     ask_peer(state, link, "room", &json!({})).await
 }
@@ -572,10 +566,12 @@ mod tests {
     #[test]
     fn local_delivery_maps_to_the_status_the_sender_acts_on() {
         assert!(delivery_status(Delivery::Delivered).is_ok());
+        assert!(delivery_status(Delivery::HeldCold).is_ok(), "it is kept here, not to be resent");
         for (d, code) in [
             (Delivery::Archived, StatusCode::CONFLICT),
             (Delivery::Ended, StatusCode::CONFLICT),
             (Delivery::Offline, StatusCode::SERVICE_UNAVAILABLE),
+            (Delivery::FollowupStarting, StatusCode::SERVICE_UNAVAILABLE),
         ] {
             assert_eq!(delivery_status(d).unwrap_err().status(), code);
         }

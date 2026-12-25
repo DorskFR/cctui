@@ -4,10 +4,12 @@
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import SettingSection from '#lib/components/molecules/SettingSection.svelte';
 	import MacrosGroup from './MacrosGroup.svelte';
+	import DenyRulesEditor from './DenyRulesEditor.svelte';
 	import ProfilesGroup from './ProfilesGroup.svelte';
 	import EditorRow from './EditorRow.svelte';
 	import { useProfiles } from '#lib/queries/index.ts';
 	import { settings, type HarnessMode } from '#lib/settings.svelte.ts';
+	import { activeCount } from '#lib/denyRules.ts';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 
@@ -63,6 +65,15 @@
 				{/each}
 			</div>
 		</SettingRow>
+		<EditorRow
+			label={m.deny_rules_title()}
+			help={m.deny_rules_summary({ count: activeCount(settings.denyRules) })}
+			info={m.deny_rules_intro()}
+			server
+			size="md"
+		>
+			<DenyRulesEditor />
+		</EditorRow>
 		<SettingRow label={m.settings_session_emoji_label()} help={m.settings_session_emoji_help()} server>
 			<Switch
 				bind:checked={() => sessionEmojiPrefix, (v) => settings.setSessionEmojiPrefix(v)}

@@ -1,186 +1,95 @@
-<div align="center">
-
-<img src="docs/assets/icon.svg" width="72" alt="cctui logo">
-
 # cctui
 
-### Every agent. Every machine. One window.
+cctui lets you follow and start coding agent sessions on your own machines from one place. It is a server that you host, a small daemon on each machine where agents run, a web page and a terminal client.
 
-Watch, drive and orchestrate **Claude Code, Codex, opencode and any ACP agent** across all your machines
-and throwaway Kubernetes workers, from one self-hosted web UI and a terminal client.
+It runs the agents that you have installed: Claude Code, Codex, OpenCode, and through the Agent Client Protocol also Gemini CLI, Qwen Code, Goose and Antigravity.
 
-[![Release](https://img.shields.io/github/v/release/DorskFR/cctui?color=5ad6a0&label=release)](https://github.com/DorskFR/cctui/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-5aa9ff)](LICENSE)
-[![Docs](https://img.shields.io/badge/docs-dorskfr.github.io%2Fcctui-b48ef0)](https://dorskfr.github.io/cctui/)
+![The session list of the web page, with sessions from several machines](site/static/shots/home-sessions.webp)
 
-**[Docs](https://dorskfr.github.io/cctui/)** ·
-**[Quick start](#quick-start)** ·
-**[Features](https://dorskfr.github.io/cctui/features/harnesses/)** ·
-**[Architecture](https://dorskfr.github.io/cctui/architecture/)** ·
-**[Compare](https://dorskfr.github.io/cctui/comparison/)** ·
-**[Releases](https://github.com/DorskFR/cctui/releases)**
+<sub>The picture shows invented data.</sub>
 
-<a href="https://dorskfr.github.io/cctui/">
-  <img src="site/public/media/hero.webp" width="860" alt="A tour of cctui: the fleet list, a session streaming, a permission approved from the browser, an agent spawned on another machine and its subagent tree">
-</a>
+## What it does
 
-<sub>Recorded against a local demo instance with invented data. Longer clips play on the <a href="https://dorskfr.github.io/cctui/">docs site</a>.</sub>
+- Shows the transcript of every session as it is written, in the browser or in a terminal, also on a phone.
+- Lets you answer permission prompts and questions, write to a session and interrupt it.
+- Starts sessions on any connected machine, or in short-lived Kubernetes pods.
+- Gives sessions tools to start other sessions and to write to each other.
+- Keeps provider logins on the server, shows how much of their quota is used, and stops requests at limits you set.
+- Keeps all transcripts in PostgreSQL and searches them.
 
-</div>
+What an agent may do depends on the permission mode you start it with. cctui adds no sandbox of its own on your machines. Read [Security](site/content/security.md) before you make a server reachable from outside.
 
-## What you get
+## Install
 
-1. **One window for every agent.** Claude Code, Codex, opencode, Gemini, Qwen and Goose stream into the same transcript view.
-2. **Answer from anywhere.** Approve tool calls, fill in question forms and reply mid-turn, from your desk or your phone.
-3. **Your whole fleet.** Enroll any machine with one command. Spawn an agent on any of them, or on a throwaway Kubernetes pod.
-4. **Agents that spawn agents.** Every session gets MCP tools to run nested subagents on any harness, message its peers and talk in rooms.
-5. **Know what it costs.** Many subscription accounts, pools with failover, 5h and weekly windows, per-model usage and dollar caps.
-6. **Yours.** MIT, self-hosted, one server and one PostgreSQL. Daemons connect out; nothing listens on your machines.
+### Quick start
 
-## A closer look
-
-<table>
-<tr>
-<td width="50%" valign="top">
-<a href="https://dorskfr.github.io/cctui/features/live-sessions/"><img src="site/public/media/live-session.webp" width="100%" alt="A session transcript streaming text, thinking and tool calls"></a>
-<b>Follow every session live</b><br>
-Text, thinking and tool calls as they happen. Reply, interrupt or steer from the composer.
-</td>
-<td width="50%" valign="top">
-<a href="https://dorskfr.github.io/cctui/features/permissions/"><img src="site/public/media/permissions.webp" width="100%" alt="A permission card approved and a question form answered"></a>
-<b>Approve from anywhere</b><br>
-Permission cards, plan cards and AskUserQuestion forms, answered inline. Per-session policies and auto-approve.
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<a href="https://dorskfr.github.io/cctui/features/fleet/"><img src="site/public/media/spawn.webp" width="100%" alt="The new-session dialog picking a machine, folder and harness"></a>
-<b>Spawn on any machine</b><br>
-Pick the machine, folder, harness and model. Save it as a profile, park it as a draft, schedule a follow-up.
-</td>
-<td width="50%" valign="top">
-<a href="https://dorskfr.github.io/cctui/features/subagents/"><img src="site/public/media/subagents.webp" width="100%" alt="A parent session with its nested subagents"></a>
-<b>Agents that spawn agents</b><br>
-<code>CctuiAgent</code> runs parallel nested subagents on any harness, with live progress and budgets.
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<a href="https://dorskfr.github.io/cctui/features/harnesses/"><img src="site/public/media/harnesses.webp" width="100%" alt="Sessions from different harnesses in one list"></a>
-<b>One renderer for every harness</b><br>
-Claude Code, Codex, opencode and ACP agents normalise to one event shape, so they all look the same.
-</td>
-<td width="50%" valign="top">
-<a href="https://dorskfr.github.io/cctui/features/rooms/"><img src="site/public/media/rooms.webp" width="100%" alt="Two sessions exchanging peer messages in a room"></a>
-<b>Sessions talk to each other</b><br>
-Peer messages and rooms, across harnesses and machines. Even across cctui servers, with cctuiverse links.
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<a href="https://dorskfr.github.io/cctui/features/workers/"><img src="site/public/media/workers.webp" width="100%" alt="Dispatchers and a failed dispatch card with its exit reason"></a>
-<b>Throwaway Kubernetes workers</b><br>
-One pod per task from a <code>WorkerProfile</code>. A guard proxy injects credentials so workers never see raw secrets.
-</td>
-<td width="50%" valign="top">
-<a href="https://dorskfr.github.io/cctui/features/usage/"><img src="site/public/media/usage.webp" width="100%" alt="Usage tiles and the accounts board with a pool"></a>
-<b>Know what the fleet costs</b><br>
-Accounts, pools, 5h and weekly windows, per-model spend and hard dollar caps per session.
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-<a href="https://dorskfr.github.io/cctui/features/search/"><img src="site/public/media/search.webp" width="100%" alt="Full-text search across transcripts with facets"></a>
-<b>Find any conversation</b><br>
-Full-text search over every transcript, with <code>label:</code>, <code>machine:</code> and <code>status:</code> facets, bookmarks and archive.
-</td>
-<td width="50%" valign="top">
-<a href="https://dorskfr.github.io/cctui/features/themes-mobile/"><img src="site/public/media/mobile.webp" width="100%" alt="cctui on a phone: the Needs you list and an answer"></a>
-<b>Built for your phone too</b><br>
-A "Needs you" list, drawers instead of panes, and 31 themes. Talk to your agents with live voice.
-</td>
-</tr>
-</table>
-
-<p align="center"><a href="https://dorskfr.github.io/cctui/"><b>All 16 feature areas on the docs site →</b></a></p>
-
-## Quick start
-
-**1. Start the server.** Docker Compose pulls the published images plus PostgreSQL. Linux and macOS.
+You need Linux, or a Mac with Apple silicon, with [Docker](https://docs.docker.com/get-started/get-docker/) and its Compose plugin, `git`, `make`, `openssl` and `curl`, and Claude Code installed and signed in. Run this as your normal user:
 
 ```sh
 git clone https://github.com/DorskFR/cctui && cd cctui
-make local/up          # UI on http://localhost:8088, API on :8700, prints the admin token
+make quickstart
 ```
 
-**2. Enroll a machine.** The daemon runs on your host, next to your real `claude` / `codex` / `opencode` binaries.
+This starts the server, the web page and PostgreSQL, connects this computer, and starts Claude Code in the new folder `~/cctui-test`. The first run downloads the images, which takes a few minutes. The last two lines show the address, `http://localhost:8088`, and the admin token.
+
+Open the address and sign in with the token. Open **Sessions**, then the session in `cctui-test`. Press **Trust** if Claude asks about the folder, then **Allow** for the file it wants to write.
+
+On a Mac, cctui needs one more step if macOS refuses it a folder: [Full Disk Access](site/content/enroll.md#full-disk-access-on-a-mac).
+
+### Step by step
+
+Take this way for another agent, such as Codex, or for agents on another machine. Start only the server:
 
 ```sh
-curl -fLo cctui-daemon https://github.com/DorskFR/cctui/releases/latest/download/cctui-daemon-linux-amd64
-chmod +x cctui-daemon
-./cctui-daemon enroll --server-url http://localhost:8700 --token <admin-token> --name "$(hostname)"
-./cctui-daemon service install   # systemd user service (launchd on macOS)
+make local/up
 ```
 
-**3. Drive it.** Open the UI, start an agent on your machine, approve its first tool call from your phone.
+The last line shows the address and the admin token. Then connect the machine that runs your agents. It must run Linux (x86_64 or arm64) or macOS on Apple silicon. `http://localhost:8088` works only on the computer that runs the server:
 
-`make local/demo` loads an invented demo fleet, so you can look around before enrolling anything.
+```sh
+curl -fsSL https://github.com/DorskFR/cctui/releases/latest/download/install.sh |
+  sh -s -- --server-url http://localhost:8088 --token <admin-token>
+```
 
-<details>
-<summary><b>More: configuration, Kubernetes workers, local development</b></summary>
+To start a session, sign in and open **Sessions**. Press **+ New session**, pick the machine, type the full path of a folder that exists there and write a prompt. The profile below the prompt sets the agent and how much it may do without asking. Press **Launch**.
 
-- **Configuration.** `make local/up` writes `deploy/local/.env` with a random admin token (`CCTUI_ADMIN_TOKENS`) and
-  vault key (`CCTUI_VAULT_KEY`). Ports bind to `127.0.0.1`; set `CCTUI_BIND_ADDR` to expose them. Other targets:
-  `make local/pull`, `local/logs`, `local/ps`, `local/down`. See [Configuration](https://dorskfr.github.io/cctui/getting-started/configuration/).
-- **Users.** Create user tokens on the UI's Users page or with `cctui-admin`. A machine enrolled with a user's token
-  belongs to that user.
-- **Upstreams.** A compatible-endpoint account pointing at an internal or plain `http` host is refused unless allowed in
-  Settings › Instance or `CCTUI_UPSTREAM_ALLOWED_HOSTS` ([docs/gateway-upstreams.md](docs/gateway-upstreams.md)).
-- **Kubernetes workers.** Run a dispatcher in your cluster and describe workers with a `WorkerProfile`:
-  [Run on Kubernetes workers](https://dorskfr.github.io/cctui/getting-started/kubernetes-workers/).
-- **Local development.** Prerequisites: Rust (nightly for fmt), Docker, PostgreSQL, Node.js and bun.
+`make local/demo` fills a new server with invented data to look around.
 
-  ```sh
-  make setup          # start postgres, migrate, build
-  make run/server     # server on :8700
-  make webui/install && make webui/dev
-  ```
+## Documentation
 
-</details>
+The documentation is in [site/content](site/content), one file per page. These pages help most at the start:
 
-## Works with
+- [Install the server](site/content/install.md): requirements, a domain with TLS, backups, removal
+- [Enroll a machine](site/content/enroll.md): what the installer does, checks, removal
+- [Start a first session](site/content/first-session.md)
+- [Permissions](site/content/permissions.md) and [Security](site/content/security.md)
+- [Updates](site/content/updates.md)
+- [Troubleshooting](site/content/troubleshooting.md)
 
-| Harness | How cctui drives it | Live transcript | Permissions & questions | Spawn | Nested subagents |
-| --- | --- | :---: | :---: | :---: | :---: |
-| Claude Code | headless, or attached to its daemon | ✅ | ✅ | ✅ | ✅ |
-| Codex | app-server | ✅ | ✅ | ✅ | ✅ |
-| opencode | server API | ✅ | ✅ | ✅ | ✅ |
-| Gemini, Qwen, Goose, any ACP agent | Agent Client Protocol | ✅ | ~ permissions only | ✅ | ~ can be a child, not a parent |
+The links from one page to another and the pictures work only in the website. To read it on your computer, with Node.js:
 
-Details per harness: [docs/harness-parity.md](docs/harness-parity.md).
+```sh
+cd site && npm ci && npm run dev
+```
 
-## How it fits together
+Notes for operators and contributors, such as wire formats and design decisions, are in [docs](docs).
 
-<p align="center"><img src="site/public/media/architecture.svg" width="860" alt="Browsers and the terminal client talk to cctui-server. Each machine runs cctui-daemon, which connects out and drives the agents. Dispatchers create Kubernetes worker pods with a guard-proxy sidecar."></p>
+## State of the project
 
-- **cctui-server** (Rust, Axum, PostgreSQL): session registry, event store, full-text search, WebSocket hub, REST API, model gateway, encrypted vault.
-- **cctui-daemon**: one per machine. Connects out over WebSocket, drives the agents and self-updates from the server.
-- **Web UI** (SvelteKit) and **`cctui`** terminal client; **`cctui-admin`** for users, machines and usage.
-- **Dispatchers** turn tasks into ephemeral Kubernetes pods behind a guard proxy.
+cctui is at an early stage and changes often. One person maintains it. A release can change how something works, and database changes go only forward: make a backup before you update. The [releases](https://github.com/DorskFR/cctui/releases) list what changed.
 
-## Where to next
+## Development
 
-| I want to… | Start here |
-| --- | --- |
-| Try it in five minutes | [Quick start](https://dorskfr.github.io/cctui/getting-started/quick-start/) |
-| Add my laptop and servers | [Enroll a machine](https://dorskfr.github.io/cctui/getting-started/enroll-a-machine/) |
-| Run agents on Kubernetes | [Kubernetes workers](https://dorskfr.github.io/cctui/getting-started/kubernetes-workers/) |
-| Let my agents spawn and talk to agents | [MCP tools for agents](https://dorskfr.github.io/cctui/reference/mcp-tools/) |
-| See how it compares | [Comparison](https://dorskfr.github.io/cctui/comparison/) |
-| Browse every screen | [Feature tour](docs/journeys.md) |
+You need Rust (nightly for formatting), Docker and Node.js.
 
-> [!NOTE]
-> cctui is an early-stage personal project that ships several times a day. Expect breaking changes and rough edges.
+```sh
+make setup            # PostgreSQL, migrations, build
+make run/server       # server on port 8700
+make webui/install
+make webui/dev        # web page on port 5273
+```
+
+[AGENTS.md](AGENTS.md) describes the layout of the repository and how changes are made.
 
 ## License
 

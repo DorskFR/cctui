@@ -147,7 +147,7 @@ export function localFileHref(path: string, links: LocalFileLinks): string {
 // opens a new path, so surrounding prose stays out. The space-free alternative
 // comes first and therefore wins whenever it can.
 const LOCAL_PATH =
-  /(^|[\s([;>])(~?\/(?:[A-Za-z0-9_.@+%-]+\/)*(?:[A-Za-z0-9_.@+%-]+\.[A-Za-z0-9]{1,8}|[A-Za-z0-9_.@+%-]+(?: (?!\/)[A-Za-z0-9_.@+%-]+){1,5}\.[A-Za-z]{1,8}))(?=[\s)\],;:!?<]|\.(?:\s|$)|$)/g;
+  /(^|[\s([;>])(~?\/(?:[A-Za-z0-9_.@+%-]+\/)*(?:[A-Za-z0-9_.@+%-]+\.[A-Za-z0-9]{1,8}|[A-Za-z0-9_.@+%-]+(?: (?!\/)[A-Za-z0-9_.@+%-]+?){1,5}?\.[A-Za-z]{1,8}))(?=[\s)\],;:!?<]|\.(?:\s|$)|$)/g;
 
 // Turn local file paths into links to the machine-scoped read-file route.
 // Runs after autolinkUrls so anchors (and the paths inside their URLs) are
@@ -243,6 +243,47 @@ export function renderImageMarkers(text: string, sessionId: string): string {
   return out;
 }
 
+const COPY_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+
+// Inline code is matched first so a span quoted in backticks stays literal.
+// Tags are case-insensitive and an unclosed one is plain text, as in the
+// server's scrubber.
+const UNREDACTED = /`[^`\n]+`|<unredacted>([\s\S]*?)<\/unredacted>/gi;
+const SPAN_URL = /^https?:\/\/[^\s<>"'`]+$/i;
+
+function urlHost(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return "";
+  }
+}
+
+// The copy button is the delegated `.md-copy` one: it copies the first
+// `<code>` of its `.md-pre-wrap`, which holds the span's exact text.
+function unredactedHtml(raw: string): string {
+  const text = raw.replace(/^\s*\n|\n\s*$/g, "");
+  const trimmed = text.trim();
+  const copy = escapeHtml(m.l5_unredacted_copy());
+  const button = `<button class="md-copy" type="button" aria-label="${copy}" title="${copy}">${COPY_ICON}</button>`;
+  const marker = `<span class="md-meta-tag md-unredacted-mark">${escapeHtml(m.l5_unredacted_marker())}</span>`;
+  const host = SPAN_URL.test(trimmed) ? urlHost(trimmed) : "";
+  if (host) {
+    const url = escapeHtml(trimmed);
+    return (
+      `<div class="md-pre-wrap md-unredacted" data-unredacted="url">${button}` +
+      `<span class="md-unredacted-head">${marker} <strong class="md-unredacted-host">${escapeHtml(host)}</strong></span>` +
+      `<a class="md-unredacted-open" href="${url}" target="_blank" rel="noopener noreferrer">${escapeHtml(m.l5_unredacted_open())}</a>` +
+      `<details class="md-unredacted-full"><summary>${escapeHtml(m.l5_unredacted_full_url())}</summary><code>${url}</code></details>` +
+      `</div>`
+    );
+  }
+  return (
+    `<span class="md-pre-wrap md-unredacted-inline" data-unredacted="text">${marker}` +
+    `<code class="md-code">${escapeHtml(text)}</code>${button}</span>`
+  );
+}
+
 function userRedactedPill(): string {
   return `<span class="md-redacted" data-redacted="user" title="${escapeHtml(m.redacted_tag_pill_tooltip())}">${escapeHtml(m.redacted_tag_pill())}</span>`;
 }
@@ -262,6 +303,8 @@ export function renderMarkdown(
   src = stripAnsi(src);
   // Protect fenced code blocks before escaping the rest.
   const blocks: string[] = [];
+  // The markers of the pictures, which are the first blocks.
+  const markers: string[] = [];
 
   // Protect image markers into the block table so the raw <img> survives the
   // escape + inline passes intact (same mechanism as code blocks). Only when a
@@ -269,14 +312,25 @@ export function renderMarkdown(
   // is left to be escaped as plain text, which degrades safely.
   if (opts.sessionId) {
     const sid = opts.sessionId;
-    src = src.replace(CCTUI_IMG, (_m, alt: string, owner: string | undefined, id: string) => {
+    src = src.replace(CCTUI_IMG, (marker, alt: string, owner: string | undefined, id: string) => {
+      markers.push(marker);
       const i = blocks.push(imageMarkerHtml(alt, id, owner ?? sid)) - 1;
       return `${BLOCK_L}s${i}${BLOCK_R}`;
     });
   }
+  const putBack = (text: string, from: string[]) =>
+    text.replace(
+      new RegExp(`${BLOCK_L}s(\\d+)${BLOCK_R}`, "g"),
+      (_m, i) => from[Number(i)] ?? "",
+    );
+  const restore = (text: string) => putBack(text, blocks);
   let s = src.replace(
-    /```([^\n`]*)\n?([\s\S]*?)```/g,
-    (_m, info: string, code: string) => {
+    /```([^\n`]*)(\n?)([\s\S]*?)```/g,
+    (_m, first: string, newline: string, rest: string) => {
+      // On one line there is no language, only code.
+      const [info, written] = newline ? [first, rest] : ["", first + rest];
+      // In code a picture's marker is text.
+      const code = putBack(written, markers);
       const lang = (info || "").trim().split(/\s+/)[0] ?? "";
       const body = highlightCode(code.replace(/\n$/, ""), lang);
       const cls = lang ? ` data-lang="${escapeHtml(lang)}"` : "";
@@ -286,6 +340,12 @@ export function renderMarkdown(
       return `${BLOCK_L}s${i}${BLOCK_R}`;
     },
   );
+
+  s = s.replace(UNREDACTED, (whole, span: string | undefined) => {
+    if (span === undefined) return whole;
+    const i = blocks.push(unredactedHtml(span)) - 1;
+    return `${BLOCK_L}s${i}${BLOCK_R}`;
+  });
 
   s = collapseRepeatedLines(s, (n) => {
     const i =
@@ -330,7 +390,10 @@ export function renderMarkdown(
           .join("");
         const i =
           blocks.push(
-            `<table class="md-table"><thead>${head}</thead><tbody>${rows}</tbody></table>`,
+            // The last pass goes over the text once: what a cell holds goes in now.
+            restore(
+              `<table class="md-table"><thead>${head}</thead><tbody>${rows}</tbody></table>`,
+            ),
           ) - 1;
         return `${BLOCK_L}s${i}${BLOCK_R}`;
       },
@@ -356,11 +419,7 @@ export function renderMarkdown(
   s = s.replace(/\n/g, "<br />");
 
   // restore code blocks
-  s = s.replace(
-    new RegExp(`${BLOCK_L}s(\\d+)${BLOCK_R}`, "g"),
-    (_m, i) => blocks[Number(i)],
-  );
-  return s;
+  return restore(s);
 }
 
 /** Highlight a standalone code/JSON string for a <pre> bubble (tool calls,

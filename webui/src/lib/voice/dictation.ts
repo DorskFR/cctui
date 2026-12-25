@@ -2,7 +2,9 @@
  *  the clip through `/voice/transcribe`. */
 import { api } from '#lib/api.ts';
 import type { VoiceTranscript } from '@bindings/VoiceTranscript';
-import { micConstraints } from './devices';
+import { echo } from './echo.svelte.ts';
+import { dictates } from './playback';
+import { WHISPER_RMS } from './whisper';
 
 const PREFERRED = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
 
@@ -29,6 +31,10 @@ export function rms(frame: Float32Array): number {
 	return frame.length ? Math.sqrt(sum / frame.length) : 0;
 }
 
+/** How long a meter context that did not start in the tap may take to run
+ *  before the clip records unmetered. */
+export const METER_RESUME_MS = 250;
+
 interface Meter {
 	ctx: AudioContext;
 	timer: ReturnType<typeof setInterval>;
@@ -37,21 +43,29 @@ interface Meter {
 export class Dictation {
 	private recorder: MediaRecorder | null = null;
 	private meter: Meter | null = null;
+	private pending: AudioContext | null = null;
 	private unmetered = false;
+	private live = false;
 	private voicedTicks = 0;
+	private whisperedTicks = 0;
 	private chunks: Blob[] = [];
 	private stream: MediaStream | null = null;
 	private wanted = false;
 	private lastLevel = 0;
 	private readonly device: () => { micId?: string; language?: string };
 	private readonly onlevel?: (level: number) => void;
+	private readonly onlive?: () => void;
 
+	/** `onlive` fires once per recording, when audio is known to flow: the first
+	 *  non-zero meter frame, or the recorder starting where the level cannot be read. */
 	constructor(
 		device: () => { micId?: string; language?: string } = () => ({}),
-		onlevel?: (level: number) => void
+		onlevel?: (level: number) => void,
+		onlive?: () => void
 	) {
 		this.device = device;
 		this.onlevel = onlevel;
+		this.onlive = onlive;
 	}
 
 	get recording(): boolean {
@@ -66,28 +80,44 @@ export class Dictation {
 
 	/** Whether a voice was heard; always true where the level cannot be read. */
 	get heard(): boolean {
-		if (this.unmetered) return true;
-		if (this.meter && this.meter.ctx.state !== 'running') return true;
-		return this.voicedTicks >= SPEECH_TICKS;
+		return this.unread || this.voicedTicks >= SPEECH_TICKS;
 	}
 
-	/** A `stop` or `cancel` before the microphone opens wins: it never records. */
+	/** `heard`, for a voice as quiet as a whisper. */
+	get heardWhisper(): boolean {
+		return this.unread || this.whisperedTicks >= SPEECH_TICKS;
+	}
+
+	private get unread(): boolean {
+		return this.unmetered || (!!this.meter && this.meter.ctx.state !== 'running');
+	}
+
+	/** Call inside the user gesture: the meter context is created and resumed
+	 *  before the first await, or some browsers keep it suspended.
+	 *  A `stop` or `cancel` before the microphone opens wins: it never records. */
 	async start() {
 		if (this.recorder || this.wanted) return;
 		this.wanted = true;
+		dictates(this, true);
 		this.voicedTicks = 0;
+		this.whisperedTicks = 0;
 		this.lastLevel = 0;
+		this.unmetered = false;
+		this.live = false;
+		const meter = this.openMeter();
 		let stream: MediaStream;
 		try {
-			stream = await navigator.mediaDevices.getUserMedia({
-				audio: micConstraints(this.device().micId)
-			});
+			stream = await echo.open(this.device().micId);
 		} catch (e) {
 			this.wanted = false;
+			dictates(this, false);
+			this.closeMeter();
 			throw e;
 		}
 		if (!this.wanted) {
 			for (const t of stream.getTracks()) t.stop();
+			dictates(this, false);
+			this.closeMeter();
 			return;
 		}
 		this.stream = stream;
@@ -98,31 +128,72 @@ export class Dictation {
 			if (e.data.size) this.chunks.push(e.data);
 		};
 		this.recorder.start();
-		this.listen(stream);
+		if (!meter) this.goUnmetered();
+		else if (meter.ctx.state === 'running') this.listen(meter.ctx, stream);
+		else void this.awaitMeter(meter, stream);
 	}
 
-	private listen(stream: MediaStream) {
+	private openMeter(): { ctx: AudioContext; resumed: Promise<void> } | null {
 		const Ctx = globalThis.AudioContext;
-		if (typeof Ctx !== 'function') {
-			this.unmetered = true;
-			return;
-		}
+		if (typeof Ctx !== 'function') return null;
 		try {
 			const ctx = new Ctx();
+			this.pending = ctx;
+			return { ctx, resumed: ctx.resume().catch(() => {}) };
+		} catch {
+			return null;
+		}
+	}
+
+	/** A media stream source on a suspended context makes the recorder on the
+	 *  same stream record silence: never connect one that is not running. */
+	private async awaitMeter(meter: { ctx: AudioContext; resumed: Promise<void> }, stream: MediaStream) {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		await Promise.race([meter.resumed, new Promise<void>((r) => (timer = setTimeout(r, METER_RESUME_MS)))]);
+		clearTimeout(timer);
+		if (this.pending !== meter.ctx || this.stream !== stream) return;
+		if (meter.ctx.state === 'running') this.listen(meter.ctx, stream);
+		else this.goUnmetered();
+	}
+
+	private goUnmetered() {
+		this.closeMeter();
+		this.unmetered = true;
+		this.markLive();
+	}
+
+	private closeMeter() {
+		const ctx = this.pending;
+		this.pending = null;
+		if (ctx) void ctx.close().catch(() => {});
+	}
+
+	private markLive() {
+		if (this.live) return;
+		this.live = true;
+		this.onlive?.();
+	}
+
+	private listen(ctx: AudioContext, stream: MediaStream) {
+		this.pending = null;
+		try {
 			const analyser = ctx.createAnalyser();
 			analyser.fftSize = 1024;
 			ctx.createMediaStreamSource(stream).connect(analyser);
-			void ctx.resume().catch(() => {});
 			const frame = new Float32Array(analyser.fftSize);
 			const timer = setInterval(() => {
 				analyser.getFloatTimeDomainData(frame);
 				this.lastLevel = rms(frame);
 				if (this.lastLevel >= SPEECH_RMS) this.voicedTicks += 1;
+				if (this.lastLevel >= WHISPER_RMS) this.whisperedTicks += 1;
+				if (this.lastLevel > 0) this.markLive();
 				this.onlevel?.(this.lastLevel);
 			}, METER_TICK_MS);
 			this.meter = { ctx, timer };
 		} catch {
+			void ctx.close().catch(() => {});
 			this.unmetered = true;
+			this.markLive();
 		}
 	}
 
@@ -154,6 +225,8 @@ export class Dictation {
 	}
 
 	private release() {
+		dictates(this, false);
+		this.closeMeter();
 		if (this.meter) {
 			clearInterval(this.meter.timer);
 			void this.meter.ctx.close().catch(() => {});

@@ -22,7 +22,7 @@ const HOME = '/';
 
 export default defineJourney({
 	id: 'welcome',
-	version: 5,
+	version: 6,
 	title: { en: 'What cctui is', fr: 'Ce qu’est cctui' },
 	description: {
 		en: 'A walk through every screen, pointing at the real thing on each one.',
@@ -74,7 +74,7 @@ export default defineJourney({
 		},
 		{
 			id: 'sessions',
-			target: { css: '[data-journey="session-list"], [data-journey="session-tiles"]' },
+			target: { css: '[data-journey="session-list"]' },
 			say: {
 				title: { en: 'Sessions — where the work happens', fr: 'Sessions — là où le travail se fait' },
 				body: {
@@ -82,7 +82,7 @@ export default defineJourney({
 					fr: 'Chaque exécution lancée, regroupée selon ce qu’elle attend de vous. Celles bloquées sur une réponse remontent en tête : une longue flotte se lit toujours d’un coup d’œil.'
 				}
 			},
-			expect: [{ visible: { css: '[data-journey="session-list"], [data-journey="session-tiles"]' } }],
+			expect: [{ visible: { css: '[data-journey="session-list"]' } }],
 			capture: 'sessions'
 		},
 		{
@@ -100,15 +100,28 @@ export default defineJourney({
 			capture: 'start'
 		},
 		{
-			id: 'to-settings',
-			target: 'nav[settings]',
+			id: 'to-user-menu',
+			target: 'user-menu',
 			do: { kind: 'click' },
 			guide: 'next',
 			say: {
 				title: { en: 'Where does the quota come from?', fr: 'D’où vient le quota ?' },
 				body: {
-					en: 'An agent spends somebody’s tokens, and they are set up in Settings — open it.',
-					fr: 'Un agent dépense les jetons de quelqu’un, et ils se configurent dans Réglages — ouvrez-les.'
+					en: 'An agent spends somebody’s tokens, and they are set up in Settings, inside your user menu — open it.',
+					fr: 'Un agent dépense les jetons de quelqu’un, et ils se configurent dans Réglages, dans votre menu utilisateur — ouvrez-le.'
+				}
+			}
+		},
+		{
+			id: 'to-settings',
+			target: 'user-menu-item[settings]',
+			do: { kind: 'click' },
+			guide: 'next',
+			say: {
+				title: { en: 'Settings is in here', fr: 'Les réglages sont ici' },
+				body: {
+					en: 'Accounts, users and everything you can adjust — open it.',
+					fr: 'Comptes, utilisateurs et tout ce qui se règle — ouvrez-les.'
 				}
 			}
 		},
@@ -156,28 +169,28 @@ export default defineJourney({
 		{
 			id: 'to-users',
 			when: { viewport: 'desktop' },
-			target: 'settings-nav[instance]',
+			target: 'settings-nav[users]',
 			do: { kind: 'click' },
 			guide: 'next',
 			say: {
 				title: { en: 'And where does it run?', fr: 'Et où cela s’exécute-t-il ?' },
 				body: {
-					en: 'Not here — cctui runs nothing itself. Open Instance to meet the users and machines that do.',
-					fr: 'Pas ici — cctui n’exécute rien lui-même. Ouvrez Instance pour rencontrer les utilisateurs et les machines qui le font.'
+					en: 'Not here — cctui runs nothing itself. Open Users & keys to meet the users and machines that do.',
+					fr: 'Pas ici — cctui n’exécute rien lui-même. Ouvrez Utilisateurs et clés pour rencontrer les utilisateurs et les machines qui le font.'
 				}
 			}
 		},
 		{
 			id: 'to-users-mobile',
 			when: { viewport: 'mobile' },
-			target: 'settings-tab[instance]',
+			target: 'settings-tab[users]',
 			do: { kind: 'click' },
 			guide: 'next',
 			say: {
 				title: { en: 'And where does it run?', fr: 'Et où cela s’exécute-t-il ?' },
 				body: {
-					en: 'Not here — cctui runs nothing itself. Open Instance to meet the users and machines that do.',
-					fr: 'Pas ici — cctui n’exécute rien lui-même. Ouvrez Instance pour rencontrer les utilisateurs et les machines qui le font.'
+					en: 'Not here — cctui runs nothing itself. Open Users & keys to meet the users and machines that do.',
+					fr: 'Pas ici — cctui n’exécute rien lui-même. Ouvrez Utilisateurs et clés pour rencontrer les utilisateurs et les machines qui le font.'
 				}
 			}
 		},

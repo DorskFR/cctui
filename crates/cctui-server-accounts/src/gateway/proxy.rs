@@ -2,18 +2,25 @@ use super::config::{
     Family, FireworksSettings, GatewayPathError, SESSION_AFFINITY_HEADER, gateway_path_permitted,
     google_path_model, tees_response,
 };
-use super::credentials::{Account, current_access_token, resolve_account};
+use super::credentials::{
+    Account, current_access_token, forced_refresh_held, hold_forced_refresh,
+    refresh_after_rejection, resolve_account,
+};
 use super::failover::{failover_retry_response, pick_failover_target, rebind_session};
 use super::limits::{
     LimitContext, clear_account_reauth, clear_soft_limit_block, clear_soft_limit_block_for_token,
-    durable_block_key, flag_account_reauth, mark_soft_limit_block, note_orphan_401,
-    note_token_used, orphan_is_blocked, session_and_account_name_for_token, session_budget_limits,
+    durable_block_key, flag_account_reauth, is_own_budget, mark_soft_limit_block, note_orphan_401,
+    note_token_used, orphan_is_blocked, refusal_text, session_and_account_name_for_token,
+    session_budget_limits,
 };
 use super::mint::session_id_for_token;
 use super::toolguard::{GuardContext, guard_for, guard_stream, guardable};
 use super::usage::{
     record_metered_usage, session_spend_usd_cached, usage_for_soft_limit_nonblocking,
 };
+use cctui_proto::api::soft_limit;
+use cctui_server_kernel::outbound::OutboundUrlError;
+use cctui_server_kernel::{cost, logged};
 
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
@@ -24,7 +31,6 @@ use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 
 use super::failover::FailoverContext;
-use super::ratelimit::{RateLimits, RateWindow};
 use super::usage::UsageContext;
 use std::future::Future;
 use std::pin::Pin;
@@ -50,6 +56,8 @@ pub struct TraceCapture {
     /// Empty when `response_summary` is set.
     pub response: Vec<u8>,
     pub response_summary: Option<ResponseSummary>,
+    /// The user's outbound scrub: `request` went through it, `response` did not.
+    pub outbound_scrub: Option<Arc<cctui_crypto::redact::CompiledPatterns>>,
 }
 
 /// Optional tracing sink. Sampling is decided once per request.
@@ -87,6 +95,33 @@ mod shape {
     use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
     use serde_json::Value;
 
+    /// `expecting` and the scalar visits, which all answer `$value`.
+    macro_rules! scalar_visits {
+        ($self:ident => $value:expr) => {
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_bool<E: Error>($self, _: bool) -> Result<Self::Value, E> {
+                Ok($value)
+            }
+            fn visit_i64<E: Error>($self, _: i64) -> Result<Self::Value, E> {
+                Ok($value)
+            }
+            fn visit_u64<E: Error>($self, _: u64) -> Result<Self::Value, E> {
+                Ok($value)
+            }
+            fn visit_f64<E: Error>($self, _: f64) -> Result<Self::Value, E> {
+                Ok($value)
+            }
+            fn visit_str<E: Error>($self, _: &str) -> Result<Self::Value, E> {
+                Ok($value)
+            }
+            fn visit_unit<E: Error>($self) -> Result<Self::Value, E> {
+                Ok($value)
+            }
+        };
+    }
+
     /// Visits through `deserialize_any` rather than `IgnoredAny`, so strings,
     /// surrogates and nesting depth are validated as a `Value` parse does.
     struct Skip;
@@ -101,27 +136,7 @@ mod shape {
 
     impl<'de, T> Visitor<'de> for Scalar<T> {
         type Value = T;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a JSON value")
-        }
-        fn visit_bool<E: Error>(self, _: bool) -> Result<T, E> {
-            Ok(self.0)
-        }
-        fn visit_i64<E: Error>(self, _: i64) -> Result<T, E> {
-            Ok(self.0)
-        }
-        fn visit_u64<E: Error>(self, _: u64) -> Result<T, E> {
-            Ok(self.0)
-        }
-        fn visit_f64<E: Error>(self, _: f64) -> Result<T, E> {
-            Ok(self.0)
-        }
-        fn visit_str<E: Error>(self, _: &str) -> Result<T, E> {
-            Ok(self.0)
-        }
-        fn visit_unit<E: Error>(self) -> Result<T, E> {
-            Ok(self.0)
-        }
+        scalar_visits!(self => self.0);
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<T, A::Error> {
             while seq.next_element::<Skip>()?.is_some() {}
             Ok(self.0)
@@ -145,27 +160,7 @@ mod shape {
 
     impl<'de> Visitor<'de> for CountVisitor {
         type Value = Count;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a JSON value")
-        }
-        fn visit_bool<E: Error>(self, _: bool) -> Result<Count, E> {
-            Ok(Count(1))
-        }
-        fn visit_i64<E: Error>(self, _: i64) -> Result<Count, E> {
-            Ok(Count(1))
-        }
-        fn visit_u64<E: Error>(self, _: u64) -> Result<Count, E> {
-            Ok(Count(1))
-        }
-        fn visit_f64<E: Error>(self, _: f64) -> Result<Count, E> {
-            Ok(Count(1))
-        }
-        fn visit_str<E: Error>(self, _: &str) -> Result<Count, E> {
-            Ok(Count(1))
-        }
-        fn visit_unit<E: Error>(self) -> Result<Count, E> {
-            Ok(Count(1))
-        }
+        scalar_visits!(self => Count(1));
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Count, A::Error> {
             let mut n = 0;
             while seq.next_element::<Skip>()?.is_some() {
@@ -240,27 +235,7 @@ mod shape {
 
     impl<'de> Visitor<'de> for ShapeVisitor {
         type Value = Shape;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a JSON value")
-        }
-        fn visit_bool<E: Error>(self, _: bool) -> Result<Shape, E> {
-            Ok(Shape::default())
-        }
-        fn visit_i64<E: Error>(self, _: i64) -> Result<Shape, E> {
-            Ok(Shape::default())
-        }
-        fn visit_u64<E: Error>(self, _: u64) -> Result<Shape, E> {
-            Ok(Shape::default())
-        }
-        fn visit_f64<E: Error>(self, _: f64) -> Result<Shape, E> {
-            Ok(Shape::default())
-        }
-        fn visit_str<E: Error>(self, _: &str) -> Result<Shape, E> {
-            Ok(Shape::default())
-        }
-        fn visit_unit<E: Error>(self) -> Result<Shape, E> {
-            Ok(Shape::default())
-        }
+        scalar_visits!(self => Shape::default());
         fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Shape, A::Error> {
             Scalar(Shape::default()).visit_seq(seq)
         }
@@ -281,58 +256,35 @@ mod shape {
 }
 
 /// Forwards the request body chunk for chunk, holding refcounted handles (no
-/// copy) only until the body ends, when its [`RequestShape`] is read.
-struct ShapeTee {
+/// copy) only until the body ends, when `read` turns them into `done`. A body
+/// past the buffer cap or one that fails mid-stream is not kept.
+struct HoldTee<T> {
     inner: BoxStream<'static, Result<Bytes, axum::Error>>,
     held: Vec<Bytes>,
     held_len: usize,
     tracking: bool,
-    shape: Arc<std::sync::OnceLock<RequestShape>>,
+    read: fn(Vec<Bytes>) -> Option<T>,
+    done: Arc<std::sync::OnceLock<T>>,
 }
 
-impl ShapeTee {
-    fn new(
+impl<T> HoldTee<T> {
+    fn reading(
         inner: BoxStream<'static, Result<Bytes, axum::Error>>,
-    ) -> (Self, Arc<std::sync::OnceLock<RequestShape>>) {
-        let shape = Arc::new(std::sync::OnceLock::new());
+        read: fn(Vec<Bytes>) -> Option<T>,
+    ) -> (Self, Arc<std::sync::OnceLock<T>>) {
+        let done = Arc::new(std::sync::OnceLock::new());
         let tee =
-            Self { inner, held: Vec::new(), held_len: 0, tracking: true, shape: shape.clone() };
-        (tee, shape)
-    }
-
-    fn hold(&mut self, chunk: &Bytes) {
-        if !self.tracking {
-            return;
-        }
-        self.held_len += chunk.len();
-        if self.held_len > MAX_BUFFERED_BODY {
-            self.abandon();
-        } else {
-            self.held.push(chunk.clone());
-        }
+            Self { inner, held: Vec::new(), held_len: 0, tracking: true, read, done: done.clone() };
+        (tee, done)
     }
 
     fn abandon(&mut self) {
         self.tracking = false;
         self.held = Vec::new();
     }
-
-    fn finish(&mut self) {
-        if !self.tracking {
-            return;
-        }
-        let shape = match self.held.as_slice() {
-            [one] => request_shape(one),
-            held => request_shape(&held.concat()),
-        };
-        if let Some(shape) = shape {
-            let _ = self.shape.set(shape);
-        }
-        self.abandon();
-    }
 }
 
-impl futures_util::Stream for ShapeTee {
+impl<T> futures_util::Stream for HoldTee<T> {
     type Item = Result<Bytes, axum::Error>;
 
     fn poll_next(
@@ -341,12 +293,72 @@ impl futures_util::Stream for ShapeTee {
     ) -> std::task::Poll<Option<Self::Item>> {
         let next = std::task::ready!(self.inner.poll_next_unpin(cx));
         match &next {
-            Some(Ok(chunk)) => self.hold(chunk),
+            Some(Ok(chunk)) if self.tracking => {
+                self.held_len += chunk.len();
+                if self.held_len > MAX_BUFFERED_BODY {
+                    self.abandon();
+                } else {
+                    self.held.push(chunk.clone());
+                }
+            }
             Some(Err(_)) => self.abandon(),
-            None => self.finish(),
+            None if self.tracking => {
+                self.tracking = false;
+                let held = std::mem::take(&mut self.held);
+                if let Some(read) = (self.read)(held) {
+                    let _ = self.done.set(read);
+                }
+            }
+            Some(Ok(_)) | None => {}
         }
         std::task::Poll::Ready(next)
     }
+}
+
+/// Reads the body's [`RequestShape`].
+type ShapeTee = HoldTee<RequestShape>;
+
+impl ShapeTee {
+    fn new(
+        inner: BoxStream<'static, Result<Bytes, axum::Error>>,
+    ) -> (Self, Arc<std::sync::OnceLock<RequestShape>>) {
+        Self::reading(inner, |held| match held.as_slice() {
+            [one] => request_shape(one),
+            held => request_shape(&held.concat()),
+        })
+    }
+}
+
+/// The request body as it can be sent a second time, if it can.
+#[derive(Default)]
+enum ReplayBody {
+    #[default]
+    Unavailable,
+    Buffered(Bytes),
+    Teed(Arc<std::sync::OnceLock<Vec<Bytes>>>),
+}
+
+impl ReplayBody {
+    fn into_body(self) -> Option<reqwest::Body> {
+        match self {
+            Self::Unavailable => None,
+            Self::Buffered(bytes) => Some(reqwest::Body::from(bytes)),
+            Self::Teed(done) => done.get().map(|chunks| {
+                let chunks = chunks.clone().into_iter().map(Ok::<_, std::io::Error>);
+                reqwest::Body::wrap_stream(futures_util::stream::iter(chunks))
+            }),
+        }
+    }
+}
+
+/// What a provider-refused request needs to be sent again with a new token.
+struct Replay {
+    client: reqwest::Client,
+    method: reqwest::Method,
+    url: String,
+    headers: HeaderMap,
+    rejected_token: String,
+    body: ReplayBody,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,11 +390,7 @@ pub trait ProxyContext:
     fn proxy_pool(&self) -> &sqlx::PgPool {
         super::credentials::CredentialContext::pool(self)
     }
-    fn rate_windows(&self) -> &Arc<dashmap::DashMap<uuid::Uuid, RateWindow>>;
-    fn upstream_url_permitted(
-        &self,
-        url: &str,
-    ) -> Result<(), cctui_server_kernel::outbound::OutboundUrlError>;
+    fn upstream_url_permitted(&self, url: &str) -> Result<(), OutboundUrlError>;
     fn upstream_client(&self) -> &reqwest::Client;
     fn trace_sink(&self) -> Option<Arc<dyn TraceSink>>;
     fn any_voice_watch(&self) -> bool;
@@ -412,15 +420,6 @@ fn guard_context(state: &impl ProxyContext) -> GuardContext {
     GuardContext { pool: state.proxy_pool().clone(), bus: state.limit_bus().clone() }
 }
 
-fn admit_request(
-    state: &impl ProxyContext,
-    provider: uuid::Uuid,
-    limits: &RateLimits,
-) -> Result<(), i64> {
-    let mut window = state.rate_windows().entry(provider).or_default();
-    super::ratelimit::admit(&mut window, limits, std::time::Instant::now())
-}
-
 /// Which side of the gateway rejected an authenticated request.
 ///
 /// The two are easy to confuse from a worker's point of view — both surface as a
@@ -443,6 +442,7 @@ pub enum AuthStage {
 /// The body uses the provider's native
 /// error envelope so the CLI surfaces the message verbatim, and the
 /// `x-cctui-auth-stage` header makes the cause machine-readable in logs/clients.
+#[must_use]
 pub fn auth_error(stage: AuthStage, is_anthropic: bool) -> Response {
     let (stage_tag, message) = match stage {
         AuthStage::SessionToken => (
@@ -459,46 +459,47 @@ pub fn auth_error(stage: AuthStage, is_anthropic: bool) -> Response {
              re-authenticate the LLM account in cctui.",
         ),
     };
-    // Native error envelopes: Anthropic `{type:error, error:{type,message}}`;
-    // OpenAI `{error:{message,type}}`. Both render the message in the CLI.
+    let kind = ErrorType { anthropic: "authentication_error", other: "authentication_error" };
+    let mut response = native_error(StatusCode::UNAUTHORIZED, is_anthropic, kind, message);
+    response.headers_mut().insert("x-cctui-auth-stage", HeaderValue::from_static(stage_tag));
+    response
+}
+
+/// The `type` of an error in the Anthropic envelope and in everyone else's.
+#[derive(Clone, Copy)]
+struct ErrorType {
+    anthropic: &'static str,
+    other: &'static str,
+}
+
+/// An error in the family's native envelope, so the CLI shows the message:
+/// Anthropic `{type:error, error:{type,message}}`, everyone else
+/// `{error:{message,type}}`.
+fn native_error(
+    status: StatusCode,
+    is_anthropic: bool,
+    kind: ErrorType,
+    message: &str,
+) -> Response {
     let body = if is_anthropic {
-        serde_json::json!({
-            "type": "error",
-            "error": { "type": "authentication_error", "message": message },
-        })
+        serde_json::json!({ "type": "error", "error": { "type": kind.anthropic, "message": message } })
     } else {
-        serde_json::json!({
-            "error": { "message": message, "type": "authentication_error" },
-        })
+        serde_json::json!({ "error": { "message": message, "type": kind.other } })
     };
-    Response::builder()
-        .status(StatusCode::UNAUTHORIZED)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .header("x-cctui-auth-stage", stage_tag)
-        .body(Body::from(body.to_string()))
-        .unwrap_or_else(|_| StatusCode::UNAUTHORIZED.into_response())
+    let json = [(http::header::CONTENT_TYPE, "application/json")];
+    (status, json, body.to_string()).into_response()
 }
 
 /// 502 for an account whose `base_url` the outbound guard refuses, in the
 /// family's native error envelope so the CLI shows the message.
-pub fn upstream_refused(
-    reason: &cctui_server_kernel::outbound::OutboundUrlError,
-    is_anthropic: bool,
-) -> Response {
+#[must_use]
+pub fn upstream_refused(reason: &OutboundUrlError, is_anthropic: bool) -> Response {
     let message = format!(
         "cctui gateway refused this account's base_url: it {reason}. An admin can \
          allow a trusted host in Settings (allowed upstream hosts) or with CCTUI_UPSTREAM_ALLOWED_HOSTS."
     );
-    let body = if is_anthropic {
-        serde_json::json!({ "type": "error", "error": { "type": "api_error", "message": message } })
-    } else {
-        serde_json::json!({ "error": { "message": message, "type": "upstream_refused" } })
-    };
-    Response::builder()
-        .status(StatusCode::BAD_GATEWAY)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+    let kind = ErrorType { anthropic: "api_error", other: "upstream_refused" };
+    native_error(StatusCode::BAD_GATEWAY, is_anthropic, kind, &message)
 }
 
 /// Largest request body the gateway will buffer (the observed/reshaped path).
@@ -518,20 +519,13 @@ fn path_refused(reason: GatewayPathError, is_anthropic: bool) -> Response {
         "cctui gateway refused this request: the path {reason}. Only the provider's \
          inference endpoints are forwarded."
     );
-    let body = if is_anthropic {
-        serde_json::json!({ "type": "error", "error": { "type": "invalid_request_error", "message": message } })
-    } else {
-        serde_json::json!({ "error": { "message": message, "type": "invalid_request_error" } })
-    };
-    Response::builder()
-        .status(StatusCode::FORBIDDEN)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap_or_else(|_| StatusCode::FORBIDDEN.into_response())
+    let kind = ErrorType { anthropic: "invalid_request_error", other: "invalid_request_error" };
+    native_error(StatusCode::FORBIDDEN, is_anthropic, kind, &message)
 }
 
 /// Refuse a request the soft limit blocks: fail it over to a sibling account
-/// with headroom if there is one, else flag the session and 429.
+/// with headroom if there is one, else flag the session and 429. A session over
+/// its own budget stays: the budget moves with it.
 ///
 /// `model` is what the sibling must have room for; `None` (model not yet read
 /// off the body) elects conservatively, counting every window.
@@ -549,11 +543,13 @@ async fn soft_limit_refusal(
     // Before refusing with the account's own reset horizon, try to rebind the
     // session to a sibling with headroom — the worker's 429 retry then lands on
     // the new account instead of stalling.
-    if let Some(target) = pick_failover_target(state, session_token, acct.id, model).await
+    if !is_own_budget(&block_key)
+        && let Some(target) = pick_failover_target(state, session_token, acct.id, model).await
         && rebind_session(state, &target, acct.id).await
     {
         return Ok(failover_retry_response(&target.account_name, &target.reason, is_anthropic));
     }
+    let reason = refusal_text(&block_key, reason);
     // Surface the block as a per-session signal so the webui can offer
     // "continue on another account". Best-effort + dedup'd.
     if let Some((session_id, account_name)) =
@@ -595,10 +591,7 @@ pub fn skip_request_header(lower_name: &str) -> bool {
 
 /// The worker's session token: a bearer, or the Gemini SDK's `x-goog-api-key`.
 pub fn session_token_from(headers: &HeaderMap) -> Option<String> {
-    let bearer = headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
+    let bearer = cctui_server_kernel::auth::bearer(headers);
     let goog = || headers.get("x-goog-api-key").and_then(|v| v.to_str().ok());
     bearer.or_else(goog).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned)
 }
@@ -650,6 +643,7 @@ struct Admission {
 
 /// Where the request goes and with which credentials.
 struct UpstreamTarget {
+    codex_backend: bool,
     client: reqwest::Client,
     url: String,
     method: reqwest::Method,
@@ -680,6 +674,7 @@ struct RequestInfo {
     voice: Option<Box<dyn ResponseTee>>,
     /// The scrubber decoded the body, so it goes upstream without its `Content-Encoding`.
     body_decoded: bool,
+    replay: ReplayBody,
 }
 
 impl RequestInfo {
@@ -691,6 +686,7 @@ impl RequestInfo {
             request_model,
             voice: None,
             body_decoded: false,
+            replay: ReplayBody::Unavailable,
         }
     }
 
@@ -707,7 +703,7 @@ impl RequestInfo {
 /// Map the worker's bearer (the session token) to an account. A missing
 /// bearer or one that doesn't resolve is a *cctui* rejection — distinguished
 /// from a provider rejection so the worker/operator knows which to fix.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "authenticate"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn authenticate(
     state: &impl ProxyContext,
     headers: &HeaderMap,
@@ -761,13 +757,13 @@ async fn authenticate(
 /// upstream before evaluating and a stale one is served while it refreshes in
 /// the background. Fetch errors fail open.
 /// A `CctuiAgent` child carries its own `session_usd` cap, which the account's
-/// stored limits know nothing about. Overlay it here; the map is empty on the
-/// ordinary path, so this costs a lock-free length check per request.
+/// stored limits know nothing about. Overlay it here; a session this process
+/// started no child budget for costs one indexed read.
 ///
 /// Then the gateway rate limit: a pay-per-token provider's RPM/TPM tier is
 /// shared by every session on the account, so throttle at the proxy. Requests
 /// count on admission; tokens accrue when a response's usage lands. Unset ⇒ skip.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "admit"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn admit(
     state: &impl ProxyContext,
     auth: &Authenticated,
@@ -778,42 +774,26 @@ async fn admit(
     let mut model_gate: Option<Vec<cctui_proto::api::soft_limit::UsageWindow>> = None;
     if !effective_limits.is_unset() {
         let cached = usage_for_soft_limit_nonblocking(state, acct.id).await;
-        let mut windows = cached
-            .as_ref()
-            .map(cctui_proto::api::soft_limit::normalize_usage_windows)
-            .unwrap_or_default();
+        let mut windows =
+            cached.as_ref().map(soft_limit::normalize_usage_windows).unwrap_or_default();
         // The per-session budget is session-scoped, so it can't come from the
         // per-account usage cache — resolve it here, and only when one is set.
-        if effective_limits.limits.contains_key(cctui_proto::api::soft_limit::KEY_SESSION_USD)
+        if effective_limits.limits.contains_key(soft_limit::KEY_SESSION_USD)
             && let Some(session_id) = session_id_for_token(state, session_token).await
             && let Some(spent) = session_spend_usd_cached(state, acct.id, &session_id).await
         {
-            windows.push(cctui_proto::api::soft_limit::usd_window(
-                cctui_proto::api::soft_limit::KEY_SESSION_USD,
-                spent,
-                None,
-            ));
+            windows.push(soft_limit::usd_window(soft_limit::KEY_SESSION_USD, spent, None));
         }
         // A `weekly_model:` cap can only be judged once the request's model is
         // known, which needs the body. Gate the model-blind windows here so the
         // zero-copy passthrough survives for every account without such a cap,
-        // and defer the scoped ones to `prepare_body`.
-        let scoped_caps = effective_limits
-            .limits
-            .keys()
-            .any(|k| cctui_proto::api::soft_limit::is_model_scoped_key(k));
-        let unscoped: Vec<cctui_proto::api::soft_limit::UsageWindow> = windows
-            .iter()
-            .filter(|w| !cctui_proto::api::soft_limit::is_model_scoped_key(&w.key))
-            .cloned()
-            .collect();
+        // and defer the scoped ones to `check_model_limit`.
+        let scoped_caps =
+            effective_limits.limits.keys().any(|k| soft_limit::is_model_scoped_key(k));
+        let unscoped: Vec<cctui_proto::api::soft_limit::UsageWindow> =
+            windows.iter().filter(|w| !soft_limit::is_model_scoped_key(&w.key)).cloned().collect();
         if let cctui_proto::api::soft_limit::Decision::Block { retry_after_secs, reason, key } =
-            cctui_proto::api::soft_limit::evaluate_soft_limit(
-                &unscoped,
-                &effective_limits,
-                None,
-                Utc::now(),
-            )
+            soft_limit::evaluate_soft_limit(&unscoped, &effective_limits, None, Utc::now())
         {
             tracing::info!(account = %acct.id, retry_after_secs, "soft limit hit: {reason}");
             return Err(soft_limit_refusal(
@@ -834,7 +814,8 @@ async fn admit(
     }
 
     if !acct.rate_limits.is_unset()
-        && let Err(retry_after_secs) = admit_request(state, acct.id, &acct.rate_limits)
+        && let Err(retry_after_secs) =
+            super::ratelimit::admit(state.proxy_pool(), acct.id, &acct.rate_limits).await
     {
         tracing::info!(account = %acct.id, retry_after_secs, "gateway rate limit hit");
         let resp = Response::builder()
@@ -853,7 +834,7 @@ async fn admit(
 
 /// Pick the upstream credentials, host and client for this account.
 #[allow(clippy::too_many_arguments)]
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "resolve_upstream"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn resolve_upstream(
     state: &impl ProxyContext,
     acct: &Account,
@@ -871,6 +852,13 @@ async fn resolve_upstream(
     if let Err(e) = gateway_path_permitted(family, req_method.as_str(), tail) {
         tracing::warn!(account = %acct.id, %tail, method = %req_method, "gateway refused path: {e}");
         return Err(Ok(path_refused(e, is_anthropic)));
+    }
+
+    if family == Family::Openai
+        && Family::from_provider(&acct.provider) != family
+        && super::config::percent_decode(tail).starts_with("/images/")
+    {
+        return Err(Ok(path_refused(GatewayPathError::NotAllowed, is_anthropic)));
     }
 
     // The session token is valid (resolved already); a failure to obtain an
@@ -910,7 +898,9 @@ async fn resolve_upstream(
     let method = reqwest::Method::from_bytes(req_method.as_str().as_bytes())
         .map_err(|_| Err(StatusCode::BAD_REQUEST))?;
 
-    Ok(UpstreamTarget { client, url, method, access_token })
+    let codex_backend = acct.provider == "openai"
+        && upstream.trim_end_matches('/') == super::config::CODEX_UPSTREAM;
+    Ok(UpstreamTarget { codex_backend, client, url, method, access_token })
 }
 
 /// Preserve every client header verbatim except hop-by-hop + the bearer we
@@ -933,6 +923,24 @@ fn forward_headers(
             headers.insert(hn, hv);
         }
     }
+    set_credential(&mut headers, acct, access_token)?;
+    // ChatGPT-backed Codex requests must carry the account id upstream. Other
+    // families store an unrelated id in this column (Fireworks: the billing
+    // account slug), so the header is scoped rather than sent on every request.
+    if Family::from_provider(&acct.provider) == Family::Openai
+        && let Some(account_id) = acct.provider_account_id.as_deref()
+        && let Ok(hv) = reqwest::header::HeaderValue::from_str(account_id)
+    {
+        headers.insert("chatgpt-account-id", hv);
+    }
+    Ok(headers)
+}
+
+fn set_credential(
+    headers: &mut HeaderMap,
+    acct: &Account,
+    access_token: &str,
+) -> Result<(), StatusCode> {
     // Gemini keys travel as `x-goog-api-key`, Anthropic API keys as `x-api-key`;
     // every other scheme is a bearer.
     let family = Family::from_provider(&acct.provider);
@@ -948,21 +956,12 @@ fn forward_headers(
         reqwest::header::HeaderValue::from_str(&value)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     );
-    // ChatGPT-backed Codex requests must carry the account id upstream. Other
-    // families store an unrelated id in this column (Fireworks: the billing
-    // account slug), so the header is scoped rather than sent on every request.
-    if family == Family::Openai
-        && let Some(account_id) = acct.provider_account_id.as_deref()
-        && let Ok(hv) = reqwest::header::HeaderValue::from_str(account_id)
-    {
-        headers.insert("chatgpt-account-id", hv);
-    }
-    Ok(headers)
+    Ok(())
 }
 
 /// Resolve the request/response observers and adjust the outbound headers
 /// for them.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "observers"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn observers(
     state: &impl ProxyContext,
     auth: &Authenticated,
@@ -1024,33 +1023,39 @@ async fn observers(
 /// once when something needs to read it. Either way the client's bytes are what
 /// goes upstream. `path_model` is the model a Gemini call names in its path
 /// instead of its body.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "prepare_body"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn prepare_body(
     state: &impl ProxyContext,
     auth: &Authenticated,
-    admission: Admission,
     obs: &Observers,
     req: Request,
-    is_anthropic: bool,
+    model_gate: bool,
     path_model: Option<String>,
 ) -> Result<(reqwest::Body, RequestInfo), Reply> {
-    let Authenticated { session_token, acct } = auth;
-    let Admission { effective_limits, model_gate } = admission;
     let trace = RequestTrace::of(obs.langfuse.as_ref());
-    if !must_buffer(trace, obs.fireworks, model_gate.is_some(), obs.voice_session.is_some())
+    if !must_buffer(trace, obs.fireworks, model_gate, obs.voice_session.is_some())
         && obs.outbound_scrub.is_none()
     {
-        let body_stream = req.into_body().into_data_stream();
+        let mut body_stream = req.into_body().into_data_stream().boxed();
+        let mut replay = ReplayBody::Unavailable;
+        if !auth.acct.is_static() {
+            // Kept so a request the provider refused can be replayed once with a
+            // refreshed token.
+            let (tee, teed) = HoldTee::reading(body_stream, Some);
+            (body_stream, replay) = (tee.boxed(), ReplayBody::Teed(teed));
+        }
         if trace == RequestTrace::Shape {
-            let (tee, shape) = ShapeTee::new(body_stream.boxed());
+            let (tee, shape) = ShapeTee::new(body_stream);
             let info = RequestInfo {
                 request_redacted: true,
                 request_shape: Some(shape),
+                replay,
                 ..RequestInfo::streamed(path_model)
             };
             return Ok((reqwest::Body::wrap_stream(tee), info));
         }
-        return Ok((reqwest::Body::wrap_stream(body_stream), RequestInfo::streamed(path_model)));
+        let info = RequestInfo { replay, ..RequestInfo::streamed(path_model) };
+        return Ok((reqwest::Body::wrap_stream(body_stream), info));
     }
     let encoding = super::outbound_scrub::request_encoding(req.headers());
     let bytes = axum::body::to_bytes(req.into_body(), MAX_BUFFERED_BODY)
@@ -1061,43 +1066,17 @@ async fn prepare_body(
         .then(|| request_shape(&bytes))
         .flatten()
         .map(|shape| shape.summary);
+    let replay = if auth.acct.is_static() {
+        ReplayBody::Unavailable
+    } else {
+        ReplayBody::Buffered(bytes.clone())
+    };
     let (payload, parsed, request_model) = buffered_payload(bytes, path_model);
     let voice = obs
         .voice_session
         .clone()
         .zip(parsed.as_ref())
         .and_then(|(sid, body)| state.voice_from_request(sid, body));
-    // The deferred half of the soft limit: a `weekly_model:` cap gates only
-    // the model it names, so a spent weekly Fable budget must let an Opus
-    // request through. Same `window_applies` the account election uses, so
-    // the two can never disagree.
-    if let Some(windows) = model_gate
-        && let cctui_proto::api::soft_limit::Decision::Block { retry_after_secs, reason, key } =
-            cctui_proto::api::soft_limit::evaluate_soft_limit(
-                &windows,
-                &effective_limits,
-                request_model.as_deref(),
-                Utc::now(),
-            )
-    {
-        tracing::info!(
-            account = %acct.id,
-            model = request_model.as_deref().unwrap_or("unknown"),
-            retry_after_secs,
-            "soft limit hit: {reason}"
-        );
-        return Err(soft_limit_refusal(
-            state,
-            session_token,
-            acct,
-            is_anthropic,
-            request_model.as_deref(),
-            retry_after_secs,
-            reason,
-            durable_block_key(&acct.soft_limits, &effective_limits, &key),
-        )
-        .await);
-    }
     Ok((
         payload,
         RequestInfo {
@@ -1111,8 +1090,47 @@ async fn prepare_body(
             request_model,
             voice,
             body_decoded,
+            replay,
         },
     ))
+}
+
+async fn check_model_limit(
+    state: &impl ProxyContext,
+    auth: &Authenticated,
+    admission: Admission,
+    is_anthropic: bool,
+    request_model: Option<&str>,
+) -> Result<(), Reply> {
+    let Authenticated { session_token, acct } = auth;
+    let Admission { effective_limits, model_gate } = admission;
+    // The deferred half of the soft limit: a `weekly_model:` cap gates only
+    // the model it names, so a spent weekly Fable budget must let an Opus
+    // request through. Same `window_applies` the account election uses, so
+    // the two can never disagree.
+    if let Some(windows) = model_gate
+        && let cctui_proto::api::soft_limit::Decision::Block { retry_after_secs, reason, key } =
+            soft_limit::evaluate_soft_limit(&windows, &effective_limits, request_model, Utc::now())
+    {
+        tracing::info!(
+            account = %acct.id,
+            model = request_model.unwrap_or("unknown"),
+            retry_after_secs,
+            "soft limit hit: {reason}"
+        );
+        return Err(soft_limit_refusal(
+            state,
+            session_token,
+            acct,
+            is_anthropic,
+            request_model,
+            retry_after_secs,
+            reason,
+            durable_block_key(&acct.soft_limits, &effective_limits, &key),
+        )
+        .await);
+    }
+    Ok(())
 }
 
 /// With the opt-in on, a model call the scrubber cannot read is refused, never
@@ -1210,44 +1228,22 @@ async fn send_upstream(
     state: &impl ProxyContext,
     auth: &Authenticated,
     request: reqwest::RequestBuilder,
+    replay: Option<Replay>,
     info: &RequestInfo,
     obs: &Observers,
     is_anthropic: bool,
 ) -> Result<(reqwest::Response, StatusCode), Reply> {
     let Authenticated { session_token, acct } = auth;
-    let upstream = send_traced(request).await.map_err(|e| {
-        tracing::error!(account = %acct.id, "gateway upstream error: {e}");
-        Err(StatusCode::BAD_GATEWAY)
-    })?;
-
-    // Opportunistic stats: request count + response byte count (no buffering).
-    let resp_len = i64::try_from(upstream.content_length().unwrap_or(0)).unwrap_or(i64::MAX);
-    let acct_id = acct.id;
-    let pool = state.proxy_pool().clone();
-    tokio::spawn(async move {
-        let _ = sqlx::query(
-            "UPDATE account_providers SET request_count = request_count + 1, \
-                    bytes_transferred = bytes_transferred + $2, last_used_at = now() \
-             WHERE id = $1",
-        )
-        .bind(acct_id)
-        .bind(resp_len)
-        .execute(&pool)
-        .await;
-    });
-
+    let mut upstream = send_counted(state, acct, request).await?;
+    // The session token was accepted by cctui (we got this far), so a 401 from
+    // the upstream provider means the account's credentials are bad, not the
+    // cctui token. Replace the opaque upstream 401 with a labeled one so the
+    // worker/operator re-authenticates the account rather than the session.
+    if upstream.status() == reqwest::StatusCode::UNAUTHORIZED {
+        upstream = after_provider_401(state, acct, replay, is_anthropic).await?;
+    }
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-
-    // The session token was accepted by cctui (we got this far), so a 401 from
-    // the upstream provider means the account's OAuth credentials are bad, not
-    // the cctui token. Replace the opaque upstream 401 with a labeled one so the
-    // worker/operator re-authenticates the account rather than the session.
-    if status == StatusCode::UNAUTHORIZED {
-        tracing::warn!(account = %acct.id, stage = "provider-oauth", "gateway 401: upstream provider rejected account credentials");
-        flag_account_reauth(state, acct.id, "upstream provider rejected account credentials");
-        return Err(Ok(auth_error(AuthStage::ProviderOauth, is_anthropic)));
-    }
 
     // Upstream says the account is rate-limited. Mirroring it verbatim strands
     // the session until the window resets (hours, for a spent 5h/weekly
@@ -1290,6 +1286,107 @@ async fn send_upstream(
         clear_account_reauth(state, acct.id);
     }
     Ok((upstream, status))
+}
+
+/// Providers revoke OAuth access tokens before their stored expiry, so an
+/// upstream 401 on an OAuth account gets one forced refresh and one replay.
+/// The account is flagged for re-login only when that refresh fails or the
+/// replay is refused too. A refreshed token that is refused holds back further
+/// refreshes, which bounds a storm of 401s to one refresh. The re-login flag
+/// does not: a usage read or a passing refresh failure may have set it.
+async fn after_provider_401(
+    state: &impl ProxyContext,
+    acct: &Account,
+    replay: Option<Replay>,
+    is_anthropic: bool,
+) -> Result<reqwest::Response, Reply> {
+    let refused = |reason: &str| {
+        tracing::warn!(account = %acct.id, stage = "provider-oauth", "gateway 401: {reason}");
+        flag_account_reauth(state, acct.id, reason);
+        Err(Ok(auth_error(AuthStage::ProviderOauth, is_anthropic)))
+    };
+    let Some(replay) = replay.filter(|r| !forced_refresh_held(acct.id, &r.rejected_token)) else {
+        return refused("upstream provider rejected account credentials");
+    };
+    let Ok(fresh) = refresh_after_rejection(state, acct, &replay.rejected_token).await else {
+        return refused("upstream provider rejected account credentials and the refresh failed");
+    };
+    let Some(body) = replay.body.into_body() else {
+        tracing::info!(account = %acct.id, "provider 401: token refreshed, body not replayable; asking the client to retry");
+        return Err(Ok(refreshed_retry_response(is_anthropic)));
+    };
+    let mut headers = replay.headers;
+    set_credential(&mut headers, acct, &fresh).map_err(Err)?;
+    let request = replay.client.request(replay.method, &replay.url).headers(headers).body(body);
+    let upstream = send_counted(state, acct, request).await?;
+    if upstream.status() == reqwest::StatusCode::UNAUTHORIZED {
+        hold_forced_refresh(acct.id, &fresh);
+        return refused("upstream provider rejected the account's refreshed credentials");
+    }
+    tracing::info!(account = %acct.id, "provider 401 recovered by a token refresh");
+    Ok(upstream)
+}
+
+/// The request was refused with a token that has since been refreshed, and its
+/// body was not kept: a retry goes out with the new token.
+fn refreshed_retry_response(is_anthropic: bool) -> Response {
+    let message = "cctui gateway: the provider refused the account's access token; it was \
+                   refreshed. Retry now.";
+    let kind = ErrorType { anthropic: "api_error", other: "server_error" };
+    let mut response = native_error(StatusCode::SERVICE_UNAVAILABLE, is_anthropic, kind, message);
+    response.headers_mut().insert(http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+}
+
+/// Send one request upstream and count it on the account.
+async fn send_counted(
+    state: &impl ProxyContext,
+    acct: &Account,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, Reply> {
+    let upstream = send_traced(request).await.map_err(|e| {
+        tracing::error!(account = %acct.id, "gateway upstream error: {e}");
+        Err(StatusCode::BAD_GATEWAY)
+    })?;
+
+    // Opportunistic stats: request count + response byte count (no buffering).
+    let resp_len = i64::try_from(upstream.content_length().unwrap_or(0)).unwrap_or(i64::MAX);
+    let acct_id = acct.id;
+    let pool = state.proxy_pool().clone();
+    tokio::spawn(async move {
+        let _ = sqlx::query(
+            "UPDATE account_providers SET request_count = request_count + 1, \
+                    bytes_transferred = bytes_transferred + $2, last_used_at = now() \
+             WHERE id = $1",
+        )
+        .bind(acct_id)
+        .bind(resp_len)
+        .execute(&pool)
+        .await;
+    });
+    Ok(upstream)
+}
+
+/// The upstream request, and what it takes to send it again with a refreshed
+/// token when the account's credentials can be refreshed.
+fn upstream_request(
+    target: UpstreamTarget,
+    acct: &Account,
+    headers: HeaderMap,
+    body: reqwest::Body,
+    info: &mut RequestInfo,
+) -> (reqwest::RequestBuilder, Option<Replay>) {
+    let UpstreamTarget { client, url, method, access_token, .. } = target;
+    let body_replay = std::mem::take(&mut info.replay);
+    let replay = (!acct.is_static()).then(|| Replay {
+        client: client.clone(),
+        method: method.clone(),
+        url: url.clone(),
+        headers: headers.clone(),
+        rejected_token: access_token,
+        body: body_replay,
+    });
+    (client.request(method, &url).headers(headers).body(body), replay)
 }
 
 fn without_credentials(acct: &Account) -> Account {
@@ -1365,18 +1462,17 @@ async fn relay_response(
         content_encoding.as_deref().is_some_and(|e| !e.trim().eq_ignore_ascii_case("identity"));
     let guarded = match tool_guard.filter(|_| status.is_success()) {
         None => None,
-        Some(g) => match guardable(content_type.as_deref(), content_encoding.as_deref()) {
-            Some(sse) => Some((g, sse)),
-            None if encoded => {
+        Some(g) => {
+            let Some(kind) = guardable(content_type.as_deref(), content_encoding.as_deref()) else {
                 tracing::warn!(account = %acct.id, "encoded upstream response cannot be tool-guarded");
                 return Ok(super::toolguard::unscannable_response(is_anthropic));
-            }
-            None => None,
-        },
+            };
+            Some((g, kind))
+        }
     };
     let resp_stream: BoxStream<'static, Result<Bytes, reqwest::Error>> = match guarded {
-        Some((g, sse)) => {
-            guard_stream(upstream.bytes_stream(), g, sse, guard_context(state)).boxed()
+        Some((g, kind)) => {
+            guard_stream(upstream.bytes_stream(), g, kind, guard_context(state)).boxed()
         }
         None => upstream.bytes_stream().boxed(),
     };
@@ -1390,10 +1486,9 @@ async fn relay_response(
 
     // Fast path (nothing to observe): stream the response straight through.
     if obs.langfuse.is_none() && usage_session.is_none() {
-        return builder.body(Body::from_stream(resp_stream)).map_err(|e| {
-            tracing::error!("gateway response build error: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        });
+        return builder
+            .body(Body::from_stream(resp_stream))
+            .map_err(logged!("gateway response build error", StatusCode::INTERNAL_SERVER_ERROR));
     }
 
     let tx = spawn_observer(state, acct, obs, info, usage_session, usage_headers);
@@ -1403,10 +1498,9 @@ async fn relay_response(
         }
         chunk
     });
-    builder.body(Body::from_stream(resp_stream)).map_err(|e| {
-        tracing::error!("gateway response build error: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })
+    builder
+        .body(Body::from_stream(resp_stream))
+        .map_err(logged!("gateway response build error", StatusCode::INTERNAL_SERVER_ERROR))
 }
 
 /// Observed path: tee the response body. Each chunk is forwarded to the client
@@ -1423,6 +1517,7 @@ fn spawn_observer(
     usage_headers: Option<(Option<String>, Option<String>)>,
 ) -> tokio::sync::mpsc::UnboundedSender<Bytes> {
     let RequestInfo { traced_request, request_redacted, request_shape, request_model, .. } = info;
+    let outbound_scrub = obs.outbound_scrub;
     let trace_session_id = obs.trace_session_id;
     let trace_account_id = acct.id.to_string();
     let trace_model = request_model.clone();
@@ -1430,8 +1525,8 @@ fn spawn_observer(
     let pool = state.proxy_pool().clone();
     // TPM accounting rides the same per-response usage the metering path captures
     // (Fireworks, Google): the running window total the next request gates against.
-    let rate_windows = acct.rate_limits.tpm.is_some().then(|| state.rate_windows().clone());
-    let rate_provider = acct.id;
+    let counts_tokens = acct.rate_limits.tpm.is_some();
+    let provider_id = acct.id;
     let langfuse = obs.langfuse;
     let mut digest = langfuse.as_ref().and_then(|sink| sink.response_digest(family));
     let keep_body = usage_session.is_some() || (langfuse.is_some() && digest.is_none());
@@ -1447,26 +1542,23 @@ fn spawn_observer(
             }
         }
         let captured = match family {
-            Family::Google => cctui_server_kernel::cost::parse_gemini_usage(&buf),
+            Family::Google => cost::parse_gemini_usage(&buf),
             Family::Fireworks => {
                 let (prompt_hdr, cached_hdr) = usage_headers.unwrap_or_default();
-                cctui_server_kernel::cost::parse_fireworks_usage(
-                    &buf,
-                    prompt_hdr.as_deref(),
-                    cached_hdr.as_deref(),
-                )
+                cost::parse_fireworks_usage(&buf, prompt_hdr.as_deref(), cached_hdr.as_deref())
             }
             Family::Anthropic | Family::Openai => None,
         };
         if let (Some(session_id), Some(captured)) = (usage_session, captured) {
-            if let Some(windows) = &rate_windows {
+            if counts_tokens {
                 let u = &captured.usage;
                 let total = u64::try_from(u.input).unwrap_or(0)
                     + u64::try_from(u.cached_input).unwrap_or(0)
                     + u64::try_from(u.output).unwrap_or(0);
-                super::ratelimit::note_tokens(windows, rate_provider, total);
+                super::ratelimit::record_tokens(&pool, provider_id, total).await;
             }
-            record_metered_usage(pool, family, session_id, request_model, captured).await;
+            record_metered_usage(pool, provider_id, family, session_id, request_model, captured)
+                .await;
         }
         if let Some(langfuse) = langfuse {
             let shape = request_shape.as_ref().and_then(|shape| shape.get());
@@ -1484,6 +1576,7 @@ fn spawn_observer(
                     request_redacted,
                     response,
                     response_summary,
+                    outbound_scrub,
                 })
                 .await;
         }
@@ -1507,7 +1600,11 @@ pub async fn passthrough(
     upstream_base: &str,
 ) -> Result<Response, StatusCode> {
     let is_anthropic = family == Family::Anthropic;
-    if declared_body_len(req.headers()).is_some_and(|n| n > MAX_BUFFERED_BODY) {
+    let (uri, req_method) = (req.uri().clone(), req.method().clone());
+    let tail = uri.path().strip_prefix(prefix).unwrap_or_else(|| uri.path());
+    let edit = super::images::is_edit(family, &req_method, tail);
+    let limit = if edit { super::images::EDIT_LIMIT } else { MAX_BUFFERED_BODY };
+    if declared_body_len(req.headers()).is_some_and(|n| n > limit) {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     let auth = match authenticate(&state, req.headers(), is_anthropic).await {
@@ -1518,7 +1615,6 @@ pub async fn passthrough(
         Ok(admission) => admission,
         Err(reply) => return reply,
     };
-    let (uri, req_method) = (req.uri().clone(), req.method().clone());
     let target = match resolve_upstream(
         &state,
         &auth.acct,
@@ -1535,7 +1631,6 @@ pub async fn passthrough(
         Err(reply) => return reply,
     };
     let mut headers = forward_headers(req.headers(), &auth.acct, &target.access_token)?;
-    let tail = uri.path().strip_prefix(prefix).unwrap_or_else(|| uri.path());
     let voice_candidate = teeable_request(&req_method, tail);
     let mut obs = observers(&state, &auth, &mut headers, voice_candidate).await?;
     if obs.outbound_scrub.is_some() && !super::outbound_scrub::model_call(family, &req_method, tail)
@@ -1546,18 +1641,35 @@ pub async fn passthrough(
     let path_model = (family == Family::Google)
         .then(|| uri.path().strip_prefix(prefix).and_then(google_path_model))
         .flatten();
-    let (body, info) =
-        match prepare_body(&state, &auth, admission, &obs, req, is_anthropic, path_model).await {
+    let (body, mut info) = if edit {
+        let (body, model) = super::images::prepare_edit(
+            req.into_body(),
+            &mut headers,
+            target.codex_backend,
+            obs.outbound_scrub.as_deref(),
+        )
+        .await?;
+        (body, RequestInfo::streamed(model))
+    } else {
+        match prepare_body(&state, &auth, &obs, req, admission.model_gate.is_some(), path_model)
+            .await
+        {
             Ok(prepared) => prepared,
             Err(reply) => return reply,
-        };
+        }
+    };
+    if let Err(reply) =
+        check_model_limit(&state, &auth, admission, is_anthropic, info.request_model.as_deref())
+            .await
+    {
+        return reply;
+    }
     if info.body_decoded {
         headers.remove(reqwest::header::CONTENT_ENCODING);
     }
-    let UpstreamTarget { client, url, method, .. } = target;
-    let request = client.request(method, &url).headers(headers).body(body);
+    let (request, resend) = upstream_request(target, &auth.acct, headers, body, &mut info);
     let (upstream, status) =
-        match send_upstream(&state, &auth, request, &info, &obs, is_anthropic).await {
+        match send_upstream(&state, &auth, request, resend, &info, &obs, is_anthropic).await {
             Ok(sent) => sent,
             Err(reply) => return reply,
         };
@@ -1567,10 +1679,11 @@ pub async fn passthrough(
 #[cfg(test)]
 mod tests {
     use super::{
-        Account, Family, MAX_BUFFERED_BODY, RateLimits, SESSION_AFFINITY_HEADER, buffered_payload,
+        Account, Family, MAX_BUFFERED_BODY, SESSION_AFFINITY_HEADER, buffered_payload,
         declared_body_len, forward_headers, session_token_from, skip_request_header,
         wants_affinity, without_credentials,
     };
+    use crate::gateway::ratelimit::RateLimits;
     use axum::body::Bytes;
     use axum::http::HeaderMap;
 

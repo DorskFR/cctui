@@ -1,17 +1,13 @@
 <script lang="ts">
 	import { errMessage } from '#lib/api.ts';
 	import { useResourceShares, useResourceShareActions } from '#lib/queries/index.ts';
+	import { Busy } from '#lib/busy.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
-	import { Button, ConfirmModal, Input, Select, Text, Timestamp } from '@dorsk/tsumikit';
+	import { Button, Input, Select, Text, Timestamp } from '@dorsk/tsumikit';
+	import AskFirst from '#lib/components/molecules/AskFirst.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 
-	type Ask = { title: string; message?: string; label: string; run: () => void };
-	let ask = $state<Ask | null>(null);
-	let asking = $state(false);
-	function confirmFirst(a: Ask) {
-		ask = a;
-		asking = true;
-	}
+	let confirmFirst = $state<AskFirst>();
 
 	// "Shared with" section for any shareable resource: lists live
 	// grants, a user-picker (login or UUID) to grant `use` — or one of `actions`
@@ -41,7 +37,7 @@
 
 	let grantee = $state('');
 	let action = $state('');
-	let busy = $state(false);
+	const busy = new Busy();
 
 	const picked = $derived(action || actions[0]?.value);
 	const actionLabel = (value: string) => actions.find((a) => a.value === value)?.label ?? value;
@@ -52,20 +48,15 @@
 			toasts.error(m.providers_share_err_enter_user());
 			return;
 		}
-		busy = true;
-		try {
+		await busy.run(async () => {
 			await shareActions.grant(resourceType, id, picked ? { user, action: picked } : { user });
 			grantee = '';
 			toasts.ok(m.providers_share_shared());
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			busy = false;
-		}
+		});
 	}
 
 	function revoke(userId: string, name: string) {
-		confirmFirst({
+		confirmFirst?.ask({
 			title: m.providers_share_confirm_revoke({ name, noun }),
 			label: m.providers_share_revoke(),
 			run: async () => {
@@ -116,21 +107,11 @@
 				onchange={(e) => (action = (e.currentTarget as HTMLSelectElement).value)}
 			/>
 		{/if}
-		<Button disabled={busy} onclick={grant}>{busy ? m.providers_share_sharing() : m.providers_share_button()}</Button>
+		<Button disabled={busy.on} onclick={grant}>{busy.on ? m.providers_share_sharing() : m.providers_share_button()}</Button>
 	</div>
 </div>
 
-{#if ask}
-	<ConfirmModal
-		bind:open={asking}
-		tone="danger"
-		title={ask.title}
-		message={ask.message}
-		confirmLabel={ask.label}
-		cancelLabel={m.common_cancel()}
-		onconfirm={ask.run}
-	/>
-{/if}
+<AskFirst bind:this={confirmFirst} />
 
 <style>
 	.shares {

@@ -39,7 +39,8 @@ impl MentionPopup {
             parts.push(machine.to_owned());
         }
         if let Some(dir) = session.working_dir.as_deref().filter(|d| !d.is_empty()) {
-            parts.push(dir.rsplit('/').next().unwrap_or(dir).to_owned());
+            let last = dir.trim_end_matches('/').rsplit('/').next().filter(|d| !d.is_empty());
+            parts.push(last.unwrap_or(dir).to_owned());
         }
         parts.join(" · ")
     }
@@ -123,6 +124,8 @@ pub fn close(app: &mut App) -> bool {
     app.mentions.popup.take().is_some()
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

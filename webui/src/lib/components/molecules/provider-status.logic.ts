@@ -33,15 +33,3 @@ export const severityLabel = (i: ProviderIndicator) =>
 /** Display name for a polled family. */
 export const familyLabel = (family: string) =>
   family === "anthropic" ? "Claude" : family === "openai" ? "Codex" : family;
-
-/** The status reading for one account provider id, and only when it is degraded.
- *  Mirrors the server: a `*-compatible` credential points at somebody else's
- *  endpoint, so it never inherits a first-party incident. */
-export function statusForProvider(
-  list: ProviderStatus[] | undefined,
-  provider: string,
-): ProviderStatus | null {
-  const family = provider === "anthropic" ? "anthropic" : provider === "openai" ? "openai" : null;
-  if (!family) return null;
-  return degraded(list).find((s) => s.family === family) ?? null;
-}

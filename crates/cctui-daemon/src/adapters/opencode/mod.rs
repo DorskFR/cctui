@@ -17,13 +17,16 @@ mod pty_view;
 pub mod session;
 pub mod v2;
 
-use cctui_proto::adapter::AdapterEvent;
+use cctui_proto::adapter::{AdapterEvent, EndReason};
+use cctui_proto::diagnose::{OpenCodeDiagnose, SessionDiagnose};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::adapter_runtime::{
     Adapter, AdapterCtx, AdapterFactory, CommandOutcome, Handled, SessionDriver, dispatch_command,
 };
+use crate::adapters::diagnose::HarnessReport;
+use crate::adapters::{command_result, now_unix_ms, session_ended};
 use crate::client::ServerClient;
 use persist::SessionStore;
 use session::{LiveRegistry, OpenCodeConfig, OpenCodeSession, SessionCommand, SpawnParams};
@@ -234,17 +237,8 @@ impl SessionDriver for Pump {
         let delivered =
             route(&self.live, &local_id, SessionCommand::Kill { session_id: local_id.clone() })
                 .await;
-        if let Some(command_id) = command_id {
-            crate::adapters::emit(
-                &self.events,
-                AdapterEvent::CommandResult {
-                    command_id,
-                    ok: delivered,
-                    error: (!delivered).then(|| "no live opencode session".to_owned()),
-                },
-            )
-            .await;
-        }
+        let error = (!delivered).then(|| "no live opencode session".to_owned());
+        command_result(&self.events, command_id, error).await;
         Ok(Handled::Deferred)
     }
 
@@ -291,14 +285,7 @@ impl Pump {
         if !route(&self.live, &local_id, SessionCommand::Kill { session_id: local_id.clone() })
             .await
         {
-            crate::adapters::emit(
-                &self.events,
-                AdapterEvent::SessionEnded {
-                    local_id,
-                    reason: cctui_proto::adapter::EndReason::Killed,
-                },
-            )
-            .await;
+            session_ended(&self.events, local_id, EndReason::Killed).await;
         }
     }
 
@@ -495,10 +482,12 @@ async fn resolve_restore(
         .map_or(key, |(id, _)| id.as_str());
     let hint = std::collections::BTreeMap::new();
     let pull = resolve_launch(server, machine_key, lookup, &hint);
-    let launch = tokio::time::timeout(RESTORE_LAUNCH_TIMEOUT, pull).await.unwrap_or_else(|_| {
-        tracing::warn!(%key, session_id = lookup, "opencode: launch env pull timed out");
-        Ok(crate::adapters::gateway_env::LaunchEnv::default())
-    })?;
+    let launch = crate::adapters::gateway_env::restore_pull(pull, RESTORE_LAUNCH_TIMEOUT)
+        .await?
+        .unwrap_or_else(|| {
+            tracing::warn!(%key, session_id = lookup, "opencode: launch env pull timed out");
+            crate::adapters::gateway_env::LaunchEnv::default()
+        });
     if sessions.iter().any(|(_, r)| r.account_bound)
         && !launch.env.contains_key(crate::adapters::gateway_env::FIREWORKS_GATEWAY_KEYS[1])
     {
@@ -604,13 +593,7 @@ async fn route(live: &LiveRegistry, local_id: &str, cmd: SessionCommand) -> bool
 
 async fn fail(events: &mpsc::Sender<AdapterEvent>, command_id: Option<Uuid>, error: &str) {
     tracing::error!(%error, "opencode command failed");
-    if let Some(command_id) = command_id {
-        crate::adapters::emit(
-            events,
-            AdapterEvent::CommandResult { command_id, ok: false, error: Some(error.to_owned()) },
-        )
-        .await;
-    }
+    command_result(events, command_id, Some(error.to_owned())).await;
 }
 
 async fn diagnose(
@@ -618,16 +601,8 @@ async fn diagnose(
     local_id: &str,
     server: Option<&ServerClient>,
     machine_key: Option<&String>,
-) -> cctui_proto::diagnose::SessionDiagnose {
-    use cctui_proto::diagnose::{DiagnoseFact, EffectiveState, GatewayStatus, SessionDiagnose};
-
-    let now_ms = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(i64::MAX);
+) -> SessionDiagnose {
+    let now_ms = now_unix_ms();
     let live_present = live.lock().await.contains_key(local_id);
     let snapshot = session_snapshot(live, local_id).await;
     let verdict = match snapshot.as_ref() {
@@ -638,39 +613,16 @@ async fn diagnose(
     };
     let opencode = opencode_section(snapshot.as_ref(), live_present);
 
-    SessionDiagnose {
-        local_id: local_id.to_owned(),
-        short: None,
-        generated_at_ms: now_ms,
-        adapter: ADAPTER_ID.to_owned(),
-        effective_state: DiagnoseFact::fresh(
-            EffectiveState {
-                verdict: verdict.to_owned(),
-                tempo: None,
-                state: Some(verdict.to_owned()),
-                detail: None,
-                activity: None,
-            },
-            "opencode-adapter",
-            now_ms,
-        ),
-        last_hook_event: na(),
-        attach: na(),
-        pty_output: na(),
-        claude_socket: na(),
-        transcript: na(),
-        prompts: na(),
-        permission_mode: na(),
-        dispatch: na(),
-        gateway: DiagnoseFact::fresh(
-            GatewayStatus { server_configured: server.is_some() && machine_key.is_some() },
-            "daemon-config",
-            now_ms,
-        ),
-        codex: None,
-        opencode: Some(opencode),
-        acp: None,
+    let report = HarnessReport {
+        adapter: ADAPTER_ID,
+        source: "opencode-adapter",
+        not_applicable: (ADAPTER_ID, "claude-only fact"),
+        verdict,
+        state: verdict,
+        server_configured: server.is_some() && machine_key.is_some(),
     }
+    .build(local_id, now_ms);
+    SessionDiagnose { opencode: Some(opencode), ..report }
 }
 
 /// Ask the live driver for its snapshot. A session that exists but cannot
@@ -689,26 +641,16 @@ async fn session_snapshot(
 fn opencode_section(
     snapshot: Option<&session::OpenCodeLiveSnapshot>,
     live_present: bool,
-) -> cctui_proto::diagnose::OpenCodeDiagnose {
+) -> OpenCodeDiagnose {
     let api_generation = snapshot.and_then(|s| s.api_generation).map(|g| g.label().to_owned());
     let Some(snap) = snapshot else {
-        return cctui_proto::diagnose::OpenCodeDiagnose {
-            server_url: None,
-            server_pid: None,
-            server_version: None,
-            api_generation,
+        return OpenCodeDiagnose {
             live: live_present,
-            owned_sessions: Vec::new(),
             turn_status: "unknown".to_owned(),
-            sse_connected: false,
-            last_sse_event_ms: None,
-            pending_permissions: Vec::new(),
-            protocol_errors: Vec::new(),
-            stderr_tail: Vec::new(),
-            rpc_tail: Vec::new(),
+            ..OpenCodeDiagnose::default()
         };
     };
-    cctui_proto::diagnose::OpenCodeDiagnose {
+    OpenCodeDiagnose {
         server_url: snap.server_url.clone(),
         server_pid: snap.server_pid,
         server_version: snap.server_version.clone(),
@@ -723,10 +665,6 @@ fn opencode_section(
         stderr_tail: snap.stderr_tail.clone(),
         rpc_tail: snap.rpc_tail.clone(),
     }
-}
-
-fn na<T>() -> cctui_proto::diagnose::DiagnoseFact<T> {
-    cctui_proto::diagnose::DiagnoseFact::missing(ADAPTER_ID, "claude-only fact")
 }
 
 pub struct OpenCodeFactory;

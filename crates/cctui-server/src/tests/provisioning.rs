@@ -482,6 +482,7 @@ fn with_passkeys(db: &Db) -> AppState {
     let passkeys = cctui_server_accounts::relying_party::build(
         "https://cctui.example.com",
         None,
+        &[],
         db.pool.clone(),
         b"test",
     )

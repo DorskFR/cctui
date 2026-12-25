@@ -1,9 +1,10 @@
 //! The one-line prompt at the bottom of the conversation: `/` searches the
 //! transcript, `:` runs a command. Both edit one buffer, so only one can be open.
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::action::Effect;
+use super::conversation::place;
 use super::state::{App, View};
 use super::transcript_filter::Filter;
 
@@ -37,8 +38,8 @@ impl CmdLine {
 
 /// The committed search: the query, its terms and the entries that matched.
 ///
-/// `hits` holds entry indices into the store, so it is recomputed whenever the
-/// transcript or the filter moves.
+/// `hits` holds entry indices into the store, so it is found anew whenever the
+/// transcript or the filter has moved: see [`refresh_hits`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Find {
     pub query: String,
@@ -46,6 +47,8 @@ pub struct Find {
     pub hits: Vec<usize>,
     /// Which hit `n`/`N` last landed on.
     pub at: Option<usize>,
+    /// Where in the transcript that hit is, whatever came in above it since.
+    landed: Option<(i64, bool)>,
 }
 
 impl Find {
@@ -56,6 +59,12 @@ impl Find {
 
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// The next `n` starts from the first hit again.
+    pub const fn forget_place(&mut self) {
+        self.at = None;
+        self.landed = None;
     }
 
     /// `3/12` for the status line.
@@ -149,11 +158,7 @@ pub fn reduce(app: &mut App, action: CmdAction) -> Vec<Effect> {
         }
         CmdAction::Key(key) => {
             edit(&mut app.cmdline, key);
-            // Searching narrows as it is typed; a command only runs on Enter.
-            if app.cmdline.open == Some(Mode::Search) {
-                let query = app.cmdline.input.clone();
-                set_query(app, &query);
-            }
+            narrow(app);
             Vec::new()
         }
         CmdAction::Cancel => {
@@ -216,8 +221,7 @@ pub fn reduce(app: &mut App, action: CmdAction) -> Vec<Effect> {
 fn move_menu(app: &mut App, delta: i32) {
     let len = super::transcript_filter::CATEGORIES.len();
     let at = app.filter_menu.unwrap_or(0);
-    let next = if delta < 0 { at.checked_sub(1).unwrap_or(len - 1) } else { (at + 1) % len };
-    app.filter_menu = Some(next);
+    app.filter_menu = Some(cctui_clientcore::mention::move_selection(at, delta, len));
 }
 
 /// A filter change moves which rows exist, so the render cache and the hit list
@@ -252,9 +256,31 @@ fn clamp_cursor(app: &mut App, session_id: &str) {
         visible.iter().copied().find(|i| *i > cursor).or_else(|| visible.last().copied());
 }
 
+/// Puts a paste, already made one line, into the open prompt.
+pub fn paste(app: &mut App, line: &str) {
+    app.cmdline.input.push_str(line);
+    narrow(app);
+}
+
+/// Searching narrows as it is typed; a command only runs on Enter.
+fn narrow(app: &mut App) {
+    if app.cmdline.open == Some(Mode::Search) {
+        let query = app.cmdline.input.clone();
+        set_query(app, &query);
+    }
+}
+
+/// Whether a letter is meant as text. Control and Alt together are how some
+/// terminals report `AltGr`; either alone makes the key a shortcut.
+fn is_text(modifiers: KeyModifiers) -> bool {
+    let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    let held = modifiers & both;
+    held.is_empty() || held == both
+}
+
 fn edit(cmdline: &mut CmdLine, key: KeyEvent) {
     match key.code {
-        KeyCode::Char(c) => cmdline.input.push(c),
+        KeyCode::Char(c) if is_text(key.modifiers) => cmdline.input.push(c),
         KeyCode::Backspace => {
             cmdline.input.pop();
         }
@@ -268,7 +294,32 @@ fn set_query(app: &mut App, query: &str) {
     let Some(session_id) = app.selected_session_id() else { return };
     let terms = app.find.terms.clone();
     app.find.hits = hits_in(app, &session_id, &terms);
-    app.find.at = None;
+    app.find.forget_place();
+}
+
+/// Finds the hits of the transcript as it is now: rows may have come in above
+/// or below, or another conversation may be open. The place among them is that
+/// of the line `n` last landed on, or of the hit before it when it is none now,
+/// so the next `n` goes on from there wherever the cursor went to read.
+pub fn refresh_hits(app: &mut App) {
+    let Some(session_id) = app.selected_session_id() else { return };
+    let hits = hits_in(app, &session_id, &app.find.terms);
+    let Some(store) = app.conversations.get(&session_id) else {
+        app.find.hits.clear();
+        app.find.forget_place();
+        return;
+    };
+    let entries = store.entries();
+    app.find.at = app.find.landed.and_then(|landed| {
+        // Rows without a `seq` share a place: the cursor tells them apart.
+        let on_cursor = app
+            .line_cursor
+            .filter(|at| entries.get(*at).is_some_and(|entry| place(entry) == landed))
+            .and_then(|at| hits.binary_search(&at).ok());
+        on_cursor
+            .or_else(|| hits.partition_point(|hit| place(&entries[*hit]) <= landed).checked_sub(1))
+    });
+    app.find.hits = hits;
 }
 
 fn commit(app: &mut App) -> Vec<Effect> {
@@ -295,7 +346,11 @@ fn commit(app: &mut App) -> Vec<Effect> {
 /// Decision 7 scopes search to the current view: a diagnose panel or terminal
 /// pane over the transcript must not have `n` move a cursor nobody can see.
 fn step(app: &mut App, delta: i32) {
-    if app.find.hits.is_empty() || app.view() != View::Conversation {
+    if !app.find.is_active() || app.view() != View::Conversation {
+        return;
+    }
+    refresh_hits(app);
+    if app.find.hits.is_empty() {
         return;
     }
     let len = app.find.hits.len();
@@ -305,8 +360,12 @@ fn step(app: &mut App, delta: i32) {
         Some(at) if delta < 0 => (at + len - 1) % len,
         Some(at) => (at + 1) % len,
     };
+    let hit = app.find.hits[next];
     app.find.at = Some(next);
-    app.line_cursor = Some(app.find.hits[next]);
+    app.find.landed = app
+        .selected_session_id()
+        .and_then(|id| app.conversations.get(&id)?.entries().get(hit).map(place));
+    app.line_cursor = Some(hit);
     app.follow_tail = false;
 }
 
@@ -320,6 +379,8 @@ pub fn restore(ui: &crate::config::uistate::UiState) -> Filter {
     Filter::from_persisted(&ui.transcript_quick, &hidden)
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -450,6 +511,50 @@ mod tests {
     }
 
     #[test]
+    fn the_next_hit_follows_the_last_one_when_rows_come_in_while_reading() {
+        for (seq, next) in [(6, 2), (0, 3)] {
+            for cursor in [Some(3), None] {
+                let mut app = app();
+                reduce(&mut app, CmdAction::Open(Mode::Search));
+                type_in(&mut app, "parser");
+                reduce(&mut app, CmdAction::Commit);
+                reduce(&mut app, CmdAction::NextHit);
+                assert_eq!(app.line_cursor, Some(1));
+
+                app.line_cursor = cursor;
+                let more = ConversationLine::new(LineKind::Assistant, "one more parser", 0);
+                conversation::stream(&mut app, "s-a", Some(seq), more);
+                reduce(&mut app, CmdAction::NextHit);
+                assert_eq!(app.line_cursor, Some(next), "row {seq}, cursor {cursor:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn another_conversation_with_hits_in_the_same_rows_starts_at_its_first() {
+        let mut app = app();
+        for id in ["s-b", "s-c"] {
+            app.sessions.push(session(id, id, "active", "working"));
+            for seq in 1..4 {
+                let row = ConversationLine::new(LineKind::Assistant, "a needle", 0);
+                app.conversation_mut(id).push_live(Some(seq), row);
+            }
+        }
+        app.update_aggregates();
+        conversation::open(&mut app, "s-b".to_owned());
+        reduce(&mut app, CmdAction::Open(Mode::Search));
+        type_in(&mut app, "needle");
+        reduce(&mut app, CmdAction::Commit);
+        reduce(&mut app, CmdAction::NextHit);
+        assert_eq!(app.find.position().as_deref(), Some("2/3"));
+
+        conversation::open(&mut app, "s-c".to_owned());
+        assert_eq!(app.find.position().as_deref(), Some("0/3"));
+        reduce(&mut app, CmdAction::NextHit);
+        assert_eq!(app.line_cursor, Some(0));
+    }
+
+    #[test]
     fn a_filtered_away_line_is_not_a_hit() {
         let mut app = app();
         reduce(&mut app, CmdAction::Open(Mode::Search));
@@ -533,44 +638,75 @@ mod tests {
     }
 }
 
-/// Complete the command line's last word as a filesystem path, in place. A
-/// directory keeps its trailing slash so the next `Tab` descends into it; an
-/// ambiguous prefix grows to the longest common one and stops.
+/// Complete the path `attach` is being given, in place. A directory keeps its
+/// trailing slash so the next `Tab` descends into it; an ambiguous prefix grows
+/// to the longest common one and stops.
+///
+/// A name may hold blanks, so everything after the verb is tried as one path
+/// first, and then what starts at each later word that can only be a path.
 fn complete_path(app: &mut App) {
     if app.cmdline.open != Some(Mode::Command) {
         return;
     }
-    let input = app.cmdline.input.clone();
-    let at = input.rfind(char::is_whitespace).map_or(0, |i| i + 1);
-    let (head, word) = input.split_at(at);
-    let expanded = expand_home(word);
+    let input = app.cmdline.input.as_str();
+    let Some(verb) = input.split_whitespace().next().filter(|v| matches!(*v, "attach" | "a"))
+    else {
+        return;
+    };
+    let given = input.trim_start()[verb.len()..].trim_start();
+    if given.is_empty() && !input.ends_with(char::is_whitespace) {
+        return;
+    }
+    let first = input.len() - given.len();
+    let later = given
+        .char_indices()
+        .filter(|(at, c)| matches!(*c, '/' | '~') && given[..*at].ends_with(char::is_whitespace))
+        .map(|(at, _)| first + at);
+    let completed = std::iter::once(first)
+        .chain(later)
+        .find_map(|at| completion(&input[at..]).map(|path| format!("{}{path}", &input[..at])));
+    if let Some(completed) = completed {
+        app.cmdline.input = completed;
+    }
+}
+
+/// `path` grown as far as the names on disk agree; `None` when none begins so.
+fn completion(path: &str) -> Option<String> {
+    let expanded = expand_home(path);
     let (dir, prefix) = expanded
         .rfind('/')
         .map_or(("./", expanded.as_str()), |i| (&expanded[..=i], &expanded[i + 1..]));
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let mut matches: Vec<String> = entries
+    let mut matches: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
         .flatten()
         .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = entry.file_name().into_string().ok()?;
             if !name.starts_with(prefix) {
                 return None;
             }
-            let dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            // A link to a directory is one. Only a link is followed: asking every
+            // name of a slow disk would hold up the screen.
+            let dir = entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()));
             Some(if dir { format!("{name}/") } else { name })
         })
         .collect();
     if matches.is_empty() {
-        return;
+        return None;
     }
     matches.sort();
-    let common = longest_common_prefix(&matches);
-    app.cmdline.input = format!("{head}{dir}{common}");
+    Some(format!("{dir}{}", longest_common_prefix(&matches)))
 }
 
-/// `~` and `~/x` resolve against `$HOME`; anything else is returned as given.
+/// `~` and `~/x` resolve against `$HOME`; anything else is returned as given,
+/// `~bob/x` too: that is the home of someone else.
 #[must_use]
 pub fn expand_home(path: &str) -> String {
-    let Some(rest) = path.strip_prefix('~') else { return path.to_owned() };
+    let Some(rest) = path.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with('/'))
+    else {
+        return path.to_owned();
+    };
     let Some(home) = std::env::var_os("HOME") else { return path.to_owned() };
     let home = home.to_string_lossy().into_owned();
     if rest.is_empty() { home } else { format!("{home}{rest}") }

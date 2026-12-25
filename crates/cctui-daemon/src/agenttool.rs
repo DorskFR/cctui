@@ -27,8 +27,8 @@ use cctui_proto::api::outcome::{
     DeclareOutcomeRequest, DeclareOutcomeResult, OutcomeSource, OutcomeStatus,
 };
 use cctui_proto::api::{
-    ArchiveChildRequest, ArchiveChildResponse, MessageChildRequest, PeerMessageRequest,
-    RoomToolRequest, SpawnChildRequest,
+    AnswerChildRequest, ArchiveChildRequest, ArchiveChildResponse, DetachChildRequest,
+    MessageChildRequest, PeerMessageRequest, RoomToolRequest, SpawnChildRequest, UserActionResult,
 };
 use cctui_proto::features::{Feature, FeatureSet};
 use serde_json::{Value, json};
@@ -44,17 +44,25 @@ use crate::client::ServerClient;
 /// Cadence of progress frames to the relay while a child runs.
 const PROGRESS_EVERY: Duration = Duration::from_secs(15);
 
+/// A prompt open for this long is told to the parent; a person at the screen
+/// answers sooner.
+const PROMPT_GRACE: Duration = Duration::from_secs(10);
+
 /// A child that has shown no sign of life at all by this point never reached
 /// its first model call — waiting out `timeout_secs` only delays the failure.
 const SILENT_CHILD_GRACE: Duration = Duration::from_secs(90);
 
-/// How long a follow outlives the call that started it, so a child that
-/// finishes after its caller stopped waiting still reaches the parent.
+/// How long a follow waits on a child that gives no sign any more. A follow
+/// outlives the call that started it, so a child that finishes after its caller
+/// stopped waiting still reaches the parent, however long it works.
 const FOLLOW_CAP: Duration = Duration::from_hours(6);
 
-/// Retries for a completion the parent's machine could not take yet.
+/// Retries for a completion the parent's machine could not take yet: a few
+/// close together, then slow ones for as long as the ledger keeps the result.
 const DELIVERY_ATTEMPTS: u32 = 5;
 const DELIVERY_RETRY: Duration = Duration::from_secs(30);
+const DELIVERY_SLOW_RETRY: Duration = Duration::from_mins(5);
+const DELIVERY_GIVE_UP: Duration = Duration::from_hours(24);
 
 /// Under the server's own cap on a delivered turn; the full text stays one
 /// reattach away.
@@ -90,6 +98,10 @@ enum CallKind {
     },
     /// `CctuiAgentArchive`: archive a descendant and free its slot.
     ArchiveChild(ArchiveChildRequest),
+    /// `CctuiAgentDetach`: a direct child becomes the user's own session.
+    DetachChild(DetachChildRequest),
+    /// `CctuiAgentAnswer`: a yes or no to a child's open permission prompt.
+    AnswerChild(AnswerChildRequest),
     /// `CctuiPeers`: the sessions this one may address.
     Peers,
     /// `CctuiSend`: one message into a peer's turn queue. Unlike
@@ -113,10 +125,7 @@ enum CallKind {
     Context(ContextToolRequest),
     /// `CctuiSpeak`: synthesize `text` into a voice note posted in the caller's
     /// own conversation.
-    Speak {
-        text: String,
-        voice: Option<String>,
-    },
+    Speak(SpeakCall),
     /// The relay announcing that it answered `initialize`.
     RelayReady,
     /// The session's `SessionStart` hook holding the first turn until the relay
@@ -130,6 +139,17 @@ enum CallKind {
     },
 }
 
+/// `CctuiSpeak`, as the server takes it.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SpeakCall {
+    pub text: String,
+    pub voice: Option<String>,
+    /// Also said in the user's live voice call, once it is quiet.
+    pub when_quiet: bool,
+    pub needs_user: bool,
+    pub replaces: bool,
+}
+
 /// The switchable feature a call reaches; `None` is core. Agrees with
 /// [`crate::mcp::tool_feature`] on the calls behind an MCP tool.
 const fn call_feature(kind: &CallKind) -> Option<Feature> {
@@ -137,13 +157,15 @@ const fn call_feature(kind: &CallKind) -> Option<Feature> {
         CallKind::Spawn(_)
         | CallKind::Message(_)
         | CallKind::Attach { .. }
-        | CallKind::ArchiveChild(_) => Some(Feature::ChildSessions),
+        | CallKind::ArchiveChild(_)
+        | CallKind::DetachChild(_)
+        | CallKind::AnswerChild(_) => Some(Feature::ChildSessions),
         CallKind::Peers
         | CallKind::SendPeer(_)
         | CallKind::Room(_)
         | CallKind::PeerHistory { .. } => Some(Feature::Rooms),
         CallKind::Context(_) => Some(Feature::Context),
-        CallKind::Speak { .. } => Some(Feature::Voice),
+        CallKind::Speak(_) => Some(Feature::Voice),
         CallKind::PreviewOpen { .. } | CallKind::PreviewClose { .. } => Some(Feature::Previews),
         CallKind::Timer(_) => Some(Feature::Automation),
         CallKind::Usage { .. }
@@ -203,6 +225,11 @@ fn parse_call(line: &str) -> Result<Call, String> {
             Some(session_id) => CallKind::ArchiveChild(ArchiveChildRequest { session_id }),
             None => return Err("session_id is required: the child to archive".to_owned()),
         },
+        Some("detach_child") => match string_arg(&args, "session_id") {
+            Some(session_id) => CallKind::DetachChild(DetachChildRequest { session_id }),
+            None => return Err("session_id is required: the child to detach".to_owned()),
+        },
+        Some("answer_child") => parse_answer(&args)?,
         Some("peers") => CallKind::Peers,
         Some("speak") => parse_speak(&args)?,
         Some("send_peer") => parse_send_peer(&args)?,
@@ -232,6 +259,18 @@ fn parse_call(line: &str) -> Result<Call, String> {
         _ => return Err("unsupported request kind".to_owned()),
     };
     Ok(Call { session_id, kind, timeout, proto })
+}
+
+fn parse_answer(args: &Value) -> Result<CallKind, String> {
+    let (Some(session_id), Some(request_id)) =
+        (string_arg(args, "session_id"), string_arg(args, "request_id"))
+    else {
+        return Err("session_id and request_id are required: the child and its prompt".to_owned());
+    };
+    let Some(allow) = args.get("allow").and_then(Value::as_bool) else {
+        return Err("allow is required: true or false".to_owned());
+    };
+    Ok(CallKind::AnswerChild(AnswerChildRequest { session_id, request_id, allow }))
 }
 
 fn parse_send_peer(args: &Value) -> Result<CallKind, String> {
@@ -361,13 +400,27 @@ fn parse_timer(args: &Value) -> Result<CallKind, String> {
 fn parse_spawn_agent(args: &Value) -> Result<CallKind, String> {
     let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("").to_owned();
     let child = string_arg(args, "session_id");
+    let detached = args.get("detached").and_then(Value::as_bool).unwrap_or(false);
+    if detached && child.is_some() {
+        return Err("detached applies to a new session only. To let go of a child you already \
+                    have, use CctuiAgentDetach."
+            .to_owned());
+    }
+    if child.is_some() && string_arg(args, "room").is_some() {
+        return Err("room applies to a new session only: a person puts a running one into a room"
+            .to_owned());
+    }
     if prompt.trim().is_empty() {
         return child
             .map(|session_id| CallKind::Attach { session_id })
             .ok_or_else(|| "prompt is required".to_owned());
     }
     if let Some(child) = child {
-        return Ok(CallKind::Message(MessageChildRequest { session_id: child, prompt }));
+        return Ok(CallKind::Message(MessageChildRequest {
+            session_id: child,
+            prompt,
+            call_id: Some(uuid::Uuid::new_v4()),
+        }));
     }
     let adapter = normalize_adapter(args.get("adapter").and_then(Value::as_str).unwrap_or(""));
     let Some(model) = string_arg(args, "model") else {
@@ -394,6 +447,9 @@ fn parse_spawn_agent(args: &Value) -> Result<CallKind, String> {
             .and_then(|m| serde_json::from_value(Value::String(m)).ok()),
         name: string_arg(args, "name"),
         hook_rules,
+        detached,
+        room: string_arg(args, "room"),
+        call_id: Some(uuid::Uuid::new_v4()),
     }))
 }
 
@@ -421,7 +477,14 @@ fn parse_speak(args: &Value) -> Result<CallKind, String> {
     if text.chars().count() > max {
         return Err(format!("text is too long: at most {max} characters"));
     }
-    Ok(CallKind::Speak { text, voice: string_arg(args, "voice") })
+    let flag = |key: &str| args.get(key).and_then(Value::as_bool).unwrap_or(false);
+    Ok(CallKind::Speak(SpeakCall {
+        text,
+        voice: string_arg(args, "voice"),
+        when_quiet: flag("when_quiet"),
+        needs_user: flag("needs_user"),
+        replaces: flag("replaces"),
+    }))
 }
 
 fn parse_context(args: &Value) -> Result<CallKind, String> {
@@ -550,11 +613,15 @@ fn reply_frame(outcome: &crate::childwatch::ChildOutcome) -> Value {
 fn dispatch_note(kind: &CallKind, timeout: Duration) -> String {
     match kind {
         CallKind::Spawn(req) => format!(
-            "\n\n[spawned on model {}{} · adapter {} · follow window {}s]",
+            "\n\n[spawned on model {}{} · adapter {} · {}]",
             req.model.as_deref().unwrap_or("<unset>"),
             effort_note(req),
             req.adapter,
-            timeout.as_secs(),
+            if req.detached {
+                "asked for a detached session".to_owned()
+            } else {
+                format!("follow window {}s", timeout.as_secs())
+            },
         ),
         CallKind::Message(req) => format!(
             "\n\n[follow-up to child {} · runs on the child's original model, `model` is ignored here · follow window {}s]",
@@ -566,6 +633,8 @@ fn dispatch_note(kind: &CallKind, timeout: Duration) -> String {
         }
         CallKind::Usage { .. }
         | CallKind::ArchiveChild(_)
+        | CallKind::DetachChild(_)
+        | CallKind::AnswerChild(_)
         | CallKind::Peers
         | CallKind::SendPeer(_)
         | CallKind::Room(_)
@@ -575,7 +644,7 @@ fn dispatch_note(kind: &CallKind, timeout: Duration) -> String {
         | CallKind::Outcome(_)
         | CallKind::Timer(_)
         | CallKind::Context(_)
-        | CallKind::Speak { .. }
+        | CallKind::Speak(_)
         | CallKind::RelayReady
         | CallKind::RelayWait
         | CallKind::PreviewOpen { .. }
@@ -623,6 +692,9 @@ fn render_peers(v: &Value) -> String {
             s("machine"),
             s("state"),
         ));
+        if let Some(prompt) = p.get("waiting_on").and_then(Value::as_str) {
+            lines.push(format!("  waits for an answer: {prompt}"));
+        }
     }
     lines.join("\n")
 }
@@ -698,7 +770,11 @@ fn render_room_body(action: &str, me: &str, v: &Value) -> String {
         "members" => {
             let members =
                 v.get("members").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-            let mut lines = vec![format!("{room} — {} member(s), plus the human:", members.len())];
+            let reach = v.get("recipients").and_then(Value::as_u64).map_or_else(String::new, |n| {
+                format!(" A post from you starts a turn in {n} of them.")
+            });
+            let mut lines =
+                vec![format!("{room} — {} member(s), plus the human.{reach}", members.len())];
             for mem in members {
                 if let Some(label) = mem.as_str() {
                     lines.push(format!("- {label}"));
@@ -768,6 +844,9 @@ fn render_history(v: &Value) -> String {
         }
     }
     note.push(']');
+    if let Some(prompt) = v.get("waiting_on").and_then(Value::as_str) {
+        let _ = write!(note, "\n[it waits for an answer now: {prompt}]");
+    }
     format!("{body}{note}")
 }
 
@@ -805,6 +884,22 @@ fn superseded_frame() -> Value {
     })
 }
 
+/// The answer to a call whose child is stuck on a prompt: the model behind the
+/// call sees no progress lines, and would wait for a turn that cannot end.
+fn prompt_frame(child: &str, prompt: &str) -> Value {
+    json!({
+        "ok": true,
+        "result": format!(
+            "child agent {child} is not finished: it waits for an answer to a prompt ({prompt}) \
+             and cannot go on without it. The user sees the prompt in cctui; tell them if they \
+             may not be looking. CctuiPeers shows whether it is still open. The child is still \
+             followed: its final message is delivered to this session as a message once its turn \
+             ends, or call CctuiAgent again with session_id {child:?} and no prompt to wait for \
+             it here."
+        ),
+    })
+}
+
 fn window_expired_frame(timeout: Duration, child: &str) -> Value {
     json!({
         "ok": false,
@@ -816,6 +911,20 @@ fn window_expired_frame(timeout: Duration, child: &str) -> Value {
              {child:?} and no prompt. Pass a larger timeout_secs (max 7200) next time to wait \
              longer.",
             timeout.as_secs(),
+        ),
+    })
+}
+
+/// The end of a follow whose child has been silent for the whole cap.
+fn gone_quiet_frame(cap: Duration, child: &str) -> Value {
+    json!({
+        "ok": false,
+        "error": format!(
+            "child agent {child} has given no sign for {}s and is not followed any longer. THIS \
+             IS NOT A CRASH: it may be still running, and whatever it has already written is on \
+             disk. Its final message will not be delivered here. Read it with CctuiHistory, or \
+             send a follow-up: call CctuiAgent with session_id {child:?} and a prompt.",
+            cap.as_secs(),
         ),
     })
 }
@@ -870,6 +979,7 @@ async fn follow_child_with(
     let started = Instant::now();
     let mut last_progress = Instant::now();
     let mut relay_gone = false;
+    let mut prompted: Option<(Instant, bool)> = None;
     loop {
         handle.changed(Duration::from_secs(2)).await;
         let now = Instant::now();
@@ -895,11 +1005,23 @@ async fn follow_child_with(
                         ),
                     }));
                 }
-                if now.duration_since(started) >= timeout {
-                    return FollowResult::Error(window_expired_frame(
+                if now.duration_since(started) >= timeout
+                    && snap.quiet_for(now.into_std()) >= timeout
+                {
+                    return FollowResult::Error(gone_quiet_frame(
                         timeout,
                         snap.local_id.as_deref().unwrap_or(child_id),
                     ));
+                }
+                prompted = snap.pending_prompt().map(|_| prompted.unwrap_or((now, false)));
+                if let (Some((since, false)), Some(prompt)) = (prompted, snap.pending_prompt())
+                    && proto >= 2
+                    && now.duration_since(since) >= PROMPT_GRACE
+                {
+                    prompted = Some((since, true));
+                    let child = snap.local_id.as_deref().unwrap_or(child_id);
+                    let frame = json!({ "progress": line, "waiting_on": prompt, "child": child });
+                    relay_gone = relay_gone || write_line(out, &frame).await.is_err();
                 }
                 if proto >= 2 && !relay_gone && now.duration_since(last_progress) >= PROGRESS_EVERY
                 {
@@ -1022,21 +1144,17 @@ fn render_archived(resp: &ArchiveChildResponse) -> String {
     format!("archived {} · {slots}", resp.archived.join(", "))
 }
 
-async fn run_usage(
-    server: &ServerClient,
-    machine_key: &str,
-    session_id: &str,
-    model: Option<&str>,
-) -> Value {
-    match server.session_limits(machine_key, session_id, model).await {
-        Ok(limits) => {
-            let line = render_usage(&limits);
-            let detail =
-                serde_json::to_string_pretty(&limits).unwrap_or_else(|_| limits.to_string());
-            json!({ "ok": true, "result": format!("{line}\n\n{detail}") })
-        }
-        Err(err) => json!({ "ok": false, "error": err.to_string() }),
-    }
+fn ok_frame(result: impl Into<String>) -> Value {
+    json!({ "ok": true, "result": result.into() })
+}
+
+fn error_frame(error: impl std::fmt::Display) -> Value {
+    json!({ "ok": false, "error": error.to_string() })
+}
+
+fn usage_text(limits: &Value) -> String {
+    let detail = serde_json::to_string_pretty(limits).unwrap_or_else(|_| limits.to_string());
+    format!("{}\n\n{detail}", render_usage(limits))
 }
 
 /// One list line as the model reads it back. The resolver is always named: a
@@ -1119,15 +1237,21 @@ fn render_context_result(action: &str, r: &ContextToolResponse) -> String {
                 r.item.as_ref().map_or_else(|| "(unknown item)".to_owned(), render_context_entry);
             format!("{head}\n\n{}", r.body.as_deref().unwrap_or("").trim_end())
         }
-        "save" => match &r.item {
-            Some(e) if r.pending => format!(
-                "proposed {} `{}` — pending the user's approval; it does not apply until they \
-                 approve it",
-                e.kind, e.name
-            ),
-            Some(e) => format!("saved {} `{}` (v{})", e.kind, e.name, e.version),
-            None => "saved".to_owned(),
-        },
+        "save" => {
+            let done = match &r.item {
+                Some(e) if r.pending => format!(
+                    "proposed {} `{}` — pending the user's approval; it does not apply until \
+                     they approve it",
+                    e.kind, e.name
+                ),
+                Some(e) => format!("saved {} `{}` (v{})", e.kind, e.name, e.version),
+                None => "saved".to_owned(),
+            };
+            match &r.warning {
+                Some(warning) => format!("{done}\nwarning: {warning}"),
+                None => done,
+            }
+        }
         _ => {
             let mut out = if r.attached.is_empty() {
                 "nothing attached".to_owned()
@@ -1143,56 +1267,29 @@ fn render_context_result(action: &str, r: &ContextToolResponse) -> String {
     }
 }
 
-async fn run_user_action(
-    server: &ServerClient,
-    machine_key: &str,
-    session_id: &str,
-    path: &str,
-    body: &Value,
-) -> Value {
-    match server.user_action_call(machine_key, session_id, path, body).await {
-        Ok(result) => {
-            let raw = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
-            let text = render_user_action_result(&raw);
-            if result.error.is_some() {
-                json!({ "ok": false, "error": text })
-            } else {
-                json!({ "ok": true, "result": text })
-            }
-        }
-        Err(err) => json!({ "ok": false, "error": err.to_string() }),
-    }
-}
-
-async fn run_outcome(
-    server: &ServerClient,
-    machine_key: &str,
-    session_id: &str,
-    req: &DeclareOutcomeRequest,
-) -> Value {
-    match server.outcome_call(machine_key, session_id, req).await {
-        Ok(result) => render_outcome_result(&result),
-        Err(err) => json!({ "ok": false, "error": err.to_string() }),
-    }
+fn user_action_frame(result: &UserActionResult) -> Value {
+    let raw = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
+    let text = render_user_action_result(&raw);
+    if result.error.is_some() { error_frame(text) } else { ok_frame(text) }
 }
 
 fn render_outcome_result(result: &DeclareOutcomeResult) -> Value {
     if let Some(err) = &result.error {
-        return json!({ "ok": false, "error": format!("rejected: {err}") });
+        return error_frame(format!("rejected: {err}"));
     }
     let Some(outcome) = &result.outcome else {
-        return json!({ "ok": false, "error": "the server stored no outcome" });
+        return error_frame("the server stored no outcome");
     };
     let mut text = format!("outcome recorded: {} — {}", outcome.status.as_str(), outcome.headline);
     if result.callback_queued {
         text.push_str("\nthe dispatch callback will deliver it to notify_url");
     }
-    json!({ "ok": true, "result": text })
+    ok_frame(text)
 }
 
 fn render_timer_result(v: &Value) -> Value {
     if let Some(err) = v.get("error").and_then(Value::as_str) {
-        return json!({ "ok": false, "error": format!("rejected: {err}") });
+        return error_frame(format!("rejected: {err}"));
     }
     let timer = v.get("timer").unwrap_or(&Value::Null);
     let at = timer.get("fires_at").and_then(Value::as_str).unwrap_or("?");
@@ -1203,16 +1300,22 @@ fn render_timer_result(v: &Value) -> Value {
              End your turn now."
         ),
         Some("event") if flag("deduplicated") => format!("timer already queued for {at}."),
+        Some("event") if flag("waits") => format!(
+            "timer queued for {at}: past the cache TTL. This session still has something to finish \
+             first (a message to answer, a wake or a subagent). Once that is done and you have \
+             answered in words, it is archived and a follow-up session picks up your prompt then. \
+             Until then it stays. End your turn with a short answer."
+        ),
         Some("event") if flag("archives") => format!(
             "timer queued for {at}: past the cache TTL, so this session will be archived \
              shortly and a follow-up session picks up your prompt then. End your turn now."
         ),
-        Some("event") => format!(
-            "timer queued for {at}: the session is pinned, so it stays and gets the prompt then."
-        ),
-        _ => return json!({ "ok": false, "error": "the server set no timer" }),
+        Some("event") => {
+            format!("timer queued for {at}: the session stays and gets the prompt then.")
+        }
+        _ => return error_frame("the server set no timer"),
     };
-    json!({ "ok": true, "result": text })
+    ok_frame(text)
 }
 
 /// `CctuiSend`.
@@ -1224,7 +1327,7 @@ async fn run_send_peer(
     machine_key: &str,
     me: &str,
     req: &PeerMessageRequest,
-) -> Value {
+) -> anyhow::Result<Value> {
     let message = if req.session_id.starts_with("remote:") {
         req.message.clone()
     } else {
@@ -1237,19 +1340,16 @@ async fn run_send_peer(
         crate::imagepost::served_markers(&message).join(" ")
     };
     let req = PeerMessageRequest { session_id: req.session_id.clone(), message };
-    match server.message_peer(machine_key, me, &req).await {
-        Ok(v) => {
-            let to = v.get("delivered_to").and_then(Value::as_str).unwrap_or(&req.session_id);
-            let relation = v.get("relation").and_then(Value::as_str).unwrap_or("peer");
-            let status = v.get("status").and_then(Value::as_str).unwrap_or("delivered");
-            let mut result = render_sent(to, relation, status);
-            if !posted.is_empty() {
-                let _ = write!(result, " Images sent: {posted}");
-            }
-            json!({ "ok": true, "result": result })
-        }
-        Err(err) => json!({ "ok": false, "error": err.to_string() }),
+    let v = server.message_peer(machine_key, me, &req).await?;
+    let to = v.get("delivered_to").and_then(Value::as_str).unwrap_or(&req.session_id);
+    let relation = v.get("relation").and_then(Value::as_str).unwrap_or("peer");
+    let status = v.get("status").and_then(Value::as_str).unwrap_or("delivered");
+    let held = v.get("notice").and_then(Value::as_str).filter(|_| status == "held_cold");
+    let mut result = held.map_or_else(|| render_sent(to, relation, status), ToOwned::to_owned);
+    if !posted.is_empty() {
+        let _ = write!(result, " Images sent: {posted}");
     }
+    Ok(ok_frame(result))
 }
 
 /// The kinds that answer from one server round-trip and never follow a child.
@@ -1258,72 +1358,78 @@ async fn run_unfollowed_call(
     server: &ServerClient,
     machine_key: &str,
     call: &Call,
-) -> Option<Value> {
+) -> anyhow::Result<Option<Value>> {
     let me = call.session_id.as_str();
     let frame = match &call.kind {
-        CallKind::Usage { model } => run_usage(server, machine_key, me, model.as_deref()).await,
-        CallKind::ArchiveChild(req) => match server.archive_child(machine_key, me, req).await {
-            Ok(resp) => json!({ "ok": true, "result": render_archived(&resp) }),
-            Err(err) => json!({ "ok": false, "error": err.to_string() }),
-        },
-        CallKind::Peers => match server.peers(machine_key, me).await {
-            Ok(v) => json!({ "ok": true, "result": render_peers(&v) }),
-            Err(err) => json!({ "ok": false, "error": err.to_string() }),
-        },
-        CallKind::SendPeer(req) => run_send_peer(server, machine_key, me, req).await,
-        CallKind::Room(req) => match server.room(machine_key, me, req).await {
-            Ok(v) => json!({ "ok": true, "result": render_room(&req.action, me, &v) }),
-            Err(err) => json!({ "ok": false, "error": err.to_string() }),
-        },
+        CallKind::Usage { model } => {
+            let limits = server.session_limits(machine_key, me, model.as_deref()).await?;
+            ok_frame(usage_text(&limits))
+        }
+        CallKind::ArchiveChild(req) => {
+            ok_frame(render_archived(&server.archive_child(machine_key, me, req).await?))
+        }
+        CallKind::DetachChild(req) => {
+            server.detach_child(machine_key, me, req).await?;
+            set_owner(&req.session_id, None);
+            detached_frame(&req.session_id)
+        }
+        CallKind::AnswerChild(req) => {
+            server.answer_child(machine_key, me, req).await?;
+            ok_frame(format!(
+                "{} for {}; its transcript says that this session answered.",
+                if req.allow { "allowed" } else { "denied" },
+                req.session_id,
+            ))
+        }
+        CallKind::Peers => ok_frame(render_peers(&server.peers(machine_key, me).await?)),
+        CallKind::SendPeer(req) => run_send_peer(server, machine_key, me, req).await?,
+        CallKind::Room(req) => {
+            let room = server.room(machine_key, me, req).await?;
+            ok_frame(render_room(&req.action, me, &room))
+        }
         CallKind::PeerHistory { query } => {
-            match server.peer_conversation(machine_key, me, query).await {
-                Ok(v) => json!({ "ok": true, "result": render_history(&v) }),
-                Err(err) => json!({ "ok": false, "error": err.to_string() }),
-            }
+            ok_frame(render_history(&server.peer_conversation(machine_key, me, query).await?))
         }
-        CallKind::UserActionAdd(body) => run_user_action(server, machine_key, me, "", body).await,
+        CallKind::UserActionAdd(body) => {
+            user_action_frame(&server.user_action_call(machine_key, me, "", body).await?)
+        }
         CallKind::UserActionTick(body) => {
-            run_user_action(server, machine_key, me, "/tick", body).await
+            user_action_frame(&server.user_action_call(machine_key, me, "/tick", body).await?)
         }
-        CallKind::Outcome(req) => run_outcome(server, machine_key, me, req).await,
-        CallKind::Timer(body) => match server.timer_call(machine_key, me, body).await {
-            Ok(v) => render_timer_result(&v),
-            Err(err) => json!({ "ok": false, "error": err.to_string() }),
-        },
-        CallKind::Context(req) => match server.context_call(machine_key, me, req).await {
-            Ok(r) => json!({ "ok": true, "result": render_context_result(&req.action, &r) }),
-            Err(err) => json!({ "ok": false, "error": err.to_string() }),
-        },
-        CallKind::Speak { text, voice } => {
-            match server.speak(machine_key, me, text, voice.as_deref()).await {
-                Ok(v) => {
-                    let duration = v.get("duration_s").cloned().unwrap_or(Value::Null);
-                    json!({ "ok": true, "result": json!({ "ok": true, "duration_s": duration }).to_string() })
-                }
-                Err(err) => json!({ "ok": false, "error": err.to_string() }),
-            }
+        CallKind::Outcome(req) => {
+            render_outcome_result(&server.outcome_call(machine_key, me, req).await?)
+        }
+        CallKind::Timer(body) => {
+            render_timer_result(&server.timer_call(machine_key, me, body).await?)
+        }
+        CallKind::Context(req) => {
+            let reply = server.context_call(machine_key, me, req).await?;
+            ok_frame(render_context_result(&req.action, &reply))
+        }
+        CallKind::Speak(call) => {
+            let note = server.speak(machine_key, me, call).await?;
+            let duration = note.get("duration_s").unwrap_or(&Value::Null);
+            ok_frame(json!({ "ok": true, "duration_s": duration }).to_string())
         }
         CallKind::RelayReady => {
             crate::mcpready::announce(me);
-            json!({ "ok": true, "result": "ready" })
+            ok_frame("ready")
         }
         // Never `ok: false`: the hook releases the first turn either way.
         CallKind::RelayWait => {
             let ready = crate::mcpready::wait_until_ready(me, call.timeout).await;
-            let result = if ready { "ready" } else { "timeout" };
-            json!({ "ok": true, "result": result })
+            ok_frame(if ready { "ready" } else { "timeout" })
         }
-        CallKind::PreviewOpen { port } => match crate::preview::open(me, *port).await {
-            Ok(opened) => json!({ "ok": true, "result": opened.url }),
-            Err(err) => json!({ "ok": false, "error": err }),
-        },
-        CallKind::PreviewClose { port } => match crate::preview::close(me, *port).await {
-            Ok(()) => json!({ "ok": true, "result": "closed" }),
-            Err(err) => json!({ "ok": false, "error": err }),
-        },
-        CallKind::Spawn(_) | CallKind::Message(_) | CallKind::Attach { .. } => return None,
+        CallKind::PreviewOpen { port } => {
+            ok_frame(crate::preview::open(me, *port).await.map_err(anyhow::Error::msg)?.url)
+        }
+        CallKind::PreviewClose { port } => {
+            crate::preview::close(me, *port).await.map_err(anyhow::Error::msg)?;
+            ok_frame("closed")
+        }
+        CallKind::Spawn(_) | CallKind::Message(_) | CallKind::Attach { .. } => return Ok(None),
     };
-    Some(frame)
+    Ok(Some(frame))
 }
 
 /// What a follow needs to finish without the call that started it.
@@ -1339,8 +1445,10 @@ struct FollowCtx {
 /// A child followed independently of any relay connection. Its result goes to
 /// the slot's waiter when a call is waiting, else to the parent as a turn.
 struct Follower {
-    parent: String,
+    /// Changes when a follow-up takes the child over from its parent.
+    parent: Mutex<String>,
     slot: Mutex<Slot>,
+    detached: CancellationToken,
 }
 
 /// `released` is set as the follow hands its result off; a reattach that
@@ -1367,13 +1475,17 @@ fn start_follow(
 ) -> oneshot::Receiver<Value> {
     let (tx, rx) = oneshot::channel();
     let follower = Arc::new(Follower {
-        parent: ctx.parent.clone(),
+        parent: Mutex::new(ctx.parent.clone()),
         slot: Mutex::new(Slot { waiter: Some(tx), released: false }),
+        detached: CancellationToken::new(),
     });
     followers().lock().unwrap().insert(child.clone(), follower.clone());
     crate::followledger::begin(&child, &ctx.parent);
     tokio::spawn(async move {
-        let frame = follow_to_frame(&ctx, handle, &child, &mut progress).await;
+        let frame = tokio::select! {
+            () = follower.detached.cancelled() => return,
+            frame = follow_to_frame(&ctx, handle, &child, &mut progress) => frame,
+        };
         drop(progress);
         if let Some(frame) = &frame {
             crate::followledger::finish(&child, &ctx.parent, frame, false);
@@ -1386,6 +1498,52 @@ fn start_follow(
         }
     });
     rx
+}
+
+/// The server moved `child` under `parent`, or detached it: nobody waits for a
+/// detached session, so its follow ends and a waiting call is answered.
+pub fn set_owner(child: &str, parent: Option<&str>) {
+    let follower = followers().lock().unwrap().get(child).cloned();
+    if let Some(parent) = parent {
+        crate::followledger::reparent(child, parent);
+        if let Some(follower) = follower {
+            parent.clone_into(&mut follower.parent.lock().unwrap());
+        }
+        tracing::info!(%child, %parent, "CctuiAgent child has a new parent");
+        return;
+    }
+    if let Some(follower) = follower {
+        let waiter = release(child, &follower);
+        follower.detached.cancel();
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(detached_frame(child));
+        }
+    }
+    crate::followledger::forget(child);
+    tracing::info!(%child, "CctuiAgent child detached");
+}
+
+const NOT_DETACHED: &str = "this cctui server cannot start detached sessions; the session runs \
+    as an ordinary child instead";
+
+fn started_detached_frame(child: &str) -> Value {
+    json!({
+        "ok": true,
+        "result": format!(
+            "started session {child}. It is the user's own session: its answer is not delivered \
+             here. Use CctuiSend to talk to it and CctuiHistory to read it."
+        ),
+    })
+}
+
+fn detached_frame(child: &str) -> Value {
+    json!({
+        "ok": true,
+        "result": format!(
+            "child session {child} was detached: it keeps running on its own, and its final \
+             message is not delivered here. Use CctuiSend to talk to it and CctuiHistory to read it."
+        ),
+    })
 }
 
 /// Drop `follower` from the live set (unless a newer follow replaced it) and
@@ -1436,13 +1594,20 @@ async fn nudge_once(
     original: crate::childwatch::ChildOutcome,
     out: &mut (impl AsyncWriteExt + Unpin),
 ) -> Value {
-    let req =
-        MessageChildRequest { session_id: target.to_owned(), prompt: NUDGE_PROMPT.to_owned() };
+    let req = MessageChildRequest {
+        session_id: target.to_owned(),
+        prompt: NUDGE_PROMPT.to_owned(),
+        call_id: Some(uuid::Uuid::new_v4()),
+    };
     let handle = crate::childwatch::global().register_follow_up(target, NUDGE_PROMPT);
-    if let Err(err) = ctx.server.message_child(&ctx.machine_key, &ctx.parent, &req).await {
+    let parent =
+        crate::followledger::get(target).map_or_else(|| ctx.parent.clone(), |entry| entry.parent);
+    let send = || ctx.server.message_child(&ctx.machine_key, &parent, &req);
+    if let Err(err) = crate::callrepeat::until_answered(send).await {
         tracing::warn!(parent = %ctx.parent, child = %target, %err, "CctuiAgent nudge failed");
         return reply_frame(&original);
     }
+    handle.take_over();
     tracing::info!(parent = %ctx.parent, child = %target, "CctuiAgent nudging truncated child");
     match follow_child_with(&handle, target, FOLLOW_CAP, ctx.silent_grace, ctx.proto, out).await {
         FollowResult::Finished(nudged) if nudged.final_text.is_some() || nudged.error.is_some() => {
@@ -1496,13 +1661,31 @@ fn completion_text(child: &str, frame: &Value) -> String {
     text
 }
 
+/// How long to wait after the failed delivery `attempt`, `waited` into the
+/// retries. `None` once the ledger drops the result as well.
+fn delivery_pause(attempt: u32, waited: Duration) -> Option<Duration> {
+    let pause = if attempt < DELIVERY_ATTEMPTS { DELIVERY_RETRY } else { DELIVERY_SLOW_RETRY };
+    (waited + pause < DELIVERY_GIVE_UP).then_some(pause)
+}
+
+/// Whether `frame` still waits for the parent: not read by a reattach, not
+/// replaced by a newer turn, and its child not detached.
+fn is_undelivered(child: &str, frame: &Value) -> bool {
+    crate::followledger::get(child)
+        .and_then(|entry| entry.finished)
+        .is_some_and(|finished| !finished.delivered && finished.frame == *frame)
+}
+
 /// Hand a result nobody is waiting for to the parent as a turn of its own,
 /// retrying while the parent's machine cannot take it. The ledger keeps it
 /// either way, so a reattach still returns it.
 async fn deliver_to_parent(ctx: &FollowCtx, child: &str, frame: &Value) {
     crate::followledger::finish(child, &ctx.parent, frame, false);
     let text = completion_text(child, frame);
-    for attempt in 1..=DELIVERY_ATTEMPTS {
+    let started = Instant::now();
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
         match ctx.server.child_completion(&ctx.machine_key, child, &text).await {
             Ok(None) => {
                 crate::followledger::mark_delivered(child);
@@ -1523,15 +1706,19 @@ async fn deliver_to_parent(ctx: &FollowCtx, child: &str, frame: &Value) {
                 return;
             }
             Err(err) => {
+                let pause = delivery_pause(attempt, started.elapsed());
                 tracing::warn!(
                     parent = %ctx.parent,
                     %child,
                     attempt,
+                    retry_in = ?pause,
                     %err,
                     "CctuiAgent child completion not delivered yet",
                 );
-                if attempt < DELIVERY_ATTEMPTS {
-                    tokio::time::sleep(DELIVERY_RETRY).await;
+                let Some(pause) = pause else { return };
+                tokio::time::sleep(pause).await;
+                if !is_undelivered(child, frame) {
+                    return;
                 }
             }
         }
@@ -1549,6 +1736,17 @@ fn spawn_follow(ctx: &FollowCtx, handle: WatchHandle, child: String) -> Joined {
     Joined::Waiting { child, rx, progress: Some(progress_out) }
 }
 
+fn unstarted_frame(err: &anyhow::Error) -> Value {
+    let unknown = err.is::<crate::callrepeat::AnswerLost>() || err.is::<reqwest::Error>();
+    let advice = if unknown {
+        ". The server did not say whether the child started: look with CctuiPeers before you \
+         call again"
+    } else {
+        ""
+    };
+    json!({ "ok": false, "error": format!("{err}{advice}") })
+}
+
 /// Spawn, follow up or reattach, up to the point there is a follow to wait on.
 async fn start_or_join(
     ctx: &FollowCtx,
@@ -1558,11 +1756,28 @@ async fn start_or_join(
     let watch = crate::childwatch::global();
     match kind {
         CallKind::Spawn(req) => {
-            let child = match ctx.server.spawn_child(&ctx.machine_key, &ctx.parent, req).await {
+            // Watched before it is asked for: with repeats, the child can be
+            // done before the first answer arrives.
+            let early = req.call_id.map(|call| {
+                let key = SpawnChildRequest::child_of(&ctx.parent, call).to_string();
+                (watch.register(&key), key)
+            });
+            let start = || ctx.server.spawn_child(&ctx.machine_key, &ctx.parent, req);
+            let child = match crate::callrepeat::until_answered(start).await {
+                Ok(child) if child.detached => {
+                    return Joined::Ready(started_detached_frame(&child.session_id));
+                }
                 Ok(child) => child.session_id,
-                Err(err) => return Joined::Ready(json!({ "ok": false, "error": err.to_string() })),
+                Err(err) => return Joined::Ready(unstarted_frame(&err)),
             };
-            let handle = watch.register(&child);
+            if req.detached && ctx.proto >= 2 {
+                let line = json!({ "progress": NOT_DETACHED, "child": child });
+                let _ = write_line(out, &line).await;
+            }
+            let handle = match early {
+                Some((handle, key)) if key == child => handle,
+                _ => watch.register(&child),
+            };
             tracing::info!(
                 parent = %ctx.parent,
                 %child,
@@ -1577,9 +1792,15 @@ async fn start_or_join(
         }
         CallKind::Message(req) => {
             let handle = watch.register_follow_up(&req.session_id, &req.prompt);
-            if let Err(err) = ctx.server.message_child(&ctx.machine_key, &ctx.parent, req).await {
-                return Joined::Ready(json!({ "ok": false, "error": err.to_string() }));
+            let send = || ctx.server.message_child(&ctx.machine_key, &ctx.parent, req);
+            match crate::callrepeat::until_answered(send).await {
+                Ok(true) => watch.note_prompt_open(&req.session_id),
+                Ok(false) => {}
+                Err(err) => {
+                    return Joined::Ready(json!({ "ok": false, "error": err.to_string() }));
+                }
             }
+            handle.take_over();
             tracing::info!(
                 parent = %ctx.parent,
                 child = %req.session_id,
@@ -1596,6 +1817,8 @@ async fn start_or_join(
         CallKind::Attach { session_id } => attach(&ctx.parent, session_id),
         CallKind::Usage { .. }
         | CallKind::ArchiveChild(_)
+        | CallKind::DetachChild(_)
+        | CallKind::AnswerChild(_)
         | CallKind::Peers
         | CallKind::SendPeer(_)
         | CallKind::Room(_)
@@ -1605,7 +1828,7 @@ async fn start_or_join(
         | CallKind::Outcome(_)
         | CallKind::Timer(_)
         | CallKind::Context(_)
-        | CallKind::Speak { .. }
+        | CallKind::Speak(_)
         | CallKind::RelayReady
         | CallKind::RelayWait
         | CallKind::PreviewOpen { .. }
@@ -1655,7 +1878,7 @@ fn attach(parent: &str, child: &str) -> Joined {
 /// session's call started the follow.
 fn join_live(parent: &str, child: &str) -> Option<Result<oneshot::Receiver<Value>, ()>> {
     let follower = followers().lock().unwrap().get(child).cloned()?;
-    if follower.parent != parent {
+    if *follower.parent.lock().unwrap() != parent {
         return Some(Err(()));
     }
     let (tx, rx) = oneshot::channel();
@@ -1688,6 +1911,11 @@ async fn next_progress(lines: &mut Option<Lines<BufReader<DuplexStream>>>) -> Op
     }
 }
 
+fn waiting_on(line: &str) -> Option<String> {
+    let frame: Value = serde_json::from_str(line).ok()?;
+    frame.get("waiting_on")?.as_str().map(str::to_owned)
+}
+
 /// Wait for a follow's result, forwarding its progress to the relay (or, for a
 /// reattach with no progress stream, a keepalive line).
 async fn await_follow(
@@ -1711,6 +1939,9 @@ async fn await_follow(
             () = &mut deadline => return Waited::Expired(window_expired_frame(timeout, child)),
             line = next_progress(&mut lines) => match line {
                 Some(line) => {
+                    if let Some(prompt) = waiting_on(&line) {
+                        return Waited::Expired(prompt_frame(child, &prompt));
+                    }
                     let sent = out.write_all(format!("{line}\n").as_bytes()).await;
                     if sent.is_err() || out.flush().await.is_err() {
                         return Waited::RelayGone;
@@ -1807,7 +2038,8 @@ async fn handle_connection(stream: UnixStream, server: ServerClient, machine_key
             return;
         }
     };
-    if let Some(frame) = run_unfollowed_call(&server, &machine_key, &call).await {
+    let answered = run_unfollowed_call(&server, &machine_key, &call).await;
+    if let Some(frame) = answered.unwrap_or_else(|err| Some(error_frame(err))) {
         let _ = write_line(&mut write_half, &frame).await;
         return;
     }
@@ -2131,7 +2363,7 @@ mod tests {
         let CallKind::Outcome(req) = call.kind else { panic!("expected an outcome") };
         assert_eq!(req.status, OutcomeStatus::NeedsInput);
         assert_eq!(req.headline, "Which branch?");
-        assert!(req.body.is_none());
+        assert_eq!(req.body.as_deref(), Some("Which branch?\nsecond line"));
         assert_eq!(req.evidence, ["https://example.test/a"]);
         assert_eq!(req.source, OutcomeSource::Tool);
         assert!(call_feature(&CallKind::Outcome(req)).is_none(), "outcomes are core");
@@ -2180,8 +2412,11 @@ mod tests {
         assert!(text(json!({ "mode": "tick", "fires_at": at })).contains("this session wakes at"));
         let archived = json!({ "mode": "event", "fires_at": at, "archives": true });
         assert!(text(archived).contains("will be archived"));
-        let pinned = json!({ "mode": "event", "fires_at": at, "archives": false });
-        assert!(text(pinned).contains("pinned"));
+        let waits = json!({ "mode": "event", "fires_at": at, "archives": true, "waits": true });
+        let waits = text(waits);
+        assert!(waits.contains("Until then it stays") && !waits.contains("shortly"), "{waits}");
+        let kept = json!({ "mode": "event", "fires_at": at, "archives": false });
+        assert!(text(kept).contains("the session stays"));
         let again = json!({ "mode": "event", "fires_at": at, "deduplicated": true });
         assert!(text(again).contains("already queued"));
         assert_eq!(render_timer_result(&json!({}))["ok"], json!(false));
@@ -2773,6 +3008,9 @@ mod tests {
             permission_mode: None,
             name: None,
             hook_rules: Vec::new(),
+            detached: false,
+            room: None,
+            call_id: None,
         });
         let note = dispatch_note(&spawn, Duration::from_hours(2));
         assert!(note.contains("spawned on model claude-opus-5[1m]"), "{note}");
@@ -2791,6 +3029,7 @@ mod tests {
             &CallKind::Message(MessageChildRequest {
                 session_id: "child-9".to_owned(),
                 prompt: "carry on".to_owned(),
+                call_id: None,
             }),
             Duration::from_mins(30),
         );
@@ -3131,6 +3370,58 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_child_that_keeps_working_is_followed_past_the_cap() {
+        let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
+        let handle = watch.register_bound("child-1");
+        let hours = Duration::from_hours;
+        watch.seen_at("child-1", Instant::now().into_std() + hours(5));
+        let mut out: Vec<u8> = Vec::new();
+        let mut follow = Box::pin(follow_child_with(
+            &handle,
+            "child-1",
+            FOLLOW_CAP,
+            SILENT_CHILD_GRACE,
+            1,
+            &mut out,
+        ));
+        let early = tokio::time::timeout(hours(10), &mut follow).await;
+        assert!(early.is_err(), "given up on 5 hours after its last sign");
+        let frame = follow_result_to_frame(
+            tokio::time::timeout(hours(2), follow).await.expect("a silent child is given up on"),
+        );
+        assert!(frame["error"].as_str().unwrap().contains("will not be delivered"), "{frame}");
+    }
+
+    #[test]
+    fn an_undelivered_result_is_offered_for_as_long_as_the_ledger_keeps_it() {
+        let ledger = Duration::from_secs(crate::followledger::RETENTION_SECS.unsigned_abs());
+        assert_eq!(DELIVERY_GIVE_UP, ledger);
+        assert_eq!(delivery_pause(1, Duration::ZERO), Some(DELIVERY_RETRY));
+        let outage = Duration::from_mins(3);
+        assert_eq!(delivery_pause(DELIVERY_ATTEMPTS, outage), Some(DELIVERY_SLOW_RETRY));
+        assert_eq!(delivery_pause(200, Duration::from_hours(20)), Some(DELIVERY_SLOW_RETRY));
+        assert_eq!(delivery_pause(300, DELIVERY_GIVE_UP), None);
+    }
+
+    #[test]
+    fn a_result_somebody_read_or_a_newer_turn_replaced_is_not_offered_again() {
+        let child = "child-offered-again";
+        let frame = json!({ "ok": true, "result": "first" });
+        assert!(!is_undelivered(child, &frame));
+        crate::followledger::finish(child, "parent-o", &frame, false);
+        assert!(is_undelivered(child, &frame));
+        crate::followledger::mark_delivered(child);
+        assert!(!is_undelivered(child, &frame));
+        crate::followledger::finish(
+            child,
+            "parent-o",
+            &json!({ "ok": true, "result": "2" }),
+            false,
+        );
+        assert!(!is_undelivered(child, &frame));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_silent_child_fails_fast_instead_of_waiting_out_the_timeout() {
         let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
         let handle = watch.register("child-1");
@@ -3399,13 +3690,41 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_child_is_never_told_to_go_on() {
+        for said in [None, Some("Now let me check the callers:")] {
+            let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
+            let handle = watch.register_bound("child-1");
+            if let Some(text) = said {
+                watch.observe(&cctui_proto::adapter::AdapterEvent::Message {
+                    local_id: "child-1".into(),
+                    payload: json!({ "role": "assistant", "text": text }),
+                    turn_id: None,
+                });
+            }
+            watch.note_stopped("child-1");
+            watch.note_turn_end("child-1");
+            let later = std::time::Instant::now() + crate::childwatch::DONE_TEXT_GRACE;
+            let Assessment::Finished(outcome) = handle.snapshot().unwrap().assess(later) else {
+                panic!("a stopped turn is over");
+            };
+            assert!(!should_nudge(&outcome), "{outcome:?}");
+            let frame = reply_frame(&outcome);
+            assert_eq!(frame["ok"], json!(false));
+            assert!(frame["error"].as_str().unwrap().contains("the user stopped"), "{frame}");
+        }
+    }
+
+    #[test]
     fn a_speak_call_needs_text_within_the_cap_and_keeps_the_voice() {
-        let ok = json!({ "kind": "speak", "session_id": "p", "args": { "text": " hi ", "voice": "af_bella" } });
-        let CallKind::Speak { text, voice } = parse_call(&ok.to_string()).unwrap().kind else {
+        let ok = json!({ "kind": "speak", "session_id": "p", "args": {
+            "text": " hi ", "voice": "af_bella", "when_quiet": true, "needs_user": true,
+        } });
+        let CallKind::Speak(call) = parse_call(&ok.to_string()).unwrap().kind else {
             panic!("expected speak")
         };
-        assert_eq!(text, "hi");
-        assert_eq!(voice.as_deref(), Some("af_bella"));
+        assert_eq!(call.text, "hi");
+        assert_eq!(call.voice.as_deref(), Some("af_bella"));
+        assert!(call.when_quiet && call.needs_user && !call.replaces);
 
         let empty = json!({ "kind": "speak", "session_id": "p", "args": { "text": "  " } });
         assert!(parse_call(&empty.to_string()).unwrap_err().contains("text is required"));
@@ -3846,7 +4165,7 @@ mod tests {
                   "state": "archived", "role": "observer" },
             ] }),
         );
-        assert!(out.starts_with("wave 23 — 2 member(s), plus the human:"), "{out}");
+        assert!(out.starts_with("wave 23 — 2 member(s), plus the human."), "{out}");
         assert!(out.contains("- a [member] lane a · codex on box-b · live"), "{out}");
         assert!(
             out.contains("- b [observer] (unnamed) · claude-code on box-a · archived"),
@@ -4011,6 +4330,7 @@ mod tests {
         let kind = CallKind::Message(MessageChildRequest {
             session_id: child.to_owned(),
             prompt: "now fix the tests".to_owned(),
+            call_id: None,
         });
         let mut out = Vec::new();
         let joined = start_or_join(&ctx_for(&base, "parent-f"), &kind, &mut out).await;
@@ -4028,11 +4348,132 @@ mod tests {
         let kind = CallKind::Message(MessageChildRequest {
             session_id: "child-follow-up-failed".to_owned(),
             prompt: "now fix the tests".to_owned(),
+            call_id: None,
         });
         let mut out = Vec::new();
         let joined = start_or_join(&ctx_for(&base, "parent-f"), &kind, &mut out).await;
         assert!(matches!(joined, Joined::Ready(_)));
         assert!(out.is_empty(), "no child frame for an undelivered follow-up");
+    }
+
+    #[tokio::test]
+    async fn a_refused_follow_up_leaves_the_running_follow_in_place() {
+        let watch = crate::childwatch::global();
+        let child = "child-follow-up-refused";
+        let rx = start_follow(
+            ctx_for("http://127.0.0.1:9", "parent-r"),
+            watch.register_bound(child),
+            child.to_owned(),
+            tokio::io::sink(),
+        );
+        let (base, _request) = capture_one_request("403 Forbidden").await;
+        let kind = CallKind::Message(MessageChildRequest {
+            session_id: child.to_owned(),
+            prompt: "and now something else".to_owned(),
+            call_id: None,
+        });
+        let mut out = Vec::new();
+        let joined = start_or_join(&ctx_for(&base, "a-sibling"), &kind, &mut out).await;
+        assert!(matches!(joined, Joined::Ready(_)));
+        finish_turn(&watch, child, "the answer the parent waits for");
+        let frame = tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .unwrap()
+            .expect("the refused call ended the follow of the running turn");
+        assert!(frame["result"].as_str().unwrap().starts_with("the answer"), "{frame}");
+    }
+
+    /// Reads requests, runs `launched` on the first and hangs up on it, as a pod
+    /// does that dies after it launched the child. Later ones are answered with
+    /// what `launched` returned.
+    async fn server_that_loses_its_first_answer(
+        launched: fn(&Value) -> String,
+    ) -> (String, Arc<Mutex<Vec<Value>>>) {
+        use tokio::io::AsyncReadExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let mut child = String::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let body = loop {
+                    let mut chunk = [0u8; 4096];
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "the request ended early");
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let Some((_, body)) = text.split_once("\r\n\r\n") else { continue };
+                    if let Ok(body) = serde_json::from_str::<Value>(body) {
+                        break body;
+                    }
+                };
+                let first = child.is_empty();
+                if first {
+                    child = launched(&body);
+                }
+                log.lock().unwrap().push(body);
+                if first {
+                    continue;
+                }
+                let body = json!({ "session_id": child }).to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\
+                     Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(reply.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_ends_with_the_one_child_and_its_result() {
+        let (base, seen) = server_that_loses_its_first_answer(|body| {
+            let call = serde_json::from_value(body["call_id"].clone()).unwrap();
+            let child = SpawnChildRequest::child_of("parent-l", call).to_string();
+            finish_turn(&crate::childwatch::global(), &child, "12 files");
+            child
+        })
+        .await;
+        let line = json!({
+            "kind": "spawn_agent", "session_id": "parent-l",
+            "args": { "adapter": "codex", "model": "m", "prompt": "count the files" }
+        });
+        let call = parse_call(&line.to_string()).unwrap();
+        let mut out = Vec::new();
+        let joined = start_or_join(&ctx_for(&base, "parent-l"), &call.kind, &mut out).await;
+        let Joined::Waiting { child: followed, rx, .. } = joined else {
+            panic!("the call must follow the child the first request started")
+        };
+        let asked = seen.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[0], asked[1], "the server can only tell a repeat by its id");
+        let call = serde_json::from_value(asked[0]["call_id"].clone()).unwrap();
+        assert_eq!(followed, SpawnChildRequest::child_of("parent-l", call).to_string());
+        let frame = tokio::time::timeout(Duration::from_secs(10), rx).await.unwrap().unwrap();
+        assert!(frame["result"].as_str().unwrap().starts_with("12 files"), "{frame}");
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_whose_answer_was_lost_is_sent_again_under_its_id() {
+        let child = "child-follow-up-repeated";
+        let (base, seen) = server_that_loses_its_first_answer(|_| "sent".to_owned()).await;
+        let line = json!({
+            "kind": "spawn_agent", "session_id": "parent-l",
+            "args": { "session_id": child, "prompt": "and the folders?" }
+        });
+        let call = parse_call(&line.to_string()).unwrap();
+        let mut out = Vec::new();
+        let joined = start_or_join(&ctx_for(&base, "parent-l"), &call.kind, &mut out).await;
+        assert!(matches!(joined, Joined::Waiting { .. }));
+        let sent = seen.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0]["call_id"].is_string());
+        assert_eq!(sent[0], sent[1]);
     }
 
     #[tokio::test]
@@ -4128,6 +4569,149 @@ mod tests {
 
         let Joined::Ready(unknown) = attach("parent-d", "child-never-followed") else { panic!() };
         assert!(unknown["error"].as_str().unwrap().contains("nothing to reattach"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_returns_when_its_child_is_stuck_on_a_prompt_and_still_follows() {
+        let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
+        let child = "child-untrusted-folder";
+        let handle = watch.register_bound(child);
+        let ctx = ctx_for("http://127.0.0.1:9", "parent-p");
+        let Joined::Waiting { rx, progress, .. } = spawn_follow(&ctx, handle, child.to_owned())
+        else {
+            panic!("the child is followed");
+        };
+        watch.observe(&cctui_proto::adapter::AdapterEvent::PermissionRequest {
+            local_id: child.into(),
+            request_id: "r1".into(),
+            tool: "TrustFolder".into(),
+            input: json!({ "cwd": "/home/alice/repo" }),
+            options: Vec::new(),
+        });
+        let mut out = Vec::new();
+        let waited = await_follow(rx, progress, &mut out, Duration::from_mins(30), child, 2).await;
+        let Waited::Expired(frame) = waited else { panic!("the call must not wait it out") };
+        let text = frame["result"].as_str().unwrap();
+        assert!(text.contains("TrustFolder") && text.contains("cannot go on"), "{text}");
+        assert!(matches!(attach("parent-p", child), Joined::Waiting { .. }), "still followed");
+    }
+
+    #[test]
+    fn peers_and_history_name_the_prompt_a_session_waits_on() {
+        let peers = render_peers(&json!({ "peers": [{
+            "session_id": "c1", "relation": "child", "name": "docs", "adapter": "codex",
+            "machine": "box", "state": "live", "waiting_on": "permission Bash (request_id r1)"
+        }] }));
+        assert!(peers.ends_with("waits for an answer: permission Bash (request_id r1)"), "{peers}");
+        let history = render_history(&json!({
+            "events": 0, "markdown": "", "waiting_on": "permission Bash (request_id r1)"
+        }));
+        assert!(history.contains("it waits for an answer now: permission Bash"), "{history}");
+    }
+
+    #[tokio::test]
+    async fn a_child_taken_over_by_a_follow_up_answers_to_the_new_parent() {
+        let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
+        let child = "child-taken-over";
+        drop(start_follow(
+            ctx_for("http://127.0.0.1:9", "parent-old"),
+            watch.register_bound(child),
+            child.to_owned(),
+            tokio::io::sink(),
+        ));
+        set_owner(child, Some("parent-new"));
+        assert!(matches!(attach("parent-old", child), Joined::Ready(_)));
+        let Joined::Waiting { rx, .. } = attach("parent-new", child) else {
+            panic!("the new parent must be able to reattach");
+        };
+        finish_turn(&watch, child, "for the new one");
+        let frame = tokio::time::timeout(Duration::from_secs(10), rx).await.unwrap().unwrap();
+        assert!(frame["result"].as_str().unwrap().starts_with("for the new one"), "{frame}");
+        let Joined::Ready(stored) = attach("parent-new", child) else { panic!() };
+        assert_eq!(stored["ok"], json!(true), "its last turn stays readable: {stored}");
+    }
+
+    #[test]
+    fn a_spawn_names_the_room_the_child_joins() {
+        let args = json!({
+            "adapter": "codex", "model": "m", "prompt": "review it", "room": " release talk "
+        });
+        assert_eq!(spawn_args(&args).unwrap().room.as_deref(), Some("release talk"));
+        let line = json!({
+            "kind": "spawn_agent", "session_id": "p",
+            "args": { "session_id": "c", "prompt": "go on", "room": "release talk" }
+        });
+        let refused = parse_call(&line.to_string()).unwrap_err();
+        assert!(refused.contains("new session"), "{refused}");
+    }
+
+    #[test]
+    fn detached_is_for_a_new_session_only() {
+        let args = json!({
+            "adapter": "codex", "model": "m", "prompt": "write the newsletter", "detached": true
+        });
+        assert!(spawn_args(&args).unwrap().detached);
+        let line = json!({
+            "kind": "spawn_agent", "session_id": "p",
+            "args": { "session_id": "c", "prompt": "go on", "detached": true }
+        });
+        let refused = parse_call(&line.to_string()).unwrap_err();
+        assert!(refused.contains("CctuiAgentDetach"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn an_old_server_that_ignores_detached_still_gets_a_followed_child() {
+        for (reply, followed) in [(false, true), (true, false)] {
+            let base = json_server(json!({ "session_id": "c-new", "detached": reply })).await;
+            let kind = CallKind::Spawn(SpawnChildRequest {
+                adapter: "codex".into(),
+                prompt: "go".into(),
+                detached: true,
+                ..SpawnChildRequest::default()
+            });
+            let mut out = Vec::new();
+            let joined = start_or_join(&ctx_for(&base, "parent-h"), &kind, &mut out).await;
+            assert_eq!(matches!(joined, Joined::Waiting { .. }), followed);
+            let said = String::from_utf8(out).unwrap();
+            assert_eq!(said.contains("as an ordinary child"), followed, "{said}");
+        }
+    }
+
+    async fn json_server(body: Value) -> String {
+        use tokio::io::AsyncReadExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut chunk = [0u8; 16 * 1024];
+            let _ = sock.read(&mut chunk).await.unwrap();
+            let body = body.to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn a_detached_child_answers_the_waiting_call_at_once_and_reports_nothing_later() {
+        let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
+        let child = "child-detached";
+        let rx = start_follow(
+            ctx_for("http://127.0.0.1:9", "parent-g"),
+            watch.register_bound(child),
+            child.to_owned(),
+            tokio::io::sink(),
+        );
+        set_owner(child, None);
+        let frame = tokio::time::timeout(Duration::from_secs(5), rx).await.unwrap().unwrap();
+        assert!(frame["result"].as_str().unwrap().contains("was detached"), "{frame}");
+        finish_turn(&watch, child, "nobody asked");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(crate::followledger::get(child).is_none(), "no result is kept for the caller");
     }
 
     #[tokio::test]

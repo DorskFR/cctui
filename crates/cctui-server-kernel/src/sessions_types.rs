@@ -129,6 +129,42 @@ pub struct Followed {
     pub to: Option<String>,
 }
 
+const PEER_KEY: &str = "peer:";
+
+/// The message key of one peer message. It names the sender, who is told when
+/// the follow-up the message started does not come up.
+#[must_use]
+pub fn peer_message_key(sender: &str) -> String {
+    format!("{PEER_KEY}{}:{sender}", uuid::Uuid::new_v4())
+}
+
+/// The sender [`peer_message_key`] put into `key`.
+#[must_use]
+pub fn peer_message_sender(key: &str) -> Option<&str> {
+    let (id, sender) = key.strip_prefix(PEER_KEY)?.split_once(':')?;
+    (uuid::Uuid::parse_str(id).is_ok() && !sender.is_empty()).then_some(sender)
+}
+
+/// A turn an agent or an automation wants to start in `target`.
+#[derive(Debug, Clone, Copy)]
+pub struct Incoming<'a> {
+    pub target: &'a str,
+    /// The sending session, told what becomes of a held message.
+    pub sender: Option<&'a str>,
+    pub source: &'a str,
+    pub text: &'a str,
+    /// Raise a notice when it is held. False for what nobody needs to decide.
+    pub ask: bool,
+}
+
+/// A message kept because its target's prompt cache has expired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldMessage {
+    pub id: uuid::Uuid,
+    /// What the sender reads instead of a delivery.
+    pub notice: String,
+}
+
 pub const LIVE_WITHIN_SECS: f64 = 45.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

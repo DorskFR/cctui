@@ -30,29 +30,51 @@ pub trait ContainerCli: Send + Sync {
     ) -> impl std::future::Future<Output = anyhow::Result<CliOutput>> + Send;
 }
 
+/// A call that has not finished by now hangs. Long enough to pull an image.
+const CALL_LIMIT: std::time::Duration = std::time::Duration::from_mins(10);
+
 /// Shells out to the configured `container` binary (default `container`).
 pub struct RealCli {
     bin: String,
+    limit: std::time::Duration,
 }
 
 impl RealCli {
     #[must_use]
     pub fn new(bin: impl Into<String>) -> Self {
-        Self { bin: bin.into() }
+        Self { bin: bin.into(), limit: CALL_LIMIT }
     }
 }
 
 impl ContainerCli for RealCli {
     async fn exec(&self, args: Vec<String>) -> anyhow::Result<CliOutput> {
-        let out = tokio::process::Command::new(&self.bin)
+        let call = tokio::process::Command::new(&self.bin)
             .args(args.iter().map(OsStr::new))
-            .output()
+            .kill_on_drop(true)
+            .output();
+        let out = tokio::time::timeout(self.limit, call)
             .await
+            .map_err(|_| {
+                let verb = args.first().map_or("", String::as_str);
+                anyhow::anyhow!("`{} {verb}` did not finish in {:?}", self.bin, self.limit)
+            })?
             .map_err(|e| anyhow::anyhow!("spawning `{}`: {e}", self.bin))?;
         Ok(CliOutput {
             code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_call_that_hangs_is_given_up() {
+        let cli = RealCli { bin: "sleep".into(), limit: std::time::Duration::from_millis(100) };
+        let err = cli.exec(vec!["30".into()]).await.unwrap_err();
+        assert!(err.to_string().contains("did not finish"), "{err}");
     }
 }

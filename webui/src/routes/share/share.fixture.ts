@@ -11,6 +11,7 @@ export function fakeCaches() {
 			return {
 				keys: async () => [...entries.keys()].map((u) => new Request(u)),
 				match: async (req: string | Request) => entries.get(key(req))?.clone(),
+				delete: async (req: string | Request) => entries.delete(key(req)),
 				put: async (req: string | Request, res: Response) => void entries.set(key(req), res)
 			};
 		}

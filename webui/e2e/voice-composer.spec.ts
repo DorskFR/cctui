@@ -1,18 +1,18 @@
 import { expect, test, type Page } from '@playwright/test';
-import { stubDrawer, waitForDrawerOpen } from './drawer.fixture';
+import { stubDrawer, nameForVoice, waitForDrawerOpen } from './drawer.fixture';
 import { watch } from './tiles.fixture';
 
 const SHOTS = process.env.VOICE_SHOTS_DIR;
 
 test.use({
 	permissions: ['microphone'],
-	launchOptions: { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] }
+	launchOptions: { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--js-flags=--liftoff-only'] }
 });
 
 test.skip(({ browserName }) => browserName !== 'chromium', 'fake media devices are Chromium flags');
 
 async function open(page: Page, width: number) {
-	await stubDrawer(page);
+	await stubDrawer(page, { turns: 3 });
 	await page.route('**/api/v1/voice/config', (route) =>
 		route.fulfill({
 			json: {
@@ -61,8 +61,10 @@ const box = async (target: ReturnType<Page['locator']>) => {
 
 for (const width of [390, 1280]) {
 	test.describe(`${width}px`, () => {
-		test('dictation and voice mode share one strip: the end slot is Send, then Mute', async ({ page }) => {
+		test('dictation and voice mode share the one line of the field: the end slot is Send, then Mute', async ({ page }) => {
+			test.setTimeout(60_000);
 			const errors = watch(page);
+			const ortModule = page.waitForResponse((r) => r.url().endsWith('/vad/ort-wasm-simd-threaded.mjs'), { timeout: 0 });
 			await open(page, width);
 			const composer = page.locator('[data-journey="composer"]');
 			const field = composer.locator('.field');
@@ -70,16 +72,19 @@ for (const width of [390, 1280]) {
 			const slot = composer.locator('.ig-trailing');
 			const end = slot.locator('button');
 			const send = composer.getByRole('button', { name: 'Send', exact: true });
-			const voice = composer.locator('[data-journey="voice-controls"] button');
+			const voice = composer.locator('[data-journey="voice-controls"] > button').first();
+			const pick = async (mode: string) => {
+				await composer.getByRole('button', { name: 'Voice modes' }).click();
+				await page.getByRole('radio', { name: mode }).click();
+			};
 
-			await expect(page.getByRole('button', { name: 'More voice options' })).toHaveCount(0);
 			await expect(composer.getByRole('button', { name: 'Live voice' })).toHaveCount(0);
 			await expect(voice).toHaveCount(1);
 			await expect(send).toBeDisabled();
 
 			const mic = await glyph(page, /^Dictate into the message box/);
 			expect(mic.glyph).toEqual([20, 20]);
-			expect(mic.box).toEqual([40, 40]);
+			expect(mic.box).toEqual([40, 38]);
 			if (await composer.locator('[data-journey="attach"]').count()) {
 				expect(await glyph(page, 'Attach files')).toEqual(mic);
 			}
@@ -103,10 +108,8 @@ for (const width of [390, 1280]) {
 			await voice.click();
 			const recording = composer.locator('[data-journey="voice-recording"]');
 			await expect(recording).toBeVisible();
-			await expect(voice).toHaveAttribute('aria-label', 'Switch to voice mode');
+			await expect(voice).toHaveAttribute('aria-pressed', 'true');
 			expect(await voice.boundingBox()).toEqual(spot);
-			const discard = recording.getByRole('button', { name: 'Discard recording' });
-			const quit = await discard.boundingBox();
 			await expect(recording.getByRole('button')).toHaveCount(1);
 			await expect(end).toHaveText('Send');
 			await expect(end).toBeEnabled();
@@ -123,34 +126,43 @@ for (const width of [390, 1280]) {
 			await expect(text).toHaveValue('');
 			await expect(send).toBeDisabled();
 
-			await voice.click();
-			await expect(recording).toBeVisible();
-			await voice.click();
+			await pick('Voice');
+			await nameForVoice(page, 'Work');
 			const bar = composer.locator('[data-journey="voice-live"]');
 			await expect(bar).toBeVisible();
 			await expect(composer).toBeVisible();
+			const mjs = await ortModule;
+			expect(mjs.status()).toBe(200);
+			expect(mjs.headers()['content-type']).toMatch(/^(text|application)\/javascript/);
+			await expect(bar, 'the speech detector started').toContainText('Listening', { timeout: 30_000 });
 			expect(await voice.boundingBox()).toEqual(spot);
-			await expect(voice).toHaveAttribute('aria-label', 'Switch to dictation');
-			expect(await bar.getByRole('button', { name: 'Leave voice mode' }).boundingBox()).toEqual(quit);
+			await expect(voice).toHaveAttribute('aria-label', 'Leave voice mode');
 			await expect(bar.locator('.wave')).toBeVisible();
+			const liveWave = await bar.locator('.wave').boundingBox();
+			expect(liveWave?.width ?? 0).toBeGreaterThan(48);
+			const newest = (await bar.locator('.wave i').last().boundingBox())!;
+			expect(newest.width).toBeGreaterThanOrEqual(2);
+			expect(newest.x + newest.width).toBeLessThanOrEqual(liveWave!.x + liveWave!.width + 0.5);
 			await expect(end).toHaveText('Mute');
 			const mute = await box(end);
 			expect([mute.y, mute.right, mute.bottom]).toEqual([idle.y, idle.right, idle.bottom]);
 			expect(await end.evaluate(radius)).toBe(idleRadius);
 			expect((await box(bar)).right).toBeLessThanOrEqual(mute.x);
+			expect(await box(field)).toEqual(frame);
+			await expect(text).toBeHidden();
 			await shot(page, `${width}-live`);
 			await end.click();
 			await expect(end).toHaveText('Unmute');
-			await expect(end).toHaveAttribute('aria-pressed', 'true');
+			await expect(end).toHaveAttribute('aria-label', 'Unmute microphone');
 			await shot(page, `${width}-live-muted`);
 
-			await voice.click();
+			await pick('Mic');
 			await expect(bar).toHaveCount(0);
 			await expect(recording).toBeVisible();
 			await expect(end).toHaveText('Send');
-			await voice.click();
+			await pick('Voice');
 			await expect(bar).toBeVisible();
-			await bar.getByRole('button', { name: 'Leave voice mode' }).click();
+			await voice.click();
 			await expect(bar).toHaveCount(0);
 			await expect(send).toBeVisible();
 			expect(await box(slot)).toEqual(idle);

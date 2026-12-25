@@ -184,11 +184,7 @@ pub struct Repair {
 
 /// Points refs to redacted data at the intact blob they were cut from; the
 /// redacted copy is then not stored.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "recover_redacted", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn recover_redacted(
     conn: &mut sqlx::PgConnection,
     session_id: &str,
@@ -217,11 +213,7 @@ pub async fn recover_redacted(
 
 /// Refs stored opaque before sources were validated carry no verdict: each is
 /// recovered or flagged corrupt.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "review_opaque", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn review_opaque(
     conn: &mut sqlx::PgConnection,
     session_id: &str,
@@ -254,7 +246,7 @@ pub async fn review_opaque(
 
 /// `Ok(None)` when a stored row does not hash to its key (a payload must never
 /// point at bytes that are not its own); otherwise the bytes newly written.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "store_verified"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn store_verified(
     conn: &mut sqlx::PgConnection,
     blobs: &[Extracted],
@@ -476,11 +468,7 @@ fn result_blocks(row: &Value) -> Option<Value> {
 
 /// Blobs past `budget` decoded bytes stay references, fetchable from
 /// `/sessions/{id}/blobs/{hash}`.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "inline_client_rows", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn inline_client_rows(
     pool: &sqlx::PgPool,
     session_id: &str,

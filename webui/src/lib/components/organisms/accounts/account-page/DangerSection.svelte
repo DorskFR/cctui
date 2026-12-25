@@ -29,7 +29,4 @@
 		flex-wrap: wrap;
 		gap: var(--sp-3);
 	}
-	.spacer {
-		flex: 1;
-	}
 </style>

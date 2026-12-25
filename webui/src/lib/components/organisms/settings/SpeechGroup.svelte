@@ -25,6 +25,8 @@
 		text_models: [],
 		voices: []
 	});
+	/** The text-to-speech model `catalog.voices` belongs to. */
+	let voicesFor = $state<string | null>(null);
 	let busy = $state(false);
 	let confirming = $state<SpeechControl[]>([]);
 
@@ -50,20 +52,37 @@
 	$effect(() => {
 		endpoints
 			.speechSettings()
-			.then((raw) => {
-				const next = apply(raw);
-				if (next?.config.enabled)
-					endpoints
-						.speechCatalog()
-						.then((c) => (catalog = c))
-						.catch(() => {});
-			})
+			.then(apply)
 			.catch(() => {});
 	});
 
+	/** Takes the voices of `model`, moving the draft off a voice it lacks. */
+	function useCatalog(c: SpeechCatalog, model: string) {
+		catalog = c;
+		voicesFor = model;
+		if (draft?.tts_model === model && c.voices.length && !c.voices.includes(draft.tts_voice))
+			draft.tts_voice = c.voices[0];
+	}
+
+	const enabled = $derived(!!info?.config.enabled);
+	const ttsModel = $derived(draft?.tts_model ?? '');
+	$effect(() => {
+		const model = ttsModel;
+		if (!enabled) return;
+		let current = true;
+		endpoints
+			.speechCatalog(model || undefined)
+			.then((c) => current && useCatalog(c, model))
+			.catch(() => current && useCatalog({ ...catalog, voices: [] }, model));
+		return () => {
+			current = false;
+		};
+	});
+	const voicesPending = $derived(enabled && ttsModel !== '' && voicesFor !== ttsModel);
+
 	/** The catalog's picks for a field, keeping the saved value selectable. */
-	const choices = (tagged: string[], current: string) => {
-		const list = tagged.length ? tagged : catalog.models;
+	const choices = (tagged: string[], current: string, untagged = catalog.models) => {
+		const list = tagged.length ? tagged : untagged;
 		return current && !list.includes(current) ? [current, ...list] : list;
 	};
 	const pickers = $derived(
@@ -71,7 +90,7 @@
 			? ([
 					['stt_model', m.settings_speech_stt_model(), choices(catalog.stt_models, draft.stt_model)],
 					['tts_model', m.settings_speech_tts_model(), choices(catalog.tts_models, draft.tts_model)],
-					['tts_voice', m.settings_speech_tts_voice(), choices(catalog.voices, draft.tts_voice)]
+					['tts_voice', m.settings_speech_tts_voice(), choices(catalog.voices, draft.tts_voice, [])]
 				] as const)
 			: []
 	);
@@ -132,11 +151,11 @@
 		}
 		if (again) {
 			again = false;
-			if (configDirty) void save();
+			if (configDirty && !voicesPending) void save();
 		}
 	}
 	autoSave(
-		() => (configDirty && confirming.length === 0 ? JSON.stringify(draft) : undefined),
+		() => (configDirty && confirming.length === 0 && !voicesPending ? JSON.stringify(draft) : undefined),
 		() => save()
 	);
 	const saveKey = () => {
@@ -153,7 +172,8 @@
 
 	const loadCatalog = () =>
 		run(async () => {
-			catalog = await endpoints.speechCatalog();
+			const model = ttsModel;
+			useCatalog(await endpoints.speechCatalog(model || undefined), model);
 		});
 
 	const test = () =>

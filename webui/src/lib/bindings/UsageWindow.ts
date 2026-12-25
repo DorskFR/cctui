@@ -30,6 +30,11 @@ amount_usd?: number | null,
  */
 resets_at?: string | null, 
 /**
+ * Length upstream reported for the window, in seconds. `None` when it named
+ * none: the key's usual length then applies.
+ */
+window_seconds?: number | null, 
+/**
  * Stable upstream model id for a scoped window, if any.
  */
 model_id?: string | null, 

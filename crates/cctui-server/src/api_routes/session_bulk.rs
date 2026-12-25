@@ -2,9 +2,9 @@
 
 use crate::authz::Routes;
 use axum::http::Method;
-use axum::routing::post;
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::Write;
+use cctui_server_kernel::routing::post;
 
 pub(super) fn register(r: Routes) -> Routes {
     r
@@ -13,7 +13,6 @@ pub(super) fn register(r: Routes) -> Routes {
         .add(
             &[Method::POST],
             "/sessions/archive",
-            "Archive a batch of sessions by id.",
             post(cctui_server_sessions::routes::sessions::archive_sessions::<crate::state::AppState>),
             Authn::Bearer,
             Write,
@@ -21,7 +20,6 @@ pub(super) fn register(r: Routes) -> Routes {
         .add(
             &[Method::POST],
             "/sessions/unarchive",
-            "Unarchive a batch of sessions by id.",
             post(cctui_server_sessions::routes::sessions::unarchive_sessions::<crate::state::AppState>),
             Authn::Bearer,
             Write,
@@ -29,7 +27,6 @@ pub(super) fn register(r: Routes) -> Routes {
         .add(
             &[Method::POST],
             "/sessions/pin",
-            "Pin a batch of sessions by id.",
             post(cctui_server_sessions::routes::sessions::pin_sessions::<crate::state::AppState>),
             Authn::Bearer,
             Write,
@@ -37,7 +34,6 @@ pub(super) fn register(r: Routes) -> Routes {
         .add(
             &[Method::POST],
             "/sessions/unpin",
-            "Unpin a batch of sessions by id.",
             post(cctui_server_sessions::routes::sessions::unpin_sessions::<crate::state::AppState>),
             Authn::Bearer,
             Write,

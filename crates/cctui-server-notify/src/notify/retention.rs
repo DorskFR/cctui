@@ -22,7 +22,7 @@ pub async fn sweep(pool: &PgPool) {
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "purge"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn purge(pool: &PgPool, user: Option<Uuid>) -> sqlx::Result<u64> {
     let mut purged = 0;
     for sql in PURGE {

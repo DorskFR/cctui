@@ -81,6 +81,7 @@ impl Durable {
         });
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
     pub async fn lookup(&self, session_id: &str) -> Option<GuardStepState> {
         if let Some(state) = get(session_id) {
             return Some(state);
@@ -131,6 +132,7 @@ pub fn forget_local(session_id: &str) {
 }
 
 /// The step, read through to the table on a miss.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn lookup(session_id: &str) -> Option<GuardStepState> {
     match DURABLE.get() {
         Some(durable) => durable.lookup(session_id).await,
@@ -139,6 +141,7 @@ pub async fn lookup(session_id: &str) -> Option<GuardStepState> {
 }
 
 /// Upsert the step unless a newer report landed first or the session is over.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn save(
     pool: &PgPool,
     session_id: &str,
@@ -161,6 +164,7 @@ pub async fn save(
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn load(pool: &PgPool, session_id: &str) -> Result<Option<GuardStepState>, sqlx::Error> {
     let row: Option<sqlx::types::Json<GuardStepState>> =
         sqlx::query_scalar("SELECT state FROM guard_steps WHERE session_id = $1")
@@ -170,6 +174,7 @@ pub async fn load(pool: &PgPool, session_id: &str) -> Result<Option<GuardStepSta
     Ok(row.map(|json| json.0))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn delete(pool: &PgPool, session_id: &str) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM guard_steps WHERE session_id = $1")
         .bind(session_id)
@@ -187,6 +192,7 @@ pub async fn guard_step(Path(session_id): Path<String>) -> Json<Option<GuardStep
 /// `POST /api/v1/sessions/{id}/guard/transition` — ask the pod's guard to
 /// move. Mints a `command_id`; the guard's verdict comes back as a
 /// `CommandResult` and the new step as a `GuardStepState` frame.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn guard_transition<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -195,7 +201,7 @@ pub async fn guard_transition<S: SessionsContext>(
 ) -> Result<(StatusCode, Json<cctui_proto::api::SpawnResponse>), AppError> {
     let step = req.step.trim().to_owned();
     if step.is_empty() || !(step.eq_ignore_ascii_case("exit") || step.parse::<u32>().is_ok()) {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "step must be a number or `exit`"));
+        return Err(AppError::bad_request("step must be a number or `exit`"));
     }
     let command_id = uuid::Uuid::new_v4();
     if let Err(err) = events::record_now(
@@ -208,15 +214,10 @@ pub async fn guard_transition<S: SessionsContext>(
     {
         tracing::warn!(%err, session_id = %session_id, "lifecycle event insert failed");
     }
-    crate::commands::track_command(
-        state.pending_commands(),
-        command_id,
-        Some(session_id.clone()),
-        None,
-    );
-    let dispatch = crate::bus::dispatch(
+    let dispatch = crate::ws::send_tracked(
         &state,
         &session_id,
+        command_id,
         cctui_proto::adapter::AdapterCommand::GuardTransition {
             local_id: session_id.clone(),
             step: step.clone(),
@@ -225,30 +226,12 @@ pub async fn guard_transition<S: SessionsContext>(
     )
     .await;
     if let Err(err) = dispatch {
-        use crate::bus::BusError;
         state.pending_commands().remove(&command_id);
         tracing::warn!(%session_id, %err, "guard transition dispatch failed");
-        let (status, message) = match err {
-            BusError::NotFound => (StatusCode::NOT_FOUND, err.to_string()),
-            BusError::Timeout => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "the daemon is not reading its connection; the transition was not delivered"
-                    .to_owned(),
-            ),
-            _ => (StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
-        };
-        return Err(AppError::new(status, message));
+        return Err(crate::ws::undelivered(&err, "transition"));
     }
     tracing::info!(%session_id, %command_id, %step, "guard transition requested");
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(cctui_proto::api::SpawnResponse {
-            command_id,
-            status: "dispatched".into(),
-            account: None,
-            session_id: None,
-        }),
-    ))
+    Ok(crate::ws::dispatched(command_id))
 }
 
 #[cfg(test)]

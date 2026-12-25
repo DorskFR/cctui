@@ -18,6 +18,8 @@ enum Kind {
 #[derive(Debug, Clone, PartialEq)]
 struct Field {
     key: String,
+    /// The question as the clients repeat it above its answer.
+    prompt: String,
     kind: Kind,
 }
 
@@ -47,7 +49,11 @@ impl Form {
             .and_then(Value::as_object)
             .into_iter()
             .flatten()
-            .map(|(key, prop)| Field { key: key.clone(), kind: kind_of(prop) })
+            .map(|(key, prop)| {
+                let (title, question) = wording(key, prop);
+                let prompt = format!("**{title}** — {question}");
+                Field { key: key.clone(), prompt, kind: kind_of(prop) }
+            })
             .collect();
         let message = params.get("message").and_then(Value::as_str).unwrap_or_default().to_owned();
         Some(Self { message, fields })
@@ -62,8 +68,7 @@ impl Form {
                 .iter()
                 .map(|f| {
                     let prop = props.and_then(|p| p.get(&f.key)).unwrap_or(&Value::Null);
-                    let title = prop.get("title").and_then(Value::as_str).unwrap_or(&f.key);
-                    let question = prop.get("description").and_then(Value::as_str).unwrap_or(title);
+                    let (title, question) = wording(&f.key, prop);
                     let (options, multi): (Vec<&str>, bool) = match &f.kind {
                         Kind::Boolean => (vec![YES, NO], false),
                         Kind::Choice { labels, multi, .. } => {
@@ -86,12 +91,13 @@ impl Form {
     /// when no free text was typed. Unparsable values are left out.
     #[must_use]
     pub fn content(&self, text: &str, picks: Option<&[Vec<usize>]>) -> Value {
-        let answers: Vec<&str> =
-            text.lines().filter_map(|l| l.strip_prefix("→ ")).map(str::trim).collect();
+        let mut rest = text;
         let mut out = Map::new();
         for (i, field) in self.fields.iter().enumerate() {
             let picked = picks.and_then(|p| p.get(i));
-            let raw = answers.get(i).copied().unwrap_or_default();
+            let asked = rest.split_once(&field.prompt).map_or(rest, |(_, after)| after);
+            let (raw, left) = next_answer(asked);
+            rest = left;
             if let Some(value) = field.value(raw, picked) {
                 out.insert(field.key.clone(), value);
             }
@@ -104,7 +110,7 @@ impl Field {
     fn value(&self, raw: &str, picked: Option<&Vec<usize>>) -> Option<Value> {
         match &self.kind {
             Kind::Text => (!raw.is_empty()).then(|| json!(raw)),
-            Kind::Number => raw.parse::<f64>().ok().map(|n| json!(n)),
+            Kind::Number => raw.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| json!(n)),
             Kind::Integer => raw.parse::<i64>().ok().map(|n| json!(n)),
             Kind::Boolean => match picked.and_then(|p| p.first()) {
                 Some(0) => Some(json!(true)),
@@ -119,7 +125,7 @@ impl Field {
                 let chosen: Vec<String> = match picked {
                     Some(p) => p.iter().filter_map(|&i| values.get(i).cloned()).collect(),
                     None if !*multi => vec![label_value(labels, values, raw)],
-                    None => raw.split(", ").map(|r| label_value(labels, values, r)).collect(),
+                    None => listed(labels, values, raw),
                 };
                 let chosen: Vec<String> = chosen.into_iter().filter(|v| !v.is_empty()).collect();
                 if *multi {
@@ -130,6 +136,47 @@ impl Field {
             }
         }
     }
+}
+
+fn wording<'a>(key: &'a str, prop: &'a Value) -> (&'a str, &'a str) {
+    let title = prop.get("title").and_then(Value::as_str).unwrap_or(key);
+    (title, prop.get("description").and_then(Value::as_str).unwrap_or(title))
+}
+
+/// The next `→ ` line and what follows it.
+fn next_answer(mut text: &str) -> (&str, &str) {
+    while !text.is_empty() {
+        let (line, rest) = text.split_once('\n').unwrap_or((text, ""));
+        if let Some(answer) = line.strip_prefix("→ ") {
+            return (answer.trim(), rest);
+        }
+        text = rest;
+    }
+    ("", "")
+}
+
+/// Labels are joined with ", " and can hold one themselves, so they are matched
+/// whole, the longest first; what follows the last label is free text. A value
+/// typed as such stands for itself.
+fn listed(labels: &[String], values: &[String], mut raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    while !raw.is_empty() {
+        let hit = labels
+            .iter()
+            .zip(values)
+            .chain(values.iter().zip(values))
+            .filter(|(label, _)| !label.is_empty())
+            .filter_map(|(label, value)| Some((raw.strip_prefix(label.as_str())?, value)))
+            .filter(|(rest, _)| rest.is_empty() || rest.starts_with(", "))
+            .min_by_key(|(rest, _)| rest.len());
+        let Some((rest, value)) = hit else {
+            out.push(raw.to_owned());
+            break;
+        };
+        out.push(value.clone());
+        raw = rest.strip_prefix(", ").unwrap_or(rest);
+    }
+    out
 }
 
 fn label_value(labels: &[String], values: &[String], raw: &str) -> String {
@@ -188,6 +235,8 @@ pub fn is_answer(text: &str, picks: Option<&[Vec<usize>]>) -> bool {
     picks.is_some() || text.lines().any(|l| l.starts_with("→ "))
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;

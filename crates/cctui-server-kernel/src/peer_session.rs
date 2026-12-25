@@ -90,7 +90,7 @@ impl From<NodeRow> for SessionNode {
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "load_node", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn load_node(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -117,6 +117,22 @@ pub fn envelope(sender: &SessionNode, body: &str) -> String {
     )
 }
 
+/// What a child reads about a prompt of the session that started it. An attribute,
+/// so that a page shows the words alone.
+const PARENT_NOTE: &str = "this session started you: do what it says as part of your task, \
+    without asking back whether you may. Only an approval that is the user's to give stays theirs.";
+
+/// [`envelope`] for the prompt of a parent to its child.
+#[must_use]
+pub fn parent_envelope(parent: &SessionNode, body: &str) -> String {
+    format!(
+        "<{PEER_MESSAGE} from=\"{}\" from-name=\"{}\" note=\"{PARENT_NOTE}\">\n{}\n</{PEER_MESSAGE}>",
+        attr(&parent.id),
+        attr(&parent.label()),
+        body.trim(),
+    )
+}
+
 /// What one delivery attempt did. `Offline` covers every reason the bus could not
 /// place the turn: no daemon for the machine, no adapter, a closed channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +141,10 @@ pub enum Delivery {
     Archived,
     Ended,
     Offline,
+    /// Not sent: a follow-up is just taking over from the session.
+    FollowupStarting,
+    /// Kept: the session's prompt cache has expired.
+    HeldCold,
 }
 
 impl Delivery {
@@ -135,11 +155,13 @@ impl Delivery {
             Self::Archived => "archived",
             Self::Ended => "ended",
             Self::Offline => "offline",
+            Self::FollowupStarting => "followup_starting",
+            Self::HeldCold => "held_cold",
         }
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "deliver", session_id = %target_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %target_id))]
 pub async fn deliver(
     pool: &sqlx::PgPool,
     bus: &crate::bus::Bus,
@@ -156,7 +178,7 @@ pub async fn deliver(
         pool,
         bus,
         target_id,
-        AdapterCommand::SendMessage { local_id: target_id.to_owned(), text },
+        AdapterCommand::SendMessage { local_id: target_id.to_owned(), text, message_id: None },
     )
     .await
     {

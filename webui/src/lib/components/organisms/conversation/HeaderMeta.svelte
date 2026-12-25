@@ -5,9 +5,10 @@
 	import ProviderPill from '#lib/components/molecules/ProviderPill.svelte';
 	import AdapterIcon from '#lib/components/atoms/AdapterIcon.svelte';
 	import AccountBadge from '#lib/components/molecules/AccountBadge.svelte';
+	import RebindTrail from '#lib/components/molecules/RebindTrail.svelte';
 	import ContextMeter from './ContextMeter.svelte';
 	import { contextMeter } from './contextMeter';
-	import { headerCost, pillCost } from './headerCost';
+	import { headerCost } from './headerCost';
 	import { langfuseCostLabel } from '#lib/spend.ts';
 	import { Badge, Divider, Icon, IconButton, Select, Switch, Text } from '@dorsk/tsumikit';
 	import { harnessModelsFallback } from '#lib/domainTables.ts';
@@ -32,18 +33,18 @@
 	let {
 		session,
 		archived,
-		isCodexSession,
 		box = 'md',
 		brief = false,
+		ringOnly = false,
 		onsetmodel,
 		onfork
 	}: {
 		session: SessionListItem;
 		archived: boolean;
-		isCodexSession: boolean;
 		box?: 'sm' | 'md';
 		/** Logo and context only on the pill; the popover always holds it all. */
 		brief?: boolean;
+		ringOnly?: boolean;
 		onsetmodel: (model: string, effort: string) => void;
 		/** Omitted → the model chip is a plain readout, not a fork trigger. */
 		onfork?: () => void;
@@ -70,7 +71,7 @@
 		() => session.id,
 		() => langfuseAvailable
 	);
-	const calls = $derived(Number(lf.data?.trace_count ?? 0));
+	const calls = $derived(lf.data?.partial ? 0 : Number(lf.data?.trace_count ?? 0));
 	const cost = $derived(headerCost(totals.cost, totals.total, lf.data));
 	const meter = $derived(contextMeter(session));
 	const pillContext = $derived(
@@ -116,17 +117,18 @@
 
 	// Fetched only while the editor is open; the server narrows the catalog to
 	// the session's machine and the effort list to the pending model.
-	const codexModels = useHarnessModels(
-		() => 'codex',
+	const harness = $derived(session.adapter_id ?? 'claude-code');
+	const harnessModels = useHarnessModels(
+		() => harness,
 		() => session.machine_id,
 		() => pendingModel,
-		() => isCodexSession && modelEditing
+		() => modelEditing
 	);
-	const codexModelOptions = $derived(
-		codexModels.data?.models ?? harnessModelsFallback('codex').models
+	const modelOptions = $derived(
+		harnessModels.data?.models ?? harnessModelsFallback(harness).models
 	);
-	const codexEffortOptions = $derived(
-		codexModels.data?.efforts ?? harnessModelsFallback('codex').efforts
+	const effortOptions = $derived(
+		harnessModels.data?.efforts ?? harnessModelsFallback(harness).efforts
 	);
 
 	function openModelEditor() {
@@ -177,10 +179,12 @@
 						variant="embedded"
 						width="full"
 						bind:value={pendingModel}
-						options={codexModelOptions}
+						options={modelOptions}
 						aria-label={m.drawer_model_aria()}
 					/>
-					<span class="keep"><CodexModelsRefresh machineId={session.machine_id} size={14} /></span>
+					{#if harness.startsWith('codex')}
+						<span class="keep"><CodexModelsRefresh machineId={session.machine_id} size={14} /></span>
+					{/if}
 					<Select
 						variant="embedded"
 						width="auto"
@@ -189,7 +193,7 @@
 						bind:value={pendingEffort}
 						aria-label={m.drawer_effort_aria()}
 					>
-						{#each codexEffortOptions as e (e)}<option value={e}>{e || m.drawer_default_effort()}</option>{/each}
+						{#each effortOptions as e (e)}<option value={e}>{e || m.drawer_default_effort()}</option>{/each}
 					</Select>
 					<span class="keep">
 						<IconButton chip variant="default" icon="check" label={m.common_apply()} onclick={applyModelChange} />
@@ -232,8 +236,8 @@
 	model={session.model}
 	effort={session.effort}
 	context={pillContext}
-	cost={pillCost(cost, totals.total)}
 	{brief}
+	{ringOnly}
 	{box}
 	label={m.drawer_meta_details()}
 	bind:open={detailsOpen}
@@ -244,7 +248,7 @@
 			<span class="mp-key"><Text size="xs" tone="faint">{m.drawer_details_model()}</Text></span>
 			<span class="mp-val" data-testid="details-model">
 				<span class="mp-brand"
-					><AdapterIcon adapter={session.adapter_id} size={14} /><AccountBadge name={session.account_name} /></span
+					><AdapterIcon adapter={session.adapter_id} size={14} /><AccountBadge name={session.account_name} /><RebindTrail sessionId={session.id} /></span
 				>{@render modelMeta()}
 			</span>
 		</div>

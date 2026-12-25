@@ -1,5 +1,10 @@
 import { del, get, keys, set } from 'idb-keyval';
-import { legacyMarkersToNames, MAX_TOTAL_BYTES } from './attachments';
+import {
+	isMaskedPaste,
+	legacyMarkersToNames,
+	markMaskedPaste,
+	MAX_TOTAL_BYTES
+} from './attachments';
 
 // Draft text lives in localStorage (drafts.ts); File handles cannot, so they
 // go to IndexedDB under a key derived from the draft key. Without IndexedDB
@@ -26,6 +31,8 @@ export const MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 interface Record {
 	names: string[];
 	files: File[];
+	/** Names of the files a masked paste made. */
+	pasted?: string[];
 	/** Body of a cached sent attachment; absent on composer records. */
 	text?: string;
 	/** Last write, epoch ms. Absent on pre-sweep records, which age out at once. */
@@ -90,6 +97,7 @@ export const attachmentStore = {
 		const rec = await read(attachmentKey(draftKey));
 		if (!rec) return { files: [], missing: [] };
 		const files = Array.isArray(rec.files) ? rec.files.filter((f) => f instanceof Blob) : [];
+		for (const f of files) if (rec.pasted?.includes(f.name)) markMaskedPaste(f);
 		const present = new Set(files.map((f) => f.name));
 		const names = Array.isArray(rec.names) ? rec.names : [];
 		return { files, missing: names.filter((n) => !present.has(n)), names };
@@ -103,6 +111,7 @@ export const attachmentStore = {
 		await write(key, {
 			names,
 			files: total > MAX_TOTAL_BYTES ? [] : files,
+			pasted: files.filter(isMaskedPaste).map((f) => f.name),
 			updatedAt: Date.now()
 		});
 	},

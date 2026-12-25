@@ -129,6 +129,7 @@ describe('speakText', () => {
 		expect(audio.src).toBe('blob:1');
 		expect(audio.disableRemotePlayback).toBe(true);
 		expect(audio.playbackRate).toBe(1.25);
+		expect(h.requests[0].body).not.toHaveProperty('speed');
 		await vi.waitFor(() => expect(h.sb()?.appended).toHaveLength(1));
 		expect(h.sb()?.mode).toBe('sequence');
 		expect(h.sources[0].readyState).toBe('open');

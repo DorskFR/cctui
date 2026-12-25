@@ -18,6 +18,8 @@
 		isGroup,
 		name,
 		labelName,
+		owner = () => null,
+		nameOn = () => name,
 		onopen,
 		oncheck,
 		onenforce
@@ -33,6 +35,10 @@
 		isGroup: (id: string) => boolean;
 		name: (id: string) => string;
 		labelName: (id: string) => string;
+		/** The other user an entry belongs to. */
+		owner?: (item: ContextItem) => string | null;
+		/** Target names as they read on one entry. */
+		nameOn?: (item: ContextItem) => (id: string) => string;
 		onopen: (id: string) => void;
 		oncheck: (ids: string[], on: boolean) => void;
 		onenforce: (item: ContextItem, on: boolean) => void;
@@ -42,7 +48,7 @@
 	const allChecked = $derived(rows.length > 0 && rows.every((r) => checked.has(r.id)));
 	const author = (i: ContextItem) => {
 		const by = i.updated_by_session ?? i.created_by_session;
-		return by ? m.context_page_by_session({ session: by.slice(0, 8) }) : m.context_page_by_you();
+		return by ? m.context_page_by_session({ session: by.slice(0, 8) }) : (owner(i) ?? m.context_page_by_you());
 	};
 	const COLS: { key: SortKey; label: () => string; cls: string }[] = [
 		{ key: 'enforced', label: m.context_page_col_enforced, cls: 'c-enf' },
@@ -119,11 +125,11 @@
 					</td>
 					<td class="c-entry">
 						<button type="button" class="open" onclick={() => onopen(item.id)}>
-							<EntryLabel {item} />
+							<EntryLabel {item} owner={owner(item)} />
 						</button>
 					</td>
 					<td class="c-ap">
-						<TargetPills match={item.match} {isGroup} {name} {labelName} why={cover?.via ?? null} />
+						<TargetPills match={item.match} {isGroup} name={nameOn(item)} {labelName} why={cover?.via ?? null} />
 					</td>
 					<td class="num hm">v{item.version}</td>
 					<td class="num hm hd">{formatSize(bodyBytes(item.body))}</td>

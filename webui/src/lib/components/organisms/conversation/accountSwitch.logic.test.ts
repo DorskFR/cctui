@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { OAuthAccount, SessionBinding } from '#lib/queries/index.ts';
-import { KEEP, pendingSwitches, switchRows } from './accountSwitch.logic.ts';
+import type { AccountUsageEntry, OAuthAccount, SessionBinding } from '#lib/queries/index.ts';
+import { fullestWindow } from '#lib/stats/accounts.ts';
+import { KEEP, pendingSwitches, roomiest, switchRows } from './accountSwitch.logic.ts';
 
 const option = (credential_id: string, account_name: string, takeover = false) => ({
 	credential_id,
@@ -59,6 +60,26 @@ describe('account switch rows', () => {
 		const [row] = switchRows(withSelf, [], 'svc-claude');
 		expect(row.options.map((o) => o.credId)).toEqual(['spare']);
 		expect(row.limited).toBe(true);
+	});
+
+	it('leads to the account with the most room, not to the first by name', () => {
+		const names = ['full', 'half', 'shared'];
+		const [row] = switchRows(
+			[{ ...bindings[0], options: names.map((n) => option(n, n)) }],
+			[],
+			'svc-claude'
+		);
+		const used = (credential: string, ...percent: number[]) =>
+			({
+				account_id: credential,
+				windows: percent.map((utilization) => ({ utilization }))
+			}) as unknown as AccountUsageEntry;
+		const lead = (...usage: AccountUsageEntry[]) => roomiest(row.options, (id) => fullestWindow(usage, id));
+		expect(lead(used('full', 3, 100), used('half', 50, 20))).toBe('half');
+		expect(lead(used('full', 100), used('half', 97)), 'unknown before spent').toBe('shared');
+		expect(lead(used('full', 100), used('half', 96), used('shared', 99))).toBe('half');
+		expect(lead(), 'without any reading the first').toBe('full');
+		expect(roomiest([], () => null)).toBe(KEEP);
 	});
 
 	it('submits only changed rows, naming their family and account', () => {

@@ -13,23 +13,16 @@
 //! forces the rest to be taken verbatim. Values resolved at startup that must
 //! follow a rotation live in a [`SecretRegistry`].
 //!
-//! The `bao`, `k8s` and `aws-sm` engines are cargo features; a ref to an engine
-//! that is not compiled in fails as `Backend`. The HTTP engines expect the
-//! process to have installed a rustls `CryptoProvider`.
+//! The `aws-sm` engine is a cargo feature; a ref to it fails as `Backend` when
+//! it is not compiled in. The HTTP engines expect the process to have installed
+//! a rustls `CryptoProvider`.
 
 #[cfg(feature = "aws-sm")]
 mod aws;
-#[cfg(feature = "bao")]
 mod bao;
-#[cfg(feature = "k8s")]
 mod k8s;
 mod reload;
-#[cfg(all(
-    any(test, feature = "test-support"),
-    feature = "bao",
-    feature = "k8s",
-    feature = "aws-sm"
-))]
+#[cfg(all(any(test, feature = "test-support"), feature = "aws-sm"))]
 pub mod testing;
 
 use std::collections::HashMap;
@@ -41,9 +34,7 @@ use tokio::time::Instant;
 
 #[cfg(feature = "aws-sm")]
 pub use aws::AwsSecretsManager;
-#[cfg(feature = "bao")]
 pub use bao::VaultClient;
-#[cfg(feature = "k8s")]
 pub use k8s::K8sClient;
 pub use reload::{
     ReloadReport, Secret, SecretRegistry, Sighup, TTL_ENV, TTL_ENV_PREFIX, TtlLookup,
@@ -112,13 +103,11 @@ impl SecretError {
         matches!(self, Self::Backend(e) if e.is::<Transient>())
     }
 
-    #[cfg(any(feature = "bao", feature = "k8s"))]
     pub(crate) fn unanswered(context: &str, e: &reqwest::Error) -> Self {
         let msg = format!("{context}: {e}");
         if e.is_builder() { Self::Backend(anyhow::anyhow!(msg)) } else { Self::transient(msg) }
     }
 
-    #[cfg(any(feature = "bao", feature = "k8s"))]
     pub(crate) fn http_status(context: &str, status: reqwest::StatusCode) -> Self {
         let msg = format!("{context}: HTTP {status}");
         if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -126,13 +115,6 @@ impl SecretError {
         } else {
             Self::Backend(anyhow::anyhow!(msg))
         }
-    }
-
-    #[cfg(any(not(feature = "bao"), not(feature = "k8s"), not(feature = "aws-sm")))]
-    fn not_compiled(r: &SecretRef, feature: &str) -> Self {
-        Self::Backend(anyhow::anyhow!(
-            "{r}: engine not compiled in (cctui-secrets feature `{feature}`)"
-        ))
     }
 }
 
@@ -370,20 +352,16 @@ pub type EnvLookup = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// by side. An engine that is not configured fails its refs as `Backend`.
 pub struct Engines {
     env_lookup: EnvLookup,
-    #[cfg(feature = "bao")]
     vault: Option<VaultClient>,
     #[cfg(feature = "aws-sm")]
     aws: tokio::sync::OnceCell<AwsSecretsManager>,
-    #[cfg(feature = "k8s")]
     k8s: Option<K8sClient>,
 }
 
 impl fmt::Debug for Engines {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut d = f.debug_struct("Engines");
-        #[cfg(feature = "bao")]
         d.field("vault", &self.vault.is_some());
-        #[cfg(feature = "k8s")]
         d.field("k8s", &self.k8s.is_some());
         d.finish_non_exhaustive()
     }
@@ -401,11 +379,9 @@ impl Engines {
     pub fn new() -> Self {
         Self {
             env_lookup: Box::new(|name| std::env::var(name).ok()),
-            #[cfg(feature = "bao")]
             vault: None,
             #[cfg(feature = "aws-sm")]
             aws: tokio::sync::OnceCell::new(),
-            #[cfg(feature = "k8s")]
             k8s: None,
         }
     }
@@ -414,28 +390,20 @@ impl Engines {
     /// engine from `CCTUI_SECRETS_VAULT_ADDR` + `CCTUI_SECRETS_VAULT_ROLE`
     /// (+ optional `CCTUI_SECRETS_VAULT_TOKEN_PATH`), the `k8s:` engine when
     /// in-cluster, `aws-sm:` from the ambient AWS credentials.
-    #[allow(clippy::unnecessary_wraps)]
     pub fn from_env() -> anyhow::Result<Self> {
-        let engines = Self::new();
-        #[cfg(feature = "bao")]
-        let engines = {
-            let get = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-            let vault = match (get("CCTUI_SECRETS_VAULT_ADDR"), get("CCTUI_SECRETS_VAULT_ROLE")) {
-                (Some(addr), Some(role)) => {
-                    let token_path = get("CCTUI_SECRETS_VAULT_TOKEN_PATH")
-                        .map_or_else(|| bao::DEFAULT_TOKEN_PATH.into(), Into::into);
-                    Some(VaultClient::new(addr, role, token_path)?)
-                }
-                (Some(_), None) => anyhow::bail!(
-                    "CCTUI_SECRETS_VAULT_ROLE is required with CCTUI_SECRETS_VAULT_ADDR"
-                ),
-                (None, _) => None,
-            };
-            engines.with_vault(vault)
+        let get = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let vault = match (get("CCTUI_SECRETS_VAULT_ADDR"), get("CCTUI_SECRETS_VAULT_ROLE")) {
+            (Some(addr), Some(role)) => {
+                let token_path = get("CCTUI_SECRETS_VAULT_TOKEN_PATH")
+                    .map_or_else(|| bao::DEFAULT_TOKEN_PATH.into(), Into::into);
+                Some(VaultClient::new(addr, role, token_path)?)
+            }
+            (Some(_), None) => {
+                anyhow::bail!("CCTUI_SECRETS_VAULT_ROLE is required with CCTUI_SECRETS_VAULT_ADDR")
+            }
+            (None, _) => None,
         };
-        #[cfg(feature = "k8s")]
-        let engines = engines.with_k8s(K8sClient::in_cluster().ok());
-        Ok(engines)
+        Ok(Self::new().with_vault(vault).with_k8s(K8sClient::in_cluster().ok()))
     }
 
     #[must_use]
@@ -444,14 +412,12 @@ impl Engines {
         self
     }
 
-    #[cfg(feature = "bao")]
     #[must_use]
     pub fn with_vault(mut self, vault: Option<VaultClient>) -> Self {
         self.vault = vault;
         self
     }
 
-    #[cfg(feature = "k8s")]
     #[must_use]
     pub fn with_k8s(mut self, k8s: Option<K8sClient>) -> Self {
         self.k8s = k8s;
@@ -467,7 +433,6 @@ impl Engines {
         self
     }
 
-    #[cfg_attr(not(feature = "bao"), allow(clippy::unused_async))]
     async fn resolve_vault(
         &self,
         r: &SecretRef,
@@ -475,20 +440,12 @@ impl Engines {
         path: &str,
         field: &str,
     ) -> Result<Credential, SecretError> {
-        #[cfg(feature = "bao")]
-        {
-            let Some(vault) = &self.vault else {
-                return Err(SecretError::Backend(anyhow::anyhow!(
-                    "vault engine not configured (need a vault address and role) for {r}"
-                )));
-            };
-            vault.read_kv2(r, mount, path, field).await
-        }
-        #[cfg(not(feature = "bao"))]
-        {
-            let _ = (mount, path, field);
-            Err(SecretError::not_compiled(r, "bao"))
-        }
+        let Some(vault) = &self.vault else {
+            return Err(SecretError::Backend(anyhow::anyhow!(
+                "vault engine not configured (need a vault address and role) for {r}"
+            )));
+        };
+        vault.read_kv2(r, mount, path, field).await
     }
 
     #[cfg_attr(not(feature = "aws-sm"), allow(clippy::unused_async))]
@@ -512,11 +469,12 @@ impl Engines {
         #[cfg(not(feature = "aws-sm"))]
         {
             let _ = (name, field);
-            Err(SecretError::not_compiled(r, "aws-sm"))
+            Err(SecretError::Backend(anyhow::anyhow!(
+                "{r}: engine not compiled in (cctui-secrets feature `aws-sm`)"
+            )))
         }
     }
 
-    #[cfg_attr(not(feature = "k8s"), allow(clippy::unused_async))]
     async fn resolve_k8s(
         &self,
         r: &SecretRef,
@@ -524,20 +482,12 @@ impl Engines {
         name: &str,
         key: &str,
     ) -> Result<Credential, SecretError> {
-        #[cfg(feature = "k8s")]
-        {
-            let Some(k8s) = &self.k8s else {
-                return Err(SecretError::Backend(anyhow::anyhow!(
-                    "kubernetes engine not available (not in-cluster?) for {r}"
-                )));
-            };
-            k8s.read(r, namespace, name, key).await
-        }
-        #[cfg(not(feature = "k8s"))]
-        {
-            let _ = (namespace, name, key);
-            Err(SecretError::not_compiled(r, "k8s"))
-        }
+        let Some(k8s) = &self.k8s else {
+            return Err(SecretError::Backend(anyhow::anyhow!(
+                "kubernetes engine not available (not in-cluster?) for {r}"
+            )));
+        };
+        k8s.read(r, namespace, name, key).await
     }
 }
 
@@ -590,58 +540,27 @@ async fn resolve_ref(resolver: &dyn RefResolver, r: &SecretRef) -> anyhow::Resul
     resolver.resolve(r).await.map(|c| c.value).map_err(|e| anyhow::anyhow!("secret ref {r}: {e}"))
 }
 
-/// Like [`resolve_value`] with [`Engines::from_env`], built only when a ref
-/// actually needs it.
-async fn resolve_lazily(engines: &mut Option<Engines>, raw: &str) -> anyhow::Result<String> {
-    let r = match SecretValue::parse(raw)? {
-        SecretValue::Literal(value) => return Ok(value.to_owned()),
-        SecretValue::Ref(r) => r,
-    };
-    if engines.is_none() {
-        *engines = Some(Engines::from_env()?);
-    }
-    let Some(engines) = engines.as_ref() else { anyhow::bail!("no secret engines for {r}") };
-    resolve_ref(engines, &r).await
-}
-
-async fn resolve_pairs(pairs: Vec<(String, String)>) -> anyhow::Result<HashMap<String, String>> {
-    let mut engines = None;
-    let mut out = HashMap::with_capacity(pairs.len());
-    for (name, raw) in pairs {
-        let value =
-            resolve_lazily(&mut engines, &raw).await.map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
-        out.insert(name, value);
-    }
-    Ok(out)
-}
-
-fn lookup_pairs(names: &[&str], get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
-    names.iter().filter_map(|name| get(name).map(|raw| ((*name).to_owned(), raw))).collect()
-}
-
-/// Resolves each of `names` that `get` returns, keyed by name. Unset names are
-/// absent from the result.
-pub async fn resolve_env(
-    names: &[&str],
-    get: impl Fn(&str) -> Option<String>,
-) -> anyhow::Result<HashMap<String, String>> {
-    resolve_pairs(lookup_pairs(names, get)).await
-}
-
-/// [`resolve_env`] for sync callers; safe inside or outside a tokio runtime.
-pub fn resolve_env_blocking(
-    names: &[&str],
-    get: impl Fn(&str) -> Option<String>,
-) -> anyhow::Result<HashMap<String, String>> {
-    block_on(resolve_pairs(lookup_pairs(names, get)))
-}
-
 /// One config value for sync callers; safe inside or outside a tokio runtime.
+/// The engines are built only when a ref needs them.
 pub fn resolve_blocking(raw: &str) -> anyhow::Result<String> {
-    if let SecretValue::Literal(value) = SecretValue::parse(raw)? {
-        return Ok(value.to_owned());
+    match SecretValue::parse(raw)? {
+        SecretValue::Literal(value) => Ok(value.to_owned()),
+        SecretValue::Ref(r) => {
+            block_on(async { resolve_ref(&engines_for(&r, Engines::from_env)?, &r).await })
+        }
     }
-    block_on(async { resolve_lazily(&mut None, raw).await })
+}
+
+/// `env:` and `file:` need no configured engine, so a half-configured vault
+/// cannot fail them.
+fn engines_for(
+    r: &SecretRef,
+    configured: impl FnOnce() -> anyhow::Result<Engines>,
+) -> anyhow::Result<Engines> {
+    match r {
+        SecretRef::Env { .. } | SecretRef::File { .. } => Ok(Engines::new()),
+        _ => configured(),
+    }
 }
 
 /// Runs `fut` on a private current-thread runtime in a scoped thread, so it

@@ -7,7 +7,7 @@ use tokio::net::TcpListener;
 
 use crate::auth::constant_time_eq;
 use crate::dispatch::ServerTarget;
-use crate::server_inject::ServerInjector;
+use crate::server_inject::{ServerInjector, replace_header};
 
 pub struct GatewayRewrite {
     token: String,
@@ -48,16 +48,7 @@ impl GatewayRewrite {
         out.push(' ');
         out.push_str(version);
         out.push_str("\r\n");
-        for header in headers.split_inclusive("\r\n") {
-            let name = header.split(':').next().unwrap_or_default().trim();
-            if name.eq_ignore_ascii_case("host") {
-                out.push_str("Host: ");
-                out.push_str(&self.host);
-                out.push_str("\r\n");
-            } else {
-                out.push_str(header);
-            }
-        }
+        out.push_str(&replace_header(headers, "Host", &self.host));
         Some(out.into_bytes())
     }
 }

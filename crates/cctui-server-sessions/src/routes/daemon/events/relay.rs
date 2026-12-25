@@ -1,4 +1,6 @@
+use crate::inbox::verdict;
 use cctui_proto::adapter::{AdapterEvent, EndReason};
+use cctui_proto::ws::ServerEvent;
 
 use super::session::{persist_failed_spawn, publish_session_ended};
 use crate::context::SessionsContext;
@@ -25,19 +27,13 @@ pub async fn on_relay_event<S: SessionsContext>(
         AdapterEvent::PtyChunk { local_id, data } => {
             // Live terminal relay: never persisted — fan the base64
             // chunk straight out to the browsers watching this session.
-            state.bus().publish_server(cctui_proto::ws::ServerEvent::PtyChunk {
-                session_id: local_id,
-                data,
-            });
+            state.bus().publish_server(ServerEvent::PtyChunk { session_id: local_id, data });
         }
         AdapterEvent::SignInLink { local_id, url } => {
-            state.bus().publish_server(cctui_proto::ws::ServerEvent::SignInLink {
-                session_id: local_id,
-                url,
-            });
+            state.bus().publish_server(ServerEvent::SignInLink { session_id: local_id, url });
         }
         AdapterEvent::TextDelta { local_id, item_id, delta } => {
-            state.bus().publish_server(cctui_proto::ws::ServerEvent::TextDelta {
+            state.bus().publish_server(ServerEvent::TextDelta {
                 session_id: local_id,
                 item_id,
                 delta,
@@ -45,6 +41,10 @@ pub async fn on_relay_event<S: SessionsContext>(
         }
         AdapterEvent::GuardStepState { local_id, state: step } => {
             crate::guard_step::record_and_broadcast(state.bus(), local_id, step);
+        }
+        AdapterEvent::ReplyHeld { command_id, .. } => {
+            let held = cctui_server_kernel::bus::VoiceEvent::Held { id: command_id };
+            state.bus().publish_voice(held);
         }
         AdapterEvent::CommandResult { command_id, ok, error } => {
             on_command_result(state, machine_id, user_id, command_id, ok, error).await;
@@ -63,15 +63,19 @@ async fn on_command_result<S: SessionsContext>(
 ) {
     if !ok {
         tracing::warn!(%command_id, ?error, "command failed on daemon");
+        // Before the client hears of it: its retry carries the same turn.
+        if let Err(e) =
+            crate::turn_dedupe::release_command(state.pool(), machine_id, command_id).await
+        {
+            tracing::warn!(%command_id, "releasing a refused turn failed: {e}");
+        }
+        match crate::keepalive::wake_refused(state.pool(), machine_id, command_id).await {
+            Ok(true) => tracing::info!(%command_id, "the daemon refused a wake"),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(%command_id, "handling a refused wake failed: {e}"),
+        }
     }
-    crate::inbox::verdict::on_command_result(
-        state.pool(),
-        machine_id,
-        command_id,
-        ok,
-        error.as_deref(),
-    )
-    .await;
+    verdict::on_command_result(state, machine_id, command_id, ok, error.as_deref()).await;
     let known = match state.machine_launches_find(&command_id.to_string(), None).await {
         Ok(known) => known,
         Err(error) => {
@@ -137,7 +141,7 @@ async fn on_command_result<S: SessionsContext>(
         command_id,
         crate::commands::CommandVerdict { ok, error: error.clone() },
     );
-    state.bus().publish_server(cctui_proto::ws::ServerEvent::CommandResult {
+    state.bus().publish_server(ServerEvent::CommandResult {
         command_id: command_id.to_string(),
         ok,
         error,

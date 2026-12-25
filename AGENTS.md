@@ -64,6 +64,25 @@ that you are blocked.
   registered in `src/schema/<stream>.rs`. `scripts/check-migrations.sh` holds
   each directory to its registry and rejects collisions and gaps.
 
+## Other instances use what this one doesn't
+
+cctui is installed by other people, with other harnesses, accounts, profiles,
+restrictions and settings than the deployment you happen to see. It reports
+nothing back to this project, so nobody can tell from here that something is
+unused.
+
+- **Never remove something because one instance doesn't use it.** That holds for
+  harnesses, profiles, policies, settings, routes, commands, environment
+  variables and their tests. Removing a feature is the maintainer's decision,
+  never part of a clean-up.
+- **Save code by merging, not by dropping.** Where two features are one concept,
+  make them one and tell them apart by a flag, the way context rules and
+  memories are. Every function stays, and stored data, older clients and older
+  daemons keep working.
+- **Telemetry would be opt-in.** Should cctui ever count anything about an
+  instance, it asks openly first, for example in the welcome experience, and
+  stays off until somebody says yes.
+
 ## The TUI is a first-class client
 
 `crates/cctui-tui` is a supported client, not a leftover. It talks to the same
@@ -117,7 +136,7 @@ Every wrapper cctui puts into an agent's prompt is namespaced `cctui-*` so it
 cannot be mistaken for harness markup: `<cctui-session-context>`,
 `<cctui-previous-conversation session=".." id="..">`, `<cctui-peer-message>`,
 `<cctui-room>`, `<cctui-room-joined>`. The names live in
-`cctui_proto::injected` (Rust) and the webui's `conversation/format.ts`; change
+`cctui_proto::injected` (Rust) and the webui's `src/lib/injected.ts`; change
 both together. Stored history is immutable, so readers keep accepting the
 legacy `session-context`, `previous-conversation` and `cross-session-message`
 forever. Only wrappers that lead a turn are context; a tag quoted mid-message

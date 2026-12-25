@@ -31,18 +31,13 @@ pub struct Bookmark {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
 pub struct CreateBookmark {
-    #[serde(default)]
     pub session_id: Option<String>,
-    #[serde(default)]
     pub seq: Option<i64>,
-    #[serde(default)]
     pub message_id: Option<String>,
     pub title: String,
     pub body: String,
     pub role: String,
-    #[serde(default)]
     pub session_name: Option<String>,
-    #[serde(default)]
     pub note: Option<String>,
     /// Message timestamp (epoch millis on the wire, as the UI carries it).
     pub message_ts: i64,
@@ -52,8 +47,6 @@ pub struct CreateBookmark {
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
 pub struct UpdateBookmark {
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub note: Option<String>,
 }

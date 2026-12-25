@@ -18,11 +18,11 @@ export const useMe = () =>
   }));
 
 /** Whether the instance has a speech service, and its effective models. */
-export const useVoiceConfig = () =>
+export const useVoiceConfig = (ready: () => boolean = () => true) =>
   createQuery(() => ({
     queryKey: qk.voiceConfig,
     queryFn: endpoints.voiceConfig,
-    enabled: hasFeature("voice"),
+    enabled: ready() && hasFeature("voice"),
     staleTime: 5 * 60_000,
   }));
 

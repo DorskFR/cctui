@@ -1,13 +1,20 @@
 import { untrack } from 'svelte';
 import { useQueryClient } from '@tanstack/svelte-query';
+import type { MachineResourcesRow } from '@bindings/MachineResourcesRow';
 import type { SessionListResponse } from '@bindings/SessionListResponse';
 import { ws } from '#lib/ws.svelte.ts';
-import { useSessions, useVersion, qk } from '#lib/queries/index.ts';
+import { composerKey } from '#lib/drafts.ts';
+import { serverDrafts } from '#lib/serverDrafts.ts';
+import { useSessions, useVersion, qk, usageKeys, type AccountUsageEntry } from '#lib/queries/index.ts';
+import { patchUsageEntries } from '#lib/stats/accounts.ts';
+import { patchRow } from '#lib/stats/machines.ts';
 import { setUploadCaps } from '#lib/uploadCaps.svelte.ts';
 import { fontScale } from '#lib/fontscale.svelte.ts';
 import { notify } from '#lib/notify.svelte.ts';
 import { notifications } from '#lib/notifications.svelte.ts';
+import { connectWaiting, waiting } from '#lib/waiting.svelte.ts';
 import { settings } from '#lib/settings.svelte.ts';
+import { followLiveSession } from '#lib/voice/liveSessionWatch.svelte.ts';
 
 /** Must be called during component init, inside the query provider. */
 export function installShellWatchers() {
@@ -40,6 +47,23 @@ export function installShellWatchers() {
 		})
 	);
 
+	// Patched in place: invalidating would refetch and undo what the push saved.
+	$effect(() =>
+		ws.onAccountUsage((ev) => {
+			qc.setQueryData<AccountUsageEntry[]>(usageKeys.all(), (old) =>
+				patchUsageEntries(old, ev.account_id, ev.usage)
+			);
+			qc.setQueryData(usageKeys.one(ev.account_id), ev.usage);
+		})
+	);
+	$effect(() =>
+		ws.onMachineResources((ev) => {
+			qc.setQueryData<MachineResourcesRow[]>(qk.machineResources, (old) =>
+				patchRow(old, ev.machine_id, ev.resources, new Date().toISOString())
+			);
+		})
+	);
+
 	const needsInput = $derived(
 		(sessions.data?.sessions ?? []).filter((s) => s.attention === 'needs_input')
 	);
@@ -48,15 +72,28 @@ export function installShellWatchers() {
 	);
 
 	$effect(() => notifications.connect(ws));
+	$effect(() => connectWaiting(ws));
 	$effect(() => ws.onNotification((n) => notify.announce(n)));
+	// Its words are in the message field on the server; the call may be over.
+	$effect(() =>
+		ws.onNotification((n) => {
+			if (n.session_id && n.collapse_key?.startsWith('voice_undelivered:')) {
+				void serverDrafts.refresh(composerKey(n.session_id));
+			}
+		})
+	);
 	$effect(() => notify.setUnread(notifications.unread));
 	// A socket that was down missed frames: every (re)open reloads the list.
 	$effect(() => {
 		if (ws.status !== 'open') return;
-		untrack(() => void notifications.load().catch(() => {}));
+		untrack(() => {
+			void notifications.load().catch(() => {});
+			void waiting.load().catch(() => {});
+		});
 	});
 	$effect(() => notify.reconcile(needsInput, covered));
 	$effect(() => notify.reconcileCompleted(sessions.data?.sessions));
+	followLiveSession(() => sessions.data?.sessions);
 
 	$effect(() => {
 		const f = fontScale.current;

@@ -1091,7 +1091,13 @@ async fn a_cctui_agent_child_carries_its_parents_hook_policy() {
     let state = AppState::for_test(pool.clone());
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     state.bus.register_daemon(machine, Uuid::new_v4(), tx);
-    state.core.spawn_capabilities.insert(parent.clone(), cap(&["claude-code"], None, Some(5)));
+    cctui_server_kernel::store::spawn_capabilities::upsert(
+        &pool,
+        &parent,
+        &cap(&["claude-code"], None, Some(5)),
+    )
+    .await
+    .expect("grant the parent");
 
     let audit = policy_rule("audit", None);
     let mut adding = req("claude-code", None);
@@ -1214,7 +1220,13 @@ async fn with_context_off_a_child_spawns_with_only_its_ownership_record() {
     state.config.features = FeatureSet::all().without(Feature::Context);
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     state.bus.register_daemon(machine, Uuid::new_v4(), tx);
-    state.core.spawn_capabilities.insert(parent.clone(), cap(&["claude-code"], None, Some(5)));
+    cctui_server_kernel::store::spawn_capabilities::upsert(
+        &pool,
+        &parent,
+        &cap(&["claude-code"], None, Some(5)),
+    )
+    .await
+    .expect("grant the parent");
 
     let spawned = cctui_server_dispatch::child_exec::spawn_child(
         &state,
@@ -1267,6 +1279,77 @@ async fn with_context_off_a_child_spawns_with_only_its_ownership_record() {
 }
 
 #[tokio::test]
+async fn a_child_is_started_with_the_template_its_profile_pins() {
+    use cctui_proto::adapter::AdapterCommand;
+    use cctui_proto::ws::DaemonFrameDown;
+    use cctui_server_sessions::routes::context::{ContextItemSpec, clean_spec, insert};
+    let name = "a_child_is_started_with_the_template_its_profile_pins";
+    let Some(pool) = test_pool(name).await else { return };
+    let (uid, machine, parent) = seed_parent_on_machine(&pool).await;
+    let note = seed_pinned_memory(&pool, uid).await;
+    let template = clean_spec(ContextItemSpec {
+        kind: "prompt".into(),
+        name: "kit-note".into(),
+        title: "Same name as the note".into(),
+        body: "In {{cwd}}: {{topic}}. Be brief.".into(),
+        enabled: true,
+        ..ContextItemSpec::default()
+    })
+    .expect("valid template");
+    let template = insert(&pool, uid, &template, None, None).await.expect("template").id;
+    sqlx::query("UPDATE session_profiles SET context_items = $2 WHERE user_id = $1")
+        .bind(uid)
+        .bind(vec![note, template])
+        .execute(&pool)
+        .await
+        .expect("pin both");
+
+    let state = AppState::for_test(pool.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    state.bus.register_daemon(machine, Uuid::new_v4(), tx);
+    cctui_server_kernel::store::spawn_capabilities::upsert(
+        &pool,
+        &parent,
+        &cap(&["claude-code"], None, Some(5)),
+    )
+    .await
+    .expect("grant the parent");
+    let request =
+        SpawnChildRequest { agent_profile: Some("kit".into()), ..req("claude-code", None) };
+
+    let spawned = cctui_server_dispatch::child_exec::spawn_child(&state, uid, &parent, &request)
+        .await
+        .expect("the child spawns");
+
+    let Some(DaemonFrameDown::Command { command, .. }) = rx.recv().await else {
+        panic!("expected a command frame")
+    };
+    let AdapterCommand::Spawn { spec, .. } = *command else { panic!("expected a spawn") };
+    assert_eq!(spec.prompt.as_deref(), Some("In /w: review this. Be brief."));
+    let recorded: Vec<Uuid> =
+        sqlx::query_scalar("SELECT item_ids FROM session_context WHERE spawn_key = $1")
+            .bind(&spawned.session_id)
+            .fetch_one(&pool)
+            .await
+            .expect("the context row");
+    assert_eq!(recorded, [note, template], "a note and a template may share a name");
+
+    sqlx::query("DELETE FROM session_context WHERE spawn_key = $1")
+        .bind(&spawned.session_id)
+        .execute(&pool)
+        .await
+        .ok();
+    for table in ["session_profiles", "context_items", "sessions", "machines"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE user_id = $1")))
+            .bind(uid)
+            .execute(&pool)
+            .await
+            .ok();
+    }
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
+}
+
+#[tokio::test]
 async fn a_child_token_carries_its_spawn_cwd() {
     let Some(pool) = test_pool("a_child_token_carries_its_spawn_cwd").await else {
         return;
@@ -1304,7 +1387,13 @@ async fn a_child_token_carries_its_spawn_cwd() {
     let state = AppState::for_test(pool.clone());
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     state.bus.register_daemon(machine, Uuid::new_v4(), tx);
-    state.core.spawn_capabilities.insert(parent.clone(), cap(&["claude-code"], None, Some(5)));
+    cctui_server_kernel::store::spawn_capabilities::upsert(
+        &pool,
+        &parent,
+        &cap(&["claude-code"], None, Some(5)),
+    )
+    .await
+    .expect("grant the parent");
     let request = SpawnChildRequest { cwd: Some("/srv/child".into()), ..req("claude-code", None) };
 
     let spawned = cctui_server_dispatch::child_exec::spawn_child(&state, uid, &parent, &request)

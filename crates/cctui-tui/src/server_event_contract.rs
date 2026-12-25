@@ -184,6 +184,7 @@ fn followup_samples() -> Vec<ServerEvent> {
             instruction: "carry on".to_owned(),
             archived: true,
             archive_error: None,
+            children: Some(cctui_proto::thread::ChildrenHandedOver { moved: 2, archived: 3 }),
             at: now(),
         },
         ServerEvent::FollowupFailed {
@@ -196,6 +197,7 @@ fn followup_samples() -> Vec<ServerEvent> {
     ]
 }
 
+#[allow(clippy::too_many_lines)]
 fn fleet_samples() -> Vec<ServerEvent> {
     vec![
         ServerEvent::ArchiveManifest { machine_id: uuid(), count: 3 },
@@ -230,6 +232,7 @@ fn fleet_samples() -> Vec<ServerEvent> {
             account_name: "primary".to_owned(),
             reason: "429".to_owned(),
             retry_after_secs: 60,
+            own_budget: false,
         },
         ServerEvent::SoftLimitCleared { session_id: "s-1".to_owned() },
         ServerEvent::LimitResetRedeemed {
@@ -255,6 +258,7 @@ fn fleet_samples() -> Vec<ServerEvent> {
                 disallowed: "remote-write".to_owned(),
                 transitions: vec![3],
                 exit: true,
+                tools: Some(cctui_proto::guard_step::ToolRules::Watches),
             },
         },
         ServerEvent::TextDelta {

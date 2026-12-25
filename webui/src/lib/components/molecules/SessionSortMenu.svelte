@@ -13,6 +13,7 @@
 		words = (field) => m.sessions_sort_menu({ sort: field }),
 		label = m.sessions_sort_menu_label(),
 		compact = false,
+		toolbar = false,
 		menu = false,
 		journey
 	}: {
@@ -22,6 +23,8 @@
 		words?: (fieldLabel: string) => string;
 		label?: string;
 		compact?: boolean;
+		/** Icon-only trigger sized like the toolbar's other controls. */
+		toolbar?: boolean;
 		/** Rows for the overflow ⋯ menu instead of a trigger in the bar. */
 		menu?: boolean;
 		journey?: string;
@@ -36,6 +39,7 @@
 				: m.settings_sort_activity();
 	const dirIcon = $derived<IconName>(sortDir === 'asc' ? 'arrow-up' : 'arrow-down');
 	const dirLabel = $derived(sortDir === 'asc' ? m.sessions_sort_asc() : m.sessions_sort_desc());
+	const current = $derived(`${words(fieldLabel(sort))} · ${dirLabel}`);
 	const items = $derived<MenuItem[]>(
 		FIELDS.map((f) => ({
 			label: fieldLabel(f),
@@ -67,6 +71,26 @@
 			</Button>
 		{/each}
 	</div>
+{:else if toolbar}
+	<Menu label={current} title={current} {items} placement="bottom-end" data-journey={journey}>
+		{#snippet trigger()}
+			<Icon label={dirLabel} size={18}>
+				{#if sortDir === 'asc'}
+					<path d="m3 8 4-4 4 4" />
+					<path d="M7 4v16" />
+					<path d="M11 12h4" />
+					<path d="M11 16h7" />
+					<path d="M11 20h10" />
+				{:else}
+					<path d="m3 16 4 4 4-4" />
+					<path d="M7 20V4" />
+					<path d="M11 4h10" />
+					<path d="M11 8h7" />
+					<path d="M11 12h4" />
+				{/if}
+			</Icon>
+		{/snippet}
+	</Menu>
 {:else}
 	<Menu {label} {items} bare placement="bottom-end">
 		{#snippet trigger()}

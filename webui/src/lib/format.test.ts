@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { compact, machineInitial, modelAbbrev, modelFamily, modelShort, usd } from './format';
+import { compact, fishPath, machineInitial, modelAbbrev, modelFamily, modelShort, usd } from './format';
 
 describe('compact', () => {
 	it('leaves counts below 1000 alone', () => {
@@ -123,5 +123,51 @@ describe('usd', () => {
 	it('floors at zero for missing or negative input', () => {
 		expect(usd(0)).toBe('$0.00');
 		expect(usd(Number.NaN)).toBe('$0.00');
+	});
+});
+
+describe('fishPath', () => {
+	it('folds a macOS home into ~ and shortens the middle segments', () => {
+		expect(fishPath('/Users/dorsk/Documents/Dev/Base/project')).toBe('~/D/D/B/project');
+	});
+
+	it('folds a Linux home into ~ and keeps two characters of a dot segment', () => {
+		expect(fishPath('/home/dorsk/.config/cctui')).toBe('~/.c/cctui');
+	});
+
+	it('shows the home itself as ~', () => {
+		expect(fishPath('/home/dorsk')).toBe('~');
+		expect(fishPath('/Users/dorsk/')).toBe('~');
+	});
+
+	it('shortens a non-home absolute path', () => {
+		expect(fishPath('/srv/data/x')).toBe('/s/d/x');
+	});
+
+	it('does not treat a lookalike as a home', () => {
+		expect(fishPath('/homework/a/b')).toBe('/h/a/b');
+		expect(fishPath('/home')).toBe('/home');
+	});
+
+	it('leaves the root alone', () => {
+		expect(fishPath('/')).toBe('/');
+	});
+
+	it('ignores a trailing slash', () => {
+		expect(fishPath('/srv/data/x/')).toBe('/s/d/x');
+	});
+
+	it('keeps a single segment whole', () => {
+		expect(fishPath('/srv')).toBe('/srv');
+		expect(fishPath('project')).toBe('project');
+	});
+
+	it('keeps glob segments whole so patterns stay readable', () => {
+		expect(fishPath('/home/dorsk/Documents/*/src')).toBe('~/D/*/src');
+		expect(fishPath('/srv/{a,b}/data/x')).toBe('/s/{a,b}/d/x');
+	});
+
+	it('cuts on characters, not UTF-16 units', () => {
+		expect(fishPath('/srv/😀dir/x')).toBe('/s/😀/x');
 	});
 });

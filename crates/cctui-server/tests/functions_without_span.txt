@@ -1,0 +1,206 @@
+# Async functions of the server crates without a span, read by functions_carry_spans.rs.
+# The list only shrinks, but for a function that belongs in one of the parts before [open].
+
+# Runs per row of a loop, per frame, per streamed chunk or per part of speech, or
+# only on behalf of such a function. The pass around it carries the span.
+[repeated]
+cctui-server-search/src/lib.rs: insert_chunks record_live_from
+cctui-server-sessions/src/auto_archive.rs: arm_superseded claim_intent live_children
+cctui-server-sessions/src/auto_followup.rs: claim_intent
+cctui-server-sessions/src/auto_resume.rs: claim_attempt exhaust fire
+cctui-server-sessions/src/brief.rs: last_reply load readable
+cctui-server-sessions/src/cold_gate.rs: check
+cctui-server-sessions/src/cold_hold.rs: as_follow_up ask_again claim close decide finish lapse pass_on send_now settle_one tell
+cctui-server-sessions/src/daemon_checkpoints.rs: ack_transcript_mark update_transcript_mark
+cctui-server-sessions/src/detach.rs: claim_intent
+cctui-server-sessions/src/followup.rs: claim_intent followup_for join_rooms_of render_followup_prompt stamp_thread_root
+cctui-server-sessions/src/followup_op.rs: announce_room archive_source carry_settings claim dequeue fail fail_launch load op_by_key pending_op queued_dispatched settle stored_upload
+cctui-server-sessions/src/followup_thread.rs: collect_events first_turn_seq readable
+cctui-server-sessions/src/handover.rs: adopt_orphans archive_superseded hand_over move_questions pass_on pass_on_questions pass_on_what_is_to_come record reparent take_the_woken tell_owner
+cctui-server-sessions/src/inbox/claim.rs: claim_batch release_lane
+cctui-server-sessions/src/inbox/deliver.rs: deliver_claimed deliver_lane orphaned reply usage_too_high
+cctui-server-sessions/src/inbox/guards.rs: dead_after_refusal message_lost trip_ceiling
+cctui-server-sessions/src/inbox/preset.rs: backfill begin_followup current deliver dispatch follow_up_orphan load load_run payload_files prior_launch resolve run_as run_labels set_spawn spawn spawn_prompt take_over template_files told_children track_followup undelivered
+cctui-server-sessions/src/inbox/queued.rs: launch
+cctui-server-sessions/src/inbox/schedule.rs: fire record_skip run_is_live
+cctui-server-sessions/src/inbox/store.rs: session_lane session_lane_owner
+cctui-server-sessions/src/inbox/verdict.rs: apply batch_of on_command_result refuse tell_owner
+cctui-server-sessions/src/keepalive.rs: being_replaced fire observe_message put_off send_taken send_timer settle take try_again usage_of
+cctui-server-sessions/src/lifecycle.rs: persist_failed_spawn persist_session_end session_owned upsert_session
+cctui-server-sessions/src/open_prompts.rs: publish raise settle
+cctui-server-sessions/src/owed_stops.rs: put_off send withdraw
+cctui-server-sessions/src/preset_runs.rs: claim remember
+cctui-server-sessions/src/presets/tz.rs: next_fire_in zone
+cctui-server-sessions/src/room_intents.rs: claim
+cctui-server-sessions/src/routes/codex_models.rs: fetch_account_catalog store_account_catalog store_catalog
+cctui-server-sessions/src/routes/context.rs: claim_fork_intent
+cctui-server-sessions/src/routes/context/reach.rs: bulk_one delete_returning update_bulk
+cctui-server-sessions/src/routes/daemon/connection.rs: admitted handle_frame ingest_leaves takes_preview
+cctui-server-sessions/src/routes/daemon/events/lost_launch.rs: surface
+cctui-server-sessions/src/routes/daemon/events/mod.rs: finish handle_event
+cctui-server-sessions/src/routes/daemon/events/prompts.rs: on_permission_request on_prompt_event
+cctui-server-sessions/src/routes/daemon/events/relay.rs: on_command_result on_relay_event
+cctui-server-sessions/src/routes/daemon/events/session.rs: claim_context claim_fork claim_fork_context mark_session_ended on_session_event on_session_started persist_failed_spawn persist_session_end rebind_permitted
+cctui-server-sessions/src/routes/daemon/events/status.rs: on_status_event on_title persist_pr_link_children pin_user_title update_status_signals write_status_signals
+cctui-server-sessions/src/routes/daemon/events/stream.rs: on_stream_event
+cctui-server-sessions/src/routes/daemon/events/todos.rs: record_task_op record_todos
+cctui-server-sessions/src/routes/daemon/frames.rs: process_frame
+cctui-server-sessions/src/routes/daemon/ingest.rs: ingest_run insert_event insert_events insert_rows owns retrying
+cctui-server-sessions/src/routes/daemon/registration.rs: publish_session_registered register_announced_session upsert_session
+cctui-server-sessions/src/routes/fs.rs: record_links
+cctui-server-sessions/src/routes/harness_catalogs.rs: store
+cctui-server-sessions/src/routes/hidden_owners.rs: hidden_set placement
+cctui-server-sessions/src/routes/privacy_scan.rs: cancel_requested save_progress write_row
+cctui-server-sessions/src/routes/privacy_scan/local.rs: save
+cctui-server-sessions/src/routes/sessions.rs: archive_ended_thread_root archive_one archive_replaced archive_single archived_within_undo_window conv_window count dispatch_remove forget_live_state matches pin_one resolve_switch_target still_archived switch_options unarchive_one unpin_one window
+cctui-server-sessions/src/routes/spawn.rs: launch_queued
+cctui-server-sessions/src/scheduled_messages.rs: authorize_author claimed deliver_due
+cctui-server-sessions/src/scheduled_spawns.rs: announce_settled draft_facts drop_batch launch launch_ctx
+cctui-server-sessions/src/session_overrides.rs: claim
+cctui-server-sessions/src/session_viewers.rs: closed opened
+cctui-server-sessions/src/spawn_labels.rs: claim_intent
+cctui-server-sessions/src/targets/daemon/ownership.rs: admit adopt claim_announced in_tree reaches resolve try_admit
+cctui-server-sessions/src/targets/daemon/reconcile.rs: push_reconcile
+cctui-server-sessions/src/targets/daemon/transport.rs: leaves_of next write
+cctui-server-sessions/src/turn_dedupe.rs: release_command
+cctui-server-sessions/src/undo_window.rs: archived_with
+cctui-server-sessions/src/ws.rs: ack_message allows allows allows attach_session count_watch handle_message handle_subscribe hidden hides memoized owner placement placement replay_pending send_event set_daemon_pty_watch shared_with stop_viewing ws_owns_session
+cctui-server-voice/src/engine.rs: announce barge_in block control delta emit_state enqueue enqueue_as go_live handed_off hear hear_chunk heard hushed live_event live_event pause play show signal speak speak_one speak_up stream_failed succeed superseded tell_waiting transcribe turn_end unheard utterance utterance_end
+cctui-server-voice/src/lib.rs: heir_of permits several take_over
+
+# Lives as long as a connection or the process, so its span would never end.
+[endless]
+cctui-server-search/src/lib.rs: run
+cctui-server-sessions/src/routes/daemon/connection.rs: handle read_loop until_ended
+cctui-server-sessions/src/targets/daemon/transport.rs: new outbound_pump
+cctui-server-sessions/src/ws.rs: handle_tui_ws relay_server_frames run_tui_socket sync_then_relay
+cctui-server-voice/src/engine.rs: moved moved next_job run_voice_loop
+cctui-server-voice/src/lib.rs: moved read_socket relay_signals
+cctui-server-voice/src/resume.rs: listen moved
+cctui-server-voice/src/speech.rs: pump_stream
+
+# Its caller or the one function it calls carries the span.
+[covered]
+cctui-server-sessions/src/ws.rs: on_message on_permission_response
+cctui-server-voice/src/engine.rs: warm_up
+cctui-server-voice/src/lib.rs: synthesize transcribe warm_up
+cctui-server-voice/src/speech.rs: send
+
+# Hears what is said while a call is muted: it must leave no trace at all.
+[silent]
+cctui-server-voice/src/engine.rs: peek
+cctui-server-voice/src/lib.rs: peek
+cctui-server-voice/src/speech.rs: transcribe_unseen
+
+# Not looked at yet.
+[open]
+cctui-server-accounts/src/accounts.rs: commit_provider_move
+cctui-server-accounts/src/gateway/credentials.rs: account_row current_access_token finish_refreshes lock_refresh persist_rotated refresh_account refresh_after_rejection refresh_locked refresh_unless_stored rejected reload_with resolve_account run store_rotated
+cctui-server-accounts/src/gateway/failover.rs: bound_token commit_rebind pick_failover_target pick_within_pool rebind_session
+cctui-server-accounts/src/gateway/images.rs: prepare_edit
+cctui-server-accounts/src/gateway/limits.rs: budget_in_memory clear_block_row clear_block_row_for_token mark_block_row recorded_budget session_and_account_name_for_token session_budget_limits
+cctui-server-accounts/src/gateway/mint.rs: note_short_cache session_id_for_token
+cctui-server-accounts/src/gateway/outbound_scrub.rs: load_user_settings outbound_patterns refresh
+cctui-server-accounts/src/gateway/proxy.rs: after_provider_401 check_model_limit outbound_scrubbed passthrough relay_response send_counted send_traced send_upstream soft_limit_refusal
+cctui-server-accounts/src/gateway/ratelimit.rs: admit_at record_tokens_at
+cctui-server-accounts/src/gateway/toolguard.rs: guard_for policy_for_provider session_bypass session_for_token
+cctui-server-accounts/src/gateway/usage.rs: claim_shared_read fetch_tallies refresh_and_report refresh_once refreshed_after send_anthropic_usage send_openai_usage serve_or_revalidate session_spend_usd_cached settle_read usage_for_account usage_for_soft_limit_nonblocking usage_probe_id
+cctui-server-accounts/src/identity/admin.rs: admin_caller human_admin live_caller machine_owner machine_scopes may_manage may_manage_token person_caller provisioner provisioning refuse_env_admin require_human retire_machine revoke_one rotation_grant
+cctui-server-accounts/src/identity/me.rs: standing
+cctui-server-accounts/src/provider_status.rs: task
+cctui-server-accounts/src/relying_party.rs: holds_whole_ceiling
+cctui-server-accounts/src/routes/auth.rs: mint_browser_session prune_browser_sessions
+cctui-server-accounts/src/routes/cf_access.rs: config fetch_keys key login verify
+cctui-server-accounts/src/routes/passkeys.rs: issued_live_workers own_removal
+cctui-server-accounts/src/routes/tool_policy.rs: stored_hooks
+cctui-server-accounts/src/store/account_pools.rs: locked set_members snapshot
+cctui-server-blobs/src/blob_move.rs: log_progress task
+cctui-server-blobs/src/blob_orphans.rs: candidates file_age file_candidates first_page names_after object_candidates remove remove_unowned
+cctui-server-blobs/src/blob_owner.rs: claim_in_turn nearly_all_known read write
+cctui-server-blobs/src/blob_store.rs: collect_outcome collect_page delete_unreferenced delete_unreferenced_with eligible_page oldest_passed_age sweep sweep_step sweep_store write_file
+cctui-server-blobs/src/image_blobs/backfill.rs: ceiling task
+cctui-server-blobs/src/image_blobs/mod.rs: externalize externalize_event extract_blocking record_owner_uploads stored_inline
+cctui-server-blobs/src/routes.rs: admit_and_store require_machine store_blob store_upload_with
+cctui-server-dispatch/src/child_exec.rs: from_parent is_detached live_follow_up refuse_detached_here room_to_start_in settle_start started_detached undelivered
+cctui-server-dispatch/src/child_policy.rs: live_child_count
+cctui-server-dispatch/src/dispatch.rs: runner_expiry standing_issuer
+cctui-server-dispatch/src/dispatch_identity/mod.rs: locked_worker minted_for
+cctui-server-dispatch/src/dispatchers/enrolled.rs: dedup_check dispatch_held_with
+cctui-server-dispatch/src/launch_credentials.rs: insert_if_absent
+cctui-server-dispatch/src/targets/dispatcher.rs: next_inbound standing
+cctui-server-dispatch/src/targets/enrollment.rs: enrollment_grant
+cctui-server-dispatch/src/webhook.rs: for_each_bounded
+cctui-server-extras/src/cctuiverse/outbox.rs: sweep_inner
+cctui-server-extras/src/langfuse.rs: from_lookup
+cctui-server-extras/src/plugin_store.rs: sync_or_warn
+cctui-server-extras/src/presence.rs: heartbeat_task
+cctui-server-extras/src/preview/csrf.rs: middleware
+cctui-server-extras/src/preview/handler.rs: host_gate
+cctui-server-extras/src/preview/mod.rs: abort_stream get on_frame relay_body
+cctui-server-extras/src/rooms.rs: enter leave member_limit members_and
+cctui-server-extras/src/routes/cctuiverse.rs: list own_room require_human set
+cctui-server-extras/src/routes/plugins_admin.rs: plugin_by_id
+cctui-server-extras/src/routes/rooms.rs: own_session
+cctui-server-extras/src/skill_store.rs: remove_orphan
+cctui-server-extras/src/storage_stats/job.rs: ceiling cursor locked note_originals rewrite save task
+cctui-server-extras/src/storage_stats/sizes.rs: bound sample_percent
+cctui-server-kernel/src/auth.rs: auth_middleware close_if_lapsed confine effective_scopes granted_scopes lookup principal_for reseed_admin_key standing validate_api_key validate_for validate_legacy wait worker_key_gate
+cctui-server-kernel/src/authz.rs: authorize authorize authorize_machine_read enforce enforce_route owner_of owner_of resolve_id
+cctui-server-kernel/src/bus.rs: command_daemon command_daemon_for_session command_daemon_local command_daemon_local_for_session command_dispatcher_local deliver dispatch_session request_daemon request_daemon_for_session request_daemon_local request_daemon_local_for_session request_daemon_via request_dispatcher request_dispatcher_local request_dispatcher_via round_trip routable_session_channel unless_closed
+cctui-server-kernel/src/client_addr.rs: from_request_parts
+cctui-server-kernel/src/commands.rs: await_early_verdict
+cctui-server-kernel/src/config.rs: admin_tokens_from from_secrets resolve_dispatcher_tokens
+cctui-server-kernel/src/events.rs: enrich insert
+cctui-server-kernel/src/key_authority.rs: legacy_kind legacy_standing lock_rows
+cctui-server-kernel/src/schema.rs: installed lock_holder migration_connection_reporting origin realign_one record_compat upgrade_tracking
+cctui-server-kernel/src/schema/core.rs: verify_legacy
+cctui-server-kernel/src/step_up.rs: require_recent_sign_in
+cctui-server-kernel/src/store/settings.rs: instance_setting user_settings
+cctui-server-notify/src/notify/channel.rs: classify
+cctui-server-notify/src/notify/dispatcher.rs: attempt claim dead finish gone render retry sent settle still_ours updated
+cctui-server-notify/src/notify/email.rs: send
+cctui-server-notify/src/notify/expiry.rs: close close_each insert_decision record_decision sweep
+cctui-server-notify/src/notify/in_app.rs: changed changed_many
+cctui-server-notify/src/notify/limit_reset.rs: ever_sent on_usage owner warn_days
+cctui-server-notify/src/notify/mod.rs: instance_owner
+cctui-server-notify/src/notify/ntfy_channel.rs: retract send
+cctui-server-notify/src/notify/prefs.rs: tz_known
+cctui-server-notify/src/notify/producers.rs: answered_late answers_to_parent approval latest_seq on_outcome outdated_question session_owner supersede_approval user_action_notice
+cctui-server-notify/src/notify/quiet.rs: hold local_minute
+cctui-server-notify/src/notify/retention.rs: sweep
+cctui-server-notify/src/notify/store.rs: asked_from_archive cancel_escalations close_deliveries close_in endpoints env_endpoint guarded_update over_cap owns_env plan shape tick_subject transition_in upsert upsert_delivery watched
+cctui-server-notify/src/notify/web_push.rs: key retract send stored stored_or_generated update vapid
+cctui-server-notify/src/routes/notification_endpoints.rs: ntfy_config owned owns_env web_push_config
+cctui-server-notify/src/routes/notifications.rs: answer_prompt confirm_view decide dismiss_failed_dispatch settle token_transition
+cctui-server-notify/src/routes/user_actions.rs: daemon_session list_of republish writable
+cctui-server/src/accounts_context.rs: clear_failover_signals deliver_usage_notice outbound_scrub usage_updated
+cctui-server/src/api_routes/otlp.rs: forward
+cctui-server/src/bus/peer.rs: await_replacement forget forward_daemon forward_dispatcher listens peer_relay post post_auth_purge post_to_peers probe purge_peer relay_auth_purge relay_worker request_daemon request_dispatcher resolve route session_elsewhere via_owner
+cctui-server/src/core_state.rs: enabled_adapter_ids push_reconcile
+cctui-server/src/crypto.rs: has_vault_data
+cctui-server/src/db.rs: applied_versions connect_and_migrate is_empty migrate_guarded migrate_locked reconcile_migration_checksums
+cctui-server/src/dispatch_context.rs: archive_one context_record_is_callers dispatch_reconciled prompting register_completion_webhook remember_dispatch_context resolve_notices
+cctui-server/src/dispatch_hooks.rs: flip_model_redirect mint_session_env_all_families resolve_account_or_pool
+cctui-server/src/dispatch_liveness.rs: daemon_completed guard_exited
+cctui-server/src/extras_context.rs: route
+cctui-server/src/index_backfill.rs: build build_all drop_index pending repair retry run state task
+cctui-server/src/launch_deadline.rs: sweep
+cctui-server/src/lib.rs: auto_archive_stale bootstrap build_state db_ready demote_idle_registered drop_replaced_tokens init_bus init_db init_skill_store install_vault_key readyz reap_ephemeral_machines reaper_sweep run serve serve_until shutdown_signal start_background_tasks
+cctui-server/src/metrics.rs: live_sessions snapshot
+cctui-server/src/migrate_guard.rs: blocked other_servers pending serve stop wait
+cctui-server/src/notify_context.rs: answer_prompt dismiss_dispatch_record
+cctui-server/src/routes/activity/mod.rs: list_activity page
+cctui-server/src/routes/activity/sources.rs: dispatch events inbox notifications
+cctui-server/src/routes/asset_links.rs: asset_links
+cctui-server/src/routes/instance.rs: env_self_update_target get_self_update_target read_name read_self_update_target stored_self_update_target update update_self_update_target
+cctui-server/src/routes/internal.rs: apply_server_event auth_purge bus_publish ensure_secret guard_forget restore_presence serve_forwarded
+cctui-server/src/routes/metrics.rs: metrics
+cctui-server/src/routes/self_update.rs: claim_at launch launch_hook
+cctui-server/src/routes/server_settings.rs: audit_setting check_tts_voice get_event_retention get_room_limit get_spawn_defaults get_speech get_upload_caps get_upstream_hosts read_event_retention read_room_limit read_spawn_defaults read_speech read_upstream_hosts refresh_upload_caps refresh_upstream_allowlist spawn_default_capability speech_catalog speech_client speech_row store store_speech test_speech update_event_retention update_room_limit update_spawn_defaults update_speech update_upload_caps update_upstream_hosts upload_caps_task upstream_allowlist_task
+cctui-server/src/routes/update_hook.rs: daemon_version latest_run machine_has_hook open_run record_hook_flag report require_machine
+cctui-server/src/routes/voice_notes.rs: create_voice_note get_voice_note store_note
+cctui-server/src/routes/web.rs: info manifest_info refresh_version version
+cctui-server/src/schema.rs: baseline core_created_dispatch_identities provision search_stream
+cctui-server/src/sessions_context.rs: approval_answered archive_child_tree archive_descendant clear_orphan_block_for_session deliver_child execute_preset_dispatch externalize held_settled inherit_for_launch inline_client_rows langfuse_capability machine_resources_record_and_broadcast persist_spawn_capability plugin_host_token_reconcile prompts_changed remember_child_context revoke_grantee_session_tokens room_of session_archived user_actions_tick
+cctui-server/src/update_check.rs: fetch_json fetch_releases fetch_scope probe record_all record_server_version refresh task
+cctui-server/src/voice_context.rs: archived deserted destination forget give_back hand_over heir in_history lease on_their_way relinked renew result roster send settle store sweep unlease voice_heir voice_on_their_way voice_open_prompt voice_reply

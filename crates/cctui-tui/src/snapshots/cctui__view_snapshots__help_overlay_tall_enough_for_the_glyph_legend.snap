@@ -5,64 +5,63 @@ expression: "render_screen_sized(&mut app, 100, height)"
 ---
  cctui  v0.0.0-test  ● ~3 live  ▪ 0/0 machines  $0.00 today  ! 1 need input — Ctrl+g
  1┌ Keys ────────────────────────────────────────────────────────────────────────────────────────┐
-  │Anywhere                                         q / Esc     Close the file viewer            │
-▸ │  /           Search the current view            o           Open in the desktop viewer       │
-  │  D           Diagnose the selected session    Machines                                       │
-  │  C           Rules, memories and the session…   j / ↓       Next machine                     │
-  │  Ctrl+g      Jump to the next session needin…   k / ↑       Previous machine                 │
-  │Anywhere a view does not rebind it               r           Refresh the machine list         │
-  │  ?           Toggle this cheat sheet            Enter       Aim a spawn at this machine      │
-  │  q           Quit cctui                         Esc         Back to the sessions             │
-  │  1-9         Switch view                      Labels                                         │
-  │  n           Next search hit                    Esc         Close the label list             │
-  │  N           Previous search hit                Ctrl+n / ↓  Next label                       │
-  │  i           Session info                       Ctrl+p / ↑  Previous label                   │
-  │  M           Machines and daemons               Space       Attach or detach this label      │
-  │  B           Notifications                      Ctrl+c      Create a label                   │
-  │Session list                                     Ctrl+e      Rename or recolor                │
-  │  j / ↓       Next session                       Ctrl+d      Delete this label                │
-  │  k / ↑       Previous session                   Enter       Confirm                          │
-  │  g           First session                    Label filter                                   │
-  │  G           Last session                       Esc         Close the label list             │
-  │  Enter       Open the conversation              Ctrl+n / ↓  Next label                       │
-  │  z / Tab     Fold or open the subagent group    Ctrl+p / ↑  Previous label                   │
-  │  S           Fold or open the section           Space / En… Include or exclude this label    │
-  │  Z           Fold or open everything            a           Show every label again           │
-  │  Ctrl+n      Start a new session              Pinned messages                                │
-  │  f           Choose which sections show         Esc         Close the pinned messages        │
-  │  o           Cycle the sort field               Ctrl+n / ↓  Next pin                         │
-  │  O           Flip the sort direction            Ctrl+p / ↑  Previous pin                     │
-  │  v           Cycle what rows group by           Enter       Jump to the pinned message       │
-  │  c           Cycle the row accent dimension     d / m       Unpin this message               │
-  │  U           Show only unread sessions        Macros                                         │
-  │  p           Pin or unpin the session           Esc         Close the macro list             │
-  │  x           Archive or unarchive the session   Ctrl+n / ↓  Next macro                       │
-  │  l           Label this session                 Ctrl+p / ↑  Previous macro                   │
-  │  L           Filter by label                    Enter       Put this prompt in the composer  │
-  │  r           Rename the session               Terminal pane                                  │
-  │  A           Archive every session in the se…   T / q / Esc Close the terminal pane          │
-  │  X           Kill the session                   j / ↓       Scroll the terminal down         │
-  │  u           Undo the last archive              k / ↑       Scroll the terminal up           │
-  │  Space       Select or deselect the row       Help                                           │
-  │  V           Select up to the anchor            j / ↓       Scroll down                      │
-  │  *           Select every visible row           k / ↑       Scroll up                        │
-  │  Esc         Leave select mode                  PgDn        Page down                        │
-  │Confirm prompt                                   PgUp        Page up                          │
-  │  Y / y       Yes                                ? / q / Esc Close this cheat sheet           │
-  │  N / n / q … No                               Model picker                                   │
-  │Rename a session                                 q / Esc     Close the picker                 │
-  │  Enter       Save the name                      j / ↓       Next entry                       │
-  │  Esc         Discard the name                   k / ↑       Previous entry                   │
-  │Conversation                                     h / ←       Focus the model list             │
-  │  1-9         Jump to session by number          l / → / Tab Focus the effort list            │
-  │  Ctrl+f      Fork the session                   Enter       Apply model and effort           │
-  │  r           Resume the ended session         Sidebar                                        │
-  │  q / Esc     Back to the session list           j / ↓       Next subagent                    │
-  │  j / ↓       Scroll down                        k / ↑       Previous subagent                │
-  │  k / ↑       Scroll up                          Enter       Open the subagent                │
-  │  PgDn        Page down                          > / Esc     Close the sidebar                │
-  │  PgUp        Page up                            u           Go to the parent or previous     │
-  │  g           Jump to the top                    U           Go to the follow-up session      │
+  │Anywhere                                         o           Open in the desktop viewer       │
+▸ │  /           Search the current view          Machines                                       │
+  │  D           Diagnose the selected session      j / ↓       Next machine                     │
+  │  C           Rules, memories and the session…   k / ↑       Previous machine                 │
+  │  Ctrl+g      Jump to the next session needin…   r           Refresh the machine list         │
+  │Anywhere a view does not rebind it               Enter       Aim a spawn at this machine      │
+  │  ?           Toggle this cheat sheet            Esc         Back to the sessions             │
+  │  q           Quit cctui                       Labels                                         │
+  │  1-9         Switch view                        Esc         Close the label list             │
+  │  n           Next search hit                    Ctrl+n / ↓  Next label                       │
+  │  N           Previous search hit                Ctrl+p / ↑  Previous label                   │
+  │  i           Session info                       Space       Attach or detach this label      │
+  │  M           Machines and daemons               Ctrl+c      Create a label                   │
+  │  B           Notifications                      Ctrl+e      Rename or recolor                │
+  │Session list                                     Ctrl+d      Delete this label                │
+  │  j / ↓       Next session                       Enter       Confirm                          │
+  │  k / ↑       Previous session                 Label filter                                   │
+  │  g           First session                      Esc         Close the label list             │
+  │  G           Last session                       Ctrl+n / ↓  Next label                       │
+  │  Enter       Open the conversation              Ctrl+p / ↑  Previous label                   │
+  │  z / Tab     Fold or open the subagent group    Space / En… Include or exclude this label    │
+  │  S           Fold or open the section           a           Show every label again           │
+  │  Z           Fold or open everything          Pinned messages                                │
+  │  Ctrl+n      Start a new session                Esc         Close the pinned messages        │
+  │  f           Choose which sections show         Ctrl+n / ↓  Next pin                         │
+  │  o           Cycle the sort field               Ctrl+p / ↑  Previous pin                     │
+  │  O           Flip the sort direction            Enter       Jump to the pinned message       │
+  │  v           Cycle what rows group by           d / m       Unpin this message               │
+  │  c           Cycle the row accent dimension   Macros                                         │
+  │  U           Show only unread sessions          Esc         Close the macro list             │
+  │  p           Pin or unpin the session           Ctrl+n / ↓  Next macro                       │
+  │  x           Archive or unarchive the session   Ctrl+p / ↑  Previous macro                   │
+  │  l           Label this session                 Enter       Put this prompt in the composer  │
+  │  L           Filter by label                  Terminal pane                                  │
+  │  r           Rename the session                 T / q / Esc Close the terminal pane          │
+  │  A           Archive every session in the se…   j / ↓       Scroll the terminal down         │
+  │  X           Kill the session                   k / ↑       Scroll the terminal up           │
+  │  u           Undo the last archive            Help                                           │
+  │  Space       Select or deselect the row         j / ↓       Scroll down                      │
+  │  V           Select up to the anchor            k / ↑       Scroll up                        │
+  │  *           Select every visible row           PgDn        Page down                        │
+  │  Esc         Leave select mode                  PgUp        Page up                          │
+  │Confirm prompt                                   ? / q / Esc Close this cheat sheet           │
+  │  Y / y       Yes                              Model picker                                   │
+  │  N / n / q … No                                 q / Esc     Close the picker                 │
+  │Rename a session                                 j / ↓       Next entry                       │
+  │  Enter       Save the name                      k / ↑       Previous entry                   │
+  │  Esc         Discard the name                   h / ←       Focus the model list             │
+  │Conversation                                     l / → / Tab Focus the effort list            │
+  │  1-9         Jump to session by number          Enter       Apply model and effort           │
+  │  Ctrl+f      Fork the session                 Sidebar                                        │
+  │  r           Resume the ended session           j / ↓       Next subagent                    │
+  │  q / Esc     Back to the session list           k / ↑       Previous subagent                │
+  │  j / ↓       Scroll down                        Enter       Open the subagent                │
+  │  k / ↑       Scroll up                          > / Esc     Close the sidebar                │
+  │  PgDn        Page down                          u           Go to the parent or previous     │
+  │  PgUp        Page up                            U           Go to the follow-up session      │
   │  G           Jump to the bottom               Permission card                                │
   │  t           Show timestamps                    y           Allow                            │
   │  Ctrl+c      Interrupt the turn                 n           Deny                             │
@@ -93,68 +92,70 @@ expression: "render_screen_sized(&mut app, 100, height)"
   │  Ctrl+t      Insert a canned prompt             Ctrl+n / j… Next account                     │
   │  A           Switch this session's account      Ctrl+p / k… Previous account                 │
   │  Tab         Answer the waiting prompt          Tab         Next provider family             │
-  │  g i         Open the image on this line        Enter       Switch to this account           │
-  │  g f         Open the file under the cursor   Context browser                                │
-  │Composer                                         q / Esc     Close the context browser        │
-  │  Ctrl+o      Attach a file                      Ctrl+n / j… Next item                        │
-  │  Bksp        Remove the focused attachment      Ctrl+p / k… Previous item                    │
-  │  Alt+Bksp    Focus the attachment chips         Tab         Catalogue or the session's conte…│
-  │  →           Next attachment chip               r           Reload the lists                 │
-  │  ←           Previous attachment chip           a           Approve the agent's pending prop…│
-  │  Ctrl+v      Paste an image from the clipboa…   x           Reject the agent's pending propo…│
-  │  Esc         Close the composer                 d           Delete the item (press twice)    │
-  │  Enter       Send the message                   Enter       Attach the memory to the session │
-  │  Ctrl+j / A… Insert a newline                 Notifications                                  │
-  │  ↑           Recall an earlier prompt           B / q / Esc Close the notifications          │
-  │  ↓           Recall a later prompt              Ctrl+n / j… Next notification                │
-  │  Ctrl+r      Search sent prompts                Ctrl+p / k… Previous notification            │
-  │  Tab         Take the session completion        1-9         Answer with the numbered action  │
-  │  Ctrl+t      Insert a canned prompt             d           Dismiss the notification         │
-  │New session                                      R           Mark every notification read     │
-  │  Tab         Next field                       Question card                                  │
-  │  Shift+Tab   Previous field                     Esc         Answer later                     │
-  │  Ctrl+s      Launch                             j / ↓       Next option                      │
-  │  Esc         Close without launching            k / ↑       Previous option                  │
-  │  ↓           Next directory                     1-9         Pick an option by number         │
-  │  ↑           Previous directory                 Space       Toggle the focused option        │
-  │  Enter       Accept, or a prompt newline        Tab         Next question                    │
-  │  Ctrl+r      Re-read the model catalog          Shift+Tab   Previous question                │
-  │  Ctrl+e      Edit the text in $EDITOR           o           Write a free-text answer         │
-  │Sections popup                                   Enter       Send the answer                  │
-  │  f / q / Esc Choose which sections show       Question card — free text                      │
-  │  j / ↓       Next section                       Enter       Accept the text                  │
-  │  k / ↑       Previous section                   Esc         Discard the text                 │
-  │  Space / En… Show or hide this section        Plan card                                      │
-  │List search                                      Esc         Answer later                     │
-  │  Ctrl+n      Next search hit                    1           Approve, auto-accept edits       │
-  │  Ctrl+p      Previous search hit                2           Approve, manually approve edits  │
-  │  Tab         Complete the field or value        3           Keep planning                    │
-  │  Enter       Open the result                    r           Refine the plan                  │
-  │  Esc         Clear the search                   j / ↓       Scroll the plan down             │
-  │  Ctrl+a      Include archived sessions          k / ↑       Scroll the plan up               │
-  │  Ctrl+m      Load more results                Plan card — refine                             │
-  │Search and commands                              Enter       Accept the text                  │
-  │  Enter       Run it                             Esc         Discard the text                 │
-  │  Esc         Abandon it                       Row glyphs                                     │
-  │  Tab         Complete the path                  ●           working                          │
-  │Filter menu                                      ◐           stale or asleep                  │
-  │  F / q / Esc Choose which lines to show         ○           idle                             │
-  │  a           Show every category                ☾           hibernated                       │
-  │  r           Back to the default filter         ↳           subagent                         │
-  │  Space / En… Show or hide this category         ▸ / ▾       folded / open group              │
-  │  j / ↓       Next category                      [name]      a label, tinted by its hue       │
-  │  k / ↑       Previous category                  +N          more labels than fit             │
-  │Prompt history                                   !           permission waiting on you        │
-  │  Esc         Close the prompt list              ?           question waiting on you          │
-  │  Ctrl+n / ↓  Next prompt                        P           plan waiting for approval        │
+  │  g g         Jump to the top                    Enter       Switch to this account           │
+  │  g i         Open the image on this line      Context browser                                │
+  │  g f         Open the file under the cursor     q / Esc     Close the context browser        │
+  │Composer                                         Ctrl+n / j… Next item                        │
+  │  Ctrl+o      Attach a file                      Ctrl+p / k… Previous item                    │
+  │  Bksp        Remove the focused attachment      Tab         Catalogue or the session's conte…│
+  │  Alt+Bksp    Focus the attachment chips         r           Reload the lists                 │
+  │  →           Next attachment chip               a           Approve the agent's pending prop…│
+  │  ←           Previous attachment chip           x           Reject the agent's pending propo…│
+  │  Ctrl+v      Paste an image from the clipboa…   d           Delete the item (press twice)    │
+  │  Esc         Close the composer                 Enter       Attach the memory to the session │
+  │  Enter       Send the message                 Notifications                                  │
+  │  Ctrl+j / A… Insert a newline                   B / q / Esc Close the notifications          │
+  │  ↑           Recall an earlier prompt           Ctrl+n / j… Next notification                │
+  │  ↓           Recall a later prompt              Ctrl+p / k… Previous notification            │
+  │  Ctrl+r      Search sent prompts                1-9         Answer with the numbered action  │
+  │  Tab         Take the session completion        d           Dismiss the notification         │
+  │  Ctrl+t      Insert a canned prompt             R           Mark every notification read     │
+  │New session                                    Question card                                  │
+  │  Tab         Next field                         Esc         Answer later                     │
+  │  Shift+Tab   Previous field                     j / ↓       Next option                      │
+  │  Ctrl+s      Launch                             k / ↑       Previous option                  │
+  │  Esc         Close without launching            1-9         Pick an option by number         │
+  │  ↓           Next directory                     Space       Toggle the focused option        │
+  │  ↑           Previous directory                 Tab         Next question                    │
+  │  Enter       Accept, or a prompt newline        Shift+Tab   Previous question                │
+  │  Ctrl+r      Re-read the model catalog          o           Write a free-text answer         │
+  │  Ctrl+e      Edit the text in $EDITOR           Enter       Send the answer                  │
+  │Sections popup                                 Question card — free text                      │
+  │  f / q / Esc Choose which sections show         Enter       Accept the text                  │
+  │  j / ↓       Next section                       Esc         Discard the text                 │
+  │  k / ↑       Previous section                 Plan card                                      │
+  │  Space / En… Show or hide this section          Esc         Answer later                     │
+  │List search                                      1           Approve, auto-accept edits       │
+  │  Ctrl+n      Next search hit                    2           Approve, manually approve edits  │
+  │  Ctrl+p      Previous search hit                3           Keep planning                    │
+  │  Tab         Complete the field or value        r           Refine the plan                  │
+  │  Enter       Open the result                    j / ↓       Scroll the plan down             │
+  │  Esc         Clear the search                   k / ↑       Scroll the plan up               │
+  │  Ctrl+a      Include archived sessions        Plan card — refine                             │
+  │  PgDn        Load more results                  Enter       Accept the text                  │
+  │Search and commands                              Esc         Discard the text                 │
+  │  Enter       Run it                           Row glyphs                                     │
+  │  Esc         Abandon it                         ●           working                          │
+  │  Tab         Complete the path                  ◐           stale or asleep                  │
+  │Filter menu                                      ○           idle                             │
+  │  F / q / Esc Choose which lines to show         ☾           hibernated                       │
+  │  a           Show every category                ↳           subagent                         │
+  │  r           Back to the default filter         ▸ / ▾       folded / open group              │
+  │  Space / En… Show or hide this category         [name]      a label, tinted by its hue       │
+  │  j / ↓       Next category                      +N          more labels than fit             │
+  │  k / ↑       Previous category                  !           permission waiting on you        │
+  │Prompt history                                   ?           question waiting on you          │
+  │  Esc         Close the prompt list              P           plan waiting for approval        │
+  │  Ctrl+n / ↓  Next prompt                        ☐N          to-dos for you, see the web      │
   │  Ctrl+p / ↑  Previous prompt                    ●N          unread messages                  │
   │  Enter       Put this prompt in the composer    ⚡           auto-approve on                  │
   │File viewer                                      ⏸           account soft-limited             │
   │  j / ↓       Scroll down                        ⚠           account traffic never seen       │
   │  k / ↑       Scroll up                          ❄           cache cold, next turn re-reads   │
-  │  PgDn        Page down                          ⌂           a job cctui did not start        │
-  │  PgUp        Page up                            ✕reason     how it ended                     │
-  │  g           Jump to the top                    ⚙N age      tool calls, age of the last      │
-  │  i           Draw images inline, or describe…                                                │
+  │  PgDn        Page down                          ⊘auto       auto mode refused the last call  │
+  │  PgUp        Page up                            ⌂           a job cctui did not start        │
+  │  g           Jump to the top                    ✕reason     how it ended                     │
+  │  i           Draw images inline, or describe…   ⚙N age      tool calls, age of the last      │
+  │  q / Esc     Close the file viewer                                                           │
   └──────────────────────────────────────────────────────────────────────────────────────────────┘
  j/k:nav  Enter:open  g/G:top/bottom  ?:help  q:quit

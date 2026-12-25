@@ -154,21 +154,13 @@ impl Cli {
     /// Resolved read-only set: provided `--ro` flags, or the neutral defaults.
     #[must_use]
     pub fn ro_paths(&self) -> Vec<String> {
-        if self.ro.is_empty() {
-            DEFAULT_RO.iter().map(ToString::to_string).collect()
-        } else {
-            self.ro.clone()
-        }
+        given_or(&self.ro, DEFAULT_RO)
     }
 
     /// Resolved read-write set: provided `--rw` flags, or the neutral defaults.
     #[must_use]
     pub fn rw_paths(&self) -> Vec<String> {
-        if self.rw.is_empty() {
-            DEFAULT_RW.iter().map(ToString::to_string).collect()
-        } else {
-            self.rw.clone()
-        }
+        given_or(&self.rw, DEFAULT_RW)
     }
 
     /// Requested executable RW subtrees.
@@ -177,13 +169,15 @@ impl Cli {
     /// [`DEFAULT_EXEC_RW`].
     #[must_use]
     pub fn exec_rw_paths(&self) -> Vec<String> {
-        if self.no_exec_rw {
-            Vec::new()
-        } else if self.exec_rw.is_empty() {
-            DEFAULT_EXEC_RW.iter().map(ToString::to_string).collect()
-        } else {
-            self.exec_rw.clone()
-        }
+        if self.no_exec_rw { Vec::new() } else { given_or(&self.exec_rw, DEFAULT_EXEC_RW) }
+    }
+}
+
+fn given_or(given: &[String], default: &[&str]) -> Vec<String> {
+    if given.is_empty() {
+        default.iter().map(ToString::to_string).collect()
+    } else {
+        given.to_vec()
     }
 }
 

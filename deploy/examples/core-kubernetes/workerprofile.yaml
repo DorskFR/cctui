@@ -5,7 +5,9 @@ metadata:
   name: automation
   namespace: cctui-workers
 spec:
-  image: ghcr.io/dorskfr/cctui-worker:0.27.1
+  # Your own build of deploy/examples/worker-agents: the published cctui-worker
+  # has no agent and refuses to start a session.
+  image: registry.example.com/my-worker:<version>
   posture: nonroot
   serviceAccountName: automation
   nodeSelector:

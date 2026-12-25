@@ -1,44 +1,29 @@
 <script lang="ts">
 	import { now as clockNow } from '#lib/clock.svelte.ts';
-	import { useQueryClient } from '@tanstack/svelte-query';
 	import { Meter, Popover, Text } from '@dorsk/tsumikit';
-	import { qk, useMachineResources } from '#lib/queries/index.ts';
+	import { useMachineResources } from '#lib/queries/index.ts';
 	import type { MachineResourcesRow } from '@bindings/MachineResourcesRow';
 	import { settings } from '#lib/settings.svelte.ts';
-	import { ws } from '#lib/ws.svelte.ts';
 	import { hashHue } from '#lib/format.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import {
 		fmtBytes,
 		isStale,
 		machineLabel,
-		patchRow,
+		machineTone,
 		pctOf,
+		pctText,
 		pinnedRows,
-		resourceTone,
-		worstTone
-	} from './resource-gauge.logic';
+		resourceTone
+	} from '#lib/stats/machines.ts';
 
 	const pinned = $derived(settings.monitoredMachines);
 	const q = useMachineResources(() => pinned.length > 0);
 	const rows = $derived(pinnedRows(q.data, pinned));
 
-	const qc = useQueryClient();
-	$effect(() =>
-		ws.onMachineResources((ev) => {
-			qc.setQueryData<MachineResourcesRow[]>(qk.machineResources, (old) =>
-				patchRow(old, ev.machine_id, ev.resources, new Date().toISOString())
-			);
-		})
-	);
-
 	const now = $derived(clockNow(30_000));
 
 	const hueOf = (r: MachineResourcesRow) => r.hue ?? hashHue(r.name);
-	const pctText = (v: number | null | undefined) => {
-		const p = pctOf(v);
-		return p === null ? '?' : `${p}%`;
-	};
 	function titleOf(r: MachineResourcesRow): string {
 		const res = r.resources;
 		const stale = isStale(r.updated_at, now);
@@ -90,7 +75,7 @@
 		{#each rows as r (r.machine_id)}
 			{@const res = r.resources ?? null}
 			{@const stale = !res || isStale(r.updated_at, now)}
-			{@const worst = stale ? 'unknown' : worstTone(res)}
+			{@const worst = machineTone(r, now)}
 			<Popover label={ariaOf(r)} placement="bottom-end" bare hitArea="compact">
 				{#snippet trigger()}
 					<span class="cell" title={titleOf(r)}>

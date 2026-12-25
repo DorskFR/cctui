@@ -47,6 +47,7 @@ pub fn clamp(data: &mut Value) {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn get_spawn_memory<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -62,6 +63,7 @@ pub async fn get_spawn_memory<S: SessionsContext>(
 
 /// Replace the whole map. The caller sends what it wants kept; the server caps
 /// it and leaves every other settings key untouched.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn put_spawn_memory<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

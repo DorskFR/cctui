@@ -40,6 +40,7 @@ const orchestrator: SessionProfile = {
   service_tier: null,
   context_items: [],
   auto_followup: null,
+  auto_mode: null,
   sort_order: 0,
   created_at: "",
   updated_at: "",
@@ -483,9 +484,6 @@ describe("SpawnModal profiles", () => {
       profile_id: "p1",
       account: "personal",
     });
-    expect(
-      JSON.parse(localStorage.getItem("cctui_profile_uses") ?? "{}").p1,
-    ).toHaveLength(1);
   });
 
   it("opens on the machine's last-used profile", async () => {

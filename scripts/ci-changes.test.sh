@@ -124,11 +124,21 @@ harness_check_test() { write scripts/check-worker-image-harness.test.sh 'exit 0'
 fetch_release_test() { write scripts/fetch-release.test.sh 'exit 0'; }
 codex_protocol_check() { write scripts/check-codex-protocol.sh 'exit 0'; }
 e2e_spec() { write webui/e2e/tiles-docks.spec.ts 'test(1);'; }
+core_features() { write deploy/features/core.toml 'a = 1'; }
+core_manifest() { write deploy/core/server.yaml 'a: 1'; }
+worker_entrypoint() { write deploy/worker-entrypoint.sh 'exit 0'; }
+silence_message() { write webui/messages/en.json '{ "diagnose_codex_idle": "x" }'; }
+other_message() { write webui/messages/en.json '{ "hello": "x" }'; }
+parity_table() { write fixtures/parity/a.json '{}'; }
+daemon_transcript() { write crates/cctui-daemon/src/adapters/claude_code/transcript.rs '// a'; }
+fixture_seed() { write deploy/local/fixture/seed.sql 'select 1;'; }
+service_worker() { write webui/static/sw.js '// a'; }
 e2e_config() { write webui/playwright.config.ts 'export default {};'; }
 tile_src() { write webui/src/lib/components/Tiles/DockBar.svelte '<div></div>'; }
 tile_unit_test() { write webui/src/lib/components/Tiles/dock.test.ts 'test();'; }
 probe_area_src() { write webui/src/lib/sessions/list.ts 'export {};'; }
 session_binding() { write webui/src/lib/bindings/TileState.ts 'export type T = 1;'; }
+lint_wrapper() { write scripts/lint-rustc.sh 'exit 0'; }
 affected_script() { write scripts/affected-crates.sh 'exit 0'; }
 
 change "a version-only bump with a webui change is webui-only" \
@@ -140,8 +150,8 @@ change "a dependency bump in Cargo.toml is a Rust change" rust=true -- dep_manif
 change "a dependency bump in Cargo.lock is a Rust and deps change" rust=true deps=true -- dep_lock
 change "a version bump riding with a dependency bump is still a Rust change" \
   rust=true deps=true -- bump_and_dep_lock
-change "a crate source change is Rust-only" rust=true webui=false -- rust_src
-change "a webui source change is webui-only" rust=false webui=true deps=false -- ui_src
+change "a crate source change is Rust-only" rust=true webui=false webtest=false -- rust_src
+change "a webui source change is webui-only" rust=false webui=true webtest=true deps=false -- ui_src
 change "a committed bindings change is checked by both" rust=true webui=true -- bindings
 change "a settings catalog change runs the schema check" rust=true schema=true -- catalog
 change "a journey spec change is checked by both" rust=true webui=true -- journeys
@@ -171,8 +181,17 @@ change "the release lookup self-test builds the agents sample" worker=true deplo
 change "the codex protocol check skips the agents sample" worker=false deploy=false rust=false -- codex_protocol_check
 change "another Dockerfile skips the agents sample" worker=false -- deploy_file
 change "a crate change skips the agents sample" worker=false -- rust_src
-change "a spec change runs e2e" e2e=true webui=true -- e2e_spec
-change "the playwright config runs e2e" e2e=true -- e2e_config
+change "the core feature file is read by Rust tests" rust=true deploy=true -- core_features
+change "the core manifests are read by Rust tests" rust=true deploy=true -- core_manifest
+change "the worker entrypoint is read by Rust tests" rust=true deploy=true -- worker_entrypoint
+change "a silence text is compared by the terminal app" rust=true webtest=true -- silence_message
+change "another text is not a Rust change" rust=false webtest=true -- other_message
+change "a parity table is read by vitest too" rust=true webtest=true webui=false -- parity_table
+change "a crate source vitest reads runs vitest" rust=true webtest=true webui=false -- daemon_transcript
+change "the fixture seed is read by vitest" webtest=true webui=false rust=false -- fixture_seed
+change "the service worker runs e2e" e2e=true webtest=true -- service_worker
+change "a spec change runs e2e, not vitest" e2e=true webui=true webtest=false -- e2e_spec
+change "the playwright config runs e2e, not vitest" e2e=true webtest=false -- e2e_config
 change "a source file in a spec's area runs e2e" e2e=true -- tile_src
 change "a unit test in a spec's area skips e2e" e2e=false webui=true -- tile_unit_test
 change "a probe spec names no area" e2e=false webui=true -- probe_area_src
@@ -181,7 +200,9 @@ change "a source file outside every spec area skips e2e" e2e=false webui=true --
 change "a crate change skips e2e" e2e=false -- rust_src
 change "a webui lockfile change runs e2e" e2e=true -- lockfile
 change "a version-only webui lockfile bump skips e2e" e2e=false -- npm_bump
-change "the crate scoping script reruns everything" ci=true -- affected_script
+change "the crate scoping script reruns everything" ci=true scripts=true -- affected_script
+change "the lint wrapper reruns everything" ci=true scripts=true -- lint_wrapper
+change "a Rust change leaves the script tests out" scripts=false -- release_key
 
 files_case() {
   local name="$1" expected="$2"; shift 2
@@ -207,7 +228,7 @@ files_case "--rust-files keeps committed bindings" "webui/src/lib/bindings/A.ts"
 files_case "--rust-files keeps journey specs" "docs/journeys/a/spec.md" journeys
 
 out="$(bash "$script" --all)"
-if [ "$(grep -c '=true$' <<<"$out")" -eq 8 ]; then
+if [ "$(grep -c '=true$' <<<"$out")" -eq 10 ]; then
   echo "ok   — --all turns every area on"
 else
   echo "FAIL — --all turns every area on"

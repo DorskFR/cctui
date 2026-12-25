@@ -23,9 +23,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::control::DriverConfig;
+use super::hooked::{Hooked, first_turn, idle_status, short_of, spawn_dir};
 use super::launch::LaunchArgs;
-use super::{PendingAsks, PendingPermHooks, SessionMap, streamjson};
+use super::streamjson;
 use crate::adapter_runtime::{
     AdapterCtx, CommandOutcome, Handled, InterruptQueue, Interrupter, SessionDriver,
     run_command_loop, spawn_interrupt_pump,
@@ -42,10 +42,6 @@ struct SessionPosture {
     effort: Option<String>,
     permission_flag: Option<String>,
     name: Option<String>,
-}
-
-fn short_of(session_id: &str) -> &str {
-    &session_id[..8.min(session_id.len())]
 }
 
 /// Shared so an interrupt can write its `control_request` without waiting
@@ -73,6 +69,38 @@ async fn write_line(stdin: &SharedStdin, frame: &serde_json::Value) -> std::io::
     stdin.flush().await.ok();
     drop(stdin);
     Ok(())
+}
+
+/// Who a user turn written to stdin came from.
+#[derive(Debug, Clone, Copy)]
+enum Delivery {
+    /// The spawn prompt or a composer reply: human by construction, so the
+    /// body-only meta heuristic is not consulted (a pasted transcript would
+    /// otherwise be filed as harness-injected). Carries the composer turn id.
+    Human(Option<uuid::Uuid>),
+    /// A message injected by cctui (peer send): classified like a transcript
+    /// user line.
+    Injected,
+}
+
+/// The timeline event for a user turn this driver wrote to stdin. A fresh
+/// `line_id` keeps the same prose sent twice from being deduped away by the
+/// server's payload digest.
+fn user_turn_event(local_id: &str, text: &str, delivery: Delivery) -> AdapterEvent {
+    let (meta, turn_id) = match delivery {
+        Delivery::Human(turn_id) => (false, turn_id),
+        Delivery::Injected => (super::transcript::user_text_is_meta(text), None),
+    };
+    AdapterEvent::Message {
+        local_id: local_id.to_owned(),
+        payload: json!({
+            "role": "user",
+            "text": text,
+            "meta": meta,
+            "line_id": uuid::Uuid::new_v4().to_string(),
+        }),
+        turn_id,
+    }
 }
 
 fn interrupt_frame(request_id: &str) -> serde_json::Value {
@@ -119,6 +147,7 @@ struct LiveChild {
     /// The stdout pump task; aborted on kill so a dead child leaves no orphan
     /// reader.
     pump: JoinHandle<()>,
+    _own: crate::ownchild::OwnChild,
 }
 
 impl LiveChild {
@@ -146,11 +175,7 @@ impl LiveChild {
 /// and avoiding double-prompting. Wiring the stdio `can_use_tool` channel is
 /// left as a follow-up once it can be exercised end-to-end.
 pub(super) struct SdkDriver {
-    cfg: DriverConfig,
-    events: mpsc::Sender<AdapterEvent>,
-    shutdown: CancellationToken,
-    server: Option<crate::client::ServerClient>,
-    machine_key: Option<String>,
+    hooked: Hooked,
     /// Live persistent children keyed by stable `local_id` (== session id).
     children: HashMap<String, LiveChild>,
     /// The stdin of every entry in `children`, readable off the command loop.
@@ -158,34 +183,27 @@ pub(super) struct SdkDriver {
     interrupts: Option<InterruptQueue>,
     /// Launch posture per session, kept across child death for cold-resume.
     postures: HashMap<String, SessionPosture>,
-    /// Daemon-side names (no PTY/state.json round-trip in this mode).
-    names: HashMap<String, String>,
     /// Monotonic control-request id counter (SDK convention `req_{n}_{hex}`).
     req_counter: u64,
-    /// Shared maps for the ask/permission hook listener (same path bg uses).
-    session_map: SessionMap,
-    pending_asks: PendingAsks,
-    pending_perm_hooks: PendingPermHooks,
+}
+
+impl std::ops::Deref for SdkDriver {
+    type Target = Hooked;
+
+    fn deref(&self) -> &Hooked {
+        &self.hooked
+    }
 }
 
 impl SdkDriver {
     pub(super) fn new(ctx: AdapterCtx) -> (Self, mpsc::Receiver<AdapterCommand>) {
-        let cfg = DriverConfig::from_value(&ctx.config);
         let driver = Self {
-            cfg,
-            events: ctx.events,
-            shutdown: ctx.shutdown,
-            server: ctx.server,
-            machine_key: ctx.machine_key,
+            hooked: Hooked::new("sdk", &ctx),
             children: HashMap::new(),
             stdins: StdinMap::default(),
             interrupts: ctx.interrupts,
             postures: HashMap::new(),
-            names: HashMap::new(),
             req_counter: 0,
-            session_map: Arc::default(),
-            pending_asks: Arc::default(),
-            pending_perm_hooks: Arc::default(),
         };
         (driver, ctx.commands)
     }
@@ -195,10 +213,6 @@ impl SdkDriver {
         mut commands: mpsc::Receiver<AdapterCommand>,
     ) -> anyhow::Result<()> {
         tracing::info!("claude-code adapter starting in sdk mode");
-        // The same ask/permission hook listener bg/oneshot use: headless runs
-        // fire PreToolUse/AskUserQuestion hooks, so bind
-        // the local socket the injected `--settings` file targets and route
-        // deliveries through the shared maps.
         self.spawn_hook_listener()?;
 
         let (events, shutdown) = (self.events.clone(), self.shutdown.clone());
@@ -218,36 +232,6 @@ impl SdkDriver {
         Ok(())
     }
 
-    fn spawn_hook_listener(&self) -> anyhow::Result<()> {
-        let sock = &self.cfg.hook_socket_path;
-        let listener = crate::runtime::bind_private_socket(sock).inspect_err(
-            |err| tracing::error!(%err, "claude-code sdk ask-hook socket unavailable"),
-        )?;
-        let events = self.events.clone();
-        let shutdown = self.shutdown.clone();
-        let session_map = self.session_map.clone();
-        let pending_asks = self.pending_asks.clone();
-        let pending_perm_hooks = self.pending_perm_hooks.clone();
-        tokio::spawn(async move {
-            if let Err(err) = super::run_hook_listener(
-                listener,
-                events,
-                shutdown,
-                session_map,
-                pending_asks,
-                pending_perm_hooks,
-                // These drivers don't serve the diagnose aggregation
-                // (is bg-only); a fresh log satisfies the listener.
-                super::HookLog::default(),
-            )
-            .await
-            {
-                tracing::warn!(%err, "claude-code sdk ask-hook listener exited");
-            }
-        });
-        Ok(())
-    }
-
     /// Spawn a brand-new (or forked) persistent conversation and, if the spec
     /// carries one, send its first user turn.
     async fn spawn(
@@ -256,14 +240,7 @@ impl SdkDriver {
         session_id: String,
         fork_parent: Option<String>,
     ) -> anyhow::Result<()> {
-        let cwd = spec
-            .working_dir
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("spawn: working_dir required"))?
-            .to_owned();
-        if !std::path::Path::new(&cwd).is_dir() {
-            anyhow::bail!("spawn: working_dir does not exist or is not a directory: {cwd}");
-        }
+        let cwd = spawn_dir(spec)?;
 
         // Resolve gateway env + per-account settings (539/540) before
         // writing the hook-settings file so account settings deep-merge under the
@@ -277,6 +254,8 @@ impl SdkDriver {
             &launch_env,
             self.machine_key.as_deref(),
         )?;
+
+        let first = first_turn(&session_id, spec, &launch_env.context, fork_parent.is_some())?;
 
         let mut base = LaunchArgs::from_spec(spec, Some(settings));
         base.plugin_dirs.clone_from(&launch_env.plugin_dirs);
@@ -312,8 +291,8 @@ impl SdkDriver {
         self.launch_child(&session_id, &cwd, launch.to_argv(), &env).await?;
 
         // First turn, if any, over the persistent child's stdin.
-        if let Some(prompt) = spec.prompt.as_deref().filter(|p| !p.trim().is_empty()) {
-            self.send_user_turn(&session_id, prompt).await?;
+        if let Some(first) = first {
+            self.send_user_turn(&session_id, &first, Delivery::Human(None)).await?;
         }
         Ok(())
     }
@@ -325,9 +304,10 @@ impl SdkDriver {
         local_id: &str,
         text: &str,
         env_hint: BTreeMap<String, String>,
+        delivery: Delivery,
     ) -> anyhow::Result<()> {
         self.ensure_child(local_id, &env_hint).await?;
-        self.send_user_turn(local_id, text).await
+        self.send_user_turn(local_id, text, delivery).await
     }
 
     /// Revive an exited-but-resumable conversation without a user turn.
@@ -416,10 +396,9 @@ impl SdkDriver {
         let hooks = if let Some(hooks) = posture.hooks.take() {
             hooks
         } else {
-            let recorded = launch_env.hook_policy.as_ref();
-            super::control::HookPosture::recover(short, seal_key, recorded).with_context(|| {
-                format!("refusing to relaunch {local_id} without its hook policy")
-            })?
+            super::control::HookPosture::recover(short, seal_key, &launch_env).with_context(
+                || format!("refusing to relaunch {local_id} without its hook policy"),
+            )?
         };
         let settings_path =
             hooks.write(&self.cfg.hook_socket_path, short, &launch_env, seal_key)?;
@@ -484,9 +463,10 @@ impl SdkDriver {
         ));
 
         self.stdins.lock().insert(local_id.to_owned(), Arc::clone(&stdin));
+        let own = crate::ownchild::OwnChild::hold(local_id);
         // Replace any stale slot (a dead child already reaped by ensure_child).
         if let Some(old) =
-            self.children.insert(local_id.to_owned(), LiveChild { child, stdin, pump })
+            self.children.insert(local_id.to_owned(), LiveChild { child, stdin, pump, _own: own })
         {
             old.terminate().await;
         }
@@ -494,10 +474,22 @@ impl SdkDriver {
         Ok(())
     }
 
-    /// Write a `{"type":"user",…}` turn envelope to the child's stdin.
-    async fn send_user_turn(&self, local_id: &str, text: &str) -> anyhow::Result<()> {
+    /// Write a user turn to the child's stdin, then post it to the timeline.
+    ///
+    /// The CLI never echoes stdin user turns on stdout (that needs
+    /// `--replay-user-messages`) and this driver reads no transcript, so
+    /// without the explicit event the spawn prompt and every reply were
+    /// missing from the session, which opened straight on tool calls.
+    async fn send_user_turn(
+        &self,
+        local_id: &str,
+        text: &str,
+        delivery: Delivery,
+    ) -> anyhow::Result<()> {
         let frame = streamjson::user_message_envelope(&json!(text));
-        self.write_frame(local_id, &frame).await
+        self.write_frame(local_id, &frame).await?;
+        self.emit(user_turn_event(local_id, text, delivery)).await;
+        Ok(())
     }
 
     /// Serialize `frame` + newline to the child's stdin. Backpressure is
@@ -511,30 +503,6 @@ impl SdkDriver {
         write_line(&stdin, frame)
             .await
             .with_context(|| format!("writing to sdk child stdin for {local_id}"))
-    }
-
-    /// Pull the session's gateway-routing env from the server,
-    /// merging the carried `hint`. Fail-closed when account-bound but
-    /// unmintable; best-effort hint when no server is configured. Mirrors
-    /// `control::Driver::resolve_launch_env` / `oneshot`'s copy.
-    async fn resolve_launch_env(
-        &self,
-        local_id: &str,
-        hint: &BTreeMap<String, String>,
-    ) -> anyhow::Result<super::control::LaunchEnv> {
-        let mut launch = super::control::resolve_launch_env_for(
-            self.server.as_ref(),
-            self.machine_key.as_ref(),
-            local_id,
-            hint,
-        )
-        .await?;
-        super::control::with_daemon_path(
-            &mut launch.env,
-            &crate::childenv::child_path(),
-            launch.settings.as_ref(),
-        );
-        Ok(launch)
     }
 
     /// Terminate the persistent child for `local_id` but keep the session
@@ -570,24 +538,6 @@ impl SdkDriver {
         self.req_counter += 1;
         let rand = &uuid::Uuid::new_v4().simple().to_string()[..8];
         format!("req_{}_{rand}", self.req_counter)
-    }
-
-    /// Register the session id in the hook map (identity mapping) so a hook
-    /// reporting this live session id resolves to the same `local_id`.
-    fn register(&self, session_id: &str) {
-        if let Ok(mut m) = self.session_map.lock() {
-            m.insert(session_id.to_owned(), session_id.to_owned());
-        }
-    }
-
-    fn forget(&self, session_id: &str) {
-        if let Ok(mut m) = self.session_map.lock() {
-            m.remove(session_id);
-        }
-    }
-
-    async fn emit(&self, evt: AdapterEvent) {
-        let _ = self.events.send(evt).await;
     }
 }
 
@@ -629,14 +579,14 @@ impl SessionDriver for SdkDriver {
         _ask_picks: Option<Vec<Vec<usize>>>,
         env: BTreeMap<String, String>,
         _command_id: Option<uuid::Uuid>,
-        _turn_id: Option<uuid::Uuid>,
+        turn_id: Option<uuid::Uuid>,
     ) -> CommandOutcome {
-        self.reply(&local_id, &text, env).await?;
+        self.reply(&local_id, &text, env, Delivery::Human(turn_id)).await?;
         Ok(Handled::Done)
     }
 
     async fn send_message(&mut self, local_id: String, text: String) -> CommandOutcome {
-        self.reply(&local_id, &text, BTreeMap::new()).await?;
+        self.reply(&local_id, &text, BTreeMap::new(), Delivery::Injected).await?;
         Ok(Handled::Done)
     }
 
@@ -645,6 +595,7 @@ impl SessionDriver for SdkDriver {
         local_id: String,
         working_dir: Option<String>,
         env: BTreeMap<String, String>,
+        _command_id: Option<uuid::Uuid>,
     ) -> CommandOutcome {
         self.resume(&local_id, working_dir, env).await?;
         Ok(Handled::Done)
@@ -672,7 +623,6 @@ impl SessionDriver for SdkDriver {
     ) -> CommandOutcome {
         self.kill(&local_id).await;
         self.postures.remove(&local_id);
-        self.names.remove(&local_id);
         self.forget(&local_id);
         self.emit(AdapterEvent::SessionEnded { local_id, reason: EndReason::Killed }).await;
         Ok(Handled::Done)
@@ -684,24 +634,11 @@ impl SessionDriver for SdkDriver {
         request_id: String,
         allow: bool,
     ) -> CommandOutcome {
-        // Headless: the carrier is the bidirectional PreToolUse hook
-        // long-polling in the listener (same as oneshot).
-        let key = (local_id.clone(), request_id.clone());
-        let hook = self.pending_perm_hooks.lock().ok().and_then(|mut m| m.remove(&key));
-        if let Some(tx) = hook {
-            if tx.send(allow).is_ok() {
-                tracing::info!(%local_id, %request_id, allow, "sdk answered permission via hook");
-            } else {
-                tracing::debug!(%local_id, %request_id, "sdk perm hook receiver gone");
-            }
-        } else {
-            tracing::warn!(%local_id, %request_id, "sdk: no pending permission hook to answer");
-        }
+        self.answer_permission(local_id, request_id, allow);
         Ok(Handled::Done)
     }
 
-    async fn rename(&mut self, local_id: String, name: String) -> CommandOutcome {
-        self.names.insert(local_id, name);
+    async fn rename(&mut self, _local_id: String, _name: String) -> CommandOutcome {
         Ok(Handled::Done)
     }
 
@@ -774,24 +711,6 @@ async fn pump_stdout(
         tracing::warn!(%local_id, %tail, "sdk persistent child stdout closed; session idle+resumable");
     }
     let _ = events.send(idle_status(&local_id)).await;
-}
-
-/// The idle [`AdapterEvent::Status`] emitted at a turn boundary / child exit:
-/// the session is done with this turn but stays resumable.
-fn idle_status(local_id: &str) -> AdapterEvent {
-    AdapterEvent::Status {
-        local_id: local_id.to_owned(),
-        tempo: Some("idle".to_owned()),
-        state: Some("done".to_owned()),
-        detail: None,
-        activity: None,
-        name: None,
-        intent: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        children: Vec::new(),
-    }
 }
 
 #[cfg(test)]
@@ -872,6 +791,83 @@ mod tests {
                 assert_eq!(state.as_deref(), Some("done"));
             }
             other => panic!("expected idle Status, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_human_turn_is_posted_as_a_user_message_with_its_turn_id() {
+        let turn = uuid::Uuid::new_v4();
+        let pasted = "<system-reminder>quoted</system-reminder>\nplease fix";
+        let AdapterEvent::Message { local_id, payload, turn_id } =
+            user_turn_event("sid-1", pasted, Delivery::Human(Some(turn)))
+        else {
+            panic!("expected a Message");
+        };
+        assert_eq!(local_id, "sid-1");
+        assert_eq!(turn_id, Some(turn));
+        assert_eq!(payload["role"], "user");
+        assert_eq!(payload["text"], pasted);
+        assert_eq!(payload["meta"], false, "a human turn is never meta");
+    }
+
+    #[test]
+    fn the_same_prose_twice_gets_distinct_line_ids() {
+        let id = |evt: AdapterEvent| match evt {
+            AdapterEvent::Message { payload, .. } => {
+                payload["line_id"].as_str().unwrap().to_owned()
+            }
+            other => panic!("expected a Message, got {other:?}"),
+        };
+        let a = id(user_turn_event("sid-1", "go", Delivery::Human(None)));
+        let b = id(user_turn_event("sid-1", "go", Delivery::Human(None)));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn an_injected_turn_uses_the_meta_heuristic() {
+        let AdapterEvent::Message { payload, turn_id, .. } =
+            user_turn_event("sid-1", "<system-reminder>x</system-reminder>", Delivery::Injected)
+        else {
+            panic!("expected a Message");
+        };
+        assert_eq!(turn_id, None);
+        assert_eq!(payload["meta"], true);
+    }
+
+    #[tokio::test]
+    async fn a_user_turn_is_written_to_stdin_then_posted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut d, mut events) = refusing_driver(tmp.path());
+        let mut cat = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin: SharedStdin = Arc::new(tokio::sync::Mutex::new(cat.stdin.take().unwrap()));
+        let stdout = cat.stdout.take().unwrap();
+        let pump = tokio::spawn(async {});
+        d.children.insert(
+            "sid-1".to_owned(),
+            LiveChild { child: cat, stdin, pump, _own: crate::ownchild::OwnChild::hold("sid-1") },
+        );
+        d.send_user_turn("sid-1", "hello", Delivery::Human(None)).await.unwrap();
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            BufReader::new(stdout).lines().next_line(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["message"]["content"], "hello");
+        match events.try_recv().expect("the user turn was posted") {
+            AdapterEvent::Message { payload, .. } => {
+                assert_eq!(payload["role"], "user");
+                assert_eq!(payload["text"], "hello");
+            }
+            other => panic!("expected a Message, got {other:?}"),
         }
     }
 

@@ -48,7 +48,7 @@ pub struct JoinResponse {
 }
 
 pub(super) fn not_found() -> AppError {
-    AppError::new(StatusCode::NOT_FOUND, "not found")
+    AppError::not_found("not found")
 }
 
 fn sealed(seed: &Seed) -> String {
@@ -62,7 +62,7 @@ fn b64_key(raw: &str) -> Option<[u8; 32]> {
     URL_SAFE_NO_PAD.decode(raw).ok()?.try_into().ok()
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "create_invite", user_id = %user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn create_invite(
     state: &impl ExtrasContext,
     user_id: Uuid,
@@ -123,7 +123,11 @@ pub async fn create_invite(
 /// create our link for `session_id`, run the handshake against
 /// the inviter, and activate on success. Any refusal leaves no row behind,
 /// and once the inviter may have committed, a refusal also closes its side.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "join", user_id = %user_id, session_id = %session_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %user_id, session_id = %session_id)
+)]
 pub async fn join(
     state: &impl ExtrasContext,
     user_id: Uuid,
@@ -131,11 +135,11 @@ pub async fn join(
     session_id: &str,
     label: &str,
 ) -> Result<Link, AppError> {
-    let inv = invite::parse(raw_invite)
-        .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "not a cctuiverse invite"))?;
-    client::check_url(state, &inv.base_url).await.map_err(|e| {
-        AppError::new(StatusCode::BAD_REQUEST, format!("the inviting server is not allowed: {e}"))
-    })?;
+    let inv =
+        invite::parse(raw_invite).map_err(|_| AppError::bad_request("not a cctuiverse invite"))?;
+    client::check_url(state, &inv.base_url)
+        .await
+        .map_err(|e| AppError::bad_request(format!("the inviting server is not allowed: {e}")))?;
     let seed = Seed::generate();
     let public_key = seed.public_key();
     let expires = chrono::Utc::now() + DEFAULT_EXPIRY;
@@ -188,16 +192,16 @@ pub async fn join(
                 a
             } else {
                 withdraw(state, &seed, id).await;
-                return Err(AppError::new(StatusCode::NOT_FOUND, REFUSED));
+                return Err(AppError::not_found(REFUSED));
             }
         }
         Ok((StatusCode::NOT_FOUND | StatusCode::TOO_MANY_REQUESTS, _)) => {
             discard(state, id).await;
-            return Err(AppError::new(StatusCode::NOT_FOUND, REFUSED));
+            return Err(AppError::not_found(REFUSED));
         }
         Ok(_) => {
             withdraw(state, &seed, id).await;
-            return Err(AppError::new(StatusCode::NOT_FOUND, REFUSED));
+            return Err(AppError::not_found(REFUSED));
         }
     };
     let (peer_key, peer_label, kind, room_name) = answer;
@@ -215,7 +219,7 @@ pub async fn join(
     .await?;
     let Some(row) = row else {
         withdraw(state, &seed, id).await;
-        return Err(AppError::new(StatusCode::CONFLICT, "the join was cancelled"));
+        return Err(AppError::conflict("the join was cancelled"));
     };
     let link = Link::from(row);
     activated(state, &link);
@@ -224,7 +228,7 @@ pub async fn join(
 
 /// Give up on a join the inviter may already have committed: close this side,
 /// keeping (or restoring) its key until the queued close notice settles.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "withdraw", link_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %id))]
 async fn withdraw(state: &impl ExtrasContext, seed: &Seed, id: Uuid) {
     let row: Result<Option<LinkRow>, _> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE cctuiverse_links SET state = 'closed', closed_at = COALESCE(closed_at, now()), \
@@ -262,7 +266,7 @@ fn accepted(
     Some((key, label, r.kind, room))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "discard", link_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(link_id = %id))]
 async fn discard(state: &impl ExtrasContext, id: Uuid) {
     let _ = sqlx::query("DELETE FROM cctuiverse_links WHERE id = $1 AND state = 'pending'")
         .bind(id)
@@ -287,7 +291,7 @@ pub fn signed_path(external_url: &str, request_path: &str) -> String {
 
 /// Inviter side of `POST /cctuiverse/v1/join`. Every refusal is the same 404.
 /// The token is checked before the joiner URL is resolved or a nonce stored.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "accept"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn accept(
     state: &impl ExtrasContext,
     caller: &str,

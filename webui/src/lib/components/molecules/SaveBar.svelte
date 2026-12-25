@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { beforeNavigate, goto } from '$app/navigation';
 	import { Button, ConfirmModal, Text } from '@dorsk/tsumikit';
+	import { pinnedBarClearance } from '#lib/composerClearance.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { guardVerdict, resumeOf, type Resume } from './unsaved-guard';
 
@@ -52,7 +53,7 @@
 </script>
 
 {#if dirty}
-	<div class="bar" role="region" aria-label={m.account_page_unsaved()} data-journey="save-bar">
+	<div class="bar" role="region" aria-label={m.account_page_unsaved()} data-journey="save-bar" {@attach pinnedBarClearance}>
 		<Text as="span" size="sm" tone="muted">
 			{changes ? m.account_page_unsaved_n({ n: changes }) : m.account_page_unsaved()}
 		</Text>
@@ -89,8 +90,5 @@
 		border-radius: var(--r-lg);
 		background: var(--bg-elevated);
 		box-shadow: var(--shadow-md);
-	}
-	.spacer {
-		flex: 1;
 	}
 </style>

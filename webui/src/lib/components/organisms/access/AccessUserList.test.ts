@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { UserRow } from '@bindings/UserRow';
 
 vi.mock('#lib/features.svelte.ts', () => ({ hasFeature: () => true }));
+vi.mock('#lib/components/organisms/EnrollMachineCard.svelte', () => ({ default: () => {} }));
 
 import AccessUserList from './AccessUserList.svelte';
 
@@ -44,6 +45,13 @@ describe('AccessUserList', () => {
 		expect(metaOf('ana')).toBe('2 machines · 1 machine online');
 		expect(metaOf('bo')).toBe('2 machines · offline');
 		expect(document.body.querySelector('[data-tsu="Dot"]')).toBeNull();
+	});
+
+	it('wraps the meta line and exposes it in full as a title', () => {
+		render([user('ana')], () => '1 machine online');
+		const mt = document.body.querySelector<HTMLElement>('[data-journey-key="ana"] .mt');
+		expect(mt?.getAttribute('title')).toBe('2 machines · 1 machine online');
+		expect(document.body.querySelector('[data-journey-key="ana"] .nm')?.getAttribute('title')).toBe('ana');
 	});
 
 	it('adds nothing when there is no presence to report', () => {

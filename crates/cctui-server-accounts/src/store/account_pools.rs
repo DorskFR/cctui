@@ -40,7 +40,7 @@ const COLS: &str = "id, user_id, name, strategy, failover, created_at";
 ///
 /// `owner` scopes the read the same way `get` does: `None` (the admin token, which has no
 /// user identity of its own) lists every user's pools rather than nobody's.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list_for_owner", owner = ?owner))]
+#[tracing::instrument(target = "otel", skip_all, fields(owner = ?owner))]
 pub async fn list_for_owner(
     exec: impl PgExecutor<'_>,
     owner: Option<Uuid>,
@@ -55,7 +55,7 @@ pub async fn list_for_owner(
 }
 
 /// One pool by id. `owner` scopes the read; `None` (the admin token) reads any.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get", pool_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(pool_id = %id))]
 pub async fn get(
     exec: impl PgExecutor<'_>,
     id: Uuid,
@@ -70,17 +70,21 @@ pub async fn get(
     .await
 }
 
-/// One pool by the name a spawn typed. Case-insensitive, matching the unique
-/// index, so `Perso` and `perso` are the same pool and neither can be created
-/// twice.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "by_name", user_id = %user_id))]
+/// One of the user's pools by the name a spawn typed.
+///
+/// Case-insensitive, matching the unique index, so `Perso` and `perso` are the
+/// same pool and neither can be created twice. A macro keeps its pool's id and
+/// sends that instead; a name wins over an id.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn by_name(
     exec: impl PgExecutor<'_>,
     user_id: Uuid,
     name: &str,
 ) -> Result<Option<AccountPool>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLS} FROM account_pools WHERE user_id = $1 AND lower(name) = lower($2)"
+        "SELECT {COLS} FROM account_pools \
+          WHERE user_id = $1 AND (lower(name) = lower($2) OR id::text = lower($2)) \
+          ORDER BY (lower(name) = lower($2)) DESC LIMIT 1"
     )))
     .bind(user_id)
     .bind(name)
@@ -89,7 +93,7 @@ pub async fn by_name(
 }
 
 /// The members of `pool_id` as stored, in election order.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "members", pool_id = %pool_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(pool_id = %pool_id))]
 pub async fn members(
     exec: impl PgExecutor<'_>,
     pool_id: Uuid,
@@ -127,7 +131,7 @@ pub struct PoolPatch<'a> {
     pub members: Option<&'a [Uuid]>,
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "create", user_id = %new.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %new.user_id))]
 pub async fn create(
     pool: &sqlx::PgPool,
     actor: &Actor,
@@ -161,7 +165,7 @@ pub async fn create(
 }
 
 /// Patch a pool and record the change. `None` when `owner` has no such pool.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "update", pool_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(pool_id = %id))]
 pub async fn update(
     pool: &sqlx::PgPool,
     actor: &Actor,
@@ -200,7 +204,7 @@ pub async fn update(
     Ok(Some(after))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "delete", pool_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(pool_id = %id))]
 pub async fn delete(
     pool: &sqlx::PgPool,
     actor: &Actor,
@@ -318,7 +322,11 @@ pub struct UsableMember {
 /// fails either test simply is not returned — the pool shrinks quietly to what
 /// is genuinely allowed rather than erroring, and the UI shows why from
 /// [`members`].
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "usable_members", pool_id = %pool_id, user_id = %user_id, family = %family))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(pool_id = %pool_id, user_id = %user_id, family = %family)
+)]
 pub async fn usable_members(
     exec: impl PgExecutor<'_>,
     pool_id: Uuid,
@@ -348,7 +356,11 @@ pub async fn usable_members(
 }
 
 /// Append a rebind to the session's history.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_rebind", session_id = %session_id, pool_id = ?pool_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(session_id = %session_id, pool_id = ?pool_id)
+)]
 pub async fn record_rebind(
     exec: impl PgExecutor<'_>,
     session_id: &str,
@@ -373,7 +385,7 @@ pub async fn record_rebind(
 }
 
 /// A session's account moves, newest first.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "rebinds_for_session", session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn rebinds_for_session(
     exec: impl PgExecutor<'_>,
     session_id: &str,
@@ -385,4 +397,57 @@ pub async fn rebinds_for_session(
     .bind(session_id)
     .fetch_all(exec)
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::PgPool;
+
+    async fn mk_user(db: &PgPool) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO users (id, name, key_hash) \
+             VALUES (gen_random_uuid(), 'pools-' || gen_random_uuid(), gen_random_uuid()::text) \
+             RETURNING id",
+        )
+        .fetch_one(db)
+        .await
+        .expect("seed user")
+    }
+
+    async fn mk_pool(db: &PgPool, user: Uuid, name: &str) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO account_pools (user_id, name, strategy, failover) \
+             VALUES ($1, $2, $3, false) RETURNING id",
+        )
+        .bind(user)
+        .bind(name)
+        .bind(STRATEGY_ORDERED)
+        .fetch_one(db)
+        .await
+        .expect("seed pool")
+    }
+
+    #[tokio::test]
+    async fn a_pool_answers_its_owner_by_name_and_by_id() {
+        let Some(url) = cctui_server_kernel::test_support::db_url("account_pool_by_id") else {
+            return;
+        };
+        let db = PgPool::connect(&url).await.expect("connect test db");
+        let (owner, other) = (mk_user(&db).await, mk_user(&db).await);
+        let work = mk_pool(&db, owner, "Work").await;
+        let id = work.to_string();
+        let found = async |user: Uuid, name: &str| {
+            by_name(&db, user, name).await.expect("look the pool up").map(|p| p.id)
+        };
+
+        assert_eq!(found(owner, "work").await, Some(work));
+        assert_eq!(found(owner, &id).await, Some(work));
+        assert_eq!(found(owner, &id.to_uppercase()).await, Some(work));
+        assert_eq!(found(other, &id).await, None);
+        assert_eq!(found(owner, "no such pool").await, None);
+
+        let named_like_it = mk_pool(&db, owner, &id).await;
+        assert_eq!(found(owner, &id).await, Some(named_like_it));
+    }
 }

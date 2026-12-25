@@ -8,7 +8,7 @@
 
 /// `reqwest` has no built-in provider: a `Client` built before this panics.
 pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
 }
 
 pub mod adapter_probe;
@@ -18,6 +18,7 @@ pub mod agenttool;
 pub mod askhook;
 pub mod blobs;
 pub mod bus;
+pub mod callrepeat;
 pub mod childenv;
 pub mod childwatch;
 pub mod client;
@@ -30,6 +31,7 @@ pub mod dispatch_codex;
 pub mod doctor;
 pub mod enroll;
 pub mod fatal;
+pub mod first_prompt;
 pub mod followledger;
 pub mod framegate;
 pub mod git;
@@ -38,6 +40,8 @@ pub mod harden;
 pub mod harness_update;
 pub mod hook_policy;
 pub mod imagepost;
+mod jsonfile;
+pub mod launcher;
 pub mod launchgate;
 pub mod listdirs;
 pub mod loopwatch;
@@ -46,11 +50,13 @@ pub mod maintenance;
 pub mod mcp;
 pub mod mcpready;
 pub mod offsets;
+pub mod ownchild;
 pub mod plugins;
 pub mod preamble;
 pub mod preflight;
 pub mod preview;
 pub mod readfile;
+pub mod replyledger;
 pub mod resources;
 pub mod runlock;
 pub mod runtime;

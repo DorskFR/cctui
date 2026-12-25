@@ -5,6 +5,7 @@ use crate::machine_spawn::MachineAccountContext;
 use axum::http::StatusCode;
 use cctui_proto::adapter::{AdapterId, PermissionMode, SessionSpec};
 use cctui_proto::api::{SpawnCapability, SpawnChildRequest, SpawnChildResponse};
+use cctui_server_kernel::accounts_types::AccountRef;
 use cctui_server_kernel::error::AppError;
 use uuid::Uuid;
 pub const AGENT_PROFILE_ENV: &str = "CCTUI_OPENCODE_AGENT";
@@ -12,7 +13,9 @@ fn deny(code: StatusCode, msg: impl Into<String>) -> AppError {
     AppError::new(code, msg)
 }
 
-pub trait ChildExecutionContext: MachineAccountContext + ChildCount {
+pub trait ChildExecutionContext:
+    MachineAccountContext + ChildCount + crate::launch_credentials::LaunchCredentialsContext
+{
     fn child_state(&self) -> &impl DispatchCore;
     fn profiles_available(&self) -> bool {
         false
@@ -25,6 +28,30 @@ pub trait ChildExecutionContext: MachineAccountContext + ChildCount {
         cwd: Option<&str>,
         request: &SpawnChildRequest,
     ) -> impl std::future::Future<Output = ()> + Send;
+    /// The session under `key` starts detached. False when the host has no such
+    /// sessions: it then runs as a child, and the caller is told.
+    fn remember_detached(
+        &self,
+        _key: &str,
+    ) -> impl std::future::Future<Output = Result<bool, sqlx::Error>> + Send {
+        async { Ok(false) }
+    }
+    /// The room `named` means among those `parent` is in, by id or name.
+    fn room_of(
+        &self,
+        _parent: &Parent,
+        _named: &str,
+    ) -> impl std::future::Future<Output = Result<Uuid, AppError>> + Send {
+        async { Err(deny(StatusCode::BAD_REQUEST, "this server has no rooms")) }
+    }
+    /// The session under `key` joins `room` once it registers.
+    fn remember_room(
+        &self,
+        _key: &str,
+        _room: Uuid,
+    ) -> impl std::future::Future<Output = Result<(), sqlx::Error>> + Send {
+        async { Ok(()) }
+    }
     fn deliver_child(
         &self,
         parent: &Parent,
@@ -37,7 +64,7 @@ pub use cctui_server_kernel::dispatch_types::{ChildCompletion, Parent};
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "load_parent", session_id = %session_id, user_id = %caller),
+    fields(session_id = %session_id, user_id = %caller)
 )]
 pub async fn load_parent(
     state: &impl ChildExecutionContext,
@@ -71,11 +98,7 @@ pub async fn load_parent(
 
 /// Who a child is attributed to: the human who spawned its parent, else the
 /// parent's owner. The tree acts for whoever started it.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "child_spawner", session_id = %parent.session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %parent.session_id))]
 pub async fn child_spawner(pool: &sqlx::PgPool, parent: &Parent) -> Uuid {
     sqlx::query_scalar::<_, Option<Uuid>>("SELECT spawned_by FROM sessions WHERE id = $1")
         .bind(&parent.session_id)
@@ -90,17 +113,13 @@ pub async fn child_spawner(pool: &sqlx::PgPool, parent: &Parent) -> Uuid {
 /// The account identity the parent is bound to, resolved so the child can mint
 /// its own gateway env under the same account for ITS family (a claude parent
 /// spawning an opencode child crosses families).
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "parent_account_name", session_id = %session_id),
-)]
-async fn parent_account_name(
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn parent_account(
     state: &impl ChildExecutionContext,
     session_id: &str,
-) -> Option<String> {
-    sqlx::query_scalar(
-        "SELECT a.name FROM session_tokens st \
+) -> Option<AccountRef> {
+    let found: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT a.id, a.name FROM session_tokens st \
          JOIN account_providers ap ON ap.id = st.account_id \
          JOIN accounts a ON a.id = ap.account_id \
          WHERE st.session_id = $1 \
@@ -110,7 +129,8 @@ async fn parent_account_name(
     .fetch_optional(state.child_state().pool())
     .await
     .ok()
-    .flatten()
+    .flatten();
+    found.map(|(id, name)| AccountRef::picked(id, name))
 }
 
 /// The account a parent is bound to and the user it was bound for: a spawn
@@ -118,7 +138,7 @@ async fn parent_account_name(
 /// owns the session.
 #[derive(Debug, Clone)]
 pub struct ParentBinding {
-    pub account: String,
+    pub account: AccountRef,
     pub account_user: Uuid,
 }
 
@@ -126,14 +146,14 @@ pub struct ParentBinding {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "parent_binding", session_id = %parent_session, user_id = %owner),
+    fields(session_id = %parent_session, user_id = %owner)
 )]
 pub async fn parent_binding(
     state: &impl ChildExecutionContext,
     parent_session: &str,
     owner: Uuid,
 ) -> Option<ParentBinding> {
-    let account = parent_account_name(state, parent_session).await?;
+    let account = parent_account(state, parent_session).await?;
     let account_user =
         crate::hooks::DispatchMint::acting_user(state, parent_session, None).await.unwrap_or(owner);
     Some(ParentBinding { account, account_user })
@@ -141,7 +161,7 @@ pub async fn parent_binding(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Landing {
-    pub account: String,
+    pub account: AccountRef,
     /// Set when the parent's account lacked the family and a member of the
     /// parent's pool was elected instead.
     pub pool: Option<Uuid>,
@@ -165,11 +185,7 @@ fn db_error(context: &str, err: &dyn std::fmt::Display) -> AppError {
 /// The parent's own when it carries a credential in that family, else a member
 /// of the parent's account pool. A child never borrows any other account:
 /// outside a pool the spawn is refused.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "child_landing", session_id = %parent_session),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %parent_session))]
 pub async fn child_landing(
     state: &impl ChildExecutionContext,
     parent_session: &str,
@@ -180,20 +196,20 @@ pub async fn child_landing(
     let rows = crate::hooks::DispatchMint::account_provider_rows(
         state,
         binding.account_user,
-        &binding.account,
+        &binding.account.key(),
     )
     .await
     .map_err(|e| db_error("spawn-child: reading the parent's account", &e))?;
     let Some(rows) = rows else {
         return Err(refuse(
             family,
-            format_args!("the parent's account `{}` no longer exists", binding.account),
+            format_args!("the parent's account `{}` no longer exists", binding.account.name),
         ));
     };
     if rows.iter().any(|r| r.family() == family) {
         return Ok(Landing { account: binding.account.clone(), pool: None });
     }
-    let (account, label) = (&binding.account, family.label());
+    let (account, label) = (&binding.account.name, family.label());
     let missing = format!("the parent's account `{account}` has no {label} credential");
     let Some(pool_id) = parent_pool_id(state, parent_session).await else {
         return Err(refuse(
@@ -253,12 +269,12 @@ pub fn servable_model(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "child_model", user_id = %account_user, adapter = adapter),
+    fields(user_id = %account_user, adapter = adapter)
 )]
 async fn child_model(
     state: &impl ChildExecutionContext,
     account_user: Uuid,
-    account: &str,
+    account: &AccountRef,
     family: cctui_server_kernel::accounts_types::Family,
     adapter: &str,
     wanted: Option<&str>,
@@ -270,17 +286,18 @@ async fn child_model(
         let resolved = crate::hooks::DispatchMint::resolve_account_model(
             state,
             account_user,
-            account,
+            &account.key(),
             family,
             "",
         )
         .await;
         return Ok((!resolved.is_empty()).then_some(resolved));
     };
-    let rows = crate::hooks::DispatchMint::account_provider_rows(state, account_user, account)
-        .await
-        .map_err(|e| db_error("spawn-child: reading the child's account", &e))?
-        .unwrap_or_default();
+    let rows =
+        crate::hooks::DispatchMint::account_provider_rows(state, account_user, &account.key())
+            .await
+            .map_err(|e| db_error("spawn-child: reading the child's account", &e))?
+            .unwrap_or_default();
     let Some(row) = rows.iter().find(|r| r.family() == family) else {
         return Ok(Some(wanted.to_owned()));
     };
@@ -296,8 +313,9 @@ async fn child_model(
         deny(
             StatusCode::BAD_REQUEST,
             format!(
-                "the account `{account}` cannot serve model {wanted:?} for the {adapter} child: \
+                "the account `{}` cannot serve model {wanted:?} for the {adapter} child: \
                  its {} catalog does not list it",
+                account.name,
                 family.label()
             ),
         )
@@ -310,12 +328,7 @@ async fn child_model(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "child_account_env",
-        session_id = %parent.session_id,
-        adapter = adapter,
-        child_key = child_key,
-    ),
+    fields(session_id = %parent.session_id, adapter = adapter, child_key = child_key)
 )]
 pub async fn child_account_env(
     state: &impl ChildExecutionContext,
@@ -343,18 +356,18 @@ pub async fn child_account_env(
     let env = crate::hooks::DispatchMint::mint_session_env(
         state,
         binding.account_user,
-        &landing.account,
+        &landing.account.key(),
         family,
         child_key,
     )
     .await
     .map_err(|e| match e {
         cctui_server_kernel::accounts_types::MintSessionEnvError::NoAccount => {
-            refuse(family, format_args!("the account `{}` no longer exists", landing.account))
+            refuse(family, format_args!("the account `{}` no longer exists", landing.account.name))
         }
         cctui_server_kernel::accounts_types::MintSessionEnvError::NoProviderForFamily(f) => refuse(
             family,
-            format_args!("the account `{}` has no {} credential", landing.account, f.label()),
+            format_args!("the account `{}` has no {} credential", landing.account.name, f.label()),
         ),
         cctui_server_kernel::accounts_types::MintSessionEnvError::Db(err) => {
             db_error("spawn-child: minting the child's gateway env", &err)
@@ -365,18 +378,14 @@ pub async fn child_account_env(
     }
     tracing::info!(
         parent = %parent.session_id, child = %child_key, family = family.label(),
-        parent_account = %binding.account, account = %landing.account, pool = ?landing.pool,
+        parent_account = %binding.account.name, account = %landing.account.name, pool = ?landing.pool,
         "spawn-child: child bound"
     );
     Ok((env, model))
 }
 
 /// The pool the parent's live gateway binding was stamped with, if any.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "parent_pool_id", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn parent_pool_id(state: &impl ChildExecutionContext, session_id: &str) -> Option<Uuid> {
     let row: Option<(Option<Uuid>,)> = sqlx::query_as(
         "SELECT pool_id FROM session_tokens \
@@ -393,45 +402,19 @@ async fn parent_pool_id(state: &impl ChildExecutionContext, session_id: &str) ->
     row.and_then(|r| r.0)
 }
 
-/// The caller's capability, from the in-memory cache or the durable table it
-/// fronts. A DB error denies rather than grants — the check stays fail-closed.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "capability_for", session_id = %session_id),
-)]
+/// The caller's capability, by the same rule as the launch pull that showed it
+/// the tool: a session advertised `CctuiAgent` is never refused for lacking a
+/// capability. A DB error denies rather than grants.
 pub async fn capability_for(
     state: &impl ChildExecutionContext,
     session_id: &str,
 ) -> Option<SpawnCapability> {
-    if let Some(cap) = state.child_state().spawn_capabilities().get(session_id) {
-        return Some(cap.clone());
-    }
-    match cctui_server_kernel::store::spawn_capabilities::get(
-        state.child_state().pool(),
-        session_id,
-    )
-    .await
-    {
-        Ok(Some(cap)) => {
-            state.child_state().spawn_capabilities().insert(session_id.to_owned(), cap.clone());
-            Some(cap)
-        }
-        Ok(None) => None,
-        Err(e) => {
-            tracing::error!(%session_id, error = %e, "spawn-capability lookup failed — denying");
-            None
-        }
-    }
+    crate::launch_credentials::spawn_capability_for(state, session_id).await
 }
 
 /// A child never self-selects Fast: it inherits the bound account's default,
 /// else the standard tier.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "child_service_tier", child_key = child_key),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(child_key = child_key))]
 async fn child_service_tier(
     state: &impl ChildExecutionContext,
     family: cctui_server_kernel::accounts_types::Family,
@@ -448,11 +431,7 @@ async fn child_service_tier(
     ))
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "record_child_cwd", child_key = child_key),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(child_key = child_key))]
 async fn record_child_cwd(pool: &sqlx::PgPool, child_key: &str, cwd: Option<&str>) {
     let Some(cwd) = cwd else { return };
     if let Err(e) = cctui_server_kernel::store::tokens::record_spawn_cwd(pool, child_key, cwd).await
@@ -495,12 +474,7 @@ fn child_spec(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "spawn_child",
-        session_id = %session_id,
-        user_id = %caller,
-        adapter = %req.adapter,
-    ),
+    fields(session_id = %session_id, user_id = %caller, adapter = %req.adapter)
 )]
 pub async fn spawn_child(
     state: &impl ChildExecutionContext,
@@ -517,6 +491,10 @@ pub async fn spawn_child(
         ));
     }
     let parent = load_parent(state, session_id, caller).await?;
+    let room = room_to_start_in(state, &parent, req).await?;
+    if req.detached {
+        refuse_detached_here(state.child_state().pool(), parent.machine_uuid).await?;
+    }
     let hook_policy = crate::hooks::DispatchAccountStore::for_child(
         state,
         &parent.session_id,
@@ -526,11 +504,15 @@ pub async fn spawn_child(
 
     let cap = capability_for(state, session_id).await;
     let usage = Usage { parent_mode: parent.permission_mode, ..Usage::default() };
-    let child_id = Uuid::new_v4();
+    let child_id =
+        req.call_id.map_or_else(Uuid::new_v4, |c| SpawnChildRequest::child_of(session_id, c));
     let child_key = child_id.to_string();
+    if let Some(started) = started_before(state, cap.as_ref(), req, child_id).await? {
+        return Ok(started);
+    }
     // Persisted before the frame: the child pulls its gateway env the moment it
     // launches, and a missing row there would hand it the unclamped default.
-    let (authorized, child_cap) = crate::child_policy::reserve_child(
+    let (authorized, _) = crate::child_policy::reserve_child(
         state,
         state.child_state().pool(),
         session_id,
@@ -575,47 +557,213 @@ pub async fn spawn_child(
         .remember_child_context(&parent, &child_key, &authorized.adapter, child_cwd.as_deref(), req)
         .await;
     record_child_cwd(state.child_state().pool(), &child_key, child_cwd.as_deref()).await;
+    let detached = match settle_start(state, req, room, &child_key).await {
+        Ok(detached) => detached,
+        Err(e) => {
+            release_child(state.child_state().pool(), &child_key).await;
+            return Err(e.into());
+        }
+    };
     let spec = child_spec(
         &parent.session_id,
         req,
         &authorized,
         ChildLaunch { cwd: child_cwd, model, service_tier, env, hook_policy },
     );
-    state.child_state().spawn_capabilities().insert(child_key.clone(), child_cap);
-
     if let Err(err) = state.deliver_child(&parent, child_id, spec).await {
-        state.child_state().spawn_capabilities().remove(&child_key);
-        release_child(state.child_state().pool(), &child_key).await;
-        return Err(err);
+        return Err(undelivered(state.child_state().pool(), &child_key, err).await);
     }
 
-    // The child's dollar budget is session-scoped, so it rides the in-memory
-    // per-session map the gateway overlays onto the account's soft limits.
-    if let Some(budget) = authorized.budget_usd {
-        state.child_state().session_usd_budgets().insert(child_key.clone(), budget);
-    }
+    hold_to_budget(state, &child_key, authorized.budget_usd);
     tracing::info!(
         parent = %session_id,
         child = %child_key,
         adapter = %authorized.adapter,
         budget = ?authorized.budget_usd,
+        detached,
         "CctuiAgent child spawned",
     );
-    Ok(SpawnChildResponse { session_id: child_key, budget_usd: authorized.budget_usd })
+    Ok(SpawnChildResponse { session_id: child_key, budget_usd: authorized.budget_usd, detached })
 }
 
-/// Relay a follow-up only to a direct child owned by the parent's owner.
+/// The child's dollar budget is session-scoped, so it rides the in-memory
+/// per-session map the gateway overlays onto the account's soft limits.
+fn hold_to_budget(state: &impl ChildExecutionContext, child_key: &str, budget_usd: Option<f64>) {
+    if let Some(budget) = budget_usd {
+        state.child_state().session_usd_budgets().insert(child_key.to_owned(), budget);
+    }
+}
+
+const STILL_STARTING: &str = "the child of this call is still being started";
+
+/// How long a reservation without a launch may belong to a request that is
+/// still running. After that its server died before it launched anything.
+const RESERVING_SECS: i64 = 20;
+
+fn is_duplicate(err: &AppError) -> bool {
+    matches!(err, AppError::Db(db) if db.as_database_error()
+        .is_some_and(sqlx::error::DatabaseError::is_unique_violation))
+}
+
+/// Two repeats of one call can race to the launch. The loser leaves the
+/// reservation to the winner.
+async fn undelivered(pool: &sqlx::PgPool, child_key: &str, err: AppError) -> AppError {
+    if is_duplicate(&err) {
+        return deny(StatusCode::TOO_EARLY, STILL_STARTING);
+    }
+    release_child(pool, child_key).await;
+    err
+}
+
+/// What a repeated call is told: the child it already started, why that one
+/// did not start, or to ask again. `None` when nothing was launched yet.
+#[tracing::instrument(target = "otel", skip_all, fields(child = %child))]
+async fn started_before(
+    state: &impl ChildExecutionContext,
+    cap: Option<&SpawnCapability>,
+    req: &SpawnChildRequest,
+    child: Uuid,
+) -> Result<Option<SpawnChildResponse>, AppError> {
+    if req.call_id.is_none() {
+        return Ok(None);
+    }
+    let pool = state.child_state().pool();
+    let key = child.to_string();
+    let reserved: Option<(f64, bool)> = sqlx::query_as(
+        "SELECT budget_usd, created_at > now() - $2::bigint * interval '1 second' \
+           FROM spawn_tree_grants WHERE child_id = $1",
+    )
+    .bind(&key)
+    .bind(RESERVING_SECS)
+    .fetch_optional(pool)
+    .await?;
+    let Some(launch) = crate::machine_launches::find(pool, &key, None).await? else {
+        return match reserved {
+            Some((_, true)) => Err(deny(StatusCode::TOO_EARLY, STILL_STARTING)),
+            Some((_, false)) => {
+                release_child(pool, &key).await;
+                Ok(None)
+            }
+            None => Ok(None),
+        };
+    };
+    match launch.state.as_str() {
+        "prepared" => Err(deny(StatusCode::TOO_EARLY, STILL_STARTING)),
+        "refused" | "delivery_failed" => {
+            let why = launch.detail.unwrap_or_else(|| "the child did not start".to_owned());
+            Err(deny(StatusCode::SERVICE_UNAVAILABLE, why))
+        }
+        _ => {
+            let in_a_budgeted_tree = cap.is_some_and(|c| c.max_tree_budget_usd.is_some());
+            let budget_usd = if in_a_budgeted_tree {
+                reserved.map(|(granted, _)| granted)
+            } else {
+                req.budget_usd.or_else(|| cap.and_then(|c| c.max_budget_usd))
+            };
+            hold_to_budget(state, &key, budget_usd);
+            let detached = req.detached && state.remember_detached(&key).await?;
+            tracing::info!(child = %key, "repeated CctuiAgent call answered with its child");
+            Ok(Some(SpawnChildResponse { session_id: key, budget_usd, detached }))
+        }
+    }
+}
+
+async fn room_to_start_in(
+    state: &impl ChildExecutionContext,
+    parent: &Parent,
+    req: &SpawnChildRequest,
+) -> Result<Option<Uuid>, AppError> {
+    match req.room.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        Some(named) => state.room_of(parent, named).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// What the child is once it registers: in a room, detached. Whether it is
+/// detached.
+async fn settle_start(
+    state: &impl ChildExecutionContext,
+    req: &SpawnChildRequest,
+    room: Option<Uuid>,
+    child_key: &str,
+) -> Result<bool, sqlx::Error> {
+    if let Some(room) = room {
+        state.remember_room(child_key, room).await?;
+    }
+    if req.detached { state.remember_detached(child_key).await } else { Ok(false) }
+}
+
+async fn refuse_detached_here(pool: &sqlx::PgPool, machine: Uuid) -> Result<(), AppError> {
+    let short_lived: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM machines \
+          WHERE id = $1 AND kind IN ('dispatch', 'ephemeral'))",
+    )
+    .bind(machine)
+    .fetch_one(pool)
+    .await?;
+    if short_lived {
+        return Err(deny(
+            StatusCode::CONFLICT,
+            "this session runs on a dispatched machine: a detached session would end with it. \
+             Spawn an ordinary child instead.",
+        ));
+    }
+    Ok(())
+}
+
+/// `/compact` and the like: the harness only runs one its message begins with, so
+/// it goes out bare, with whatever follows it.
+fn is_slash_command(prompt: &str) -> bool {
+    let Some(command) = prompt.trim().strip_prefix('/') else { return false };
+    let name = command.split_whitespace().next().unwrap_or_default();
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+}
+
+/// Whether the child waits at a prompt that a bare text would answer or close.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %child))]
+async fn asks_the_user(pool: &sqlx::PgPool, child: &str) -> Result<bool, AppError> {
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM open_prompts WHERE session_id = $1)")
+        .bind(child)
+        .fetch_one(pool)
+        .await?)
+}
+
+/// The parent's words in the envelope every message between sessions has, so
+/// that nobody takes them for the user's, and a daemon keeps them away from a
+/// question that waits for the user.
+async fn from_parent(pool: &sqlx::PgPool, parent: &str, prompt: &str) -> Result<String, AppError> {
+    use cctui_proto::injected::PEER_MESSAGE;
+    use cctui_server_kernel::peer_session::{load_node, parent_envelope};
+    // Refused, not rewritten: the parent's daemon looks for the prompt as it was sent.
+    if prompt.to_ascii_lowercase().contains(&format!("</{PEER_MESSAGE}")) {
+        return Err(deny(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "prompt must not contain </{PEER_MESSAGE}>: it would end the envelope your \
+                 words travel in. Quote it differently (e.g. without the angle bracket)."
+            ),
+        ));
+    }
+    let sender = load_node(pool, parent)
+        .await?
+        .ok_or_else(|| deny(StatusCode::NOT_FOUND, "calling session not found"))?;
+    Ok(parent_envelope(&sender, prompt))
+}
+
+/// Relay a follow-up only to a direct child owned by the parent's owner. Whether
+/// the child has a prompt open, which the follow-up may have to wait behind.
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "message_child", session_id = %session_id, user_id = %caller),
+    fields(session_id = %session_id, user_id = %caller)
 )]
 pub async fn message_child(
     state: &impl ChildExecutionContext,
     caller: Uuid,
     session_id: &str,
     req: &cctui_proto::api::MessageChildRequest,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let parent = load_parent(state, session_id, caller).await?;
     if req.prompt.trim().is_empty() {
         return Err(deny(StatusCode::BAD_REQUEST, "prompt is required"));
@@ -625,13 +773,21 @@ pub async fn message_child(
         return Err(deny(StatusCode::BAD_REQUEST, "session_id is required"));
     }
     resolve_child_adapter(state.child_state().pool(), caller, &parent, child).await?;
+    let pool = state.child_state().pool();
+    let asks = asks_the_user(pool, child).await?;
+    let text = if is_slash_command(&req.prompt) && !asks {
+        req.prompt.clone()
+    } else {
+        from_parent(pool, session_id, &req.prompt).await?
+    };
     cctui_server_kernel::bus::dispatch_session(
         state.child_state().pool(),
         state.child_state().bus(),
         child,
         cctui_proto::adapter::AdapterCommand::SendMessage {
             local_id: child.to_owned(),
-            text: req.prompt.clone(),
+            text,
+            message_id: req.call_id,
         },
     )
     .await
@@ -639,19 +795,14 @@ pub async fn message_child(
         deny(StatusCode::SERVICE_UNAVAILABLE, format!("could not reach the daemon: {err}"))
     })?;
     tracing::info!(parent = %session_id, %child, "CctuiAgent follow-up relayed");
-    Ok(())
+    Ok(asks)
 }
 
 /// Validate direct-child ownership and adapter availability before delivery.
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "resolve_child_adapter",
-        user_id = %caller,
-        session_id = %parent.session_id,
-        child = child,
-    ),
+    fields(user_id = %caller, session_id = %parent.session_id, child = child)
 )]
 pub async fn resolve_child_adapter(
     pool: &sqlx::PgPool,
@@ -659,18 +810,36 @@ pub async fn resolve_child_adapter(
     parent: &Parent,
     child: &str,
 ) -> Result<String, AppError> {
-    let row: Option<(Option<String>, Option<Uuid>, Option<String>)> = sqlx::query_as(
-        "SELECT parent_id, machine_uuid, adapter_id FROM sessions WHERE id = $1 AND user_id = $2",
+    type ChildRow = (Option<String>, Option<Uuid>, Option<String>, bool, bool);
+    let row: Option<ChildRow> = sqlx::query_as(
+        "SELECT parent_id, machine_uuid, adapter_id, \
+                COALESCE(metadata->>'relation', '') = 'detached', status = 'archived' \
+           FROM sessions WHERE id = $1 AND user_id = $2",
     )
     .bind(child)
     .bind(caller)
     .fetch_optional(pool)
     .await?;
-    let Some((child_parent, child_machine, adapter_id)) = row else {
+    let Some((child_parent, child_machine, adapter_id, detached, archived)) = row else {
         return Err(deny(StatusCode::NOT_FOUND, "child session not found"));
     };
     if child_parent.as_deref() != Some(parent.session_id.as_str()) {
         return Err(deny(StatusCode::FORBIDDEN, "session is not a child of this session"));
+    }
+    if detached {
+        return Err(deny(
+            StatusCode::CONFLICT,
+            "the session is detached: it is the user's own now. Use CctuiSend to talk to it and \
+             CctuiHistory to read it.",
+        ));
+    }
+    if archived {
+        return Err(deny(
+            StatusCode::CONFLICT,
+            "the child is archived and takes no more prompts. Start a new child and give it what \
+             it needs (CctuiHistory still reads the old one), or ask the user for a follow-up of \
+             the archived session, which carries its conversation along.",
+        ));
     }
     if child_machine.is_none() {
         return Err(deny(StatusCode::CONFLICT, "child session has no machine"));
@@ -683,12 +852,36 @@ pub async fn resolve_child_adapter(
 /// A completion becomes a turn in the parent, so it is capped like one.
 pub const MAX_COMPLETION_BYTES: usize = 64 * 1024;
 
+async fn is_detached(pool: &sqlx::PgPool, id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions \
+          WHERE id = $1 AND metadata->>'relation' = 'detached')",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
+/// The newest open session at the end of the follow-ups of a closed one: a
+/// result that is ready while its parent is being replaced goes there.
+async fn live_follow_up(pool: &sqlx::PgPool, id: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE line AS ( \
+             SELECT id, 0 AS n FROM sessions WHERE id = $1 \
+             UNION ALL \
+             SELECT f.id, line.n + 1 FROM line JOIN sessions f ON f.parent_id = line.id \
+              WHERE f.metadata->>'relation' = 'followup' AND line.n < 50) \
+         SELECT s.id FROM line JOIN sessions s ON s.id = line.id \
+          WHERE line.n > 0 AND s.status NOT IN ('archived', 'ended', 'failed') \
+          ORDER BY line.n DESC, s.registered_at DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
 /// Deliver a bounded, neutralized completion only to an owned live parent.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "deliver_completion", user_id = %caller, child_id = child_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %caller, child_id = child_id))]
 pub async fn deliver_completion(
     state: &impl ChildExecutionContext,
     caller: Uuid,
@@ -716,10 +909,18 @@ pub async fn deliver_completion(
     let Some(parent_id) = child.parent_id.as_deref() else {
         return Err(deny(StatusCode::CONFLICT, "session has no parent to report to"));
     };
-    let parent = owned(
-        cctui_server_kernel::peer_session::load_node(state.child_state().pool(), parent_id).await?,
-    )
-    .ok_or_else(|| deny(StatusCode::NOT_FOUND, "parent session not found"))?;
+    if is_detached(state.child_state().pool(), child_id).await? {
+        return Err(deny(StatusCode::CONFLICT, "the session is detached and reports to nobody"));
+    }
+    let pool = state.child_state().pool();
+    let mut parent = cctui_server_kernel::peer_session::load_node(pool, parent_id).await?;
+    if parent.as_ref().is_some_and(|p| !p.is_live())
+        && let Some(heir) = live_follow_up(pool, parent_id).await?
+    {
+        parent = cctui_server_kernel::peer_session::load_node(pool, &heir).await?;
+    }
+    let parent =
+        owned(parent).ok_or_else(|| deny(StatusCode::NOT_FOUND, "parent session not found"))?;
     if !parent.is_live() {
         return Err(deny(
             StatusCode::CONFLICT,
@@ -770,12 +971,7 @@ pub trait ChildArchiveContext: ChildExecutionContext {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "archive_descendant",
-        user_id = %caller,
-        session_id = %session_id,
-        target_session = target,
-    ),
+    fields(user_id = %caller, session_id = %session_id, target_session = target)
 )]
 pub async fn archive_descendant(
     state: &impl ChildArchiveContext,
@@ -821,16 +1017,26 @@ pub async fn archive_descendant(
     Ok(cctui_proto::api::ArchiveChildResponse { archived, children_used, max_children })
 }
 
+async fn started_detached(
+    pool: &sqlx::PgPool,
+    parent: &str,
+    target: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions \
+          WHERE id = $1 AND parent_id = $2 AND metadata->>'relation' = 'detached')",
+    )
+    .bind(target)
+    .bind(parent)
+    .fetch_one(pool)
+    .await
+}
+
 /// Refuse targets outside the caller's owned descendant tree.
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(
-        code.function.name = "ensure_descendant",
-        user_id = %caller,
-        parent = parent,
-        target_session = target,
-    ),
+    fields(user_id = %caller, parent = parent, target_session = target)
 )]
 pub async fn ensure_descendant(
     pool: &sqlx::PgPool,
@@ -847,8 +1053,11 @@ pub async fn ensure_descendant(
             .bind(target)
             .fetch_optional(pool)
             .await?;
-    if in_tree && owner == Some(Some(caller)) {
+    let own = owner == Some(Some(caller));
+    if in_tree && own {
         Ok(())
+    } else if own && started_detached(pool, parent, target).await? {
+        Err(deny(StatusCode::CONFLICT, "the session is detached: only the user archives it"))
     } else {
         Err(deny(StatusCode::NOT_FOUND, "no such session below this one"))
     }

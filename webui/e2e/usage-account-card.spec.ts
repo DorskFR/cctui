@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { session, stubApi, watch } from './tiles.fixture';
+import { resize, session, stubApi, watch } from './tiles.fixture';
 
 const SHOTS = process.env.ACCOUNT_CARD_SHOTS;
 const ACCT = 'acct-1';
@@ -115,7 +115,6 @@ async function stub(page: Page, dockWidth?: number) {
 					header_pin: false
 				}))
 			});
-		if (path === '/accounts/usage/closes') return route.fulfill({ json: { closes: [], summary: [] } });
 		const history = /^\/accounts\/([^/]+)\/usage\/history$/.exec(path);
 		if (history) return route.fulfill({ json: { account_id: history[1], samples: [] } });
 		const one = /^\/accounts\/([^/]+)\/usage$/.exec(path);
@@ -226,59 +225,50 @@ function assertCapZone(l: Layout, tag: string) {
 }
 
 test.describe('account card', () => {
-	test('stats dock at 460px', async ({ page }) => {
+	test('the stats panel has one row per account, the card stays on the accounts page', async ({ page }) => {
 		const errors = watch(page);
 		await page.setViewportSize({ width: 1400, height: 1100 });
-		await stub(page, 460);
-		await page.addInitScript(() => localStorage.setItem('cctui_list_view', 'list'));
+		await stub(page, 360);
 		await page.goto('/sessions', { waitUntil: 'domcontentloaded' });
-		const card = page.locator('aside.dock article.acct');
-		await expect(card).toBeVisible({ timeout: 30_000 });
-		await expect(card.locator('[data-tsu="CapBar"]')).toHaveCount(8, { timeout: 20_000 });
-		const l = await layout(page, 'aside.dock');
-		console.log('dock', JSON.stringify(l));
-		if (SHOTS) await card.screenshot({ path: `${SHOTS}/dock-460.png` });
-		expect.soft(l.head).not.toMatch(/Claude|Codex/);
-		assertSeparators(l, 'dock', 'stacked');
-		assertCapZone(l, 'dock');
-		assertReadoutColumn(await readoutColumns(page, 'aside.dock'), 'dock');
+		const list = page.locator('aside.dock [data-journey="account-usage"]');
+		await expect(list.locator('.usage-row')).toHaveCount(
+			PROVIDERS.filter((p) => WINDOWS[p.id].some((w) => w.key === 'session' || w.key === 'weekly_all')).length
+		);
+		await expect(list).toContainText('5h');
+		await expect(page.locator('aside.dock article.acct')).toHaveCount(0);
+		const inside = await list.evaluate((el) => el.scrollWidth <= el.clientWidth);
+		expect(inside, 'nothing runs out of the panel').toBe(true);
+		if (SHOTS) await page.locator('aside.dock').screenshot({ path: `${SHOTS}/panel-accounts.png` });
 		expect(errors).toEqual([]);
 	});
 
-	test('accounts page at 1600px', async ({ page }) => {
+	test('accounts page at 1600px and on phones of 412px and 360px', async ({ page }) => {
+		test.setTimeout(60_000);
 		await page.setViewportSize({ width: 1600, height: 1000 });
 		await stub(page);
 		await page.goto('/settings/accounts', { waitUntil: 'domcontentloaded' });
 		const card = page.locator('main article.acct').first();
 		await expect(card).toBeVisible({ timeout: 30_000 });
-		await expect(card.locator('[data-tsu="CapBar"]')).toHaveCount(8, { timeout: 20_000 });
-		const l = await layout(page, 'main');
-		console.log('page', JSON.stringify(l));
-		if (SHOTS) await card.screenshot({ path: `${SHOTS}/page-1600.png` });
-		expect.soft(l.head).not.toMatch(/Claude|Codex/);
-		assertSeparators(l, 'page', 'side');
-		assertCapZone(l, 'page');
-		assertReadoutColumn(await readoutColumns(page, 'main'), 'page');
+		for (const [width, height, tag, sections] of [
+			[1600, 1000, 'page', 'side'],
+			[412, 900, 'phone-412', 'stacked'],
+			[360, 900, 'phone-360', 'stacked']
+		] as const)
+			await test.step(tag, async () => {
+				await resize(page, { width, height });
+				await expect(card.locator('[data-tsu="CapBar"]')).toHaveCount(8, { timeout: 20_000 });
+				const l = await layout(page, 'main');
+				console.log(tag, JSON.stringify(l));
+				if (SHOTS) await card.screenshot({ path: `${SHOTS}/page-${width}.png` });
+				expect.soft(l.head).not.toMatch(/Claude|Codex/);
+				assertSeparators(l, tag, sections);
+				assertCapZone(l, tag);
+				assertReadoutColumn(await readoutColumns(page, 'main'), tag);
+				if (sections === 'side') return;
+				const box = await card.boundingBox();
+				expect(box!.x).toBeGreaterThanOrEqual(0);
+				expect(box!.x + box!.width).toBeLessThanOrEqual(width);
+				expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+			});
 	});
-	for (const width of [412, 360]) {
-		test(`accounts page on a ${width}px phone`, async ({ page }) => {
-			await page.setViewportSize({ width, height: 900 });
-			await stub(page);
-			await page.goto('/settings/accounts', { waitUntil: 'domcontentloaded' });
-			const card = page.locator('main article.acct').first();
-			await expect(card).toBeVisible({ timeout: 30_000 });
-			await expect(card.locator('[data-tsu="CapBar"]')).toHaveCount(8, { timeout: 20_000 });
-			const l = await layout(page, 'main');
-			console.log(`phone-${width}`, JSON.stringify(l));
-			if (SHOTS) await card.screenshot({ path: `${SHOTS}/page-${width}.png` });
-			expect.soft(l.head).not.toMatch(/Claude|Codex/);
-			assertSeparators(l, `phone-${width}`, 'stacked');
-			assertCapZone(l, `phone-${width}`);
-			assertReadoutColumn(await readoutColumns(page, 'main'), `phone-${width}`);
-			const box = await card.boundingBox();
-			expect(box!.x).toBeGreaterThanOrEqual(0);
-			expect(box!.x + box!.width).toBeLessThanOrEqual(width);
-			expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
-		});
-	}
 });

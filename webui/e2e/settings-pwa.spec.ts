@@ -5,8 +5,9 @@ type Icon = { src: string; sizes: string; type: string; purpose?: string };
 
 test.beforeEach(({ page }) => stubDrawer(page));
 
-test('the web manifest is linked, served as a manifest and installable', async ({ page, request }) => {
+test('the web manifest is linked, served as a manifest and installable, and the iOS install explained', async ({ page, request }) => {
 	await page.goto('/settings/notifications');
+	await expect(page.getByText('Add to Home Screen').filter({ visible: true })).toHaveCount(1);
 	const href = await page.locator('link[rel="manifest"]').getAttribute('href');
 	expect(href).toMatch(/manifest\.webmanifest$/);
 
@@ -37,38 +38,40 @@ test('the web manifest is linked, served as a manifest and installable', async (
 	}
 });
 
-test('the service worker registers and caches build assets only', async ({ page }) => {
-	await page.goto('/settings/notifications');
-	const script = await page.evaluate(async () => {
-		const reg = await navigator.serviceWorker.ready;
-		return reg.active?.scriptURL ?? '';
-	});
-	expect(new URL(script).pathname).toBe('/sw.js');
+test.describe('service worker', () => {
+	test.use({ serviceWorkers: 'allow' });
 
-	await page.reload();
-	await expect.poll(() => page.evaluate(() => navigator.serviceWorker.controller !== null)).toBe(true);
-	await page.reload();
-
-	const cached = async () =>
-		page.evaluate(async () => {
-			const urls: string[] = [];
-			for (const name of await caches.keys()) {
-				const cache = await caches.open(name);
-				for (const req of await cache.keys()) urls.push(`${name} ${new URL(req.url).pathname}`);
-			}
-			return urls;
+	test('the service worker registers and caches build files, the empty page and its config only', async ({ page }) => {
+		await page.goto('/settings/notifications');
+		const script = await page.evaluate(async () => {
+			const reg = await navigator.serviceWorker.ready;
+			return reg.active?.scriptURL ?? '';
 		});
-	await expect.poll(async () => (await cached()).length).toBeGreaterThan(0);
-	const entries = await cached();
-	for (const entry of entries) {
-		const [name, path] = entry.split(' ');
-		expect(name).toMatch(/^cctui-shell-/);
-		expect(path).toMatch(/^\/_app\/immutable\//);
-	}
-	expect(new Set(entries.map((e) => e.split(' ')[0])).size).toBe(1);
-});
+		expect(new URL(script).pathname).toBe('/sw.js');
 
-test('notifications settings explain the iOS home-screen install', async ({ page }) => {
-	await page.goto('/settings/notifications');
-	await expect(page.getByText('Add to Home Screen').filter({ visible: true })).toHaveCount(1);
+		await page.reload();
+		await expect.poll(() => page.evaluate(() => navigator.serviceWorker.controller !== null)).toBe(true);
+		await page.reload();
+
+		const cached = async () =>
+			page.evaluate(async () => {
+				const urls: string[] = [];
+				for (const name of await caches.keys()) {
+					const cache = await caches.open(name);
+					for (const req of await cache.keys()) urls.push(`${name} ${new URL(req.url).pathname}`);
+				}
+				return urls;
+			});
+		await expect.poll(async () => (await cached()).length).toBeGreaterThan(0);
+		const entries = await cached();
+		const shells = new Set<string>();
+		for (const entry of entries) {
+			if (entry === 'cctui-config /config.js') continue;
+			const [name, path] = entry.split(' ');
+			expect(name).toMatch(/^cctui-shell-/);
+			expect(path).toMatch(/^\/(_app\/immutable\/|__shell\/page$)/);
+			shells.add(name);
+		}
+		expect(shells.size).toBe(1);
+	});
 });

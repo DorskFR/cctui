@@ -11,20 +11,20 @@ export function pageBasePath(id: string): string {
 /** The plugin-relative path for a host URL, always rooted at `/`. A trailing
  *  slash is dropped so a plugin router only ever sees one form of `/`. */
 export function pluginPath(basePath: string, pathname: string): string {
-	if (!pathname.startsWith(basePath)) return '/';
+	if (!pathname.startsWith(`${basePath}/`)) return '/';
 	const rest = pathname.slice(basePath.length);
-	if (rest === '' || rest === '/') return '/';
-	const withSlash = rest.startsWith('/') ? rest : `/${rest}`;
-	return withSlash.length > 1 && withSlash.endsWith('/') ? withSlash.slice(0, -1) : withSlash;
+	return rest.length > 1 && rest.endsWith('/') ? rest.slice(0, -1) : rest;
 }
 
 /** The host URL a plugin's `navigate(path)` means. Query and hash ride along;
- *  an absolute URL or a protocol-relative one is refused (a plugin may not
- *  navigate the host off its own base). */
+ *  an absolute URL, a protocol-relative one or a `..` that leaves the base is
+ *  refused (a plugin may not navigate the host off its own base). */
 export function hostHref(basePath: string, path: string): string {
 	if (/^[a-z][a-z0-9+.-]*:/i.test(path) || path.startsWith('//')) return basePath;
 	const rooted = path.startsWith('/') ? path : `/${path}`;
 	const href = `${basePath}${rooted}`;
+	const { pathname } = new URL(href, 'http://host');
+	if (pathname !== basePath && !pathname.startsWith(`${basePath}/`)) return basePath;
 	return href.endsWith('/') && href.length > basePath.length ? href.slice(0, -1) : href;
 }
 

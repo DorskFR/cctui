@@ -3,6 +3,10 @@ import type { ContextItem } from '@bindings/ContextItem';
 export type Pickable = Pick<ContextItem, 'id' | 'kind' | 'name' | 'title' | 'tags'>;
 export type PickBy = 'name' | 'id';
 
+/** A blank title stands for the slug. */
+export const shownTitle = (item: Pick<ContextItem, 'name' | 'title'>): string =>
+	item.title?.trim() || item.name;
+
 const FIELD_WEIGHT = { name: 3, title: 2, tag: 1 } as const;
 
 export function fuzzyScore(q: string, text: string): number | null {
@@ -28,13 +32,14 @@ function itemScore<T extends Pickable>(q: string, item: T): number | null {
 		if (s !== null && (best === null || s * w > best)) best = s * w;
 	};
 	consider(fuzzyScore(q, item.name), FIELD_WEIGHT.name);
-	consider(fuzzyScore(q, item.title), FIELD_WEIGHT.title);
+	consider(fuzzyScore(q, shownTitle(item)), FIELD_WEIGHT.title);
 	for (const tag of item.tags ?? []) consider(fuzzyScore(q, tag), FIELD_WEIGHT.tag);
 	return best;
 }
 
 const byTitle = <T extends Pickable>(a: T, b: T) =>
-	a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }) || a.name.localeCompare(b.name);
+	shownTitle(a).localeCompare(shownTitle(b), undefined, { sensitivity: 'base' }) ||
+	a.name.localeCompare(b.name);
 
 export function fuzzyRank<T extends Pickable>(query: string, items: readonly T[]): T[] {
 	const q = query.toLowerCase().replace(/\s+/g, '');

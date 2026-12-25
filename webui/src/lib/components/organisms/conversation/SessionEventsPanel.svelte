@@ -3,6 +3,7 @@
 	import { useQueryClient } from '@tanstack/svelte-query';
 	import { Disclosure, Text } from '@dorsk/tsumikit';
 	import EventRow from '../events/EventRow.svelte';
+	import StripHeader from './StripHeader.svelte';
 	import { qk, useSessionEvents } from '#lib/queries/index.ts';
 	import { mergeLive, sessionIdOf } from '#lib/events.ts';
 	import { ws } from '#lib/ws.svelte.ts';
@@ -33,14 +34,11 @@
 <div class="events" data-journey="session-events">
 	<Disclosure chevron="start" size="compact" bind:open>
 		{#snippet header()}
-			<span class="strip-text">
-				<span class="title">{m.events_panel_heading()}</span>
-				{#if open && rows.length}
-					<span class="count">{rows.length}</span>
-				{:else if last}
-					<span class="now" title={last.summary}>{last.summary}</span>
-				{/if}
-			</span>
+			<StripHeader
+				title={m.events_panel_heading()}
+				count={open && rows.length ? rows.length : undefined}
+				now={open && rows.length ? undefined : last?.summary}
+			/>
 		{/snippet}
 		{#if open}
 			{#if events.isPending}
@@ -68,31 +66,6 @@
 		border-bottom: 1px solid var(--border-subtle, var(--border));
 		font-size: var(--fs-xs);
 		overflow: hidden;
-	}
-	.strip-text {
-		display: flex;
-		align-items: baseline;
-		gap: var(--sp-2);
-		min-width: 0;
-		color: var(--text-muted);
-		font-size: var(--fs-xs);
-		font-weight: var(--fw-normal);
-	}
-	.title {
-		flex: none;
-	}
-	.count {
-		flex: none;
-		color: var(--text-faint);
-		font-variant-numeric: tabular-nums;
-	}
-	.now {
-		flex: 1;
-		min-width: 0;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-		color: var(--text-faint);
 	}
 	.list {
 		list-style: none;

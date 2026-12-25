@@ -4,18 +4,13 @@ use uuid::Uuid;
 
 use super::store::{Edge, NotificationRecord, awaits_decision, close_in, live_approval};
 use cctui_server_kernel::sessions_types::{Source, session_lane_key};
+use cctui_server_kernel::store::sessions::ANSWERS_TO_PARENT;
 
 pub const DECISION_EVENT: &str = "notification.decision";
 pub const SUBJECT_GONE: &str = "subject_gone";
 const SWEEP_LIMIT: i64 = 100;
 
-const STALE_APPROVALS_SQL: &str = concat!(
-    "SELECT n.id FROM notifications n \
-     WHERE n.kind = 'approval' AND n.state IN ('pending', 'delivered', 'read') \
-       AND ($2::uuid IS NULL OR n.user_id = $2) AND NOT ",
-    live_approval!(),
-    " ORDER BY n.created_at LIMIT $1"
-);
+const LIVE_APPROVAL: &str = live_approval!();
 
 pub async fn sweep(pool: &PgPool) {
     match expire_due(pool, None).await {
@@ -28,32 +23,77 @@ pub async fn sweep(pool: &PgPool) {
         Ok(n) => tracing::debug!(closed = n, "stale approvals closed"),
         Err(e) => tracing::warn!("stale approval sweep failed: {e}"),
     }
+    match close_settled(pool, None).await {
+        Ok(0) => {}
+        Ok(n) => tracing::debug!(closed = n, "notices of settled troubles closed"),
+        Err(e) => tracing::warn!("settled notice sweep failed: {e}"),
+    }
 }
 
-/// Approvals whose session ended, was archived or declared past them wait on nothing.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "close_stale_approvals"),
-)]
-pub async fn close_stale_approvals(pool: &PgPool, user: Option<Uuid>) -> sqlx::Result<usize> {
-    let stale: Vec<Uuid> = sqlx::query_scalar(STALE_APPROVALS_SQL)
-        .bind(SWEEP_LIMIT)
-        .bind(user)
-        .fetch_all(pool)
-        .await?;
+/// A lane that was resumed, drained or has nothing undelivered left, and a stuck
+/// session that worked on after the error its notice is anchored to.
+const SETTLED_SQL: &str = "\
+    SELECT n.id FROM notifications n \
+    WHERE n.state IN ('pending', 'delivered', 'read') AND ($2::uuid IS NULL OR n.user_id = $2) \
+      AND ((n.kind = 'inbox_stuck' AND n.subject_kind = 'inbox_lane' AND NOT EXISTS ( \
+              SELECT 1 FROM inbox_lanes l WHERE l.id::text = n.subject_id \
+                AND CASE split_part(n.collapse_key, ':', 1) \
+                    WHEN 'inbox_ceiling' THEN l.paused \
+                    WHEN 'inbox_stuck' THEN l.stuck_alerted_at IS NOT NULL \
+                    WHEN 'inbox_dead' THEN EXISTS (SELECT 1 FROM inbox_events e \
+                                       WHERE e.lane_id = l.id AND e.status = 'dead') \
+                    ELSE true END)) \
+        OR (n.kind = 'session_stuck' AND EXISTS ( \
+              SELECT 1 FROM stream_events p WHERE p.session_id = n.session_id AND p.id > n.anchor_seq \
+                AND (p.event_type = 'tool_use' OR (p.event_type = 'message' \
+                     AND p.payload->>'role' = 'assistant' \
+                     AND COALESCE(p.payload->>'text', '') <> '' \
+                     AND p.payload->>'text' NOT LIKE 'API Error:%' \
+                     AND p.payload->>'text' NOT LIKE 'Please run /login%' \
+                     AND p.payload->>'text' NOT ILIKE '%automatically restarted%'))))) \
+    ORDER BY n.created_at LIMIT $1";
+
+/// Closes notices whose cause is gone: nobody has to look any more.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn close_settled(pool: &PgPool, user: Option<Uuid>) -> sqlx::Result<usize> {
+    let settled: Vec<Uuid> =
+        sqlx::query_scalar(SETTLED_SQL).bind(SWEEP_LIMIT).bind(user).fetch_all(pool).await?;
+    Ok(close_each(pool, settled, SUBJECT_GONE).await)
+}
+
+async fn close_each(pool: &PgPool, ids: Vec<Uuid>, reason: &str) -> usize {
     let mut closed = 0;
-    for id in stale {
-        match close(pool, id, Edge::Resolve { reason: SUBJECT_GONE }).await {
+    for id in ids {
+        match close(pool, id, Edge::Resolve { reason }).await {
             Ok(true) => closed += 1,
             Ok(false) => {}
-            Err(e) => tracing::warn!(notification_id = %id, "stale approval not closed: {e}"),
+            Err(e) => tracing::warn!(notification_id = %id, "settled notice not closed: {e}"),
         }
     }
-    Ok(closed)
+    closed
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "expire_due"))]
+/// Approvals whose session ended, was archived or declared past them wait on
+/// nothing, and what a child waits for is its living parent's to give.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn close_stale_approvals(pool: &PgPool, user: Option<Uuid>) -> sqlx::Result<usize> {
+    let stale: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT n.id FROM notifications n \
+         WHERE n.kind = 'approval' AND n.subject_kind IS DISTINCT FROM 'held_message' \
+           AND n.state IN ('pending', 'delivered', 'read') \
+           AND ($2::uuid IS NULL OR n.user_id = $2) \
+           AND (NOT {LIVE_APPROVAL} OR EXISTS (SELECT 1 FROM sessions s \
+                 WHERE s.id = n.session_id AND {ANSWERS_TO_PARENT})) \
+         ORDER BY n.created_at LIMIT $1"
+    )))
+    .bind(SWEEP_LIMIT)
+    .bind(user)
+    .fetch_all(pool)
+    .await?;
+    Ok(close_each(pool, stale, SUBJECT_GONE).await)
+}
+
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn expire_due(pool: &PgPool, user: Option<Uuid>) -> sqlx::Result<usize> {
     let due: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM notifications \
@@ -92,6 +132,9 @@ pub(super) async fn record_decision(
     n: &NotificationRecord,
 ) -> sqlx::Result<Option<Uuid>> {
     let Some(session_id) = n.session_id.as_deref() else { return Ok(None) };
+    if super::store::about_held(n) || super::store::asked_from_archive(&mut *conn, n).await? {
+        return Ok(None);
+    }
     if !matches!(n.state.as_str(), "acted" | "expired") || !awaits_decision(&mut *conn, n).await? {
         return Ok(None);
     }
@@ -162,7 +205,7 @@ mod tests {
     use sqlx::PgPool;
     use uuid::Uuid;
 
-    use super::{close_stale_approvals, expire_due};
+    use super::{close_settled, close_stale_approvals, expire_due};
     use cctui_server_kernel::test_support::seed_session;
 
     async fn db(name: &str) -> Option<PgPool> {
@@ -326,6 +369,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_old_notice_of_a_child_that_asks_its_parent_is_closed() {
+        let Some(pool) = db("notify_child_approvals").await else { return };
+        let (u, parent) = seed_session(&pool, "child-parent").await;
+        let (_, child) = seed_session(&pool, "child-asks").await;
+        sqlx::query("UPDATE sessions SET parent_id = $2 WHERE id = $1")
+            .bind(&child)
+            .bind(&parent)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for sid in [&parent, &child] {
+            ids.push(notice(&pool, u, sid, "approval", "read", approve_reject(), 3600).await);
+        }
+        assert_eq!(close_stale_approvals(&pool, Some(u)).await.unwrap(), 1);
+        assert_eq!(resolved_reason(&pool, ids[0]).await, ("read".into(), None));
+        assert_eq!(resolved_reason(&pool, ids[1]).await.0, "resolved");
+    }
+
+    #[tokio::test]
     async fn ending_archiving_or_moving_past_a_session_closes_its_open_approval() {
         let Some(pool) = db("notify_stale_approvals").await else { return };
         let (u, ended) = seed_session(&pool, "stale-ended").await;
@@ -357,6 +420,92 @@ mod tests {
             assert!(decision_events(&pool, id).await.is_empty(), "nobody is waiting");
         }
         assert_eq!(resolved_reason(&pool, ids[3]).await, ("delivered".into(), None));
+    }
+
+    async fn trouble(pool: &PgPool, user: Uuid, session: &str, kind: &str, about: &str) -> Uuid {
+        let (subject, key) = match kind {
+            "inbox_stuck" => (Some("inbox_lane"), about.to_owned()),
+            _ => (None, format!("stuck:{session}")),
+        };
+        sqlx::query_scalar(
+            "INSERT INTO notifications (user_id, kind, session_id, subject_kind, subject_id, \
+               collapse_key, title, anchor_seq, expires_at) \
+             VALUES ($1, $2, $3, $4, split_part($5, ':', 2), $5, 'Look here', \
+               COALESCE((SELECT max(id) FROM stream_events), 0), now() + interval '1 day') \
+             RETURNING id",
+        )
+        .bind(user)
+        .bind(kind)
+        .bind(session)
+        .bind(subject)
+        .bind(key)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn run(pool: &PgPool, sql: &'static str, id: Uuid) {
+        sqlx::query(sql).bind(id).execute(pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lane_notice_goes_once_the_lane_is_resumed_drained_or_retried() {
+        let Some(pool) = db("notify_settled_lane").await else { return };
+        let (u, sid) = seed_session(&pool, "settled-lane").await;
+        let lane: Uuid = sqlx::query_scalar(
+            "INSERT INTO inbox_lanes (user_id, key, session_id, paused, stuck_alerted_at) \
+             VALUES ($1, 'ops', $2, true, now()) RETURNING id",
+        )
+        .bind(u)
+        .bind(&sid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        run(
+            &pool,
+            "INSERT INTO inbox_events (lane_id, user_id, source, body, status) \
+             SELECT id, user_id, 'webhook', 'x', 'dead' FROM inbox_lanes WHERE id = $1",
+            lane,
+        )
+        .await;
+        let mut ids = Vec::new();
+        for about in ["inbox_ceiling", "inbox_stuck", "inbox_dead"] {
+            ids.push(trouble(&pool, u, &sid, "inbox_stuck", &format!("{about}:{lane}")).await);
+        }
+        assert_eq!(close_settled(&pool, Some(u)).await.unwrap(), 0, "all still true");
+        for (id, cure) in ids.into_iter().zip([
+            "UPDATE inbox_lanes SET paused = false WHERE id = $1",
+            "UPDATE inbox_lanes SET stuck_alerted_at = NULL WHERE id = $1",
+            "UPDATE inbox_events SET status = 'pending' WHERE lane_id = $1",
+        ]) {
+            run(&pool, cure, lane).await;
+            assert_eq!(close_settled(&pool, Some(u)).await.unwrap(), 1, "{cure}");
+            assert_eq!(resolved_reason(&pool, id).await.1.as_deref(), Some("subject_gone"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stuck_session_that_works_on_takes_its_notice_along() {
+        let Some(pool) = db("notify_settled_stuck").await else { return };
+        let (u, sid) = seed_session(&pool, "settled-stuck").await;
+        let id = trouble(&pool, u, &sid, "session_stuck", "").await;
+        let say = async |role: &str, text: &str| {
+            sqlx::query(
+                "INSERT INTO stream_events (session_id, event_type, payload) \
+                 VALUES ($1, 'message', $2)",
+            )
+            .bind(&sid)
+            .bind(json!({ "role": role, "text": text }))
+            .execute(&pool)
+            .await
+            .unwrap();
+        };
+        say("user", "go on").await;
+        say("assistant", "API Error: the connection lost again").await;
+        assert_eq!(close_settled(&pool, Some(u)).await.unwrap(), 0, "still stuck");
+        say("assistant", "Back at it.").await;
+        assert_eq!(close_settled(&pool, Some(u)).await.unwrap(), 1);
+        assert_eq!(resolved_reason(&pool, id).await.0, "resolved");
     }
 
     #[tokio::test]

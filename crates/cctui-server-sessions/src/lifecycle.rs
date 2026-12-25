@@ -8,11 +8,13 @@ use uuid::Uuid;
 
 /// SQL: the stored metadata merged with the announced one. The relation a
 /// session was born with (follow-up, fork, subagent) outlives a later
-/// announcement that calls it a root or nulls it.
+/// announcement that calls it a root or nulls it, and a detached session stays
+/// detached: Codex announces every session with a parent as its subagent.
 macro_rules! merged_metadata {
     () => {
         "(COALESCE(sessions.metadata, '{}'::jsonb) || COALESCE(EXCLUDED.metadata, '{}'::jsonb) \
-          || CASE WHEN COALESCE(sessions.metadata->>'relation', 'root') <> 'root' \
+          || CASE WHEN sessions.metadata->>'relation' = 'detached' \
+                    OR COALESCE(sessions.metadata->>'relation', 'root') <> 'root' \
                    AND COALESCE(EXCLUDED.metadata->>'relation', 'root') = 'root' \
                   THEN jsonb_build_object('relation', sessions.metadata->'relation') \
                   ELSE '{}'::jsonb END)"
@@ -68,6 +70,7 @@ type RevivedRow = (String, Option<Uuid>, Option<Uuid>, DateTime<Utc>);
 
 /// Revive every listed session [`revives_live_after_end`] admits now, and
 /// record one `session.resumed` per revived row. Returns the revived ids.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn revive_live_after_end(
     pool: &sqlx::PgPool,
     bus: &Bus,
@@ -158,7 +161,8 @@ pub async fn upsert_session(
     // FK violation that would drop the whole insert. In the normal case the
     // parent is upserted earlier in the same poll, so it resolves. On
     // conflict, COALESCE keeps an already-set parent and otherwise fills it
-    // in from a later poll.
+    // in from a later poll. A session is never its own parent: older daemons
+    // reported a codex root that way, so such a link is refused and cleared.
     //
     // `status` on conflict: the codex thread/list inventory poll
     // re-emits SessionStarted for every machine-wide thread every
@@ -170,7 +174,7 @@ pub async fn upsert_session(
         r"INSERT INTO sessions
             (id, parent_id, account_id, machine_id, working_dir, status, registered_at,
              last_heartbeat, metadata, user_id, machine_uuid, adapter_id)
-          VALUES ($1, (SELECT id FROM sessions WHERE id = $7 AND user_id = $4), NULL, $2, $3, 'active',
+          VALUES ($1, (SELECT id FROM sessions WHERE id = $7 AND id <> $1 AND user_id = $4), NULL, $2, $3, 'active',
                   COALESCE(to_timestamp($8::double precision), now()),
                   COALESCE(to_timestamp($8::double precision), now()),
                   COALESCE($9::jsonb, '{}'::jsonb), $4, $5, $6)
@@ -179,7 +183,7 @@ pub async fn upsert_session(
                                       COALESCE(to_timestamp($8::double precision), now())),
             status = CASE WHEN sessions.status IN ('inactive', 'archived', 'ended') THEN sessions.status ELSE 'active' END,
             adapter_id = EXCLUDED.adapter_id,
-            parent_id = COALESCE(sessions.parent_id, EXCLUDED.parent_id),
+            parent_id = COALESCE(NULLIF(sessions.parent_id, sessions.id), EXCLUDED.parent_id),
             metadata = ",
         merged_metadata!(),
         r"
@@ -192,7 +196,7 @@ pub async fn upsert_session(
                           COALESCE(to_timestamp($8::double precision), now())),
                  CASE WHEN sessions.status IN ('inactive', 'archived', 'ended') THEN sessions.status ELSE 'active' END,
                  EXCLUDED.adapter_id,
-                 COALESCE(sessions.parent_id, EXCLUDED.parent_id),
+                 COALESCE(NULLIF(sessions.parent_id, sessions.id), EXCLUDED.parent_id),
                  ",
         merged_metadata!(),
         r")
@@ -386,11 +390,15 @@ pub async fn persist_session_end(
     // `ended` is sticky: read paths treat it as terminal regardless of
     // heartbeat age, whereas `inactive` would be re-derived to Active from a
     // still-recent heartbeat. Resume can revive the row.
+    //
+    // The same end reported again changes nothing: a daemon repeats the ends of
+    // finished subagents when it starts.
     let flipped = sqlx::query(concat!(
         "UPDATE sessions SET status = 'ended', ended_at = now(), end_reason = $2, \
                  end_detail = $3, ",
         ended_signals!(),
-        " WHERE id = $1 AND machine_uuid = $4 AND user_id = $5 AND ",
+        " WHERE id = $1 AND machine_uuid = $4 AND user_id = $5 \
+             AND (status, end_reason, end_detail) IS DISTINCT FROM ('ended', $2, $3) AND ",
         live_sessions_predicate!()
     ))
     .bind(local_id)

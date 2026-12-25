@@ -10,20 +10,15 @@
 	} from '#lib/queries/index.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { copyText } from '#lib/clipboard.ts';
-	import { Badge, Button, Callout, ConfirmModal, DataTable, Field, Heading, Input, Modal, Select, Text } from '@dorsk/tsumikit';
+	import { Badge, Button, Callout, DataTable, Field, Heading, Input, Modal, Select, Text } from '@dorsk/tsumikit';
 	import { STACK_BELOW, dispatcherColumns, formatExpiry, keyExpiry, relativeLabel, livenessLabel, livenessTone } from '#lib/dispatchers.logic.ts';
+	import AskFirst from '#lib/components/molecules/AskFirst.svelte';
 	import InlineCode, { SLOT } from '#lib/components/atoms/InlineCode.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { getLocale } from '#lib/paraglide/runtime.js';
 	import { now as clockNow } from '#lib/clock.svelte.ts';
 
-	type Ask = { title: string; message?: string; label: string; run: () => void };
-	let ask = $state<Ask | null>(null);
-	let asking = $state(false);
-	function confirmFirst(a: Ask) {
-		ask = a;
-		asking = true;
-	}
+	let confirmFirst = $state<AskFirst>();
 
 	// Embedded under a page that already shows an <h1>, the panel's own heading
 	// drops a level; standalone it stays an <h1>.
@@ -124,7 +119,7 @@
 	}
 
 	function remove(d: UserDispatcher) {
-		confirmFirst({
+		confirmFirst?.ask({
 			title: m.dispatch_confirm_remove({ name: d.name }),
 			label: m.common_remove(),
 			run: () => guard(actions.remove(d.id).then(() => toasts.ok(m.dispatch_toast_removed())))
@@ -274,17 +269,7 @@
 	</Modal>
 {/if}
 
-{#if ask}
-	<ConfirmModal
-		bind:open={asking}
-		tone="danger"
-		title={ask.title}
-		message={ask.message}
-		confirmLabel={ask.label}
-		cancelLabel={m.common_cancel()}
-		onconfirm={ask.run}
-	/>
-{/if}
+<AskFirst bind:this={confirmFirst} />
 
 <style>
 	.bar {

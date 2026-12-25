@@ -11,9 +11,13 @@ use uuid::Uuid;
 
 use super::config::{AppServerConfig, shared_eligible, shared_overlay};
 use super::diagnose::{DiagnoseRings, stderr_tail};
-use super::registry::{LiveSessionRegistry, SessionCommand, SessionRecord, SessionRegistry};
+use super::registry::{
+    CommandChannel, LiveSessionRegistry, SessionCommand, SessionRecord, SessionRegistry,
+    command_channel, release_live,
+};
 use super::requests::{ThreadConfig, thread_name_set_req};
 use super::rpc::{ID_THREAD_START, PendingRpcs, RPC_TIMEOUT, RpcStdin};
+use crate::adapters::{StatusFields, command_result, session_ended};
 
 /// Holds the spawn/fork `command_id` until the launch outcome is known: the
 /// success ack is deferred to `thread/start`/`thread/resume`/`thread/fork`
@@ -23,31 +27,21 @@ use super::rpc::{ID_THREAD_START, PendingRpcs, RPC_TIMEOUT, RpcStdin};
 pub(super) struct SpawnAck {
     command_id: Option<Uuid>,
     events: mpsc::Sender<AdapterEvent>,
+    started: bool,
+    /// The failure stands in the conversation of the resumed thread.
+    said: bool,
+    /// A resume has no turn yet that a daemon update would wait for.
+    pub(super) resuming: Option<crate::selfupdate::BusyTurn>,
 }
 
 impl SpawnAck {
     pub(super) async fn ok(&mut self) {
-        if let Some(command_id) = self.command_id.take() {
-            crate::adapters::emit(
-                &self.events,
-                AdapterEvent::CommandResult { command_id, ok: true, error: None },
-            )
-            .await;
-        }
+        self.started = true;
+        command_result(&self.events, self.command_id.take(), None).await;
     }
 
     pub(super) async fn fail(&mut self, error: &str) {
-        if let Some(command_id) = self.command_id.take() {
-            crate::adapters::emit(
-                &self.events,
-                AdapterEvent::CommandResult {
-                    command_id,
-                    ok: false,
-                    error: Some(error.to_owned()),
-                },
-            )
-            .await;
-        }
+        command_result(&self.events, self.command_id.take(), Some(error.to_owned())).await;
     }
 }
 
@@ -111,6 +105,8 @@ pub struct CodexSession {
     /// The launch key the notes are staged under. A fork has no `spawn_key`
     /// but does have a launch key, and staging needs one of them.
     pub(super) staging_key: Option<String>,
+    /// The channel a resume claimed its thread with; a launch makes its own.
+    pub(super) inbox: Option<CommandChannel>,
     pub(super) events: mpsc::Sender<AdapterEvent>,
     pub(super) live: LiveSessionRegistry,
     pub(super) registry: SessionRegistry,
@@ -141,6 +137,12 @@ impl CodexSession {
     ) -> Self {
         self.context = context;
         self.staging_key = staging_key;
+        self
+    }
+
+    #[must_use]
+    pub fn with_inbox(mut self, inbox: CommandChannel) -> Self {
+        self.inbox = Some(inbox);
         self
     }
 
@@ -179,6 +181,7 @@ impl CodexSession {
             skills: crate::plugins::SessionSkills::none(),
             context: Vec::new(),
             staging_key: None,
+            inbox: None,
             events,
             live,
             registry,
@@ -214,6 +217,7 @@ impl CodexSession {
             skills: crate::plugins::SessionSkills::none(),
             context: Vec::new(),
             staging_key: None,
+            inbox: None,
             events,
             live,
             registry,
@@ -246,6 +250,7 @@ impl CodexSession {
             skills: crate::plugins::SessionSkills::none(),
             context: Vec::new(),
             staging_key: None,
+            inbox: None,
             events,
             live,
             registry,
@@ -258,9 +263,17 @@ impl CodexSession {
     /// The spawn/fork `command_id` (when present) is resolved exactly once:
     /// `ok` after the thread request succeeds, failure on any other outcome.
     pub async fn run(mut self) -> Result<()> {
-        let mut ack = SpawnAck { command_id: self.command_id.take(), events: self.events.clone() };
+        let mut ack = SpawnAck {
+            command_id: self.command_id.take(),
+            events: self.events.clone(),
+            started: false,
+            said: false,
+            resuming: matches!(self.launch, SessionLaunch::Resume { .. })
+                .then(crate::selfupdate::BusyTurn::hold),
+        };
         let rings = Arc::new(DiagnoseRings::default());
-        let res = self.run_inner(&mut ack, &rings).await;
+        let (cmd_tx, mut cmd_rx) = self.inbox.take().unwrap_or_else(command_channel);
+        let res = self.run_inner(&mut ack, &rings, &cmd_tx, &mut cmd_rx).await;
         match &res {
             Err(err) => {
                 let detail = format!("{err}{}", stderr_tail(&rings));
@@ -268,7 +281,45 @@ impl CodexSession {
             }
             Ok(()) => ack.fail("codex app-server exited before the thread was started").await,
         }
+        if !ack.started {
+            self.fail_initial_commands(ack.said).await;
+        }
+        self.end_claim(&cmd_tx, &mut cmd_rx).await;
         res
+    }
+
+    /// What a resume was started for and never got to send.
+    async fn fail_initial_commands(&self, said: bool) {
+        let SessionLaunch::Resume { thread_id, initial_commands } = &self.launch else { return };
+        for cmd in initial_commands {
+            if said {
+                let error = "codex could not resume the session".to_owned();
+                command_result(&self.events, cmd.command_id(), Some(error)).await;
+            } else {
+                self.fail_dropped_command(thread_id, cmd).await;
+            }
+        }
+    }
+
+    /// Give up the thread a resume claimed. When the resume failed, the
+    /// commands that waited behind it fail with it.
+    async fn end_claim(
+        &self,
+        cmd_tx: &mpsc::Sender<SessionCommand>,
+        cmd_rx: &mut mpsc::Receiver<SessionCommand>,
+    ) {
+        let SessionLaunch::Resume { thread_id, .. } = &self.launch else { return };
+        release_live(&self.live, thread_id, cmd_tx).await;
+        cmd_rx.close();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(cmd, SessionCommand::Kill { .. }) {
+                self.registry.lock().await.remove(thread_id);
+                crate::adapters::codex::persist::save(&self.registry).await;
+                session_ended(&self.events, thread_id.as_str(), EndReason::Killed).await;
+            } else {
+                self.fail_dropped_command(thread_id, &cmd).await;
+            }
+        }
     }
 
     /// Resolve the spawn ack as failed. A resume has no `command_id`, so its
@@ -277,6 +328,7 @@ impl CodexSession {
     pub(super) async fn fail_handshake(&self, ack: &mut SpawnAck, detail: &str) {
         ack.fail(detail).await;
         let SessionLaunch::Resume { thread_id, .. } = &self.launch else { return };
+        ack.said = true;
         self.events
             .send(AdapterEvent::Status {
                 local_id: thread_id.clone(),
@@ -400,36 +452,17 @@ impl CodexSession {
     /// loudly: `CommandResult` when it carries an id, a failed `Status` for a
     /// user message so the drop is visible in the webui.
     pub(super) async fn fail_dropped_command(&self, local_id: &str, cmd: &SessionCommand) {
-        if let Some(command_id) = cmd.command_id() {
-            self.events
-                .send(AdapterEvent::CommandResult {
-                    command_id,
-                    ok: false,
-                    error: Some("codex app-server exited before the command was delivered".into()),
-                })
-                .await
-                .ok();
-        }
+        let error = "codex app-server exited before the command was delivered".to_owned();
+        command_result(&self.events, cmd.command_id(), Some(error)).await;
         if matches!(cmd, SessionCommand::Send { .. }) {
-            self.events
-                .send(AdapterEvent::Status {
-                    local_id: local_id.to_owned(),
-                    tempo: None,
-                    state: Some("failed".to_owned()),
-                    detail: Some(
-                        "message dropped: codex app-server exited before it was delivered"
-                            .to_owned(),
-                    ),
-                    activity: Some("failure".to_owned()),
-                    name: None,
-                    intent: None,
-                    model: None,
-                    effort: None,
-                    permission_mode: None,
-                    children: Vec::new(),
-                })
-                .await
-                .ok();
+            let detail = "message dropped: codex app-server exited before it was delivered";
+            let status = StatusFields {
+                state: Some("failed".to_owned()),
+                detail: Some(detail.to_owned()),
+                activity: Some("failure".to_owned()),
+                ..StatusFields::default()
+            };
+            self.events.send(status.event(local_id)).await.ok();
         }
         tracing::warn!(%local_id, ?cmd, "codex: dropping buffered command — app-server gone");
     }
@@ -494,22 +527,8 @@ pub(super) async fn set_thread_name(
         record.name = Some(name.to_owned());
     }
     crate::adapters::codex::persist::save(registry).await;
-    events
-        .send(AdapterEvent::Status {
-            local_id: thread_id.to_owned(),
-            tempo: None,
-            state: None,
-            detail: None,
-            activity: None,
-            name: Some(name.to_owned()),
-            intent: None,
-            model: None,
-            effort: None,
-            permission_mode: None,
-            children: Vec::new(),
-        })
-        .await
-        .ok();
+    let status = StatusFields { name: Some(name.to_owned()), ..StatusFields::default() };
+    events.send(status.event(thread_id)).await.ok();
     Ok(())
 }
 
@@ -547,25 +566,13 @@ pub(super) async fn record_model_override(
         }
     }
     crate::adapters::codex::persist::save(registry).await;
-    events
-        .send(AdapterEvent::Status {
-            local_id: thread_id.to_owned(),
-            tempo: None,
-            state: None,
-            detail: None,
-            activity: None,
-            name: None,
-            intent: None,
-            model: model.map(str::to_owned),
-            effort: effort.map(str::to_owned),
-            permission_mode: None,
-            children: Vec::new(),
-        })
-        .await
-        .ok();
-    if let Some(command_id) = command_id {
-        events.send(AdapterEvent::CommandResult { command_id, ok: true, error: None }).await.ok();
-    }
+    let status = StatusFields {
+        model: model.map(str::to_owned),
+        effort: effort.map(str::to_owned),
+        ..StatusFields::default()
+    };
+    events.send(status.event(thread_id)).await.ok();
+    command_result(events, command_id, None).await;
 }
 
 /// A subagent the session's own thread spawned on the shared app-server
@@ -633,6 +640,7 @@ pub fn resume_relay(
 pub fn spawn_resumed_session(
     record: SessionRecord,
     thread_id: &str,
+    inbox: CommandChannel,
     commands: Vec<SessionCommand>,
     skills: crate::plugins::SessionSkills,
     context: Vec<cctui_proto::api::SessionContextItem>,
@@ -666,6 +674,7 @@ pub fn spawn_resumed_session(
         registry,
         shutdown,
     )
+    .with_inbox(inbox)
     .with_agent_mcp(relay)
     .with_skills(skills)
     .with_session_context(context, None);
@@ -983,6 +992,7 @@ mod tests {
             skills: crate::plugins::SessionSkills::none(),
             context: Vec::new(),
             staging_key: None,
+            inbox: None,
             events,
             live: LiveSessionRegistry::default(),
             registry: SessionRegistry::default(),

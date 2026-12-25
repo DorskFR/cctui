@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>dev.cctui.launcher</string>
+  <key>CFBundleName</key>
+  <string>cctui-launcher</string>
+  <key>CFBundleExecutable</key>
+  <string>cctui-launcher</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>12.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>Sessions started by cctui work with your files here.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>Sessions started by cctui work with your files here.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>Sessions started by cctui work with your files here.</string>
+  <key>NSNetworkVolumesUsageDescription</key>
+  <string>Sessions started by cctui work with your files here.</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>Sessions started by cctui work with your files here.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>cctui connects to its server and to the machines your sessions work with.</string>
+</dict>
+</plist>

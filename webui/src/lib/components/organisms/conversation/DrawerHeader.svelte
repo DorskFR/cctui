@@ -8,7 +8,6 @@
 	import { settings } from '#lib/settings.svelte.ts';
 	import { runHeaderKey } from './headerKeys';
 	import type { LabelHandlers } from './headerLabels';
-	import RebindTrail from '#lib/components/molecules/RebindTrail.svelte';
 	import SessionGlyphs from '#lib/components/molecules/SessionGlyphs.svelte';
 	import { IconButton, Toolbar } from '@dorsk/tsumikit';
 	import HeaderSubtitle from './HeaderSubtitle.svelte';
@@ -23,12 +22,8 @@
 	let {
 		session,
 		archived,
-		isCodexSession,
 		livenessClass,
 		showStatusBadge,
-		maximized = false,
-		compact = false,
-		onmaximize,
 		onclose,
 		onrename,
 		onsetmodel,
@@ -37,8 +32,6 @@
 		onexport,
 		onsearch,
 		onescape,
-		onescapeaction,
-		shortcuts = true,
 		onfork,
 		onfollowup,
 		onforkselect,
@@ -54,16 +47,8 @@
 	}: {
 		session: SessionListItem;
 		archived: boolean;
-		isCodexSession: boolean;
 		livenessClass: string;
 		showStatusBadge: boolean;
-		/** The maximize toggle appears only when the shell supplies `onmaximize`. */
-		maximized?: boolean;
-		/** Tile chrome: one row only — no subtitle, no provider pill, every
-		 *  action but maximize behind the ⋯ menu. */
-		compact?: boolean;
-		onmaximize?: () => void;
-		/** Omitted in a tile, which has nothing to close back to. */
 		onclose?: () => void;
 		onrename: (name: string) => void;
 		onsetmodel: (model: string, effort: string) => void;
@@ -75,11 +60,6 @@
 		/** First refusal on Escape: true when it was consumed (the find bar
 		 *  clears or closes) and the drawer must stay open. */
 		onescape?: () => boolean;
-		/** What an unconsumed Escape does instead of closing: a tile has nothing
-		 *  to close back to and interrupts its own session. */
-		onescapeaction?: () => void;
-		/** Whether this header owns the window chords. One tile at a time does. */
-		shortcuts?: boolean;
 		/** Omitted with `onforkselect` → no fork entry at all. */
 		onfork?: () => void;
 		onfollowup?: () => void;
@@ -94,8 +74,12 @@
 		onTogglePin?: (s: SessionListItem) => void;
 		/** Omitted → the account glyph is a read-only indicator. */
 		onAccountClick?: () => void;
-		onsetroom?: (sessionId: string, pick: { id: string } | { name: string }) => void;
-		onclearroom?: (sessionId: string) => void;
+		onsetroom?: (
+			sessionId: string,
+			pick: { id: string } | { name: string },
+			add?: boolean
+		) => void | Promise<void>;
+		onclearroom?: (sessionId: string, roomId?: string) => void | Promise<void>;
 	} & LabelHandlers = $props();
 
 	const showLabels = $derived(hasFeature('organising'));
@@ -116,8 +100,9 @@
 	}
 
 	const COLLAPSE_BELOW = 640;
+	const PHONE_BELOW = 480;
 	let barWidth = $state(Infinity);
-	const collapsed = $derived(compact || barWidth < COLLAPSE_BELOW);
+	const collapsed = $derived(barWidth < COLLAPSE_BELOW);
 
 	// One square per density for every control in the bar, so they share a
 	// height and a top edge whatever glyph they carry.
@@ -138,20 +123,20 @@
 	$effect(() => (headEl ? composer.attach(headEl) : undefined));
 
 	// Window-level so the chords work wherever focus sits, including the
-	// composer. `shortcuts` is what keeps N tiles from firing N times.
+	// composer.
 	function onWinKey(e: KeyboardEvent) {
 		if (e.key === 'Escape' && escapeHeldByLayer(e)) return;
 		runHeaderKey(
 			e,
-			{ active: shortcuts, renaming, archived, canSearch: !!onsearch, archiveShortcut: settings.archiveShortcut },
-			{ onsearch, onstoparchive, onescape, onescapeaction: onescapeaction ?? onclose }
+			{ renaming, archived, canSearch: !!onsearch, archiveShortcut: settings.archiveShortcut },
+			{ onsearch, onstoparchive, onescape, onescapeaction: onclose }
 		);
 	}
 </script>
 
 <svelte:window onkeydown={onWinKey} />
 
-<div class="dhead" class:compact class:typing={!compact && composer.collapse} bind:this={headEl} data-journey="header">
+<div class="dhead" class:typing={composer.collapse} bind:this={headEl} data-journey="header">
 	<div class="dbar" bind:clientWidth={barWidth}>
 	<Toolbar density={collapsed ? 'compact' : 'default'}>
 		{#if onclose}
@@ -163,14 +148,12 @@
 					{session}
 					{livenessClass}
 					stack="never"
-					showMachine={!collapsed}
+					showMachine={false}
 					showAccountName={settings.accountNames}
 					{onAccountClick}
 				/>
-				<RebindTrail sessionId={session.id} />
 				<DrawerTitle
 					{session}
-					{compact}
 					{renaming}
 					bind:name={newName}
 					onsubmit={doRename}
@@ -179,23 +162,10 @@
 					<IconButton {box} variant="ghost" icon="check" label={m.common_save()} onclick={doRename} />
 				{/if}
 			</div>
-			{#if !compact}
-				<HeaderSubtitle {session} {archived} {collapsed} {showStatusBadge} />
-			{/if}
+			<HeaderSubtitle {session} {archived} {collapsed} {showStatusBadge} />
 		</div>
-		{#if onmaximize}
-			<IconButton
-				{box}
-				variant="ghost"
-				icon={maximized ? 'grid' : 'external'}
-				label={maximized ? m.tiles_restore() : m.tiles_maximize()}
-				onclick={onmaximize}
-			/>
-		{/if}
-		{#if !compact}
-			<HeaderMeta {session} {archived} {isCodexSession} {box} brief={collapsed} {onsetmodel} {onfork} />
-		{/if}
-		{#if !archived && !compact}
+		<HeaderMeta {session} {archived} {box} brief={collapsed} ringOnly={barWidth < PHONE_BELOW} {onsetmodel} {onfork} />
+		{#if !archived}
 			<IconButton
 				{box}
 				variant="ghost"
@@ -247,11 +217,6 @@
 	/* Typing on a phone: the transcript gets the height back. */
 	.dhead.typing {
 		display: none;
-	}
-	/* One row, tight: a tile's header may not eat the transcript. */
-	.dhead.compact {
-		gap: 0;
-		padding: var(--sp-1) var(--sp-2);
 	}
 	.dbar {
 		min-width: 0;

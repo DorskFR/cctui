@@ -237,108 +237,10 @@ impl AckHandle {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sub(id: &str) -> TuiCommand {
-        TuiCommand::Subscribe { session_id: id.to_owned() }
-    }
-
-    /// `TuiCommand` has no `PartialEq`, so replays are compared as
-    /// `(kind, session_id)` pairs.
-    fn shape(state: &SubscriptionState) -> Vec<(&'static str, String)> {
-        state
-            .replay()
-            .into_iter()
-            .map(|command| match command {
-                TuiCommand::Subscribe { session_id } => ("subscribe", session_id),
-                TuiCommand::WatchTerminal { session_id, watch: true } => ("watch", session_id),
-                other => panic!("replay must not contain {other:?}"),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn replay_rebuilds_subscriptions_in_a_stable_order() {
-        let mut state = SubscriptionState::new();
-        state.record(&sub("b"));
-        state.record(&sub("a"));
-        assert_eq!(
-            shape(&state),
-            vec![("subscribe", "a".to_owned()), ("subscribe", "b".to_owned())]
-        );
-    }
-
-    #[test]
-    fn unsubscribe_is_not_replayed() {
-        let mut state = SubscriptionState::new();
-        state.record(&sub("a"));
-        state.record(&sub("b"));
-        state.record(&TuiCommand::Unsubscribe { session_id: "a".to_owned() });
-        assert!(!state.is_subscribed("a"));
-        assert!(state.is_subscribed("b"));
-        assert_eq!(state.replay().len(), 1);
-    }
-
-    #[test]
-    fn terminal_watch_is_replayed_after_its_subscription() {
-        let mut state = SubscriptionState::new();
-        state.record(&sub("a"));
-        state.record(&TuiCommand::WatchTerminal { session_id: "a".to_owned(), watch: true });
-        let replay = state.replay();
-        assert!(matches!(replay.first(), Some(TuiCommand::Subscribe { .. })));
-        assert!(matches!(replay.get(1), Some(TuiCommand::WatchTerminal { watch: true, .. })));
-        assert!(state.watches_terminal("a"));
-    }
-
-    #[test]
-    fn unwatching_a_terminal_drops_it_from_the_replay() {
-        let mut state = SubscriptionState::new();
-        state.record(&sub("a"));
-        state.record(&TuiCommand::WatchTerminal { session_id: "a".to_owned(), watch: true });
-        state.record(&TuiCommand::WatchTerminal { session_id: "a".to_owned(), watch: false });
-        assert!(!state.watches_terminal("a"));
-        assert_eq!(shape(&state), vec![("subscribe", "a".to_owned())]);
-    }
-
-    #[test]
-    fn unsubscribing_also_stops_watching_the_terminal() {
-        let mut state = SubscriptionState::new();
-        state.record(&sub("a"));
-        state.record(&TuiCommand::WatchTerminal { session_id: "a".to_owned(), watch: true });
-        state.record(&TuiCommand::Unsubscribe { session_id: "a".to_owned() });
-        assert!(state.is_empty());
-        assert!(state.replay().is_empty());
-    }
-
-    #[test]
-    fn a_text_watch_is_replayed_and_dropped_with_its_subscription() {
-        let mut state = SubscriptionState::new();
-        state.record(&sub("a"));
-        state.record(&TuiCommand::WatchText { session_id: "a".to_owned(), watch: true });
-        let replay = state.replay();
-        assert!(matches!(replay.last(), Some(TuiCommand::WatchText { watch: true, .. })));
-        state.record(&TuiCommand::WatchText { session_id: "a".to_owned(), watch: false });
-        assert!(!state.replay().iter().any(|c| matches!(c, TuiCommand::WatchText { .. })));
-        state.record(&TuiCommand::WatchText { session_id: "a".to_owned(), watch: true });
-        state.record(&TuiCommand::Unsubscribe { session_id: "a".to_owned() });
-        assert!(state.is_empty());
-    }
-
-    #[test]
-    fn messages_do_not_become_subscription_state() {
-        let mut state = SubscriptionState::new();
-        state.record(&TuiCommand::Message {
-            session_id: "a".to_owned(),
-            content: "hi".to_owned(),
-            client_msg_id: Some("m1".to_owned()),
-            ask_picks: None,
-            turn_id: None,
-            dictated: false,
-            followup: cctui_proto::api::auto_followup::SendFollowup::Auto,
-        });
-        assert!(state.is_empty());
-    }
 
     fn ack(client_msg_id: &str) -> Ack {
         Ack {
@@ -369,28 +271,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unknown_ack_resolves_nothing() {
-        let registry = AckRegistry::new();
-        let _handle = AckHandle::new("m1".to_owned(), registry.register("m1".to_owned()));
-        assert!(!registry.resolve(ack("other")));
-        assert_eq!(registry.pending_count(), 1);
-    }
-
-    #[tokio::test]
-    async fn an_error_ack_still_resolves_the_handle() {
-        let registry = AckRegistry::new();
-        let handle = AckHandle::new("m1".to_owned(), registry.register("m1".to_owned()));
-        assert!(registry.resolve(Ack {
-            ok: false,
-            error: Some("no daemon".to_owned()),
-            ..ack("m1")
-        }));
-        let resolved = handle.wait(Duration::from_millis(50)).await.unwrap();
-        assert!(!resolved.ok);
-        assert_eq!(resolved.error.as_deref(), Some("no daemon"));
-    }
-
-    #[tokio::test]
     async fn a_dropped_socket_fails_every_waiter() {
         let registry = AckRegistry::new();
         let handle = AckHandle::new("m1".to_owned(), registry.register("m1".to_owned()));
@@ -400,30 +280,5 @@ mod tests {
             handle.wait(Duration::from_secs(5)).await,
             Err(ClientError::Disconnected)
         ));
-    }
-
-    #[tokio::test]
-    async fn forget_drops_one_waiter() {
-        let registry = AckRegistry::new();
-        let _rx = registry.register("m1".to_owned());
-        registry.forget("m1");
-        assert_eq!(registry.pending_count(), 0);
-    }
-
-    #[test]
-    fn backoff_grows_then_caps() {
-        let secs: Vec<u64> = (0..8).map(|n| backoff(n).as_secs()).collect();
-        assert_eq!(secs, vec![1, 2, 4, 8, 16, 30, 30, 30]);
-    }
-
-    #[test]
-    fn the_watchdog_probes_before_declaring_death() {
-        let dog = Watchdog::default();
-        assert_eq!(dog.check(Duration::from_secs(1)), Health::Live);
-        assert_eq!(dog.check(Duration::from_secs(29)), Health::Live);
-        assert_eq!(dog.check(Duration::from_secs(30)), Health::Probe);
-        assert_eq!(dog.check(Duration::from_secs(74)), Health::Probe);
-        assert_eq!(dog.check(Duration::from_secs(75)), Health::Dead);
-        assert!(dog.tick() < dog.probe_after);
     }
 }

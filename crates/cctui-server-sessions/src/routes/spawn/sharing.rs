@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthContext;
 use crate::context::SessionsContext;
+use crate::error::AppError;
 
 pub const SHARING_CONFIRM_HEADER: &str = "x-cctui-confirm-sharing";
 
@@ -44,9 +45,12 @@ pub fn needs_confirmation(acting: Uuid, owner: Uuid, adapter_id: &str) -> Option
     personal_entitlement_harness(adapter_id)
 }
 
+fn label_of(harness: &str) -> String {
+    cctui_proto::adapter::harness(harness).map_or_else(|| harness.to_owned(), |h| h.label)
+}
+
 fn unconfirmed(harness: &str) -> Refusal {
-    let label =
-        cctui_proto::adapter::harness(harness).map_or_else(|| harness.to_owned(), |h| h.label);
+    let label = label_of(harness);
     let error = format!(
         "{label} on this machine runs on its owner's own login, and its terms forbid \
          \"{ENTITLEMENT_TERMS}\": using it risks the owner's {label} access being suspended. \
@@ -62,16 +66,17 @@ fn internal(e: &sqlx::Error) -> Refusal {
     (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error }))
 }
 
-/// Refuse a cross-owner spawn of a personal-entitlement harness that has no
-/// confirmation recorded for this spawner, machine and owner.
-pub async fn refuse_unconfirmed(
+/// The harness `acting` still has to confirm before starting `adapter_id` on
+/// `owner`'s machine.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
+async fn missing_confirmation(
     pool: &sqlx::PgPool,
     acting: Uuid,
     machine: Uuid,
     owner: Uuid,
     adapter_id: &str,
-) -> Result<(), Refusal> {
-    let Some(harness) = needs_confirmation(acting, owner, adapter_id) else { return Ok(()) };
+) -> Result<Option<String>, sqlx::Error> {
+    let Some(harness) = needs_confirmation(acting, owner, adapter_id) else { return Ok(None) };
     let confirmed: bool = traced(
         "SELECT EXISTS (SELECT 1 FROM harness_sharing_confirmations \
          WHERE user_id = $1 AND machine_id = $2 AND machine_owner = $3 AND harness = $4)",
@@ -84,9 +89,54 @@ pub async fn refuse_unconfirmed(
                 .fetch_one(pool)
         },
     )
-    .await
-    .map_err(|e| internal(&e))?;
-    if confirmed { Ok(()) } else { Err(unconfirmed(&harness)) }
+    .await?;
+    Ok((!confirmed).then_some(harness))
+}
+
+/// Refuse a cross-owner spawn of a personal-entitlement harness that has no
+/// confirmation recorded for this spawner, machine and owner.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
+pub async fn refuse_unconfirmed(
+    pool: &sqlx::PgPool,
+    acting: Uuid,
+    machine: Uuid,
+    owner: Uuid,
+    adapter_id: &str,
+) -> Result<(), Refusal> {
+    let missing = missing_confirmation(pool, acting, machine, owner, adapter_id);
+    missing.await.map_err(|e| internal(&e))?.map_or(Ok(()), |harness| Err(unconfirmed(&harness)))
+}
+
+/// [`refuse_unconfirmed`] for a child of session `parent`. It acts for
+/// whoever started the parent, and no agent can confirm in their place.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn refuse_unconfirmed_child(
+    pool: &sqlx::PgPool,
+    parent: &str,
+    adapter_id: &str,
+) -> Result<(), AppError> {
+    if personal_entitlement_harness(adapter_id).is_none() {
+        return Ok(());
+    }
+    let started: Option<(Uuid, Uuid, Uuid)> = traced(
+        "SELECT COALESCE(s.spawned_by, s.user_id, m.user_id), m.id, m.user_id \
+         FROM sessions s JOIN machines m ON m.id = s.machine_uuid WHERE s.id = $1",
+        |sql| sqlx::query_as(sql).bind(parent).fetch_optional(pool),
+    )
+    .await?;
+    let Some((acting, machine, owner)) = started else {
+        return Err(AppError::not_found("calling session not found"));
+    };
+    let missing = missing_confirmation(pool, acting, machine, owner, adapter_id).await?;
+    missing.map_or(Ok(()), |harness| {
+        let label = label_of(&harness);
+        let error = format!(
+            "{label} on this machine runs on its owner's own login, and the user you work for \
+             has not confirmed using it. Ask them to start one {label} session on this machine \
+             themselves: that asks for the confirmation, and after it you can start children."
+        );
+        Err(AppError::new(StatusCode::PRECONDITION_REQUIRED, error))
+    })
 }
 
 /// Record the spawner's confirmation carried by the spawn request.
@@ -104,6 +154,7 @@ pub async fn confirm<S: SessionsContext>(
 
 /// Record `confirmed_machine`'s confirmation when there is one, then refuse a
 /// launch of `adapter_id` on `machine_id` that still needs one.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, machine_id = %machine_id))]
 pub async fn require_confirmed<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -117,6 +168,7 @@ pub async fn require_confirmed<S: SessionsContext>(
     refuse_unconfirmed(state.pool(), ctx.user_id, machine, owner, adapter).await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, machine_id = %machine_id))]
 async fn record<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,

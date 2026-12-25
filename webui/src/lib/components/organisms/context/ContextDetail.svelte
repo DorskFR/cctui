@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { Button, ConfirmModal, IconButton, Input, Switch, Text } from '@dorsk/tsumikit';
+	import { Button, ConfirmModal, IconButton, Input, SegmentedControl, Switch, Text } from '@dorsk/tsumikit';
 	import DetailTabs from './DetailTabs.svelte';
 	import Pill from './Pill.svelte';
 	import type { ContextItem } from '@bindings/ContextItem';
@@ -22,6 +22,7 @@
 
 	let {
 		item,
+		ownerName = null,
 		world,
 		isAdmin,
 		groups,
@@ -41,6 +42,8 @@
 		ondeleted
 	}: {
 		item: ContextItem | null;
+		/** The other user the entry belongs to. */
+		ownerName?: string | null;
 		world: World;
 		isAdmin: boolean;
 		groups: TargetColumn[];
@@ -83,7 +86,7 @@
 	let confirming = $state(false);
 	const problems = $derived(contextProblems(draft));
 	const PROBLEM: Record<Problem, () => string> = {
-		title: m.context_page_problem_title,
+		title: m.l2_context_problem_title_long,
 		name: m.context_page_problem_name,
 		abs_path: m.context_page_problem_path,
 		body: m.context_page_problem_body,
@@ -116,6 +119,14 @@
 		if (next.ok) draft = next.spec;
 		else if (next.reason === 'body_size') error = m.context_page_enforce_too_long();
 	}
+	const KINDS = $derived([
+		{ value: 'memory', label: m.context_page_kind_note() },
+		{ value: 'prompt', label: m.context_page_kind_prompt() }
+	]);
+	function pickKind(kind: string) {
+		if (kind === 'prompt') draft = { ...draft, kind, must_deliver: false };
+		else if (draft.kind === 'prompt') draft.kind = kind;
+	}
 	function onTitle(v: string) {
 		const suggested = draft.name === slugify(draft.title);
 		draft.title = v;
@@ -139,16 +150,37 @@
 			<span class="back"><Button size="sm" onclick={onclose}>{m.context_page_back()}</Button></span>
 			{#if item}
 				<h2 class="slug" title={item.name} data-detail-slug>{item.name}</h2>
+				{#if ownerName}<span data-owner><Pill title={m.context_page_owner_of({ name: ownerName })}>{ownerName}</Pill></span>{/if}
 			{:else}
 				<Input size="sm" mono grow aria-label={m.context_page_slug()} placeholder={m.context_page_slug()} bind:value={draft.name} />
 			{/if}
 			<span class="close"><IconButton icon="x" box="sm" variant="ghost" label={m.common_close()} onclick={onclose} /></span>
 		</div>
 		<div class="row">
+			{#if !item}
+				<SegmentedControl
+					size="sm"
+					options={KINDS}
+					label={m.context_page_kind_label()}
+					bind:value={() => (draft.kind === 'prompt' ? 'prompt' : 'memory'), pickKind}
+				/>
+			{/if}
 			{#if draft.kind === 'prompt'}
-				<Pill>{m.context_page_prompt_template()}</Pill>
+				{#if item}<Pill>{m.context_page_prompt_template()}</Pill>{/if}
 			{:else}
 				<Switch size="sm" labelVisible label={m.context_page_col_enforced()} bind:checked={() => draft.kind === 'rule', enforce} />
+				{#if draft.kind === 'rule'}
+					<IconButton
+						icon="pin"
+						box="sm"
+						variant="ghost"
+						filled={!!draft.must_deliver}
+						pressed={!!draft.must_deliver}
+						label={m.context_page_must_toggle()}
+						data-must-toggle
+						onclick={() => (draft.must_deliver = !draft.must_deliver)}
+					/>
+				{/if}
 			{/if}
 			<Switch size="sm" labelVisible label={m.context_page_enabled()} bind:checked={draft.enabled} />
 			<span class="sp"></span>
@@ -159,7 +191,8 @@
 		<input
 			class="title"
 			aria-label={m.context_page_field_title()}
-			placeholder={m.context_page_field_title()}
+			placeholder={m.l2_context_title_optional()}
+			data-detail-title
 			value={draft.title}
 			oninput={(e) => onTitle(e.currentTarget.value)}
 		/>
@@ -168,10 +201,11 @@
 	<DetailTabs {tabs} label={m.context_page_tabs()} bind:value={() => tab, (v) => (tab = v as DetailTab)} />
 	<div class="db" class:fill={tab !== 'applies'}>
 		{#if tab === 'content'}
-			<ContentTab bind:body={draft.body} kind={draft.kind} {item} />
+			<ContentTab bind:body={draft.body} kind={draft.kind} {item} {ownerName} />
 		{:else if tab === 'applies'}
 			<AppliesToTab
 				bind:match={draft.match}
+				kind={draft.kind}
 				owner={item?.user_id ?? world.me ?? ''}
 				{world}
 				{isAdmin}
@@ -181,6 +215,7 @@
 				{harnesses}
 				{showMachines}
 				{showLabels}
+				{name}
 			/>
 		{:else if item}
 			<RevisionsTab

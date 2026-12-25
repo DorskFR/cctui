@@ -1,4 +1,4 @@
-import { type Page, expect } from '@playwright/test';
+import type { Page } from '@playwright/test';
 
 export function session(i: number) {
 	const now = new Date(Date.now() - i * 60_000).toISOString();
@@ -54,9 +54,9 @@ const UNBREAKABLE =
 	'x'.repeat(400);
 
 /** A transcript shaped like the ones that really overflow a pane: an unbreakable
- *  line, a code block wider than any tile, a wide table, and enough turns to
+ *  line, a code block wider than any pane, a wide table, and enough turns to
  *  overflow vertically. */
-export function transcript(sessionId: string) {
+export function transcript(sessionId: string, turns = 40) {
 	const base = Date.now() - 3_600_000;
 	const events: unknown[] = [];
 	let seq = 0;
@@ -64,7 +64,7 @@ export function transcript(sessionId: string) {
 	events.push({ type: 'text', content: `# ${sessionId}\n\n${UNBREAKABLE}`, meta: false, ts: at(), seq: seq++ });
 	events.push({ type: 'text', content: '```ts\n' + WIDE_CODE + '\n```', meta: false, ts: at(), seq: seq++ });
 	events.push({ type: 'text', content: WIDE_TABLE, meta: false, ts: at(), seq: seq++ });
-	for (let i = 0; i < 40; i++) {
+	for (let i = 0; i < turns; i++) {
 		events.push({
 			type: 'text',
 			content: `Turn ${i}: ${'lorem ipsum dolor sit amet consectetur adipiscing elit '.repeat(8)}`,
@@ -93,7 +93,7 @@ export function transcript(sessionId: string) {
 
 export interface StubOptions {
 	settings?: Record<string, unknown>;
-	/** Default is empty, so the crash spec keeps measuring layout not markdown. */
+	/** Default is empty. */
 	conversation?: (sessionId: string) => unknown[];
 	seen?: Set<string>;
 }
@@ -140,6 +140,20 @@ export async function stubApi(page: Page, sessions: unknown[], opts: StubOptions
 	return seen;
 }
 
+/** Another width for the page that is open, laid out once this resolves: checks
+ *  that only read the layout share one load. */
+export async function resize(page: Page, size: { width: number; height: number }) {
+	await page.setViewportSize(size);
+	await page.evaluate(async () => {
+		const frame = () => new Promise((done) => requestAnimationFrame(done));
+		await frame();
+		await frame();
+		const moving = document.getAnimations().filter((a) => a instanceof CSSTransition);
+		await Promise.all(moving.map((a) => a.finished.catch(() => undefined)));
+		await frame();
+	});
+}
+
 export function watch(page: Page) {
 	const errors: string[] = [];
 	page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));
@@ -150,68 +164,4 @@ export function watch(page: Page) {
 		}
 	});
 	return errors;
-}
-
-export const metrics = (page: Page) =>
-	page.evaluate(() => {
-		const main = document.querySelector('main.content') as HTMLElement | null;
-		const grid = document.querySelector('[data-journey="session-tiles"]') as HTMLElement | null;
-		const tile = document.querySelector('[data-journey="session-tiles"] .tile') as HTMLElement | null;
-		const conv = tile?.querySelector('.conv') as HTMLElement | null;
-		return {
-			mainH: main?.clientHeight ?? 0,
-			gridW: grid?.clientWidth ?? 0,
-			gridH: grid?.clientHeight ?? 0,
-			tileW: tile?.clientWidth ?? 0,
-			tileH: tile?.clientHeight ?? 0,
-			convH: conv?.clientHeight ?? 0,
-			panes: document.querySelectorAll('[data-journey="session-tiles"] .tile').length,
-			docScrollH: document.documentElement.scrollHeight,
-			winH: window.innerHeight,
-			scrollH: (document.scrollingElement ?? document.documentElement).scrollHeight,
-			scrollW: (document.scrollingElement ?? document.documentElement).scrollWidth,
-			winW: window.innerWidth,
-			docks: document.querySelectorAll('aside.dock').length,
-			rows: new Set(
-				[...document.querySelectorAll<HTMLElement>('[data-journey="session-tiles"] .tile')].map(
-					(t) => Math.round(t.getBoundingClientRect().top)
-				)
-			).size,
-			cols: new Set(
-				[...document.querySelectorAll<HTMLElement>('[data-journey="session-tiles"] .tile')].map(
-					(t) => Math.round(t.getBoundingClientRect().left)
-				)
-			).size,
-			gridTop: grid?.getBoundingClientRect().top ?? 0,
-			barBottom: document.querySelector('.bar')?.getBoundingClientRect().bottom ?? 0,
-			lastComposerBottom: Math.max(
-				0,
-				...[...document.querySelectorAll('[data-journey="composer"]')].map(
-					(c) => c.getBoundingClientRect().bottom
-				)
-			),
-			navTop: document.querySelector('.nav:not(.inline)')?.getBoundingClientRect().top ?? 0,
-			view: localStorage.getItem('cctui_list_view')
-		};
-	});
-
-export type Metrics = Awaited<ReturnType<typeof metrics>>;
-
-/** The metrics once two samples in a row agree and `ready` holds. */
-export async function settled(page: Page, ready: (m: Metrics) => boolean = () => true) {
-	let prev = '';
-	let last: Metrics | undefined;
-	await expect
-		.poll(
-			async () => {
-				last = await metrics(page);
-				const key = JSON.stringify(last);
-				const same = key === prev && ready(last);
-				prev = key;
-				return same;
-			},
-			{ message: 'the layout settles', timeout: 20_000, intervals: [100, 250] }
-		)
-		.toBe(true);
-	return last as Metrics;
 }

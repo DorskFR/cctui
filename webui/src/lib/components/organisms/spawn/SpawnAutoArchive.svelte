@@ -27,6 +27,6 @@
 	}
 	.hint {
 		color: var(--text-muted);
-		font-size: var(--text-xs);
+		font-size: var(--fs-xs);
 	}
 </style>

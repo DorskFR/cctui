@@ -84,6 +84,20 @@ pub fn launch_profile(adapter_id: &str) -> (Option<&'static str>, &'static str) 
 /// say how cctui is deployed here.
 #[must_use]
 pub fn prompt(current: &str, latest: &update_check::LatestRelease) -> String {
+    let verify = if latest.serves() == latest.version {
+        format!(
+            "When done, verify that GET /api/v1/version on this deployment reports version {}",
+            latest.version
+        )
+    } else {
+        format!(
+            "This release changes only the web UI: its server is the one of v{serves}. When done, \
+             verify that GET /api/v1/version on this deployment reports version {serves} and that \
+             the webui image is the one of v{latest}",
+            serves = latest.serves(),
+            latest = latest.version,
+        )
+    };
     format!(
         "A newer cctui release is available: v{latest} (this server runs v{current}).\n\
          Release page: {url}\n\n\
@@ -92,8 +106,7 @@ pub fn prompt(current: &str, latest: &update_check::LatestRelease) -> String {
          notes, memory) to find the procedure: pull or rebuild the server and webui \
          images or binaries for v{latest}, restart what needs restarting, and let \
          enrolled daemons update themselves if that is how this deployment works.\n\n\
-         When done, verify that GET /api/v1/version on this deployment reports \
-         version {latest}, then summarise what you did and anything that needs a human.\n\
+         {verify}, then summarise what you did and anything that needs a human.\n\
          Do not upgrade anything other than cctui.",
         latest = latest.version,
         url = latest.url,
@@ -176,6 +189,7 @@ pub async fn launch(
         spawn_capability: None,
         relation: None,
         parent_session_id: None,
+        archive_source: false,
     };
     match spawn::dispatch_spawn(&state, &ctx, req, Vec::new(), Vec::new()).await {
         Ok((status, Json(res))) => {
@@ -226,6 +240,7 @@ async fn launch_hook(
         run_id,
         version: latest.version.clone(),
         release_url: latest.url.clone(),
+        serves: latest.server_version.clone().filter(|v| *v != latest.version),
     };
     if let Err(err) = state.bus.command_daemon(machine, frame).await {
         update_hook::abandon_run(&state.pool, run_id).await;
@@ -297,10 +312,16 @@ mod tests {
 
     #[test]
     fn prompt_names_the_version_and_stays_generic() {
-        let p = prompt(
-            "0.7.305",
-            &update_check::LatestRelease { version: "0.7.309".into(), url: "https://x/y".into() },
-        );
+        let latest = update_check::LatestRelease {
+            version: "0.7.309".into(),
+            url: "https://x/y".into(),
+            server_version: None,
+        };
+        let p = prompt("0.7.305", &latest);
+        assert!(p.contains("reports version 0.7.309,"), "{p}");
+        let page_only =
+            update_check::LatestRelease { server_version: Some("0.7.305".into()), ..latest };
+        assert!(prompt("0.7.305", &page_only).contains("reports version 0.7.305 and"));
         assert!(p.contains("v0.7.309") && p.contains("v0.7.305") && p.contains("https://x/y"));
         assert!(!p.contains("kubectl") && !p.contains("docker"));
     }

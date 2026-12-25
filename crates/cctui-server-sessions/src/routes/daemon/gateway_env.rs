@@ -36,33 +36,34 @@ pub struct LaunchQuery {
 ///   * no binding → `{false, {}}` (no gateway routing needed; launch as-is)
 ///   * bound + mintable → `{true, env}` (inject and launch)
 ///   * bound + unmintable (account gone) → `{true, {}}` (daemon fails closed)
-///   * transient DB error → 500 (daemon falls back to the pushed env hint)
+///   * transient DB error → 500 (daemon falls back to the pushed env hint, the
+///     claude adapter under the user's last known deny rules)
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn session_gateway_env<S: SessionsContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,
     Path(session_id): Path<String>,
     Query(query): Query<LaunchQuery>,
 ) -> Result<Json<cctui_proto::api::GatewayEnvResponse>, StatusCode> {
-    let token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let (user_id, machine_id) = machine_caller(&state, &headers).await?;
+    gateway_env_for(&state, user_id, machine_id, &session_id, query.rules).await.map(Json)
+}
+
+/// The user and machine a daemon's bearer key stands for.
+#[tracing::instrument(target = "otel", skip_all)]
+async fn machine_caller<S: SessionsContext>(
+    state: &S,
+    headers: &axum::http::HeaderMap,
+) -> Result<(Uuid, Uuid), StatusCode> {
+    let token = cctui_server_kernel::auth::bearer(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let ctx = state.auth_config().validate(token).await.ok_or(StatusCode::UNAUTHORIZED)?;
-    let Some(machine_id) = ctx.machine_id else {
-        return Err(StatusCode::FORBIDDEN);
-    };
-    gateway_env_for(&state, ctx.user_id, machine_id, &session_id, query.rules).await.map(Json)
+    Ok((ctx.user_id, ctx.machine_id.ok_or(StatusCode::FORBIDDEN)?))
 }
 
 /// Every branch runs to completion, never cancelled by a sibling's error: a
 /// mint dropped between its token write and its `sessions` write would leave
 /// the binding half-moved.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "gateway_env_for", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn gateway_env_for<S: SessionsContext>(
     state: &S,
     user_id: Uuid,
@@ -85,11 +86,15 @@ pub async fn gateway_env_for<S: SessionsContext>(
             plugins: Vec::new(),
             context: Vec::new(),
             hook_policy: None,
+            permission_mode: None,
+            model: None,
+            effort: None,
+            deny_rules: None,
         });
     }
 
     let with_plugins = state.config().features.contains(Feature::Plugins);
-    let (user_settings, (), spawn_capability, context, bound, hook_policy) = tokio::join!(
+    let (user_settings, (), spawn_capability, context, bound, hook_policy, last, own) = tokio::join!(
         user_settings_of(state, user_id),
         async {
             if with_plugins {
@@ -100,10 +105,18 @@ pub async fn gateway_env_for<S: SessionsContext>(
         owned_launch_context(state, user_id, session_id, rules),
         bound_launch(state, session_id),
         recorded_hook_policy(state, session_id),
+        last_reported(state, session_id),
+        crate::session_overrides::of(state.pool(), session_id),
     );
+    let user_settings = user_settings?;
+    let own = own.map_err(|e| {
+        tracing::error!(%session_id, error = %e, "session overrides not read for a launch");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     let context = context?;
     let bound = bound?;
     let hook_policy = hook_policy?;
+    let Reported { permission_mode, model, effort } = last?;
     // The machine user's whip stall-phrase override rides this pull to reach
     // the connectionless `whip-stop-hook`, bound or not.
     let whip_phrases =
@@ -117,20 +130,20 @@ pub async fn gateway_env_for<S: SessionsContext>(
     Ok(cctui_proto::api::GatewayEnvResponse {
         account_bound,
         env,
-        settings,
+        settings: crate::deny_rules::add_to(own.apply(settings), user_settings.as_ref()),
         whip_phrases,
         spawn_capability,
         plugins,
         context,
         hook_policy: Some(hook_policy),
+        permission_mode,
+        model,
+        effort,
+        deny_rules: Some(crate::deny_rules::switched_on(user_settings.as_ref())),
     })
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "recorded_hook_policy", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn recorded_hook_policy<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -141,7 +154,39 @@ async fn recorded_hook_policy<S: SessionsContext>(
     })
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "sync_plugins"))]
+/// How the session said it runs; what it never said is `None`.
+#[derive(Default)]
+struct Reported {
+    permission_mode: Option<cctui_proto::adapter::PermissionMode>,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn last_reported<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+) -> Result<Reported, StatusCode> {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT permission_mode, model, effort FROM sessions WHERE id = $1",
+    )
+    .bind(session_id)
+    .fetch_optional(state.pool())
+    .await
+    .map_err(|e| {
+        tracing::error!(%session_id, "daemon gateway-env mode and model lookup failed: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    Ok(row.map_or_else(Reported::default, |(label, model, effort)| Reported {
+        permission_mode: label
+            .as_deref()
+            .and_then(cctui_proto::adapter::PermissionMode::from_session_label),
+        model,
+        effort,
+    }))
+}
+
+#[tracing::instrument(target = "otel", skip_all)]
 async fn sync_plugins<S: SessionsContext>(state: &S) {
     state.sync_or_warn().await;
 }
@@ -152,11 +197,7 @@ async fn sync_plugins<S: SessionsContext>(state: &S) {
 /// A family whose account row is gone is skipped, so with every family gone
 /// the env is empty and the daemon fails closed. A DB failure is a 500: the
 /// daemon then falls back to its pushed env hint.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "bound_launch", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn bound_launch<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -198,6 +239,7 @@ struct BoundLaunch {
     settings: Option<serde_json::Value>,
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn session_adapter<S: SessionsContext>(state: &S, session_id: &str) -> String {
     crate::store::sessions::adapter_id(state.pool(), session_id)
         .instrument(tracing::info_span!(
@@ -213,27 +255,21 @@ async fn session_adapter<S: SessionsContext>(state: &S, session_id: &str) -> Str
 
 /// `GET /api/v1/daemon/sessions/{id}/context` — [`session_context`] without
 /// minting credentials, for a launch that already holds them.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn session_launch_context<S: SessionsContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,
     Path(session_id): Path<String>,
     Query(query): Query<LaunchQuery>,
 ) -> Result<Json<cctui_proto::api::LaunchContextResponse>, StatusCode> {
-    let token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let ctx = state.auth_config().validate(token).await.ok_or(StatusCode::UNAUTHORIZED)?;
-    let Some(machine_id) = ctx.machine_id else {
-        return Err(StatusCode::FORBIDDEN);
-    };
-    let context = launch_context(&state, ctx.user_id, machine_id, &session_id, query.rules).await?;
+    let (user_id, machine_id) = machine_caller(&state, &headers).await?;
+    let context = launch_context(&state, user_id, machine_id, &session_id, query.rules).await?;
     Ok(Json(cctui_proto::api::LaunchContextResponse { context }))
 }
 
 /// [`session_context`] gated by [`owns_launch`]: both launch pulls serve the
 /// context only when the key is the caller's, and only with `context` on.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, machine_id = %machine_id, session_id = %session_id))]
 pub async fn launch_context<S: SessionsContext>(
     state: &S,
     user_id: Uuid,
@@ -253,11 +289,7 @@ pub async fn launch_context<S: SessionsContext>(
 }
 
 /// [`launch_context`] for a caller [`gateway_env_allowed`] already let through.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "owned_launch_context", session_id = %session_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn owned_launch_context<S: SessionsContext>(
     state: &S,
     user_id: Uuid,
@@ -275,6 +307,7 @@ async fn owned_launch_context<S: SessionsContext>(
     })
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, machine_id = %machine_id, session_id = %session_id))]
 pub async fn owns_launch<S: SessionsContext>(
     state: &S,
     user_id: Uuid,
@@ -290,6 +323,7 @@ pub async fn owns_launch<S: SessionsContext>(
 
 /// A key with no session row is the caller's only when its ownership record
 /// names the caller.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, session_id = %session_id))]
 async fn owns_launch_key(
     pool: &sqlx::PgPool,
     user_id: Uuid,
@@ -310,12 +344,14 @@ async fn owns_launch_key(
 /// re-resolved now so an edited rule reaches the next launch, then the memory
 /// notes and prompt template the spawn froze. Read through the spawn key the
 /// adapters echo.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn session_context(
     pool: &sqlx::PgPool,
     session_id: &str,
     rules: bool,
 ) -> Vec<cctui_proto::api::SessionContextItem> {
-    crate::routes::context::for_launch(pool, session_id, rules)
+    // Boxed: held in a caller, it makes that future too large for the stack.
+    Box::pin(crate::routes::context::for_launch(pool, session_id, rules))
         .instrument(tracing::info_span!(
             target: "otel",
             "session_context",
@@ -337,17 +373,21 @@ async fn session_context(
 /// `user_settings.data`, or `None` when unset / reduced to the default.
 ///
 /// Read from
-/// the DB on the same gateway-env pull that carries the account settings.
+/// the DB on the same gateway-env pull that carries the account settings. They
+/// hold the user's deny rules, so a launch must not go on without them.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn user_settings_of<S: SessionsContext>(
     state: &S,
     user_id: Uuid,
-) -> Option<serde_json::Value> {
+) -> Result<Option<serde_json::Value>, StatusCode> {
     traced("SELECT data FROM user_settings WHERE user_id = $1", |sql| {
         sqlx::query_scalar(sql).bind(user_id).fetch_optional(state.pool())
     })
     .await
-    .ok()
-    .flatten()
+    .map_err(|e| {
+        tracing::error!(%user_id, error = %e, "user settings not read for a launch");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
 }
 
 // ---- /api/v1/daemon/sessions/{id}/token-valid ----
@@ -376,24 +416,17 @@ pub struct TokenValidQuery {
 /// kill + cold-resume daemon-side, and the daemon treats any non-200 as
 /// "unknown" (no heal). Transient DB error → 500 for the same reason
 /// (fail-open; the heal kill is destructive).
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn session_token_valid<S: SessionsContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,
     Path(session_id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<TokenValidQuery>,
 ) -> Result<Json<cctui_proto::api::TokenValidResponse>, StatusCode> {
-    let token = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let ctx = state.auth_config().validate(token).await.ok_or(StatusCode::UNAUTHORIZED)?;
-    if ctx.machine_id.is_none() {
-        return Err(StatusCode::FORBIDDEN);
-    }
+    let (user_id, _) = machine_caller(&state, &headers).await?;
 
     let valid = state
-        .token_valid(ctx.user_id, &session_id, &q.hash)
+        .token_valid(user_id, &session_id, &q.hash)
         .await
         .map_err(|error| {
             tracing::error!(%session_id,%error,"token-valid lookup failed");

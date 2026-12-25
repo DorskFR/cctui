@@ -19,26 +19,18 @@ fn admin_only(ctx: &AuthContext) -> Result<(), AppError> {
     ctx.requires(Scope::Admin).map_err(|s| AppError::new(s, "admin token required"))
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "user_exists", user_id = %id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %id))]
 async fn user_exists(pool: &sqlx::PgPool, id: Uuid) -> Result<(), AppError> {
     let found: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
         .bind(id)
         .fetch_one(pool)
         .await?;
-    if found { Ok(()) } else { Err(AppError::new(StatusCode::NOT_FOUND, "user not found")) }
+    if found { Ok(()) } else { Err(AppError::not_found("user not found")) }
 }
 
 /// `GET /admin/users/{id}/dispatch-policy` — the user's policy, `null` when
 /// the user dispatches unrestricted.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "get_policy", caller = %ctx.user_id, user_id = %user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(caller = %ctx.user_id, user_id = %user_id))]
 pub async fn get_policy<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -50,11 +42,7 @@ pub async fn get_policy<S: DispatchCore>(
 }
 
 /// `PUT /admin/users/{id}/dispatch-policy` — replace the whole policy.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "set_policy", caller = %ctx.user_id, user_id = %user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(caller = %ctx.user_id, user_id = %user_id))]
 pub async fn set_policy<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -63,7 +51,7 @@ pub async fn set_policy<S: DispatchCore>(
 ) -> Result<Json<DispatchPolicy>, AppError> {
     admin_only(&ctx)?;
     user_exists(state.pool(), user_id).await?;
-    normalize(&mut rules).map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e))?;
+    normalize(&mut rules).map_err(AppError::bad_request)?;
     store::upsert(state.pool(), user_id, &rules).await?;
     tracing::info!(%user_id, "dispatch policy set");
     store::get(state.pool(), user_id)
@@ -74,11 +62,7 @@ pub async fn set_policy<S: DispatchCore>(
 
 /// `DELETE /admin/users/{id}/dispatch-policy` — the user dispatches
 /// unrestricted again.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "delete_policy", caller = %ctx.user_id, user_id = %user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(caller = %ctx.user_id, user_id = %user_id))]
 pub async fn delete_policy<S: DispatchCore>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -86,7 +70,7 @@ pub async fn delete_policy<S: DispatchCore>(
 ) -> Result<StatusCode, AppError> {
     admin_only(&ctx)?;
     if !store::delete(state.pool(), user_id).await? {
-        return Err(AppError::new(StatusCode::NOT_FOUND, "no dispatch policy for this user"));
+        return Err(AppError::not_found("no dispatch policy for this user"));
     }
     tracing::info!(%user_id, "dispatch policy removed");
     Ok(StatusCode::NO_CONTENT)
@@ -115,6 +99,7 @@ mod tests {
             account: None,
             provider: None,
             accounts: Vec::new(),
+            label_ids: Vec::new(),
         }
     }
 

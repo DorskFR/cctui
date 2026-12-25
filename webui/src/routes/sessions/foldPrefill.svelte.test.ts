@@ -1,9 +1,7 @@
 // @vitest-environment happy-dom
 import { flushSync } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { FOLLOWUP_RELATION } from '#lib/followup.ts';
 import { SpawnForm } from '#lib/components/organisms/spawn/spawnForm.svelte.ts';
-import { foldedPrefill } from './sessions.logic';
 
 const machineList = [
 	{
@@ -110,37 +108,8 @@ describe('docked spawn form across a conversation fold', () => {
 		flushSync();
 		unmountForm();
 
-		const again = mountForm(foldedPrefill(prefill));
+		const again = mountForm(null);
 		expect(again.form.prompt).toBe('edited by hand');
 		expect(again.form.name).toBe('seeded');
-	});
-
-	it('keeps the follow-up link while dropping the seeded fields', () => {
-		const prefill = {
-			...target,
-			prompt: 'continue',
-			relation: FOLLOWUP_RELATION,
-			parent_session_id: 'parent-1',
-			followup_file: '# brief'
-		};
-		const sf = mountForm(prefill);
-		sf.form.prompt = 'continue, but differently';
-		flushSync();
-		unmountForm();
-
-		const kept = foldedPrefill(prefill);
-		expect(kept).toEqual({
-			relation: FOLLOWUP_RELATION,
-			parent_session_id: 'parent-1',
-			followup_file: '# brief'
-		});
-		const again = mountForm(kept);
-		expect(again.form.prompt).toBe('continue, but differently');
-		expect(again.followupParent).toBe('parent-1');
-	});
-
-	it('drops a prefill with nothing to keep', () => {
-		expect(foldedPrefill(null)).toBeNull();
-		expect(foldedPrefill({ ...target, prompt: 'x' })).toBeNull();
 	});
 });

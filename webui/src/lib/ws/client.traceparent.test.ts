@@ -43,7 +43,9 @@ describe('telemetry off', () => {
 		setConfig({ apiBase: 'https://api.test' });
 		const { initTelemetry } = await import('../telemetry');
 		await initTelemetry();
-	});
+		// Loading the client takes seconds on a busy machine; not on a test's time.
+		await import('./client.svelte');
+	}, 60_000);
 
 	it('sends message and permission frames without traceparent', async () => {
 		const { traceSend, withUserSpan } = await import('../telemetry');

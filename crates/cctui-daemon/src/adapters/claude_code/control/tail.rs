@@ -91,11 +91,26 @@ impl Driver {
             .map_or(key, |loc| loc.offset_key.clone())
     }
 
+    /// The transcript a `/clear` moved `session` to, when it is not the one
+    /// the session started with. The server keeps one mark per session and only
+    /// ever raises it, so its mark may still count bytes of the older, longer
+    /// file, and must not move the cursor of this one.
+    fn rotated_transcript(&self, session: &str) -> Option<String> {
+        let mut locations = self.transcript_locations.values();
+        locations
+            .find(|loc| loc.local_id == session && loc.offset_key != session)
+            .map(|loc| loc.offset_key.clone())
+    }
+
     /// Record marks the server has durably stored, so neither the periodic nor
     /// the forced reconcile re-sends a window behind them. Purely additive and
     /// monotonic: a late or out-of-order ack can never rewind what is acked.
     pub(super) fn apply_mark_acks(&mut self, marks: Vec<(String, u64)>) {
         for (key, mark) in marks {
+            // More than was ever read of the new file: an ack for the old one.
+            if self.rotated_transcript(&key).is_some_and(|new| mark > self.offsets.get(&new)) {
+                continue;
+            }
             let key = self.offset_key_for_mark(key);
             let acked = self.acked_marks.entry(key.clone()).or_insert(0);
             *acked = (*acked).max(mark);
@@ -109,8 +124,19 @@ impl Driver {
     /// a session we already tail whose offset has run ahead of (or has no) mark
     /// with a single bounded re-send window.
     pub(super) async fn apply_resume_marks(&mut self, marks: Vec<(String, u64)>) {
-        let mark_map: HashMap<String, u64> =
-            marks.into_iter().map(|(key, mark)| (self.offset_key_for_mark(key), mark)).collect();
+        self.marks_awaited = None;
+        let mark_map: HashMap<String, u64> = marks
+            .into_iter()
+            .map(|(key, mark)| {
+                let Some(new) = self.rotated_transcript(&key) else {
+                    return (self.offset_key_for_mark(key), mark);
+                };
+                // What the server acked of the new file is the only proof of
+                // what it holds; the rest is sent again and deduped there.
+                let acked = self.acked_marks.get(&new).copied().unwrap_or(0);
+                (new, acked)
+            })
+            .collect();
         for (key, mark) in &mark_map {
             let entry = self.server_marks.entry(key.clone()).or_insert(0);
             *entry = (*entry).max(*mark);
@@ -247,7 +273,7 @@ mod tests {
         let (mut d, mut rx) = driver();
         let turn = uuid::Uuid::new_v4();
         write_main_transcript(&d, "abcd1234", &[&user_line("line-1", "ship it")]);
-        d.note_turn("abcd1234-uuid", Some(turn));
+        d.note_turn("abcd1234-uuid", "ship it", Some(turn));
 
         d.apply_snapshot(vec![snap("abcd1234", "working", None)]).await;
         assert_eq!(
@@ -264,22 +290,58 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_mark_keyed_by_local_id_lands_on_a_rotated_offset_key() {
-        // acceptance: after `/clear` the offset key is the rotated session id
-        // while the server still keys its mark by the stable local_id.
+    /// `/clear` moved the session to a new, shorter transcript while the
+    /// server's mark still counts the bytes of the old one.
+    async fn cleared()
+    -> (super::super::Driver, tokio::sync::mpsc::Receiver<cctui_proto::adapter::AdapterEvent>, u64)
+    {
         let (mut d, mut rx) = driver();
-        write_main_transcript(&d, "abcd1234", &[&text_line("first")]);
+        let old: Vec<String> = (0..8).map(|n| text_line(&format!("old {n}"))).collect();
+        let old: Vec<&str> = old.iter().map(String::as_str).collect();
+        let sess = write_main_transcript(&d, "abcd1234", &old);
         d.apply_snapshot(vec![snap("abcd1234", "working", None)]).await;
-        let _ = drain_messages(&mut rx);
-        let loc = d.transcript_locations.get_mut("abcd1234").expect("pinned");
-        "rotated-uuid".clone_into(&mut loc.offset_key);
-        d.offsets.set("rotated-uuid".to_owned(), 0);
+        let mark = d.offsets.get(&sess);
 
-        d.apply_resume_marks(vec![("abcd1234-uuid".to_owned(), 77)]).await;
+        let job = d.cfg.jobs_root.join("abcd1234");
+        std::fs::create_dir_all(&job).unwrap();
+        let state = serde_json::json!({ "sessionId": sess, "resumeSessionId": "rotated0-uuid" });
+        std::fs::write(job.join("state.json"), state.to_string()).unwrap();
+        write_main_transcript(&d, "rotated0", &[&text_line("after the clear")]);
+        d.apply_snapshot(vec![snap("abcd1234", "working", None)]).await;
+        assert!(drain_messages(&mut rx).contains(&"after the clear".to_owned()));
+        assert!(d.offsets.get("rotated0-uuid") < mark);
+        (d, rx, mark)
+    }
 
-        assert_eq!(d.acked_marks.get("rotated-uuid").copied(), Some(77));
-        assert_eq!(d.server_marks.get("rotated-uuid").copied(), Some(77));
+    #[tokio::test]
+    async fn a_reconnect_after_a_clear_does_not_skip_the_new_transcript() {
+        let (mut d, mut rx, mark) = cleared().await;
+        d.apply_resume_marks(vec![("abcd1234-uuid".to_owned(), mark)]).await;
+        assert_eq!(drain_messages(&mut rx), ["after the clear"], "never acked, so sent again");
+
+        for next in ["one more", "and another"] {
+            write_main_transcript(&d, "rotated0", &[&text_line(next)]);
+            d.apply_snapshot(vec![snap("abcd1234", "working", None)]).await;
+            assert_eq!(drain_messages(&mut rx), [next]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_ack_of_the_old_transcript_does_not_move_the_new_one() {
+        let (mut d, mut rx, mark) = cleared().await;
+        d.apply_mark_acks(vec![("abcd1234-uuid".to_owned(), mark)]);
+        write_main_transcript(&d, "rotated0", &[&text_line("next")]);
+        d.apply_snapshot(vec![snap("abcd1234", "working", None)]).await;
+        assert_eq!(drain_messages(&mut rx), ["next"]);
+    }
+
+    #[tokio::test]
+    async fn what_the_server_acked_after_a_clear_is_not_sent_again() {
+        let (mut d, mut rx, mark) = cleared().await;
+        let local = d.offsets.get("rotated0-uuid");
+        d.apply_mark_acks(vec![("abcd1234-uuid".to_owned(), local)]);
+        d.apply_resume_marks(vec![("abcd1234-uuid".to_owned(), mark)]).await;
+        assert!(rx.try_recv().is_err(), "the server holds all of it");
     }
 
     #[tokio::test]
@@ -429,6 +491,7 @@ mod tests {
         let _ = drain_messages(&mut rx);
         let loc = d.transcript_locations.get_mut("abcd1234").expect("pinned");
         "rotated-uuid".clone_into(&mut loc.offset_key);
+        d.offsets.set("rotated-uuid".to_owned(), 77);
 
         d.apply_mark_acks(vec![("abcd1234-uuid".to_owned(), 77)]);
 

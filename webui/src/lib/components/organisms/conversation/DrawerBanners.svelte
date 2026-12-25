@@ -6,6 +6,7 @@
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { errMessage } from '#lib/api.ts';
 	import AccountSwitchModal from './AccountSwitchModal.svelte';
+	import SessionRelogin from './SessionRelogin.svelte';
 	import type { ConversationStream } from './stream.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 
@@ -53,11 +54,12 @@
 	}
 
 	// Auto-open the switcher the first time a given soft-limit block lands, so
-	// the stalled chat surfaces a way out without hunting for the key glyph.
+	// the stalled chat surfaces a way out without hunting for the key glyph. No
+	// account is a way out of a budget the session carries itself.
 	let lastSoftLimitId = $state<string | null>(null);
 	$effect(() => {
 		const sl = softLimit;
-		if (sl && sl.account_id !== lastSoftLimitId) {
+		if (sl && !sl.own_budget && sl.account_id !== lastSoftLimitId) {
 			lastSoftLimitId = sl.account_id;
 			acctModalOpen = true;
 		} else if (!sl) {
@@ -70,14 +72,20 @@
 	<div class="attn-banner">{m.conversation_waiting_input()}</div>
 {/if}
 
+<SessionRelogin {sessionId} working={stream.working} />
+
 {#if softLimit}
 	<!-- Slim notice once the auto-opened modal is dismissed, so the stalled chat
 	     keeps an obvious way back to the switcher. -->
 	<div class="attn-banner soft-limit-notice">
-		<span>{m.conversation_soft_limit_reached({ account: softLimit.account_name })}</span>
-		<Button size="sm" tone="warn" onclick={() => (acctModalOpen = true)}>
-			{m.conversation_switch_account()}
-		</Button>
+		{#if softLimit.own_budget}
+			<span>{m.conversation_own_budget_spent()}</span>
+		{:else}
+			<span>{m.conversation_soft_limit_reached({ account: softLimit.account_name })}</span>
+			<Button size="sm" tone="warn" onclick={() => (acctModalOpen = true)}>
+				{m.conversation_switch_account()}
+			</Button>
+		{/if}
 	</div>
 {/if}
 
@@ -130,7 +138,7 @@
 	<AccountSwitchModal
 		{sessionId}
 		accounts={accounts.data ?? []}
-		{softLimit}
+		softLimit={softLimit?.own_budget ? null : softLimit}
 		onswitch={(acct) => stream.switchAccount(acct)}
 		onclose={() => (acctModalOpen = false)}
 	/>

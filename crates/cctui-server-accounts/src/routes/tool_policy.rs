@@ -6,9 +6,8 @@
 //! the hook rules ride every spawn the account launches.
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::{Extension, Json};
-use cctui_proto::api::tool_policy::AccountToolPolicy;
+use cctui_proto::api::tool_policy::{AccountToolPolicy, SaveAccountToolPolicy};
 use cctui_proto::hook_policy::{HookRule, SessionHookPolicy, normalize_rules};
 use uuid::Uuid;
 
@@ -31,7 +30,7 @@ fn account_hooks(rules: Vec<HookRule>) -> Result<Vec<HookRule>, String> {
     Ok(rules)
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "owned", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 async fn owned(state: &impl KernelContext, ctx: &AuthContext, id: Uuid) -> Result<(), AppError> {
     let found: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM accounts WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2)",
@@ -40,7 +39,22 @@ async fn owned(state: &impl KernelContext, ctx: &AuthContext, id: Uuid) -> Resul
     .bind(ctx.owner_filter())
     .fetch_optional(state.pool())
     .await?;
-    found.map(|_| ()).ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such account"))
+    found.map(|_| ()).ok_or_else(|| AppError::not_found("no such account"))
+}
+
+/// The rules as saved, held until the transaction ends. Rules this server
+/// cannot read are an error: saving the words must not drop them.
+async fn stored_hooks(
+    exec: impl sqlx::PgExecutor<'_>,
+    account_id: Uuid,
+) -> Result<Vec<HookRule>, AppError> {
+    let stored: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT hooks FROM account_tool_policies WHERE account_id = $1 FOR UPDATE",
+    )
+    .bind(account_id)
+    .fetch_optional(exec)
+    .await?;
+    Ok(stored.map(serde_json::from_value).transpose()?.unwrap_or_default())
 }
 
 fn from_row((terms, patterns, owners, roots, hooks): PolicyRow) -> AccountToolPolicy {
@@ -50,7 +64,7 @@ fn from_row((terms, patterns, owners, roots, hooks): PolicyRow) -> AccountToolPo
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "get_tool_policy", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 pub async fn get_tool_policy<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -67,23 +81,27 @@ pub async fn get_tool_policy<S: KernelContext>(
     Ok(Json(row.map_or_else(AccountToolPolicy::default, from_row)))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "put_tool_policy", user_id = %ctx.user_id, account_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, account_id = %id))]
 pub async fn put_tool_policy<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(id): Path<Uuid>,
-    Json(req): Json<AccountToolPolicy>,
+    Json(req): Json<SaveAccountToolPolicy>,
 ) -> Result<Json<AccountToolPolicy>, AppError> {
     owned(&state, &ctx, id).await?;
-    let bad = |e: String| AppError::new(StatusCode::BAD_REQUEST, e);
-    let policy = AccountToolPolicy {
-        guard: normalize_policy(req.guard).map_err(bad)?,
-        hooks: account_hooks(req.hooks).map_err(bad)?,
+    let bad = |e: String| AppError::bad_request(e);
+    let guard = normalize_policy(req.guard).map_err(bad)?;
+    let sent = req.hooks.map(account_hooks).transpose().map_err(bad)?;
+    let mut tx = state.pool().begin().await?;
+    let hooks = match sent {
+        Some(hooks) => hooks,
+        None => stored_hooks(&mut *tx, id).await?,
     };
+    let policy = AccountToolPolicy { guard, hooks };
     if policy == AccountToolPolicy::default() {
         sqlx::query("DELETE FROM account_tool_policies WHERE account_id = $1")
             .bind(id)
-            .execute(state.pool())
+            .execute(&mut *tx)
             .await?;
     } else {
         let guard = &policy.guard;
@@ -102,9 +120,10 @@ pub async fn put_tool_policy<S: KernelContext>(
         .bind(&guard.protected_owners)
         .bind(&guard.exempt_roots)
         .bind(sqlx::types::Json(&policy.hooks))
-        .execute(state.pool())
+        .execute(&mut *tx)
         .await?;
     }
+    tx.commit().await?;
     state.auth_config().purge_tool_policy(id);
     Ok(Json(policy))
 }
@@ -124,7 +143,7 @@ mod tests {
     use axum::extract::{Path, State};
     use axum::http::StatusCode;
     use axum::{Extension, Json};
-    use cctui_proto::api::tool_policy::AccountToolPolicy;
+    use cctui_proto::api::tool_policy::{AccountToolPolicy, SaveAccountToolPolicy};
     use cctui_proto::hook_policy::{HookEvent, HookRule, ToolClass};
     use sqlx::PgPool;
     use uuid::Uuid;
@@ -209,6 +228,14 @@ mod tests {
         fx: &Fixture,
         body: AccountToolPolicy,
     ) -> Result<AccountToolPolicy, StatusCode> {
+        save(pool, fx, SaveAccountToolPolicy { guard: body.guard, hooks: Some(body.hooks) }).await
+    }
+
+    async fn save(
+        pool: &PgPool,
+        fx: &Fixture,
+        body: SaveAccountToolPolicy,
+    ) -> Result<AccountToolPolicy, StatusCode> {
         put_tool_policy(
             State(TestHost::new(pool.clone())),
             Extension(human(fx.owner)),
@@ -282,6 +309,31 @@ mod tests {
         put(&pool, &fx, AccountToolPolicy::default()).await.unwrap();
         assert_eq!(get(&pool, &fx).await, AccountToolPolicy::default());
         assert!(crate::hook_policy::account_rules(&pool, &fx.session).await.unwrap().is_empty());
+        cleanup(&pool, &fx).await;
+    }
+
+    /// A page from before the hook rules sends the words alone.
+    #[tokio::test]
+    async fn a_save_without_hooks_keeps_them_and_an_empty_list_clears_them() {
+        let Some(url) = cctui_server_kernel::test_support::db_url("tool_policy_keeps_hooks") else {
+            return;
+        };
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+        let fx = seed(&pool).await;
+        let send = async |body: serde_json::Value| {
+            save(&pool, &fx, serde_json::from_value(body).unwrap()).await.unwrap()
+        };
+        let deny = rule(HookEvent::PreToolUse, ToolClass::Shell, "/opt/guard/deny-rm", Some(5));
+        send(serde_json::json!({ "terms": ["a"], "hooks": [deny] })).await;
+
+        for body in [serde_json::json!({ "terms": ["b"] }), serde_json::json!({ "terms": [] })] {
+            let saved = send(body).await;
+            assert_eq!(saved.hooks, std::slice::from_ref(&deny));
+            assert_eq!(get(&pool, &fx).await, saved);
+        }
+        send(serde_json::json!({ "terms": ["b"], "hooks": [] })).await;
+        assert!(get(&pool, &fx).await.hooks.is_empty());
         cleanup(&pool, &fx).await;
     }
 

@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { stubDrawer, verticalOverflow, waitForDrawerOpen } from './drawer.fixture';
+import { resize } from './tiles.fixture';
 
 const DESKTOP = { width: 1536, height: 900 };
 const NARROW = { width: 800, height: 780 };
@@ -35,18 +36,20 @@ async function expectPanelFits(page: Page) {
 const htmlOverflowY = (page: Page) =>
 	page.evaluate(() => getComputedStyle(document.documentElement).overflowY);
 
-test('desktop: the open drawer leaves only the transcript scrollbar', async ({ page }) => {
-	await openDrawer(page, DESKTOP);
+async function expectOnlyTranscriptScrolls(page: Page, viewport: { width: number; height: number }) {
+	await expect(page.locator('.conv .line').first()).toBeVisible();
 
-	expect(await htmlOverflowY(page)).toBe('hidden');
+	await expectPanelFits(page);
+	const [conv] = await verticalOverflow(page, '.conv');
+	expect(conv, 'the long transcript scrolls inside .conv').toBeGreaterThan(0);
 
-	const overflow = await page
-		.locator('.panel-content')
-		.evaluate((el) => el.scrollHeight - el.clientHeight);
-	expect(overflow).toBeLessThanOrEqual(1);
-});
+	const composer = (await page.locator('[data-journey="composer"]').boundingBox())!;
+	expect(composer.y + composer.height).toBeLessThanOrEqual(viewport.height + 0.5);
+	const header = (await page.locator('[data-journey="header"]').boundingBox())!;
+	expect(header.y).toBeGreaterThanOrEqual(-0.5);
+}
 
-test('desktop: closing the drawer restores the page scrollbar without shifting', async ({ page }) => {
+test('desktop: only the transcript scrolls, and closing the drawer restores the page scrollbar without shifting', async ({ page }) => {
 	await openSessions(page, DESKTOP);
 	const app = page.locator('.app');
 	const closed = await app.boundingBox();
@@ -54,6 +57,16 @@ test('desktop: closing the drawer restores the page scrollbar without shifting',
 	await page.locator('[data-journey="session"] [data-journey="title"]').first().click();
 	await waitForDrawerOpen(page);
 	const open = await app.boundingBox();
+
+	await test.step('the open drawer leaves only the transcript scrollbar', async () => {
+		expect(await htmlOverflowY(page)).toBe('hidden');
+
+		const overflow = await page
+			.locator('.panel-content')
+			.evaluate((el) => el.scrollHeight - el.clientHeight);
+		expect(overflow).toBeLessThanOrEqual(1);
+	});
+	await test.step('the panel is exactly the viewport', () => expectOnlyTranscriptScrolls(page, DESKTOP));
 
 	await page.getByRole('button', { name: 'Back' }).first().click();
 	await expect(page.locator('[data-journey="composer"]')).toHaveCount(0);
@@ -65,44 +78,15 @@ test('desktop: closing the drawer restores the page scrollbar without shifting',
 	expect(await htmlOverflowY(page)).not.toBe('hidden');
 });
 
-test('800px: the full-bleed drawer fits the viewport', async ({ page }) => {
+test('800px and 390px: only the transcript scrolls, the full-bleed drawer fits the viewport', async ({ page }) => {
 	await openDrawer(page, NARROW);
 	const panel = await page.locator('.panel:visible').first().boundingBox();
 	const inner = await page.evaluate(() => window.innerWidth);
 	expect(panel!.x).toBeGreaterThanOrEqual(0);
 	expect(panel!.x + panel!.width).toBeLessThanOrEqual(inner);
-});
-
-for (const [name, viewport] of [
-	['desktop', DESKTOP],
-	['800px', NARROW],
-	['390px', MOBILE]
-] as const) {
-	test(`${name}: only the transcript scrolls, the panel is exactly the viewport`, async ({ page }) => {
-		await openDrawer(page, viewport);
-		await expect(page.locator('.conv .line').first()).toBeVisible();
-
-		await expectPanelFits(page);
-		const [conv] = await verticalOverflow(page, '.conv');
-		expect(conv, 'the long transcript scrolls inside .conv').toBeGreaterThan(0);
-
-		const composer = (await page.locator('[data-journey="composer"]').boundingBox())!;
-		expect(composer.y + composer.height).toBeLessThanOrEqual(viewport.height + 0.5);
-		const header = (await page.locator('[data-journey="header"]').boundingBox())!;
-		expect(header.y).toBeGreaterThanOrEqual(-0.5);
-	});
-}
-
-test('tiles: no tile scrolls itself around its transcript', async ({ page }) => {
-	await stubDrawer(page);
-	await page.addInitScript(() => localStorage.setItem('cctui_list_view', 'tiles'));
-	await page.setViewportSize({ width: 1920, height: 1080 });
-	await page.goto('/sessions');
-	await page.locator('[data-journey="session-tiles"] .tile .conv .line').first().waitFor();
-
-	const tiles = await verticalOverflow(page, '[data-journey="session-tiles"] .tile');
-	expect(tiles.length).toBeGreaterThan(0);
-	for (const t of tiles) expect(t).toBeLessThanOrEqual(1);
+	await expectOnlyTranscriptScrolls(page, NARROW);
+	await resize(page, MOBILE);
+	await expectOnlyTranscriptScrolls(page, MOBILE);
 });
 
 test('desktop: picking an ask option keeps the drawer on screen', async ({ page }) => {

@@ -58,6 +58,7 @@ pub(super) enum Availability {
 #[derive(Debug, Clone)]
 pub struct Discovery {
     base: PathBuf,
+    probe_timeout: Duration,
 }
 
 impl Discovery {
@@ -70,12 +71,18 @@ impl Discovery {
 
     #[must_use]
     pub const fn with_base(base: PathBuf) -> Self {
-        Self { base }
+        Self { base, probe_timeout: PROBE_TIMEOUT }
+    }
+
+    #[cfg(test)]
+    const fn with_probe_timeout(mut self, probe_timeout: Duration) -> Self {
+        self.probe_timeout = probe_timeout;
+        self
     }
 
     /// Candidate `<base>/<hash>/control.sock` paths whose file exists, in
     /// deterministic (lexicographically-sorted hash dir) order.
-    fn candidates(&self) -> Vec<PathBuf> {
+    pub(super) fn candidates(&self) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(&self.base)
             .into_iter()
             .flatten()
@@ -85,12 +92,6 @@ impl Discovery {
             .collect();
         dirs.sort();
         dirs.into_iter().map(|d| d.join("control.sock")).filter(|c| c.exists()).collect()
-    }
-
-    /// The candidate socket paths, for observability (session diagnose).
-    /// Same enumeration [`Self::locate_live`] walks; no probing.
-    pub(super) fn candidate_paths(&self) -> Vec<PathBuf> {
-        self.candidates()
     }
 
     /// Returns the first `<base>/<hash>/control.sock` that exists by `exists()`
@@ -117,9 +118,19 @@ impl Discovery {
     }
 
     pub(super) async fn availability(&self) -> Availability {
+        let timeout = self.probe_timeout;
+        self.select(|socket| async move { probe(&socket, timeout).await }).await
+    }
+
+    /// Walks the candidates in order: the first live one wins, else the first
+    /// busy one.
+    async fn select<F: Future<Output = Probe>>(
+        &self,
+        probe: impl Fn(PathBuf) -> F,
+    ) -> Availability {
         let mut busy = None;
         for candidate in self.candidates() {
-            match probe(&candidate).await {
+            match probe(candidate.clone()).await {
                 Probe::Live => return Availability::Live(candidate),
                 Probe::Busy => {
                     if busy.is_none() {
@@ -162,8 +173,8 @@ fn is_socket(path: &Path) -> bool {
 
 /// Connect to `socket` and send one `list` ping, classifying the result. Never
 /// reaps — the caller decides based on the [`Probe`] verdict.
-async fn probe(socket: &Path) -> Probe {
-    match tokio::time::timeout(PROBE_TIMEOUT, probe_inner(socket)).await {
+async fn probe(socket: &Path, timeout: Duration) -> Probe {
+    match tokio::time::timeout(timeout, probe_inner(socket)).await {
         Ok(Ok(())) => Probe::Live,
         Ok(Err(err)) if err.kind() == ErrorKind::ConnectionRefused => Probe::Refused,
         Err(_) if is_socket(socket) => Probe::Busy,
@@ -193,7 +204,12 @@ async fn probe_inner(socket: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::ready;
     use tokio::net::UnixListener;
+
+    /// For tests whose live socket must answer: a loaded machine can miss
+    /// [`PROBE_TIMEOUT`], and a long bound costs nothing once it answers.
+    const PATIENT: Duration = Duration::from_secs(30);
 
     #[test]
     fn locate_returns_none_when_base_missing() {
@@ -269,12 +285,17 @@ mod tests {
             std::fs::create_dir(tmp.path().join(name)).unwrap();
         }
         let busy = tmp.path().join("a/control.sock");
-        let _listener = UnixListener::bind(&busy).unwrap();
+        let _busy_listener = UnixListener::bind(&busy).unwrap();
         let live = tmp.path().join("b/control.sock");
-        spawn_live_socket(&live);
+        let _live_listener = UnixListener::bind(&live).unwrap();
         let discovery = Discovery::with_base(tmp.path().to_path_buf());
-        assert_eq!(discovery.availability().await, Availability::Live(live));
-        assert!(busy.exists());
+        // Verdicts are handed in: with real probes, any timeout long enough for
+        // the live socket would be spent in full on the busy one.
+        let found = discovery
+            .select(|socket| ready(if socket == busy { Probe::Busy } else { Probe::Live }))
+            .await;
+        assert_eq!(found, Availability::Live(live));
+        assert!(busy.exists(), "a busy socket must not be reaped");
     }
 
     #[tokio::test]
@@ -296,7 +317,7 @@ mod tests {
         let live = live_dir.join("control.sock");
         spawn_live_socket(&live);
 
-        let d = Discovery::with_base(base);
+        let d = Discovery::with_base(base).with_probe_timeout(PATIENT);
         let found = d.locate_live().await.expect("should find the live socket");
         assert_eq!(found, live, "must prefer the reachable socket over the stale first one");
         // The corpse was reaped on ECONNREFUSED so it stops shadowing discovery.

@@ -10,7 +10,7 @@
 
 /// `reqwest` has no built-in provider: a `Client` built before this panics.
 pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
 }
 
 pub mod cli;

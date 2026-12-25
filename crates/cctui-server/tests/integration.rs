@@ -6,7 +6,7 @@ use reqwest::Client;
 use serde_json::json;
 
 fn client() -> Client {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    cctui_tls::install_crypto_provider();
     Client::new()
 }
 

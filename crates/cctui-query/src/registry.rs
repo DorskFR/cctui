@@ -87,6 +87,14 @@ pub static FIELDS: &[FieldDef] = &[
         default_op: FilterOp::Contains,
         enum_values: &[],
     },
+    // The preset that started the session.
+    FieldDef {
+        name: "schedule",
+        aliases: &["preset"],
+        ty: FieldType::Str,
+        default_op: FilterOp::Eq,
+        enum_values: &[],
+    },
     // Transcript-scoped fields: only `/sessions/{id}/search` interprets them.
     // `enum_values` mirrors the webui's `MsgCategory`.
     FieldDef {

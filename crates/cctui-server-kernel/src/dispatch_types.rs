@@ -192,6 +192,9 @@ pub struct SessionLimits {
     pub windows: Vec<WindowView>,
     pub caps: SoftLimits,
     pub spend: BTreeMap<String, f64>,
+    /// What the numbers don't say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
     pub decision: DecisionView,
     pub per_model: BTreeMap<String, DecisionView>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -89,10 +89,24 @@ impl DispatchContext for Host {
     async fn spawn_default_capability(&self) -> SpawnCapability {
         SpawnCapability::machine_default()
     }
-    async fn register_completion_webhook(&self, _: &AuthContext, _: &DispatchRequest, _: &str) {
+    /// The tests write the callbacks themselves; those of task `new` count as
+    /// written by the dispatch under way.
+    async fn register_completion_webhook(
+        &self,
+        _: &AuthContext,
+        _: &DispatchRequest,
+        session: &str,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
         self.callbacks.lock().unwrap().push("webhook");
+        sqlx::query_scalar(
+            "SELECT created_at FROM session_webhooks WHERE session_id = $1 AND task_id = 'new'",
+        )
+        .bind(session)
+        .fetch_optional(&self.pool)
+        .await
+        .unwrap()
     }
-    async fn remember_dispatch_context(&self, _: Option<Uuid>, _: &DispatchRequest, _: &str) {
+    async fn remember_dispatch_context(&self, _: &AuthContext, _: &DispatchRequest, _: &str) {
         self.callbacks.lock().unwrap().push("context");
     }
 }
@@ -208,6 +222,7 @@ impl Fixture {
             account: None,
             provider: None,
             accounts: Vec::new(),
+            label_ids: Vec::new(),
         }
     }
 }
@@ -281,6 +296,59 @@ async fn dispatch_rejects_scope_and_reserved_environment_before_minting_a_worker
         sqlx::query_scalar("SELECT count(*) FROM auth_keys").fetch_one(&f.host.pool).await.unwrap();
     assert_eq!(keys, 0);
     assert!(f.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_dispatch_naming_another_users_session_is_refused_before_anything_is_written() {
+    let Some(mut f) = Fixture::new(StatusCode::OK, json!({"handle":"job/review"})).await else {
+        return;
+    };
+    let [registered, dispatched, own, nobodys] = [(); 4].map(|()| Uuid::new_v4().to_string());
+    let other = Uuid::new_v4();
+    for (sid, user) in [(&registered, Some(other)), (&own, Some(f.ctx.user_id)), (&nobodys, None)] {
+        sqlx::query(
+            "INSERT INTO sessions (id, machine_id, working_dir, user_id, status) \
+             VALUES ($1, 'm1', '/w', $2, 'active')",
+        )
+        .bind(sid)
+        .bind(user)
+        .execute(&f.host.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO dispatch_records (session_id, user_id, dispatcher_name, outcome) \
+         VALUES ($1, $2, 'executor', 'forwarded')",
+    )
+    .bind(&dispatched)
+    .bind(other)
+    .execute(&f.host.pool)
+    .await
+    .unwrap();
+
+    for sid in [&registered, &dispatched, &nobodys] {
+        let mut request = Fixture::request(json!({"spawn_capability": {"max_children": 10}}));
+        request.session_id = Some(sid.clone());
+        let refused =
+            execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap_err();
+        assert_eq!(refused.0, StatusCode::CONFLICT, "{sid}");
+    }
+    assert!(f.requests.try_recv().is_err(), "nothing reaches the dispatcher");
+    let callbacks = std::mem::take(&mut *f.host.callbacks.lock().unwrap());
+    assert!(callbacks.iter().all(|c| *c == "notify"), "{callbacks:?}");
+    for table in [
+        "SELECT count(*) FROM session_spawn_capabilities",
+        "SELECT count(*) FROM session_hook_policies",
+        "SELECT count(*) FROM dispatch_handles",
+    ] {
+        assert_eq!(count(&f.host.pool, table).await, 0, "{table}");
+    }
+
+    let mut retry = Fixture::request(json!({}));
+    retry.session_id = Some(own.clone());
+    let (status, reply) =
+        execute_dispatch(&f.host, &f.ctx, Credential::Server, retry).await.unwrap();
+    assert_eq!((status, &reply.session_id), (StatusCode::ACCEPTED, &own), "a retry of one's own");
 }
 
 #[tokio::test]
@@ -708,6 +776,95 @@ async fn a_dispatch_onto_a_live_worker_is_deduplicated_before_any_key_token_or_r
     assert_eq!(*f.host.callbacks.lock().unwrap(), ["notify", "notify"], "no webhook, no context");
 }
 
+/// A run of `user` on `handle`, `age` minutes old.
+async fn placed_run(
+    pool: &PgPool,
+    user: Uuid,
+    (dispatcher, handle): (&str, &str),
+    age: i32,
+) -> String {
+    let sid = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO dispatch_records (session_id, user_id, dispatcher_name, outcome) \
+         VALUES ($1, $2, $3, 'registered')",
+    )
+    .bind(&sid)
+    .bind(user)
+    .bind(dispatcher)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO dispatch_handles (session_id, dispatcher_name, handle, created_at) \
+         VALUES ($1, $2, $3, now() - make_interval(mins => $4))",
+    )
+    .bind(&sid)
+    .bind(dispatcher)
+    .bind(handle)
+    .bind(age)
+    .execute(pool)
+    .await
+    .unwrap();
+    sid
+}
+
+#[tokio::test]
+async fn a_repeat_answered_by_the_dedup_check_names_the_running_session() {
+    let Some(f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
+    let _ = enrolled_dispatcher(&f, Probe::Live).await;
+    let (pool, me, held) = (&f.host.pool, f.ctx.user_id, "jobs/worker/first-session");
+    let _ = placed_run(pool, Uuid::new_v4(), ("enrolled", held), 1).await;
+    let _ = placed_run(pool, me, ("another", held), 1).await;
+    let _ = placed_run(pool, me, ("enrolled", "jobs/worker/other"), 1).await;
+    let (_, unknown) =
+        execute_dispatch(&f.host, &f.ctx, Credential::Server, logical_request()).await.unwrap();
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM dispatch_records").await,
+        3,
+        "the repeat leaves no record"
+    );
+    let named: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM dispatch_records WHERE session_id = $1)")
+            .bind(&unknown.session_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(!named, "no run of another person, dispatcher or worker is named");
+
+    let _ = placed_run(pool, me, ("enrolled", held), 90).await;
+    let running = placed_run(pool, me, ("enrolled", held), 60).await;
+    let ended = placed_run(pool, me, ("enrolled", held), 30).await;
+    sqlx::query("UPDATE dispatch_handles SET gone_at = now() WHERE session_id = $1")
+        .bind(&ended)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (_, reply) =
+        execute_dispatch(&f.host, &f.ctx, Credential::Server, logical_request()).await.unwrap();
+    assert_eq!(reply.status, "deduplicated");
+    assert_eq!(reply.session_id, running, "the newest one that is not gone");
+}
+
+#[tokio::test]
+async fn a_repeat_the_dispatcher_joins_on_forward_names_the_running_session() {
+    let response = json!({"handle": "job/review", "status": "deduplicated"});
+    let Some(f) = Fixture::new(StatusCode::OK, response).await else { return };
+    let pool = &f.host.pool;
+    let running = placed_run(pool, f.ctx.user_id, ("executor", "job/review"), 60).await;
+    for _ in 0..2 {
+        let mut request = Fixture::request(json!({}));
+        request.session_id = Some("logical-review".into());
+        let (_, reply) =
+            execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap();
+        assert_eq!(reply.session_id, running, "not the id the repeat was given");
+    }
+    let own = Uuid::new_v4().to_string();
+    let mut request = Fixture::request(json!({}));
+    request.session_id = Some(own.clone());
+    let (_, reply) = execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap();
+    assert_eq!(reply.session_id, own, "a UUID names its session itself");
+}
+
 #[tokio::test]
 async fn a_terminal_unanswered_or_unannounced_check_takes_the_full_dispatch_path() {
     for (probe, frames) in [
@@ -841,6 +998,126 @@ async fn an_outcome_revives_a_superseded_callback_but_never_replaces_a_death_ver
     assert!(!queue_outcome(pool, "never-dispatched", &outcome).await.unwrap());
 }
 
+#[tokio::test]
+async fn a_callback_that_dies_undelivered_is_announced_once() {
+    let Some(f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
+    let pool = &f.host.pool;
+    sqlx::query(
+        "INSERT INTO session_webhooks (session_id, notify_url, task_id, state, payload, \
+         attempts, next_attempt_at) \
+         VALUES ('lost', 'https://127.0.0.1:1/hook', 'T-1', 'pending', '{}', 9, now())",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let announced = || f.host.callbacks.lock().unwrap().iter().filter(|c| **c == "notify").count();
+    for (state, notices) in [("pending", 0), ("dead", 1), ("dead", 1)] {
+        sqlx::query("UPDATE session_webhooks SET next_attempt_at = now()")
+            .execute(pool)
+            .await
+            .unwrap();
+        cctui_server_dispatch::webhook::sweep(&f.host).await;
+        let now: String =
+            sqlx::query_scalar("SELECT state FROM session_webhooks").fetch_one(pool).await.unwrap();
+        assert_eq!((now.as_str(), announced()), (state, notices));
+    }
+}
+
+#[tokio::test]
+async fn a_second_run_under_one_session_id_reports_its_own_outcome() {
+    use cctui_proto::api::outcome::DeclareOutcomeRequest;
+    use cctui_server_dispatch::webhook::queue_outcome;
+
+    let outcome =
+        DeclareOutcomeRequest::from_result_file(&json!({ "status": "success", "message": "ok" }));
+    for (answer, second_run) in [("redispatched", true), ("deduplicated", false)] {
+        let response = json!({"handle": "job/review", "status": answer});
+        let Some(f) = Fixture::new(StatusCode::OK, response).await else { return };
+        let pool = &f.host.pool;
+        let sid = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO session_webhooks (session_id, user_id, notify_url, task_id, state, \
+             payload, sent_at) VALUES ($1, $2, 'https://1.1.1.1/hook', 'T-1', 'sent', \
+             '{\"task_id\":\"T-1\",\"status\":\"failed\",\"error\":\"OOMKilled\"}', now())",
+        )
+        .bind(&sid)
+        .bind(f.ctx.user_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        let mut request = Fixture::request(json!({}));
+        request.session_id = Some(sid.clone());
+        request.notify_url = Some("https://1.1.1.1/hook".into());
+        let _ = execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap();
+
+        assert_eq!(
+            queue_outcome(pool, &sid, &outcome).await.unwrap(),
+            second_run,
+            "{answer}: only a fresh run has a callback of its own"
+        );
+        if second_run {
+            let body: Value =
+                sqlx::query_scalar("SELECT payload FROM session_webhooks WHERE session_id = $1")
+                    .bind(&sid)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!((&body["status"], &body["task_id"]), (&json!("success"), &json!("T-1")));
+        }
+    }
+}
+
+/// A run of another user failed without a session and its callback was sent. A
+/// dispatch under the same id must not report to that callback.
+#[tokio::test]
+async fn a_dispatch_never_reports_to_the_spent_callback_of_another_user() {
+    let Some(mut f) = Fixture::new(StatusCode::OK, json!({"handle": "job/review"})).await else {
+        return;
+    };
+    let (sid, other) = (Uuid::new_v4().to_string(), Uuid::new_v4());
+    sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $2)")
+        .bind(other)
+        .bind(other.to_string())
+        .execute(&f.host.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO dispatch_records (session_id, user_id, dispatcher_name, outcome) \
+         VALUES ($1, $2, 'executor', 'failed')",
+    )
+    .bind(&sid)
+    .bind(other)
+    .execute(&f.host.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session_webhooks (session_id, user_id, notify_url, task_id, state, payload, \
+         sent_at) VALUES ($1, $2, 'https://1.1.1.1/theirs', 'T-1', 'sent', '{}', now())",
+    )
+    .bind(&sid)
+    .bind(other)
+    .execute(&f.host.pool)
+    .await
+    .unwrap();
+
+    let mut request = Fixture::request(json!({}));
+    request.session_id = Some(sid.clone());
+    request.notify_url = Some("https://1.1.1.1/mine".into());
+    let refused = execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap_err();
+    assert_eq!(refused.0, StatusCode::CONFLICT);
+    assert!(f.requests.try_recv().is_err(), "nothing reaches the dispatcher");
+
+    // The second lock, for a dispatch that got past the first.
+    cctui_server_dispatch::webhook::rearm(&f.host.pool, &sid, f.ctx.user_id).await;
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM session_webhooks WHERE session_id = $1")
+            .bind(&sid)
+            .fetch_one(&f.host.pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "sent");
+}
+
 /// A dispatcher reached under a tracked request id whose answer is scripted:
 /// `None` loses the ack, as a connection dropped before the reply.
 struct ScriptedAck {
@@ -947,6 +1224,11 @@ async fn a_dispatch_whose_ack_is_lost_is_reconciled_once_on_dispatcher_reconnect
             .await
             .unwrap_err();
     assert_eq!(refused.0, StatusCode::GATEWAY_TIMEOUT);
+    assert!(
+        refused.1.0.error.contains("retry with session_id lost-ack "),
+        "the caller's own id joins the run, a fresh UUID would not: {}",
+        refused.1.0.error
+    );
     let (request_id, sid) = sent.lock().unwrap()[0].clone();
     let pool = &f.host.pool;
     assert_eq!(count(pool, "SELECT count(*) FROM dispatch_pending").await, 1);
@@ -996,6 +1278,48 @@ async fn a_dispatch_whose_ack_is_lost_is_reconciled_once_on_dispatcher_reconnect
     assert!(notice.message.contains(&format!("handle: jobs/{sid}")), "{}", notice.message);
     let failed = dispatch_reply(request_id, &sid, Some("image pull failed"));
     assert!(reconciled_notice("scripted", &failed).is_none());
+}
+
+/// The callback is armed before the forward: one that placed nothing takes it
+/// back, unless an earlier run under the id still needs it.
+#[tokio::test]
+async fn a_refused_dispatch_leaves_no_callback_behind() {
+    let Some(mut f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
+    let _ = scripted(&mut f, || Some(Err("offline")));
+    let pool = &f.host.pool;
+    let [refused, running, repeated] = [(); 3].map(|()| Uuid::new_v4().to_string());
+    sqlx::query(
+        "INSERT INTO dispatch_handles (session_id, dispatcher_name, handle) \
+         VALUES ($1, 'scripted', 'jobs/earlier')",
+    )
+    .bind(&running)
+    .execute(pool)
+    .await
+    .unwrap();
+    for (sid, task) in [(&refused, "new"), (&running, "new"), (&repeated, "earlier")] {
+        sqlx::query(
+            "INSERT INTO session_webhooks (session_id, user_id, notify_url, task_id) \
+             VALUES ($1, $2, 'https://example.test/hook', $3)",
+        )
+        .bind(sid)
+        .bind(f.ctx.user_id)
+        .bind(task)
+        .execute(pool)
+        .await
+        .unwrap();
+        let error = execute_dispatch(&f.host, &f.ctx, Credential::Server, scripted_request(sid))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_GATEWAY);
+    }
+    let left: std::collections::BTreeSet<String> =
+        sqlx::query_scalar("SELECT session_id FROM session_webhooks")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+    assert_eq!(left, [running, repeated].into());
 }
 
 #[tokio::test]
@@ -1276,4 +1600,77 @@ async fn a_server_issued_run_without_dispatch_never_dispatches() {
         .await
         .unwrap_err();
     assert_eq!(error.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn an_admins_unsafe_notify_url_is_refused_like_anyone_elses() {
+    let Some(mut f) = Fixture::new(StatusCode::OK, json!({"handle":"job/review"})).await else {
+        return;
+    };
+    f.ctx.scopes.insert(Scope::Admin);
+    let mut request = Fixture::request(json!({}));
+    request.notify_url = Some("https://10.0.0.1/hook".into());
+    let error = execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap_err();
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert!(f.requests.try_recv().is_err(), "nothing was forwarded");
+}
+
+/// An admin reaches another user's dispatcher, so its callback must ask there
+/// about a worker that never registered.
+#[tokio::test]
+async fn a_worker_lost_on_another_users_dispatcher_fires_the_admins_callback() {
+    use cctui_proto::ws::{DispatcherFrameDown, DispatcherFrameUp};
+    let Some(f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
+    let pool = &f.host.pool;
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO dispatchers (id, user_id, name, kind) \
+         VALUES ($1, $2, 'theirs', 'kubernetes')",
+    )
+    .bind(id)
+    .bind(Uuid::new_v4())
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO dispatch_handles (session_id, dispatcher_name, handle) \
+         VALUES ('lost', 'theirs', 'jobs/lost')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session_webhooks (session_id, user_id, notify_url, task_id) \
+         VALUES ('lost', $1, 'https://hook.invalid/', 'T-7')",
+    )
+    .bind(f.ctx.user_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<DispatcherFrameDown>(8);
+    f.host.bus.register_dispatcher(id, tx);
+    let bus = f.host.bus.clone();
+    let fake = tokio::spawn(async move {
+        while let Some(DispatcherFrameDown::Status { request_id, handle }) = rx.recv().await {
+            let reply = DispatcherFrameUp::StatusResult {
+                request_id,
+                handle,
+                state: Some("failed".into()),
+                error: Some("ImagePullBackOff".into()),
+                worker_exit: None,
+            };
+            assert!(bus.resolve_dispatcher_reply(request_id, reply));
+        }
+    });
+    cctui_server_dispatch::webhook::sweep(&f.host).await;
+    fake.abort();
+    let payload: Option<Value> =
+        sqlx::query_scalar("SELECT payload FROM session_webhooks WHERE session_id = 'lost'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        payload,
+        Some(json!({"task_id": "T-7", "status": "failed", "error": "ImagePullBackOff"}))
+    );
 }

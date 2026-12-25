@@ -20,6 +20,7 @@ use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::client_addr::{PeerAddr, caller_key};
 use cctui_server_kernel::context::KernelContext;
 use cctui_server_kernel::error::AppError;
+use cctui_server_kernel::notify_types::PromptAnswered;
 
 type ApiResult<T> = Result<T, AppError>;
 
@@ -37,11 +38,7 @@ pub struct ListQuery {
 }
 
 fn not_found() -> AppError {
-    AppError::new(StatusCode::NOT_FOUND, "no notification with that id")
-}
-
-fn bad_request(msg: impl Into<String>) -> AppError {
-    AppError::new(StatusCode::BAD_REQUEST, msg)
+    AppError::not_found("no notification with that id")
 }
 
 async fn owned(
@@ -76,7 +73,12 @@ async fn decide(
     edge: Edge<'_>,
 ) -> ApiResult<Option<NotificationTransition>> {
     let Some(acted) = store::act(state.pool(), id, edge).await? else { return Ok(None) };
-    Ok(Some(settle(state, acted).await))
+    let held = store::about_held(&acted.transition.notification) && acted.transition.applied;
+    let done = settle(state, acted).await;
+    if held {
+        state.held_answered().await;
+    }
+    Ok(Some(done))
 }
 
 pub fn page(query: &ListQuery) -> Result<Page, String> {
@@ -89,17 +91,13 @@ pub fn page(query: &ListQuery) -> Result<Page, String> {
     Ok(Page { open_only, limit, before: query.before })
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "list", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Query(query): Query<ListQuery>,
 ) -> ApiResult<Json<NotificationList>> {
-    let page = page(&query).map_err(bad_request)?;
+    let page = page(&query).map_err(AppError::bad_request)?;
     let mut notifications = store::list(state.pool(), ctx.user_id, page).await?;
     let has_more = notifications.len() > usize::try_from(page.limit).unwrap_or(usize::MAX);
     notifications.truncate(usize::try_from(page.limit).unwrap_or(usize::MAX));
@@ -110,7 +108,7 @@ pub async fn list<S: KernelContext>(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "read", user_id = %ctx.user_id, notification_id = %id),
+    fields(user_id = %ctx.user_id, notification_id = %id)
 )]
 pub async fn read<S: KernelContext>(
     State(state): State<S>,
@@ -121,11 +119,7 @@ pub async fn read<S: KernelContext>(
     apply(&state, id, Edge::Read).await
 }
 
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "read_all", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn read_all<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -161,7 +155,7 @@ pub fn validate_act<'a>(
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "act", user_id = %ctx.user_id, notification_id = %id),
+    fields(user_id = %ctx.user_id, notification_id = %id)
 )]
 pub async fn act<S: NotifyContext>(
     State(state): State<S>,
@@ -170,9 +164,43 @@ pub async fn act<S: NotifyContext>(
     Json(req): Json<NotificationActRequest>,
 ) -> ApiResult<Json<NotificationTransition>> {
     let n = owned(&state, &ctx, id).await?;
-    let (action, note, channel) = validate_act(&n, &req).map_err(bad_request)?;
+    let (action, note, channel) = validate_act(&n, &req).map_err(AppError::bad_request)?;
+    if n.kind == crate::notify::kind::NEEDS_INPUT {
+        return answer_prompt(&state, &ctx, &n, action).await.map(Json);
+    }
     let edge = Edge::Act { action, note, channel, by: Some(ctx.user_id) };
     decide(&state, id, edge).await?.map(Json).ok_or_else(not_found)
+}
+
+/// Answers the agent's prompt itself; its notice closes with it.
+async fn answer_prompt(
+    state: &impl NotifyContext,
+    ctx: &AuthContext,
+    n: &NotificationRecord,
+    action: &str,
+) -> ApiResult<NotificationTransition> {
+    if !cctui_server_kernel::authz::can_write(ctx) {
+        return Err(AppError::forbidden("this sign-in cannot answer prompts"));
+    }
+    let gone = || AppError::conflict("this prompt is no longer open");
+    let (Some(session), Some(request)) = (n.session_id.as_deref(), n.subject_id.as_deref()) else {
+        return Err(gone());
+    };
+    if !store::is_open(n) {
+        return Err(gone());
+    }
+    let allow = action == crate::notify::prompts::ALLOW;
+    match state.answer_prompt(session, request, n.created_at, allow).await? {
+        PromptAnswered::Sent => {
+            let now = store::get(state.pool(), n.id).await?.ok_or_else(not_found)?;
+            Ok(NotificationTransition { notification: now, applied: true })
+        }
+        PromptAnswered::Gone => Err(gone()),
+        PromptAnswered::Undelivered => Err(AppError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the answer did not reach the agent's machine; the prompt is still open",
+        )),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -185,7 +213,7 @@ pub struct DismissQuery {
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(code.function.name = "dismiss", user_id = %ctx.user_id, notification_id = %id),
+    fields(user_id = %ctx.user_id, notification_id = %id)
 )]
 pub async fn dismiss<S: NotifyContext>(
     State(state): State<S>,
@@ -196,8 +224,7 @@ pub async fn dismiss<S: NotifyContext>(
     let n = owned(&state, &ctx, id).await?;
     if store::is_open(&n) && store::awaits_decision(state.pool(), &n).await? {
         if !query.confirm {
-            return Err(AppError::new(
-                StatusCode::CONFLICT,
+            return Err(AppError::conflict(
                 "a run is waiting on this: answer it, or dismiss with confirm=true to expire it",
             ));
         }
@@ -215,11 +242,7 @@ fn count(n: usize) -> i64 {
 }
 
 /// Notices a run waits on are kept unless `confirm=true`, which expires them.
-#[tracing::instrument(
-    target = "otel",
-    skip_all,
-    fields(code.function.name = "clear_all", user_id = %ctx.user_id),
-)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn clear_all<S: NotifyContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -284,7 +307,7 @@ async fn token_transition(
 }
 
 /// A burnt or expired token answers with the notice as it stands, not an error.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "act_with_token"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn act_with_token<S: NotifyContext>(
     State(state): State<S>,
     PeerAddr(peer): PeerAddr,
@@ -305,11 +328,11 @@ fn unknown_link(html: bool) -> ApiResult<Response> {
     if html {
         return Ok(page_response(StatusCode::NOT_FOUND, &unknown_page()));
     }
-    Err(AppError::new(StatusCode::NOT_FOUND, "unknown action link"))
+    Err(AppError::not_found("unknown action link"))
 }
 
 /// Never mutates: link previews and mail scanners fetch it.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "confirm_page"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn confirm_page<S: KernelContext>(
     State(state): State<S>,
     Path(token): Path<String>,

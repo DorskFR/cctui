@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page, type Request, type WebSocketRoute } from '@playwright/test';
-import { session, stubApi } from './tiles.fixture';
+import { resize, session, stubApi } from './tiles.fixture';
 
 const HOUR = 3_600_000;
 const SOURCE = {
@@ -33,16 +33,19 @@ const OFFLINE_MACHINE = {
 const OFFLINE_NOTICE = 'workbench is offline — Send queues the follow-up until it reconnects';
 
 interface Stub {
+	/** What the server does with the next follow-up. */
+	answer: 'starts' | 'refuses' | 'never registers';
 	followups: Request[];
 	archived: string[];
 	spawns: Request[];
 	socket: () => WebSocketRoute;
 }
 
-async function stubCold(page: Page, opts: { refuse?: boolean; offline?: boolean } = {}): Promise<Stub> {
+async function stubCold(page: Page, opts: { offline?: boolean } = {}): Promise<Stub> {
 	const sessions: unknown[] = [SOURCE];
 	await stubApi(page, sessions);
 	const stub: Stub = {
+		answer: 'starts',
 		followups: [],
 		archived: [],
 		spawns: [],
@@ -67,7 +70,7 @@ async function stubCold(page: Page, opts: { refuse?: boolean; offline?: boolean 
 		(url) => /^\/api\/v1\/sessions\/[^/]+\/followup$/.test(url.pathname),
 		(route) => {
 			stub.followups.push(route.request());
-			if (opts.refuse) return route.fulfill({ status: 502, json: { error: 'no daemon on m1' } });
+			if (stub.answer === 'refuses') return route.fulfill({ status: 502, json: { error: 'no daemon on m1' } });
 			if (opts.offline)
 				return route.fulfill({
 					status: 202,
@@ -80,10 +83,10 @@ async function stubCold(page: Page, opts: { refuse?: boolean; offline?: boolean 
 						queued_session_id: 'q-1'
 					}
 				});
-			sessions.push(SPAWNED);
+			if (stub.answer === 'starts') sessions.push(SPAWNED);
 			return route.fulfill({
 				status: 202,
-				json: { followup_id: 'f-1', from: SOURCE.id, to: null, state: 'pending', error: null }
+				json: { followup_id: `f-${stub.followups.length}`, from: SOURCE.id, to: null, state: 'pending', error: null }
 			});
 		}
 	);
@@ -104,9 +107,9 @@ async function stubCold(page: Page, opts: { refuse?: boolean; offline?: boolean 
 	return stub;
 }
 
-const superseded = JSON.stringify({
+const superseded = (n: number) => JSON.stringify({
 	type: 'session_superseded',
-	followup_id: 'f-1',
+	followup_id: `f-${n}`,
 	from: SOURCE.id,
 	to: SPAWNED.id,
 	reason: 'cold',
@@ -133,25 +136,25 @@ async function tag(page: Page) {
 	return page.evaluate(() => history.length);
 }
 
-async function expectPosted(page: Page, stub: Stub, scope: Page | Locator = page) {
-	await expect.poll(() => stub.followups.length, { timeout: 20_000 }).toBe(1);
-	expect(new URL(stub.followups[0].url()).pathname).toBe(`/api/v1/sessions/${SOURCE.id}/followup`);
-	expect(stub.followups[0].postDataJSON()).toEqual({
+async function expectPosted(page: Page, stub: Stub, n = 1) {
+	await expect.poll(() => stub.followups.length, { timeout: 20_000 }).toBe(n);
+	expect(new URL(stub.followups[n - 1].url()).pathname).toBe(`/api/v1/sessions/${SOURCE.id}/followup`);
+	expect(stub.followups[n - 1].postDataJSON()).toEqual({
 		instruction: INSTRUCTION,
 		reason: 'cold',
 		archive_source: true,
 		idempotency_key: expect.stringMatching(/^[0-9a-f-]{36}$/)
 	});
-	await expect(markers(scope)).toHaveCount(1);
+	await expect(markers(page)).toHaveCount(1);
 	await expect(page.locator('dialog[open]')).toHaveCount(0);
 	expect(stub.spawns).toEqual([]);
 	expect(stub.archived).toEqual([]);
 }
 
-async function expectSwappedInPlace(page: Page, stub: Stub, historyLength: number) {
-	await expectPosted(page, stub);
+async function expectSwappedInPlace(page: Page, stub: Stub, historyLength: number, n = 1) {
+	await expectPosted(page, stub, n);
 	await expect(message(page)).toHaveValue('');
-	stub.socket().send(superseded);
+	stub.socket().send(superseded(n));
 	await expect(page).toHaveURL(new RegExp(`/sessions/${SPAWNED.id}`), { timeout: 20_000 });
 	await expect(markers(page)).toHaveCount(1);
 	await expect(markers(page).first()).toHaveAttribute('data-followup-to', SPAWNED.id);
@@ -170,52 +173,65 @@ test.describe('desktop', () => {
 		await openSource(page);
 		await expect(send(page)).toContainText('Follow-up ❄️ ~93');
 		await expect(page.getByTestId('cold-offer')).toContainText('Send here instead');
+		await expect(offlineNotice(page), 'the machine is online').toHaveCount(0);
 		const historyLength = await tag(page);
 		await message(page).fill(INSTRUCTION);
 		await message(page).press('Enter');
 		await expectSwappedInPlace(page, stub, historyLength);
 	});
 
-	for (const chord of ['Meta+Enter', 'Control+Enter']) {
-		test(`${chord} on a cold session launches the follow-up like Enter`, async ({ page }) => {
-			test.setTimeout(60_000);
-			const stub = await stubCold(page);
-			await openSource(page);
-			await expect(send(page)).toContainText('Follow-up');
-			const historyLength = await tag(page);
-			await message(page).fill(INSTRUCTION);
-			await message(page).press(chord);
-			await expectSwappedInPlace(page, stub, historyLength);
-		});
-	}
-
-	test('Shift+Enter on a cold session only inserts a newline', async ({ page }) => {
+	test('Shift+Enter inserts a newline, a refused or failed follow-up gives the text back, and Meta+Enter and Control+Enter launch like Enter', async ({ page }) => {
+		test.setTimeout(60_000);
 		const stub = await stubCold(page);
 		await openSource(page);
-		await expect(send(page)).toContainText('Follow-up');
-		await message(page).fill(INSTRUCTION);
-		await message(page).press('Shift+Enter');
-		await message(page).pressSequentially('more');
-		await expect(message(page)).toHaveValue(`${INSTRUCTION}\nmore`);
-		expect(stub.followups).toHaveLength(0);
-	});
-
-	for (const chord of ['Enter', 'Meta+Enter']) {
-		test(`${chord} in a cold tile posts the follow-up and swaps the tile in place`, async ({ page }) => {
-			test.setTimeout(60_000);
-			const stub = await stubCold(page);
-			await page.addInitScript(() => localStorage.setItem('cctui_list_view', 'tiles'));
-			await page.goto('/sessions');
-			const tile = page.locator('[data-journey="session-tiles"] .tile').first();
-			await message(tile).fill(INSTRUCTION);
-			await expect(tile.locator('[data-journey="composer"] [data-tsu="SplitButton"]')).toContainText('Follow-up');
-			await message(tile).press(chord);
-			await expectPosted(page, stub, tile);
-			stub.socket().send(superseded);
-			await expect(markers(tile).first()).toHaveAttribute('data-followup-to', SPAWNED.id);
-			await expect(page).not.toHaveURL(new RegExp(SPAWNED.id));
+		const historyLength = await tag(page);
+		await test.step('Shift+Enter', async () => {
+			await expect(send(page)).toContainText('Follow-up');
+			await message(page).fill(INSTRUCTION);
+			await message(page).press('Shift+Enter');
+			await message(page).pressSequentially('more');
+			await expect(message(page)).toHaveValue(`${INSTRUCTION}\nmore`);
+			expect(stub.followups).toHaveLength(0);
 		});
-	}
+		await test.step('refused', async () => {
+			stub.answer = 'refuses';
+			await message(page).fill(INSTRUCTION);
+			await send(page).click();
+			await expect.poll(() => stub.followups.length).toBe(1);
+			await expect(page.getByText(/no daemon on m1/)).toBeVisible();
+			await expect(message(page)).toHaveValue(INSTRUCTION);
+			await expect(markers(page)).toHaveCount(0);
+			expect(stub.archived).toEqual([]);
+			expect(page.url()).not.toContain(SPAWNED.id);
+		});
+		await test.step('Meta+Enter, then the worker never registers', async () => {
+			stub.answer = 'never registers';
+			await message(page).fill(INSTRUCTION);
+			await message(page).press('Meta+Enter');
+			await expectPosted(page, stub, 2);
+			await expect(message(page)).toHaveValue('');
+			stub.socket().send(
+				JSON.stringify({
+					type: 'followup_failed',
+					followup_id: 'f-2',
+					from: SOURCE.id,
+					reason: 'cold',
+					instruction: INSTRUCTION,
+					error: 'worker never registered'
+				})
+			);
+			await expect(page.getByText(/worker never registered/)).toBeVisible();
+			await expect(message(page)).toHaveValue(INSTRUCTION);
+			await expect(markers(page)).toHaveCount(0);
+			expect(page.url()).not.toContain(SPAWNED.id);
+		});
+		await test.step('Control+Enter', async () => {
+			stub.answer = 'starts';
+			await message(page).fill(INSTRUCTION);
+			await message(page).press('Control+Enter');
+			await expectSwappedInPlace(page, stub, historyLength, 3);
+		});
+	});
 
 	test('the Send menu offers Send here and the options modal above the schedule items', async ({ page }) => {
 		const stub = await stubCold(page);
@@ -231,42 +247,6 @@ test.describe('desktop', () => {
 		await expect(drawer(page)).toHaveCount(0);
 		await expect(page.locator('dialog[open]')).toHaveCount(1);
 		expect(stub.followups).toHaveLength(0);
-	});
-
-	test('a refused follow-up archives nothing and keeps the text in the composer', async ({ page }) => {
-		const stub = await stubCold(page, { refuse: true });
-		await openSource(page);
-		await message(page).fill(INSTRUCTION);
-		await send(page).click();
-		await expect.poll(() => stub.followups.length).toBe(1);
-		await expect(page.getByText(/no daemon on m1/)).toBeVisible();
-		await expect(message(page)).toHaveValue(INSTRUCTION);
-		await expect(markers(page)).toHaveCount(0);
-		expect(stub.archived).toEqual([]);
-		expect(page.url()).not.toContain(SPAWNED.id);
-	});
-
-	test('a follow-up that fails after launch restores the instruction and stays put', async ({ page }) => {
-		const stub = await stubCold(page);
-		await openSource(page);
-		await message(page).fill(INSTRUCTION);
-		await message(page).press('Enter');
-		await expectPosted(page, stub);
-		await expect(message(page)).toHaveValue('');
-		stub.socket().send(
-			JSON.stringify({
-				type: 'followup_failed',
-				followup_id: 'f-1',
-				from: SOURCE.id,
-				reason: 'cold',
-				instruction: INSTRUCTION,
-				error: 'worker never registered'
-			})
-		);
-		await expect(page.getByText(/worker never registered/)).toBeVisible();
-		await expect(message(page)).toHaveValue(INSTRUCTION);
-		await expect(markers(page)).toHaveCount(0);
-		expect(page.url()).not.toContain(SPAWNED.id);
 	});
 });
 
@@ -325,32 +305,33 @@ test.describe('offline machine', () => {
 		await expectQueued(page, stub);
 		expect(stub.followups[0].postDataJSON()).toMatchObject({ instruction: INSTRUCTION, reason: 'cold' });
 	});
-
-	test('an online machine shows no offline notice', async ({ page }) => {
-		await stubCold(page);
-		await openSource(page);
-		await expect(send(page)).toContainText('Follow-up');
-		await expect(offlineNotice(page)).toHaveCount(0);
-	});
 });
 
-for (const width of [360, 390]) {
-	test.describe(`offline machine at ${width}px`, () => {
-		test.use({ viewport: { width, height: 844 }, isMobile: true, hasTouch: true });
+const WIDTHS = [360, 390];
 
-		test('the notice fits and tapping Send queues the follow-up', async ({ page }, testInfo) => {
-			test.setTimeout(60_000);
-			const stub = await stubCold(page, { offline: true });
-			await openSource(page);
+test.describe('offline machine on a phone', () => {
+	test.use({ viewport: { width: WIDTHS[0], height: 844 }, isMobile: true, hasTouch: true });
+
+	test('the notice fits and tapping Send queues the follow-up', async ({ page }, testInfo) => {
+		test.setTimeout(60_000);
+		const stub = await stubCold(page, { offline: true });
+		await openSource(page);
+		await expect(offlineNotice(page)).toHaveText(OFFLINE_NOTICE);
+		await message(page).fill(INSTRUCTION);
+		for (const width of WIDTHS) {
+			await resize(page, { width, height: 844 });
 			await expect(offlineNotice(page)).toHaveText(OFFLINE_NOTICE);
-			await message(page).fill(INSTRUCTION);
 			await noSidewaysScroll(page);
 			await page
 				.locator('[data-journey="composer"]')
 				.screenshot({ path: testInfo.outputPath(`composer-offline-${width}.png`) });
-			await send(page).tap();
-			await expectQueued(page, stub);
+			await send(page).tap({ trial: true });
+		}
+		await send(page).tap();
+		await expectQueued(page, stub);
+		for (const width of WIDTHS) {
+			await resize(page, { width, height: 844 });
 			await noSidewaysScroll(page);
-		});
+		}
 	});
-}
+});

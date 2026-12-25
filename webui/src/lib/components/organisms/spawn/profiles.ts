@@ -1,9 +1,10 @@
 import type { SessionProfile } from '@bindings/SessionProfile';
 import type { AccountPoolView } from '@bindings/AccountPoolView';
 import type { AutoFollowupOverride } from '@bindings/AutoFollowupOverride';
+import type { AutoModeRules } from '@bindings/AutoModeRules';
 import { clampOverride, isInherit, sameOverride } from '#lib/autoFollowup.ts';
 import type { AccountUsageEntry, OAuthAccount } from '#lib/queries/index.ts';
-import { headlinePct } from '#lib/components/molecules/usage-battery.logic.ts';
+import { capsOf, headlinePct } from '#lib/stats/accounts.ts';
 import {
 	adapterLabel,
 	isCompatibleProvider,
@@ -30,6 +31,9 @@ export interface ProfileSpecForm {
 	context_items?: string[];
 	/** Null inherits the user's setting. */
 	auto_followup?: AutoFollowupOverride | null;
+	/** Claude Code's auto mode rules; empty leaves the account's. Always sent,
+	 *  as the server keeps the stored ones when they are absent. */
+	auto_mode?: AutoModeRules;
 }
 
 export const SPEC_FIELDS = [
@@ -43,19 +47,24 @@ export const SPEC_FIELDS = [
 	'service_tier'
 ] as const;
 
-type SpecForm = Pick<
-	Form,
-	| 'adapter_id'
-	| 'account'
-	| 'account_provider'
-	| 'model_claude'
-	| 'model_codex'
-	| 'model_account'
-	| 'effort_claude'
-	| 'effort_codex'
-	| 'permission_mode'
-	| 'service_tier'
->;
+/** The form fields a kit fills. */
+export const KIT_FORM_FIELDS = [
+	'adapter_id',
+	'account',
+	'account_provider',
+	'model_claude',
+	'model_codex',
+	'model_account',
+	'effort_claude',
+	'effort_codex',
+	'permission_mode',
+	'service_tier'
+] as const;
+
+export type SpecForm = Pick<Form, (typeof KIT_FORM_FIELDS)[number]>;
+
+export const kitOfForm = (form: SpecForm): SpecForm =>
+	Object.fromEntries(KIT_FORM_FIELDS.map((f) => [f, form[f]])) as unknown as SpecForm;
 
 const blank = (v: string | null | undefined): string | null => (v?.trim() ? v.trim() : null);
 
@@ -82,7 +91,8 @@ export function specOf(p: SessionProfile): ProfileSpecForm {
 		permission_mode: blank(p.permission_mode),
 		service_tier: blank(p.service_tier),
 		context_items: [...(p.context_items ?? [])],
-		auto_followup: isInherit(p.auto_followup) ? null : clampOverride(p.auto_followup)
+		auto_followup: isInherit(p.auto_followup) ? null : clampOverride(p.auto_followup),
+		auto_mode: p.auto_mode ?? {}
 	};
 }
 
@@ -118,10 +128,16 @@ export function accountPick(
 	return accountById(accounts, spec.account_id)?.name ?? '';
 }
 
-/** The account's busiest window as a percentage, for the account picker hint. */
-export function accountUsedPct(rows: readonly AccountUsageEntry[], accountId: string): number | null {
-	const windows = rows.filter((r) => r.account === accountId).flatMap((r) => r.windows);
-	return headlinePct(windows);
+/** How full an account is for `harness`, as the header would say it. */
+export function accountUsedPct(
+	rows: readonly AccountUsageEntry[],
+	accounts: readonly OAuthAccount[],
+	accountId: string,
+	harness: string
+): number | null {
+	const provider = providerForAdapter(accountById(accounts, accountId), harness);
+	const row = rows.find((r) => r.account_id === provider?.id);
+	return row ? headlinePct(row.windows, capsOf(accounts), row.account_id) : null;
 }
 
 /** Read the profile knobs out of a form (the seed for the first profile). */
@@ -168,7 +184,30 @@ export function applySpec<T extends SpecForm>(
 	return out;
 }
 
+const ACCOUNT_KNOBS: readonly PropertyKey[] = ['account_id', 'pool_id', 'no_account'];
+
+/** The form's kit fields with one knob turned. An account the lists do not
+ *  know stays as it is until the account itself is picked anew. */
+export function turnKnob(
+	form: SpecForm,
+	knob: PropertyKey,
+	value: unknown,
+	accounts: readonly OAuthAccount[],
+	pools: readonly AccountPoolView[]
+): SpecForm {
+	const spec = { ...specFromForm(form, accounts, pools), [knob]: value };
+	const turned = applySpec(kitOfForm(form), spec, accounts, pools);
+	return ACCOUNT_KNOBS.includes(knob) ? turned : { ...turned, account: form.account };
+}
+
+/** Whether two specs launch with the same knobs, whatever else they carry. */
+export const sameKnobs = (a: ProfileSpecForm, b: ProfileSpecForm): boolean =>
+	SPEC_FIELDS.every((f) => (a[f] ?? null) === (b[f] ?? null));
+
 /** How many knobs differ between two specs (the adjust panel's "N changes"). */
+const rulesKey = (r: AutoModeRules | undefined): string =>
+	JSON.stringify([r?.environment, r?.allow, r?.soft_deny, r?.hard_deny, r?.classifyAllShell]);
+
 export function specChanges(a: ProfileSpecForm, b: ProfileSpecForm): number {
 	const pinsA = new Set(a.context_items ?? []);
 	const pinsB = new Set(b.context_items ?? []);
@@ -177,7 +216,8 @@ export function specChanges(a: ProfileSpecForm, b: ProfileSpecForm): number {
 	return (
 		SPEC_FIELDS.filter((f) => (a[f] ?? null) !== (b[f] ?? null)).length +
 		(pinsDiffer ? 1 : 0) +
-		(followupDiffers ? 1 : 0)
+		(followupDiffers ? 1 : 0) +
+		(rulesKey(a.auto_mode) === rulesKey(b.auto_mode) ? 0 : 1)
 	);
 }
 
@@ -221,16 +261,6 @@ export function specChain(
 	].join(' · ');
 }
 
-/** `base`, else `base 2`, `base 3`… — whatever the caller's list lacks. */
-export function uniqueProfileName(base: string, existing: readonly string[]): string {
-	const taken = new Set(existing.map((n) => n.toLowerCase()));
-	if (!taken.has(base.toLowerCase())) return base;
-	for (let i = 2; ; i++) {
-		const candidate = `${base} ${i}`;
-		if (!taken.has(candidate.toLowerCase())) return candidate;
-	}
-}
-
 /** Profiles A–Z by name: case-insensitive, digits compared as numbers. */
 export function sortProfiles<T extends { id: string; name: string }>(list: readonly T[]): T[] {
 	return [...list].sort(
@@ -257,29 +287,4 @@ export function initialProfile(
 	lastUsedId: string | null
 ): SessionProfile | null {
 	return profiles.find((p) => p.id === lastUsedId) ?? profiles[0] ?? null;
-}
-
-/** Move `id` to `index` (clamped). An id the list lacks changes nothing. */
-export function moveProfile<T extends { id: string }>(
-	list: readonly T[],
-	id: string,
-	index: number
-): T[] {
-	const next = [...list];
-	const from = next.findIndex((p) => p.id === id);
-	if (from < 0) return next;
-	const [row] = next.splice(from, 1);
-	next.splice(Math.max(0, Math.min(next.length, index)), 0, row);
-	return next;
-}
-
-/** Drop `id` onto `targetId`: it takes the target's slot. */
-export function moveProfileOnto<T extends { id: string }>(
-	list: readonly T[],
-	id: string,
-	targetId: string
-): T[] {
-	const to = list.findIndex((p) => p.id === targetId);
-	if (to < 0 || id === targetId) return [...list];
-	return moveProfile(list, id, to);
 }

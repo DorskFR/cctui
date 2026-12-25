@@ -99,33 +99,22 @@ impl InjectionRule {
 #[serde(deny_unknown_fields)]
 struct InjectEntry {
     host: String,
-    #[serde(default)]
     path_prefix: Option<String>,
-    #[serde(default)]
     service: Option<String>,
     /// `bearer` (default) | `basic`/`git` | `bearer+cookie`/`cookie` | `sigv4` | `headers`.
-    #[serde(default)]
     shape: Option<String>,
     /// `headers` shape: header name → secret ref.
-    #[serde(default)]
     headers: Option<BTreeMap<String, String>>,
     /// Basic-auth username; default `x-access-token`.
-    #[serde(default)]
     username: Option<String>,
     /// Cookie name for `bearer+cookie`; default `d`.
-    #[serde(default)]
     cookie_name: Option<String>,
     /// `SigV4` region/signing-name; default derived from a
     /// `<service>.<region>.amazonaws.com` host.
-    #[serde(default)]
     region: Option<String>,
-    #[serde(default)]
     aws_service: Option<String>,
-    #[serde(default)]
     secret: Option<String>,
-    #[serde(default)]
     cookie_secret: Option<String>,
-    #[serde(default)]
     key_id_secret: Option<String>,
 }
 
@@ -133,6 +122,7 @@ impl InjectEntry {
     fn into_rule(self, identity: &str) -> anyhow::Result<InjectionRule> {
         let host = self.host.trim().to_ascii_lowercase();
         anyhow::ensure!(!host.is_empty(), "inject entry with an empty host");
+        let parse_ref = |s: &str| SecretRef::parse(&render_identity(s, identity)?);
         let shape = match self
             .shape
             .as_deref()
@@ -170,8 +160,7 @@ impl InjectEntry {
                             && name.bytes().all(|b| b.is_ascii_graphic() && b != b':'),
                         "inject entry for {host}: headers shape has an invalid header name {name:?}"
                     );
-                    headers
-                        .push((name.to_owned(), SecretRef::parse(&render_identity(r, identity)?)?));
+                    headers.push((name.to_owned(), parse_ref(r)?));
                 }
                 anyhow::ensure!(
                     !headers.is_empty(),
@@ -188,22 +177,16 @@ impl InjectEntry {
                     "inject entry for {host}: headers shape takes `headers`, not `secret`"
                 )
             }
-            (_, Some(s)) => Some(SecretRef::parse(&render_identity(&s, identity)?)?),
+            (_, Some(s)) => Some(parse_ref(&s)?),
             (AuthShape::SigV4 { .. }, None) => None,
             (_, None) => anyhow::bail!("inject entry for {host}: missing `secret`"),
         };
-        let cookie_secret = self
-            .cookie_secret
-            .map(|s| SecretRef::parse(&render_identity(&s, identity)?))
-            .transpose()?;
+        let cookie_secret = self.cookie_secret.as_deref().map(parse_ref).transpose()?;
         anyhow::ensure!(
             !matches!(shape, AuthShape::BearerCookie { .. }) || cookie_secret.is_some(),
             "inject entry for {host}: bearer+cookie shape needs cookie_secret"
         );
-        let key_id_secret = self
-            .key_id_secret
-            .map(|s| SecretRef::parse(&render_identity(&s, identity)?))
-            .transpose()?;
+        let key_id_secret = self.key_id_secret.as_deref().map(parse_ref).transpose()?;
         anyhow::ensure!(
             !matches!(shape, AuthShape::SigV4 { .. })
                 || key_id_secret.is_some() == secret.is_some(),
@@ -906,14 +889,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> UpstreamConn<S> {
         Self { stream, ubuf: HttpBuf { buf: Vec::new() }, reused: false }
     }
 
+    /// The final response head. Interim ones are dropped: by now the request is
+    /// sent whole, so its client no longer waits for a `100 Continue`.
     async fn read_response_head(&mut self, host: &str) -> ResponseHead {
-        match self.ubuf.read_head(&mut self.stream).await {
-            Ok(Some(head)) => ResponseHead::Head(head),
-            Ok(None) => ResponseHead::ClosedEarly,
-            Err(_) if self.ubuf.buf.is_empty() => ResponseHead::ClosedEarly,
-            Err(e) => {
-                tracing::warn!("upstream {host} broke mid response head: {e}");
-                ResponseHead::Broken
+        let mut interim = false;
+        loop {
+            match self.ubuf.read_head(&mut self.stream).await {
+                Ok(Some(head)) if is_interim(&head) => interim = true,
+                Ok(Some(head)) => return ResponseHead::Head(head),
+                // An upstream that said `100` has taken the request: no replay.
+                Ok(None) if interim => {
+                    tracing::warn!("upstream {host} closed after an interim response");
+                    return ResponseHead::Broken;
+                }
+                Ok(None) => return ResponseHead::ClosedEarly,
+                Err(_) if !interim && self.ubuf.buf.is_empty() => {
+                    return ResponseHead::ClosedEarly;
+                }
+                Err(e) => {
+                    tracing::warn!("upstream {host} broke mid response head: {e}");
+                    return ResponseHead::Broken;
+                }
             }
         }
     }
@@ -1104,6 +1100,12 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ReplayTee<'_, W> {
     }
 }
 
+/// The request line, and the header lines up to the end of the header block.
+fn split_head(text: &str) -> (&str, impl Iterator<Item = &str>) {
+    let mut lines = text.split("\r\n");
+    (lines.next().unwrap_or_default(), lines.take_while(|line| !line.is_empty()))
+}
+
 /// Rebuilds a request head with a fresh `SigV4` signature over `body`: the
 /// agent's `Authorization` and `x-amz-*` signing artifacts are stripped, every
 /// other header is forwarded, and only `host`, `content-type`, and the
@@ -1119,8 +1121,7 @@ fn sigv4_head(
     body: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
     let text = String::from_utf8_lossy(head);
-    let mut lines = text.split("\r\n");
-    let request_line = lines.next().unwrap_or_default().to_owned();
+    let (request_line, lines) = split_head(&text);
     let mut parts = request_line.split(' ');
     let method = parts.next().unwrap_or_default();
     let target = parts.next().ok_or_else(|| anyhow::anyhow!("bad request line"))?;
@@ -1128,9 +1129,6 @@ fn sigv4_head(
 
     let mut kept: Vec<(String, String)> = Vec::new();
     for line in lines {
-        if line.is_empty() {
-            break;
-        }
         let Some((name, value)) = line.split_once(':') else { continue };
         let name = name.trim();
         if name.eq_ignore_ascii_case("authorization")
@@ -1173,7 +1171,7 @@ fn sigv4_head(
     }
 
     let mut out = String::with_capacity(head.len() + 256);
-    out.push_str(&request_line);
+    out.push_str(request_line);
     out.push_str("\r\n");
     for (name, value) in kept {
         out.push_str(&name);
@@ -1195,14 +1193,10 @@ pub fn rewrite_head(
     cookie: Option<&str>,
 ) -> Vec<u8> {
     let text = String::from_utf8_lossy(head);
-    let mut lines = text.split("\r\n");
-    let request_line = lines.next().unwrap_or_default();
+    let (request_line, lines) = split_head(&text);
 
     let mut kept: Vec<String> = Vec::new();
     for line in lines {
-        if line.is_empty() {
-            break; // end of header block
-        }
         let name = line.split(':').next().unwrap_or_default().trim();
         if name.eq_ignore_ascii_case("authorization") {
             continue; // always strip the agent's Authorization
@@ -1243,14 +1237,10 @@ pub fn rewrite_head(
 
 fn rewrite_head_named(head: &[u8], pairs: &[(&str, &str)]) -> Vec<u8> {
     let text = String::from_utf8_lossy(head);
-    let mut lines = text.split("\r\n");
-    let request_line = lines.next().unwrap_or_default();
+    let (request_line, lines) = split_head(&text);
 
     let mut kept: Vec<String> = Vec::new();
     for line in lines {
-        if line.is_empty() {
-            break;
-        }
         let name = line.split(':').next().unwrap_or_default().trim();
         if name.eq_ignore_ascii_case("authorization")
             || pairs.iter().any(|(n, _)| name.eq_ignore_ascii_case(n))
@@ -1490,9 +1480,9 @@ pub fn request_path(head: &[u8]) -> Option<String> {
 /// True when every `Host` header (at most one) names `host`.
 fn host_is_only(head: &[u8], host: &str) -> bool {
     let mut values = head.split(|&b| b == b'\n').skip(1).filter_map(|line| {
-        let line = trim_ascii(line);
+        let line = line.trim_ascii();
         let colon = line.iter().position(|&b| b == b':')?;
-        line[..colon].eq_ignore_ascii_case(b"host").then(|| trim_ascii(&line[colon + 1..]))
+        line[..colon].eq_ignore_ascii_case(b"host").then(|| line[colon + 1..].trim_ascii())
     });
     let first = values.next();
     values.next().is_none()
@@ -1505,32 +1495,14 @@ fn host_is_only(head: &[u8], host: &str) -> bool {
 /// Case-insensitive header value lookup within a message head.
 pub fn header_value<'a>(head: &'a [u8], name: &str) -> Option<&'a [u8]> {
     for line in head.split(|&b| b == b'\n').skip(1) {
-        let line = trim_ascii(line);
+        let line = line.trim_ascii();
         if let Some(colon) = line.iter().position(|&b| b == b':')
             && line[..colon].eq_ignore_ascii_case(name.as_bytes())
         {
-            return Some(trim_ascii(&line[colon + 1..]));
+            return Some(line[colon + 1..].trim_ascii());
         }
     }
     None
-}
-
-const fn trim_ascii(mut b: &[u8]) -> &[u8] {
-    while let [first, rest @ ..] = b {
-        if first.is_ascii_whitespace() {
-            b = rest;
-        } else {
-            break;
-        }
-    }
-    while let [rest @ .., last] = b {
-        if last.is_ascii_whitespace() {
-            b = rest;
-        } else {
-            break;
-        }
-    }
-    b
 }
 
 fn contains_token(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1568,6 +1540,11 @@ pub fn response_status(head: &[u8]) -> Option<u16> {
     let mut parts = line.split(|&b| b == b' ');
     parts.next()?; // HTTP/1.1
     std::str::from_utf8(parts.next()?).ok()?.trim().parse().ok()
+}
+
+/// A 1xx that precedes the real answer; `101` is itself the answer.
+fn is_interim(head: &[u8]) -> bool {
+    response_status(head).is_some_and(|s| s != 101 && (100..200).contains(&s))
 }
 
 pub fn wants_close(head: &[u8]) -> bool {
@@ -2778,6 +2755,32 @@ mod tests {
         assert_eq!(response_status(&head), Some(502), "{}", as_text(&head));
         assert!(wants_close(&head));
         assert_eq!(up.conns.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_interim_response_is_not_the_answer() {
+        let created = "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n";
+        for (before, answer) in [
+            ("", created),
+            ("HTTP/1.1 100 Continue\r\n\r\n", created),
+            ("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\n", created),
+            ("", "HTTP/1.1 101 Switching Protocols\r\n\r\n"),
+        ] {
+            let (stream, mut upstream) = tokio::io::duplex(1024);
+            upstream.write_all(format!("{before}{answer}ok").as_bytes()).await.unwrap();
+            let mut conn = UpstreamConn::fresh(stream);
+            let ResponseHead::Head(head) = conn.read_response_head("up").await else {
+                panic!("no answer after {before:?}");
+            };
+            assert_eq!(as_text(&head), answer);
+            assert_eq!(conn.ubuf.buffered(), b"ok", "the body stays for the relay");
+        }
+
+        let (stream, mut upstream) = tokio::io::duplex(1024);
+        upstream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.unwrap();
+        drop(upstream);
+        let mut conn = UpstreamConn::fresh(stream);
+        assert!(matches!(conn.read_response_head("up").await, ResponseHead::Broken));
     }
 
     #[tokio::test]

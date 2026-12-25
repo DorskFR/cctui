@@ -8,6 +8,7 @@ import type { FollowupResponse } from '@bindings/FollowupResponse';
 import type { FollowupFailed, SessionSuperseded } from '#lib/ws/frames.ts';
 import { sessionHref } from '#lib/sessionFailureToast.ts';
 import { ws } from '#lib/ws.svelte.ts';
+import { isSpoken } from '#lib/ws/spoken.ts';
 import { toasts } from '#lib/toast.svelte.ts';
 import { m } from '#lib/paraglide/messages.js';
 import type { FollowupLine } from './followupLine.svelte';
@@ -25,7 +26,6 @@ export interface ThreadLandingOpts {
 	headComplete: () => boolean;
 	historyLoaded: () => boolean;
 	viewKey: () => string;
-	keepUrl: () => boolean;
 	jumpToBottom: () => void;
 	restoreDraft: (text: string) => void;
 }
@@ -62,12 +62,14 @@ export class ThreadLanding {
 		if (!o.line.supersede(ev, { session: o.session(), events: o.events(), complete: o.headComplete() }))
 			return;
 		if (ev.archive_error) toasts.error(m.composer_followup_archive_failed({ error: ev.archive_error }));
-		if (!o.keepUrl()) replaceState(sessionHref(ev.to), { ...page.state, spawned: ev.to } as App.PageState);
+		replaceState(sessionHref(ev.to), { ...page.state, spawned: ev.to } as App.PageState);
 	}
 
 	#failed(ev: FollowupFailed) {
 		if (!this.#o.line.fail(ev)) return;
 		toasts.error(m.followup_thread_failed({ error: ev.error }));
+		// The server sends what was spoken to this session instead.
+		if (isSpoken(ev.instruction)) return;
 		this.#o.restoreDraft(ev.instruction);
 	}
 

@@ -2,6 +2,7 @@
 	import { Badge, Button, ConfirmModal, EmptyState, IconButton, Input, Text } from '@dorsk/tsumikit';
 	import { errMessage } from '#lib/api.ts';
 	import { m } from '#lib/paraglide/messages.js';
+	import { Busy } from '#lib/busy.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { cctuiverseConfig, loadCctuiverseConfig } from '#lib/cctuiverseConfig.svelte.ts';
 	import CctuiverseInviteModal from './CctuiverseInviteModal.svelte';
@@ -13,8 +14,10 @@
 		listRooms,
 		matchByName,
 		pickable,
+		postReaches,
 		remoteMembers,
 		renameRoom,
+		roomsOf,
 		setRoomArchived,
 		type Room
 	} from '#lib/rooms.ts';
@@ -23,13 +26,22 @@
 	// housekeeping (rename / archive / delete) that would otherwise need a page.
 	let {
 		current = null,
+		session = null,
 		busy = false,
 		onpick,
+		onadd,
+		onleave,
 		onclear
 	}: {
 		/** The room the subject is already in, so it reads as selected. */
 		current?: string | null;
+		/** The one session this is about: it may be in several rooms. */
+		session?: string | null;
 		busy?: boolean;
+		/** Join a room and stay in the others. */
+		onadd?: (id: string) => Promise<unknown> | void;
+		/** Leave one of several rooms. */
+		onleave?: (id: string) => Promise<unknown> | void;
 		/** An existing room id, or a name to create-or-reuse. */
 		onpick: (pick: { id: string } | { name: string }) => void;
 		/** Omit to hide the clear row (a multi-selection has nothing to clear). */
@@ -38,7 +50,7 @@
 
 	let rooms = $state<Room[]>([]);
 	let query = $state('');
-	let working = $state(false);
+	const working = new Busy();
 	let renaming = $state<string | null>(null);
 	let renameTo = $state('');
 	// Archiving a room archives its sessions, so it is confirmed with the count.
@@ -47,6 +59,7 @@
 
 	const ROW = 'justify-content:flex-start;text-align:left;min-width:0;font-size:var(--fs-sm)';
 	const live = $derived(pickable(rooms));
+	const joined = $derived(new Set(session ? roomsOf(rooms, session).map((r) => r.id) : current ? [current] : []));
 	const filtered = $derived(
 		query.trim()
 			? live.filter((r) => r.name.toLowerCase().includes(query.trim().toLowerCase()))
@@ -85,15 +98,10 @@
 	}
 
 	async function house(action: () => Promise<unknown>) {
-		working = true;
-		try {
+		await working.run(async () => {
 			await action();
 			await load();
-		} catch (e) {
-			toasts.error(errMessage(e));
-		} finally {
-			working = false;
-		}
+		});
 	}
 </script>
 
@@ -109,7 +117,7 @@
 			bind:value={query}
 			size="sm"
 			grow
-			disabled={busy || working}
+			disabled={busy || working.on}
 			placeholder={m.rooms_name_placeholder()}
 			aria-label={m.rooms_name_label()}
 			maxlength={60}
@@ -122,7 +130,7 @@
 			size="sm"
 			block
 			style={ROW}
-			disabled={busy || working}
+			disabled={busy || working.on}
 			onclick={submit}
 		>
 			<span class="glyph" aria-hidden="true">+</span>
@@ -137,7 +145,7 @@
 					bind:value={renameTo}
 					size="sm"
 					grow
-					disabled={working}
+					disabled={working.on}
 					aria-label={m.rooms_name_label()}
 					maxlength={60}
 					onkeydown={(e: KeyboardEvent) => {
@@ -150,29 +158,50 @@
 				/>
 			{:else}
 				<Button
-					variant={current === room.id ? 'primary' : 'ghost'}
+					variant={joined.has(room.id) ? 'primary' : 'ghost'}
 					size="sm"
 					block
 					style={ROW}
-					disabled={busy || working}
+					disabled={busy || working.on}
 					onclick={() => onpick({ id: room.id })}
 				>
-					<span class="glyph" aria-hidden="true">{current === room.id ? '✓' : '◎'}</span>
+					<span class="glyph" aria-hidden="true">{joined.has(room.id) ? '✓' : '◎'}</span>
 					<span class="rowname">{room.name}</span>
-					<Badge size="xs">{m.rooms_members_count({ count: room.members.length })}</Badge>
+					<Badge size="xs" title={m.rooms_post_reaches({ count: postReaches(room) })}>{m.rooms_members_of({ count: room.members.length, max: room.max_members })}</Badge>
 					{#if remoteMembers(room).length > 0}
 						<Badge size="xs" title={m.cctuiverse_external_title()}>
 							{m.cctuiverse_external_count({ count: remoteMembers(room).length })}
 						</Badge>
 					{/if}
 				</Button>
+				{#if onadd && joined.size > 0 && !joined.has(room.id)}
+					<IconButton
+						icon="plus"
+						label={m.rooms_also_join()}
+						inline
+						size={13}
+						disabled={busy || working.on}
+						data-room-add={room.id}
+						onclick={() => house(async () => onadd?.(room.id))}
+					/>
+				{:else if onleave && joined.size > 1 && joined.has(room.id)}
+					<IconButton
+						icon="x"
+						label={m.rooms_leave_one()}
+						inline
+						size={13}
+						disabled={busy || working.on}
+						data-room-leave={room.id}
+						onclick={() => house(async () => onleave?.(room.id))}
+					/>
+				{/if}
 				{#if cctuiverseConfig.enabled}
 					<IconButton
 						icon="link"
 						label={m.cctuiverse_menu_invite_room()}
 						inline
 						size={13}
-						disabled={working}
+						disabled={working.on}
 						onclick={() => (inviting = room)}
 					/>
 				{/if}
@@ -181,7 +210,7 @@
 					label={m.rooms_rename()}
 					inline
 					size={13}
-					disabled={working}
+					disabled={working.on}
 					onclick={() => {
 						renaming = room.id;
 						renameTo = room.name;
@@ -192,7 +221,7 @@
 					label={m.rooms_archive()}
 					inline
 					size={13}
-					disabled={working}
+					disabled={working.on}
 					onclick={() => (archiving = room)}
 				/>
 				<IconButton
@@ -201,7 +230,7 @@
 					inline
 					hoverDanger
 					size={13}
-					disabled={working}
+					disabled={working.on}
 					onclick={() => house(() => deleteRoom(room.id))}
 				/>
 			{/if}
@@ -217,13 +246,13 @@
 		<EmptyState title={m.rooms_none()} />
 	{/if}
 
-	{#if onclear && current}
+	{#if onclear && (current || joined.size > 0)}
 		<Button
 			variant="ghost"
 			size="sm"
 			block
 			style={ROW}
-			disabled={busy || working}
+			disabled={busy || working.on}
 			onclick={onclear}
 		>
 			<span class="glyph" aria-hidden="true">×</span>
@@ -243,7 +272,7 @@
 {/if}
 
 {#if archiving}
-	{@const count = archivableMembers(archiving).length}
+	{@const count = archivableMembers(archiving, rooms).length}
 	<ConfirmModal
 		open
 		tone="danger"

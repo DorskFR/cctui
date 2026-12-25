@@ -8,7 +8,12 @@
 //! it as *done* without a failure and nothing nested under it is still live:
 //! a session that asks a question, is stopped by hand, or fails stays on the
 //! list so the human can look, and one waiting on its children is re-checked
-//! each tick until the last of them is done.
+//! each tick until the last of them is done. One with a message or a wake
+//! still to come stays until that has been and gone.
+//!
+//! A live session is armed the same way from the composer ([`arm`]), with
+//! the time it was armed: until an assistant message lands after that time,
+//! the done it still reports is the turn before the message that armed it.
 //!
 //! The flag is consumed on archive, so un-archiving the session later does
 //! not re-arm it.
@@ -30,8 +35,56 @@ use crate::store::sessions::SessionRowStatus;
 const INTENT_TTL_SECS: i64 = 6 * 3600;
 const BATCH: i64 = 100;
 
+/// Whether something would be lost if the row of `sessions` were archived now:
+/// a wake it set itself, or a message or event waiting for it. One that was sent
+/// minutes ago counts until it is answered: its turn may not have begun.
+///
+/// An event that names its parent outlives the session: it comes back as a
+/// follow-up. Not so the long wake of a subagent, which goes on in place. A
+/// timer of an ended session cannot fire.
+macro_rules! still_to_come_sql {
+    () => {
+        concat!(
+            "(EXISTS (SELECT 1 FROM session_timers t WHERE t.session_id = sessions.id \
+                   AND t.timer_at IS NOT NULL AND t.timer_prompt IS NOT NULL \
+                   AND sessions.ended_at IS NULL) \
+          OR EXISTS (SELECT 1 FROM inbox_lanes l JOIN inbox_events e ON e.lane_id = l.id \
+                      WHERE l.session_id = sessions.id AND l.preset_id IS NULL \
+                        AND NOT l.paused AND e.status IN ('pending', 'claimed') \
+                        AND (e.parent_session_id IS NULL OR sessions.parent_id IS NOT NULL AND ",
+            crate::followup::nests_under_parent!("sessions"),
+            ")) \
+          OR EXISTS (SELECT 1 FROM inbox_lanes l JOIN inbox_events e ON e.lane_id = l.id \
+                      WHERE l.session_id = sessions.id AND l.preset_id IS NULL \
+                        AND e.status = 'delivered' AND e.delivered_session_id = sessions.id \
+                        AND e.delivered_at > now() - interval '10 minutes' \
+                        AND NOT EXISTS (SELECT 1 FROM stream_events se \
+                              WHERE se.session_id = sessions.id AND se.event_type = 'message' \
+                                AND (se.payload->>'role' = 'assistant' \
+                                     OR se.payload->>'type' = 'agentMessage') \
+                                AND se.created_at > e.delivered_at)))"
+        )
+    };
+}
+pub(crate) use still_to_come_sql;
+
+pub const STILL_TO_COME_SQL: &str = still_to_come_sql!();
+
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn still_to_come(pool: &sqlx::PgPool, session_id: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND ",
+        still_to_come_sql!(),
+        ")"
+    ))
+    .bind(session_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// Remember that the session spawned under `spawn_key` wants archiving once
 /// its first turn ends. Best-effort: a lost intent leaves the session listed.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn remember_intent<S: SessionsContext>(state: &S, spawn_key: &str) {
     if let Err(e) = cctui_telemetry::db::traced(
         "INSERT INTO session_auto_archive (spawn_key) VALUES ($1) ON CONFLICT (spawn_key) DO NOTHING",
@@ -85,6 +138,62 @@ pub async fn claim_intent<S: SessionsContext>(
     }
 }
 
+/// Arm (`enabled`) or disarm a session that is not archived. `false` when no
+/// such session exists.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn arm(pool: &sqlx::PgPool, session_id: &str, enabled: bool) -> sqlx::Result<bool> {
+    let sql = if enabled {
+        "UPDATE sessions SET metadata = COALESCE(metadata, '{}'::jsonb) \
+                - 'superseded' \
+                || jsonb_build_object('auto_archive', true, 'auto_archive_armed_at', now()) \
+          WHERE id = $1 AND status <> 'archived'"
+    } else {
+        "UPDATE sessions SET metadata = (COALESCE(metadata, '{}'::jsonb) \
+                    - 'auto_archive_armed_at' - 'superseded') \
+                || '{\"auto_archive\": false}'::jsonb \
+          WHERE id = $1 AND status <> 'archived'"
+    };
+    let res = sqlx::query(sql).bind(session_id).execute(pool).await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Arm a session whose follow-up has taken over and that only waits for a
+/// subagent in its process.
+///
+/// No reply of its own is still to come, and how its last turn ended holds nothing back: see [`superseded_is_over`].
+pub async fn arm_superseded(pool: &sqlx::PgPool, session_id: &str) -> sqlx::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE sessions SET metadata = (COALESCE(metadata, '{}'::jsonb) \
+                    - 'auto_archive_armed_at' - 'auto_archive_woken_at') \
+                || '{\"auto_archive\": true, \"superseded\": true}'::jsonb \
+          WHERE id = $1 AND status <> 'archived'",
+    )
+    .bind(session_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Whether a session armed by [`arm_superseded`] can go: nothing under it is
+/// live, and it is neither in the middle of a turn nor asking something.
+#[must_use]
+pub fn superseded_is_over(tempo: Option<&str>, children_live: usize) -> bool {
+    children_live == 0 && !matches!(tempo, Some("active" | "blocked"))
+}
+
+/// A session armed by [`arm`], or woken by its own timer, has replied since; one
+/// armed at spawn and never woken has neither time and is never held back. Codex
+/// messages are stored without a role.
+const REPLIED_SINCE_ARMED_SQL: &str = "(COALESCE(metadata->>'auto_archive_armed_at', \
+                                                 metadata->>'auto_archive_woken_at') IS NULL \
+     OR EXISTS (SELECT 1 FROM stream_events se \
+                 WHERE se.session_id = sessions.id AND se.event_type = 'message' \
+                   AND (se.payload->>'role' = 'assistant' \
+                        OR se.payload->>'type' = 'agentMessage') \
+                   AND se.created_at > GREATEST( \
+                        (sessions.metadata->>'auto_archive_armed_at')::timestamptz, \
+                        (sessions.metadata->>'auto_archive_woken_at')::timestamptz)))";
+
 /// A session nested under one being archived, with what it last reported.
 #[derive(Debug, Clone, Default, sqlx::FromRow)]
 pub struct Nested {
@@ -96,12 +205,23 @@ pub struct Nested {
     agent_state: Option<String>,
     activity: Option<String>,
     soft_limit_reason: Option<String>,
+    /// Ended because its daemon or machine went out of reach: it may still work.
+    lost: bool,
+    /// Its turn is over but it is not: a wake it set itself or a message sent
+    /// for later is still to come, or what it asked for last is.
+    due: bool,
 }
 
 impl Nested {
-    /// Anything but a finished turn: working, waiting on someone, or not
-    /// reported yet. A draft never started, so it is not waited on.
+    /// Anything but a finished turn: working, waiting on someone or for its
+    /// next wake, or not reported yet. A draft never started, so it is not
+    /// waited on.
     fn live(&self) -> bool {
+        let over =
+            self.ended || matches!(self.status.as_str(), "ended" | "failed" | "archived" | "draft");
+        if self.due && !over {
+            return true;
+        }
         let input = ClassifyInput {
             tempo: self.tempo.as_deref(),
             state: self.agent_state.as_deref(),
@@ -109,17 +229,27 @@ impl Nested {
             children: &[],
             q: None,
             soft_limit_blocked: self.soft_limit_reason.as_deref(),
-            ended: self.ended
-                || matches!(self.status.as_str(), "ended" | "failed" | "archived" | "draft"),
+            ended: over,
         };
         classify(&input, &HashMap::<String, PrStatus<'_>>::new()) != Bucket::Done
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn nested(pool: &sqlx::PgPool, ids: &[String]) -> sqlx::Result<Vec<Nested>> {
     sqlx::query_as(
         "SELECT id, parent_id, status, ended_at IS NOT NULL AS ended, tempo, agent_state, \
-                activity, soft_limit_reason \
+                activity, soft_limit_reason, \
+                status = 'ended' AND COALESCE(end_reason IN ('daemon_lost', 'machine_offline'), \
+                                              false) AS lost, \
+                EXISTS (SELECT 1 FROM session_timers t WHERE t.session_id = sessions.id \
+                         AND t.timer_at IS NOT NULL AND t.timer_prompt IS NOT NULL) \
+                OR EXISTS (SELECT 1 FROM inbox_lanes l JOIN inbox_events e ON e.lane_id = l.id \
+                            WHERE l.session_id = sessions.id AND NOT l.paused \
+                              AND e.status IN ('pending', 'claimed')) \
+                OR COALESCE((SELECT o.status = 'needs_input' FROM session_outcomes o \
+                              WHERE o.session_id = sessions.id \
+                              ORDER BY o.created_at DESC LIMIT 1), false) AS due \
            FROM sessions WHERE id = ANY($1)",
     )
     .bind(ids)
@@ -167,6 +297,7 @@ pub fn kept_alive(nodes: &[Nested]) -> HashSet<String> {
 
 /// [`kept_alive`] for `children`, read from the database. A failed read
 /// keeps every child: an automatic archive never risks a live one.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn kept_alive_under(pool: &sqlx::PgPool, children: &[Child]) -> HashSet<String> {
     let ids: Vec<String> = children.iter().map(|c| c.id.clone()).collect();
     if ids.is_empty() {
@@ -181,13 +312,14 @@ pub async fn kept_alive_under(pool: &sqlx::PgPool, children: &[Child]) -> HashSe
     }
 }
 
-async fn live_children(pool: &sqlx::PgPool, id: &str) -> sqlx::Result<usize> {
+/// `lost_too`: counts those whose daemon is out of reach as well.
+async fn live_children(pool: &sqlx::PgPool, id: &str, lost_too: bool) -> sqlx::Result<usize> {
     let ids: Vec<String> =
         crate::store::sessions::descendants(pool, id).await?.into_iter().map(|c| c.id).collect();
     if ids.is_empty() {
         return Ok(0);
     }
-    Ok(nested(pool, &ids).await?.iter().filter(|n| n.live()).count())
+    Ok(nested(pool, &ids).await?.iter().filter(|n| n.live() || lost_too && n.lost).count())
 }
 
 /// A flagged session is archived once the classifier reads it as done,
@@ -220,7 +352,7 @@ pub fn should_archive(
     bucket == Bucket::Done && cctui_proto::classifier::reports_finished(agent_state, activity)
 }
 
-type SignalRow = (String, Option<String>, Option<String>, Option<String>, Option<String>);
+type SignalRow = (String, Option<String>, Option<String>, Option<String>, Option<String>, bool);
 
 /// Reaper tick: archive every flagged session that is done, and drop stale
 /// unclaimed intents.
@@ -228,6 +360,7 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
     run(state, None).await;
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn run<S: SessionsContext>(state: &S, owner: Option<Uuid>) {
     let cutoff = chrono::Utc::now() - chrono::Duration::seconds(INTENT_TTL_SECS);
     if let Err(e) = sqlx::query("DELETE FROM session_auto_archive WHERE created_at < $1")
@@ -238,20 +371,25 @@ pub async fn run<S: SessionsContext>(state: &S, owner: Option<Uuid>) {
         tracing::warn!(error = %e, "auto-archive intent prune failed");
     }
 
-    let rows = match sqlx::query_as::<_, SignalRow>(concat!(
-        "SELECT id, tempo, agent_state, activity, soft_limit_reason FROM sessions \
-             WHERE ",
-        live_sessions_predicate!(),
-        " AND metadata->>'auto_archive' = 'true' \
+    let sql = format!(
+        "SELECT id, tempo, agent_state, activity, soft_limit_reason, \
+                COALESCE(metadata->>'superseded' = 'true', false) FROM sessions \
+             WHERE {} AND metadata->>'auto_archive' = 'true' \
                AND status <> ALL($2) \
                AND ($3::uuid IS NULL OR user_id = $3) \
-             LIMIT $1"
-    ))
-    .bind(BATCH)
-    .bind(SessionRowStatus::names(SessionRowStatus::NOT_ARCHIVABLE))
-    .bind(owner)
-    .fetch_all(state.pool())
-    .await
+               AND {REPLIED_SINCE_ARMED_SQL} \
+               AND NOT (status = 'ended' AND metadata ? 'superseded' \
+                        AND COALESCE(end_reason IN ('daemon_lost', 'machine_offline'), false)) \
+               AND NOT {STILL_TO_COME_SQL} \
+             LIMIT $1",
+        live_sessions_predicate!()
+    );
+    let rows = match sqlx::query_as::<_, SignalRow>(sqlx::AssertSqlSafe(sql))
+        .bind(BATCH)
+        .bind(SessionRowStatus::names(SessionRowStatus::NOT_ARCHIVABLE))
+        .bind(owner)
+        .fetch_all(state.pool())
+        .await
     {
         Ok(rows) => rows,
         Err(e) => {
@@ -260,27 +398,34 @@ pub async fn run<S: SessionsContext>(state: &S, owner: Option<Uuid>) {
         }
     };
 
-    for (id, tempo, agent_state, activity, soft_limit) in rows {
-        let children_live = match live_children(state.pool(), &id).await {
+    for (id, tempo, agent_state, activity, soft_limit, superseded) in rows {
+        let children_live = match live_children(state.pool(), &id, superseded).await {
             Ok(n) => n,
             Err(e) => {
                 tracing::warn!(session_id = %id, error = %e, "auto-archive child check failed");
                 continue;
             }
         };
-        if !should_archive(
-            tempo.as_deref(),
-            agent_state.as_deref(),
-            activity.as_deref(),
-            soft_limit.as_deref(),
-            children_live,
-        ) {
+        let due = if superseded {
+            superseded_is_over(tempo.as_deref(), children_live)
+        } else {
+            should_archive(
+                tempo.as_deref(),
+                agent_state.as_deref(),
+                activity.as_deref(),
+                soft_limit.as_deref(),
+                children_live,
+            )
+        };
+        if !due {
             continue;
         }
         // Consume the flag first so a failed archive is retried on the next
         // tick but an un-archive by the human is never undone.
         if let Err(e) = sqlx::query(
-            "UPDATE sessions SET metadata = COALESCE(metadata, '{}'::jsonb) || '{\"auto_archive\": false}'::jsonb \
+            "UPDATE sessions SET metadata = (COALESCE(metadata, '{}'::jsonb) \
+                        - 'auto_archive_armed_at' - 'superseded') \
+                    || '{\"auto_archive\": false}'::jsonb \
              WHERE id = $1",
         )
         .bind(&id)
@@ -314,6 +459,8 @@ pub async fn run<S: SessionsContext>(state: &S, owner: Option<Uuid>) {
 /// When the idle-TTL sweep (`auto_archive_stale`) will archive a session:
 /// `ttl_secs` after its last heartbeat, unless pinned, already archived, a
 /// draft, or the sweep is disabled (`0`).
+///
+/// The caller leaves out a session with something [`still_to_come`].
 #[must_use]
 pub fn stale_archive_due(
     status: SessionStatus,
@@ -332,7 +479,7 @@ pub fn stale_archive_due(
 
 #[cfg(test)]
 mod tests {
-    use super::{Nested, kept_alive, should_archive, stale_archive_due};
+    use super::{Nested, kept_alive, should_archive, stale_archive_due, superseded_is_over};
 
     use cctui_proto::models::SessionStatus;
 
@@ -372,6 +519,15 @@ mod tests {
         assert!(!should_archive(None, Some("stopped"), None, Some("locked"), 0));
         assert!(!should_archive(None, Some("done"), Some("failure"), None, 0));
         assert!(!should_archive(None, Some("killed"), Some("stopped"), None, 0));
+    }
+
+    #[test]
+    fn a_superseded_session_waits_for_its_turn_and_its_subagents_only() {
+        assert!(superseded_is_over(Some("idle"), 0));
+        assert!(superseded_is_over(None, 0), "a worker that is gone reports nothing");
+        assert!(!superseded_is_over(Some("active"), 0));
+        assert!(!superseded_is_over(Some("blocked"), 0), "it asks something");
+        assert!(!superseded_is_over(Some("idle"), 1));
     }
 
     #[test]

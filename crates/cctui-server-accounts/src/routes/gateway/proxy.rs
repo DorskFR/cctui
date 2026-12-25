@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 
 /// `/gateway/anthropic/*path` — passthrough to api.anthropic.com.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "anthropic"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn anthropic<S: ProxyContext>(
     State(state): State<S>,
     req: Request,
@@ -15,7 +15,7 @@ pub async fn anthropic<S: ProxyContext>(
 }
 
 /// `/gateway/openai/*path` — passthrough to api.openai.com.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "openai"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn openai<S: ProxyContext>(
     State(state): State<S>,
     req: Request,
@@ -30,7 +30,7 @@ pub async fn openai<S: ProxyContext>(
 /// meters usage and sets the session-affinity header (per-account
 /// [`FireworksSettings`]). Sharing the openai route would put a per-account
 /// conditional on codex's hot path for nothing.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "fireworks"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn fireworks<S: ProxyContext>(
     State(state): State<S>,
     req: Request,
@@ -43,7 +43,7 @@ pub async fn fireworks<S: ProxyContext>(
 /// The worker's
 /// session token arrives as `x-goog-api-key`, the only header the Gemini SDK
 /// carries a key in, and leaves as the account's key under the same name.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "google"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn google<S: ProxyContext>(
     State(state): State<S>,
     req: Request,

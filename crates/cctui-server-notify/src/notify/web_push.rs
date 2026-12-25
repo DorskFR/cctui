@@ -6,10 +6,13 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPai
 use aws_lc_rs::{aead, agreement, hkdf, rand};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use reqwest::StatusCode;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use super::channel::{Capabilities, Channel, Endpoint, Press, ProviderRef, Rendered, SendError};
+use super::channel::{
+    Capabilities, Channel, Endpoint, Press, ProviderRef, Rendered, SendError, classify,
+};
 use cctui_server_kernel::config::Config;
 use cctui_server_kernel::outbound::{AllowedHost, OutboundUrlError, validate_outbound_url};
 
@@ -260,7 +263,7 @@ async fn stored_or_generated(pool: &PgPool) -> Result<Vapid, String> {
     stored(pool).await?.ok_or_else(|| "VAPID key was not stored".to_owned())
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "load"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn load(pool: &PgPool) -> Result<Vapid, String> {
     match std::env::var(ENV_KEY) {
         Ok(raw) if !raw.trim().is_empty() => Vapid::parse(&raw),
@@ -308,6 +311,9 @@ const fn urgency(priority: u8) -> &'static str {
 
 /// Producers fill `title` and `body` with agent text, which must not reach a lock screen.
 fn notice_title(n: &Rendered) -> &'static str {
+    if let Some(prompt) = &n.prompt {
+        return prompt.title;
+    }
     if n.buttons.iter().any(|b| b.press == Press::Post) {
         ACTION_TITLE
     } else if n.priority >= 4 {
@@ -329,41 +335,29 @@ fn show_payload(n: &Rendered, tag: &str, renotify: bool) -> Value {
             json!({ "action": format!("a{i}"), "title": title, "url": confirm_link(&b.url) })
         })
         .collect();
-    json!({
+    let mut payload = json!({
         "type": "show",
         "title": notice_title(n),
         "tag": tag,
         "renotify": renotify,
         "data": { "url": n.link },
         "actions": actions,
-    })
+    });
+    // Ids only: the browser reads the command with its own sign-in and offers
+    // the buttons once it can show what they approve.
+    if let Some(a) = n.prompt.as_ref().and_then(|p| p.answer.as_ref()) {
+        payload["prompt"] = json!({
+            "notification": a.notification_id,
+            "session": a.session_id,
+            "request": a.request_id,
+        });
+    }
+    payload
 }
 
 /// Closes the shown notice; a browser that must show every push (iOS) shows `title`.
 fn close_payload(tag: &str) -> Value {
     json!({ "type": "close", "tag": tag, "title": RESOLVED_TITLE })
-}
-
-async fn classify(resp: Result<reqwest::Response, reqwest::Error>) -> Result<(), SendError> {
-    let resp = match resp {
-        Ok(resp) => resp,
-        Err(e) if e.is_builder() => return Err(SendError::Permanent(e.to_string())),
-        Err(e) => return Err(SendError::Retry(e.to_string())),
-    };
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(());
-    }
-    if status == reqwest::StatusCode::GONE || status == reqwest::StatusCode::NOT_FOUND {
-        return Err(SendError::Gone);
-    }
-    let text = resp.text().await.unwrap_or_default();
-    let detail = format!("push service returned {status}: {text}");
-    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        Err(SendError::Retry(detail))
-    } else {
-        Err(SendError::Permanent(detail))
-    }
 }
 
 pub struct WebPush {
@@ -387,7 +381,7 @@ impl WebPush {
         vapid(&pool).await.map_err(SendError::Retry)
     }
 
-    #[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "push"))]
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn push(
         &self,
         to: &Endpoint,
@@ -416,7 +410,7 @@ impl WebPush {
             .header("Urgency", urgency)
             .header("Topic", tag)
             .body(body);
-        classify(req.send().await).await
+        classify("push service", &[StatusCode::GONE, StatusCode::NOT_FOUND], req.send().await).await
     }
 }
 

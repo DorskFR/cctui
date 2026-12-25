@@ -82,12 +82,15 @@ fn passkey_error(error: kagi::Error) -> AppError {
         E::Binding => {
             (StatusCode::FORBIDDEN, "this challenge belongs to another session".to_owned())
         }
-        E::Rejected { .. } => (StatusCode::BAD_REQUEST, "the passkey was not accepted".to_owned()),
+        E::Rejected { reason, .. } => {
+            tracing::warn!(%reason, "passkey refused");
+            (StatusCode::BAD_REQUEST, "the passkey was not accepted".to_owned())
+        }
         E::Cloned { .. } => {
             tracing::warn!("passkey signature counter went backwards: the key may be cloned");
             (StatusCode::BAD_REQUEST, "the passkey was not accepted".to_owned())
         }
-        E::StepUp => (StatusCode::FORBIDDEN, STEP_UP.to_owned()),
+        E::StepUp(_) => (StatusCode::FORBIDDEN, STEP_UP.to_owned()),
         E::Duplicate => (StatusCode::CONFLICT, "this passkey is already registered".to_owned()),
         E::LastCredential => {
             (StatusCode::CONFLICT, "the last way to sign in cannot be removed".to_owned())
@@ -127,7 +130,7 @@ fn parse<T: serde::de::DeserializeOwned>(credential: Value) -> ApiResult<T> {
 /// A passkey signs in with the account's full ceiling, so only a credential that
 /// already holds it may add or change one: no machine, dispatcher, worker or
 /// plugin key, and no key narrower than its owner.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "require_full_human_credential", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn require_full_human_credential(pool: &PgPool, ctx: &AuthContext) -> ApiResult<()> {
     let plugin: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM auth_keys WHERE id = $1 AND kind = 'plugin')",
@@ -153,7 +156,7 @@ async fn require_full_human_credential(pool: &PgPool, ctx: &AuthContext) -> ApiR
 
 /// A passkey signs in with the account's whole ceiling, so only a person's key
 /// holding all of it, re-read under lock, may add one.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "require_whole_ceiling", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn require_whole_ceiling(
     pool: &PgPool,
     ctx: &AuthContext,
@@ -200,7 +203,7 @@ async fn own_removal<'a>(
 }
 
 /// Marks the interactive sign-in a key was presented with.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "record_sign_in", key_id = %key_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id))]
 pub async fn record_sign_in(
     exec: impl sqlx::PgExecutor<'_>,
     key_id: Uuid,
@@ -216,7 +219,7 @@ pub async fn record_sign_in(
 
 /// Only a browser session counts: a key sent as a bearer token is an API or CLI
 /// credential, whenever it last signed in to the web UI.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "registration_proof", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn registration_proof(
     pool: &PgPool,
     ctx: &AuthContext,
@@ -237,7 +240,7 @@ async fn registration_proof(
 }
 
 /// `POST /passkeys/register/start` — options for creating a passkey.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "register_start", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn register_start<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -272,7 +275,7 @@ pub async fn register_start<S: AccountsHost>(
 }
 
 /// `POST /passkeys/register/finish` — verify and store the new credential.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "register_finish", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn register_finish<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -317,7 +320,7 @@ pub async fn register_finish<S: AccountsHost>(
     }))
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "passkeys_of", user_id = %user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 async fn passkeys_of(pool: &PgPool, user_id: Uuid) -> ApiResult<PasskeyListResponse> {
     let rows = sqlx::query_as::<_, (Uuid, String, bool, DateTime<Utc>, Option<DateTime<Utc>>)>(
         "SELECT id, label, discoverable, created_at, last_used_at FROM webauthn_credentials \
@@ -341,7 +344,7 @@ async fn passkeys_of(pool: &PgPool, user_id: Uuid) -> ApiResult<PasskeyListRespo
 }
 
 /// `GET /passkeys` — the caller's own keys, newest first.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "list", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -350,7 +353,11 @@ pub async fn list<S: KernelContext>(
 }
 
 /// `GET /admin/users/{id}/passkeys` — another user's keys, newest first.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "admin_list", user_id = %ctx.user_id, target_user_id = %user_id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %user_id)
+)]
 pub async fn admin_list<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -361,7 +368,7 @@ pub async fn admin_list<S: KernelContext>(
 }
 
 /// `PATCH /passkeys/{id}` — rename one of the caller's keys.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "relabel", user_id = %ctx.user_id, passkey_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, passkey_id = %id))]
 pub async fn relabel<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -385,7 +392,7 @@ pub async fn relabel<S: KernelContext>(
 
 /// Drops one of `user_id`'s keys and ends the sessions it opened, returning how
 /// many it ended.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke_passkey", user_id = %user_id, passkey_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, passkey_id = %id))]
 async fn revoke_passkey(
     passkeys: &Passkeys,
     pool: &PgPool,
@@ -421,7 +428,7 @@ pub async fn issued_live_workers(pool: &PgPool, hashes: &[String]) -> Result<boo
 
 /// `DELETE /passkeys/{id}` — drop one of the caller's keys and end the sessions
 /// it opened.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "revoke", user_id = %ctx.user_id, passkey_id = %id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, passkey_id = %id))]
 pub async fn revoke<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -440,7 +447,11 @@ pub async fn revoke<S: AccountsHost>(
 /// `DELETE /admin/users/{id}/passkeys/{passkey}` — drop a user's key and end
 /// the sessions it opened. On the admin's own account the own-account rule
 /// applies.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "admin_revoke", user_id = %ctx.user_id, target_user_id = %user_id, passkey_id = %id))]
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, target_user_id = %user_id, passkey_id = %id)
+)]
 pub async fn admin_revoke<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -463,7 +474,7 @@ pub async fn admin_revoke<S: AccountsHost>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "start_assertion"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn start_assertion(
     state: &impl AccountsHost,
     headers: &HeaderMap,
@@ -486,7 +497,7 @@ struct Asserted {
 
 /// A verified assertion from an active user. `refused` is the status a rejected
 /// passkey answers with.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "finish_assertion"))]
+#[tracing::instrument(target = "otel", skip_all)]
 async fn finish_assertion(
     state: &impl AccountsHost,
     req: PasskeyAssertion,
@@ -514,7 +525,7 @@ async fn finish_assertion(
 }
 
 /// `POST /passkeys/test/start` — same ceremony as login, run while signed in.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "test_start"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn test_start<S: AccountsHost>(
     State(state): State<S>,
     headers: HeaderMap,
@@ -524,8 +535,9 @@ pub async fn test_start<S: AccountsHost>(
 }
 
 /// `POST /passkeys/test/finish` — verify, and insist the key is the caller's
-/// own. Mints nothing: this answers "does it work", not "let me in".
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "test_finish", user_id = %ctx.user_id))]
+/// own. Mints nothing: this answers "does it work", not "let me in". The
+/// caller's browser session counts as signed in afresh.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn test_finish<S: AccountsHost>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -538,13 +550,14 @@ pub async fn test_finish<S: AccountsHost>(
             "that passkey belongs to another account",
         ));
     }
+    cctui_server_kernel::step_up::confirm(state.kernel_pool(), ctx.key_id).await?;
     tracing::info!(user_id = %ctx.user_id, passkey_id = %asserted.signed_in.passkey, "passkey tested");
     Ok(Json(PasskeyTestResult { label: asserted.label }))
 }
 
 /// `GET /auth/passkey/config` — what the login screen needs to know before
 /// anyone has authenticated.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "config"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn config<S: AccountsHost>(State(state): State<S>) -> Json<PasskeyConfig> {
     let available = state.passkeys().is_some();
     let enrolled = available
@@ -560,7 +573,7 @@ pub async fn config<S: AccountsHost>(State(state): State<S>) -> Json<PasskeyConf
 }
 
 /// `POST /auth/passkey/login/start` — options for a usernameless sign-in.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "login_start"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn login_start<S: AccountsHost>(
     State(state): State<S>,
     headers: HeaderMap,
@@ -571,7 +584,7 @@ pub async fn login_start<S: AccountsHost>(
 
 /// `POST /auth/passkey/login/finish` — verify the assertion, mint a session key
 /// for the user it resolved to, and set the auth cookie.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "login_finish"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn login_finish<S: AccountsHost>(
     State(state): State<S>,
     headers: HeaderMap,
@@ -600,7 +613,7 @@ pub async fn login_finish<S: AccountsHost>(
 /// Register a session key for `passkey`, `None` once the passkey or its user is
 /// gone: both rows stay share-locked until the key exists, so a removal either
 /// lands first or revokes it.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "issue_session", user_id = %user, passkey_id = %passkey))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user, passkey_id = %passkey))]
 async fn issue_session(
     pool: &PgPool,
     user: Uuid,
@@ -641,7 +654,7 @@ async fn issue_session(
 
 /// The stored auto-prompt flag, defaulting to off — a modal that opens itself
 /// is a choice an operator makes, not one they inherit.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "read_auto_prompt"))]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn read_auto_prompt(pool: &PgPool) -> bool {
     sqlx::query_scalar::<_, Value>("SELECT value FROM instance_settings WHERE key = $1")
         .bind(AUTO_PROMPT_KEY)
@@ -655,7 +668,7 @@ pub async fn read_auto_prompt(pool: &PgPool) -> bool {
 
 /// `PUT /admin/passkeys/auto-prompt` — server-wide: start the passkey read as
 /// soon as the login screen opens, instead of waiting for a click.
-#[tracing::instrument(target = "otel", skip_all, fields(code.function.name = "set_auto_prompt", user_id = %ctx.user_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn set_auto_prompt<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -678,7 +691,7 @@ pub async fn set_auto_prompt<S: KernelContext>(
 mod tests {
     use super::*;
     use crate::relying_party::SESSION_KIND;
-    use kagi::{Passkey, Removed};
+    use kagi::{AndroidApp, Passkey, Removed};
 
     #[test]
     fn a_passkey_stored_before_kagi_still_loads() {
@@ -714,7 +727,8 @@ mod tests {
 
     #[test]
     fn a_stale_sign_in_says_to_sign_in_again_without_logging_out() {
-        let AppError::Status(code, msg) = passkey_error(kagi::Error::StepUp) else {
+        let stale = kagi::StepUp { signed_in_at: None, window: kagi::DEFAULT_STEP_UP };
+        let AppError::Status(code, msg) = passkey_error(kagi::Error::StepUp(stale)) else {
             panic!("a status");
         };
         assert_eq!(code, StatusCode::FORBIDDEN);
@@ -722,8 +736,31 @@ mod tests {
     }
 
     fn relying_party_on(pool: &PgPool) -> Passkeys {
-        crate::relying_party::build("https://cctui.example.com", None, pool.clone(), b"test")
+        relying_party_for(pool, &[])
+    }
+
+    fn relying_party_for(pool: &PgPool, apps: &[AndroidApp]) -> Passkeys {
+        crate::relying_party::build("https://cctui.example.com", None, apps, pool.clone(), b"test")
             .expect("relying party")
+    }
+
+    #[tokio::test]
+    async fn only_the_site_and_the_configured_android_certificates_may_answer() {
+        let pool = PgPool::connect_lazy("postgres://unused").unwrap();
+        let origins = |apps: &[AndroidApp]| {
+            let passkeys = relying_party_for(&pool, apps);
+            let allowed = passkeys.webauthn().get_allowed_origins();
+            allowed.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(origins(&[]), ["https://cctui.example.com/"]);
+        let app = format!("org.example.app={}", "fb".repeat(32)).parse().unwrap();
+        assert_eq!(
+            origins(&[app]),
+            [
+                "https://cctui.example.com/",
+                "android:apk-key-hash:-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s",
+            ]
+        );
     }
 
     async fn user(pool: &PgPool, scopes: &str) -> Uuid {
@@ -976,7 +1013,7 @@ mod tests {
             }
         };
         let step_up = |r: Result<kagi::RegistrationChallenge, kagi::Error>| {
-            matches!(r, Err(kagi::Error::StepUp))
+            matches!(r, Err(kagi::Error::StepUp(_)))
         };
 
         assert!(step_up(start(cookie(&token)).await), "a key that never signed in");

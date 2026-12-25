@@ -1,27 +1,35 @@
 <script lang="ts">
 	import type { SessionListItem } from '@bindings/SessionListItem';
+	import { showsSession } from '#lib/onScreen.svelte.ts';
 	import { ws } from '#lib/ws.svelte.ts';
-	import { withUserSpan } from '#lib/telemetry.ts';
+	import { liveSession } from '#lib/voice/liveSession.svelte.ts';
 	import { Dropzone } from '@dorsk/tsumikit';
 	import { hasFeature } from '#lib/features.svelte.ts';
+	import { forksFromTranscript } from '#lib/harnesses.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import DrawerHeader from './conversation/DrawerHeader.svelte';
 	import DrawerToolbar from './conversation/DrawerToolbar.svelte';
 	import ActivityBanner from './conversation/ActivityBanner.svelte';
+	import LivePrompts from './conversation/LivePrompts.svelte';
 	import DrawerBanners from './conversation/DrawerBanners.svelte';
 	import AutoArchiveNotice from './conversation/AutoArchiveNotice.svelte';
+	import HeldMessages from './conversation/HeldMessages.svelte';
 	import TaskPanel from './conversation/TaskPanel.svelte';
 	import SessionEventsPanel from './conversation/SessionEventsPanel.svelte';
 	import TerminalPane from './conversation/TerminalPane.svelte';
+	import SignInLinkCard from './conversation/SignInLinkCard.svelte';
+	import SilentStartNote from './conversation/SilentStartNote.svelte';
 	import Conversation from './conversation/Conversation.svelte';
 	import ConversationComposer from './conversation/ConversationComposer.svelte';
 	import ConversationSearchBar from './conversation/ConversationSearchBar.svelte';
 	import PluginPaneHost from './conversation/PluginPaneHost.svelte';
 	import PaneOverlays from './conversation/PaneOverlays.svelte';
+	import QuickReplyRow from './conversation/QuickReplyRow.svelte';
+	import { answerPermission } from './conversation/answerPermission';
 	import { PaneModel } from './conversation/paneModel.svelte';
 	import { guardEscape } from './conversation/escapeGuard';
 	import { livenessClass } from './conversation/liveness';
-	import { voiceTranscriptLanded } from './conversation/voiceMessage';
+	import { openPromptCount } from './conversation/openPrompts';
 	import type { ConversationChrome } from './conversation/chrome';
 
 	let {
@@ -32,13 +40,9 @@
 		onNewFromScript,
 		onFollowup,
 		onNavigate,
-		chrome = 'drawer',
-		active = true,
-		maximized = false,
-		onmaximize
+		chrome = 'drawer'
 	}: {
 		session: SessionListItem;
-		/** Omitted in a tile, which has nothing to close back to. */
 		onclose?: () => void;
 		highlight?: string[];
 		/** Causal seq of the matched message when opened from a search hit. */
@@ -48,10 +52,6 @@
 		/** Open another session in place, e.g. a fresh fork. */
 		onNavigate?: (sessionId: string) => void;
 		chrome?: ConversationChrome;
-		/** Only the active pane answers the window keyboard chords. */
-		active?: boolean;
-		maximized?: boolean;
-		onmaximize?: () => void;
 	} = $props();
 
 	const p = new PaneModel({
@@ -83,14 +83,18 @@
 	const archived = $derived(p.archived);
 	const lines = $derived(p.lines);
 	const terminalOpen = $derived(p.terminalOpen);
-	const tile = $derived(chrome === 'tile');
 	const waitingSince = $derived(session.last_message_at ? Date.parse(session.last_message_at) : null);
 	const showStatusBadge = $derived(session.status === 'new' || session.status === 'archived');
 
 	const organising = $derived(hasFeature('organising'));
 	const searchable = $derived(hasFeature('transcript_search'));
 	const canFork = $derived(hasFeature('machine_spawn'));
-	const forkable = $derived(canFork && p.harnessCaps.fork && !archived);
+	const forksTranscript = $derived(forksFromTranscript(session.adapter_id));
+	const harnessForks = $derived(
+		canFork && p.harnessCaps.fork && (!archived || forksTranscript)
+	);
+	const harnessResumes = $derived(canFork && p.harnessCaps.resume);
+	const forkable = $derived(harnessForks && forksTranscript && !archived);
 	const canFollowup = $derived(
 		!!onFollowup && hasFeature('automation') && hasFeature('machine_spawn')
 	);
@@ -98,6 +102,24 @@
 	const followup = (instruction?: string, files?: File[]) => {
 		if (canFollowup) onFollowup?.(session, instruction, files);
 	};
+
+	let pluginBeside = $state(false);
+
+	let signInUrl = $state<string | null>(null);
+	$effect(() => {
+		signInUrl = null;
+		return ws.onSignInLink(id, (url) => (signInUrl = url));
+	});
+
+	/** The open prompts show above the composer instead of at the transcript's end. */
+	let needsYouOpen = $state(false);
+	$effect(() => {
+		void id;
+		needsYouOpen = false;
+	});
+	const onrespondperm = (rid: string, allow: boolean, optionId?: string): boolean =>
+		answerPermission(id, rid, allow, optionId);
+	const onopenterminal = $derived(canTerminal ? () => (p.terminalOpen = true) : undefined);
 </script>
 
 <div class="conv-pane" data-chrome={chrome}>
@@ -109,6 +131,8 @@
 				{session}
 				params={plugins.open.params}
 				onclose={() => plugins.close()}
+				contained={chrome !== 'drawer'}
+				bind:beside={pluginBeside}
 			/>
 		{/key}
 	{/if}
@@ -116,7 +140,10 @@
 	<div
 		class="drawer"
 		class:plugin-open={plugins.current !== null}
+		class:plugin-beside={plugins.current !== null && pluginBeside}
+		class:plugin-instead={plugins.current !== null && plugins.open !== null && chrome !== 'drawer'}
 		data-journey="conversation"
+		{@attach showsSession(session.id)}
 		onkeydown={guardEscape}
 	>
 		<Dropzone
@@ -130,12 +157,8 @@
 			<DrawerHeader
 				{session}
 				{archived}
-				isCodexSession={p.isCodexSession}
 				livenessClass={livenessClass(session)}
 				{showStatusBadge}
-				{maximized}
-				compact={tile}
-				{onmaximize}
 				{onclose}
 				onrename={sa.rename}
 				onsetmodel={sa.setModel}
@@ -144,9 +167,7 @@
 				onexport={sa.export}
 				onsearch={searchable ? () => search.openBar() : undefined}
 				onescape={search.escape}
-				onescapeaction={tile && stream.working ? sa.interrupt : undefined}
-				shortcuts={active}
-				onfork={canFork ? fork.openDialog : undefined}
+				onfork={harnessForks ? fork.openDialog : undefined}
 				onfollowup={canFollowup ? () => followup() : undefined}
 				onforkselect={forkable ? forkSelect.toggleMode : undefined}
 				forkSelectActive={forkSelect.active}
@@ -165,23 +186,21 @@
 				onclearroom={hasFeature('rooms') ? p.clearRoom : undefined}
 			/>
 
-			{#if !tile}
-				<DrawerToolbar
-					bind:view={p.view}
-					autoApprove={session.auto_approve}
-					ontoggleAuto={sa.toggleAutoApprove}
-					{terminalOpen}
-					ontoggleTerminal={canTerminal ? () => (p.terminalOpen = !terminalOpen) : undefined}
-					plugins={plugins.buttons}
-					pins={pins.pins}
-					{lines}
-					onjumpseq={organising ? (seq) => void pins.ensureSeqVisible(seq) : undefined}
-					onunpin={organising ? pins.unpinSeq : undefined}
-					sessionId={session.id}
-					contextAttachable={!archived && p.owned}
-					thread={hasFeature('automation') ? { session, onjump: p.thread.open } : undefined}
-				/>
-			{/if}
+			<DrawerToolbar
+				bind:view={p.view}
+				autoApprove={session.auto_approve}
+				ontoggleAuto={sa.toggleAutoApprove}
+				{terminalOpen}
+				ontoggleTerminal={canTerminal ? () => (p.terminalOpen = !terminalOpen) : undefined}
+				plugins={plugins.buttons}
+				pins={pins.pins}
+				{lines}
+				onjumpseq={organising ? (seq) => void pins.ensureSeqVisible(seq) : undefined}
+				onunpin={organising ? pins.unpinSeq : undefined}
+				sessionId={session.id}
+				contextAttachable={!archived && p.owned}
+				thread={hasFeature('automation') ? { session, onjump: p.thread.open } : undefined}
+			/>
 
 			{#if search.open && searchable}
 				<ConversationSearchBar {search} />
@@ -190,6 +209,9 @@
 			<TaskPanel sessionId={id} progress={stream.todoProgress} />
 			<SessionEventsPanel sessionId={id} />
 
+			{#if signInUrl}
+				<SignInLinkCard url={signInUrl} ondismiss={() => (signInUrl = null)} />
+			{/if}
 			{#if terminalOpen && canTerminal}
 				<TerminalPane sessionId={id} onclose={() => (p.terminalOpen = false)} />
 			{/if}
@@ -214,13 +236,10 @@
 				askPreambleHtml={renderer.askPreambleHtml}
 				planPreambleHtml={renderer.planPreambleHtml}
 				onedit={p.editPending}
-				onrespondperm={(rid, allow, optionId) =>
-					withUserSpan(
-						'ui.permission.respond',
-						{ 'cctui.session_id': id, 'cctui.permission.behavior': allow ? 'allow' : 'deny' },
-						() => ws.respondPermission(id, rid, allow, optionId)
-					)}
-				onopenterminal={canTerminal ? () => (p.terminalOpen = true) : undefined}
+				promptsDocked={needsYouOpen}
+				scope={id}
+				{onrespondperm}
+				{onopenterminal}
 				{forkable}
 				selectMode={forkSelect.active}
 				selected={forkSelect.selected}
@@ -236,7 +255,22 @@
 				onquote={p.quoteLine}
 				onspeak={voice.caps.tts ? voice.speak : undefined}
 				speakingKey={voice.speakingKey}
-			/>
+				sounding={voice.sounding}
+				writing={liveSession.writes(id)}
+			>
+				{#snippet tail()}
+					<SilentStartNote
+						{session}
+						events={p.events}
+						loaded={p.history.data !== undefined && !p.history.isFetching}
+						asked={signInUrl !== null || openPromptCount(stream, lines) > 0}
+						onopenterminal={terminalOpen ? undefined : onopenterminal}
+					/>
+					{#if p.quickReplies.shown}
+						<QuickReplyRow onreply={p.quickReplies.reply} />
+					{/if}
+				{/snippet}
+			</Conversation>
 
 			<ActivityBanner
 				{stream}
@@ -245,7 +279,23 @@
 				{waitingSince}
 				outcome={session.latest_outcome}
 				{lines}
-			/>
+				bind:needsYouOpen
+			>
+				{#snippet prompts()}
+					<LivePrompts
+						docked
+						scope={id}
+						{stream}
+						{lines}
+						{archived}
+						askPreambleHtml={renderer.askPreambleHtml}
+						planPreambleHtml={renderer.planPreambleHtml}
+						{onrespondperm}
+						{onopenterminal}
+					/>
+				{/snippet}
+			</ActivityBanner>
+			<HeldMessages sessionId={id} />
 			<AutoArchiveNotice {session} onpin={organising ? () => p.togglePin(session) : undefined} />
 
 			{#key p.viewKey}
@@ -256,30 +306,26 @@
 					lastAgentAt={stream.lastAgentAt}
 					voiceEnabled={p.voiceEnabled}
 					live={voice.live}
-					liveLanded={voice.live.active && voiceTranscriptLanded(lines, voice.live.transcript)}
 					onvoicelive={voice.caps.live ? voice.toggleLive : undefined}
 					supportsAttachments={p.supportsAttachments}
 					scroll={p.scroll}
 					onsend={(body, dictated, followup) => stream.sendBody(body, dictated, followup)}
 					stageFiles={(files) => actions.stageFiles(id, files)}
 					onNewFromScript={() => onNewFromScript?.(session)}
-					onFork={canFork ? fork.openDialog : undefined}
+					onFork={harnessForks ? fork.openDialog : undefined}
 					onFollowup={canFollowup ? followup : undefined}
-					onResume={canFork ? sa.resume : undefined}
+					onResume={harnessResumes ? sa.resume : undefined}
 					onfollowupstarted={p.thread.started}
-					compact={tile}
 					carriesDraft={(from, to) => p.line.members.has(from) && p.line.members.has(to)}
 				/>
 			{/key}
 		</Dropzone>
 	</div>
 
-	<PaneOverlays {p} {canFork} contained={tile} />
+	<PaneOverlays {p} {canFork} />
 </div>
 
 <style>
-	/* The positioning context every overlay inside the pane resolves against:
-	   a tile is one of nine, so nothing may be centred on the viewport. */
 	.conv-pane {
 		position: relative;
 		height: 100%;
@@ -292,6 +338,14 @@
 		overflow: clip;
 		background: var(--bg);
 		padding-top: var(--safe-top);
+	}
+	/* Keeps the conversation's own layers under the pane; raising the pane instead
+	   would put it over the drawer's resize grip. */
+	.drawer.plugin-beside {
+		isolation: isolate;
+	}
+	.drawer.plugin-instead {
+		display: none;
 	}
 	@media (max-width: 959px) {
 		.drawer.plugin-open {

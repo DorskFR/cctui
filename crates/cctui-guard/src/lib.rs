@@ -19,6 +19,7 @@ pub mod proxy_sync;
 pub mod resolve;
 pub mod rules;
 pub mod server;
+pub mod tally;
 
 pub use capability::{ExecTable, Grants, Registry, ResolveError};
 pub use decision_log::{Decision, DecisionLog, Kind, Source, build_report};

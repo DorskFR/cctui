@@ -1,3 +1,4 @@
+import type { EventPage } from '@bindings/EventPage';
 import type { EventRecord } from '@bindings/EventRecord';
 
 export type EventFamily = 'session' | 'machine' | 'system' | 'other';
@@ -26,17 +27,6 @@ export function severityDot(severity: string): 'active' | 'stale' | 'dead' {
 			return 'stale';
 		default:
 			return 'active';
-	}
-}
-
-export function severityTone(severity: string): 'info' | 'warn' | 'danger' {
-	switch (severity) {
-		case 'error':
-			return 'danger';
-		case 'warn':
-			return 'warn';
-		default:
-			return 'info';
 	}
 }
 
@@ -117,6 +107,12 @@ export function appendPage(rows: EventRecord[], page: EventRecord[]): EventRecor
 
 export function nextCursor(rows: EventRecord[]): number | null {
 	return rows.length === 0 ? null : rows[rows.length - 1].id;
+}
+
+/** Whether pages loaded behind the row `from` still follow the first page. Fetched
+ *  again after many new events, that page can end above them, with rows missing between. */
+export function pagesJoin(first: EventPage | undefined, from: number | null): boolean {
+	return !first?.has_more || from === null || first.events.some((r) => r.id <= from);
 }
 
 const MACHINE_HISTORY_KINDS = new Set([

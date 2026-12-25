@@ -5,9 +5,9 @@
       "id": "yubisashi",
       "name": "yubisashi",
       "description": "Frames your running dev app next to the conversation. Point at an element and its source location lands in the composer, ready for your comment.",
-      "version": "0.7.1",
-      "url": "https://github.com/DorskFR/yubisashi/releases/download/v0.7.1/yubisashi-0.7.1.tgz",
-      "sha256": "fcb723a47d5c80b77b0d485fbb8b1b47ce8f197092d6618c05495e0fbce78df9",
+      "version": "0.10.0",
+      "url": "https://github.com/DorskFR/yubisashi/releases/download/v0.10.0/yubisashi-0.10.0.tgz",
+      "sha256": "ed52521ad70ea083b67858ce2702ceb0faf9b1430f1d59ab719007c06482d29a",
       "homepage": "https://github.com/DorskFR/yubisashi"
     }
   ]

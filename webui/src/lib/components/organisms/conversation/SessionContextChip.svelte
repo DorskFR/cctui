@@ -21,19 +21,27 @@
 		placement="bottom-end"
 		variant="toggle"
 		{style}
+		panelStyle="width: min(22rem, calc(100vw - 2 * var(--sp-3)))"
 		data-journey="session-context"
 	>
 		{#snippet trigger()}
-			<Icon name="book" size={12} />
-			<span class="wide">{m.conversation_context_chip({ rules, memories })}</span><span class="narrow cnt"
-				>{rules + memories}</span
-			>
+			<span class="face" style="margin-block:0">
+				<Icon name="book" size={12} style="margin:0" />
+				<span class="wide">{m.conversation_context_chip({ rules, memories })}</span><span class="narrow cnt"
+					>{rules + memories}</span
+				>
+			</span>
 		{/snippet}
 		<SessionContextPanel {sessionId} attached={ctx.data} {canAttach} />
 	</Popover>
 {/if}
 
 <style>
+	.face {
+		display: flex;
+		align-items: center;
+		gap: var(--sp-1);
+	}
 	.narrow {
 		display: none;
 	}
