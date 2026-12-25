@@ -10,6 +10,7 @@ pub(crate) use unreferenced_blob;
 
 pub mod blob_move;
 pub mod blob_orphans;
+pub mod blob_owner;
 pub mod blob_store;
 pub mod image_blobs;
 pub mod routes;
