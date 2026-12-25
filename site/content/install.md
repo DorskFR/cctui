@@ -150,11 +150,11 @@ Use the same cctui version. Put the saved `.env` back at `deploy/local/.env` fir
 ```sh
 make local/up
 docker compose -f deploy/local/docker-compose.yaml --env-file deploy/local/.env stop cctui-server
-docker compose -f deploy/local/docker-compose.yaml --env-file deploy/local/.env exec -T postgres pg_restore -U postgres -d cctui --clean --if-exists < cctui.dump
+docker compose -f deploy/local/docker-compose.yaml --env-file deploy/local/.env exec -T postgres pg_restore -U postgres -d cctui --clean --if-exists --exit-on-error < cctui.dump
 make local/up
 ```
 
-Run the last command only when the restore has ended without an error. A server that runs on half a database takes images for leftovers and deletes them.
+Run the last command only when the restore has ended without an error. After an error, repeat the restore: a server that runs on half a database misses data and may take images for leftovers.
 
 ## Remove it
 

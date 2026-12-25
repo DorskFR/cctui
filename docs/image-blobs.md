@@ -207,6 +207,11 @@ A sweep also deletes nothing, with the metric at 0, when more than a quarter of
 Finish the restore. If they really are leftovers, for example of a long dispute:
 `UPDATE blob_store_claims SET delete_unknown_until = now() + interval '1 day'`.
 
+No blob is deleted either while `daemon_blobs`, `plugins`, `session_attachments`
+or `session_blob_links` has no primary key: a restore did not finish. Restore
+with `pg_restore --exit-on-error`. Without it a table that failed to load is
+left empty but still gets its key, and the pictures it pointed at look unused.
+
 Versions before this safeguard ignore the marker: do not point one at a store
 in use elsewhere. Upgrade the original first, before a copy of its database with
 the same store: the copy may take a store that has no marker yet.
