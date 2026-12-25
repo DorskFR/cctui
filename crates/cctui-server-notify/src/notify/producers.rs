@@ -192,7 +192,8 @@ const OUTDATED_QUESTION_SQL: &str = "\
       AND (n.title <> $4 OR n.body IS DISTINCT FROM $5 OR EXISTS ( \
         SELECT 1 FROM stream_events e \
          WHERE e.session_id = n.session_id AND e.id > n.anchor_seq \
-           AND e.event_type = 'message' AND e.payload->>'role' = 'user' \
+           AND e.event_type = 'message' \
+           AND (e.payload->>'role' = 'user' OR e.payload->>'type' = 'userMessage') \
            AND (e.payload->'meta') IS DISTINCT FROM 'true'::jsonb))";
 
 /// The open notice of an earlier question than `n`: collapsed onto it, the new
