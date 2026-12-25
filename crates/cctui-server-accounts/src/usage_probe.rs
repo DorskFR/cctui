@@ -203,13 +203,15 @@ impl UsageProbe for OpenRouterProbe {
 }
 
 /// The credential's endpoint, normalized to `…/api/v1`: an account may be
-/// configured with the bare host or with the full API path, and both must reach
-/// the same `key` endpoint.
+/// configured with the bare host, with the full API path, or with the `…/api`
+/// an Anthropic-compatible credential needs, and all must reach the same `key`
+/// endpoint.
 fn openrouter_api_base(base_url: Option<&str>) -> String {
     let Some(base) = base_url.map(trim_base).filter(|b| !b.is_empty()) else {
         return OPENROUTER_BASE.to_owned();
     };
-    if base.ends_with("/api/v1") { base.to_owned() } else { format!("{base}/api/v1") }
+    let root = base.strip_suffix("/v1").filter(|root| root.ends_with("/api")).unwrap_or(base);
+    format!("{}/api/v1", root.strip_suffix("/api").unwrap_or(root))
 }
 
 /// Start of the next UTC week (Monday 00:00), which is when `OpenRouter`'s
@@ -408,6 +410,21 @@ mod tests {
         assert_eq!(
             OPENROUTER.request(None, "sk-or-x").headers,
             vec![("authorization".to_owned(), "Bearer sk-or-x".to_owned())]
+        );
+    }
+
+    #[test]
+    fn openrouter_finds_the_key_endpoint_from_an_anthropic_compatible_base() {
+        for base in ["https://openrouter.ai/api", "https://openrouter.ai/api/"] {
+            assert_eq!(
+                OPENROUTER.request(Some(base), "sk-or-x").url,
+                "https://openrouter.ai/api/v1/key",
+                "{base}"
+            );
+        }
+        assert_eq!(
+            openrouter_api_base(Some("https://proxy.internal/openrouter/api")),
+            "https://proxy.internal/openrouter/api/v1"
         );
     }
 
