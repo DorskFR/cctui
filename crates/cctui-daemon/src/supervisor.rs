@@ -1551,20 +1551,21 @@ fn scrub_delta(local_id: &str, item_id: &str, delta: &str, scrub: &CompiledPatte
 }
 
 /// PTY bytes ride as base64, which the high-entropy detector would mask whole:
-/// scrub the decoded text instead, best-effort, and pass non-UTF-8 frames as is.
+/// scrub the decoded text instead, best-effort. Bytes that are no text, like a
+/// letter cut by the frame, pass as they are.
 fn scrub_pty_chunk(data: String, scrub: &CompiledPatterns) -> String {
     use base64::Engine as _;
     let engine = base64::engine::general_purpose::STANDARD;
-    let Ok(text) =
-        engine.decode(&data).map_err(drop).and_then(|b| String::from_utf8(b).map_err(drop))
-    else {
-        return data;
-    };
-    let mut value = serde_json::Value::String(text);
-    if redact::redact_json(&mut value, scrub) == 0 {
-        return data;
+    let Ok(bytes) = engine.decode(&data) else { return data };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut hits = 0;
+    for chunk in bytes.utf8_chunks() {
+        let mut value = serde_json::Value::from(chunk.valid());
+        hits += redact::redact_json(&mut value, scrub);
+        out.extend_from_slice(value.as_str().unwrap_or_default().as_bytes());
+        out.extend_from_slice(chunk.invalid());
     }
-    value.as_str().map_or(data, |text| engine.encode(text))
+    if hits == 0 { data } else { engine.encode(out) }
 }
 
 fn harness_models_supported() -> bool {
@@ -2131,6 +2132,25 @@ mod tests {
         assert!(!text.contains(&token), "secret leaked: {text}");
         assert!(text.starts_with("\x1b[1m$ export GH_TOKEN=[REDACTED:github_token"), "{text}");
         assert!(text.ends_with("\x1b[0m\r\n"), "{text}");
+    }
+
+    #[test]
+    fn scrub_event_masks_a_secret_in_a_frame_cut_inside_a_letter() {
+        use base64::Engine as _;
+        let scrub = compile_scrub(&cctui_proto::ws::SecretScrubConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let token = format!("{}{}", "ghp_ABCDEFGHIJKL", "MNOPQRSTUVWX0123");
+        let ends: [(&[u8], &[u8]); 3] = [(b"\xa9 ", b""), (b"", b" \xe2\x94"), (b"\x80", b"\xc3")];
+        for (front, back) in ends {
+            let frame = [front, token.as_bytes(), back].concat();
+            let data = base64::engine::general_purpose::STANDARD.encode(&frame);
+            let event = AdapterEvent::PtyChunk { local_id: "s".to_owned(), data };
+            let bytes = pty_chunk_bytes(&scrub_event(event, &scrub));
+            assert!(!bytes.windows(8).any(|w| w == b"ghp_ABCD"), "secret leaked: {bytes:?}");
+            assert!(bytes.starts_with(front) && bytes.ends_with(back), "{bytes:?}");
+        }
     }
 
     #[test]
