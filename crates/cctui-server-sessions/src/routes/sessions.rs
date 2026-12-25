@@ -4823,15 +4823,22 @@ async fn auto_approve_shown<S: SessionsContext>(state: &S, session_id: &str) -> 
 }
 
 /// `POST /api/v1/sessions/{id}/auto-approve` — toggle cctui-side auto-approve.
+///
 /// When on, incoming permission requests for this session are
 /// answered `allow` immediately, by every replica and across restarts.
+///
+/// On is a person's choice, as with the session's other settings.
 pub async fn set_auto_approve<S: SessionsContext>(
     State(state): State<S>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(session_id): Path<String>,
     Json(req): Json<cctui_proto::api::AutoApproveRequest>,
 ) -> Result<StatusCode, AppError> {
     if !state.config().features.contains(Feature::AutoApprove) {
         return Err(AppError::not_found("auto-approve is turned off"));
+    }
+    if req.enabled && !kind.is_some_and(|Extension(kind)| kind.is_human()) {
+        return Err(AppError::forbidden("only a person may turn this on"));
     }
     if !crate::session_overrides::set_auto_approve(state.pool(), &session_id, req.enabled).await? {
         return Err(AppError::not_found("session not found"));
