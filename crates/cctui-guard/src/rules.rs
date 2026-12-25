@@ -360,7 +360,7 @@ fn phrase_matches(match_str: &str, keyword: &str) -> bool {
     let hay_lower = match_str.to_ascii_lowercase();
     let kw_lower = keyword.to_ascii_lowercase();
     let (Some(hay), Some(needle)) = (shlex::split(&hay_lower), shlex::split(&kw_lower)) else {
-        return hay_lower.contains(&kw_lower);
+        return holds_phrase(match_str, keyword);
     };
     if needle.is_empty() {
         return false;
@@ -375,11 +375,96 @@ fn is_env_assignment(tok: &str) -> bool {
     })
 }
 
+/// Whether a phrase stands in a text that is no command line, its quotes left out: they must not
+/// hide it. Part of a longer word does not count.
+fn holds_phrase(text: &str, keyword: &str) -> bool {
+    let bare = |s: &str| {
+        let plain: String = s.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect();
+        plain.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+    };
+    let (text, phrase) = (bare(text), bare(keyword));
+    let in_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
+    // `/approve` is looked for within an address too: only a phrase that ends in a letter needs an
+    // end of a word there.
+    let (first, last) = (phrase.chars().next(), phrase.chars().next_back());
+    let letter = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    !phrase.is_empty()
+        && text.match_indices(&phrase).any(|(at, _)| {
+            let (before, behind) = (&text[..at], &text[at + phrase.len()..]);
+            let longer = letter(first) && in_word(before.chars().next_back())
+                || letter(last) && in_word(behind.chars().next());
+            !longer
+        })
+}
+
+/// Whether the shell may see the quotes of a command elsewhere than [`split_bash_segments`] does. It
+/// knows no comments, here-documents or `$'…'`, so an apostrophe in one of them opens a quote that
+/// can hide the commands behind it. One that stays open leaves a segment without words; one that a
+/// later apostrophe closes runs over the end of a line.
+pub(crate) fn quotes_may_be_astray(cmd: &str, segments: &[String]) -> bool {
+    segments.iter().any(|seg| shlex::split(seg).is_none())
+        || ((cmd.contains("<<") || cmd.contains('#')) && segments.iter().any(|s| s.contains('\n')))
+        || (cmd.contains("$'") && cmd.contains("\\'"))
+}
+
+/// The command with the lines joined that a `\` continues. In a comment it continues nothing, and
+/// whether a `#` opens one is unsure here.
+fn join_continued(cmd: &str, comments_end: bool) -> String {
+    let mut joined = String::with_capacity(cmd.len());
+    for line in cmd.split_inclusive('\n') {
+        let text = line.strip_suffix('\n').unwrap_or(line);
+        let slashes = text.chars().rev().take_while(|c| *c == '\\').count();
+        if slashes % 2 == 1 && !(comments_end && text.contains('#')) {
+            joined.push_str(&text[..text.len() - 1]);
+        } else {
+            joined.push_str(line);
+        }
+    }
+    joined
+}
+
+/// Whether a line of the command holds the phrase, whatever its quotes mean. The value of a git option
+/// may run over lines.
+fn stands_in_a_line(cmd: &str, keyword: &str) -> bool {
+    let apart = |text: &str| text.replace([';', '&', '|', '(', ')', '{', '}', '<', '>', '`'], " ");
+    let readings =
+        [join_continued(cmd, true), join_continued(cmd, false), cmd.replace("\\\n", " ")];
+    readings.iter().flat_map(|text| text.split(['\n', '\r'])).any(|line| {
+        let words = apart(line);
+        holds_phrase(line, keyword)
+            || holds_phrase(&words, keyword)
+            || holds_git_command(&words, keyword)
+    }) || holds_git_command(&apart(cmd), keyword)
+}
+
+/// `git push` in `git -C "/my repo" push`: where an option's value ends can't be told without the
+/// quotes, so the subcommand may stand anywhere behind the options.
+fn holds_git_command(words: &str, keyword: &str) -> bool {
+    let bare = |s: &str| {
+        let plain = s.replace(['\'', '"', '\\'], "").to_ascii_lowercase();
+        plain.split_whitespace().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let (words, phrase) = (bare(words), bare(keyword));
+    let Some((_, sub)) = phrase.split_first().filter(|(git, sub)| is_git(git) && !sub.is_empty())
+    else {
+        return false;
+    };
+    (1..words.len()).any(|i| {
+        is_git(&words[i - 1])
+            && words[i].starts_with('-')
+            && words[i..].windows(sub.len()).any(|w| w == sub)
+    })
+}
+
 /// Match an allow phrase only where a command begins: at the start of the
 /// match string (`Bash` itself) or at the segment's argv[0], after leading
 /// `VAR=value` assignments and an `env` wrapper. `git fetch` thus allows
 /// `GIT_TRACE=1 git fetch` but not `python3 -c x git fetch`.
 fn phrase_matches_anchored(match_str: &str, keyword: &str) -> bool {
+    if keyword.eq_ignore_ascii_case("bash") {
+        // The tool, also where the segment is half of a text and can't be split into words.
+        return match_str.split(' ').next().is_some_and(|tool| tool.eq_ignore_ascii_case("bash"));
+    }
     let hay_lower = match_str.to_ascii_lowercase();
     let kw_lower = keyword.to_ascii_lowercase();
     let (Some(hay), Some(needle)) = (shlex::split(&hay_lower), shlex::split(&kw_lower)) else {
@@ -499,7 +584,9 @@ pub fn check_rules(
             disallowed.iter().filter(|kw| !is_builtin_tool_keyword(kw)).cloned().collect();
         let cmd = tool_input.get("command").and_then(Value::as_str).unwrap_or("");
         let guarded = !allowed.is_empty() || !disallowed.is_empty();
-        for seg in split_bash_segments(cmd) {
+        let segments = split_bash_segments(cmd);
+        let astray = quotes_may_be_astray(cmd, &segments);
+        for seg in segments {
             if guarded && segment_needs_bash_grant(&seg) && !grants_full_bash(&allowed) {
                 return (
                     false,
@@ -513,11 +600,29 @@ pub fn check_rules(
                 return (false, reason);
             }
         }
+        if astray
+            && !disallowed.iter().any(|kw| kw == "*")
+            && let Some(kw) = disallowed.iter().find(|kw| stands_in_a_line(cmd, kw))
+        {
+            return (false, format!("'{kw}' is disallowed in this step"));
+        }
         return (true, String::new());
     }
 
     let match_str = build_match_string(tool, tool_input);
     let token_match = !tool.starts_with("mcp__");
+    // `Edit` forbids an MCP tool of that name, not one whose input mentions the word, such as the
+    // text for a child session.
+    let lower = tool.to_ascii_lowercase();
+    let concerns =
+        |kw: &&String| !is_builtin_tool_keyword(kw) || lower.contains(&kw.to_ascii_lowercase());
+    let named: Vec<String>;
+    let disallowed = if token_match {
+        disallowed
+    } else {
+        named = disallowed.iter().filter(concerns).cloned().collect();
+        &named
+    };
     let verdict = check_single(&match_str, allowed, disallowed, token_match, false);
     if verdict.0 && tool == "Monitor" && tool_input.get("command").is_some() {
         // It runs a shell command: a step that allows the tool still forbids

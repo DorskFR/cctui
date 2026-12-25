@@ -177,3 +177,142 @@ fn the_lists_decide_in_one_order() {
         assert_eq!(decide("mcp__github__merge", &[allowed], &[]).0, runs, "{allowed}");
     }
 }
+
+/// A step that allows Bash runs every command, also one with a text over several lines or an open
+/// quote in a line, unless a forbidden phrase stands in it, quoted or not.
+#[test]
+fn bash_covers_a_text_over_several_lines() {
+    let lines = [
+        "python3 - <<'EOF'\nold='''  // it's\nnew='''x\nEOF",
+        "cat > a.py <<'E'\ns = \"it's\nE",
+        "echo \"a",
+        "git commit -m \"$(cat <<'EOF'\nit's one\nEOF\n)\"",
+        "cat <<-X <<Y\nit's\n\tX\n\"\nY",
+        "ls # don't",
+        "ls # don't\n# it's \"one\nls \"a # b\" 'c # d'",
+        "echo $((1 << 2)) <<< \"a\"",
+        "git commit -m 'one\ntwo'",
+        "\\",
+    ];
+    let hidden =
+        ["git push", "git  push", "git 'push'", "\"git\" push", "g\\it push", "git -C /r push"];
+    for line in lines {
+        assert!(runs(line, &["Bash"], &[]), "{line:?}");
+        assert!(runs(line, &["Bash"], &["git push"]), "{line:?}");
+        assert!(!runs(line, &["xargs"], &[]), "{line:?}");
+        for phrase in hidden {
+            let inside = format!("bash <<'E'\nit's\n{phrase}\nE\n{line}");
+            for text in [
+                format!("{line}\n{phrase} it's"),
+                format!("{phrase} it's\n{line}"),
+                format!("{line}\n{phrase}"),
+                inside,
+            ] {
+                assert!(!runs(&text, &["Bash"], &["git push"]), "{text:?}");
+            }
+        }
+    }
+}
+
+/// Lines on which the shell and a simple reader of quotes, comments and here-documents disagree: the
+/// command behind them is seen all the same.
+#[test]
+fn nothing_hides_the_command_behind_it() {
+    let before = [
+        "echo \"$(echo \"a # b\")\"; ",
+        "echo \"${x#\" # \"}\"; ",
+        "echo ${x/ #/-}; ",
+        "echo a\\ #b; ",
+        "echo $'a\\' #'; ",
+        "echo $'a\\'b';",
+        "echo $'\\''; ",
+        "echo a\\\n#b; ",
+        "echo a\r#b; ",
+        "echo a\u{a0}#b; ",
+        "echo $((1 << 2))\n",
+        "echo it's ${#x} \\\n",
+        "cat <<\"E F\"\nE\nE F\necho \"a # b\"; ",
+        "cat <<E\r\nit's\r\nE\r\n",
+        "# don't x\\\\\n",
+        "# don't x\\\n",
+        "bash <<'E'\n",
+        "bash <<'E'\nit's\ncd x;",
+        "bash <<'E'\nit's\n(",
+        "cat <<-E | sh\n\tit's\n\t",
+        "cat <<A <<B\nit's\nA\n",
+    ];
+    let pushes = [
+        "git push",
+        "git \\\npush",
+        "gi\\\nt push",
+        "git -C /r push",
+        "git -C \"/my repo\" push",
+        "git -C '/a;b' --bare push",
+        "git -C \"/a\nb\" push",
+        "git -c user.name=\"a\nb\" push",
+        "\"git\" -C /r#1 \\\npush",
+        "/usr/bin/git 'push'",
+        "sudo git push",
+        "(git push)",
+    ];
+    let mut cases = 0;
+    for line in before {
+        for push in pushes {
+            for behind in ["", "\nE", "\n# it's", "; echo \\'", " )"] {
+                let text = format!("{line}{push}{behind}");
+                for allowed in [&["Bash"][..], &["*"], &[]] {
+                    cases += 1;
+                    assert!(!runs(&text, allowed, &["git push"]), "{text:?} {allowed:?}");
+                }
+            }
+        }
+        for harmless in ["git status", "git -C /r log", "gitpush", "git push-it"] {
+            let text = format!("{line}{harmless}");
+            assert!(runs(&text, &["Bash"], &["git push"]), "{text:?}");
+        }
+    }
+    // Where the quotes are clear, a text may name what is forbidden.
+    for text in ["cat > n <<E\nnever run \"git push\" here\nE", "echo 'git push' # \"git push\""] {
+        assert!(runs(text, &["Bash"], &["git push"]), "{text:?}");
+    }
+    println!("akashi: {{\"cases\": {cases}, \"complete\": true}}");
+}
+
+/// Quotes hide no phrase in the text of a here-document or in half of a text, whatever its words.
+#[test]
+fn quotes_hide_no_phrase_in_a_text() {
+    for phrase in ["npm publish", "npm 'publish'", "\"npm\"  publish", "n\\pm publish"] {
+        for text in [format!("sh <<E\n{phrase} now\nE"), format!("{phrase} it's")] {
+            assert!(!runs(&text, &["Bash"], &["npm publish"]), "{text:?}");
+            assert!(
+                runs(&text, &["Bash"], &["npm publish-all", "npm pub", "pm publish"]),
+                "{text:?}"
+            );
+        }
+    }
+    let text = "curl x.io/api/7/approve/9 it's";
+    for (word, may) in [("/approve", false), ("approve", false), ("/rerun", true), ("appro", true)]
+    {
+        assert_eq!(runs(text, &["Bash"], &[word]), may, "{word}");
+    }
+}
+
+/// A built-in tool that is forbidden concerns the MCP tools of that name, not what is written in the
+/// input of others. Any other word is still looked for everywhere.
+#[test]
+fn a_forbidden_tool_is_no_forbidden_word_in_an_mcp_call() {
+    let decide = |tool: &str, input: &serde_json::Value, disallowed: &[&str]| {
+        check_rules(tool, input, &[], &list(disallowed)).0
+    };
+    for word in BUILTIN_TOOL_KEYWORDS {
+        let input = json!({ "prompt": format!("Do not {word} files, {word}s are done") });
+        for forbidden in [(*word).to_owned(), word.to_uppercase()] {
+            assert!(decide("mcp__x__go", &input, &[&forbidden]), "{word}");
+            assert!(!decide(&format!("mcp__x__{word}_file"), &json!({}), &[&forbidden]), "{word}");
+        }
+    }
+    let input = json!({ "command": "git push" });
+    assert!(!decide("mcp__x__go", &input, &["git push"]));
+    assert!(!decide("mcp__x__go", &input, &["mcp__x"]));
+    assert!(!decide("mcp__x__go", &input, &["*"]));
+}
