@@ -12,7 +12,7 @@ bad()  { printf '  FAIL %s\n' "$1"; fail=1; }
 check(){ if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: expected [$2] got [$3]"; fi; }
 log()  { :; }
 
-for _fn in is_root mkdir_worker install_guard_shims; do
+for _fn in is_root as_worker worker_dir worker_json pack_put install_guard_shims; do
     eval "$(awk "/^${_fn}\\(\\)/,/^}/" "$ENTRY")"
 done
 type install_guard_shims >/dev/null 2>&1 || { echo "FAIL install_guard_shims not found"; exit 1; }
