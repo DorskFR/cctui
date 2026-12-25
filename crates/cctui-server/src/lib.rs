@@ -200,6 +200,7 @@ async fn bootstrap(
     // with {admin} ceiling/grant, so the break-glass token is a real identity
     // rather than a user_id=None ghost. Idempotent, best-effort.
     auth_config.seed_admin().await;
+    auth_config.tell_dropped_admins().await;
     if let Some(admin) = &admin_tokens {
         auth_config.follow_admin_tokens(admin.subscribe());
     }
