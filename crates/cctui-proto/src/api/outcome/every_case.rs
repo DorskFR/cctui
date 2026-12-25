@@ -398,7 +398,7 @@ fn a_shortened_headline_is_whole_in_the_body() {
                 [(None, &said), (Some("more".to_owned()), &whole), (Some(whole.clone()), &whole)]
             {
                 cases += 1;
-                let once = DeclareOutcomeRequest { source, body, ..request(&said) };
+                let once = DeclareOutcomeRequest { body, source, ..request(&said) };
                 let once = once.normalized().unwrap();
                 let twice = once.clone().normalized().unwrap();
                 if once.body.as_ref() != Some(want) || twice != once {

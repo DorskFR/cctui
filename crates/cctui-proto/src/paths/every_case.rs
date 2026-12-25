@@ -232,7 +232,7 @@ fn extensions() {
     };
     for length in 0..=10 {
         let ext = "a1Z".repeat(4)[..length].to_owned();
-        let good = Some(ext.as_str()).filter(|_| (1..=8).contains(&length));
+        let good = (1..=8).contains(&length).then_some(ext.as_str());
         for (begin, named) in [("/d/a.", true), ("a.b.", true), ("/a.b/.", false), (".", false)] {
             check(&format!("{begin}{ext}"), good.filter(|_| named));
         }
