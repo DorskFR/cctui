@@ -266,16 +266,30 @@ const MAX_PLUGIN_ID_CHARS: usize = 64;
 /// Normalize the `plugins` block the webui stores:
 ///
 /// `{ enabled: { id: bool }, config: { id: { key: string } } }`. `declared`
-/// gives an installed plugin's setting keys (`None` = not installed). Unknown
-/// plugins and keys are dropped, values are strings of at most
-/// [`cctui_server_kernel::extras_types::MAX_SETTING_VALUE_CHARS`], and the key goes away when
-/// nothing is left.
-pub fn clamp_plugins(data: &mut Value, declared: impl Fn(&str) -> Option<Vec<String>>) {
+/// gives the setting keys of a plugin in use on this server. Of any other, one
+/// an admin turned off or that did not load, the entries `stored` holds stay
+/// and new ones are dropped. Unknown keys are dropped, values are strings of
+/// at most [`cctui_server_kernel::extras_types::MAX_SETTING_VALUE_CHARS`], and
+/// the key goes away when nothing is left.
+pub fn clamp_plugins(
+    data: &mut Value,
+    stored: Option<&Value>,
+    declared: impl Fn(&str) -> Option<Vec<String>>,
+) {
     let Some(obj) = data.as_object_mut() else { return };
-    let Some(raw) = obj.get("plugins") else { return };
+    let raw = obj.get("plugins");
+    let out_of_use = |part: &str| -> serde_json::Map<String, Value> {
+        stored
+            .and_then(|s| s.get("plugins")?.get(part)?.as_object())
+            .into_iter()
+            .flatten()
+            .filter(|(id, _)| declared(id).is_none())
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect()
+    };
     let valid_id = |k: &String| !k.is_empty() && k.chars().count() <= MAX_PLUGIN_ID_CHARS;
-    let enabled: serde_json::Map<String, Value> = raw
-        .get("enabled")
+    let mut enabled: serde_json::Map<String, Value> = raw
+        .and_then(|r| r.get("enabled"))
         .and_then(Value::as_object)
         .map(|m| {
             m.iter()
@@ -285,8 +299,8 @@ pub fn clamp_plugins(data: &mut Value, declared: impl Fn(&str) -> Option<Vec<Str
                 .collect()
         })
         .unwrap_or_default();
-    let config: serde_json::Map<String, Value> = raw
-        .get("config")
+    let mut config: serde_json::Map<String, Value> = raw
+        .and_then(|r| r.get("config"))
         .and_then(Value::as_object)
         .map(|m| {
             m.iter()
@@ -310,6 +324,8 @@ pub fn clamp_plugins(data: &mut Value, declared: impl Fn(&str) -> Option<Vec<Str
                 .collect()
         })
         .unwrap_or_default();
+    enabled.extend(out_of_use("enabled"));
+    config.extend(out_of_use("config"));
     let mut block = serde_json::Map::new();
     if !enabled.is_empty() {
         block.insert("enabled".to_owned(), Value::Object(enabled));
@@ -444,7 +460,6 @@ pub(super) async fn save<S: SessionsContext>(
     state.dispatch_archive_clamp(&mut data);
     clamp_macros(&mut data);
     crate::routes::spawn_memory::clamp(&mut data);
-    clamp_plugins(&mut data, |id| state.plugin_setting_keys(id));
     let new_mode = harness_mode_of(&data);
     let new_scrub = serde_json::to_value(secret_scrub_of(&data)).unwrap_or(Value::Null);
 
@@ -467,6 +482,7 @@ pub(super) async fn save<S: SessionsContext>(
         (None, None) => {}
     }
     let prev = stored.map(|(data, _)| data);
+    clamp_plugins(&mut data, prev.as_ref(), |id| state.plugin_setting_keys(id));
     if touches_safety(&mut data, prev.as_ref())?
         && !cctui_server_kernel::auth::is_human_credential(state.pool(), ctx).await?
     {
