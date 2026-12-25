@@ -257,3 +257,133 @@ async fn an_armed_codex_session_archives_after_its_reply() {
     run(&state, Some(uid)).await;
     assert_eq!(status_of(&pool, &id).await, "archived");
 }
+
+async fn scheduled_message(pool: &sqlx::PgPool, uid: uuid::Uuid, sid: &str) -> uuid::Uuid {
+    let lane = cctui_server_sessions::inbox::store::session_lane(pool, uid, sid).await.unwrap();
+    sqlx::query_scalar(
+        "INSERT INTO inbox_events (lane_id, user_id, source, body, payload, not_before, \
+                                   next_attempt_at, batch_id) \
+         VALUES ($1, $2, 'human', 'go on', '{\"kind\": \"scheduled_message\"}'::jsonb, \
+                 now() + interval '2 days', now() + interval '2 days', gen_random_uuid()) \
+         RETURNING id",
+    )
+    .bind(lane)
+    .bind(uid)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn wake(pool: &sqlx::PgPool, sid: &str) {
+    sqlx::query(
+        "INSERT INTO session_timers (session_id, timer_at, timer_prompt) \
+         VALUES ($1, now() + interval '10 minutes', 'look again')",
+    )
+    .bind(sid)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The message is cancelled and the wake has fired.
+async fn nothing_to_come(pool: &sqlx::PgPool, message: uuid::Uuid, woken: &str) {
+    sqlx::query("UPDATE inbox_events SET status = 'cancelled' WHERE id = $1")
+        .bind(message)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE session_timers SET timer_at = NULL, timer_prompt = NULL WHERE session_id = $1",
+    )
+    .bind(woken)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn archive_when_done_waits_for_a_message_or_a_wake_still_to_come() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("auto_archive_still_to_come") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let state = AppState::for_test(pool.clone());
+    let (uid, machine) = seed_user_machine(&pool, "aa-to-come").await;
+    let messaged = seed_session(&pool, uid, machine, Some("messaged")).await;
+    let woken = seed_session(&pool, uid, machine, Some("woken")).await;
+    for id in [&messaged, &woken] {
+        set_signals(&pool, id, None, DONE, json!({"auto_archive": true})).await;
+    }
+    let message = scheduled_message(&pool, uid, &messaged).await;
+    wake(&pool, &woken).await;
+
+    run(&state, Some(uid)).await;
+    assert_eq!(status_of(&pool, &messaged).await, "active", "its message is still to come");
+    assert_eq!(status_of(&pool, &woken).await, "active", "its wake is still to come");
+
+    nothing_to_come(&pool, message, &woken).await;
+    run(&state, Some(uid)).await;
+    assert_eq!(status_of(&pool, &messaged).await, "archived");
+    assert_eq!(status_of(&pool, &woken).await, "archived");
+}
+
+#[tokio::test]
+async fn a_silent_session_is_kept_while_a_message_or_a_wake_is_still_to_come() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("silent_archive_still_to_come")
+    else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let mut state = AppState::for_test(pool.clone());
+    // The test database is shared: no other test's session is this old.
+    state.config.archive_after_secs = 25 * 365 * 24 * 3600;
+    let (uid, machine) = seed_user_machine(&pool, "silent-to-come").await;
+    let messaged = seed_session(&pool, uid, machine, Some("messaged")).await;
+    let woken = seed_session(&pool, uid, machine, Some("woken")).await;
+    let follows_up = seed_session(&pool, uid, machine, Some("follows up")).await;
+    let silent = seed_session(&pool, uid, machine, Some("silent")).await;
+    let subagent = seed_session(&pool, uid, machine, Some("subagent")).await;
+    sqlx::query(
+        "UPDATE sessions SET parent_id = $2, \
+             metadata = COALESCE(metadata, '{}'::jsonb) || '{\"relation\": \"subagent\"}'::jsonb \
+         WHERE id = $1",
+    )
+    .bind(&subagent)
+    .bind(&messaged)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let message = scheduled_message(&pool, uid, &messaged).await;
+    wake(&pool, &woken).await;
+    let long_timer = scheduled_message(&pool, uid, &follows_up).await;
+    let its_timer = scheduled_message(&pool, uid, &subagent).await;
+    for (timer, session) in [(long_timer, &follows_up), (its_timer, &subagent)] {
+        sqlx::query(
+            "UPDATE inbox_events SET source = 'timer', parent_session_id = $2 WHERE id = $1",
+        )
+        .bind(timer)
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "UPDATE sessions SET last_heartbeat = now() - interval '30 years' WHERE user_id = $1",
+    )
+    .bind(uid)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    crate::auto_archive_stale(&state).await;
+    assert_eq!(status_of(&pool, &messaged).await, "active", "its message is still to come");
+    assert_eq!(status_of(&pool, &woken).await, "active", "its wake is still to come");
+    assert_eq!(status_of(&pool, &follows_up).await, "archived", "a long timer follows up");
+    assert_eq!(status_of(&pool, &subagent).await, "active", "a subagent is woken in place");
+    assert_eq!(status_of(&pool, &silent).await, "archived");
+
+    nothing_to_come(&pool, message, &woken).await;
+    crate::auto_archive_stale(&state).await;
+    assert_eq!(status_of(&pool, &messaged).await, "archived");
+    assert_eq!(status_of(&pool, &woken).await, "archived");
+}
