@@ -49,9 +49,10 @@ export function modelShort(model: string): string {
 const FAMILIES = ['opus', 'sonnet', 'haiku', 'fable', 'gpt', 'o1', 'o3', 'o4', 'gemini', 'grok'];
 
 export function modelFamily(model: string): string {
-	const m = model.toLowerCase();
+	const m = modelShort(model).toLowerCase();
 	for (const fam of FAMILIES) {
-		if (m.includes(fam)) return fam;
+		// `o1` and its kin are short enough to turn up inside other words.
+		if (/^o\d$/.test(fam) ? new RegExp(`(^|[^a-z0-9])${fam}`).test(m) : m.includes(fam)) return fam;
 	}
 	return modelShort(model).split(/[-\s]/)[0] || model;
 }
@@ -73,7 +74,7 @@ function distinctPrefix(word: string): string {
 /** The narrowest a model can still be named in ("claude-opus-4-8" → "Op.",
  *  "gpt-5.6-terra" → "Te.", "claude-sonnet-5" → "Son."). */
 export function modelAbbrev(model: string): string {
-	const m = model.toLowerCase();
+	const m = modelShort(model).toLowerCase();
 	const word = CODENAMES.find((c) => new RegExp(`(^|[^a-z])${c}([^a-z]|$)`).test(m)) ?? modelFamily(model);
 	if (word === 'gpt') return 'GPT';
 	return `${distinctPrefix(word).replace(/^./, (c) => c.toUpperCase())}.`;
@@ -83,7 +84,7 @@ export function modelAbbrev(model: string): string {
  *  (`ci-runner-01`, `dev2`), so a bare first letter renders them identically;
  *  any trailing number is kept, without its padding. */
 export function machineInitial(label: string): string {
-	const head = label.match(/[a-z0-9]/i)?.[0];
+	const head = label.match(/[\p{L}\p{N}]/u)?.[0];
 	if (!head) return '?';
 	const tail = label.match(/(\d+)\s*$/)?.[1];
 	return tail === undefined ? head.toUpperCase() : `${head.toUpperCase()}${Number(tail)}`;

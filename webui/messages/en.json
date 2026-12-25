@@ -1829,7 +1829,7 @@
 	"settings_macros_field_pool_help": "Auto lets the server pick the account with the most headroom.",
 	"settings_macros_field_prompt": "Prompt",
 	"settings_macros_field_title": "Title",
-	"settings_macros_incomplete": "A title, a prompt, a machine and a working directory are required.",
+	"settings_macros_incomplete": "Required: a title (120 characters at most), a prompt (20,000), a machine and a working directory (400).",
 	"settings_macros_intro": "A macro is a prompt with its own harness, machine, model, effort and pool, launched in one click from the ⚡ Macros menu of the Sessions screen. The session it starts is archived on its own once its turn ends cleanly; one that asks a question or fails stays listed.",
 	"settings_macros_list_help": "Each one lists its harness, machine, working directory, model, effort, pool and whether it asks before running.",
 	"settings_macros_list_label": "Your macros",

@@ -1829,7 +1829,7 @@
 	"settings_macros_field_pool_help": "Auto laisse le serveur choisir le compte qui a le plus de marge.",
 	"settings_macros_field_prompt": "Prompt",
 	"settings_macros_field_title": "Titre",
-	"settings_macros_incomplete": "Un titre, un prompt, une machine et un dossier de travail sont requis.",
+	"settings_macros_incomplete": "Requis : un titre (120 caractères au plus), un prompt (20 000), une machine et un dossier de travail (400).",
 	"settings_macros_intro": "Une macro est un prompt avec son harnais, sa machine, son modèle, son niveau d'effort et son pool, lancé en un clic depuis le menu ⚡ Macros de l'écran Sessions. La session qu'elle ouvre s'archive toute seule quand son tour se termine sans erreur ; une session qui pose une question ou échoue reste listée.",
 	"settings_macros_list_help": "Chacune indique son harnais, sa machine, son dossier de travail, son modèle, son effort, son pool et si elle demande confirmation.",
 	"settings_macros_list_label": "Vos macros",

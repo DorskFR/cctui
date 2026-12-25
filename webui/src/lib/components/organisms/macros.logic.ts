@@ -1,12 +1,23 @@
 import type { SpawnRequest } from '@bindings/SpawnRequest';
+import { harnessModelsFallback } from '#lib/domainTables.ts';
 import type { MacroSpec } from '#lib/settings.svelte.ts';
 
-export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
-export const CODEX_EFFORTS = ['minimal', 'low', 'medium', 'high'] as const;
+/** Efforts a harness accepts (the spawn form's lists, minus the "default" blank);
+ *  codex's older models also take `minimal`. */
+export const effortsFor = (adapter: string): readonly string[] => [
+	...(adapter === 'codex' ? ['minimal'] : []),
+	...harnessModelsFallback(adapter).efforts.filter(Boolean)
+];
 
-/** Efforts a harness accepts (the spawn form's lists, minus the "default" blank). */
-export const effortsFor = (adapter: string): readonly string[] =>
-	adapter === 'codex' ? CODEX_EFFORTS : CLAUDE_EFFORTS;
+/** What the server keeps of each text, in characters; it cuts the rest without a word. */
+const MAX_TITLE = 120;
+const MAX_PROMPT = 20_000;
+const MAX_CWD = 400;
+
+const fits = (raw: string | null, max: number): boolean => {
+	const text = raw?.trim() ?? '';
+	return text !== '' && (text.length <= max || [...text].length <= max);
+};
 
 export const newMacro = (id: string): MacroSpec => ({
 	id,
@@ -22,13 +33,13 @@ export const newMacro = (id: string): MacroSpec => ({
 	confirm: true
 });
 
-/** Which knobs a macro is missing before it can run. */
+/** Which knobs a macro is missing, or has too long to be stored whole. */
 export function macroProblems(mac: MacroSpec): ('title' | 'prompt' | 'machine' | 'cwd')[] {
 	const out: ('title' | 'prompt' | 'machine' | 'cwd')[] = [];
-	if (!mac.title.trim()) out.push('title');
-	if (!mac.prompt.trim()) out.push('prompt');
+	if (!fits(mac.title, MAX_TITLE)) out.push('title');
+	if (!fits(mac.prompt, MAX_PROMPT)) out.push('prompt');
 	if (!mac.machine_id) out.push('machine');
-	if (!mac.working_dir?.trim()) out.push('cwd');
+	if (!fits(mac.working_dir, MAX_CWD)) out.push('cwd');
 	return out;
 }
 
