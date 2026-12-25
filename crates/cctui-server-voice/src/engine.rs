@@ -2268,6 +2268,7 @@ impl<B: VoiceBackend> Engine<B> {
     fn aside(&self, session: &str, signal: Signal) {
         let Some(desk) = &self.desk else { return };
         match signal {
+            Signal::TurnStart(prompt) => at_desk(desk, |d| d.began(session, &prompt)),
             Signal::Text(block) => at_desk(desk, |d| d.said(session, &block.content)),
             Signal::TurnEnd => at_desk(desk, |d| d.done(session)),
             _ => {}
@@ -2325,6 +2326,18 @@ impl<B: VoiceBackend> Engine<B> {
         self.emit_state().await;
     }
 
+    /// The desk keeps what the running turn of the session in focus is about,
+    /// for when the user has left it.
+    fn in_focus(&self, signal: &Signal) {
+        let (Some(desk), Some(focus)) = (&self.desk, &self.focus) else { return };
+        match signal {
+            Signal::TurnStart(prompt) => at_desk(desk, |d| d.began(focus, prompt)),
+            Signal::Text(_) => at_desk(desk, |d| d.began(focus, "")),
+            Signal::TurnEnd => at_desk(desk, |d| d.ended(focus)),
+            _ => {}
+        }
+    }
+
     async fn signal(&mut self, sig: Signal) {
         let sig = match sig {
             Signal::Superseded { from, heir } => return self.superseded(&from, heir).await,
@@ -2341,6 +2354,7 @@ impl<B: VoiceBackend> Engine<B> {
             Signal::Settled { id, session, fate } => return self.settled(id, session, fate).await,
             sig => sig,
         };
+        self.in_focus(&sig);
         match sig {
             Signal::Of { .. }
             | Signal::Superseded { .. }
@@ -4958,6 +4972,29 @@ mod tests {
         let sent = Mock::log(&h.mock.sent);
         assert!(sent[1].starts_with("Ignore my previous message"));
         assert!(sent[2].ends_with("Did the backup run?"));
+    }
+
+    #[tokio::test]
+    async fn the_result_of_a_job_is_announced_although_a_message_was_taken_back() {
+        let mut h = at_a_desk().await;
+        h.signals.send(Signal::TurnStart("Build the release.".into())).await.unwrap();
+        hear(&mut h, "Did the backup run?").await;
+        hear(&mut h, "No, I meant Garden.").await;
+        let word = Mock::log(&h.mock.sent)[1].clone();
+        h.signals.send(of("a", Signal::Text("The release is built.".into()))).await.unwrap();
+        h.signals.send(of("a", Signal::TurnEnd)).await.unwrap();
+        h.quiet().await;
+        let said = Mock::log(&h.mock.synthesized);
+        assert!(said.iter().any(|line| line.contains("has an answer")), "{said:?}");
+        h.signals.send(of("a", Signal::TurnStart(word))).await.unwrap();
+        h.signals.send(of("a", Signal::Text("Okay, ignoring it.".into()))).await.unwrap();
+        h.signals.send(of("a", Signal::TurnEnd)).await.unwrap();
+        h.quiet().await;
+        hear(&mut h, "Next.").await;
+        h.quiet().await;
+        let said = Mock::log(&h.mock.synthesized);
+        assert!(said.iter().any(|line| line == "The release is built."), "{said:?}");
+        assert!(!said.iter().any(|line| line.contains("ignoring")), "{said:?}");
     }
 
     #[tokio::test]

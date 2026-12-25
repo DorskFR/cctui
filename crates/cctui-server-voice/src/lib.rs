@@ -437,12 +437,12 @@ impl Following {
     }
 }
 
-/// Another session of the conversation: only what it finished saying.
+/// Another session of the conversation: only its turns and what it finished saying.
 fn aside_of(course: &Following, session_id: &str, event: &AgentEvent) -> Option<Signal> {
     if !course.desk.lock().unwrap_or_else(std::sync::PoisonError::into_inner).knows(session_id) {
         return None;
     }
-    signal_of(event).filter(|s| matches!(s, Signal::Text(_) | Signal::TurnEnd))
+    signal_of(event)
 }
 
 /// Holds the text watch of one session, so the daemon streams its deltas,
