@@ -819,6 +819,82 @@ async fn a_source_stays_open_while_a_subagent_works_in_its_process() {
     cleanup(&f).await;
 }
 
+/// A replaced session with a subagent at work in its process, armed.
+async fn replaced(f: &Fixture) -> String {
+    finish(f, &f.source).await;
+    let inner = child_of(f, &f.source, "active", serde_json::json!({"subagent": true})).await;
+    let op = begun(f, FollowupReason::Auto, "go on").await;
+    let to = launched_to(f, &op).await;
+    cctui_server_sessions::followup::claim_intent(&f.pool, &to, Some(&to)).await;
+    assert!(settle(&f.state, op.id).await.unwrap());
+    assert_eq!(status(&f.pool, &f.source).await, "active");
+    inner
+}
+
+async fn end(f: &Fixture, id: &str, reason: &str) {
+    sqlx::query(
+        "UPDATE sessions SET status = 'ended', ended_at = now(), end_reason = $2 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(reason)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+}
+
+async fn at(f: &Fixture, id: &str, tempo: &str) {
+    sqlx::query(
+        "UPDATE sessions SET status = 'active', ended_at = NULL, end_reason = NULL, tempo = $2 \
+          WHERE id = $1",
+    )
+    .bind(id)
+    .bind(tempo)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+}
+
+/// The daemon is only out of reach: the subagent goes on, and an archive would
+/// have its process removed as soon as the daemon is back.
+#[tokio::test]
+async fn a_lost_connection_does_not_archive_a_replaced_session() {
+    let Some(f) = fixture("followup_op_lost_link").await else { return };
+    let inner = replaced(&f).await;
+    let sweep = || cctui_server_sessions::auto_archive::run(&f.state, Some(f.user));
+    for lost in ["daemon_lost", "machine_offline"] {
+        end(&f, &f.source, lost).await;
+        end(&f, &inner, lost).await;
+        sweep().await;
+        assert_eq!(status(&f.pool, &f.source).await, "ended", "both {lost}");
+        at(&f, &f.source, "idle").await;
+        sweep().await;
+        assert_eq!(status(&f.pool, &f.source).await, "active", "the subagent is still {lost}");
+    }
+    end(&f, &f.source, "daemon_lost").await;
+    end(&f, &inner, "completed").await;
+    sweep().await;
+    assert_eq!(status(&f.pool, &f.source).await, "ended", "the source itself may be at work");
+    at(&f, &f.source, "idle").await;
+    sweep().await;
+    assert_eq!(status(&f.pool, &f.source).await, "archived");
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn a_replaced_session_that_asks_something_stays() {
+    let Some(f) = fixture("followup_op_replaced_asks").await else { return };
+    let inner = replaced(&f).await;
+    let sweep = || cctui_server_sessions::auto_archive::run(&f.state, Some(f.user));
+    end(&f, &inner, "completed").await;
+    at(&f, &f.source, "blocked").await;
+    sweep().await;
+    assert_eq!(status(&f.pool, &f.source).await, "active", "its question is still open");
+    at(&f, &f.source, "idle").await;
+    sweep().await;
+    assert_eq!(status(&f.pool, &f.source).await, "archived");
+    cleanup(&f).await;
+}
+
 #[tokio::test]
 async fn a_timer_leaves_children_running_and_its_followup_adopts_them() {
     let Some(f) = fixture("followup_op_timer_child").await else { return };

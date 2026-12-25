@@ -3202,6 +3202,67 @@ mod tests {
         super::stop_adapters(&mut running).await;
     }
 
+    #[tokio::test]
+    async fn queued_events_go_out_under_the_settings_of_their_connection() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let supervisor = Supervisor::new(
+            ServerClient::new(format!("http://{addr}")),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let mut running: std::collections::HashMap<String, AdapterRunning> =
+            std::collections::HashMap::new();
+        let event = AdapterEvent::ToolUse {
+            local_id: "s".to_owned(),
+            payload: serde_json::json!({ "command": "queued acme-0042" }),
+        };
+        event_tx.send(("claude-code".to_owned(), event)).await.unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            // A server that is slow to read the settings.
+            tokio::time::sleep(super::BATCH_WINDOW * 3).await;
+            let reconcile = serde_json::json!({
+                "type": "reconcile",
+                "adapters": [],
+                "secret_scrub": {
+                    "enabled": true,
+                    "patterns": [{ "name": "acme", "regex": "acme-[0-9]{4}" }],
+                },
+            });
+            ws.send(Message::Text(reconcile.to_string().into())).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                let Message::Text(text) = msg else { continue };
+                if text.as_str().contains("queued") {
+                    return text.as_str().to_owned();
+                }
+            }
+            panic!("the event never came");
+        });
+        let run = Box::pin(supervisor.run_once(
+            CancellationToken::new(),
+            &mut running,
+            &event_tx,
+            &mut event_rx,
+        ));
+        let sent = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                sent = server => sent.unwrap(),
+                _ = run => panic!("the connection ended before the event was sent"),
+            }
+        })
+        .await
+        .expect("the event follows the settings");
+        assert!(sent.contains("queued [REDACTED:acme"), "{sent}");
+    }
+
     fn ended(local_id: &str) -> (String, AdapterEvent) {
         let reason = cctui_proto::adapter::EndReason::Completed;
         ("claude-code".to_owned(), AdapterEvent::SessionEnded { local_id: local_id.into(), reason })

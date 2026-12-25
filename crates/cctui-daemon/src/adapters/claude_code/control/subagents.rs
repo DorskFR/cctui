@@ -644,6 +644,25 @@ mod tests {
         }
     }
 
+    /// The server ends the row of a subagent when the daemon stays away too
+    /// long; only its registration takes that back.
+    #[tokio::test]
+    async fn a_new_connection_hears_of_a_working_subagent_again() {
+        let (mut d, mut rx) = driver();
+        let agent = "a0c0ffee000000006";
+        write_subagent(
+            &d,
+            "abcd1234",
+            agent,
+            &[
+                r#"{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]}}"#,
+            ],
+        );
+        assert_eq!(lifecycle_over(&mut d, &mut rx, agent, 2).await, (1, 0));
+        d.reannounce_live().await;
+        assert_eq!(lifecycle_over(&mut d, &mut rx, agent, 3).await, (1, 0), "once, not each poll");
+    }
+
     /// A subagent with a backlog larger than one poll's budget catches up over
     /// several polls, and each partial read counts as growth, not quiescence.
     #[tokio::test]

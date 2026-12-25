@@ -458,6 +458,7 @@ mod tests {
         assert!(superseded_is_over(Some("idle"), 0));
         assert!(superseded_is_over(None, 0), "a worker that is gone reports nothing");
         assert!(!superseded_is_over(Some("active"), 0));
+        assert!(!superseded_is_over(Some("blocked"), 0), "it asks something");
         assert!(!superseded_is_over(Some("idle"), 1));
     }
 
