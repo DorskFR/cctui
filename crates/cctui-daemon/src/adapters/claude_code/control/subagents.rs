@@ -1,9 +1,19 @@
 use std::path::Path;
 
 use super::{
-    AdapterEvent, Driver, EndReason, PathBuf, SUBAGENT_IDLE_TICKS_TO_END,
-    SUBAGENT_STALL_TICKS_TO_END, SessionMeta, SubagentState, json, transcript,
+    AdapterEvent, Driver, ENDED_SUBAGENTS_TOLD_AGAIN, EndReason, PathBuf,
+    SUBAGENT_CALL_TICKS_TO_END, SUBAGENT_IDLE_TICKS_TO_END, SUBAGENT_STALL_TICKS_TO_END,
+    SessionMeta, SubagentState, json, transcript,
 };
+
+/// How many polls without a new line end a subagent with this transcript.
+fn quiet_ticks_to_end(path: &Path) -> u32 {
+    match transcript::last_step(path) {
+        transcript::LastStep::Finished => SUBAGENT_IDLE_TICKS_TO_END,
+        transcript::LastStep::Calling => SUBAGENT_CALL_TICKS_TO_END,
+        transcript::LastStep::Other => SUBAGENT_STALL_TICKS_TO_END,
+    }
+}
 
 impl Driver {
     /// The `meta.extra` a newly discovered subagent is announced with. The
@@ -150,16 +160,13 @@ impl Driver {
             }
         }
 
-        // Quiescence-based end: a subagent whose transcript has not grown for
-        // SUBAGENT_IDLE_TICKS_TO_END polls and closes on a finished turn has
-        // finished; one stopped mid-turn only after SUBAGENT_STALL_TICKS_TO_END.
+        // Quiescence-based end, the sooner the more the last entry looks like one.
         let done: Vec<String> = self
             .subagents
             .iter()
             .filter(|(_, st)| {
-                st.idle_ticks >= SUBAGENT_STALL_TICKS_TO_END
-                    || (st.idle_ticks >= SUBAGENT_IDLE_TICKS_TO_END
-                        && transcript::ends_on_finished_turn(&st.path))
+                st.idle_ticks >= SUBAGENT_IDLE_TICKS_TO_END
+                    && st.idle_ticks >= quiet_ticks_to_end(&st.path)
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -180,16 +187,30 @@ impl Driver {
             return false;
         };
         let poll = self.cfg.poll_interval;
-        silent >= poll * SUBAGENT_STALL_TICKS_TO_END
-            || (silent >= poll * SUBAGENT_IDLE_TICKS_TO_END
-                && transcript::ends_on_finished_turn(path))
+        silent >= poll * SUBAGENT_IDLE_TICKS_TO_END && silent >= poll * quiet_ticks_to_end(path)
+    }
+
+    pub(super) async fn tell_ends_again(&self) {
+        for agent_id in &self.last_ended_subagents {
+            if self.ended_subagents.contains(agent_id) {
+                self.tell_end(agent_id.clone()).await;
+            }
+        }
+    }
+
+    async fn tell_end(&self, local_id: String) {
+        self.emit(AdapterEvent::SessionEnded { local_id, reason: EndReason::Completed }).await;
     }
 
     async fn end_subagent(&mut self, agent_id: String) {
         self.subagents.remove(&agent_id);
         self.ended_subagents.insert(agent_id.clone());
-        self.emit(AdapterEvent::SessionEnded { local_id: agent_id, reason: EndReason::Completed })
-            .await;
+        self.last_ended_subagents.retain(|id| *id != agent_id);
+        if self.last_ended_subagents.len() >= ENDED_SUBAGENTS_TOLD_AGAIN {
+            self.last_ended_subagents.pop_front();
+        }
+        self.last_ended_subagents.push_back(agent_id.clone());
+        self.tell_end(agent_id).await;
     }
 
     /// End any still-tracked subagents whose parent has left the roster — a
@@ -587,7 +608,7 @@ mod tests {
         d.apply_snapshot(vec![snap("abcd1234", "working", None)]).await;
         while rx.try_recv().is_ok() {}
         let (_, ended) =
-            lifecycle_over(&mut d, &mut rx, agent, SUBAGENT_IDLE_TICKS_TO_END * 4).await;
+            lifecycle_over(&mut d, &mut rx, agent, SUBAGENT_STALL_TICKS_TO_END + 1).await;
         assert_eq!(ended, 0, "a subagent waiting on its tool call is still working");
     }
 
@@ -624,6 +645,9 @@ mod tests {
         let (_, ended) =
             lifecycle_over(&mut d, &mut rx, agent, SUBAGENT_IDLE_TICKS_TO_END + 2).await;
         assert_eq!(ended, 1);
+        d.reannounce_live().await;
+        let told_again = lifecycle_over(&mut d, &mut rx, agent, 1).await;
+        assert_eq!(told_again, (0, 1), "the connection may have been dead at its end");
 
         write_subagent(
             &d,
@@ -637,6 +661,8 @@ mod tests {
         let (started, ended) = lifecycle_over(&mut d, &mut rx, agent, 3).await;
         assert_eq!(started, 1, "a grown transcript re-announces the subagent once");
         assert_eq!(ended, 0);
+        d.reannounce_live().await;
+        assert_eq!(lifecycle_over(&mut d, &mut rx, agent, 1).await, (1, 0), "it works again");
     }
 
     /// After a restart the daemon knows no subagent. One that was over by then
@@ -645,6 +671,7 @@ mod tests {
     async fn a_restart_does_not_revive_a_finished_subagent() {
         let done = r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}}"#;
         let calling = r#"{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]}}"#;
+        let answered = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}}"#;
         let agent = "a0c0ffee000000005";
         let (soon, stalled) = (120, 3600);
         for (line, silent_secs, read, want) in [
@@ -652,7 +679,9 @@ mod tests {
             (done, 0, true, (1, 0)),
             (done, soon, false, (1, 0)),
             (calling, soon, true, (1, 0)),
-            (calling, stalled, true, (0, 1)),
+            (calling, stalled, true, (1, 0)),
+            (calling, 7 * stalled, true, (0, 1)),
+            (answered, stalled, true, (0, 1)),
         ] {
             let (mut d, mut rx) = driver();
             d.cfg.poll_interval = std::time::Duration::from_secs(2);

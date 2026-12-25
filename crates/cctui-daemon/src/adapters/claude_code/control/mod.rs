@@ -8,7 +8,7 @@
 //! Phase 3 — `list` already gives us state/tempo/detail at the
 //! 2s poll cadence.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -485,6 +485,9 @@ pub struct Driver {
     /// subagent's still-present transcript from being rediscovered and
     /// re-announced on the next poll.
     ended_subagents: HashSet<String>,
+    /// The last of them, told again on every new connection: the old one may
+    /// have been dead when they ended.
+    last_ended_subagents: VecDeque<String>,
     /// Self-heals the on-demand `claude daemon`: when the control socket is
     /// missing (idle shutdown, sleep, teardown) this boots it via `claude
     /// agents --json` so polling/dispatch stop failing with "no claude daemon
@@ -670,10 +673,15 @@ const ANSWER_SETTLES: std::time::Duration =
 /// assistant turn counts as done after this short window.
 const SUBAGENT_IDLE_TICKS_TO_END: u32 = 15;
 
-/// Backstop for a subagent whose transcript stops mid-turn (a pending tool
-/// call, a reply still streaming): ~45 min at the 2s default poll, longer than
-/// any single foreground tool call, so a crashed subagent still ends.
+/// Backstop for a subagent whose transcript stops mid-turn while the model is
+/// to answer: ~45 min at the 2s default poll, so a crashed subagent still ends.
 const SUBAGENT_STALL_TICKS_TO_END: u32 = 1350;
+
+/// The same for one that waits for a tool, which can run for hours: ~6 h. Once
+/// it counts as over, its parent can be archived and the call is stopped.
+const SUBAGENT_CALL_TICKS_TO_END: u32 = 10_800;
+
+const ENDED_SUBAGENTS_TOLD_AGAIN: usize = 100;
 
 /// How long a started driver leaves the transcripts alone while the server's
 /// resume marks are missing.
@@ -976,6 +984,7 @@ impl Driver {
             short_by_session: super::roster::SessionRoster::default(),
             subagents: HashMap::new(),
             ended_subagents: HashSet::new(),
+            last_ended_subagents: VecDeque::new(),
             kickstarter,
             version_gate,
             attach,

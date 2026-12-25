@@ -131,31 +131,41 @@ pub(super) fn read_tail(path: &Path, max: u64) -> std::io::Result<(Vec<u8>, bool
 /// Bytes read from the end of a subagent transcript to find its last entry.
 const LAST_ENTRY_WINDOW: u64 = 256 * 1024;
 
-/// Whether the transcript's last entry is a finished assistant turn
-/// (`stop_reason` `end_turn` / `stop_sequence`) or the note Claude writes when
-/// a turn is interrupted, after which nothing follows. A pending tool call, a tool
-/// result awaiting the model, an unreadable or oversized tail all answer
-/// `false`: the caller then keeps the subagent alive.
+/// What a transcript's last entry says about its agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastStep {
+    /// A finished assistant turn (`stop_reason` `end_turn` / `stop_sequence`) or
+    /// the note Claude writes when a turn is interrupted: nothing follows.
+    Finished,
+    /// A tool call without its result.
+    Calling,
+    /// A tool result awaiting the model, an unreadable or oversized tail.
+    Other,
+}
+
 #[must_use]
-pub fn ends_on_finished_turn(path: &Path) -> bool {
-    let Ok((tail, _)) = read_tail(path, LAST_ENTRY_WINDOW) else { return false };
-    let Some(last) =
-        tail.split(|b| *b == b'\n').map(<[u8]>::trim_ascii).rfind(|line| !line.is_empty())
-    else {
-        return false;
-    };
-    let Ok(entry) = serde_json::from_slice::<Value>(last) else { return false };
-    match entry.get("type").and_then(Value::as_str) {
-        Some("assistant") => matches!(
-            entry.pointer("/message/stop_reason").and_then(Value::as_str),
-            Some("end_turn" | "stop_sequence")
-        ),
-        Some("user") => entry
-            .pointer("/message/content/0/text")
-            .and_then(Value::as_str)
-            .is_some_and(|text| text.starts_with("[Request interrupted by user")),
-        _ => false,
-    }
+pub fn last_step(path: &Path) -> LastStep {
+    last_entry(path).map_or(LastStep::Other, |entry| {
+        let text = |at: &str| entry.pointer(at).and_then(Value::as_str);
+        match (text("/type"), text("/message/stop_reason")) {
+            (Some("assistant"), Some("end_turn" | "stop_sequence")) => LastStep::Finished,
+            (Some("assistant"), Some("tool_use")) => LastStep::Calling,
+            (Some("user"), _)
+                if text("/message/content/0/text")
+                    .is_some_and(|text| text.starts_with("[Request interrupted by user")) =>
+            {
+                LastStep::Finished
+            }
+            _ => LastStep::Other,
+        }
+    })
+}
+
+fn last_entry(path: &Path) -> Option<Value> {
+    let (tail, _) = read_tail(path, LAST_ENTRY_WINDOW).ok()?;
+    let last =
+        tail.split(|b| *b == b'\n').map(<[u8]>::trim_ascii).rfind(|line| !line.is_empty())?;
+    serde_json::from_slice(last).ok()
 }
 
 /// Discover every subagent transcript reachable from a parent session's
@@ -2739,11 +2749,11 @@ mod tests {
         let result = r#"{"type":"user","message":{"content":[{"type":"tool_result"}]}}"#;
 
         std::fs::write(&path, format!("{tool}\n{end}\n")).unwrap();
-        assert!(ends_on_finished_turn(&path), "closes on end_turn");
+        assert_eq!(last_step(&path), LastStep::Finished, "closes on end_turn");
         std::fs::write(&path, format!("{end}\n{tool}\n")).unwrap();
-        assert!(!ends_on_finished_turn(&path), "a pending tool call is still working");
+        assert_eq!(last_step(&path), LastStep::Calling);
         std::fs::write(&path, format!("{end}\n{result}\n\n")).unwrap();
-        assert!(!ends_on_finished_turn(&path), "a tool result awaits the model");
+        assert_eq!(last_step(&path), LastStep::Other, "a tool result awaits the model");
         for note in ["[Request interrupted by user]", "[Request interrupted by user for tool use]"]
         {
             let stopped = serde_json::json!({
@@ -2751,11 +2761,11 @@ mod tests {
                 "message": {"role": "user", "content": [{"type": "text", "text": note}]},
             });
             std::fs::write(&path, format!("{result}\n{stopped}\n")).unwrap();
-            assert!(ends_on_finished_turn(&path), "{note}");
+            assert_eq!(last_step(&path), LastStep::Finished, "{note}");
         }
         std::fs::write(&path, format!("{end}\n{{\"type\":\"assist")).unwrap();
-        assert!(!ends_on_finished_turn(&path), "a half-written line is not a finished turn");
-        assert!(!ends_on_finished_turn(&dir.path().join("missing.jsonl")));
+        assert_eq!(last_step(&path), LastStep::Other, "a half-written line");
+        assert_eq!(last_step(&dir.path().join("missing.jsonl")), LastStep::Other);
     }
 
     #[test]
