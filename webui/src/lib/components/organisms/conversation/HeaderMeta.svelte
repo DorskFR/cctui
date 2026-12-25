@@ -71,7 +71,7 @@
 		() => session.id,
 		() => langfuseAvailable
 	);
-	const calls = $derived(Number(lf.data?.trace_count ?? 0));
+	const calls = $derived(lf.data?.partial ? 0 : Number(lf.data?.trace_count ?? 0));
 	const cost = $derived(headerCost(totals.cost, totals.total, lf.data));
 	const meter = $derived(contextMeter(session));
 	const pillContext = $derived(
