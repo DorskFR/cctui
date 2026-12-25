@@ -71,10 +71,12 @@ pub fn is_cold(last_turn_at: Option<DateTime<Utc>>, now: DateTime<Utc>, ttl_secs
 /// `coldRuleFor`: one that lasts minutes runs out in every pause.
 const FOLLOWUP_MIN_TTL_SECS: u32 = 30 * 60;
 
-/// Whether an expired cache of this lifetime is a reason for a follow-up.
+/// Whether an expired cache of this harness and model is a reason for a
+/// follow-up. An account that turned the one-hour cache off asked for the short
+/// one, so it does not count here.
 #[must_use]
-pub const fn lasts(ttl_secs: u32) -> bool {
-    ttl_secs >= FOLLOWUP_MIN_TTL_SECS
+pub fn lasts(adapter_id: Option<&str>, model: Option<&str>) -> bool {
+    crate::keepalive::cache_ttl_secs(adapter_id, model) >= FOLLOWUP_MIN_TTL_SECS
 }
 
 /// What the follow-up is told when it continues from an answered ask: each
@@ -203,7 +205,7 @@ pub async fn applies(pool: &sqlx::PgPool, session_id: &str, user: Uuid) -> sqlx:
         !row.child
             && !row.working()
             && pref.follows_up()
-            && lasts(ttl)
+            && lasts(row.adapter_id.as_deref(), row.model.as_deref())
             && is_cold(row.last_turn_at, Utc::now(), ttl)
     }))
 }
@@ -321,12 +323,11 @@ mod tests {
 
     #[test]
     fn a_cache_of_minutes_never_replaces_the_session() {
-        let ttl = |adapter, model| lasts(crate::keepalive::ttl_secs(Some(adapter), model, false));
-        assert!(ttl("claude-code", None));
-        assert!(ttl("codex", Some("gpt-5.6")));
-        assert!(!ttl("opencode", Some("kimi-k2.5")));
-        assert!(!ttl("gemini", None));
-        assert!(!lasts(crate::keepalive::ttl_secs(Some("claude-code"), None, true)));
+        assert!(lasts(Some("claude-code"), None));
+        assert!(lasts(Some("codex"), Some("gpt-5.6")));
+        assert!(!lasts(Some("opencode"), Some("kimi-k2.5")));
+        assert!(!lasts(Some("gemini"), None));
+        assert!(!lasts(None, None));
     }
 
     fn ask(questions: Option<Value>) -> PendingAsk {
