@@ -2761,7 +2761,7 @@ mod relay {
         let server = ServerClient::new(url);
         let stop = CancellationToken::new();
         let sock = cctui_daemon::agenttool::socket_for_launch().to_path_buf();
-        let served = tokio::spawn(cctui_daemon::agenttool::serve(
+        let listening = tokio::spawn(cctui_daemon::agenttool::serve(
             sock.clone(),
             server.clone(),
             MACHINE_KEY.to_owned(),
@@ -2824,7 +2824,7 @@ mod relay {
         h.finish().await;
         stop.cancel();
         // The next test serves the same path: this one must have let go of it.
-        let _ = tokio::time::timeout(Duration::from_secs(10), served).await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), listening).await;
         Ok(())
     }
 }
