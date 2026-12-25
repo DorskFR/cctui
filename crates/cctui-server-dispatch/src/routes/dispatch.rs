@@ -58,7 +58,8 @@ pub async fn list_dispatchers<S: DispatchCore>(
     let mut ids = state.dispatcher_registry().ids();
     if let Ok(names) = sqlx::query_scalar::<_, String>(
         "SELECT name FROM dispatchers \
-         WHERE ($1::uuid IS NULL OR user_id = $1) AND deleted_at IS NULL",
+         WHERE ($1::uuid IS NULL OR user_id = $1) \
+           AND deleted_at IS NULL AND revoked_at IS NULL",
     )
     .bind(ctx.owner_filter())
     .fetch_all(state.pool())

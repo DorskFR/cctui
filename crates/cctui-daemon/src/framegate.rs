@@ -145,6 +145,11 @@ impl Hold {
         self.held.drain(..).collect()
     }
 
+    #[must_use]
+    pub const fn grace_end(&self) -> Instant {
+        self.deadline
+    }
+
     /// When to stop waiting; `None` while nothing is held.
     #[must_use]
     pub fn deadline(&self) -> Option<Instant> {

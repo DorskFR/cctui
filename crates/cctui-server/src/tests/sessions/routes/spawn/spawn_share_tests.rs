@@ -237,6 +237,64 @@ async fn a_spawn_name_is_pinned_when_the_session_registers() {
     assert_eq!(register(Some("   ")).await, (None, None), "a blank name is no name");
 }
 
+async fn seed_item(pool: &sqlx::PgPool, user: Uuid, kind: &str, name: &str) -> Uuid {
+    use cctui_server_sessions::routes::context::{ContextItemSpec, clean_spec, insert};
+    let spec = clean_spec(ContextItemSpec {
+        kind: kind.into(),
+        name: name.into(),
+        title: name.into(),
+        body: format!("{kind} of {user}"),
+        enabled: true,
+        ..ContextItemSpec::default()
+    })
+    .expect("valid item");
+    insert(pool, user, &spec, None, None).await.expect("item").id
+}
+
+/// An admin picks from their own library. A name only the machine's owner has
+/// still means the owner's.
+#[tokio::test]
+async fn an_admins_picks_on_another_users_machine_are_the_admins_own() {
+    let name = "an_admins_picks_on_another_users_machine_are_the_admins_own";
+    let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let owner = seed_user(&pool).await;
+    let admin = seed_user(&pool).await;
+    let machine = seed_machine(&pool, owner).await;
+    let admins_deploy = seed_item(&pool, admin, "memory", "deploy").await;
+    let admins_rule = seed_item(&pool, admin, "rule", "admins-rule").await;
+    let owners_deploy = seed_item(&pool, owner, "memory", "deploy").await;
+    let owners_only = seed_item(&pool, owner, "memory", "layout").await;
+    let owners_rule = seed_item(&pool, owner, "rule", "owners-rule").await;
+    let state = crate::state::AppState::for_test(pool.clone());
+    let req: cctui_proto::api::SpawnRequest = serde_json::from_value(serde_json::json!({
+        "machine_id": machine.to_string(),
+        "working_dir": "/w",
+        "context": { "items": ["deploy", "layout"] },
+    }))
+    .unwrap();
+
+    let target = super::validate_spawn(&state, &caller(admin, ADMIN), &req, Uuid::new_v4())
+        .await
+        .map_err(|(code, _)| code)
+        .expect("a valid spawn");
+
+    let ours = [admins_deploy, admins_rule, owners_deploy, owners_only, owners_rule];
+    let got: Vec<Uuid> = target.context.iter().map(|i| i.id).filter(|i| ours.contains(i)).collect();
+    assert_eq!(got, [owners_rule, admins_deploy, owners_only]);
+
+    sqlx::query("DELETE FROM session_context WHERE spawn_key = $1")
+        .bind(&target.token_session_id)
+        .execute(&pool)
+        .await
+        .ok();
+    sqlx::query("DELETE FROM context_items WHERE user_id = ANY($1)")
+        .bind(vec![owner, admin])
+        .execute(&pool)
+        .await
+        .ok();
+}
+
 async fn intents_under(pool: &sqlx::PgPool, table: &str, key: &str) -> i64 {
     sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {table} WHERE spawn_key = $1"

@@ -946,6 +946,10 @@ pub enum ServerEvent {
         account_name: String,
         reason: String,
         retry_after_secs: i64,
+        /// The session's own budget is spent, not the account's: it goes with
+        /// the session to every account.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        own_budget: bool,
     },
     SoftLimitCleared {
         session_id: String,

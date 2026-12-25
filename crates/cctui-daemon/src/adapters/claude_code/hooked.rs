@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use cctui_proto::adapter::{AdapterEvent, SessionSpec};
+use cctui_proto::api::SessionContextItem;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -38,6 +39,31 @@ pub(super) fn spawn_dir(spec: &SessionSpec) -> anyhow::Result<String> {
         anyhow::bail!("spawn: working_dir does not exist or is not a directory: {cwd}");
     }
     Ok(cwd)
+}
+
+/// The first turn of a spawn: its prompt behind the session's context, with the
+/// files it came with staged and listed. A fork starts from a copy of its
+/// parent's conversation, which holds the context already. A command stays one,
+/// so nothing goes ahead of it, and a spawn without a message opens no turn.
+pub(super) fn first_turn(
+    session_id: &str,
+    spec: &SessionSpec,
+    context: &[SessionContextItem],
+    fork: bool,
+) -> anyhow::Result<Option<String>> {
+    let staged = crate::adapters::uploads::stage_bootstrap(session_id, &spec.bootstrap)?;
+    let files: Vec<&str> = staged.iter().map(String::as_str).collect();
+    let body = crate::adapters::uploads::with_file_list(
+        spec.prompt.as_deref().unwrap_or_default(),
+        &files,
+    );
+    let command = spec.prompt.as_deref().is_some_and(|p| p.trim_start().starts_with('/'));
+    let preamble = if fork || command || body.is_none() {
+        None
+    } else {
+        crate::preamble::for_launch(Some(session_id), context, false)
+    };
+    Ok(crate::preamble::merge(preamble, body))
 }
 
 /// Emitted when a turn is over and the session stays resumable, the way a bg
@@ -136,5 +162,50 @@ impl Hooked {
 
     pub(super) async fn emit(&self, evt: AdapterEvent) {
         let _ = self.events.send(evt).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_first_turn_carries_the_rules_and_the_attached_files() {
+        let session = format!("first-turn-{}", uuid::Uuid::new_v4());
+        let spec: SessionSpec = serde_json::from_value(serde_json::json!({
+            "adapter_id": "claude-code",
+            "working_dir": "/w",
+            "prompt": "go",
+            "bootstrap": { "uploads": [{ "name": "notes.txt", "content_b64": "aGk=" }] },
+        }))
+        .unwrap();
+        let rule = SessionContextItem {
+            kind: "rule".to_owned(),
+            name: "house".to_owned(),
+            title: "House".to_owned(),
+            body: "be terse".to_owned(),
+            version: 1,
+        };
+
+        let turn = first_turn(&session, &spec, std::slice::from_ref(&rule), false)
+            .unwrap()
+            .expect("a first turn");
+        assert!(turn.starts_with("<cctui-session-context>"), "{turn}");
+        assert!(turn.contains("### House\nbe terse"), "{turn}");
+        assert!(turn.contains("\n\ngo\n\nAttached files:\n- "), "{turn}");
+        assert!(turn.ends_with("/notes.txt"), "{turn}");
+
+        let fork = first_turn(&session, &spec, std::slice::from_ref(&rule), true).unwrap().unwrap();
+        assert!(fork.starts_with("go\n\nAttached files:\n- "), "{fork}");
+        for (prompt, sent) in [(Some("/review 12"), Some("/review 12")), (None, None)] {
+            let spec = SessionSpec {
+                prompt: prompt.map(str::to_owned),
+                bootstrap: serde_json::Value::Null,
+                ..spec.clone()
+            };
+            let turn = first_turn(&session, &spec, std::slice::from_ref(&rule), false).unwrap();
+            assert_eq!(turn.as_deref(), sent);
+        }
+        crate::adapters::uploads::remove_session_dir(&session);
     }
 }

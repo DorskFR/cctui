@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Field, Input, SegmentedControl, Select, Stack, Switch, Text, Toggle } from '@dorsk/tsumikit';
 	import type { SelectOption } from '@dorsk/tsumikit';
+	import type { OnStale } from '@bindings/OnStale';
 	import type { Overlap } from '@bindings/Overlap';
 	import { getLocale } from '#lib/paraglide/runtime.js';
 	import { m } from '#lib/paraglide/messages.js';
@@ -16,11 +17,14 @@
 	let {
 		form = $bindable(),
 		problems,
-		showErrors = false
+		showErrors = false,
+		showHistory = false
 	}: {
 		form: PresetForm;
 		problems: PresetFormProblems;
 		showErrors?: boolean;
+		/** Offer whether a later run knows the earlier ones. */
+		showHistory?: boolean;
 	} = $props();
 
 	const uid = $props.id();
@@ -50,6 +54,11 @@
 	const overlaps = $derived<SelectOption[]>([
 		{ value: 'skip', label: m.schedules_overlap_skip() },
 		{ value: 'allow', label: m.schedules_overlap_allow() }
+	]);
+
+	const histories = $derived<SelectOption[]>([
+		{ value: 'followup', label: m.schedules_history_followup() },
+		{ value: 'new', label: m.schedules_history_new() }
 	]);
 
 	function pickKind(kind: string) {
@@ -134,6 +143,16 @@
 			bind:value={() => form.overlap, (v: string) => (form.overlap = v as Overlap)}
 		/>
 	</Field>
+
+	{#if showHistory}
+		<Field label={m.schedules_history_label()} for="{uid}-history" hint={m.schedules_history_hint()}>
+			<Select
+				id="{uid}-history"
+				options={histories}
+				bind:value={() => form.on_stale ?? 'followup', (v: string) => (form.on_stale = v as OnStale)}
+			/>
+		</Field>
+	{/if}
 
 	<Switch
 		id="{uid}-enabled"

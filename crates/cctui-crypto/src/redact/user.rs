@@ -96,7 +96,7 @@ pub fn mask_user_spans(s: &str) -> Cow<'_, str> {
 }
 
 /// The per-session set of span values to mask wherever they are echoed back.
-/// Kept longest first so a literal never pre-empts a longer one containing it.
+/// Kept longest first.
 #[derive(Debug, Default, Clone)]
 pub struct UserLiterals {
     values: Vec<String>,
@@ -123,10 +123,13 @@ impl UserLiterals {
         true
     }
 
-    /// Adds every span value of `text`.
+    /// Adds every span value of `text`, also as it reads inside a JSON string.
     pub fn extend_from_text(&mut self, text: &str) {
         for value in user_span_values(text) {
-            self.insert(value);
+            if self.insert(value) {
+                let json = Value::from(value.trim()).to_string();
+                self.insert(&json[1..json.len() - 1]);
+            }
         }
     }
 
@@ -155,17 +158,44 @@ impl UserLiterals {
         echoes.min()
     }
 
-    fn mask<'a>(&self, s: Cow<'a, str>) -> (Cow<'a, str>, usize) {
-        let mut out = s;
-        let mut count = 0;
+    /// Every stretch of `s` that belongs to a literal, in order. Echoes that
+    /// overlap, also those of one literal, are one stretch.
+    fn echoes(&self, s: &str) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
         for lit in &self.values {
-            let n = out.matches(lit.as_str()).count();
-            if n > 0 {
-                out = Cow::Owned(out.replace(lit.as_str(), USER_PLACEHOLDER));
-                count += n;
+            let step = lit.chars().next().map_or(1, char::len_utf8);
+            let mut from = 0;
+            while let Some(at) = s[from..].find(lit.as_str()) {
+                let start = from + at;
+                found.push((start, start + lit.len()));
+                from = start + step;
             }
         }
-        (out, count)
+        found.sort_unstable();
+        found.dedup_by(|next, last| {
+            let overlap = next.0 < last.1;
+            if overlap {
+                last.1 = last.1.max(next.1);
+            }
+            overlap
+        });
+        found
+    }
+
+    fn mask<'a>(&self, s: Cow<'a, str>) -> (Cow<'a, str>, usize) {
+        let found = self.echoes(&s);
+        if found.is_empty() {
+            return (s, 0);
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut last = 0;
+        for &(start, end) in &found {
+            out.push_str(&s[last..start]);
+            out.push_str(USER_PLACEHOLDER);
+            last = end;
+        }
+        out.push_str(&s[last..]);
+        (Cow::Owned(out), found.len())
     }
 }
 

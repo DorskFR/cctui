@@ -11,7 +11,7 @@ export type Machine = { id: string; owner: string; name: string; online: boolean
 export type RailOwner = { owner: string; label: string; machines: Machine[] };
 export type World = { me: string | null; machines: readonly Machine[]; groups: readonly MachineGroup[] };
 export type Cover = { how: 'direct' | 'group'; via: string };
-export type Coverable = Pick<ContextItem, 'user_id' | 'match'>;
+export type Coverable = Pick<ContextItem, 'user_id' | 'match' | 'kind'>;
 
 /** What an item names as its targets; both lists empty means the built-in one for its reach. */
 export function targetsOf(match: ContextMatch): string[] {
@@ -30,7 +30,9 @@ export function coverMachine(item: Coverable, machineId: string, world: World): 
 	const machine = world.machines.find((m) => m.id === machineId);
 	if (!machine) return null;
 	const match = item.match;
-	if (machine.owner !== item.user_id && reachOf(match) !== 'all_users') return null;
+	// "All users" shares an enforced entry only; a note is offered to its owner alone.
+	const shared = item.kind === 'rule' && reachOf(match) === 'all_users';
+	if (machine.owner !== item.user_id && !shared) return null;
 	const groups = match.groups ?? [];
 	if (!groups.length && !match.machines.length)
 		return { how: 'group', via: reachOf(match) === 'all_users' ? ALL : MINE };
@@ -57,7 +59,7 @@ export function coverTarget(item: Coverable, target: string, world: World): Cove
 
 export const delivered = (i: Pick<ContextItem, 'enabled' | 'kind'>) => i.enabled && i.kind !== 'prompt';
 
-export function appliedTo<T extends Coverable & Pick<ContextItem, 'enabled' | 'kind'>>(
+export function appliedTo<T extends Coverable & Pick<ContextItem, 'enabled'>>(
 	items: readonly T[],
 	target: string,
 	world: World

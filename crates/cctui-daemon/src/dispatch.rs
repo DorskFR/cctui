@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use cctui_proto::adapter::{AdapterEvent, EndReason};
+use cctui_proto::api::SessionContextItem;
 use cctui_proto::api::outcome::{DeclareOutcomeRequest, DeclareOutcomeResult};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -405,23 +406,41 @@ fn register_server(server: &ServerClient, machine_key: &str) {
     let _ = SERVER_LINK.set((server.clone(), machine_key.to_owned()));
 }
 
-/// The `CctuiAgent` relay for the dispatched session `session_key`: present
-/// only when the server grants it a spawn capability.
-pub async fn agent_relay(session_key: &str) -> Option<AgentMcp> {
-    let (server, machine_key) = SERVER_LINK.get()?;
+/// What the server grants a dispatched session at its start.
+#[derive(Debug, Default)]
+pub struct LaunchGrant {
+    /// The `CctuiAgent` relay, only with a spawn capability.
+    pub relay: Option<AgentMcp>,
+    /// The rules and notes the worker is to follow.
+    pub context: Vec<SessionContextItem>,
+}
+
+/// The grant of the dispatched session `session_key`, empty when no server is
+/// linked.
+pub async fn launch_grant(session_key: &str) -> LaunchGrant {
+    let Some((server, machine_key)) = SERVER_LINK.get() else { return LaunchGrant::default() };
+    pull_grant(server, machine_key, session_key).await
+}
+
+async fn pull_grant(server: &ServerClient, machine_key: &str, session_key: &str) -> LaunchGrant {
     if session_key.trim().is_empty() || !crate::agenttool::is_available(machine_key) {
-        return None;
+        return LaunchGrant::default();
     }
-    let capability = match server.gateway_env(machine_key, session_key).await {
-        Ok(resp) => resp.spawn_capability,
+    let resp = match server.gateway_env(machine_key, session_key).await {
+        Ok(resp) => resp,
         Err(err) => {
-            tracing::warn!(%err, session_key, "dispatch: spawn grant unavailable, no CctuiAgent");
-            None
+            tracing::warn!(%err, session_key, "dispatch: launch grant unavailable");
+            return LaunchGrant::default();
         }
     };
-    let relay = AgentMcp::for_capability(session_key, capability.as_ref());
-    tracing::info!(session_key, relay = relay.is_some(), "dispatch: resolved the CctuiAgent relay");
-    relay
+    let relay = AgentMcp::for_capability(session_key, resp.spawn_capability.as_ref());
+    tracing::info!(
+        session_key,
+        relay = relay.is_some(),
+        context = resp.context.len(),
+        "dispatch: resolved the launch grant"
+    );
+    LaunchGrant { relay, context: resp.context }
 }
 
 /// Run one dispatched turn on a one-shot adapter and write its verdict.
@@ -435,23 +454,25 @@ pub async fn run_one_shot(adapter: DispatchAdapter, payload: &Value) -> anyhow::
         anyhow::bail!(NOT_ONE_SHOT);
     }
     let flow = format!("{}-dispatch", adapter.id());
-    let relay = agent_relay(&std::env::var("SESSION_ID").unwrap_or_default()).await;
+    let session_key = std::env::var("SESSION_ID").unwrap_or_default();
+    let LaunchGrant { relay, context } = launch_grant(&session_key).await;
     let outcome = match adapter {
         DispatchAdapter::ClaudeCode => anyhow::bail!(NOT_ONE_SHOT),
         DispatchAdapter::Codex => {
-            let dispatch =
-                crate::dispatch_codex::CodexDispatch::from_payload(payload)?.with_agent_mcp(relay);
+            let dispatch = crate::dispatch_codex::CodexDispatch::from_payload(payload)?
+                .with_agent_mcp(relay)
+                .with_context(&session_key, &context);
             return dispatch.run().await;
         }
         DispatchAdapter::OpenCode => {
             match crate::adapters::opencode::oneshot::OneShot::from_payload(payload) {
-                Ok(one) => one.with_agent_mcp(relay).run(event_sink()).await,
+                Ok(one) => one.with_agent_mcp(relay).with_context(context).run(event_sink()).await,
                 Err(err) => Outcome::failed(err.to_string()),
             }
         }
         DispatchAdapter::Acp(row) => {
             match crate::adapters::acp::oneshot::OneShot::from_payload(row, payload) {
-                Ok(one) => one.with_agent_mcp(relay).run(event_sink()).await,
+                Ok(one) => one.with_agent_mcp(relay).with_context(context).run(event_sink()).await,
                 Err(err) => Outcome::failed(err.to_string()),
             }
         }
@@ -549,6 +570,43 @@ pub fn start_result_relay(server: ServerClient, machine_key: String, shutdown: C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_dispatched_worker_is_granted_the_rules_the_server_sends() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = ServerClient::new(format!("http://{}", listener.local_addr().unwrap()));
+        let body = json!({
+            "account_bound": false,
+            "env": {},
+            "context": [{
+                "kind": "rule", "name": "house", "title": "House", "body": "be terse", "version": 4,
+            }],
+        })
+        .to_string();
+        let answer = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(body.as_bytes()).await.unwrap();
+            sock.shutdown().await.ok();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+
+        let grant = pull_grant(&server, "mk-1", "sess-1").await;
+
+        assert!(grant.relay.is_none(), "no spawn capability, no relay");
+        let got: Vec<_> = grant.context.iter().map(|i| (i.body.as_str(), i.version)).collect();
+        assert_eq!(got, [("be terse", 4)]);
+        let head = answer.await.unwrap();
+        assert!(head.starts_with("GET /api/v1/daemon/sessions/sess-1/gateway-env"), "{head}");
+    }
 
     #[test]
     fn only_a_valid_json_object_is_a_verdict() {

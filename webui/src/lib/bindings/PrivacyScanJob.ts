@@ -10,4 +10,9 @@ status: string, dry_run: boolean, cancel_requested: boolean, rows_total: number 
 /**
  * Absent when the local transcript opt-in was off as the job started.
  */
-local_transcripts: LocalTranscriptsScan | null, };
+local_transcripts: LocalTranscriptsScan | null, 
+/**
+ * What the job covers, as it was asked for: an apply repeats the values of
+ * its preview.
+ */
+session_ids: Array<string> | null, since: string | null, };

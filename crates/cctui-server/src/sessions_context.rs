@@ -254,7 +254,7 @@ impl SessionsDispatch for AppState {
         caller: Uuid,
         session_id: &str,
         req: &MessageChildRequest,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         cctui_server_dispatch::child_exec::message_child(self, caller, session_id, req).await
     }
     async fn deliver_completion(
@@ -558,6 +558,11 @@ impl SessionsNotify for AppState {
             tracing::warn!(?holds, %err, "notices of held messages not closed");
         }
     }
+    async fn approval_answered(&self, session_id: &str) {
+        if let Err(err) = notify::producers::approval_over(&self.pool, session_id).await {
+            tracing::warn!(%session_id, %err, "the answered approval is still open");
+        }
+    }
     async fn session_archived(&self, session_ids: &[String]) {
         if let Err(err) = notify::store::session_archived(&self.pool, session_ids).await {
             tracing::warn!(?session_ids, %err, "archiving the sessions' notifications failed");
@@ -674,9 +679,15 @@ impl ChildExecutionContext for AppState {
         &self,
         parent: &Parent,
         child: Uuid,
-        spec: cctui_proto::adapter::SessionSpec,
+        mut spec: cctui_proto::adapter::SessionSpec,
     ) -> Result<(), AppError> {
         use cctui_server_dispatch::launch::launch_durable;
+        cctui_server_sessions::routes::spawn_child::apply_template(
+            &self.pool,
+            &child.to_string(),
+            &mut spec,
+        )
+        .await;
         let failed = cctui_server_kernel::commands::FailedSpawnRow {
             session_id: child.to_string(),
             machine_id: parent.machine_uuid,

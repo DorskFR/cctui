@@ -167,17 +167,19 @@ impl DispatchContext for AppState {
 /// Register a server-emitted completion webhook on `notify_url`, or failing
 /// that on `reply_url` for death verdicts only. The server fires it once the
 /// dispatched session dies without reaching the worker's `REPLY_URL` exit trap.
-/// Scoped to a real owning user (admin-token dispatches carry no owner, so they
-/// keep the `REPLY_URL` trap only). Best-effort: a registration failure never
-/// blocks the dispatch. The `task_id` echoed back is the dispatch payload's
-/// `task_id` if present, else the session id.
+/// Scoped to a real owning user, admins included (the env admin token carries no
+/// owner, so its dispatches keep the `REPLY_URL` trap only). Best-effort: a
+/// registration failure never blocks the dispatch. The `task_id` echoed back is
+/// the dispatch payload's `task_id` if present, else the session id.
 async fn register_completion_webhook(
     state: &AppState,
     ctx: &AuthContext,
     req: &DispatchRequest,
     session_id: &str,
 ) {
-    let (Some(uid), Some(target)) = (ctx.owner_filter(), completion_target(req)) else {
+    let Some(target) = completion_target(req) else { return };
+    let Some(uid) = cctui_server_dispatch::dispatch::dispatching_user(ctx) else {
+        tracing::warn!(session = %session_id, "no completion callback for the env admin token");
         return;
     };
     let task_id =

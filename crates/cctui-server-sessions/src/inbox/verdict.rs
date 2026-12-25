@@ -210,16 +210,40 @@ async fn refuse(
     Ok(Applied::Retried(retry))
 }
 
-pub async fn on_command_result(
-    pool: &PgPool,
+/// The batch stamped with `command_id`; a refusal takes the stamp off.
+async fn batch_of(pool: &PgPool, command_id: Uuid) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT batch_id FROM inbox_events \
+         WHERE command_id = $1 AND batch_id IS NOT NULL LIMIT 1",
+    )
+    .bind(command_id)
+    .fetch_optional(pool)
+    .await
+}
+
+async fn tell_owner<S: SessionsContext>(state: &S, batch_id: Uuid, reason: &str) {
+    match super::guards::dead_after_refusal(state.pool(), batch_id, reason).await {
+        Ok(Some(notice)) => super::guards::alert(state, notice),
+        Ok(None) => {}
+        Err(e) => tracing::error!(%batch_id, "inbox: a dead batch was not reported: {e}"),
+    }
+}
+
+pub async fn on_command_result<S: SessionsContext>(
+    state: &S,
     machine_id: Uuid,
     command_id: Uuid,
     ok: bool,
     error: Option<&str>,
 ) {
+    let pool = state.pool();
+    let refused = if ok { None } else { batch_of(pool, command_id).await.ok().flatten() };
     match apply(pool, machine_id, command_id, ok, error).await {
         Ok(Applied::Retried(Retry::Dead { attempts })) => {
             tracing::error!(%command_id, attempts, "inbox batch dead-lettered after a refusal");
+            if let Some(batch_id) = refused {
+                tell_owner(state, batch_id, error.unwrap_or(REFUSED)).await;
+            }
         }
         Ok(Applied::Retried(Retry::After { secs, .. })) => {
             tracing::warn!(%command_id, retry_in_secs = secs, "inbox reply refused, retrying");

@@ -273,10 +273,13 @@ readable and in step for one release before the scope columns are dropped.
 A spawn records its coordinates (owner, machine, working dir, labels,
 adapter) beside the frozen memory set, keyed and re-keyed exactly like §3's
 set. Every gateway-env pull re-resolves the rules against those coordinates,
-so an edited rule reaches a session's next launch; the set it delivered is
-recorded for the session card. Memories stay frozen at spawn. Fork inherits
-its parent's record, and dispatch records the worker's adapter and working
-dir. A session cctui did not spawn has no record and gets no rules.
+so an edited rule reaches the next launch that hands the agent its context:
+any launch on codex, a session's first on the other harnesses. The set the
+agent holds is recorded for the session card; a pull that only renews a token
+or resumes a first-turn harness changes nothing there. Memories stay frozen at
+spawn. Fork inherits its parent's record, and dispatch records the worker's
+adapter and working dir. A session cctui did not spawn has no record and gets
+no rules.
 
 `auto` keeps governing memories only, and the webui now sends it on: the
 spawn panel shows the matching rules and pre-checks the matching memories

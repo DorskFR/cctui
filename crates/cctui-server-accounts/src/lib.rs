@@ -11,6 +11,7 @@ pub mod gateway;
 pub mod hook_policy;
 pub mod identity;
 pub mod launch_settings;
+pub mod limit_resets;
 pub mod pool_usage;
 pub mod provider_status;
 pub mod relying_party;

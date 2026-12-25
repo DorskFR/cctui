@@ -17,6 +17,13 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
+    /// The buckets of stored counters. Catalogs have no rate for writing the
+    /// cache, so written tokens are billed as the input they are.
+    #[must_use]
+    pub const fn recorded(input: i64, cache_creation: i64, cached_input: i64, output: i64) -> Self {
+        Self { input: input.saturating_add(cache_creation), cached_input, output }
+    }
+
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.input == 0 && self.cached_input == 0 && self.output == 0
@@ -74,6 +81,16 @@ pub fn price_for_model(catalog: Option<&serde_json::Value>, model: &str) -> Opti
         input: input.unwrap_or_default(),
         cached_input: cached_input.unwrap_or_default(),
         output: output.unwrap_or_default(),
+    })
+}
+
+/// Whether the catalog prices any model. Without prices no spend is counted.
+#[must_use]
+pub fn has_prices(catalog: Option<&serde_json::Value>) -> bool {
+    let models = catalog.and_then(serde_json::Value::as_array);
+    models.into_iter().flatten().any(|entry| {
+        let model = entry.get("model").and_then(serde_json::Value::as_str);
+        model.is_some_and(|m| price_for_model(catalog, m).is_some())
     })
 }
 

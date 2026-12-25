@@ -284,6 +284,60 @@ async fn dispatch_rejects_scope_and_reserved_environment_before_minting_a_worker
 }
 
 #[tokio::test]
+async fn a_dispatch_naming_another_users_session_is_refused_before_anything_is_written() {
+    let Some(mut f) = Fixture::new(StatusCode::OK, json!({"handle":"job/review"})).await else {
+        return;
+    };
+    let (registered, dispatched, own) =
+        (Uuid::new_v4().to_string(), Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    let other = Uuid::new_v4();
+    for (sid, user) in [(&registered, other), (&own, f.ctx.user_id)] {
+        sqlx::query(
+            "INSERT INTO sessions (id, machine_id, working_dir, user_id, status) \
+             VALUES ($1, 'm1', '/w', $2, 'active')",
+        )
+        .bind(sid)
+        .bind(user)
+        .execute(&f.host.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO dispatch_records (session_id, user_id, dispatcher_name, outcome) \
+         VALUES ($1, $2, 'executor', 'forwarded')",
+    )
+    .bind(&dispatched)
+    .bind(other)
+    .execute(&f.host.pool)
+    .await
+    .unwrap();
+
+    for sid in [&registered, &dispatched] {
+        let mut request = Fixture::request(json!({"spawn_capability": {"max_children": 10}}));
+        request.session_id = Some(sid.clone());
+        let refused =
+            execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap_err();
+        assert_eq!(refused.0, StatusCode::CONFLICT, "{sid}");
+    }
+    assert!(f.requests.try_recv().is_err(), "nothing reaches the dispatcher");
+    let callbacks = std::mem::take(&mut *f.host.callbacks.lock().unwrap());
+    assert!(callbacks.iter().all(|c| *c == "notify"), "{callbacks:?}");
+    for table in [
+        "SELECT count(*) FROM session_spawn_capabilities",
+        "SELECT count(*) FROM session_hook_policies",
+        "SELECT count(*) FROM dispatch_handles",
+    ] {
+        assert_eq!(count(&f.host.pool, table).await, 0, "{table}");
+    }
+
+    let mut retry = Fixture::request(json!({}));
+    retry.session_id = Some(own.clone());
+    let (status, reply) =
+        execute_dispatch(&f.host, &f.ctx, Credential::Server, retry).await.unwrap();
+    assert_eq!((status, &reply.session_id), (StatusCode::ACCEPTED, &own), "a retry of one's own");
+}
+
+#[tokio::test]
 async fn refusal_and_deduplication_refund_policy_capacity_and_keep_children_disabled() {
     for (status, response, expected) in [
         (StatusCode::BAD_REQUEST, json!({"error":"invalid fixture"}), StatusCode::BAD_REQUEST),
@@ -1276,4 +1330,77 @@ async fn a_server_issued_run_without_dispatch_never_dispatches() {
         .await
         .unwrap_err();
     assert_eq!(error.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn an_admins_unsafe_notify_url_is_refused_like_anyone_elses() {
+    let Some(mut f) = Fixture::new(StatusCode::OK, json!({"handle":"job/review"})).await else {
+        return;
+    };
+    f.ctx.scopes.insert(Scope::Admin);
+    let mut request = Fixture::request(json!({}));
+    request.notify_url = Some("https://10.0.0.1/hook".into());
+    let error = execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap_err();
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    assert!(f.requests.try_recv().is_err(), "nothing was forwarded");
+}
+
+/// An admin reaches another user's dispatcher, so its callback must ask there
+/// about a worker that never registered.
+#[tokio::test]
+async fn a_worker_lost_on_another_users_dispatcher_fires_the_admins_callback() {
+    use cctui_proto::ws::{DispatcherFrameDown, DispatcherFrameUp};
+    let Some(f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
+    let pool = &f.host.pool;
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO dispatchers (id, user_id, name, kind) \
+         VALUES ($1, $2, 'theirs', 'kubernetes')",
+    )
+    .bind(id)
+    .bind(Uuid::new_v4())
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO dispatch_handles (session_id, dispatcher_name, handle) \
+         VALUES ('lost', 'theirs', 'jobs/lost')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO session_webhooks (session_id, user_id, notify_url, task_id) \
+         VALUES ('lost', $1, 'https://hook.invalid/', 'T-7')",
+    )
+    .bind(f.ctx.user_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<DispatcherFrameDown>(8);
+    f.host.bus.register_dispatcher(id, tx);
+    let bus = f.host.bus.clone();
+    let fake = tokio::spawn(async move {
+        while let Some(DispatcherFrameDown::Status { request_id, handle }) = rx.recv().await {
+            let reply = DispatcherFrameUp::StatusResult {
+                request_id,
+                handle,
+                state: Some("failed".into()),
+                error: Some("ImagePullBackOff".into()),
+                worker_exit: None,
+            };
+            assert!(bus.resolve_dispatcher_reply(request_id, reply));
+        }
+    });
+    cctui_server_dispatch::webhook::sweep(&f.host).await;
+    fake.abort();
+    let payload: Option<Value> =
+        sqlx::query_scalar("SELECT payload FROM session_webhooks WHERE session_id = 'lost'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        payload,
+        Some(json!({"task_id": "T-7", "status": "failed", "error": "ImagePullBackOff"}))
+    );
 }

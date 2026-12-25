@@ -81,3 +81,57 @@ async fn a_timer_due_while_the_daemon_is_away_stays_set() {
     sqlx::query("DELETE FROM sessions WHERE id = $1").bind(&id).execute(&pool).await.unwrap();
     sqlx::query("DELETE FROM users WHERE id = $1").bind(owner.user).execute(&pool).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_wake_waits_for_the_follow_up_that_replaces_its_session() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("keepalive_timer_replaced") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let (uid, id) =
+        cctui_server_kernel::test_support::seed_session(&pool, "keepalive-replaced").await;
+    let machine: uuid::Uuid = sqlx::query_scalar("SELECT machine_uuid FROM sessions WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO session_timers (session_id, timer_ticks) VALUES ($1, 1)")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO session_followup_ops (source_session_id, owner_id, idempotency_key, reason, \
+             instruction, archive_source, command_id) \
+         VALUES ($1, $2, 'k', 'auto', 'go on', true, gen_random_uuid())",
+    )
+    .bind(&id)
+    .bind(uid)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let claimed: super::ClaimedTimer = sqlx::query_as(
+        "SELECT id, status, tempo, soft_limit_reason, ended_at, 'look again' AS prompt, \
+                1 AS timer_ticks FROM sessions WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let state = crate::state::AppState::for_test(pool.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    state.bus.register_daemon(machine, uuid::Uuid::new_v4(), tx);
+
+    super::send_timer(&state, &claimed).await;
+
+    assert!(rx.try_recv().is_err(), "the session is archived in a moment");
+    let prompt: Option<String> =
+        sqlx::query_scalar("SELECT timer_prompt FROM session_timers WHERE session_id = $1")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(prompt.as_deref(), Some("look again"), "it goes along to the follow-up");
+    sqlx::query("DELETE FROM sessions WHERE id = $1").bind(&id).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.unwrap();
+}

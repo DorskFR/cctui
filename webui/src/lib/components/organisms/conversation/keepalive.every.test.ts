@@ -5,7 +5,8 @@ import {
 	defaultIntervalSecs,
 	formatIntervalSecs,
 	intervalOptionsSecs,
-	looksKeepaliveTick
+	looksKeepaliveTick,
+	timerWake
 } from './keepalive';
 
 let cases = 0;
@@ -46,5 +47,12 @@ it('writes a pause', () => {
 	}
 	for (const [text, tick] of [['[cctui keep-alive x]', true], [' \n[cctui keep-alive', true], ['a [cctui keep-alive', false], ['', false]] as const)
 		same(text, looksKeepaliveTick(text), tick);
+	for (const [text, asked] of [
+		['[cctui keep-alive timer 2026-12-25T09:00:00Z] check CI\nthen merge', 'check CI\nthen merge'], [' [cctui keep-alive timer x]', ''],
+		['[cctui keep-alive 2026-12-25T09:00:00Z] Cache keep-alive tick.', null], ['said [cctui keep-alive timer x] y', null]
+	] as const) {
+		same(text, timerWake(text), asked);
+		if (asked !== null) same(text, looksKeepaliveTick(text), false);
+	}
 	settle();
 });

@@ -180,21 +180,16 @@ async fn store_upload<R: tokio::io::AsyncRead + Unpin>(
     u: Upload<'_>,
     reader: R,
 ) -> Result<Row, StatusCode> {
-    let stats = store.write(u.user_id, u.name, reader).await.map_err(|e| match e {
-        SkillError::InvalidName => StatusCode::BAD_REQUEST,
-        SkillError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-        SkillError::Io(err) => {
-            tracing::error!("skill write io error: {err}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
-    })?;
-
-    if let Some(claimed) = u.claimed_hash
-        && claimed != stats.sha256
-    {
-        let _ = tokio::fs::remove_file(store.path_of(u.user_id, u.name)).await;
-        return Err(StatusCode::CONFLICT);
-    }
+    let stats =
+        store.write(u.user_id, u.name, u.claimed_hash, reader).await.map_err(|e| match e {
+            SkillError::InvalidName => StatusCode::BAD_REQUEST,
+            SkillError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            SkillError::HashMismatch => StatusCode::CONFLICT,
+            SkillError::Io(err) => {
+                tracing::error!("skill write io error: {err}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        })?;
 
     let size_i64 = i64::try_from(stats.size_bytes).unwrap_or(i64::MAX);
     upsert_entry(
@@ -445,6 +440,34 @@ mod tests {
         let owner_dir = dir.path().join(user_id.to_string());
         let left = std::fs::read_dir(&owner_dir).map_or(0, Iterator::count);
         assert_eq!(left, 0, "no partial file under {}", owner_dir.display());
+    }
+
+    #[tokio::test]
+    async fn an_upload_with_a_wrong_hash_is_refused_and_keeps_the_stored_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SkillStore::new(dir.path().to_path_buf());
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://cctui@127.0.0.1:1/unreachable")
+            .unwrap();
+        let user_id = Uuid::new_v4();
+        store.write(user_id, "deploy", None, &b"good"[..]).await.unwrap();
+        let wrong = "0".repeat(64);
+        let upload = Upload {
+            name: "deploy",
+            version: "2",
+            claimed_hash: Some(&wrong),
+            content_type: DEFAULT_CONTENT_TYPE,
+            machine_id: Uuid::new_v4(),
+            user_id,
+        };
+
+        let outcome = store_upload(&pool, &store, upload, &b"cut short"[..]).await;
+
+        assert_eq!(outcome.err(), Some(StatusCode::CONFLICT));
+        assert_eq!(std::fs::read(store.path_of(user_id, "deploy")).unwrap(), b"good");
+        let owner_dir = dir.path().join(user_id.to_string());
+        assert_eq!(std::fs::read_dir(owner_dir).unwrap().count(), 1, "no partial file is left");
     }
 
     #[tokio::test]

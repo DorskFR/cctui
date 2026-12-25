@@ -309,7 +309,7 @@ impl SpawnForm {
             account_provider: self.fields.account_provider.clone(),
             permission_mode: self.fields.permission_mode.clone(),
             name: self.fields.name.clone(),
-            labels: None,
+            labels: (!self.fields.labels.is_empty()).then(|| self.fields.labels.clone()),
             profile_id: None,
             at,
         }
@@ -335,14 +335,10 @@ impl SpawnForm {
         self.settle_focus();
     }
 
-    /// The model id the current harness uses.
+    /// The model id this launch uses.
     #[must_use]
     pub fn model(&self) -> &str {
-        if self.fields.adapter_id == "codex" {
-            &self.fields.model_codex
-        } else {
-            &self.fields.model_claude
-        }
+        self.fields.model()
     }
 
     /// Lists the server sent when they are for the harness in the form, the
@@ -364,7 +360,10 @@ impl SpawnForm {
     #[must_use]
     pub fn model_options(&self) -> Vec<cctui_proto::harness_models::ModelOption> {
         let current = self.model().to_owned();
-        cctui_proto::harness_models::with_current_model(self.lists().models.clone(), &current)
+        // The harness's own models mean nothing to a compatible endpoint.
+        let known =
+            if self.fields.uses_account_model() { Vec::new() } else { self.lists().models.clone() };
+        cctui_proto::harness_models::with_current_model(known, &current)
     }
 
     /// Efforts the chosen model supports.
@@ -910,6 +909,22 @@ fn complete_dir(app: &mut super::state::App) -> Option<Vec<Effect>> {
     }
 }
 
+/// Files `entry` under `key`, keeping what the web UI stored and the terminal
+/// has no say in: labels nobody chose here, and the machine's last-used profile,
+/// which the web UI reads off the machine's latest entry.
+pub fn remember(
+    entries: &mut std::collections::BTreeMap<String, cctui_proto::drafts::SpawnMemoryEntry>,
+    key: String,
+    mut entry: cctui_proto::drafts::SpawnMemoryEntry,
+) {
+    let machine = key.rfind(cctui_proto::drafts::KEY_SEP).map_or("", |at| &key[..=at]);
+    let latest = entries.iter().filter(|(k, _)| k.starts_with(machine)).max_by_key(|(_, e)| e.at);
+    entry.profile_id = entry.profile_id.or_else(|| latest.and_then(|(_, e)| e.profile_id.clone()));
+    entry.labels = entry.labels.or_else(|| entries.get(&key).and_then(|e| e.labels.clone()));
+    entries.insert(key, entry);
+    cctui_proto::drafts::evict_spawn_memory(entries, SPAWN_MEMORY_CAP);
+}
+
 fn submit(app: &mut super::state::App) -> Vec<Effect> {
     let offline = app
         .spawn
@@ -935,11 +950,10 @@ fn submit(app: &mut super::state::App) -> Vec<Effect> {
     // Remembered on submit rather than on a confirmed launch: a spawn that
     // never lands still recorded what was asked for.
     let (key, entry) = (form.memory_key(), form.memory_entry(app.clock_ms));
-    app.spawn_memory.insert(key, entry);
-    cctui_proto::drafts::evict_spawn_memory(&mut app.spawn_memory, SPAWN_MEMORY_CAP);
+    remember(&mut app.spawn_memory, key.clone(), entry.clone());
     let mut effects = vec![
         Effect::SpawnSession { request, files },
-        Effect::PutSpawnMemory { entries: app.spawn_memory.clone() },
+        Effect::RememberSpawn { key, entry: Box::new(entry) },
     ];
     if app.ui.last_spawn_labels != labels {
         app.ui.last_spawn_labels = labels;
@@ -1049,7 +1063,7 @@ mod reduce_tests {
         let mut app = app();
         reduce(&mut app, SpawnAction::Open);
         match reduce(&mut app, SpawnAction::Submit).as_slice() {
-            [Effect::SpawnSession { request, .. }, Effect::PutSpawnMemory { .. }] => {
+            [Effect::SpawnSession { request, .. }, Effect::RememberSpawn { .. }] => {
                 assert_eq!(request.machine_id, "orion");
                 assert_eq!(request.working_dir, "/home/dev/alpha");
                 assert_eq!(request.adapter_id.as_deref(), Some("claude-code"));
@@ -1263,13 +1277,43 @@ mod reduce_tests {
         let key = app.spawn.as_ref().expect("a form").memory_key();
         app.spawn.as_mut().expect("a form").fields.name = "parser".to_owned();
         match reduce(&mut app, SpawnAction::Submit).as_slice() {
-            [Effect::SpawnSession { .. }, Effect::PutSpawnMemory { entries }] => {
-                let entry = entries.get(&key).expect("the target is remembered");
+            [Effect::SpawnSession { .. }, Effect::RememberSpawn { key: target, entry }] => {
+                assert_eq!(target, &key);
                 assert_eq!(entry.name, "parser");
                 assert_eq!(entry.at, 4_200);
             }
             other => panic!("expected a spawn and a remember, got {} effects", other.len()),
         }
+    }
+
+    #[test]
+    fn remembering_a_spawn_leaves_the_rest_of_the_map_as_it_was() {
+        let web = |at, profile: &str| cctui_proto::drafts::SpawnMemoryEntry {
+            labels: Some(vec!["l1".to_owned()]),
+            profile_id: Some(profile.to_owned()),
+            ..memory("codex", at)
+        };
+        let key = |machine, dir| cctui_proto::drafts::machine_memory_key(machine, dir);
+        let mut entries = std::collections::BTreeMap::from([
+            (key("m1", "/w"), web(1, "old")),
+            (key("m1", "/x"), web(2, "latest")),
+            (key("m2", "/w"), web(3, "elsewhere")),
+        ]);
+        super::remember(&mut entries, key("m1", "/w"), memory("claude-code", 9));
+
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[&key("m1", "/x")], web(2, "latest"));
+        let filed = &entries[&key("m1", "/w")];
+        assert_eq!((filed.adapter_id.as_str(), filed.at), ("claude-code", 9));
+        assert_eq!(filed.labels.as_deref(), Some(["l1".to_owned()].as_slice()));
+        assert_eq!(filed.profile_id.as_deref(), Some("latest"));
+
+        let chosen = cctui_proto::drafts::SpawnMemoryEntry {
+            labels: Some(vec!["l2".to_owned()]),
+            ..memory("claude-code", 10)
+        };
+        super::remember(&mut entries, key("m1", "/w"), chosen);
+        assert_eq!(entries[&key("m1", "/w")].labels.as_deref(), Some(["l2".to_owned()].as_slice()));
     }
 
     #[test]

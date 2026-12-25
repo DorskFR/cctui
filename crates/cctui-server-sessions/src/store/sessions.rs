@@ -1,5 +1,6 @@
 pub use cctui_server_kernel::store::sessions::{
-    SessionRowStatus, adapter_id, set_inactive, upsert_registered, visible_session_ids, working_dir,
+    OWNER_AGREES, SessionRowStatus, adapter_id, set_inactive, upsert_registered,
+    visible_session_ids, working_dir,
 };
 
 use sqlx::PgExecutor;

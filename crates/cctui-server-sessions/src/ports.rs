@@ -167,7 +167,7 @@ pub trait SessionsDispatch: Send + Sync + 'static {
         caller: Uuid,
         session_id: &str,
         req: &MessageChildRequest,
-    ) -> impl Future<Output = Result<(), AppError>> + Send;
+    ) -> impl Future<Output = Result<bool, AppError>> + Send;
     fn deliver_completion(
         &self,
         caller: Uuid,
@@ -376,6 +376,8 @@ pub trait SessionsNotify: Send + Sync + 'static {
     fn on_outcome(&self, outcome: &SessionOutcome) -> impl Future<Output = ()> + Send;
     fn prompts_changed(&self, session_id: &str) -> impl Future<Output = ()> + Send;
     fn held_settled(&self, holds: &[Uuid]) -> impl Future<Output = ()> + Send;
+    /// `notify::producers::approval_over`, for a message of the user.
+    fn approval_answered(&self, session_id: &str) -> impl Future<Output = ()> + Send;
     fn session_archived(&self, session_ids: &[String]) -> impl Future<Output = ()> + Send;
     fn migrate_sound(&self, data: &mut Value);
     fn clamp_settings(

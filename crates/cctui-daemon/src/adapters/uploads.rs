@@ -240,6 +240,24 @@ pub fn stage_text(session_id: &str, name: &str, body: &str) -> Result<String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// `prompt` with `files` listed under it, one dash each: the shape every
+/// reader of a sent turn recognises. `None` when both are empty.
+#[must_use]
+pub fn with_file_list(prompt: &str, files: &[&str]) -> Option<String> {
+    let mut body = prompt.trim().to_owned();
+    if !files.is_empty() {
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str("Attached files:");
+        for file in files {
+            body.push_str("\n- ");
+            body.push_str(file);
+        }
+    }
+    (!body.is_empty()).then_some(body)
+}
+
 /// Resolve a non-colliding path in `dir` for `name`. If `dir/name` is free use
 /// it; otherwise append `-1`, `-2`, … before the extension until a free path is
 /// found.

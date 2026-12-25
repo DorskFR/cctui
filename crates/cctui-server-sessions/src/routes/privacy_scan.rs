@@ -83,6 +83,8 @@ type JobRow = (
     chrono::DateTime<chrono::Utc>,
     Option<chrono::DateTime<chrono::Utc>>,
     Option<Value>,
+    Option<Vec<String>>,
+    Option<chrono::DateTime<chrono::Utc>>,
 );
 
 /// sqlx 0.9 takes only `&'static str`, so the shared column list is spliced at
@@ -92,7 +94,7 @@ macro_rules! job_query {
         concat!(
             "SELECT id, status, dry_run, cancel_requested, rows_total, rows_scanned, ",
             "rows_changed, substitutions, by_category, samples, error, created_at, ",
-            "finished_at, local_transcripts FROM privacy_scan_jobs ",
+            "finished_at, local_transcripts, session_ids, since FROM privacy_scan_jobs ",
             $tail
         )
     };
@@ -122,6 +124,8 @@ pub fn to_job(row: JobRow) -> PrivacyScanJob {
         created_at,
         finished_at,
         local_transcripts,
+        session_ids,
+        since,
     ) = row;
     let by_category: BTreeMap<String, i64> =
         serde_json::from_value(by_category).unwrap_or_default();
@@ -158,6 +162,8 @@ pub fn to_job(row: JobRow) -> PrivacyScanJob {
         created_at,
         finished_at,
         local_transcripts: local::summarize(local_transcripts),
+        session_ids,
+        since,
     }
 }
 
@@ -172,14 +178,55 @@ fn db_error(e: &sqlx::Error) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
+/// Whether everything a request reaches lies within what a preview covered.
+fn within_preview(
+    preview_sessions: Option<&[String]>,
+    preview_since: Option<chrono::DateTime<chrono::Utc>>,
+    req: &RescrubRequest,
+) -> bool {
+    let sessions = preview_sessions.is_none_or(|seen| {
+        req.session_ids.as_ref().is_some_and(|ids| ids.iter().all(|id| seen.contains(id)))
+    });
+    let period = preview_since.is_none_or(|from| req.since.is_some_and(|since| since >= from));
+    sessions && period
+}
+
+/// Whether an apply reaches rows the preview right before it did not cover.
+/// Without a preview as the last job there is nothing to compare with.
+pub async fn beyond_preview(
+    pool: &PgPool,
+    user_id: Uuid,
+    req: &RescrubRequest,
+) -> Result<bool, sqlx::Error> {
+    type Scope = (bool, Option<Vec<String>>, Option<chrono::DateTime<chrono::Utc>>);
+    let last: Option<Scope> = sqlx::query_as(
+        "SELECT dry_run, session_ids, since FROM privacy_scan_jobs \
+         WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(last.is_some_and(|(dry_run, sessions, since)| {
+        dry_run && !within_preview(sessions.as_deref(), since, req)
+    }))
+}
+
 /// `POST /api/v1/settings/rescrub`: start a scan and return its job id
 /// immediately. One scan per user at a time.
+///
+/// An apply that would rewrite more than the preview before it showed is
+/// refused with 409: the originals are not recoverable.
 pub async fn start<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Json(req): Json<RescrubRequest>,
 ) -> Result<Json<PrivacyScanJob>, StatusCode> {
     reap_stale(state.pool(), ctx.user_id).await.map_err(|e| db_error(&e))?;
+    if !req.dry_run
+        && beyond_preview(state.pool(), ctx.user_id, &req).await.map_err(|e| db_error(&e))?
+    {
+        return Err(StatusCode::CONFLICT);
+    }
 
     let id = Uuid::new_v4();
     let inserted = sqlx::query(
@@ -586,5 +633,27 @@ mod tests {
         assert_eq!((&wire["lines_unfit"], &wire["values_left"]), (&json!(1), &json!(5)));
         assert_eq!(wire["open_files_unknown"], json!(true));
         assert_eq!(local.substitutions, 0, "values left are never counted as masked");
+    }
+
+    #[test]
+    fn an_apply_stays_within_its_preview() {
+        let at = |day| {
+            use chrono::TimeZone;
+            chrono::Utc.with_ymd_and_hms(2026, 12, day, 0, 0, 0).single()
+        };
+        let ids = |list: &[&str]| Some(list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let apply =
+            |session_ids, since| super::RescrubRequest { dry_run: false, session_ids, since };
+
+        assert!(super::within_preview(None, None, &apply(None, None)));
+        assert!(super::within_preview(None, at(18), &apply(None, at(18))));
+        assert!(super::within_preview(None, at(18), &apply(None, at(19))));
+        assert!(!super::within_preview(None, at(18), &apply(None, at(17))));
+        assert!(!super::within_preview(None, at(18), &apply(None, None)), "all of the history");
+
+        let seen = ids(&["a", "b"]);
+        assert!(super::within_preview(seen.as_deref(), None, &apply(ids(&["b"]), None)));
+        assert!(!super::within_preview(seen.as_deref(), None, &apply(ids(&["c"]), None)));
+        assert!(!super::within_preview(seen.as_deref(), None, &apply(None, None)));
     }
 }

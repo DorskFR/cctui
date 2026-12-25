@@ -396,8 +396,9 @@ fn sort_for_delivery(items: &mut [ContextItem]) {
     });
 }
 
-/// The matching rules, then the explicit picks (by name; memories and
-/// prompts).
+/// The matching rules, then the explicit picks (memories and prompts, by id or
+/// by name). A name a memory and a prompt share means the one an earlier pick
+/// chose by id, else the memory.
 ///
 /// Enabling a rule is the consent; a memory attaches only when picked,
 /// whatever its filter matches. Picks are capped and come from `items` alone;
@@ -410,8 +411,13 @@ pub fn resolve_for_spawn(
     scope: &SpawnScope,
 ) -> Vec<ContextItem> {
     let mut chosen: Vec<ContextItem> = Vec::new();
-    for name in picks {
-        if let Some(item) = items.iter().find(|i| &i.name == name && i.kind != "rule")
+    for pick in picks {
+        let mut pickable = items.iter().filter(|i| i.kind != "rule");
+        let item = pickable.clone().find(|i| i.id.to_string() == *pick).or_else(|| {
+            let known = chosen.iter().any(|c| c.name == *pick);
+            pickable.find(|i| !known && i.name == *pick)
+        });
+        if let Some(item) = item
             && !chosen.iter().any(|c| c.id == item.id)
         {
             chosen.push(item.clone());
@@ -823,7 +829,7 @@ pub async fn remember_intent(
     let done = cctui_telemetry::db::traced(
         "INSERT INTO session_context (spawn_key, item_ids, scope) VALUES ($1, $2, $3) \
          ON CONFLICT (spawn_key) DO UPDATE SET item_ids = EXCLUDED.item_ids, \
-             scope = EXCLUDED.scope",
+             scope = EXCLUDED.scope, rules = '[]', memories = '[]', dropped = '[]'",
         |sql| sqlx::query(sql).bind(spawn_key).bind(&ids).bind(Jsonb(scope)).execute(pool),
     )
     .await;
@@ -963,7 +969,8 @@ async fn scope_of_session(
     }))
 }
 
-/// Never overwrites a scope the spawn stored.
+/// Never overwrites a scope the spawn stored. A session without one was not
+/// started by cctui, or before scopes were kept: it is long past its first turn.
 async fn adopt_scope(pool: &PgPool, session_id: &str) -> Option<StoredScope> {
     let scope = match scope_of_session(pool, session_id).await {
         Ok(scope) => scope?,
@@ -973,7 +980,8 @@ async fn adopt_scope(pool: &PgPool, session_id: &str) -> Option<StoredScope> {
         }
     };
     let done = sqlx::query(
-        "INSERT INTO session_context (spawn_key, scope) VALUES ($1, $2) \
+        "INSERT INTO session_context (spawn_key, scope) \
+         VALUES ($1, $2::jsonb || '{\"started\": true}'::jsonb) \
          ON CONFLICT (spawn_key) DO UPDATE SET scope = EXCLUDED.scope \
           WHERE session_context.scope IS NULL",
     )
@@ -995,7 +1003,8 @@ async fn skips_rules(pool: &PgPool, session_id: &str) -> bool {
 /// the owner's current set, then the memories and prompt frozen at spawn.
 ///
 /// What was delivered, at which version, and what did not fit is recorded for
-/// the session card; the session itself is told by [`cap::Fit::notice`].
+/// the session card; the session itself is told by [`cap::Fit::notice`]. A
+/// daemon also pulls to renew a token or to resume, see [`repeats_context`].
 ///
 /// `with_rules` is whether the launching daemon can deliver rules; one that
 /// predates them drops them silently, so they are neither sent nor recorded.
@@ -1012,6 +1021,7 @@ pub async fn for_launch(pool: &PgPool, session_id: &str, with_rules: bool) -> Ve
         Some(scope) => Some(scope),
         None => adopt_scope(pool, session_id).await,
     };
+    let repeats = repeats_context(scope.as_ref());
     let mut fit = cap::Fit::default();
     if let Some(scope) = scope.filter(|_| with_rules) {
         let scope = complete_scope(pool, scope).await;
@@ -1034,7 +1044,7 @@ pub async fn for_launch(pool: &PgPool, session_id: &str, with_rules: bool) -> Ve
         let dropped = fit.dropped_refs().into_iter().map(|r| r.name).collect::<Vec<_>>();
         tracing::warn!(%session_id, kept = fit.kept.len(), ?dropped, "rules past the launch cap");
     }
-    record_delivery(pool, session_id, &fit, &frozen).await;
+    record_delivery(pool, session_id, &fit, &frozen, repeats).await;
     let notice = fit.notice();
     fit.kept.into_iter().chain(notice).chain(frozen).collect()
 }
@@ -1043,15 +1053,36 @@ fn memory_refs(items: &[ContextItem]) -> Vec<AttachedContextRef> {
     items.iter().filter(|i| i.kind == "memory").map(attached_ref).collect()
 }
 
-async fn record_delivery(pool: &PgPool, session_id: &str, fit: &cap::Fit, frozen: &[ContextItem]) {
+/// Whether every launch of the session hands it its context anew. Codex takes
+/// it as instructions of the thread, on a resume too. Every other harness reads
+/// it once, in the first turn, and what a later pull resolves never reaches it.
+fn repeats_context(scope: Option<&StoredScope>) -> bool {
+    scope.and_then(|s| s.coords.adapter.as_deref()) == Some("codex")
+}
+
+/// Records the first delivery, and later ones only for a harness that
+/// `repeats` them. The `started` mark lives in the scope, so it follows the set
+/// onto the session's id and onto a fork, which holds what its parent holds.
+async fn record_delivery(
+    pool: &PgPool,
+    session_id: &str,
+    fit: &cap::Fit,
+    frozen: &[ContextItem],
+    repeats: bool,
+) {
     let rules: Vec<AttachedContextRef> = fit.kept.iter().map(attached_ref).collect();
     let done = sqlx::query(
-        "UPDATE session_context SET rules = $2, memories = $3, dropped = $4 WHERE spawn_key = $1",
+        "UPDATE session_context SET rules = $2, memories = $3, dropped = $4, \
+             scope = scope || '{\"started\": true}'::jsonb \
+          WHERE spawn_key = $1 \
+            AND ($5 OR NOT (coalesce(scope ? 'started', false) OR rules <> '[]' \
+                            OR memories <> '[]' OR dropped <> '[]'))",
     )
     .bind(session_id)
     .bind(Jsonb(rules))
     .bind(Jsonb(memory_refs(frozen)))
     .bind(Jsonb(fit.dropped_refs()))
+    .bind(repeats)
     .execute(pool)
     .await;
     if let Err(e) = done {
@@ -1127,6 +1158,16 @@ pub async fn grant(pool: &PgPool, session_id: &str, ids: &[Uuid]) -> Result<(), 
     .map(|_| ())
 }
 
+/// The prompt template the launch under `spawn_key` was given, if any.
+pub async fn template_of(
+    pool: &PgPool,
+    spawn_key: &str,
+) -> Result<Option<ContextItem>, sqlx::Error> {
+    let Some(intent) = intent_of(pool, spawn_key).await? else { return Ok(None) };
+    let items = get_many(pool, &intent.item_ids).await?;
+    Ok(items.into_iter().find(|i| i.kind == "prompt"))
+}
+
 /// The context a `CctuiAgent` child inherits: the pinned set of the profile it
 /// names, by name, the way the tool takes it, plus the rules its coordinates
 /// match.
@@ -1158,13 +1199,7 @@ pub async fn resolve_for_child(
         .fetch_optional(pool)
         .await
         .unwrap_or_default();
-        picks.extend(
-            pinned
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|id| items.iter().find(|i| &i.id == id))
-                .map(|i| i.name.clone()),
-        );
+        picks.extend(pinned.unwrap_or_default().iter().map(Uuid::to_string));
     }
     // A child inherits what its profile pins, never what its cwd happens to
     // match; its rules still apply, as on every launch.
@@ -2007,6 +2042,24 @@ mod tests {
     }
 
     #[test]
+    fn a_pick_by_id_tells_a_note_from_a_template_of_the_same_name() {
+        let note = item("memory", "review", "user", None);
+        let template = item("prompt", "review", "user", None);
+        let items = vec![note.clone(), template.clone()];
+        let kinds = |picks: &[String]| -> Vec<String> {
+            resolve_for_spawn(&items, &[], picks, &home()).into_iter().map(|i| i.kind).collect()
+        };
+        assert_eq!(kinds(&[template.id.to_string()]), ["prompt"]);
+        assert_eq!(kinds(&[note.id.to_string(), template.id.to_string()]), ["memory", "prompt"]);
+        assert_eq!(
+            kinds(&[template.id.to_string(), "review".to_owned()]),
+            ["prompt"],
+            "the page sends a profile's pins by name too"
+        );
+        assert_eq!(kinds(&["review".to_owned()]), ["memory"]);
+    }
+
+    #[test]
     fn an_unknown_pick_is_ignored_rather_than_failing_the_spawn() {
         let items = vec![item("memory", "known", "user", None)];
         let got = resolve_for_spawn(&items, &[], &["ghost".to_owned()], &SpawnScope::default());
@@ -2283,6 +2336,86 @@ mod tests {
         sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
     }
 
+    /// A daemon pulls the context again to renew a token and to resume. Only
+    /// codex hands it to the agent again, so only its record moves on.
+    #[tokio::test]
+    async fn a_later_pull_never_changes_what_a_first_turn_delivered() {
+        let Some(pool) = test_pool("context_first_turn_record").await else { return };
+        let uid = seed_user(&pool).await;
+        let everywhere = ContextMatch::default();
+        let rule = insert(&pool, uid, &rule_spec("house", "v1", everywhere), None, None)
+            .await
+            .expect("rule");
+        let mut keys = Vec::new();
+        for adapter in ["claude-code", "opencode", "gemini", "codex"] {
+            let key = format!("ctx-key-{}", Uuid::new_v4());
+            let scope = StoredScope {
+                user_id: uid,
+                coords: owned_at(uid, adapter, "/w"),
+                dispatched: false,
+            };
+            remember_intent(&pool, &key, &[], &scope).await;
+            for_launch(&pool, &key, true).await;
+            keys.push(key);
+        }
+        let mut edited = spec_of(&rule);
+        edited.body = "v2".into();
+        update(&pool, uid, rule.id, &edited, None).await.expect("edit").expect("found");
+        let held = async |key: &str| -> Vec<i32> {
+            let got = received_context(&pool, key).await.expect("read");
+            own_refs(got.rules, &[rule.id]).into_iter().map(|r| r.version).collect()
+        };
+
+        for (key, version) in keys.iter().zip([1, 1, 1, 2]) {
+            let pulled = only(for_launch(&pool, key, true).await, &[uid]);
+            assert_eq!(pulled[0].body, "v2", "the daemon is sent today's rules all the same");
+            assert_eq!(held(key).await, [version], "{key}");
+        }
+
+        let fork = format!("ctx-key-{}", Uuid::new_v4());
+        inherit_intent(&pool, &fork, &keys[0]).await;
+        for_launch(&pool, &fork, true).await;
+        assert_eq!(held(&fork).await, [1], "a fork holds its parent's first turn");
+        keys.push(fork);
+
+        sqlx::query("DELETE FROM session_context WHERE spawn_key = ANY($1)")
+            .bind(keys)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
+    }
+
+    #[tokio::test]
+    async fn a_rule_made_after_the_first_turn_is_not_listed_as_received() {
+        let Some(pool) = test_pool("context_rule_after_start").await else { return };
+        let uid = seed_user(&pool).await;
+        let key = format!("ctx-key-{}", Uuid::new_v4());
+        let scope = StoredScope {
+            user_id: uid,
+            coords: owned_at(uid, "claude-code", "/w"),
+            dispatched: false,
+        };
+        remember_intent(&pool, &key, &[], &scope).await;
+        for_launch(&pool, &key, true).await;
+        let session = format!("ctx-session-{}", Uuid::new_v4());
+        claim_intent(&pool, &session, Some(&key)).await;
+
+        let late = insert(&pool, uid, &rule_spec("late", "b", ContextMatch::default()), None, None)
+            .await
+            .expect("rule");
+        for_launch(&pool, &session, true).await;
+        let got = received_context(&pool, &session).await.expect("read");
+        assert!(own_refs(got.rules, &[late.id]).is_empty(), "the agent never saw it");
+
+        sqlx::query("DELETE FROM session_context WHERE spawn_key = ANY($1)")
+            .bind(vec![key, session])
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
+    }
+
     #[test]
     fn a_rule_naming_no_machine_is_an_all_machines_rule() {
         let all = rule("all", ContextMatch::default());
@@ -2383,6 +2516,7 @@ mod tests {
         let mut wide = spec_of(&everywhere);
         wide.match_.reach = ContextReach::AllUsers;
         update(&pool, owner, everywhere.id, &wide, None).await.expect("edit").expect("found");
+        remember_intent(&pool, &theirs, &[], &away).await;
         let delivered = only(for_launch(&pool, &theirs, true).await, &[owner]);
         assert_eq!(names(&delivered), ["everywhere"]);
         assert_eq!(

@@ -33,9 +33,20 @@ import {
 import {
   formatToolInput,
   looksMeta,
+  parseCctuiverseLinked,
+  parseRoomJoined,
   splitInjected,
   type InjectedBlock,
 } from "#lib/components/organisms/conversation/format.ts";
+import {
+  inboxBatchMarkdown,
+  parseInboxBatch,
+} from "#lib/components/organisms/conversation/inboxBatch.ts";
+import {
+  looksKeepaliveTick,
+  timerWake,
+} from "#lib/components/organisms/conversation/keepalive.ts";
+import { m } from "#lib/paraglide/messages.js";
 import { resultDisplayText } from "#lib/resultImages.ts";
 import {
   renderMarkdown,
@@ -127,6 +138,25 @@ function contextLabel(b: InjectedBlock): string {
     : "Previous conversation";
 }
 
+/** A user turn cctui wrote, named as the drawer names it; null for a human's. */
+function deliveredByCctui(
+  content: string,
+): { role: "marker" | "system"; text: string } | null {
+  const linked = parseCctuiverseLinked(content);
+  if (linked)
+    return { role: "marker", text: m.cctuiverse_linked_marker({ peer: linked.peer }) };
+  if (parseRoomJoined(content) !== null)
+    return { role: "marker", text: m.rooms_joined_marker() };
+  const inbox = parseInboxBatch(content);
+  if (inbox) return { role: "system", text: inboxBatchMarkdown(inbox) };
+  const wake = timerWake(content);
+  if (wake !== null)
+    return { role: "system", text: m.conversation_timer_wake({ prompt: wake }) };
+  return looksKeepaliveTick(content)
+    ? { role: "marker", text: m.conversation_keepalive_tick() }
+    : null;
+}
+
 /** What the export shows of one event, filters applied. A tool call has no
  *  text: each format prints its input in its own way. */
 function entriesOf(e: AgentEvent, opts: ExportOpts, seen: PollSeen): Entry[] {
@@ -172,6 +202,8 @@ function entriesOf(e: AgentEvent, opts: ExportOpts, seen: PollSeen): Entry[] {
           ...head,
           ...entry("peer", "peer", peer.body, peer.from ?? undefined),
         ];
+      const own = deliveredByCctui(content);
+      if (own) return [...head, ...entry(own.role, own.role, own.text)];
       const meta = looksMeta(content) || (!blocks.length && e.meta);
       const role = pollRole(content, meta, seen, e.turn_id);
       return [...head, ...entry(role, role, content)];

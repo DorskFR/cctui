@@ -549,7 +549,7 @@ async fn run(server: &Client, ws: &WsClient, drafts: &DraftSaver, effect: Effect
         | Effect::FetchMachineDirs { .. }
         | Effect::FetchRecentDirs
         | Effect::FetchSpawnMemory
-        | Effect::PutSpawnMemory { .. }
+        | Effect::RememberSpawn { .. }
         | Effect::RefreshCodexModels { .. }
         | Effect::SpawnSession { .. }
         | Effect::SaveSettings { .. }
@@ -720,11 +720,8 @@ async fn run_accounts(server: &Client, ws: &WsClient, effect: Effect) -> Vec<Act
                 Vec::new()
             }
         },
-        Effect::PutSpawnMemory { entries } => {
-            let payload = cctui_proto::drafts::SpawnMemoryPayload { entries };
-            if let Err(e) = server.put_spawn_memory(&payload).await {
-                tracing::warn!(%e, "cannot remember this spawn");
-            }
+        Effect::RememberSpawn { key, entry } => {
+            remember_spawn(server, key, *entry).await;
             Vec::new()
         }
         Effect::RefreshCodexModels { machine_id } => {
@@ -773,6 +770,26 @@ async fn run_accounts(server: &Client, ws: &WsClient, effect: Effect) -> Vec<Act
         },
         // Everything else is the first runner's.
         _ => Vec::new(),
+    }
+}
+
+/// The route replaces the whole map, so the entry goes into a fresh copy of it;
+/// without one nothing is written.
+async fn remember_spawn(
+    server: &Client,
+    key: String,
+    entry: cctui_proto::drafts::SpawnMemoryEntry,
+) {
+    let mut memory = match server.spawn_memory().await {
+        Ok(memory) => memory,
+        Err(e) => {
+            tracing::warn!(%e, "cannot read the spawn memory, this spawn is not remembered");
+            return;
+        }
+    };
+    super::spawn::remember(&mut memory.entries, key, entry);
+    if let Err(e) = server.put_spawn_memory(&memory).await {
+        tracing::warn!(%e, "cannot remember this spawn");
     }
 }
 

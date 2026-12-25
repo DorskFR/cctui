@@ -38,12 +38,26 @@ function withoutInjected(body: string): string {
 	return prose.trim() ? prose : body;
 }
 
+const AGENT_MESSAGE =
+	/^\s*<(cctui-peer-message|cross-session-message|cctui-room)\s([^>]*)>([\s\S]*?)(?:<\/\1>|$)/;
+
+/** `sender: words` of a message from another session or a room, out of its
+ *  envelope; any other body as it is. */
+function namedAgentMessage(body: string): string {
+	const found = AGENT_MESSAGE.exec(body);
+	if (!found) return body;
+	const [, , attrs, words] = found;
+	const sender =
+		/(?:^|\s)from-name="([^"]*)"/.exec(attrs) ?? /(?:^|\s)from="([^"]*)"/.exec(attrs);
+	return sender ? `${sender[1].split(' (')[0]}: ${words.trim()}` : body;
+}
+
 /** Mirrors the server's `preview_last_message` (drop the leading wrappers,
  *  collapse whitespace, cap at 200 chars) so patched excerpts match the next
  *  poll's. */
 export function lastMessageExcerpt(content: string): string {
 	const body = content.startsWith(USER_PREFIX) ? content.slice(USER_PREFIX.length) : content;
-	const collapsed = withoutInjected(body).split(/\s+/).filter(Boolean).join(' ');
+	const collapsed = namedAgentMessage(withoutInjected(body)).split(/\s+/).filter(Boolean).join(' ');
 	const chars = [...collapsed];
 	return chars.length > 200 ? `${chars.slice(0, 200).join('')}…` : collapsed;
 }

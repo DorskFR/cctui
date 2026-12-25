@@ -1,23 +1,24 @@
 import type { SpawnRequest } from '@bindings/SpawnRequest';
+import type { SpawnResponse } from '@bindings/SpawnResponse';
 import { harnessModelsFallback } from '#lib/domainTables.ts';
+import { m } from '#lib/paraglide/messages.js';
 import type { MacroSpec } from '#lib/settings.svelte.ts';
 
-/** Efforts a harness accepts (the spawn form's lists, minus the "default" blank);
- *  codex's older models also take `minimal`. */
-export const effortsFor = (adapter: string): readonly string[] => [
-	...(adapter === 'codex' ? ['minimal'] : []),
-	...harnessModelsFallback(adapter).efforts.filter(Boolean)
-];
+/** The server's `MAX_MACRO_PROMPT_CHARS`: it cuts off what is longer. */
+export const MACRO_PROMPT_MAX = 20_000;
 
-/** What the server keeps of each text, in characters; it cuts the rest without a word. */
-const MAX_TITLE = 120;
-const MAX_PROMPT = 20_000;
-const MAX_CWD = 400;
+export const macroPromptTooLong = (prompt: string): boolean =>
+	[...prompt.trim()].length > MACRO_PROMPT_MAX;
 
-const fits = (raw: string | null, max: number): boolean => {
-	const text = raw?.trim() ?? '';
-	return text !== '' && (text.length <= max || [...text].length <= max);
-};
+/** The efforts a harness offers, plus a stored one it no longer lists. */
+export function effortsFor(adapter: string, stored: string | null = null): string[] {
+	const efforts = harnessModelsFallback(adapter).efforts.filter(Boolean);
+	return stored && !efforts.includes(stored) ? [stored, ...efforts] : efforts;
+}
+
+/** What a run tells the user: an offline machine starts it later. */
+export const macroRunNotice = (mac: MacroSpec, res: Pick<SpawnResponse, 'status'>): string =>
+	res.status === 'queued' ? m.spawn_toast_queued() : m.macros_toast_started({ title: mac.title });
 
 export const newMacro = (id: string): MacroSpec => ({
 	id,
@@ -33,13 +34,13 @@ export const newMacro = (id: string): MacroSpec => ({
 	confirm: true
 });
 
-/** Which knobs a macro is missing, or has too long to be stored whole. */
+/** Which knobs a macro is missing before it can run. */
 export function macroProblems(mac: MacroSpec): ('title' | 'prompt' | 'machine' | 'cwd')[] {
 	const out: ('title' | 'prompt' | 'machine' | 'cwd')[] = [];
-	if (!fits(mac.title, MAX_TITLE)) out.push('title');
-	if (!fits(mac.prompt, MAX_PROMPT)) out.push('prompt');
+	if (!mac.title.trim()) out.push('title');
+	if (!mac.prompt.trim()) out.push('prompt');
 	if (!mac.machine_id) out.push('machine');
-	if (!fits(mac.working_dir, MAX_CWD)) out.push('cwd');
+	if (!mac.working_dir?.trim()) out.push('cwd');
 	return out;
 }
 

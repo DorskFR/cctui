@@ -92,6 +92,29 @@ pub async fn remember_child_context<S: SessionsContext>(
     state.remember_spawner(child_key, spawner, None).await;
 }
 
+/// Puts the child's prompt into the template its profile pins, as a spawn from
+/// the browser does. A template that can't be read leaves the prompt as it is.
+pub async fn apply_template(
+    pool: &sqlx::PgPool,
+    child_key: &str,
+    spec: &mut cctui_proto::adapter::SessionSpec,
+) {
+    let template = match crate::routes::context::template_of(pool, child_key).await {
+        Ok(Some(template)) => template,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(%child_key, error = %e, "child template lookup failed; spawning without it");
+            return;
+        }
+    };
+    spec.prompt = Some(crate::routes::spawn::fill_template(
+        &template.body,
+        spec.working_dir.as_deref().unwrap_or_default(),
+        spec.name.as_deref().unwrap_or_default(),
+        spec.prompt.as_deref().filter(|p| !p.trim().is_empty()),
+    ));
+}
+
 /// A child runs on its parent's machine, whoever owns it, and a dispatched
 /// parent's child is dispatched work too.
 pub async fn child_scope(
@@ -159,6 +182,13 @@ pub async fn spawn_child<S: SessionsContext>(
     let caller = machine_user(&state, &headers)
         .await
         .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+    let parent = state.load_parent(&session_id, caller).await?;
+    crate::routes::spawn::sharing::refuse_unconfirmed_child(
+        state.pool(),
+        &parent.session_id,
+        &req.adapter,
+    )
+    .await?;
     state.spawn_child(caller, &session_id, &req).await.map(Json)
 }
 
@@ -177,8 +207,8 @@ pub async fn message_child<S: SessionsContext>(
     let caller = machine_user(&state, &headers)
         .await
         .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
-    state.message_child(caller, &session_id, &req).await?;
-    Ok(Json(serde_json::json!({})))
+    let prompt_open = state.message_child(caller, &session_id, &req).await?;
+    Ok(Json(serde_json::json!({ "prompt_open": prompt_open })))
 }
 
 pub use cctui_server_kernel::dispatch_types::ChildCompletion;

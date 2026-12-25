@@ -332,15 +332,17 @@ impl ServerClient {
         answer(resp, "CctuiHistory refused").await
     }
 
+    /// Whether the child has a prompt open; an older server does not say.
     pub async fn message_child(
         &self,
         machine_key: &str,
         session_id: &str,
         req: &cctui_proto::api::MessageChildRequest,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let url = self.session_url(session_id, "message-child");
         let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
-        Self::agent_answer(resp).await.map(drop)
+        let answer = Self::agent_answer(resp).await?.json::<serde_json::Value>().await;
+        Ok(answer.is_ok_and(|a| a["prompt_open"] == true))
     }
 
     /// `resp` when it is a success, else why not: a refusal, or

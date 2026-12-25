@@ -199,7 +199,12 @@ impl Driver {
     /// one upsert per session and recovers any `SessionStarted` the previous
     /// connection lost. The next poll re-sends each one's current Status too,
     /// so a turn that ended while the link was down is not left reading busy.
+    ///
+    /// Their subagents follow with that poll.
     pub(super) async fn reannounce_live(&mut self) {
+        for subagent in self.subagents.values_mut() {
+            subagent.reannounce = true;
+        }
         let pending: Vec<(String, SessionMeta)> = {
             let Ok(cache) = self.announced_meta.lock() else { return };
             self.roster

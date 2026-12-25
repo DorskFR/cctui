@@ -70,7 +70,7 @@ async fn on_command_result<S: SessionsContext>(
             tracing::warn!(%command_id, "releasing a refused turn failed: {e}");
         }
     }
-    verdict::on_command_result(state.pool(), machine_id, command_id, ok, error.as_deref()).await;
+    verdict::on_command_result(state, machine_id, command_id, ok, error.as_deref()).await;
     let known = match state.machine_launches_find(&command_id.to_string(), None).await {
         Ok(known) => known,
         Err(error) => {

@@ -211,3 +211,25 @@ describe("exportMarkdown parity fixture", () => {
     expect(md).toBe(fx.expected);
   });
 });
+
+describe("turns cctui wrote", () => {
+  it("are never the user's", () => {
+    const md = conversationToMarkdown(
+      session,
+      [
+        text("▷ User: ship it", 1),
+        text("▷ User: [cctui inbox: 1 event]\n1. (n8n, t) ticket moved", 2),
+        text('▷ User: <cctuiverse-linked peer="bob" id="x">\nhi\n</cctuiverse-linked>', 3),
+        text('▷ User: <cctui-room-joined name="lane">\nYou were added.\n</cctui-room-joined>', 4),
+        text("▷ User: [cctui keep-alive timer 2026-12-25T09:00:00Z] check CI", 5),
+      ],
+      only("user", "system", "marker"),
+    );
+    expect(md.match(/User/g)).toHaveLength(1);
+    expect(md).toContain("ticket moved");
+    expect(md).toContain("Linked with bob");
+    expect(md).toContain("check CI");
+    expect(md).not.toContain("[cctui");
+    expect(md).not.toContain("<cctui");
+  });
+});

@@ -7,6 +7,7 @@ use axum::extract::{State, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response;
 use axum::response::IntoResponse;
+use cctui_proto::adapter::AdapterEvent;
 use cctui_proto::chunk::Reassembler;
 use cctui_proto::ws::{DaemonFrameDown, DaemonFrameUp};
 use cctui_server_kernel::auth::{Keepalive, SocketCredential};
@@ -20,8 +21,8 @@ use super::conn_limit::{ConnGuard, DAEMON_CONNS};
 use super::daemon_lost::{PENDING_DAEMON_LOST, schedule_daemon_lost};
 use super::decode::{MAX_TRANSFER_BYTES, STALE_TRANSFER};
 use super::frames::process_frame;
-use super::ingest::{Ingest, ingest_run};
-use super::ownership::{SessionOwners, admit, announced, claim_announced};
+use super::ingest::{Ingest, RETRY_DELAYS, ingest_run, is_outage, lost_to_outage, retrying};
+use super::ownership::{SessionOwners, announced, claim_announced, try_admit};
 use super::reconcile::{load_reconcile, load_resume_marks, load_scrub_config};
 use crate::context::SessionsContext;
 pub use crate::targets::daemon::transport::*;
@@ -107,7 +108,11 @@ async fn handle<S: SessionsContext>(
     let (priority_tx, priority_rx) = mpsc::channel::<DaemonFrameDown>(PRIORITY_CAPACITY);
     let mut conn = Conn::new(state, identity, shared);
     conn.register(&tx, priority_tx).await;
-    send_initial_frames(&conn.state, machine_id, &tx).await;
+    if !send_initial_frames(&conn.state, machine_id, &tx).await {
+        tracing::warn!(%machine_id, "daemon WS closed: its settings could not be loaded");
+        conn.close(&tx).await;
+        return;
+    }
     if !shared {
         crate::inbox::deliver::wake_machine(&conn.state, machine_id);
     }
@@ -249,28 +254,36 @@ impl<S: SessionsContext> Conn<S> {
             };
             let Some(frame) = decode_inbound(inbound) else { continue };
             match leaves_of(frame, &mut reasm, tx).await {
-                Leaves::Frames(leaves) => self.ingest_leaves(leaves).await,
+                Leaves::Frames(leaves) => {
+                    if !self.ingest_leaves(leaves).await {
+                        break;
+                    }
+                }
                 Leaves::Dropped => {}
                 Leaves::Closed => break,
             }
         }
     }
 
-    async fn ingest_leaves(&mut self, leaves: Vec<DaemonFrameUp>) {
-        let (machine_id, user_id, conn_id) = (self.machine_id, self.user_id, self.id);
-        let (state, bumps) = (&self.state, &self.bumps);
+    /// `false` when an outage of the database lost something the daemon can send
+    /// again. The connection then ends before a later transcript mark is stored:
+    /// on the next one the daemon resumes from the last stored mark.
+    async fn ingest_leaves(&mut self, leaves: Vec<DaemonFrameUp>) -> bool {
+        let (machine_id, user_id) = (self.machine_id, self.user_id);
         let mut run: Vec<Ingest> = Vec::new();
         for frame in leaves {
             if let Some((local_id, anchors)) = announced(&frame) {
-                self.owners.adopt(state.pool(), local_id, &anchors).await;
+                self.owners.adopt(self.state.pool(), local_id, &anchors).await;
             }
-            if let Some(local_id) = session_scope(&frame)
-                && !admit(&mut self.owners, state.pool(), local_id).await
-            {
-                continue;
+            if let Some(local_id) = session_scope(&frame) {
+                match admitted(&mut self.owners, self.state.pool(), local_id).await {
+                    Some(true) => {}
+                    Some(false) => continue,
+                    None => return false,
+                }
             }
             if let Some(local_id) = preview_session(&frame)
-                && !self.owners.reaches(state.pool(), local_id).await
+                && !self.owners.reaches(self.state.pool(), local_id).await
             {
                 continue;
             }
@@ -281,32 +294,50 @@ impl<S: SessionsContext> Conn<S> {
                 }
                 Err(frame) => *frame,
             };
-            ingest_run(state, bumps, machine_id, user_id, &mut run).await;
-            let announce = announced_session(&frame).map(str::to_owned);
-            if let Some(local_id) = &announce {
-                state.bus().bind_session_conn(local_id, conn_id);
-            }
-            let trace = frame_trace(&frame);
-            if let Err(err) = process_frame(state, bumps, machine_id, user_id, frame).await {
-                tracing::warn!(%err, %trace, "process_frame error");
-            }
-            if let Some(local_id) = announce
-                && claim_announced(&mut self.owners, state.pool(), state.bus(), conn_id, &local_id)
-                    .await
+            if !ingest_run(&self.state, &self.bumps, machine_id, user_id, &mut run).await
+                || !self.handle_frame(frame).await
             {
-                // First announcement only: these frames repeat constantly and
-                // the presence row is a DB upsert.
-                let first = self.announced.lock().is_ok_and(|mut set| set.insert(local_id.clone()));
-                if first {
-                    PENDING_DAEMON_LOST.announced(&local_id);
-                }
-                if first && let Ok(session) = Uuid::parse_str(&local_id) {
-                    let kind = cctui_server_kernel::extras_types::Kind::Session;
-                    state.register_conn(kind, session, conn_id).await;
-                }
+                return false;
             }
         }
-        ingest_run(state, bumps, machine_id, user_id, &mut run).await;
+        ingest_run(&self.state, &self.bumps, machine_id, user_id, &mut run).await
+    }
+
+    /// One frame that is not a held-back event; `false` as in
+    /// [`Self::ingest_leaves`].
+    async fn handle_frame(&mut self, frame: DaemonFrameUp) -> bool {
+        let (state, conn_id) = (&self.state, self.id);
+        let announce = announced_session(&frame).map(str::to_owned);
+        if let Some(local_id) = &announce {
+            state.bus().bind_session_conn(local_id, conn_id);
+        }
+        let trace = frame_trace(&frame);
+        let usage =
+            matches!(&frame, DaemonFrameUp::Event { event: AdapterEvent::TokenUsage { .. }, .. });
+        if let Err(err) =
+            process_frame(state, &self.bumps, self.machine_id, self.user_id, frame).await
+        {
+            tracing::warn!(%err, %trace, "process_frame error");
+            if usage && lost_to_outage(&err) {
+                return false;
+            }
+        }
+        if let Some(local_id) = announce
+            && claim_announced(&mut self.owners, state.pool(), state.bus(), conn_id, &local_id)
+                .await
+        {
+            // First announcement only: these frames repeat constantly and
+            // the presence row is a DB upsert.
+            let first = self.announced.lock().is_ok_and(|mut set| set.insert(local_id.clone()));
+            if first {
+                PENDING_DAEMON_LOST.announced(&local_id);
+            }
+            if first && let Ok(session) = Uuid::parse_str(&local_id) {
+                let kind = cctui_server_kernel::extras_types::Kind::Session;
+                state.register_conn(kind, session, conn_id).await;
+            }
+        }
+        true
     }
 
     /// Cleanup. Only drop the entry if it is STILL OURS. During a reconnect
@@ -415,30 +446,62 @@ async fn report_connect_flap<S: SessionsContext>(state: &S, machine_id: Uuid, us
     });
 }
 
-async fn send_initial_frames<S: SessionsContext>(
+/// Whether a frame of `local_id` may be processed; `None` when an outage of the
+/// database outlasts the retries, so that nobody can tell.
+async fn admitted(owners: &mut SessionOwners, pool: &sqlx::PgPool, local_id: &str) -> Option<bool> {
+    let mut answer = try_admit(owners, pool, local_id).await;
+    for delay in RETRY_DELAYS {
+        if !answer.as_ref().is_err_and(is_outage) {
+            break;
+        }
+        tokio::time::sleep(delay).await;
+        answer = try_admit(owners, pool, local_id).await;
+    }
+    match answer {
+        Ok(admitted) => Some(admitted),
+        Err(err) => {
+            tracing::warn!(%err, %local_id, "session ownership lookup failed; frame not taken");
+            (!is_outage(&err)).then_some(false)
+        }
+    }
+}
+
+/// Tell a new connection what is switched off, its adapters, the masking and
+/// where its transcripts stand.
+///
+/// `false` when one of them cannot be loaded. The connection must end then: a
+/// daemon that hears nothing would send on without masking, or without the rows
+/// the server is missing.
+pub async fn send_initial_frames<S: SessionsContext>(
     state: &S,
     machine_id: Uuid,
     tx: &mpsc::Sender<DaemonFrameDown>,
-) {
+) -> bool {
     // Ahead of Reconcile: the daemon must know what is off before any launch.
     if tx.send(features_frame(state.config().features)).await.is_err() {
         tracing::warn!("daemon tx closed before features");
     }
-    match load_reconcile(state, machine_id).await {
-        Ok(adapters) => {
-            let secret_scrub = load_scrub_config(state, machine_id).await;
-            if tx.send(DaemonFrameDown::Reconcile { adapters, secret_scrub }).await.is_err() {
-                tracing::warn!("daemon tx closed before reconcile");
-            }
-        }
+    let adapters = match retrying(|| load_reconcile(state, machine_id)).await {
+        Ok(adapters) => adapters,
         Err(err) => {
             tracing::error!(%err, "load_reconcile failed");
+            return false;
         }
+    };
+    let secret_scrub = match retrying(|| load_scrub_config(state, machine_id)).await {
+        Ok(secret_scrub) => secret_scrub,
+        Err(err) => {
+            tracing::error!(%err, "load_scrub_config failed");
+            return false;
+        }
+    };
+    if tx.send(DaemonFrameDown::Reconcile { adapters, secret_scrub }).await.is_err() {
+        tracing::warn!("daemon tx closed before reconcile");
     }
 
     // Resume marks must follow Reconcile: the daemon needs its adapters live to
     // route the marks to before it can clamp their tail cursors.
-    match load_resume_marks(state, machine_id).await {
+    match retrying(|| load_resume_marks(state, machine_id)).await {
         Ok(session_marks) if !session_marks.is_empty() => {
             let frame = DaemonFrameDown::ResumeMarks { session_marks, archived: Vec::new() };
             if tx.send(frame).await.is_err() {
@@ -446,8 +509,12 @@ async fn send_initial_frames<S: SessionsContext>(
             }
         }
         Ok(_) => {}
-        Err(err) => tracing::error!(%err, "load_resume_marks failed"),
+        Err(err) => {
+            tracing::error!(%err, "load_resume_marks failed");
+            return false;
+        }
     }
+    true
 }
 
 fn features_frame(features: cctui_proto::features::FeatureSet) -> DaemonFrameDown {
@@ -504,6 +571,14 @@ mod tests {
         assert!(core.iter().any(|f| f == "files"));
         let set = FeatureSet::all().without(Feature::Rooms).without(Feature::Voice);
         assert_eq!(off_of(set), ["rooms", "voice"]);
+    }
+
+    #[tokio::test]
+    async fn an_outage_leaves_open_whose_session_it_is() {
+        use uuid::Uuid;
+        let pool = cctui_server_kernel::test_support::unreachable_pool();
+        let mut owners = super::SessionOwners::new(Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(super::admitted(&mut owners, &pool, "s").await, None);
     }
 
     #[tokio::test(start_paused = true)]

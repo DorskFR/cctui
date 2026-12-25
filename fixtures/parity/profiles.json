@@ -1,5 +1,5 @@
 {
-  "_comment": "Spawn-profile rules: webui spawn/profiles.ts and cctui-clientcore::profiles must agree.",
+  "_comment": "Spawn-profile rules: webui spawn/profiles.ts. The terminal has no profiles.",
   "accounts": [
     {
       "id": "a1",

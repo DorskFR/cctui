@@ -501,7 +501,7 @@ impl Supervisor {
         let (frame_up_tx, mut frame_up_rx) = mpsc::channel::<DaemonFrameUp>(64);
         crate::preview::set_uplink(Some(frame_up_tx.clone()));
 
-        let mut scrub = CompiledPatterns::disabled();
+        let mut scrub = scrub_until_reconcile(crate::transcript_scrub::last_config());
 
         let mut ping = tokio::time::interval(self.ping_interval);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -584,7 +584,7 @@ impl Supervisor {
                     }
                     // Pause new events while a chunked transfer is in flight so a
                     // single WS carries one large transfer at a time.
-                    Some((adapter_id, event)) = event_rx.recv(), if active.is_none() => {
+                    Some((adapter_id, event)) = self.next_event(event_rx, hold.grace_end()), if active.is_none() => {
                         tracing::debug!(
                             %adapter_id,
                             kind = event_kind(&event),
@@ -623,6 +623,19 @@ impl Supervisor {
         crate::serverfeatures::reset();
         self.established.store(false, std::sync::atomic::Ordering::Relaxed);
         crate::framegate::Hold::new(tokio::time::Instant::now())
+    }
+
+    /// The next adapter event. It stays queued until the connection's first
+    /// `Reconcile`, or until `grace_end` with a server that sends none.
+    async fn next_event(
+        &self,
+        event_rx: &mut mpsc::Receiver<(String, AdapterEvent)>,
+        grace_end: tokio::time::Instant,
+    ) -> Option<(String, AdapterEvent)> {
+        if !self.established.load(std::sync::atomic::Ordering::Relaxed) {
+            tokio::time::sleep_until(grace_end).await;
+        }
+        event_rx.recv().await
     }
 
     /// A connection that ends before its announcement or grace serves what it
@@ -1605,6 +1618,13 @@ fn compile_scrub(cfg: &SecretScrubConfig) -> CompiledPatterns {
     redact::compile(cfg.enabled, &user, &cctui_crypto::vault_key()).honouring_unredacted()
 }
 
+/// The scrub set until the connection's `Reconcile`: the last known settings,
+/// else the defaults.
+fn scrub_until_reconcile(last: Option<SecretScrubConfig>) -> CompiledPatterns {
+    let defaults = || SecretScrubConfig { enabled: true, ..SecretScrubConfig::default() };
+    compile_scrub(&last.unwrap_or_else(defaults))
+}
+
 /// Redact secrets out of an event by round-tripping it through JSON and running
 /// [`redact::redact_json`] over every string leaf. User `<redacted>` spans are
 /// masked first and always; the detector pass is skipped when scrubbing is
@@ -1619,7 +1639,7 @@ pub(crate) fn scrub_event(event: AdapterEvent, scrub: &CompiledPatterns) -> Adap
         }
         AdapterEvent::TurnEnd { ref local_id, .. }
         | AdapterEvent::SessionEnded { ref local_id, .. } => {
-            held_deltas().remove(local_id);
+            held_deltas().forget(local_id);
             event
         }
         other => other,
@@ -1640,12 +1660,12 @@ pub(crate) fn scrub_event(event: AdapterEvent, scrub: &CompiledPatterns) -> Adap
     serde_json::from_value(value).unwrap_or(event)
 }
 
-/// Raw tail of each session's delta stream, with its item: detectors only
-/// match a whole secret, and the model streams one over several deltas.
-static HELD_DELTAS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (String, String)>>> =
+/// Raw tail of each item's delta stream: detectors only match a whole secret,
+/// and the model streams one over several deltas.
+static HELD_DELTAS: std::sync::OnceLock<std::sync::Mutex<crate::user_redact::Held>> =
     std::sync::OnceLock::new();
 
-fn held_deltas() -> std::sync::MutexGuard<'static, HashMap<String, (String, String)>> {
+fn held_deltas() -> std::sync::MutexGuard<'static, crate::user_redact::Held> {
     HELD_DELTAS
         .get_or_init(Default::default)
         .lock()
@@ -1653,14 +1673,10 @@ fn held_deltas() -> std::sync::MutexGuard<'static, HashMap<String, (String, Stri
 }
 
 fn scrub_delta(local_id: &str, item_id: &str, delta: &str, scrub: &CompiledPatterns) -> String {
-    let previous = held_deltas().remove(local_id);
-    let carry = match previous {
-        Some((item, text)) if item == item_id => text,
-        _ => String::new(),
-    };
+    let carry = held_deltas().take(local_id, item_id);
     let (emit, hold) = redact::split_streamed_secrets(&(carry + delta), scrub);
     if !hold.is_empty() {
-        held_deltas().insert(local_id.to_owned(), (item_id.to_owned(), hold));
+        held_deltas().put(local_id, item_id, hold);
     }
     emit
 }
@@ -2321,6 +2337,32 @@ mod tests {
             panic!("a delta stays a delta");
         };
         assert_eq!(next, "fresh ", "another item's carry is not prepended");
+    }
+
+    #[test]
+    fn scrub_event_never_relays_a_token_split_by_another_items_delta() {
+        let scrub = compile_scrub(&cctui_proto::ws::SecretScrubConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let show = |item: &str, text: &str| {
+            let event = AdapterEvent::TextDelta {
+                local_id: "split-s2".to_owned(),
+                item_id: item.to_owned(),
+                delta: text.to_owned(),
+            };
+            match scrub_event(event, &scrub) {
+                AdapterEvent::TextDelta { delta, .. } => delta,
+                other => panic!("a delta stays a delta: {other:?}"),
+            }
+        };
+        let first = show("m:0", "found ghp_ABCDEFGHIJKL");
+        let aside = show("m:1", "fresh te");
+        let last = show("m:0", "MNOPQRSTUVWX0123 in env ");
+        assert_eq!((first.as_str(), aside.as_str()), ("found ", "fresh "));
+        assert!(last.starts_with("[REDACTED:github_token"), "{last}");
+        assert!(last.ends_with("] in env "), "{last}");
+        assert_eq!(show("m:1", "xt "), "text ");
     }
 
     #[tokio::test]
@@ -3216,6 +3258,74 @@ mod tests {
         super::stop_adapters(&mut running).await;
     }
 
+    #[tokio::test]
+    async fn queued_events_go_out_under_the_settings_of_their_connection() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let supervisor = Supervisor::new(
+            ServerClient::new(format!("http://{addr}")),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let mut running: std::collections::HashMap<String, AdapterRunning> =
+            std::collections::HashMap::new();
+        let event = AdapterEvent::ToolUse {
+            local_id: "s".to_owned(),
+            payload: serde_json::json!({ "command": "queued acme-0042" }),
+        };
+        event_tx.send(("claude-code".to_owned(), event)).await.unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            // A server that is slow to read the settings.
+            tokio::time::sleep(super::BATCH_WINDOW * 3).await;
+            let reconcile = serde_json::json!({
+                "type": "reconcile",
+                "adapters": [],
+                "secret_scrub": {
+                    "enabled": true,
+                    "patterns": [{ "name": "acme", "regex": "acme-[0-9]{4}" }],
+                },
+            });
+            ws.send(Message::Text(reconcile.to_string().into())).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                let Message::Text(text) = msg else { continue };
+                if text.as_str().contains("queued") {
+                    return text.as_str().to_owned();
+                }
+            }
+            panic!("the event never came");
+        });
+        let run = Box::pin(supervisor.run_once(
+            CancellationToken::new(),
+            &mut running,
+            &event_tx,
+            &mut event_rx,
+        ));
+        let sent = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                sent = server => sent.unwrap(),
+                _ = run => panic!("the connection ended before the event was sent"),
+            }
+        })
+        .await
+        .expect("the event follows the settings");
+        assert!(sent.contains("queued [REDACTED:acme"), "{sent}");
+    }
+
+    #[test]
+    fn a_connection_starts_with_the_last_settings_or_the_defaults() {
+        let off = cctui_proto::ws::SecretScrubConfig::default();
+        assert!(super::scrub_until_reconcile(Some(off)).is_empty(), "switched off stays off");
+        assert!(!super::scrub_until_reconcile(None).is_empty(), "on by default");
+    }
+
     fn ended(local_id: &str) -> (String, AdapterEvent) {
         let reason = cctui_proto::adapter::EndReason::Completed;
         ("claude-code".to_owned(), AdapterEvent::SessionEnded { local_id: local_id.into(), reason })
@@ -3225,7 +3335,7 @@ mod tests {
     /// what the adapters emit while the link is down follows it on reconnect.
     #[tokio::test]
     async fn events_from_a_reconnect_gap_land_on_the_next_connection() {
-        use futures_util::StreamExt;
+        use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3242,7 +3352,9 @@ mod tests {
         event_tx.send(ended("batched-1")).await.unwrap();
         let reset = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
-            let ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            let reconcile = serde_json::json!({ "type": "reconcile", "adapters": [] });
+            ws.send(Message::Text(reconcile.to_string().into())).await.unwrap();
             tokio::time::sleep(super::BATCH_WINDOW / 5).await;
             drop(ws);
             listener
@@ -3261,6 +3373,7 @@ mod tests {
         assert_eq!(supervisor.pending_batch.lock().unwrap().frames.len(), 1, "parked, not dropped");
 
         event_tx.send(ended("offline-2")).await.unwrap();
+        // This server never sends a `Reconcile`; the events reach it all the same.
         let server = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();

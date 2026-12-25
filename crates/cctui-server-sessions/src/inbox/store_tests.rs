@@ -226,3 +226,27 @@ async fn only_a_dead_event_can_be_retried_by_its_owner() {
     );
     assert_eq!(retry(&pool, Some(uid), Uuid::new_v4()).await.unwrap(), Retry::NotFound);
 }
+
+#[tokio::test]
+async fn a_scheduled_message_retried_beside_a_due_event_still_goes_alone() {
+    let name = "inbox_retry_message";
+    let Some(pool) = pool(name).await else { return };
+    let (uid, sid) = seed_session(&pool, name).await;
+    let lane = session_lane(&pool, uid, &sid).await.unwrap();
+    insert_event(&pool, &event(lane, uid, Some("x"))).await.unwrap();
+    let (message, turn): (Uuid, Uuid) = sqlx::query_as(
+        "INSERT INTO inbox_events (lane_id, user_id, source, body, payload, status, batch_id) \
+         VALUES ($1, $2, 'human', 'go on', '{\"kind\": \"scheduled_message\"}'::jsonb, 'dead', \
+                 gen_random_uuid()) RETURNING id, batch_id",
+    )
+    .bind(lane)
+    .bind(uid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(retry(&pool, Some(uid), message).await.unwrap(), Retry::Retried { lane_id: lane });
+    let batch = super::claim::claim_batch(&pool, lane).await.unwrap();
+    let bodies: Vec<&str> = batch.iter().map(|e| e.body.as_str()).collect();
+    assert_eq!((bodies, batch[0].batch_id), (vec!["go on"], turn));
+}

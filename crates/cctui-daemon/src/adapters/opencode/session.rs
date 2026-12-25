@@ -671,19 +671,17 @@ impl OpenCodeSession {
     /// instruction channel of its own, so the preamble rides the first turn —
     /// and is delivered even when the spawn carried no prompt at all.
     fn first_turn(&self) -> Option<String> {
-        let prompt = self.params.prompt.clone().unwrap_or_default();
-        let body = if self.params.attachments.is_empty() {
-            prompt.trim().to_owned()
-        } else {
-            let files = self.params.attachments.join("\n");
-            format!("{prompt}\n\nAttached files:\n{files}").trim().to_owned()
-        };
+        let files: Vec<&str> = self.params.attachments.iter().map(String::as_str).collect();
+        let body = crate::adapters::uploads::with_file_list(
+            self.params.prompt.as_deref().unwrap_or_default(),
+            &files,
+        );
         let preamble = crate::preamble::for_launch(
             Some(self.params.key.as_str()).filter(|k| !k.is_empty()),
             &self.params.context,
             self.params.agent_mcp.is_some(),
         );
-        crate::preamble::merge(preamble, (!body.is_empty()).then_some(body))
+        crate::preamble::merge(preamble, body)
     }
 
     async fn await_health(&mut self, client: &OpenCodeClient) -> Result<Generation> {
@@ -1747,6 +1745,16 @@ mod tests {
         assert!(turn.starts_with("<cctui-session-context>"), "{turn}");
         assert!(turn.contains("### Worktrees\nnever switch branches"), "{turn}");
         assert!(turn.contains("review the diff"), "the prompt survives: {turn}");
+    }
+
+    #[test]
+    fn files_attached_at_the_start_are_listed_with_dashes() {
+        let (mut session, _rx, _client) = test_session(None);
+        session.params.attachments = vec!["/up/a.png".to_owned(), "/up/b c.txt".to_owned()];
+        assert_eq!(
+            session.first_turn().as_deref(),
+            Some("review the diff\n\nAttached files:\n- /up/a.png\n- /up/b c.txt")
+        );
     }
 
     /// A spawn with no context is sent its prompt and nothing else.

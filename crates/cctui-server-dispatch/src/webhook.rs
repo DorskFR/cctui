@@ -335,7 +335,7 @@ async fn decide(state: &impl DispatchContext, row: &PendingRow) -> Outcome {
         // nothing to probe; the time-based archive path is the only backstop.
         return Outcome::Wait;
     };
-    let Ok(Some(dispatcher)) = crate::dispatch::resolve_dispatcher(state, row.user_id, name).await
+    let Some(dispatcher) = crate::dispatch_liveness::dispatcher_for(state, row.user_id, name).await
     else {
         // Dispatcher gone/unreachable — wait; archive backstop still applies.
         return Outcome::Wait;

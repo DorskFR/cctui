@@ -284,3 +284,30 @@ async fn a_refusal_that_beats_the_settle_still_sends_the_batch_back() {
         ("pending", 1, Some(REFUSED))
     );
 }
+
+#[tokio::test]
+async fn the_owner_hears_of_a_batch_the_daemon_refused_for_the_last_time() {
+    let Some(mut lane) = Fixture::seed("inbox_verdict_dead_notice").await else { return };
+    lane.exec("UPDATE inbox_events SET attempts = 10 WHERE lane_id = $1").await;
+    lane.deliver().await;
+    let (command, _) = lane.handed().expect("the reply reached the daemon");
+
+    lane.verdict_on(&lane.state, command, false).await;
+
+    assert_eq!(lane.row().await.status, "dead");
+    let mut bodies: Vec<String> = Vec::new();
+    for _ in 0..100 {
+        bodies = sqlx::query_scalar(
+            "SELECT body FROM notifications WHERE user_id = $1 AND kind = 'inbox_stuck'",
+        )
+        .bind(lane.owner)
+        .fetch_all(&lane.state.pool)
+        .await
+        .unwrap();
+        if !bodies.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(matches!(&bodies[..], [one] if one.contains("session not running")), "{bodies:?}");
+}

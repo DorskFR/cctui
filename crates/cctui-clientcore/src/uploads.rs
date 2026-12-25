@@ -150,6 +150,64 @@ pub fn rewrite_file_tokens(text: &str, names: &[String], paths: &[String]) -> St
     out
 }
 
+/// Name each image at the head of the text, unless it already opens with it.
+///
+/// Claude swaps a staged image path for an image block, so a leading `[name]`
+/// run is the one copy of the image's name its transcript keeps.
+fn prefix_image_tokens(text: &str, images: &[&str]) -> String {
+    let run = leading_token_run(text);
+    let tokens: Vec<String> = images
+        .iter()
+        .map(|name| format!("[{name}]"))
+        .filter(|token| !run.contains(token.as_str()))
+        .collect();
+    match (tokens.is_empty(), text.is_empty()) {
+        (true, _) => text.to_owned(),
+        (false, true) => tokens.join(" "),
+        (false, false) => format!("{}\n{text}", tokens.join(" ")),
+    }
+}
+
+/// The `[…]` tokens a text opens with, whitespace between them included.
+fn leading_token_run(text: &str) -> &str {
+    let mut end = 0;
+    loop {
+        let rest = &text[end..];
+        let Some(inner) = rest.trim_start().strip_prefix('[') else { break };
+        let Some(close) = inner.find([']', '[', '\n']) else { break };
+        if close == 0 || !inner[close..].starts_with(']') {
+            break;
+        }
+        end = text.len() - inner.len() + close + 1;
+    }
+    &text[..end]
+}
+
+/// The message as the agent gets it once its files are staged: every path in a
+/// trailing block, worded as the web UI's `PromptAttachments.stage` words it.
+///
+/// `text` already carries the staged names; `images` says which paths are one.
+#[must_use]
+pub fn with_attached_files(text: &str, paths: &[String], images: &[bool]) -> String {
+    if paths.is_empty() {
+        return text.to_owned();
+    }
+    let image_names: Vec<&str> = paths
+        .iter()
+        .zip(images)
+        .filter(|(_, image)| **image)
+        .map(|(path, _)| basename(path))
+        .collect();
+    let prose = prefix_image_tokens(text, &image_names);
+    let header = match paths.len() {
+        1 => "Attached file:".to_owned(),
+        n => format!("Attached files ({n}):"),
+    };
+    let list: Vec<String> = paths.iter().map(|path| format!("- {path}")).collect();
+    let block = format!("{header}\n{}", list.join("\n"));
+    if prose.is_empty() { block } else { format!("{prose}\n\n{block}") }
+}
+
 fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
@@ -223,6 +281,7 @@ mod tests {
     use super::{
         UploadCaps, append_file_tokens, cap_error, default_caps, ext_for_type, fmt_size,
         merge_renamed, next_paste_index, rewrite_file_tokens, split_ext, unique_name,
+        with_attached_files,
     };
 
     fn names(list: &[&str]) -> Vec<String> {
@@ -296,6 +355,37 @@ mod tests {
             rewrite_file_tokens(text, &names(&["a.txt", "b.txt"]), &names(&["/w/a-2.txt"])),
             "[a-2.txt] [b.txt]"
         );
+    }
+
+    #[test]
+    fn staged_paths_reach_the_agent_worded_like_the_web_ui() {
+        assert_eq!(with_attached_files("hi", &[], &[]), "hi");
+        assert_eq!(
+            with_attached_files("see [a.txt]", &names(&["/up/a.txt"]), &[false]),
+            "see [a.txt]\n\nAttached file:\n- /up/a.txt"
+        );
+        assert_eq!(
+            with_attached_files("look", &names(&["/up/shot.png", "/up/b c.txt"]), &[true, false]),
+            "[shot.png]\nlook\n\nAttached files (2):\n- /up/shot.png\n- /up/b c.txt"
+        );
+        assert_eq!(
+            with_attached_files("", &names(&["/up/a.txt"]), &[false]),
+            "Attached file:\n- /up/a.txt"
+        );
+    }
+
+    #[test]
+    fn an_image_the_text_opens_with_is_not_named_twice() {
+        let at = |text: &str| {
+            with_attached_files(text, &names(&["/up/shot.png"]), &[true])
+                .split("\n\n")
+                .next()
+                .map(str::to_owned)
+        };
+        assert_eq!(at("[a.txt] [shot.png] why?").as_deref(), Some("[a.txt] [shot.png] why?"));
+        assert_eq!(at("why [shot.png]?").as_deref(), Some("[shot.png]\nwhy [shot.png]?"));
+        assert_eq!(at("[] [shot.png]").as_deref(), Some("[shot.png]\n[] [shot.png]"));
+        assert_eq!(at("").as_deref(), Some("[shot.png]"));
     }
 
     #[test]

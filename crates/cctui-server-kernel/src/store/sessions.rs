@@ -143,18 +143,23 @@ pub async fn upsert_registered(
     Ok(written)
 }
 
-/// The subset of `ids` whose session runs on a machine owned by `user_id`.
+/// SQL: session `s` belongs to the owner of its machine `m`. A row that names
+/// another user has no owner (`authz::session_owner`), so it is neither opened
+/// nor listed; an old row names nobody.
+pub const OWNER_AGREES: &str = "(s.user_id IS NULL OR s.user_id = m.user_id)";
+
+/// The subset of `ids` whose session `user_id` owns.
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, count = ids.len()))]
 pub async fn visible_session_ids(
     exec: impl PgExecutor<'_>,
     ids: &[String],
     user_id: uuid::Uuid,
 ) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT s.id FROM sessions s \
          LEFT JOIN machines m ON m.id = s.machine_uuid \
-         WHERE s.id = ANY($1) AND m.user_id = $2",
-    )
+         WHERE s.id = ANY($1) AND m.user_id = $2 AND {OWNER_AGREES}"
+    )))
     .bind(ids)
     .bind(user_id)
     .fetch_all(exec)

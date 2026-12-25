@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterAll, expect, it } from 'vitest';
 import { mergeDefaults, type MacroSpec } from '#lib/settings.svelte.ts';
-import { effortsFor, macroProblems, newMacro, spawnBodyFor } from './macros.logic';
+import { effortsFor, MACRO_PROMPT_MAX, macroProblems, macroPromptTooLong, newMacro, spawnBodyFor } from './macros.logic';
 
 let cases = 0;
 let wrong: string[] = [];
@@ -64,26 +64,28 @@ it('starts what it stores', () => {
 	settle();
 });
 
-// What is missing is named, in the order of the form, and so is a text the server would cut without a
-// word (title 120, prompt 20,000, folder 400 characters, counted as characters). Every combination.
+// What is missing is named, in the order of the form, and a prompt the server would cut without a word
+// (20,000 characters) is too long. Every combination.
 it('names what is missing or too long', () => {
-	const text = (max: number): [string, boolean][] => [['', false], [' \n', false], ['x', true], ['é'.repeat(max), true], [`  ${'😀'.repeat(max)} `, true], ['x'.repeat(max + 1), false], ['日'.repeat(max * 2), false]];
-	for (const [title, a] of text(120)) for (const [prompt, b] of text(20_000)) for (const machine_id of [null, '', 'host']) for (const [dir, d] of [[null, false] as const, ...text(400)]) {
+	const max = MACRO_PROMPT_MAX;
+	const prompts: [string, boolean, boolean][] = [['', false, false], [' \n', false, false], ['x', true, false], ['é'.repeat(max), true, false], [`  ${'😀'.repeat(max)} `, true, false], ['x'.repeat(max + 1), true, true], ['日'.repeat(max * 2), true, true]];
+	const texts: [string, boolean][] = [['', false], [' \n', false], ['x', true], [' é ', true]];
+	for (const [title, a] of texts) for (const [prompt, b, long] of prompts) for (const machine_id of [null, '', 'host']) for (const [dir, d] of [[null, false] as const, ...texts]) {
 		const want = [a ? '' : 'title', b ? '' : 'prompt', machine_id ? '' : 'machine', d ? '' : 'cwd'].filter(Boolean);
-		same([title.length, prompt.length, machine_id, dir?.length], macroProblems(full({ title, prompt, machine_id, working_dir: dir })), want);
+		same([title, prompt.length, machine_id, dir], [macroProblems(full({ title, prompt, machine_id, working_dir: dir })), macroPromptTooLong(prompt)], [want, long]);
 	}
 	same('new', macroProblems(newMacro('m')), ['title', 'prompt', 'machine', 'cwd']);
 	same('new', newMacro('m').confirm, true);
 	settle();
 });
 
-// A macro offers every effort its harness takes in the start form and none of another's; codex keeps
-// `minimal` beside them, for the older models. All harnesses.
+// A macro offers every effort its harness takes in the start form and none of another's, and a stored one
+// that is no longer listed stays in view. All harnesses.
 it('offers the efforts of the harness', () => {
 	const claude = ['low', 'medium', 'high', 'xhigh', 'max'];
 	for (const [adapter, want] of [['claude-code', claude], ['codex', [...claude, 'ultra']], ['opencode', []], ['gemini', []], ['goose', []]] as const) {
-		same(adapter, effortsFor(adapter).filter((e) => e !== 'minimal'), want);
+		for (const stored of [null, '', ...want]) same([adapter, stored], effortsFor(adapter, stored), want);
+		same([adapter, 'minimal'], effortsFor(adapter, 'minimal'), ['minimal', ...want]);
 	}
-	same('codex', effortsFor('codex')[0], 'minimal');
 	settle();
 });

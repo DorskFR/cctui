@@ -1,7 +1,10 @@
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{AppState, JobSpec, PgPool, PrivacyScanJob, StoredSamples, load, run, to_job};
+use super::{
+    AppState, JobSpec, PgPool, PrivacyScanJob, RescrubRequest, StoredSamples, beyond_preview, load,
+    run, to_job,
+};
 
 const TOKEN: &str = "ghp_ABCDEFGHIJKLMNOPQRSTUVWX0123";
 
@@ -299,6 +302,28 @@ async fn one_running_job_per_user() {
     cleanup(&pool, uid, machine).await;
 }
 
+#[tokio::test]
+async fn an_apply_beyond_the_last_preview_is_recognised() {
+    let Some((pool, uid, machine)) = setup("privacy_scan_scope").await else { return };
+    let apply = |since| RescrubRequest { dry_run: false, session_ids: None, since };
+    assert!(!beyond_preview(&pool, uid, &apply(None)).await.unwrap(), "no preview to hold it to");
+
+    let preview = insert_job(&pool, uid, true).await;
+    sqlx::query(
+        "UPDATE privacy_scan_jobs SET status = 'completed', since = now() - interval '7 days' \
+         WHERE id = $1",
+    )
+    .bind(preview)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let shown = job(&pool, preview).await;
+    assert!(shown.since.is_some(), "the job says what it covered");
+    assert!(!beyond_preview(&pool, uid, &apply(shown.since)).await.unwrap());
+    assert!(beyond_preview(&pool, uid, &apply(None)).await.unwrap());
+    cleanup(&pool, uid, machine).await;
+}
+
 #[test]
 fn identifier_warning_fires_only_for_user_patterns() {
     let samples = |examined: usize, with_value: usize| {
@@ -318,6 +343,8 @@ fn identifier_warning_fires_only_for_user_patterns() {
             json!({ cat: s }),
             None,
             chrono::Utc::now(),
+            None,
+            None,
             None,
             None,
         ))

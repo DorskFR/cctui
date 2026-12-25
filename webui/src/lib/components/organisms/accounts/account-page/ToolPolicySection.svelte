@@ -192,4 +192,5 @@
 	{/if}
 </Stack>
 
-<SaveBar {dirty} saving={saving.on} onsave={save} ondiscard={discard} />
+<!-- Saving replaces the whole policy, so not before the stored one is here. -->
+<SaveBar {dirty} invalid={!policy.data} saving={saving.on} onsave={save} ondiscard={discard} />

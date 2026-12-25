@@ -5,7 +5,7 @@ use cctui_proto::api::SpawnRequest;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::{Line, Span};
 
-use cctui_clientcore::spawn::SpawnFields;
+use cctui_clientcore::spawn::{NO_ACCOUNT, SpawnFields, pool_name};
 
 use super::SpawnSection;
 use crate::app::action::Effect;
@@ -21,6 +21,8 @@ pub enum Row {
     Model,
     Effort,
     ServiceTier,
+    /// Only while an account is remembered; Backspace hands the choice back.
+    Account,
     Mode,
     Prompt,
 }
@@ -52,6 +54,18 @@ pub fn rows_for(adapter: &str) -> Vec<Row> {
     }
     rows.push(Row::Mode);
     rows.push(Row::Prompt);
+    rows
+}
+
+/// The rows of this form: a remembered account shows ahead of the mode, so the
+/// lines above it stay where [`rows_for`] has them.
+fn shown_rows(fields: &SpawnFields) -> Vec<Row> {
+    let mut rows = rows_for(&fields.adapter_id);
+    if !fields.account.is_empty()
+        && let Some(at) = rows.iter().position(|r| *r == Row::Mode)
+    {
+        rows.insert(at, Row::Account);
+    }
     rows
 }
 
@@ -112,7 +126,7 @@ impl SpawnSection for CoreSection {
     }
 
     fn rows(&self, fields: &SpawnFields) -> usize {
-        rows_for(&fields.adapter_id).len()
+        shown_rows(fields).len()
     }
 
     fn lines(
@@ -121,7 +135,7 @@ impl SpawnSection for CoreSection {
         width: u16,
         fields: &SpawnFields,
     ) -> Vec<Line<'static>> {
-        let rows = rows_for(&fields.adapter_id);
+        let rows = shown_rows(fields);
         let mut out = Vec::with_capacity(rows.len() + 1);
         for (index, row) in rows.iter().enumerate() {
             out.push(row_line(fields, *row, focused == Some(index), width));
@@ -147,7 +161,7 @@ impl SpawnSection for CoreSection {
     }
 
     fn handle(&mut self, row: usize, key: KeyEvent, fields: &mut SpawnFields) -> Vec<Effect> {
-        let rows = rows_for(&fields.adapter_id);
+        let rows = shown_rows(fields);
         if let Some(row) = rows.get(row).copied() {
             edit(fields, row, key, &self.options);
         }
@@ -173,6 +187,7 @@ const fn label(row: Row) -> &'static str {
         Row::Model => "Model",
         Row::Effort => "Effort",
         Row::ServiceTier => "Tier",
+        Row::Account => "Account",
         Row::Mode => "Mode",
         Row::Prompt => "Prompt",
     }
@@ -185,13 +200,7 @@ fn value(f: &SpawnFields, row: Row) -> String {
         Row::Dir => f.working_dir.clone(),
         Row::Name => f.name.clone(),
         Row::Harness => f.adapter_id.clone(),
-        Row::Model => {
-            if codex {
-                f.model_codex.clone()
-            } else {
-                f.model_claude.clone()
-            }
-        }
+        Row::Model => f.model().to_owned(),
         Row::Effort => {
             if codex {
                 f.effort_codex.clone()
@@ -200,6 +209,7 @@ fn value(f: &SpawnFields, row: Row) -> String {
             }
         }
         Row::ServiceTier => f.service_tier.clone(),
+        Row::Account => account_text(&f.account),
         Row::Mode => {
             let mode = &f.permission_mode;
             MODES
@@ -209,6 +219,13 @@ fn value(f: &SpawnFields, row: Row) -> String {
         }
         Row::Prompt => f.prompt.lines().next().unwrap_or_default().to_owned(),
     }
+}
+
+fn account_text(account: &str) -> String {
+    if account == NO_ACCOUNT {
+        return "none, the machine's own login".to_owned();
+    }
+    pool_name(account).map_or_else(|| account.to_owned(), |pool| format!("pool {pool}"))
 }
 
 /// The prompt's remaining lines, capped so a long one cannot push the key
@@ -279,13 +296,7 @@ fn edit(f: &mut SpawnFields, row: Row, key: KeyEvent, options: &Options) {
         Row::Model if delta != 0 && !options.models.is_empty() => {
             let pickable: Vec<&str> =
                 options.models.iter().filter(|o| !o.disabled).map(|o| o.v.as_str()).collect();
-            let current = if codex { f.model_codex.clone() } else { f.model_claude.clone() };
-            let next = step_choice(&pickable, &current, delta);
-            if codex {
-                f.model_codex = next;
-            } else {
-                f.model_claude = next;
-            }
+            *f.model_mut() = step_choice(&pickable, f.model(), delta);
         }
         Row::Effort if delta != 0 && !options.efforts.is_empty() => {
             let levels: Vec<&str> = options.efforts.iter().map(String::as_str).collect();
@@ -297,9 +308,10 @@ fn edit(f: &mut SpawnFields, row: Row, key: KeyEvent, options: &Options) {
                 f.effort_claude = next;
             }
         }
-        Row::Model => {
-            let target = if codex { &mut f.model_codex } else { &mut f.model_claude };
-            type_into(target, key);
+        Row::Model => type_into(f.model_mut(), key),
+        Row::Account if key.code == KeyCode::Backspace => {
+            f.account.clear();
+            f.account_provider.clear();
         }
         Row::Effort => {
             let target = if codex { &mut f.effort_codex } else { &mut f.effort_claude };
@@ -310,7 +322,7 @@ fn edit(f: &mut SpawnFields, row: Row, key: KeyEvent, options: &Options) {
         }
         Row::Prompt if key.code == KeyCode::Enter => f.prompt.push('\n'),
         Row::Prompt => type_into(&mut f.prompt, key),
-        Row::Harness | Row::Mode | Row::ServiceTier => {}
+        Row::Harness | Row::Mode | Row::ServiceTier | Row::Account => {}
     }
 }
 
@@ -328,7 +340,10 @@ fn type_into(target: &mut String, key: KeyEvent) {
 mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    use super::{CoreSection, MODES, Row, auto_hint, mode_hint, rows_for, step_choice};
+    use super::{
+        CoreSection, MODES, NO_ACCOUNT, Row, auto_hint, mode_hint, rows_for, shown_rows,
+        step_choice,
+    };
     use cctui_clientcore::spawn::SpawnFields;
 
     use crate::app::spawn::SpawnSection;
@@ -444,6 +459,38 @@ mod tests {
         s.handle_at(model, key(KeyCode::Char('g')), &mut f);
         assert_eq!(f.model_codex, "g");
         assert_eq!(f.model_claude, "o", "the other harness keeps its pick");
+    }
+
+    #[test]
+    fn the_model_row_edits_the_model_a_compatible_endpoint_gets() {
+        let mut f = fields();
+        f.account = "router".to_owned();
+        f.account_provider = "anthropic-compatible".to_owned();
+        f.model_claude = "opus".to_owned();
+        let model = rows_for(&f.adapter_id).iter().position(|r| *r == Row::Model).unwrap();
+        CoreSection::default().handle_at(model, key(KeyCode::Char('x')), &mut f);
+        assert_eq!((f.model_account.as_str(), f.model_claude.as_str()), ("x", "opus"));
+    }
+
+    #[test]
+    fn a_remembered_account_shows_and_backspace_hands_the_choice_back() {
+        let section = CoreSection::default();
+        let shown = |f: &SpawnFields| {
+            section.lines(None, 60, f).iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        let mut f = fields();
+        assert!(!shown(&f).iter().any(|l| l.contains("Account")));
+        for (account, text) in
+            [("work", "work"), (NO_ACCOUNT, "own login"), ("\0pool:shared", "pool shared")]
+        {
+            f.account = account.to_owned();
+            let line = shown(&f).into_iter().find(|l| l.contains("Account")).unwrap();
+            assert!(line.contains(text), "{line}");
+        }
+        let row = shown_rows(&f).iter().position(|r| *r == Row::Account).unwrap();
+        CoreSection::default().handle_at(row, key(KeyCode::Backspace), &mut f);
+        assert!(f.account.is_empty());
+        assert_eq!(shown_rows(&f).len(), rows_for(&f.adapter_id).len());
     }
 
     #[test]
