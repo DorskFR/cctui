@@ -819,6 +819,22 @@ async fn found(pool: &PgPool, owner: &Owner, query: &str, started_by: StartedBy)
     ids
 }
 
+/// A Claude session gets its id at the launch and registers with that id alone.
+async fn launched_as(pool: &PgPool, owner: &Owner, command: Uuid, session: &str) {
+    sqlx::query(
+        "INSERT INTO machine_launches (command_id, session_id, machine_id, user_id, \
+             acting_user_id, adapter_id, working_dir, state) \
+         VALUES ($1, $2, $3, $4, $4, 'claude-code', '/w', 'accepted')",
+    )
+    .bind(command)
+    .bind(session)
+    .bind(owner.machine)
+    .bind(owner.user)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn a_presets_session_is_marked_with_its_trigger_and_can_be_filtered() {
     let Some(pool) = pool("preset_run_marks").await else { return };
@@ -864,8 +880,15 @@ async fn a_presets_session_is_marked_with_its_trigger_and_can_be_filtered() {
         strand(&pool, event, batch).await;
         preset_runs::remember(&pool, batch, Some(preset), &name).await;
         seed_run_session(&pool, &owner, &id(trigger), None).await;
-        preset_runs::claim(&pool, &id(trigger), Some(&batch.to_string())).await;
-        preset_runs::claim(&pool, &id(trigger), Some(&batch.to_string())).await;
+        let own_key = batch.to_string();
+        let spawn_key = if trigger == "cron" {
+            launched_as(&pool, &owner, batch, &id(trigger)).await;
+            None
+        } else {
+            Some(own_key.as_str())
+        };
+        preset_runs::claim(&pool, &id(trigger), spawn_key).await;
+        preset_runs::claim(&pool, &id(trigger), spawn_key).await;
     }
     seed_run_session(&pool, &owner, &id("child"), Some(&id("cron"))).await;
     seed_run_session(&pool, &owner, &id("hand"), None).await;

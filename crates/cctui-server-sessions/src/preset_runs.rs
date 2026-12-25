@@ -36,15 +36,20 @@ pub async fn remember(pool: &PgPool, batch_id: Uuid, preset_id: Option<Uuid>, na
     }
 }
 
-/// Give the session that registered the run its launch was recorded for.
+/// Give the session that registered the run its launch was recorded for. A
+/// Claude session registers under the id it was launched with and names no other
+/// key, so its run is found through the launch.
 pub async fn claim(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
     let done = sqlx::query(
-        "WITH gone AS (DELETE FROM session_runs \
+        "WITH keys AS (SELECT $1 AS key UNION SELECT $2 \
+                       UNION SELECT command_id::text FROM machine_launches WHERE session_id = $1), \
+              gone AS (DELETE FROM session_runs \
                         WHERE session_id IS NULL AND created_at < now() - interval '1 day' \
-                          AND spawn_key NOT IN ($1, $2)) \
+                          AND spawn_key NOT IN (SELECT key FROM keys)) \
          UPDATE session_runs SET session_id = $1 \
           WHERE spawn_key = (SELECT r.spawn_key FROM session_runs r \
-                              WHERE r.spawn_key IN ($1, $2) AND r.session_id IS NULL LIMIT 1) \
+                              WHERE r.spawn_key IN (SELECT key FROM keys) \
+                                AND r.session_id IS NULL LIMIT 1) \
             AND NOT EXISTS (SELECT 1 FROM session_runs r WHERE r.session_id = $1)",
     )
     .bind(session_id)
