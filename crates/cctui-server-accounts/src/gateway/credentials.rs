@@ -32,6 +32,7 @@ pub type ReloadRow = (
     Option<String>,
     Option<String>,
     String,
+    Option<serde_json::Value>,
 );
 
 /// Resolve a session token to its bound account.
@@ -530,7 +531,7 @@ pub async fn reload_account(state: &impl CredentialContext, id: Uuid) -> Option<
 async fn reload_with<'e>(db: impl sqlx::PgExecutor<'e>, key: &[u8], id: Uuid) -> Option<Account> {
     let row: Option<ReloadRow> = sqlx::query_as(
         "SELECT provider, encrypted_access_token, encrypted_refresh_token, expires_at, \
-                    provider_account_id, base_url, auth_scheme \
+                    provider_account_id, base_url, auth_scheme, provider_settings \
              FROM account_providers WHERE id = $1",
     )
     .bind(id)
@@ -538,8 +539,16 @@ async fn reload_with<'e>(db: impl sqlx::PgExecutor<'e>, key: &[u8], id: Uuid) ->
     .await
     .ok()
     .flatten();
-    let (provider, enc_access, enc_refresh, expires_at, provider_account_id, base_url, auth_scheme) =
-        row?;
+    let (
+        provider,
+        enc_access,
+        enc_refresh,
+        expires_at,
+        provider_account_id,
+        base_url,
+        auth_scheme,
+        provider_settings,
+    ) = row?;
     Some(Account {
         id,
         provider,
@@ -549,11 +558,11 @@ async fn reload_with<'e>(db: impl sqlx::PgExecutor<'e>, key: &[u8], id: Uuid) ->
         provider_account_id,
         base_url,
         auth_scheme,
-        // Only the token-refresh and usage-fetch paths reload; soft limits and
-        // request shaping run off `resolve_account`.
+        // Only the token-refresh and usage-fetch paths reload; soft limits run
+        // off `resolve_account`. The usage fetch reads the billing key name.
         soft_limits: cctui_proto::api::soft_limit::SoftLimits::default(),
         usage_notices: cctui_proto::api::gateway::UsageNotices::default(),
-        provider_settings: None,
+        provider_settings,
         rate_limits: cctui_proto::api::gateway::RateLimits::default(),
     })
 }
@@ -1045,6 +1054,34 @@ mod host_boundary_tests {
         assert!(!host.reauth.contains_key(&acct.id));
         assert!(wait_for_reauth(&host, acct.id, false).await.is_none());
         server.abort();
+        host.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_reloaded_account_names_its_billing_key() {
+        let Some(pool) = provider_pool("core_reload_provider_settings").await else { return };
+        let host = Host::new(pool, "http://127.0.0.1:1/unused".into());
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO account_providers (id, user_id, account_id, provider, auth_scheme, \
+                 provider_settings) \
+             VALUES ($1, $2, $3, 'fireworks', 'bearer', $4)",
+        )
+        .bind(id)
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(serde_json::json!({ "billing_api_key_name": "cctui" }))
+        .execute(&host.pool)
+        .await
+        .unwrap();
+
+        let acct = reload_account(&host, id).await.unwrap();
+        let settings = super::super::FireworksSettings::resolve(acct.provider_settings.as_ref());
+        assert_eq!(
+            settings.billing_api_key_name.as_deref(),
+            Some("cctui"),
+            "the usage read reconciles against this key's billing"
+        );
         host.pool.close().await;
     }
 
