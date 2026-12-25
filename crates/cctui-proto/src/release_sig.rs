@@ -109,6 +109,9 @@ pub fn update_decision(
 }
 
 #[cfg(test)]
+mod every_case;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
