@@ -1620,7 +1620,10 @@ async fn refuse_weakened_account_rules(
             account.extend(more);
         }
     }
-    inherited.extend(cctui_proto::hook_policy::normalize_rules(account).unwrap_or_default());
+    inherited.extend(
+        cctui_proto::hook_policy::normalize_rules(account)
+            .map_err(|e| bad_request(format!("the worker's accounts together: {e}")))?,
+    );
     effective_rules(&inherited, additions).map(drop).map_err(|e| bad_request(e.to_string()))
 }
 

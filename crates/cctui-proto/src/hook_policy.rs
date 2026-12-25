@@ -81,7 +81,7 @@ pub struct SessionHookPolicy {
 /// Harnesses whose daemon adapter converts a [`HookPolicy`] into native hooks.
 #[must_use]
 pub fn supports_hook_policy(adapter_id: &str) -> bool {
-    matches!(adapter_id, "claude-code" | "codex")
+    crate::adapter::takes_hooks(adapter_id)
 }
 
 /// Trim commands, drop blank ones and duplicates, and enforce the limits.

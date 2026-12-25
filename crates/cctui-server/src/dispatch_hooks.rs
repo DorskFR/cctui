@@ -179,7 +179,7 @@ macro_rules! impl_dispatch_account_store {
                 async fn account_rules(
                     &self,
                     session_id: &str,
-                ) -> Result<Vec<HookRule>, ::sqlx::Error> {
+                ) -> Result<Vec<HookRule>, PolicyError> {
                     hook_policy::account_rules(&self.$pool, session_id).await
                 }
                 async fn for_child(

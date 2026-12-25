@@ -126,6 +126,17 @@ fn a_harness_is_refused_wherever_it_is_started() {
         ("$'claude' -p $'it\\'s'", true),
         ("$\"codex\" x", true),
         ("$(which claude) -p x", true),
+        ("qwen -p x", true),
+        ("npx @qwen-code/qwen-code -p x", true),
+        ("goose", true),
+        ("goose run -t up", true),
+        ("goose --dir up run -t x", true),
+        ("~/.local/bin/agy acp", true),
+        ("goose up", false),
+        ("goose -dir db -v postgres \"$DSN\" up", false),
+        ("goose --dir=run sqlite3 a.db status", false),
+        ("yarn goose status", false),
+        ("qwen --version", false),
         ("claude --version", false),
         ("codex -h", false),
         ("which claude", false),
@@ -149,6 +160,42 @@ fn a_harness_is_refused_wherever_it_is_started() {
     }
     assert!(wrong.is_empty(), "{} of {cases}: {:?}", wrong.len(), &wrong[..wrong.len().min(8)]);
     searched(cases);
+}
+
+/// Every harness of the table is known by its program and its package, and the worker image looks
+/// for the same programs.
+#[test]
+fn every_harness_of_the_table_is_refused() {
+    let programs = cctui_proto::adapter::harness_programs();
+    for program in &programs {
+        let hit = launched_harness(&format!("{program} x"));
+        assert_eq!(hit, Ok(Some((*program).to_owned())));
+    }
+    let entrypoint = include_str!("../../../../../deploy/worker-entrypoint.sh");
+    assert!(entrypoint.contains(&format!("AGENT_BINS=\"{}\"\n", programs.join(" "))));
+}
+
+/// `Monitor` runs its command like `Bash`; only a call without one, for a socket, passes unread.
+#[test]
+fn a_monitor_is_judged_by_its_command() {
+    let answer = |tool: &str, input: &Value| {
+        decide(&json!({ "tool_name": tool, "tool_input": input }).to_string()).0
+    };
+    let (codex, ls) = (json!("codex exec y"), json!("tail -f x.log"));
+    let ws = json!({ "url": "wss://x" });
+    for (tool, input, code) in [
+        ("Monitor", json!({ "command": codex }), 2),
+        ("Monitor", json!({ "command": ls }), 0),
+        ("Monitor", json!({ "ws": ws }), 0),
+        ("Monitor", json!({ "ws": ws, "command": codex }), 2),
+        ("Monitor", json!({ "ws": ws, "cmd": codex }), 2),
+        ("Monitor", json!({ "ws": ws, "command": 7 }), 2),
+        ("Monitor", json!({ "ws": null }), 2),
+        ("Monitor", json!({}), 2),
+        ("Bash", json!({ "ws": ws }), 2),
+    ] {
+        assert_eq!(answer(tool, &input), code, "{tool} {input}");
+    }
 }
 
 /// The answer is 0, or 2 with a reason; anything that cannot be read is refused. Every command

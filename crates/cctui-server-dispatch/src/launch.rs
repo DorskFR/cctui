@@ -4,6 +4,7 @@ use crate::context::DispatchCore;
 use cctui_proto::adapter::AdapterCommand;
 use cctui_proto::models::MachineLiveness;
 use cctui_proto::ws::DaemonFrameDown;
+use cctui_server_kernel::accounts_types::PolicyError;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use uuid::Uuid;
@@ -85,8 +86,12 @@ pub async fn launch_durable(
     mut spawn: MachineSpawn,
 ) -> Result<(), LaunchError> {
     let command = spawn.command_id;
-    let rules =
-        crate::hooks::DispatchAccountStore::account_rules(state, &spawn.failed.session_id).await?;
+    let rules = crate::hooks::DispatchAccountStore::account_rules(state, &spawn.failed.session_id)
+        .await
+        .map_err(|error| match error {
+            PolicyError::Db(error) => LaunchError::Storage(error),
+            PolicyError::Rejected(reason) => LaunchError::Policy(reason),
+        })?;
     let carried = cctui_server_kernel::accounts_types::attach(&mut spawn.spec, rules)
         .map_err(LaunchError::Policy)?;
     crate::machine_launches::prepare(state.pool(), command, actor, &spawn.failed).await?;

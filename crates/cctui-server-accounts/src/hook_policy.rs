@@ -17,9 +17,10 @@ use uuid::Uuid;
 /// shell commands authored for its owner's machines, so they are withheld.
 ///
 /// # Errors
-/// The lookup failed: the caller must not launch without the rules.
+/// The lookup failed, or the rules are too many: the caller must not launch
+/// without them.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
-pub async fn account_rules(pool: &PgPool, session_id: &str) -> Result<Vec<HookRule>, sqlx::Error> {
+pub async fn account_rules(pool: &PgPool, session_id: &str) -> Result<Vec<HookRule>, PolicyError> {
     let rows: Vec<(Uuid, Uuid, Option<Uuid>, serde_json::Value)> = sqlx::query_as(
         "SELECT DISTINCT ON (p.account_id) p.account_id, a.user_id, st.user_id, p.hooks \
          FROM session_tokens st \
@@ -49,10 +50,13 @@ pub async fn account_rules(pool: &PgPool, session_id: &str) -> Result<Vec<HookRu
             );
         }
     }
-    Ok(merge_rules(stored))
+    merge_rules(stored)
 }
 
-fn merge_rules(stored: Vec<serde_json::Value>) -> Vec<HookRule> {
+/// # Errors
+/// The accounts hold more rules together than one session may carry. It must
+/// not start with fewer, or with none.
+fn merge_rules(stored: Vec<serde_json::Value>) -> Result<Vec<HookRule>, PolicyError> {
     let mut rules = Vec::new();
     for value in stored {
         match serde_json::from_value::<Vec<HookRule>>(value) {
@@ -60,9 +64,9 @@ fn merge_rules(stored: Vec<serde_json::Value>) -> Vec<HookRule> {
             Err(error) => tracing::warn!(%error, "unreadable account hook rules skipped"),
         }
     }
-    normalize_rules(rules).unwrap_or_else(|error| {
-        tracing::warn!(%error, "account hook rules over the limits; launching without them");
-        Vec::new()
+    normalize_rules(rules).map_err(|error| {
+        tracing::error!(%error, "the hook rules of the session's accounts together: no launch");
+        PolicyError::Rejected(format!("the session's accounts together: {error}"))
     })
 }
 
@@ -190,7 +194,7 @@ pub async fn for_relaunch(
 pub async fn inherited_rules(
     pool: &PgPool,
     parent_session_id: &str,
-) -> Result<Vec<HookRule>, sqlx::Error> {
+) -> Result<Vec<HookRule>, PolicyError> {
     let mut rules = vec![no_direct_harness_rule()];
     rules.extend(for_session(pool, parent_session_id).await?.rules);
     rules.extend(account_rules(pool, parent_session_id).await?);
@@ -366,7 +370,18 @@ mod tests {
             serde_json::json!("garbage"),
             serde_json::json!([{"event": "PreToolUse", "tool": "shell", "command": "deny"}]),
         ];
-        assert_eq!(merge_rules(stored), vec![deny_shell()]);
+        assert_eq!(merge_rules(stored).unwrap(), vec![deny_shell()]);
+    }
+
+    #[test]
+    fn accounts_with_too_many_rules_together_stop_the_launch() {
+        let rules = |from: usize, to: usize| {
+            let all: Vec<HookRule> = (from..to).map(|i| shell(&format!("r{i}"), None)).collect();
+            serde_json::to_value(all).unwrap()
+        };
+        assert_eq!(merge_rules(vec![rules(0, 40), rules(30, 64)]).unwrap().len(), 64);
+        let error = merge_rules(vec![rules(0, 40), rules(40, 65)]).unwrap_err();
+        assert!(error.to_string().contains("at most 64 hook rules"), "{error}");
     }
 
     async fn fixture(pool: &PgPool) -> (Uuid, Uuid) {

@@ -109,7 +109,7 @@ pub trait DispatchAccountStore: Sync {
     fn account_rules(
         &self,
         session_id: &str,
-    ) -> impl Future<Output = Result<Vec<HookRule>, sqlx::Error>> + Send;
+    ) -> impl Future<Output = Result<Vec<HookRule>, PolicyError>> + Send;
     fn for_child(
         &self,
         parent_session_id: &str,

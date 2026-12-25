@@ -1521,7 +1521,8 @@ done
         assert_eq!(config["bypass_hook_trust"], true, "{req}");
         assert_eq!(config["features.hooks"], true, "{req}");
         assert_eq!(config["hooks"]["PreToolUse"][0]["matcher"], "Bash", "{req}");
-        assert_eq!(config["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "deny-shell");
+        let command = config["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(command.ends_with(" --run 'deny-shell'"), "{command}");
     }
 
     #[tokio::test]
