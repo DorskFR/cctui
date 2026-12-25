@@ -1,4 +1,7 @@
-use super::credentials::{Account, current_access_token, reload_account};
+use super::credentials::{
+    Account, current_access_token, forced_refresh_held, hold_forced_refresh,
+    refresh_after_rejection, reload_account,
+};
 use super::{Family, FireworksSettings};
 use cctui_proto::api::soft_limit;
 pub use cctui_server_kernel::accounts_types::{
@@ -229,6 +232,26 @@ pub async fn fetch_openai_reset_credits(
     map_reset_credits(&body)
 }
 
+async fn send_openai_usage(
+    state: &impl UsageContext,
+    acct: &Account,
+    account_id: &str,
+    access_token: &str,
+) -> Result<reqwest::Response, StatusCode> {
+    state
+        .http_client()
+        .get(state.openai_usage_url())
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {access_token}"))
+        .header("chatgpt-account-id", account_id)
+        .header(reqwest::header::ACCEPT, "*/*")
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::warn!(account = %acct.id, "openai usage transport error: {e}");
+            StatusCode::BAD_GATEWAY
+        })
+}
+
 /// Fetch an OpenAI/codex account's real 5h/7d usage from `wham/usage`.
 ///
 /// Uses only stored OAuth data: a fresh Bearer via [`current_access_token`] and the account's
@@ -242,19 +265,13 @@ pub async fn fetch_openai_usage(
     acct: &Account,
     account_id: &str,
 ) -> Result<serde_json::Value, StatusCode> {
-    let access_token = current_access_token(state, acct).await?;
-    let resp = state
-        .http_client()
-        .get(state.openai_usage_url())
-        .header(reqwest::header::AUTHORIZATION, format!("Bearer {access_token}"))
-        .header("chatgpt-account-id", account_id)
-        .header(reqwest::header::ACCEPT, "*/*")
-        .send()
-        .await
-        .map_err(|e| {
-            tracing::warn!(account = %acct.id, "openai usage transport error: {e}");
-            StatusCode::BAD_GATEWAY
-        })?;
+    let mut access_token = current_access_token(state, acct).await?;
+    let mut resp = send_openai_usage(state, acct, account_id, &access_token).await?;
+    if let Some(fresh) = refreshed_after(state, acct, &access_token, resp.status()).await {
+        access_token = fresh;
+        resp = send_openai_usage(state, acct, account_id, &access_token).await?;
+        note_refreshed_read(acct, &access_token, resp.status());
+    }
     if !resp.status().is_success() {
         tracing::warn!(account = %acct.id, status = %resp.status(), "openai usage rejected");
         usage_rejected(state, acct, &resp);
@@ -613,6 +630,29 @@ async fn settle_read(
     }
 }
 
+/// A usage read is often the first to meet a revoked access token, on an idle
+/// account: refresh it like the proxy does instead of asking for a new login.
+async fn refreshed_after(
+    state: &impl UsageContext,
+    acct: &Account,
+    refused: &str,
+    status: reqwest::StatusCode,
+) -> Option<String> {
+    if status != reqwest::StatusCode::UNAUTHORIZED
+        || acct.is_static()
+        || forced_refresh_held(acct.id, refused)
+    {
+        return None;
+    }
+    refresh_after_rejection(state, acct, refused).await.ok()
+}
+
+fn note_refreshed_read(acct: &Account, fresh: &str, status: reqwest::StatusCode) {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        hold_forced_refresh(acct.id, fresh);
+    }
+}
+
 fn usage_rejected(state: &impl UsageContext, acct: &Account, resp: &reqwest::Response) {
     if let Some(wait) = super::usage_gate::parse_retry_after(resp.headers()) {
         super::usage_gate::ReadGate::global().retry_after(acct.id, wait);
@@ -626,14 +666,12 @@ fn usage_rejected(state: &impl UsageContext, acct: &Account, resp: &reqwest::Res
     }
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
-async fn fetch_anthropic_usage(
+async fn send_anthropic_usage(
     state: &impl UsageContext,
     acct: &Account,
-) -> Result<Option<serde_json::Value>, StatusCode> {
-    let account_id = acct.id;
-    let access_token = current_access_token(state, acct).await?;
-    let resp = state
+    access_token: &str,
+) -> Result<reqwest::Response, StatusCode> {
+    state
         .http_client()
         .get(state.anthropic_usage_url())
         .header(reqwest::header::AUTHORIZATION, format!("Bearer {access_token}"))
@@ -642,9 +680,24 @@ async fn fetch_anthropic_usage(
         .send()
         .await
         .map_err(|e| {
-            tracing::warn!(account = %account_id, "usage fetch transport error: {e}");
+            tracing::warn!(account = %acct.id, "usage fetch transport error: {e}");
             StatusCode::BAD_GATEWAY
-        })?;
+        })
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
+async fn fetch_anthropic_usage(
+    state: &impl UsageContext,
+    acct: &Account,
+) -> Result<Option<serde_json::Value>, StatusCode> {
+    let account_id = acct.id;
+    let mut access_token = current_access_token(state, acct).await?;
+    let mut resp = send_anthropic_usage(state, acct, &access_token).await?;
+    if let Some(fresh) = refreshed_after(state, acct, &access_token, resp.status()).await {
+        access_token = fresh;
+        resp = send_anthropic_usage(state, acct, &access_token).await?;
+        note_refreshed_read(acct, &access_token, resp.status());
+    }
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     if !status.is_success() {
         tracing::warn!(account = %account_id, %status, "usage fetch rejected");

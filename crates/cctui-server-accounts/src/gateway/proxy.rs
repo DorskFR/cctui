@@ -2,7 +2,10 @@ use super::config::{
     Family, FireworksSettings, GatewayPathError, SESSION_AFFINITY_HEADER, gateway_path_permitted,
     google_path_model, tees_response,
 };
-use super::credentials::{Account, current_access_token, refresh_after_rejection, resolve_account};
+use super::credentials::{
+    Account, current_access_token, forced_refresh_held, hold_forced_refresh,
+    refresh_after_rejection, resolve_account,
+};
 use super::failover::{failover_retry_response, pick_failover_target, rebind_session};
 use super::limits::{
     LimitContext, clear_account_reauth, clear_soft_limit_block, clear_soft_limit_block_for_token,
@@ -1282,8 +1285,9 @@ async fn send_upstream(
 /// Providers revoke OAuth access tokens before their stored expiry, so an
 /// upstream 401 on an OAuth account gets one forced refresh and one replay.
 /// The account is flagged for re-login only when that refresh fails or the
-/// replay is refused too. An account already flagged is not refreshed again,
-/// which bounds a storm of 401s to one refresh.
+/// replay is refused too. A refreshed token that is refused holds back further
+/// refreshes, which bounds a storm of 401s to one refresh. The re-login flag
+/// does not: a usage read or a passing refresh failure may have set it.
 async fn after_provider_401(
     state: &impl ProxyContext,
     acct: &Account,
@@ -1295,7 +1299,7 @@ async fn after_provider_401(
         flag_account_reauth(state, acct.id, reason);
         Err(Ok(auth_error(AuthStage::ProviderOauth, is_anthropic)))
     };
-    let Some(replay) = replay.filter(|_| !state.account_reauth().contains_key(&acct.id)) else {
+    let Some(replay) = replay.filter(|r| !forced_refresh_held(acct.id, &r.rejected_token)) else {
         return refused("upstream provider rejected account credentials");
     };
     let Ok(fresh) = refresh_after_rejection(state, acct, &replay.rejected_token).await else {
@@ -1310,6 +1314,7 @@ async fn after_provider_401(
     let request = replay.client.request(replay.method, &replay.url).headers(headers).body(body);
     let upstream = send_counted(state, acct, request).await?;
     if upstream.status() == reqwest::StatusCode::UNAUTHORIZED {
+        hold_forced_refresh(acct.id, &fresh);
         return refused("upstream provider rejected the account's refreshed credentials");
     }
     tracing::info!(account = %acct.id, "provider 401 recovered by a token refresh");

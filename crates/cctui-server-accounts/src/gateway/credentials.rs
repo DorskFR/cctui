@@ -390,6 +390,23 @@ const REFRESH_REJECTION_BACKOFF: Duration = Duration::from_mins(10);
 
 static REFRESH_REJECTIONS: LazyLock<RefreshRejections> = LazyLock::new(RefreshRejections::default);
 
+/// Access tokens the provider refused right after a forced refresh issued them:
+/// refreshing again would not help, so for a while it is not tried.
+static REFUSED_FRESH_TOKENS: LazyLock<RefreshRejections> =
+    LazyLock::new(RefreshRejections::default);
+
+/// Note that `fresh`, a token a forced refresh just returned, was refused too.
+pub fn hold_forced_refresh(account: Uuid, fresh: &str) {
+    REFUSED_FRESH_TOKENS.record(account, sha256(fresh), Instant::now());
+}
+
+/// Whether a forced refresh for the refused token `rejected` is held back by
+/// [`hold_forced_refresh`]. Any other token, a new login's included, is not.
+#[must_use]
+pub fn forced_refresh_held(account: Uuid, rejected: &str) -> bool {
+    REFUSED_FRESH_TOKENS.recently_rejected(account, &sha256(rejected), Instant::now())
+}
+
 /// A 400 (`invalid_grant`: revoked, rotated elsewhere or expired) or 401 from
 /// the token endpoint will not heal on retry; a 429 or 5xx might.
 #[must_use]
