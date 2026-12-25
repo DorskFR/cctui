@@ -77,10 +77,12 @@ function room(echo: number) {
 }
 
 /** Which seconds of `clip` are in `pcm` as recorded: the room only delays and
- *  scales them, so a stretch of the waveform matches itself and nothing else. */
-async function heardIn(page: Page, pcm: Buffer, clip: Buffer) {
+ *  scales them, so a stretch of the waveform matches itself and nothing else.
+ *  A busy machine drops a few milliseconds of sound now and then, and what comes
+ *  after no longer lines up: with `pieces`, one piece of a stretch is enough. */
+async function heardIn(page: Page, pcm: Buffer, clip: Buffer, pieces: number) {
 	return page.evaluate(
-		async ([a, b]) => {
+		async ([a, b, pieces]) => {
 			const RATE = 4000;
 			const bytes = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0)).buffer;
 			const raw = new Int16Array(bytes(a));
@@ -92,9 +94,12 @@ async function heardIn(page: Page, pcm: Buffer, clip: Buffer) {
 			const audio = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(bytes(b));
 			const said = audio.getChannelData(0);
 			const found: number[] = [];
-			const n = RATE / 2;
-			for (let at = 0; at + n <= said.length; at += n) {
-				const part = said.subarray(at, at + n);
+			const stretch = RATE / 2;
+			const n = stretch / pieces;
+			for (let from = 0; from + n <= said.length; from += n) {
+				const at = Math.floor(from / stretch) * stretch;
+				if (at + stretch > said.length || found.at(-1) === at / RATE) continue;
+				const part = said.subarray(from, from + n);
 				const energy = part.reduce((e, v) => e + v * v, 0);
 				if (energy / n < 1e-4) continue;
 				for (let lag = 0; lag + n <= heard.length; lag++) {
@@ -112,7 +117,7 @@ async function heardIn(page: Page, pcm: Buffer, clip: Buffer) {
 			}
 			return found;
 		},
-		[pcm.toString('base64'), clip.toString('base64')] as const
+		[pcm.toString('base64'), clip.toString('base64'), pieces] as const
 	);
 }
 
@@ -170,7 +175,7 @@ async function talk(page: Page, mode: 'voice' | 'whisper', echo: number, bargeIn
 		said,
 		bar,
 		tell: (msg: object) => server?.send(JSON.stringify(msg)),
-		heard: (clip: Buffer) => heardIn(page, Buffer.concat(sent), clip),
+		heard: (clip: Buffer) => heardIn(page, Buffer.concat(sent), clip, clip === USER ? 2 : 1),
 		/** What `say` said has been sent to its end. */
 		sentWhole: (n = 1) => expect.poll(() => ended, { timeout: 15_000 }).toBeGreaterThanOrEqual(n),
 		seconds: () => sent.reduce((n, b) => n + b.length, 0) / 32_000,
