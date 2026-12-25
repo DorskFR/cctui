@@ -20,7 +20,7 @@ use crate::context::SessionsContext;
 
 /// How long a machine is back before it is told: past the undo window, and long
 /// enough for what its daemon had queued.
-const BACKLOG: Duration = Duration::from_secs(60);
+const BACKLOG: Duration = Duration::from_mins(1);
 
 /// A machine heard from within this time is there: three heartbeats.
 const HEARD_WITHIN: Duration = Duration::from_secs(90);
