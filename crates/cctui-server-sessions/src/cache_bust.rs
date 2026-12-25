@@ -18,8 +18,10 @@ const HIT_FRACTION: f64 = 0.5;
 /// system-reminder can shrink one slightly.
 const LINEAGE_SLACK: f64 = 1.25;
 
-/// Anthropic bills a cache write at 1.25x the base input rate.
+/// Anthropic bills a write to the five-minute cache at 1.25x the base input
+/// rate, and one to the one-hour cache at twice that rate.
 const CACHE_WRITE_MULTIPLIER: f64 = 1.25;
+const ONE_HOUR_WRITE_MULTIPLIER: f64 = 2.0;
 
 /// Beyond this gap the 1h cache TTL has expired and a miss is expected.
 #[must_use]
@@ -38,6 +40,34 @@ pub struct Turn {
     /// Set only on Fireworks turns, from when the gateway still reshaped their
     /// bodies; it now forwards every body verbatim and records `false`.
     pub gateway_rewrote_body: bool,
+    /// Written to the one-hour cache: see [`one_hour_cache`].
+    pub one_hour_cache: bool,
+}
+
+/// Whether a session's Claude turns go to the one-hour cache. `short`: its
+/// account turned that cache off.
+#[must_use]
+pub fn one_hour_cache(adapter_id: Option<&str>, model: Option<&str>, short: bool) -> bool {
+    let ttl = crate::keepalive::ttl_secs(adapter_id, model, short);
+    model.is_some_and(|m| m.to_lowercase().contains("claude"))
+        && i64::from(ttl) >= ttl_window().num_seconds()
+}
+
+/// The harness of a session, and whether its account turned the one-hour cache
+/// off, for [`one_hour_cache`].
+pub async fn cache_facts(
+    pool: &sqlx::PgPool,
+    session_id: &str,
+) -> sqlx::Result<(Option<String>, bool)> {
+    let facts: Option<(Option<String>, bool)> = sqlx::query_as(
+        "SELECT s.adapter_id, \
+                EXISTS (SELECT 1 FROM session_short_cache sc WHERE sc.session_id = s.id) \
+         FROM sessions s WHERE s.id = $1",
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(facts.unwrap_or_default())
 }
 
 impl Turn {
@@ -82,11 +112,17 @@ impl Reason {
 
 /// USD wasted re-writing `lost` tokens that should have been read from cache.
 #[must_use]
-pub fn lost_usd(catalog: Option<&serde_json::Value>, model: Option<&str>, lost: u64) -> f64 {
+pub fn lost_usd(
+    catalog: Option<&serde_json::Value>,
+    model: Option<&str>,
+    lost: u64,
+    one_hour: bool,
+) -> f64 {
     let Some(price) = model.and_then(|m| crate::cost::price_for_model(catalog, m)) else {
         return 0.0;
     };
-    let delta = price.input.mul_add(CACHE_WRITE_MULTIPLIER, -price.cached_input);
+    let write = if one_hour { ONE_HOUR_WRITE_MULTIPLIER } else { CACHE_WRITE_MULTIPLIER };
+    let delta = price.input.mul_add(write, -price.cached_input);
     (lost as f64 * delta.max(0.0)) / 1_000_000.0
 }
 
@@ -154,7 +190,12 @@ pub fn compute(
                 turns[i].message_id.clone(),
                 Bust {
                     lost_tokens: lost,
-                    lost_usd: lost_usd(catalog, turns[i].model.as_deref(), lost),
+                    lost_usd: lost_usd(
+                        catalog,
+                        turns[i].model.as_deref(),
+                        lost,
+                        turns[i].one_hour_cache,
+                    ),
                     reason,
                 },
             );
@@ -198,6 +239,8 @@ pub async fn judge_latest(pool: &sqlx::PgPool, session_id: &str, mut turn: Turn)
             cache_creation,
             created_at: at,
             gateway_rewrote_body: rewrote,
+            // Judged without a catalog: no price is worked out.
+            one_hour_cache: false,
         })
         .collect();
     turns.push(turn);
@@ -235,6 +278,7 @@ pub async fn trace_annotation(
         cache_creation: field("cache_creation_input_tokens"),
         created_at: Utc::now(),
         gateway_rewrote_body: false,
+        one_hour_cache: false,
     };
     judge_latest(pool, session_id, turn)
         .await
@@ -259,6 +303,7 @@ mod tests {
             cache_creation: cc,
             created_at: at(mins),
             gateway_rewrote_body: false,
+            one_hour_cache: false,
         }
     }
 
@@ -289,6 +334,26 @@ mod tests {
         // 15 * 1.25 - 1.5 = 17.25 per mtok.
         assert!((b.lost_usd - (172_523.0 * 17.25 / 1_000_000.0)).abs() < 1e-9);
         assert!(!busts.contains_key("a"));
+    }
+
+    #[test]
+    fn a_lost_one_hour_cache_costs_twice_the_input_rate() {
+        let mut bust = turn("bust", 100, 28_977, 172_992, 2);
+        bust.one_hour_cache = true;
+        let busts = compute(&[turn("a", 266, 200_968, 266, 0), bust], Some(&catalog()));
+        // 15 * 2 - 1.5 = 28.50 per mtok.
+        assert!((busts["bust"].lost_usd - (172_523.0 * 28.5 / 1_000_000.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn only_claude_code_on_a_claude_model_writes_the_one_hour_cache() {
+        let (cc, claude) = (Some("claude-code"), Some("claude-opus-5"));
+        assert!(one_hour_cache(cc, claude, false));
+        assert!(!one_hour_cache(cc, claude, true), "the account turned it off");
+        assert!(!one_hour_cache(Some("opencode"), claude, false));
+        assert!(!one_hour_cache(None, claude, false));
+        assert!(!one_hour_cache(cc, Some("accounts/fireworks/models/kimi-k3"), false));
+        assert!(!one_hour_cache(Some("codex"), Some("gpt-5.6-sol"), false));
     }
 
     #[test]
