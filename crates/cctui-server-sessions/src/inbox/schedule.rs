@@ -3,9 +3,11 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::Source;
+use super::claim::busy_or_asking_sql;
 use super::preset::{REGISTER_WAIT_SECS, lane as preset_lane};
 use super::store::{self, Inserted, NewEvent};
 use crate::context::SessionsContext;
+use crate::keepalive::at_rest_sql;
 use crate::presets::tz;
 use crate::routes::inbox::DEFAULT_TOPIC;
 
@@ -38,9 +40,11 @@ struct Due {
 const STUCK_EVENT_SECS: i64 = 3600;
 
 /// A run is live while its event waits, its spawn has yet to register, or its
-/// session is mid-turn.
-const LIVE_SQL: &str = "\
-    SELECT EXISTS ( \
+/// session is mid-turn, at an open prompt or out of budget.
+///
+/// One whose last reply merely ended with a question is done.
+const LIVE_SQL: &str = concat!(
+    "SELECT EXISTS ( \
         SELECT 1 FROM inbox_lanes l \
         LEFT JOIN machine_launches ml ON ml.command_id = l.spawn_command_id \
         WHERE l.id = $1 AND ( \
@@ -61,8 +65,12 @@ const LIVE_SQL: &str = "\
                                 WHERE e.lane_id = l.id AND e.status = 'delivered' \
                                 ORDER BY e.seq DESC LIMIT 1)) \
                   AND s.status NOT IN ('ended', 'archived', 'failed', 'inactive') \
-                  AND (COALESCE(s.tempo, '') IN ('blocked', 'active') \
-                       OR COALESCE(s.agent_state, '') IN ('working', 'running')))))";
+                  AND ",
+    busy_or_asking_sql!(),
+    " AND (s.soft_limit_reason IS NOT NULL OR NOT ",
+    at_rest_sql!(),
+    "))))"
+);
 
 pub async fn run_is_live(pool: &PgPool, lane_id: Uuid) -> sqlx::Result<bool> {
     sqlx::query_scalar(LIVE_SQL)
@@ -256,8 +264,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        DEFAULT_TOPIC, SKIPPED, STUCK_EVENT_SECS, backfill_of, fire_due_of, preset_lane, run_now,
-        scheduled_body, source_id,
+        DEFAULT_TOPIC, SKIPPED, STUCK_EVENT_SECS, backfill_of, fire_due_of, preset_lane,
+        run_is_live, run_now, scheduled_body, source_id,
     };
     use crate::presets::store_tests::seed_owner;
     use crate::presets::{store, validate};
@@ -497,7 +505,32 @@ mod tests {
         let mid_turn = tick(&pool, preset.id, 15).await;
         assert_eq!(mid_turn, ["delivered", "cancelled", "cancelled"], "its session is working");
 
-        sqlx::query("UPDATE sessions SET agent_state = 'idle' WHERE id = $1")
+        sqlx::query("UPDATE sessions SET tempo = 'blocked', agent_state = 'blocked' WHERE id = $1")
+            .bind(&session)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO stream_events (session_id, event_type, payload) \
+             VALUES ($1, 'message', '{\"role\": \"assistant\", \"text\": \"Shall I go on?\"}')",
+        )
+        .bind(&session)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let lane = preset_lane(&pool, owner.user, preset.id, DEFAULT_TOPIC).await.unwrap();
+        assert!(!run_is_live(&pool, lane).await.unwrap(), "it only asks the user something");
+        sqlx::query(
+            "INSERT INTO open_prompts (session_id, kind, request_id, event) \
+             VALUES ($1, 'question', '', '{}'::jsonb)",
+        )
+        .bind(&session)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(run_is_live(&pool, lane).await.unwrap(), "it waits at an open prompt");
+
+        sqlx::query("UPDATE sessions SET tempo = 'idle', agent_state = 'idle' WHERE id = $1")
             .bind(&session)
             .execute(&pool)
             .await
@@ -509,6 +542,71 @@ mod tests {
         let allow = store::create(&pool, owner.user, &validate(&allow).unwrap()).await.unwrap();
         tick(&pool, allow.id, 5).await;
         assert_eq!(tick(&pool, allow.id, 10).await, ["pending", "pending"], "allow queues");
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_run_does_not_wait_for_an_answer_to_the_last_one() {
+        use crate::inbox::Source;
+        use crate::inbox::claim::{LaneFilter, claim_batch, claim_lanes};
+        use crate::inbox::store::{NewEvent, insert_event};
+
+        let Some(pool) = pool("a_scheduled_run_does_not_wait_for_an_answer").await else { return };
+        let owner = seed_owner(&pool, "cronasks").await;
+        let req = request(owner.machine, Some("0 9 * * *"));
+        let preset = store::create(&pool, owner.user, &validate(&req).unwrap()).await.unwrap();
+        let session = format!("asks-{}", preset.id);
+        sqlx::query(
+            "INSERT INTO sessions (id, machine_id, machine_uuid, user_id, working_dir, status, \
+             adapter_id, tempo, agent_state) VALUES ($1, $2, $2, $3, '/w', 'active', \
+             'claude-code', 'blocked', 'blocked')",
+        )
+        .bind(&session)
+        .bind(owner.machine)
+        .bind(owner.user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO stream_events (session_id, event_type, payload) \
+             VALUES ($1, 'message', '{\"role\": \"assistant\", \"text\": \"Shall I go on?\"}')",
+        )
+        .bind(&session)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (lane, _) = run_now(&pool, None, preset.id).await.unwrap().unwrap();
+        sqlx::query("UPDATE inbox_lanes SET session_id = $2 WHERE id = $1")
+            .bind(lane)
+            .bind(&session)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let hook = NewEvent {
+            lane_id: lane,
+            user_id: owner.user,
+            source: Source::Webhook,
+            source_id: Some("delivery-1"),
+            body: "ticket moved",
+            payload: None,
+            not_before: None,
+            expires_at: None,
+        };
+        insert_event(&pool, &hook).await.unwrap();
+
+        let only = LaneFilter { lane: Some(lane), machine: None };
+        let fresh = claim_lanes(&pool, 1, only).await.unwrap();
+        assert!(fresh.is_empty(), "it would answer in the session that asks");
+        sqlx::query(
+            "UPDATE sessions SET last_heartbeat = now() - interval '8 hours' WHERE id = $1",
+        )
+        .bind(&session)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(claim_lanes(&pool, 1, only).await.unwrap().len(), 1);
+        let run = claim_batch(&pool, lane).await.unwrap();
+        let sources: Vec<&str> = run.iter().map(|e| e.source.as_str()).collect();
+        assert_eq!(sources, ["schedule"], "the webhook waits for the answer");
     }
 
     async fn age_pending(pool: &PgPool, preset: Uuid, retry_in: &str) {

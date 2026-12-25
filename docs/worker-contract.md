@@ -1363,6 +1363,10 @@ a machine preset with it on must run `ask` or `auto`.
 **Scheduling.** An event waits until `not_before`; an event still pending at
 `expires_at` is cancelled instead of delivered. A lane is not claimed while its
 session is working or blocked, so events arriving mid-turn join the next batch.
+A session whose last reply merely ended with a question, with no turn running
+and no prompt open, still takes a message its user scheduled and the wake it set
+itself; on a preset lane a scheduled run starts beside it once it is idle for
+`fresh_secs`. Every other event waits there until the question is answered.
 More than 60 events in an hour pauses the lane and notifies its owner;
 `POST /inbox/lanes/{id}/resume` releases it.
 

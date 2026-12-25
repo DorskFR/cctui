@@ -449,28 +449,38 @@ pub async fn arm_timer(
     Ok(armed.is_some())
 }
 
-/// Waits only for a turn or an open prompt.
+/// SQL: session `s` runs no turn and has no prompt open.
 ///
 /// `working` and `blocked` can also be Claude's verdict on the task, read from
 /// how the last reply ends, with no turn running.
-pub const TIMER_CLAIM_SQL: &str = "WITH due AS ( \
+macro_rules! at_rest_sql {
+    () => {
+        "(COALESCE(s.tempo, '') <> 'active' \
+          AND (s.tempo IS NOT NULL OR COALESCE(s.agent_state, '') NOT IN ('working', 'running')) \
+          AND NOT EXISTS (SELECT 1 FROM open_prompts p WHERE p.session_id = s.id) \
+          AND (COALESCE(s.tempo, '') <> 'blocked' \
+               OR COALESCE((SELECT r.event_type = 'message' FROM stream_events r \
+                   WHERE r.session_id = s.id AND (r.event_type = 'tool_use' \
+                         OR (r.event_type = 'message' \
+                             AND (r.payload->>'role' = 'assistant' \
+                                  OR r.payload->>'type' = 'agentMessage'))) \
+                   ORDER BY r.id DESC LIMIT 1), false)))"
+    };
+}
+pub(crate) use at_rest_sql;
+
+/// Waits only for a turn or an open prompt.
+pub const TIMER_CLAIM_SQL: &str = concat!(
+    "WITH due AS ( \
         SELECT t.session_id, t.timer_prompt FROM session_timers t \
         JOIN sessions s ON s.id = t.session_id \
         WHERE t.timer_at <= now() AND t.timer_prompt IS NOT NULL \
           AND s.status = ANY($2) \
           AND s.ended_at IS NULL \
           AND s.soft_limit_reason IS NULL \
-          AND COALESCE(s.tempo, '') <> 'active' \
-          AND (s.tempo IS NOT NULL OR COALESCE(s.agent_state, '') NOT IN ('working', 'running')) \
-          AND NOT EXISTS (SELECT 1 FROM open_prompts p WHERE p.session_id = s.id) \
-          AND (COALESCE(s.tempo, '') <> 'blocked' \
-               OR (SELECT e.event_type = 'message' FROM stream_events e \
-                   WHERE e.session_id = s.id AND (e.event_type = 'tool_use' \
-                         OR (e.event_type = 'message' \
-                             AND (e.payload->>'role' = 'assistant' \
-                                  OR e.payload->>'type' = 'agentMessage'))) \
-                   ORDER BY e.id DESC LIMIT 1)) \
-          AND t.timer_ticks < $3 \
+          AND ",
+    at_rest_sql!(),
+    " AND t.timer_ticks < $3 \
         ORDER BY t.timer_at \
         LIMIT $1 \
         FOR UPDATE OF t SKIP LOCKED \
@@ -480,7 +490,8 @@ pub const TIMER_CLAIM_SQL: &str = "WITH due AS ( \
      FROM due, sessions s \
      WHERE t.session_id = due.session_id AND s.id = t.session_id AND t.timer_at <= now() \
      RETURNING t.session_id AS id, s.status, s.tempo, s.soft_limit_reason, \
-               s.ended_at, due.timer_prompt AS prompt, t.timer_ticks";
+               s.ended_at, due.timer_prompt AS prompt, t.timer_ticks"
+);
 
 const TIMER_USAGE_RETRY_SECS: i32 = 300;
 /// A daemon that restarts is back within seconds.
