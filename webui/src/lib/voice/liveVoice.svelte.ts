@@ -2,6 +2,7 @@
  *  the voice socket, transcript and spoken reply back. The socket, VAD and
  *  player are injectable so the state machine runs under test. */
 import type { VoiceClientMsg } from '@bindings/VoiceClientMsg';
+import type { VoiceCommand } from '@bindings/VoiceCommand';
 import type { VoiceServerMsg } from '@bindings/VoiceServerMsg';
 import { wsBase } from '#lib/config.ts';
 import { m } from '#lib/paraglide/messages.js';
@@ -13,6 +14,7 @@ import { OwnSound } from './ownSound';
 import { floatToPcm16, frameLevel, rms } from './pcm';
 import type { SpeechPlayer } from './player';
 import { ReplyGate } from './replyGate';
+import { ShortSpeech } from './shortSpeech';
 import { CUE_MS, SpeakUp, type Turn } from './speakUp';
 import { sessionPitch, TONE_HZ, type VoiceTone } from './tones';
 import type { VadFactory, VadHandle } from './vad';
@@ -115,6 +117,14 @@ const UPLOAD_BYTES_PER_MS = 64;
 export const GIVE_UP_MS = 10 * 60_000;
 /** Speech kept while there is no connection: five minutes of it. */
 const BACKLOG_BYTES = 5 * 60 * 16_000 * 2;
+/** Said by a session, these must not mute or unmute. */
+const NAMES_COMMAND = /mute|muet|micro|ミュート|\bi(['’]| a)?m back\b/i;
+/** How long after such a line its echo may still be taken for the user. */
+const COMMAND_ECHO_MS = 1000;
+const COMMAND_SPEECH_PROB = 0.5;
+/** The user went on after what may have been a command: it was none. */
+const WENT_ON_MS = 150;
+
 /** How the server closes a socket whose sign-in was revoked. */
 const SIGNED_OUT_CODE = 1008;
 /** What carries speech, so what a lost connection must not lose. */
@@ -245,6 +255,9 @@ export class LiveVoice {
 	status = $state<LiveStatus>('off');
 	level = $state(0);
 	muted = $state(false);
+	/** Muted by voice: the microphone is open, only to hear "unmute". Short pieces
+	 *  of speech go to the server for that, and nothing comes of any other. */
+	asleep = $state(false);
 	/** Null once the microphone is open, and while muted. */
 	mic = $state<MicWait | null>(null);
 	transcript = $state('');
@@ -351,6 +364,18 @@ export class LiveVoice {
 	private suspect = false;
 	/** Levels of the last frames before it, but for speech. */
 	private before: number[] = [];
+	private readonly short: ShortSpeech;
+	/** The server tells commands from speech. */
+	private commands = false;
+	/** Nothing of the utterance being heard came before the piece being spoken. */
+	private first = false;
+	/** Speech since the last piece that may be a command, in samples. */
+	private wentOn = 0;
+	private commandNamedAt = 0;
+	/** The detector hears speech, whether or not it is listened to. */
+	private inSpeech = false;
+	/** That speech began while muted: what is said from now on counts. */
+	private rejoin = false;
 	private clock: ReturnType<typeof setInterval> | null = null;
 	/** Something else has the microphone, or plays aloud: nothing is heard. */
 	paused = $state(false);
@@ -407,6 +432,7 @@ export class LiveVoice {
 	constructor(deps: LiveVoiceDeps) {
 		this.deps = deps;
 		this.sampleRate = deps.chunker?.sampleRate ?? CHUNKER_DEFAULTS.sampleRate;
+		this.short = new ShortSpeech(this.sampleRate);
 		this.chunker = new UtteranceChunker((s, last) => this.sendPart(s, last), deps.chunker);
 		this.gate = new ReplyGate({
 			delayMs: () => deps.prefs().replyDelayMs,
@@ -507,6 +533,7 @@ export class LiveVoice {
 		this.sentBytes = 0;
 		this.ackedBytes = 0;
 		this.buffered = 0;
+		this.commands = false;
 		sock.onopen = () => {
 			if (this.socket !== sock) return;
 			this.heardAt = Date.now();
@@ -630,6 +657,8 @@ export class LiveVoice {
 		for (const u of this.undelivered) for (const data of u.messages) this.push(sock, data);
 		if (this.opening) this.push(sock, this.opening);
 		if (this.undelivered.length) this.lastSentAt = Date.now();
+		// A server from before commands cannot hear "unmute".
+		if (this.asleep && !this.commands) this.setMuted(true);
 		this.setServer('listening');
 	}
 
@@ -883,11 +912,15 @@ export class LiveVoice {
 	}
 
 	toggleMute() {
-		this.setMuted(!this.muted);
+		this.setMuted(!this.muted && !this.asleep);
 	}
 
 	setMuted(muted: boolean) {
-		if (!this.active || muted === this.muted) return;
+		if (!this.active) return;
+		if (this.asleep && !muted) return this.wake();
+		if (muted === this.muted) return;
+		this.asleep = false;
+		this.notHeard();
 		this.muted = muted;
 		if (this.muted) {
 			this.hushUp();
@@ -900,6 +933,74 @@ export class LiveVoice {
 			this.level = 0;
 		} else if (this.staleMic) this.restartMic();
 		else void this.unmuteMic();
+	}
+
+	private notHeard() {
+		this.short.reset();
+		this.inSpeech = this.rejoin = this.first = false;
+	}
+
+	private sleep() {
+		this.asleep = true;
+		this.endTrail();
+		this.dropSpeech();
+		this.clearEcho();
+		this.gate.speechEnd();
+		this.hearing = false;
+		this.level = 0;
+		this.short.reset();
+		this.play('mute', this.pitch);
+	}
+
+	/** What the user goes on to say after "unmute" is theirs. */
+	private wake(said = false) {
+		this.asleep = false;
+		this.chunker.forget();
+		const going = said && !this.overReply() ? [...this.short.current] : [];
+		if (!said) this.short.reset();
+		if (said) this.play('unmute', this.pitch);
+		if (going.length) {
+			this.chunker.hold();
+			for (const frame of going) this.chunker.frame(frame, 1);
+			this.listen();
+		} else this.rejoin = this.inSpeech;
+	}
+
+	/** A short piece of speech may be a command. Not one within a longer
+	 *  utterance, nor what a session says aloud. */
+	private hearCommand(frame: Float32Array, speechProb: number) {
+		if (!this.commands || !this.deps.prefs().voiceMute) return;
+		if (NAMES_COMMAND.test(this.sounding?.text ?? '')) this.commandNamedAt = Date.now();
+		if (this.elsewhere || Date.now() - this.commandNamedAt < COMMAND_ECHO_MS) return this.short.reset();
+		const speech = speechProb >= (this.whisper ? WHISPER_DETECTION.positiveSpeechThreshold : COMMAND_SPEECH_PROB);
+		if (speech) this.wentOn += frame.length;
+		const piece = this.short.frame(frame, speech);
+		if (!piece) return;
+		const alone = this.first || !this.chunker.active;
+		this.first = false;
+		if (!piece.samples || (!this.asleep && !alone)) return;
+		if (this.socket?.readyState !== 1 || this.resuming) return;
+		this.wentOn = 0;
+		this.send({ type: 'peek' });
+		this.push(this.socket, floatToPcm16(piece.samples));
+	}
+
+	private obey(command: VoiceCommand) {
+		if (this.muted) return;
+		if (command === 'unmute') {
+			if (this.asleep) this.wake(true);
+			return;
+		}
+		const goesOn = this.chunker.active && this.wentOn * 1000 >= WENT_ON_MS * this.sampleRate;
+		if (!this.asleep && !goesOn) this.sleep();
+	}
+
+	/** The switch in the settings. */
+	syncCommands() {
+		if (!this.socket || !this.opened) return;
+		const commands = this.deps.prefs().voiceMute;
+		if (!commands && this.asleep) this.setMuted(true);
+		this.send({ type: 'mode', commands });
 	}
 
 	private async unmuteMic() {
@@ -1219,7 +1320,8 @@ export class LiveVoice {
 			barge_in: p.bargeIn,
 			spoken_style: p.spokenStyle,
 			voice: this.wantedVoice || null,
-			language: this.language
+			language: this.language,
+			commands: p.voiceMute
 		};
 	}
 
@@ -1246,6 +1348,8 @@ export class LiveVoice {
 					},
 					onMisfire: () => {
 						if (!current()) return;
+						this.inSpeech = this.rejoin = false;
+						if (this.asleep) return;
 						if (this.resumed) return this.onSpeechEnd();
 						this.clearEcho();
 						this.dropSpeech();
@@ -1275,7 +1379,8 @@ export class LiveVoice {
 	 *  barge-in it is never recorded nor allowed to cut the reply; with it,
 	 *  only sustained speech does. A reply the gate holds is neither. */
 	private onSpeechStart() {
-		if (this.muted) return;
+		this.inSpeech = true;
+		if (this.muted || this.asleep) return;
 		if (this.trail !== null) {
 			this.trail = null;
 			this.resumed = true;
@@ -1290,6 +1395,7 @@ export class LiveVoice {
 		}
 		if (this.toning && this.someone < SOMEONE_FRAMES) {
 			this.suspect = true;
+			this.first = true;
 			this.chunker.start();
 			return;
 		}
@@ -1370,7 +1476,10 @@ export class LiveVoice {
 		if (active) {
 			this.gate.speechStart();
 			this.hearing = true;
-		} else this.announce();
+		} else {
+			this.first = true;
+			this.announce();
+		}
 	}
 
 	private announce() {
@@ -1386,12 +1495,18 @@ export class LiveVoice {
 		this.reconnect();
 		this.letSpeakUp();
 		if (this.muted) return;
+		this.hearCommand(frame, speechProb);
+		if (this.asleep) return this.hearElsewhere();
 		this.level = frameLevel(frame);
 		this.hearOwnSound(frame, speechProb);
 		this.hearElsewhere();
 		const overEcho = this.overEcho(frame);
 		this.keepFromBefore(frame);
 		if (this.afterReply(frame, speechProb)) return;
+		if (this.rejoin && speechProb >= COMMAND_SPEECH_PROB && !this.overReply()) {
+			this.rejoin = false;
+			this.listen();
+		}
 		this.chunker.frame(frame, speechProb);
 		if (this.trail !== null) {
 			this.trail += frame.length;
@@ -1480,6 +1595,8 @@ export class LiveVoice {
 	}
 
 	private onSpeechEnd() {
+		this.inSpeech = this.rejoin = false;
+		if (this.asleep) return;
 		this.hearing = false;
 		if (this.suspect) return this.dropSpeech();
 		if (this.echo || this.barging !== null) {
@@ -1524,6 +1641,12 @@ export class LiveVoice {
 		switch (msg.type) {
 			case 'state':
 				this.setServer(msg.state);
+				break;
+			case 'commands':
+				this.commands = true;
+				break;
+			case 'command':
+				this.obey(msg.command);
 				break;
 			case 'transcript':
 				this.transcript = msg.text;
@@ -1845,6 +1968,8 @@ export class LiveVoice {
 		this.releaseWakeLock = null;
 		this.level = 0;
 		this.muted = false;
+		this.asleep = false;
+		this.notHeard();
 		this.hearing = false;
 	}
 }

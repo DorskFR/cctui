@@ -62,6 +62,10 @@
 		untrack(() => voice.syncVoice());
 	});
 	$effect(() => {
+		void settings.voice.voiceMute;
+		untrack(() => voice.syncCommands());
+	});
+	$effect(() => {
 		void liveSession.speed;
 		untrack(() => liveSession.paceChanged());
 	});

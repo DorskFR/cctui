@@ -37,6 +37,7 @@ describe("voice preferences", () => {
     const stored = [work, { id: 'a', name: 'Twice', color: 1 }, { id: 'b', name: ' ' }, null, { id: 'c', name: 'Home', color: 6, voice: 'juno' }];
     expect(mergeVoice({ sessions: stored as never }).sessions).toEqual([work, { id: 'c', name: 'Home', color: 1, voice: 'juno' }]);
     expect(mergeVoice({ sentSound: false }).sentSound).toBe(false);
+    expect([mergeVoice({}).voiceMute, mergeVoice({ voiceMute: false }).voiceMute]).toEqual([true, false]);
   });
 
   it("keeps a reply delay within range, zero included", () => {

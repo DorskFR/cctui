@@ -468,6 +468,7 @@ export type * from './VapidKey';
 export type * from './VersionInfo';
 export type * from './ViewedMarkInfo';
 export type * from './VoiceClientMsg';
+export type * from './VoiceCommand';
 export type * from './VoiceConfigInfo';
 export type * from './VoiceOverride';
 export type * from './VoiceQueued';

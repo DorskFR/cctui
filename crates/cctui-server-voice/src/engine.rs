@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use cctui_proto::voice::{
-    SpokenStyle, VoiceClientMsg, VoiceQueued, VoiceServerMsg, VoiceSession, VoiceState,
+    SpokenStyle, VoiceClientMsg, VoiceCommand, VoiceQueued, VoiceServerMsg, VoiceSession,
+    VoiceState,
 };
 use cctui_server_kernel::bus::VoiceFate;
 use futures_util::StreamExt;
@@ -117,6 +118,8 @@ pub enum Inbound {
     Audio(Bytes),
     /// A non-final part of the utterance being spoken.
     Part(Bytes),
+    /// Only to tell whether it is a command.
+    Peek(Bytes),
     /// The utterance being spoken ended with no more audio.
     UtteranceEnd,
     Control(VoiceClientMsg),
@@ -381,6 +384,8 @@ pub struct Prefs {
     /// How long a heard utterance waits for the next one to append to it
     /// before it is sent: the browser ends an utterance on a thinking pause.
     pub merge_grace: Duration,
+    /// As in [`VoiceClientMsg::Mode`].
+    pub commands: bool,
 }
 
 type SharedPrefs = Arc<Mutex<Prefs>>;
@@ -391,6 +396,8 @@ fn claim_of(claim: &SharedClaim) -> Arc<Claim> {
 }
 
 const UTTERANCE_QUEUE: usize = 8;
+/// The longest `peek`: five seconds of 16 kHz mono PCM16.
+const PEEK_BYTES: usize = 160_000;
 /// Further attempts at a chunk whose transcription failed.
 const STT_RETRIES: usize = 2;
 /// Under the speech router's 90 s idle unload.
@@ -619,6 +626,8 @@ enum Job {
     },
     /// The utterance being heard is over with no more audio.
     End,
+    /// Is it a command?
+    Peek(Bytes),
     /// Send the held utterances now.
     Flush,
     /// The user is talking again (`true`), maybe answering this session, or it
@@ -690,6 +699,7 @@ fn spawn_listener<B: VoiceBackend>(
             let outcome = match job {
                 Job::Hear { audio, last } => ear.hear(audio, last).await,
                 Job::End => ear.end().await,
+                Job::Peek(audio) => ear.peek(audio).await,
                 Job::Flush => ear.flush().await,
                 Job::Resumed(talking, to) => ear.resume(talking, to).await,
                 Job::Pick(session) => ear.pick(&session).await,
@@ -874,8 +884,33 @@ impl<B: VoiceBackend> Ear<B> {
             return;
         }
         let full = joined(&self.held, &text);
+        let mutes = self.mutes(&text);
         self.shown = text;
+        if mutes {
+            return;
+        }
         let _ = self.heard.send(Heard::Transcript(full)).await;
+    }
+
+    /// Neither an error nor what was heard is told: it was said to nobody.
+    async fn peek(&self, audio: Bytes) -> Heard {
+        let language = language(&self.prefs);
+        if audio.len() <= PEEK_BYTES
+            && let Ok(text) = self.backend.transcribe(audio, language.as_deref()).await
+            && let Some(command) = crate::command::of(&text)
+        {
+            self.command(command).await;
+        }
+        Heard::Partial
+    }
+
+    async fn command(&self, command: VoiceCommand) {
+        let _ = self.out.send(Outbound::Control(VoiceServerMsg::Command { command })).await;
+    }
+
+    fn mutes(&self, text: &str) -> bool {
+        self.prefs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).commands
+            && crate::command::of(text) == Some(VoiceCommand::Mute)
     }
 
     /// Opens a live stream for the utterance starting, when the model
@@ -964,6 +999,14 @@ impl<B: VoiceBackend> Ear<B> {
         }
         self.shown.clear();
         let text = std::mem::take(&mut self.pending);
+        if self.mutes(&text) {
+            self.command(VoiceCommand::Mute).await;
+            if !self.held.is_empty() {
+                return self.finish().await;
+            }
+            self.answers_nobody();
+            return self.settled(claim_of(&self.claim), true).await;
+        }
         self.held = joined(&self.held, &text);
         let grace =
             self.prefs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).merge_grace;
@@ -2015,19 +2058,24 @@ impl<B: VoiceBackend> Engine<B> {
                 let _ = self.listener.tx.send(Job::Pick(session_id));
             }
             VoiceClientMsg::Skip {} => self.skip().await,
-            VoiceClientMsg::Mode { barge_in, spoken_style, voice, language } => {
+            VoiceClientMsg::Mode { barge_in, spoken_style, voice, language, commands } => {
+                if commands == Some(true) {
+                    self.send(VoiceServerMsg::Commands {}).await;
+                }
                 let rewarm = {
                     let mut p =
                         self.prefs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    apply_mode(&mut p, barge_in, spoken_style, voice, language.as_deref())
+                    apply_mode(&mut p, commands, barge_in, spoken_style, voice, language.as_deref())
                 };
                 if rewarm && self.listener.tx.send(Job::Warm).is_ok() {
                     self.warming = true;
                     self.emit_state().await;
                 }
             }
-            VoiceClientMsg::Part {} | VoiceClientMsg::UtteranceEnd {} | VoiceClientMsg::Ping {} => {
-            }
+            VoiceClientMsg::Part {}
+            | VoiceClientMsg::Peek {}
+            | VoiceClientMsg::UtteranceEnd {}
+            | VoiceClientMsg::Ping {} => {}
         }
     }
 
@@ -2587,11 +2635,13 @@ fn near_split(streamed: &str, block: &str) -> Option<(String, String)> {
 /// Applies a `mode` frame; true when the spoken language changed.
 fn apply_mode(
     p: &mut Prefs,
+    commands: Option<bool>,
     barge_in: Option<bool>,
     spoken_style: Option<SpokenStyle>,
     voice: Option<String>,
     language: Option<&str>,
 ) -> bool {
+    p.commands = commands.unwrap_or(p.commands);
     if let Some(b) = barge_in {
         p.barge_in = b;
     }
@@ -2640,6 +2690,9 @@ pub async fn run_voice_loop<B: VoiceBackend>(
             msg = inbound.recv() => match msg {
                 Some(Inbound::Audio(audio)) => engine.utterance(audio, true).await,
                 Some(Inbound::Part(audio)) => engine.utterance(audio, false).await,
+                Some(Inbound::Peek(audio)) => {
+                    let _ = engine.listener.tx.send(Job::Peek(audio));
+                }
                 Some(Inbound::UtteranceEnd) => engine.utterance_end().await,
                 Some(Inbound::Control(c)) => engine.control(c).await,
                 None => break,
@@ -3338,6 +3391,53 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_live_utterance_inside_the_merge_grace_appends_to_the_held_one() {
         two_utterances_inside_the_grace_are_one_prompt(Mock::live()).await;
+    }
+
+    const fn command(command: VoiceCommand) -> Outbound {
+        Outbound::Control(VoiceServerMsg::Command { command })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mute_alone_is_a_command_and_in_a_sentence_a_message() {
+        for commands in [true, false] {
+            let mock = Mock { echo: true, ..Mock::default() };
+            let mut h = start(mock, Prefs { commands, ..merging() }).await;
+            h.inbound.send(Inbound::Audio(Bytes::from_static(b"Fix it."))).await.unwrap();
+            h.collect_until(transcript_is("Fix it.")).await;
+            h.inbound.send(Inbound::Audio(Bytes::from_static(b"Mute."))).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let told = h.quiet().await;
+            assert_eq!(told.contains(&command(VoiceCommand::Mute)), commands, "{told:?}");
+            assert_eq!(told.iter().any(transcript_is("Fix it. Mute.")), !commands, "{told:?}");
+            h.inbound.send(Inbound::Audio(Bytes::from_static(b"Mute the tests."))).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let sent = Mock::log(&h.mock.sent);
+            assert_eq!(sent.len(), 2, "{sent:?}");
+            assert_eq!(sent[0].ends_with("Fix it."), commands, "{sent:?}");
+            assert!(sent[1].ends_with("Mute the tests."), "{sent:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn of_what_is_peeked_at_only_a_command_is_told() {
+        let mut h = start(Mock { echo: true, ..Mock::default() }, Prefs::default()).await;
+        for (heard, told) in [
+            (&b"Unmute."[..], Some(VoiceCommand::Unmute)),
+            (b"Mute, please.", Some(VoiceCommand::Mute)),
+            (b"my password is swordfish", None),
+            (b"Unmute the server.", None),
+        ] {
+            h.inbound.send(Inbound::Peek(Bytes::from_static(heard))).await.unwrap();
+            let got = h.quiet().await;
+            assert_eq!(got, told.map(command).into_iter().collect::<Vec<_>>());
+        }
+        assert!(Mock::log(&h.mock.sent).is_empty());
+        *h.mock.stt_failures.lock().unwrap() = 9;
+        h.inbound.send(Inbound::Peek(Bytes::from_static(b"Unmute."))).await.unwrap();
+        assert!(h.quiet().await.is_empty(), "an error about it is nobody's either");
+        let mode = r#"{"type":"mode","commands":true}"#;
+        h.inbound.send(Inbound::Control(serde_json::from_str(mode).unwrap())).await.unwrap();
+        assert_eq!(h.quiet().await, [Outbound::Control(VoiceServerMsg::Commands {})]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -4171,6 +4271,7 @@ mod tests {
                 spoken_style: Some(SpokenStyle::Verbose),
                 voice: Some("bf_emma".into()),
                 language: None,
+                commands: None,
             }))
             .await
             .unwrap();
@@ -4362,6 +4463,7 @@ mod tests {
                 spoken_style: None,
                 voice: None,
                 language: Some(language.into()),
+                commands: None,
             })
         };
         h.inbound.send(pick("FR")).await.unwrap();
@@ -4478,6 +4580,7 @@ mod tests {
             spoken_style: None,
             voice: None,
             language: Some("en".into()),
+            commands: None,
         };
         h.inbound.send(Inbound::Control(pick)).await.unwrap();
         h.collect_until(|f| *f == listen(Some(STREAM_PART_MS))).await;

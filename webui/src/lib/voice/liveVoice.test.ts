@@ -300,7 +300,8 @@ describe('LiveVoice', () => {
 				barge_in: true,
 				spoken_style: 'brief',
 				voice: 'af_sky',
-				language: 'auto'
+				language: 'auto',
+				commands: true
 			}
 		]);
 		expect(h.vad.start).toHaveBeenCalled();

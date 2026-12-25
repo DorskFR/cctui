@@ -8,6 +8,7 @@
 
 mod attach;
 mod audio;
+mod command;
 pub mod context;
 pub mod desk;
 mod engine;
@@ -328,17 +329,23 @@ async fn read_socket(
     inbound: mpsc::Sender<Inbound>,
     out: mpsc::Sender<Outbound>,
 ) {
-    let mut part_next = false;
+    let (mut part_next, mut peek_next) = (false, false);
     while let Some(Ok(msg)) = stream.next().await {
         let item = match msg {
             Message::Binary(bytes) if bytes.len() >= 2 => {
-                if std::mem::take(&mut part_next) {
+                if std::mem::take(&mut peek_next) {
+                    Inbound::Peek(bytes)
+                } else if std::mem::take(&mut part_next) {
                     Inbound::Part(bytes)
                 } else {
                     Inbound::Audio(bytes)
                 }
             }
             Message::Text(text) => match serde_json::from_str::<VoiceClientMsg>(&text) {
+                Ok(VoiceClientMsg::Peek {}) => {
+                    peek_next = true;
+                    continue;
+                }
                 Ok(VoiceClientMsg::Part {}) => {
                     part_next = true;
                     continue;

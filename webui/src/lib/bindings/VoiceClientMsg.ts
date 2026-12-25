@@ -6,7 +6,7 @@ import type { VoiceSession } from "./VoiceSession";
 /**
  * Browser → server.
  */
-export type VoiceClientMsg = { "type": "interrupt", } | { "type": "skip", } | { "type": "roster", sessions: Array<VoiceSession>, } | { "type": "cancel", } | { "type": "answer", session_id: string, } | { "type": "focus", session_id: string, } | { "type": "part", } | { "type": "utterance_end", } | { "type": "speech_start", 
+export type VoiceClientMsg = { "type": "interrupt", } | { "type": "skip", } | { "type": "roster", sessions: Array<VoiceSession>, } | { "type": "cancel", } | { "type": "answer", session_id: string, } | { "type": "focus", session_id: string, } | { "type": "part", } | { "type": "peek", } | { "type": "utterance_end", } | { "type": "speech_start", 
 /**
  * This session has just spoken up: what follows answers it.
  */
@@ -47,4 +47,8 @@ files: Array<string> | null, } | { "type": "mode", barge_in?: boolean | null, sp
 /**
  * Spoken language, e.g. `fr`; empty or `auto` for the instance default.
  */
-language?: string | null, };
+language?: string | null, 
+/**
+ * An utterance that is only a [`VoiceCommand`] to mute is one.
+ */
+commands?: boolean | null, };
