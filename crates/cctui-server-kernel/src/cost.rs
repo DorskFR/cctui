@@ -17,6 +17,13 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
+    /// The buckets of stored counters. Catalogs have no rate for writing the
+    /// cache, so written tokens are billed as the input they are.
+    #[must_use]
+    pub const fn recorded(input: i64, cache_creation: i64, cached_input: i64, output: i64) -> Self {
+        Self { input: input.saturating_add(cache_creation), cached_input, output }
+    }
+
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.input == 0 && self.cached_input == 0 && self.output == 0

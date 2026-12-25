@@ -150,8 +150,9 @@ async fn spent_usd<S: SessionsContext>(state: &S, hook: &Receiver) -> sqlx::Resu
     if sessions.is_empty() {
         return Ok(0.0);
     }
-    let rows: Vec<(String, Option<String>, i64, i64, i64)> = sqlx::query_as(
-        "SELECT session_id, NULLIF(model, ''), input_tokens, cache_read_tokens, output_tokens \
+    let rows: Vec<(String, Option<String>, i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT session_id, NULLIF(model, ''), input_tokens, cache_creation_tokens, \
+                cache_read_tokens, output_tokens \
          FROM session_usage_totals WHERE session_id = ANY($1)",
     )
     .bind(&sessions)
@@ -160,8 +161,9 @@ async fn spent_usd<S: SessionsContext>(state: &S, hook: &Receiver) -> sqlx::Resu
     let catalogs = crate::routes::sessions::session_catalogs(state, &sessions).await;
     Ok(rows
         .into_iter()
-        .map(|(session_id, model, input, cached_input, output)| {
-            let usage = crate::cost::TokenUsage { input, cached_input, output };
+        .map(|(session_id, model, input, cache_creation, cached_input, output)| {
+            let usage =
+                crate::cost::TokenUsage::recorded(input, cache_creation, cached_input, output);
             crate::cost::tallies_cost_usd(catalogs.get(&session_id), &[(model, usage)])
         })
         .sum())

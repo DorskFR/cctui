@@ -325,7 +325,8 @@ const fn granularity_for_days(days: i64) -> &'static str {
 }
 
 type BucketRow = (DateTime<Utc>, i64, i64, i64, i64);
-/// One [`USAGE_COST_SQL`] row: `(bucket, model, catalog, input, output, cache_read)`.
+/// One [`USAGE_COST_SQL`] row: `(bucket, model, catalog, input, output, cache_read)`,
+/// the input with the cache writes that are billed as such.
 type CostRow = (DateTime<Utc>, Option<String>, Option<serde_json::Value>, i64, i64, i64);
 type ModelRow = (String, i64, i64, i64, i64);
 type HeatRow = (i32, i32, i64, i64);
@@ -357,7 +358,7 @@ const USAGE_COST_SQL: &str = "SELECT \
             + make_interval(mins => $2) AS bucket, \
         COALESCE(NULLIF(stu.model, ''), NULLIF(s.model, '')) AS model, \
         ap.models, \
-        COALESCE(SUM(stu.input_tokens), 0)::bigint, \
+        COALESCE(SUM(stu.input_tokens + stu.cache_creation_tokens), 0)::bigint, \
         COALESCE(SUM(stu.output_tokens), 0)::bigint, \
         COALESCE(SUM(stu.cache_read_tokens), 0)::bigint \
      FROM session_token_usage stu \
@@ -626,7 +627,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO session_token_usage (session_id, message_id, model, input_tokens, \
                  output_tokens, cache_read_tokens, cache_creation_tokens, created_at) \
-                 VALUES ($1, $2, 'claude-x', 1000000, 100000, 1000000, 0, $3)",
+                 VALUES ($1, $2, 'claude-x', 400000, 100000, 1000000, 600000, $3)",
             )
             .bind(sid)
             .bind(format!("{sid}-m1"))
