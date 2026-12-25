@@ -1,7 +1,7 @@
 //! Draft store and spawn-memory routes.
 
 use axum::http::Method;
-use cctui_server_kernel::routing::{delete, erase, get, put};
+use cctui_server_kernel::routing::{erase, get, put};
 
 use super::GET;
 use crate::authz::Routes;

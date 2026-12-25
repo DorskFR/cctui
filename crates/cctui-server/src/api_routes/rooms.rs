@@ -10,7 +10,7 @@ use crate::authz::Routes;
 use axum::http::Method;
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::{Authenticated, Write};
-use cctui_server_kernel::routing::{delete, erase, get};
+use cctui_server_kernel::routing::{erase, get};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add(

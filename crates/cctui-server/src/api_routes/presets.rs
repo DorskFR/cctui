@@ -1,6 +1,6 @@
 use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
-use cctui_server_kernel::routing::{delete, erase, get, post, put};
+use cctui_server_kernel::routing::{erase, get, post, put};
 
 use crate::authz::Routes;
 use cctui_server_kernel::authz::Authn;

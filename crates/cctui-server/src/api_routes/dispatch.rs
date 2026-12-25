@@ -6,7 +6,7 @@ use axum::http::Method;
 use cctui_server_kernel::auth;
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::{Authenticated, Scope as ScopeAz, Write};
-use cctui_server_kernel::routing::{delete, erase, get, patch, post};
+use cctui_server_kernel::routing::{erase, get, patch, post};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add(
