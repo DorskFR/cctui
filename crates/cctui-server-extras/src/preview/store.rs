@@ -166,24 +166,39 @@ pub async fn delete_session(pool: &PgPool, session_id: &str) {
         .map_err(|e| tracing::warn!(%e, %session_id, "preview session delete failed"));
 }
 
-/// Mark a disconnected daemon's previews, starting the grace period.
+/// Mark a disconnected daemon's previews, starting the grace period. One that
+/// a live connection on another pod than `pod` serves by now stays as it is.
 #[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
-pub async fn detach_machine(pool: &PgPool, machine_id: Uuid) {
+pub async fn detach_machine(pool: &PgPool, pod: &str, machine_id: Uuid) {
     let _ = sqlx::query(
-        "UPDATE previews SET detached_at = now() WHERE machine_id = $1 AND detached_at IS NULL",
+        "UPDATE previews SET detached_at = now() WHERE machine_id = $1 AND detached_at IS NULL \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM ws_presence p \
+              WHERE p.pod <> $2 AND p.heartbeat_at > now() - make_interval(secs => $3) \
+                AND ((p.kind = 'daemon' AND p.entity_id = previews.machine_id) \
+                  OR (p.kind = 'session' AND p.entity_id::text = previews.session_id)))",
     )
     .bind(machine_id)
+    .bind(pod)
+    .bind(f64::from(crate::presence::LIVE_WITHIN_SECS))
     .execute(pool)
     .await
     .map_err(|e| tracing::warn!(%e, %machine_id, "preview detach failed"));
 }
 
+/// [`detach_machine`] for one session.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
-pub async fn detach_session(pool: &PgPool, session_id: &str) {
+pub async fn detach_session(pool: &PgPool, pod: &str, session_id: &str) {
     let _ = sqlx::query(
-        "UPDATE previews SET detached_at = now() WHERE session_id = $1 AND detached_at IS NULL",
+        "UPDATE previews SET detached_at = now() WHERE session_id = $1 AND detached_at IS NULL \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM ws_presence p \
+              WHERE p.pod <> $2 AND p.heartbeat_at > now() - make_interval(secs => $3) \
+                AND p.kind = 'session' AND p.entity_id::text = previews.session_id)",
     )
     .bind(session_id)
+    .bind(pod)
+    .bind(f64::from(crate::presence::LIVE_WITHIN_SECS))
     .execute(pool)
     .await
     .map_err(|e| tracing::warn!(%e, %session_id, "preview session detach failed"));

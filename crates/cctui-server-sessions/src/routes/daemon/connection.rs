@@ -282,8 +282,14 @@ impl<S: SessionsContext> Conn<S> {
                     None => return false,
                 }
             }
-            if let Some(local_id) = preview_session(&frame)
-                && !self.owners.reaches(self.state.pool(), local_id).await
+            if !takes_preview(
+                &mut self.owners,
+                self.state.pool(),
+                self.state.bus(),
+                self.id,
+                &frame,
+            )
+            .await
             {
                 continue;
             }
@@ -360,9 +366,12 @@ impl<S: SessionsContext> Conn<S> {
             state.unregister_conn(kind, session, self.id).await;
         }
         // Detach, don't close: a rolling restart reconnects the daemon (maybe
-        // on another pod) and it re-announces these previews by id.
+        // on another pod) and it re-announces these previews by id. Those of a
+        // session it brought back on a newer connection are already served there.
         for session in &sessions {
-            state.preview_detach_session(session).await;
+            if !on_another_conn(state.bus(), machine_id, session, self.id) {
+                state.preview_detach_session(session).await;
+            }
         }
         let newest = state.bus().unregister_daemon(machine_id, self.id, tx);
         if newest {
@@ -394,6 +403,30 @@ impl<S: SessionsContext> Conn<S> {
             schedule_daemon_lost(state, machine_id, self.id, self.shared, sessions);
         }
     }
+}
+
+/// Whether `conn` may act on the session of a preview frame; true for any other
+/// frame. A port opened for a session of its own makes it the session's connection.
+async fn takes_preview(
+    owners: &mut SessionOwners,
+    pool: &sqlx::PgPool,
+    bus: &crate::bus::Bus,
+    conn: Uuid,
+    frame: &DaemonFrameUp,
+) -> bool {
+    let Some(local_id) = preview_session(frame) else { return true };
+    if !owners.reaches(pool, local_id).await {
+        return false;
+    }
+    if matches!(frame, DaemonFrameUp::PreviewOpen { .. }) {
+        claim_announced(owners, pool, bus, conn, local_id).await;
+    }
+    true
+}
+
+/// Whether a connection of `machine` other than `conn` has `session` by now.
+fn on_another_conn(bus: &crate::bus::Bus, machine: Uuid, session: &str, conn: Uuid) -> bool {
+    bus.session_conn(machine, session).is_some_and(|holder| holder != conn)
 }
 
 /// The session a preview frame opens or closes a port for.
@@ -579,6 +612,27 @@ mod tests {
         let pool = cctui_server_kernel::test_support::unreachable_pool();
         let mut owners = super::SessionOwners::new(Uuid::new_v4(), Uuid::new_v4());
         assert_eq!(super::admitted(&mut owners, &pool, "s").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_dead_connection_gives_up_only_the_sessions_no_newer_one_has() {
+        use super::on_another_conn;
+        use uuid::Uuid;
+
+        let bus = crate::bus::Bus::new(Box::new(crate::bus::NoopTransport));
+        let (machine, old, new) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (old_tx, _old_rx) = tokio::sync::mpsc::channel(1);
+        let (new_tx, _new_rx) = tokio::sync::mpsc::channel(1);
+        bus.register_exclusive_daemon(machine, old, old_tx);
+        bus.bind_session_conn("back", old);
+        bus.bind_session_conn("gone", old);
+        assert!(!on_another_conn(&bus, machine, "back", old));
+
+        bus.register_exclusive_daemon(machine, new, new_tx);
+        bus.bind_session_conn("back", new);
+        assert!(on_another_conn(&bus, machine, "back", old));
+        assert!(!on_another_conn(&bus, machine, "gone", old));
+        assert!(!on_another_conn(&bus, machine, "never announced", old));
     }
 
     #[tokio::test(start_paused = true)]

@@ -222,6 +222,9 @@ impl Registry {
                 store::rebind(pool, requested, session_id, user_id, machine_id, port).await
             {
                 tracing::info!(preview_id = %preview.id, %session_id, port, "preview re-bound to this pod");
+                // The daemon announces on a new connection only, and it ended
+                // every stream of the one before.
+                self.streams.retain(|_, s| s.preview_id != preview.id);
                 self.bind_local(&preview);
                 return Ok(preview);
             }
@@ -327,8 +330,8 @@ impl Registry {
     /// A daemon dropped its WS. The rows survive the grace period so a rolling
     /// restart can re-announce them, but this pod no longer serves them.
     #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
-    pub async fn detach_session(&self, pool: &sqlx::PgPool, session_id: &str) {
-        store::detach_session(pool, session_id).await;
+    pub async fn detach_session(&self, pool: &sqlx::PgPool, pod: &str, session_id: &str) {
+        store::detach_session(pool, pod, session_id).await;
         let ids: Vec<String> = self
             .previews
             .iter()
@@ -341,8 +344,8 @@ impl Registry {
     }
 
     #[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
-    pub async fn detach_machine(&self, pool: &sqlx::PgPool, machine_id: Uuid) {
-        store::detach_machine(pool, machine_id).await;
+    pub async fn detach_machine(&self, pool: &sqlx::PgPool, pod: &str, machine_id: Uuid) {
+        store::detach_machine(pool, pod, machine_id).await;
         let ids: Vec<String> = self
             .previews
             .iter()
@@ -650,7 +653,7 @@ mod tests {
 
         // A reconnect re-announcing its id adopts the row; a mismatched
         // session/user/machine never does.
-        reg.detach_machine(&pool, machine).await;
+        reg.detach_machine(&pool, "pod-a", machine).await;
         assert!(reg.local(&p.id).is_none(), "a detached preview is not served by this pod");
         let rebound = reg.open(&pool, &s1, user, machine, 5173, Some(&p.id)).await.unwrap();
         assert_eq!(rebound.id, p.id, "the existing id is rebound");
@@ -673,7 +676,7 @@ mod tests {
 
         // A daemon disconnect only detaches: the row survives for the reconnect
         // and the sweeper is what finally drops it.
-        reg.detach_machine(&pool, other.machine_id).await;
+        reg.detach_machine(&pool, "pod-a", other.machine_id).await;
         assert!(reg.get(&pool, &other.id).await.is_some(), "still resolvable during the grace");
         assert!(reg.local(&other.id).is_none());
         store::delete_session(&pool, &s2).await;
@@ -697,7 +700,7 @@ mod tests {
         let session = format!("sweep-{}", Uuid::new_v4());
         let p = reg.open(&pool, &session, user, Uuid::new_v4(), 5173, None).await.unwrap();
 
-        reg.detach_machine(&pool, p.machine_id).await;
+        reg.detach_machine(&pool, "pod-a", p.machine_id).await;
         store::sweep(&pool, true).await;
         assert!(reg.get(&pool, &p.id).await.is_some(), "inside the grace period it stays");
 
@@ -729,6 +732,73 @@ mod tests {
             reg.get(&pool, &orphan.id).await.is_none(),
             "with presence tracking the orphan is reaped"
         );
+    }
+
+    async fn is_detached(pool: &sqlx::PgPool, id: &str) -> bool {
+        sqlx::query_scalar("SELECT detached_at IS NOT NULL FROM previews WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// The daemon reconnected to pod B before pod A noticed that its own
+    /// connection was dead.
+    #[tokio::test]
+    async fn a_late_disconnect_leaves_a_preview_another_pod_serves() {
+        let Some(url) = cctui_server_kernel::test_support::db_url("preview_late_detach") else {
+            return;
+        };
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+        let (pod_a, pod_b) = (registry(), registry());
+        let user = test_user(&pool).await;
+        let (session, machine) = (Uuid::new_v4(), Uuid::new_v4());
+        let sid = session.to_string();
+        let p = pod_a.open(&pool, &sid, user, machine, 5173, None).await.unwrap();
+        pod_b.open(&pool, &sid, user, machine, 5173, Some(&p.id)).await.unwrap();
+        sqlx::query(
+            "INSERT INTO ws_presence (kind, entity_id, pod, pod_ip) \
+             VALUES ('session', $1, 'pod-b', '127.0.0.1')",
+        )
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        pod_a.detach_session(&pool, "pod-a", &sid).await;
+        pod_a.detach_machine(&pool, "pod-a", machine).await;
+        assert!(pod_a.local(&p.id).is_none(), "pod A no longer serves it");
+        assert!(!is_detached(&pool, &p.id).await, "pod B does, so the sweep must not take it");
+
+        pod_b.detach_session(&pool, "pod-b", &sid).await;
+        assert!(is_detached(&pool, &p.id).await, "the pod that serves it does detach it");
+
+        sqlx::query("DELETE FROM ws_presence WHERE entity_id = $1")
+            .bind(session)
+            .execute(&pool)
+            .await
+            .unwrap();
+        store::delete_session(&pool, &sid).await;
+    }
+
+    #[tokio::test]
+    async fn a_re_announced_preview_ends_the_streams_of_the_dead_connection() {
+        let Some(url) = cctui_server_kernel::test_support::db_url("preview_dead_streams") else {
+            return;
+        };
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+        let reg = registry();
+        let (user, machine) = (test_user(&pool).await, Uuid::new_v4());
+        let session = format!("streams-{}", Uuid::new_v4());
+        let p = reg.open(&pool, &session, user, machine, 5173, None).await.unwrap();
+        let (_, _head, mut body) = reg.open_stream(&p.id);
+
+        reg.open(&pool, &session, user, machine, 5173, Some(&p.id)).await.unwrap();
+        assert!(body.recv().await.is_none(), "the browser is not left waiting");
+        assert_eq!(reg.stream_count(), 0);
+        store::delete_session(&pool, &session).await;
     }
 
     #[tokio::test]
