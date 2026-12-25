@@ -70,6 +70,8 @@ impl Driver {
             let dir = transcript::subagents_dir(&parent_path);
             for entry in transcript::discover_subagents(&dir) {
                 let transcript::SubagentEntry { agent_id, path, workflow, meta } = entry;
+                // Offsets start empty in a new process: go on at the server's mark.
+                self.resume_offset(&agent_id, &path);
                 if self.ended_subagents.contains(&agent_id) {
                     // Ended, but its transcript grew since: it was still
                     // working (or got resumed). Re-announce it rather than
@@ -252,6 +254,25 @@ mod tests {
         assert!(started_parent, "parent SessionStarted expected");
         assert!(started_child, "subagent SessionStarted expected");
         assert!(child_text, "subagent transcript should stream through");
+    }
+
+    #[tokio::test]
+    async fn a_new_process_goes_on_at_the_servers_mark_of_a_subagent() {
+        let agent = "a8412884de5cc5396";
+        let line = |text: &str| {
+            format!(
+                r#"{{"type":"assistant","isSidechain":true,"agentId":"{agent}","message":{{"content":[{{"type":"text","text":"{text}"}}]}}}}"#
+            )
+        };
+        let (mut d, mut rx) = driver();
+        let (old, new) = (line("stored"), line("not stored yet"));
+        write_subagent(&d, "abcd1234", agent, &[&old, &new]);
+        let mark = u64::try_from(old.len() + 1).unwrap();
+        d.apply_resume_marks(vec![(agent.to_owned(), mark)]).await;
+
+        d.apply_snapshot(vec![snap("abcd1234", "working", None)]).await;
+
+        assert_eq!(drain_messages(&mut rx), ["not stored yet"]);
     }
 
     #[tokio::test]
