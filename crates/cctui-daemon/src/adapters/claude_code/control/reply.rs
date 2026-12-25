@@ -603,7 +603,7 @@ impl ReplyJob {
         self.begin_waiting(patience).await;
         let since = tokio::time::Instant::now();
         let mut said = false;
-        while socket::menu_is_open(&self.sock, &self.short).await {
+        while !socket::menu_is_over(&self.sock, &self.short).await {
             if !said && since.elapsed() >= STANDS_LONG {
                 said = true;
                 self.say_in_timeline(QUESTION_TEXT).await;
@@ -1562,7 +1562,11 @@ mod hookless_form_tests {
     async fn a_form_already_closed_on_screen_gets_no_escape() {
         let (result, ops, typed) = deliver("B2, ship it", None).await;
         result.unwrap();
-        assert_eq!(ops, ["has", "list", "attach", "reply"], "one look for another prompt");
+        assert_eq!(
+            ops,
+            ["has", "list", "attach", "attach", "attach", "reply"],
+            "looks for another prompt"
+        );
         assert!(typed.is_empty(), "an ESC would abort the running turn: {typed:?}");
     }
 

@@ -567,9 +567,25 @@ async fn look(
     (composer::composer_state(&screen), draft, press)
 }
 
-/// Whether a question or a permission prompt is on the screen.
+/// Whether a question or a permission prompt is on the screen; an unreadable one is looked at three
+/// times.
 pub async fn menu_is_open(socket: &Path, short: &str) -> bool {
-    look(socket, short, None).await.0 == composer::ComposerState::Menu
+    for _ in 0..3 {
+        match look(socket, short, None).await.0 {
+            composer::ComposerState::Unknown => {}
+            state => return state == composer::ComposerState::Menu,
+        }
+    }
+    false
+}
+
+/// Whether a prompt that was open is over. An unreadable screen does not say so.
+pub async fn menu_is_over(socket: &Path, short: &str) -> bool {
+    match look(socket, short, None).await.0 {
+        composer::ComposerState::Empty | composer::ComposerState::Holding => true,
+        composer::ComposerState::Menu => false,
+        composer::ComposerState::Unknown => worker_gone(socket, short).await,
+    }
 }
 
 /// Whether the claude daemon says that the worker has ended. No answer proves nothing.
@@ -1573,6 +1589,24 @@ mod tests {
             .expect("submit should confirm on the first Enter");
         assert_eq!(enters.load(Ordering::SeqCst), 1, "exactly one Enter");
         server.abort();
+    }
+
+    /// A text typed into an open prompt can choose an option, so one bad look must not end the wait.
+    #[tokio::test]
+    async fn an_unreadable_screen_ends_no_prompt() {
+        for (frame, over) in [
+            ("\u{2500}\u{2500}\r\n\u{276f} \r\n\u{2500}\u{2500}\r\n", true),
+            (" Do you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. No\r\n", false),
+            ("", false),
+            ("\u{b7} Pollinating\u{2026}\r\n", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("control.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let (server, _, _) = spawn_idle_worker(listener, frame);
+            assert_eq!(menu_is_over(&sock, "aaaaaaaa").await, over, "{frame:?}");
+            server.abort();
+        }
     }
 
     /// The reported fault: the first Enter queued the message, claude wrote its hint into the empty
