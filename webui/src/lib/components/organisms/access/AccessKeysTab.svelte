@@ -26,6 +26,7 @@
 		mintHelp,
 		canMint,
 		canManage,
+		canRevoke = canManage,
 		onsecret
 	}: {
 		userId: string;
@@ -34,7 +35,10 @@
 		mintable: ReadonlySet<string>;
 		mintHelp?: string;
 		canMint: boolean;
+		/** Edit a key's scopes: admin only. */
 		canManage: boolean;
+		/** Revoke a key: also a person's own ones. */
+		canRevoke?: boolean;
 		onsecret: (title: string, value: string) => void;
 	} = $props();
 
@@ -173,25 +177,29 @@
 	{/if}
 {/snippet}
 {#snippet colActions(k: ApiKeyRow)}
-	{#if canManage && !k.revoked_at}
+	{#if (canManage || canRevoke) && !k.revoked_at}
 		<span class="row-actions">
-			<IconButton
-				inline
-				icon="edit"
-				size={14}
-				label={m.access_edit_scopes()}
-				title={m.access_edit_scopes()}
-				onclick={() => (editKey = k)}
-			/>
-			<IconButton
-				inline
-				hoverDanger
-				icon="trash"
-				size={14}
-				label={m.users_revoke_key()}
-				title={m.users_revoke_key()}
-				onclick={() => (revokeTarget = k)}
-			/>
+			{#if canManage}
+				<IconButton
+					inline
+					icon="edit"
+					size={14}
+					label={m.access_edit_scopes()}
+					title={m.access_edit_scopes()}
+					onclick={() => (editKey = k)}
+				/>
+			{/if}
+			{#if canRevoke}
+				<IconButton
+					inline
+					hoverDanger
+					icon="trash"
+					size={14}
+					label={m.users_revoke_key()}
+					title={m.users_revoke_key()}
+					onclick={() => (revokeTarget = k)}
+				/>
+			{/if}
 		</span>
 	{/if}
 {/snippet}
@@ -229,7 +237,7 @@
 					{showRevoked ? m.access_hide_revoked() : m.access_show_revoked()}
 				</Button>
 			{/if}
-			{#if canManage && groups.active.length}
+			{#if canRevoke && groups.active.length}
 				<Button size="sm" data-journey="select-keys" onclick={() => (selecting = true)}
 					>{m.l4_select_keys()}</Button
 				>

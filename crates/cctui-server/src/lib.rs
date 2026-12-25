@@ -1322,6 +1322,7 @@ async fn reaper_sweep(state: &AppState) {
     let archived = auto_archive_stale(state).await;
     auto_archive::sweep(state).await;
     cctui_server_sessions::undo_window::revoke_orphaned_tokens(state).await;
+    cctui_server_sessions::owed_stops::sweep(state).await;
     dispatch_archive::sweep(state).await;
     let events_pruned = cctui_server_kernel::state_events::prune(&state.pool).await;
     if archived > 0 || events_pruned > 0 {
@@ -1813,6 +1814,7 @@ mod tests {
             "DELETE /labels/{id} Bearer Write",
             "PATCH /labels/{id} Bearer Write",
             "GET /machines/resources Bearer Authenticated",
+            "DELETE /machines/{machine_id} Bearer HumanWrite",
             r#"GET /machines/{machine_id}/adapters Bearer Resource(Machine, Read, Path("machine_id"))"#,
             "DELETE /machines/{machine_id}/adapters/{adapter} Bearer Scope(Admin)",
             "PUT /machines/{machine_id}/adapters/{adapter} Bearer Scope(Admin)",
@@ -2116,6 +2118,7 @@ mod feature_gate_tests {
         "POST /sessions/register",
         "GET /sessions/recent-dirs",
         "GET /machines/resources",
+        "DELETE /machines/{machine_id}",
         "GET /machines/{machine_id}/status",
         "GET /machines/{machine_id}/adapters",
         "PUT /machines/{machine_id}/adapters/{adapter}",

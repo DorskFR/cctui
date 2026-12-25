@@ -3,6 +3,7 @@ import { api } from "../api";
 import { endpoints } from "./endpoints";
 import { qk } from "./keys";
 import { hasFeature } from "#lib/features.svelte.ts";
+import { path } from "@bindings/routes";
 import type { CreateUserResponse } from "@bindings/CreateUserResponse";
 import type { MintTokenResponse } from "@bindings/MintTokenResponse";
 import type { MintKeyResponse } from "@bindings/MintKeyResponse";
@@ -154,6 +155,12 @@ export function useUserActions() {
     revokeMachine: async (userId: string, id: string) => {
       await api.del<void>(`/admin/machines/${id}`);
       invalUser(userId);
+    },
+    // One of the caller's own machines; needs no admin.
+    revokeOwnMachine: async (id: string) => {
+      await api.del<void>(path("delete_machines_by_machine", { machine_id: id }));
+      qc.invalidateQueries({ queryKey: qk.machineResources });
+      invalUsers();
     },
     purgeMachine: async (userId: string, id: string) => {
       await api.del<void>(`/admin/machines/${id}/purge`);

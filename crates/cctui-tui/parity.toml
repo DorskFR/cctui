@@ -800,6 +800,12 @@ tui = "handled"
 module = "app/effects.rs"
 
 [[route]]
+id = "delete_machines_by_machine"
+# DELETE /machines/{machine_id} — Revoke one of your own machines: its key stops working.
+tui = "waived"
+reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
+
+[[route]]
 id = "get_machines_by_machine_status"
 # GET /machines/{machine_id}/status — Machine connectivity/liveness snapshot (remote-enroll verification).
 tui = "waived"
