@@ -740,7 +740,8 @@ async fn validate_dispatch(
     Ok(ValidatedDispatch { dispatcher, enrolled, session_id, dedup_key, caller, forwarded_payload })
 }
 
-/// Refuse a dispatch that names a session of another user.
+/// Refuse a dispatch that names a session of another user, or of nobody: that
+/// one is the env admin token's.
 ///
 /// The callback, the spawn ceiling, the hook record and the workload handle
 /// are all keyed by the session id, so the dispatch would overwrite theirs.
@@ -751,9 +752,11 @@ async fn refuse_foreign_session(
     session_id: &str,
 ) -> DispatchResult<()> {
     let foreign: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND user_id <> $2) \
+        "SELECT EXISTS (SELECT 1 FROM sessions s LEFT JOIN machines m ON m.id = s.machine_uuid \
+                         WHERE s.id = $1 \
+                           AND COALESCE(s.user_id, m.user_id) IS DISTINCT FROM $2) \
              OR EXISTS (SELECT 1 FROM dispatch_records \
-                         WHERE session_id = $1 AND user_id <> $2 \
+                         WHERE session_id = $1 AND user_id IS DISTINCT FROM $2 \
                            AND outcome IN ('pending', 'forwarded'))",
     )
     .bind(session_id)

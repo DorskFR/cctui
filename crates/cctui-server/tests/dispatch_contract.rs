@@ -289,10 +289,9 @@ async fn a_dispatch_naming_another_users_session_is_refused_before_anything_is_w
     let Some(mut f) = Fixture::new(StatusCode::OK, json!({"handle":"job/review"})).await else {
         return;
     };
-    let (registered, dispatched, own) =
-        (Uuid::new_v4().to_string(), Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    let [registered, dispatched, own, nobodys] = [(); 4].map(|()| Uuid::new_v4().to_string());
     let other = Uuid::new_v4();
-    for (sid, user) in [(&registered, other), (&own, f.ctx.user_id)] {
+    for (sid, user) in [(&registered, Some(other)), (&own, Some(f.ctx.user_id)), (&nobodys, None)] {
         sqlx::query(
             "INSERT INTO sessions (id, machine_id, working_dir, user_id, status) \
              VALUES ($1, 'm1', '/w', $2, 'active')",
@@ -313,7 +312,7 @@ async fn a_dispatch_naming_another_users_session_is_refused_before_anything_is_w
     .await
     .unwrap();
 
-    for sid in [&registered, &dispatched] {
+    for sid in [&registered, &dispatched, &nobodys] {
         let mut request = Fixture::request(json!({"spawn_capability": {"max_children": 10}}));
         request.session_id = Some(sid.clone());
         let refused =

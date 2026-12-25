@@ -89,16 +89,18 @@ fn delivery_client() -> &'static reqwest::Client {
 /// A `death_only` target is the dispatch's `reply_url`: it never receives a
 /// declared outcome, and a 4xx from it ends the row, since the worker's own
 /// callback may already have consumed it.
+///
+/// The callback of another user stays, unless an admin takes the session over.
 #[allow(clippy::cognitive_complexity)]
 #[tracing::instrument(
     target = "otel",
     skip_all,
-    fields(session_id = %session_id, user_id = %user_id, death_only = death_only)
+    fields(session_id = %session_id, user_id = %ctx.user_id, death_only = death_only)
 )]
 pub async fn register(
     state: &impl DispatchContext,
     session_id: &str,
-    user_id: uuid::Uuid,
+    ctx: &cctui_server_kernel::auth::AuthContext,
     notify_url: &str,
     notify_secret: Option<&str>,
     task_id: &str,
@@ -118,17 +120,22 @@ pub async fn register(
            task_id = EXCLUDED.task_id, \
            user_id = EXCLUDED.user_id, \
            death_only = EXCLUDED.death_only \
-         WHERE session_webhooks.state = 'pending'",
+         WHERE session_webhooks.state = 'pending' \
+           AND ($7 OR session_webhooks.user_id = EXCLUDED.user_id)",
     )
     .bind(session_id)
-    .bind(user_id)
+    .bind(ctx.user_id)
     .bind(notify_url)
     .bind(notify_secret)
     .bind(task_id)
     .bind(death_only)
+    .bind(ctx.is_admin())
     .execute(state.dispatch_pool())
     .await;
     match res {
+        Ok(done) if done.rows_affected() == 0 => {
+            tracing::warn!(%session_id, "the session has a callback already, which stays");
+        }
         Ok(_) => tracing::info!(%session_id, "registered completion webhook"),
         Err(e) => tracing::warn!(%session_id, "failed to register completion webhook: {e}"),
     }
