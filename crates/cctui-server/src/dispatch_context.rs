@@ -189,16 +189,16 @@ async fn register_completion_webhook(
     session_id: &str,
 ) {
     let Some(target) = completion_target(req) else { return };
-    let Some(uid) = cctui_server_dispatch::dispatch::dispatching_user(ctx) else {
+    if cctui_server_dispatch::dispatch::dispatching_user(ctx).is_none() {
         tracing::warn!(session = %session_id, "no completion callback for the env admin token");
         return;
-    };
+    }
     let task_id =
         req.payload.get("task_id").and_then(serde_json::Value::as_str).unwrap_or(session_id);
     cctui_server_dispatch::webhook::register(
         state,
         session_id,
-        uid,
+        ctx,
         target.url,
         target.secret,
         task_id,

@@ -178,6 +178,54 @@ async fn with_context_off_a_dispatch_records_only_its_owner() {
         .ok();
 }
 
+/// The first callback of a session stays with its user; only an admin replaces it.
+#[tokio::test]
+async fn the_callback_of_another_user_is_not_replaced() {
+    use cctui_server_dispatch::dispatch::DispatchContext as _;
+    use cctui_server_kernel::auth::Scope;
+    let Some(url) = crate::routes::gateway::test_db_url("dispatch_callback_owner") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let state = crate::state::AppState::for_test(pool.clone());
+    let (first, second) = (seed_user(&pool).await, seed_user(&pool).await);
+    let session = uuid::Uuid::new_v4().to_string();
+    let mut kept = Vec::new();
+    for (user_id, scopes, path) in [
+        (first, vec![Scope::Dispatch], "one"),
+        (second, vec![Scope::Dispatch], "two"),
+        (first, vec![Scope::Dispatch], "three"),
+        (second, Scope::all().into_iter().collect(), "four"),
+    ] {
+        let request: cctui_proto::api::DispatchRequest =
+            serde_json::from_value(serde_json::json!({
+                "dispatcher": "worker",
+                "notify_url": format!("https://1.1.1.1/{path}"),
+                "payload": {},
+            }))
+            .unwrap();
+        let ctx = cctui_server_kernel::auth::AuthContext {
+            user_id,
+            key_id: uuid::Uuid::new_v4(),
+            machine_id: None,
+            scopes: scopes.into_iter().collect(),
+            expires_at: None,
+        };
+        state.register_completion_webhook(&ctx, &request, &session).await;
+        let now: (uuid::Uuid, String) = sqlx::query_as(
+            "SELECT user_id, notify_url FROM session_webhooks WHERE session_id = $1",
+        )
+        .bind(&session)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        kept.push(now);
+    }
+    let want = [(first, "one"), (first, "one"), (first, "three"), (second, "four")]
+        .map(|(user, path)| (user, format!("https://1.1.1.1/{path}")));
+    assert_eq!(kept, want);
+}
+
 /// An admin who is a person gets the callback; the env admin token, whose
 /// reserved user is no one, does not.
 #[tokio::test]
