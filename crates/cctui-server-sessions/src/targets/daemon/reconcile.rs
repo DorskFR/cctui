@@ -49,7 +49,9 @@ pub const ARCHIVED_JOBS: &str = "SELECT id FROM sessions \
 pub async fn push_reconcile(state: &impl DaemonContext, machine_id: Uuid) -> Result<(), BusError> {
     let adapters =
         load_reconcile(state, machine_id).await.map_err(|e| BusError::Reconcile(e.to_string()))?;
-    let secret_scrub = load_scrub_config(state, machine_id).await;
+    let secret_scrub = load_scrub_config(state, machine_id)
+        .await
+        .map_err(|e| BusError::Reconcile(e.to_string()))?;
     state
         .daemon_bus()
         .command_daemon(
@@ -144,24 +146,21 @@ pub async fn load_reconcile(
 ///
 /// `secretScrubEnabled` flag plus the clamped `secretScrubPatterns` list from
 /// `user_settings.data`, carried in every Reconcile so a running daemon applies
-/// the current list without a restart. Best-effort — a DB error scrubs nothing.
+/// the current list without a restart. An error is the caller's to handle: no
+/// daemon may be told a guess, which could switch its masking off.
 pub async fn load_scrub_config(
     state: &impl DaemonContext,
     machine_id: Uuid,
-) -> cctui_proto::ws::SecretScrubConfig {
+) -> sqlx::Result<cctui_proto::ws::SecretScrubConfig> {
     let data: Option<serde_json::Value> = sqlx::query_scalar(
         "SELECT us.data FROM machines m JOIN user_settings us ON us.user_id = m.user_id \
          WHERE m.id = $1",
     )
     .bind(machine_id)
     .fetch_optional(state.daemon_pool())
-    .await
-    .unwrap_or_else(|e| {
-        tracing::warn!("db error loading scrub config: {e}");
-        None
-    })
+    .await?
     .flatten();
-    data.as_ref().map(crate::execution_settings::secret_scrub_of).unwrap_or_default()
+    Ok(data.as_ref().map(crate::execution_settings::secret_scrub_of).unwrap_or_default())
 }
 
 #[cfg(test)]

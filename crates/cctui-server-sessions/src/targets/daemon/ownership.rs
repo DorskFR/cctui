@@ -144,12 +144,23 @@ pub fn announced(frame: &DaemonFrameUp) -> Option<(&str, Vec<&str>)> {
     Some((local_id, anchors))
 }
 
-/// Whether a frame scoped to `local_id` may be processed for this connection.
-/// A lookup failure refuses.
+/// [`try_admit`] where a lookup failure refuses.
 pub async fn admit(owners: &mut SessionOwners, pool: &sqlx::PgPool, local_id: &str) -> bool {
-    match owners.resolve(pool, local_id).await {
-        Ok(Ownership::Mine | Ownership::Absent) => true,
-        Ok(Ownership::Foreign) => {
+    try_admit(owners, pool, local_id).await.unwrap_or_else(|err| {
+        tracing::warn!(%err, %local_id, "session ownership lookup failed; frame dropped");
+        false
+    })
+}
+
+/// Whether a frame scoped to `local_id` may be processed for this connection.
+pub async fn try_admit(
+    owners: &mut SessionOwners,
+    pool: &sqlx::PgPool,
+    local_id: &str,
+) -> sqlx::Result<bool> {
+    Ok(match owners.resolve(pool, local_id).await? {
+        Ownership::Mine | Ownership::Absent => true,
+        Ownership::Foreign => {
             if owners.warned.insert(local_id.to_owned()) {
                 tracing::warn!(
                     machine_id = %owners.machine_id,
@@ -161,11 +172,7 @@ pub async fn admit(owners: &mut SessionOwners, pool: &sqlx::PgPool, local_id: &s
             }
             false
         }
-        Err(err) => {
-            tracing::warn!(%err, %local_id, "session ownership lookup failed; frame dropped");
-            false
-        }
-    }
+    })
 }
 
 /// Settle an announcement once its upsert ran: keep the session bound to this

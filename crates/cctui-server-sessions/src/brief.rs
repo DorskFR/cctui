@@ -89,8 +89,10 @@ impl Default for Caps {
     }
 }
 
+/// A cache tick. A timer wake is stamped like one, but what follows is work.
 fn is_keepalive(payload: &Value) -> bool {
     payload.get("metadata").and_then(|m| m.get("keepalive")).and_then(Value::as_bool) == Some(true)
+        && !payload.get("text").and_then(Value::as_str).is_some_and(crate::keepalive::is_timer_wake)
 }
 
 /// The speaker and prose of one stored row, or `None` for anything the brief
@@ -782,6 +784,37 @@ mod tests {
                 Turn { role: Role::User, text: "q".into() },
                 Turn { role: Role::Assistant, text: "a".into() },
                 Turn { role: Role::User, text: "next".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_timer_wake_and_the_work_after_it_stay() {
+        let now = chrono::Utc::now();
+        let stamped = |text: String| {
+            let mut payload = json!({"role": "user", "text": text});
+            assert!(crate::keepalive::stamp_tick(&mut payload));
+            ("message", payload)
+        };
+        let wake = crate::keepalive::timer_prompt(now, "check the CI run");
+        let turns = collect_turns(
+            "claude-code",
+            vec![
+                user("ship it"),
+                assistant("waiting for CI"),
+                stamped(crate::keepalive::tick_prompt(now)),
+                assistant("warm"),
+                stamped(wake.clone()),
+                assistant("CI is green, merged"),
+            ],
+        );
+        assert_eq!(
+            turns,
+            vec![
+                Turn { role: Role::User, text: "ship it".into() },
+                Turn { role: Role::Assistant, text: "waiting for CI".into() },
+                Turn { role: Role::User, text: wake },
+                Turn { role: Role::Assistant, text: "CI is green, merged".into() },
             ]
         );
     }

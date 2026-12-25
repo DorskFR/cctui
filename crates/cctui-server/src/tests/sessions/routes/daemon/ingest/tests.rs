@@ -54,6 +54,65 @@ async fn ingest_inserts_without_search_text_and_the_row_is_found_through_its_chu
     drop_machines(&pool, &[sid], &[(uid, mid)]).await;
 }
 
+/// A connection that opens while the database is unwell must not go on without
+/// its settings, its masking or its marks. A session-private table of the same
+/// name makes one load fail and leaves the others alone.
+#[tokio::test]
+async fn a_connection_whose_first_loads_fail_is_not_kept() {
+    use cctui_proto::ws::DaemonFrameDown;
+    use cctui_server_sessions::routes::daemon::connection::send_initial_frames;
+    use cctui_server_sessions::targets::daemon::reconcile::load_scrub_config;
+
+    let Some(url) = cctui_server_kernel::test_support::db_url("first_loads") else { return };
+    for (broken, kept, reconciled) in [
+        (None, true, true),
+        (Some("CREATE TEMP TABLE adapters_enabled (nothing int)"), false, false),
+        (Some("CREATE TEMP TABLE user_settings (nothing int)"), false, false),
+        (Some("CREATE TEMP TABLE sessions (nothing int)"), false, true),
+    ] {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        if let Some(sql) = broken {
+            sqlx::query(sql).execute(&pool).await.expect("shadow table");
+        }
+        let state = crate::state::AppState::for_test(pool);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        assert_eq!(send_initial_frames(&state, Uuid::new_v4(), &tx).await, kept, "{broken:?}");
+        let mut told = false;
+        while let Ok(frame) = rx.try_recv() {
+            told |= matches!(frame, DaemonFrameDown::Reconcile { .. });
+        }
+        assert_eq!(told, reconciled, "{broken:?}");
+    }
+
+    let state =
+        crate::state::AppState::for_test(cctui_server_kernel::test_support::unreachable_pool());
+    assert!(load_scrub_config(&state, Uuid::new_v4()).await.is_err(), "no guess at the masking");
+}
+
+/// `false` ends the connection before the transcript mark behind the event is
+/// stored, so the daemon sends the event again.
+#[tokio::test]
+async fn a_run_lost_to_an_outage_is_reported_so_its_mark_is_not_confirmed() {
+    let pool = cctui_server_kernel::test_support::unreachable_pool();
+    let state = crate::state::AppState::for_test(pool);
+    let bumps = cctui_server_sessions::routes::daemon::bumps::Bumps::default();
+    let frame = cctui_proto::ws::DaemonFrameUp::Event {
+        adapter_id: "claude-code".into(),
+        event: cctui_proto::adapter::AdapterEvent::ToolUse {
+            local_id: "s".to_owned(),
+            payload: json!({ "tool": "Bash", "input": { "command": "ls" } }),
+        },
+    };
+    let Ok(event) = Ingest::take(frame) else { panic!("a persistable event") };
+    let (mid, uid) = (Uuid::new_v4(), Uuid::new_v4());
+    assert!(!ingest_run(&state, &bumps, mid, uid, &mut vec![event]).await);
+    assert!(ingest_run(&state, &bumps, mid, uid, &mut Vec::new()).await, "nothing was lost");
+}
+
 #[tokio::test]
 async fn an_image_result_is_stored_once_by_reference_and_served_to_each_session() {
     let Some(url) = cctui_server_kernel::test_support::db_url("image_ingest") else {
