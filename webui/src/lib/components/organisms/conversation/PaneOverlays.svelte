@@ -22,7 +22,8 @@
 {#if fork.open && canFork}
 	<ForkModal
 		archived={p.archived}
-		isCodexSession={p.isCodexSession}
+		harness={p.fork.harness}
+		picksModel={p.fork.picksModel}
 		parentTokens={fork.parentTokens}
 		models={fork.models}
 		efforts={fork.efforts}

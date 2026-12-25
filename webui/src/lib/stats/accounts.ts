@@ -162,13 +162,13 @@ export const capsOf =
 
 /** The one number an account picker shows: the reading the header would show
  *  for this credential, else the fullest window of a provider with neither a
- *  5h nor a weekly one. */
+ *  5h nor a weekly one. A spend has no share, so it has no number. */
 export function headlinePct(windows: UsageWindow[], capOf: CapOf, providerId: string): number | null {
 	const bars = batteryBars(windows);
 	const worst = worstReading(entryReadings({ providerId, bars }, capOf));
 	if (worst) return worst.pct;
 	return windows.reduce<number | null>((max, w) => {
-		const pct = barPct(w);
+		const pct = w.kind === 'usd' ? null : barPct(w);
 		return pct !== null && (max === null || pct > max) ? pct : max;
 	}, null);
 }

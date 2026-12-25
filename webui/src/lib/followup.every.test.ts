@@ -4,6 +4,7 @@ import type { FollowupResponse } from '@bindings/FollowupResponse';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import {
 	canDetach,
+	coldRuleFor,
 	followupName,
 	followupPrefill,
 	followupPrompt,
@@ -70,6 +71,18 @@ it('routes Enter', () => {
 			for (const dismissed of [true, false]) same([setting, cold, dismissed], showColdOffer(got, cold, dismissed), offers && cold && !dismissed);
 	}
 	same('attachments', [followupStart(true), followupStart(false)], ['blocked', 'launch']);
+	settle();
+});
+
+// Claude's hour and OpenAI's half hour may replace the session; the five minutes of the others never do,
+// there the banner offers it. Every setting against eight lifetimes.
+it('leaves a session with a short cache alone', () => {
+	for (const setting of ['auto', 'modal', 'offer', 'off'] as const)
+		for (const minutes of [0, 1, 5, 29, 30, 31, 60, 1440]) {
+			const rule = coldRuleFor(setting, minutes * 60_000);
+			same([setting, minutes], rule, minutes >= 30 || setting === 'off' ? setting : 'offer');
+			if (minutes < 30) same([setting, minutes], routeEnter(rule, true), 'send');
+		}
 	settle();
 });
 

@@ -158,7 +158,6 @@
 			<DrawerHeader
 				{session}
 				{archived}
-				isCodexSession={p.isCodexSession}
 				livenessClass={livenessClass(session)}
 				{showStatusBadge}
 				{onclose}

@@ -67,6 +67,18 @@ pub fn is_cold(last_turn_at: Option<DateTime<Utc>>, now: DateTime<Utc>, ttl_secs
     last_turn_at.is_some_and(|at| now - at > Duration::seconds(i64::from(ttl_secs)))
 }
 
+/// The shortest cache whose expiry may replace the session, as in the webui's
+/// `coldRuleFor`: one that lasts minutes runs out in every pause.
+const FOLLOWUP_MIN_TTL_SECS: u32 = 30 * 60;
+
+/// Whether an expired cache of this harness and model is a reason for a
+/// follow-up. An account that turned the one-hour cache off asked for the short
+/// one, so it does not count here.
+#[must_use]
+pub fn lasts(adapter_id: Option<&str>, model: Option<&str>) -> bool {
+    crate::keepalive::cache_ttl_secs(adapter_id, model) >= FOLLOWUP_MIN_TTL_SECS
+}
+
 /// What the follow-up is told when it continues from an answered ask: each
 /// question with the picked labels, in the webui's answer format.
 #[must_use]
@@ -193,6 +205,7 @@ pub async fn applies(pool: &sqlx::PgPool, session_id: &str, user: Uuid) -> sqlx:
         !row.child
             && !row.working()
             && pref.follows_up()
+            && lasts(row.adapter_id.as_deref(), row.model.as_deref())
             && is_cold(row.last_turn_at, Utc::now(), ttl)
     }))
 }
@@ -306,6 +319,15 @@ mod tests {
         let ttl = crate::keepalive::cache_ttl_secs(Some("claude-code"), None);
         assert!(!is_cold(Some(now - Duration::minutes(59)), now, ttl));
         assert!(is_cold(Some(now - Duration::minutes(61)), now, ttl));
+    }
+
+    #[test]
+    fn a_cache_of_minutes_never_replaces_the_session() {
+        assert!(lasts(Some("claude-code"), None));
+        assert!(lasts(Some("codex"), Some("gpt-5.6")));
+        assert!(!lasts(Some("opencode"), Some("kimi-k2.5")));
+        assert!(!lasts(Some("gemini"), None));
+        assert!(!lasts(None, None));
     }
 
     fn ask(questions: Option<Value>) -> PendingAsk {
