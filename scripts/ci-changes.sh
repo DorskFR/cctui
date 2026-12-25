@@ -7,7 +7,7 @@
 # area of a spec (its filename up to the first dash, e.g. tiles-docks → tile).
 set -euo pipefail
 
-keys=(ci rust webui deps schema deploy worker e2e scripts)
+keys=(ci rust webui webtest deps schema deploy worker e2e scripts)
 
 if [ "${1:-}" = "--all" ]; then
   for k in "${keys[@]}"; do echo "$k=true"; done
@@ -75,7 +75,7 @@ names_e2e_area() {
   return 1
 }
 
-ci=false rust=false webui=false deps=false schema=false deploy=false worker=false e2e=false scripts=false
+ci=false rust=false webui=false webtest=false deps=false schema=false deploy=false worker=false e2e=false scripts=false
 rust_files=()
 while IFS= read -r f; do
   [ -n "$f" ] || continue
@@ -97,6 +97,16 @@ while IFS= read -r f; do
       | webui/scripts/gen-bindings.sh | webui/scripts/gen-scrub-detectors.mjs)
       rust=true rust_files+=("$f")
       ;;
+    # Read by tests in cctui-proto, cctui-daemon, cctui-server-kernel and cctui-server.
+    deploy/features/* | deploy/core/* | deploy/worker-entrypoint.sh | deploy/worker-net-init.sh)
+      rust=true rust_files+=("$f")
+      ;;
+    # The terminal app must word a silence as the web does.
+    webui/messages/en.json)
+      if git diff "$base" "$head" -- "$f" | grep '^[-+].*"diagnose_' >/dev/null; then
+        rust=true rust_files+=("$f")
+      fi
+      ;;
   esac
   case "$f" in
     scripts/* | .github/*) scripts=true ;;
@@ -107,8 +117,12 @@ while IFS= read -r f; do
     site/package-lock.json) deps=true ;;
   esac
   case "$f" in
-    docs/journeys/*) rust=true webui=true rust_files+=("$f") ;;
-    webui/*) webui=true ;;
+    docs/journeys/*) rust=true webui=true webtest=true rust_files+=("$f") ;;
+    webui/e2e/* | webui/playwright.config.ts) webui=true ;;
+    webui/*) webui=true webtest=true ;;
+    # Read by vitest suites.
+    fixtures/parity/* | deploy/local/fixture/seed.sql | crates/cctui-proto/src/injected.rs \
+      | crates/cctui-daemon/src/adapters/claude_code/transcript.rs) webtest=true ;;
   esac
   case "$f" in
     crates/cctui-server/src/settings_catalog/* | crates/cctui-server-accounts/src/settings_catalog/*) schema=true ;;
@@ -122,6 +136,7 @@ while IFS= read -r f; do
   esac
   case "$f" in
     webui/e2e/* | webui/playwright.config.ts | webui/vite.config.ts | webui/svelte.config.js \
+      | webui/static/* | webui/scripts/shell-files.mjs | webui/scripts/copy-vad-assets.mjs \
       | webui/src/app.html | webui/src/app.css | webui/src/lib/features.fixture* \
       | webui/src/lib/bindings/routes* | webui/scripts/local-token.mjs | webui/plugin-sdk/*)
       e2e=true
@@ -140,6 +155,7 @@ fi
 echo "ci=$ci"
 echo "rust=$rust"
 echo "webui=$webui"
+echo "webtest=$webtest"
 echo "deps=$deps"
 echo "schema=$schema"
 echo "deploy=$deploy"
