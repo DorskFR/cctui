@@ -462,6 +462,9 @@ impl SessionsExtras for AppState {
     async fn preview_detach_session(&self, session_id: &str) {
         self.preview.detach_session(&self.pool, &self.presence.pod, session_id).await;
     }
+    fn preview_drop_streams_of(&self, conn: Uuid) {
+        self.preview.drop_streams_of(conn);
+    }
     async fn preview_detach_machine(&self, machine_id: Uuid) {
         self.preview.detach_machine(&self.pool, &self.presence.pod, machine_id).await;
     }

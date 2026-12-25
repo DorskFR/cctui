@@ -113,8 +113,39 @@ pub type OpenedStream =
 
 struct Stream {
     preview_id: String,
+    /// The daemon connection it runs over.
+    conn: Option<Uuid>,
+    reading: std::sync::Mutex<Reading>,
     head: std::sync::Mutex<Option<oneshot::Sender<Result<Head, String>>>>,
     body: mpsc::Sender<Result<Inbound, String>>,
+}
+
+/// What the browser is known to have read of a stream.
+struct Reading {
+    /// Free places in the queue after the last piece went in.
+    free: usize,
+    /// When it last took a piece.
+    at: tokio::time::Instant,
+}
+
+impl Stream {
+    fn reading(&self) -> std::sync::MutexGuard<'_, Reading> {
+        self.reading.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// How much longer a full queue may pause the daemon link. The time the
+    /// browser read nothing counts from its last piece, also while the link
+    /// waited for another stream: of several that stopped together only the
+    /// first is waited for.
+    fn patience(&self) -> std::time::Duration {
+        let free = self.body.capacity();
+        let mut reading = self.reading();
+        if free > reading.free {
+            reading.at = tokio::time::Instant::now();
+        }
+        reading.free = free.saturating_sub(1);
+        BODY_STALL.saturating_sub(reading.at.elapsed())
+    }
 }
 
 #[derive(Debug)]
@@ -367,7 +398,7 @@ impl Registry {
     /// once `BODY_BACKLOG` chunks are queued instead of buffering in memory,
     /// and loses the stream after `BODY_STALL`.
     #[must_use]
-    pub fn open_stream(&self, preview_id: &str) -> OpenedStream {
+    pub fn open_stream(&self, preview_id: &str, conn: Option<Uuid>) -> OpenedStream {
         let stream_id = Uuid::new_v4().simple().to_string();
         let (head_tx, head_rx) = oneshot::channel();
         let (body_tx, body_rx) = mpsc::channel(BODY_BACKLOG);
@@ -375,11 +406,21 @@ impl Registry {
             stream_id.clone(),
             Arc::new(Stream {
                 preview_id: preview_id.to_owned(),
+                conn,
+                reading: std::sync::Mutex::new(Reading {
+                    free: 0,
+                    at: tokio::time::Instant::now(),
+                }),
                 head: std::sync::Mutex::new(Some(head_tx)),
                 body: body_tx,
             }),
         );
         (stream_id, head_rx, body_rx)
+    }
+
+    /// End what still ran over a daemon connection that is gone.
+    pub fn drop_streams_of(&self, conn: Uuid) {
+        self.streams.retain(|_, s| s.conn != Some(conn));
     }
 
     pub fn drop_stream(&self, stream_id: &str) {
@@ -529,7 +570,11 @@ pub async fn on_frame(
 /// Queue one body piece for the browser. `false`: it went away, or read nothing
 /// for [`BODY_STALL`].
 async fn relay_body(stream: &Stream, stream_id: &str, item: Result<Inbound, String>) -> bool {
-    let sent = tokio::time::timeout(BODY_STALL, stream.body.send(item)).await;
+    let full = stream.body.capacity() == 0;
+    let sent = tokio::time::timeout(stream.patience(), stream.body.send(item)).await;
+    if full {
+        stream.reading().at = tokio::time::Instant::now();
+    }
     if sent.is_err() {
         tracing::warn!(
             preview_id = %stream.preview_id,
@@ -634,7 +679,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_browser_that_stops_reading_holds_the_daemon_link_only_briefly() {
         let reg = registry();
-        let (id, _head, mut body) = reg.open_stream("p");
+        let (id, _head, mut body) = reg.open_stream("p", None);
         let stream = reg.stream(&id).unwrap();
         for _ in 0..BODY_BACKLOG {
             assert!(relay_body(&stream, &id, piece()).await);
@@ -655,6 +700,41 @@ mod tests {
         }
         drop(slow.await.unwrap());
         assert!(!relay_body(&stream, &id, piece()).await, "and one that left has none");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streams_that_stop_together_hold_the_daemon_link_once() {
+        let reg = registry();
+        let mut opened = Vec::new();
+        for _ in 0..6 {
+            opened.push(reg.open_stream("p", None));
+        }
+        for (id, ..) in &opened {
+            let stream = reg.stream(id).unwrap();
+            for _ in 0..BODY_BACKLOG / 2 {
+                assert!(relay_body(&stream, id, piece()).await);
+            }
+        }
+        let started = tokio::time::Instant::now();
+        for (id, ..) in &opened {
+            let stream = reg.stream(id).unwrap();
+            for _ in 0..BODY_BACKLOG / 2 {
+                assert!(relay_body(&stream, id, piece()).await, "there is still room");
+            }
+            assert!(!relay_body(&stream, id, piece()).await, "nothing was read");
+        }
+        assert_eq!(started.elapsed(), BODY_STALL, "all six together");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_is_gone_takes_only_its_own_streams() {
+        let reg = registry();
+        let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+        let (_, _head, mut dead) = reg.open_stream("p", Some(old));
+        let (kept, ..) = reg.open_stream("p", Some(new));
+        reg.drop_streams_of(old);
+        assert!(dead.recv().await.is_none(), "the browser is not left waiting");
+        assert!(reg.stream(&kept).is_some());
     }
 
     async fn test_user(pool: &sqlx::PgPool) -> Uuid {
@@ -713,7 +793,7 @@ mod tests {
         let stolen = reg.open(&pool, &s1, other_user, machine, 5173, Some(&p.id)).await;
         assert!(matches!(stolen, Err(OpenError::Taken)), "another user cannot claim the id");
 
-        let (sid, _, _) = reg.open_stream(&p.id);
+        let (sid, _, _) = reg.open_stream(&p.id, None);
         assert_eq!(reg.stream_count(), 1);
         assert_eq!(reg.close_port(&pool, &s1, 5173).await.map(|c| c.id), Some(p.id.clone()));
         assert_eq!(reg.stream_count(), 0, "closing a preview drops its streams");
@@ -859,7 +939,7 @@ mod tests {
         let (user, machine) = (test_user(&pool).await, Uuid::new_v4());
         let session = format!("streams-{}", Uuid::new_v4());
         let p = reg.open(&pool, &session, user, machine, 5173, None).await.unwrap();
-        let (_, _head, mut body) = reg.open_stream(&p.id);
+        let (_, _head, mut body) = reg.open_stream(&p.id, None);
 
         reg.open(&pool, &session, user, machine, 5173, Some(&p.id)).await.unwrap();
         assert!(body.recv().await.is_none(), "the browser is not left waiting");

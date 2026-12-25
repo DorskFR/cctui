@@ -266,6 +266,12 @@ fn gateway_error(text: &str) -> Response {
     page(StatusCode::BAD_GATEWAY, "Preview unavailable", text)
 }
 
+fn open_stream(state: &impl ExtrasContext, preview: &Preview) -> super::OpenedStream {
+    let (bus, machine) = (state.bus(), preview.machine_id);
+    let conn = bus.session_conn(machine, &preview.session_id).or_else(|| bus.machine_conn(machine));
+    state.preview().open_stream(&preview.id, conn)
+}
+
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -282,7 +288,7 @@ async fn tunnel_http(state: impl ExtrasContext, preview: Preview, request: Reque
         );
     }
     let has_body = declared.upper() != Some(0);
-    let (stream_id, head_rx, body_rx) = state.preview().open_stream(&preview.id);
+    let (stream_id, head_rx, body_rx) = open_stream(&state, &preview);
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str()).to_owned();
     let open = DaemonFrameDown::PreviewRequest {
         stream_id: stream_id.clone(),
@@ -381,7 +387,7 @@ async fn pump_request_body(
 )]
 async fn tunnel_ws(state: impl ExtrasContext, preview: Preview, request: Request) -> Response {
     let (mut parts, _) = request.into_parts();
-    let (stream_id, head_rx, body_rx) = state.preview().open_stream(&preview.id);
+    let (stream_id, head_rx, body_rx) = open_stream(&state, &preview);
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str()).to_owned();
     let open = DaemonFrameDown::PreviewRequest {
         stream_id: stream_id.clone(),

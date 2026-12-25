@@ -336,6 +336,8 @@ pub trait SessionsExtras: Send + Sync + 'static {
     /// This pod's presence id.
     fn presence_pod(&self) -> &str;
     fn preview_detach_session(&self, session_id: &str) -> impl Future<Output = ()> + Send;
+    /// End the preview downloads that ran over a closed daemon connection.
+    fn preview_drop_streams_of(&self, conn: Uuid);
     fn preview_detach_machine(&self, machine_id: Uuid) -> impl Future<Output = ()> + Send;
     fn preview_on_frame(
         &self,

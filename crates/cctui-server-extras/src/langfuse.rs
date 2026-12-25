@@ -217,7 +217,7 @@ impl LangfuseClient {
         {
             return Ok(hit.usage.clone());
         }
-        let (traces, whole) = self.session_traces(session_id).await?;
+        let (traces, whole) = self.session_traces(session_id, MAX_TRACE_TIME).await?;
         let mut usage = aggregate_traces(&traces);
         usage.partial = !whole || self.config.sample_rate < 1.0;
         self.usage_cache.insert(
@@ -233,15 +233,19 @@ impl LangfuseClient {
     /// first page that brings nothing new. Traces arriving meanwhile may move
     /// one onto the next page: it is told by its id.
     #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
-    async fn session_traces(&self, session_id: &str) -> Result<(Vec<Value>, bool), String> {
+    async fn session_traces(
+        &self,
+        session_id: &str,
+        limit: Duration,
+    ) -> Result<(Vec<Value>, bool), String> {
         let mut seen = HashSet::new();
         let mut traces = Vec::new();
         let started = Instant::now();
         for page in 1..=MAX_TRACE_PAGES {
-            if started.elapsed() > MAX_TRACE_TIME {
-                break;
-            }
-            let rows = match self.trace_page(session_id, page).await {
+            let left = limit.saturating_sub(started.elapsed());
+            let asked = tokio::time::timeout(left, self.trace_page(session_id, page));
+            let answered = asked.await.unwrap_or_else(|_| Err("no answer in time".to_owned()));
+            let rows = match answered {
                 Ok(rows) => rows,
                 Err(e) if page == 1 => return Err(e),
                 Err(e) => {
@@ -1245,7 +1249,7 @@ mod tests {
         host
     }
 
-    async fn usage_from(host: String, sample_rate: f64) -> LangfuseSessionUsage {
+    fn client(host: String, sample_rate: f64) -> LangfuseClient {
         let config = LangfuseConfig {
             public_host: host.clone(),
             host,
@@ -1254,8 +1258,30 @@ mod tests {
             sample_rate,
             capture_content: false,
         };
-        let http = cctui_server_kernel::client::build_http_client();
-        LangfuseClient::new(config, http).session_usage("s1").await.unwrap()
+        LangfuseClient::new(config, cctui_server_kernel::client::build_http_client())
+    }
+
+    async fn usage_from(host: String, sample_rate: f64) -> LangfuseSessionUsage {
+        client(host, sample_rate).session_usage("s1").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_page_that_hangs_ends_with_the_time_for_all_of_them() {
+        let list = |axum::extract::Query(asked): axum::extract::Query<Asked>| async move {
+            if asked.contains_key("page") {
+                std::future::pending::<()>().await;
+            }
+            axum::Json(json!({ "data": [{ "id": "t0", "totalCost": 0.01 }] }))
+        };
+        let app = axum::Router::new().route("/api/public/traces", axum::routing::get(list));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = client(host, 1.0);
+        let asked = client.session_traces("s1", Duration::from_secs(2));
+        let (traces, whole) =
+            tokio::time::timeout(Duration::from_secs(30), asked).await.expect("ends").unwrap();
+        assert_eq!((traces.len(), whole), (1, false), "what came is kept, and said to be partial");
     }
 
     #[tokio::test]
