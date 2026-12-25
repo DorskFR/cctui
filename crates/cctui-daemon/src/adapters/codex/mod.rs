@@ -26,7 +26,7 @@ pub mod thread_read;
 
 use std::path::PathBuf;
 
-use cctui_proto::adapter::{AdapterCommand, AdapterEvent};
+use cctui_proto::adapter::{AdapterCommand, AdapterEvent, PermissionMode};
 use tokio::sync::mpsc;
 use tracing::Instrument as _;
 
@@ -498,10 +498,7 @@ impl CommandPump {
     ) -> AppServerConfig {
         let mut cfg = self.app_cfg.clone();
         if let Some(mode) = spec.permission_mode {
-            let (sandbox, approval, network) = mode.codex_sandbox_approval();
-            sandbox.clone_into(&mut cfg.sandbox_mode);
-            approval.clone_into(&mut cfg.approval_policy);
-            cfg.network_access = network;
+            cfg.set_permission_mode(mode);
         }
         if let Some(effort) = spec.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
             cfg.reasoning_effort = Some(effort.to_owned());
@@ -647,7 +644,7 @@ impl CommandPump {
         // thread id when absent), and fail closed on an account-bound fork
         // with empty env — same contract as Spawn.
         let launch_key = session_id.clone().unwrap_or_else(|| parent_local_id.clone());
-        let (env, served_settings, plugins, mut context) = match resolve_launch(
+        let (env, served_settings, plugins, mut context, recorded_mode) = match resolve_launch(
             self.server.as_ref(),
             self.machine_key.as_ref(),
             &launch_key,
@@ -655,7 +652,13 @@ impl CommandPump {
         )
         .await
         {
-            Ok(launch) => (launch.env, launch.settings, launch.plugins, launch.context),
+            Ok(launch) => (
+                launch.env,
+                launch.settings,
+                launch.plugins,
+                launch.context,
+                launch.permission_mode,
+            ),
             Err(err) => {
                 tracing::error!(%err, "codex fork: refusing env-less launch");
                 self.reject(command_id, err.to_string()).await;
@@ -670,12 +673,11 @@ impl CommandPump {
             context = own;
         }
         let mut cfg = self.launch_cfg(spec, served_settings.as_ref());
-        let parent_policy = self
-            .registry
-            .lock()
-            .await
-            .get(&parent_local_id)
-            .and_then(|r| r.cfg.hook_policy.clone());
+        let parent = self.registry.lock().await.get(&parent_local_id).map(|r| r.cfg.clone());
+        if spec.permission_mode.is_none() {
+            inherit_permissions(&mut cfg, parent.as_ref(), recorded_mode);
+        }
+        let parent_policy = parent.and_then(|cfg| cfg.hook_policy);
         cfg.hook_policy = inherit_hook_policy(parent_policy, cfg.hook_policy.take());
         let preflight = self.preflight(cfg.model.clone(), None);
         let skills =
@@ -931,6 +933,22 @@ fn inherit_hook_policy(parent: Option<HookPolicy>, own: Option<HookPolicy>) -> O
     (!rules.is_empty()).then_some(HookPolicy { rules })
 }
 
+/// A fork that names no mode runs with its parent's permissions, as this daemon
+/// or the server knows them, and asks when neither does.
+fn inherit_permissions(
+    cfg: &mut AppServerConfig,
+    parent: Option<&AppServerConfig>,
+    recorded: Option<PermissionMode>,
+) {
+    if let Some(parent) = parent.filter(|parent| parent.hook_policy.is_some()) {
+        cfg.sandbox_mode.clone_from(&parent.sandbox_mode);
+        cfg.approval_policy.clone_from(&parent.approval_policy);
+        cfg.network_access = parent.network_access;
+    } else {
+        cfg.set_permission_mode(recorded.unwrap_or(PermissionMode::Ask));
+    }
+}
+
 /// The key a fork's own context set is recorded under when its env is pulled
 /// under another id: codex mints the fork's thread id itself, so the server
 /// records the set under the fork's `command_id`.
@@ -974,11 +992,13 @@ async fn dispatch(
                 match resolve_launch(server, machine_key, local_id, &record.env).await {
                     Ok(launch) => {
                         let asked = server.is_some() && machine_key.is_some();
+                        let rebuilt = record.cfg.hook_policy.is_none();
                         if let Err(err) =
                             restore_hook_policy(&mut record.cfg, launch.hook_policy.as_ref(), asked)
                         {
                             return refuse_resume(events, local_id, &command, err).await;
                         }
+                        record.cfg.restore_permissions(launch.permission_mode, rebuilt);
                         let settings = launch.settings;
                         skills = crate::plugins::resolve_session_skills(
                             server,
@@ -1659,14 +1679,15 @@ mod tests {
 
     const THREAD: &str = "01a19cfc-f34c-7ef3-87f4-0288c6c8ab69";
 
-    /// Writes the `thread/resume` line to `$MARKER` and answers every request.
+    /// Writes the line that resumes or forks a thread to `$MARKER` and answers
+    /// every request.
     const FAKE_RESUME_SERVER: &str = r#"#!/bin/sh
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^.*"id":\([0-9][0-9]*\).*$/\1/p')
   [ -n "$id" ] || continue
   case "$line" in
     *'"method":"initialize"'*) result='{"userAgent":"codex/0.166.0"}' ;;
-    *'"method":"thread/resume"'*)
+    *'"method":"thread/resume"'*|*'"method":"thread/fork"'*)
       printf '%s\n' "$line" > "$MARKER.part"; mv "$MARKER.part" "$MARKER"
       result='{"thread":{"id":"$THREAD","cwd":"/tmp"}}' ;;
     *) result='{}' ;;
@@ -1686,10 +1707,15 @@ done
         Restarted,
         /// The same with a record that an older daemon rebuilt without rules.
         RestartedBare,
+        /// Forked while nothing here knows it.
+        Forked,
+        /// Forked after a restart.
+        ForkedRestarted,
     }
 
     /// The record of the thread as a restarted daemon reads it back, from one
-    /// that saved it with a rule or, `with_rule` off, rebuilt it without any.
+    /// that saved it with a rule and launched it with `ask` or, `with_rule` off,
+    /// rebuilt it from this machine's defaults.
     fn read_back(
         app_cfg: AppServerConfig,
         with_rule: bool,
@@ -1701,10 +1727,14 @@ done
             command: "kept".to_owned(),
             timeout_secs: None,
         };
+        let mut launched = app_cfg;
+        if with_rule {
+            launched.set_permission_mode(PermissionMode::Ask);
+        }
         let record = app_server::SessionRecord {
             cfg: AppServerConfig {
                 hook_policy: with_rule.then(|| HookPolicy { rules: vec![kept] }),
-                ..app_cfg
+                ..launched
             },
             cwd: "/tmp".to_owned(),
             name: None,
@@ -1716,9 +1746,20 @@ done
         persist::from_json(&saved)
     }
 
-    /// The shell commands of the hooks codex is told to run when `resumed` is
-    /// messaged and the server answers `response`; the error when it is refused.
+    /// The shell commands of the hooks codex is told to run.
     async fn hooks_after(resumed: Resumed, response: String) -> Result<Vec<String>, String> {
+        let params = params_after(resumed, response).await?;
+        let groups = params["config"]["hooks"]["PreToolUse"].as_array().cloned();
+        let commands = groups.into_iter().flatten();
+        Ok(commands
+            .filter_map(|group| group["hooks"][0]["command"].as_str().map(str::to_owned))
+            .collect())
+    }
+
+    /// What codex is told when `resumed` happens on a machine whose default is
+    /// full access and the server answers `response`; the error when it is
+    /// refused.
+    async fn params_after(resumed: Resumed, response: String) -> Result<serde_json::Value, String> {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let (marker, bin) = (dir.path().join("resume"), dir.path().join("codex"));
@@ -1738,8 +1779,11 @@ done
         let (base, _request) = serve_once(response).await;
         let shutdown = tokio_util::sync::CancellationToken::new();
         let (events, mut rx) = mpsc::channel(64);
-        let app_cfg =
-            AppServerConfig::from_value(&serde_json::json!({ "codex_bin": bin.to_string_lossy() }));
+        let app_cfg = AppServerConfig::from_value(&serde_json::json!({
+            "codex_bin": bin.to_string_lossy(),
+            "sandbox_mode": "danger-full-access",
+            "approval_policy": "never",
+        }));
         let pump = CommandPump {
             events,
             live: LiveSessionRegistry::default(),
@@ -1756,9 +1800,9 @@ done
         };
         match resumed {
             Resumed::Reopened => pump.reopen(THREAD).await.expect("reopened"),
-            Resumed::Forgotten => {}
-            Resumed::Restarted | Resumed::RestartedBare => {
-                let records = read_back(app_cfg, resumed == Resumed::Restarted);
+            Resumed::Forgotten | Resumed::Forked => {}
+            Resumed::Restarted | Resumed::RestartedBare | Resumed::ForkedRestarted => {
+                let records = read_back(app_cfg, resumed != Resumed::RestartedBare);
                 persist::merge(&pump.registry, records).await;
             }
         }
@@ -1768,19 +1812,18 @@ done
             command_id: Some(command_id),
             turn_id: None,
         };
-        pump.forward(THREAD, message).await;
+        if matches!(resumed, Resumed::Forked | Resumed::ForkedRestarted) {
+            let spec = serde_json::json!({ "adapter_id": "codex", "working_dir": "/tmp" });
+            let spec = serde_json::from_value(spec).unwrap();
+            pump.fork_session(THREAD.to_owned(), &spec, Some(command_id), None).await;
+        } else {
+            pump.forward(THREAD, message).await;
+        }
         let outcome = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Ok(line) = std::fs::read_to_string(&marker) {
                     let sent: serde_json::Value = serde_json::from_str(&line).unwrap();
-                    let groups = &sent["params"]["config"]["hooks"]["PreToolUse"];
-                    return Ok(groups
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|group| group["hooks"][0]["command"].as_str())
-                        .map(str::to_owned)
-                        .collect());
+                    return Ok(sent["params"].clone());
                 }
                 while let Ok(event) = rx.try_recv() {
                     if let AdapterEvent::CommandResult { command_id: id, ok: false, error } = event
@@ -1840,6 +1883,39 @@ done
         for answer in silent {
             let hooks = hooks_after(Resumed::Restarted, answer).await.expect("resumed");
             assert_eq!(hooks[0], "kept");
+        }
+    }
+
+    /// A thread never comes back, nor is it forked, with more than it was launched with, on a
+    /// machine whose own default is full access. The server's word counts, then this daemon's
+    /// record, the stricter of the two; where nobody knows, the thread asks.
+    #[tokio::test]
+    async fn a_thread_keeps_the_permissions_of_its_launch() {
+        const ASK: [&str; 2] = ["workspace-write", "untrusted"];
+        const AUTO: [&str; 2] = ["workspace-write", "on-request"];
+        const YOLO: [&str; 2] = ["danger-full-access", "never"];
+        let known = r#","hook_policy":{"rules":[],"status":null}"#;
+        for resumed in [
+            Resumed::Reopened,
+            Resumed::Forgotten,
+            Resumed::Restarted,
+            Resumed::RestartedBare,
+            Resumed::Forked,
+            Resumed::ForkedRestarted,
+        ] {
+            for (mode, recorded) in [
+                ("", ASK),
+                (r#","permission_mode":"ask""#, ASK),
+                (r#","permission_mode":"auto""#, AUTO),
+                (r#","permission_mode":"yolo""#, YOLO),
+            ] {
+                let answer = launch_answer(&format!("{known}{mode}"));
+                let params = params_after(resumed, answer).await.expect("started");
+                let here = matches!(resumed, Resumed::Restarted | Resumed::ForkedRestarted);
+                let want = if here { ASK } else { recorded };
+                let got = ["sandbox", "approvalPolicy"].map(|key| params[key].as_str());
+                assert_eq!(got, want.map(Some), "{resumed:?} with {mode:?}: {params}");
+            }
         }
     }
 

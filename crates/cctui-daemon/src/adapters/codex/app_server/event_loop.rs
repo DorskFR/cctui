@@ -1079,14 +1079,17 @@ impl<'a> EventLoop<'a> {
         self.ack.ok().await;
     }
 
-    /// Surface the configured model + reasoning effort so the session list
-    /// shows them (claude gets this for free via state.json; codex has no
-    /// equivalent feed). Emit when either is known.
+    /// Surface the configured model, reasoning effort and permission mode so
+    /// the session list shows them (claude gets this for free via state.json;
+    /// codex has no equivalent feed). The mode is also what the server hands
+    /// back when this thread is resumed or forked without a record here.
     async fn announce_launch_settings(&self) {
         let model = self.session.cfg.model.clone();
         let effort = self.session.cfg.reasoning_effort.clone();
-        if model.is_some() || effort.is_some() {
-            self.send_status(StatusFields { model, effort, ..StatusFields::default() }).await;
+        let permission_mode = self.session.cfg.permission_mode();
+        if model.is_some() || effort.is_some() || permission_mode.is_some() {
+            let fields = StatusFields { model, effort, permission_mode, ..StatusFields::default() };
+            self.send_status(fields).await;
         }
     }
 
