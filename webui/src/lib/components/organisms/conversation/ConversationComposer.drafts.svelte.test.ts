@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import { addToMessage, composerKey, setDraftRemote } from '#lib/drafts.ts';
+import { serverDrafts } from '#lib/serverDrafts.ts';
 import type { ScrollController } from './scroll.svelte';
 import ConversationComposer from './ConversationComposer.svelte';
 
@@ -96,6 +97,23 @@ describe('ConversationComposer drafts across a session switch', () => {
 		expect(remote.put).not.toHaveBeenCalled();
 		c.type('');
 		expect(remote.del).toHaveBeenCalledWith(composerKey(B));
+	});
+
+	it('a refresh of the session list writes no old text and asks for no draft again', () => {
+		const refresh = vi.spyOn(serverDrafts, 'refresh').mockResolvedValue(undefined);
+		const c = render(A);
+		c.type('half a thought');
+		remote.put.mockClear();
+		refresh.mockClear();
+		localStorage.setItem(composerKey(A), 'shared from the phone');
+		for (let i = 0; i < 3; i++) {
+			c.props.session = session(A);
+			flushSync();
+		}
+		expect(remote.put).not.toHaveBeenCalled();
+		expect(localStorage.getItem(composerKey(A))).toBe('shared from the phone');
+		expect(refresh).not.toHaveBeenCalled();
+		refresh.mockRestore();
 	});
 
 	it('shows words that come back while the box is open', () => {

@@ -110,12 +110,14 @@
 		if (archived && voiceLive) onvoicelive?.();
 	});
 
+	// Changes only with the session: the list hands over a new object on every refresh.
+	const sid = $derived(session.id);
 	// svelte-ignore state_referenced_locally
 	let draftId = session.id;
 	let input = $state(drafts.get(composerKey(draftId)));
 	let revealed = $state<ReadonlySet<string>>(new Set());
 	$effect(() => {
-		const id = session.id;
+		const id = sid;
 		if (id !== draftId) {
 			const from = draftId;
 			draftId = id;
@@ -127,7 +129,7 @@
 		if (input !== drafts.get(composerKey(id))) drafts.set(composerKey(id), input);
 	});
 	$effect(() => {
-		const key = composerKey(session.id);
+		const key = composerKey(sid);
 		const added = (e: Event) => {
 			if ((e as CustomEvent).detail === key) input = drafts.get(key);
 		};
@@ -142,7 +144,7 @@
 	// A draft written on another device lands after first paint (which seeds from
 	// the local mirror), so adopt it only while the box still holds what we seeded.
 	$effect(() => {
-		const key = composerKey(session.id);
+		const key = composerKey(sid);
 		const seeded = untrack(() => input);
 		void serverDrafts.ready.then(() => {
 			const roamed = drafts.get(key);
@@ -155,8 +157,6 @@
 		() => session.id,
 		() => supportsAttachments && !archived
 	);
-	// Changes only with the session: the list hands over a new object on every refresh.
-	const sid = $derived(session.id);
 	const att = new PromptAttachments({
 		draftKey: () => composerKey(sid),
 		enabled: () => supportsAttachments && !archived,
