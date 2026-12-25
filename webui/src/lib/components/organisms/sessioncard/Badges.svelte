@@ -4,7 +4,6 @@
 	import { autoBlocksOf } from '#lib/autoBlocks.ts';
 	import { presetRunOf, presetRunTitle } from '#lib/presetRun.ts';
 	import CountChip from '#lib/components/atoms/CountChip.svelte';
-	import RoomBadge from '#lib/components/molecules/RoomBadge.svelte';
 	import type { SessionView } from './view';
 
 	let { view, compact = false }: { view: SessionView; compact?: boolean } = $props();
@@ -31,9 +30,6 @@
 {#if run}<span class="chip run" role="img" aria-label={presetRunTitle(run)} title={presetRunTitle(run)} data-preset-run={run.trigger}
 		><Icon name="clock" size={12} style="margin:0" /></span
 	>{/if}
-{#if !compact}
-	<RoomBadge name={s.room_name} />
-{/if}
 
 <style>
 	* {

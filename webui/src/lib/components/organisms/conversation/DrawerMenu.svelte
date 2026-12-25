@@ -215,9 +215,11 @@
 			...(onsetroom && hasFeature('rooms')
 				? [
 						{
-							label: m.rooms_menu_action(),
+							label: session.room_name
+								? m.rooms_badge_title({ room: session.room_name })
+								: m.rooms_menu_action(),
 							icon: 'grid' as const,
-							attrs: { title: session.room_name ?? m.rooms_menu_label() },
+							attrs: { title: m.rooms_menu_label() },
 							onselect: () => (roomOpen = true)
 						}
 					]

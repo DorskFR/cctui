@@ -35,10 +35,10 @@ describe('drawer header subtitle', () => {
 		expect(subtitle).toMatch(/\{#if showDir\}\s*<span class="cwd">/);
 	});
 
-	it('reads as one muted line on a narrow header: machine · room · branch · folder leaf', () => {
+	it('reads as one muted line on a narrow header: machine · branch · folder leaf', () => {
 		expect(subtitle).toMatch(/\{#if collapsed\}\s*<span class="subtext"/);
 		const parts = sub.slice(sub.indexOf('const subLine'), sub.indexOf(".join(' · ')"));
-		const at = ['machine,', 'session.room_name ?', 'branch,', 'showDir ?'].map((part) => parts.indexOf(part));
+		const at = ['machine,', 'branch,', 'showDir ?'].map((part) => parts.indexOf(part));
 		expect(at).not.toContain(-1);
 		expect(at).toEqual([...at].sort((a, b) => a - b));
 		expect(hostMarkup).toContain('showMachine={!collapsed}');
