@@ -215,9 +215,22 @@ pub fn stamp_tick(payload: &mut serde_json::Value) -> bool {
     is_user_tick
 }
 
+/// The text of a user message as Codex stores it: the raw item, without a role.
+fn codex_user_text(payload: &serde_json::Value) -> Option<String> {
+    if payload.get("type").and_then(serde_json::Value::as_str) != Some("userMessage") {
+        return None;
+    }
+    let parts = payload.get("content").and_then(serde_json::Value::as_array);
+    let texts = parts.into_iter().flatten().filter_map(|part| part.get("text")?.as_str());
+    Some(texts.collect::<Vec<_>>().join("\n"))
+}
+
 /// Whether a message payload is a genuine human turn (resets `ticks_sent`).
 #[must_use]
 pub fn is_human_message(payload: &serde_json::Value) -> bool {
+    if let Some(text) = codex_user_text(payload) {
+        return !is_tick(&text);
+    }
     payload.get("role").and_then(serde_json::Value::as_str) == Some("user")
         && !payload.get("text").and_then(serde_json::Value::as_str).is_some_and(is_tick)
 }
@@ -1096,6 +1109,20 @@ mod tests {
         super::settle(&pool, &timer, &first, true).await.unwrap();
         assert_eq!(read(&pool, &timer.id).await.wake_id(), wake);
         remove(&pool, user).await;
+    }
+
+    #[test]
+    fn a_codex_user_item_is_human_unless_it_is_a_tick() {
+        let now = Utc.with_ymd_and_hms(2026, 11, 16, 9, 0, 0).unwrap();
+        let item = |kind: &str, text: &str| {
+            let part = serde_json::json!({ "type": "text", "text": text });
+            serde_json::json!({ "type": kind, "content": [part] })
+        };
+        assert!(is_human_message(&item("userMessage", "please continue")));
+        assert!(!is_human_message(&item("userMessage", &tick_prompt(now))));
+        assert!(!is_human_message(&item("userMessage", &timer_prompt(now, "check the CI run"))));
+        assert!(!is_human_message(&item("reasoning", "please continue")));
+        assert!(!is_human_message(&serde_json::json!({ "type": "agentMessage", "text": "ok" })));
     }
 
     #[test]
