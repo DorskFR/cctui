@@ -1418,14 +1418,26 @@ projects projects"
     log "context pack: fetched ref=${CONTEXT_PACK_REF:-<default-branch>} into $CONTEXT_DIR"
 }
 
-# Resolve the dispatched prompt file path. TASK_PROMPT_FILE resolves under the
-# context pack's prompts/ dir; an absolute path is honored as-is. Echoes the
-# resolved path (empty if none).
+# Resolve the dispatched prompt file path. TASK_PROMPT_FILE is searched in the
+# context pack's prompts/ dir, then /prompts; an absolute path is honored as-is.
+# Echoes the resolved path (empty if none).
 resolve_prompt_path() {
     [ -n "${TASK_PROMPT_FILE:-}" ] || return 0
     case "$TASK_PROMPT_FILE" in
         /*) printf '%s' "$TASK_PROMPT_FILE" ;;
-        *)  printf '%s/prompts/%s' "$CONTEXT_DIR" "$TASK_PROMPT_FILE" ;;
+        *)
+            # The daemon's own search (resolve_dispatch_prompt): another file here
+            # would guard the wrong prompt.
+            _dirs="${CCTUI_DISPATCH_PROMPT_DIRS-$CONTEXT_DIR/prompts:/prompts}:"
+            while [ -n "$_dirs" ]; do
+                _dir=${_dirs%%:*}
+                _dirs=${_dirs#*:}
+                [ -n "$_dir" ] && [ -f "$_dir/$TASK_PROMPT_FILE" ] || continue
+                printf '%s/%s' "$_dir" "$TASK_PROMPT_FILE"
+                return 0
+            done
+            printf '%s/prompts/%s' "$CONTEXT_DIR" "$TASK_PROMPT_FILE"
+            ;;
     esac
 }
 
@@ -1644,11 +1656,12 @@ phase_callback() {
 }
 
 # ── Phase 6: Workflow guard daemon ──────────────────────────────────────────
-# If the resolved prompt contains step definitions (`# Step` + `[allowed]`),
+# If the resolved prompt has rules, which `cctui-guard wants` tells,
 # start cctui-guard (root) against the prompt + GUARD_RULES_FILE (default
 # /opt/context/guard-rules.md), always-allowing the seeded structural hosts, and
 # export the PreToolUse hook env for Claude Code. Skipped when there is no
-# prompt or no step markers.
+# prompt or no rule in it. A rule never goes unguarded: without a guard for it the
+# dispatch fails.
 GUARD_ON=off
 # A process that has ended stays as a zombie until this shell waits for it.
 guard_ended() {
@@ -1659,23 +1672,49 @@ guard_ended() {
     return 1
 }
 
+# Whether the prompt in $1 has rules. The guard's own parser decides; without its
+# answer the agent must not start, as the prompt may forbid something.
+prompt_wants_guard() {
+    _wants=0
+    _says=$(timeout 10 cctui-guard wants "$1" 2>&1) || _wants=$?
+    case "$_wants" in
+        0) return 0 ;;
+        3) return 1 ;;
+        124) _says="no answer within 10 seconds" ;;
+    esac
+    fail_dispatch "cctui-guard can't tell whether the prompt has rules (exit $_wants), so the agent was not started: $(printf '%s\n' "$_says" | grep -m 1 .)"
+}
+
+# $1 says why the agent runs without a guard.
+unguarded() {
+    [ -f "$_rules" ] \
+        || log "guard: DEFAULT engaged (no guard-rules.md at $_rules) — tools=ALL (no gating); network=deny-default + seeded structural hosts only. Give the prompt steps with rules to gate its tools."
+    log "guard: $1, running without guard"
+}
+
 phase_guard() {
     _rules="${GUARD_RULES_FILE:-$CONTEXT_DIR/guard-rules.md}"
-    if [ ! -f "$_rules" ]; then
-        log "guard: DEFAULT engaged (no guard-rules.md at $_rules) — tools=ALL (no gating); network=deny-default + seeded structural hosts only. Ship a pack guard-rules.md to gate tools per workflow step."
+    _inline=""
+    [ -z "${TASK_PAYLOAD_JSON:-}" ] \
+        || _inline=$(printf '%s' "$TASK_PAYLOAD_JSON" | jq -r '.prompt | strings' 2>/dev/null || true)
+    if [ -n "$_inline" ]; then
+        # The agent gets this text, whatever file is named beside it.
+        _t=$(mktemp)
+        printf '%s\n' "$_inline" > "$_t"
+        if prompt_wants_guard "$_t"; then
+            rm -f "$_t"
+            fail_dispatch "the prompt was sent as text and has rules, but the guard only reads a prompt file, so the agent was not started: send it as prompt_file"
+        fi
+        rm -f "$_t"
     fi
     _prompt=$(resolve_prompt_path)
-    [ -n "$_prompt" ] || { log "guard: no prompt, running without guard"; return 0; }
+    [ -n "$_prompt" ] || { unguarded "no prompt"; return 0; }
     if [ ! -f "$_prompt" ]; then
-        log "guard: prompt $_prompt not found, running without guard"
-        return 0
+        [ -z "$_inline" ] || { unguarded "prompt $_prompt not found and not used"; return 0; }
+        fail_dispatch "prompt file $_prompt not found, so the agent was not started"
     fi
-    # Step markers: a `# Step` heading AND at least one `[allowed]` line.
-    if ! grep -qiE '^#+[[:space:]]+step[[:space:]]+[0-9]' "$_prompt" 2>/dev/null \
-       || ! grep -qiE '^\[allowed\]' "$_prompt" 2>/dev/null; then
-        log "guard: no step markers in prompt, running without guard"
-        return 0
-    fi
+    prompt_wants_guard "$_prompt" || { unguarded "$_says"; return 0; }
+    [ -f "$_rules" ] || log "guard: no guard-rules.md at $_rules; only the prompt's own rules and sets hold"
 
     mkdir -p "$(dirname "$GUARD_STATE")" "$(dirname "$POLICY_FILE")"
 
@@ -2181,15 +2220,13 @@ if [ -z "${CCTUI_DISPATCH_WORKDIR:-}" ] && [ -n "${TASK_REPO:-}" ] \
     log "dispatch: CCTUI_DISPATCH_WORKDIR defaulted to /workspace/${TASK_REPO} (edit-in-place)"
 fi
 phase_context_pack
-# When a pack is active, drive cctui-guard from the dispatched prompt: derive
-# TASK_PROMPT_FILE from payload.prompt_file so resolve_prompt_path finds the
-# pack's prompt and the guard enforces its [allowed]/[network] steps. Scoped to
-# pack flows (CONTEXT_PACK_URL set) so legacy configMap dispatches keep their
-# current — unguarded — behavior until they migrate to a pack.
-if [ -z "${TASK_PROMPT_FILE:-}" ] && [ -n "${CONTEXT_PACK_URL:-}" ] && [ -n "${TASK_PAYLOAD_JSON:-}" ]; then
+# Drive cctui-guard from the dispatched prompt: derive TASK_PROMPT_FILE from
+# payload.prompt_file so resolve_prompt_path finds what the daemon will run, in
+# a context pack or under /prompts, and the guard enforces its rules.
+if [ -z "${TASK_PROMPT_FILE:-}" ] && [ -n "${TASK_PAYLOAD_JSON:-}" ]; then
     TASK_PROMPT_FILE=$(printf '%s' "$TASK_PAYLOAD_JSON" | jq -r '.prompt_file // empty' 2>/dev/null || true)
     [ -n "${TASK_PROMPT_FILE:-}" ] && export TASK_PROMPT_FILE \
-        && log "prompt: TASK_PROMPT_FILE=${TASK_PROMPT_FILE} (from payload; pack active → guard will engage if the prompt has steps)"
+        && log "prompt: TASK_PROMPT_FILE=${TASK_PROMPT_FILE} (from payload; the guard will engage if the prompt has rules)"
 fi
 phase_extensions
 phase_codex_package

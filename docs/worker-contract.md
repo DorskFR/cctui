@@ -147,7 +147,7 @@ case, never a _no-`SESSION_ID`_ case.
 
 | Var                | Meaning                                                                                                                                                                                                                                                                                                                                 |
 | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `TASK_PROMPT_FILE` | Prompt file; resolves under `/opt/context/prompts/` (absolute path honored as-is). Drives guard activation. When a pack is active (`CONTEXT_PACK_URL` set) and this is unset, the entrypoint derives it from `payload.prompt_file` so the guard engages on the pack's prompt; legacy (no-pack) dispatches are left unguarded as before. |
+| `TASK_PROMPT_FILE` | Prompt file; searched under `/opt/context/prompts/`, then `/prompts/` (absolute path honored as-is). Drives guard activation. When unset, the entrypoint derives it from `payload.prompt_file`, with or without a pack, so the guard engages on every prompt with rules. |
 | `TASK_IDENTITY`    | Selects the credential env set (`GITHUB_TOKEN_<ID>`, …). Absent ⇒ image default.                                                                                                                                                                                                                                                        |
 | `REPLY_URL`        | Result-callback target (a bearer capability — never logged). Set ⇒ exit trap installed. Its host is always-allowed.                                                                                                                                                                                                                     |
 | `RESULT_FILE`      | Where the session writes its verdict. Default `/tmp/cctui-result.json`.                                                                                                                                                                                                                                                                 |
@@ -427,8 +427,9 @@ applies a **documented built-in default**, logged loudly at boot
 (`guard: DEFAULT engaged (no guard-rules.md …)`):
 
 - **Tools = all / no gating.** No `cctui-guard` tool-set is enforced; every tool
-  the agent can invoke is allowed. Per-tool gating exists only when a pack ships
-  `guard-rules.md` **and** the prompt carries `# Step N` + `[allowed]` blocks.
+  the agent can invoke is allowed. Per-tool gating exists only when the prompt
+  carries `# Step N` headings and a rule; a pack's `guard-rules.md` names the
+  sets those rules can use.
 - **Network = deny-default + seeded structural hosts.** Egress stays the boot
   `policy.json`: deny-default with only `CCTUI_URL`, `REPLY_URL`, the minted
   model-gateway hosts, and any `WORKER_NET_ALLOW`/`CONTEXT_PACK_URL`/repo host plus the repo's package registries (`WORKER_REPO_REGISTRIES`) allowed. The sandbox floor holds
@@ -1822,8 +1823,20 @@ start):
    **Pre-flight** — run the isolation probes as the agent uid; fail the
    dispatch on any reachable target under `enforce` (see Pre-flight isolation
    check).
-8. **Guard** — start `cctui-guard` if the resolved prompt has step blocks
-   (`# Step N` + `[allowed]`); always-allow the structural hosts.
+8. **Guard** — start `cctui-guard` if the resolved prompt has any annotation,
+   `[guard]` or `[network-default]` header or `guard` block (`cctui-guard wants`
+   decides); always-allow the structural hosts. The dispatch fails with the
+   reason where a rule would not hold: no answer from the guard, rules without a
+   `# Step N` heading outside code blocks, set names that nothing defines when
+   there is no `guard-rules.md`, a named prompt file that is not
+   found, or rules in a prompt sent as text (`prompt`), which the guard doesn't
+   read. From then on a step without `[network]` reaches only the structural
+   hosts, not the repo's git host, its package registries or the pack's host.
+   Clones made on demand are blobless, so `git diff`, `git log -p` and `git
+   blame` may need the git host, as `git fetch` and `git push` do: name the hosts
+   a step needs, such as `[network]: github.com:443, registry.npmjs.org:443`.
+   `[network]: *` opens **every** public host, more than an unguarded worker
+   reaches.
 9. **Permissions** — seed Claude's bypass-permissions + trust-dialog gates for
    the dispatch workdir and register any context-pack `PreToolUse` hooks.
 10. **Hardening** — append `--use-openssl-ca` to `NODE_OPTIONS` (see Node

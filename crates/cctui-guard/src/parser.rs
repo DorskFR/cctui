@@ -496,7 +496,7 @@ impl Annotation {
             ("[gate]", Annotation::Field(Field::Gate)),
             ("[compact]", Annotation::Field(Field::Compact)),
         ];
-        TAGS.iter().find(|(tag, _)| lower.starts_with(tag)).map(|&(_, ann)| ann)
+        TAGS.iter().find(|(tag, _)| starts_rule(lower, tag)).map(|&(_, ann)| ann)
     }
 }
 
@@ -747,6 +747,20 @@ impl ParseState {
     }
 }
 
+/// Whether the line `lower` begins with `tag` and is no Markdown link with that text. Only a link's
+/// target makes it one: `[disallowed](git push)` is a rule written wrong, which must be refused.
+pub(crate) fn starts_rule(lower: &str, tag: &str) -> bool {
+    let Some(rest) = lower.strip_prefix(tag) else { return false };
+    let link_target = rest.strip_prefix('(').is_some_and(|target| {
+        target.starts_with(['/', '#', '.'])
+            || target.split_whitespace().next().is_some_and(|word| word.contains("://"))
+    });
+    let link_label = rest.strip_prefix('[').is_some_and(|label| {
+        label.split_once(']').is_some_and(|(_, after)| !after.trim_start().starts_with(':'))
+    });
+    !(link_target || link_label)
+}
+
 /// Whether a prompt says anything to the guard: an annotation, a `[guard]` or `[network-default]`
 /// header or a `guard` block. One inside a code block counts too, as a rule may have been meant.
 #[must_use]
@@ -754,7 +768,7 @@ pub fn speaks_to_guard(markdown: &str) -> bool {
     unmarked(markdown).lines().map(str::trim).any(|line| {
         let lower = line.to_ascii_lowercase();
         Annotation::of(&lower).is_some()
-            || ["[guard]", "[network-default]"].iter().any(|header| lower.starts_with(header))
+            || ["[guard]", "[network-default]"].iter().any(|header| starts_rule(&lower, header))
             || fence_marker(line).is_some_and(|fence| is_guard_fence(&fence.info))
     })
 }

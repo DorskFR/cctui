@@ -262,7 +262,7 @@ deny reason reaches the model verbatim, which is the steering channel.
 |---|---|---|---|
 | `opencode/plugins/cctui-guard.js` | `tool.execute.before` plugin, `dialect=opencode` | every OpenCode tool. Built-in names are sent as Claude's (`bash` → `Bash`, `edit` → `Edit`, …, `filePath` also as `file_path`) so guard rules match. MCP tools pass through unchanged | a thrown `Error` whose message is the reason |
 | `codex/pretool.sh` | `PreToolUse` in `$CODEX_HOME/hooks.json`, no matcher, `dialect=codex` | `Bash`, `apply_patch`, `mcp__<server>__<tool>`, verbatim | exit 2, reason on stderr. `ask` is never emitted (row 4) |
-| `claude/pretool.sh` | `PreToolUse` command hook, `dialect=claude` | every Claude tool | exit 2, reason on stderr. Reference only: the deployed Claude hook ships in the context pack |
+| `claude/pretool.sh` | `PreToolUse` command hook, `dialect=claude` | every Claude tool | exit 2, reason on stderr. **Not installed by the worker**: unless a context pack or the image registers it, a step's `[allowed]` and `[disallowed]` are not enforced for Claude, only its network, transitions and gates |
 
 The worker entrypoint installs the OpenCode and Codex shims only when the guard is running, since they
 would block every tool without one. It copies the plugin into `OPENCODE_CONFIG_DIR`, because OpenCode sessions get an
