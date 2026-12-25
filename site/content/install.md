@@ -154,6 +154,8 @@ docker compose -f deploy/local/docker-compose.yaml --env-file deploy/local/.env 
 make local/up
 ```
 
+Run the last command only when the restore has ended without an error. A server that runs on half a database takes images for leftovers and deletes them.
+
 ## Remove it
 
 `make local/down` removes the containers and keeps the data. To delete the data too:
