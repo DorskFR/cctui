@@ -418,6 +418,7 @@ export type * from './ToolClass';
 export type * from './ToolGuardRequest';
 export type * from './ToolGuardState';
 export type * from './ToolPolicy';
+export type * from './ToolRules';
 export type * from './TrafficError';
 export type * from './TrafficFrame';
 export type * from './TrafficStderrLine';

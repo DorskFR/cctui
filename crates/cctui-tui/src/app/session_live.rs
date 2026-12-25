@@ -1,7 +1,7 @@
 //! Live session-list updates: websocket events edit rows in place, and the
 //! REST refresh becomes a slow safety net rather than the source of truth.
 
-use cctui_proto::guard_step::GuardStepState;
+use cctui_proto::guard_step::{GuardStepState, ToolRules};
 use cctui_proto::models::{Liveness, MachineLiveness};
 
 use super::action::Effect;
@@ -196,7 +196,8 @@ fn guard_step_frames(app: &App, session_id: &str) -> u64 {
 }
 
 /// The header's read-only view of a session's guard step: `step N: title`,
-/// `step N` when untitled, `guard exited` once the workflow is over.
+/// `step N` when untitled, `guard exited` once the workflow is over. Tool
+/// rules that refuse nothing, or may not, are named.
 #[must_use]
 pub fn guard_step_badge(app: &App, session_id: &str) -> Option<String> {
     let state = app.guard_steps.get(session_id)?;
@@ -204,10 +205,16 @@ pub fn guard_step_badge(app: &App, session_id: &str) -> Option<String> {
         return Some("guard exited".to_owned());
     }
     let title = state.title.trim();
+    let tools = match state.tools {
+        Some(ToolRules::Watches) => " (only watched)",
+        Some(ToolRules::Unchecked) => " (tools unchecked)",
+        Some(ToolRules::Unknown) => " (tools not known)",
+        Some(ToolRules::Binds) | None => "",
+    };
     Some(if title.is_empty() || title == "unknown" {
-        format!("step {}", state.step)
+        format!("step {}{tools}", state.step)
     } else {
-        format!("step {}: {title}", state.step)
+        format!("step {}: {title}{tools}", state.step)
     })
 }
 

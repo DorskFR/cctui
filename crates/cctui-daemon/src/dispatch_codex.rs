@@ -382,6 +382,9 @@ impl CodexDispatch {
             let mut buf = String::new();
             while let Some(line) = lines.next_line().await? {
                 register_thread_started_line(session_id.as_deref(), &line);
+                if let Some(id) = session_id.as_deref().filter(|_| tells_of_a_call(&line)) {
+                    crate::guardwatch::global().saw_call(id);
+                }
                 buf.push_str(&line);
                 buf.push('\n');
             }
@@ -525,6 +528,14 @@ impl CodexOutcome {
             thread_id: None,
         }
     }
+}
+
+/// Whether a line of `codex exec --json` tells of a command that ran or a file that changed.
+fn tells_of_a_call(line: &str) -> bool {
+    serde_json::from_str::<Value>(line).is_ok_and(|event| {
+        event["type"] == "item.completed"
+            && matches!(event["item"]["type"].as_str(), Some("command_execution" | "file_change"))
+    })
 }
 
 /// Parse a `codex exec --json` JSONL stream into a [`CodexOutcome`].
@@ -706,6 +717,32 @@ mod tests {
             .filter(|w| w[0] == "-c" && w[1].starts_with(&prefix))
             .map(|w| w[1].as_str())
             .collect()
+    }
+
+    #[test]
+    fn a_command_or_a_changed_file_is_a_call() {
+        for (line, is) in [
+            (
+                r#"{"type":"item.completed","item":{"id":"1","type":"command_execution","command":"ls","exit_code":0}}"#,
+                true,
+            ),
+            (
+                r#"{"type":"item.completed","item":{"id":"2","type":"file_change","changes":[]}}"#,
+                true,
+            ),
+            (
+                r#"{"type":"item.started","item":{"id":"1","type":"command_execution","command":"ls"}}"#,
+                false,
+            ),
+            (
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"command_execution"}}"#,
+                false,
+            ),
+            (r#"{"type":"item.completed","item":{"type":"web_search"}}"#, false),
+            ("command_execution", false),
+        ] {
+            assert_eq!(tells_of_a_call(line), is, "{line}");
+        }
     }
 
     #[test]

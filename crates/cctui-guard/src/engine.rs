@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::capability::Grants;
-use crate::decision_log::{DecisionLog, build_report};
+use crate::decision_log::{DecisionLog, WATCHED, build_report};
 use crate::exec::ExecRequest;
 use crate::ir::WorkflowStep;
 use crate::parser::{JudgeQuestion, expand_set};
@@ -18,6 +18,7 @@ use crate::proxy_sync::{self, Handshake};
 use crate::rules::{
     check_rules, quotes_may_be_astray, segment_needs_bash_grant, split_bash_segments,
 };
+use crate::tally::Tally;
 
 /// Tools always allowed regardless of step rules.
 const ALWAYS_ALLOWED: &[&str] = &["ToolSearch", "TodoWrite"];
@@ -96,6 +97,7 @@ pub struct WorkflowEngine {
     /// JSONL decision-log sink for every `/check` and `/transition`; disabled
     /// (no-op) unless the entrypoint passed a log path.
     decision_log: DecisionLog,
+    tally: Tally,
     /// Where the aggregated end-of-run report is written on Exit. `None` skips
     /// the report; the JSONL log is still the source of truth.
     report_out: Option<PathBuf>,
@@ -180,6 +182,7 @@ impl WorkflowEngine {
             judge_cmd,
             guarded_default_allow,
             decision_log,
+            tally: Tally::default(),
             report_out,
             gate_timeout: Duration::from_secs(DEFAULT_GATE_TIMEOUT_SECS),
             judge_timeout: Duration::from_secs(DEFAULT_JUDGE_TIMEOUT_SECS),
@@ -539,17 +542,33 @@ impl WorkflowEngine {
     /// Evaluate a pre-tool check for `tool` / `tool_input`.
     #[must_use]
     pub fn check(&self, tool: &str, tool_input: &Value) -> Verdict {
-        let _guard = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.judge(tool, tool_input, false)
+    }
+
+    pub const fn tally(&self) -> &Tally {
+        &self.tally
+    }
+
+    /// [`Self::check`] for a harness that runs the call whatever the answer: the log says what the
+    /// rules would have refused.
+    pub fn watch(&self, tool: &str, tool_input: &Value) -> Verdict {
+        self.judge(tool, tool_input, true)
+    }
+
+    fn judge(&self, tool: &str, tool_input: &Value, watched: bool) -> Verdict {
+        // A transition holds the lock while its gate runs. A watched call must not wait for it, and
+        // belongs to the step that is still active.
+        let _guard =
+            (!watched).then(|| self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let step_num = self.read_state();
 
         if step_num == STEP_EXITED {
-            self.decision_log.check(
-                step_num,
-                tool,
-                &check_target(tool, tool_input),
-                false,
-                "session complete",
-            );
+            let refused = if watched { WATCHED } else { "deny" };
+            let target = check_target(tool, tool_input);
+            self.decision_log.checked(step_num, tool, &target, refused, "session complete");
+            if watched {
+                self.tally.judged(step_num, tool, Some("session complete"));
+            }
             return Verdict::deny("Session complete. No further actions allowed.");
         }
 
@@ -590,7 +609,16 @@ impl WorkflowEngine {
                 reason = self.bash_grant_reason(step_u, grants, tool_input, &reason);
             }
         }
-        self.decision_log.check(step_num, tool, &check_target(tool, tool_input), ok, &reason);
+        let target = check_target(tool, tool_input);
+        if watched {
+            self.tally.judged(step_num, tool, (!ok).then_some(reason.as_str()));
+        }
+        if !ok && watched {
+            self.decision_log.checked(step_num, tool, &target, WATCHED, &reason);
+            tracing::info!("WATCH [Step {step_u}] tool={tool} would be refused: {reason}");
+            return Verdict::deny(format!("[Step {step_u}] {reason}"));
+        }
+        self.decision_log.check(step_num, tool, &target, ok, &reason);
         if !ok {
             tracing::info!("DENY [Step {step_u}] tool={tool} reason={reason}");
             return Verdict::deny(format!("[Step {step_u}] {reason}"));
@@ -1566,6 +1594,75 @@ mod tests {
             assert_eq!(chain.own, ["ls", "make"]);
             assert_eq!(chain.later, [(2, vec!["make".to_owned()])]);
         }
+    }
+
+    /// A transition holds the lock for as long as its gate runs. A watched call is judged meanwhile,
+    /// in the step that is left.
+    #[test]
+    fn a_watched_call_does_not_wait_for_a_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = std::sync::Arc::new(WorkflowEngine::new(
+            crate::ir::Workflow::compile("# Step 1\n[allowed]: ls\n").unwrap().into_steps(),
+            HashMap::new(),
+            dir.path().join("state"),
+            dir.path().join("none/policy.json"),
+            vec![],
+            dir.path().to_path_buf(),
+            None,
+            false,
+        ));
+        let running = engine.lock.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = std::sync::Arc::clone(&engine);
+        std::thread::spawn(move || {
+            other.watch("Bash", &json!({ "command": "make" }));
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(20)).expect("the call waited for the gate");
+        drop(running);
+        assert_eq!(engine.tally().report()["watched"]["judged"], json!({ "1": 1 }));
+    }
+
+    /// Watching gives the verdict of a check and logs a refusal under its own name, so that a report
+    /// of refused calls does not count one that ran.
+    #[test]
+    fn a_watched_call_is_judged_and_logged_as_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log.jsonl");
+        let text = "# Step 1\n[allowed]: ls\n";
+        let engine = WorkflowEngine::new_with_log(
+            crate::ir::Workflow::compile(text).unwrap().into_steps(),
+            HashMap::new(),
+            dir.path().join("state"),
+            dir.path().join("none/policy.json"),
+            vec![],
+            dir.path().to_path_buf(),
+            None,
+            false,
+            DecisionLog::new(Some(log.clone())),
+            None,
+        );
+        let call = |command: &str| json!({ "command": command });
+        for command in ["ls", "make"] {
+            assert_eq!(
+                engine.watch("Bash", &call(command)),
+                engine.check("Bash", &call(command)),
+                "{command}"
+            );
+        }
+        engine.write_state(STEP_EXITED, &BTreeMap::new()).unwrap();
+        assert!(!matches!(engine.watch("Bash", &call("ls")), Verdict::Allow));
+        let watched = &engine.tally().report()["watched"];
+        assert_eq!(watched["judged"], json!({ "1": 2, "-1": 1 }), "a checked call is not counted");
+        assert_eq!(watched["refused"].as_array().unwrap().len(), 2);
+        let verdicts: Vec<String> = std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|entry| entry["kind"] == "check")
+            .map(|entry| entry["verdict"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(verdicts, ["allow", "allow", WATCHED, "deny", WATCHED]);
     }
 
     #[test]
