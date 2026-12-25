@@ -223,7 +223,13 @@ async fn refresh_locked(
         Exchanged::Refused { mut tx, status, error } => {
             rejected(state, &mut tx, acct, &refresh_token, status, &error).await
         }
-        Exchanged::Rotated(rotated) => Ok(rotated.access_token),
+        Exchanged::Rotated(rotated) => {
+            if let Some(org) = rotated.organization.as_deref() {
+                remember_organization_uuid(state, acct.id, org).await;
+            }
+            tracing::info!(account = %acct.id, "refreshed oauth access token");
+            Ok(rotated.access_token)
+        }
     }
 }
 
@@ -410,41 +416,38 @@ async fn persist_rotated(
     id: Uuid,
     rotated: &Rotated,
 ) {
-    let mut saved = match store_rotated(&mut tx, key, id, rotated).await {
-        Ok(stored) => tx.commit().await.map(|()| stored),
+    let saved = match store_rotated(&mut tx, key, id, rotated).await {
+        Ok(()) => tx.commit().await,
         Err(e) => {
             drop(tx);
             Err(e)
         }
     };
+    let Err(mut last) = saved else { return };
     for delay in SAVE_RETRY_BACKOFF {
-        let Err(e) = &saved else { break };
-        tracing::warn!(account = %id, "persist refreshed token failed, retrying: {e}");
+        tracing::warn!(account = %id, "persist refreshed token failed, retrying: {last}");
         tokio::time::sleep(delay).await;
         let attempt = async {
             let mut tx = pool.begin().await?;
-            let stored = store_rotated(&mut tx, key, id, rotated).await?;
-            tx.commit().await.map(|()| stored)
+            store_rotated(&mut tx, key, id, rotated).await?;
+            tx.commit().await
         };
-        saved = attempt.await;
-    }
-    match saved {
-        Ok(true) => tracing::info!(account = %id, "refreshed oauth access token"),
-        Ok(false) => {
-            tracing::info!(account = %id, "kept a refresh token stored during the refresh");
+        match attempt.await {
+            Ok(()) => return,
+            Err(e) => last = e,
         }
-        Err(e) => tracing::error!(account = %id, "persist refreshed token failed: {e}"),
     }
+    tracing::error!(account = %id, "persist refreshed token failed: {last}");
 }
 
 /// Compare-and-swap on the spent refresh token: a pair stored since (a
-/// reconnect) is newer and kept, with its organization; `false` then.
+/// reconnect) is newer and kept.
 async fn store_rotated(
     conn: &mut sqlx::PgConnection,
     key: &[u8],
     id: Uuid,
     rotated: &Rotated,
-) -> sqlx::Result<bool> {
+) -> sqlx::Result<()> {
     let stored: Option<Option<String>> = sqlx::query_scalar(
         "SELECT encrypted_refresh_token FROM account_providers WHERE id = $1 FOR UPDATE",
     )
@@ -453,22 +456,21 @@ async fn store_rotated(
     .await?;
     let current = stored.flatten().and_then(|e| cctui_crypto::decrypt(&e, key));
     if current.is_some_and(|c| c != rotated.spent_refresh) {
-        return Ok(false);
+        tracing::info!(account = %id, "kept a refresh token stored during the refresh");
+        return Ok(());
     }
     sqlx::query(
         "UPDATE account_providers SET encrypted_access_token = $2, \
                 encrypted_refresh_token = COALESCE($3, encrypted_refresh_token), \
-                expires_at = $4, \
-                organization_uuid = COALESCE($5, organization_uuid) WHERE id = $1",
+                expires_at = $4 WHERE id = $1",
     )
     .bind(id)
     .bind(&rotated.enc_access)
     .bind(&rotated.enc_refresh)
     .bind(rotated.expires_at)
-    .bind(&rotated.organization)
     .execute(&mut *conn)
     .await?;
-    Ok(true)
+    Ok(())
 }
 
 /// How long a refresh token the provider refused is not sent again. An idle
@@ -544,7 +546,7 @@ impl RefreshRejections {
     }
 }
 
-/// Persist the organization uuid a profile payload named. Best-effort.
+/// Persist the organization uuid a token or profile payload named. Best-effort.
 #[tracing::instrument(target = "otel", skip_all, fields(account_id = %id))]
 pub async fn remember_organization_uuid(state: &impl CredentialContext, id: Uuid, org: &str) {
     if let Err(e) = sqlx::query(
