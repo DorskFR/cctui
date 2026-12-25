@@ -444,6 +444,18 @@ jobs:
             echo "GROUP_CRATES=${affected% }"
             echo "BUILD_ARGS=$(for p in $build; do printf -- '-p %s ' "$p"; done)"
           } >> "$GITHUB_ENV"
+          # lint-rustc.sh compiles what the change does not reach as empty programs.
+          if [ -n "$affected" ] && [ "$affected" != "$build" ]; then
+            read -ra pkgs <<<"$affected"
+            needed="$(bash scripts/affected-crates.sh --needed "${pkgs[@]}" | tr '\n' ' ')"
+            echo "needed: $needed"
+            mkdir -p "$RUNNER_TEMP/stub"
+            echo 'fn main() {}' > "$RUNNER_TEMP/stub/stub.rs"
+            {
+              echo "NEEDED_CRATES=${needed% }"
+              echo "STUB_DIR=$RUNNER_TEMP/stub"
+            } >> "$GITHUB_ENV"
+          fi
           [ -n "$affected" ] && echo "run=true" >> "$GITHUB_OUTPUT" || echo "run=false" >> "$GITHUB_OUTPUT"
 
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
