@@ -65,8 +65,10 @@ fn an_unknown_request_is_never_allowed() {
         .map(str::to_owned)
         .collect();
     assert!(ASKS.iter().all(|ask| methods.iter().any(|m| m == ask.0)), "{methods:?}");
-    let near: Vec<String> = methods.iter().flat_map(|method| beside(method)).collect();
-    methods.extend(near.into_iter().filter(|m| m != QUESTION && ASKS.iter().all(|a| a.0 != m)));
+    for method in methods.clone() {
+        let near = beside(&method).into_iter();
+        methods.extend(near.filter(|m| m != QUESTION && ASKS.iter().all(|a| a.0 != m)));
+    }
     methods.push(String::new());
     let params = [
         json!({"itemId": "i", "command": "rm -rf /", "decision": "accept"}),
