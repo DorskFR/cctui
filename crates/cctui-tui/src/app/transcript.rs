@@ -11,6 +11,9 @@ pub const USER_PREFIX: &str = "▷ User:";
 /// Must match the server's `keepalive::TICK_MARKER`.
 pub const TICK_MARKER: &str = "[cctui keep-alive";
 
+/// Must match the server's `inbox::deliver::MARKER`.
+const INBOX_MARKER: &str = "[cctui inbox:";
+
 /// Markers the harness prefixes onto text it injects rather than text a human
 /// typed. Kept in sync with `META_TAGS` in the webui and `META_MARKERS` in the
 /// daemon's transcript parser.
@@ -44,7 +47,30 @@ const PEER_PREAMBLES: &[&str] = &[
 
 #[must_use]
 pub fn looks_keepalive_tick(text: &str) -> bool {
-    text.trim_start().starts_with(TICK_MARKER)
+    text.trim_start().starts_with(TICK_MARKER) && timer_wake(text).is_none()
+}
+
+/// What the agent's own timer tells it. The wake carries the tick marker, so it
+/// never counts as a human message (the server's `keepalive::timer_prompt`).
+#[must_use]
+pub fn timer_wake(text: &str) -> Option<&str> {
+    let rest = text.trim_start().strip_prefix(TICK_MARKER)?.strip_prefix(" timer ")?;
+    let (stamp, prompt) = rest.split_once(']')?;
+    (!stamp.contains('\n')).then(|| prompt.trim())
+}
+
+/// The numbered events of an inbox delivery, or `None` for any other text.
+#[must_use]
+pub fn inbox_events(text: &str) -> Option<&str> {
+    let (head, events) = text.trim_start().split_once('\n')?;
+    let (count, word) = head
+        .trim_end()
+        .strip_prefix(INBOX_MARKER)?
+        .strip_suffix(']')?
+        .trim_start()
+        .split_once(' ')?;
+    let counted = !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit());
+    (counted && matches!(word, "event" | "events")).then(|| events.trim())
 }
 
 #[must_use]
@@ -79,6 +105,14 @@ fn room_joined_re() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(r"(?m)^<cctui-room-joined[^>]*>([\s\S]*?)</cctui-room-joined>")
             .expect("the room-joined pattern compiles")
+    })
+}
+
+fn linked_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?m)^<cctuiverse-linked([^>]*)>[\s\S]*?</cctuiverse-linked>")
+            .expect("the link notice pattern compiles")
     })
 }
 
@@ -143,6 +177,16 @@ pub fn parse_room_joined(text: &str) -> Option<String> {
     Some(caps.get(1)?.as_str().trim().to_owned())
 }
 
+/// The peer a cctuiverse link notice names, empty when it names none.
+#[must_use]
+pub fn parse_linked(text: &str) -> Option<&str> {
+    let caps = linked_re().captures(text)?;
+    if !only_preamble_before(text, caps.get(0)?.start()) {
+        return None;
+    }
+    Some(attr(caps.get(1)?.as_str(), "peer").unwrap_or_default())
+}
+
 /// A `turn_annotation` payload: `<kind>[:<detail>]`.
 #[must_use]
 pub fn parse_annotation(content: &str) -> (&str, &str) {
@@ -158,7 +202,8 @@ pub fn display_tool_name(tool: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        looks_keepalive_tick, looks_meta, parse_annotation, parse_peer_message, parse_room_joined,
+        inbox_events, looks_keepalive_tick, looks_meta, parse_annotation, parse_linked,
+        parse_peer_message, parse_room_joined, timer_wake,
     };
 
     #[test]
@@ -233,6 +278,34 @@ mod tests {
     fn a_keepalive_tick_is_recognised_through_leading_space() {
         assert!(looks_keepalive_tick("  [cctui keep-alive 3/6]"));
         assert!(!looks_keepalive_tick("the [cctui keep-alive] marker"));
+    }
+
+    #[test]
+    fn a_timers_wake_is_not_a_tick() {
+        let wake = "[cctui keep-alive timer 2026-12-25T09:00:00Z] check CI\nthen merge";
+        assert_eq!(timer_wake(wake), Some("check CI\nthen merge"));
+        assert!(!looks_keepalive_tick(wake));
+        assert_eq!(timer_wake("[cctui keep-alive 2026-12-25T09:00:00Z] Reply."), None);
+    }
+
+    #[test]
+    fn an_inbox_delivery_gives_its_events() {
+        let batch = "[cctui inbox: 2 events]\n1. (n8n, t) moved\n2. (approval, t) yes";
+        assert_eq!(inbox_events(batch), Some("1. (n8n, t) moved\n2. (approval, t) yes"));
+        assert_eq!(
+            inbox_events("[cctui inbox: 1 event]\n1. (timer, t) wake"),
+            Some("1. (timer, t) wake")
+        );
+        assert_eq!(inbox_events("[cctui inbox: what is this\nreally"), None);
+        assert_eq!(inbox_events("about\n[cctui inbox: 2 events]"), None);
+    }
+
+    #[test]
+    fn a_link_notice_names_its_peer() {
+        let notice =
+            "<cctuiverse-linked peer=\"bob\" id=\"remote:x\">\nlinked\n</cctuiverse-linked>";
+        assert_eq!(parse_linked(notice), Some("bob"));
+        assert_eq!(parse_linked(&format!("look at this:\n{notice}")), None);
     }
 
     #[test]

@@ -172,6 +172,15 @@ fn prose_line(text: &str, ts: i64, meta: bool) -> Option<ConversationLine> {
     if transcript::parse_room_joined(text).is_some() {
         return Some(ConversationLine::new(LineKind::Marker, "joined a room", ts));
     }
+    if let Some(peer) = transcript::parse_linked(text) {
+        return Some(ConversationLine::new(LineKind::Marker, format!("linked with {peer}"), ts));
+    }
+    if let Some(events) = transcript::inbox_events(text) {
+        return Some(ConversationLine::new(LineKind::System, format!("inbox:\n{events}"), ts));
+    }
+    if let Some(prompt) = transcript::timer_wake(text) {
+        return Some(ConversationLine::new(LineKind::System, format!("timer: {prompt}"), ts));
+    }
     if transcript::looks_keepalive_tick(text) {
         return Some(ConversationLine::new(LineKind::Marker, "keep-alive tick", ts));
     }
@@ -519,6 +528,30 @@ mod tests {
     fn a_keepalive_tick_collapses_to_a_marker() {
         let ln = line(&text("▷ User: [cctui keep-alive 2/6]", None));
         assert_eq!(ln.kind, LineKind::Marker);
+    }
+
+    #[test]
+    fn what_cctui_delivers_is_never_the_humans_turn() {
+        for (said, kind, shown) in [
+            (
+                "[cctui keep-alive timer 2026-12-25T09:00:00Z] check CI",
+                LineKind::System,
+                "timer: check CI",
+            ),
+            (
+                "[cctui inbox: 1 event]\n1. (n8n, t) ticket moved",
+                LineKind::System,
+                "inbox:\n1. (n8n, t) ticket moved",
+            ),
+            (
+                "<cctuiverse-linked peer=\"bob\" id=\"x\">\nhi\n</cctuiverse-linked>",
+                LineKind::Marker,
+                "linked with bob",
+            ),
+        ] {
+            let ln = line(&text(&format!("▷ User: {said}"), None));
+            assert_eq!((ln.kind, ln.text.as_str()), (kind, shown));
+        }
     }
 
     #[test]
