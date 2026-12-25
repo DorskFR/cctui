@@ -628,7 +628,9 @@ async fn settle(
     }
     sqlx::query(
         "UPDATE session_timers \
-         SET timer_ticks = timer_ticks + 1, timer_at = NULLIF(timer_at, $2), \
+         SET timer_ticks = timer_ticks \
+                 + CASE WHEN sent_wake = $3 THEN 0 ELSE 1 END, \
+             timer_at = NULLIF(timer_at, $2), \
              timer_prompt = CASE WHEN timer_at = $2 THEN NULL ELSE timer_prompt END, \
              sent_wake = $3, sent_prompt = $4 \
          WHERE session_id = $1",
@@ -646,7 +648,8 @@ async fn settle(
     Ok(())
 }
 
-async fn put_off(pool: &sqlx::PgPool, timer: &DueTimer, secs: i32) {
+/// `false` when the database did not take it.
+async fn put_off(pool: &sqlx::PgPool, timer: &DueTimer, secs: i32) -> bool {
     let put_off = sqlx::query(
         "UPDATE session_timers \
          SET timer_at = now() + make_interval(secs => $3), \
@@ -659,9 +662,10 @@ async fn put_off(pool: &sqlx::PgPool, timer: &DueTimer, secs: i32) {
     .bind(secs)
     .execute(pool)
     .await;
-    if let Err(e) = put_off {
+    if let Err(e) = &put_off {
         tracing::warn!(session_id = %timer.id, "putting a timer off failed: {e}");
     }
+    put_off.is_ok()
 }
 
 /// The daemon of `machine_id` refused `command_id`. `true` when that was a wake.
@@ -804,7 +808,11 @@ async fn send_taken<S: SessionsContext>(
         Err(crate::bus::BusError::Unanswered) => Ok(()),
         Err(_) => {
             let pool = state.pool();
-            put_off(pool, timer, TIMER_AWAY_RETRY_SECS).await;
+            // Still due, its claim must stand: without one, a server that sent the same
+            // wake would take the missing claim for a refusal.
+            if !put_off(pool, timer, TIMER_AWAY_RETRY_SECS).await {
+                return Ok(());
+            }
             crate::turn_dedupe::release(pool, &timer.id, timer.wake_id(), taken.token)
                 .await
                 .map(drop)
@@ -982,49 +990,112 @@ mod tests {
         assert!(!is_human_message(&payload));
     }
 
-    /// The refusal is back before the server has noted the wake as sent.
-    #[tokio::test]
-    async fn a_wake_refused_at_once_is_tried_later_and_not_counted() {
+    /// A session with a timer that is due.
+    async fn with_timer(name: &str) -> Option<(sqlx::PgPool, uuid::Uuid, super::DueTimer)> {
         use cctui_server_kernel::test_support::{db_url, seed_session};
-        let Some(url) = db_url("keepalive_refused_at_once") else { return };
-        let pool = sqlx::PgPool::connect(&url).await.unwrap();
-        let (user, id) = seed_session(&pool, "keepalive-refused-at-once").await;
+        let pool = sqlx::PgPool::connect(&db_url(name)?).await.unwrap();
+        let (user, id) = seed_session(&pool, name).await;
         let due_at = Utc::now() - chrono::Duration::seconds(1);
         super::arm_timer(&pool, &id, due_at, "look again").await.unwrap();
-        let timer: super::DueTimer = sqlx::query_as(
+        let timer = read(&pool, &id).await;
+        Some((pool, user, timer))
+    }
+
+    async fn read(pool: &sqlx::PgPool, id: &str) -> super::DueTimer {
+        sqlx::query_as(
             "SELECT s.id, s.status, s.tempo, s.soft_limit_reason, s.ended_at, \
-                    t.timer_prompt AS prompt, t.timer_at AS due_at, t.timer_ticks \
+                    t.timer_prompt AS prompt, t.timer_at AS due_at, t.timer_ticks, \
+                    CASE WHEN t.put_off_to = t.timer_at THEN t.first_due_at END AS first_due_at \
              FROM sessions s JOIN session_timers t ON t.session_id = s.id WHERE s.id = $1",
         )
-        .bind(&id)
-        .fetch_one(&pool)
+        .bind(id)
+        .fetch_one(pool)
         .await
-        .unwrap();
-        let taken = super::take(&pool, &timer).await.unwrap().expect("nobody else sends it");
-        let machine: uuid::Uuid =
-            sqlx::query_scalar("SELECT machine_uuid FROM sessions WHERE id = $1")
-                .bind(&id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        crate::turn_dedupe::release_command(&pool, machine, timer.wake_id()).await.unwrap();
-        super::settle(&pool, &timer, &taken, true).await.unwrap();
-        let (prompt, later, ticks): (Option<String>, Option<bool>, i32) = sqlx::query_as(
+        .unwrap()
+    }
+
+    async fn stored(pool: &sqlx::PgPool, id: &str) -> (Option<String>, Option<bool>, i32) {
+        sqlx::query_as(
             "SELECT timer_prompt, timer_at > now(), timer_ticks FROM session_timers \
              WHERE session_id = $1",
         )
-        .bind(&id)
-        .fetch_one(&pool)
+        .bind(id)
+        .fetch_one(pool)
         .await
-        .unwrap();
-        assert_eq!((prompt.as_deref(), later, ticks), (Some("look again"), Some(true), 0));
+        .unwrap()
+    }
+
+    async fn remove(pool: &sqlx::PgPool, user: uuid::Uuid) {
         for sql in [
             "DELETE FROM sessions WHERE user_id = $1",
             "DELETE FROM machines WHERE user_id = $1",
             "DELETE FROM users WHERE id = $1",
         ] {
-            sqlx::query(sql).bind(user).execute(&pool).await.unwrap();
+            sqlx::query(sql).bind(user).execute(pool).await.unwrap();
         }
+    }
+
+    /// The first server hangs until its claim has run out, and a second takes over.
+    async fn taken_twice(
+        pool: &sqlx::PgPool,
+        timer: &super::DueTimer,
+    ) -> (super::Taken, super::Taken) {
+        let first = super::take(pool, timer).await.unwrap().expect("nobody else sends it");
+        sqlx::query(
+            "UPDATE dispatched_turns SET claimed_at = now() - interval '1 minute' \
+             WHERE session_id = $1",
+        )
+        .bind(&timer.id)
+        .execute(pool)
+        .await
+        .unwrap();
+        let second = super::take(pool, timer).await.unwrap().expect("the claim has run out");
+        (first, second)
+    }
+
+    /// The refusal is back before the server has noted the wake as sent.
+    #[tokio::test]
+    async fn a_wake_refused_at_once_is_tried_later_and_not_counted() {
+        let Some((pool, user, timer)) = with_timer("keepalive_refused_at_once").await else {
+            return;
+        };
+        let taken = super::take(&pool, &timer).await.unwrap().expect("nobody else sends it");
+        let machine: uuid::Uuid =
+            sqlx::query_scalar("SELECT machine_uuid FROM sessions WHERE id = $1")
+                .bind(&timer.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        crate::turn_dedupe::release_command(&pool, machine, timer.wake_id()).await.unwrap();
+        super::settle(&pool, &timer, &taken, true).await.unwrap();
+        let (prompt, later, ticks) = stored(&pool, &timer.id).await;
+        assert_eq!((prompt.as_deref(), later, ticks), (Some("look again"), Some(true), 0));
+        remove(&pool, user).await;
+    }
+
+    #[tokio::test]
+    async fn a_wake_two_servers_sent_is_not_taken_for_a_refused_one() {
+        let Some((pool, user, timer)) = with_timer("keepalive_sent_by_two").await else { return };
+        let (first, second) = taken_twice(&pool, &timer).await;
+        super::settle(&pool, &timer, &second, true).await.unwrap();
+        super::settle(&pool, &timer, &first, true).await.unwrap();
+        assert_eq!(stored(&pool, &timer.id).await, (None, None, 1), "gone, and counted once");
+        remove(&pool, user).await;
+    }
+
+    /// The daemon has the wake from the first server and knows it by its id.
+    #[tokio::test]
+    async fn a_wake_one_server_sent_and_the_other_put_off_goes_out_under_the_same_id() {
+        let Some((pool, user, timer)) = with_timer("keepalive_sent_and_put_off").await else {
+            return;
+        };
+        let (first, second) = taken_twice(&pool, &timer).await;
+        let wake = timer.wake_id();
+        assert!(super::put_off(&pool, &timer, 15).await);
+        crate::turn_dedupe::release(&pool, &timer.id, wake, second.token).await.unwrap();
+        super::settle(&pool, &timer, &first, true).await.unwrap();
+        assert_eq!(read(&pool, &timer.id).await.wake_id(), wake);
+        remove(&pool, user).await;
     }
 
     #[test]
