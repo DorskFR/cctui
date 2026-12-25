@@ -12,6 +12,7 @@ const { config, signOut } = vi.hoisted(() => ({
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 vi.mock('#lib/auth.svelte.ts', () => ({
 	auth: {
+		onForget: () => () => {},
 		onSignOut: (fn: () => void) => {
 			signOut.run = fn;
 			return () => {};

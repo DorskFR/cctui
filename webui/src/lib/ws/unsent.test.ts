@@ -5,7 +5,7 @@ const SID = 's1';
 const stored = () => JSON.parse(localStorage.getItem(`cctui_unsent_${SID}`) ?? '[]') as { text: string }[];
 
 /** A page: its own modules, the browser's storage. */
-async function page(open: boolean) {
+async function page(open: boolean, result: Promise<{ ok: boolean; error?: string }> = new Promise(() => {})) {
 	vi.resetModules();
 	const { DeliveryTracker } = await import('./delivery');
 	const { unsent } = await import('./unsent');
@@ -17,7 +17,7 @@ async function page(open: boolean) {
 		},
 		connect: () => {},
 		forceReconnect: () => {},
-		awaitCommand: () => new Promise(() => {})
+		awaitCommand: () => result as never
 	});
 	return { tracker, unsent, frames };
 }
@@ -85,5 +85,37 @@ describe('a message the connection never took', () => {
 		expect(await second.unsent.orphans(SID)).toEqual([]);
 		held.length = 0;
 		expect(await second.unsent.orphans(SID)).toHaveLength(1);
+	});
+
+	it('is not written back, or sent for the next person, after a sign-out', async () => {
+		let refuse = (_: { ok: boolean; error?: string }) => {};
+		const { tracker, frames } = await page(true, new Promise((r) => (refuse = r)));
+		tracker.trackedSend(SID, 'key <redacted>hunter2</redacted>', 1);
+		tracker.resolveAck({ client_msg_id: frames[0].cid as string, ok: true, command_id: 'c' } as never);
+		tracker.trackedSend('s2', 'another one', 2);
+
+		localStorage.clear();
+		tracker.forgetAll();
+		refuse({ ok: false, error: 'the agent is gone' });
+		await vi.advanceTimersByTimeAsync(120_000);
+		tracker.redispatchParked();
+
+		expect(localStorage.length).toBe(0);
+		expect(frames).toHaveLength(2);
+		expect(tracker.deliverySnapshot('s2').pending.size).toBe(0);
+	});
+
+	it('waits while nobody is signed in, and goes out under its turn id for the same person', async () => {
+		const { tracker, frames } = await page(true);
+		tracker.trackedSend(SID, 'ship it', 5, undefined, 'turn-1');
+		tracker.hold();
+		await vi.advanceTimersByTimeAsync(600_000);
+		tracker.redispatchParked();
+		expect(frames).toHaveLength(1);
+		expect(stored()).toHaveLength(1);
+
+		tracker.resume();
+		tracker.redispatchParked();
+		expect(frames.map((f) => f.turnId)).toEqual(['turn-1', 'turn-1']);
 	});
 });

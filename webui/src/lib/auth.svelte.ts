@@ -1,8 +1,9 @@
+import { tick } from 'svelte';
 import { browser } from '$app/env';
 import { apiFetch } from './api';
 import { backendHealth, isNetworkError, isOutageStatus, retryDelay } from './backendHealth.svelte';
 import { apiBase } from './config';
-import { clearCctuiStorage } from './drafts';
+import { clearCctuiStorage, detachDrafts, suspendDrafts } from './drafts';
 import { hasFeature } from './features.svelte';
 import {
 	getPasskey,
@@ -10,10 +11,12 @@ import {
 	type AuthenticationResponseJSON,
 	type RequestOptionsJSON
 } from '@dorsk/kagi';
+import { OWNER_KEY, owner } from './owner';
 import { dropSubscription } from './push';
 import { bootCapabilities, refreshCapabilities } from './workspaceSupport';
 import { toasts } from './toast.svelte';
 import { m } from './paraglide/messages.js';
+import type { MeResponse } from '@bindings/MeResponse';
 import type { PasskeyAssertion } from '@bindings/PasskeyAssertion';
 import type { PasskeyChallenge } from '@bindings/PasskeyChallenge';
 import type { PasskeyConfig } from '@bindings/PasskeyConfig';
@@ -49,6 +52,11 @@ type AccessError = 'unlinked' | 'refused' | 'unavailable';
 /** A request that hangs never fails by itself, and the start waits for this one. */
 const ME_LIMIT_MS = 10_000;
 
+async function personOf(res: Response): Promise<string | null> {
+	const me = (await res.json().catch(() => null)) as MeResponse | null;
+	return me?.user_id ?? null;
+}
+
 /**
  * Auth state backed by an `HttpOnly` cookie. The token is set
  * server-side by `POST /api/v1/auth/login` and sent automatically by the browser
@@ -82,10 +90,11 @@ class Auth {
 			try {
 				const res = await apiFetch(`${apiBase()}/me`, { signal: AbortSignal.timeout(ME_LIMIT_MS) });
 				if (!isOutageStatus(res.status)) {
+					if (res.ok) this.#admit(await personOf(res), true);
 					if (res.ok && !await bootCapabilities()) await refreshCapabilities();
 					if (res.ok) this.isAuthed = true;
 					else {
-						this.#signOut();
+						this.#expire();
 						await this.#tryCloudflareAccess();
 					}
 					break;
@@ -120,7 +129,7 @@ class Auth {
 		try {
 			const res = await apiFetch(`${apiBase()}/auth/cf-access`, { method: 'POST' });
 			if (res.status === 204) {
-				this.#signedIn();
+				await this.#signedIn();
 				await refreshCapabilities();
 				this.isAuthed = true;
 			} else {
@@ -140,7 +149,7 @@ class Auth {
 			body: JSON.stringify({ token })
 		});
 		if (res.ok) {
-			this.#signedIn();
+			await this.#signedIn();
 			await refreshCapabilities();
 		}
 		this.isAuthed = res.ok;
@@ -204,7 +213,7 @@ class Auth {
 			body: JSON.stringify({ ceremony: challenge.ceremony, credential } satisfies PasskeyAssertion)
 		});
 		if (finishRes.ok) {
-			this.#signedIn();
+			await this.#signedIn();
 			await refreshCapabilities();
 		}
 		this.isAuthed = finishRes.ok;
@@ -231,19 +240,99 @@ class Auth {
 	/** Called by the API/WS layer on a 401 so the UI returns to login. */
 	markLoggedOut(): void {
 		const wasAuthed = this.isAuthed;
-		this.#signOut();
+		this.#expire();
 		if (wasAuthed && !this.checking) void this.init();
 	}
 
-	#signOut() {
+	#forgetHooks = new Set<() => void>();
+
+	/** Run `fn` when what this page holds of its person must go: they signed
+	 *  out, or somebody else signs in. */
+	onForget(fn: () => void): () => void {
+		this.#forgetHooks.add(fn);
+		return () => this.#forgetHooks.delete(fn);
+	}
+
+	#leave() {
 		this.isAuthed = false;
-		clearCctuiStorage();
 		for (const fn of this.#signOutHooks) fn();
 	}
 
-	#signedIn() {
+	/** The sign-in ran out: messages and drafts stay for the person they belong
+	 *  to, if that is known. */
+	#expire() {
+		if (!owner.stored()) return this.#signOut();
+		suspendDrafts();
+		this.#leave();
+	}
+
+	#signOut() {
+		this.#leave();
+		this.#forget();
+		// A form that is closed by the sign-out saves its files once more.
+		void tick().then(() => {
+			if (!this.isAuthed && !owner.stored()) this.#clearStorage();
+		});
+	}
+
+	#forget() {
+		this.#clearStorage();
+		this.#forgetPage();
+	}
+
+	#forgetPage() {
+		detachDrafts();
+		for (const fn of this.#forgetHooks) fn();
+	}
+
+	#clearStorage() {
+		const pending = logoutPending();
+		clearCctuiStorage();
+		if (pending) setLogoutPending(true);
+	}
+
+	/** Another tab signed out, or signed somebody else in, for all tabs. */
+	#ownerChanged = (e: StorageEvent) => {
+		if ((e.key !== null && e.key !== OWNER_KEY) || owner.holds()) return;
+		if (!owner.stored()) return this.#signOut();
+		this.#leave();
+		this.#forgetPage();
+		void this.init();
+	};
+
+	constructor() {
+		if (browser) window.addEventListener('storage', this.#ownerChanged);
+	}
+
+	async #signedIn(): Promise<void> {
 		this.#logoutRun++;
 		setLogoutPending(false);
+		this.#admit(await this.#person(), false);
+	}
+
+	/** Who the new sign-in is; `null` when the server does not say. */
+	async #person(): Promise<string | null> {
+		for (;;) {
+			try {
+				const res = await apiFetch(`${apiBase()}/me`, { signal: AbortSignal.timeout(ME_LIMIT_MS) });
+				if (!isOutageStatus(res.status)) return res.ok ? await personOf(res) : null;
+			} catch (e) {
+				if (!isNetworkError(e) && (e as Error)?.name !== 'TimeoutError') return null;
+			}
+			await backendHealth.waitUntilUp();
+		}
+	}
+
+	/** Before anything is read or sent for `id`: what another person left in this
+	 *  browser or on this page goes. `resumed`: the sign-in was there all along,
+	 *  so what is kept without a name is theirs. */
+	#admit(id: string | null, resumed: boolean) {
+		if (!id && resumed) return;
+		const kept = owner.stored();
+		const same = !!id && (kept ? kept === id : resumed);
+		if (!same) this.#forget();
+		else if (owner.person && owner.person !== id) this.#forgetPage();
+		owner.set(id);
 	}
 
 	/** POST the logout until the server confirms it, warning once. A sign-in

@@ -1,4 +1,5 @@
 import type { SendFollowup } from '@bindings/SendFollowup';
+import { owner } from '../owner';
 
 /** A message the server has not confirmed, as this browser keeps it. */
 export interface UnsentMessage {
@@ -35,6 +36,7 @@ function read(sid: string): UnsentMessage[] {
 }
 
 function write(sid: string, all: UnsentMessage[]) {
+	if (!owner.holds()) return;
 	try {
 		if (all.length) localStorage.setItem(key(sid), JSON.stringify(all));
 		else localStorage.removeItem(key(sid));

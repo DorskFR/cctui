@@ -36,6 +36,7 @@ import { SessionStreams, type EchoChange, type StreamCb } from './stream';
 import { SpokenEchoes, type Handed } from './spoken';
 import { LiveSocket, type Status } from './socket.svelte';
 import { DeliveryTracker, type DeliverySnapshot } from './delivery';
+import { owner } from '../owner';
 import type { UnsentMessage } from './unsent';
 import { takeFromMessage } from '../drafts';
 import { StreamCatchUp } from './catchup';
@@ -635,6 +636,8 @@ export class WsClient {
 		dictated?: boolean,
 		followup: SendFollowup = 'auto'
 	): boolean {
+		// Another tab may have signed somebody else in, on the cookie all tabs share.
+		if (!owner.holds()) return false;
 		return this.send({
 			type: 'message',
 			session_id: id,
@@ -675,6 +678,21 @@ export class WsClient {
 
 	clearDelivery(sid: string) {
 		this.delivery.clearDelivery(sid);
+	}
+
+	/** The sign-in ran out: messages wait for their person. */
+	holdMessages() {
+		this.delivery.hold();
+	}
+
+	resumeMessages() {
+		this.delivery.resume();
+	}
+
+	/** Typed and spoken messages that have not arrived, at a sign-out. */
+	forgetMessages() {
+		this.spoken.forgetAll();
+		this.delivery.forgetAll();
 	}
 
 	deliverySnapshot(sid: string): DeliverySnapshot {

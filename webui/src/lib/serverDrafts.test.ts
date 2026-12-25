@@ -357,6 +357,24 @@ describe('account boundary', () => {
 		expect(put).not.toHaveBeenCalled();
 	});
 
+	it('a sign-in that ran out sends nothing, and the newer text wins when the person is back', async () => {
+		const { drafts, composerKey, suspendDrafts, serverDrafts } = await fresh();
+		await serverDrafts.load();
+		const key = composerKey('s1');
+		drafts.set(key, 'typed just before');
+		suspendDrafts();
+		drafts.set(composerKey('s2'), 'typed while it closed');
+		await vi.runAllTimersAsync();
+		await serverDrafts.retry();
+		expect(put).not.toHaveBeenCalled();
+
+		get.mockResolvedValueOnce(listOf(key, 'older'));
+		await serverDrafts.load();
+		await vi.runAllTimersAsync();
+		expect(drafts.get(key)).toBe('typed just before');
+		expect(put.mock.calls.map(([, body]) => body.text)).toEqual(['typed just before', 'typed while it closed']);
+	});
+
 	it('pulls again after a failed pull', async () => {
 		const { serverDrafts } = await fresh();
 		get.mockRejectedValueOnce(new Error('offline'));

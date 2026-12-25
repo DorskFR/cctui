@@ -120,6 +120,7 @@ function harness(
 		moved?: (id: string, name: string) => void;
 		talk?: (event: TalkEvent) => void;
 		notSent?: () => void;
+		signedIn?: () => boolean;
 		undelivered?: (id: string, text: string) => void;
 		attached?: (id: string) => void;
 	} = {}
@@ -170,6 +171,7 @@ function harness(
 		voiceOf: opts.voiceOf,
 		talk: opts.talk,
 		notSent: opts.notSent,
+		signedIn: opts.signedIn,
 		undelivered: opts.undelivered,
 		attached: opts.attached,
 		wakeLock: async () => release,
@@ -1816,6 +1818,25 @@ describe('LiveVoice on a connection that stays open and goes silent', () => {
 		}
 		expect(h.tones.play.mock.calls.map(([t]) => t)).toEqual(['unsent']);
 		expect(notSent).toHaveBeenCalledOnce();
+	});
+
+	it('keeps the last words while nobody is signed in, and drops them for another person', async () => {
+		for (const back of [true, false]) {
+			let signedIn = true;
+			const h = await live(true, { signedIn: () => signedIn });
+			say(h, 640);
+			const old = h.socket as FakeSocket;
+			signedIn = false;
+			old.drop();
+			h.voice.finish();
+			const last = h.socket;
+			vi.advanceTimersByTime(2 * HAND_OVER_MS);
+			expect(h.socket, 'no connection meanwhile').toBe(last);
+			if (!back) h.voice.forget();
+			signedIn = true;
+			vi.advanceTimersByTime(10_000);
+			expect(h.socket !== last).toBe(back);
+		}
 	});
 
 	it('takes the last words over from a connection that only looks open', async () => {
