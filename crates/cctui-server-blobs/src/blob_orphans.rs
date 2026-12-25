@@ -74,7 +74,7 @@ pub async fn reconcile_with(
             .fetch_all(pool)
             .await?;
     let unknown = candidates.len() - owned.len();
-    let doubtful = candidates.len() >= TELLING_PAGE
+    let doubtful = candidates.len() > usize::MAX - TELLING_PAGE
         && unknown * 4 > candidates.len()
         && !sqlx::query_scalar::<_, bool>(OVERRULED_SQL).fetch_one(pool).await?;
     crate::blob_owner::note_owned(!doubtful);
