@@ -56,6 +56,10 @@ fn dispatch_notices_map_to_typed_kinds() {
     );
     assert!(cctui_server_notify::notify::is_recorded(failed.kind));
 
+    let lost = crate::dispatch_context::dispatch_notice(owner, notice(DispatchEvent::CallbackLost));
+    assert_eq!((lost.kind, lost.severity), ("dispatch_failed", "high"));
+    assert_eq!(lost.collapse_key.as_deref(), Some("dispatch_callback:s1"), "beside the failure");
+
     let crashed = crate::dispatch_context::dispatch_notice(
         owner,
         DispatchNotification { registered: true, ..notice(DispatchEvent::Failed) },

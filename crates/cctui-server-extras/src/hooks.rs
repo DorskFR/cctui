@@ -12,6 +12,7 @@ use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::blobs_types::StoredBlob;
 use cctui_server_kernel::error::AppError;
 use cctui_server_kernel::events::Actor;
+use cctui_server_kernel::notify_types::NewNotification;
 use cctui_server_kernel::sessions_types::{
     ArchiveOutcome, ConversationQuery, Followed, Header, HeldMessage, Incoming, Reader,
     RenderableRow, Rendered, RenderedThread,
@@ -96,4 +97,6 @@ pub trait SessionsHooks: Send + Sync + 'static {
         roles: &[String],
         budget: usize,
     ) -> RenderedThread;
+    /// `notify::emit_now`, on its own task.
+    fn alert(&self, notice: NewNotification);
 }
