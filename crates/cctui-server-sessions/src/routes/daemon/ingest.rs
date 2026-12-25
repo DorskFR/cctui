@@ -225,6 +225,28 @@ impl NewEvent {
     }
 }
 
+/// SQL: the event is not one the storage lifecycle has shortened since. Told
+/// like the dedup indexes tell a duplicate, by the hash it came in with.
+macro_rules! not_shortened {
+    ($session:literal, $event_type:literal, $payload:literal, $turn:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM storage_lifecycle_originals l \
+               JOIN stream_events o ON o.id = l.event_id \
+              WHERE l.session_id = ",
+            $session,
+            " AND l.content_hash = public.digest((",
+            $payload,
+            ")::text, 'sha256') AND o.event_type = ",
+            $event_type,
+            " AND (o.turn_id IS NOT DISTINCT FROM ",
+            $turn,
+            " OR ",
+            $payload,
+            " ? 'line_id'))"
+        )
+    };
+}
+
 /// `WHERE EXISTS`: a daemon can emit events for a session the server never
 /// registered (missed `SessionStarted`, ephemeral subagent); those are a no-op
 /// instead of an FK violation.
@@ -232,14 +254,19 @@ impl NewEvent {
 /// Untargeted `ON CONFLICT`: two dedup indexes
 /// cover this table and either must suppress the row; a targeted clause can
 /// only name one.
-pub const INSERT_ONE_SQL: &str = "INSERT INTO stream_events \
+pub const INSERT_ONE_SQL: &str = concat!(
+    "INSERT INTO stream_events \
      (session_id, event_type, payload, turn_id) \
      SELECT $1, $2, $3, $4 WHERE EXISTS ( \
          SELECT 1 FROM sessions WHERE id = $1 AND machine_uuid = $5 AND user_id = $6) \
-     ON CONFLICT DO NOTHING \
-     RETURNING id";
+     AND ",
+    not_shortened!("$1", "$2::text", "$3::jsonb", "$4::uuid"),
+    " ON CONFLICT DO NOTHING \
+     RETURNING id"
+);
 
-pub const INSERT_MANY_SQL: &str = "WITH src AS ( \
+pub const INSERT_MANY_SQL: &str = concat!(
+    "WITH src AS ( \
          SELECT nextval(pg_get_serial_sequence('stream_events', 'id')) AS id, r.* \
          FROM ( \
              SELECT u.* \
@@ -248,7 +275,9 @@ pub const INSERT_MANY_SQL: &str = "WITH src AS ( \
              WHERE EXISTS ( \
                  SELECT 1 FROM sessions s \
                  WHERE s.id = u.session_id AND s.machine_uuid = $5 AND s.user_id = $6) \
-             ORDER BY u.ord \
+             AND ",
+    not_shortened!("u.session_id", "u.event_type", "u.payload", "u.turn_id"),
+    " ORDER BY u.ord \
          ) r \
      ), ins AS ( \
          INSERT INTO stream_events (id, session_id, event_type, payload, turn_id) \
@@ -257,7 +286,8 @@ pub const INSERT_MANY_SQL: &str = "WITH src AS ( \
          ON CONFLICT DO NOTHING \
          RETURNING id \
      ) \
-     SELECT src.ord, ins.id FROM ins JOIN src USING (id)";
+     SELECT src.ord, ins.id FROM ins JOIN src USING (id)"
+);
 
 /// Rows per `stream_events` statement: bounds one statement's bind size.
 const INSERT_BATCH: usize = 1000;

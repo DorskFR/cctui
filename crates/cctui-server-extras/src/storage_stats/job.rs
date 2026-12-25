@@ -208,7 +208,8 @@ async fn ceiling_by_search(
 }
 
 /// Skips a row edited since it was read, and a rewrite that would collide on the
-/// ingest dedup's content hash.
+/// ingest dedup's content hash. Keeps the hash the row came in with, by which the
+/// ingest knows the full output when a daemon sends it again.
 async fn rewrite(
     conn: &mut PgConnection,
     id: i64,
@@ -224,9 +225,21 @@ async fn rewrite(
     .bind(id)
     .bind(payload)
     .bind(hash)
+    .execute(&mut *conn)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO storage_lifecycle_originals (event_id, session_id, content_hash) \
+         SELECT id, session_id, $2 FROM stream_events WHERE id = $1 \
+         ON CONFLICT (event_id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(hash)
     .execute(conn)
     .await?;
-    Ok(done.rows_affected() == 1)
+    Ok(true)
 }
 
 async fn locked(conn: &mut PgConnection, name: &str) -> Result<bool, sqlx::Error> {
