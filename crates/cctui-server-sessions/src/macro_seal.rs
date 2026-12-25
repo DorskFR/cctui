@@ -54,32 +54,47 @@ pub fn all_open(data: &Value) -> bool {
 }
 
 /// The seal and the masked text of the `stored` macro `item` still is, unchanged or as a client
-/// saw it that could not have the real text.
+/// saw it that could not have the real text. Of macros of one id that look alike, the one at
+/// the same position `at` is it, then one whose seal is not in `taken`.
 fn kept(
     item: &Item,
+    at: usize,
     stored: Option<&Value>,
+    taken: &[String],
     key: impl Fn() -> Vec<u8>,
 ) -> Option<(String, String)> {
     let prompt = text(item, "prompt");
-    let before = stored?.pointer(ITEMS)?.as_array()?.iter().filter_map(Value::as_object);
-    before.filter(|b| text(b, "id") == text(item, "id")).find_map(|b| {
+    let before = stored?.pointer(ITEMS)?.as_array()?;
+    let same = |b: &Value| {
+        let b = b.as_object().filter(|b| text(b, "id") == text(item, "id"))?;
         let sealed = b.get(SEALED)?.as_str()?;
         let shown = text(b, "prompt");
         let same = shown == prompt || unseal(sealed, &key).as_deref() == Some(prompt);
         same.then(|| (shown.to_owned(), sealed.to_owned()))
-    })
+    };
+    if let Some(here) = before.get(at).and_then(same) {
+        return Some(here);
+    }
+    let mut alike = before.iter().filter_map(same);
+    let first = alike.next()?;
+    if !taken.contains(&first.1) {
+        return Some(first);
+    }
+    Some(alike.find(|(_, sealed)| !taken.contains(sealed)).unwrap_or(first))
 }
 
 /// Settings as they are stored. An unchanged text keeps its seal, so a save of the same settings
 /// changes nothing. Without a vault key a text stays as typed: refusing it would block every
 /// other setting.
 pub fn seal(data: &mut Value, stored: Option<&Value>, key: impl Fn() -> Vec<u8>) {
-    for item in items(data) {
-        let sealed = kept(item, stored, &key).or_else(|| {
+    let mut taken = Vec::new();
+    for (at, item) in items(data).enumerate() {
+        let sealed = kept(item, at, stored, &taken, &key).or_else(|| {
             let (shown, sealed) = seal_redacted(text(item, "prompt"), &key).ok()?;
             Some((shown, sealed?))
         });
         if let Some((shown, sealed)) = sealed {
+            taken.push(sealed.clone());
             item.insert("prompt".to_owned(), Value::String(shown));
             item.insert(SEALED.to_owned(), Value::String(sealed));
         }
@@ -122,8 +137,9 @@ const SAMPLE: i64 = 50;
 /// Whether the vault key is the one this database was written under. A mistaken key would
 /// seal every macro, and their readable text is the only copy.
 ///
-/// The credentials decide, and only without any the macros sealed so far: more of them must
-/// open than not. One may be left from an older key, or be added under a mistaken one.
+/// The credentials decide, with the environment of the accounts and the web push key, and only
+/// without any the macros sealed so far: more of them must open than not. One may be left from an
+/// older key, or be added under a mistaken one.
 #[tracing::instrument(target = "otel", skip_all)]
 async fn key_is_proven(pool: &PgPool, key: &[u8]) -> Result<bool, sqlx::Error> {
     for sql in [
@@ -131,7 +147,10 @@ async fn key_is_proven(pool: &PgPool, key: &[u8]) -> Result<bool, sqlx::Error> {
          UNION ALL (SELECT encrypted_refresh_token FROM account_providers \
                      WHERE encrypted_refresh_token LIKE 'v1:%' LIMIT $1) \
          UNION ALL (SELECT encrypted_access_token FROM account_providers \
-                     WHERE encrypted_access_token LIKE 'v1:%' LIMIT $1)",
+                     WHERE encrypted_access_token LIKE 'v1:%' LIMIT $1) \
+         UNION ALL (SELECT env_json FROM accounts WHERE env_json LIKE 'v1:%' LIMIT $1) \
+         UNION ALL (SELECT value->>'encrypted_key' FROM instance_settings \
+                     WHERE key = 'web_push_vapid' AND value->>'encrypted_key' LIKE 'v1:%')",
         "SELECT sealed #>> '{}' FROM user_settings, \
                 jsonb_path_query(data, '$.macros.items[*].sealed_prompt') AS sealed LIMIT $1",
     ] {
@@ -146,8 +165,9 @@ async fn key_is_proven(pool: &PgPool, key: &[u8]) -> Result<bool, sqlx::Error> {
         tracing::error!(
             open,
             of = stored.len(),
-            "stored macros are not sealed: the vault key does not open what this server has \
-             stored. Check CCTUI_VAULT_KEY"
+            "stored macros are not sealed: the vault key does not open most of what this server \
+             has stored. Either CCTUI_VAULT_KEY is mistaken, or credentials are left from an \
+             older key: enter those again or delete them"
         );
         return Ok(false);
     }
@@ -306,6 +326,31 @@ mod tests {
         let changed = TYPED.replace("hunter2", "hunter3");
         assert_eq!(opened(sealed(&changed, Some(&stored))), settings(&changed));
         assert_eq!(sealed("just look", Some(&stored)), settings("just look"));
+    }
+
+    #[test]
+    fn two_macros_of_one_id_keep_their_own_seal_under_a_key_that_does_not_fit() {
+        let seal_of = |text: &str| crate::crypto::encrypt(text, &[8; 32]);
+        let (one, two) = (seal_of("<redacted>one</redacted>"), seal_of("<redacted>two</redacted>"));
+        let shown = |seal: Option<&str>| {
+            let mut item = json!({ "id": "a", "prompt": "[REDACTED:user]" });
+            if let Some(seal) = seal {
+                item[SEALED] = json!(seal);
+            }
+            item
+        };
+        let stored = json!({ "macros": { "items": [shown(Some(&one)), shown(Some(&two))] } });
+        let mut saved = json!({ "macros": { "items": [shown(None), shown(None)] } });
+        seal(&mut saved, Some(&stored), key);
+        assert_eq!(saved, stored);
+        let mut copied = json!({ "macros": { "items": [shown(None), shown(None), shown(None)] } });
+        seal(&mut copied, Some(&stored), key);
+        assert_eq!(copied["macros"]["items"][2][SEALED], json!(one), "a copy has nothing better");
+
+        let mut edited = json!({ "macros": { "items": [shown(None), shown(None)] } });
+        edited["macros"]["items"][0]["prompt"] = json!("<redacted>new</redacted>");
+        seal(&mut edited, Some(&stored), key);
+        assert_eq!(edited["macros"]["items"][1][SEALED], json!(two), "the other one was edited");
     }
 
     #[test]
