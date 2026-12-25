@@ -106,8 +106,11 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
     if name.is_empty() {
         return Err(AppError::bad_request("name required"));
     }
-    reject_live_name(state.pool(), name).await?;
-    refuse_reserved_name(state.pool(), state.dispatcher_registry(), &ctx, name).await?;
+    // Checked here for an early answer; the insert checks it again under the lock.
+    {
+        let mut conn = state.pool().acquire().await?;
+        refuse_taken_name(&mut conn, state.dispatcher_registry(), &ctx, name).await?;
+    }
 
     let dispatcher_id = Uuid::new_v4();
     let secret = mint_secret();
@@ -139,6 +142,7 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
     let enroller = crate::targets::enrollment::Enroller { ctx: &ctx, credential: &credential };
     let expires_at = insert_dispatcher(
         state.pool(),
+        state.dispatcher_registry(),
         NewDispatcher {
             id: dispatcher_id,
             user_id,
@@ -164,6 +168,36 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
     }))
 }
 
+/// Keeps these advisory-lock keys apart from every other user of the space.
+const NAME_LOCK_CLASS: i32 = 0x6470_6e6d;
+
+/// Hold `name` until the transaction ends: what [`refuse_taken_name`] finds
+/// under the lock still stands when the name is written.
+#[tracing::instrument(target = "otel", skip_all)]
+pub(crate) async fn lock_name(conn: &mut sqlx::PgConnection, name: &str) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(NAME_LOCK_CLASS)
+        .bind(name)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Refuse a name another dispatcher has, or that is reserved for somebody else.
+///
+/// The live name comes first: once that is ruled out, whoever had the name last
+/// is on record for the second check.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+pub(crate) async fn refuse_taken_name(
+    conn: &mut sqlx::PgConnection,
+    registry: &crate::dispatchers::Registry,
+    ctx: &AuthContext,
+    name: &str,
+) -> Result<(), AppError> {
+    reject_live_name(conn, name).await?;
+    refuse_reserved_name(conn, registry, ctx, name).await
+}
+
 /// Dispatcher names are globally unique among live (non-deleted)
 /// dispatchers. Reject a name already in use up-front with a clear message,
 /// rather than letting a re-enrollment under a DIFFERENT principal create a
@@ -172,53 +206,69 @@ pub async fn enroll<S: DispatchCore + crate::hooks::DispatchAccountStore>(
 /// every dispatch. Matches the `dispatchers_name_live` unique index; the INSERT
 /// still catches the race via 23505.
 #[tracing::instrument(target = "otel", skip_all)]
-async fn reject_live_name(pool: &sqlx::PgPool, name: &str) -> Result<(), AppError> {
+async fn reject_live_name(conn: &mut sqlx::PgConnection, name: &str) -> Result<(), AppError> {
     let name_taken: Option<(Uuid,)> = sqlx::query_as(
         "SELECT user_id FROM dispatchers WHERE name = $1 AND deleted_at IS NULL LIMIT 1",
     )
     .bind(name)
-    .fetch_optional(pool)
+    .fetch_optional(conn)
     .await?;
     if name_taken.is_some() {
         return Err(AppError::conflict(format!(
-            "a dispatcher named {name:?} is already enrolled; revoke or delete it before re-enrolling"
+            "a dispatcher named {name:?} is already enrolled; delete it first or choose another name"
         )));
     }
     Ok(())
 }
 
+/// How long after a delete its owner may enroll a configured name again.
+/// Longer ago, the name may have been configured since for something else.
+const RENEWAL_WINDOW: std::time::Duration = std::time::Duration::from_hours(1);
+
 /// Refuse a name that is already spoken for: a configured dispatcher's, or one
-/// a dispatch policy still lists after its owner deleted it. The last owner may
-/// enroll it again; an admin may take any.
+/// another user's dispatch policy lists. The last owner may use a listed name
+/// again, and a configured one shortly after giving it up, as a renewal of the
+/// key does; an admin may take any.
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
-pub(crate) async fn refuse_reserved_name(
-    pool: &sqlx::PgPool,
+async fn refuse_reserved_name(
+    conn: &mut sqlx::PgConnection,
     registry: &crate::dispatchers::Registry,
     ctx: &AuthContext,
     name: &str,
 ) -> Result<(), AppError> {
     let Some(uid) = ctx.owner_filter() else { return Ok(()) };
-    if registry.get(name).is_ok() {
+    // Whether the caller had the name last, and whether that is only just over.
+    let had_it: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT user_id = $2, deleted_at > now() - make_interval(secs => $3) FROM dispatchers \
+         WHERE name = $1 AND deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT 1",
+    )
+    .bind(name)
+    .bind(uid)
+    .bind(RENEWAL_WINDOW.as_secs_f64())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (last_owner, renewing) = had_it.unwrap_or_default();
+    if registry.get(name).is_ok() && !(last_owner && renewing) {
         return Err(AppError::conflict(format!(
             "{name:?} is a dispatcher this server is configured with; choose another name or ask \
              an admin to enroll it"
         )));
     }
+    if last_owner {
+        return Ok(());
+    }
     let granted: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM dispatch_policies \
-                         WHERE $1 = ANY(dispatchers) AND user_id <> $2) \
-            AND COALESCE((SELECT user_id <> $2 FROM dispatchers \
-                           WHERE name = $1 AND deleted_at IS NOT NULL \
-                           ORDER BY deleted_at DESC LIMIT 1), false)",
+                         WHERE $1 = ANY(dispatchers) AND user_id <> $2)",
     )
     .bind(name)
     .bind(uid)
-    .fetch_one(pool)
+    .fetch_one(conn)
     .await?;
     if granted {
         return Err(AppError::conflict(format!(
-            "{name:?} was another user's dispatcher and a dispatch policy still names it; choose \
-             another name or ask an admin to enroll it"
+            "another user's dispatch policy names {name:?}; choose another name or ask an admin \
+             to enroll it"
         )));
     }
     Ok(())
@@ -292,10 +342,13 @@ struct NewDispatcher<'a> {
 /// returns the key's expiry.
 async fn insert_dispatcher(
     pool: &sqlx::PgPool,
+    registry: &crate::dispatchers::Registry,
     row: NewDispatcher<'_>,
     enroller: &crate::targets::enrollment::Enroller<'_>,
 ) -> Result<Option<DateTime<Utc>>, AppError> {
     let mut tx = pool.begin().await?;
+    lock_name(&mut tx, row.name).await?;
+    refuse_taken_name(&mut tx, registry, enroller.ctx, row.name).await?;
     let grant = crate::targets::enrollment::enrollment_grant(
         &mut tx,
         enroller,

@@ -464,6 +464,193 @@ async fn a_dispatcher_name_already_spoken_for_is_refused() {
     assert_eq!(answers, [StatusCode::CONFLICT, StatusCode::CONFLICT, StatusCode::OK]);
 }
 
+fn enrolling(user_id: uuid::Uuid, admin: bool) -> cctui_server_kernel::auth::AuthContext {
+    use cctui_server_kernel::auth::Scope;
+    let mut scopes = vec![Scope::Read, Scope::Enroll];
+    if admin {
+        scopes.push(Scope::Admin);
+    }
+    cctui_server_kernel::auth::AuthContext {
+        user_id,
+        key_id: uuid::Uuid::new_v4(),
+        machine_id: None,
+        scopes: scopes.into_iter().collect(),
+        expires_at: None,
+    }
+}
+
+/// Enroll without a credential: `None` when the name was accepted, since the
+/// call then stops at the credential, else the refusal.
+async fn name_refused(
+    state: &crate::state::AppState,
+    ctx: cctui_server_kernel::auth::AuthContext,
+    name: &str,
+) -> Option<String> {
+    let request = serde_json::from_value(serde_json::json!({ "name": name })).unwrap();
+    let answer = cctui_server_dispatch::targets::dispatcher::enroll(
+        axum::extract::State(state.clone()),
+        axum::Extension(ctx),
+        axum::http::HeaderMap::new(),
+        axum::Json(request),
+    )
+    .await;
+    let Err(refusal) = answer else { panic!("no credential was sent") };
+    let (status, axum::Json(body)) = refusal.into_parts();
+    if status == axum::http::StatusCode::UNAUTHORIZED {
+        return None;
+    }
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{}", body.error);
+    Some(body.error)
+}
+
+async fn rename(
+    state: crate::state::AppState,
+    user_id: uuid::Uuid,
+    id: uuid::Uuid,
+    name: String,
+) -> Result<(), String> {
+    use cctui_server_dispatch::targets::dispatcher_management::{
+        RenameDispatcher, update_dispatcher,
+    };
+    update_dispatcher(
+        axum::extract::State(state),
+        axum::Extension(enrolling(user_id, false)),
+        axum::extract::Path(id),
+        axum::Json(RenameDispatcher { name, default_account: None, default_pool: None }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|(_, axum::Json(body))| body["error"].as_str().unwrap_or_default().to_owned())
+}
+
+async fn seed_dispatcher(pool: &sqlx::PgPool, owner: uuid::Uuid, name: &str) -> uuid::Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO dispatchers (user_id, name, kind) VALUES ($1, $2, 'http') RETURNING id",
+    )
+    .bind(owner)
+    .bind(name)
+    .fetch_one(pool)
+    .await
+    .expect("seed dispatcher")
+}
+
+async fn drop_users(pool: &sqlx::PgPool, users: &[uuid::Uuid]) {
+    for sql in ["DELETE FROM dispatchers WHERE user_id = $1", "DELETE FROM users WHERE id = $1"] {
+        for user in users {
+            sqlx::query(sql).bind(user).execute(pool).await.ok();
+        }
+    }
+}
+
+/// A policy may be written before its dispatcher is enrolled, and may outlive a
+/// rename: in both cases the name is for its last owner or an admin.
+#[tokio::test]
+async fn a_name_in_a_policy_is_for_its_last_owner_or_an_admin() {
+    let Some(url) = crate::routes::gateway::test_db_url("dispatcher_policy_names") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+    let (owner, other, service) =
+        (seed_user(&pool).await, seed_user(&pool).await, seed_user(&pool).await);
+    let (planned, moved) = (format!("planned-{owner}"), format!("moved-{owner}"));
+    let state = state_with_http_dispatcher(&pool, "configured");
+    let rules = cctui_proto::api::admin::DispatchPolicyRules {
+        dispatchers: vec![planned.clone(), moved.clone()],
+        ..Default::default()
+    };
+    cctui_server_dispatch::store::dispatch_policies::upsert(&pool, service, &rules).await.unwrap();
+    let id = seed_dispatcher(&pool, owner, &moved).await;
+
+    let kept = rename(state.clone(), owner, id, moved.clone()).await;
+    let away = rename(state.clone(), owner, id, format!("{moved}-2")).await;
+    let refused = [
+        name_refused(&state, enrolling(other, false), &planned).await,
+        name_refused(&state, enrolling(other, false), &moved).await,
+    ];
+    let by_admin = name_refused(&state, enrolling(other, true), &planned).await;
+    let by_owner = name_refused(&state, enrolling(owner, false), &moved).await;
+    let back = rename(state, owner, id, moved).await;
+
+    drop_users(&pool, &[owner, other, service]).await;
+    assert_eq!(kept, Ok(()), "an existing dispatcher keeps its name");
+    assert_eq!(away, Ok(()));
+    for answer in refused {
+        assert!(answer.is_some_and(|e| e.contains("dispatch policy names")));
+    }
+    assert_eq!(by_admin, None);
+    assert_eq!(by_owner, None);
+    assert_eq!(back, Ok(()), "the owner may take the old name again");
+}
+
+/// Renewing a key means deleting the dispatcher and enrolling it again.
+#[tokio::test]
+async fn the_last_owner_renews_a_dispatcher_with_a_configured_name() {
+    let Some(url) = crate::routes::gateway::test_db_url("dispatcher_configured_renewal") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+    let (owner, other) = (seed_user(&pool).await, seed_user(&pool).await);
+    let configured = format!("conf-{owner}");
+    let state = state_with_http_dispatcher(&pool, &configured);
+    let id = seed_dispatcher(&pool, owner, &configured).await;
+    sqlx::query("UPDATE dispatchers SET revoked_at = now(), deleted_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let by_owner = name_refused(&state, enrolling(owner, false), &configured).await;
+    let refused = name_refused(&state, enrolling(other, false), &configured).await;
+    sqlx::query("UPDATE dispatchers SET deleted_at = now() - interval '2 hours' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let later = name_refused(&state, enrolling(owner, false), &configured).await;
+
+    drop_users(&pool, &[owner, other]).await;
+    assert_eq!(by_owner, None);
+    assert!(refused.is_some_and(|e| e.contains("configured with")));
+    assert!(later.is_some_and(|e| e.contains("configured with")), "no longer a renewal");
+}
+
+/// A rename waits for a transaction that holds the name and then judges what
+/// that one left behind.
+#[tokio::test]
+async fn a_rename_checks_the_name_it_writes() {
+    let Some(url) = crate::routes::gateway::test_db_url("dispatcher_rename_check") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+    let (owner, other) = (seed_user(&pool).await, seed_user(&pool).await);
+    let state = state_with_http_dispatcher(&pool, "configured");
+    let id = seed_dispatcher(&pool, other, &format!("own-{other}")).await;
+    let wanted = format!("wanted-{owner}");
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(0x6470_6e6d_i32)
+        .bind(&wanted)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut renaming = tokio::spawn(rename(state, other, id, wanted.clone()));
+    let early =
+        tokio::time::timeout(std::time::Duration::from_millis(500), &mut renaming).await.is_ok();
+    sqlx::query("INSERT INTO dispatchers (user_id, name, kind) VALUES ($1, $2, 'http')")
+        .bind(owner)
+        .bind(&wanted)
+        .execute(&mut *tx)
+        .await
+        .ok();
+    tx.commit().await.unwrap();
+    let answer = if early { Ok(()) } else { renaming.await.unwrap() };
+
+    drop_users(&pool, &[owner, other]).await;
+    assert!(!early, "the rename waits for the name");
+    assert!(answer.is_err_and(|e| e.contains("already enrolled")));
+}
+
 /// Records every dispatch it receives and refuses the first.
 struct RefuseFirst {
     calls: std::sync::Mutex<Vec<Call>>,

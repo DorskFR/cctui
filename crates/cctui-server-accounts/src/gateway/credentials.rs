@@ -203,7 +203,13 @@ async fn refresh_locked(
     };
     // On its own task: a caller that goes away must not drop the exchange between
     // the provider rotating the pair and the save.
-    let exchanged = tokio::spawn(exchange.run().in_current_span()).await.map_err(|e| {
+    let running = RUNNING_REFRESHES.begin();
+    let task = async move {
+        let result = exchange.run().await;
+        drop(running);
+        result
+    };
+    let exchanged = tokio::spawn(task.in_current_span()).await.map_err(|e| {
         tracing::error!(account = %acct.id, "oauth refresh task failed: {e}");
         StatusCode::BAD_GATEWAY
     })??;
@@ -219,6 +225,44 @@ async fn refresh_locked(
             Ok(rotated.access_token)
         }
     }
+}
+
+static RUNNING_REFRESHES: LazyLock<RunningRefreshes> = LazyLock::new(RunningRefreshes::default);
+
+/// How many token refreshes are between their request and the save.
+#[derive(Default)]
+struct RunningRefreshes(tokio::sync::watch::Sender<usize>);
+
+/// One running refresh, counted until it is dropped.
+pub struct RunningRefresh(&'static RunningRefreshes);
+
+impl RunningRefreshes {
+    fn begin(&'static self) -> RunningRefresh {
+        self.0.send_modify(|n| *n += 1);
+        RunningRefresh(self)
+    }
+}
+
+impl Drop for RunningRefresh {
+    fn drop(&mut self) {
+        self.0.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+/// Count a refresh as running without starting one.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn begin_refresh() -> RunningRefresh {
+    RUNNING_REFRESHES.begin()
+}
+
+/// Wait up to `limit` for the running token refreshes; `false` when one is left.
+///
+/// The provider has already spent the old refresh token, so a server that stops
+/// before the save would lose the account's login.
+pub async fn finish_refreshes(limit: Duration) -> bool {
+    let mut running = RUNNING_REFRESHES.0.subscribe();
+    tokio::time::timeout(limit, running.wait_for(|n| *n == 0)).await.is_ok()
 }
 
 /// The transaction that holds an account's refresh lock.
@@ -325,6 +369,9 @@ async fn rejected(
     error: &str,
 ) -> Result<String, StatusCode> {
     tracing::error!(account = %acct.id, %status, error, "oauth refresh rejected");
+    if refresh_refusal_is_passing(status.as_u16()) {
+        REFRESH_PAUSES.record(acct.id, sha256(refresh_token), Instant::now());
+    }
     if !refresh_rejection_is_terminal(status.as_u16()) {
         return Err(StatusCode::BAD_GATEWAY);
     }
@@ -427,6 +474,14 @@ const REFRESH_REJECTION_BACKOFF: Duration = Duration::from_mins(10);
 
 static REFRESH_REJECTIONS: LazyLock<RefreshRejections> = LazyLock::new(RefreshRejections::default);
 
+/// How long forced refreshes pause after a 429 or 5xx of the token endpoint:
+/// every request the provider answers with a 401 would ask it again.
+const FORCED_REFRESH_PAUSE: Duration = Duration::from_secs(30);
+
+/// Refresh tokens whose last use met a passing refusal. Only a forced refresh
+/// waits for it: a token past its expiry has no other way to work again.
+static REFRESH_PAUSES: LazyLock<RefreshRejections> = LazyLock::new(RefreshRejections::default);
+
 /// Access tokens the provider refused right after a forced refresh issued them:
 /// refreshing again would not help, so for a while it is not tried.
 static REFUSED_FRESH_TOKENS: LazyLock<RefreshRejections> =
@@ -451,6 +506,12 @@ pub const fn refresh_rejection_is_terminal(status: u16) -> bool {
     matches!(status, 400 | 401)
 }
 
+/// A 429 or 5xx from the token endpoint says nothing about the refresh token.
+#[must_use]
+pub const fn refresh_refusal_is_passing(status: u16) -> bool {
+    matches!(status, 429 | 500..=599)
+}
+
 /// Refresh tokens the provider refused, by account, keyed on the token's
 /// fingerprint so a reconnect (a new token) is tried at once.
 #[derive(Default)]
@@ -463,9 +524,19 @@ impl RefreshRejections {
 
     #[must_use]
     pub fn recently_rejected(&self, account: Uuid, fingerprint: &str, now: Instant) -> bool {
-        self.0.get(&account).is_some_and(|r| {
-            r.0 == fingerprint && now.saturating_duration_since(r.1) < REFRESH_REJECTION_BACKOFF
-        })
+        self.rejected_within(REFRESH_REJECTION_BACKOFF, account, fingerprint, now)
+    }
+
+    fn rejected_within(
+        &self,
+        hold: Duration,
+        account: Uuid,
+        fingerprint: &str,
+        now: Instant,
+    ) -> bool {
+        self.0
+            .get(&account)
+            .is_some_and(|r| r.0 == fingerprint && now.saturating_duration_since(r.1) < hold)
     }
 }
 
@@ -553,8 +624,11 @@ async fn refresh_unless_stored(
     }) {
         return Ok(t.to_owned());
     }
-    let refresh_token = current.refresh_token.as_deref().ok_or(StatusCode::BAD_GATEWAY)?;
-    if REFRESH_REJECTIONS.recently_rejected(acct.id, &sha256(refresh_token), Instant::now()) {
+    let spent = sha256(current.refresh_token.as_deref().ok_or(StatusCode::BAD_GATEWAY)?);
+    let now = Instant::now();
+    let paused = rejected.is_some()
+        && REFRESH_PAUSES.rejected_within(FORCED_REFRESH_PAUSE, acct.id, &spent, now);
+    if paused || REFRESH_REJECTIONS.recently_rejected(acct.id, &spent, now) {
         return Err(StatusCode::BAD_GATEWAY);
     }
     Box::pin(refresh_locked(state, tx, current)).await
@@ -609,7 +683,10 @@ mod refresh_rejection_tests {
 
     use uuid::Uuid;
 
-    use super::{REFRESH_REJECTION_BACKOFF, RefreshRejections, refresh_rejection_is_terminal};
+    use super::{
+        FORCED_REFRESH_PAUSE, REFRESH_REJECTION_BACKOFF, RefreshRejections,
+        refresh_refusal_is_passing, refresh_rejection_is_terminal,
+    };
 
     #[test]
     fn only_bad_request_and_unauthorized_are_terminal() {
@@ -628,6 +705,23 @@ mod refresh_rejection_tests {
         rejections.record(account, "dead".into(), at);
         assert!(rejections.recently_rejected(account, "dead", at + Duration::from_secs(5)));
         assert!(!rejections.recently_rejected(account, "dead", at + REFRESH_REJECTION_BACKOFF));
+    }
+
+    #[test]
+    fn only_a_rate_limit_and_server_errors_pause_forced_refreshes() {
+        for passing in [429, 500, 502, 503, 529] {
+            assert!(refresh_refusal_is_passing(passing), "{passing}");
+        }
+        for other in [400, 401, 403] {
+            assert!(!refresh_refusal_is_passing(other), "{other}");
+        }
+        let pauses = RefreshRejections::default();
+        let account = Uuid::new_v4();
+        let at = Instant::now();
+        pauses.record(account, "live".into(), at);
+        let held = |now| pauses.rejected_within(FORCED_REFRESH_PAUSE, account, "live", now);
+        assert!(held(at + Duration::from_secs(29)));
+        assert!(!held(at + FORCED_REFRESH_PAUSE));
     }
 
     #[test]
@@ -1094,6 +1188,60 @@ mod host_boundary_tests {
     }
 
     #[tokio::test]
+    async fn a_passing_refusal_pauses_forced_refreshes_only() {
+        let Some(pool) = provider_pool("core_refresh_pause").await else { return };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_url = format!("http://{}/token", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/token",
+            axum::routing::post({
+                let calls = calls.clone();
+                move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async { StatusCode::TOO_MANY_REQUESTS }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let host = Host::new(pool, token_url);
+        let acct = account("oauth");
+        sqlx::query(
+            "INSERT INTO account_providers (id, user_id, account_id, provider, auth_scheme, \
+                 encrypted_access_token, encrypted_refresh_token) \
+             VALUES ($1, $2, $3, 'openai', 'oauth', $4, $5)",
+        )
+        .bind(acct.id)
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(cctui_crypto::encrypt("revoked-access", &[42; 32]))
+        .bind(cctui_crypto::encrypt("busy-refresh", &[42; 32]))
+        .execute(&host.pool)
+        .await
+        .unwrap();
+
+        for _ in 0..3 {
+            let refused = refresh_after_rejection(&host, &acct, "revoked-access").await;
+            assert_eq!(refused, Err(StatusCode::BAD_GATEWAY));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the endpoint is left alone for a while");
+
+        assert!(current_access_token(&host, &acct).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "a token past its expiry is still refreshed");
+
+        sqlx::query("UPDATE account_providers SET encrypted_refresh_token = $2 WHERE id = $1")
+            .bind(acct.id)
+            .bind(cctui_crypto::encrypt("new-login", &[42; 32]))
+            .execute(&host.pool)
+            .await
+            .unwrap();
+        assert!(refresh_after_rejection(&host, &acct, "revoked-access").await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "a new login is tried at once");
+        server.abort();
+        host.pool.close().await;
+    }
+
+    #[tokio::test]
     async fn a_reloaded_account_names_its_billing_key() {
         let Some(pool) = provider_pool("core_reload_provider_settings").await else { return };
         let host = Host::new(pool, "http://127.0.0.1:1/unused".into());
@@ -1239,6 +1387,47 @@ mod host_boundary_tests {
                 .expect("the next caller must not hang");
         assert_eq!(next.unwrap(), "fresh-access", "the next caller finds the saved pair");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "the spent token is not sent again");
+        let stored = reload_account(&host, prov).await.unwrap();
+        assert_eq!(stored.refresh_token.as_deref(), Some("rotated-refresh"));
+        server.abort();
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
+    }
+
+    #[tokio::test]
+    async fn the_stop_waits_until_a_refresh_without_a_caller_is_saved() {
+        let Some(url) = cctui_server_kernel::test_support::db_url("gateway_refresh_at_stop") else {
+            return;
+        };
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().max_connections(4).connect(&url).await.unwrap();
+        let (uid, prov) = seed_shared_provider(&pool, "old-refresh").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_url = format!("http://{}/token", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route("/token", axum::routing::post(slow_token))
+            .with_state(calls.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let host = Host::new(pool.clone(), token_url);
+        let mut acct = account("oauth");
+        acct.id = prov;
+        acct.access_token = None;
+        acct.refresh_token = Some("old-refresh".into());
+
+        let spent = async {
+            while calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            token = current_access_token(&host, &acct) => {
+                panic!("the refresh ended before its caller left: {token:?}")
+            }
+            () = spent => {}
+        }
+
+        assert!(!finish_refreshes(Duration::from_millis(1)).await, "the wait is bounded");
+        assert!(finish_refreshes(Duration::from_secs(10)).await);
         let stored = reload_account(&host, prov).await.unwrap();
         assert_eq!(stored.refresh_token.as_deref(), Some("rotated-refresh"));
         server.abort();
