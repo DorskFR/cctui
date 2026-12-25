@@ -496,7 +496,10 @@ impl Annotation {
             ("[gate]", Annotation::Field(Field::Gate)),
             ("[compact]", Annotation::Field(Field::Compact)),
         ];
-        TAGS.iter().find(|(tag, _)| lower.starts_with(tag)).map(|&(_, ann)| ann)
+        // `[network](https://…)` is a link.
+        let is_rule =
+            |tag: &str| lower.strip_prefix(tag).is_some_and(|rest| !rest.starts_with(['(', '[']));
+        TAGS.iter().find(|(tag, _)| is_rule(tag)).map(|&(_, ann)| ann)
     }
 }
 

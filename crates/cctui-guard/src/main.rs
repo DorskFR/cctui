@@ -130,8 +130,8 @@ struct Cli {
 enum Command {
     /// Validate a prompt + rules and dump the resolved policy, without serving.
     Lint(LintArgs),
-    /// Say whether a prompt has steps with rules, so that a guard has to run: exit code 0
-    /// if so, 3 if not, any other when that can't be told.
+    /// Say whether a prompt has rules, so that a guard has to run: exit code 0 if so, 3 if
+    /// not, any other when that can't be told.
     Wants {
         /// Prompt markdown, or a `workflow.json`, which always wants one.
         prompt: PathBuf,
@@ -251,12 +251,23 @@ fn load_workflow(path: &Path) -> anyhow::Result<(Workflow, Vec<u32>)> {
     if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
         let workflow = Workflow::from_json(&text)
             .map_err(|e| anyhow::anyhow!("workflow json {}: {e}", path.display()))?;
+        anyhow::ensure!(
+            !workflow.steps.is_empty(),
+            "workflow json {}: it has no steps, so nothing would be enforced",
+            path.display()
+        );
         let ids = workflow.steps.iter().map(|s| s.id).collect();
         Ok((workflow, ids))
     } else {
         let mut workflow = Workflow::compile(&text)
             .map_err(|e| anyhow::anyhow!("prompt file {}: {e}", path.display()))?;
         if speaks_to_guard(&text) {
+            anyhow::ensure!(
+                !workflow.steps.is_empty(),
+                "prompt file {}: it has rules but no `# Step N` heading outside code blocks, so \
+                 none of them would be enforced",
+                path.display()
+            );
             return Ok((workflow, step_heading_numbers(&text)));
         }
         // Without a rule a number used twice drops nothing, and no import is needed.
@@ -410,7 +421,7 @@ fn wants_guard(prompt: &Path) -> anyhow::Result<bool> {
     let text = std::fs::read_to_string(prompt)
         .map_err(|e| anyhow::anyhow!("prompt file {}: {e}", prompt.display()))?;
     let json = prompt.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-    Ok(json || (speaks_to_guard(&text) && !step_heading_numbers(&text).is_empty()))
+    Ok(json || speaks_to_guard(&text))
 }
 
 /// The first step number used twice: the later step would drop the rules of the
@@ -464,10 +475,10 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(Command::Wants { prompt }) = &cli.command {
         if wants_guard(prompt)? {
-            println!("steps with rules in {}", prompt.display());
+            println!("rules in {}", prompt.display());
             return Ok(());
         }
-        println!("no steps with rules in {}", prompt.display());
+        println!("no rules in {}", prompt.display());
         std::process::exit(NO_GUARD);
     }
     if let Some(Command::Why(args)) = &cli.command {
@@ -673,8 +684,8 @@ mod tests {
         }
     }
 
-    /// A step and any one thing said to the guard want one, wherever the start would be refused
-    /// too; one without the other does not, and a file that can't be read is an error.
+    /// Any one thing said to the guard wants one, also where the guard then refuses the start; a
+    /// prompt that says nothing does not, and a file that can't be read is an error.
     #[test]
     fn every_rule_wants_a_guard() {
         let dir = tempfile::tempdir().unwrap();
@@ -704,14 +715,31 @@ mod tests {
                     assert!(wants("p.md", &text).unwrap(), "{text}");
                 }
             }
-            assert!(!wants("p.md", &format!("Fix it.\n{rule}\n")).unwrap(), "no step: {rule}");
+            for lost in [
+                "Fix it.",
+                "# Phase 1",
+                "# Step One",
+                "**Step 1**",
+                "```\n# Step 1\n```",
+                "````\n# Step 1",
+            ] {
+                let text = format!("{lost}\n{rule}\n");
+                assert!(wants("p.md", &text).unwrap(), "{text}");
+                assert!(load_workflow(&dir.path().join("p.md")).is_err(), "{text}");
+            }
         }
-        for plain in
-            ["", "Fix it.", "# Step 1: One\ntext", "## Step 1b\n[docs]: x\n[x] done\n[allow]: y"]
-        {
+        for plain in [
+            "",
+            "Fix it.",
+            "# Step 1: One\ntext",
+            "## Step 1b\n[docs]: x\n[x] done\n[allow]: y",
+            "# Step 1\n[Network](https://h.example)\n[gate][1]\n[docs]: x",
+        ] {
             assert!(!wants("p.md", plain).unwrap(), "{plain}");
         }
         assert!(wants("p.json", "{}").unwrap());
+        assert!(wants("p.json", r#"{"steps": []}"#).unwrap());
+        assert!(load_workflow(&dir.path().join("p.json")).is_err(), "no step, so all open");
         assert!(wants_guard(&dir.path().join("none.md")).is_err());
         assert!(wants_guard(dir.path()).is_err());
     }
