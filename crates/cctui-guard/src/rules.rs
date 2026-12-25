@@ -25,7 +25,7 @@ const BUILTIN_TOOL_KEYWORDS: &[&str] = &[
     "todowrite",
 ];
 
-fn is_builtin_tool_keyword(kw: &str) -> bool {
+pub(crate) fn is_builtin_tool_keyword(kw: &str) -> bool {
     let lower = kw.to_ascii_lowercase();
     BUILTIN_TOOL_KEYWORDS.contains(&lower.as_str())
 }

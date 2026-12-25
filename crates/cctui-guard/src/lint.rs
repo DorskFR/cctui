@@ -13,7 +13,7 @@ use std::fmt;
 
 use crate::ir::{NetworkDefault, Rule, Workflow};
 use crate::parser::expand_set;
-use crate::rules::names_only_tools;
+use crate::rules::{is_builtin_tool_keyword, names_only_tools};
 
 /// Severity of a lint [`Diagnostic`]. Any [`Severity::Error`] fails the lint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,11 +82,13 @@ impl LintReport {
 }
 
 /// A single set-referencing token that is not a defined set but reads like one
-/// (hyphenated, no whitespace, set-name charset, no MCP tool) — almost certainly a typo for a
-/// real set, which the engine would otherwise treat as an inert literal keyword.
+/// (hyphenated, no whitespace, set-name charset, no option, no MCP tool) — almost
+/// certainly a typo for a real set, which the engine would otherwise treat as an
+/// inert literal keyword.
 fn looks_like_set_ref(token: &str) -> bool {
     !token.is_empty()
         && token.contains('-')
+        && !token.starts_with('-')
         && !token.starts_with("mcp__")
         && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
@@ -135,6 +137,37 @@ fn rule_tokens(rule: &Rule) -> &[String] {
     }
 }
 
+/// Whether `a` becomes `b` with at most two letters added, dropped or changed.
+fn nearly(a: &str, b: &str) -> bool {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut before = std::mem::replace(&mut row[0], i + 1);
+        for (j, y) in b.iter().enumerate() {
+            let changed = before + usize::from(x != *y);
+            before = row[j + 1];
+            row[j + 1] = changed.min(before + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()] <= 2
+}
+
+/// Whether `word`, found inside a set, is meant as text like the commands beside it
+/// (`sentry-cli, sentry.io/api`) and is no misspelt name of a set.
+fn is_literal_member(word: &str, tool_sets: &HashMap<String, Vec<String>>) -> bool {
+    let is_text = |m: &str| {
+        !tool_sets.contains_key(m)
+            && !looks_like_set_ref(m)
+            && !is_builtin_tool_keyword(m)
+            && !m.contains(':')
+            && !m.starts_with("mcp__")
+            && m != "*"
+    };
+    let mut homes = tool_sets.values().filter(|set| set.iter().any(|m| m.trim() == word));
+    homes.all(|set| set.iter().any(|m| is_text(m.trim())))
+        && !tool_sets.keys().any(|name| nearly(word, name))
+}
+
 /// An unknown word the step itself has `written` is an error. One inside a set
 /// may be a command such as `apt-get`, or a set only some packs define: a warning.
 fn unknown_word_severity(word: &str, written: &[String]) -> Severity {
@@ -149,8 +182,12 @@ fn report_unknown_sets(
     for rule in [&step.allowed, &step.disallowed] {
         for token in rule.expand(tool_sets) {
             if looks_like_set_ref(&token) && !tool_sets.contains_key(&token) {
+                let severity = unknown_word_severity(&token, rule_tokens(rule));
+                if severity == Severity::Warning && is_literal_member(&token, tool_sets) {
+                    continue;
+                }
                 diagnostics.push(Diagnostic {
-                    severity: unknown_word_severity(&token, rule_tokens(rule)),
+                    severity,
                     step: Some(step.id),
                     message: format!(
                         "unknown set '{token}' in [allowed]/[disallowed] — it is not a defined \
