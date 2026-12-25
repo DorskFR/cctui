@@ -1227,6 +1227,9 @@ How a session declares it, strongest first:
 | `text`        | a `result:` / `needs input:` / `failed:` line in the turn's final message | for harnesses without MCP; last such line outside a code fence wins               |
 | `inferred`    | none of the above, no open user action, no live child                     | stored as `ended_without_outcome`; never sent to `notify_url`                     |
 
+A `failed:` line that only counts zero failures (`Failed: 0`, `failed: none`,
+`Failed: 0, Passed: 41`) is the summary of a test run and declares nothing.
+
 `CctuiOutcome` arguments:
 
 ```jsonc

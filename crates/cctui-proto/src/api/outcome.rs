@@ -262,9 +262,38 @@ fn unwrap_emphasis<'a>(rest: &'a str, marks: &str) -> &'a str {
         .trim()
 }
 
+/// Whether the text after `failed:` counts zero failures, as the summary of a
+/// test run does: `0`, `none`, `0/41`, `0 of 41 tests`, `0, passed: 41`.
+///
+/// Any word it does not know makes it a real failure: `0 tests ran`, `0/41 passed`.
+fn counts_no_failure(headline: &str) -> bool {
+    const COUNTED: [&str; 11] = [
+        "of", "out", "total", "test", "tests", "check", "checks", "case", "cases", "error",
+        "errors",
+    ];
+    const OTHER_COUNTS: [&str; 4] = ["passed", "skipped", "ignored", "succeeded"];
+    let lower = headline.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
+    if lower == "none" {
+        return true;
+    }
+    let mut clauses = lower.split([',', ';', '|']).map(|clause| {
+        clause
+            .split(|c: char| c.is_whitespace() || matches!(c, '/' | '(' | ')' | ':' | '*'))
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+    });
+    let known = |word: &str| COUNTED.contains(&word) || word.parse::<u64>().is_ok();
+    let first = clauses.next().unwrap_or_default();
+    first.first() == Some(&"0")
+        && first.iter().all(|word| known(word))
+        && clauses.all(|words| words.iter().all(|w| known(w) || OTHER_COUNTS.contains(w)))
+}
+
 /// The outcome a `result:` / `needs input:` / `failed:` line in a turn's final
 /// text declares. The last such line outside a code fence wins; the prefix is
 /// case-insensitive and may be wrapped in `**`.
+///
+/// A `failed:` line that counts zero failures declares nothing.
 #[must_use]
 pub fn parse_text_outcome(text: &str) -> Option<DeclareOutcomeRequest> {
     const PREFIXES: [(&str, OutcomeStatus); 4] = [
@@ -297,7 +326,8 @@ pub fn parse_text_outcome(text: &str) -> Option<DeclareOutcomeRequest> {
                 && let Some(rest) = bare.get(prefix.len()..)
             {
                 let headline = unwrap_emphasis(rest, marks);
-                if !headline.is_empty() {
+                let no_failure = status == OutcomeStatus::Failed && counts_no_failure(headline);
+                if !headline.is_empty() && !no_failure {
                     found = Some((status, headline.to_owned()));
                 }
                 break;
@@ -390,6 +420,50 @@ mod tests {
         assert_eq!(text("no declaration here"), None);
         assert_eq!(text("result:   "), None);
         assert_eq!(parse_text_outcome("result: x").unwrap().source, OutcomeSource::Text);
+    }
+
+    #[test]
+    fn a_count_of_zero_failures_declares_nothing() {
+        for zero in [
+            "Failed: 0",
+            "**Failed:** 0",
+            "**Failed: 0**",
+            "failed: none.",
+            "Failed: 0/41",
+            "Failed: 0 of 41 tests",
+            "Failed: 0 (total 41)",
+            "Failed: 0, Passed: 41, Skipped: 2",
+            "Failed: 0 | Passed: 41",
+        ] {
+            assert_eq!(text(zero), None, "{zero}");
+            assert_eq!(
+                text(&format!("result: PR opened\n\nPassed: 41\n{zero}")),
+                Some((OutcomeStatus::Result, "PR opened".into())),
+                "{zero}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_real_failure_that_starts_with_a_number_still_counts() {
+        for failure in [
+            "3",
+            "3 of 41 tests",
+            "05",
+            "0.5% of the rows are missing",
+            "0 tests ran",
+            "0/41 passed",
+            "0, but the deploy broke",
+            "none of the tests ran",
+            "no repo",
+        ] {
+            assert_eq!(
+                text(&format!("failed: {failure}")),
+                Some((OutcomeStatus::Failed, failure.into())),
+                "{failure}"
+            );
+        }
+        assert_eq!(text("result: 0"), Some((OutcomeStatus::Result, "0".into())));
     }
 
     #[test]
