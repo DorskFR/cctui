@@ -6,8 +6,14 @@
 
 use futures_util::FutureExt;
 
-const BLOB_TABLES: [&str; 5] =
-    ["daemon_blobs", "blob_uploaders", "session_blob_links", "session_attachments", "plugins"];
+const BLOB_TABLES: [&str; 6] = [
+    "daemon_blobs",
+    "blob_uploaders",
+    "session_blob_links",
+    "session_attachments",
+    "plugins",
+    "blob_store_claims",
+];
 
 pub async fn with_isolated_blobs<F, Fut>(name: &str, test: F)
 where

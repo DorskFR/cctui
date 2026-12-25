@@ -309,9 +309,19 @@ pub async fn sweep(pool: &sqlx::PgPool) {
         Ok(store) => store,
         Err(e) => return tracing::warn!("blob sweep: {e}"),
     };
+    let owned = match crate::blob_owner::claim(pool, store, UNLINKED_BLOB_GRACE).await {
+        Ok(owned) => owned,
+        Err(e) => {
+            tracing::warn!("blob store claim: {e}");
+            false
+        }
+    };
     match sweep_pass_with(pool, store, UNLINKED_BLOB_GRACE, &CURSOR, SWEEP_PASS_BUDGET).await {
         Ok(outcome) => record(&outcome),
         Err(e) => tracing::warn!("blob sweep: {e}"),
+    }
+    if !owned {
+        return;
     }
     match crate::blob_orphans::reconcile_with(pool, store, UNLINKED_BLOB_GRACE, &ORPHAN_CURSOR)
         .await
@@ -537,7 +547,8 @@ enum Collection {
 
 /// With `older_than`, the age is checked on the locked row, so a re-upload
 /// that restarted its grace period while the sweep waited keeps it. A failed
-/// object delete rolls back and keeps the row for the next sweep.
+/// object delete rolls back and keeps the row for the next sweep. In a store of
+/// another server only the row goes.
 async fn collect_outcome(
     pool: &sqlx::PgPool,
     store: &BlobStore,
@@ -560,7 +571,10 @@ async fn collect_outcome(
         return Ok(Collection::Kept);
     }
     sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1").bind(hash).execute(&mut *tx).await?;
-    if file_stored && let Err(e) = store.delete_external(hash).await {
+    if file_stored
+        && !crate::blob_owner::foreign(&mut tx, store).await?
+        && let Err(e) = store.delete_external(hash).await
+    {
         tracing::warn!(hash, "external blob delete failed, kept for the next sweep: {e:#}");
         return Ok(Collection::Failed);
     }

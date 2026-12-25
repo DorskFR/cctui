@@ -163,8 +163,35 @@ A write checks that the bytes hash to their key before storing them. On S3 an
 object already present with the same length is not uploaded again. When a row
 with external bytes is deleted (a plugin uninstall), its object is deleted
 after the commit, unless the hash was stored again meanwhile; a failed delete
-is only logged. Objects whose database transaction rolled back are safe
-orphans.
+is only logged. Objects whose database transaction rolled back are orphans: the
+sweep removes an object without a row once it is 24 hours old.
+
+### One store, one server
+
+Give every installation (replicas share one database and count as one) its own
+bucket, prefix or directory. As a safeguard the store carries a marker,
+`<prefix>cctui-store-owner`, with a token its owner keeps in
+`blob_store_claims` and replaces on every sweep. A store without a marker, as
+left by older versions, is taken over by the next sweep when at least half of
+its first 1000 objects are known to the database; nothing is moved or renamed.
+
+A server deletes no objects from a store whose marker it does not know; it still
+reads and writes, and logs a warning on every sweep. That happens to:
+
+- a second server on the same store. The owner is not disturbed;
+- a database restored beside the original. The restored one cannot tell that it
+  is the copy, so it marks the store `contested` and **both** stop deleting;
+- a database restored in place of the original, or a restored copy of the store.
+
+To settle the last two, make sure only one server uses the store and delete the
+marker object; its next sweep takes the store again, and removes the objects
+stored after the backup. Before that, every object the original wrote is still
+there. When a store is not taken because most of its objects are unknown, claim
+it by hand: `INSERT INTO blob_store_claims (token, next) VALUES ('<uuid>',
+'<uuid>')` and write the same uuid as text to the marker object.
+
+Versions before this safeguard ignore the marker: do not point one at a store
+in use elsewhere.
 
 Once any `file_stored` rows exist, keep the store configured, including on
 restore, and back it up together with PostgreSQL. Do not roll back migration

@@ -55,13 +55,7 @@ pub async fn reconcile_with(
     cursor: &OrphanCursor,
 ) -> sqlx::Result<Removed> {
     let mut removed = Removed::default();
-    let candidates = match store {
-        BlobStore::Postgres => return Ok(removed),
-        BlobStore::File(root) => file_candidates(root, grace, cursor, &mut removed).await?,
-        BlobStore::S3 { client, prefix } => {
-            object_candidates(client, prefix, grace, cursor).await?
-        }
-    };
+    let candidates = candidates(store, grace, cursor, &mut removed).await?;
     if candidates.is_empty() {
         return Ok(removed);
     }
@@ -76,6 +70,20 @@ pub async fn reconcile_with(
         }
     }
     Ok(removed)
+}
+
+/// The next page of object names older than `grace`.
+pub(crate) async fn candidates(
+    store: &BlobStore,
+    grace: Duration,
+    cursor: &OrphanCursor,
+    removed: &mut Removed,
+) -> sqlx::Result<Vec<String>> {
+    match store {
+        BlobStore::Postgres => Ok(Vec::new()),
+        BlobStore::File(root) => file_candidates(root, grace, cursor, removed).await,
+        BlobStore::S3 { client, prefix } => object_candidates(client, prefix, grace, cursor).await,
+    }
 }
 
 /// Removes stale temporary files on the way; yields old object names.
