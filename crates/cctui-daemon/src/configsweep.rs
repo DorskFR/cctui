@@ -10,7 +10,8 @@
 //! * A sweep at daemon boot and every few hours for everything the targeted
 //!   path missed (daemon killed mid-flight, sessions removed server-side):
 //!   files whose `<short>` matches no session this machine still knows about,
-//!   and any file past [`MAX_AGE`] regardless.
+//!   and any file past [`MAX_AGE`] regardless. What a relaunch reads back
+//!   only goes by that age.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,16 @@ pub const MAX_AGE: Duration = Duration::from_hours(24 * 30);
 pub const MIN_AGE: Duration = Duration::from_hours(1);
 
 const SWEEP_INTERVAL: Duration = Duration::from_hours(6);
+
+/// How soon to look again while the server has not listed its sessions yet.
+const RETRY_INTERVAL: Duration = Duration::from_mins(5);
+
+/// The files that hold a token; every launch writes them anew. The others are
+/// read back by a relaunch or a running hook, and only go by [`MAX_AGE`]:
+/// sessions in `sdk` and `oneshot` mode have no job state, and the server lists
+/// only sessions with a transcript mark, which they never send, so that no list
+/// names them says nothing.
+const WRITTEN_ANEW: &[&str] = &["hook-settings-", "mcp-agent-"];
 
 /// Shorts of the sessions the server last told this machine it still has.
 /// Seeded from the `ResumeMarks` frame the server sends on every connect.
@@ -104,11 +115,12 @@ fn too_young(modified: SystemTime, now: SystemTime) -> bool {
     now.duration_since(modified).is_ok_and(|age| age < MIN_AGE)
 }
 
-/// Delete per-session files in `dir` whose short is absent from `live`, plus
-/// any past `max_age` regardless. Returns the number of files removed.
+/// Delete the `WRITTEN_ANEW` files in `dir` whose short is absent from `live`,
+/// plus any per-session file past `max_age`; without a `live` list only the
+/// latter. Returns the number of files removed.
 pub fn sweep_dir<S: std::hash::BuildHasher>(
     dir: &Path,
-    live: &HashSet<String, S>,
+    live: Option<&HashSet<String, S>>,
     now: SystemTime,
     max_age: Duration,
 ) -> std::io::Result<usize> {
@@ -120,7 +132,9 @@ pub fn sweep_dir<S: std::hash::BuildHasher>(
         let Some(short) = session_short(name) else { continue };
         let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else { continue };
         let stale = expired(modified, now, max_age);
-        if !stale && (live.contains(short) || too_young(modified, now)) {
+        let orphan = live.is_some_and(|live| !live.contains(short))
+            && WRITTEN_ANEW.iter().any(|p| name.starts_with(p));
+        if !stale && (!orphan || too_young(modified, now)) {
             continue;
         }
         if remove(&entry.path()) {
@@ -133,10 +147,11 @@ pub fn sweep_dir<S: std::hash::BuildHasher>(
 /// Sessions this machine still knows about: what the server last listed, unioned
 /// with the shorts the claude daemon still holds job state for. The union is
 /// deliberate — either source alone can lag, and keeping a file too long is far
-/// cheaper than deleting a live session's settings.
-fn live_shorts(jobs_root: &Path) -> HashSet<String> {
-    let mut live: HashSet<String> =
-        server_shorts().lock().ok().and_then(|s| s.clone()).unwrap_or_default();
+/// cheaper than deleting a live session's settings. `None` until the server has
+/// listed its sessions: Claude Code clears finished job folders, so they alone
+/// miss sessions that still run.
+fn live_shorts(listed: Option<HashSet<String>>, jobs_root: &Path) -> Option<HashSet<String>> {
+    let mut live = listed?;
     if let Ok(entries) = std::fs::read_dir(jobs_root) {
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str()
@@ -146,23 +161,28 @@ fn live_shorts(jobs_root: &Path) -> HashSet<String> {
             }
         }
     }
-    live
+    Some(live)
 }
 
-fn sweep_once() {
-    let live = live_shorts(&crate::adapters::claude_code::state::default_jobs_root());
-    // Codex and opencode sessions are only known through the server's list, so
-    // their staged uploads are not swept until that list has arrived.
-    if server_shorts().lock().is_ok_and(|s| s.is_some()) {
-        crate::adapters::uploads::sweep(&live);
+/// Whether the server's list had arrived, so that nothing was held back.
+fn sweep_once() -> bool {
+    let listed = server_shorts().lock().ok().and_then(|s| s.clone());
+    let live = live_shorts(listed, &crate::adapters::claude_code::state::default_jobs_root());
+    if let Some(live) = &live {
+        crate::adapters::uploads::sweep(live);
     }
-    let Some(dir) = config_dir() else { return };
-    if !dir.is_dir() {
-        return;
+    if let Some(dir) = config_dir().filter(|dir| dir.is_dir()) {
+        sweep_config(&dir, live.as_ref());
     }
-    match sweep_dir(&dir, &live, SystemTime::now(), MAX_AGE) {
+    live.is_some()
+}
+
+fn sweep_config(dir: &Path, live: Option<&HashSet<String>>) {
+    match sweep_dir(dir, live, SystemTime::now(), MAX_AGE) {
         Ok(0) => {}
-        Ok(removed) => tracing::info!(removed, live = live.len(), "swept per-session config files"),
+        Ok(removed) => {
+            tracing::info!(removed, live = ?live.map(HashSet::len), "swept per-session config files");
+        }
         Err(err) => tracing::warn!(%err, path = %dir.display(), "config sweep failed"),
     }
 }
@@ -171,9 +191,10 @@ fn sweep_once() {
 pub fn spawn_loop(shutdown: CancellationToken) {
     tokio::spawn(async move {
         loop {
-            let _ = tokio::task::spawn_blocking(sweep_once).await;
+            let complete = tokio::task::spawn_blocking(sweep_once).await.unwrap_or(true);
+            let wait = if complete { SWEEP_INTERVAL } else { RETRY_INTERVAL };
             tokio::select! {
-                () = tokio::time::sleep(SWEEP_INTERVAL) => {}
+                () = tokio::time::sleep(wait) => {}
                 () = shutdown.cancelled() => return,
             }
         }
@@ -254,9 +275,9 @@ mod tests {
 
         let live: HashSet<String> =
             ["aaaa0001", "aaaa0002"].into_iter().map(str::to_owned).collect();
-        let removed = sweep_dir(dir, &live, SystemTime::now(), MAX_AGE).unwrap();
+        let removed = sweep_dir(dir, Some(&live), SystemTime::now(), MAX_AGE).unwrap();
 
-        assert_eq!(removed, 50 * PREFIXES.len());
+        assert_eq!(removed, 50 * WRITTEN_ANEW.len());
         for short in ["aaaa0001", "aaaa0002"] {
             for p in PREFIXES {
                 assert!(dir.join(format!("{p}{short}.json")).exists(), "{p}{short} must survive");
@@ -269,6 +290,50 @@ mod tests {
     }
 
     #[test]
+    fn nothing_but_old_age_counts_until_the_server_has_listed_its_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for p in PREFIXES {
+            seed(dir, &format!("{p}aaaa0001.json"), Duration::from_hours(24));
+            seed(dir, &format!("{p}aaaa0002.json"), Duration::from_hours(24 * 31));
+        }
+        let jobs = tempfile::tempdir().unwrap();
+        std::fs::create_dir(jobs.path().join("bbbb0001")).unwrap();
+        let live = live_shorts(None, jobs.path());
+        assert_eq!(live, None, "the job folders alone are no list");
+
+        let removed = sweep_dir(dir, live.as_ref(), SystemTime::now(), MAX_AGE).unwrap();
+        assert_eq!(removed, PREFIXES.len());
+        for p in PREFIXES {
+            assert!(dir.join(format!("{p}aaaa0001.json")).exists(), "{p} must survive");
+        }
+
+        let listed = live_shorts(Some(HashSet::new()), jobs.path());
+        assert_eq!(listed, Some(HashSet::from(["bbbb0001".to_owned()])));
+    }
+
+    #[test]
+    fn a_session_no_list_names_keeps_what_its_relaunch_reads_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for p in PREFIXES {
+            seed(dir, &format!("{p}aaaa0001.json"), Duration::from_hours(2));
+        }
+        let nobody = HashSet::<String>::new();
+        sweep_dir(dir, Some(&nobody), SystemTime::now(), MAX_AGE).unwrap();
+        assert!(dir.join("hook-posture-aaaa0001.json").exists(), "whip mode is lost");
+        assert!(dir.join("hook-policy-aaaa0001.json").exists(), "the hook rules are lost");
+        assert!(dir.join("whip-phrases-aaaa0001.json").exists(), "a running hook reads it");
+        assert!(!dir.join("hook-settings-aaaa0001.json").exists(), "it holds a token");
+
+        let much_later = SystemTime::now() + MAX_AGE;
+        assert_eq!(
+            sweep_dir(dir, Some(&nobody), much_later, MAX_AGE).unwrap(),
+            PREFIXES.len() - WRITTEN_ANEW.len()
+        );
+    }
+
+    #[test]
     fn sweep_removes_a_live_sessions_files_once_past_the_max_age() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -276,7 +341,7 @@ mod tests {
         seed(dir, "mcp-agent-aaaa0001.json", Duration::from_hours(24 * 2));
         let live: HashSet<String> = std::iter::once("aaaa0001").map(str::to_owned).collect();
 
-        assert_eq!(sweep_dir(dir, &live, SystemTime::now(), MAX_AGE).unwrap(), 1);
+        assert_eq!(sweep_dir(dir, Some(&live), SystemTime::now(), MAX_AGE).unwrap(), 1);
         assert!(!dir.join("hook-settings-aaaa0001.json").exists());
         assert!(dir.join("mcp-agent-aaaa0001.json").exists());
     }
@@ -301,7 +366,8 @@ mod tests {
     #[test]
     fn server_session_ids_are_recorded_as_shorts() {
         note_server_sessions(["aabb0011-1111-2222-3333-444444444444", "not-a-uuid", "short"]);
-        let live = live_shorts(Path::new("/nonexistent-jobs-root"));
+        let listed = server_shorts().lock().unwrap().clone();
+        let live = live_shorts(listed, Path::new("/nonexistent-jobs-root")).unwrap();
         assert!(live.contains("aabb0011"));
         assert_eq!(live.len(), 1);
     }
