@@ -1555,7 +1555,7 @@ The event's `payload`:
 
 ```jsonc
 {
-  "session_id": "…",
+  "session_id": "…", // when deduplicated, the session of the run it joined
   "dispatcher": "k8s",
   "handle": "jobs/cctui-worker-…",
   "namespace": "cctui", // absent when the dispatcher has none
@@ -1596,8 +1596,12 @@ A dispatcher that does not use `REPLY_URL` reads the outcome from the server
 instead: `GET /api/v1/sessions/{id}/result` (session read policy, the same key
 that dispatched). While the dispatch waits in its dispatcher's queue it answers
 `200` with `{"done": false, "queued": true, "queue_position": 2, …}` (the
-position is a hint from the server's dispatch records). Otherwise it answers
-`404` until the worker registers the session, then:
+position is a hint from the server's dispatch records). A dispatch that was
+refused, or whose worker failed before it registered a session, answers `200`
+with `{"done": true, "end_reason": "spawn_failed", …}` and no text; a more exact
+`end_reason` is given where one is known. Only the user who dispatched it sees
+either answer. Otherwise it answers `404` until the worker registers the
+session, then:
 
 ```jsonc
 {
@@ -1617,6 +1621,11 @@ position is a hint from the server's dispatch records). Otherwise it answers
 
 Poll until `done`; `final_assistant_text` is already populated while the
 session runs (the latest completed message), so a service can show progress.
+
+A `deduplicated` answer names the session of the run it joined, so it can be
+polled like the first one. The server finds that run by its dispatch record,
+kept for 7 days; without one a readable id is answered with a new id that never
+runs.
 
 A dispatched session whose turn ends waiting on a Claude Code background task
 that never reports back is re-prompted once after 10 minutes of quiet

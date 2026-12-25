@@ -762,6 +762,95 @@ async fn a_dispatch_onto_a_live_worker_is_deduplicated_before_any_key_token_or_r
     assert_eq!(*f.host.callbacks.lock().unwrap(), ["notify", "notify"], "no webhook, no context");
 }
 
+/// A run of `user` on `handle`, `age` minutes old.
+async fn placed_run(
+    pool: &PgPool,
+    user: Uuid,
+    (dispatcher, handle): (&str, &str),
+    age: i32,
+) -> String {
+    let sid = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO dispatch_records (session_id, user_id, dispatcher_name, outcome) \
+         VALUES ($1, $2, $3, 'registered')",
+    )
+    .bind(&sid)
+    .bind(user)
+    .bind(dispatcher)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO dispatch_handles (session_id, dispatcher_name, handle, created_at) \
+         VALUES ($1, $2, $3, now() - make_interval(mins => $4))",
+    )
+    .bind(&sid)
+    .bind(dispatcher)
+    .bind(handle)
+    .bind(age)
+    .execute(pool)
+    .await
+    .unwrap();
+    sid
+}
+
+#[tokio::test]
+async fn a_repeat_answered_by_the_dedup_check_names_the_running_session() {
+    let Some(f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
+    let _ = enrolled_dispatcher(&f, Probe::Live).await;
+    let (pool, me, held) = (&f.host.pool, f.ctx.user_id, "jobs/worker/first-session");
+    let _ = placed_run(pool, Uuid::new_v4(), ("enrolled", held), 1).await;
+    let _ = placed_run(pool, me, ("another", held), 1).await;
+    let _ = placed_run(pool, me, ("enrolled", "jobs/worker/other"), 1).await;
+    let (_, unknown) =
+        execute_dispatch(&f.host, &f.ctx, Credential::Server, logical_request()).await.unwrap();
+    assert_eq!(
+        count(pool, "SELECT count(*) FROM dispatch_records").await,
+        3,
+        "the repeat leaves no record"
+    );
+    let named: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM dispatch_records WHERE session_id = $1)")
+            .bind(&unknown.session_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(!named, "no run of another person, dispatcher or worker is named");
+
+    let _ = placed_run(pool, me, ("enrolled", held), 90).await;
+    let running = placed_run(pool, me, ("enrolled", held), 60).await;
+    let ended = placed_run(pool, me, ("enrolled", held), 30).await;
+    sqlx::query("UPDATE dispatch_handles SET gone_at = now() WHERE session_id = $1")
+        .bind(&ended)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (_, reply) =
+        execute_dispatch(&f.host, &f.ctx, Credential::Server, logical_request()).await.unwrap();
+    assert_eq!(reply.status, "deduplicated");
+    assert_eq!(reply.session_id, running, "the newest one that is not gone");
+}
+
+#[tokio::test]
+async fn a_repeat_the_dispatcher_joins_on_forward_names_the_running_session() {
+    let response = json!({"handle": "job/review", "status": "deduplicated"});
+    let Some(f) = Fixture::new(StatusCode::OK, response).await else { return };
+    let pool = &f.host.pool;
+    let running = placed_run(pool, f.ctx.user_id, ("executor", "job/review"), 60).await;
+    for _ in 0..2 {
+        let mut request = Fixture::request(json!({}));
+        request.session_id = Some("logical-review".into());
+        let (_, reply) =
+            execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap();
+        assert_eq!(reply.session_id, running, "not the id the repeat was given");
+    }
+    let own = Uuid::new_v4().to_string();
+    let mut request = Fixture::request(json!({}));
+    request.session_id = Some(own.clone());
+    let (_, reply) = execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap();
+    assert_eq!(reply.session_id, own, "a UUID names its session itself");
+}
+
 #[tokio::test]
 async fn a_terminal_unanswered_or_unannounced_check_takes_the_full_dispatch_path() {
     for (probe, frames) in [

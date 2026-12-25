@@ -171,6 +171,38 @@ async fn a_queued_dispatch_without_a_session_reports_its_queue_position() {
 }
 
 #[tokio::test]
+async fn a_dispatch_that_ended_without_a_session_reports_done() {
+    let Some((state, uid, _)) =
+        result_session("a_dispatch_that_ended_without_a_session_reports_done").await
+    else {
+        return;
+    };
+    for (outcome, stored, reported) in [
+        ("refused", None, "spawn_failed"),
+        ("failed", Some("oom_killed"), "oom_killed"),
+        ("failed", None, "spawn_failed"),
+    ] {
+        let sid = uuid::Uuid::new_v4().to_string();
+        queued_record(&state.pool, uid, &sid, "lean", "2026-10-21T10:00:00Z", true).await;
+        sqlx::query(
+            "UPDATE dispatch_records SET outcome = $2, end_reason = $3 WHERE session_id = $1",
+        )
+        .bind(&sid)
+        .bind(outcome)
+        .bind(stored)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let result = result_of(&state, &sid).await.unwrap();
+        assert!(result.done, "{outcome}: a poller would wait for ever");
+        assert_eq!(result.end_reason.as_deref(), Some(reported), "{outcome}");
+        assert!(!result.queued);
+        assert_eq!(result.queue_position, None);
+        assert_eq!(result.final_assistant_text, None);
+    }
+}
+
+#[tokio::test]
 async fn a_live_session_reports_its_latest_message_as_not_done() {
     let Some((state, _, sid)) =
         result_session("a_live_session_reports_its_latest_message_as_not_done").await
