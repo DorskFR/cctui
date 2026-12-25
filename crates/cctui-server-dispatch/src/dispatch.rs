@@ -757,7 +757,9 @@ async fn refuse_foreign_session(
                            AND COALESCE(s.user_id, m.user_id) IS DISTINCT FROM $2) \
              OR EXISTS (SELECT 1 FROM dispatch_records \
                          WHERE session_id = $1 AND user_id IS DISTINCT FROM $2 \
-                           AND outcome IN ('pending', 'forwarded'))",
+                           AND outcome IN ('pending', 'forwarded')) \
+             OR EXISTS (SELECT 1 FROM session_webhooks \
+                         WHERE session_id = $1 AND user_id IS DISTINCT FROM $2)",
     )
     .bind(session_id)
     .bind(uid)
@@ -1874,8 +1876,11 @@ async fn forward_recorded(
     let pool = state.dispatch_pool();
     let spent = names_callback(req) && crate::webhook::is_spent(pool, sid).await;
     let out = forward_dispatch(state, req, v).await;
-    if spent && out.as_ref().is_ok_and(|(_, r)| counts_as_use(&r.status)) {
-        crate::webhook::rearm(pool, sid).await;
+    if spent
+        && let Some(owner) = record.user_id
+        && out.as_ref().is_ok_and(|(_, r)| counts_as_use(&r.status))
+    {
+        crate::webhook::rearm(pool, sid, owner).await;
     }
     let settled = match &out {
         Ok((_, r)) if !counts_as_use(&r.status) && v.dedup_key.as_deref() != Some(sid) => {

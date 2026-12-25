@@ -170,16 +170,20 @@ pub async fn is_spent(pool: &sqlx::PgPool, session_id: &str) -> bool {
 /// Call it only once the run is placed: a dispatch that joined the earlier run
 /// must not make that run report twice. A delivery of the old body still under
 /// way no longer settles the row. Best-effort, like [`register`].
+///
+/// Only the callback of `owner`, who dispatched the run: its result is nobody
+/// else's.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
-pub async fn rearm(pool: &sqlx::PgPool, session_id: &str) {
+pub async fn rearm(pool: &sqlx::PgPool, session_id: &str, owner: uuid::Uuid) {
     let res = sqlx::query(
         "UPDATE session_webhooks \
          SET state = 'pending', payload = NULL, attempts = 0, last_error = NULL, sent_at = NULL, \
              next_attempt_at = now() + ($2 || ' seconds')::interval \
-         WHERE session_id = $1",
+         WHERE session_id = $1 AND user_id = $3",
     )
     .bind(session_id)
     .bind(POLL_INTERVAL_SECS.to_string())
+    .bind(owner)
     .execute(pool)
     .await;
     if let Err(e) = res {
