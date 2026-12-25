@@ -14,15 +14,19 @@
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
+	import { getLocale } from '#lib/paraglide/runtime.js';
 	import type { PrivacyScanJob } from '@bindings/PrivacyScanJob';
+	import type { RescrubRequest } from '@bindings/RescrubRequest';
 	import type { ScanCategory } from '@bindings/ScanCategory';
 	import {
+		rescrubApplyRequest,
 		rescrubCategoryRows,
 		rescrubHasFindings,
 		rescrubIdentifierWarnings,
 		rescrubIsRunning,
 		rescrubLocal,
 		rescrubMachineLine,
+		rescrubPreview,
 		rescrubProgress,
 		rescrubScopeSince,
 		rescrubSettleNotice,
@@ -43,9 +47,7 @@
 	const progress = $derived(rescrubProgress(job));
 	const categories = $derived(rescrubCategoryRows(job));
 	const warnings = $derived(rescrubIdentifierWarnings(job));
-	const preview = $derived(
-		job?.status === 'completed' && job.dry_run && rescrubHasFindings(job) ? job : null
-	);
+	const preview = $derived(rescrubPreview(job));
 	const local = $derived(rescrubLocal(job));
 
 	function machineText(line: RescrubMachineLine): string {
@@ -129,10 +131,19 @@
 		return () => clearInterval(timer);
 	});
 
-	async function startScan(dry_run: boolean) {
+	const scan = () =>
+		startScan({ dry_run: true, session_ids: null, since: rescrubScopeSince(scope) });
+
+	function pickScope(next: RescrubScope) {
+		if (next === scope) return;
+		scope = next;
+		if (preview) dismiss();
+	}
+
+	async function startScan(req: RescrubRequest) {
 		starting = true;
 		try {
-			job = await rescrub.start({ dry_run, session_ids: null, since: rescrubScopeSince(scope) });
+			job = await rescrub.start(req);
 			watched = job.id;
 			if (job.status !== 'running') settle(job);
 		} catch (e) {
@@ -153,7 +164,7 @@
 
 	function apply() {
 		confirming = false;
-		void startScan(false);
+		if (preview) void startScan(rescrubApplyRequest(preview));
 	}
 
 	function dismiss() {
@@ -173,14 +184,14 @@
 			<SegmentedControl
 				options={scopeOptions}
 				value={scope}
-				onchange={(v) => (scope = v as RescrubScope)}
+				onchange={(v) => pickScope(v as RescrubScope)}
 				label={m.settings_rescrub_scope_label()}
 			/>
 			<Button
 				tone="accent"
 				loading={starting}
 				disabled={running || starting}
-				onclick={() => startScan(true)}
+				onclick={scan}
 			>
 				{m.settings_rescrub_scan()}
 			</Button>
@@ -236,6 +247,11 @@
 					changed: preview.rows_changed,
 					values: preview.substitutions
 				})}
+				{#if preview.since}
+					{m.settings_rescrub_preview_since({
+						date: new Date(preview.since).toLocaleString(getLocale())
+					})}
+				{/if}
 			</Callout>
 			{#if warnings.length > 0}
 				<Callout tone="warn" title={m.settings_rescrub_identifier_title()}>

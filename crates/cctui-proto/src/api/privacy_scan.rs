@@ -55,6 +55,10 @@ pub struct PrivacyScanJob {
     pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Absent when the local transcript opt-in was off as the job started.
     pub local_transcripts: Option<LocalTranscriptsScan>,
+    /// What the job covers, as it was asked for: an apply repeats the values of
+    /// its preview.
+    pub session_ids: Option<Vec<String>>,
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// What one daemon found in its machine's harness transcripts. Counts and

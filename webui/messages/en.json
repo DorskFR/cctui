@@ -2101,6 +2101,7 @@
 	"settings_rescrub_matches": "{count} matches",
 	"settings_rescrub_outbound_note": "Outbound requests are scrubbed in flight and never stored, so there is nothing to audit.",
 	"settings_rescrub_preview_body": "Scanned {scanned} messages, {changed} would change, {values} values would be masked.",
+	"settings_rescrub_preview_since": "Only messages since {date} are covered, by this preview and by Apply.",
 	"settings_rescrub_preview_title": "Preview only — nothing has been written.",
 	"settings_rescrub_progress": "{scanned} of {total} messages scanned, {changed} would change.",
 	"settings_rescrub_scan": "Scan…",
