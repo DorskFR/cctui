@@ -618,9 +618,21 @@ async fn carried(pool: &PgPool, source: &str) -> sqlx::Result<Carried> {
     Ok(found.unwrap_or_default())
 }
 
+/// The effort and labels of `source`, for a follow-up with no settings of its own.
+pub async fn carry_settings(
+    pool: &PgPool,
+    source: &str,
+    req: &mut cctui_proto::api::SpawnRequest,
+) -> sqlx::Result<()> {
+    let Carried { effort, label_ids, .. } = carried(pool, source).await?;
+    req.effort = effort;
+    req.label_ids = label_ids;
+    Ok(())
+}
+
 /// The source's spawn limits, if it runs under any: a follow-up is no way out of
 /// them. A session without any gets what the machine grants now.
-async fn limits_of(
+pub async fn limits_of(
     pool: &PgPool,
     source: &str,
 ) -> sqlx::Result<Option<cctui_proto::api::SpawnCapability>> {

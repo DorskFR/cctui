@@ -9,6 +9,7 @@ use super::Source;
 use super::store::{self, Lineage, NewEvent};
 use crate::context::SessionsContext;
 use crate::error::AppError;
+use crate::followup::nests_under_parent;
 
 pub const MIN_DELAY_SECS: u32 = 60;
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
@@ -78,15 +79,19 @@ pub fn mode_for(delay_secs: u32, adapter_id: Option<&str>, model: Option<&str>) 
 struct SessionFacts {
     adapter_id: Option<String>,
     model: Option<String>,
-    pinned: bool,
+    /// Pinned, or a subagent: archived, it would come back beside its parent
+    /// and outside the limits it shares with it.
+    stays: bool,
     owner: Option<Uuid>,
 }
 
 async fn facts(pool: &sqlx::PgPool, session_id: &str) -> sqlx::Result<Option<SessionFacts>> {
-    sqlx::query_as(
-        "SELECT s.adapter_id, s.model, s.pinned, COALESCE(m.user_id, s.user_id) AS owner \
+    sqlx::query_as(concat!(
+        "SELECT s.adapter_id, s.model, s.pinned OR s.parent_id IS NOT NULL AND ",
+        nests_under_parent!("s"),
+        " AS stays, COALESCE(m.user_id, s.user_id) AS owner \
          FROM sessions s LEFT JOIN machines m ON m.id = s.machine_uuid WHERE s.id = $1",
-    )
+    ))
     .bind(session_id)
     .fetch_optional(pool)
     .await
@@ -107,14 +112,21 @@ async fn lane_of(pool: &sqlx::PgPool, owner: Uuid, session_id: &str) -> sqlx::Re
     store::session_lane(pool, owner, session_id).await
 }
 
+/// `stays`: the wake reaches the session itself, so it does not go on the lane of
+/// a preset, which would start a new run for it.
 async fn queue_event(
     pool: &sqlx::PgPool,
     owner: Uuid,
     session_id: &str,
+    stays: bool,
     req: &TimerRequest,
     fires_at: DateTime<Utc>,
 ) -> Result<store::Inserted, AppError> {
-    let lane_id = lane_of(pool, owner, session_id).await?;
+    let lane_id = if stays {
+        store::session_lane(pool, owner, session_id).await?
+    } else {
+        lane_of(pool, owner, session_id).await?
+    };
     let source_id = format!("{session_id}:{}", req.tool_use_id.trim());
     let event = NewEvent {
         lane_id,
@@ -164,12 +176,13 @@ pub async fn schedule<S: SessionsContext>(
     let Some(owner) = session.owner else {
         return Ok(Err("a session without an owner has no inbox lane".into()));
     };
-    let inserted = queue_event(state.pool(), owner, session_id, req, fires_at).await?;
+    let inserted =
+        queue_event(state.pool(), owner, session_id, session.stays, req, fires_at).await?;
     Ok(Ok(Accepted::Event {
         fires_at,
         event_id: inserted.id,
         deduplicated: inserted.deduplicated,
-        archives: !session.pinned && !inserted.deduplicated,
+        archives: !session.stays && !inserted.deduplicated,
     }))
 }
 

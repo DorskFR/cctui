@@ -1316,6 +1316,12 @@ refused. The agent reads one of:
 - `timer already queued for <at>.` (the same call again)
 - `rejected: <reason>` (out of range, empty prompt, budget spent)
 
+A pinned session and a subagent stay open and get the prompt in place. The
+follow-up of an archived one keeps its limits for subagents, its effort and its
+labels, and is told which running subagents it takes over; one that a preset
+launched keeps the limits and has the preset's settings, whatever `on_stale`
+says about the preset's next run.
+
 ## Inbox events
 
 `POST /api/v1/inbox/events` (Bearer, `dispatch` scope, `automation` feature)
