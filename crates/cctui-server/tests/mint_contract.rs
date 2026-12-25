@@ -183,6 +183,28 @@ async fn stable_family_tokens_survive_remint_and_rotate_after_revocation() {
 }
 
 #[tokio::test]
+async fn a_resume_after_the_end_stays_in_the_account_pool() {
+    let Some(f) = Fixture::new().await else { return };
+    let session = Uuid::new_v4().to_string();
+    let group = Uuid::new_v4();
+    f.mint(f.anthropic, Family::Anthropic, &session, f.owner).await;
+    f.mint(f.openai, Family::Openai, &session, f.owner).await;
+    cctui_server_accounts::account_resolve::stamp_pool(&f.host, &session, group).await;
+    cctui_server_kernel::store::tokens::revoke_by_session(&f.host.pool, &session).await.unwrap();
+    assert!(!resume_env_for_session(&f.host, &session).await.is_empty());
+    let live = "SELECT pool_id FROM session_tokens WHERE session_id = $1 AND revoked_at IS NULL";
+    let pools: Vec<Option<Uuid>> =
+        sqlx::query_scalar(live).bind(&session).fetch_all(&f.host.pool).await.unwrap();
+    assert_eq!(pools, [Some(group), Some(group)], "every family's new token keeps the pool");
+
+    let other = Uuid::new_v4().to_string();
+    f.mint(f.anthropic, Family::Anthropic, &other, f.owner).await;
+    let pools: Vec<Option<Uuid>> =
+        sqlx::query_scalar(live).bind(&other).fetch_all(&f.host.pool).await.unwrap();
+    assert_eq!(pools, [None], "a session outside any pool stays outside");
+}
+
+#[tokio::test]
 async fn grantee_mints_filter_settings_and_env_and_revocation_blocks_resume() {
     let Some(f) = Fixture::new().await else { return };
     sqlx::query("INSERT INTO resource_shares (resource_type, resource_id, grantee_id) VALUES ('account', $1, $2)")

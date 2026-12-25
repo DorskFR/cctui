@@ -588,13 +588,19 @@ async fn mint_env_trusted(
             // First token for this session: mint a fresh opaque token (same
             // shape/entropy as other secrets), store its hash AND its
             // encrypted plaintext so resume can re-supply the same string.
+            // Session end revoked the last one: its account pool carries over.
             let token = format!("cctui_s_{}", cctui_server_kernel::auth::mint_secret());
             let token_hash = cctui_server_kernel::auth::sha256_hex(&token);
             let enc = cctui_crypto::encrypt(&token, &key);
             traced(
                 "INSERT INTO session_tokens \
-                 (token_hash, session_id, account_id, encrypted_token, expires_at, user_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                 (token_hash, session_id, account_id, encrypted_token, expires_at, user_id, \
+                  pool_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, \
+                         (SELECT st.pool_id FROM session_tokens st \
+                            JOIN account_providers oa ON oa.id = st.account_id \
+                           WHERE st.session_id = $2 AND oa.family = $7 \
+                           ORDER BY st.created_at DESC LIMIT 1))",
                 |sql| {
                     sqlx::query(sql)
                         .bind(&token_hash)
@@ -603,6 +609,7 @@ async fn mint_env_trusted(
                         .bind(&enc)
                         .bind(Utc::now() + session_token_ttl())
                         .bind(acting)
+                        .bind(family.label())
                         .execute(state.pool())
                 },
             )
