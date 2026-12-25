@@ -496,13 +496,41 @@ jobs:
         env:
           TAG: ${{ needs.meta.outputs.tag }}
         run: sed "s/@TAG@/$TAG/" packaging/install.sh > dist/install.sh
+      # release-mac.yml repeats a cancelled Mac build, and this job after it. The
+      # notes of a published release are edited by hand: only add what it lacks.
+      - name: Add to a release that is already published
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          SUMMARY: ${{ needs.meta.outputs.summary }}
+          MAC_MISSING: ${{ needs.meta.outputs.rust == 'true' && needs.build-darwin.result != 'success' }}
+        run: |
+          if draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>&1)"; then
+            [ "$draft" = false ] || { echo "$TAG is a draft: publish or delete it" >&2; exit 1; }
+            bash scripts/release-mac.sh attach "$GITHUB_REPOSITORY" "$TAG" dist/cctui-* dist/SHA256SUMS* \
+              dist/release-scope.json dist/workerprofile-crd.yaml dist/install.sh
+            exit 0
+          fi
+          [ "$draft" = "release not found" ] || { echo "$draft" >&2; exit 1; }
+          {
+            echo "new=true"
+            echo "body<<END_OF_BODY"
+            if [ "$MAC_MISSING" = true ]; then
+              bash scripts/release-mac.sh note missing <<<"$SUMMARY"
+            else
+              echo "$SUMMARY"
+            fi
+            echo "END_OF_BODY"
+          } >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        if: steps.publish.outputs.new == 'true'
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
           target_commitish: ${{ needs.meta.outputs.sha }}
           prerelease: ${{ needs.meta.outputs.prerelease }}
           make_latest: ${{ needs.meta.outputs.make_latest }}
-          body: ${{ needs.meta.outputs.summary }}
+          body: ${{ steps.publish.outputs.body }}
           generate_release_notes: true
           files: |
             dist/cctui-*
