@@ -122,6 +122,7 @@ impl OneShot {
             model: self.model.clone(),
             effort: self.effort.clone(),
             permission_mode: Some(PermissionMode::Yolo),
+            mode_assumed: false,
             attachments: Vec::new(),
             command_id: None,
             parent_local_id: None,

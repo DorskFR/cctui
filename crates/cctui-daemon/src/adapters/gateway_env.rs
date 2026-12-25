@@ -187,6 +187,9 @@ pub struct LaunchEnv {
     pub hook_policy: Option<cctui_proto::hook_policy::SessionHookPolicy>,
     /// The mode the session last reported; `None` when nobody recorded one.
     pub permission_mode: Option<cctui_proto::adapter::PermissionMode>,
+    /// The model and effort the session last reported, likewise.
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 pub async fn resolve_launch(
@@ -208,6 +211,7 @@ pub async fn resolve_launch(
             let context = resp.context.clone();
             let hook_policy = resp.hook_policy.clone();
             let permission_mode = resp.permission_mode;
+            let (model, effort) = (resp.model.clone(), resp.effort.clone());
             let env = launch_env_decision(adapter, local_id, &resp, hint, required_keys)?;
             Ok(LaunchEnv {
                 env,
@@ -217,6 +221,8 @@ pub async fn resolve_launch(
                 context,
                 hook_policy,
                 permission_mode,
+                model,
+                effort,
             })
         }
         Err(e) => {

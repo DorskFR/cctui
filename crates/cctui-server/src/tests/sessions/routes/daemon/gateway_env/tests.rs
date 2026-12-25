@@ -344,6 +344,8 @@ async fn sequential_gateway_env(
             cctui_server_accounts::hook_policy::for_session(&state.pool, session_id).await.unwrap(),
         ),
         permission_mode: None,
+        model: None,
+        effort: None,
         deny_rules: Some(Vec::new()),
     }
 }
@@ -541,9 +543,9 @@ async fn a_codex_thread_without_a_launch_is_told_the_rules_above_it() {
     drop_machines(&pool, &line, &[(uid, mid)]).await;
 }
 
-/// The mode a session reports is what its next launch is told; one that never said has none.
+/// How a session says it runs is what its next launch is told; one that never said has none.
 #[tokio::test]
-async fn gateway_env_serves_the_mode_the_session_last_reported() {
+async fn gateway_env_serves_the_mode_and_model_the_session_last_reported() {
     use cctui_proto::adapter::{AdapterEvent, PermissionMode};
     let Some(url) = cctui_server_kernel::test_support::db_url("gateway_env_mode") else {
         return;
@@ -562,8 +564,8 @@ async fn gateway_env_serves_the_mode_the_session_last_reported() {
             activity: None,
             name: None,
             intent: None,
-            model: None,
-            effort: None,
+            model: Some("flash".to_owned()),
+            effort: Some("high".to_owned()),
             permission_mode: Some(mode),
             children: Vec::new(),
         };
@@ -572,8 +574,13 @@ async fn gateway_env_serves_the_mode_the_session_last_reported() {
             .expect("status stored");
         served.push(super::gateway_env_for(&state, uid, mid, &sid, true).await);
     }
-    let modes: Vec<_> = served.into_iter().map(|r| r.expect("pull").permission_mode).collect();
+    let served: Vec<_> = served.into_iter().map(|r| r.expect("pull")).collect();
+    let modes: Vec<_> = served.iter().map(|r| r.permission_mode).collect();
     assert_eq!(modes, [None, Some(PermissionMode::Ask), Some(PermissionMode::Yolo)]);
+    let named: Vec<_> = served.iter().map(|r| r.model.as_deref()).collect();
+    assert_eq!(named, [None, Some("flash"), Some("flash")]);
+    let efforts: Vec<_> = served.iter().map(|r| r.effort.as_deref()).collect();
+    assert_eq!(efforts, [None, Some("high"), Some("high")]);
 
     sqlx::query("DELETE FROM session_spawn_capabilities WHERE session_id = $1")
         .bind(&sid)
