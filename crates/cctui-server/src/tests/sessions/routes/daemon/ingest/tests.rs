@@ -54,6 +54,26 @@ async fn ingest_inserts_without_search_text_and_the_row_is_found_through_its_chu
     drop_machines(&pool, &[sid], &[(uid, mid)]).await;
 }
 
+/// `false` ends the connection before the transcript mark behind the event is
+/// stored, so the daemon sends the event again.
+#[tokio::test]
+async fn a_run_lost_to_an_outage_is_reported_so_its_mark_is_not_confirmed() {
+    let pool = cctui_server_kernel::test_support::unreachable_pool();
+    let state = crate::state::AppState::for_test(pool);
+    let bumps = cctui_server_sessions::routes::daemon::bumps::Bumps::default();
+    let frame = cctui_proto::ws::DaemonFrameUp::Event {
+        adapter_id: "claude-code".into(),
+        event: cctui_proto::adapter::AdapterEvent::ToolUse {
+            local_id: "s".to_owned(),
+            payload: json!({ "tool": "Bash", "input": { "command": "ls" } }),
+        },
+    };
+    let Ok(event) = Ingest::take(frame) else { panic!("a persistable event") };
+    let (mid, uid) = (Uuid::new_v4(), Uuid::new_v4());
+    assert!(!ingest_run(&state, &bumps, mid, uid, &mut vec![event]).await);
+    assert!(ingest_run(&state, &bumps, mid, uid, &mut Vec::new()).await, "nothing was lost");
+}
+
 #[tokio::test]
 async fn an_image_result_is_stored_once_by_reference_and_served_to_each_session() {
     let Some(url) = cctui_server_kernel::test_support::db_url("image_ingest") else {

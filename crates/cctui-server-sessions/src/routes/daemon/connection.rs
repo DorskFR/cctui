@@ -7,6 +7,7 @@ use axum::extract::{State, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response;
 use axum::response::IntoResponse;
+use cctui_proto::adapter::AdapterEvent;
 use cctui_proto::chunk::Reassembler;
 use cctui_proto::ws::{DaemonFrameDown, DaemonFrameUp};
 use cctui_server_kernel::auth::{Keepalive, SocketCredential};
@@ -20,7 +21,7 @@ use super::conn_limit::{ConnGuard, DAEMON_CONNS};
 use super::daemon_lost::{PENDING_DAEMON_LOST, schedule_daemon_lost};
 use super::decode::{MAX_TRANSFER_BYTES, STALE_TRANSFER};
 use super::frames::process_frame;
-use super::ingest::{Ingest, ingest_run};
+use super::ingest::{Ingest, ingest_run, lost_to_outage};
 use super::ownership::{SessionOwners, admit, announced, claim_announced};
 use super::reconcile::{load_reconcile, load_resume_marks, load_scrub_config};
 use crate::context::SessionsContext;
@@ -249,28 +250,34 @@ impl<S: SessionsContext> Conn<S> {
             };
             let Some(frame) = decode_inbound(inbound) else { continue };
             match leaves_of(frame, &mut reasm, tx).await {
-                Leaves::Frames(leaves) => self.ingest_leaves(leaves).await,
+                Leaves::Frames(leaves) => {
+                    if !self.ingest_leaves(leaves).await {
+                        break;
+                    }
+                }
                 Leaves::Dropped => {}
                 Leaves::Closed => break,
             }
         }
     }
 
-    async fn ingest_leaves(&mut self, leaves: Vec<DaemonFrameUp>) {
-        let (machine_id, user_id, conn_id) = (self.machine_id, self.user_id, self.id);
-        let (state, bumps) = (&self.state, &self.bumps);
+    /// `false` when an outage of the database lost something the daemon can send
+    /// again. The connection then ends before a later transcript mark is stored:
+    /// on the next one the daemon resumes from the last stored mark.
+    async fn ingest_leaves(&mut self, leaves: Vec<DaemonFrameUp>) -> bool {
+        let (machine_id, user_id) = (self.machine_id, self.user_id);
         let mut run: Vec<Ingest> = Vec::new();
         for frame in leaves {
             if let Some((local_id, anchors)) = announced(&frame) {
-                self.owners.adopt(state.pool(), local_id, &anchors).await;
+                self.owners.adopt(self.state.pool(), local_id, &anchors).await;
             }
             if let Some(local_id) = session_scope(&frame)
-                && !admit(&mut self.owners, state.pool(), local_id).await
+                && !admit(&mut self.owners, self.state.pool(), local_id).await
             {
                 continue;
             }
             if let Some(local_id) = preview_session(&frame)
-                && !self.owners.reaches(state.pool(), local_id).await
+                && !self.owners.reaches(self.state.pool(), local_id).await
             {
                 continue;
             }
@@ -281,32 +288,50 @@ impl<S: SessionsContext> Conn<S> {
                 }
                 Err(frame) => *frame,
             };
-            ingest_run(state, bumps, machine_id, user_id, &mut run).await;
-            let announce = announced_session(&frame).map(str::to_owned);
-            if let Some(local_id) = &announce {
-                state.bus().bind_session_conn(local_id, conn_id);
-            }
-            let trace = frame_trace(&frame);
-            if let Err(err) = process_frame(state, bumps, machine_id, user_id, frame).await {
-                tracing::warn!(%err, %trace, "process_frame error");
-            }
-            if let Some(local_id) = announce
-                && claim_announced(&mut self.owners, state.pool(), state.bus(), conn_id, &local_id)
-                    .await
+            if !ingest_run(&self.state, &self.bumps, machine_id, user_id, &mut run).await
+                || !self.handle_frame(frame).await
             {
-                // First announcement only: these frames repeat constantly and
-                // the presence row is a DB upsert.
-                let first = self.announced.lock().is_ok_and(|mut set| set.insert(local_id.clone()));
-                if first {
-                    PENDING_DAEMON_LOST.announced(&local_id);
-                }
-                if first && let Ok(session) = Uuid::parse_str(&local_id) {
-                    let kind = cctui_server_kernel::extras_types::Kind::Session;
-                    state.register_conn(kind, session, conn_id).await;
-                }
+                return false;
             }
         }
-        ingest_run(state, bumps, machine_id, user_id, &mut run).await;
+        ingest_run(&self.state, &self.bumps, machine_id, user_id, &mut run).await
+    }
+
+    /// One frame that is not a held-back event; `false` as in
+    /// [`Self::ingest_leaves`].
+    async fn handle_frame(&mut self, frame: DaemonFrameUp) -> bool {
+        let (state, conn_id) = (&self.state, self.id);
+        let announce = announced_session(&frame).map(str::to_owned);
+        if let Some(local_id) = &announce {
+            state.bus().bind_session_conn(local_id, conn_id);
+        }
+        let trace = frame_trace(&frame);
+        let usage =
+            matches!(&frame, DaemonFrameUp::Event { event: AdapterEvent::TokenUsage { .. }, .. });
+        if let Err(err) =
+            process_frame(state, &self.bumps, self.machine_id, self.user_id, frame).await
+        {
+            tracing::warn!(%err, %trace, "process_frame error");
+            if usage && lost_to_outage(&err) {
+                return false;
+            }
+        }
+        if let Some(local_id) = announce
+            && claim_announced(&mut self.owners, state.pool(), state.bus(), conn_id, &local_id)
+                .await
+        {
+            // First announcement only: these frames repeat constantly and
+            // the presence row is a DB upsert.
+            let first = self.announced.lock().is_ok_and(|mut set| set.insert(local_id.clone()));
+            if first {
+                PENDING_DAEMON_LOST.announced(&local_id);
+            }
+            if first && let Ok(session) = Uuid::parse_str(&local_id) {
+                let kind = cctui_server_kernel::extras_types::Kind::Session;
+                state.register_conn(kind, session, conn_id).await;
+            }
+        }
+        true
     }
 
     /// Cleanup. Only drop the entry if it is STILL OURS. During a reconnect
