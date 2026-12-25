@@ -264,8 +264,76 @@ type WsSink = futures_util::stream::SplitSink<WsStream, Message>;
 #[derive(Default)]
 struct EventBatch {
     frames: Vec<Vec<u8>>,
+    /// The frames among `frames` that are worth sending again, see
+    /// [`Unconfirmed`].
+    content: Vec<Vec<u8>>,
     bytes: usize,
     deadline: Option<tokio::time::Instant>,
+}
+
+/// Conversation content written to the socket that nothing has confirmed yet.
+///
+/// A write into a dead connection succeeds, so only the server's Pong to a
+/// later Ping proves that it read what came before. What is still here when
+/// the connection ends goes out first on the next one.
+#[derive(Default)]
+struct Unconfirmed {
+    frames: std::collections::VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// How many frames were confirmed or let go before the first one held.
+    before: u64,
+}
+
+/// Bound on what [`Unconfirmed`] holds; past it the oldest frames are let go.
+const UNCONFIRMED_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+impl Unconfirmed {
+    fn sent(&mut self, frames: Vec<Vec<u8>>) {
+        for frame in frames {
+            self.bytes += frame.len();
+            self.frames.push_back(frame);
+        }
+        while self.bytes > UNCONFIRMED_MAX_BYTES {
+            self.pop();
+        }
+    }
+
+    fn pop(&mut self) {
+        if let Some(frame) = self.frames.pop_front() {
+            self.bytes -= frame.len();
+            self.before += 1;
+        }
+    }
+
+    /// The payload of a Ping sent now: the number of frames written before it.
+    fn ping(&self) -> Vec<u8> {
+        (self.before + self.frames.len() as u64).to_be_bytes().to_vec()
+    }
+
+    fn on_frame(&mut self, msg: &Message) {
+        if let Message::Pong(payload) = msg {
+            self.confirm(payload);
+        }
+    }
+
+    /// The server answered the Ping that carried `payload`.
+    fn confirm(&mut self, payload: &[u8]) {
+        let Ok(count) = payload.try_into().map(u64::from_be_bytes) else { return };
+        while self.before < count && !self.frames.is_empty() {
+            self.pop();
+        }
+    }
+}
+
+/// What the server stores once however often it arrives. A status or a prompt
+/// is not: sent again, it could bring back a state that has passed.
+const fn is_content(event: &AdapterEvent) -> bool {
+    matches!(
+        event,
+        AdapterEvent::Message { .. }
+            | AdapterEvent::ToolUse { .. }
+            | AdapterEvent::TokenUsage { .. }
+    )
 }
 
 impl EventBatch {
@@ -279,10 +347,29 @@ impl EventBatch {
     }
 
     fn push_event(&mut self, adapter_id: String, event: AdapterEvent) -> serde_json::Result<()> {
+        let content = is_content(&event);
         if let Some(frame) = encode_event(adapter_id, event, harness_models_supported())? {
+            if content {
+                self.content.push(frame.clone());
+            }
             self.push(frame);
         }
         Ok(())
+    }
+
+    /// Put content the last connection may have lost back in front.
+    fn restore(&mut self, unconfirmed: Unconfirmed) {
+        let mut frames: Vec<Vec<u8>> = unconfirmed.frames.into();
+        if frames.is_empty() {
+            return;
+        }
+        self.bytes += unconfirmed.bytes;
+        let mut content = frames.clone();
+        content.append(&mut self.content);
+        self.content = content;
+        frames.append(&mut self.frames);
+        self.frames = frames;
+        self.deadline.get_or_insert_with(tokio::time::Instant::now);
     }
 
     fn take(&mut self) -> Vec<Vec<u8>> {
@@ -485,6 +572,7 @@ impl Supervisor {
         stop_adapters(&mut running).await;
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn run_once(
         &self,
         shutdown: CancellationToken,
@@ -520,6 +608,7 @@ impl Supervisor {
         }
 
         let mut batch = std::mem::take(&mut *self.pending_batch.lock().unwrap());
+        let mut unconfirmed = Unconfirmed::default();
 
         let outcome: anyhow::Result<()> = async {
             loop {
@@ -536,6 +625,7 @@ impl Supervisor {
                         let Some(msg) = msg else { return Ok(()); };
                         let msg = msg?;
                         last_rx = tokio::time::Instant::now();
+                        unconfirmed.on_frame(&msg);
                         if let Some(frame) = parse_frame(msg) {
                             if let DaemonFrameDown::ChunkAck { transfer_id, highest_contiguous_chunk } = &frame {
                                 self.record_chunk_ack(&mut active, transfer_id, *highest_contiguous_chunk);
@@ -571,16 +661,14 @@ impl Supervisor {
                     // event lane loses nothing.
                     // Flush the coalesced batch once its window elapses.
                     () = wait_deadline(batch.deadline), if active.is_none() => {
-                        let frames = batch.take();
-                        if !frames.is_empty() {
-                            self.send_batch(&mut sink, frames, &mut active).await?;
-                        }
+                        self.send_batch(&mut sink, &mut batch, &mut active, &mut unconfirmed)
+                            .await?;
                     }
                     _ = ping.tick() => {
-                        self.send_heartbeat(&mut sink, running, last_rx).await?;
+                        self.send_heartbeat(&mut sink, running, last_rx, unconfirmed.ping()).await?;
                     }
                     Ok(()) = report_changes.changed() => {
-                        self.send_heartbeat(&mut sink, running, last_rx).await?;
+                        self.send_heartbeat(&mut sink, running, last_rx, unconfirmed.ping()).await?;
                     }
                     // Pause new events while a chunked transfer is in flight so a
                     // single WS carries one large transfer at a time.
@@ -614,6 +702,7 @@ impl Supervisor {
         crate::loopwatch::beat(crate::loopwatch::Phase::Draining);
         self.serve_held(&mut hold, running, event_tx, &frame_up_tx, &mut scrub, &shutdown).await;
         crate::preview::set_uplink(None);
+        batch.restore(unconfirmed);
         self.park_connection(active, batch);
         outcome
     }
@@ -730,9 +819,15 @@ impl Supervisor {
     async fn send_batch(
         &self,
         sink: &mut WsSink,
-        frames: Vec<Vec<u8>>,
+        batch: &mut EventBatch,
         active: &mut Option<PendingTransfer>,
+        unconfirmed: &mut Unconfirmed,
     ) -> anyhow::Result<()> {
+        let frames = batch.take();
+        let content = std::mem::take(&mut batch.content);
+        if frames.is_empty() {
+            return Ok(());
+        }
         match prepare_serialized(coalesce(frames)) {
             Prepared::Chunked(t) => {
                 if self.guard.lock().unwrap().is_tombstoned(&t.id) {
@@ -747,10 +842,12 @@ impl Supervisor {
             }
             Prepared::Frame(text) => {
                 self.counters.add(Subsystem::Forward, text.len() as u64);
+                unconfirmed.sent(content);
                 send_bounded(sink, Message::Text(text.into())).await?;
             }
             Prepared::Binary(bytes) => {
                 self.counters.add(Subsystem::Forward, bytes.len() as u64);
+                unconfirmed.sent(content);
                 send_bounded(sink, Message::Binary(bytes.into())).await?;
             }
             Prepared::Oversized(len) => {
@@ -772,6 +869,7 @@ impl Supervisor {
         sink: &mut WsSink,
         running: &HashMap<String, AdapterRunning>,
         last_rx: tokio::time::Instant,
+        ping: Vec<u8>,
     ) -> anyhow::Result<()> {
         if last_rx.elapsed() > LIVENESS_TIMEOUT {
             anyhow::bail!(
@@ -779,7 +877,7 @@ impl Supervisor {
                 last_rx.elapsed().as_secs()
             );
         }
-        send_bounded(sink, Message::Ping(Vec::new().into())).await?;
+        send_bounded(sink, Message::Ping(ping.into())).await?;
         // The WS Ping above keeps the socket warm, but the server only
         // advances `machines.last_seen_at` on an application frame; this
         // Heartbeat gives it a per-cadence signal to derive the machine
@@ -3417,6 +3515,95 @@ mod tests {
         .await
         .expect("the gap's events reach the new connection");
         assert_eq!(seen, ["batched-1", "offline-2"]);
+    }
+
+    #[test]
+    fn only_a_pong_to_a_later_ping_confirms_a_frame() {
+        let mut held = super::Unconfirmed::default();
+        held.sent(vec![b"a".to_vec(), b"b".to_vec()]);
+        let ping = held.ping();
+        held.sent(vec![b"c".to_vec()]);
+        held.confirm(b"");
+        assert_eq!(held.frames.len(), 3);
+        held.confirm(&ping);
+        assert_eq!(held.frames, [b"c".to_vec()], "written after the ping: still open");
+        held.confirm(&ping);
+        assert_eq!(held.frames.len(), 1);
+        held.confirm(&held.ping());
+        assert!(held.frames.is_empty());
+        assert_eq!(held.bytes, 0);
+    }
+
+    /// A message written into a connection that then turns out dead was never
+    /// confirmed, so the next connection carries it again; its status is not.
+    #[tokio::test]
+    async fn content_a_dead_connection_swallowed_is_sent_on_the_next_one() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn read_until(
+            listener: tokio::net::TcpListener,
+            needle: &'static str,
+        ) -> (tokio::net::TcpListener, String) {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(text) = msg
+                    && text.as_str().contains(needle)
+                {
+                    return (listener, text.as_str().to_owned());
+                }
+            }
+            panic!("{needle} never arrived");
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let supervisor = Supervisor::new(
+            ServerClient::new(format!("http://{addr}")),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let mut running: std::collections::HashMap<String, AdapterRunning> =
+            std::collections::HashMap::new();
+        let message = AdapterEvent::Message {
+            local_id: "s".into(),
+            payload: serde_json::json!({ "role": "assistant", "text": "swallowed" }),
+            turn_id: None,
+        };
+        event_tx.send(("codex".to_owned(), message)).await.unwrap();
+        event_tx.send(ended("ended-once")).await.unwrap();
+
+        let server = tokio::spawn(read_until(listener, "swallowed"));
+        let first = Box::pin(supervisor.run_once(
+            CancellationToken::new(),
+            &mut running,
+            &event_tx,
+            &mut event_rx,
+        ));
+        let _ = tokio::time::timeout(Duration::from_secs(10), first)
+            .await
+            .expect("the dropped link ends the connection");
+        let (listener, _) = server.await.unwrap();
+
+        let server = tokio::spawn(read_until(listener, "swallowed"));
+        let second = Box::pin(supervisor.run_once(
+            CancellationToken::new(),
+            &mut running,
+            &event_tx,
+            &mut event_rx,
+        ));
+        let (_, resent) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                read = server => read.unwrap(),
+                _ = second => panic!("the connection ended before the message came again"),
+            }
+        })
+        .await
+        .expect("the message reaches the new connection");
+        assert!(!resent.contains("ended-once"), "{resent}");
     }
 
     fn chunk_parts(frame: DaemonFrameUp) -> (String, u32, u32, String) {
