@@ -471,6 +471,10 @@ async fn release_held(
         Delivery::Offline => {
             Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, "the session is offline"))
         }
+        Delivery::FollowupStarting => {
+            let reason = "a follow-up of the session is starting, release the message after it";
+            Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, reason))
+        }
         Delivery::Archived | Delivery::Ended => Err(conflict("the session has ended")),
     }
 }

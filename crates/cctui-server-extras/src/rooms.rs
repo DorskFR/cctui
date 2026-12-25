@@ -481,7 +481,8 @@ pub fn check_sender(room: &Room, sender: Option<&str>) -> Result<(), PostRefusal
 pub struct Receipt {
     pub session_id: String,
     pub label: String,
-    /// `delivered` | `archived` | `ended` | `offline` | `held_cold`.
+    /// `delivered` | `archived` | `ended` | `offline` | `followup_starting`
+    /// | `held_cold`.
     pub outcome: &'static str,
 }
 

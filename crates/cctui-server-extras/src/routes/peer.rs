@@ -110,7 +110,8 @@ pub struct Origin<'a> {
 /// `bus::dispatch` resolves the target's own machine and routes across replicas,
 /// so this is transport-agnostic. A session mid-turn is not special-cased:
 /// it receives the turn exactly as it would a message the human sent while it was
-/// working.
+/// working. One that a follow-up is taking over from receives nothing: it may be
+/// archived before it answers, and the follow-up would not know of the turn.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %target_id))]
 pub async fn deliver(
     state: &impl ExtrasContext,
@@ -126,9 +127,18 @@ pub async fn deliver(
         text: &text,
         ask: from.ask,
     };
-    if target_state == "live" && from.source != PERSON && state.hold_cold(&message).await.is_some()
-    {
-        return Delivery::HeldCold;
+    if target_state == "live" {
+        match state.refuse_while_pending(state.pool(), target_id).await {
+            Ok(()) => {}
+            Err(AppError::Status(..)) => return Delivery::FollowupStarting,
+            Err(err) => {
+                tracing::warn!(target = %target_id, %err, "follow-up state unknown, turn not sent");
+                return Delivery::Offline;
+            }
+        }
+        if from.source != PERSON && state.hold_cold(&message).await.is_some() {
+            return Delivery::HeldCold;
+        }
     }
     cctui_server_kernel::peer_session::deliver(
         state.pool(),
