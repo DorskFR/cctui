@@ -129,7 +129,13 @@
 	</AccountsBoard>
 </div>
 
-<AccountEditorModal bind:this={editor} {rows} {isAdmin} {activeUsers} />
+<AccountEditorModal
+	bind:this={editor}
+	{rows}
+	{isAdmin}
+	{activeUsers}
+	selfId={me.data?.user_id ?? null}
+/>
 
 {#if deleting}
 	<ConfirmModal
