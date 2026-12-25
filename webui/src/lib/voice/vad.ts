@@ -88,6 +88,11 @@ export function oneAtATime(mic: Mic): VadHandle {
 	};
 }
 
+/** Silero judges a frame beside what it heard before: after loud speech a soft
+ *  answer scores as silence, for many seconds. The library forgets only when
+ *  paused, and offers no other way. */
+const forget = (vad: object) => (vad as { model: { reset_state(): void } }).model.reset_state();
+
 export const createVad = async (
 	cb: VadCallbacks,
 	opts: VadOptions,
@@ -105,8 +110,14 @@ export const createVad = async (
 		onnxWASMBasePath: VAD_ASSET_PATH,
 		ortConfig: (ort) => configureOrt(ort.env, globalThis.crossOriginIsolated === true),
 		onSpeechStart: () => cb.onSpeechStart(),
-		onSpeechEnd: () => cb.onSpeechEnd(),
-		onVADMisfire: () => cb.onMisfire(),
+		onSpeechEnd: () => {
+			forget(vad);
+			cb.onSpeechEnd();
+		},
+		onVADMisfire: () => {
+			forget(vad);
+			cb.onMisfire();
+		},
 		onFrameProcessed: (probs: { isSpeech: number }, frame: Float32Array) =>
 			cb.onFrame(frame, probs.isSpeech)
 	});

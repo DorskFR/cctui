@@ -244,6 +244,19 @@ for (const mode of ['voice', 'whisper'] as const) {
 			expect((await t.heard(USER)).length).toBeGreaterThanOrEqual(5);
 		});
 
+		test('a soft, short answer after a loud sentence is sent', async ({ page }) => {
+			const t = await talk(page, mode, 1);
+			await t.say();
+			await t.sentWhole();
+			const loud = t.seconds();
+			t.tell({ type: 'delivered', utterances: 1, sent: true });
+			await expect.poll(() => page.evaluate(() => (globalThis as Room).toned)).toBe(1);
+			await t.say(0.15, 0.7);
+			await t.sentWhole(2);
+			t.save(`${mode}-soft-after-loud`);
+			expect(t.seconds() - loud).toBeGreaterThan(0.6);
+		});
+
 		for (const gain of [1, 0.15]) {
 			test(`a short answer over the sound is sent, at level ${gain}`, async ({ page }) => {
 				const t = await talk(page, mode, 1);
