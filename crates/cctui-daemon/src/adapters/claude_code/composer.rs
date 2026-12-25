@@ -99,7 +99,7 @@ fn without_hints(text: &str) -> String {
     out + rest
 }
 
-fn is_blank(c: char) -> bool {
+const fn is_blank(c: char) -> bool {
     c.is_whitespace() && c != '\r' && c != '\n'
 }
 
