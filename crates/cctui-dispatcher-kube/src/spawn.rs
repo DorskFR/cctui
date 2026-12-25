@@ -21,7 +21,9 @@ use std::time::Duration;
 use cctui_dispatcher_core::{
     Dispatcher, HandleState, SpawnOutcome, dedup_source, label_safe, worker_name,
 };
-use cctui_orchestrator::validate::{check_placement, check_pod_settings, template_drift};
+use cctui_orchestrator::validate::{
+    check_placement, check_pod_settings, secret_ref_prefix, template_drift,
+};
 use cctui_orchestrator::{
     ANNOTATION_DISPATCH_ID, ANNOTATION_GPG_SIGNING, ANNOTATION_GUARD_IDENTITY, ANNOTATION_POSTURE,
     ANNOTATION_SERVER_URL, ANNOTATION_WORKER_CONTAINER, DEFAULT_WORKER_CONTAINER, LABEL_GUARD_FOR,
@@ -232,7 +234,7 @@ impl Spawner {
             ("CCTUI_URL".into(), cctui_url.to_owned()),
         ];
         if let Some(n) = task_name {
-            literal.push(("TASK_NAME".into(), n));
+            literal.push(("TASK_NAME".into(), plain_label(n)));
         }
         if let Some(u) = &spec.reply_url {
             literal.push(("REPLY_URL".into(), u.clone()));
@@ -1200,6 +1202,14 @@ impl Spawner {
     }
 }
 
+/// A session name as a worker env value. One like `k8s: upgrade the nodes`
+/// reads as a secret reference: the admission webhook refuses its pod, and a
+/// secret-injecting webhook would try to resolve it. A leading space keeps the
+/// text and takes that meaning away.
+fn plain_label(name: String) -> String {
+    if secret_ref_prefix(&name).is_some() { format!(" {name}") } else { name }
+}
+
 fn valid_identity(identity: &str) -> bool {
     identity.len() <= 32
         && identity.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -2022,6 +2032,22 @@ mod tests {
             let msg = err.to_string();
             assert!(msg.contains("secret-ref"), "unexpected error: {msg}");
         }
+    }
+
+    #[test]
+    fn a_name_that_starts_like_a_secret_ref_still_makes_an_admissible_pod() {
+        for name in ["k8s: upgrade the nodes", "vault: rotate keys", "bao: x", "aws-sm: y"] {
+            let v = build("lean", &lean_profile(), &spec("sess-name", json!({ "name": name })));
+            for value in worker_env(&v).iter().filter_map(|e| e["value"].as_str()) {
+                assert_eq!(secret_ref_prefix(value), None, "{value:?} would be refused");
+            }
+            assert_eq!(env_value(&v, "TASK_NAME").as_deref().map(str::trim), Some(name));
+            let payload = env_value(&v, "TASK_PAYLOAD_JSON").unwrap();
+            let payload: Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(payload["name"], json!(name), "the payload keeps the name as given");
+        }
+        let plain = build("lean", &lean_profile(), &spec("s", json!({ "name": "Review #7" })));
+        assert_eq!(env_value(&plain, "TASK_NAME").as_deref(), Some("Review #7"));
     }
 
     #[test]
