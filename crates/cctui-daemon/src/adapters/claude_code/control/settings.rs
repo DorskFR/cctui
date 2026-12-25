@@ -793,12 +793,85 @@ fn same_mac(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// The flags each `-p` turn and each relaunch repeats: a `claude` started
+/// without them runs under the machine's own default mode and model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(in crate::adapters::claude_code) struct LaunchFlags {
+    pub permission_flag: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl LaunchFlags {
+    fn of(spec: &cctui_proto::adapter::SessionSpec) -> Self {
+        let args = super::LaunchArgs::from_spec(spec, None);
+        Self { permission_flag: args.permission_flag, model: args.model, effort: args.effort }
+    }
+}
+
+fn launch_flags_path(root: &std::path::Path, short: &str) -> PathBuf {
+    root.join(format!("hook-launch-{short}.json"))
+}
+
+fn launch_flags_mac(key: &str, short: &str, flags: &LaunchFlags) -> [u8; 32] {
+    let body = serde_json::to_vec(flags).unwrap_or_default();
+    hmac_sha256(key.as_bytes(), &[b"cctui-hook-launch\0", short.as_bytes(), b"\0", &body])
+}
+
+/// Keep `flags` for a relaunch after a daemon restart, sealed like the policy.
+/// Without a key nothing is kept.
+fn keep_launch_flags(
+    root: &std::path::Path,
+    short: &str,
+    flags: &LaunchFlags,
+    seal_key: Option<&str>,
+) {
+    let path = launch_flags_path(root, short);
+    let Some(key) = seal_key else {
+        let _ = std::fs::remove_file(&path);
+        return;
+    };
+    let mac = hex::encode(launch_flags_mac(key, short, flags));
+    let written = serde_json::to_vec(&json!({ "flags": flags, "mac": mac }))
+        .map_err(std::io::Error::other)
+        .and_then(|doc| cctui_proto::util::write_private(&path, &doc));
+    if let Err(err) = written {
+        tracing::warn!(%short, %err, path = %path.display(), "launch flags not kept on disk");
+    }
+}
+
+/// `Ok(None)` when nothing was kept: a launch by an older daemon, or one the
+/// claude daemon hosts.
+fn recover_launch_flags_in(
+    root: &std::path::Path,
+    short: &str,
+    seal_key: Option<&str>,
+) -> Result<Option<LaunchFlags>, TamperedPolicy> {
+    let bytes = match std::fs::read(launch_flags_path(root, short)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(TamperedPolicy),
+    };
+    let key = seal_key.ok_or(TamperedPolicy)?;
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| TamperedPolicy)?;
+    let flags: LaunchFlags =
+        serde_json::from_value(doc["flags"].clone()).map_err(|_| TamperedPolicy)?;
+    let mac = doc["mac"].as_str().and_then(|m| hex::decode(m).ok()).ok_or(TamperedPolicy)?;
+    if !same_mac(&mac, &launch_flags_mac(key, short, &flags)) {
+        return Err(TamperedPolicy);
+    }
+    Ok(Some(flags))
+}
+
 /// What a `-p` turn or a child relaunch regenerates its `--settings` file
 /// from, so the agent-writable file on disk is never reused as-is.
 #[derive(Debug, Clone, Default)]
 pub(in crate::adapters::claude_code) struct HookPosture {
     pub whip: bool,
     pub policy: Option<HookPolicy>,
+    /// Empty for a session of a daemon that kept none: it goes on under the
+    /// machine's defaults, as it did.
+    pub flags: LaunchFlags,
 }
 
 impl HookPosture {
@@ -806,6 +879,7 @@ impl HookPosture {
         Self {
             whip: spec.permission_mode.is_some_and(cctui_proto::adapter::PermissionMode::is_whip),
             policy: spec.hook_policy.clone(),
+            flags: LaunchFlags::of(spec),
         }
     }
 
@@ -823,7 +897,11 @@ impl HookPosture {
         let whip = recover_whip(short, seal_key)?.unwrap_or_else(|| {
             launch.permission_mode.is_some_and(cctui_proto::adapter::PermissionMode::is_whip)
         });
-        Ok(Self { whip, policy })
+        let flags = match config_root() {
+            Some(root) => recover_launch_flags_in(&root, short, seal_key)?,
+            None => None,
+        };
+        Ok(Self { whip, policy, flags: flags.unwrap_or_default() })
     }
 
     pub(in crate::adapters::claude_code) fn write(
@@ -850,7 +928,7 @@ impl HookPosture {
         launch: &super::LaunchEnv,
         seal_key: Option<&str>,
     ) -> Result<String, HookSettingsError> {
-        write_hook_settings_in(
+        let path = write_hook_settings_in(
             root,
             sock,
             self.whip,
@@ -862,8 +940,9 @@ impl HookPosture {
             launch.whip_phrases.as_ref(),
             None,
             LaunchPolicy { policy: self.policy.as_ref(), seal_key },
-        )
-        .map(|p| p.to_string_lossy().into_owned())
+        )?;
+        keep_launch_flags(root, short, &self.flags, seal_key);
+        Ok(path.to_string_lossy().into_owned())
     }
 }
 
@@ -1917,7 +1996,7 @@ mod tests {
     fn a_turn_posture_refuses_an_unwritable_config_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let root = blocked_root(tmp.path());
-        let posture = HookPosture { whip: false, policy: Some(stop_policy()) };
+        let posture = HookPosture { policy: Some(stop_policy()), ..HookPosture::default() };
         let launch = super::super::LaunchEnv::default();
         let sock = std::path::Path::new("/run/c.sock");
         let err = posture.write_in(&root, sock, "unwrit03", &launch, Some(SEAL_KEY)).unwrap_err();
@@ -2189,7 +2268,8 @@ mod tests {
     fn a_turn_posture_rewrites_the_settings_and_its_policy_every_time() {
         let tmp = tempfile::tempdir().unwrap();
         let sock = std::path::Path::new("/run/c.sock");
-        let posture = HookPosture { whip: true, policy: Some(stop_policy()) };
+        let posture =
+            HookPosture { whip: true, policy: Some(stop_policy()), ..HookPosture::default() };
         let launch = super::super::LaunchEnv::default();
         let path = posture.write_in(tmp.path(), sock, "turn0001", &launch, Some(SEAL_KEY)).unwrap();
         let first = std::fs::read(&path).unwrap();
@@ -2608,7 +2688,7 @@ mod tests {
             recover_whip_in(tmp.path(), short, Some(SEAL_KEY))
         };
 
-        let whip = HookPosture { whip: true, policy: None };
+        let whip = HookPosture { whip: true, ..HookPosture::default() };
         let path = whip.write_in(tmp.path(), sock, "whip0001", &launch, Some(SEAL_KEY)).unwrap();
         std::fs::write(&path, br#"{"hooks":{"Stop":[]}}"#).unwrap();
         assert_eq!(
@@ -2668,6 +2748,42 @@ mod tests {
     }
 
     #[test]
+    fn a_relaunch_after_a_restart_keeps_the_mode_and_model_of_the_launch() {
+        use cctui_proto::adapter::PermissionMode;
+        let tmp = tempfile::tempdir().unwrap();
+        let _root = ConfigRootOverride::set(tmp.path());
+        let sock = std::path::Path::new("/run/c.sock");
+        let launch = super::super::LaunchEnv::default();
+        let recover = |short: &str, key| HookPosture::recover(short, key, &launch).map(|p| p.flags);
+
+        let spec = cctui_proto::adapter::SessionSpec {
+            permission_mode: Some(PermissionMode::Ask),
+            ..launch_argv_spec()
+        };
+        HookPosture::of(&spec).write(sock, "mode0001", &launch, Some(SEAL_KEY)).unwrap();
+        let kept = LaunchFlags {
+            permission_flag: Some("default".into()),
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+        };
+        assert_eq!(recover("mode0001", Some(SEAL_KEY)), Ok(kept));
+
+        let path = launch_flags_path(tmp.path(), "mode0001");
+        let edited =
+            std::fs::read_to_string(&path).unwrap().replace("default", "bypassPermissions");
+        std::fs::write(&path, edited).unwrap();
+        assert_eq!(
+            recover("mode0001", Some(SEAL_KEY)),
+            Err(UnrecoverablePosture::Tampered),
+            "an agent cannot lift its own mode"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        let unknown = recover("mode0001", Some(SEAL_KEY));
+        assert_eq!(unknown, Ok(LaunchFlags::default()), "a session of before runs as it did");
+    }
+
+    #[test]
     fn a_changed_settings_file_is_put_back_before_a_native_respawn_reads_it() {
         let tmp = tempfile::tempdir().unwrap();
         let path = write_account_and_policy(tmp.path(), "pin00001", None, None).unwrap();
@@ -2706,7 +2822,7 @@ mod tests {
             .write_in(tmp.path(), sock, "pin00002", &launch, Some(SEAL_KEY))
             .unwrap();
         let first = std::fs::read(&path).unwrap();
-        HookPosture { whip: true, policy: None }
+        HookPosture { whip: true, ..HookPosture::default() }
             .write_in(tmp.path(), sock, "pin00002", &launch, Some(SEAL_KEY))
             .unwrap();
         let second = std::fs::read(&path).unwrap();
