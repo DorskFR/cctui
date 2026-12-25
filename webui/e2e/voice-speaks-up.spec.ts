@@ -149,7 +149,7 @@ async function talk(page: Page, sessions: Named[], devices: ((device: unknown) =
 }
 
 const bubble = (page: Page, s: Named) => page.locator(`[data-journey="voice-bubbles"] [data-session="${s.id}"]`);
-const speech = (page: Page) => page.locator('[data-journey="voice-bubbles"] .speech');
+const speech = (page: Page) => page.locator('[data-journey="voice-bubbles"] .speech:not([data-tsu])');
 const shot = async (page: Page, id: string) => {
 	if (SHOTS) await page.screenshot({ path: `${SHOTS}/${id}.png` });
 };
@@ -246,10 +246,10 @@ test('another session speaks up in a silence, stops for the user and goes on lat
 	expect((s.asked('speak_up')[1].lines as string[]).at(-1)).toBe('May I delete the old copies?');
 
 	await bubble(page, WORK).getByRole('button').click();
-	const others = speech(page).getByRole('button', { name: 'Let others speak up' });
-	await expect(others).toHaveAttribute('aria-pressed', 'true');
+	const others = speech(page).getByRole('switch', { name: 'Let others speak up' });
+	await expect(others).toBeChecked();
 	await others.click();
-	await expect(others).toHaveAttribute('aria-pressed', 'false');
+	await expect(others).not.toBeChecked();
 	await expect(bubble(page, HOME)).not.toHaveClass(/speaking/);
 	await shot(page, 'switch');
 	await speech(page).getByRole('button', { name: 'End voice' }).click();
