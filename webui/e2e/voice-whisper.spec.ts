@@ -6,7 +6,7 @@ const SHOTS = process.env.VOICE_SHOTS_DIR;
 
 test.use({
 	permissions: ['microphone'],
-	launchOptions: { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] }
+	launchOptions: { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--js-flags=--liftoff-only'] }
 });
 
 test.skip(({ browserName }) => browserName !== 'chromium', 'fake media devices are Chromium flags');
@@ -36,7 +36,7 @@ async function setup(page: Page) {
 			return stream;
 		};
 	});
-	await stubDrawer(page);
+	await stubDrawer(page, { turns: 3 });
 	await page.route('**/api/v1/voice/config', (route) =>
 		route.fulfill({
 			json: {
