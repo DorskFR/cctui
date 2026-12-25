@@ -16,22 +16,27 @@
 	import { Button, Disclosure, EmojiPicker, Field, Input, Link, Modal, Select, Stack, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import { availableKinds } from './account-editor.logic';
+	import { newPoolOwner } from './pools.logic';
 
 	let {
 		rows,
 		isAdmin = false,
-		activeUsers = []
+		activeUsers = [],
+		selfId = null
 	}: {
 		rows: OAuthAccount[];
 		isAdmin?: boolean;
 		/** Admin only: owners a new account may belong to. */
 		activeUsers?: { id: string; name: string }[];
+		/** The signed-in user, the owner a new account starts with. */
+		selfId?: string | null;
 	} = $props();
 
 	const actions = useAccountActions();
+	const defaultOwner = () => (isAdmin ? (newPoolOwner(activeUsers, null, selfId) ?? '') : '');
 	let ownerId = $state('');
 	$effect(() => {
-		if (isAdmin && !ownerId && activeUsers.length) ownerId = activeUsers[0].id;
+		if (!ownerId) ownerId = defaultOwner();
 	});
 
 	// Step one only: an identity plus the credential needed to reach the
@@ -81,6 +86,8 @@
 		oauthBusy.on = false;
 		showAdvanced = false;
 		oauthAttachAccountId = null;
+		// The owner of the account edited before must not get the next new one.
+		ownerId = defaultOwner();
 	}
 
 	async function startOAuthLogin() {

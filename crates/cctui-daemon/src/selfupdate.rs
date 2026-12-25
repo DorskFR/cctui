@@ -50,12 +50,14 @@ pub fn reexec_prep() -> CancellationToken {
 const REEXEC_GRACE: Duration = Duration::from_secs(3);
 
 /// Longest an applied update waits for in-flight turns before re-execing anyway.
-const BUSY_DEFER_CAP: Duration = Duration::from_mins(30);
+/// A launch held to its own limit still gets its first turn out.
+const BUSY_DEFER_CAP: Duration = crate::launchgate::MAX_HOLD.saturating_add(Duration::from_mins(5));
 
 static BUSY_TURNS: AtomicUsize = AtomicUsize::new(0);
 
-/// Held while an adapter's child is mid-turn; the auto-update re-exec, which
-/// would kill that child, waits for every guard to drop.
+/// Held while an adapter's child is mid-turn or a launch waits to send its
+/// first one; the auto-update re-exec, which would end either, waits for every
+/// guard to drop.
 #[derive(Debug)]
 pub struct BusyTurn(());
 
@@ -65,12 +67,23 @@ impl BusyTurn {
         BUSY_TURNS.fetch_add(1, Ordering::SeqCst);
         Self(())
     }
+
+    /// How many are held in this process.
+    #[must_use]
+    pub fn held() -> usize {
+        BUSY_TURNS.load(Ordering::SeqCst)
+    }
 }
 
 impl Drop for BusyTurn {
     fn drop(&mut self) {
         BUSY_TURNS.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+#[must_use]
+pub fn turns_in_flight() -> usize {
+    BUSY_TURNS.load(Ordering::SeqCst)
 }
 
 async fn wait_until_idle(busy: &AtomicUsize, cap: Duration) {
@@ -717,7 +730,7 @@ pub fn spawn_loop(
                     // the same PID/cgroup) picks up the new image immediately.
                     // Re-exec the resolved install path, not current_exe() —
                     // see reexec() for why.
-                    let busy = BUSY_TURNS.load(Ordering::SeqCst);
+                    let busy = turns_in_flight();
                     if busy > 0 {
                         tracing::info!(busy, "auto-update applied; waiting for in-flight turns");
                         wait_until_idle(&BUSY_TURNS, BUSY_DEFER_CAP).await;

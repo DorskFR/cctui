@@ -85,12 +85,14 @@ pub async fn gateway_env_for<S: SessionsContext>(
             context: Vec::new(),
             hook_policy: None,
             permission_mode: None,
+            model: None,
+            effort: None,
             deny_rules: None,
         });
     }
 
     let with_plugins = state.config().features.contains(Feature::Plugins);
-    let (user_settings, (), spawn_capability, context, bound, hook_policy, mode, own) = tokio::join!(
+    let (user_settings, (), spawn_capability, context, bound, hook_policy, last, own) = tokio::join!(
         user_settings_of(state, user_id),
         async {
             if with_plugins {
@@ -101,7 +103,7 @@ pub async fn gateway_env_for<S: SessionsContext>(
         owned_launch_context(state, user_id, session_id, rules),
         bound_launch(state, session_id),
         recorded_hook_policy(state, session_id),
-        recorded_permission_mode(state, session_id),
+        last_reported(state, session_id),
         crate::session_overrides::of(state.pool(), session_id),
     );
     let user_settings = user_settings?;
@@ -112,7 +114,7 @@ pub async fn gateway_env_for<S: SessionsContext>(
     let context = context?;
     let bound = bound?;
     let hook_policy = hook_policy?;
-    let permission_mode = mode?;
+    let Reported { permission_mode, model, effort } = last?;
     // The machine user's whip stall-phrase override rides this pull to reach
     // the connectionless `whip-stop-hook`, bound or not.
     let whip_phrases =
@@ -133,6 +135,8 @@ pub async fn gateway_env_for<S: SessionsContext>(
         context,
         hook_policy: Some(hook_policy),
         permission_mode,
+        model,
+        effort,
         deny_rules: Some(crate::deny_rules::switched_on(user_settings.as_ref())),
     })
 }
@@ -148,25 +152,36 @@ async fn recorded_hook_policy<S: SessionsContext>(
     })
 }
 
+/// How the session said it runs; what it never said is `None`.
+#[derive(Default)]
+struct Reported {
+    permission_mode: Option<cctui_proto::adapter::PermissionMode>,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
-async fn recorded_permission_mode<S: SessionsContext>(
+async fn last_reported<S: SessionsContext>(
     state: &S,
     session_id: &str,
-) -> Result<Option<cctui_proto::adapter::PermissionMode>, StatusCode> {
-    let label: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT permission_mode FROM sessions WHERE id = $1",
+) -> Result<Reported, StatusCode> {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT permission_mode, model, effort FROM sessions WHERE id = $1",
     )
     .bind(session_id)
     .fetch_optional(state.pool())
     .await
     .map_err(|e| {
-        tracing::error!(%session_id, "daemon gateway-env permission mode lookup failed: {e}");
+        tracing::error!(%session_id, "daemon gateway-env mode and model lookup failed: {e}");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
-    Ok(label
-        .flatten()
-        .as_deref()
-        .and_then(cctui_proto::adapter::PermissionMode::from_session_label))
+    Ok(row.map_or_else(Reported::default, |(label, model, effort)| Reported {
+        permission_mode: label
+            .as_deref()
+            .and_then(cctui_proto::adapter::PermissionMode::from_session_label),
+        model,
+        effort,
+    }))
 }
 
 #[tracing::instrument(target = "otel", skip_all)]

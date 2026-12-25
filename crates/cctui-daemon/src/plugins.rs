@@ -5,8 +5,9 @@
 //! `skills/` tree fetched from the server's public `/plugins/<id>/skills/<file>`
 //! route; a `.ready` marker makes a finished mirror reusable across launches.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use anyhow::Context;
 use cctui_proto::api::SessionPlugin;
@@ -14,6 +15,8 @@ use cctui_proto::api::SessionPlugin;
 use crate::client::ServerClient;
 
 const READY_MARKER: &str = ".ready";
+
+const MANIFEST: &str = ".claude-plugin/plugin.json";
 
 /// Codex budgets its own skill list at a small fraction of the context, so a
 /// long description is cut rather than allowed to crowd the prompt.
@@ -79,6 +82,21 @@ async fn fetch_file(server: &ServerClient, url: &str) -> anyhow::Result<Vec<u8>>
     Ok(resp.bytes().await?.to_vec())
 }
 
+type MirrorLock = Arc<tokio::sync::Mutex<()>>;
+
+/// One lock per mirror dir: launches that start together share one download.
+fn mirror_lock(dir: &Path) -> MirrorLock {
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, MirrorLock>>> = LazyLock::new(Mutex::default);
+    LOCKS.lock().unwrap_or_else(PoisonError::into_inner).entry(dir.to_owned()).or_default().clone()
+}
+
+/// Whether `dir` is a finished mirror that still holds every file.
+fn mirrored(dir: &Path, plugin: &SessionPlugin) -> bool {
+    dir.join(READY_MARKER).is_file()
+        && dir.join(MANIFEST).is_file()
+        && plugin.files.iter().all(|file| dir.join("skills").join(file).is_file())
+}
+
 /// Ensure `plugin` is mirrored under `root`; returns its plugin dir.
 pub async fn mirror_plugin(
     server: &ServerClient,
@@ -87,13 +105,18 @@ pub async fn mirror_plugin(
 ) -> anyhow::Result<PathBuf> {
     let dir = plugin_dir(root, plugin)
         .ok_or_else(|| anyhow::anyhow!("plugin `{}`: unsafe id or hash", plugin.id))?;
-    if dir.join(READY_MARKER).is_file() {
+    if mirrored(&dir, plugin) {
+        return Ok(dir);
+    }
+    let lock = mirror_lock(&dir);
+    let _mirroring = lock.lock().await;
+    if mirrored(&dir, plugin) {
         return Ok(dir);
     }
     let staging = root.join(&plugin.id).join(format!(".staging-{}", plugin.skills_hash));
     let _ = tokio::fs::remove_dir_all(&staging).await;
     tokio::fs::create_dir_all(staging.join(".claude-plugin")).await?;
-    tokio::fs::write(staging.join(".claude-plugin/plugin.json"), claude_manifest(plugin)).await?;
+    tokio::fs::write(staging.join(MANIFEST), claude_manifest(plugin)).await?;
     for file in &plugin.files {
         anyhow::ensure!(safe_file(file), "plugin `{}`: unsafe skill path `{file}`", plugin.id);
         let bytes = fetch_file(server, &file_url(server.base_url(), plugin, file))
@@ -324,8 +347,8 @@ pub fn recall_skills(session_id: &str) -> Option<SessionSkills> {
 mod tests {
     use super::{
         MirroredSkill, SessionSkills, cache_root, claude_manifest, codex_catalog, export_env,
-        file_url, frontmatter_field, mirror_into, mirror_plugin, mirrored_skill, plugin_dir,
-        recall_skills, remember_skills, resolve_session_skills, safe_file, truncated,
+        file_url, frontmatter_field, mirror_into, mirror_plugin, mirrored, mirrored_skill,
+        plugin_dir, recall_skills, remember_skills, resolve_session_skills, safe_file, truncated,
     };
     use crate::client::ServerClient;
     use cctui_proto::api::SessionPlugin;
@@ -439,6 +462,32 @@ mod tests {
 
         let again = mirror_plugin(&server, root.path(), &p).await.unwrap();
         assert_eq!(again, dir);
+    }
+
+    /// The server answers one download: a second one at the same time would fail.
+    #[tokio::test]
+    async fn launches_that_start_together_share_one_whole_mirror() {
+        let server = ServerClient::new(serve(2));
+        let root = tempfile::tempdir().unwrap();
+        let p = plugin(&["yubisashi/SKILL.md", "yubisashi/ref/notes.md"]);
+        let (first, second) = tokio::join!(
+            mirror_plugin(&server, root.path(), &p),
+            mirror_plugin(&server, root.path(), &p),
+        );
+        let dir = first.unwrap();
+        assert_eq!(second.unwrap(), dir);
+        assert!(mirrored(&dir, &p));
+    }
+
+    #[tokio::test]
+    async fn a_mirror_that_lost_a_file_is_made_again() {
+        let server = ServerClient::new(serve(4));
+        let root = tempfile::tempdir().unwrap();
+        let p = plugin(&["yubisashi/SKILL.md", "yubisashi/ref/notes.md"]);
+        let dir = mirror_plugin(&server, root.path(), &p).await.unwrap();
+        std::fs::remove_file(dir.join("skills/yubisashi/SKILL.md")).unwrap();
+        assert_eq!(mirror_plugin(&server, root.path(), &p).await.unwrap(), dir);
+        assert!(dir.join("skills/yubisashi/SKILL.md").is_file());
     }
 
     #[tokio::test]

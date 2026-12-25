@@ -295,6 +295,8 @@ pub struct OpenCodeSession {
     client: Option<Arc<OpenCodeClient>>,
     interrupts: InterruptQueue,
     store: Arc<SessionStore>,
+    /// Keeps a daemon update waiting while `in_flight`.
+    busy: Option<crate::selfupdate::BusyTurn>,
     reexeced: bool,
 }
 
@@ -333,6 +335,7 @@ impl OpenCodeSession {
             client: None,
             interrupts: InterruptQueue::default(),
             store: persist::global(),
+            busy: None,
             reexeced: false,
         }
     }
@@ -488,6 +491,7 @@ impl OpenCodeSession {
         let reexec = crate::selfupdate::reexec_prep();
         let interrupts = self.interrupts.clone();
         loop {
+            self.hold_update();
             if !self.in_flight {
                 reattached = false;
             }
@@ -629,8 +633,24 @@ impl OpenCodeSession {
         tracing::info!("opencode: daemon re-exec, taking `opencode serve` down");
         self.reexeced = true;
         stream.abort();
+        if self.in_flight {
+            let text = "the daemon restarted for an update and ended the turn at work";
+            for id in &self.owned {
+                self.emit_error(id, text).await;
+                let detail = "turn ended by a daemon update".to_owned();
+                self.send(status(id, Some("error".to_owned()), Some(detail), None)).await;
+            }
+        }
         self.fail_buffered_commands().await;
         shutdown_serve(child).await;
+    }
+
+    fn hold_update(&mut self) {
+        if self.in_flight {
+            self.busy.get_or_insert_with(crate::selfupdate::BusyTurn::hold);
+        } else {
+            self.busy = None;
+        }
     }
 
     async fn fail_buffered_commands(&mut self) {
@@ -2210,6 +2230,19 @@ mod tests {
         assert!(session.in_flight, "assistant output does not end the turn");
         assert!(session.on_event(&client, idle()).await);
         assert!(!session.in_flight, "idle ends the turn — the watchdog must stand down");
+    }
+
+    #[tokio::test]
+    async fn a_turn_in_flight_holds_the_daemon_update() {
+        let (mut session, _rx, client) = test_session(None);
+        session.hold_update();
+        assert!(session.busy.is_none());
+        session.in_flight = true;
+        session.hold_update();
+        assert!(session.busy.is_some());
+        assert!(session.on_event(&client, idle()).await);
+        session.hold_update();
+        assert!(session.busy.is_none());
     }
 
     #[tokio::test]
