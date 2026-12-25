@@ -223,13 +223,7 @@ async fn refresh_locked(
         Exchanged::Refused { mut tx, status, error } => {
             rejected(state, &mut tx, acct, &refresh_token, status, &error).await
         }
-        Exchanged::Rotated(rotated) => {
-            if let Some(org) = rotated.organization.as_deref() {
-                remember_organization_uuid(state, acct.id, org).await;
-            }
-            tracing::info!(account = %acct.id, "refreshed oauth access token");
-            Ok(rotated.access_token)
-        }
+        Exchanged::Rotated(rotated) => Ok(rotated.access_token),
     }
 }
 
@@ -416,38 +410,41 @@ async fn persist_rotated(
     id: Uuid,
     rotated: &Rotated,
 ) {
-    let saved = match store_rotated(&mut tx, key, id, rotated).await {
-        Ok(()) => tx.commit().await,
+    let mut saved = match store_rotated(&mut tx, key, id, rotated).await {
+        Ok(stored) => tx.commit().await.map(|()| stored),
         Err(e) => {
             drop(tx);
             Err(e)
         }
     };
-    let Err(mut last) = saved else { return };
     for delay in SAVE_RETRY_BACKOFF {
-        tracing::warn!(account = %id, "persist refreshed token failed, retrying: {last}");
+        let Err(e) = &saved else { break };
+        tracing::warn!(account = %id, "persist refreshed token failed, retrying: {e}");
         tokio::time::sleep(delay).await;
         let attempt = async {
             let mut tx = pool.begin().await?;
-            store_rotated(&mut tx, key, id, rotated).await?;
-            tx.commit().await
+            let stored = store_rotated(&mut tx, key, id, rotated).await?;
+            tx.commit().await.map(|()| stored)
         };
-        match attempt.await {
-            Ok(()) => return,
-            Err(e) => last = e,
-        }
+        saved = attempt.await;
     }
-    tracing::error!(account = %id, "persist refreshed token failed: {last}");
+    match saved {
+        Ok(true) => tracing::info!(account = %id, "refreshed oauth access token"),
+        Ok(false) => {
+            tracing::info!(account = %id, "kept a refresh token stored during the refresh");
+        }
+        Err(e) => tracing::error!(account = %id, "persist refreshed token failed: {e}"),
+    }
 }
 
 /// Compare-and-swap on the spent refresh token: a pair stored since (a
-/// reconnect) is newer and kept.
+/// reconnect) is newer and kept, with its organization; `false` then.
 async fn store_rotated(
     conn: &mut sqlx::PgConnection,
     key: &[u8],
     id: Uuid,
     rotated: &Rotated,
-) -> sqlx::Result<()> {
+) -> sqlx::Result<bool> {
     let stored: Option<Option<String>> = sqlx::query_scalar(
         "SELECT encrypted_refresh_token FROM account_providers WHERE id = $1 FOR UPDATE",
     )
@@ -456,21 +453,22 @@ async fn store_rotated(
     .await?;
     let current = stored.flatten().and_then(|e| cctui_crypto::decrypt(&e, key));
     if current.is_some_and(|c| c != rotated.spent_refresh) {
-        tracing::info!(account = %id, "kept a refresh token stored during the refresh");
-        return Ok(());
+        return Ok(false);
     }
     sqlx::query(
         "UPDATE account_providers SET encrypted_access_token = $2, \
                 encrypted_refresh_token = COALESCE($3, encrypted_refresh_token), \
-                expires_at = $4 WHERE id = $1",
+                expires_at = $4, \
+                organization_uuid = COALESCE($5, organization_uuid) WHERE id = $1",
     )
     .bind(id)
     .bind(&rotated.enc_access)
     .bind(&rotated.enc_refresh)
     .bind(rotated.expires_at)
+    .bind(&rotated.organization)
     .execute(&mut *conn)
     .await?;
-    Ok(())
+    Ok(true)
 }
 
 /// How long a refresh token the provider refused is not sent again. An idle
@@ -546,7 +544,7 @@ impl RefreshRejections {
     }
 }
 
-/// Persist the organization uuid a token or profile payload named. Best-effort.
+/// Persist the organization uuid a profile payload named. Best-effort.
 #[tracing::instrument(target = "otel", skip_all, fields(account_id = %id))]
 pub async fn remember_organization_uuid(state: &impl CredentialContext, id: Uuid, org: &str) {
     if let Err(e) = sqlx::query(
@@ -932,6 +930,7 @@ mod owner_revocation_tests {
 #[cfg(test)]
 mod host_boundary_tests {
     use super::*;
+    use cctui_server_kernel::test_support::spans::{CapturedSpan, SpanCapture};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Host {
@@ -1275,6 +1274,24 @@ mod host_boundary_tests {
         host.pool.close().await;
     }
 
+    /// Account and text of this crate's own log lines.
+    fn logged(logs: &SpanCapture) -> Vec<(String, String)> {
+        let field = |line: &CapturedSpan, name| line.field(name).unwrap_or_default().to_owned();
+        logs.events()
+            .iter()
+            .filter(|line| line.target.starts_with(env!("CARGO_CRATE_NAME")))
+            .map(|line| (field(line, "account"), field(line, "message")))
+            .collect()
+    }
+
+    async fn organization(pool: &sqlx::PgPool, id: Uuid) -> Option<String> {
+        sqlx::query_scalar("SELECT organization_uuid FROM account_providers WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
     async fn slow_token(
         axum::extract::State(calls): axum::extract::State<Arc<AtomicUsize>>,
         axum::Form(form): axum::Form<std::collections::HashMap<String, String>>,
@@ -1284,6 +1301,7 @@ mod host_boundary_tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         axum::Json(serde_json::json!({
             "access_token": "fresh-access", "refresh_token": "rotated-refresh", "expires_in": 3600,
+            "organization": { "uuid": "fresh-org" },
         }))
     }
 
@@ -1359,6 +1377,8 @@ mod host_boundary_tests {
         let Some(url) = cctui_server_kernel::test_support::db_url("gateway_dropped_refresh") else {
             return;
         };
+        let logs = SpanCapture::default();
+        let _capturing = logs.install();
         let pool =
             sqlx::postgres::PgPoolOptions::new().max_connections(4).connect(&url).await.unwrap();
         let (uid, prov) = seed_shared_provider(&pool, "old-refresh").await;
@@ -1392,6 +1412,10 @@ mod host_boundary_tests {
                 .await
                 .expect("the next caller must not hang");
         assert_eq!(next.unwrap(), "fresh-access", "the next caller finds the saved pair");
+        assert!(finish_refreshes(Duration::from_secs(10)).await);
+        assert_eq!(organization(&pool, prov).await.as_deref(), Some("fresh-org"));
+        let refreshed = (prov.to_string(), "refreshed oauth access token".to_owned());
+        assert_eq!(logged(&logs), [refreshed]);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "the spent token is not sent again");
         let stored = reload_account(&host, prov).await.unwrap();
         assert_eq!(stored.refresh_token.as_deref(), Some("rotated-refresh"));
@@ -1506,19 +1530,28 @@ mod host_boundary_tests {
             enc_access: cctui_crypto::encrypt("late-access", &key),
             enc_refresh: Some(cctui_crypto::encrypt("late-refresh", &key)),
             expires_at: None,
-            organization: None,
+            organization: Some("late-org".into()),
         };
-        let mut conn = pool.acquire().await.unwrap();
-        store_rotated(&mut conn, &key, id, &rotated).await.unwrap();
-        let stored = reload_with(&mut *conn, &key, id).await.unwrap();
+        let logs = SpanCapture::default();
+        let _capturing = logs.install();
+        let tx = pool.begin().await.unwrap();
+        persist_rotated(&pool, &key, tx, id, &rotated).await;
+        let stored = reload_with(&pool, &key, id).await.unwrap();
         assert_eq!(stored.refresh_token.as_deref(), Some("reconnected-refresh"));
         assert_eq!(stored.access_token, None);
+        assert_eq!(organization(&pool, id).await, None, "the reconnected login's own");
+        let kept = (id.to_string(), "kept a refresh token stored during the refresh".to_owned());
+        assert_eq!(logged(&logs), std::slice::from_ref(&kept));
 
         let rotated = Rotated { spent_refresh: "reconnected-refresh".into(), ..rotated };
-        store_rotated(&mut conn, &key, id, &rotated).await.unwrap();
-        let stored = reload_with(&mut *conn, &key, id).await.unwrap();
+        let tx = pool.begin().await.unwrap();
+        persist_rotated(&pool, &key, tx, id, &rotated).await;
+        let stored = reload_with(&pool, &key, id).await.unwrap();
         assert_eq!(stored.refresh_token.as_deref(), Some("late-refresh"));
         assert_eq!(stored.access_token.as_deref(), Some("late-access"));
+        assert_eq!(organization(&pool, id).await.as_deref(), Some("late-org"));
+        let refreshed = (id.to_string(), "refreshed oauth access token".to_owned());
+        assert_eq!(logged(&logs), [kept, refreshed]);
     }
 
     async fn wait_for_reauth(host: &Host, id: Uuid, expected: bool) -> Option<String> {
