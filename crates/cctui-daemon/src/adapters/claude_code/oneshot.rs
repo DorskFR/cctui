@@ -309,12 +309,7 @@ impl OneshotDriver {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("reply: unknown session {local_id}"))?;
         let launch_env = self.resolve_launch_env(local_id, &env_hint).await?;
-        let launch = LaunchArgs {
-            resume_from: Some(local_id.to_owned()),
-            settings_path: self.turn_settings(local_id, &launch_env)?,
-            plugin_dirs: launch_env.plugin_dirs,
-            ..LaunchArgs::default()
-        };
+        let launch = self.turn_launch(local_id, &launch_env)?;
         Ok(self.start_turn(local_id, &cwd, &launch.to_argv(), text, &launch_env.env, command_id))
     }
 
@@ -331,23 +326,19 @@ impl OneshotDriver {
             .ok_or_else(|| anyhow::anyhow!("resume: no working_dir for {local_id}"))?;
         self.register(local_id, &cwd);
         let launch_env = self.resolve_launch_env(local_id, &BTreeMap::new()).await?;
-        let launch = LaunchArgs {
-            resume_from: Some(local_id.to_owned()),
-            settings_path: self.turn_settings(local_id, &launch_env)?,
-            plugin_dirs: launch_env.plugin_dirs,
-            ..LaunchArgs::default()
-        };
+        let launch = self.turn_launch(local_id, &launch_env)?;
         Ok(self.start_turn(local_id, &cwd, &launch.to_argv(), "", &launch_env.env, command_id))
     }
 
-    /// Regenerate `local_id`'s `--settings` file for its next turn. A session
+    /// The launch of `local_id`'s next turn: its `--settings` file written
+    /// afresh, and the mode, model and effort it was started with. A session
     /// launched before a daemon restart gets its posture back from the kept,
-    /// sealed policy; a tampered one refuses the turn.
-    fn turn_settings(
+    /// sealed copies; a tampered one refuses the turn.
+    fn turn_launch(
         &mut self,
         local_id: &str,
         launch_env: &super::control::LaunchEnv,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<LaunchArgs> {
         let short = short_of(local_id);
         let seal_key = self.hooked.machine_key.as_deref();
         let posture = match self.hook_postures.entry(local_id.to_owned()) {
@@ -361,7 +352,17 @@ impl OneshotDriver {
             }
         };
         let sock = &self.hooked.cfg.hook_socket_path;
-        Ok(Some(posture.write(sock, short, launch_env, seal_key)?))
+        let settings_path = posture.write(sock, short, launch_env, seal_key)?;
+        let flags = posture.flags.clone();
+        Ok(LaunchArgs {
+            resume_from: Some(local_id.to_owned()),
+            settings_path: Some(settings_path),
+            plugin_dirs: launch_env.plugin_dirs.clone(),
+            permission_flag: flags.permission_flag,
+            model: flags.model,
+            effort: flags.effort,
+            ..LaunchArgs::default()
+        })
     }
 
     /// Start one `claude -p` turn on a task of its own, behind the turns of the
@@ -735,6 +736,28 @@ mod tests {
         };
         assert_eq!(said["role"], "system_marker");
         assert!(said["text"].as_str().unwrap().ends_with("\nsecond"), "{said}");
+    }
+
+    #[test]
+    fn a_later_turn_runs_in_the_mode_and_model_of_the_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _root = ConfigRootOverride::set(tmp.path());
+        let (mut d, _events) = refusing_driver(tmp.path());
+        let spec: SessionSpec = serde_json::from_value(serde_json::json!({
+            "adapter_id": "claude-code",
+            "working_dir": tmp.path(),
+            "permission_mode": "ask",
+            "model": "opus",
+            "effort": "high",
+        }))
+        .unwrap();
+        let id = "5e550003-0000-4000-8000-000000000000";
+        d.hook_postures.insert(id.to_owned(), HookPosture::of(&spec));
+        let launch = d.turn_launch(id, &super::super::control::LaunchEnv::default()).unwrap();
+        let args = launch.to_argv();
+        for want in [["--permission-mode", "default"], ["--model", "opus"], ["--effort", "high"]] {
+            assert!(args.windows(2).any(|pair| pair == want), "{want:?} missing in {args:?}");
+        }
     }
 
     #[test]
