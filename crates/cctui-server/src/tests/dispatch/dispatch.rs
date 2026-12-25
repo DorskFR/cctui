@@ -166,6 +166,47 @@ async fn with_context_off_a_dispatch_records_only_its_owner() {
         .ok();
 }
 
+/// An admin who is a person gets the callback; the env admin token, whose
+/// reserved user is no one, does not.
+#[tokio::test]
+async fn an_admins_dispatch_registers_its_completion_callback() {
+    use cctui_server_dispatch::dispatch::DispatchContext as _;
+    use cctui_server_kernel::auth::Scope;
+    let Some(url) = crate::routes::gateway::test_db_url("dispatch_admin_callback") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let state = crate::state::AppState::for_test(pool.clone());
+    let person = seed_user(&pool).await;
+    let request: cctui_proto::api::DispatchRequest = serde_json::from_value(serde_json::json!({
+        "dispatcher": "worker",
+        "notify_url": "https://1.1.1.1/hook",
+        "payload": {},
+    }))
+    .unwrap();
+    let mut registered = Vec::new();
+    for user_id in [person, uuid::Uuid::nil()] {
+        let ctx = cctui_server_kernel::auth::AuthContext {
+            user_id,
+            key_id: uuid::Uuid::new_v4(),
+            machine_id: None,
+            scopes: Scope::all().into_iter().collect(),
+            expires_at: None,
+        };
+        let session = uuid::Uuid::new_v4().to_string();
+        state.register_completion_webhook(&ctx, &request, &session).await;
+        let owner: Option<uuid::Uuid> =
+            sqlx::query_scalar("SELECT user_id FROM session_webhooks WHERE session_id = $1")
+                .bind(&session)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        registered.push(owner);
+    }
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(person).execute(&pool).await.ok();
+    assert_eq!(registered, [Some(person), None]);
+}
+
 #[test]
 fn a_dispatched_worker_resolves_rules_by_adapter_and_cwd_and_saves_for_approval() {
     let uid = uuid::Uuid::new_v4();

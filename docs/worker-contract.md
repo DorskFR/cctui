@@ -1263,6 +1263,10 @@ entries and a structured entry's `summary`.
 }
 ```
 
+The callback belongs to the user who dispatched, admins included. A dispatch
+made with a `CCTUI_ADMIN_TOKENS` token has no such user and gets no callback:
+use a key of a user account.
+
 The first declared outcome of a dispatch is the one delivered; later
 declarations still update the session row. A worker lost before declaring one
 still gets the failure body `{ task_id, status: "failed", error }` from the
