@@ -887,6 +887,7 @@ impl Supervisor {
                     crate::adapter_runtime::command_span(&adapter_id, &command, trace.as_ref());
                 let _entered = span.enter();
                 crate::user_redact::note_command(command.as_ref());
+                crate::first_prompt::note_command(command.as_ref());
                 if let cctui_proto::adapter::AdapterCommand::WatchPty { local_id, watch } =
                     command.as_ref()
                     && let Some(pty_watch_tx) =
@@ -1631,7 +1632,7 @@ fn scrub_until_reconcile(last: Option<SecretScrubConfig>) -> CompiledPatterns {
 /// disabled. On the (structurally impossible) round-trip failure the event is
 /// passed through unchanged rather than dropped.
 pub(crate) fn scrub_event(event: AdapterEvent, scrub: &CompiledPatterns) -> AdapterEvent {
-    let event = crate::user_redact::mask_event(event);
+    let event = crate::first_prompt::mark(crate::user_redact::mask_event(event));
     let event = match event {
         AdapterEvent::TextDelta { local_id, item_id, delta } => {
             let delta = scrub_delta(&local_id, &item_id, &delta, scrub);

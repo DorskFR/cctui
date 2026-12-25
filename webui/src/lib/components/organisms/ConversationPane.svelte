@@ -19,6 +19,7 @@
 	import SessionEventsPanel from './conversation/SessionEventsPanel.svelte';
 	import TerminalPane from './conversation/TerminalPane.svelte';
 	import SignInLinkCard from './conversation/SignInLinkCard.svelte';
+	import SilentStartNote from './conversation/SilentStartNote.svelte';
 	import Conversation from './conversation/Conversation.svelte';
 	import ConversationComposer from './conversation/ConversationComposer.svelte';
 	import ConversationSearchBar from './conversation/ConversationSearchBar.svelte';
@@ -28,6 +29,7 @@
 	import { PaneModel } from './conversation/paneModel.svelte';
 	import { guardEscape } from './conversation/escapeGuard';
 	import { livenessClass } from './conversation/liveness';
+	import { openPromptCount } from './conversation/openPrompts';
 	import type { ConversationChrome } from './conversation/chrome';
 
 	let {
@@ -261,6 +263,13 @@
 				writing={liveSession.writes(id)}
 			>
 				{#snippet tail()}
+					<SilentStartNote
+						{session}
+						events={p.events}
+						loaded={p.history.data !== undefined && !p.history.isFetching}
+						asked={signInUrl !== null || openPromptCount(stream, lines) > 0}
+						onopenterminal={terminalOpen ? undefined : onopenterminal}
+					/>
 					{#if p.quickReplies.shown}
 						<QuickReplyRow onreply={p.quickReplies.reply} />
 					{/if}

@@ -606,6 +606,7 @@
 	"conversation_turn_summary_needs_action": "Needs action",
 	"conversation_unpin_label": "Unpin message",
 	"conversation_unpin_title": "Remove this pin",
+	"conversation_silent_start": "Nothing has come from this session since it started. It may be waiting at a question cctui doesn't know. Answer it in a terminal on the machine itself.",
 	"conversation_waiting_input": "✋ Waiting for your input",
 	"conversation_working": "Working…",
 	"diagnose_age_h": "{h}h",
