@@ -31,6 +31,7 @@ pub mod dispatch_codex;
 pub mod doctor;
 pub mod enroll;
 pub mod fatal;
+pub mod first_prompt;
 pub mod followledger;
 pub mod framegate;
 pub mod git;

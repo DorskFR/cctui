@@ -606,6 +606,7 @@
 	"conversation_turn_summary_needs_action": "Action requise",
 	"conversation_unpin_label": "Retirer l'épingle",
 	"conversation_unpin_title": "Retirer cette épingle",
+	"conversation_silent_start": "Rien n'est venu de cette session depuis son démarrage. Elle attend peut-être la réponse à une question que cctui ne connaît pas. Répondez-y dans un terminal sur la machine elle-même.",
 	"conversation_waiting_input": "✋ En attente de votre réponse",
 	"conversation_working": "En cours…",
 	"diagnose_age_h": "{h} h",
