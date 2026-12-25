@@ -43,6 +43,9 @@ const ACCOUNTS = [
 	{ id: 'a3', name: 'router', providers: [{ id: 'pr3', provider: 'anthropic-compatible', models: [], model_aliases: null }] }
 ];
 
+const POOLS = [{ id: 'pool-1', name: 'shared', members: [] }];
+let poolsListed = $state(true);
+
 vi.mock('#lib/queries/index.ts', () => {
 	const q = <T>(data: T) => ({ data, isLoading: false, isError: false });
 	return {
@@ -50,7 +53,11 @@ vi.mock('#lib/queries/index.ts', () => {
 		useDispatchers: () => q([]),
 		useRecentDirs: () => q([]),
 		useAccounts: () => q(ACCOUNTS),
-		useAccountPools: () => q([{ id: 'pool-1', name: 'shared', members: [] }]),
+		useAccountPools: () => ({
+			get data() {
+				return poolsListed ? POOLS : undefined;
+			}
+		}),
 		useLabels: () => q({ labels: [] }),
 		useProfiles: (enabled: () => boolean) => ({
 			get data() {
@@ -97,6 +104,7 @@ beforeEach(async () => {
 afterEach(() => {
 	close();
 	setCapabilitiesForTest(null);
+	poolsListed = true;
 });
 
 const stored = (over: Partial<SpawnRequest>): SpawnRequest => ({
@@ -172,6 +180,32 @@ describe('a draft opened again', () => {
 		sf.selectedProfileId = 'p-codex';
 		flushSync();
 		expect(sf.draftBody()).toMatchObject({ adapter_id: 'codex', model: 'gpt-5.6', profile_id: 'p-codex' });
+	});
+
+	it('is on the card, and gives way to a picked profile, without account sharing', () => {
+		const features: Feature[] = ['machine_spawn', 'drafts', 'profiles'];
+		setCapabilitiesForTest({ features, switchable: [...features, 'account_sharing'] });
+		poolsListed = false;
+		const sf = open({ prefill: draftEditPrefill(draftOf(stored({}))) });
+		expect(sf.oneOff).toMatchObject({ model_alias: 'opus', effort: 'low' });
+		sf.oneOff = null;
+		sf.selectedProfileId = 'p-codex';
+		flushSync();
+		expect(sf.draftBody()).toMatchObject({ adapter_id: 'codex', account: 'work', model: 'gpt-5.6', profile_id: 'p-codex' });
+	});
+
+	it('gives way to a profile picked while the lists load, also once they are here', () => {
+		poolsListed = false;
+		const sf = open({ prefill: draftEditPrefill(draftOf(stored({}))) });
+		expect(sf.draftBody()).toMatchObject({ adapter_id: 'claude-code', model: 'opus' });
+		sf.selectedProfileId = 'p-codex';
+		flushSync();
+		const picked = { adapter_id: 'codex', account: 'work', model: 'gpt-5.6', profile_id: 'p-codex' };
+		expect(sf.draftBody()).toMatchObject(picked);
+		poolsListed = true;
+		flushSync();
+		expect(sf.selectedProfileId).toBe('p-codex');
+		expect(sf.draftBody()).toMatchObject(picked);
 	});
 
 	it('survives closing and reopening the form', () => {

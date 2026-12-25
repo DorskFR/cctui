@@ -31,15 +31,11 @@ export type PermReq = EventOf<'permission_request'>;
  * events. Shared so both shapes reconcile to one identity. */
 export const USER_PREFIX = '▷ User:';
 
-const PEER_ENVELOPE =
-	/^\s*<(cctui-peer-message|cross-session-message|agent-message|cctui-room)(?:\s[^>]*)?>([\s\S]*?)<\/\1>\s*$/;
-
 /** The prose after the wrappers cctui puts ahead of a prompt, or the whole
  *  body when nothing follows them. */
 function withoutInjected(body: string): string {
 	const { prose } = splitInjected(body);
-	if (!prose.trim()) return body;
-	return PEER_ENVELOPE.exec(prose)?.[2] ?? prose;
+	return prose.trim() ? prose : body;
 }
 
 /** Mirrors the server's `preview_last_message` (drop the leading wrappers,

@@ -216,7 +216,7 @@ export class SpawnForm {
 	private sendsGiven = $derived.by(() => {
 		if (!this.givenSpec || !this.canUseProfiles) return false;
 		if (this.givenShown) return !!this.oneOff && sameKnobs(this.oneOff, this.givenSpec);
-		return !this.oneOff || sameKnobs(this.oneOff, EMPTY_SPEC);
+		return !this.selectedProfileId && (!this.oneOff || sameKnobs(this.oneOff, EMPTY_SPEC));
 	});
 	effectiveForm = $derived.by(() => {
 		if (this.target !== 'machine') return this.form;
@@ -372,12 +372,17 @@ export class SpawnForm {
 		// opened with a kit.
 		$effect(() => {
 			const profiles = this.profiles;
+			const machine = this.form.machine_id;
 			if (this.given && !this.givenShown) {
-				this.showGiven(this.given);
-				return;
+				if (!this.selectedProfileId) {
+					this.showGiven(this.given);
+					return;
+				}
+				// Picked before the lists were here: that ends the given kit.
+				this.given = null;
+				this.profileMachineApplied = machine;
 			}
 			if (!profiles.length) return;
-			const machine = this.form.machine_id;
 			const stillThere =
 				!!this.selectedProfileId && profiles.some((p) => p.id === this.selectedProfileId);
 			if (machine === this.profileMachineApplied && stillThere) return;
@@ -438,9 +443,11 @@ export class SpawnForm {
 		$effect(() => () => this.cancelAutosave());
 	}
 
-	/** Put the given kit on the profile card, once the lists that name it are here. */
+	/** Put the given kit on the profile card, once the lists that name it are here;
+	 *  without account sharing there are no pools to wait for. */
 	private showGiven(given: GivenKit) {
-		const listed = [this.profilesQuery.data, this.accounts.data, this.pools.data];
+		const pools = hasFeature('account_sharing') ? this.pools.data : [];
+		const listed = [this.profilesQuery.data, this.accounts.data, pools];
 		if (listed.includes(undefined)) return;
 		const profile = this.profiles.find((p) => p.id === given.profileId);
 		this.selectedProfileId = profile?.id ?? null;

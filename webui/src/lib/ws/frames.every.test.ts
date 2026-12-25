@@ -52,8 +52,6 @@ it('writes the last message in one line', () => {
 			}
 	for (const sign of ['x', 'é', '😀'])
 		for (const n of [199, 200, 201, 400]) same([sign, n], lastMessageExcerpt(sign.repeat(n)), n > 200 ? `${sign.repeat(200)}…` : sign.repeat(n));
-	for (const name of ['cctui-peer-message', 'cross-session-message', 'agent-message', 'cctui-room'])
-		same(name, lastMessageExcerpt(`▷ User: ${heads[0]}\n\n${tag(name, 'tests\npass')}`), 'tests pass');
 	same('another tag', lastMessageExcerpt('<b>x</b> y'), '<b>x</b> y');
 	settle();
 });
