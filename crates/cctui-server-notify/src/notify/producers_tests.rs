@@ -170,6 +170,59 @@ async fn a_needs_input_outcome_creates_an_approval_notification() {
     assert!(decision_events(&state.pool, n.id).await.is_empty());
 }
 
+async fn says(pool: &PgPool, sid: &str, role: &str) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO stream_events (session_id, event_type, payload) \
+         VALUES ($1, 'message', $2) RETURNING id",
+    )
+    .bind(sid)
+    .bind(json!({ "role": role, "text": format!("{role} {}", Uuid::new_v4()) }))
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn push_states(pool: &PgPool, notification: Uuid) -> Vec<String> {
+    sqlx::query_scalar("SELECT state FROM notification_deliveries WHERE notification_id = $1")
+        .bind(notification)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_new_question_pushes_after_a_read_one_and_a_repeated_one_does_not() {
+    let Some(state) = state("producer_second_question").await else { return };
+    let (owner, sid) = seed_session(&state.pool, "producer-second-question").await;
+    let routing = Routing { ntfy: true, env_owner: Some(owner) };
+    let ask = async |headline: &str| {
+        let mut outcome = needs_input(&sid);
+        outcome.headline = headline.to_owned();
+        outcome.turn_seq = Some(says(&state.pool, &sid, "assistant").await);
+        outcome_declared(&state.pool, routing, &outcome).await.unwrap().unwrap()
+    };
+    let first = ask("Ship it?").await;
+    assert_eq!(push_states(&state.pool, first.id).await, ["scheduled"]);
+    store::transition(&state.pool, first.id, Edge::Read).await.unwrap().unwrap();
+    assert_eq!(push_states(&state.pool, first.id).await, ["cancelled"]);
+
+    let repeated = ask("Ship it?").await;
+    assert_eq!((repeated.id, repeated.state.as_str()), (first.id, "read"), "seen already");
+    assert_eq!(push_states(&state.pool, first.id).await, ["cancelled"]);
+
+    says(&state.pool, &sid, "user").await;
+    let second = ask("Ship it?").await;
+    assert_ne!(second.id, first.id, "the user answered the first one in the chat");
+    assert_eq!(second.state, "pending");
+    assert_eq!(push_states(&state.pool, second.id).await, ["scheduled"]);
+    let closed = store::get(&state.pool, first.id).await.unwrap().unwrap();
+    assert_eq!(closed.resolved_reason.as_deref(), Some("superseded"));
+
+    let third = ask("Which region?").await;
+    assert_ne!(third.id, second.id, "another question");
+    assert_eq!(push_states(&state.pool, third.id).await, ["scheduled"]);
+}
+
 #[tokio::test]
 async fn a_child_asks_its_live_parent_and_the_user_only_without_one() {
     let Some(state) = state("producer_child_outcome").await else { return };

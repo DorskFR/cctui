@@ -369,13 +369,27 @@ async fn upsert_delivery(
     Ok(())
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(user_id = %n.user_id, kind = n.kind))]
 pub async fn emit(
     pool: &PgPool,
     routing: Routing,
     n: NewNotification,
 ) -> sqlx::Result<NotificationRecord> {
+    emit_replacing(pool, routing, n, None).await
+}
+
+/// [`emit`] that closes the open notice `replaces`, with a reason, in the same transaction.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %n.user_id, kind = n.kind))]
+pub(super) async fn emit_replacing(
+    pool: &PgPool,
+    routing: Routing,
+    n: NewNotification,
+    replaces: Option<(Uuid, &str)>,
+) -> sqlx::Result<NotificationRecord> {
     let mut tx = pool.begin().await?;
+    let closed = match replaces {
+        Some((id, reason)) => transition_in(&mut tx, id, Edge::Resolve { reason }).await?,
+        None => None,
+    };
     let settings = prefs::load(&mut tx, n.user_id).await?;
     let key = prefs::route_key(n.kind, n.blocking);
     let in_app = prefs::stage(&settings, key, prefs::channel::IN_APP) != NotificationStage::Off;
@@ -392,6 +406,9 @@ pub async fn emit(
         None
     };
     tx.commit().await?;
+    if let Some(closed) = &closed {
+        super::in_app::changed(pool, closed).await;
+    }
     super::in_app::changed(pool, &record).await;
     if let Some(notice) = &notice {
         super::in_app::changed(pool, notice).await;
