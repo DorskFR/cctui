@@ -386,8 +386,16 @@ async fn clamp_notifications<S: SessionsContext>(
 
 /// What the web page of 0.35 does not know, at the top and inside `voice`.
 const NEWER_THAN_0_35: [&str; 3] = ["coldHold", "coldHoldMinTokens", "agentAnswers"];
-const VOICE_NEWER_THAN_0_35: [&str; 7] =
-    ["mode", "sessions", "speeds", "endOfTurnMs", "sentSound", "mediaButton", "phoneHeadphones"];
+const VOICE_NEWER_THAN_0_35: [&str; 8] = [
+    "mode",
+    "sessions",
+    "speeds",
+    "endOfTurnMs",
+    "sentSound",
+    "mediaButton",
+    "phoneHeadphones",
+    "voiceMute",
+];
 
 fn sent_by_0_35(data: &Value) -> bool {
     data.get("voice").is_some_and(|v| v.get("inputMode").is_some() && v.get("mode").is_none())

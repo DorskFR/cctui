@@ -518,7 +518,7 @@ async fn a_page_of_0_35_keeps_the_settings_it_does_not_know() {
     let voice = json!({
         "mode": "whisper", "sessions": [{ "id": "s-1", "name": "build", "color": 0 }],
         "speeds": { "am_onyx": 2 }, "endOfTurnMs": 900, "sentSound": false, "mediaButton": true,
-        "phoneHeadphones": true,
+        "phoneHeadphones": true, "voiceMute": false,
     });
     let top = json!({ "coldHold": true, "coldHoldMinTokens": 50_000, "agentAnswers": true });
     let mut all = top.clone();

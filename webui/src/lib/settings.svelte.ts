@@ -571,6 +571,8 @@ export interface VoiceSettings {
   bargeIn: boolean;
   /** Live voice plays a soft sound once a message is sent, another when not. */
   sentSound: boolean;
+  /** Saying "mute" in a call mutes it, "unmute" ends that. */
+  voiceMute: boolean;
   /** The sessions the user talks with, each a bubble on every page. */
   sessions: VoiceCall[];
   /** How long after the user stops talking a held live reply starts. */
@@ -592,6 +594,7 @@ export const DEFAULT_VOICE: VoiceSettings = {
   mediaButton: false,
   bargeIn: false,
   sentSound: true,
+  voiceMute: true,
   sessions: [],
   replyDelayMs: 1000,
   endOfTurnMs: 2000,
@@ -641,6 +644,7 @@ export function mergeVoice(
     mediaButton: raw.mediaButton === true,
     bargeIn: raw.bargeIn === true,
     sentSound: raw.sentSound !== false,
+    voiceMute: raw.voiceMute !== false,
     sessions: mergeVoiceCalls(raw.sessions),
     replyDelayMs:
       Number.isInteger(replyDelayMs) && replyDelayMs >= 0 && replyDelayMs <= MAX_REPLY_DELAY_MS

@@ -107,6 +107,7 @@
 
 	let focused = $state(false);
 	const voiceLive = $derived(live?.active === true);
+	const callMuted = $derived(live?.muted || live?.asleep);
 	$effect(() => {
 		if (archived && voiceLive) onvoicelive?.();
 	});
@@ -785,11 +786,11 @@
 						{#if live && callLine}
 							<Button
 								size="sm"
-								aria-label={live.muted ? m.voice_live_unmute() : m.voice_live_mute()}
-								title={live.muted ? m.voice_live_unmute() : m.voice_live_mute()}
+								aria-label={callMuted ? m.voice_live_unmute() : m.voice_live_mute()}
+								title={callMuted ? m.voice_live_unmute() : m.voice_live_mute()}
 								onclick={() => live.toggleMute()}
 							>
-								{live.muted ? m.composer_voice_unmute() : m.composer_voice_mute()}
+								{callMuted ? m.composer_voice_unmute() : m.composer_voice_mute()}
 							</Button>
 						{:else if dictation.active}
 							<Button

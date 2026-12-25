@@ -1,7 +1,7 @@
 <script lang="ts">
 	// The sessions one talks with, as round bubbles over every page. Each keeps
 	// the place it was dragged to on this device.
-	import { Button, Icon, SettingRow, Switch, VoiceBead, type VoiceState } from '@dorsk/tsumikit';
+	import { Button, Icon, SettingRow, Switch, Text, VoiceBead, type VoiceState } from '@dorsk/tsumikit';
 	import { scale } from 'svelte/transition';
 	import { goto } from '$app/navigation';
 	import { m } from '#lib/paraglide/messages.js';
@@ -160,8 +160,9 @@
 		else if (c.id !== current && talk.waiting.includes(c.id)) parts.push(m.voice_bubble_new({ name: c.name }));
 		return parts.join('. ');
 	}
+	const muted = $derived(voice.muted || voice.asleep);
 	/** The user is not heard at the moment. */
-	const deaf = $derived(voice.muted || voice.mic === 'unavailable' || voice.paused);
+	const deaf = $derived(muted || voice.mic === 'unavailable' || voice.paused);
 	const speaking = (id: string) => talk.session === id && talk.speech?.kind === 'speaks';
 
 	/** What the light in a bubble shows. */
@@ -372,19 +373,22 @@
 								/>
 							</SettingRow>
 						{/if}
+						{#if beside.id === current && muted}
+							<div class="state"><Text tone="muted" size="sm">{liveLabel(voice)}</Text></div>
+						{/if}
 						<div class="tiles" data-tiles>
 							{#if beside.id === current}
-								{@const mute = voice.muted ? m.voice_live_unmute() : m.voice_live_mute()}
+								{@const mute = muted ? m.voice_live_unmute() : m.voice_live_mute()}
 								<Button
 									variant="ghost"
 									layout="stacked"
-									glyph={voice.muted ? 'mic' : 'mic-off'}
+									glyph={muted ? 'mic' : 'mic-off'}
 									style={TILE}
 									aria-label={mute}
 									title={mute}
 									onclick={() => act(() => voice.toggleMute())}
 								>
-									{voice.muted ? m.voice_tile_unmute() : m.voice_tile_mute()}
+									{muted ? m.voice_tile_unmute() : m.voice_tile_mute()}
 								</Button>
 							{/if}
 							<Button
@@ -516,6 +520,9 @@
 		border-radius: var(--r-lg);
 		background: var(--overlay-fill);
 		box-shadow: var(--overlay-shadow);
+	}
+	.state {
+		padding: var(--sp-1) var(--sp-3) 0;
 	}
 	.tiles {
 		display: grid;

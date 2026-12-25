@@ -50,6 +50,8 @@ The session becomes a round bubble that stays on every page. Tap it for its menu
 
 What you said shows in the conversation as soon as it has left for the session. During the call the message field shows the wave and what the voice is doing. Tap it to type: a typed message goes to the session that is open, the call goes on, and what you attach goes with the next message, typed or spoken.
 
+To be unheard for a while, say "mute" or "mute yourself". cctui then waits only for "unmute" or "I'm back": what you say meanwhile is not sent, shown or kept. In French, say "coupe le micro" and "réactive le micro". Within a sentence, "mute" is part of your message. A tap on **Mute** turns the microphone off altogether, and only a tap turns it on again.
+
 Permission requests are not answered by voice. Answer them on screen.
 
 ![The voice menu open beside the microphone button](shot:voice-menu)
