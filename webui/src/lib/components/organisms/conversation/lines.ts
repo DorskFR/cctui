@@ -414,7 +414,14 @@ function buildLine(
     case "tool_call": {
       if (e.tool === "AskUserQuestion") {
         const ask = parseAsk(e.input);
-        if (ask) return { role: "tool", ts: Number(e.ts), tool: e.tool, ask };
+        if (ask)
+          return {
+            role: "tool",
+            ts: Number(e.ts),
+            tool: e.tool,
+            toolUseId: e.tool_use_id ?? undefined,
+            ask,
+          };
       }
       if (e.tool === "ExitPlanMode") {
         const plan = parsePlan(e.input);
@@ -713,9 +720,12 @@ function reconcileQueued(
 }
 
 // Reset/compact markers are keyed by ts so two back-to-back ones aren't
-// collapsed by the consecutive-duplicate guard.
+// collapsed by the consecutive-duplicate guard. Questions asked at once carry
+// no text of their own, and two refusals read alike: each counts by its call.
 function dedupKey(ln: Line, turnId: string): string {
   if (ln.role === "reset" || ln.role === "compact") return `${ln.role}|${ln.ts}`;
+  if (ln.tool === "AskUserQuestion")
+    return `${ln.role}|${ln.toolUseId ?? ""}|${JSON.stringify(ln.ask ?? ln.text)}`;
   return `${ln.role}|${ln.tool ?? ""}|${(ln.uploads?.names ?? []).join(",")}|${ln.text ?? ln.html ?? ""}|${
     ln.todos ? todoSignature(ln.todos) : ""
   }|${turnId}`;

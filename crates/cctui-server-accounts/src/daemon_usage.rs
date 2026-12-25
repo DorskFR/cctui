@@ -33,11 +33,16 @@ pub async fn insert_token_usage(
     // `usage_update` rows stay. A session with no row
     // (its registration was lost with a dropped WS, and the daemon re-announces
     // it on the next connect) is skipped like `Message` is, rather than failing
-    // the FK once per usage frame.
+    // the FK once per usage frame. The row names its provider only when the
+    // session's live tokens agree on one: a session may hold one per family.
     sqlx::query(
         "INSERT INTO session_token_usage \
-            (session_id, message_id, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens) \
-         SELECT $1, $2, $3, $4, $5, $6 \
+            (session_id, message_id, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, \
+             provider_id) \
+         SELECT $1, $2, $3, $4, $5, $6, \
+             (SELECT min(st.account_id::text)::uuid FROM session_tokens st \
+               WHERE st.session_id = $1 AND st.revoked_at IS NULL \
+              HAVING count(DISTINCT st.account_id) = 1) \
          WHERE EXISTS (SELECT 1 FROM sessions WHERE id = $1) \
          AND NOT EXISTS ( \
              SELECT 1 FROM sessions WHERE id = $1 AND adapter_id LIKE ANY($7)) \

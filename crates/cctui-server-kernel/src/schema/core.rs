@@ -43,6 +43,7 @@ pub const MIGRATIONS: &[Migration] = &[
     migration!(version: 23, include_str!("../../schema/core/0023_end_bound_worker_keys.sql")),
     migration!(version: 24, include_str!("../../schema/core/0024_gateway_rate_budget.sql")),
     migration!(version: 25, include_str!("../../schema/core/0025_session_archived_at.sql")),
+    migration!(version: 26, include_str!("../../schema/core/0026_usage_provider.sql")),
 ];
 
 const LEGACY_LAST: &str = include_str!("../../../../migrations/191_file_blobs.up.sql");

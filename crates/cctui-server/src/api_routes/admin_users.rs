@@ -10,10 +10,17 @@ use cctui_server_kernel::routing::{delete, erase, get, patch, post};
 
 pub(super) fn register(r: Routes) -> Routes {
     let r = r.add(
-        &[Method::DELETE, Method::PATCH],
+        &[Method::DELETE],
         "/admin/users/{id}",
-        delete(cctui_server_accounts::identity::admin::revoke_user::<crate::state::AppState>)
-            .patch(erase(cctui_server_accounts::identity::admin::update_user::<crate::state::AppState>)),
+        delete(cctui_server_accounts::identity::admin::revoke_user::<crate::state::AppState>),
+        Authn::Bearer,
+        ScopeAz(auth::Scope::Admin),
+    )
+    // `can_dispatch` can add a scope to the user's ceiling.
+    .add_step_up(
+        &[Method::PATCH],
+        "/admin/users/{id}",
+        patch(cctui_server_accounts::identity::admin::update_user::<crate::state::AppState>),
         Authn::Bearer,
         ScopeAz(auth::Scope::Admin),
     )

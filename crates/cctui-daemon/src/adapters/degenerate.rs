@@ -56,6 +56,8 @@ pub fn elide(text: &str) -> Option<Elided> {
     if junk.is_none() && leaked_tokens == 0 {
         return None;
     }
+    let prose_lines = clean.lines().filter(|l| !l.trim().is_empty()).count();
+    let leaking = leaked_tokens >= MIN_REPEATS && leaked_tokens * 2 > prose_lines;
     let mut repeated = 0;
     let mut kept = Vec::new();
     for line in clean.lines() {
@@ -68,7 +70,9 @@ pub fn elide(text: &str) -> Option<Elided> {
     while kept.last().is_some_and(|l| l.trim().is_empty()) {
         kept.pop();
     }
-    let (mut head, omitted) = head_excerpt(&kept);
+    // Only a runaway is cut to an excerpt: a leaked token costs no prose.
+    let (mut head, omitted) =
+        if junk.is_some() || leaking { head_excerpt(&kept) } else { (kept.join("\n"), 0) };
     let mut tail = Vec::new();
     if repeated > 0 {
         tail.push(format!("{repeated} repeated lines elided"));
@@ -107,7 +111,8 @@ fn most_common_short_line(lines: &[&str]) -> Option<(String, usize)> {
     counts.into_iter().max_by_key(|(_, n)| *n).map(|(l, n)| (l.to_owned(), n))
 }
 
-/// A line made only of `<function…>`, `</invoke>`, `</function_calls>`-style tags.
+/// A line made only of `<function…>`, `</invoke>`, `</function_calls>`-style tags,
+/// also in the `<｜DSML｜invoke>` spelling.
 fn is_markup_line(line: &str) -> bool {
     let mut rest = line.trim();
     if rest.is_empty() {
@@ -117,6 +122,7 @@ fn is_markup_line(line: &str) -> bool {
         let Some(after) = rest.strip_prefix('<') else { return false };
         let Some(end) = after.find('>') else { return false };
         let name = after[..end].trim_start_matches('/');
+        let name = name.strip_prefix("｜DSML｜").unwrap_or(name);
         let name = name.split(|c: char| c.is_whitespace() || c == '=').next().unwrap_or_default();
         if !MARKUP_TAGS.contains(&name) {
             return false;
@@ -127,17 +133,27 @@ fn is_markup_line(line: &str) -> bool {
 }
 
 /// Removes `<｜…｜>` tokens (fullwidth bars) a model leaked from its tokenizer.
+/// A token has no blank, `<` or `>` inside: a lone opening half takes no prose.
 fn strip_special_tokens(text: &str) -> (String, usize) {
     const OPEN: &str = "<｜";
-    const CLOSE: &str = "｜>";
     let mut out = String::with_capacity(text.len());
     let mut count = 0;
     let mut rest = text;
     while let Some(start) = rest.find(OPEN) {
-        let Some(len) = rest[start + OPEN.len()..].find(CLOSE) else { break };
-        out.push_str(&rest[..start]);
-        rest = &rest[start + OPEN.len() + len + CLOSE.len()..];
-        count += 1;
+        let body = &rest[start + OPEN.len()..];
+        let end =
+            body.find(|c: char| matches!(c, '<' | '>') || c.is_whitespace()).unwrap_or(body.len());
+        let (name, after) = body.split_at(end);
+        if name.ends_with('｜')
+            && let Some(after) = after.strip_prefix('>')
+        {
+            out.push_str(&rest[..start]);
+            rest = after;
+            count += 1;
+        } else {
+            out.push_str(&rest[..start + OPEN.len()]);
+            rest = body;
+        }
     }
     out.push_str(rest);
     (out, count)
@@ -148,6 +164,10 @@ fn head_excerpt(lines: &[&str]) -> (String, usize) {
     let mut taken = 0;
     for line in lines.iter().take(HEAD_LINES) {
         if head.len() + line.len() > HEAD_BYTES {
+            if taken == 0 {
+                // Its start is shown; the line still counts as omitted.
+                head.extend(line.chars().take(HEAD_BYTES / 4));
+            }
             break;
         }
         if taken > 0 {
@@ -159,6 +179,8 @@ fn head_excerpt(lines: &[&str]) -> (String, usize) {
     (head, lines.len() - taken)
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,6 +218,34 @@ mod tests {
         assert_eq!(got.repeated, 0);
         assert_eq!(got.text, "ok done");
         assert!(got.notice().contains("1 leaked special tokens removed"));
+    }
+
+    #[test]
+    fn a_runaway_of_leaked_tokens_is_cut() {
+        let text = format!("start\n{}end", "<｜end▁of▁sentence｜>\n".repeat(500));
+        let got = elide(&text).expect("degenerate");
+        assert_eq!(got.leaked_tokens, 500);
+        assert!(got.text.starts_with("start\n"));
+        assert!(got.text.lines().count() < 50, "{} lines", got.text.lines().count());
+    }
+
+    #[test]
+    fn tokens_strewn_over_a_long_answer_cost_no_prose() {
+        let lines: Vec<String> = (0..100).map(|i| format!("line {i}")).collect();
+        let text = lines.join("\n").replace("0\n", "0<｜end▁of▁sentence｜>\n");
+        let text = text.replace("5\n", "5<｜User｜>\n").replace("7\n", "7<｜User｜>\n");
+        let got = elide(&text).expect("degenerate");
+        assert_eq!((got.leaked_tokens, got.text), (30, lines.join("\n")));
+    }
+
+    #[test]
+    fn looping_dsml_markup_before_a_leaked_token_is_elided() {
+        let block = "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"x\">\n\
+                     </｜DSML｜invoke>\n</｜DSML｜function_calls>\n";
+        let text = format!("Calling it.\n{}<｜end▁of▁sentence｜>", block.repeat(100));
+        let got = elide(&text).expect("degenerate");
+        assert_eq!((got.repeated, got.leaked_tokens), (400, 1));
+        assert_eq!(got.text, "Calling it.\n\n… 400 repeated lines elided");
     }
 
     #[test]

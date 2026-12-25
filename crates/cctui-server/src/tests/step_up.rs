@@ -41,7 +41,8 @@ const MINTING: [&str; 9] = [
 const REMOVING: [&str; 2] = ["/admin/users/{id}/passkeys/{passkey}", "/passkeys/{id}"];
 
 /// Every PATCH that can give an account or a key more rights.
-const WIDENING: [&str; 2] = ["/users/{id}/acls", "/users/{id}/keys/{kid}/acls"];
+const WIDENING: [&str; 3] =
+    ["/admin/users/{id}", "/users/{id}/acls", "/users/{id}/keys/{kid}/acls"];
 
 fn guarded() -> impl Iterator<Item = (Method, &'static str)> {
     let minting = MINTING.into_iter().map(|path| (Method::POST, path));

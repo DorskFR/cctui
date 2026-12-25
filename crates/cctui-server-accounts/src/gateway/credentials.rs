@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use chrono::Utc;
 use dashmap::DashMap;
+use tracing::Instrument;
 use uuid::Uuid;
 
 /// Raw account row as selected from the join (before decrypt).
@@ -32,6 +33,7 @@ pub type ReloadRow = (
     Option<String>,
     Option<String>,
     String,
+    Option<serde_json::Value>,
 );
 
 /// Resolve a session token to its bound account.
@@ -167,10 +169,7 @@ fn sha256(token: &str) -> String {
 
 /// Serializes refreshes of one account across replicas: refresh tokens are
 /// single-use, so two replicas spending the same one lose the account.
-async fn lock_refresh(
-    state: &impl CredentialContext,
-    id: Uuid,
-) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, StatusCode> {
+async fn lock_refresh(state: &impl CredentialContext, id: Uuid) -> Result<RefreshLock, StatusCode> {
     let locked = async {
         let mut tx = state.pool().begin().await?;
         sqlx::query("SET LOCAL lock_timeout = '30s'").execute(&mut *tx).await?;
@@ -190,13 +189,29 @@ async fn lock_refresh(
 
 async fn refresh_locked(
     state: &impl CredentialContext,
-    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    tx: RefreshLock,
     acct: &Account,
 ) -> Result<String, StatusCode> {
-    match exchange(state, &mut tx, acct).await? {
-        Exchange::Adopted(access) => Ok(access),
-        Exchange::Rotated(rotated) => {
-            persist_rotated(state, tx, acct.id, &rotated).await;
+    let refresh_token = acct.refresh_token.clone().ok_or(StatusCode::BAD_GATEWAY)?;
+    let exchange = Exchange {
+        request: refresh_request(state, acct, &refresh_token)?,
+        tx,
+        pool: state.pool().clone(),
+        key: state.vault_key(),
+        account: acct.id,
+        refresh_token: refresh_token.clone(),
+    };
+    // On its own task: a caller that goes away must not drop the exchange between
+    // the provider rotating the pair and the save.
+    let exchanged = tokio::spawn(exchange.run().in_current_span()).await.map_err(|e| {
+        tracing::error!(account = %acct.id, "oauth refresh task failed: {e}");
+        StatusCode::BAD_GATEWAY
+    })??;
+    match exchanged {
+        Exchanged::Refused { mut tx, status, error } => {
+            rejected(state, &mut tx, acct, &refresh_token, status, &error).await
+        }
+        Exchanged::Rotated(rotated) => {
             if let Some(org) = rotated.organization.as_deref() {
                 remember_organization_uuid(state, acct.id, org).await;
             }
@@ -206,10 +221,24 @@ async fn refresh_locked(
     }
 }
 
-enum Exchange {
-    /// Another refresh already stored a fresh pair.
-    Adopted(String),
+/// The transaction that holds an account's refresh lock.
+type RefreshLock = sqlx::Transaction<'static, sqlx::Postgres>;
+
+/// One spending of a refresh token, with everything it needs to outlive its caller.
+struct Exchange {
+    request: reqwest::RequestBuilder,
+    tx: RefreshLock,
+    pool: sqlx::PgPool,
+    key: Vec<u8>,
+    account: Uuid,
+    refresh_token: String,
+}
+
+enum Exchanged {
+    /// The new pair, already saved.
     Rotated(Rotated),
+    /// The lock is still held.
+    Refused { tx: RefreshLock, status: StatusCode, error: String },
 }
 
 struct Rotated {
@@ -221,22 +250,21 @@ struct Rotated {
     organization: Option<String>,
 }
 
-async fn exchange(
+/// Anthropic refreshes with a JSON body; OpenAI/Codex with a form-encoded body (matches the
+/// codex CLI + `CLIProxyAPI`).
+fn refresh_request(
     state: &impl CredentialContext,
-    conn: &mut sqlx::PgConnection,
     acct: &Account,
-) -> Result<Exchange, StatusCode> {
-    let refresh_token = acct.refresh_token.as_deref().ok_or(StatusCode::BAD_GATEWAY)?;
-    // Anthropic refreshes with a JSON body; OpenAI/Codex with a form-encoded
-    // body (matches the codex CLI + CLIProxyAPI).
-    let request = match acct.provider.as_str() {
+    refresh_token: &str,
+) -> Result<reqwest::RequestBuilder, StatusCode> {
+    match acct.provider.as_str() {
         "anthropic" => {
             let body = serde_json::json!({
                 "grant_type": "refresh_token",
                 "refresh_token": refresh_token,
                 "client_id": anthropic_client_id(),
             });
-            state.http_client().post(state.anthropic_token_url()).json(&body)
+            Ok(state.http_client().post(state.anthropic_token_url()).json(&body))
         }
         "openai" => {
             let form = [
@@ -245,30 +273,45 @@ async fn exchange(
                 ("client_id", &openai_client_id()),
                 ("scope", "openid profile email"),
             ];
-            state.http_client().post(state.openai_token_url()).form(&form)
+            Ok(state.http_client().post(state.openai_token_url()).form(&form))
         }
-        _ => return Err(StatusCode::BAD_GATEWAY),
-    };
-    let resp = request.send().await.map_err(|e| {
-        tracing::error!(account = %acct.id, "oauth refresh transport error: {e}");
-        StatusCode::BAD_GATEWAY
-    })?;
-    if !resp.status().is_success() {
-        return rejected(state, conn, acct, refresh_token, resp).await;
+        _ => Err(StatusCode::BAD_GATEWAY),
     }
-    let tok: TokenResponse = resp.json().await.map_err(|e| {
-        tracing::error!(account = %acct.id, "oauth refresh decode error: {e}");
-        StatusCode::BAD_GATEWAY
-    })?;
-    let key = state.vault_key();
-    Ok(Exchange::Rotated(Rotated {
-        enc_access: cctui_crypto::encrypt(&tok.access_token, &key),
-        enc_refresh: tok.refresh_token.as_deref().map(|r| cctui_crypto::encrypt(r, &key)),
-        expires_at: tok.expires_in.map(|s| Utc::now() + chrono::Duration::seconds(s)),
-        organization: tok.organization.and_then(|o| o.uuid),
-        spent_refresh: refresh_token.to_owned(),
-        access_token: tok.access_token,
-    }))
+}
+
+impl Exchange {
+    async fn run(self) -> Result<Exchanged, StatusCode> {
+        let Self { request, tx, pool, key, account, refresh_token } = self;
+        let resp = request.send().await.map_err(|e| {
+            tracing::error!(%account, "oauth refresh transport error: {e}");
+            StatusCode::BAD_GATEWAY
+        })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            // Only the OAuth error code is read from the body, never echoed whole.
+            let error = resp
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|b| b.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+                .unwrap_or_else(|| "unknown".to_owned());
+            return Ok(Exchanged::Refused { tx, status, error });
+        }
+        let tok: TokenResponse = resp.json().await.map_err(|e| {
+            tracing::error!(%account, "oauth refresh decode error: {e}");
+            StatusCode::BAD_GATEWAY
+        })?;
+        let rotated = Rotated {
+            enc_access: cctui_crypto::encrypt(&tok.access_token, &key),
+            enc_refresh: tok.refresh_token.as_deref().map(|r| cctui_crypto::encrypt(r, &key)),
+            expires_at: tok.expires_in.map(|s| Utc::now() + chrono::Duration::seconds(s)),
+            organization: tok.organization.and_then(|o| o.uuid),
+            spent_refresh: refresh_token,
+            access_token: tok.access_token,
+        };
+        persist_rotated(&pool, &key, tx, account, &rotated).await;
+        Ok(Exchanged::Rotated(rotated))
+    }
 }
 
 /// A refusal is terminal only when the stored refresh token is still the one
@@ -278,16 +321,9 @@ async fn rejected(
     conn: &mut sqlx::PgConnection,
     acct: &Account,
     refresh_token: &str,
-    resp: reqwest::Response,
-) -> Result<Exchange, StatusCode> {
-    let status = resp.status();
-    // Only the OAuth error code is read from the body, never echoed whole.
-    let error = resp
-        .json::<serde_json::Value>()
-        .await
-        .ok()
-        .and_then(|b| b.get("error").and_then(|e| e.as_str()).map(str::to_owned));
-    let error = error.as_deref().unwrap_or("unknown");
+    status: StatusCode,
+    error: &str,
+) -> Result<String, StatusCode> {
     tracing::error!(account = %acct.id, %status, error, "oauth refresh rejected");
     if !refresh_rejection_is_terminal(status.as_u16()) {
         return Err(StatusCode::BAD_GATEWAY);
@@ -298,7 +334,8 @@ async fn rejected(
         let fresh =
             access_token_is_fresh(stored.access_token.as_deref(), stored.expires_at, Utc::now());
         return match (fresh, stored.access_token) {
-            (true, Some(access)) => Ok(Exchange::Adopted(access)),
+            // Another refresh already stored a fresh pair.
+            (true, Some(access)) => Ok(access),
             _ => Err(StatusCode::BAD_GATEWAY),
         };
     }
@@ -320,13 +357,13 @@ const SAVE_RETRY_BACKOFF: [Duration; 3] =
 /// The provider already spent the old refresh token, so the rotated pair is
 /// retried on fresh connections rather than dropped.
 async fn persist_rotated(
-    state: &impl CredentialContext,
-    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    pool: &sqlx::PgPool,
+    key: &[u8],
+    mut tx: RefreshLock,
     id: Uuid,
     rotated: &Rotated,
 ) {
-    let key = state.vault_key();
-    let saved = match store_rotated(&mut tx, &key, id, rotated).await {
+    let saved = match store_rotated(&mut tx, key, id, rotated).await {
         Ok(()) => tx.commit().await,
         Err(e) => {
             drop(tx);
@@ -338,8 +375,8 @@ async fn persist_rotated(
         tracing::warn!(account = %id, "persist refreshed token failed, retrying: {last}");
         tokio::time::sleep(delay).await;
         let attempt = async {
-            let mut tx = state.pool().begin().await?;
-            store_rotated(&mut tx, &key, id, rotated).await?;
+            let mut tx = pool.begin().await?;
+            store_rotated(&mut tx, key, id, rotated).await?;
             tx.commit().await
         };
         match attempt.await {
@@ -389,6 +426,23 @@ async fn store_rotated(
 const REFRESH_REJECTION_BACKOFF: Duration = Duration::from_mins(10);
 
 static REFRESH_REJECTIONS: LazyLock<RefreshRejections> = LazyLock::new(RefreshRejections::default);
+
+/// Access tokens the provider refused right after a forced refresh issued them:
+/// refreshing again would not help, so for a while it is not tried.
+static REFUSED_FRESH_TOKENS: LazyLock<RefreshRejections> =
+    LazyLock::new(RefreshRejections::default);
+
+/// Note that `fresh`, a token a forced refresh just returned, was refused too.
+pub fn hold_forced_refresh(account: Uuid, fresh: &str) {
+    REFUSED_FRESH_TOKENS.record(account, sha256(fresh), Instant::now());
+}
+
+/// Whether a forced refresh for the refused token `rejected` is held back by
+/// [`hold_forced_refresh`]. Any other token, a new login's included, is not.
+#[must_use]
+pub fn forced_refresh_held(account: Uuid, rejected: &str) -> bool {
+    REFUSED_FRESH_TOKENS.recently_rejected(account, &sha256(rejected), Instant::now())
+}
 
 /// A 400 (`invalid_grant`: revoked, rotated elsewhere or expired) or 401 from
 /// the token endpoint will not heal on retry; a 429 or 5xx might.
@@ -513,7 +567,7 @@ pub async fn reload_account(state: &impl CredentialContext, id: Uuid) -> Option<
 async fn reload_with<'e>(db: impl sqlx::PgExecutor<'e>, key: &[u8], id: Uuid) -> Option<Account> {
     let row: Option<ReloadRow> = sqlx::query_as(
         "SELECT provider, encrypted_access_token, encrypted_refresh_token, expires_at, \
-                    provider_account_id, base_url, auth_scheme \
+                    provider_account_id, base_url, auth_scheme, provider_settings \
              FROM account_providers WHERE id = $1",
     )
     .bind(id)
@@ -521,8 +575,16 @@ async fn reload_with<'e>(db: impl sqlx::PgExecutor<'e>, key: &[u8], id: Uuid) ->
     .await
     .ok()
     .flatten();
-    let (provider, enc_access, enc_refresh, expires_at, provider_account_id, base_url, auth_scheme) =
-        row?;
+    let (
+        provider,
+        enc_access,
+        enc_refresh,
+        expires_at,
+        provider_account_id,
+        base_url,
+        auth_scheme,
+        provider_settings,
+    ) = row?;
     Some(Account {
         id,
         provider,
@@ -532,11 +594,11 @@ async fn reload_with<'e>(db: impl sqlx::PgExecutor<'e>, key: &[u8], id: Uuid) ->
         provider_account_id,
         base_url,
         auth_scheme,
-        // Only the token-refresh and usage-fetch paths reload; soft limits and
-        // request shaping run off `resolve_account`.
+        // Only the token-refresh and usage-fetch paths reload; soft limits run
+        // off `resolve_account`. The usage fetch reads the billing key name.
         soft_limits: cctui_proto::api::soft_limit::SoftLimits::default(),
         usage_notices: cctui_proto::api::gateway::UsageNotices::default(),
-        provider_settings: None,
+        provider_settings,
         rate_limits: cctui_proto::api::gateway::RateLimits::default(),
     })
 }
@@ -1031,6 +1093,34 @@ mod host_boundary_tests {
         host.pool.close().await;
     }
 
+    #[tokio::test]
+    async fn a_reloaded_account_names_its_billing_key() {
+        let Some(pool) = provider_pool("core_reload_provider_settings").await else { return };
+        let host = Host::new(pool, "http://127.0.0.1:1/unused".into());
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO account_providers (id, user_id, account_id, provider, auth_scheme, \
+                 provider_settings) \
+             VALUES ($1, $2, $3, 'fireworks', 'bearer', $4)",
+        )
+        .bind(id)
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(serde_json::json!({ "billing_api_key_name": "cctui" }))
+        .execute(&host.pool)
+        .await
+        .unwrap();
+
+        let acct = reload_account(&host, id).await.unwrap();
+        let settings = super::super::FireworksSettings::resolve(acct.provider_settings.as_ref());
+        assert_eq!(
+            settings.billing_api_key_name.as_deref(),
+            Some("cctui"),
+            "the usage read reconciles against this key's billing"
+        );
+        host.pool.close().await;
+    }
+
     async fn slow_token(
         axum::extract::State(calls): axum::extract::State<Arc<AtomicUsize>>,
         axum::Form(form): axum::Form<std::collections::HashMap<String, String>>,
@@ -1105,6 +1195,51 @@ mod host_boundary_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "the refresh token is spent once");
         assert!(a.reauth.is_empty() && b.reauth.is_empty());
         let stored = reload_account(&a, prov).await.unwrap();
+        assert_eq!(stored.refresh_token.as_deref(), Some("rotated-refresh"));
+        server.abort();
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_goes_away_mid_refresh_does_not_lose_the_rotated_pair() {
+        let Some(url) = cctui_server_kernel::test_support::db_url("gateway_dropped_refresh") else {
+            return;
+        };
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().max_connections(4).connect(&url).await.unwrap();
+        let (uid, prov) = seed_shared_provider(&pool, "old-refresh").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_url = format!("http://{}/token", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route("/token", axum::routing::post(slow_token))
+            .with_state(calls.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let host = Host::new(pool.clone(), token_url);
+        let mut acct = account("oauth");
+        acct.id = prov;
+        acct.access_token = None;
+        acct.refresh_token = Some("old-refresh".into());
+
+        let spent = async {
+            while calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            token = current_access_token(&host, &acct) => {
+                panic!("the refresh ended before its caller left: {token:?}")
+            }
+            () = spent => {}
+        }
+
+        let next =
+            tokio::time::timeout(Duration::from_secs(10), current_access_token(&host, &acct))
+                .await
+                .expect("the next caller must not hang");
+        assert_eq!(next.unwrap(), "fresh-access", "the next caller finds the saved pair");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the spent token is not sent again");
+        let stored = reload_account(&host, prov).await.unwrap();
         assert_eq!(stored.refresh_token.as_deref(), Some("rotated-refresh"));
         server.abort();
         sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();

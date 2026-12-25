@@ -95,6 +95,22 @@ describe('splitInjected', () => {
 		expect(splitInjected(LEGACY_FOLLOWUP).blocks[1].body).toBe('**User:**\n\nq');
 	});
 
+	it.each([
+		['a > in a stored name', 'session="fix -> it" id="s1"', { session: 'fix -> it', id: 's1' }],
+		['a > written as an entity', 'session="fix -&gt; it" id="s1"', { session: 'fix -> it', id: 's1' }],
+		['a name that looks like an attribute', 'session="the id=" id="s1"', { session: 'the id=', id: 's1' }],
+		['the first of a name given twice', 'id="s1" id="s2"', { id: 's1' }],
+		['a quote left open', 'session="5" disk" id="s1"', { session: '5' }]
+	])('reads the tag to its end: %s', (_name, head, want) => {
+		const body = 'a "so > b';
+		const { blocks, prose } = splitInjected(
+			`<previous-conversation ${head}>\n${body}\n</previous-conversation>\n\nhi`
+		);
+		expect(blocks).toHaveLength(1);
+		expect(blocks[0].attrs).toMatchObject(want);
+		expect([blocks[0].body, prose]).toEqual([body, 'hi']);
+	});
+
 	it('keeps a nested legacy follow-up as one block', () => {
 		const content =
 			'<previous-conversation session="b" id="s2">\n**User:**\n\n' +

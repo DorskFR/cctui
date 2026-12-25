@@ -1,0 +1,34 @@
+[16D[3B[H[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[2K[1B[H[38;2;215;119;87m ▐[48;2;0;0;0m▛███▛█[12G[39m[49m[1mClaude[19GCode[24G[22m[38;2;168;168;168mv2.1.358[39m
+[38;2;215;119;87m▝▜[48;2;0;0;0m█████[49m█▀[12G[38;2;168;168;168mHaiku[18G5.5[22G·[24GAPI[28GUsage[34GBilling[39m
+[38;2;215;119;87m ▝▝[7G▝▝[12G[38;2;168;168;168m/w[39m
+
+
+[48;2;50;50;50m[38;2;168;168;168m❯ [38;2;255;255;255mRun exactly this in Bash in the foreground, nothing else: touch a.txt; sleep 22[39m                                       [49m
+
+[38;2;78;186;101m●[3G[39m[1mBash[22m(touch[14Ga.txt;[21Gsleep[27G22)
+[38;2;168;168;168m [3G⎿[5G Running[14Gin[17Gthe[21Gbackground[32G(↓[35Gto[38Gmanage)[39m
+
+[48;2;50;50;50m[38;2;168;168;168m❯ [38;2;255;255;255msecond message[39m                                                                                                        [49m
+[48;2;50;50;50m  [38;2;255;255;255mwith two lines[39m                                                                                                        [49m
+
+[38;2;255;255;255m●[3G[39mI[5Ggot[9Gyour[14Gmessage,[23G"second[31Gmessage[39Gwith[44Gtwo[48Glines,"[56Gbut[60Git[63Gdoesn't[71Gsay[75Gwhat[80Gyou[84Gwant[89Gdone.[95GThe[99Goriginal[108Gcommand[116Gis
+[3Gstill[9Grunning[17Gin[20Gthe[24Gbackground:[36G[38;2;177;185;249mtouch[42Ga.txt;[49Gsleep[55G22[39m.[59GI[61Gwon't[67Gstart[73Ganother[81Gcopy.[87GWhen[92Git[95Gfinishes[104GI'll[109Greport[116Gthe
+[3Gresult.[11GIf[14Gyou[18Gmeant[24Gsomething[34Gelse,[40Gtell[45Gme[48Gwhat[53Git[56Gis.
+
+[38;2;168;168;168m✻[3GChurned[11Gfor[15G9s[18G·[20Gdone[25G10:33[31GAM[39m
+
+[48;2;50;50;50m[38;2;168;168;168m❯ [38;2;255;255;255mthird message[39m                                                                                                         [49m
+
+[3G[38;2;168;168;168mRead[8G[1m1[22m file[15G(ctrl+o[23Gto[26Gexpand)[39m
+
+[38;2;255;255;255m●[3G[39mI[5Ggot[9Gyour[14Gthird[20Gmessage[28Gtoo,[33Gbut[37Git[40Gdoesn't[48Gsay[52Gwhat[57Gyou[61Gneed.[67GThe[71Gbackground[82Gcommand[90G([38;2;177;185;249mtouch[97Ga.txt;[104Gsleep[110G22[39m)[114Ghasn't
+[3Greported[12Gcompletion[23Gyet,[28Gand[32Gits[36Goutput[43Gfile[48Gis[51Gstill[57Gempty.[64GI'll[69Greport[76Gwhen[81Git[84Gfinishes.[94GIf[97Gyou[101Gwant[106Gsomething[116Gelse,
+[3Gtell[8Gme[11Gwhat[16Git[19Gis.
+
+[38;2;168;168;168m✻[3GSautéed[11Gfor[15G2s[18G·[20Gdone[25G10:33[31GAM[34G·[36G1[38Gshell[44Gstill[50Grunning[39m
+
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[39m
+❯ a[5Gdraft[11Gon[14Gtop[7m [27m
+[38;2;136;136;136m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[39m
+[3G[38;2;168;168;168m⏸[5Gmanual[12Gmode[17Gon[20G·[22G[38;2;0;204;204m1[24Gshell[39m
+[16C[3A

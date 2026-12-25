@@ -114,7 +114,7 @@ const block = (attrs: string, body: string) => `<cctui-previous-conversation ${a
 // comes last, a standard one when blank. Every form of brief at both sides of the limit.
 it('tells the new session what came before', () => {
 	const session = { id: 's"1', name: 'a <"b"> & c', working_dir: '/w' };
-	const attrs = 'session="a &lt;&quot;b&quot;> &amp; c" id="s&quot;1"';
+	const attrs = 'session="a &lt;&quot;b&quot;&gt; &amp; c" id="s&quot;1"';
 	const fits = 'é'.repeat(INLINE_BRIEF_MAX_BYTES / 2);
 	for (const [instruction, ask] of [[undefined, 'Continue from this.'], [' ', 'Continue from this.'], [' go ', 'go']])
 		for (const text of ['b', fits, `${fits}x`])

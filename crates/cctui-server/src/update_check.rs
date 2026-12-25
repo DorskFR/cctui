@@ -32,7 +32,7 @@ use tokio::sync::RwLock;
 
 pub use cctui_proto::api::version::ReleaseNote;
 
-const RELEASES_URL: &str = "https://api.github.com/repos/DorskFR/cctui/releases?per_page=30";
+const RELEASES_URL: &str = "https://api.github.com/repos/DorskFR/cctui/releases";
 /// How many releases newer than the running build are kept for the changelog.
 pub const MAX_NOTES: usize = 10;
 const INITIAL_DELAY: Duration = Duration::from_secs(15);
@@ -122,7 +122,7 @@ impl UpdateCheck {
 
     /// Ask GitHub, and the newest release which server it contains.
     async fn probe(&self, http: &reqwest::Client) -> Result<(), String> {
-        let releases = fetch_releases(http).await?;
+        let releases = fetch_releases(http, RELEASES_URL).await?;
         let scopes = scope_urls(&releases);
         self.record_all(releases).await;
         let Some(latest) = self.newer().await else { return Ok(()) };
@@ -275,19 +275,36 @@ pub async fn task(check: Arc<UpdateCheck>, http: reqwest::Client) {
     }
 }
 
-async fn fetch_releases(http: &reqwest::Client) -> Result<Vec<GithubRelease>, String> {
+/// The newest page of releases plus the one marked latest: enough betas in a
+/// row push the newest stable release off the page.
+async fn fetch_releases(http: &reqwest::Client, url: &str) -> Result<Vec<GithubRelease>, String> {
+    let page = fetch_json::<Vec<GithubRelease>>(http, &format!("{url}?per_page=30")).await?;
+    let mut releases = page.ok_or("github does not know the repository")?;
+    let latest = fetch_json::<GithubRelease>(http, &format!("{url}/latest")).await?;
+    releases.extend(latest.filter(|l| releases.iter().all(|r| r.tag_name != l.tag_name)));
+    Ok(releases)
+}
+
+/// `None` for a 404, which `/latest` answers while no stable release exists.
+async fn fetch_json<T: serde::de::DeserializeOwned>(
+    http: &reqwest::Client,
+    url: &str,
+) -> Result<Option<T>, String> {
     let resp = http
-        .get(RELEASES_URL)
+        .get(url)
         .header("User-Agent", format!("cctui/{CURRENT}"))
         .header("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(20))
         .send()
         .await
         .map_err(|e| e.to_string())?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     if !resp.status().is_success() {
         return Err(format!("github returned {}", resp.status()));
     }
-    resp.json::<Vec<GithubRelease>>().await.map_err(|e| e.to_string())
+    resp.json::<T>().await.map(Some).map_err(|e| e.to_string())
 }
 
 /// Parse `a.b.c[-pre]` into numeric components; anything unparsable is 0.
@@ -435,6 +452,38 @@ mod tests {
         c.record_all(vec![rel("v0.0.1", "old")]).await;
         assert_eq!(c.newer().await, None);
         assert!(c.notes().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stable_release_behind_a_page_of_betas_is_still_offered() {
+        use axum::routing::get;
+        let release = |tag: String, prerelease: bool| {
+            let url = format!("https://example/{tag}");
+            serde_json::json!({"tag_name": tag, "html_url": url, "prerelease": prerelease})
+        };
+        let betas: Vec<_> =
+            (1..=30).rev().map(|n| release(format!("v999.1.0-beta.{n}"), true)).collect();
+        let stable = release("v999.0.0".into(), false);
+        let (listed, marked) = (stable.clone(), stable.clone());
+        let app = axum::Router::new()
+            .route("/releases", get(move || async move { axum::Json(betas) }))
+            .route("/releases/latest", get(move || async move { axum::Json(stable) }))
+            .route("/both", get(move || async move { axum::Json([listed]) }))
+            .route("/both/latest", get(move || async move { axum::Json(marked) }))
+            .route("/none", get(|| async { axum::Json(serde_json::json!([])) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = crate::build_http_client();
+
+        let c = UpdateCheck::default();
+        c.record_all(fetch_releases(&http, &format!("{base}/releases")).await.unwrap()).await;
+        assert_eq!(c.newer().await.map(|l| l.version), Some("999.0.0".into()));
+        let both = fetch_releases(&http, &format!("{base}/both")).await.unwrap();
+        assert_eq!(both.len(), 1, "a release on the page is not listed twice");
+        let none = fetch_releases(&http, &format!("{base}/none")).await.unwrap();
+        assert!(none.is_empty(), "no stable release yet is no failure");
+        server.abort();
     }
 
     #[tokio::test]

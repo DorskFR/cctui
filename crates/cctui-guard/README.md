@@ -311,6 +311,7 @@ layer's `[name]:` replaces a set and `[name]+:` extends it, so the prompt author
 inline definitions always win — the prompt is a self-contained artifact to
 review, hash, and edit. `--rules` is retained for backward compatibility. An
 unreadable `[rules]` import is a lint error and refuses startup (fail closed);
+so does a step number used twice, since the later step would replace the earlier one;
 `lint --explain` prints each set's effective source (`inline`, `[rules] <path>`,
 `--rules`, `--rules-base`).
 

@@ -23,7 +23,7 @@ impl IndexSpec {
     }
 }
 
-pub const SPECS: [IndexSpec; 6] = [
+pub const SPECS: [IndexSpec; 7] = [
     IndexSpec {
         name: "idx_stream_events_unread_reply",
         table: "stream_events",
@@ -66,6 +66,13 @@ pub const SPECS: [IndexSpec; 6] = [
         name: "idx_daemon_blobs_created_at_hash",
         table: "daemon_blobs",
         tail: "(created_at, hash)",
+        search: false,
+    },
+    IndexSpec {
+        name: "idx_session_token_usage_provider_created",
+        table: "session_token_usage",
+        tail: "(provider_id, created_at)
+            WHERE provider_id IS NOT NULL",
         search: false,
     },
 ];
@@ -272,6 +279,9 @@ mod tests {
         ));
         let blob_refs = normalize(include_str!("../schema/0045_blob_reference_hash_indexes.sql"));
         let blob_order = normalize(include_str!("../schema/0051_blob_sweep_order_index.sql"));
+        let usage = normalize(include_str!(
+            "../../cctui-server-kernel/schema/core/0026_usage_provider.sql"
+        ));
         for spec in SPECS {
             let definition =
                 normalize(&format!("{} ON public.{} {}", spec.name, spec.table, spec.tail));
@@ -279,6 +289,7 @@ mod tests {
                 "search_chunks" => &search,
                 "stream_events" => &unread,
                 "daemon_blobs" => &blob_order,
+                "session_token_usage" => &usage,
                 _ => &blob_refs,
             };
             assert!(migration.contains(&definition), "{} drifted from its migration", spec.name);

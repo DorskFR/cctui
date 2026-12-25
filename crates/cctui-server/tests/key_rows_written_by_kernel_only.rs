@@ -161,7 +161,7 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
     (
         "cctui-server-accounts/src/gateway/mint.rs",
         "session_tokens write",
-        "insert into session_tokens (token_hash, session_id, account_id, encrypted_token, expires_at, user_id) values ($1, $2, $3, $4, $5, $6)",
+        "insert into session_tokens (token_hash, session_id, account_id, encrypted_token, expires_at, user_id, pool_id) values ($1, $2, $3, $4, $5, $6, (select st.pool_id from session_tokens st join account_providers oa on oa.id = st.account_id where st.session_id = $2 and oa.family = $7 order by st.created_at desc limit 1))",
         "minting a session's provider token: the gateway credential, not a cctui login",
     ),
     (

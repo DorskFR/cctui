@@ -1,5 +1,10 @@
 use super::*;
+use cctui_server_kernel::auth::Scope;
 use cctui_server_kernel::bus::NoopTransport;
+use cctui_server_sessions::inbox::claim::LaneFilter;
+use cctui_server_sessions::inbox::queued::OWNER_GONE;
+
+const SPAWN: &[Scope] = &[Scope::Read, Scope::Spawn, Scope::Dispatch];
 
 fn test_bus() -> Bus {
     Bus::new(Box::new(NoopTransport))
@@ -31,9 +36,13 @@ async fn seed_draft(pool: &sqlx::PgPool, name: &str) -> String {
     seed_owned_draft(pool, name).await.0
 }
 
-async fn seed_owned_draft(pool: &sqlx::PgPool, name: &str) -> (String, uuid::Uuid) {
-    let uid = uuid::Uuid::new_v4();
-    let machine = uuid::Uuid::new_v4();
+async fn set_ceiling(pool: &sqlx::PgPool, uid: Uuid, scopes: &[Scope]) {
+    let mut conn = pool.acquire().await.unwrap();
+    cctui_server_kernel::store::acls::set_user_ceiling(&mut conn, uid, scopes).await.unwrap();
+}
+
+async fn seed_user(pool: &sqlx::PgPool, name: &str, scopes: &[Scope]) -> Uuid {
+    let uid = Uuid::new_v4();
     sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
         .bind(uid)
         .bind(format!("{name}-{uid}"))
@@ -41,6 +50,13 @@ async fn seed_owned_draft(pool: &sqlx::PgPool, name: &str) -> (String, uuid::Uui
         .execute(pool)
         .await
         .unwrap();
+    set_ceiling(pool, uid, scopes).await;
+    uid
+}
+
+async fn seed_owned_draft(pool: &sqlx::PgPool, name: &str) -> (String, uuid::Uuid) {
+    let uid = seed_user(pool, name, SPAWN).await;
+    let machine = uuid::Uuid::new_v4();
     sqlx::query("INSERT INTO machines (id, user_id, name, key_hash) VALUES ($1, $2, 'm', $3)")
         .bind(machine)
         .bind(uid)
@@ -165,18 +181,13 @@ async fn auto_archive_intents(pool: &sqlx::PgPool, spawn_key: &str) -> i64 {
         .unwrap()
 }
 
-async fn launch_scheduled_draft(
-    state: &AppState,
-    owner: Uuid,
-    machine: Uuid,
-    auto_archive: bool,
-) -> String {
+async fn store_draft(state: &AppState, machine: Uuid, auto_archive: bool) -> String {
     let req: cctui_proto::api::SpawnRequest = serde_json::from_value(serde_json::json!({
         "machine_id": machine.to_string(), "working_dir": "/w", "prompt": "nightly",
         "no_account": true, "save_draft": true, "auto_archive": auto_archive,
     }))
     .unwrap();
-    let draft = cctui_server_sessions::routes::spawn::store_spawn_row(
+    cctui_server_sessions::routes::spawn::store_spawn_row(
         state,
         &req,
         machine,
@@ -185,7 +196,16 @@ async fn launch_scheduled_draft(
     )
     .await
     .unwrap()
-    .to_string();
+    .to_string()
+}
+
+async fn launch_scheduled_draft(
+    state: &AppState,
+    owner: Uuid,
+    machine: Uuid,
+    auto_archive: bool,
+) -> String {
+    let draft = store_draft(state, machine, auto_archive).await;
     schedule(&state.pool, &state.bus, &draft, Some(owner), now()).await.unwrap();
     let events = claim(&state.pool, &draft).await;
     assert_eq!(events.len(), 1);
@@ -227,6 +247,78 @@ async fn a_scheduled_draft_keeps_its_auto_archive_intent() {
         .execute(&pool)
         .await
         .ok();
+}
+
+/// `(status, last_error)` of the schedule once the lane worker had its turn.
+async fn deliver(state: &AppState, draft: &str) -> (String, Option<String>) {
+    let lane = lane_of(&state.pool, draft).await;
+    let filter = LaneFilter { lane: Some(lane), machine: None };
+    cctui_server_sessions::inbox::deliver::deliver_due(state, 1, filter).await;
+    let (status, _, error) = event_of(&state.pool, draft).await;
+    (status, error)
+}
+
+#[tokio::test]
+async fn a_due_draft_starts_only_with_the_rights_its_author_has_then() {
+    let name = "scheduled_spawn_author_rights";
+    let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+    cctui_server_kernel::crypto::install_vault_key(vec![7u8; 32]);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .expect("connect test db");
+    let (_, owner) = seed_owned_draft(&pool, name).await;
+    let machine: Uuid = sqlx::query_scalar("SELECT id FROM machines WHERE user_id = $1")
+        .bind(owner)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let state = AppState::for_test(pool.clone());
+    let draft = store_draft(&state, machine, false).await;
+    let (tx, mut daemon) = tokio::sync::mpsc::channel(8);
+    state.bus.register_daemon(machine, Uuid::new_v4(), tx);
+
+    schedule(&pool, &state.bus, &draft, Some(owner), now()).await.unwrap();
+    set_ceiling(&pool, owner, &[Scope::Read, Scope::Dispatch]).await;
+    let mut pushed = state.bus.subscribe_server();
+    let (status, error) = deliver(&state, &draft).await;
+    assert_eq!(status, "dead");
+    assert!(error.as_deref().is_some_and(|e| e.contains("spawn scope")), "{error:?}");
+    let (st, user, _, reason) = next_launch_event(&mut pushed, &draft).expect("announced");
+    assert_eq!((st, user), (ScheduledLaunchState::Dead, Some(owner)));
+    assert_eq!(reason, error);
+    let listed = pending_for(&pool, std::slice::from_ref(&draft)).await.unwrap();
+    assert_eq!(listed[&draft].1, error, "the draft stays and shows the reason");
+
+    let admin = seed_user(&pool, name, &[Scope::Read, Scope::Spawn, Scope::Admin]).await;
+    schedule(&pool, &state.bus, &draft, Some(admin), now()).await.unwrap();
+    set_ceiling(&pool, admin, SPAWN).await;
+    let (status, error) = deliver(&state, &draft).await;
+    assert_eq!((status.as_str(), error.as_deref()), ("dead", Some("not your machine")));
+
+    schedule(&pool, &state.bus, &draft, Some(admin), now()).await.unwrap();
+    set_ceiling(&pool, admin, &[Scope::Read, Scope::Spawn, Scope::Admin]).await;
+    sqlx::query("UPDATE users SET disabled_at = now() WHERE id = $1")
+        .bind(admin)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, error) = deliver(&state, &draft).await;
+    assert_eq!((status.as_str(), error.as_deref()), ("dead", Some(OWNER_GONE)));
+    assert!(daemon.try_recv().is_err(), "nothing reached the daemon");
+
+    sqlx::query("UPDATE users SET disabled_at = NULL WHERE id = $1")
+        .bind(admin)
+        .execute(&pool)
+        .await
+        .unwrap();
+    schedule(&pool, &state.bus, &draft, Some(admin), now()).await.unwrap();
+    let answering =
+        cctui_server_sessions::routes::fs::answer_list_dirs(&state, machine, Ok(Vec::new()));
+    let (status, error) = deliver(&state, &draft).await;
+    drop(answering.await.unwrap());
+    assert_eq!((status.as_str(), error), ("delivered", None), "an admin may start it");
 }
 
 #[tokio::test]

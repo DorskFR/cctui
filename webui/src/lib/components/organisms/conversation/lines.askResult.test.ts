@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentEvent } from "@bindings/AgentEvent";
 import { allFilter } from "./filters";
+import { mergeEventSources } from "./format";
 import { buildLines, type LineBuildCtx } from "./lines";
 
 const ctx = (results: boolean): LineBuildCtx => ({
@@ -34,6 +35,35 @@ describe("AskUserQuestion results", () => {
     );
     expect(lines.map((l) => l.role)).toEqual(["tool", "result"]);
     expect(lines[1].tool).toBe("AskUserQuestion");
+  });
+
+  it("stay apart when questions are asked at once or again", () => {
+    const call = (seq: number, id: string, text: string) => ({
+      type: "tool_call",
+      tool: "AskUserQuestion",
+      input: { questions: [{ question: text, options: [{ label: "Red" }] }] },
+      ts: seq,
+      seq,
+      tool_use_id: id,
+    });
+    const refusal = (seq: number, id: string) => ({
+      type: "tool_result",
+      output_summary: "User declined to answer questions",
+      ts: seq,
+      seq,
+      tool_use_id: id,
+    });
+    const stored = [
+      call(1, "a", question),
+      call(2, "b", "Which font?"),
+      refusal(3, "a"),
+      refusal(4, "b"),
+      call(5, "c", question),
+      refusal(6, "c"),
+    ] as unknown as AgentEvent[];
+    const live = stored.map((e) => ({ ...e, ts: Number(e.ts) + 100 }));
+    const lines = buildLines(mergeEventSources(stored, [], live), ctx(false));
+    expect(lines.map((l) => l.toolUseId)).toEqual(["a", "b", "a", "b", "c", "c"]);
   });
 
   it("leave other results to the filter", () => {

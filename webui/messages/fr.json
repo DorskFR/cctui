@@ -3529,6 +3529,7 @@
 	"share_not_kept": "Cet appareil n'a pas pu garder le partage. Libérez de l'espace, puis réessayez.",
 	"share_files_gone": "Les fichiers partagés ont disparu. Partagez-les à nouveau.",
 	"share_session_gone": "Cette session est fermée. Choisissez-en une autre.",
+	"share_giving": "Ajout à la session…",
 	"share_target_lost_title": "Ce partage n'est pas arrivé dans cctui",
 	"share_target_lost_body": "L'application n'était pas encore prête, le contenu partagé a été perdu. cctui est prêt maintenant : partagez à nouveau.",
 	"share_target_lost_action": "Aller aux sessions",

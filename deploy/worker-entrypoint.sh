@@ -1650,6 +1650,15 @@ phase_callback() {
 # export the PreToolUse hook env for Claude Code. Skipped when there is no
 # prompt or no step markers.
 GUARD_ON=off
+# A process that has ended stays as a zombie until this shell waits for it.
+guard_ended() {
+    [ ! -r "/proc/$GUARD_PID/stat" ] && return 0
+    case "$(cat "/proc/$GUARD_PID/stat" 2>/dev/null)" in
+        *") Z "*|"") return 0 ;;
+    esac
+    return 1
+}
+
 phase_guard() {
     _rules="${GUARD_RULES_FILE:-$CONTEXT_DIR/guard-rules.md}"
     if [ ! -f "$_rules" ]; then
@@ -1715,8 +1724,16 @@ phase_guard() {
     _i=0
     while [ "$_i" -lt 20 ]; do
         curl -fsS "http://127.0.0.1:${GUARD_PORT}/health" >/dev/null 2>&1 && break
+        # It ends at once on a prompt or rules it can't read. Started all the
+        # same, the agent would find every tool call blocked.
+        guard_ended && break
         _i=$((_i + 1)); sleep 0.25
     done
+    if guard_ended; then
+        # Once more, for the reason alone: the first one's output went to the log.
+        _why=$(timeout 5 cctui-guard "$@" 2>&1 | tail -n 1)
+        fail_dispatch "cctui-guard refused to start, so the agent was not started: $_why"
+    fi
     GUARD_ON=on
     # PreToolUse hook env for Claude Code (the agent's settings reference these).
     export CCTUI_GUARD_URL="http://127.0.0.1:${GUARD_PORT}"

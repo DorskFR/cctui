@@ -42,6 +42,10 @@ pub async fn on_relay_event<S: SessionsContext>(
         AdapterEvent::GuardStepState { local_id, state: step } => {
             crate::guard_step::record_and_broadcast(state.bus(), local_id, step);
         }
+        AdapterEvent::ReplyHeld { command_id, .. } => {
+            let held = cctui_server_kernel::bus::VoiceEvent::Held { id: command_id };
+            state.bus().publish_voice(held);
+        }
         AdapterEvent::CommandResult { command_id, ok, error } => {
             on_command_result(state, machine_id, user_id, command_id, ok, error).await;
         }
@@ -59,6 +63,12 @@ async fn on_command_result<S: SessionsContext>(
 ) {
     if !ok {
         tracing::warn!(%command_id, ?error, "command failed on daemon");
+        // Before the client hears of it: its retry carries the same turn.
+        if let Err(e) =
+            crate::turn_dedupe::release_command(state.pool(), machine_id, command_id).await
+        {
+            tracing::warn!(%command_id, "releasing a refused turn failed: {e}");
+        }
     }
     verdict::on_command_result(state.pool(), machine_id, command_id, ok, error.as_deref()).await;
     let known = match state.machine_launches_find(&command_id.to_string(), None).await {

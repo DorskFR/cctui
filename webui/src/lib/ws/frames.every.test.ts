@@ -34,9 +34,17 @@ const tag = (name: string, body: string) => `<${name} n="1">\n${body}\n</${name}
 // The line under a session is the user's words alone, without what cctui put before them unless there
 // is nothing else, on one line and cut after 200 characters, counted as people see them.
 it('writes the last message in one line', () => {
-	const heads = [tag('cctui-session-context', 'c'), tag('previous-conversation', 'p'), tag('cctui-previous-sessions', tag('cctui-previous-conversation', 'x')), tag('cctui-children', 'k'), tag('cctui-held-messages', 'h')];
+	const heads = [
+		tag('cctui-session-context', 'c'),
+		tag('previous-conversation', 'p'),
+		tag('cctui-previous-sessions', tag('cctui-previous-conversation', 'x')),
+		tag('cctui-children', 'c'),
+		tag('cctui-held-messages', 'h'),
+		tag('previous-conversation', tag('previous-conversation', 'x')),
+		'<cctui-previous-conversation session="fix -> it" id="s">\np\n</cctui-previous-conversation>'
+	];
 	for (const text of words(['a', ' ', '\n'], 4))
-		for (const before of [[], [heads[0]], [heads[1]], [heads[0], heads[1]], [heads[2]], [heads[3]], [heads[4], heads[3]]])
+		for (const before of [[], [heads[0]], [heads[1]], [heads[0], heads[1]], ...heads.slice(2).map((h) => [h])])
 			for (const mark of ['', '▷ User: ']) {
 				const line = (text.match(/a+/g) ?? []).join(' ');
 				const all = [...before, text].join('\n\n').split(/\s+/).filter((w) => w !== '').join(' ');

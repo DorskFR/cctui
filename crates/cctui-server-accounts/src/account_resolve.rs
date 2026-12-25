@@ -9,7 +9,7 @@
 //! Election reuses the ranker in [`crate::account_pick`]; there is exactly one
 //! of those, and this module does not add a second.
 pub use cctui_server_kernel::accounts_types::{
-    AccountResolutionContext, Bound, LIVENESS_ACTIVE_SECS, ResolveError,
+    AccountRef, AccountResolutionContext, Bound, LIVENESS_ACTIVE_SECS, ResolveError,
 };
 
 use crate::store::account_redirects;
@@ -44,6 +44,7 @@ pub fn choose_target(name: &str, account_exists: bool, pool: Option<AccountPool>
 /// The member an election bound, with what decided it (for the log).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Elected {
+    pub id: Uuid,
     pub name: String,
     /// Raw margin of the window that decided, `None` without usage data.
     pub headroom_pct: Option<f64>,
@@ -72,8 +73,8 @@ pub fn elect(
         pick_account(candidates, model, now)
     };
     match pick {
-        Pick::Chosen { name, headroom_pct, score, resets_at } => {
-            Ok(Elected { name, headroom_pct, score, resets_at })
+        Pick::Chosen { id, name, headroom_pct, score, resets_at } => {
+            Ok(Elected { id, name, headroom_pct, score, resets_at })
         }
         Pick::Exhausted(blocked) => {
             let detail = blocked
@@ -195,7 +196,7 @@ async fn account_exists(
 ///
 /// Usage is measured through any redirect chain, so a member pointed elsewhere
 /// by an explicit rule is scored on the credential that will actually serve.
-/// The elected *name* stays the member's, so mint applies that rule as it
+/// The elected account stays the member, so mint applies that rule as it
 /// would for any launch.
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, pool_id = %pool.id))]
 pub async fn elect_pool_member(
@@ -204,7 +205,7 @@ pub async fn elect_pool_member(
     family: Family,
     model: Option<&str>,
     pool: &AccountPool,
-) -> Result<String, ResolveError> {
+) -> Result<AccountRef, ResolveError> {
     let members = account_pools::usable_members(state.pool(), pool.id, user_id, family.label())
         .await
         .map_err(logged!("reading account pool members", ResolveError::Db))?;
@@ -270,6 +271,7 @@ pub async fn elect_pool_member(
         .zip(usages)
         .zip(&effective)
         .map(|((m, usage), provider)| crate::account_pick::Candidate {
+            id: m.account_id,
             name: m.name.clone(),
             windows: usage
                 .as_ref()
@@ -285,14 +287,14 @@ pub async fn elect_pool_member(
         .collect();
 
     let elected = elect(&pool.name, &pool.strategy, &candidates, model, chrono::Utc::now())?;
-    let in_flight = candidates.iter().find(|c| c.name == elected.name).map_or(0, |c| c.in_flight);
+    let in_flight = candidates.iter().find(|c| c.id == elected.id).map_or(0, |c| c.in_flight);
     tracing::info!(
         %user_id, account = %elected.name, pool = %pool.name, strategy = %pool.strategy,
         family = %family.label(), headroom_pct = elected.headroom_pct, score = elected.score,
         resets_at = elected.resets_at.map(|t| t.to_rfc3339()), in_flight,
         "pool account: bound a member of the pool"
     );
-    Ok(elected.name)
+    Ok(AccountRef::picked(elected.id, elected.name))
 }
 
 /// The pool half of resolution only: `name` must name a pool.
@@ -303,7 +305,7 @@ pub async fn resolve_pool(
     family: Family,
     model: Option<&str>,
     pool_name: &str,
-) -> Result<(String, Uuid), ResolveError> {
+) -> Result<(AccountRef, Uuid), ResolveError> {
     let pool = account_pools::by_name(state.pool(), user_id, pool_name)
         .await
         .map_err(logged!("resolving account pool", ResolveError::Db))?
@@ -322,7 +324,7 @@ pub async fn resolve_pool_by_id(
     family: Family,
     model: Option<&str>,
     pool_id: Uuid,
-) -> Result<(String, Uuid), ResolveError> {
+) -> Result<(AccountRef, Uuid), ResolveError> {
     let pool = account_pools::get(state.pool(), pool_id, Some(user_id))
         .await
         .map_err(logged!("resolving account pool", ResolveError::Db))?
@@ -343,12 +345,14 @@ pub async fn resolve_account_or_pool(
     let pool = account_pools::by_name(state.pool(), user_id, name)
         .await
         .map_err(logged!("resolving account pool", ResolveError::Db))?;
-    let Some(pool) = pool else { return Ok(Bound { account: name.to_owned(), pool_id: None }) };
+    let Some(pool) = pool else {
+        return Ok(Bound { account: AccountRef::named(name.to_owned()), pool_id: None });
+    };
     let exists = account_exists(state, user_id, name)
         .await
         .map_err(logged!("resolving account by name", ResolveError::Db))?;
     match choose_target(name, exists, Some(pool)) {
-        Target::Account(a) => Ok(Bound { account: a, pool_id: None }),
+        Target::Account(a) => Ok(Bound { account: AccountRef::named(a), pool_id: None }),
         Target::Pool(pool) => {
             let account = elect_pool_member(state, user_id, family, model, &pool).await?;
             Ok(Bound { account, pool_id: Some(pool.id) })
@@ -397,6 +401,7 @@ mod tests {
 
     fn candidate(name: &str, five_hour_pct: f64) -> Candidate {
         Candidate {
+            id: uuid::Uuid::new_v4(),
             name: name.to_owned(),
             windows: vec![cctui_proto::api::soft_limit::UsageWindow {
                 key: cctui_proto::api::soft_limit::KEY_SESSION.to_owned(),
@@ -620,7 +625,13 @@ mod host_boundary_tests {
         let host = Host { pool, usage: HashMap::new(), reauth: HashSet::new() };
         let bound =
             resolve_account_or_pool(&host, owner, Family::Openai, None, "workers").await.unwrap();
-        assert_eq!(bound, Bound { account: "automation".into(), pool_id: Some(group.id) });
+        assert_eq!(
+            bound,
+            Bound {
+                account: AccountRef::picked(account, "automation".into()),
+                pool_id: Some(group.id)
+            }
+        );
         assert!(
             resolve_pool_by_id(&host, Uuid::new_v4(), Family::Openai, None, group.id)
                 .await
@@ -642,7 +653,7 @@ mod host_boundary_tests {
             .unwrap();
         assert_eq!(
             resolve_account_or_pool(&host, owner, Family::Openai, None, "workers").await.unwrap(),
-            Bound { account: "workers".into(), pool_id: None }
+            Bound { account: AccountRef::named("workers".into()), pool_id: None }
         );
         host.pool.close().await;
     }
