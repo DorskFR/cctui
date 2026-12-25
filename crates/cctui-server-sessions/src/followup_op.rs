@@ -601,13 +601,35 @@ struct Carried {
     session_name: Option<String>,
     user_named: bool,
     effort: Option<String>,
+    service_tier: Option<String>,
+    archive_when_done: bool,
     label_ids: Vec<String>,
 }
 
+impl Carried {
+    /// `automatic`: cctui goes on by itself. A session a person goes on with is
+    /// theirs again and must not vanish once it is done.
+    fn onto(self, req: &mut cctui_proto::api::SpawnRequest, automatic: bool) {
+        req.effort = self.effort;
+        req.service_tier = self.service_tier;
+        req.auto_archive = automatic && self.archive_when_done;
+        req.label_ids = self.label_ids;
+    }
+}
+
+/// A session is to be archived when done only while the wish of its launch
+/// stands: not once it was, not when armed later for one more turn, and not when
+/// cctui itself waits to archive it behind its follow-up.
 async fn carried(pool: &PgPool, source: &str) -> sqlx::Result<Carried> {
     let found: Option<Carried> = sqlx::query_as(
         "SELECT s.session_name, COALESCE(s.metadata->>'name_source', '') = 'user' AS user_named, \
                 s.effort, \
+                (SELECT o.service_tier FROM session_overrides o WHERE o.session_key = s.id) \
+                    AS service_tier, \
+                COALESCE(s.metadata->>'auto_archive' = 'true' \
+                         AND s.metadata->>'auto_archive_armed_at' IS NULL \
+                         AND s.metadata->>'superseded' IS NULL, false) \
+                    AS archive_when_done, \
                 ARRAY(SELECT l.label_id::text FROM session_labels l \
                       WHERE l.session_id = s.id ORDER BY l.created_at) AS label_ids \
          FROM sessions s WHERE s.id = $1",
@@ -618,15 +640,15 @@ async fn carried(pool: &PgPool, source: &str) -> sqlx::Result<Carried> {
     Ok(found.unwrap_or_default())
 }
 
-/// The effort and labels of `source`, for a follow-up with no settings of its own.
+/// The effort, speed and labels of `source`, for a follow-up with no settings of
+/// its own, and for an `automatic` one whether it is archived when done.
 pub async fn carry_settings(
     pool: &PgPool,
     source: &str,
     req: &mut cctui_proto::api::SpawnRequest,
+    automatic: bool,
 ) -> sqlx::Result<()> {
-    let Carried { effort, label_ids, .. } = carried(pool, source).await?;
-    req.effort = effort;
-    req.label_ids = label_ids;
+    carried(pool, source).await?.onto(req, automatic);
     Ok(())
 }
 
@@ -844,8 +866,7 @@ async fn prepare<B: SessionsBlobs>(
     };
     let carried = carried(pool, source).await?;
     req.name = free_name(pool, owner, carried.session_name.as_deref(), carried.user_named).await?;
-    req.effort = carried.effort;
-    req.label_ids = carried.label_ids;
+    carried.onto(&mut req, op.reason() == FollowupReason::Auto);
     req.spawn_capability = limits_of(pool, source).await?;
     let (mut files, mut raw): (Vec<_>, Vec<_>) =
         file.map(crate::inbox::preset::brief_upload).into_iter().unzip();

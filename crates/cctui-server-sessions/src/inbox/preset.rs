@@ -214,7 +214,10 @@ const FROM_SESSION_SQL: &str = concat!(
                  JOIN account_providers ap ON ap.id = st.account_id \
                  LEFT JOIN account_pools po ON po.id = st.pool_id AND po.user_id = $2 \
                  WHERE st.session_id = s.id ORDER BY st.created_at DESC LIMIT 1) AS pool_name, \
-                false AS no_account, \
+                EXISTS (SELECT 1 FROM session_overrides o \
+                        WHERE o.session_key = s.id AND o.own_login) \
+                AND NOT EXISTS (SELECT 1 FROM session_tokens st \
+                                WHERE st.session_id = s.id) AS no_account, \
                 NULL::text AS profile, 0 AS fresh_secs, \
                 'followup' AS on_stale, NULL::text AS notify_url, \
                 m.id IS NOT NULL AS machine_live, NULL::text AS dispatcher_name, \
@@ -572,7 +575,8 @@ async fn take_over(
     }
     req.spawn_capability = crate::followup_op::limits_of(pool, parent).await?;
     if preset.id.is_none() {
-        crate::followup_op::carry_settings(pool, parent, req).await?;
+        let own_wake = events.iter().all(|e| e.source == super::Source::Timer.as_str());
+        crate::followup_op::carry_settings(pool, parent, req, own_wake).await?;
     }
     Ok(())
 }

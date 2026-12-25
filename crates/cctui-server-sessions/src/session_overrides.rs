@@ -4,6 +4,7 @@
 //! starts. Nothing here can touch the hook policy, the soft limits or the
 //! scrubbing of secrets.
 
+use cctui_proto::api::SpawnRequest;
 use cctui_proto::api::profiles::AutoModeRules;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -121,6 +122,32 @@ pub async fn remember_profile(
     }
 }
 
+/// Keep what `req` chose that the session will not show: to run without an
+/// account, and a speed. Its follow-ups are launched with the same.
+pub async fn remember_launch(pool: &PgPool, spawn_key: &str, req: &SpawnRequest) {
+    let named = req.account.as_deref().is_some_and(|a| !a.trim().is_empty());
+    let own_login = req.no_account && !named;
+    let service_tier = cctui_server_kernel::execution_settings::normalize_service_tier(
+        req.service_tier.as_deref(),
+    );
+    if !own_login && service_tier.is_none() {
+        return;
+    }
+    let done = sqlx::query(
+        "INSERT INTO session_overrides (session_key, own_login, service_tier) \
+         VALUES ($1, $2, $3) ON CONFLICT (session_key) DO UPDATE SET \
+             own_login = EXCLUDED.own_login, service_tier = EXCLUDED.service_tier",
+    )
+    .bind(spawn_key)
+    .bind(own_login)
+    .bind(service_tier)
+    .execute(pool)
+    .await;
+    if let Err(e) = done {
+        tracing::warn!(%spawn_key, error = %e, "the launch's own login and speed were not kept");
+    }
+}
+
 /// Give a fork, a follow-up or a child the auto mode rules of its source.
 ///
 /// A list its own profile brings replaces that list, the others are the
@@ -149,8 +176,10 @@ pub async fn claim(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
     let Some(spawn_key) = spawn_key.filter(|k| *k != session_id) else { return };
     let done = sqlx::query(
         "INSERT INTO session_overrides \
-             (session_key, auto_mode, allow_worktrees, skip_rules, voice) \
-         SELECT $1, auto_mode, allow_worktrees, skip_rules, voice FROM session_overrides \
+             (session_key, auto_mode, allow_worktrees, skip_rules, voice, own_login, \
+              service_tier) \
+         SELECT $1, auto_mode, allow_worktrees, skip_rules, voice, own_login, service_tier \
+           FROM session_overrides \
           WHERE session_key = $2 ON CONFLICT (session_key) DO NOTHING",
     )
     .bind(session_id)
