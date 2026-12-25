@@ -3,7 +3,7 @@
   "baseLocale": "en",
   "locales": ["en", "fr"],
   "modules": [
-    "https://cdn.jsdelivr.net/npm/@inlang/plugin-message-format@4/dist/index.js"
+    "./vendor/inlang-plugin-message-format/index.js"
   ],
   "plugin.inlang.messageFormat": {
     "pathPattern": "./messages/{locale}.json"
