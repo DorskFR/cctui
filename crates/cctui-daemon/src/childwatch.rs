@@ -2061,6 +2061,17 @@ mod tests {
     }
 
     #[test]
+    fn a_follow_up_is_recognised_inside_the_envelope_the_server_puts_around_it() {
+        let watch = Arc::new(ChildWatch::default());
+        let h = watch.register_follow_up("child-1", "say pong\n\ntwice");
+        let sent = "<cctui-peer-message from=\"p\" from-name=\"lead (codex on box)\">\n\
+                    say pong\n\ntwice\n</cctui-peer-message>";
+        watch.observe(&msg("child-1", "user", sent));
+        watch.observe(&msg_stopping("child-1", "pong pong", "end_turn"));
+        assert_eq!(finished(&h).unwrap().final_text.as_deref(), Some("pong pong"));
+    }
+
+    #[test]
     fn a_follow_up_prompt_is_recognised_in_every_adapter_shape() {
         let watch = Arc::new(ChildWatch::default());
         let codex = watch.register_follow_up("thr-1", "line one\n\n  line two");

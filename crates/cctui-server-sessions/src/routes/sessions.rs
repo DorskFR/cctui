@@ -5355,8 +5355,25 @@ pub fn preview_last_message(prefix: &str, cut: bool) -> String {
     if cut && ((!blocks.is_empty() && prose.is_empty()) || opens_on_wrapper(prose)) {
         return String::new();
     }
-    let preview = normalize_last_message(if prose.is_empty() { prefix } else { prose });
+    let shown = if prose.is_empty() { prefix } else { prose };
+    let preview = named_agent_message(shown)
+        .map_or_else(|| normalize_last_message(shown), |named| normalize_last_message(&named));
     if cut && !preview.ends_with('…') { format!("{preview}…") } else { preview }
+}
+
+/// `sender: words` of a message from another session or a room, out of its envelope.
+fn named_agent_message(text: &str) -> Option<String> {
+    use cctui_proto::injected::{PEER_TAGS, ROOM, attr_value};
+    let rest = text.trim_start().strip_prefix('<')?;
+    let tag = PEER_TAGS
+        .into_iter()
+        .chain([ROOM])
+        .find(|tag| rest.strip_prefix(tag).is_some_and(|r| r.starts_with(char::is_whitespace)))?;
+    let (attrs, inner) = rest[tag.len()..].split_once('>')?;
+    let sender = attr_value(attrs, "from-name").or_else(|| attr_value(attrs, "from"))?;
+    let name = sender.split(" (").next().unwrap_or_default();
+    let words = inner.split(&format!("</{tag}>")).next().unwrap_or_default();
+    Some(format!("{name}: {}", words.trim()))
 }
 
 /// Whether `text` opens on a wrapper tag cctui injects, closed or not.
@@ -5988,6 +6005,21 @@ mod tests {
              </cctui-previous-conversation>\n\nnext ask"
         );
         assert_eq!(super::preview_last_message(&stacked, false), "next ask");
+    }
+
+    #[test]
+    fn a_message_of_another_agent_previews_its_sender_and_words() {
+        let peer = "<cctui-peer-message from=\"s1\" from-name=\"lead (codex on box)\">\n\
+                    use the\nblue one\n</cctui-peer-message>";
+        assert_eq!(super::preview_last_message(peer, false), "lead: use the blue one");
+        let old = "<cross-session-message from=\"s1\">\nhi\n</cross-session-message>";
+        assert_eq!(super::preview_last_message(old, false), "s1: hi");
+        let room = "<cctui-room name=\"ops\" from=\"bob (remote)\">\nhi\n</cctui-room>";
+        assert_eq!(super::preview_last_message(room, false), "bob: hi");
+        let cut = "<cctui-peer-message from=\"s1\" from-name=\"lead\">\nand so on";
+        assert_eq!(super::preview_last_message(cut, true), "lead: and so on…");
+        let quoted = "what is <cctui-peer-message from=\"s1\"> for?";
+        assert_eq!(super::preview_last_message(quoted, false), quoted);
     }
 
     #[test]
