@@ -121,17 +121,19 @@ impl Tally {
 /// One pass over each table in key order, a batch at a time. It keeps no place: a
 /// pass that is cut off starts over, and what it had sealed costs only a read.
 pub async fn seal_stored(pool: &PgPool) -> [Tally; 2] {
+    // The text form has a name of its own: ORDER BY would sort by it, not by the
+    // column, and the next batch would skip rows.
     let tables = [
         (
             "user_settings",
-            "SELECT user_id::text, data FROM user_settings \
+            "SELECT user_id::text AS key, data FROM user_settings \
               WHERE ($1::text IS NULL OR user_id > $1::text::uuid) \
                 AND data @? '$.macros.items[0]' ORDER BY user_id LIMIT $2",
             "UPDATE user_settings SET data = $2 WHERE user_id = $1::text::uuid AND data = $3",
         ),
         (
             "user_settings_history",
-            "SELECT id::text, data FROM user_settings_history \
+            "SELECT id::text AS key, data FROM user_settings_history \
               WHERE ($1::text IS NULL OR id > $1::text::bigint) \
                 AND data @? '$.macros.items[0]' ORDER BY id LIMIT $2",
             "UPDATE user_settings_history SET data = $2 WHERE id = $1::text::bigint AND data = $3",
