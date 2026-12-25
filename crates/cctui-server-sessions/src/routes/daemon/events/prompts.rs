@@ -86,6 +86,22 @@ pub(super) async fn on_prompt_event<S: SessionsContext>(
     }
 }
 
+/// Longest tool input a permission prompt carries.
+const PREVIEW_MAX_CHARS: usize = 8_000;
+
+/// The tool input as JSON; one that is cut ends in `…`, so nobody takes it for
+/// the whole command.
+fn preview(input: &serde_json::Value) -> String {
+    if input.is_null() {
+        return String::new();
+    }
+    let whole = input.to_string();
+    match whole.char_indices().nth(PREVIEW_MAX_CHARS) {
+        Some((end, _)) => format!("{}…", &whole[..end]),
+        None => whole,
+    }
+}
+
 pub async fn on_permission_request<S: SessionsContext>(
     state: &S,
     bumps: &Bumps,
@@ -98,10 +114,7 @@ pub async fn on_permission_request<S: SessionsContext>(
     // `local_id` is the session id (claude session id / codex rollout
     // id, both used as the sessions PK). Park the request for TUI/web
     // and broadcast so inline prompts appear live.
-    let input_preview = {
-        let s = if input.is_null() { String::new() } else { input.to_string() };
-        s.chars().take(500).collect::<String>()
-    };
+    let input_preview = preview(&input);
     let auto_approve_enabled = auto_approve_on(state, &local_id).await;
     if auto_approve_enabled && is_auto_approve_excluded(&tool) {
         tracing::debug!(

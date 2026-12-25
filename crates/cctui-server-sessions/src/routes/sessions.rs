@@ -3410,27 +3410,93 @@ const CONV_SEARCH_MAX_HITS: usize = 500;
 /// a `role`/`tool`/`pinned` clause, none of which SQL can decide.
 const CONV_SEARCH_SCAN_CAP: i64 = 20_000;
 
-/// The in-conversation bar composes its clauses as one conjunction, so the AST
-/// is flattened to `(every term) AND (every clause)`; `OR` nesting a user types
-/// by hand collapses into that same conjunction.
+/// Collects the property clauses of a find-in-conversation query. The bar
+/// composes them as one conjunction, so nesting them by hand collapses into it;
+/// free text keeps its structure, see [`ConvText`].
 ///
 /// `-role:x` / `role!:x` parse as a `Not` around the leaf (the parser never
 /// emits `FilterOp::Ne`), so the wrapper is what carries negation down here.
 fn flatten_conv_query(
     node: &cctui_query::Node,
     negated: bool,
-    terms: &mut Vec<String>,
     out: &mut Vec<(bool, cctui_query::Filter)>,
 ) {
     use cctui_query::Node;
     match node {
-        Node::Empty => {}
-        Node::Text { value, .. } => terms.push(value.clone()),
+        Node::Empty | Node::Text { .. } => {}
         Node::Filter { filter } => out.push((negated, filter.clone())),
-        Node::Not { child } => flatten_conv_query(child, !negated, terms, out),
+        Node::Not { child } => flatten_conv_query(child, !negated, out),
         Node::And { children } | Node::Or { children } => {
             for c in children {
-                flatten_conv_query(c, negated, terms, out);
+                flatten_conv_query(c, negated, out);
+            }
+        }
+    }
+}
+
+/// The free text of a find-in-conversation query: its terms, and the condition
+/// on one event's chunks they stand in, with term `n` bound as `$n+2`.
+pub struct ConvText {
+    terms: Terms,
+    clause: Option<String>,
+}
+
+impl ConvText {
+    #[must_use]
+    pub fn of(root: &cctui_query::Node) -> Self {
+        let mut terms = Vec::new();
+        let clause = conv_text_clause(root, &mut terms);
+        Self { terms: Terms::of(&terms), clause }
+    }
+
+    /// The statement for one window of events, see [`conv_search_sql`].
+    #[must_use]
+    pub fn sql(&self) -> String {
+        conv_search_sql(self.terms.len(), self.clause.as_deref())
+    }
+}
+
+fn conv_text_probe(term: usize) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM search_chunks c \
+         WHERE c.event_id = e.id AND c.body ILIKE ${})",
+        term + 2
+    )
+}
+
+fn has_filter(node: &cctui_query::Node) -> bool {
+    use cctui_query::Node;
+    match node {
+        Node::Empty | Node::Text { .. } => false,
+        Node::Filter { .. } => true,
+        Node::Not { child } => has_filter(child),
+        Node::And { children } | Node::Or { children } => children.iter().any(has_filter),
+    }
+}
+
+/// An `OR` that names a property is read as `AND`: those are decided on the
+/// normalised payload, after SQL chose the rows.
+fn conv_text_clause(node: &cctui_query::Node, terms: &mut Vec<String>) -> Option<String> {
+    use cctui_query::Node;
+    match node {
+        Node::Empty | Node::Filter { .. } => None,
+        Node::Text { value, .. } => {
+            // [`Terms`] drops what folds to nothing, which would shift the binds.
+            if cctui_server_kernel::search_text::fold(value).is_empty() {
+                return None;
+            }
+            terms.push(value.clone());
+            Some(conv_text_probe(terms.len() - 1))
+        }
+        Node::Not { child } => conv_text_clause(child, terms).map(|c| format!("NOT ({c})")),
+        Node::And { children } | Node::Or { children } => {
+            let either = matches!(node, Node::Or { .. }) && !has_filter(node);
+            let parts: Vec<String> =
+                children.iter().filter_map(|c| conv_text_clause(c, terms)).collect();
+            match parts.len() {
+                0 | 1 => parts.into_iter().next(),
+                _ if either => Some(format!("({})", parts.join(" OR "))),
+                _ => Some(parts.join(" AND ")),
             }
         }
     }
@@ -3525,8 +3591,8 @@ impl ConvSearchFilters {
 /// `(id, event_type, payload, created_at)`.
 pub type ConvSearchRow = (i64, String, serde_json::Value, DateTime<Utc>);
 
-/// `$1` the session id, `$2…$n+1` the folded ILIKE patterns — all of them
-/// required of one and the same event, each in any of its chunks — then
+/// `$1` the session id, `$2…$n+1` the folded ILIKE patterns that `clause`
+/// combines, each looked for in any chunk of one and the same event — then
 /// `after`, `before` and the row cap; last, the event-id window `(lo, hi]`.
 ///
 /// Every pattern is a correlated probe of the event's own chunks, so a window
@@ -3534,22 +3600,10 @@ pub type ConvSearchRow = (i64, String, serde_json::Value, DateTime<Utc>);
 /// whole session.
 #[allow(clippy::too_long_first_doc_paragraph)]
 #[must_use]
-pub fn conv_search_sql(n_patterns: usize) -> String {
+fn conv_search_sql(n_patterns: usize, clause: Option<&str>) -> String {
     let (a, b, l) = (n_patterns + 2, n_patterns + 3, n_patterns + 4);
     let (lo, hi) = (l + 1, l + 2);
-    let text_where = if n_patterns == 0 {
-        "TRUE".to_string()
-    } else {
-        (2..=n_patterns + 1)
-            .map(|i| {
-                format!(
-                    "EXISTS (SELECT 1 FROM search_chunks c \
-                     WHERE c.event_id = e.id AND c.body ILIKE ${i})"
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" AND ")
-    };
+    let text_where = clause.unwrap_or("TRUE");
     format!(
         "SELECT e.id, e.event_type, e.payload, e.created_at \
          FROM stream_events e \
@@ -3604,14 +3658,14 @@ async fn conv_window(
 pub async fn conv_search_rows(
     pool: &sqlx::PgPool,
     session_id: &str,
-    terms: &Terms,
+    text: &ConvText,
     filters: &ConvSearchFilters,
     limits: ConvScanLimits,
 ) -> Result<ConvScan, sqlx::Error> {
     let deadline = std::time::Instant::now() + limits.budget;
     let mut tx = pool.begin().await?;
     statement_timeout(&mut tx, SEARCH_STATEMENT_LIMIT).await?;
-    let sql = conv_search_sql(terms.len());
+    let sql = text.sql();
     let mut rows: Vec<ConvSearchRow> = Vec::new();
     let mut after = 0_i64;
     loop {
@@ -3624,7 +3678,7 @@ pub async fn conv_search_rows(
         let cap = CONV_SEARCH_SCAN_CAP - i64::try_from(rows.len()).unwrap_or(i64::MAX);
         let mut query =
             sqlx::query_as::<_, ConvSearchRow>(sqlx::AssertSqlSafe(sql.clone())).bind(session_id);
-        for t in &terms.folded {
+        for t in &text.terms.folded {
             query = query.bind(ilike_contains(t));
         }
         query = query.bind(filters.after).bind(filters.before).bind(cap);
@@ -3647,8 +3701,8 @@ pub async fn conv_search_rows(
 /// `GET /sessions/{id}/search?q=…&limit=…`: the hit list for a find-in-
 /// conversation bar, oldest → newest.
 ///
-/// Every free-text term, folded like the
-/// rendered transcript, must match the same event's search chunks;
+/// Free text, folded like the rendered transcript, matches one event's search
+/// chunks: every term, unless `or` or `not` says otherwise;
 /// `role`/`type`/`tool`/`pinned` are decided on the normalised client payload
 /// so the roles match the webui's `MsgCategory`.
 #[allow(clippy::too_many_lines)]
@@ -3674,15 +3728,14 @@ pub async fn search_conversation<S: SessionsContext>(
         }));
     }
 
-    let mut terms = Vec::new();
     let mut raw_filters = Vec::new();
-    flatten_conv_query(&root, false, &mut terms, &mut raw_filters);
+    flatten_conv_query(&root, false, &mut raw_filters);
     let filters = conv_filters(&raw_filters);
-    let terms = Terms::of(&terms);
-    let needles = terms.needles();
+    let text = ConvText::of(&root);
+    let needles = text.terms.needles();
 
     let ConvScan { rows, partial } =
-        conv_search_rows(state.pool(), &session_id, &terms, &filters, ConvScanLimits::DEFAULT)
+        conv_search_rows(state.pool(), &session_id, &text, &filters, ConvScanLimits::DEFAULT)
             .await?;
     let scanned = i64::try_from(rows.len()).unwrap_or(i64::MAX);
 
