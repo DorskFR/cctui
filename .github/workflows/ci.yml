@@ -291,6 +291,10 @@ jobs:
         if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
         run: bash scripts/lint-findings.test.sh
 
+      - name: Which crates the lint wrapper hands to clippy
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
+        run: bash scripts/lint-rustc.test.sh
+
       - name: Crate scoping follows dependents and runs only their tests
         if: ${{ !cancelled() && needs.changes.outputs.check == 'true' && needs.changes.outputs.scripts == 'true' }}
         run: bash scripts/affected-crates.test.sh
