@@ -102,7 +102,7 @@ pub async fn restore<S: SessionsContext>(
     Path(id): Path<i64>,
 ) -> Result<Json<SettingsPayload>, AppError> {
     person_only(&state, &ctx).await?;
-    let (version, data): (i32, Value) = sqlx::query_as(
+    let (version, mut data): (i32, Value) = sqlx::query_as(
         "SELECT version, data FROM user_settings_history WHERE id = $1 AND user_id = $2",
     )
     .bind(id)
@@ -110,6 +110,7 @@ pub async fn restore<S: SessionsContext>(
     .fetch_optional(state.pool())
     .await?
     .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "this version is no longer kept"))?;
+    crate::macro_seal::open(&mut data, crate::crypto::vault_key);
     let revision: Option<String> =
         sqlx::query_scalar("SELECT updated_at::text FROM user_settings WHERE user_id = $1")
             .bind(ctx.user_id)

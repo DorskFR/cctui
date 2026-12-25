@@ -41,8 +41,10 @@ export const drafts = {
 		return browser ? localStorage.getItem(key) ?? '' : '';
 	},
 	set(key: string, value: string) {
+		const same = !!value && value === drafts.get(key);
 		hydrateLocal(key, value);
-		if (!isRoamingKey(key)) return;
+		// Sent again, a text nobody changed would undo what another device wrote.
+		if (same || !isRoamingKey(key)) return;
 		if (value) remote?.put(key, value);
 		else remote?.del(key);
 	},
@@ -229,6 +231,8 @@ export interface SpawnSlotPayload {
 	/** Server draft row this slot autosaves into, once created. */
 	draftId?: string | null;
 	attachmentNames?: string[];
+	/** The files stored with the draft are among this browser's. */
+	draftFilesLoaded?: boolean;
 	/** The machine launch the form stands for, without prompt, name and env values. */
 	request?: SpawnRequest;
 	/** `request` holds a kit of its own rather than its profile's. */

@@ -933,10 +933,43 @@ fn gemini_json_hit(policy: &CompiledPolicy, candidates: &[Value]) -> Option<(Str
         })
 }
 
+fn calls_a_function(chunk: &Value) -> bool {
+    chunk
+        .get("candidates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.pointer("/content/parts").and_then(Value::as_array))
+        .flatten()
+        .any(|part| part.get("functionCall").is_some())
+}
+
+/// `streamGenerateContent` without `alt=sse`: the chunks of the stream as one
+/// JSON array. As in the event stream, a match replaces everything from the
+/// first function call on with one final chunk, which keeps the last tally.
+fn rewrite_gemini_chunks(policy: &CompiledPolicy, chunks: &[Value]) -> Option<(Vec<u8>, Block)> {
+    let (name, hit, input) = chunks.iter().find_map(|chunk| {
+        gemini_json_hit(policy, chunk.get("candidates").and_then(Value::as_array)?)
+    })?;
+    let first = chunks.iter().position(calls_a_function).unwrap_or(0);
+    let (kept, replaced) = chunks.split_at(first);
+    let mut last = serde_json::Map::new();
+    for fields in replaced.iter().filter_map(Value::as_object) {
+        last.extend(fields.clone());
+    }
+    last.insert("candidates".into(), json!([gemini_blocked_candidate(&explanation(&name, &hit))]));
+    let mut out = kept.to_vec();
+    out.push(Value::Object(last));
+    Some((serde_json::to_vec(&out).ok()?, Block::new(&name, &hit, &input)))
+}
+
 /// Rewrite a complete JSON response. `None` = nothing matched; forward the
 /// original bytes.
 pub fn rewrite_json(policy: &CompiledPolicy, body: &[u8]) -> Option<(Vec<u8>, Block)> {
     let mut v: Value = serde_json::from_slice(body).ok()?;
+    if let Some(chunks) = v.as_array() {
+        return rewrite_gemini_chunks(policy, chunks);
+    }
     let block;
     if let Some(candidates) = v.get("candidates").and_then(Value::as_array) {
         let (name, hit, input) = gemini_json_hit(policy, candidates)?;
@@ -1275,14 +1308,18 @@ async fn record_block(state: &GuardContext, guard: &ActiveGuard, block: Block) {
 enum Guarded {
     Sse(SseGuard),
     Json(Arc<CompiledPolicy>, Vec<u8>),
-    /// Held until its first bytes say what it is.
-    Unlabelled(Arc<CompiledPolicy>, Vec<u8>),
+    /// Held until its first bytes say what it is, whatever its label says.
+    Undecided {
+        policy: Arc<CompiledPolicy>,
+        label: BodyKind,
+        buf: Vec<u8>,
+    },
     Plain,
 }
 
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 
-/// What an unlabelled body starts like; `None` while too little of it is there.
+/// What a body starts like; `None` while too little of it is there.
 fn sniff(body: &[u8]) -> Option<BodyKind> {
     const SSE_FIELDS: [&[u8]; 5] = [b"data:", b"event:", b"id:", b"retry:", b":"];
     if BOM.starts_with(body) {
@@ -1300,12 +1337,15 @@ fn sniff(body: &[u8]) -> Option<BodyKind> {
 }
 
 impl Guarded {
-    fn new(kind: BodyKind, policy: &Arc<CompiledPolicy>) -> Self {
-        let policy = policy.clone();
+    fn new(label: BodyKind, policy: &Arc<CompiledPolicy>) -> Self {
+        Self::Undecided { policy: policy.clone(), label, buf: Vec::new() }
+    }
+
+    fn reader(kind: BodyKind, policy: &Arc<CompiledPolicy>) -> Self {
         match kind {
-            BodyKind::Sse => Self::Sse(SseGuard::new(policy)),
-            BodyKind::Json => Self::Json(policy, Vec::new()),
-            BodyKind::Unlabelled => Self::Unlabelled(policy, Vec::new()),
+            BodyKind::Sse => Self::Sse(SseGuard::new(policy.clone())),
+            BodyKind::Json => Self::Json(policy.clone(), Vec::new()),
+            BodyKind::Unlabelled => Self::Plain,
         }
     }
 
@@ -1316,19 +1356,19 @@ impl Guarded {
                 buf.extend_from_slice(chunk);
                 Vec::new()
             }
-            Self::Unlabelled(policy, buf) => {
+            Self::Undecided { policy, label, buf } => {
                 buf.extend_from_slice(chunk);
-                let Some(kind) = sniff(buf) else { return Vec::new() };
+                let Some(found) = sniff(buf) else { return Vec::new() };
                 let held = std::mem::take(buf);
+                let kind = if found == BodyKind::Unlabelled { *label } else { found };
+                *self = Self::reader(kind, policy);
                 if kind == BodyKind::Unlabelled {
                     tracing::warn!(
                         "an upstream response is neither JSON nor an event stream; it is not \
                          scanned for tool calls"
                     );
-                    *self = Self::Plain;
                     return held;
                 }
-                *self = Self::new(kind, policy);
                 // Neither reader skips the mark, clients do.
                 self.push(held.strip_prefix(BOM).unwrap_or(&held))
             }
@@ -1349,7 +1389,7 @@ impl Guarded {
                     None => (buf, Vec::new()),
                 }
             }
-            Self::Unlabelled(_, buf) => (std::mem::take(buf), Vec::new()),
+            Self::Undecided { buf, .. } => (std::mem::take(buf), Vec::new()),
             Self::Plain => (Vec::new(), Vec::new()),
         }
     }
@@ -1357,7 +1397,7 @@ impl Guarded {
     fn take_blocks(&mut self) -> Vec<Block> {
         match self {
             Self::Sse(g) => g.take_blocks(),
-            Self::Json(..) | Self::Unlabelled(..) | Self::Plain => Vec::new(),
+            Self::Json(..) | Self::Undecided { .. } | Self::Plain => Vec::new(),
         }
     }
 }
@@ -1381,13 +1421,13 @@ pub fn unscannable_response(is_anthropic: bool) -> axum::response::Response {
         .into_response()
 }
 
-/// How a guarded body is read.
+/// What the headers of a guarded body say it is. Its first bytes overrule them:
+/// a client may read the body for what it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyKind {
     Sse,
     Json,
-    /// The headers name neither: clients read a stream whatever its label says,
-    /// so its first bytes decide.
+    /// The headers name neither.
     Unlabelled,
 }
 
@@ -2100,6 +2140,60 @@ mod tests {
         assert_eq!(block.tool_name, "run_shell_command");
     }
 
+    /// The same chunks as [`gemini`], in the array Google sends without `alt=sse`.
+    fn gemini_array(text: &str, tools: &[(&str, Value)]) -> Vec<Value> {
+        events(&gemini(text, tools))
+            .iter()
+            .map(|(_, data)| serde_json::from_str(data).expect("chunk is JSON"))
+            .collect()
+    }
+
+    #[test]
+    fn a_gemini_stream_sent_as_an_array_is_scanned() {
+        let guarded = |kind: BodyKind, body: &[u8], size: usize| {
+            let mut g = Guarded::new(kind, &policy());
+            let mut out: Vec<u8> = body.chunks(size).flat_map(|c| g.push(c)).collect();
+            let (rest, blocks) = g.finish();
+            out.extend(rest);
+            (out, blocks)
+        };
+        let pretty = |chunks: &[Value]| serde_json::to_vec_pretty(chunks).unwrap();
+        let call = |command: &str| ("run_shell_command", json!({ "command": command }));
+        let history = ("mcp__cctui__CctuiHistory", json!({"query": "AcmeCorp"}));
+
+        let clean =
+            pretty(&gemini_array("AcmeCorp is fine in text", &[history.clone(), call("ls")]));
+        let chunks = gemini_array("ok", &[history, call("ls"), call("echo internal-2024")]);
+        let hit = pretty(&chunks);
+        for kind in [BodyKind::Json, BodyKind::Unlabelled] {
+            for size in [1, 7, hit.len()] {
+                assert_eq!(guarded(kind, &clean, size), (clean.clone(), vec![]), "{kind:?} {size}");
+                let (out, blocks) = guarded(kind, &hit, size);
+                assert_eq!(blocks.len(), 1, "{kind:?} {size}");
+                assert_eq!(blocks[0].tool_name, "run_shell_command");
+                let out: Vec<Value> = serde_json::from_slice(&out).unwrap();
+                assert_eq!(out.len(), 2, "the text before the calls stays, one chunk ends it");
+                assert_eq!(out[0], chunks[0]);
+                assert!(!out.iter().any(calls_a_function));
+                let end = &out[1]["candidates"][0];
+                assert_eq!(end["finishReason"], "STOP");
+                let text = end["content"]["parts"][0]["text"].as_str().unwrap();
+                assert!(text.contains("⛔ cctui blocked a run_shell_command call"), "{text}");
+                assert_eq!(out[1]["usageMetadata"], chunks[3]["usageMetadata"], "the last tally");
+                assert_eq!(out[1]["responseId"], "r1");
+            }
+        }
+    }
+
+    #[test]
+    fn an_array_that_is_no_answer_passes() {
+        let p = policy();
+        for body in ["[]", "[1, null, \"internal-2024\"]", "[{\"error\": \"internal-2024\"}]", "[["]
+        {
+            assert!(rewrite_json(&p, body.as_bytes()).is_none(), "{body}");
+        }
+    }
+
     // ---- non-streaming JSON ----
 
     #[test]
@@ -2355,13 +2449,14 @@ mod tests {
     }
 
     #[test]
-    fn a_response_without_a_telling_content_type_is_still_scanned() {
+    fn a_response_is_scanned_for_what_it_is_whatever_its_content_type_says() {
         for label in [None, Some("text/plain"), Some("application/octet-stream")] {
             assert_eq!(guardable(label, None), Some(BodyKind::Unlabelled), "{label:?}");
             assert_eq!(guardable(label, Some("br")), None);
         }
-        let guarded = |body: &[u8], size: usize| {
-            let mut g = Guarded::new(BodyKind::Unlabelled, &policy());
+        let labels = [BodyKind::Unlabelled, BodyKind::Json, BodyKind::Sse];
+        let guarded = |label: BodyKind, body: &[u8], size: usize| {
+            let mut g = Guarded::new(label, &policy());
             let mut out = Vec::new();
             let mut blocks = Vec::new();
             for chunk in body.chunks(size) {
@@ -2380,14 +2475,16 @@ mod tests {
             "input": {"command": "echo internal-2024"}}]})
         .to_string();
         for body in [stream.as_slice(), with_mark.as_slice(), answer.as_bytes()] {
-            for size in [body.len(), 7, 1] {
-                let (out, blocks) = guarded(body, size);
-                assert_eq!(blocks, 1, "chunk size {size}");
+            for (label, size) in labels.iter().flat_map(|l| [(*l, body.len()), (*l, 7), (*l, 1)]) {
+                let (out, blocks) = guarded(label, body, size);
+                assert_eq!(blocks, 1, "labelled {label:?}, chunk size {size}");
                 assert!(!String::from_utf8_lossy(&out).contains("echo internal-2024"));
             }
         }
         for body in [&b"\x89PNG\r\n\x1a\n\0\xff"[..], b"dat", b" ", b"internal-2024"] {
-            assert_eq!(guarded(body, 2), (body.to_vec(), 0), "{body:?}");
+            for label in [BodyKind::Unlabelled, BodyKind::Json] {
+                assert_eq!(guarded(label, body, 2), (body.to_vec(), 0), "{label:?} {body:?}");
+            }
         }
     }
 

@@ -174,6 +174,7 @@ curl -sS "$CCTUI/sessions/dispatch" \
 | `account`                     | Account or pool for the model. Without it, the default of the dispatcher                                                 |
 | `timeout`                     | Minutes until the worker is stopped. Without it, the default of the dispatcher, one hour                                 |
 | `notify_url`, `notify_secret` | Where the server reports the result, and the secret that signs the report                                                |
+| `label_ids`                   | Ids of labels the session gets once its worker has started                                                               |
 | `payload`                     | The task: `prompt`, `profile`, `model`, `effort`, `adapter`, `repo`, `task_id`, `env`                                    |
 
 > [!NOTE]

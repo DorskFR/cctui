@@ -341,6 +341,71 @@ async fn a_scheduled_redacted_span_is_stored_sealed_and_delivered_real() {
 }
 
 #[tokio::test]
+async fn a_message_put_off_keeps_the_text_its_mask_hides() {
+    let name = "a_message_put_off_keeps_the_text_its_mask_hides";
+    let Some(state) = state(name).await else { return };
+    cctui_server_kernel::crypto::install_vault_key(vec![7u8; 32]);
+    let pool = state.pool.clone();
+    let (owner, machine) = seed_owner(&pool, SPAWN).await;
+    let token = key(&pool, owner, SPAWN).await.token;
+    let mut rx = daemon(&state, machine);
+    let live = seed_session(&pool, owner, machine, "idle").await;
+    let content = "log in with <redacted>hunter2-xyz</redacted> please";
+    let shown = "log in with [REDACTED:user] please";
+    let at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let (_, Json(resp)) = cctui_server_sessions::routes::scheduled_messages::schedule(
+        &state,
+        &caller(owner, SPAWN),
+        &live,
+        content,
+        &at,
+    )
+    .await
+    .unwrap();
+    let id = resp.command_id;
+    let edit = async |body: serde_json::Value| {
+        let uri = format!("/sessions/{live}/messages/scheduled/{id}");
+        call(state.clone(), token.clone(), Method::PATCH, uri, Some(body)).await.0
+    };
+
+    let later = (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339();
+    let moved = edit(serde_json::json!({ "body": shown, "deliver_at": later })).await;
+    assert_eq!(moved, StatusCode::NO_CONTENT);
+    let reworded = edit(serde_json::json!({ "body": format!("{shown} now") })).await;
+    assert_eq!(reworded, StatusCode::BAD_REQUEST, "the mask would be sent as it is");
+
+    let row = claim_one(&pool, &live, id).await.unwrap().expect("claimed");
+    due(&state, row).await;
+    let Ok(DaemonFrameDown::Command { command, .. }) = rx.try_recv() else {
+        panic!("nothing delivered")
+    };
+    let AdapterCommand::Reply { text, .. } = *command else { panic!("expected a reply") };
+    assert_eq!(text, content);
+
+    let again = "log in with <redacted>hunter3</redacted> please";
+    let (_, Json(resp)) = cctui_server_sessions::routes::scheduled_messages::schedule(
+        &state,
+        &caller(owner, SPAWN),
+        &live,
+        content,
+        &at,
+    )
+    .await
+    .unwrap();
+    let uri = format!("/sessions/{live}/messages/scheduled/{}", resp.command_id);
+    let retyped = serde_json::json!({ "body": again });
+    let (code, _) = call(state.clone(), token.clone(), Method::PATCH, uri, Some(retyped)).await;
+    assert_eq!(code, StatusCode::NO_CONTENT);
+    let row = claim_one(&pool, &live, resp.command_id).await.unwrap().expect("claimed");
+    due(&state, row).await;
+    let Ok(DaemonFrameDown::Command { command, .. }) = rx.try_recv() else {
+        panic!("nothing delivered")
+    };
+    let AdapterCommand::Reply { text, .. } = *command else { panic!("expected a reply") };
+    assert_eq!(text, again, "a part written anew replaces the old one");
+}
+
+#[tokio::test]
 async fn a_due_wake_is_refused_once_its_scheduler_lost_spawn() {
     let name = "a_due_wake_is_refused_once_its_scheduler_lost_spawn";
     let Some(state) = state(name).await else { return };

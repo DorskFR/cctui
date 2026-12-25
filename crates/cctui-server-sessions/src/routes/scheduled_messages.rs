@@ -31,6 +31,9 @@ fn validate_body(body: &str) -> Result<(), &'static str> {
     if body.trim().is_empty() { Err("message must not be empty") } else { Ok(()) }
 }
 
+const HIDDEN_TEXT_LOST: &str = "this message has a redacted part that is not shown here: write it \
+     again between <redacted> and </redacted>, or leave the text as it is";
+
 #[derive(Debug, Deserialize)]
 pub struct PatchScheduled {
     #[serde(default)]
@@ -141,8 +144,30 @@ pub async fn list<S: SessionsContext>(
     Ok(Json(rows))
 }
 
+/// Whether `body` is an edit of the shown text of a sealed message that would
+/// send the mask in place of what it hides.
+async fn loses_hidden_text(
+    pool: &sqlx::PgPool,
+    queue_id: uuid::Uuid,
+    body: &str,
+) -> sqlx::Result<bool> {
+    if !body.contains(cctui_crypto::redact::USER_PLACEHOLDER) {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM inbox_events \
+                         WHERE id = $1 AND sealed_body IS NOT NULL AND body <> $2)",
+    )
+    .bind(queue_id)
+    .bind(body)
+    .fetch_one(pool)
+    .await
+}
+
 /// New words make the caller the author: they go out under the rights of
 /// whoever wrote them. A changed time alone leaves the author.
+///
+/// So do the words as [`list`] shows them: what they hide stays sealed.
 pub async fn update<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -150,6 +175,11 @@ pub async fn update<S: SessionsContext>(
     Json(patch): Json<PatchScheduled>,
 ) -> ApiResult<StatusCode> {
     let patch = validate_patch(patch, Utc::now()).map_err(AppError::bad_request)?;
+    if let Some(body) = patch.body.as_deref()
+        && loses_hidden_text(state.pool(), queue_id, body).await?
+    {
+        return Err(AppError::bad_request(HIDDEN_TEXT_LOST));
+    }
     let (body, sealed_body) = match patch.body.as_deref() {
         None => (None, None),
         Some(body) => {
@@ -161,9 +191,9 @@ pub async fn update<S: SessionsContext>(
     let res = sqlx::query(
         "UPDATE inbox_events e SET \
            body = COALESCE($3, e.body), \
-           sealed_body = CASE WHEN $3::text IS NULL THEN e.sealed_body ELSE $5 END, \
-           user_id = CASE WHEN $3::text IS NULL \
-                            OR ($3 = e.body AND $5::text IS NOT DISTINCT FROM e.sealed_body) \
+           sealed_body = CASE WHEN $3::text IS NULL OR ($3 = e.body AND $5::text IS NULL) \
+                              THEN e.sealed_body ELSE $5 END, \
+           user_id = CASE WHEN $3::text IS NULL OR ($3 = e.body AND $5::text IS NULL) \
                           THEN e.user_id ELSE $6 END, \
            not_before = COALESCE($4, e.not_before), \
            next_attempt_at = COALESCE($4, e.next_attempt_at), \

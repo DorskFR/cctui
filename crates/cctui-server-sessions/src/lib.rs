@@ -26,6 +26,7 @@ pub mod inbox;
 pub mod keepalive;
 pub mod lifecycle;
 pub mod live_sessions;
+pub mod macro_seal;
 pub mod open_prompts;
 pub mod outbox;
 pub mod outcome;

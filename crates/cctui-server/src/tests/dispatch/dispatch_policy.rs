@@ -28,6 +28,7 @@ fn req(dispatcher: &str, payload: serde_json::Value) -> DispatchRequest {
         account: None,
         provider: None,
         accounts: Vec::new(),
+        label_ids: Vec::new(),
     }
 }
 

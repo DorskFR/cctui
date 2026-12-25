@@ -9,7 +9,8 @@
 	} from '#lib/queries/index.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import { customBounds, parseCustom, toLocalInput } from './scheduleTimes';
+	import { scheduledEdit } from './scheduledEdit';
+	import { customBounds, toLocalInput } from './scheduleTimes';
 
 	let { sessionId, archived }: { sessionId: string; archived: boolean } = $props();
 
@@ -40,13 +41,13 @@
 	}
 
 	function save(row: ScheduledMessage) {
-		const at = parseCustom(draftAt, new Date());
-		if (!at || !draftBody.trim()) {
+		const patch = scheduledEdit(row, draftBody, draftAt, new Date());
+		if (!patch) {
 			toasts.error(m.composer_schedule_custom_invalid());
 			return;
 		}
 		void act(row.id, async () => {
-			await actions.update(row.id, { body: draftBody, deliver_at: at.toISOString() });
+			if (Object.keys(patch).length) await actions.update(row.id, patch);
 			editing = null;
 		});
 	}

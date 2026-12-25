@@ -1990,6 +1990,7 @@ mod tests {
             account: None,
             provider: None,
             accounts: Vec::new(),
+            label_ids: Vec::new(),
         };
         let outcome = execute_dispatch(&replica_b, &ctx, Credential::Server, request).await;
         let asked = tokio::time::timeout(std::time::Duration::from_secs(5), fake).await;

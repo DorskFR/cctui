@@ -264,6 +264,45 @@ async fn three_due_events_batch_into_one_marked_turn() {
 }
 
 #[tokio::test]
+async fn a_preset_sets_how_many_events_go_into_one_batch() {
+    let Some(pool) = pool("inbox_preset_max_batch").await else { return };
+    let (lane, _) = lane_with_events(&pool, "max-batch", &["1", "2", "3", "4", "5"]).await;
+    let preset: Uuid = sqlx::query_scalar(
+        "WITH p AS (INSERT INTO presets (user_id, name, prompt, machine_id, working_dir, \
+                        adapter_id, max_batch) \
+                    SELECT l.user_id, 'triage', 'triage', s.machine_uuid, '/w', 'claude-code', 2 \
+                      FROM inbox_lanes l JOIN sessions s ON s.id = l.session_id WHERE l.id = $1 \
+                    RETURNING id) \
+         UPDATE inbox_lanes SET preset_id = p.id FROM p WHERE inbox_lanes.id = $1 RETURNING p.id",
+    )
+    .bind(lane)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let first = claim_batch(&pool, lane).await.unwrap();
+    let second = claim_batch(&pool, lane).await.unwrap();
+    assert_eq!((first.len(), second.len()), (2, 2));
+    assert_ne!(first[0].batch_id, second[0].batch_id);
+
+    sqlx::query("UPDATE presets SET max_batch = 1 WHERE id = $1")
+        .bind(preset)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE inbox_events SET status = 'pending', next_attempt_at = now() WHERE batch_id = $1",
+    )
+    .bind(first[0].batch_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let again = claim_batch(&pool, lane).await.unwrap();
+    assert_eq!((again.len(), again[0].batch_id), (2, first[0].batch_id), "taken again whole");
+    let rest = claim_batch(&pool, lane).await.unwrap();
+    assert_eq!(rest.iter().map(|e| e.body.as_str()).collect::<Vec<_>>(), ["5"]);
+}
+
+#[tokio::test]
 async fn a_failing_batch_backs_off_then_dead_letters() {
     let Some(pool) = pool("inbox_retry_dead").await else { return };
     let (lane, _) = lane_with_events(&pool, "retry", &["flaky"]).await;

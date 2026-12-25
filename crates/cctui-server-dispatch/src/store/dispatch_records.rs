@@ -139,6 +139,7 @@ fn replay_of(req: &DispatchRequest, name: Option<&str>) -> Option<serde_json::Va
         account: req.account.clone(),
         provider: req.provider.clone(),
         accounts: req.accounts.clone(),
+        label_ids: req.label_ids.clone(),
     };
     let value = serde_json::to_value(&replay).ok()?;
     (value.to_string().len() <= REPLAY_MAX_BYTES).then_some(value)
@@ -835,6 +836,15 @@ mod tests {
         assert_eq!(replay["payload"]["context"]["owner"], "o");
         assert_eq!(stored(&rec).rerun_blocker(), Some(RerunBlocker::Env));
         assert!(stored(&rec).replay_request().is_none());
+    }
+
+    #[test]
+    fn a_re_run_keeps_the_labels() {
+        let mut labelled = req(&serde_json::json!({ "prompt": "fix the build" }));
+        labelled.label_ids = vec!["l1".into()];
+        let rec = NewRecord::from_request("s1", None, &labelled, None, None);
+        let rerun = stored(&rec).replay_request().expect("it re-runs");
+        assert_eq!(rerun.label_ids, ["l1"]);
     }
 
     #[test]

@@ -171,6 +171,91 @@ describe('load', () => {
 	});
 });
 
+describe('text the server did not get', () => {
+	const offline = () => put.mockRejectedValue(new Error('offline'));
+	const older = '2026-01-01T00:00:00Z';
+	const newer = '2999-01-01T00:00:00Z';
+	const listed = (key: string, text: string, updated_at: string) =>
+		get.mockResolvedValue({ drafts: [{ key, text, updated_at }] });
+
+	async function typedOffline(text = 'typed on the train') {
+		const page = await fresh();
+		const key = page.composerKey('s1');
+		offline();
+		page.drafts.set(key, text);
+		await vi.runAllTimersAsync();
+		put.mockReset().mockResolvedValue(undefined);
+		return key;
+	}
+
+	it('is kept at the next load and sent again, once', async () => {
+		const key = await typedOffline();
+		listed(key, 'what was there before', older);
+		const { drafts, serverDrafts } = await fresh();
+		await serverDrafts.load();
+		await vi.runAllTimersAsync();
+		expect(drafts.get(key)).toBe('typed on the train');
+		expect(put.mock.calls.map((c) => c[1])).toEqual([{ text: 'typed on the train' }]);
+
+		put.mockClear();
+		listed(key, 'changed on the phone', older);
+		const next = await fresh();
+		await next.serverDrafts.load();
+		await vi.runAllTimersAsync();
+		expect(next.drafts.get(key), 'saved by now, so the server decides again').toBe('changed on the phone');
+		expect(put).not.toHaveBeenCalled();
+	});
+
+	it('gives way to what another device wrote later', async () => {
+		const key = await typedOffline();
+		listed(key, 'written on the phone since', newer);
+		const { drafts, serverDrafts } = await fresh();
+		await serverDrafts.load();
+		await vi.runAllTimersAsync();
+		expect(drafts.get(key)).toBe('written on the phone since');
+		expect(put).not.toHaveBeenCalled();
+	});
+
+	it('does not come back once it was cleared offline', async () => {
+		const page = await fresh();
+		const key = page.composerKey('s1');
+		page.drafts.set(key, 'just sent');
+		await vi.runAllTimersAsync();
+		del.mockRejectedValueOnce(new Error('offline'));
+		page.drafts.set(key, '');
+		await vi.runAllTimersAsync();
+		del.mockClear();
+		listed(key, 'just sent', older);
+		const { drafts, serverDrafts } = await fresh();
+		await serverDrafts.load();
+		await vi.runAllTimersAsync();
+		expect(drafts.get(key)).toBe('');
+		expect(del).toHaveBeenCalledTimes(1);
+	});
+
+	it('is sent as soon as the server is back, masked', async () => {
+		const { drafts, composerKey, serverDrafts } = await fresh();
+		const key = composerKey('s1');
+		offline();
+		drafts.set(key, 'login with <redacted>hunter2-xyz</redacted>');
+		await vi.runAllTimersAsync();
+		put.mockReset().mockResolvedValue(undefined);
+		serverDrafts.retry();
+		await vi.runAllTimersAsync();
+		serverDrafts.retry();
+		expect(put.mock.calls.map((c) => c[1])).toEqual([{ text: 'login with [REDACTED:user]' }]);
+	});
+
+	it('a text nobody changed is not sent over a newer one', async () => {
+		const { drafts, composerKey } = await fresh();
+		const key = composerKey('s1');
+		localStorage.setItem(key, 'old copy');
+		drafts.set(key, 'old copy');
+		await vi.runAllTimersAsync();
+		expect(put).not.toHaveBeenCalled();
+	});
+});
+
 describe('refresh', () => {
 	const there = (text: string) => get.mockResolvedValue({ key: 'k', text, updated_at: '2026-01-01T00:00:00Z' });
 

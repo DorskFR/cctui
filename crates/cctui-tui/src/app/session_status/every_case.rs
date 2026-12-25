@@ -1,4 +1,4 @@
-use cctui_proto::api::{Label, SessionOrigin};
+use cctui_proto::api::{Label, SessionOrigin, UserActionCounts};
 
 use super::*;
 use crate::testsupport::{session, todo};
@@ -119,15 +119,21 @@ fn the_last_column_gives_the_loudest_reason() {
 }
 
 /// The marks of a row stand in one order and each only when its fact holds. Only a card or a
-/// prompt asks for you. Bound: every combination of ten facts, each prompt mark.
+/// prompt asks for you. Bound: every combination of eleven facts, each prompt mark.
 #[test]
 fn a_row_shows_its_marks_in_one_order() {
     let mut cases = 0;
-    for bits in 0..1_024_u32 {
+    for bits in 0..2_048_u32 {
         let on = |b: u32| bits >> b & 1 == 1;
         let mut s = session("s", "p", "active", "working");
         s.unread_count = if on(1) { 4 } else { 0 };
         s.auto_approve = on(2);
+        s.user_actions = on(10).then_some(UserActionCounts {
+            open: 2,
+            blocking: 1,
+            child_open: 1,
+            child_blocking: 0,
+        });
         if on(3) {
             s.metadata["auto_blocks"] = 2.into();
         }
@@ -149,6 +155,7 @@ fn a_row_shows_its_marks_in_one_order() {
             let marks = [
                 (on(0), "!"),
                 (prompt.is_some(), prompt.unwrap_or_default()),
+                (on(10), "☐3"),
                 (on(1), "●4"),
                 (on(2), "⚡"),
                 (on(3), "⊘auto"),

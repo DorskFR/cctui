@@ -15,6 +15,17 @@ async fn seed_user(pool: &sqlx::PgPool) -> uuid::Uuid {
     uid
 }
 
+fn caller(user_id: uuid::Uuid) -> cctui_server_kernel::auth::AuthContext {
+    use cctui_server_kernel::auth::Scope;
+    cctui_server_kernel::auth::AuthContext {
+        user_id,
+        key_id: uuid::Uuid::new_v4(),
+        machine_id: None,
+        scopes: [Scope::Read, Scope::Dispatch].into_iter().collect(),
+        expires_at: None,
+    }
+}
+
 #[test]
 fn dispatch_notices_map_to_typed_kinds() {
     use cctui_server_dispatch::dispatch::{DispatchEvent, DispatchNotification};
@@ -140,10 +151,11 @@ async fn with_context_off_a_dispatch_records_only_its_owner() {
         account: None,
         provider: None,
         accounts: Vec::new(),
+        label_ids: Vec::new(),
     };
     let session = uuid::Uuid::new_v4().to_string();
 
-    state.remember_dispatch_context(Some(owner), &request, &session).await;
+    state.remember_dispatch_context(&caller(owner), &request, &session).await;
     assert_eq!(ownership::owner_of(&pool, &session).await.expect("lookup"), Some(owner));
     let scope = ownership::launch_scope(&pool, &session).await.expect("recorded");
     assert!(scope.dispatched);
@@ -152,7 +164,7 @@ async fn with_context_off_a_dispatch_records_only_its_owner() {
     assert!(context_record_is_callers(&pool, &session, owner).await);
     assert!(!context_record_is_callers(&pool, &session, other).await);
 
-    state.remember_dispatch_context(Some(other), &request, &session).await;
+    state.remember_dispatch_context(&caller(other), &request, &session).await;
     assert_eq!(
         ownership::owner_of(&pool, &session).await.expect("lookup"),
         Some(owner),
@@ -205,6 +217,62 @@ async fn an_admins_dispatch_registers_its_completion_callback() {
     }
     sqlx::query("DELETE FROM users WHERE id = $1").bind(person).execute(&pool).await.ok();
     assert_eq!(registered, [Some(person), None]);
+}
+
+/// The session does not exist yet when its labels are chosen.
+#[tokio::test]
+async fn a_dispatched_session_gets_its_labels_when_the_worker_registers() {
+    use cctui_server_dispatch::dispatch::DispatchContext as _;
+    use cctui_server_sessions::spawn_labels::claim_intent;
+    let Some(url) = crate::routes::gateway::test_db_url("dispatch_labels") else { return };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let state = crate::state::AppState::for_test(pool.clone());
+    let (owner, other) = (seed_user(&pool).await, seed_user(&pool).await);
+    let mut labels = Vec::new();
+    for user in [owner, other] {
+        let label: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO labels (name, color, user_id) VALUES ('ci', '120', $1) RETURNING id",
+        )
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        labels.push(label);
+    }
+    let request: cctui_proto::api::DispatchRequest = serde_json::from_value(serde_json::json!({
+        "dispatcher": "worker",
+        "label_ids": [labels[0].to_string(), labels[1].to_string(), "junk"],
+    }))
+    .unwrap();
+    let session = uuid::Uuid::new_v4().to_string();
+
+    state.remember_dispatch_context(&caller(owner), &request, &session).await;
+    sqlx::query(
+        "INSERT INTO sessions (id, machine_id, working_dir, user_id, adapter_id) \
+         VALUES ($1, 'm1', '/w', $2, 'claude-code')",
+    )
+    .bind(&session)
+    .bind(owner)
+    .execute(&pool)
+    .await
+    .expect("the worker registers");
+    claim_intent(&pool, &session, None).await;
+
+    let attached: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT label_id FROM session_labels WHERE session_id = $1")
+            .bind(&session)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    for (sql, id) in [
+        ("DELETE FROM session_context WHERE spawn_key = $1", &session),
+        ("DELETE FROM sessions WHERE id = $1", &session),
+        ("DELETE FROM users WHERE id = $1::uuid", &owner.to_string()),
+        ("DELETE FROM users WHERE id = $1::uuid", &other.to_string()),
+    ] {
+        sqlx::query(sql).bind(id).execute(&pool).await.ok();
+    }
+    assert_eq!(attached, [labels[0]], "the caller's own label only");
 }
 
 #[test]

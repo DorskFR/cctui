@@ -6,12 +6,34 @@ import type { PutDraftRequest } from '@bindings/PutDraftRequest';
 import { draftAdded, type DraftRemote, drafts, hydrateLocal, localRoamingKeys, setDraftRemote } from './drafts';
 import { redactStoredText } from './redactTag';
 import { hasFeature } from './features.svelte';
+import { backendHealth } from './backendHealth.svelte';
 
 /** Set once this browser's pre-existing drafts have been pushed up, so a later
  *  visit does not resurrect a draft the user deleted on another device. */
 const IMPORTED = 'cctui_drafts_imported';
 
+/** When each text was sent that the server has not confirmed yet, by key. Kept
+ *  over a reload: the text itself is in this browser either way. */
+const UNSAVED = 'cctui_unsaved_drafts';
+
 const SAVE_DEBOUNCE_MS = 700;
+
+function unsavedTimes(): Record<string, number> {
+	try {
+		const raw: unknown = JSON.parse(drafts.get(UNSAVED) || '{}');
+		return raw && typeof raw === 'object' ? (raw as Record<string, number>) : {};
+	} catch {
+		return {};
+	}
+}
+
+function noteUnsaved(key: string, sentAt: number | null) {
+	const times = unsavedTimes();
+	if (sentAt === null && !(key in times)) return;
+	if (sentAt === null) delete times[key];
+	else times[key] = sentAt;
+	hydrateLocal(UNSAVED, Object.keys(times).length ? JSON.stringify(times) : '');
+}
 
 /** A draft key travels as one path segment; percent-encoding keeps the unit
  *  separators and working-directory slashes inside spawn-slot keys intact. */
@@ -47,12 +69,15 @@ class ServerDrafts implements DraftRemote {
 		this.#write(key, api.del(draftPath(key)));
 	}
 
-	#write(key: string, request: Promise<unknown>) {
+	#write(key: string, request: Promise<unknown>, sentAt = Date.now()) {
 		const write = Symbol();
 		this.#unsaved.set(key, write);
+		noteUnsaved(key, sentAt);
 		request.then(
 			() => {
-				if (this.#unsaved.get(key) === write) this.#unsaved.delete(key);
+				if (this.#unsaved.get(key) !== write) return;
+				this.#unsaved.delete(key);
+				noteUnsaved(key, null);
 			},
 			() => {}
 		);
@@ -82,6 +107,16 @@ class ServerDrafts implements DraftRemote {
 		if (t) clearTimeout(t);
 		this.#timers.delete(key);
 		this.#pending.delete(key);
+	}
+
+	/** Sends again what did not reach the server, unless a newer text is queued. */
+	retry() {
+		if (!browser || !hasFeature('drafts')) return;
+		for (const [key, sentAt] of Object.entries(unsavedTimes())) {
+			if (this.#pending.has(key)) continue;
+			const text = redactStoredText(drafts.get(key));
+			this.#write(key, text ? api.put(draftPath(key), { text }) : api.del(draftPath(key)), sentAt);
+		}
 	}
 
 	#send(key: string, keepalive = false) {
@@ -139,8 +174,11 @@ class ServerDrafts implements DraftRemote {
 		}
 		if (generation !== this.#generation) return;
 		const onServer = new Set<string>();
+		const unsaved = unsavedTimes();
 		for (const d of list.drafts) {
 			onServer.add(d.key);
+			if (unsaved[d.key] > Date.parse(d.updated_at)) continue;
+			noteUnsaved(d.key, null);
 			// Adopting the server's text makes a write queued before the load stale:
 			// letting it fire would push this tab's older copy back over it.
 			this.#cancel(d.key);
@@ -150,9 +188,10 @@ class ServerDrafts implements DraftRemote {
 			if (mine && redactStoredText(mine) === d.text) continue;
 			hydrateLocal(d.key, d.text);
 		}
+		this.retry();
 		if (localStorage.getItem(IMPORTED)) return;
 		for (const key of local) {
-			if (onServer.has(key)) continue;
+			if (onServer.has(key) || key in unsaved) continue;
 			const text = drafts.get(key);
 			if (!text) continue;
 			this.#pending.set(key, text);
@@ -166,6 +205,7 @@ export const serverDrafts = new ServerDrafts();
 
 if (browser) {
 	setDraftRemote(serverDrafts);
+	backendHealth.onRecover(() => serverDrafts.retry());
 	const flush = () => serverDrafts.flush();
 	window.addEventListener('pagehide', flush);
 	document.addEventListener('visibilitychange', () => {

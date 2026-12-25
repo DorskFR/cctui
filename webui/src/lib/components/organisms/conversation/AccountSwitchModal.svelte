@@ -8,7 +8,8 @@
 	import { Button, Field, Modal, Select, Spinner, Text } from '@dorsk/tsumikit';
 	import type { SoftLimitBlock } from '#lib/ws.svelte.ts';
 	import { useSessionBindings, type OAuthAccount } from '#lib/queries/index.ts';
-	import { KEEP, pendingSwitches, switchRows, type SwitchRow } from './accountSwitch.logic.ts';
+	import { useFullestWindow } from '#lib/stats/accounts.svelte.ts';
+	import { KEEP, pendingSwitches, roomiest, switchRows, type SwitchRow } from './accountSwitch.logic.ts';
 	import { providerLabel } from '#lib/providers.ts';
 	import UsageBars from '#lib/components/molecules/UsageBars.svelte';
 	import { m } from '#lib/paraglide/messages.js';
@@ -32,6 +33,7 @@
 	} = $props();
 
 	const bindings = useSessionBindings(() => sessionId);
+	const fullest = useFullestWindow(() => softLimit !== null);
 
 	const rows: SwitchRow[] = $derived(
 		switchRows(bindings.data ?? [], accounts, softLimit?.account_id ?? null)
@@ -39,18 +41,18 @@
 
 	let chosen = $state<Record<string, string>>({});
 
-	// A soft-limit open preselects the limited binding's first alternative so
-	// the switch is one click.
-	$effect(() => {
-		for (const r of rows) {
-			if (chosen[r.binding.family] === undefined) {
-				chosen[r.binding.family] =
-					softLimit && r.limited && r.options.length ? r.options[0].credId : KEEP;
-			}
-		}
-	});
+	// Until something else is chosen, a soft-limit open leads to the limited
+	// binding's alternative with the most room, so the switch is one click.
+	const picks: Record<string, string> = $derived(
+		Object.fromEntries(
+			rows.map((r) => {
+				const lead = softLimit && r.limited ? roomiest(r.options, fullest) : KEEP;
+				return [r.binding.family, chosen[r.binding.family] ?? lead];
+			})
+		)
+	);
 
-	const pending = $derived(pendingSwitches(rows, chosen));
+	const pending = $derived(pendingSwitches(rows, picks));
 
 	let switching = $state(false);
 	let error = $state<string | null>(null);
@@ -76,7 +78,7 @@
 	}
 
 	const shownCred = (r: SwitchRow) => {
-		const c = chosen[r.binding.family];
+		const c = picks[r.binding.family];
 		if (c && c !== KEEP) {
 			const o = r.options.find((o) => o.credId === c);
 			if (o) return { id: o.credId, provider: o.provider, softLimits: null };
@@ -118,7 +120,10 @@
 						</div>
 						{#if r.options.length}
 							<Field label={m.conversation_acct_field_label()}>
-								<Select bind:value={chosen[r.binding.family]} disabled={switching}>
+								<Select
+									bind:value={() => picks[r.binding.family], (v) => (chosen[r.binding.family] = v)}
+									disabled={switching}
+								>
 									<option value={KEEP}>{m.conversation_acct_keep({ account: r.binding.account_name })}</option>
 									{#each r.options as o (o.credId)}
 										<option value={o.credId}>

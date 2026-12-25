@@ -111,9 +111,13 @@
 	}
 
 	const listed = $derived(new Set(waiting.items.map((i) => i.ref_id)));
-	/** An answer still due is listed once, on top. */
+	/** An answer still due is listed once, on top. A prompt that is not there has
+	 *  its machine away: nobody can answer it, so it is no news either. */
 	const news = $derived(
-		store.items.filter((n) => !listed.has(n.id) && !(n.subject_id && listed.has(n.subject_id)))
+		store.items.filter(
+			(n) =>
+				n.kind !== 'needs_input' && !listed.has(n.id) && !(n.subject_id && listed.has(n.subject_id))
+		)
 	);
 	const items = $derived([
 		...rows.map((r) => waitingRow(r.item, r.state, noticeIsUnread(r.item.ref_id))),

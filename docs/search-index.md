@@ -1,7 +1,7 @@
 # Transcript search index
 
-Search reads `search_chunks`: the text of user and assistant messages and of
-thinking as the webui shows it (markdown markers, link URLs, code fences and ANSI removed; NFKC; smart quotes
+Search reads `search_chunks`: the text of user and assistant messages, of
+messages from other agents and of thinking as the webui shows it (markdown markers, link URLs, code fences and ANSI removed; NFKC; smart quotes
 straightened; whitespace collapsed), split into ~4 KB chunks that overlap by
 512 bytes. Base64 image/document blocks and other 200+ character base64/hex runs
 are not indexed; at most 64 KiB of text is indexed per event.

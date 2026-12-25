@@ -351,6 +351,7 @@ pub async fn get_settings<S: SessionsContext>(
             let mut data = migrate(data, version);
             state.migrate_sound(&mut data);
             state.plugin_host_token_strip(&mut data);
+            crate::macro_seal::open(&mut data, crate::crypto::vault_key);
             SettingsPayload { version: CURRENT_VERSION, data, revision: Some(revision) }
         }
         None => SettingsPayload { version: CURRENT_VERSION, data: json!({}), revision: None },
@@ -480,6 +481,7 @@ pub(super) async fn save<S: SessionsContext>(
         .unwrap_or(Value::Null);
 
     state.plugin_host_token_reconcile(ctx.user_id, prev.as_ref(), &mut data).await?;
+    crate::macro_seal::seal(&mut data, prev.as_ref(), crate::crypto::vault_key);
 
     let (version, mut data, revision) =
         store(state.pool(), ctx.user_id, &data, body.revision.as_deref()).await?;
@@ -508,6 +510,7 @@ pub(super) async fn save<S: SessionsContext>(
     }
 
     state.plugin_host_token_strip(&mut data);
+    crate::macro_seal::open(&mut data, crate::crypto::vault_key);
     Ok(SettingsPayload { version, data, revision: Some(revision) })
 }
 
