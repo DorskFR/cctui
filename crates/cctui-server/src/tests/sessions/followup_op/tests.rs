@@ -801,6 +801,86 @@ async fn cancelling_a_queued_followup_cancels_its_scheduled_message() {
     cleanup(&f).await;
 }
 
+async fn failed_auto_followup(f: &Fixture, message_key: &str, launched: bool, error: &str) {
+    let key = cctui_server_sessions::auto_followup::key_for(Some(message_key));
+    let new = NewOp {
+        source: &f.source,
+        owner: Some(f.user),
+        key: &key,
+        reason: FollowupReason::Auto,
+        instruction: "CI failed",
+        archive_source: true,
+        command_id: Uuid::new_v4(),
+    };
+    let Begun::Started(op) = begin(&f.pool, &new).await.unwrap() else { panic!("a new op") };
+    if launched {
+        launched_to(f, &op).await;
+    }
+    super::fail(&f.state, op.id, error).await.unwrap();
+}
+
+/// An event on a lane of its own, handed to a follow-up of the source.
+#[tokio::test]
+async fn an_inbox_event_whose_followup_fails_is_given_back() {
+    let Some(f) = fixture("followup_op_event_back").await else { return };
+    let batch = Uuid::new_v4();
+    let events: Vec<Uuid> = sqlx::query_scalar(
+        "WITH lane AS (INSERT INTO inbox_lanes (user_id, key, session_id) \
+                       VALUES ($1, 'preset:' || $3::uuid::text, $2) RETURNING id) \
+         INSERT INTO inbox_events (lane_id, user_id, source, body, status, batch_id, \
+                                   delivered_at, delivered_session_id, delivered_as) \
+         SELECT id, $1, 'timer', body, 'delivered', $3, now(), $2, 'followup' \
+           FROM lane, unnest(ARRAY['CI failed', 'CI passed']) AS body RETURNING id",
+    )
+    .bind(f.user)
+    .bind(&f.source)
+    .bind(batch)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(events.len(), 2);
+
+    failed_auto_followup(&f, &batch.to_string(), false, "no such folder").await;
+
+    for event in events {
+        let state = event_state(&f, event).await;
+        assert_eq!(state, ("dead".to_owned(), Some("no such folder".to_owned())));
+    }
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn the_sender_hears_once_that_its_message_started_no_followup() {
+    use cctui_server_kernel::sessions_types::{peer_message_key, peer_message_sender};
+    let Some(f) = fixture("followup_op_tells_sender").await else { return };
+    let Some(other) = fixture("followup_op_tells_no_stranger").await else { return };
+    let sender = session(&f.pool, f.user, f.machine).await;
+    let key = peer_message_key(&sender);
+    assert_eq!(peer_message_sender(&key), Some(sender.as_str()));
+    assert_eq!(peer_message_sender("peer:x:y"), None);
+
+    failed_auto_followup(&f, &peer_message_key(&sender), false, "sent in place instead").await;
+    failed_auto_followup(&f, &key, true, "no such folder").await;
+    failed_auto_followup(&f, &peer_message_key(&other.source), true, "for a stranger").await;
+
+    let told = async |id: &str| -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT e.body FROM inbox_events e JOIN inbox_lanes l ON l.id = e.lane_id \
+             WHERE l.session_id = $1",
+        )
+        .bind(id)
+        .fetch_all(&f.pool)
+        .await
+        .unwrap()
+    };
+    let heard = told(&sender).await;
+    assert_eq!(heard.len(), 1, "{heard:?}");
+    assert!(heard[0].contains(&f.source) && heard[0].contains("no such folder"), "{heard:?}");
+    assert!(told(&other.source).await.is_empty(), "never into another user's session");
+    cleanup(&other).await;
+    cleanup(&f).await;
+}
+
 #[tokio::test]
 async fn spawn_failure_keeps_the_source_and_reports_failed() {
     let Some(f) = fixture("followup_op_spawn_failure").await else { return };

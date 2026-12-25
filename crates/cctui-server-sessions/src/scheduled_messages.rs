@@ -2,6 +2,7 @@
 //! `session:<id>` lane. Each one is its own batch under its turn id.
 
 use cctui_proto::api::auto_followup::SendFollowup;
+use cctui_server_kernel::sessions_types::{Source, peer_message_sender};
 use chrono::{DateTime, Duration, Utc};
 
 use crate::context::SessionsContext;
@@ -9,6 +10,7 @@ use crate::error::AppError;
 use crate::inbox::claim;
 use crate::inbox::deliver::Outcome;
 use crate::inbox::queued::{OWNER_GONE, acting_as};
+use crate::inbox::store::{NewEvent, insert_event, session_lane, session_lane_owner};
 use crate::outbox::{CLAIM_LEASE_SECS, Retry};
 #[cfg(test)]
 use crate::outbox::{MAX_ATTEMPTS, retry_after_failure};
@@ -281,12 +283,14 @@ async fn follow_up<S: SessionsContext>(
 /// The suffix of a reason nobody can be sure about.
 const MAY_START: &str = " (it may still start)";
 
-/// What becomes of a scheduled message whose follow-up failed.
+/// What becomes of a scheduled message, or of any other inbox event, whose
+/// follow-up failed.
 ///
 /// Cancelled with it, it is never sent. Anything else leaves it to the user:
 /// a launch nobody heard of may still come up, one the daemon gave up on after
 /// its time as well, and two sessions would then do the same work. The key is
-/// unique per source only, so the lane has to be the source's.
+/// unique per source only, so the lane has to be the source's: its own, or the
+/// one of the preset that started it.
 const SETTLE_LOST_SQL: &str = "\
     UPDATE inbox_events e \
        SET status = CASE WHEN o.error = $1 THEN 'cancelled' ELSE 'dead' END, \
@@ -296,28 +300,87 @@ const SETTLE_LOST_SQL: &str = "\
            delivered_at = NULL, delivered_session_id = NULL, delivered_as = NULL \
       FROM session_followup_ops o, inbox_lanes l \
      WHERE o.state = 'failed' AND o.settled_at > now() - interval '1 hour' \
-       AND l.id = e.lane_id AND l.key = 'session:' || o.source_session_id \
+       AND l.id = e.lane_id \
+       AND (l.key = 'session:' || o.source_session_id OR l.session_id = o.source_session_id) \
        AND o.idempotency_key = 'auto:' || e.batch_id::text \
        AND e.status = 'delivered' AND e.delivered_as = 'followup' \
-       AND e.payload->>'kind' = 'scheduled_message' \
-    RETURNING e.lane_id, e.status, e.last_error";
+    RETURNING e.lane_id, e.status, e.last_error, \
+              COALESCE(e.payload->>'kind' = 'scheduled_message', false)";
 
 pub async fn settle_lost<S: SessionsContext>(state: &S) -> sqlx::Result<()> {
-    let settled: Vec<(uuid::Uuid, String, Option<String>)> = sqlx::query_as(SETTLE_LOST_SQL)
-        .bind(crate::followup_op::CANCELLED)
-        .bind(MAY_START)
-        .fetch_all(state.pool())
-        .await?;
-    for (lane, status, error) in settled {
-        tracing::info!(%lane, %status, "the follow-up of a scheduled message failed");
+    let mut settled: Vec<(uuid::Uuid, String, Option<String>, bool)> =
+        sqlx::query_as(SETTLE_LOST_SQL)
+            .bind(crate::followup_op::CANCELLED)
+            .bind(MAY_START)
+            .fetch_all(state.pool())
+            .await?;
+    // The events of one batch are one notice.
+    settled.sort();
+    settled.dedup();
+    for (lane, status, error, scheduled) in settled {
+        tracing::info!(%lane, %status, scheduled, "the follow-up of an inbox message failed");
         if status != "dead" {
             continue;
         }
         let reason = error.unwrap_or_default();
         if let Some(notice) =
-            crate::inbox::guards::message_lost(state.pool(), lane, &reason).await?
+            crate::inbox::guards::message_lost(state.pool(), lane, &reason, scheduled).await?
         {
             crate::inbox::guards::alert(state, notice);
+        }
+    }
+    tell_senders(state).await
+}
+
+/// Failed follow-ups that a message of another session started. One that was
+/// never launched is left out: its message went to the session itself.
+const LOST_PEER_SQL: &str = "\
+    SELECT o.id, o.source_session_id, o.owner_id, substr(o.idempotency_key, 6) AS message_key, \
+           COALESCE(o.error, '') AS error \
+      FROM session_followup_ops o \
+     WHERE o.state = 'failed' AND o.settled_at > now() - interval '1 hour' \
+       AND o.spawn_key IS NOT NULL AND o.owner_id IS NOT NULL \
+       AND o.idempotency_key LIKE 'auto:peer:%'";
+
+#[derive(sqlx::FromRow)]
+struct LostPeer {
+    id: uuid::Uuid,
+    source_session_id: String,
+    owner_id: uuid::Uuid,
+    message_key: String,
+    error: String,
+}
+
+/// The sender was told its message arrived. The follow-up's id keeps this to
+/// one event, however often it runs.
+async fn tell_senders<S: SessionsContext>(state: &S) -> sqlx::Result<()> {
+    let pool = state.pool();
+    let lost: Vec<LostPeer> = sqlx::query_as(LOST_PEER_SQL).fetch_all(pool).await?;
+    for op in lost {
+        let Some(sender) = peer_message_sender(&op.message_key) else { continue };
+        // Clients choose keys too: nobody writes into another user's session.
+        if session_lane_owner(pool, sender).await?.flatten() != Some(op.owner_id) {
+            continue;
+        }
+        let lane_id = session_lane(pool, op.owner_id, sender).await?;
+        let source_id = op.id.to_string();
+        let body = format!(
+            "Your message to session {} was not delivered: the follow-up it started failed: \
+             {}{MAY_START}. That session is as it was. Send the message again if it still matters.",
+            op.source_session_id, op.error
+        );
+        let event = NewEvent {
+            lane_id,
+            user_id: op.owner_id,
+            source: Source::Approval,
+            source_id: Some(&source_id),
+            body: &body,
+            payload: None,
+            not_before: None,
+            expires_at: None,
+        };
+        if !insert_event(pool, &event).await?.deduplicated {
+            crate::inbox::deliver::wake_lane(state, lane_id);
         }
     }
     Ok(())

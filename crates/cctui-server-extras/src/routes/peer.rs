@@ -20,7 +20,7 @@ use cctui_proto::api::PeerMessageRequest;
 use crate::context::ExtrasContext;
 use crate::peer_policy::{self, Refusal, Relation, SessionNode};
 use cctui_server_kernel::error::AppError;
-use cctui_server_kernel::sessions_types::Incoming;
+use cctui_server_kernel::sessions_types::{Incoming, peer_message_key};
 
 pub use cctui_server_kernel::peer_limits::{
     HISTORY_PER_MIN, Limiter, MAX_MESSAGE_BYTES, SEND_PER_MIN, limiter,
@@ -303,7 +303,8 @@ pub async fn message_peer<S: ExtrasContext>(
 
     let text = envelope(&caller, body);
     let auto = cctui_proto::api::auto_followup::SendFollowup::Auto;
-    if let Some(followed) = state.route(None, &target.id, auto, &text, None).await? {
+    let key = peer_message_key(&session_id);
+    if let Some(followed) = state.route(None, &target.id, auto, &text, Some(&key)).await? {
         let note = format!("sent a peer message to {} as a follow-up", target.label());
         audit(state.pool(), &session_id, &note).await;
         return Ok(Json(json!({
