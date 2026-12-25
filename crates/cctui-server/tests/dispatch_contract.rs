@@ -1001,6 +1001,11 @@ async fn a_dispatch_whose_ack_is_lost_is_reconciled_once_on_dispatcher_reconnect
             .await
             .unwrap_err();
     assert_eq!(refused.0, StatusCode::GATEWAY_TIMEOUT);
+    assert!(
+        refused.1.0.error.contains("retry with session_id lost-ack "),
+        "the caller's own id joins the run, a fresh UUID would not: {}",
+        refused.1.0.error
+    );
     let (request_id, sid) = sent.lock().unwrap()[0].clone();
     let pool = &f.host.pool;
     assert_eq!(count(pool, "SELECT count(*) FROM dispatch_pending").await, 1);

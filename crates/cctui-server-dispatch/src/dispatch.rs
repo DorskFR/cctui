@@ -1293,7 +1293,7 @@ async fn forward_dispatch(
                 owner: None,
                 registered: false,
             });
-            return Err(unconfirmed(session_id, &e));
+            return Err(unconfirmed(req.session_id.as_deref().unwrap_or(session_id), &e));
         }
         Err(e) => return Err(not_placed(state, req, v, &e)),
     };
@@ -1554,7 +1554,8 @@ pub fn reconciled_notice(
 }
 
 /// The answer to a dispatch that may have started a worker: a gateway timeout,
-/// never a refusal, naming the session a retry must reuse to join the run.
+/// never a refusal, naming the `session_id` a retry must send to join the run:
+/// the caller's own, not the fresh UUID a readable id was given.
 fn unconfirmed(session_id: &str, e: &DispatchError) -> (StatusCode, Json<ApiError>) {
     (
         StatusCode::GATEWAY_TIMEOUT,

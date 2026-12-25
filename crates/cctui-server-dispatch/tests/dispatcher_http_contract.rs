@@ -60,6 +60,67 @@ async fn http_dispatch_preserves_payload_auth_and_queue_status() {
     server.abort();
 }
 
+const fn spec<'a>(
+    session_id: &'a str,
+    dedup_key: Option<&'a str>,
+    payload: &'a Value,
+) -> DispatchSpec<'a> {
+    DispatchSpec { session_id, timeout_minutes: None, reply_url: None, dedup_key, payload }
+}
+
+#[tokio::test]
+async fn repeats_of_one_dispatch_carry_the_same_dedup_header() {
+    let (dispatcher, mut rx, server) = fixture(StatusCode::OK, json!({"handle": "job/w"})).await;
+    let payload = json!({});
+    let mut keys = Vec::new();
+    for (session_id, dedup_key) in [
+        ("run-1", Some("triage: Überprüfung\n1")),
+        ("run-2", Some("triage: Überprüfung\n1")),
+        ("run-3", Some("triage-2")),
+        ("run-4", None),
+        ("run-5", Some("run-4")),
+    ] {
+        dispatcher.dispatch(&spec(session_id, dedup_key, &payload)).await.unwrap();
+        let (headers, _) = rx.recv().await.unwrap();
+        keys.push(headers["x-cctui-dedup-key"].to_str().unwrap().to_owned());
+    }
+    assert_eq!(keys[0], keys[1], "two deliveries of one task are one run");
+    assert_ne!(keys[0], keys[2]);
+    assert_ne!(keys[2], keys[3]);
+    assert_eq!(keys[3], keys[4], "a retry naming the session id joins the run without a key");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_dispatch_the_endpoint_may_have_placed_is_unconfirmed() {
+    let payload = json!({});
+    for (status, response) in [
+        (StatusCode::OK, json!({"accepted": true})),
+        (StatusCode::GATEWAY_TIMEOUT, json!({"error": "upstream timed out"})),
+    ] {
+        let (dispatcher, _rx, server) = fixture(status, response).await;
+        let error = dispatcher.dispatch(&spec("run", None, &payload)).await.unwrap_err();
+        assert!(matches!(error, DispatchError::Unconfirmed(_)), "{status}: {error}");
+        server.abort();
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/dispatch", listener.local_addr().unwrap());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let dispatcher = HttpDispatcher::new("remote", url, None, client);
+    let hang_up = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 1024];
+        let _ = socket.read(&mut request).await.unwrap();
+    });
+    let lost = dispatcher.dispatch(&spec("run", None, &payload)).await.unwrap_err();
+    assert!(matches!(lost, DispatchError::Unconfirmed(_)), "the answer was lost: {lost}");
+    hang_up.await.unwrap();
+    let offline = dispatcher.dispatch(&spec("run", None, &payload)).await.unwrap_err();
+    assert!(matches!(offline, DispatchError::Backend(_)), "nobody was listening: {offline}");
+}
+
 #[tokio::test]
 async fn older_http_dispatchers_can_omit_status_and_optional_fields() {
     let (dispatcher, mut rx, server) =
