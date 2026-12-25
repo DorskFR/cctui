@@ -774,10 +774,7 @@ fn refuse_lost_sets(markdown: &str, steps: &BTreeMap<u32, Step>) -> Result<(), P
         let says = parse_set_definition(line).filter(|(name, ..)| {
             !matches!(name.to_ascii_lowercase().as_str(), "guard" | "network-default")
         });
-        let kept = |(_, _, extend): &(String, Vec<String>, bool)| {
-            !extend && own.iter().any(|other| parse_set_definition(other) == says)
-        };
-        if says.as_ref().is_some_and(|set| !kept(set)) {
+        if says.is_some() && !own.iter().any(|other| parse_set_definition(other) == says) {
             return Err(parse_error(
                 first,
                 format!("`{line}` has no effect in a code block above the steps: move it out"),
