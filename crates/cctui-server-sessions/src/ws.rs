@@ -265,12 +265,18 @@ fn reply_content(content: String, dictated: bool) -> String {
 /// The id is tracked before dispatch: a successful dispatch only means the
 /// frame was queued, the adapter's `CommandResult` under it is the delivery
 /// proof. A caller that reports a failed send itself forgets the id.
+///
+/// A command that wakes the session first withdraws a stop still owed to it.
 pub async fn send_tracked<S: SessionsContext>(
     state: &S,
     session_id: &str,
     command_id: uuid::Uuid,
     command: cctui_proto::adapter::AdapterCommand,
 ) -> Result<(), crate::bus::BusError> {
+    use cctui_proto::adapter::AdapterCommand::{Reply, Resume};
+    if matches!(command, Reply { .. } | Resume { .. }) {
+        crate::owed_stops::withdraw(state.pool(), session_id).await;
+    }
     let session = Some(session_id.to_owned());
     crate::commands::track_command(state.pending_commands(), command_id, session, None);
     crate::bus::dispatch(state, session_id, command).await

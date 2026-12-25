@@ -4102,33 +4102,44 @@ pub async fn mark_seen<S: SessionsContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `POST /sessions/{id}/kill`. `503`, with the row left as it is, when the
+/// machine could not be told and the session may still run there.
 pub async fn kill_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Path(session_id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     // Recorded before dispatch so the recovery reaper cannot revive the same
-    // failed turn while the native worker is stopping.
-    if let Err(err) = events::record_now(
-        &state,
-        Event::new(kind::SESSION_KILLED, Actor::User(ctx.user_id)).session(&session_id),
-    )
-    .await
-    {
+    // failed turn while the native worker is stopping. Told once it is true.
+    let event = Event::new(kind::SESSION_KILLED, Actor::User(ctx.user_id)).session(&session_id);
+    let recorded = cctui_server_kernel::events::insert(state.pool(), state.pool(), event).await;
+    if let Err(err) = &recorded {
         tracing::warn!(%err, session_id = %session_id, "lifecycle event insert failed");
     }
 
-    // Best-effort: also dispatch to the daemon so the running worker is
-    // actually killed via the `claude daemon` socket. The DB update
-    // below remains source-of-truth.
+    // The running worker is killed by its daemon, or with its pod.
     let delivered = crate::bus::dispatch(
         &state,
         &session_id,
         cctui_proto::adapter::AdapterCommand::Kill { local_id: session_id.clone(), signal: None },
     )
     .await;
-    if delivered.is_err() {
-        let _ = state.cancel_dispatched_workload(&session_id).await;
+    if let Err(err) = delivered
+        && !state.cancel_dispatched_workload(&session_id).await
+        && left_running(state.pool(), &session_id, &err).await?
+    {
+        tracing::warn!(%session_id, %err, "kill dispatch failed");
+        // It was not killed: the event would also keep it from resuming itself.
+        if let Ok(event) = recorded {
+            sqlx::query("DELETE FROM events WHERE id = $1")
+                .bind(event.id)
+                .execute(state.pool())
+                .await?;
+        }
+        return Err(crate::ws::undelivered(&err, "kill"));
+    }
+    if let Ok(event) = recorded {
+        state.bus().publish_server(cctui_proto::ws::ServerEvent::Event { event });
     }
     // Kill drops the in-memory handle and marks the DB row inactive. The
     // session isn't archived — later activity can revive it.
@@ -4141,6 +4152,30 @@ pub async fn kill_session<S: SessionsContext>(
     state.bus().deregister_session_stream(&session_id);
     tracing::info!(session_id = %session_id, "session killed");
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Whether a kill that failed with `err` may leave the session running.
+///
+/// One that has ended or never started has nothing to stop. One the server ended
+/// itself, for a machine out of reach, may well be at work there.
+async fn left_running(
+    pool: &sqlx::PgPool,
+    session_id: &str,
+    err: &crate::bus::BusError,
+) -> Result<bool, sqlx::Error> {
+    use crate::bus::BusError::{NoAdapter, NoMachine, NotFound};
+    if matches!(err, NotFound | NoAdapter | NoMachine) {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions \
+                         WHERE id = $1 AND status NOT IN ('queued', 'draft') \
+                           AND (ended_at IS NULL \
+                                OR end_reason IN ('daemon_lost', 'machine_offline')))",
+    )
+    .bind(session_id)
+    .fetch_one(pool)
+    .await
 }
 
 /// Stop the in-flight turn of `session_id` without tearing the session down,
@@ -4910,8 +4945,8 @@ pub struct ArchiveQuery {
 ///
 /// Tracked so a
 /// refusal surfaces as a `ServerEvent::CommandResult` rather than reading as a
-/// clean archive; an undeliverable dispatch leaves the job for the daemon's
-/// `ResumeMarks` reconcile to remove on reconnect.
+/// clean archive; one that cannot be delivered is repeated by
+/// [`crate::owed_stops`] when a person archived the session.
 ///
 /// `initiator` decides whether a claude job cctui did not start is removed at
 /// all: only a human's archive may, an automatic sweep leaves it running.
@@ -4922,13 +4957,12 @@ pub async fn dispatch_remove<S: SessionsContext>(
 ) {
     let command_id = uuid::Uuid::new_v4();
     let command = remove_command(session_id, command_id, initiator);
-    if let Err(err) = crate::ws::send_tracked(state, session_id, command_id, command).await {
-        state.pending_commands().remove(&command_id);
-        tracing::warn!(
-            %session_id,
-            %err,
-            "archive could not reach the owning daemon; job removal deferred to reconcile"
-        );
+    match crate::ws::send_tracked(state, session_id, command_id, command).await {
+        Ok(()) => crate::owed_stops::withdraw(state.pool(), session_id).await,
+        Err(err) => {
+            state.pending_commands().remove(&command_id);
+            tracing::warn!(%session_id, %err, "archive could not reach the owning daemon");
+        }
     }
 }
 
@@ -5109,6 +5143,13 @@ async fn archive_single<S: SessionsContext>(
         initiator,
     };
     let children = teardown.children.clone();
+    // A sweep archives a session for its silence, which a machine that is away
+    // explains just as well, so only a person's archive is made up for later.
+    if initiator == RemoveInitiator::User {
+        let mut stops = teardown.job_children.clone();
+        stops.push(session_id.to_owned());
+        crate::owed_stops::note(state.pool(), &stops).await;
+    }
     if parent_archived && matches!(actor, Actor::User(_)) {
         let state = state.clone();
         crate::undo_window::PendingTeardowns::global().schedule(
@@ -5231,8 +5272,10 @@ async fn unarchive_one<S: SessionsContext>(
     let descendants = crate::undo_window::archived_with(state, session_id).await?;
     let torn_down = !undone && !archived_within_undo_window(state, session_id).await?;
     for child in &descendants {
+        crate::owed_stops::withdraw(state.pool(), child).await;
         crate::store::sessions::set_inactive(state.pool(), child, true).await?;
     }
+    crate::owed_stops::withdraw(state.pool(), session_id).await;
     if crate::store::sessions::set_inactive(state.pool(), session_id, true).await? {
         if torn_down && state.registry().read().await.get(session_id).is_none() {
             sqlx::query("UPDATE sessions SET agent_state = 'stopped' WHERE id = $1")

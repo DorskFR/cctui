@@ -1,5 +1,5 @@
-//! In memory only: a restart inside the window drops the teardown, and the
-//! daemon's reconcile removes the job instead.
+//! In memory only: a restart inside the window drops the teardown, and
+//! [`crate::owed_stops`] stops the session instead.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
