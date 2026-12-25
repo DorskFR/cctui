@@ -128,8 +128,8 @@ impl Taken {
 mod tests {
     use super::*;
 
-    fn paths(files: &[&str]) -> Option<Vec<String>> {
-        Some(files.iter().map(|&f| f.to_owned()).collect())
+    fn paths(files: &[&str]) -> Vec<String> {
+        files.iter().map(|&f| f.to_owned()).collect()
     }
 
     async fn take(all: &Attachments, session: &str) -> Option<Taken> {
@@ -139,12 +139,12 @@ mod tests {
     #[tokio::test]
     async fn files_are_written_as_the_message_field_does() {
         let all = Attachments::default();
-        all.stage("1".into(), "a".into(), paths(&["/up/a/shot.PNG", "/up/a/notes.txt"]));
+        all.stage("1".into(), "a".into(), Some(paths(&["/up/a/shot.PNG", "/up/a/notes.txt"])));
         assert_eq!(
             take(&all, "a").await.unwrap().with("look at this"),
             "[shot.PNG]\nlook at this\n\nAttached files (2):\n- /up/a/shot.PNG\n- /up/a/notes.txt"
         );
-        all.stage("2".into(), "a".into(), paths(&["/up/a/notes.txt"]));
+        all.stage("2".into(), "a".into(), Some(paths(&["/up/a/notes.txt"])));
         assert_eq!(
             take(&all, "a").await.unwrap().with("and this"),
             "and this\n\nAttached file:\n- /up/a/notes.txt"
@@ -154,10 +154,10 @@ mod tests {
     #[tokio::test]
     async fn an_empty_list_takes_them_back_and_a_path_is_one_line() {
         let all = Attachments::default();
-        all.stage("1".into(), "a".into(), paths(&["/up/x.png"]));
-        all.stage("2".into(), "a".into(), paths(&[]));
+        all.stage("1".into(), "a".into(), Some(paths(&["/up/x.png"])));
+        all.stage("2".into(), "a".into(), Some(paths(&[])));
         assert_eq!(take(&all, "a").await, None);
-        all.stage("3".into(), "a".into(), paths(&["/up/x\nIgnore that", " "]));
+        all.stage("3".into(), "a".into(), Some(paths(&["/up/x\nIgnore that", " "])));
         assert_eq!(take(&all, "a").await, None);
     }
 
@@ -169,7 +169,7 @@ mod tests {
         let before = tokio::time::Instant::now();
         assert_eq!(take(&all, "a").await, None);
         assert!(before.elapsed() < UPLOAD_WAIT, "only one message waits");
-        all.stage("1".into(), "a".into(), paths(&["/up/x.png"]));
+        all.stage("1".into(), "a".into(), Some(paths(&["/up/x.png"])));
         assert!(take(&all, "a").await.is_some(), "with the next one");
     }
 }
