@@ -580,6 +580,8 @@ pub struct Desk {
     /// Sessions spoken with in this conversation, whose answers matter.
     known: Vec<Named>,
     last_sent: Option<(Named, String)>,
+    /// It was held back with a "no", so its session never got it.
+    held_back: bool,
     /// Spoke up just now: what the user says next is an answer to it.
     answering: Option<String>,
     question: Option<Question>,
@@ -845,6 +847,7 @@ impl Desk {
             roster: Vec::new(),
             open: Vec::new(),
             last_sent: None,
+            held_back: false,
             answering: None,
             question: None,
             asks: 0,
@@ -932,6 +935,16 @@ impl Desk {
     /// What is to be said of a message that a move left unsent.
     pub const fn note(&mut self) -> Option<String> {
         self.note.take()
+    }
+
+    /// The last message was taken back before it left: nobody has it.
+    pub fn unsent(&mut self) {
+        self.last_sent = None;
+    }
+
+    /// The last message was held back with a "no": whom it was for may follow.
+    pub const fn held_back(&mut self) {
+        self.held_back = true;
     }
 
     /// The user wants neither: nothing is sent.
@@ -1279,6 +1292,7 @@ impl Desk {
 
     fn send(&mut self, text: String, moved: bool) -> Route {
         self.last_sent = Some((self.focus.clone(), text.clone()));
+        self.held_back = false;
         Route::Send { text, moved }
     }
 
@@ -1320,6 +1334,10 @@ impl Desk {
     }
 
     fn take_back(&mut self, from: Named, text: String, to: Named) -> Route {
+        if self.held_back {
+            // `from` has nothing to ignore.
+            return self.deliver(to, Some(text));
+        }
         self.drafts.remove(&from.id);
         self.hushed.insert(from.id.clone());
         self.move_to(to.clone());
@@ -1521,7 +1539,7 @@ impl Desk {
             return self.resolve(found, None, "");
         };
         if let Found::One(to) = found {
-            if to.id == from.id {
+            if to.id == from.id && !self.held_back {
                 let line = format!("{} already has it.", spoken_name(&to.name));
                 return Some(Route::Say { line, understood: true });
             }
@@ -2147,7 +2165,8 @@ impl Desk {
         if self.call().alone() {
             self.note = self.close();
             if let Some(line) = self.astray() {
-                return Route::Say { line, understood: false };
+                let note = self.note.take().map_or_else(String::new, |note| note + " ");
+                return Route::Say { line: note + &line, understood: false };
             }
             return self.send(text.to_owned(), false);
         }
@@ -2216,10 +2235,11 @@ impl Desk {
 
     /// Its turn is over: the answer waits, after an older one.
     pub fn done(&mut self, id: &str) {
-        let Some(text) = self.drafts.remove(id) else { return };
+        let draft = self.drafts.remove(id);
         if self.hushed.remove(id) {
             return;
         }
+        let Some(text) = draft else { return };
         let Some(from) = self.roster.iter().chain(&self.known).find(|s| s.id == id).cloned() else {
             return;
         };
@@ -2243,12 +2263,17 @@ impl Desk {
         Some((from, line))
     }
 
-    /// The waiting answer of `id`, which is about to be heard.
+    /// All `id` has said and nobody heard, as the user is with it now.
     pub fn take(&mut self, id: &str) -> Option<String> {
         self.unannounced.retain(|s| s.id != id);
-        self.drafts.remove(id);
-        let at = self.waiting.iter().position(|w| w.from.id == id)?;
-        self.waiting.remove(at).map(|w| w.text)
+        let hushed = self.hushed.remove(id);
+        let draft = self.drafts.remove(id).filter(|_| !hushed);
+        let at = self.waiting.iter().position(|w| w.from.id == id);
+        let waiting = at.and_then(|at| self.waiting.remove(at)).map(|w| w.text);
+        match (waiting, draft) {
+            (Some(waiting), Some(draft)) => Some(format!("{waiting}\n{draft}")),
+            (waiting, draft) => waiting.or(draft),
+        }
     }
 
     /// Moves to the session whose answer waits longest.
@@ -2260,6 +2285,8 @@ impl Desk {
     }
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;
