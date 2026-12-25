@@ -6,6 +6,7 @@
 //! to `RESULT_FILE`, the envelope the entrypoint's callback trap posts. An
 //! adapter the table does not know is an error, never a claude fallback.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -300,7 +301,9 @@ pub async fn collect(
 pub struct Reducer {
     message: String,
     stop_reason: Option<String>,
-    usage: Option<Value>,
+    /// Input, output, cache read and cache creation tokens by message: opencode
+    /// reports each step of a turn as a message of its own.
+    usage: HashMap<String, [u64; 4]>,
     error: Option<String>,
     end: Option<EndReason>,
 }
@@ -325,18 +328,16 @@ impl Reducer {
                 _ => {}
             },
             AdapterEvent::TokenUsage {
+                message_id,
                 input_tokens,
                 output_tokens,
                 cache_read_tokens,
                 cache_creation_tokens,
                 ..
             } => {
-                self.usage = Some(json!({
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens,
-                    "cached_input_tokens": cache_read_tokens,
-                    "cache_creation_tokens": cache_creation_tokens,
-                }));
+                let counts =
+                    [*input_tokens, *output_tokens, *cache_read_tokens, *cache_creation_tokens];
+                self.usage.insert(message_id.clone(), counts);
             }
             AdapterEvent::SessionEnded { reason, .. } => {
                 self.end = Some(reason.clone());
@@ -373,9 +374,22 @@ impl Reducer {
         let mut outcome = failure.map_or_else(|| Outcome::success(String::new()), Outcome::failed);
         outcome.message = message;
         outcome.stop_reason = stop_reason;
-        outcome.usage = usage;
+        outcome.usage = total_usage(&usage);
         outcome
     }
+}
+
+fn total_usage(by_message: &HashMap<String, [u64; 4]>) -> Option<Value> {
+    if by_message.is_empty() {
+        return None;
+    }
+    let sum = |i: usize| by_message.values().map(|counts| counts[i]).sum::<u64>();
+    Some(json!({
+        "input_tokens": sum(0),
+        "output_tokens": sum(1),
+        "cached_input_tokens": sum(2),
+        "cache_creation_tokens": sum(3),
+    }))
 }
 
 fn message_text(payload: &Value) -> Option<&str> {
@@ -749,6 +763,34 @@ mod tests {
         assert_eq!(out.message, "final");
         assert_eq!(out.stop_reason.as_deref(), Some("max_tokens"));
         assert_eq!(out.usage.unwrap()["input_tokens"], json!(100));
+    }
+
+    #[test]
+    fn the_verdict_carries_the_tokens_of_every_step() {
+        let step = |message_id: &str, input_tokens, output_tokens| AdapterEvent::TokenUsage {
+            local_id: "s".to_owned(),
+            message_id: message_id.to_owned(),
+            input_tokens,
+            output_tokens,
+            cache_read_tokens: 1_000,
+            cache_creation_tokens: 7,
+        };
+        let mut r = Reducer::default();
+        r.observe(&step("m1", 100, 30));
+        r.observe(&step("m2", 20, 5));
+        r.observe(&step("m2", 25, 6));
+        assert!(r.observe(&ended(EndReason::Completed)));
+        assert_eq!(
+            r.outcome().usage.unwrap(),
+            json!({
+                "input_tokens": 125,
+                "output_tokens": 36,
+                "cached_input_tokens": 2_000,
+                "cache_creation_tokens": 14,
+            }),
+            "the last report of each message counts, once"
+        );
+        assert_eq!(Reducer::default().outcome().usage, None);
     }
 
     #[test]
