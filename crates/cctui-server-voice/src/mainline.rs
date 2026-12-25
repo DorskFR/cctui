@@ -95,6 +95,9 @@ impl MainThread {
             if *bytes + text.len() <= PENDING_BYTES {
                 *bytes += text.len();
                 held.push((item, text));
+            } else {
+                // What comes after a gap is not held either.
+                *bytes = PENDING_BYTES + 1;
             }
             return Vec::new();
         }
@@ -110,6 +113,8 @@ impl MainThread {
     }
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;

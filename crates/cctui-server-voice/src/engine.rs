@@ -267,6 +267,8 @@ const NOT_DELIVERED: &str = "Your message was not delivered. You find it in the 
 const TAKE_BACK: Duration = Duration::from_secs(1);
 /// What takes it back when said aloud.
 const TAKE_BACK_WORDS: &[&str] = &["stop", "cancel", "no", "never mind", "wait", "annule", "non"];
+/// Those of them that "I meant …" may follow.
+const NOT_THERE: &[&str] = &["no", "wait", "non"];
 
 /// What was heard and whom it went to, to see afterwards what went wrong. It
 /// holds the user's words, so it is written only where someone turns this
@@ -777,7 +779,9 @@ impl<B: VoiceBackend> Ear<B> {
             let extra = if self.resumed { RESUMED_MAX } else { Duration::ZERO };
             let hold = self.hold_until.map(|at| at + extra);
             // Someone who starts to talk may be about to take it back.
-            let parked = self.parked.as_ref().map(|p| p.until + extra).filter(|_| !self.open);
+            // What they have said waits for more, and may take it back too.
+            let heard_out = !self.open && self.hold_until.is_none();
+            let parked = self.parked.as_ref().map(|p| p.until + extra).filter(|_| heard_out);
             tokio::select! {
                 biased;
                 next = rx.recv() => return next,
@@ -1038,6 +1042,11 @@ impl<B: VoiceBackend> Ear<B> {
             if TAKE_BACK_WORDS.contains(&said) {
                 tracing::debug!(target: ROUTE_LOG, heard = %said, "taken back in time");
                 self.answers_nobody();
+                if NOT_THERE.contains(&said) {
+                    self.held_back();
+                } else {
+                    self.unsent();
+                }
                 return self.settled(claim, true).await;
             }
             let first = self.deliver(message).await;
@@ -1056,6 +1065,20 @@ impl<B: VoiceBackend> Ear<B> {
     fn answers_nobody(&self) {
         if let Some(desk) = self.backend.desk() {
             at_desk(&desk, |d| d.answering(None));
+        }
+    }
+
+    /// The parked message goes nowhere, so there is nothing to correct.
+    fn unsent(&self) {
+        if let Some(desk) = self.backend.desk() {
+            at_desk(&desk, Desk::unsent);
+        }
+    }
+
+    /// The parked message did not go where it was to, and may go elsewhere.
+    fn held_back(&self) {
+        if let Some(desk) = self.backend.desk() {
+            at_desk(&desk, Desk::held_back);
         }
     }
 
@@ -1079,7 +1102,10 @@ impl<B: VoiceBackend> Ear<B> {
 
     async fn cancel(&mut self) -> Heard {
         let asked = self.backend.desk().is_some_and(|desk| at_desk(&desk, Desk::forget));
-        if self.parked.take().is_none() && !asked {
+        let parked = self.parked.take().is_some();
+        if parked {
+            self.unsent();
+        } else if !asked {
             return Heard::Partial;
         }
         tracing::debug!(target: ROUTE_LOG, asked, "cancelled by hand");
@@ -2109,10 +2135,16 @@ impl<B: VoiceBackend> Engine<B> {
         if !started {
             self.say(&line, Some(&to.id)).await;
         }
-        let waiting = self.desk.as_ref().and_then(|desk| at_desk(desk, |d| d.take(&to.id)));
-        if let Some(answer) = waiting {
-            self.unanswered = None;
-            self.turn_active = false;
+        let said = self
+            .desk
+            .as_ref()
+            .map(|desk| at_desk(desk, |d| (d.waiting().contains(&to.id), d.take(&to.id))));
+        if let Some((over, Some(answer))) = said {
+            // Words of a turn that goes on do not answer what was just sent.
+            if over {
+                self.unanswered = None;
+                self.turn_active = false;
+            }
             self.say(&answer, Some(&to.id)).await;
         }
         self.emit_state().await;
@@ -2422,7 +2454,7 @@ fn reconcile(streamed: &str, block: &str) -> (String, String) {
         return (later.trim_start().to_owned(), String::new());
     }
     if let Some(missed) = block.strip_prefix(streamed.as_str()) {
-        return (String::new(), missed.to_owned());
+        return (String::new(), as_written(raw.1, missed).to_owned());
     }
     if block.ends_with(streamed.as_str()) {
         return (String::new(), String::new());
@@ -2440,6 +2472,16 @@ fn reconcile(streamed: &str, block: &str) -> (String, String) {
     // On a line of its own: what is still buffered may end inside a word.
     let missed = if missed.is_empty() { missed } else { format!("\n{missed}") };
     (streamed, missed)
+}
+
+/// The end of `block` that reads as `missed`, in its own lines: a table and
+/// code are known by them.
+fn as_written<'a>(block: &'a str, missed: &str) -> &'a str {
+    let letters = missed.chars().filter(|c| !c.is_whitespace()).count();
+    let Some(before) = letters.checked_sub(1) else { return "" };
+    let mut from_end = block.char_indices().rev().filter(|(_, c)| !c.is_whitespace());
+    let start = from_end.nth(before).map_or(0, |(i, _)| i);
+    &block[block[..start].trim_end().len()..]
 }
 
 /// `content` without what `heard` already holds; all of it when nothing was heard.
@@ -5074,6 +5116,77 @@ mod tests {
         let sent = Mock::log(&h.mock.sent);
         assert_eq!(sent.len(), 2);
         assert!(sent[0].ends_with("is it done?") && sent[1].ends_with("And the tests?"));
+    }
+
+    #[tokio::test]
+    async fn what_was_taken_back_in_time_is_not_corrected_afterwards() {
+        for by_hand in [true, false] {
+            let mut h = bubbles().await;
+            say_to(&h, "Home, push the branch.").await;
+            h.collect_until(is_hold).await;
+            if by_hand {
+                h.inbound.send(Inbound::Control(VoiceClientMsg::Cancel {})).await.unwrap();
+            } else {
+                say_to(&h, "Stop.").await;
+            }
+            tokio::time::sleep(TAKE_BACK + Duration::from_millis(300)).await;
+            say_to(&h, "No, I meant Work.").await;
+            h.quiet().await;
+            let sent = Mock::log(&h.mock.sent);
+            assert!(sent.is_empty(), "Home never got it, by hand {by_hand}: {sent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_held_back_with_a_no_goes_to_whom_it_was_meant_for() {
+        let mut h = bubbles().await;
+        say_to(&h, "Home, push the branch.").await;
+        h.collect_until(is_hold).await;
+        say_to(&h, "No.").await;
+        h.collect_until(is_delivered).await;
+        say_to(&h, "No, I meant Work.").await;
+        tokio::time::sleep(TAKE_BACK + Duration::from_millis(300)).await;
+        assert_eq!(ids(&h), ["w"], "and Home is not told to ignore anything");
+        assert!(Mock::log(&h.mock.sent)[0].ends_with("push the branch."));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_takes_it_back_although_it_is_held_for_more_words() {
+        let named =
+            |id: &str, name: &str| Named { id: id.into(), name: name.into(), helper: false };
+        let mut desk = Desk::new(named("w", "Work"), Vec::new());
+        desk.fix(vec![(named("w", "Work"), None), (named("h", "Home"), None)]);
+        let desk = Some(Arc::new(Mutex::new(desk)));
+        let mut h = start(Mock { echo: true, desk, ..Mock::default() }, merging()).await;
+        say_to(&h, "Home, push the branch.").await;
+        h.collect_until(is_hold).await;
+        say_to(&h, "Stop.").await;
+        tokio::time::sleep(MERGE_GRACE + TAKE_BACK * 2).await;
+        assert!(ids(&h).is_empty(), "{:?}", Mock::log(&h.mock.sent));
+    }
+
+    #[tokio::test]
+    async fn first_words_of_a_follow_up_do_not_count_as_its_answer() {
+        let mut h = alone().await;
+        hear(&mut h, "Is it done?").await;
+        supersede(&h, heir("a2", false)).await;
+        h.signals.send(of("a2", Signal::Text("Let me look.".into()))).await.unwrap();
+        supersede(&h, heir("a2", true)).await;
+        h.quiet().await;
+        assert!(Mock::log(&h.mock.synthesized).contains(&"Let me look.".to_owned()));
+        let from = "a2".to_owned();
+        h.signals.send(Signal::Superseded { from, heir: heir("a3", true) }).await.unwrap();
+        h.quiet().await;
+        assert_eq!(ids(&h), ["a", "a2", "a3"], "nobody has answered it yet");
+    }
+
+    #[test]
+    fn what_a_stream_missed_keeps_its_lines() {
+        let block = "Here it is:\n\n| a | b |\n|---|---|\n\nTake the second one.";
+        let (_, missed) = reconcile("Here it is:\n", block);
+        let mut sentences = SentenceBuffer::default();
+        sentences.push(&missed);
+        assert_eq!(sentences.flush(), ["Take the second one."]);
     }
 
     #[tokio::test]

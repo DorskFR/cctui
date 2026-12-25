@@ -81,6 +81,15 @@ fn strip_line_prefix(line: &str) -> &str {
     t.strip_prefix("[ ] ").or_else(|| t.strip_prefix("[x] ")).unwrap_or(t)
 }
 
+/// Whether `line` opens a code fence or, in an `open` one, closes it: with
+/// backticks further on it is code inside a sentence.
+fn is_fence(line: &str, open: bool) -> bool {
+    ["```", "~~~"].into_iter().any(|m| {
+        let rest = line.strip_prefix(m).map(|rest| rest.trim_start_matches('`'));
+        rest.is_some_and(|rest| open || !rest.contains('`'))
+    })
+}
+
 /// Prose only: fenced code, tables, rules and link targets are dropped,
 /// emphasis and list/heading markers are unwrapped.
 ///
@@ -88,15 +97,22 @@ fn strip_line_prefix(line: &str) -> &str {
 /// ends.
 #[must_use]
 pub fn strip_markdown(text: &str) -> String {
+    strip_from(text, false)
+}
+
+/// The same for text that begins inside a line if `mid_line`: a number or a
+/// dash there is part of the sentence.
+fn strip_from(text: &str, mut mid_line: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_fence = false;
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        let goes_on = std::mem::take(&mut mid_line);
+        if is_fence(trimmed, in_fence) {
             in_fence = !in_fence;
             continue;
         }
-        if in_fence || trimmed.starts_with('|') || is_rule(trimmed) {
+        if in_fence || (!goes_on && (trimmed.starts_with('|') || is_rule(trimmed))) {
             continue;
         }
         if trimmed.is_empty() {
@@ -105,7 +121,7 @@ pub fn strip_markdown(text: &str) -> String {
             }
             continue;
         }
-        let body = strip_line_prefix(line);
+        let body = if goes_on { line.trim_start() } else { strip_line_prefix(line) };
         let block = body.len() != line.trim_start().len();
         let plain = strip_inline(body).split_whitespace().collect::<Vec<_>>().join(" ");
         if plain.is_empty() {
@@ -254,6 +270,26 @@ fn link_across(text: &str, at: usize) -> Option<usize> {
     })
 }
 
+/// Where the address starts that `text` ends in, if that is before `at`: its
+/// rest would be read out as words.
+fn before_address(text: &str, at: usize) -> usize {
+    let last: usize =
+        text.chars().rev().take_while(|c| !c.is_whitespace()).map(char::len_utf8).sum();
+    let word = text.len() - last;
+    let address = ["http:", "https:"].into_iter().filter_map(|p| text[word..].find(p)).min();
+    address.map_or(at, |i| at.min(word + i))
+}
+
+/// Where an open code fence starts, or the end of `text`.
+fn open_fence(text: &str) -> usize {
+    ["```", "~~~"]
+        .into_iter()
+        .filter(|m| text.matches(m).count() % 2 == 1)
+        .filter_map(|m| text.rfind(m))
+        .min()
+        .unwrap_or(text.len())
+}
+
 fn fences_closed(text: &str) -> bool {
     ["```", "~~~"].into_iter().all(|m| text.matches(m).count() % 2 == 0)
 }
@@ -292,7 +328,7 @@ pub struct SentenceBuffer {
     held: String,
     /// The text taken so far stopped inside a line.
     mid_line: bool,
-    /// That line is a status line.
+    /// That line is a status line or the row of a table.
     in_status: bool,
 }
 
@@ -307,13 +343,13 @@ impl SentenceBuffer {
         self.raw.trim().is_empty() && self.held.is_empty()
     }
 
-    /// `text` without its status lines, continuing the line the last call
+    /// `text` without its status lines and tables, continuing the line the last call
     /// stopped in.
     fn without_status(&mut self, text: &str) -> String {
         let mut out = String::with_capacity(text.len());
         for line in text.split_inclusive('\n') {
             if !self.mid_line {
-                self.in_status = is_status_line(line);
+                self.in_status = is_status_line(line) || line.trim_start().starts_with('|');
             }
             self.mid_line = !line.ends_with('\n');
             if !self.in_status {
@@ -323,14 +359,11 @@ impl SentenceBuffer {
         out
     }
 
-    /// Where an open code fence starts, or the end of the buffer.
-    fn scan_end(&self) -> usize {
-        ["```", "~~~"]
-            .into_iter()
-            .filter(|m| self.raw.matches(m).count() % 2 == 1)
-            .filter_map(|m| self.raw.rfind(m))
-            .min()
-            .unwrap_or(self.raw.len())
+    /// The sentences of `text`, taken off the front of the buffer.
+    fn sentences_of(&mut self, text: &str) -> Vec<String> {
+        let goes_on = self.mid_line && !self.in_status;
+        let text = self.without_status(text);
+        split_sentences(&strip_from(&text, goes_on))
     }
 
     /// Text a [`Self::pause`] would speak.
@@ -340,14 +373,15 @@ impl SentenceBuffer {
     }
 
     fn pause_end(&self) -> usize {
-        let text = &self.raw[..self.scan_end()];
-        let cut = pause_cut(text);
+        let text = &self.raw[..open_fence(&self.raw)];
+        let cut = open_fence(&text[..pause_cut(text)]);
+        let cut = before_address(text, cut);
         link_across(text, cut).unwrap_or(cut)
     }
 
     /// Every sentence that is complete so far; the tail stays buffered.
     pub fn drain(&mut self) -> Vec<String> {
-        let scan_end = self.scan_end();
+        let scan_end = open_fence(&self.raw);
         let (mut at, mut cut) = (0, 0);
         while let Some(end) = sentence_end(&self.raw[at..scan_end]) {
             at += end;
@@ -356,9 +390,8 @@ impl SentenceBuffer {
             }
         }
         let head: String = self.raw.drain(..cut).collect();
-        let head = self.without_status(&head);
         let mut out = Vec::new();
-        for sentence in split_sentences(&strip_markdown(&head)) {
+        for sentence in self.sentences_of(&head) {
             if !self.held.is_empty() {
                 self.held.push(' ');
             }
@@ -375,17 +408,17 @@ impl SentenceBuffer {
     /// more text or the turn end.
     pub fn pause(&mut self) -> Vec<String> {
         let head: String = self.raw.drain(..self.pause_end()).collect();
-        let head = self.without_status(&head);
-        self.after_held(split_sentences(&strip_markdown(&head)))
+        let sentences = self.sentences_of(&head);
+        self.after_held(sentences)
     }
 
     /// Everything buffered, complete or not.
     pub fn flush(&mut self) -> Vec<String> {
         let raw = std::mem::take(&mut self.raw);
-        let raw = self.without_status(&raw);
+        let sentences = self.sentences_of(&raw);
         self.mid_line = false;
         self.in_status = false;
-        self.after_held(split_sentences(&strip_markdown(&raw)))
+        self.after_held(sentences)
     }
 
     fn after_held(&mut self, sentences: Vec<String>) -> Vec<String> {
@@ -452,6 +485,8 @@ pub fn pcm16_to_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -477,7 +512,7 @@ mod tests {
     fn the_number_of_a_streamed_list_entry_is_not_spoken() {
         let mut buffer = SentenceBuffer::default();
         let mut said = Vec::new();
-        for piece in ["- Sugar, from the jar.\n", "1. ", "Milk, if there is any. ", "2. Tea.\n"] {
+        for piece in ["- Sugar, from the jar.\n", "1. ", "Milk, if there is any.\n", "2. Tea.\n"] {
             buffer.push(piece);
             said.extend(buffer.drain());
         }
