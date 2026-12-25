@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cctui_proto::adapter::AdapterEvent;
 use cctui_proto::diagnose::{TrafficError, TrafficFrame, TrafficStderrLine};
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
 use super::config::AppServerConfig;
 use crate::adapter_runtime::InterruptQueue;
+use crate::adapters::command_result;
 
 /// Per-session commands routed from the adapter-level command pump.
 #[derive(Debug, Clone)]
@@ -81,6 +83,57 @@ pub struct CodexLiveSnapshot {
 /// task. Senders disappear when the app-server exits; the durable
 /// [`SessionRegistry`] below stays so a later reply can revive the thread.
 pub type LiveSessionRegistry = Arc<Mutex<HashMap<String, mpsc::Sender<SessionCommand>>>>;
+
+/// Both ends of one driver's command channel.
+pub type CommandChannel = (mpsc::Sender<SessionCommand>, mpsc::Receiver<SessionCommand>);
+
+#[must_use]
+pub fn command_channel() -> CommandChannel {
+    mpsc::channel(32)
+}
+
+/// Make a resume the one driver of `local_id` and return its channel.
+///
+/// The sender goes into `live` before the app-server is started, so a command
+/// that arrives during the handshake waits in it instead of starting a second
+/// app-server on the same thread. `None` when another driver has the thread
+/// already: `commands` went to that one.
+pub async fn claim_for_resume(
+    live: &LiveSessionRegistry,
+    events: &mpsc::Sender<AdapterEvent>,
+    local_id: &str,
+    commands: &[SessionCommand],
+) -> Option<CommandChannel> {
+    let mut drivers = live.lock().await;
+    let current = drivers.get(local_id).filter(|tx| !tx.is_closed()).cloned();
+    let Some(tx) = current else {
+        let channel = command_channel();
+        drivers.insert(local_id.to_owned(), channel.0.clone());
+        return Some(channel);
+    };
+    drop(drivers);
+    for command in commands {
+        if tx.send(command.clone()).await.is_err() {
+            tracing::warn!(%local_id, ?command, "codex: driver ended before a command reached it");
+            let error = "codex app-server exited before the command was delivered";
+            command_result(events, command.command_id(), Some(error.to_owned())).await;
+        }
+    }
+    None
+}
+
+/// Only while `tx` is still the registered one: a resumed driver may have
+/// replaced it already.
+pub(super) async fn release_live(
+    live: &LiveSessionRegistry,
+    local_id: &str,
+    tx: &mpsc::Sender<SessionCommand>,
+) {
+    let mut drivers = live.lock().await;
+    if drivers.get(local_id).is_some_and(|t| t.same_channel(tx)) {
+        drivers.remove(local_id);
+    }
+}
 
 /// Interrupt queue of each live session, which its event loop polls ahead of
 /// the command channel: an interrupt must not wait for room in that channel or
@@ -167,7 +220,7 @@ pub async fn route_or_prepare_resume(
         if tx.send(command.clone()).await.is_ok() {
             return RouteAction::Delivered;
         }
-        live.lock().await.remove(local_id);
+        release_live(live, local_id, &tx).await;
         tracing::warn!(%local_id, "codex: live session command channel closed");
     }
 

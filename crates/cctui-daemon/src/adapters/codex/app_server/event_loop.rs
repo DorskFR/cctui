@@ -16,7 +16,8 @@ use super::config::launch_overrides;
 use super::diagnose::{DiagnoseRings, stderr_tail};
 use super::notifications::{retry_notice, transient_turn_failure};
 use super::registry::{
-    CodexLiveSnapshot, SessionCommand, SessionRecord, forget_interrupts, register_interrupts,
+    CodexLiveSnapshot, SessionCommand, SessionRecord, claim_for_resume, forget_interrupts,
+    register_interrupts, release_live,
 };
 use super::requests::{
     ThreadConfig, ThreadInfo, hook_policy_refusal, initialize_req, initialized_notification,
@@ -80,6 +81,8 @@ impl CodexSession {
         &self,
         ack: &mut SpawnAck,
         rings: &Arc<DiagnoseRings>,
+        cmd_tx: &mpsc::Sender<SessionCommand>,
+        cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     ) -> Result<()> {
         let cwd_path = std::path::Path::new(&self.cwd);
         if !cwd_path.is_dir() {
@@ -88,8 +91,8 @@ impl CodexSession {
         let Transport { child, stdin, mut lines, stderr_drain, thread_config } =
             self.open_transport(cwd_path, rings).await?;
 
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCommand>(32);
-        let mut pump = EventLoop::new(self, ack, rings, child, stdin, thread_config, cmd_tx);
+        let mut pump =
+            EventLoop::new(self, ack, rings, child, stdin, thread_config, cmd_tx.clone());
         pump.send_initialize().await;
         let mut sweep = tokio::time::interval(Duration::from_secs(1));
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1176,14 +1179,14 @@ impl<'a> EventLoop<'a> {
 
     async fn finish(
         mut self,
-        mut cmd_rx: mpsc::Receiver<SessionCommand>,
+        cmd_rx: &mut mpsc::Receiver<SessionCommand>,
         stderr_drain: Option<JoinHandle<()>>,
     ) -> Result<()> {
         // Drop the live sender NOW so new commands take the Resume path
         // instead of landing in this dead channel's buffer, then drain
         // whatever was already buffered.
         if !self.thread.local_id.is_empty() {
-            self.session.live.lock().await.remove(&self.thread.local_id);
+            release_live(&self.session.live, &self.thread.local_id, &self.cmd_tx).await;
             forget_interrupts(&self.thread.local_id, &self.interrupts);
         }
         for pending in self.interrupts.drain() {
@@ -1192,10 +1195,14 @@ impl<'a> EventLoop<'a> {
                 self.command_result(Some(command_id), Some(error)).await;
             }
         }
-        cmd_rx.close();
         let mut drained: Vec<SessionCommand> = Vec::new();
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            drained.push(cmd);
+        // Without a thread the commands are left for `CodexSession::run`, which
+        // fails them.
+        if !self.thread.local_id.is_empty() {
+            cmd_rx.close();
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                drained.push(cmd);
+            }
         }
         self.cancel_pending_rpcs().await;
 
@@ -1297,12 +1304,16 @@ impl<'a> EventLoop<'a> {
         if let Some(command) = self.retry_after_hibernate {
             retry.insert(0, command);
         }
+        let record = session.registry.lock().await.get(local_id).cloned();
         if !retry.is_empty()
-            && let Some(record) = session.registry.lock().await.get(local_id).cloned()
+            && let Some(record) = record
+            && let Some(inbox) =
+                claim_for_resume(&session.live, &session.events, local_id, &retry).await
         {
             spawn_resumed_session(
                 record,
                 local_id,
+                inbox,
                 retry,
                 session.skills.clone(),
                 session.context.clone(),
