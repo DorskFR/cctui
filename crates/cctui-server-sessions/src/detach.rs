@@ -17,6 +17,7 @@ use crate::events::{Actor, Event, kind};
 
 /// Remember that the session spawned under `spawn_key` starts detached. The
 /// harness may choose its own session id, so this waits for the registration.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn remember_intent(pool: &PgPool, spawn_key: &str) -> sqlx::Result<()> {
     sqlx::query("INSERT INTO session_detach_intents (spawn_key) VALUES ($1) ON CONFLICT DO NOTHING")
         .bind(spawn_key)
@@ -82,6 +83,7 @@ fn refusal(c: &Candidate) -> Option<&'static str> {
 
 /// Turns the child `id` into a session of the user's own. Its turn goes on; a
 /// call that waits for it is answered, and nothing is delivered later.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn detach<S: SessionsContext>(state: &S, id: &str, actor: Actor) -> Result<(), AppError> {
     let candidate: Option<Candidate> =
         sqlx::query_as(CANDIDATE_SQL).bind(id).fetch_optional(state.pool()).await?;
@@ -117,6 +119,7 @@ pub async fn detach<S: SessionsContext>(state: &S, id: &str, actor: Actor) -> Re
 }
 
 /// `POST /sessions/{id}/detach`.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn detach_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -128,6 +131,7 @@ pub async fn detach_session<S: SessionsContext>(
 
 /// `POST /api/v1/daemon/sessions/{id}/detach-child`: `{id}` lets go of a direct
 /// child of its own.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn detach_child<S: SessionsContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,

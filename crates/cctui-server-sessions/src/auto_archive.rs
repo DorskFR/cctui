@@ -70,6 +70,7 @@ pub(crate) use still_to_come_sql;
 
 pub const STILL_TO_COME_SQL: &str = still_to_come_sql!();
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn still_to_come(pool: &sqlx::PgPool, session_id: &str) -> sqlx::Result<bool> {
     sqlx::query_scalar(concat!(
         "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND ",
@@ -83,6 +84,7 @@ pub async fn still_to_come(pool: &sqlx::PgPool, session_id: &str) -> sqlx::Resul
 
 /// Remember that the session spawned under `spawn_key` wants archiving once
 /// its first turn ends. Best-effort: a lost intent leaves the session listed.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn remember_intent<S: SessionsContext>(state: &S, spawn_key: &str) {
     if let Err(e) = cctui_telemetry::db::traced(
         "INSERT INTO session_auto_archive (spawn_key) VALUES ($1) ON CONFLICT (spawn_key) DO NOTHING",
@@ -138,6 +140,7 @@ pub async fn claim_intent<S: SessionsContext>(
 
 /// Arm (`enabled`) or disarm a session that is not archived. `false` when no
 /// such session exists.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn arm(pool: &sqlx::PgPool, session_id: &str, enabled: bool) -> sqlx::Result<bool> {
     let sql = if enabled {
         "UPDATE sessions SET metadata = COALESCE(metadata, '{}'::jsonb) \
@@ -232,6 +235,7 @@ impl Nested {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn nested(pool: &sqlx::PgPool, ids: &[String]) -> sqlx::Result<Vec<Nested>> {
     sqlx::query_as(
         "SELECT id, parent_id, status, ended_at IS NOT NULL AS ended, tempo, agent_state, \
@@ -293,6 +297,7 @@ pub fn kept_alive(nodes: &[Nested]) -> HashSet<String> {
 
 /// [`kept_alive`] for `children`, read from the database. A failed read
 /// keeps every child: an automatic archive never risks a live one.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn kept_alive_under(pool: &sqlx::PgPool, children: &[Child]) -> HashSet<String> {
     let ids: Vec<String> = children.iter().map(|c| c.id.clone()).collect();
     if ids.is_empty() {
@@ -355,6 +360,7 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
     run(state, None).await;
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn run<S: SessionsContext>(state: &S, owner: Option<Uuid>) {
     let cutoff = chrono::Utc::now() - chrono::Duration::seconds(INTENT_TTL_SECS);
     if let Err(e) = sqlx::query("DELETE FROM session_auto_archive WHERE created_at < $1")

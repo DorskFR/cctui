@@ -50,6 +50,7 @@ pub use tokens::mint_user_token;
 /// Returns the machine + owning user so the daemon can label
 /// itself and avoid out-of-band configuration. v0 returns the same machine
 /// key back as the session token; post-v0 may issue a short-lived JWT.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn auth<S: SessionsContext>(
     State(state): State<S>,
     Json(req): Json<DaemonAuthRequest>,

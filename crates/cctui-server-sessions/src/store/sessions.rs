@@ -7,6 +7,7 @@ use sqlx::PgExecutor;
 
 use crate::routes::sessions::{DB_SESSION_SELECT, DbSession};
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn fetch_by_id(
     exec: impl PgExecutor<'_>,
     id: &str,

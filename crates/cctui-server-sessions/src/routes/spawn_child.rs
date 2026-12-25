@@ -38,6 +38,7 @@ pub async fn machine_user<S: SessionsContext>(
 }
 
 /// The user and the machine a daemon machine key stands for.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn machine_key<S: SessionsContext>(
     state: &S,
     headers: &axum::http::HeaderMap,
@@ -66,6 +67,7 @@ pub async fn machine_key<S: SessionsContext>(
 /// browser.
 ///
 /// The child's spawner is recorded under the same key.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn remember_child_context<S: SessionsContext>(
     state: &S,
     parent: &Parent,
@@ -94,6 +96,7 @@ pub async fn remember_child_context<S: SessionsContext>(
 
 /// Puts the child's prompt into the template its profile pins, as a spawn from
 /// the browser does. A template that can't be read leaves the prompt as it is.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn apply_template(
     pool: &sqlx::PgPool,
     child_key: &str,
@@ -117,6 +120,7 @@ pub async fn apply_template(
 
 /// A child runs on its parent's machine, whoever owns it, and a dispatched
 /// parent's child is dispatched work too.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn child_scope(
     pool: &sqlx::PgPool,
     parent: &Parent,
@@ -153,6 +157,7 @@ pub async fn child_scope(
 /// killed, adapter error) has freed its slot, so the parent can respawn a replacement.
 /// A completed child that is not archived still counts: the parent can reattach
 /// to it by `session_id`.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn live_child_count(exec: impl sqlx::PgExecutor<'_>, parent_id: &str) -> u32 {
     let n: i64 = sqlx::query_scalar(concat!(
         "SELECT count(*) FROM sessions s \
@@ -173,6 +178,7 @@ pub async fn live_child_count(exec: impl sqlx::PgExecutor<'_>, parent_id: &str) 
 }
 
 /// `POST /api/v1/daemon/sessions/{id}/spawn-child`.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn spawn_child<S: SessionsContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,
@@ -198,6 +204,7 @@ pub async fn spawn_child<S: SessionsContext>(
 /// Fail-closed: the target must be a
 /// direct child of the caller on the caller's machine; a session can never
 /// message an arbitrary session this way.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn message_child<S: SessionsContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,
@@ -218,6 +225,7 @@ pub use cctui_server_kernel::dispatch_types::ChildCompletion;
 /// it any more.
 ///
 /// Delivered into the parent as a turn from the child.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn child_completion<S: SessionsContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,
@@ -244,6 +252,7 @@ pub async fn deliver_completion<S: SessionsContext>(
 
 pub use cctui_server_kernel::dispatch_types::ChildSlots;
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn child_slots<S: SessionsContext>(state: &S, session_id: &str) -> Option<ChildSlots> {
     let cap = state.capability_for(session_id).await.filter(|c| !c.is_empty())?;
     let used = slots_used(state, session_id).await;
@@ -251,6 +260,7 @@ pub async fn child_slots<S: SessionsContext>(state: &S, session_id: &str) -> Opt
 }
 
 /// The same count `reserve_child` gates on.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn slots_used<S: SessionsContext>(state: &S, session_id: &str) -> u32 {
     let pool = state.pool();
     let pending = state.pending_child_count(session_id).await.unwrap_or_else(|e| {
@@ -266,6 +276,7 @@ pub async fn slots_used<S: SessionsContext>(state: &S, session_id: &str) -> u32 
 /// Anything outside the tree is a 404 so ids
 /// do not leak, and a pinned target is always refused: no agent overrides a pin.
 /// A running target is killed, and its own descendants are archived with it.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn archive_child<S: SessionsContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,

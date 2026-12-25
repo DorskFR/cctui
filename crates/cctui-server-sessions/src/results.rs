@@ -138,6 +138,7 @@ impl CapturedResult {
 ///
 /// Ownership is checked on the dispatch record. Queue position follows the
 /// existing dispatcher/profile ordering used by the full server.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn unregistered_result(
     pool: &sqlx::PgPool,
     session_id: &str,

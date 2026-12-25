@@ -68,6 +68,7 @@ pub fn next_fire(schedule: &Schedule, zone: &Zone, after: DateTime<Utc>) -> Opti
     best
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn exists(pool: &PgPool, name: &str) -> sqlx::Result<bool> {
     sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)")
         .bind(name)

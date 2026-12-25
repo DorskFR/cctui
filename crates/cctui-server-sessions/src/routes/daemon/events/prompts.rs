@@ -22,6 +22,7 @@ fn should_auto_approve(tool: &str, auto_approve_enabled: bool) -> bool {
 ///
 /// With the feature off the toggle is never read. One that cannot be read
 /// counts as off, so a person is asked.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn auto_approve_on<S: SessionsContext>(state: &S, session_id: &str) -> bool {
     if !state.config().features.contains(Feature::AutoApprove) {
         return false;

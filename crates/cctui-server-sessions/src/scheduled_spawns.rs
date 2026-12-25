@@ -96,6 +96,7 @@ async fn draft_facts(
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn lane(pool: &sqlx::PgPool, owner: Uuid, draft_id: &str) -> sqlx::Result<Uuid> {
     sqlx::query_scalar(
         "INSERT INTO inbox_lanes (user_id, key) VALUES ($1, $2) \
@@ -108,6 +109,7 @@ async fn lane(pool: &sqlx::PgPool, owner: Uuid, draft_id: &str) -> sqlx::Result<
 }
 
 /// Queue a draft to launch at `launch_at`, replacing any existing schedule.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn schedule(
     pool: &sqlx::PgPool,
     bus: &Bus,
@@ -147,6 +149,7 @@ pub async fn schedule(
 
 /// Whoever saves a scheduled draft becomes its author: it starts under the rights
 /// of the one who wrote what it holds. Called before the new content is stored.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn saved_by(pool: &sqlx::PgPool, draft_id: &str, user: Uuid) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE inbox_events e SET user_id = $3 FROM inbox_lanes l \
@@ -162,6 +165,7 @@ pub async fn saved_by(pool: &sqlx::PgPool, draft_id: &str, user: Uuid) -> sqlx::
 }
 
 /// Drop a draft's schedule, leaving the draft itself in place.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn cancel(pool: &sqlx::PgPool, bus: &Bus, draft_id: &str) -> sqlx::Result<bool> {
     let cancelled: Vec<Uuid> = sqlx::query_scalar(
         "UPDATE inbox_events e SET status = 'cancelled', last_error = 'cancelled by the user' \
@@ -180,6 +184,7 @@ pub async fn cancel(pool: &sqlx::PgPool, bus: &Bus, draft_id: &str) -> sqlx::Res
 }
 
 /// `(launch_at, last_error)` per scheduled draft, for the drafts list.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn pending_for(
     pool: &sqlx::PgPool,
     draft_ids: &[String],

@@ -68,6 +68,25 @@ ui.message.send / ui.permission.respond  webui, frame carries traceparent
 
 A delivery retry runs outside the original span and is sent untraced.
 
+## Spans of server functions
+
+An async function of a server crate carries
+`#[tracing::instrument(target = "otel", skip_all)]`, with the ids it works on
+named one by one in `fields(…)`. Arguments are never recorded by default: a
+span holds ids, counts and states, never text, prompts, keys, files or audio.
+
+No span goes on a function that runs per row of a loop, per frame, per streamed
+chunk or per part of speech, nor on one that lives as long as a connection. The
+pass around it has the span.
+
+`crates/cctui-server/tests/functions_carry_spans.rs` checks both rules in CI.
+Functions without a span are named in `functions_without_span.txt` beside it,
+with the reason; a function that gets a span has to leave the list. Functions
+of one line, which only pass a call on, are not counted.
+
+Speech heard while a call is muted is transcribed without a subscriber: it
+leaves no span and no log line.
+
 ## Worker pods
 
 A worker pod runs `cctui-daemon`; it exports when its container env carries

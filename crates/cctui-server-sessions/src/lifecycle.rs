@@ -70,6 +70,7 @@ type RevivedRow = (String, Option<Uuid>, Option<Uuid>, DateTime<Utc>);
 
 /// Revive every listed session [`revives_live_after_end`] admits now, and
 /// record one `session.resumed` per revived row. Returns the revived ids.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn revive_live_after_end(
     pool: &sqlx::PgPool,
     bus: &Bus,

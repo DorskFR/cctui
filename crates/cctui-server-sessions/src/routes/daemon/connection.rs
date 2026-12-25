@@ -34,6 +34,7 @@ const PRIORITY_CAPACITY: usize = 16;
 
 // ---- /api/v1/daemon/ws ----
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn ws<S: SessionsContext>(
     ws: WebSocketUpgrade,
     State(state): State<S>,
@@ -75,6 +76,7 @@ pub async fn ws<S: SessionsContext>(
 /// `dispatch` machine, so a whole fleet shares one machine id and — on the
 /// pre-ephemeral-key path — one key. A per-key cap would refuse them, so they
 /// stay uncapped; the dispatcher bounds how many pods exist.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 async fn dispatch_machine<S: SessionsContext>(state: &S, machine_id: Uuid) -> bool {
     sqlx::query_scalar::<_, String>("SELECT kind FROM machines WHERE id = $1")
         .bind(machine_id)
@@ -197,6 +199,7 @@ impl<S: SessionsContext> Conn<S> {
         }
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn register(
         &self,
         tx: &mpsc::Sender<DaemonFrameDown>,
@@ -356,6 +359,7 @@ impl<S: SessionsContext> Conn<S> {
     /// bus's `unregister_daemon` applies the same-channel guard. The
     /// presence row mirrors it, with its own pod guard for the cross-pod twin
     /// of the same race.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn close(&self, tx: &mpsc::Sender<DaemonFrameDown>) {
         let (state, machine_id) = (&self.state, self.machine_id);
         let sessions: Vec<String> =
@@ -442,6 +446,7 @@ fn preview_session(frame: &DaemonFrameUp) -> Option<&str> {
 
 /// Every flapping connect re-emits under one collapse key: flaps from all replicas land
 /// on one notice, and repeats update it instead of pinging again.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, machine_id = %machine_id))]
 async fn report_connect_flap<S: SessionsContext>(state: &S, machine_id: Uuid, user_id: Uuid) {
     let Some(flap) = state.connect_tracker().record(machine_id) else {
         return;
@@ -507,6 +512,7 @@ async fn admitted(owners: &mut SessionOwners, pool: &sqlx::PgPool, local_id: &st
 /// `false` when one of them cannot be loaded. The connection must end then: a
 /// daemon that hears nothing would send on without masking, or without the rows
 /// the server is missing.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn send_initial_frames<S: SessionsContext>(
     state: &S,
     machine_id: Uuid,

@@ -68,6 +68,7 @@ type UsageRow =
     (String, String, Option<String>, i64, i64, i64, bool, DateTime<Utc>, Option<String>, bool);
 
 /// `GET /sessions/stats/cache-busts?days=&tz_offset=`
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn cache_loss<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

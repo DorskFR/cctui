@@ -51,6 +51,7 @@ fn writable(ctx: &AuthContext, req: &WebhookRequest) -> ApiResult<ValidHook> {
     hooks::validate(req).map_err(AppError::bad_request)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -59,6 +60,7 @@ pub async fn list<S: SessionsContext>(
     Ok(Json(found.into_iter().map(|hook| located(&state, hook)).collect()))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -70,6 +72,7 @@ pub async fn create<S: SessionsContext>(
     Ok((StatusCode::CREATED, Json(issued(&state, webhook, secret))))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn get_one<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -79,6 +82,7 @@ pub async fn get_one<S: SessionsContext>(
     Ok(Json(located(&state, hook)))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn update<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -93,6 +97,7 @@ pub async fn update<S: SessionsContext>(
     Ok(Json(located(&state, hook)))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn delete<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -106,6 +111,7 @@ pub async fn delete<S: SessionsContext>(
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn rotate_secret<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -129,6 +135,7 @@ fn header<'a>(headers: &'a HeaderMap, names: &[&str]) -> Option<&'a str> {
     names.iter().find_map(|name| headers.get(*name)?.to_str().ok())
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn refuse<S: SessionsContext>(
     state: &S,
     hook: &Receiver,
@@ -145,6 +152,7 @@ async fn refuse<S: SessionsContext>(
 
 /// What the sessions this hook reached in its window cost, priced as the
 /// session list prices them.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn spent_usd<S: SessionsContext>(state: &S, hook: &Receiver) -> sqlx::Result<f64> {
     let sessions = store::budget_sessions(state.pool(), hook).await?;
     if sessions.is_empty() {
@@ -170,6 +178,7 @@ async fn spent_usd<S: SessionsContext>(state: &S, hook: &Receiver) -> sqlx::Resu
 }
 
 /// `Some(reason)` when the hook has a dollar cap and its runs reached it.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn over_budget<S: SessionsContext>(
     state: &S,
     hook: &Receiver,
@@ -184,6 +193,7 @@ async fn over_budget<S: SessionsContext>(
     }))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn queue<S: SessionsContext>(
     state: &S,
     hook: &Receiver,
@@ -221,6 +231,7 @@ async fn queue<S: SessionsContext>(
 
 /// Authenticated by the body's HMAC alone: the caller is a third party that
 /// holds the hook's secret, never a cctui token.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn receive<S: SessionsContext>(
     State(state): State<S>,
     Path(id): Path<Uuid>,

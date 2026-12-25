@@ -47,6 +47,7 @@ macro_rules! gone_on {
 /// session, whose jobs cctui started the heartbeat removes, and a Codex thread
 /// cctui only watches. So are the pods of a `dispatch` machine, which are their
 /// dispatcher's to end.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn note(pool: &PgPool, sessions: &[String]) {
     let noted = sqlx::query(
         "INSERT INTO owed_stops (session_id, archived_at) \
@@ -85,6 +86,7 @@ pub async fn withdraw(pool: &PgPool, session_id: &str) -> bool {
 
 /// The daemon of `machine` has just connected: what it queued while it was away
 /// arrives from now on, so [`BACKLOG`] starts again.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn machine_back(pool: &PgPool, machine: Uuid) {
     if let Err(err) = put_off(pool, machine).await {
         tracing::warn!(%machine, %err, "owed stops may meet the machine's backlog");
@@ -103,12 +105,14 @@ async fn put_off(pool: &PgPool, machine: Uuid) -> sqlx::Result<()> {
 }
 
 /// Send every stop that is due and whose machine is connected.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep<S: SessionsContext>(state: &S) {
     if let Err(err) = send_due(state).await {
         tracing::warn!(%err, "owed stops sweep failed");
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn send_due<S: SessionsContext>(state: &S) -> sqlx::Result<()> {
     sqlx::query(concat!(
         "DELETE FROM owed_stops o USING sessions s \

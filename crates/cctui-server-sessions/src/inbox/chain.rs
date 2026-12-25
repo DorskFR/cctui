@@ -48,6 +48,7 @@ pub enum Chained {
 }
 
 /// `None`: not a result, or the session's preset chains nowhere.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn chain(pool: &PgPool, outcome: &SessionOutcome) -> sqlx::Result<Option<Chained>> {
     if outcome.status != OutcomeStatus::Result {
         return Ok(None);
@@ -83,6 +84,7 @@ pub async fn chain(pool: &PgPool, outcome: &SessionOutcome) -> sqlx::Result<Opti
     }))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn on_outcome<S: SessionsContext>(state: &S, outcome: &SessionOutcome) {
     match chain(state.pool(), outcome).await {
         Ok(Some(Chained::Inserted(lane))) => super::deliver::wake_lane(state, lane),

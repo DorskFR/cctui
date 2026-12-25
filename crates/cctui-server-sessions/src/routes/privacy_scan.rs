@@ -169,6 +169,7 @@ pub fn to_job(row: JobRow) -> PrivacyScanJob {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn load(pool: &PgPool, id: Uuid) -> Result<Option<PrivacyScanJob>, sqlx::Error> {
     let row: Option<JobRow> =
         sqlx::query_as(job_query!("WHERE id = $1")).bind(id).fetch_optional(pool).await?;
@@ -243,6 +244,7 @@ impl Refusal {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 async fn user_patterns(pool: &PgPool, user_id: Uuid) -> Result<Vec<(String, String)>, sqlx::Error> {
     let data = cctui_server_kernel::store::settings::user_settings(pool, user_id)
         .await?
@@ -251,6 +253,7 @@ async fn user_patterns(pool: &PgPool, user_id: Uuid) -> Result<Vec<(String, Stri
 }
 
 /// The job that applies the finished preview `preview`.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn applying(
     pool: &PgPool,
     user_id: Uuid,
@@ -289,6 +292,7 @@ pub async fn applying(
 ///
 /// An apply names its preview and rewrites what that one covered. Without one,
 /// or when the patterns changed since, it is refused with 409.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn start<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -335,6 +339,7 @@ pub async fn start<S: SessionsContext>(
 
 /// `GET /api/v1/settings/rescrub`: the caller's most recent scan, so a browser
 /// that navigated away re-attaches to a job still running on some replica.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn latest<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -351,6 +356,7 @@ pub async fn latest<S: SessionsContext>(
 
 /// `POST /api/v1/settings/rescrub/cancel`: ask the worker — wherever it runs —
 /// to stop. It notices within one batch.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn cancel<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -367,6 +373,7 @@ pub async fn cancel<S: SessionsContext>(
     load(state.pool(), id).await.map(Json).map_err(|e| db_error(&e))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 async fn reap_stale(pool: &PgPool, user_id: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query(REAP_STALE).bind(user_id).execute(pool).await?;
     Ok(())
@@ -521,6 +528,7 @@ const REINDEX_DELAYS: [Duration; 3] =
 ///
 /// The old search text goes first: a failure later on leaves a message that is
 /// not found, never one that is found by its secret.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn apply_batch<S: SessionsContext>(state: &S, updates: &[(i64, Value)]) -> Applied {
     let pool = state.pool();
     if updates.is_empty() {
@@ -546,6 +554,7 @@ async fn apply_batch<S: SessionsContext>(state: &S, updates: &[(i64, Value)]) ->
     Applied { left, unsearchable: ids.len() }
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn write_batch(pool: &PgPool, ids: &[i64], updates: &[(i64, Value)]) -> Vec<i64> {
     let payloads: Vec<Value> = updates.iter().map(|(_, p)| p.clone()).collect();
     let Err(e) = sqlx::query(SET_SQL).bind(ids).bind(&payloads).execute(pool).await else {
@@ -616,6 +625,7 @@ pub(crate) async fn cancel_requested(pool: &PgPool, id: Uuid) -> bool {
         .unwrap_or(false)
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn finish(pool: &PgPool, id: Uuid, status: &str, error: Option<String>) {
     if let Err(e) = sqlx::query(
         "UPDATE privacy_scan_jobs SET status = $2, error = $3, finished_at = now(), \
@@ -633,6 +643,7 @@ async fn finish(pool: &PgPool, id: Uuid, status: &str, error: Option<String>) {
 
 /// Drive one job to a terminal state. Public so a test can await the sweep
 /// instead of racing the spawned task.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn run<S: SessionsContext>(state: S, spec: JobSpec) {
     let outcome = match prepare(state.pool(), &spec).await {
         Ok(ready) => sweep_with_local(&state, &spec, ready).await,
@@ -652,6 +663,7 @@ pub async fn run<S: SessionsContext>(state: S, spec: JobSpec) {
 
 /// Settles the patterns and the newest event of a job, and notes them on a
 /// preview for its apply. An apply whose patterns changed ends here.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn prepare(pool: &PgPool, spec: &JobSpec) -> Result<Ready, SweepError> {
     let patterns = user_patterns(pool, spec.user_id).await?;
     let hash = patterns_hash(&patterns);
@@ -675,6 +687,7 @@ async fn prepare(pool: &PgPool, spec: &JobSpec) -> Result<Ready, SweepError> {
     Ok(Ready { patterns, last_event })
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn sweep_with_local<S: SessionsContext>(
     state: &S,
     spec: &JobSpec,
@@ -698,6 +711,7 @@ async fn sweep_with_local<S: SessionsContext>(
 
 type SweepError = Box<dyn std::error::Error + Send + Sync>;
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn sweep<S: SessionsContext>(
     state: &S,
     spec: &JobSpec,

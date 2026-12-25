@@ -968,6 +968,7 @@ impl<B: VoiceBackend> Ear<B> {
     }
 
     /// Tells the browser the part cadence the current model wants.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn listen(&mut self) {
         let language = language(&self.prefs);
         let streams = !self.refused && self.backend.streams(language.as_deref());
@@ -983,6 +984,7 @@ impl<B: VoiceBackend> Ear<B> {
     /// The utterance is over: its live final text, or its audio heard in
     /// batch when the stream failed, then the message, held first for the
     /// merge grace.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn end(&mut self) -> Heard {
         self.open = false;
         self.ended += 1;
@@ -1026,6 +1028,7 @@ impl<B: VoiceBackend> Ear<B> {
     /// Speech started: the held utterances wait for it. If it turns out not to
     /// be speech, their grace starts over. Speech that answers another session
     /// than they do does not join them.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn resume(&mut self, talking: bool, to: Option<String>) -> Heard {
         if let Some(desk) = self.backend.desk() {
             let to = match to {
@@ -1054,6 +1057,7 @@ impl<B: VoiceBackend> Ear<B> {
     }
 
     /// Who goes on for `session`, should it have been followed up meanwhile.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn present(&self, desk: &SharedDesk, session: String) -> String {
         if at_desk(desk, |d| d.called(&session).is_some()) {
             return session;
@@ -1067,6 +1071,7 @@ impl<B: VoiceBackend> Ear<B> {
     }
 
     /// Closes the live utterance and waits for its final text, after `said`.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn live_final(&mut self, stream: Option<SttStream>, said: &str) -> Option<String> {
         let mut stream = stream?;
         stream.end();
@@ -1109,6 +1114,7 @@ impl<B: VoiceBackend> Ear<B> {
         }
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn finish(&mut self) -> Heard {
         self.hold_until = None;
         self.resumed = false;
@@ -1164,6 +1170,7 @@ impl<B: VoiceBackend> Ear<B> {
         }
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn park(&mut self, message: Message) -> Heard {
         let hold = VoiceServerMsg::Hold {
             text: message.text.clone(),
@@ -1175,6 +1182,7 @@ impl<B: VoiceBackend> Ear<B> {
         Heard::Held
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn unpark(&mut self) -> Heard {
         match self.parked.take() {
             Some(parked) => self.deliver(parked.message).await,
@@ -1182,6 +1190,7 @@ impl<B: VoiceBackend> Ear<B> {
         }
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn cancel(&mut self) -> Heard {
         let asked = self.backend.desk().is_some_and(|desk| at_desk(&desk, Desk::forget));
         let parked = self.parked.take().is_some();
@@ -1194,6 +1203,7 @@ impl<B: VoiceBackend> Ear<B> {
         self.settled(claim_of(&self.claim), true).await
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn answer(&self, session: &str) -> Heard {
         let Some(desk) = self.backend.desk() else { return Heard::Partial };
         let Some(route) = at_desk(&desk, |d| d.choose(session)) else { return Heard::Partial };
@@ -1204,6 +1214,7 @@ impl<B: VoiceBackend> Ear<B> {
         }
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn deliver(&self, message: Message) -> Heard {
         let Message { to, text, utterances } = message;
         let claim = claim_of(&self.claim);
@@ -1259,6 +1270,7 @@ impl<B: VoiceBackend> Ear<B> {
 
     /// Who `text` goes to, what of it, and whether calling them moved there.
     /// When it was for no session, whether it made sense.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn direct(&self, text: String) -> Result<(Option<String>, String, bool), bool> {
         let Some(desk) = self.backend.desk() else { return Ok((None, text, false)) };
         if !at_desk(&desk, |d| d.several()) {
@@ -1291,6 +1303,7 @@ impl<B: VoiceBackend> Ear<B> {
     }
 
     /// Tells the browser too, which offers the sessions to tap.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn ask(&self, desk: &SharedDesk, line: String) {
         if at_desk(desk, |d| d.fixed())
             && let Some((text, sessions)) = at_desk(desk, |d| d.asked())
@@ -1300,6 +1313,7 @@ impl<B: VoiceBackend> Ear<B> {
         let _ = self.heard.send(Heard::Say(line)).await;
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn follow_route(
         &self,
         desk: &SharedDesk,
@@ -1350,6 +1364,7 @@ impl<B: VoiceBackend> Ear<B> {
     }
 
     /// What was said before goes to the session it was said to.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn pick(&mut self, session: &str) -> Heard {
         let parked = self.unpark().await;
         let _ = self.heard.send(parked).await;
@@ -1383,6 +1398,7 @@ impl<B: VoiceBackend> Ear<B> {
     }
 
     /// What was said is dealt with and no message left.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn settled(&self, claim: Arc<Claim>, understood: bool) -> Heard {
         let nothing = async { Ok::<(), String>(()) };
         let _ = claim.deal(self.ended, nothing).await;
@@ -1781,12 +1797,14 @@ impl<B: VoiceBackend> Engine<B> {
     }
 
     /// `quiet` when there is no message to report on, or not yet.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn delivered(&mut self, utterances: u32, sent: bool, quiet: bool) {
         self.dealt = self.dealt.max(utterances);
         self.send(VoiceServerMsg::Delivered { utterances, sent, quiet }).await;
     }
 
     /// The daemon of `session` has message `id`.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn arrived(&mut self, id: Uuid, session: String) {
         let (session_id, turn_id) = (session.clone(), id.to_string());
         self.send(VoiceServerMsg::Received { session_id, turn_id }).await;
@@ -1804,6 +1822,7 @@ impl<B: VoiceBackend> Engine<B> {
         self.delivered(self.dealt, true, false).await;
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn settled(&mut self, id: Uuid, session: String, fate: VoiceFate) {
         match fate {
             VoiceFate::Arrived => self.arrived(id, session).await,
@@ -1894,12 +1913,14 @@ impl<B: VoiceBackend> Engine<B> {
         self.emit_state().await;
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn skip(&mut self) {
         self.silence();
         self.turns.cut_open();
         self.emit_state().await;
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn resume(&mut self, from: Resume) {
         let Resume { conversation, utterances, again, heard, ticket, device, silent, plays } = from;
         self.plays = plays;
@@ -1946,6 +1967,7 @@ impl<B: VoiceBackend> Engine<B> {
     }
 
     /// Another device speaks: this one stops at once, and still delivers.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn give_way(&mut self, device: Place) {
         self.floor = None;
         self.mute = true;
@@ -2083,6 +2105,7 @@ impl<B: VoiceBackend> Engine<B> {
 
     /// Reads out `to` instead: its name and `note`, then the answer it kept
     /// waiting.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn move_to(&mut self, to: Named, note: Option<String>) {
         self.silence();
         *self.probe() = None;
@@ -2102,6 +2125,7 @@ impl<B: VoiceBackend> Engine<B> {
         }
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn say(&mut self, text: &str, session: Option<&str>) {
         let mut sentences = SentenceBuffer::default();
         sentences.push(text);
@@ -2123,6 +2147,7 @@ impl<B: VoiceBackend> Engine<B> {
     }
 
     /// Some may have been followed up while nobody was connected.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn roster(&mut self, sessions: Vec<VoiceSession>) {
         let Some(desk) = self.desk.clone() else { return };
         let permitted = futures_util::future::join_all(
@@ -2506,6 +2531,7 @@ impl<B: VoiceBackend> Engine<B> {
         }
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn notice(&mut self, n: Notice) {
         if n.generation == self.generation {
             self.speaking = n.busy || n.done < self.queued;

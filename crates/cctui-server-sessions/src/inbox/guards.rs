@@ -114,6 +114,7 @@ pub async fn dead_after_refusal(
 }
 
 /// The result of `session_id` starts no further preset: too many in a row.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn chain_stopped(
     pool: &PgPool,
     session_id: &str,
@@ -184,6 +185,7 @@ const FLAG_STUCK_SQL: &str = "\
     RETURNING l.id, l.user_id, l.key, l.session_id";
 
 /// One notice per stuck spell: the flag clears once the lane drains.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn flag_stuck(pool: &PgPool, only: Option<Uuid>) -> sqlx::Result<Vec<NewNotification>> {
     sqlx::query(
         "UPDATE inbox_lanes l SET stuck_alerted_at = NULL \
@@ -223,6 +225,7 @@ pub fn alert<S: SessionsContext>(state: &S, notice: NewNotification) {
     state.alert(notice);
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep<S: SessionsContext>(state: &S) {
     match flag_stuck(state.pool(), None).await {
         Ok(notices) => {
@@ -235,6 +238,7 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
 }
 
 /// `owner` is [`crate::auth::AuthContext::owner_filter`].
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn set_paused(
     pool: &PgPool,
     owner: Option<Uuid>,

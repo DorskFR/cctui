@@ -154,6 +154,7 @@ pub async fn load(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Op>> {
         .await
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn begin(pool: &PgPool, new: &NewOp<'_>) -> sqlx::Result<Begun> {
     for _ in 0..3 {
         let inserted: Option<Op> = sqlx::query_as(concat!(
@@ -194,6 +195,7 @@ pub async fn begin(pool: &PgPool, new: &NewOp<'_>) -> sqlx::Result<Begun> {
     Err(sqlx::Error::Protocol("the follow-up kept racing another one of its session".into()))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn in_progress(pool: &PgPool, session_id: &str) -> sqlx::Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM session_followup_ops \
@@ -204,6 +206,7 @@ pub async fn in_progress(pool: &PgPool, session_id: &str) -> sqlx::Result<bool> 
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn refuse_while_pending(pool: &PgPool, session_id: &str) -> Result<(), AppError> {
     if in_progress(pool, session_id).await? {
         return Err(AppError::conflict(BUSY));
@@ -211,6 +214,7 @@ pub async fn refuse_while_pending(pool: &PgPool, session_id: &str) -> Result<(),
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn launched<S: SessionsContext>(
     state: &S,
     id: Uuid,
@@ -317,6 +321,7 @@ pub async fn fail_launch<S: SessionsContext>(
 }
 
 /// The queued follow-ups `queued_session_ids` hold, failed with `error`.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn fail_queued<S: SessionsContext>(
     state: &S,
     queued_session_ids: &[String],
@@ -506,6 +511,7 @@ pub fn watch<S: SessionsContext>(state: &S, id: Uuid) {
     });
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn settle_messages<S: SessionsContext>(state: &S) {
     if let Err(e) = crate::scheduled_messages::settle_lost(state).await {
         tracing::warn!(error = %e, "scheduled messages of failed follow-ups");
@@ -513,6 +519,7 @@ async fn settle_messages<S: SessionsContext>(state: &S) {
 }
 
 /// Finishes the ops whose watcher died with its replica.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep<S: SessionsContext>(state: &S) {
     let timed_out: sqlx::Result<Vec<Op>> = sqlx::query_as(concat!(
         "UPDATE session_followup_ops SET state = 'failed', error = $2, settled_at = now(), \
@@ -573,6 +580,7 @@ pub fn followup_name(name: Option<&str>, user_named: bool) -> Option<String> {
 }
 
 /// [`followup_name`], counted on past the names of the owner's open sessions.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn free_name(
     pool: &PgPool,
     owner: Uuid,
@@ -620,6 +628,7 @@ impl Carried {
 /// A session is to be archived when done only while the wish of its launch
 /// stands: not once it was, not when armed later for one more turn, and not when
 /// cctui itself waits to archive it behind its follow-up.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn carried(pool: &PgPool, source: &str) -> sqlx::Result<Carried> {
     let found: Option<Carried> = sqlx::query_as(
         "SELECT s.session_name, COALESCE(s.metadata->>'name_source', '') = 'user' AS user_named, \
@@ -654,6 +663,7 @@ pub async fn carry_settings(
 
 /// The source's spawn limits, if it runs under any: a follow-up is no way out of
 /// them. A session without any gets what the machine grants now.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn limits_of(
     pool: &PgPool,
     source: &str,
@@ -681,6 +691,7 @@ pub async fn limits_of(
 
 /// Gives a follow-up whose request names no limits those of its source: the
 /// dialog has no field for them.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn keep_limits(
     pool: &PgPool,
     req: &mut cctui_proto::api::SpawnRequest,
@@ -752,6 +763,7 @@ async fn stored_upload<B: SessionsBlobs>(
 }
 
 /// `None` when the instruction lists no attachments.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn collect_attachments<B: SessionsBlobs>(
     pool: &PgPool,
     source: &str,
@@ -825,6 +837,7 @@ pub fn fit_attachments(
     carry
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn prepare<B: SessionsBlobs>(
     pool: &PgPool,
     ctx: &AuthContext,
@@ -885,6 +898,7 @@ enum Launch {
     Queued(Op),
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn launch<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -920,6 +934,7 @@ async fn launch<S: SessionsContext>(
 /// Holds the follow-up's spawn as a `queued` session the machine's inbox lane
 /// launches once its daemon is back. The op points at the row before the lane
 /// can deliver it.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn queue<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -966,6 +981,7 @@ fn validated_key(raw: &str) -> Result<&str, AppError> {
     Ok(key)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn start<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -1004,6 +1020,7 @@ pub async fn start<S: SessionsContext>(
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

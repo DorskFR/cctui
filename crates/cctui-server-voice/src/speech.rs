@@ -535,6 +535,7 @@ impl SpeechClient {
         Ok(stream)
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn speech_request(
         &self,
         text: &str,
@@ -558,6 +559,7 @@ impl SpeechClient {
 
     /// `wanted`, else the instance voice; when the model lists voices
     /// without it, the instance voice if listed, else the model's first.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn resolve_voice(&self, wanted: Option<&str>) -> String {
         let instance = self.config.tts_voice.as_str();
         let voice = wanted.unwrap_or(instance);

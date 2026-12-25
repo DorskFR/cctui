@@ -84,6 +84,7 @@ pub fn refusal(grants: &Grants, prompt: &Prompt, allow: bool) -> Option<String> 
     None
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn prompt_of<S: SessionsContext>(
     state: &S,
     child: &str,
@@ -105,6 +106,7 @@ async fn prompt_of<S: SessionsContext>(
 }
 
 /// The child's transcript says who answered.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn attribute<S: SessionsContext>(
     state: &S,
     child: &str,
@@ -131,6 +133,7 @@ async fn attribute<S: SessionsContext>(
 }
 
 /// Those of `sessions` that may answer for their children.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn granted(pool: &PgPool, sessions: &[String]) -> sqlx::Result<HashSet<String>> {
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT session_key FROM session_overrides \
@@ -144,6 +147,7 @@ pub async fn granted(pool: &PgPool, sessions: &[String]) -> sqlx::Result<HashSet
 
 /// `parent` answers prompt `request_id` of its direct child `child`. It must run
 /// on `machine`, whose key speaks for it.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn answer<S: SessionsContext>(
     state: &S,
     (owner, machine): (Uuid, Uuid),
@@ -197,6 +201,7 @@ pub async fn answer<S: SessionsContext>(
 }
 
 /// `POST /api/v1/daemon/sessions/{id}/answer-child`.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn answer_child<S: SessionsContext>(
     State(state): State<S>,
     headers: axum::http::HeaderMap,
@@ -210,6 +215,7 @@ pub async fn answer_child<S: SessionsContext>(
 
 /// `PUT /sessions/{id}/agent-answers`. Only a person's own sign-in may grant it:
 /// an agent that holds a key of its owner must not grant it to itself.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn put_grant<S: SessionsContext>(
     State(state): State<S>,
     kind: Option<Extension<KeyKind>>,

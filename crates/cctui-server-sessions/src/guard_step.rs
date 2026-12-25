@@ -81,6 +81,7 @@ impl Durable {
         });
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
     pub async fn lookup(&self, session_id: &str) -> Option<GuardStepState> {
         if let Some(state) = get(session_id) {
             return Some(state);
@@ -131,6 +132,7 @@ pub fn forget_local(session_id: &str) {
 }
 
 /// The step, read through to the table on a miss.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn lookup(session_id: &str) -> Option<GuardStepState> {
     match DURABLE.get() {
         Some(durable) => durable.lookup(session_id).await,
@@ -139,6 +141,7 @@ pub async fn lookup(session_id: &str) -> Option<GuardStepState> {
 }
 
 /// Upsert the step unless a newer report landed first or the session is over.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn save(
     pool: &PgPool,
     session_id: &str,
@@ -161,6 +164,7 @@ pub async fn save(
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn load(pool: &PgPool, session_id: &str) -> Result<Option<GuardStepState>, sqlx::Error> {
     let row: Option<sqlx::types::Json<GuardStepState>> =
         sqlx::query_scalar("SELECT state FROM guard_steps WHERE session_id = $1")
@@ -170,6 +174,7 @@ pub async fn load(pool: &PgPool, session_id: &str) -> Result<Option<GuardStepSta
     Ok(row.map(|json| json.0))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn delete(pool: &PgPool, session_id: &str) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM guard_steps WHERE session_id = $1")
         .bind(session_id)
@@ -187,6 +192,7 @@ pub async fn guard_step(Path(session_id): Path<String>) -> Json<Option<GuardStep
 /// `POST /api/v1/sessions/{id}/guard/transition` — ask the pod's guard to
 /// move. Mints a `command_id`; the guard's verdict comes back as a
 /// `CommandResult` and the new step as a `GuardStepState` frame.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn guard_transition<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

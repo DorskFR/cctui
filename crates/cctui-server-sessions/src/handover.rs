@@ -183,6 +183,7 @@ fn sort_out(tree: &[Child], live: &HashSet<String>, rows: &[Row], now: DateTime<
 
 /// What becomes of each child of `from` if it is superseded now. Only sessions
 /// of its own owner are looked at.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn family(pool: &PgPool, from: &str) -> Result<Family, sqlx::Error> {
     let tree = descendants(pool, from).await?;
     if tree.is_empty() {

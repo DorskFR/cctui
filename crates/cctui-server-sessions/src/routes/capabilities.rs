@@ -12,6 +12,7 @@ pub use cctui_proto::api::capabilities::{CapabilitiesResponse, LangfuseCapabilit
 use crate::context::SessionsContext;
 
 /// `GET /api/v1/capabilities`.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn capabilities<S: SessionsContext>(
     State(state): State<S>,
 ) -> Json<CapabilitiesResponse> {

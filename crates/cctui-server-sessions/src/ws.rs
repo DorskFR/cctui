@@ -73,6 +73,7 @@ async fn send_event(tx: &FrameTx, event: &ServerEvent) -> bool {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn tui_ws<S: SessionsContext>(
     ws: WebSocketUpgrade,
     State(state): State<S>,
@@ -268,6 +269,7 @@ fn reply_content(content: String, dictated: bool) -> String {
 ///
 /// A command that wakes the session first withdraws a stop still owed to it. It
 /// is owed again when the command reached no daemon: the session is as it was.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn send_tracked<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -319,6 +321,7 @@ pub fn dispatched(command_id: uuid::Uuid) -> (StatusCode, Json<cctui_proto::api:
 ///
 /// `command_id` is given: the daemon gives a reply it has had
 /// under that id to the agent only once.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn dispatch_reply_as<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -451,6 +454,7 @@ pub(crate) fn raised(p: crate::routes::permissions::PendingPermission) -> Server
 
 /// The open prompts of `only`, or of every session, as the frames that raised
 /// them. The store is copied out so no send ever holds its guard.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn pending_prompts(
     store: &crate::routes::permissions::SharedPermissionStore,
     only: Option<&str>,
@@ -792,6 +796,7 @@ async fn count_watch<S: SessionsContext>(state: &S, what: Streamed, session_id: 
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn set_daemon_text_watch<S: SessionsContext>(state: &S, session_id: &str, watch: bool) {
     let dispatch = crate::bus::dispatch(
         state,
@@ -807,6 +812,7 @@ pub async fn set_daemon_text_watch<S: SessionsContext>(state: &S, session_id: &s
 /// The session a client's permission decision is forwarded to, or `None` when
 /// `request_id` is pending for a session other than the (authorized)
 /// `session_id` the client named.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn permission_target(
     store: &crate::routes::permissions::SharedPermissionStore,
     session_id: String,

@@ -164,6 +164,7 @@ pub struct Found {
 }
 
 /// `owner` is [`crate::auth::AuthContext::owner_filter`]; an id beats a name.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn find(pool: &PgPool, owner: Option<Uuid>, preset: &str) -> sqlx::Result<Option<Found>> {
     sqlx::query_as(
         "SELECT id, user_id, external_sources FROM presets \
@@ -176,6 +177,7 @@ pub async fn find(pool: &PgPool, owner: Option<Uuid>, preset: &str) -> sqlx::Res
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn lane(
     pool: &PgPool,
     user_id: Uuid,
@@ -231,6 +233,7 @@ const FROM_SESSION_SQL: &str = concat!(
      WHERE s.id = $1"
 );
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner, session_id = %session_id))]
 pub async fn from_session(
     pool: &PgPool,
     owner: Uuid,

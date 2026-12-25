@@ -78,6 +78,7 @@ const fn records_resources(features: cctui_proto::features::FeatureSet) -> bool 
 
 /// Persisted rather than kept per pod: the privacy scan that reads it may run
 /// on a replica that does not hold this daemon's socket.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 async fn record_transcript_audit(pool: &sqlx::PgPool, machine_id: Uuid, supported: bool) {
     if let Err(err) = sqlx::query(
         "UPDATE machines SET transcript_audit = $2 \
@@ -108,6 +109,7 @@ fn note_capability_support(
 
 /// Upsert the daemon's last-known per-subsystem byte counters. Fire-
 /// and-forget: a failed write only loses one heartbeat's snapshot.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 async fn persist_bandwidth<S: SessionsContext>(state: &S, machine_id: Uuid, bw: &BandwidthSummary) {
     let res = sqlx::query(
         "INSERT INTO machine_bandwidth \
@@ -150,6 +152,7 @@ fn detect_divergence<S: SessionsContext>(state: &S, machine_id: Uuid, upload_byt
 }
 
 /// Answer a heartbeat's `claude_jobs` with the archived subset, if any.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 async fn reconcile_claude_jobs<S: SessionsContext>(state: &S, machine_id: Uuid, shorts: &[String]) {
     if shorts.is_empty() {
         return;

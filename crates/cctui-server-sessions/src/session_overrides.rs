@@ -89,6 +89,7 @@ impl Overrides {
 }
 
 /// The overrides of a launch.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn of(pool: &PgPool, key: &str) -> sqlx::Result<Overrides> {
     let found: Option<Row> = sqlx::query_as(
         "SELECT auto_mode, allow_worktrees, skip_rules FROM session_overrides \
@@ -101,6 +102,7 @@ pub async fn of(pool: &PgPool, key: &str) -> sqlx::Result<Overrides> {
 }
 
 /// Keep the auto mode rules of the profile a Claude Code session starts with.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn remember_profile(
     pool: &PgPool,
     spawn_key: &str,
@@ -126,6 +128,7 @@ pub async fn remember_profile(
 
 /// Keep what `req` chose that the session will not show: to run without an
 /// account, and a speed. Its follow-ups are launched with the same.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn remember_launch(pool: &PgPool, spawn_key: &str, req: &SpawnRequest) {
     let named = req.account.as_deref().is_some_and(|a| !a.trim().is_empty());
     let own_login = req.no_account && !named;
@@ -155,6 +158,7 @@ pub async fn remember_launch(pool: &PgPool, spawn_key: &str, req: &SpawnRequest)
 /// A list its own profile brings replaces that list, the others are the
 /// source's. Without this a session could shed its rules by starting another.
 /// What a person allowed the one session stays with it.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn inherit(pool: &PgPool, new_key: &str, source: &str) {
     let done = sqlx::query(
         "INSERT INTO session_overrides (session_key, auto_mode) \
@@ -195,6 +199,7 @@ pub async fn claim(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
 }
 
 /// Change what is `Some`; the rest stays.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn set(
     pool: &PgPool,
     session_id: &str,
@@ -222,6 +227,7 @@ pub async fn set(
 ///
 /// Distinct from the agent's own `auto` permission mode: it works in `ask`
 /// mode too.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn auto_approving(pool: &PgPool, sessions: &[String]) -> sqlx::Result<HashSet<String>> {
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT session_key FROM session_overrides \
@@ -234,6 +240,7 @@ pub async fn auto_approving(pool: &PgPool, sessions: &[String]) -> sqlx::Result<
 }
 
 /// `false` when there is no such session.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn set_auto_approve(pool: &PgPool, session_id: &str, on: bool) -> sqlx::Result<bool> {
     let done = sqlx::query(
         "INSERT INTO session_overrides (session_key, auto_approve) \

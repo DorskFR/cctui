@@ -228,6 +228,7 @@ pub struct StuckRow {
 ///
 /// The daemon rechecks its live turn and local transcript
 /// before touching the worker; a cached server error alone never authorizes it.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn should_recover_gateway_auth<S: SessionsContext>(state: &S, session_id: &str) -> bool {
     let row: Option<(uuid::Uuid, String)> = sqlx::query_as(concat!(
         "SELECT s.machine_uuid, e.payload->>'text' FROM sessions s \
@@ -259,6 +260,7 @@ pub async fn should_recover_gateway_auth<S: SessionsContext>(state: &S, session_
 /// draft sessions are never touched (except an end its live worker outlived),
 /// nor are sessions of users who did not opt in. Best-effort: every failure is
 /// logged and retried on the next tick.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep<S: SessionsContext>(state: &S) {
     let rows: Vec<StuckRow> = match sqlx::query_as(STUCK_SELECT)
         .bind(LOOKBACK_SECS.to_string())

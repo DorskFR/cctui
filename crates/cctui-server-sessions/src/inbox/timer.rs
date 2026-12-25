@@ -85,6 +85,7 @@ struct SessionFacts {
     owner: Option<Uuid>,
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn facts(pool: &sqlx::PgPool, session_id: &str) -> sqlx::Result<Option<SessionFacts>> {
     sqlx::query_as(concat!(
         "SELECT s.adapter_id, s.model, s.pinned OR s.parent_id IS NOT NULL AND ",
@@ -97,6 +98,7 @@ async fn facts(pool: &sqlx::PgPool, session_id: &str) -> sqlx::Result<Option<Ses
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner, session_id = %session_id))]
 async fn lane_of(pool: &sqlx::PgPool, owner: Uuid, session_id: &str) -> sqlx::Result<Uuid> {
     let preset_lane: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM inbox_lanes WHERE user_id = $1 AND session_id = $2 \
@@ -114,6 +116,7 @@ async fn lane_of(pool: &sqlx::PgPool, owner: Uuid, session_id: &str) -> sqlx::Re
 
 /// `stays`: the wake reaches the session itself, so it does not go on the lane of
 /// a preset, which would start a new run for it.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner, session_id = %session_id))]
 async fn queue_event(
     pool: &sqlx::PgPool,
     owner: Uuid,
@@ -148,6 +151,7 @@ async fn queue_event(
 ///
 /// # Errors
 /// A database failure.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn schedule<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -188,6 +192,7 @@ pub async fn schedule<S: SessionsContext>(
 
 /// False when the session stays open: pinned, a subagent still works in it, or
 /// a message is still to come for it.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn archive<S: SessionsContext>(state: &S, session_id: &str) -> sqlx::Result<bool> {
     if crate::handover::works_inside(state, session_id).await?
         || crate::auto_archive::still_to_come(state.pool(), session_id).await?
@@ -220,6 +225,7 @@ fn archive_later<S: SessionsContext>(state: &S, session_id: &str) {
 ///
 /// # Errors
 /// The caller does not own the session, or a database failure.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn daemon_timer<S: SessionsContext>(
     State(state): State<S>,
     headers: HeaderMap,

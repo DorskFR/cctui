@@ -17,6 +17,7 @@ fn in_a_row(newest_first: &[bool]) -> usize {
 
 /// The running sessions in auto mode whose last call was refused, with the
 /// refusals in a row up to [`IN_A_ROW`].
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn of_sessions(
     pool: &PgPool,
     session_ids: &[String],

@@ -41,6 +41,7 @@ pub fn parse_label_ids(raw: &[String]) -> Vec<Uuid> {
 
 /// The labels of `ids` the caller may put on a session: its own labels, or any
 /// label for an admin (`visible_to = None`, the god-view). Unknown ids drop.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn visible_label_ids(
     conn: &mut PgConnection,
     ids: &[Uuid],
@@ -61,6 +62,7 @@ async fn visible_label_ids(
 
 /// The user a session's labels belong to: the session's owner, else its
 /// machine's. `None` when the row is gone or unowned.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn session_owner(
     conn: &mut PgConnection,
     session_id: &str,
@@ -82,6 +84,7 @@ pub async fn session_owner(
 ///
 /// Unknown ids drop.
 #[allow(clippy::too_long_first_doc_paragraph)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 pub async fn owner_label_ids(
     conn: &mut PgConnection,
     owner: Uuid,
@@ -152,6 +155,7 @@ pub async fn owner_label_ids(
 /// Attach labels to a session in its owner's vocabulary (see
 /// [`owner_label_ids`]). Returns how many attachments were new. A legacy row
 /// with no owner at all takes the existing labels as they are.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn attach_to_session(
     conn: &mut PgConnection,
     session_id: &str,
@@ -220,6 +224,7 @@ pub async fn for_spawn(
 
 /// Remember the labels the session spawned under `spawn_key` should carry.
 /// Best-effort: a lost intent leaves the session unlabelled.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn remember_intent(pool: &PgPool, spawn_key: &str, label_ids: &[String]) {
     let ids = parse_label_ids(label_ids);
     if ids.is_empty() {
@@ -266,6 +271,7 @@ pub async fn claim_intent(pool: &PgPool, session_id: &str, spawn_key: Option<&st
 }
 
 /// Attach a claimed intent's labels, logging what landed.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn attach(pool: &PgPool, session_id: &str, ids: &[Uuid]) {
     let res = async {
         let mut tx = pool.begin().await?;
@@ -285,6 +291,7 @@ async fn attach(pool: &PgPool, session_id: &str, ids: &[Uuid]) {
 /// Make a draft row show the labels its payload carries, so the draft card
 /// displays what the launch will attach. Same rules as a spawn: the caller's
 /// visible labels, in the draft owner's vocabulary.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sync_draft(
     pool: &PgPool,
     draft_id: &str,
@@ -310,6 +317,7 @@ pub async fn sync_draft(
 
 /// Labels currently attached to a draft row: the payload's, plus any the
 /// operator put on the draft card after saving it.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn draft_label_ids(pool: &PgPool, draft_id: &str) -> Vec<String> {
     sqlx::query_scalar::<_, Uuid>("SELECT label_id FROM session_labels WHERE session_id = $1")
         .bind(draft_id)
@@ -325,6 +333,7 @@ pub async fn draft_label_ids(pool: &PgPool, draft_id: &str) -> Vec<String> {
 }
 
 /// Reaper tick: drop intents whose spawn never registered.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep(pool: &PgPool) {
     let cutoff = chrono::Utc::now() - chrono::Duration::seconds(INTENT_TTL_SECS);
     if let Err(e) = sqlx::query("DELETE FROM session_label_intents WHERE created_at < $1")

@@ -25,6 +25,7 @@ pub struct Reply {
     pub ask_picks: Option<Vec<Vec<usize>>>,
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn dispatch<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -55,6 +56,7 @@ pub async fn dispatch<S: SessionsContext>(
     (command_id, dispatch)
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn stamp(pool: &PgPool, held: Held, command_id: Uuid) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE inbox_events SET command_id = $3, delivery_verdict = NULL \
@@ -70,6 +72,7 @@ async fn stamp(pool: &PgPool, held: Held, command_id: Uuid) -> sqlx::Result<()> 
 
 /// Settles a batch whose reply was queued for the daemon. `Some` when the
 /// daemon already refused it: the batch went back to retry.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn settle_sent(
     pool: &PgPool,
     held: Held,
@@ -113,6 +116,7 @@ pub async fn settle_sent(
     Ok(None)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn release_turn(pool: &PgPool, session_id: &str, batch_id: Uuid, command_id: Uuid) {
     if let Err(e) =
         crate::turn_dedupe::release_refused(pool, session_id, batch_id, command_id).await
@@ -254,6 +258,7 @@ pub async fn on_command_result<S: SessionsContext>(
 }
 
 /// Batches still awaiting a verdict past [`UNCONFIRMED_AFTER`].
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn mark_unconfirmed(pool: &PgPool) -> sqlx::Result<u64> {
     sqlx::query(
         "UPDATE inbox_events SET delivery_verdict = 'unconfirmed', last_error = $2 \

@@ -63,6 +63,7 @@ impl Bumps {
 
     /// [`Self::flush_ids`], then revive the flushed sessions whose worker
     /// outlived a `completed` end (see [`crate::lifecycle::revive_live_after_end`]).
+    #[tracing::instrument(target = "otel", skip_all)]
     pub(super) async fn flush_reviving(&self, pool: &sqlx::PgPool, bus: &crate::bus::Bus) -> u64 {
         let (done, ids) = self.flush_ids(pool).await;
         if done > 0
@@ -79,6 +80,7 @@ impl Bumps {
     /// on a `parent_id` cycle) and, after a tool call, `last_tool_at`/`last_tool_name`;
     /// `tool_use_count` is the leaf's own per-turn count. Returns rows updated
     /// and the flushed session ids.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn flush_ids(&self, pool: &sqlx::PgPool) -> (u64, Vec<String>) {
         let pending = self.take();
         if pending.is_empty() {

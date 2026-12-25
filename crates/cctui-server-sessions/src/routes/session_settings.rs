@@ -43,6 +43,7 @@ const OWNER_SETTINGS_SQL: &str = "\
     SELECT u.data FROM sessions s LEFT JOIN machines m ON m.id = s.machine_uuid \
       JOIN user_settings u ON u.user_id = COALESCE(s.user_id, m.user_id) WHERE s.id = $1";
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn read<S: SessionsContext>(state: &S, id: &str) -> Result<SessionSettings, AppError> {
     let own = session_overrides::of(state.pool(), id).await?;
     let account = state.resolve_session_settings(id).await;

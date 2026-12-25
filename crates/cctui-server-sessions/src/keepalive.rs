@@ -290,6 +290,7 @@ pub async fn observe_message<S: SessionsContext>(
 
 /// Persist (or clear) a session's schedule. `Ok(None)` when the session does
 /// not exist.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn apply<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -365,11 +366,13 @@ struct ClaimedRow {
 /// One reaper-cadence sweep: claim the due ticks and timers and send each
 /// through the same path as a human reply. A claimed tick that turns out
 /// unsendable is simply deferred to the next interval.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep<S: SessionsContext>(state: &S) {
     sweep_ticks(state).await;
     sweep_timers(state).await;
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn sweep_ticks<S: SessionsContext>(state: &S) {
     let rows: Vec<ClaimedRow> = match sqlx::query_as(CLAIM_SQL)
         .bind(BATCH)
@@ -483,6 +486,7 @@ async fn fire<S: SessionsContext>(
 
 /// Arms the session's one pending timer, replacing an earlier one. `false`
 /// when the timer budget is spent or the session does not exist.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn arm_timer(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -577,6 +581,7 @@ impl DueTimer {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn due_timers(pool: &sqlx::PgPool) -> sqlx::Result<Vec<DueTimer>> {
     sqlx::query_as(TIMERS_DUE_SQL)
         .bind(BATCH)
@@ -775,6 +780,7 @@ async fn usage_of<S: SessionsContext>(state: &S, session_id: &str) -> Vec<Vec<Us
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn sweep_timers<S: SessionsContext>(state: &S) {
     let timers = match due_timers(state.pool()).await {
         Ok(t) => t,
