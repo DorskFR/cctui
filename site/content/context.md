@@ -45,7 +45,7 @@ An admin can also set **Whose machines** to **all users' machines**. Only a rule
 
 ## What a session receives
 
-The launch form shows how many rules apply. In its **Context** field you pick memories and a prompt template. Entries that match the directory are marked **matches this cwd**, but they are not added until you pick them. A profile can have entries pinned, see [Launching sessions](/launching/).
+The launch form shows how many rules apply. In its **Context** field you pick memories and a prompt template. Entries that match the directory are marked **matches this cwd**, but they are not added until you pick them. A profile can have entries pinned, see [Start a session](/launching/).
 
 At the start, cctui puts a short block of text before the agent's first turn. It holds:
 

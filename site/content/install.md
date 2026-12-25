@@ -8,12 +8,12 @@ The [Quick start](/) runs these steps for you. This page explains them: the cctu
 
 ## Requirements
 
-- Linux or macOS with Docker and the Compose plugin. `docker compose version` and `docker ps` must both work, without `sudo`. On a Mac, start Docker first.
+- Linux or macOS with Docker and the Compose plugin. `docker compose version` and `docker ps` must both work, without `sudo`. To install both, follow [Docker's own guide](https://docs.docker.com/get-started/get-docker/). On a Mac, start Docker first.
 - `git`, `make` and `openssl`. On Ubuntu, run `sudo apt install git make openssl`. On macOS, `xcode-select --install` provides `git` and `make`, and `openssl` is there already.
 - Free ports 8088 and 8700. You use 8088. Port 8700 is the server without the web page.
 
 > [!NOTE]
-> The cctui images exist for x86_64 (amd64) only. On an arm64 computer, such as a Mac with Apple silicon, Docker must emulate it. Run `export DOCKER_DEFAULT_PLATFORM=linux/amd64` in the terminal before the commands on this page.
+> The cctui images exist for x86_64 (amd64) only. On an arm64 computer, Docker must emulate it. Docker Desktop on a Mac can do this. On Linux, [set up QEMU for Docker](https://docs.docker.com/build/building/multi-platform/#qemu) first.
 
 If `docker ps` says "permission denied" on Linux, see [Troubleshooting](/troubleshooting/#permission-denied-from-docker).
 

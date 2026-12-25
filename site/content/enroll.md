@@ -19,7 +19,10 @@ Run every command as the user who runs your agents, without `sudo`.
 
 ### 1. Create the command
 
-Open cctui at an address that the machine can reach: the command contains the address from your browser. Open the account menu at the top right, then **Settings**. If you signed in with the admin token, you are an admin. As an admin, open **Users & keys**. As another user, open **Accounts** and look under **Profile**. The card **Enroll a machine** shows a command. Press **Create token** to put a token in it, then **Copy**.
+1. Open cctui at an address that the machine can reach. The command contains the address from your browser.
+2. Open the account menu at the top right, then **Settings**.
+3. With the admin token, open **Users & keys**: the card **Enroll a machine** is below the list of users. As a normal user, open **Accounts**: it is under **Profile**.
+4. Press **Create token** to put a token in the command, then **Copy**.
 
 ![The card "Enroll a machine" with a complete command](shot:enroll-command)
 

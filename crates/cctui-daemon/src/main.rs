@@ -49,9 +49,7 @@ enum Cmd {
         /// picker and reaped once stale;).
         #[arg(long, default_value = "persistent")]
         kind: String,
-        /// Ask for a machine key that never expires. Needs a sign-in holding
-        /// all of your scopes (primary key, passkey session or device login);
-        /// without it the key expires with the token that enrolls it.
+        /// Has no effect: a machine key never expires. Kept for old scripts.
         #[arg(long)]
         permanent: bool,
         /// Seconds to wait for the remote daemon to connect before failing

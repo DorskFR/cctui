@@ -44,10 +44,11 @@ sudo usermod -aG docker "$USER"
 
 **Cause:** the cctui images exist for x86_64 only, and your computer has an arm64 processor.
 
-**Fix:** let Docker emulate x86_64. Run this in the same terminal, and again in each new one:
+**Fix:** cctui asks Docker for the x86_64 images by itself, unless `DOCKER_DEFAULT_PLATFORM` is set to something else. Remove that setting in this terminal and get the newest files:
 
 ```sh
-export DOCKER_DEFAULT_PLATFORM=linux/amd64
+unset DOCKER_DEFAULT_PLATFORM
+git pull
 make local/up
 ```
 
@@ -72,7 +73,7 @@ make local/up
 
 **Cause:** another program uses port 8088 or 8700.
 
-**Fix:** set other ports in `deploy/local/.env`. The address must match the first port. Then run `make local/up` and open `http://localhost:8089`. The last line of the command still names port 8088.
+**Fix:** set other ports in `deploy/local/.env`. The address must match the first port. Then run `make local/up` again and open the address in its last line, here `http://localhost:8089`.
 
 ```text
 CCTUI_UI_PORT=8089

@@ -1,7 +1,7 @@
 # Self-contained local cctui stack — pulls the published images and wires them
 # together. No source build required. Works on Linux and macOS (Docker Desktop /
-# OrbStack / colima). The images are linux/amd64: on an arm64 host set
-# DOCKER_DEFAULT_PLATFORM=linux/amd64.
+# OrbStack / colima). The images are linux/amd64, so each service asks for
+# that platform unless DOCKER_DEFAULT_PLATFORM names another.
 #
 #   make local/up
 #
@@ -13,14 +13,15 @@
 # CCTUI_BIND_ADDR to expose them on another interface.
 #
 # The cctui-daemon is NOT containerised — it runs on your host so it can see your
-# real `claude`/`codex` binaries and working directories. See the README
-# ("Run cctui locally") for enrollment against this stack.
+# real `claude`/`codex` binaries and working directories. See
+# site/content/enroll.md for enrollment against this stack.
 
 services:
   postgres:
     # pgautoupgrade migrates an existing PGDATA in place, so a volume created by
     # an older major keeps working across a bump instead of refusing to start.
     image: pgautoupgrade/pgautoupgrade:18-debian@sha256:5994de3d344b9c9676b571d10ff8259e155013f4e5477c58ceee74a42f6d2d20
+    platform: ${DOCKER_DEFAULT_PLATFORM:-linux/amd64}
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
@@ -38,6 +39,7 @@ services:
 
   cctui-server:
     image: ${CCTUI_SERVER_IMAGE:-ghcr.io/dorskfr/cctui:latest}
+    platform: ${DOCKER_DEFAULT_PLATFORM:-linux/amd64}
     depends_on:
       postgres:
         condition: service_healthy
@@ -82,6 +84,7 @@ services:
 
   cctui-ui:
     image: ${CCTUI_UI_IMAGE:-ghcr.io/dorskfr/cctui-ui:latest}
+    platform: ${DOCKER_DEFAULT_PLATFORM:-linux/amd64}
     depends_on:
       - cctui-server
     volumes:

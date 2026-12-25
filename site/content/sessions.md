@@ -10,13 +10,13 @@ A session is one conversation with a coding agent on one machine. The **Sessions
 
 The list is grouped by status. A section without sessions is not shown.
 
-| Section         | What is in it                                                                                        |
-| --------------- | ---------------------------------------------------------------------------------------------------- |
-| **Starred**     | Sessions you pinned, whatever their status                                                           |
-| **Needs input** | The agent asks something, or its last result was a failure or a request for you                      |
-| **Working**     | The agent is busy                                                                                    |
-| **Completed**   | The agent is idle and wants nothing from you                                                         |
-| **Dispatched**  | Sessions on worker machines that a dispatcher started. Those that need you are under **Needs input** |
+| Section         | What is in it                                                                                                                                                                       |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Starred**     | Sessions you pinned, whatever their status                                                                                                                                          |
+| **Needs input** | The agent asks something, or its last result was a failure or a request for you                                                                                                     |
+| **Working**     | The agent is busy                                                                                                                                                                   |
+| **Completed**   | The agent is idle and wants nothing from you                                                                                                                                        |
+| **Dispatched**  | Sessions that run in short-lived workers, for example in [Kubernetes](/kubernetes/). Without such a setup you never see this section. Those that need you are under **Needs input** |
 
 Each section header has a count, a sort menu, a button that hides the rows, and a button that archives the whole section. A session that another session started is shown below its parent. Three or more of them fold behind a count. See [Subagents](/subagents/).
 
@@ -68,7 +68,7 @@ Archiving stops the agent and takes the session off the list. The transcript sta
 After you archive, a message offers to undo it for a few seconds. The agent is stopped only after that time, so an undo keeps it. If you unarchive a session later, it is back in the list, but its agent does not run. To see archived sessions, switch on **Archived** in **Filter sections**. An archived conversation is read-only. To go on with it, see [Continue in another session](/conversation/#continue-in-another-session).
 
 > [!NOTE]
-> A session without a sign of life for 24 hours is archived automatically. The conversation shows a notice in the last two hours. The administrator of the server can change the time with `CCTUI_SESSION_ARCHIVE_TTL_HOURS`; `0` switches it off.
+> A session without a sign of life for 24 hours is archived automatically. The conversation shows a notice in the last two hours. The administrator of the server can change the time with the [variable](/configuration/#set-a-variable) `CCTUI_SESSION_ARCHIVE_TTL_HOURS`; `0` switches it off.
 
 Finished sessions of a dispatcher are archived about three minutes after they end. Change this in **Settings › Sessions › Dispatched sessions**.
 

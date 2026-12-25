@@ -6,6 +6,8 @@ description: Use a Claude or ChatGPT subscription or an API key on all your mach
 
 An account is a provider login or API key that you store on the cctui server. Sessions on any of your machines can use it. You do not need one to start: without accounts, an agent uses its own login on the machine.
 
+This page is about **Accounts** in the navigation. **Settings › Accounts** is another page: your own profile, keys and machines.
+
 ## Do you need one?
 
 | Situation                                               | Where the login comes from     |
@@ -25,14 +27,14 @@ Credentials are stored encrypted with the vault key of the server.
 
 ## Which provider for which agent
 
-| Provider                      | You need             | Agents                             |
-| ----------------------------- | -------------------- | ---------------------------------- |
-| Claude (anthropic)            | A Claude login       | Claude Code                        |
-| Codex (openai)                | A ChatGPT login      | Codex and other OpenAI-type agents |
-| Anthropic-compatible endpoint | A base URL and a key | Claude Code                        |
-| OpenAI-compatible endpoint    | A base URL and a key | Codex, Qwen Code, Goose            |
-| Fireworks                     | An API key           | OpenCode                           |
-| Gemini (google)               | A Gemini API key     | Gemini CLI, Antigravity            |
+| Provider                      | You need             | Agents                  |
+| ----------------------------- | -------------------- | ----------------------- |
+| Claude (anthropic)            | A Claude login       | Claude Code             |
+| Codex (openai)                | A ChatGPT login      | Codex                   |
+| Anthropic-compatible endpoint | A base URL and a key | Claude Code             |
+| OpenAI-compatible endpoint    | A base URL and a key | Codex, Qwen Code, Goose |
+| Fireworks                     | An API key           | OpenCode                |
+| Gemini (google)               | A Gemini API key     | Gemini CLI, Antigravity |
 
 One account can hold one credential of each type. For example, the account `alice` can hold a Claude login and a ChatGPT login. A Claude login and an Anthropic-compatible endpoint are the same type, so they need two accounts.
 
