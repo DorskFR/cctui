@@ -57,6 +57,21 @@ extra_rw_flags() {
     IFS=$_OLDIFS
 }
 
+# The sandbox of everything that runs the task's code: the daemon's tree and the
+# guard's gate and judge commands.
+agent_sandbox() {
+    printf '%s\n' \
+        --ro /usr --ro /lib --ro /lib64 --ro /bin --ro /sbin --ro /etc --ro /proc \
+        --ro /prompts --ro /var/run/guard-proxy-ca \
+        --ro "$CONTEXT_DIR"
+    extra_ro_flags
+    printf '%s\n' \
+        --rw /dev --rw /tmp --rw /workspace --rw "/home/${WORKER_USER}" \
+        --ro /var/run/workflow-guard --ro /var/run/guard-proxy --rw /var/run/gpg-agent
+    extra_rw_flags
+    printf '%s\n' --user "$WORKER_UID"
+}
+
 # CCTUI_GUARD_EXEC=1 (exactly) makes cctui-guard authorise every exec of the
 # supervised tree via a seccomp user-notification filter, and makes the
 # supervisor's RW paths noexec. Any other value, or unset, leaves both off.
@@ -1124,7 +1139,7 @@ pack_dir_inside() {
 }
 
 # The paths outside the pack that its links may lead to: a subset of what
-# run_supervised_daemon opens to the agent, without /proc, /dev and /tmp.
+# agent_sandbox opens to the agent, without /proc, /dev and /tmp.
 pack_link_roots() {
     for _r in /usr /lib /lib64 /bin /sbin /etc /prompts /workspace "/home/${WORKER_USER}"; do
         printf '%s\n' "$_r"
@@ -1780,6 +1795,11 @@ phase_guard() {
     if [ -n "$_gr_addr" ]; then
         set -- "$@" --proxy-ready "$_gr_addr"
     fi
+    # Gates get the agent's sandbox. No exec interception there: its socket takes
+    # one listener.
+    for _gw in cctui-supervisor $(agent_sandbox) $(landlock_strict_flags) --; do
+        set -- "$@" "--gate-wrapper=$_gw"
+    done
 
     is_root || log "WARNING: guard: non-root start, cctui-guard runs as the agent's uid $(id -u)"
     cctui-guard "$@" &
@@ -2278,16 +2298,9 @@ phase_hardening
 # while the daemon never sees the signal.
 run_supervised_daemon() {
     exec cctui-supervisor \
-        --ro /usr --ro /lib --ro /lib64 --ro /bin --ro /sbin --ro /etc --ro /proc \
-        --ro /prompts --ro /var/run/guard-proxy-ca \
-        --ro "$CONTEXT_DIR" \
-        $(extra_ro_flags) \
-        --rw /dev --rw /tmp --rw /workspace --rw "/home/${WORKER_USER}" \
-        --ro /var/run/workflow-guard --ro /var/run/guard-proxy --rw /var/run/gpg-agent \
-        $(extra_rw_flags) \
+        $(agent_sandbox) \
         $(guard_exec_flags) \
         $(landlock_strict_flags) \
-        --user "$WORKER_UID" \
         --report /tmp/hardening.json \
         -- cctui-daemon run --no-auto-update "$@"
 }
