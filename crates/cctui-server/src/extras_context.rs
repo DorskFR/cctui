@@ -15,6 +15,7 @@ use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::blobs_types::StoredBlob;
 use cctui_server_kernel::error::AppError;
 use cctui_server_kernel::events::Actor;
+use cctui_server_kernel::notify_types::NewNotification;
 use cctui_server_kernel::sessions_types::{
     ArchiveOutcome, ConversationQuery, Followed, Header, HeldMessage, Incoming, Reader,
     RenderableRow, Rendered, RenderedThread,
@@ -127,6 +128,9 @@ impl SessionsHooks for AppState {
         budget: usize,
     ) -> RenderedThread {
         cctui_server_sessions::transcript_md::render_thread(page, roles, budget)
+    }
+    fn alert(&self, notice: NewNotification) {
+        cctui_server_sessions::ports::SessionsNotify::alert(self, notice);
     }
 }
 

@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use axum::http::StatusCode;
+use cctui_server_kernel::notify_types::{NewNotification, kind};
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -410,9 +411,24 @@ async fn fail(state: &impl ExtrasContext, link: &Link, row: i64, why: &str) -> S
     .execute(state.pool())
     .await
     .is_ok_and(|r| r.rows_affected() == 1);
-    if changed && let Some(sid) = link.session_id.as_deref() {
-        audit(state.pool(), sid, &format!("message to {} not delivered: {why}", link.peer_name()))
-            .await;
+    if changed {
+        let failed = format!("message to {} not delivered: {why}", link.peer_name());
+        if let Some(sid) = link.session_id.as_deref() {
+            audit(state.pool(), sid, &failed).await;
+        } else {
+            // A room link has no session whose transcript could say it.
+            state.alert(NewNotification {
+                severity: "high",
+                tags: Some("warning".to_owned()),
+                collapse_key: Some(format!("cctuiverse_failed:{}", link.id)),
+                body: Some(failed),
+                ..NewNotification::new(
+                    link.user_id,
+                    kind::SYSTEM_ALERT,
+                    format!("Room message did not reach {}", link.peer_name()),
+                )
+            });
+        }
     }
     SendOutcome::Refused(why.to_owned())
 }
