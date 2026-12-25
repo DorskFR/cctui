@@ -96,12 +96,10 @@ pub fn to_actions(event: ServerEvent) -> Vec<Action> {
         // The socket lagged: the REST refresh is the TUI's whole-state resync,
         // so ask for one now rather than waiting for the poll.
         ServerEvent::Resync { session_id } => {
-            let mut actions: Vec<Action> = session_id
-                .map(|session_id| Action::Conversation(ConversationAction::Resync { session_id }))
-                .into_iter()
-                .collect();
-            actions.push(Action::RefreshSessions);
-            actions
+            vec![
+                Action::Conversation(ConversationAction::Resync { session_id }),
+                Action::RefreshSessions,
+            ]
         }
 
         ServerEvent::ArchiveManifest { .. } => waived("the TUI has no archive browser"),

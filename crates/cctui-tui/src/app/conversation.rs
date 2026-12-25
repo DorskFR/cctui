@@ -1,5 +1,5 @@
 use super::action::Effect;
-use super::conversation_store::{ConversationStore, PageKind};
+use super::conversation_store::{Ask, ConversationStore, Entry, PageKind};
 use super::state::{App, ConversationLine, View};
 use super::toast::Level;
 
@@ -7,8 +7,7 @@ pub enum ConversationAction {
     Loaded {
         session_id: String,
         kind: PageKind,
-        /// Which older-page request this answers; `None` for a page nothing
-        /// claimed (the newest page, a gap refetch).
+        /// Which request this answers; `None` is taken for the newest one.
         claim: Option<u64>,
         rows: Vec<(i64, ConversationLine)>,
         etag: Option<String>,
@@ -24,9 +23,9 @@ pub enum ConversationAction {
         kind: PageKind,
         claim: Option<u64>,
     },
-    /// The socket dropped frames for this session.
+    /// The socket dropped frames for this session, or for any (`None`).
     Resync {
-        session_id: String,
+        session_id: Option<String>,
     },
     ToggleLineCursor,
     MoveCursor {
@@ -39,20 +38,13 @@ pub enum ConversationAction {
 pub fn reduce(app: &mut App, action: ConversationAction) -> Vec<Effect> {
     match action {
         ConversationAction::Loaded { session_id, kind, claim, rows, etag, has_more } => {
-            let merge =
-                app.conversation_mut(&session_id).merge_page(kind, claim, rows, etag, has_more);
-            // The cursor, the viewport and the anchor all belong to whatever is
-            // on screen; a background session's page must not move them.
-            let on_screen = app.subscribed.as_deref() == Some(session_id.as_str());
-            if on_screen && kind == PageKind::Older && merge.inserted > 0 && merge.reordered {
-                app.pending_prepend = true;
-                // The cursor addresses an entry by index, so a prepend moves it.
-                if let Some(cursor) = app.line_cursor.as_mut() {
-                    *cursor += merge.inserted;
-                }
-            }
+            keep_place(app, &session_id, |store| {
+                store.merge_page(kind, claim, rows, etag, has_more);
+            });
             anchor_pending_seq(app, &session_id);
-            super::pins::after_page(app, &session_id)
+            let mut effects = catch_up(app, &session_id);
+            effects.extend(super::pins::after_page(app, &session_id));
+            effects
         }
         ConversationAction::ToggleLineCursor => {
             toggle_line_cursor(app);
@@ -80,16 +72,16 @@ pub fn reduce(app: &mut App, action: ConversationAction) -> Vec<Effect> {
         }
         ConversationAction::NotModified { session_id, kind, claim } => {
             app.conversation_mut(&session_id).page_not_modified(kind, claim);
-            Vec::new()
+            catch_up(app, &session_id)
         }
-        ConversationAction::Resync { session_id } => resync(app, &session_id),
+        ConversationAction::Resync { session_id } => resync(app, session_id.as_deref()),
         ConversationAction::Failed { session_id, kind, claim } => {
             app.conversation_mut(&session_id).page_failed(kind, claim);
             if kind == PageKind::Gap && app.subscribed.as_deref() == Some(session_id.as_str()) {
                 app.toast(Level::Warn, "missed conversation output could not be fetched");
             }
             super::pins::page_failed(app);
-            Vec::new()
+            catch_up(app, &session_id)
         }
     }
 }
@@ -112,17 +104,10 @@ pub fn open(app: &mut App, session_id: String) -> Vec<Effect> {
     evict_cold_stores(app);
 
     let store = app.conversation_mut(&session_id);
-    store.release_gap();
-    let page = ConversationStore::latest_request();
+    let ask = store.ask_latest();
     let etag = store.etag().map(str::to_owned);
     vec![
-        Effect::LoadConversationPage {
-            session_id: session_id.clone(),
-            kind: PageKind::Latest,
-            claim: None,
-            page,
-            etag,
-        },
+        load_page(session_id.clone(), ask, etag),
         Effect::Subscribe { session_id: session_id.clone() },
         super::pins::on_open(&session_id),
         super::session_live::fetch_guard_step(app, &session_id),
@@ -147,35 +132,74 @@ pub fn leave(app: &mut App) -> Vec<Effect> {
     seen.into_iter().chain([Effect::Unsubscribe { session_id }]).collect()
 }
 
-/// A closed conversation needs nothing: the next open fetches the newest page.
-fn resync(app: &mut App, session_id: &str) -> Vec<Effect> {
+/// Notes the loss wherever it may have left a hole, and closes that of the
+/// open conversation. A closed one keeps receiving events, so it has to know
+/// up to where it is whole when it is opened.
+fn resync(app: &mut App, session_id: Option<&str>) -> Vec<Effect> {
+    note_loss(app, session_id);
+    app.subscribed.clone().map(|open| catch_up(app, &open)).unwrap_or_default()
+}
+
+fn note_loss(app: &mut App, session_id: Option<&str>) {
+    for (id, store) in &mut app.conversations {
+        if session_id.is_none_or(|lost| lost == id) {
+            store.lost();
+        }
+    }
+}
+
+fn catch_up(app: &mut App, session_id: &str) -> Vec<Effect> {
     if app.subscribed.as_deref() != Some(session_id) {
         return Vec::new();
     }
-    let Some(page) = app.conversation_mut(session_id).begin_gap() else { return Vec::new() };
-    vec![Effect::LoadConversationPage {
-        session_id: session_id.to_owned(),
-        kind: PageKind::Gap,
-        claim: None,
-        page,
-        etag: None,
-    }]
+    let ask = app.conversation_mut(session_id).catch_up();
+    ask.map(|ask| load_page(session_id.to_owned(), ask, None)).into_iter().collect()
+}
+
+const fn load_page(session_id: String, ask: Ask, etag: Option<String>) -> Effect {
+    let Ask { kind, page, claim } = ask;
+    Effect::LoadConversationPage { session_id, kind, claim: Some(claim), page, etag }
 }
 
 pub fn reconnect(app: &mut App) -> Vec<Effect> {
+    note_loss(app, None);
     let Some(session_id) = app.subscribed.clone() else { return Vec::new() };
-    let store = app.conversation_mut(&session_id);
-    let page = store.begin_gap().unwrap_or_else(|| store.gap_request());
-    vec![
-        Effect::Subscribe { session_id: session_id.clone() },
-        Effect::LoadConversationPage {
-            session_id,
-            kind: PageKind::Gap,
-            claim: None,
-            page,
-            etag: None,
-        },
-    ]
+    let ask = app.conversation_mut(&session_id).ask_gap();
+    vec![Effect::Subscribe { session_id: session_id.clone() }, load_page(session_id, ask, None)]
+}
+
+/// Changes a transcript and leaves the reader where they were: entries are
+/// addressed by index, so rows that come or go above move the cursor and the
+/// viewport. Both belong to the conversation on screen; a background session's
+/// rows must not move them.
+fn keep_place<R>(
+    app: &mut App,
+    session_id: &str,
+    change: impl FnOnce(&mut ConversationStore) -> R,
+) -> R {
+    let on_screen = app.subscribed.as_deref() == Some(session_id);
+    let top = app.render_cache_starts.partition_point(|start| *start <= app.scroll_offset);
+    let places = [app.line_cursor, Some(top.saturating_sub(1))];
+    let store = app.conversation_mut(session_id);
+    let held = places.map(|at| at.and_then(|at| store.entries().get(at)).map(place));
+    let result = change(store);
+    let [cursor, top_now] = held.map(|held| {
+        held.map(|held| {
+            let entries = store.entries();
+            entries.partition_point(|e| place(e) < held).min(entries.len().saturating_sub(1))
+        })
+    });
+    if on_screen {
+        app.line_cursor = cursor.or(app.line_cursor);
+        app.pending_prepend |= top_now > places[1];
+    }
+    result
+}
+
+/// An entry's position whatever is above it: an event without a `seq` follows
+/// the one it borrowed its own from.
+const fn place(entry: &Entry) -> (i64, bool) {
+    (entry.seq, !entry.sequenced)
 }
 
 pub fn load_older(app: &mut App) -> Vec<Effect> {
@@ -196,18 +220,12 @@ pub fn load_older(app: &mut App) -> Vec<Effect> {
 }
 
 pub fn stream(app: &mut App, session_id: &str, seq: Option<i64>, line: ConversationLine) {
-    let trimmed = {
-        let store = app.conversation_mut(session_id);
+    let trimmed = keep_place(app, session_id, |store| {
         store.push_live(seq, line);
         store.trim_to_cap()
-    };
-    // Entries are addressed by index, so dropping the oldest moves the cursor
-    // of whatever is on screen the same way a prepend does, in reverse.
+    });
     if trimmed > 0 && app.subscribed.as_deref() == Some(session_id) {
         app.pending_prepend = true;
-        if let Some(cursor) = app.line_cursor.as_mut() {
-            *cursor = cursor.saturating_sub(trimmed);
-        }
     }
     evict_cold_stores(app);
 }
@@ -295,6 +313,8 @@ pub const fn line_select_active(app: &App) -> bool {
     app.line_cursor.is_some()
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     /// The claim the store is waiting on, which is what the reply to the live
