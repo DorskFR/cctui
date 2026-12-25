@@ -5,7 +5,7 @@ import {
 	countdown,
 	paceState,
 	wallInMs
-} from '#lib/components/molecules/usage-battery.logic.ts';
+} from '#lib/stats/accounts.ts';
 import {
 	money,
 	resetIn,

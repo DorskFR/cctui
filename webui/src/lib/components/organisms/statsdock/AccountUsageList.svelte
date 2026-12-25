@@ -1,6 +1,6 @@
 <script lang="ts">
 	import UsageDetail from '#lib/components/molecules/UsageDetail.svelte';
-	import { useUsageGauge } from '#lib/components/molecules/usageGauge.svelte.ts';
+	import { useUsageGauge } from '#lib/stats/accounts.svelte.ts';
 	import { Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 

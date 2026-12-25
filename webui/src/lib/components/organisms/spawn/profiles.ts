@@ -4,7 +4,7 @@ import type { AutoFollowupOverride } from '@bindings/AutoFollowupOverride';
 import type { AutoModeRules } from '@bindings/AutoModeRules';
 import { clampOverride, isInherit, sameOverride } from '#lib/autoFollowup.ts';
 import type { AccountUsageEntry, OAuthAccount } from '#lib/queries/index.ts';
-import { headlinePct } from '#lib/components/molecules/usage-battery.logic.ts';
+import { capsOf, headlinePct } from '#lib/stats/accounts.ts';
 import {
 	adapterLabel,
 	isCompatibleProvider,
@@ -123,10 +123,16 @@ export function accountPick(
 	return accountById(accounts, spec.account_id)?.name ?? '';
 }
 
-/** The account's busiest window as a percentage, for the account picker hint. */
-export function accountUsedPct(rows: readonly AccountUsageEntry[], accountId: string): number | null {
-	const windows = rows.filter((r) => r.account === accountId).flatMap((r) => r.windows);
-	return headlinePct(windows);
+/** How full an account is for `harness`, as the header would say it. */
+export function accountUsedPct(
+	rows: readonly AccountUsageEntry[],
+	accounts: readonly OAuthAccount[],
+	accountId: string,
+	harness: string
+): number | null {
+	const provider = providerForAdapter(accountById(accounts, accountId), harness);
+	const row = rows.find((r) => r.account_id === provider?.id);
+	return row ? headlinePct(row.windows, capsOf(accounts), row.account_id) : null;
 }
 
 /** Read the profile knobs out of a form (the seed for the first profile). */

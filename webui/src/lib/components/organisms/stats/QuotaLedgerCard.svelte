@@ -2,15 +2,14 @@
 	import type { AccountLedgerRow } from '@bindings/AccountLedgerRow';
 	import { Card, Cluster, DataTable, Select, Stack, Text, type Column } from '@dorsk/tsumikit';
 	import { providerLabel } from '#lib/providers.ts';
-	import { useUsageLedger } from '#lib/queries/index.ts';
+	import { useWeekLedger } from '#lib/stats/accounts.svelte.ts';
 	import { accountLosses, distinct, ledgerRows } from '#lib/stats/ledger.ts';
 	import { windowLabelFromKey } from '#lib/components/molecules/usage-windows.ts';
 	import { usd } from '#lib/format.ts';
 	import { getLocale } from '#lib/paraglide/runtime.js';
 	import { m } from '#lib/paraglide/messages.js';
 
-	const weekAgo = new Date(Date.now() - 7 * 24 * 3600_000).toISOString();
-	const ledger = useUsageLedger(() => weekAgo);
+	const ledger = useWeekLedger();
 
 	let account = $state('');
 	let window = $state('');

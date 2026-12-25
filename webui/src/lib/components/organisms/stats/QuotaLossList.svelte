@@ -1,13 +1,12 @@
 <script lang="ts">
 	import { Text } from '@dorsk/tsumikit';
-	import { useUsageLedger } from '#lib/queries/index.ts';
+	import { useWeekLedger } from '#lib/stats/accounts.svelte.ts';
 	import { accountLosses } from '#lib/stats/ledger.ts';
 	import { windowLabelFromKey } from '#lib/components/molecules/usage-windows.ts';
 	import { getLocale } from '#lib/paraglide/runtime.js';
 	import { m } from '#lib/paraglide/messages.js';
 
-	const weekAgo = new Date(Date.now() - 7 * 24 * 3600_000).toISOString();
-	const ledger = useUsageLedger(() => weekAgo);
+	const ledger = useWeekLedger();
 	const losses = $derived(accountLosses(ledger.data).filter((l) => l.last));
 	const when = (iso: string) =>
 		new Date(iso).toLocaleString(getLocale(), { weekday: 'short', hour: '2-digit', minute: '2-digit' });

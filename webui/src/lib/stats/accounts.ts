@@ -1,4 +1,4 @@
-import type { AccountUsageEntry, UsagePace, UsageWindow } from '#lib/queries/index.ts';
+import type { AccountUsageEntry, OAuthAccount, UsagePace, UsageWindow } from '#lib/queries/index.ts';
 
 /** Pace glyph of a window: under the linear pace, on it, or burning past it. */
 export type PaceState = 'leaf' | 'neutral' | 'flame';
@@ -54,19 +54,6 @@ export function barPct(w: UsageWindow | null): number | null {
 	return Math.max(0, Math.min(100, Math.round(w.utilization)));
 }
 
-/** One headline percentage for a provider: its 5h window, else the fullest
- *  window it reported, so a provider without a 5h window still reads. */
-export function headlinePct(windows: UsageWindow[]): number | null {
-	const session = windows.find((w) => w.key === 'session');
-	if (session) return barPct(session);
-	let worst: UsageWindow | null = null;
-	for (const w of windows) {
-		if (!Number.isFinite(w.utilization)) continue;
-		if (!worst || w.utilization > worst.utilization) worst = w;
-	}
-	return barPct(worst);
-}
-
 /** One battery per provider that reported at least one window, in account
  *  order, so the header can render and group them. */
 export interface BatteryEntry {
@@ -116,3 +103,72 @@ export type PushedUsage = Pick<
 	AccountUsageEntry,
 	'account_id' | 'provider' | 'usage' | 'windows' | 'age_secs' | 'limit_reset'
 >;
+
+export type GaugeWindow = 'session' | 'weekly_all';
+export type GaugeTone = 'ok' | 'warn' | 'danger';
+
+export const DEFAULT_SOFT_PCT = 80;
+
+export interface GaugeReading {
+	window: GaugeWindow;
+	pct: number;
+	tone: GaugeTone;
+	resetsAt: string | null;
+}
+
+export type CapOf = (providerId: string, window: GaugeWindow) => number | null;
+
+const TONE_RANK: Record<GaugeTone, number> = { ok: 0, warn: 1, danger: 2 };
+
+export function gaugeTone(pct: number, cap: number | null): GaugeTone {
+	if (pct >= 100) return 'danger';
+	if (pct >= (cap ?? DEFAULT_SOFT_PCT)) return 'warn';
+	return 'ok';
+}
+
+function reading(w: UsageWindow | null, window: GaugeWindow, cap: number | null): GaugeReading | null {
+	const pct = barPct(w);
+	if (w === null || pct === null) return null;
+	return { window, pct, tone: gaugeTone(pct, cap), resetsAt: w.resets_at ?? null };
+}
+
+export function entryReadings(e: Pick<BatteryEntry, 'providerId' | 'bars'>, capOf: CapOf): GaugeReading[] {
+	return [
+		reading(e.bars.fiveHour, 'session', capOf(e.providerId, 'session')),
+		reading(e.bars.weekly, 'weekly_all', capOf(e.providerId, 'weekly_all'))
+	].filter((r): r is GaugeReading => r !== null);
+}
+
+/** Most severe tone first, then the fullest window. */
+export function worstReading(readings: GaugeReading[]): GaugeReading | null {
+	let worst: GaugeReading | null = null;
+	for (const r of readings) {
+		if (
+			!worst ||
+			TONE_RANK[r.tone] > TONE_RANK[worst.tone] ||
+			(r.tone === worst.tone && r.pct > worst.pct)
+		)
+			worst = r;
+	}
+	return worst;
+}
+
+/** The caps the user set, by credential. */
+export const capsOf =
+	(accounts: readonly OAuthAccount[] | undefined): CapOf =>
+	(providerId, window) =>
+		accounts?.flatMap((a) => a.providers).find((p) => p.id === providerId)?.soft_limits?.[window]
+			?.cap_pct ?? null;
+
+/** The one number an account picker shows: the reading the header would show
+ *  for this credential, else the fullest window of a provider with neither a
+ *  5h nor a weekly one. */
+export function headlinePct(windows: UsageWindow[], capOf: CapOf, providerId: string): number | null {
+	const bars = batteryBars(windows);
+	const worst = worstReading(entryReadings({ providerId, bars }, capOf));
+	if (worst) return worst.pct;
+	return windows.reduce<number | null>((max, w) => {
+		const pct = barPct(w);
+		return pct !== null && (max === null || pct > max) ? pct : max;
+	}, null);
+}

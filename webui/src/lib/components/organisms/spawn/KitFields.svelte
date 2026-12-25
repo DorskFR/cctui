@@ -74,7 +74,7 @@
 			accounts,
 			pools,
 			harness: draft.harness,
-			usedPct: (id) => accountUsedPct(usage, id)
+			usedPct: (id) => accountUsedPct(usage, accounts, id, draft.harness)
 		})
 	);
 

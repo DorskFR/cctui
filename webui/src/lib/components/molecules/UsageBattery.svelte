@@ -1,16 +1,10 @@
 <script lang="ts">
 	import { Popover, Progress, Text } from '@dorsk/tsumikit';
-	import { useAllAccountsUsage } from '#lib/queries/index.ts';
-	import { now as clockNow } from '#lib/clock.svelte.ts';
-	import { settings } from '#lib/settings.svelte.ts';
-	import { worstResetUrgency } from './limit-reset.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import { readingText, useUsageGauge, windowShort } from './usageGauge.svelte.ts';
+	import { readingText, useUsageGauge, windowShort } from '#lib/stats/accounts.svelte.ts';
 	import UsageDetail from './UsageDetail.svelte';
 
 	const gauge = useUsageGauge();
-	const usage = useAllAccountsUsage(() => true);
-	const resetWarn = $derived(worstResetUrgency(usage.data, clockNow(60_000), settings.limitResetWarnDays));
 	let open = $state(false);
 </script>
 
@@ -18,7 +12,7 @@
 	{@const w = gauge.worst}
 	<Popover
 		bind:open
-		label={[m.usage_gauge_aria({ window: windowShort(w.window), pct: w.pct }), resetWarn === 'none' ? null : m.reset_soon_badge()]
+		label={[m.usage_gauge_aria({ window: windowShort(w.window), pct: w.pct }), gauge.resetWarn === 'none' ? null : m.reset_soon_badge()]
 			.filter(Boolean)
 			.join(' · ')}
 		placement="bottom-end"
@@ -29,8 +23,8 @@
 			<span class="gauge" data-tone={w.tone}>
 				<span class="meter" aria-hidden="true"><Progress value={w.pct} tone={w.tone} size="sm" /></span>
 				<Text size="xs" numeric nowrap tone="inherit">{readingText(w)}</Text>
-				{#if resetWarn !== 'none'}
-					<span class="reset-dot" data-reset-warn={resetWarn} title={m.reset_soon_badge()}></span>
+				{#if gauge.resetWarn !== 'none'}
+					<span class="reset-dot" data-reset-warn={gauge.resetWarn} title={m.reset_soon_badge()}></span>
 				{/if}
 			</span>
 		{/snippet}

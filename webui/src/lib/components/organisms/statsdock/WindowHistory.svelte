@@ -1,8 +1,9 @@
 <script lang="ts">
-	import { useAllAccountsUsage, useUsageCloses, useUsageHistory } from '#lib/queries/index.ts';
+	import { useAllAccountsUsage, useUsageHistory, useUsageLedger } from '#lib/queries/index.ts';
 	import { Field, Select, Text, Timestamp } from '@dorsk/tsumikit';
 	import SegmentedControl from '#lib/components/molecules/SegmentedControl.svelte';
 	import { m } from '#lib/paraglide/messages.js';
+	import { ledgerRows } from '#lib/stats/ledger.ts';
 	import { LOOKBACK_MS, polyline, windowLines } from './window-history';
 
 	// Utilization across each past instance of one quota window, one line per
@@ -20,13 +21,11 @@
 		() => windowKey,
 		() => from
 	);
-	const closes = useUsageCloses(() => from);
+	const ledger = useUsageLedger(() => from);
 
 	const lines = $derived(windowLines(history.data?.samples ?? [], windowKey));
 	const recentCloses = $derived(
-		(closes.data?.closes ?? [])
-			.filter((c) => c.account_id === accountId && c.window_key === windowKey)
-			.slice(0, 5)
+		accountId ? ledgerRows(ledger.data, { account: accountId, window: windowKey }).slice(0, 5) : []
 	);
 	const windowOptions = [
 		{ value: 'session', label: m.stats_dock_window_5h() },
@@ -78,7 +77,7 @@
 				<Text size="xs" numeric>
 					{m.stats_dock_window_close({
 						used: Math.round(c.final_utilization),
-						wasted: Math.round(c.wasted_pct)
+						wasted: Math.round(c.unused_pct)
 					})}
 				</Text>
 			</div>

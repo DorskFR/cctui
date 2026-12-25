@@ -80,7 +80,6 @@ export const qk = {
   usageHistory: (accountId: string | null, windowKey: string, from: string) =>
     ["account-usage-history", accountId, windowKey, from] as const,
   usageLedger: (from: string) => ["account-usage-ledger", from] as const,
-  usageCloses: (from: string) => ["account-usage-closes", from] as const,
   user: (userId: string) => ["users", userId] as const,
   bookmarksAll: ["bookmarks"] as const,
   plugins: ["plugins"] as const,

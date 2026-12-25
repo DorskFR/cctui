@@ -7,7 +7,6 @@ import {
 	compatiblePools,
 	providerForAdapter
 } from '#lib/components/organisms/spawn/options.ts';
-import { headlinePct } from '#lib/components/molecules/usage-battery.logic.ts';
 import { parityFixture } from './fixtures';
 
 type Providers = string[] | null;
@@ -22,7 +21,6 @@ type Fixture = {
 		cases: { pools: string[][]; harness: string; out: number[] }[];
 	};
 	envKeyValid: { key: string; out: boolean }[];
-	headlinePct: { windows: { key: string; utilization: number }[]; out: number | null }[];
 };
 
 const fx = parityFixture<Fixture>('spawnAccounts');
@@ -74,11 +72,6 @@ describe('spawn account parity fixtures', () => {
 			);
 			expect(kept, JSON.stringify(c)).toEqual(c.out);
 		}
-	});
-
-	it('headlinePct', () => {
-		for (const c of fx.headlinePct)
-			expect(headlinePct(c.windows as never[]), JSON.stringify(c)).toBe(c.out);
 	});
 
 	it('envKeyValid', () => {
