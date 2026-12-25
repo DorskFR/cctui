@@ -27,10 +27,16 @@ use crate::adapters::{StatusFields, command_result, session_ended};
 pub(super) struct SpawnAck {
     command_id: Option<Uuid>,
     events: mpsc::Sender<AdapterEvent>,
+    started: bool,
+    /// The failure stands in the conversation of the resumed thread.
+    said: bool,
+    /// A resume has no turn yet that a daemon update would wait for.
+    pub(super) resuming: Option<crate::selfupdate::BusyTurn>,
 }
 
 impl SpawnAck {
     pub(super) async fn ok(&mut self) {
+        self.started = true;
         command_result(&self.events, self.command_id.take(), None).await;
     }
 
@@ -257,7 +263,14 @@ impl CodexSession {
     /// The spawn/fork `command_id` (when present) is resolved exactly once:
     /// `ok` after the thread request succeeds, failure on any other outcome.
     pub async fn run(mut self) -> Result<()> {
-        let mut ack = SpawnAck { command_id: self.command_id.take(), events: self.events.clone() };
+        let mut ack = SpawnAck {
+            command_id: self.command_id.take(),
+            events: self.events.clone(),
+            started: false,
+            said: false,
+            resuming: matches!(self.launch, SessionLaunch::Resume { .. })
+                .then(crate::selfupdate::BusyTurn::hold),
+        };
         let rings = Arc::new(DiagnoseRings::default());
         let (cmd_tx, mut cmd_rx) = self.inbox.take().unwrap_or_else(command_channel);
         let res = self.run_inner(&mut ack, &rings, &cmd_tx, &mut cmd_rx).await;
@@ -268,8 +281,24 @@ impl CodexSession {
             }
             Ok(()) => ack.fail("codex app-server exited before the thread was started").await,
         }
+        if !ack.started {
+            self.fail_initial_commands(ack.said).await;
+        }
         self.end_claim(&cmd_tx, &mut cmd_rx).await;
         res
+    }
+
+    /// What a resume was started for and never got to send.
+    async fn fail_initial_commands(&self, said: bool) {
+        let SessionLaunch::Resume { thread_id, initial_commands } = &self.launch else { return };
+        for cmd in initial_commands {
+            if said {
+                let error = "codex could not resume the session".to_owned();
+                command_result(&self.events, cmd.command_id(), Some(error)).await;
+            } else {
+                self.fail_dropped_command(thread_id, cmd).await;
+            }
+        }
     }
 
     /// Give up the thread a resume claimed. When the resume failed, the
@@ -299,6 +328,7 @@ impl CodexSession {
     pub(super) async fn fail_handshake(&self, ack: &mut SpawnAck, detail: &str) {
         ack.fail(detail).await;
         let SessionLaunch::Resume { thread_id, .. } = &self.launch else { return };
+        ack.said = true;
         self.events
             .send(AdapterEvent::Status {
                 local_id: thread_id.clone(),

@@ -913,6 +913,9 @@ async fn request_live_snapshot(
     local_id: &str,
 ) -> Option<CodexLiveSnapshot> {
     let sender = live.lock().await.get(local_id).cloned()?;
+    if !app_server::reads_commands(&sender) {
+        return None;
+    }
     let (tx, mut rx) = mpsc::channel(1);
     if sender.send(SessionCommand::Diagnose { reply: tx }).await.is_err() {
         return None;

@@ -564,6 +564,22 @@ impl<'a> EventLoop<'a> {
 
     /// Stop presses coalesced while one was pending share its `turn/interrupt`.
     async fn on_interrupts(&mut self, command_ids: Vec<Uuid>) -> Flow {
+        if self.thread.active_turn.id().is_none() && self.turn_retry.due.is_some() {
+            self.turn_retry = TurnRetry::default();
+            if self.session.spawn_key.is_some() {
+                self.send_status(StatusFields {
+                    state: Some("failed".to_owned()),
+                    detail: Some("stopped before the failed turn was tried again".to_owned()),
+                    activity: Some("failure".to_owned()),
+                    ..StatusFields::default()
+                })
+                .await;
+            }
+            for command_id in command_ids {
+                self.command_result(Some(command_id), None).await;
+            }
+            return Flow::Continue;
+        }
         if self.thread.active_turn.id().is_none() {
             for command_id in command_ids {
                 self.command_result(Some(command_id), Some(NO_TURN_IN_FLIGHT.to_owned())).await;
@@ -644,6 +660,13 @@ impl<'a> EventLoop<'a> {
             self.events().send(event).await.ok();
             return Ok(Flow::Continue);
         }
+        // Carries the thread of the subagent when that one asked.
+        if value.get("method").and_then(Value::as_str) == Some("serverRequest/resolved")
+            && let Some(request) = value.pointer("/params/requestId")
+            && self.thread.drop_questions(Some(request))
+        {
+            self.ask_resolved().await;
+        }
         if self.is_subagent_notification(&value) {
             return Ok(Flow::Continue);
         }
@@ -652,12 +675,6 @@ impl<'a> EventLoop<'a> {
             if matches!(ev, TurnLifecycle::Completed { .. }) {
                 self.on_turn_outcome(&value).await;
             }
-        }
-        if value.get("method").and_then(Value::as_str) == Some("serverRequest/resolved")
-            && let Some(request) = value.pointer("/params/requestId")
-            && self.thread.drop_questions(Some(request))
-        {
-            self.ask_resolved().await;
         }
         self.thread.items.note(&value);
         let value = self.thread.items.enrich_completed(value);
@@ -1072,7 +1089,9 @@ impl<'a> EventLoop<'a> {
                 self.open_fresh_thread(name.as_deref(), prompt.as_deref(), attachments).await
             }
             SessionLaunch::Resume { initial_commands, .. } => {
-                self.replay_initial_commands(initial_commands.clone()).await
+                let ended = self.replay_initial_commands(initial_commands.clone()).await;
+                self.ack.resuming = None;
+                ended
             }
         };
         Ok(if end_after_initial { Flow::Break } else { Flow::Continue })
@@ -1899,6 +1918,96 @@ done
             ("working".to_owned(), Some(crate::childwatch::TURN_RETRYING.to_owned())),
             "neither done nor failed while the retry is due"
         );
+    }
+
+    #[tokio::test]
+    async fn stop_ends_a_retry_that_is_due() {
+        let (_dir, bin) = fake_codex(&turn_server_script(concat!(
+            r#"echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"t-1","#,
+            r#""turn":{"id":"u","items":[],"status":"failed","error":{"message":"overloaded","#,
+            r#""codexErrorInfo":"serverOverloaded"}}}}'"#,
+        )));
+        let (tx, mut rx) = mpsc::channel(64);
+        let shutdown = CancellationToken::new();
+        let session = CodexSession::new_fresh(
+            AppServerConfig { bin, ..AppServerConfig::default() },
+            "/tmp".to_string(),
+            std::collections::BTreeMap::new(),
+            Some("go".to_owned()),
+            None,
+            Vec::new(),
+            None,
+            Some("spawn-key".to_owned()),
+            Some("parent".to_owned()),
+            tx,
+            LiveSessionRegistry::default(),
+            SessionRegistry::default(),
+            shutdown.clone(),
+        );
+        tokio::spawn(session.run());
+        let stop = Uuid::new_v4();
+        let mut pressed = false;
+        let mut failed = false;
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match rx.recv().await.expect("the session lives") {
+                    AdapterEvent::Status { state: Some(state), .. } if state == "working" => {
+                        pressed =
+                            pressed || super::super::registry::raise_interrupt("t-1", &[stop]);
+                    }
+                    AdapterEvent::Status { state: Some(state), .. } if state == "failed" => {
+                        failed = pressed;
+                    }
+                    AdapterEvent::CommandResult { command_id, ok, error } if command_id == stop => {
+                        return (ok, error);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the Stop is answered");
+        shutdown.cancel();
+        assert_eq!(stopped, (true, None));
+        assert!(failed, "the parent hears that the child works no more");
+    }
+
+    /// The daemon stops while Codex still opens the thread again: the message
+    /// the resume was for is answered, so its sender tries again.
+    #[tokio::test]
+    async fn a_resume_cut_off_answers_the_message_it_was_for() {
+        let (_dir, bin) = fake_codex("#!/bin/sh\nwhile read -r line; do :; done\n");
+        let (tx, mut rx) = mpsc::channel(64);
+        let shutdown = CancellationToken::new();
+        let message = Uuid::new_v4();
+        let session = CodexSession::new_resume(
+            AppServerConfig { bin, ..AppServerConfig::default() },
+            "/tmp".to_string(),
+            std::collections::BTreeMap::new(),
+            "t-cut-off".to_owned(),
+            vec![SessionCommand::Send {
+                text: "hi".to_owned(),
+                command_id: Some(message),
+                turn_id: None,
+            }],
+            tx,
+            LiveSessionRegistry::default(),
+            SessionRegistry::default(),
+            shutdown.clone(),
+        );
+        let run = tokio::spawn(session.run());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        shutdown.cancel();
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(event) = rx.recv().await {
+                if let AdapterEvent::CommandResult { command_id, ok, .. } = event {
+                    return Some((command_id, ok));
+                }
+            }
+            None
+        });
+        assert_eq!(answered.await.expect("the session ends"), Some((message, false)));
+        run.await.unwrap().ok();
     }
 
     /// A daemon shutdown (service stop, machine reboot) must leave the durable
