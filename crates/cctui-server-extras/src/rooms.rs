@@ -349,6 +349,7 @@ pub async fn rooms_of_session(
     .await
 }
 
+/// The posts after `after`, or the newest ones without it, oldest first.
 #[tracing::instrument(target = "otel", skip_all, fields(room_id = %room_id))]
 pub async fn timeline(
     pool: &sqlx::PgPool,
@@ -357,16 +358,22 @@ pub async fn timeline(
     limit: i64,
 ) -> Result<Vec<RoomMessage>, sqlx::Error> {
     type Row = (i64, Option<String>, String, String, chrono::DateTime<chrono::Utc>);
-    let rows: Vec<Row> = sqlx::query_as(
+    let page = if after.is_some() {
         "SELECT seq, sender_session_id, sender_label, body, created_at FROM room_messages \
-         WHERE room_id = $1 AND ($2::bigint IS NULL OR seq > $2) \
-         ORDER BY seq LIMIT $3",
-    )
-    .bind(room_id)
-    .bind(after)
-    .bind(limit.clamp(1, 500))
-    .fetch_all(pool)
-    .await?;
+         WHERE room_id = $1 AND seq > $2 ORDER BY seq LIMIT $3"
+    } else {
+        "SELECT seq, sender_session_id, sender_label, body, created_at FROM room_messages \
+         WHERE room_id = $1 AND $2::bigint IS NULL ORDER BY seq DESC LIMIT $3"
+    };
+    let mut rows: Vec<Row> = sqlx::query_as(page)
+        .bind(room_id)
+        .bind(after)
+        .bind(limit.clamp(1, 500))
+        .fetch_all(pool)
+        .await?;
+    if after.is_none() {
+        rows.reverse();
+    }
     Ok(rows
         .into_iter()
         .map(|(seq, sender_session_id, sender_label, body, created_at)| RoomMessage {

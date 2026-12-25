@@ -344,6 +344,17 @@ async fn markers(pool: &sqlx::PgPool, sid: &str) -> Vec<String> {
     .unwrap()
 }
 
+#[tokio::test]
+async fn the_same_thing_happening_twice_leaves_two_markers() {
+    let Some(state) = test_state("cctuiverse_marker_twice").await else { return };
+    let (uid, sid) = seed_owner(&state.pool).await;
+    for _ in 0..2 {
+        audit(&state.pool, &sid, "the cctuiverse link with bob expired").await;
+    }
+    assert_eq!(markers(&state.pool, &sid).await.len(), 2);
+    cleanup(&state.pool, &[uid]).await;
+}
+
 async fn close_notices(pool: &sqlx::PgPool, link_id: Uuid) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT status FROM cctuiverse_messages WHERE link_id = $1 AND kind = 'close' ORDER BY id",

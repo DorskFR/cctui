@@ -162,6 +162,59 @@ async fn a_followup_takes_its_parents_place_and_may_post() {
     cleanup(&f).await;
 }
 
+/// What the daemon of the fixture's machine signs its calls with.
+async fn machine_key(f: &Fixture) -> axum::http::HeaderMap {
+    use cctui_server_kernel::auth::{NewKey, machine_token, mint_secret, register_key, sha256_hex};
+    let token = machine_token(&mint_secret());
+    let key = NewKey {
+        user_id: f.user,
+        key_hash: &sha256_hex(&token),
+        key_preview: None,
+        label: Some("rooms-test"),
+        kind: "machine",
+        machine_id: Some(f.machine),
+        dispatcher_id: None,
+        session_id: None,
+        passkey_id: None,
+    };
+    let grant = cctui_server_kernel::key_authority::Grant::fixture([Scope::Read], None);
+    register_key(&f.pool, key, grant).await.unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+    headers
+}
+
+#[tokio::test]
+async fn a_session_that_runs_on_after_its_archive_never_posts_as_the_human() {
+    use cctui_proto::api::RoomToolRequest;
+    use cctui_server_extras::routes::rooms::room_tool;
+    let Some(f) = fixture("room_post_archived").await else { return };
+    let (left, stays) = (session(&f).await, session(&f).await);
+    let room = join(&f, &left).await.unwrap();
+    join(&f, &stays).await.unwrap();
+    let headers = machine_key(&f).await;
+    let say = |id: &str| {
+        let ask = RoomToolRequest {
+            action: "post".into(),
+            room_id: None,
+            message: Some("merge it".into()),
+        };
+        room_tool(State(f.state.clone()), headers.clone(), Path(id.to_owned()), Json(ask))
+    };
+    drop(say(&left).await.expect("a member may post"));
+    archive(&f, &left).await;
+    assert_eq!(say(&left).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+    drop(say(&stays).await.expect("the others go on"));
+    let senders: Vec<Option<String>> = timeline(&f.pool, room, None, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.sender_session_id)
+        .collect();
+    assert_eq!(senders, [Some(left), Some(stays)]);
+    cleanup(&f).await;
+}
+
 async fn rooms_of(f: &Fixture, id: &str) -> Vec<Uuid> {
     rooms_of_session(&f.pool, id).await.unwrap().into_iter().map(|(id, _)| id).collect()
 }

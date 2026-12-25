@@ -579,7 +579,9 @@ pub async fn room_tool<S: ExtrasContext>(
     match req.action.trim().to_ascii_lowercase().as_str() {
         "post" => {
             let body = req.message.as_deref().unwrap_or_default();
-            let cast = rooms::post(&state, &room, me.as_ref(), body).await?;
+            // A post without a sender is the human's.
+            let me = me.ok_or(rooms::PostRefusal::NotAMember)?;
+            let cast = rooms::post(&state, &room, Some(&me), body).await?;
             Ok(Json(json!({
                 "room": room.name,
                 "room_id": room.id,
@@ -885,6 +887,12 @@ mod tests {
         let delta = rooms::timeline(&pool, room_id, Some(2), 200).await.unwrap();
         assert_eq!(delta.len(), 1);
         assert_eq!(delta[0].seq, 3);
+        let seqs = async |after| -> Vec<i64> {
+            let page = rooms::timeline(&pool, room_id, after, 2).await.unwrap();
+            page.iter().map(|m| m.seq).collect()
+        };
+        assert_eq!(seqs(None).await, [2, 3], "a full page holds the newest posts");
+        assert_eq!(seqs(Some(0)).await, [1, 2], "reading on starts after the last one read");
         cleanup(&pool, uid).await;
     }
 

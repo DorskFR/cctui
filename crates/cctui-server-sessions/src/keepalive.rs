@@ -205,11 +205,21 @@ pub fn stamp_tick(payload: &mut serde_json::Value) -> bool {
     is_user_tick
 }
 
+/// Whether a user-role message text came from another session, a room or a link.
+fn from_an_agent(text: &str) -> bool {
+    let text = text.trim_start().trim_start_matches("▷ User:").trim_start();
+    cctui_proto::injected::starts_with_peer_tag(text)
+        || ["<cctui-room", "<cctuiverse-"].iter().any(|tag| text.starts_with(tag))
+}
+
 /// Whether a message payload is a genuine human turn (resets `ticks_sent`).
 #[must_use]
 pub fn is_human_message(payload: &serde_json::Value) -> bool {
     payload.get("role").and_then(serde_json::Value::as_str) == Some("user")
-        && !payload.get("text").and_then(serde_json::Value::as_str).is_some_and(is_tick)
+        && !payload
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| is_tick(text) || from_an_agent(text))
 }
 
 /// Called for every persisted `message` event: stamps ticks and resets the
@@ -769,6 +779,24 @@ mod tests {
         let mut assistant = serde_json::json!({"role": "assistant", "text": text});
         assert!(!stamp_tick(&mut assistant));
         assert!(!is_human_message(&assistant));
+    }
+
+    #[test]
+    fn what_another_agent_writes_is_no_human_message() {
+        let from_human =
+            |text: &str| is_human_message(&serde_json::json!({ "role": "user", "text": text }));
+        for text in [
+            "<cctui-peer-message from=\"s1\" from-name=\"a\">\nhi\n</cctui-peer-message>",
+            "▷ User: <cross-session-message from=\"s1\">\nhi\n</cross-session-message>",
+            "<cctui-room name=\"ops\" from=\"a\">\nhi\n</cctui-room>",
+            "<cctui-room-joined name=\"ops\">\nhi\n</cctui-room-joined>",
+            "<cctuiverse-linked peer=\"bob\" id=\"remote:x\">\nhi\n</cctuiverse-linked>",
+        ] {
+            assert!(!from_human(text), "{text}");
+        }
+        assert!(from_human("what does <cctui-room name=\"ops\"> mean?"));
+        let with_held = "<cctui-held-messages>\nhi\n</cctui-held-messages>\n\ngo on";
+        assert!(from_human(with_held), "the user's own message took held ones along");
     }
 
     #[test]
