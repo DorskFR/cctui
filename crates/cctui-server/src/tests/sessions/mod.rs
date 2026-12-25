@@ -315,6 +315,12 @@ mod routes {
         mod tests;
     }
 
+    mod prompts {
+        pub use cctui_server_sessions::routes::prompts::*;
+
+        mod tests;
+    }
+
     mod sessions {
         pub use cctui_server_sessions::routes::sessions::*;
 
