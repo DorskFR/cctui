@@ -94,15 +94,39 @@ pub async fn claim_intent<S: SessionsContext>(
 pub async fn arm(pool: &sqlx::PgPool, session_id: &str, enabled: bool) -> sqlx::Result<bool> {
     let sql = if enabled {
         "UPDATE sessions SET metadata = COALESCE(metadata, '{}'::jsonb) \
+                - 'superseded' \
                 || jsonb_build_object('auto_archive', true, 'auto_archive_armed_at', now()) \
           WHERE id = $1 AND status <> 'archived'"
     } else {
-        "UPDATE sessions SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'auto_archive_armed_at') \
+        "UPDATE sessions SET metadata = (COALESCE(metadata, '{}'::jsonb) \
+                    - 'auto_archive_armed_at' - 'superseded') \
                 || '{\"auto_archive\": false}'::jsonb \
           WHERE id = $1 AND status <> 'archived'"
     };
     let res = sqlx::query(sql).bind(session_id).execute(pool).await?;
     Ok(res.rows_affected() > 0)
+}
+
+/// Arm a session whose follow-up has taken over and that only waits for a
+/// subagent in its process. No reply of its own is still to come, and how its
+/// last turn ended holds nothing back: see [`superseded_is_over`].
+pub async fn arm_superseded(pool: &sqlx::PgPool, session_id: &str) -> sqlx::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE sessions SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'auto_archive_armed_at') \
+                || '{\"auto_archive\": true, \"superseded\": true}'::jsonb \
+          WHERE id = $1 AND status <> 'archived'",
+    )
+    .bind(session_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Whether a session armed by [`arm_superseded`] can go: nothing under it is
+/// live and it is not in the middle of a turn.
+#[must_use]
+pub fn superseded_is_over(tempo: Option<&str>, children_live: usize) -> bool {
+    children_live == 0 && tempo != Some("active")
 }
 
 /// A session armed by [`arm`] has replied since; one armed at spawn has no
@@ -265,7 +289,7 @@ pub fn should_archive(
     bucket == Bucket::Done && cctui_proto::classifier::reports_finished(agent_state, activity)
 }
 
-type SignalRow = (String, Option<String>, Option<String>, Option<String>, Option<String>);
+type SignalRow = (String, Option<String>, Option<String>, Option<String>, Option<String>, bool);
 
 /// Reaper tick: archive every flagged session that is done, and drop stale
 /// unclaimed intents.
@@ -284,7 +308,8 @@ pub async fn run<S: SessionsContext>(state: &S, owner: Option<Uuid>) {
     }
 
     let sql = format!(
-        "SELECT id, tempo, agent_state, activity, soft_limit_reason FROM sessions \
+        "SELECT id, tempo, agent_state, activity, soft_limit_reason, \
+                COALESCE(metadata->>'superseded' = 'true', false) FROM sessions \
              WHERE {} AND metadata->>'auto_archive' = 'true' \
                AND status <> ALL($2) \
                AND ($3::uuid IS NULL OR user_id = $3) \
@@ -306,7 +331,7 @@ pub async fn run<S: SessionsContext>(state: &S, owner: Option<Uuid>) {
         }
     };
 
-    for (id, tempo, agent_state, activity, soft_limit) in rows {
+    for (id, tempo, agent_state, activity, soft_limit, superseded) in rows {
         let children_live = match live_children(state.pool(), &id).await {
             Ok(n) => n,
             Err(e) => {
@@ -314,19 +339,25 @@ pub async fn run<S: SessionsContext>(state: &S, owner: Option<Uuid>) {
                 continue;
             }
         };
-        if !should_archive(
-            tempo.as_deref(),
-            agent_state.as_deref(),
-            activity.as_deref(),
-            soft_limit.as_deref(),
-            children_live,
-        ) {
+        let due = if superseded {
+            superseded_is_over(tempo.as_deref(), children_live)
+        } else {
+            should_archive(
+                tempo.as_deref(),
+                agent_state.as_deref(),
+                activity.as_deref(),
+                soft_limit.as_deref(),
+                children_live,
+            )
+        };
+        if !due {
             continue;
         }
         // Consume the flag first so a failed archive is retried on the next
         // tick but an un-archive by the human is never undone.
         if let Err(e) = sqlx::query(
-            "UPDATE sessions SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'auto_archive_armed_at') \
+            "UPDATE sessions SET metadata = (COALESCE(metadata, '{}'::jsonb) \
+                        - 'auto_archive_armed_at' - 'superseded') \
                     || '{\"auto_archive\": false}'::jsonb \
              WHERE id = $1",
         )
@@ -379,7 +410,7 @@ pub fn stale_archive_due(
 
 #[cfg(test)]
 mod tests {
-    use super::{Nested, kept_alive, should_archive, stale_archive_due};
+    use super::{Nested, kept_alive, should_archive, stale_archive_due, superseded_is_over};
 
     use cctui_proto::models::SessionStatus;
 
@@ -419,6 +450,14 @@ mod tests {
         assert!(!should_archive(None, Some("stopped"), None, Some("locked"), 0));
         assert!(!should_archive(None, Some("done"), Some("failure"), None, 0));
         assert!(!should_archive(None, Some("killed"), Some("stopped"), None, 0));
+    }
+
+    #[test]
+    fn a_superseded_session_waits_for_its_turn_and_its_subagents_only() {
+        assert!(superseded_is_over(Some("idle"), 0));
+        assert!(superseded_is_over(None, 0), "a worker that is gone reports nothing");
+        assert!(!superseded_is_over(Some("active"), 0));
+        assert!(!superseded_is_over(Some("idle"), 1));
     }
 
     #[test]

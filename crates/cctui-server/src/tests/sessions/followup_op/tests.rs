@@ -801,6 +801,21 @@ async fn a_source_stays_open_while_a_subagent_works_in_its_process() {
     .await
     .unwrap();
     assert!(armed, "it is archived once the subagent is done");
+
+    let sweep = || cctui_server_sessions::auto_archive::run(&f.state, Some(f.user));
+    sweep().await;
+    assert_eq!(status(&f.pool, &f.source).await, "active", "the subagent still works");
+    // It says nothing more itself: its follow-up has the conversation now.
+    sqlx::query(
+        "UPDATE sessions SET status = 'ended', ended_at = now(), end_reason = 'completed' \
+          WHERE id = $1",
+    )
+    .bind(&inner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sweep().await;
+    assert_eq!(status(&f.pool, &f.source).await, "archived");
     cleanup(&f).await;
 }
 

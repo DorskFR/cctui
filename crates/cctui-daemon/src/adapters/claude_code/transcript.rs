@@ -132,7 +132,8 @@ pub(super) fn read_tail(path: &Path, max: u64) -> std::io::Result<(Vec<u8>, bool
 const LAST_ENTRY_WINDOW: u64 = 256 * 1024;
 
 /// Whether the transcript's last entry is a finished assistant turn
-/// (`stop_reason` `end_turn` / `stop_sequence`). A pending tool call, a tool
+/// (`stop_reason` `end_turn` / `stop_sequence`) or the note Claude writes when
+/// a turn is interrupted, after which nothing follows. A pending tool call, a tool
 /// result awaiting the model, an unreadable or oversized tail all answer
 /// `false`: the caller then keeps the subagent alive.
 #[must_use]
@@ -144,11 +145,17 @@ pub fn ends_on_finished_turn(path: &Path) -> bool {
         return false;
     };
     let Ok(entry) = serde_json::from_slice::<Value>(last) else { return false };
-    entry.get("type").and_then(Value::as_str) == Some("assistant")
-        && matches!(
+    match entry.get("type").and_then(Value::as_str) {
+        Some("assistant") => matches!(
             entry.pointer("/message/stop_reason").and_then(Value::as_str),
             Some("end_turn" | "stop_sequence")
-        )
+        ),
+        Some("user") => entry
+            .pointer("/message/content/0/text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.starts_with("[Request interrupted by user")),
+        _ => false,
+    }
 }
 
 /// Discover every subagent transcript reachable from a parent session's
@@ -2737,6 +2744,15 @@ mod tests {
         assert!(!ends_on_finished_turn(&path), "a pending tool call is still working");
         std::fs::write(&path, format!("{end}\n{result}\n\n")).unwrap();
         assert!(!ends_on_finished_turn(&path), "a tool result awaits the model");
+        for note in ["[Request interrupted by user]", "[Request interrupted by user for tool use]"]
+        {
+            let stopped = serde_json::json!({
+                "type": "user",
+                "message": {"role": "user", "content": [{"type": "text", "text": note}]},
+            });
+            std::fs::write(&path, format!("{result}\n{stopped}\n")).unwrap();
+            assert!(ends_on_finished_turn(&path), "{note}");
+        }
         std::fs::write(&path, format!("{end}\n{{\"type\":\"assist")).unwrap();
         assert!(!ends_on_finished_turn(&path), "a half-written line is not a finished turn");
         assert!(!ends_on_finished_turn(&dir.path().join("missing.jsonl")));
