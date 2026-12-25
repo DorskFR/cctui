@@ -427,12 +427,15 @@ fn bash_hook_honours_grants_but_not_hidden_effects() {
     let bash = |cmd: &str| engine.check("Bash", &json!({ "command": cmd }));
     assert_eq!(bash("git status && git push -u origin main"), Verdict::Allow);
     assert_eq!(bash("gh pr comment 3 && make lint"), Verdict::Allow);
+    assert_eq!(bash("git status # what's new\ngit log"), Verdict::Allow);
     for cmd in [
         "git push --force",
         "git status > /tmp/out",
         "git log $(rm -rf /)",
         "curl https://example.com",
         "git status & curl x",
+        "git status #'\ncurl x #'",
+        "git status () { curl x; }; git status",
     ] {
         assert!(matches!(bash(cmd), Verdict::Deny { .. }), "{cmd}");
     }

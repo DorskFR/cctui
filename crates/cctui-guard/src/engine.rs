@@ -16,7 +16,8 @@ use crate::ir::WorkflowStep;
 use crate::parser::{JudgeQuestion, expand_set};
 use crate::proxy_sync::{self, Handshake};
 use crate::rules::{
-    check_rules, quotes_may_be_astray, segment_needs_bash_grant, split_bash_segments,
+    check_rules, comments_are_unsure, has_inner_paren, quotes_may_be_astray,
+    segment_needs_bash_grant, segments_to_judge, split_bash_segments,
 };
 
 /// Tools always allowed regardless of step rules.
@@ -1278,8 +1279,13 @@ fn bash_granted(
     if !check_rules("Bash", tool_input, &["Bash".to_string()], disallowed).0 {
         return false;
     }
-    split_bash_segments(cmd).iter().all(|seg| {
-        let vouchable = !segment_needs_bash_grant(seg) && !seg.contains(['>', '<', '&']);
+    if comments_are_unsure(cmd) {
+        return false;
+    }
+    segments_to_judge(cmd).iter().all(|seg| {
+        let vouchable = !segment_needs_bash_grant(seg)
+            && !has_inner_paren(seg)
+            && !seg.contains(['>', '<', '&']);
         let granted = vouchable
             && shlex::split(seg)
                 .is_some_and(|argv| !argv.is_empty() && grants.exec.check(&argv[0], &argv).is_ok());
