@@ -147,6 +147,42 @@ async fn registration_preserves_ownership_relationships_and_preexisting_account_
 }
 
 #[tokio::test]
+async fn a_session_is_never_registered_as_its_own_parent() {
+    let Some(f) = Fixture::new().await else { return };
+    let session = Uuid::new_v4().to_string();
+    let register = || {
+        upsert_session(
+            &f.pool,
+            &f.bus,
+            f.machine,
+            f.user,
+            "codex",
+            &session,
+            None,
+            Some(session.clone()),
+            None,
+            None,
+        )
+    };
+    let parent = || {
+        sqlx::query_scalar::<_, Option<String>>("SELECT parent_id FROM sessions WHERE id = $1")
+            .bind(&session)
+            .fetch_one(&f.pool)
+    };
+    register().await.unwrap();
+    register().await.unwrap();
+    assert_eq!(parent().await.unwrap(), None);
+
+    sqlx::query("UPDATE sessions SET parent_id = id WHERE id = $1")
+        .bind(&session)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    register().await.unwrap();
+    assert_eq!(parent().await.unwrap(), None, "a link an older daemon left is cleared");
+}
+
+#[tokio::test]
 async fn terminal_state_and_failed_spawn_need_no_transcript_archive() {
     let Some(f) = Fixture::new().await else { return };
     let session = Uuid::new_v4().to_string();

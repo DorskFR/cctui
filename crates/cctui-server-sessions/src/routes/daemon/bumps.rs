@@ -75,7 +75,8 @@ impl Bumps {
 
     /// Write every pending bump in one statement. Each session and its whole
     /// `parent_id` chain get `last_heartbeat` (so a grinding subagent keeps its
-    /// parent fresh; the chain stops at a fork or follow-up) and, after a tool call, `last_tool_at`/`last_tool_name`;
+    /// parent fresh; the chain stops at a fork or follow-up, and `UNION` ends it
+    /// on a `parent_id` cycle) and, after a tool call, `last_tool_at`/`last_tool_name`;
     /// `tool_use_count` is the leaf's own per-turn count. Returns rows updated
     /// and the flushed session ids.
     async fn flush_ids(&self, pool: &sqlx::PgPool) -> (u64, Vec<String>) {
@@ -102,7 +103,7 @@ impl Bumps {
             nests_under_parent!("s"),
             r" THEN s.parent_id END AS parent_id, b.tool
                 FROM sessions s JOIN b ON s.id = b.id
-                UNION ALL
+                UNION
                 SELECT s.id, CASE WHEN ",
             nests_under_parent!("s"),
             r" THEN s.parent_id END, c.tool
@@ -222,6 +223,35 @@ mod tests {
         assert_eq!(parent_tool.as_deref(), Some("Read"));
 
         drop_machines(&pool, &[child, parent], &[(uid, mid)]).await;
+    }
+
+    #[tokio::test]
+    async fn a_session_that_is_its_own_parent_does_not_hold_the_flush() {
+        let Some(url) = cctui_server_kernel::test_support::db_url("self_parent_bump") else {
+            return;
+        };
+        let options = url
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .expect("test db url")
+            .options([("statement_timeout", "5s")]);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .expect("connect test db");
+        let (uid, mid) = seed_machine(&pool, "self-parent").await;
+        let sid = seed_owned_session(&pool, uid, mid).await;
+        sqlx::query("UPDATE sessions SET parent_id = id WHERE id = $1")
+            .bind(&sid)
+            .execute(&pool)
+            .await
+            .expect("self link");
+
+        let bumps = Bumps::default();
+        bumps.heartbeat(&sid);
+        assert_eq!(bumps.flush(&pool).await, 1, "an endless query ends in the timeout with 0");
+
+        drop_machines(&pool, &[sid], &[(uid, mid)]).await;
     }
 
     #[tokio::test]

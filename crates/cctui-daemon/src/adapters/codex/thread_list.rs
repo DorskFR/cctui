@@ -196,9 +196,13 @@ pub fn is_orphan_subagent(entry: &ThreadEntry) -> bool {
 /// a first user `Message` separately; here we record cwd + source so the list
 /// row renders like a claude-observed session.
 fn started_meta(entry: &ThreadEntry) -> SessionMeta {
-    let parent_local_id = entry.parent_id.as_ref().map(|parent| {
-        crate::dispatch_codex::dispatch_session_for(parent).unwrap_or_else(|| parent.clone())
-    });
+    let parent_local_id = entry
+        .parent_id
+        .as_ref()
+        .map(|parent| {
+            crate::dispatch_codex::dispatch_session_for(parent).unwrap_or_else(|| parent.clone())
+        })
+        .filter(|parent| *parent != entry.id);
     let mut extra = json!({
         "source": format!("codex-thread-list:{}", entry.source.as_deref().unwrap_or("unknown")),
         "observed_at": entry.updated_at,
@@ -827,7 +831,7 @@ mod tests {
         assert_eq!(first.cwd.as_deref(), Some("/home/u/proj"));
         assert_eq!(first.source.as_deref(), Some("vscode"));
         assert_eq!(first.status.as_deref(), Some("notLoaded"));
-        // Empty preview is dropped; id falls back from `id` when no sessionId.
+        // Empty preview is dropped.
         assert_eq!(entries[1].id, "no-session-id-but-id");
         assert_eq!(entries[1].preview, None);
     }
@@ -967,6 +971,23 @@ mod tests {
         .unwrap();
         assert_eq!(entry.id, "019ea66a-cf6e-73b1-8000-0000000000ab");
         assert_eq!(entry.source.as_deref(), Some("subAgent"));
+    }
+
+    #[test]
+    fn a_subagent_keeps_its_own_id_and_is_never_its_own_parent() {
+        let root = "019ea66a-cf6e-73b1-8000-000000000001";
+        let kid = "019ea66a-cf6e-73b1-8000-000000000002";
+        let entry = parse_thread(&json!({
+            "id": kid,
+            "sessionId": root,
+            "source": {"subAgent": {"thread_spawn": {"depth": 1, "parent_thread_id": root}}},
+        }))
+        .unwrap();
+        assert_eq!(entry.id, kid);
+        assert_eq!(started_meta(&entry).parent_local_id.as_deref(), Some(root));
+
+        let looped = ThreadEntry { id: root.to_owned(), ..entry };
+        assert_eq!(started_meta(&looped).parent_local_id, None);
     }
 
     #[test]
