@@ -1496,7 +1496,9 @@ A delivery is accepted when:
   else `429`;
 - with `max_usd` set, the sessions this webhook's dispatched deliveries
   reached in the last `budget_window_hours` cost less than `max_usd`, priced
-  as the session list prices them (tokens written to the cache count as input),
+  as the session list prices them (tokens written to the cache count as input);
+  their subagents count, and the follow-ups that carry on their own timers and
+  approvals, but not those a person asked for,
   else `429` logged as `over_budget` with the
   spend in its detail. Spend accrues as sessions run, so a run in flight can
   carry the total past the cap.

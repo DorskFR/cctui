@@ -32,7 +32,7 @@ async fn timer_events(pool: &PgPool, sid: &str) -> i64 {
 type EventRow = (String, String, String, chrono::DateTime<Utc>, String);
 
 #[tokio::test]
-async fn a_timer_under_the_ttl_arms_a_tick_the_sweep_claims_once() {
+async fn a_timer_under_the_ttl_arms_a_tick_that_waits_for_its_session() {
     let Some(state) = state("a_timer_under_the_ttl_arms_a_tick").await else { return };
     let pool = &state.pool;
     let (_, sid) = seed_session(pool, "timer-tick").await;
@@ -49,12 +49,10 @@ async fn a_timer_under_the_ttl_arms_a_tick_the_sweep_claims_once() {
     .execute(pool)
     .await
     .unwrap();
-    let claimed = cctui_server_sessions::keepalive::claim_timers(pool).await.unwrap();
-    let mine: Vec<_> = claimed.iter().filter(|t| t.id == sid).collect();
+    let due = cctui_server_sessions::keepalive::due_timers(pool).await.unwrap();
+    let mine: Vec<_> = due.iter().filter(|t| t.id == sid).collect();
     assert_eq!(mine.len(), 1);
-    assert_eq!((mine[0].prompt.as_str(), mine[0].timer_ticks), ("check the CI run", 1));
-    let again = cctui_server_sessions::keepalive::claim_timers(pool).await.unwrap();
-    assert!(again.iter().all(|t| t.id != sid), "a claimed timer is gone");
+    assert_eq!((mine[0].prompt.as_str(), mine[0].timer_ticks), ("check the CI run", 0));
 
     let ask = "INSERT INTO open_prompts (session_id, kind, request_id, event) \
                VALUES ($1, 'question', '', '{}'::jsonb)";
@@ -88,9 +86,14 @@ async fn a_timer_under_the_ttl_arms_a_tick_the_sweep_claims_once() {
         .execute(pool)
         .await
         .unwrap();
-        let claimed = cctui_server_sessions::keepalive::claim_timers(pool).await.unwrap();
-        assert_eq!(claimed.iter().any(|t| t.id == sid), fires, "{tempo}/{state} after {change}");
+        let due = cctui_server_sessions::keepalive::due_timers(pool).await.unwrap();
+        assert_eq!(due.iter().any(|t| t.id == sid), fires, "{tempo}/{state} after {change}");
     }
+    sqlx::query("DELETE FROM session_timers WHERE session_id = $1")
+        .bind(&sid)
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

@@ -36,7 +36,8 @@ const INTENT_TTL_SECS: i64 = 6 * 3600;
 const BATCH: i64 = 100;
 
 /// Whether something would be lost if the row of `sessions` were archived now:
-/// a wake it set itself, or a message or event waiting for it.
+/// a wake it set itself, or a message or event waiting for it. One that was sent
+/// minutes ago counts until it is answered: its turn may not have begun.
 ///
 /// An event that names its parent outlives the session: it comes back as a
 /// follow-up. Not so the long wake of a subagent, which goes on in place. A
@@ -52,7 +53,16 @@ macro_rules! still_to_come_sql {
                         AND NOT l.paused AND e.status IN ('pending', 'claimed') \
                         AND (e.parent_session_id IS NULL OR sessions.parent_id IS NOT NULL AND ",
             crate::followup::nests_under_parent!("sessions"),
-            ")))"
+            ")) \
+          OR EXISTS (SELECT 1 FROM inbox_lanes l JOIN inbox_events e ON e.lane_id = l.id \
+                      WHERE l.session_id = sessions.id AND l.preset_id IS NULL \
+                        AND e.status = 'delivered' AND e.delivered_session_id = sessions.id \
+                        AND e.delivered_at > now() - interval '10 minutes' \
+                        AND NOT EXISTS (SELECT 1 FROM stream_events se \
+                              WHERE se.session_id = sessions.id AND se.event_type = 'message' \
+                                AND (se.payload->>'role' = 'assistant' \
+                                     OR se.payload->>'type' = 'agentMessage') \
+                                AND se.created_at > e.delivered_at)))"
         )
     };
 }
@@ -150,7 +160,8 @@ pub async fn arm(pool: &sqlx::PgPool, session_id: &str, enabled: bool) -> sqlx::
 /// No reply of its own is still to come, and how its last turn ended holds nothing back: see [`superseded_is_over`].
 pub async fn arm_superseded(pool: &sqlx::PgPool, session_id: &str) -> sqlx::Result<bool> {
     let res = sqlx::query(
-        "UPDATE sessions SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'auto_archive_armed_at') \
+        "UPDATE sessions SET metadata = (COALESCE(metadata, '{}'::jsonb) \
+                    - 'auto_archive_armed_at' - 'auto_archive_woken_at') \
                 || '{\"auto_archive\": true, \"superseded\": true}'::jsonb \
           WHERE id = $1 AND status <> 'archived'",
     )
@@ -167,14 +178,18 @@ pub fn superseded_is_over(tempo: Option<&str>, children_live: usize) -> bool {
     children_live == 0 && !matches!(tempo, Some("active" | "blocked"))
 }
 
-/// A session armed by [`arm`] has replied since; one armed at spawn has no
-/// arm time and is never held back. Codex messages are stored without a role.
-const REPLIED_SINCE_ARMED_SQL: &str = "(metadata->>'auto_archive_armed_at' IS NULL \
+/// A session armed by [`arm`], or woken by its own timer, has replied since; one
+/// armed at spawn and never woken has neither time and is never held back. Codex
+/// messages are stored without a role.
+const REPLIED_SINCE_ARMED_SQL: &str = "(COALESCE(metadata->>'auto_archive_armed_at', \
+                                                 metadata->>'auto_archive_woken_at') IS NULL \
      OR EXISTS (SELECT 1 FROM stream_events se \
                  WHERE se.session_id = sessions.id AND se.event_type = 'message' \
                    AND (se.payload->>'role' = 'assistant' \
                         OR se.payload->>'type' = 'agentMessage') \
-                   AND se.created_at > (sessions.metadata->>'auto_archive_armed_at')::timestamptz))";
+                   AND se.created_at > GREATEST( \
+                        (sessions.metadata->>'auto_archive_armed_at')::timestamptz, \
+                        (sessions.metadata->>'auto_archive_woken_at')::timestamptz)))";
 
 /// A session nested under one being archived, with what it last reported.
 #[derive(Debug, Clone, Default, sqlx::FromRow)]

@@ -276,18 +276,43 @@ pub async fn receiver(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<Receiver>>
     }))
 }
 
+/// Cap on the recursion, so a `parent_id` cycle cannot spin the query.
+const MAX_RUN_DEPTH: i32 = 32;
+
 /// The sessions this hook's dispatched deliveries reached within its budget
-/// window.
+/// window, with what those started themselves.
+///
+/// That is their subagents, and the follow-ups that carry on one of their own
+/// wakes or approvals. Not the follow-ups a person asked for, nor those of
+/// another delivery. A harness that picks its own session id was delivered to
+/// under its launch key.
 pub async fn budget_sessions(pool: &PgPool, hook: &Receiver) -> sqlx::Result<Vec<String>> {
-    sqlx::query_scalar(
-        "SELECT DISTINCT e.delivered_session_id FROM preset_hook_deliveries d \
-         JOIN inbox_events e ON e.id = d.event_id \
-         WHERE d.hook_id = $1 AND d.outcome = 'dispatched' \
-           AND d.received_at > now() - make_interval(hours => $2) \
-           AND e.delivered_session_id IS NOT NULL",
-    )
+    sqlx::query_scalar(concat!(
+        "WITH RECURSIVE run AS ( \
+             SELECT COALESCE(ml.registered_session_id, r.session_id, e.delivered_session_id) AS id, \
+                    0 AS depth \
+               FROM preset_hook_deliveries d \
+               JOIN inbox_events e ON e.id = d.event_id \
+               LEFT JOIN machine_launches ml ON ml.command_id = e.batch_id \
+               LEFT JOIN session_runs r ON r.spawn_key = e.batch_id::text \
+              WHERE d.hook_id = $1 AND d.outcome = 'dispatched' \
+                AND d.received_at > now() - make_interval(hours => $2) \
+                AND e.delivered_session_id IS NOT NULL \
+             UNION \
+             SELECT s.id, run.depth + 1 FROM run JOIN sessions s ON s.parent_id = run.id \
+              WHERE run.depth < $3 AND s.user_id = $4 AND (",
+        crate::followup::nests_under_parent!("s"),
+        " OR s.metadata->>'relation' = 'followup' AND EXISTS ( \
+                 SELECT 1 FROM session_followup_ops o \
+                   JOIN inbox_events w ON w.batch_id = o.command_id AND w.user_id = $4 \
+                  WHERE o.source_session_id = run.id AND o.target_session_id = s.id \
+                    AND o.reason = 'inbox' AND w.parent_session_id = run.id))) \
+         SELECT DISTINCT id FROM run"
+    ))
     .bind(hook.id)
     .bind(hook.budget_window_hours)
+    .bind(MAX_RUN_DEPTH)
+    .bind(hook.user_id)
     .fetch_all(pool)
     .await
 }

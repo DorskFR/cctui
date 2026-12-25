@@ -200,7 +200,7 @@ async fn a_scheduled_message_on_an_expired_cache_follows_up_and_archives_the_sou
     let daemon =
         cctui_server_sessions::routes::fs::answer_list_dirs(&f.state, f.machine, Ok(Vec::new()));
 
-    let sent = deliver(&f.state, scheduled(&f, &sid, turn, None)).await;
+    let sent = deliver(&f.state, scheduled(&f, &sid, turn, None), None).await;
 
     let Outcome::Delivered { session_id: to, delivered_as: "followup" } = sent else {
         panic!("expected a follow-up delivery, got {sent:?}")
@@ -237,7 +237,7 @@ async fn a_scheduled_message_on_a_warm_cache_is_sent_in_place() {
     let sid = session_last_turn(&f, WARM).await;
     let mut rx = plain_daemon(&f);
 
-    let sent = deliver(&f.state, scheduled(&f, &sid, Uuid::new_v4(), None)).await;
+    let sent = deliver(&f.state, scheduled(&f, &sid, Uuid::new_v4(), None), None).await;
 
     assert!(matches!(&sent, Outcome::Sent { session_id, .. } if *session_id == sid), "{sent:?}");
     assert_eq!(replied_in_place(&mut rx, &sid).await, None);
@@ -259,7 +259,7 @@ async fn a_message_sent_now_never_stops_a_turn_that_outlasts_the_cache() {
     .unwrap();
     let mut rx = plain_daemon(&f);
 
-    let sent = deliver(&f.state, scheduled(&f, &sid, Uuid::new_v4(), None)).await;
+    let sent = deliver(&f.state, scheduled(&f, &sid, Uuid::new_v4(), None), None).await;
 
     assert!(matches!(&sent, Outcome::Sent { session_id, .. } if *session_id == sid), "{sent:?}");
     replied_in_place(&mut rx, &sid).await;
@@ -277,7 +277,8 @@ async fn a_scheduled_ask_reply_on_an_expired_cache_follows_up_with_the_question_
     let daemon =
         cctui_server_sessions::routes::fs::answer_list_dirs(&f.state, f.machine, Ok(Vec::new()));
 
-    let sent = deliver(&f.state, scheduled(&f, &sid, Uuid::new_v4(), Some(json!([[1]])))).await;
+    let sent =
+        deliver(&f.state, scheduled(&f, &sid, Uuid::new_v4(), Some(json!([[1]]))), None).await;
 
     assert!(matches!(sent, Outcome::Delivered { delivered_as: "followup", .. }), "{sent:?}");
     let ops = ops_of(&f.pool, &sid).await;
@@ -356,12 +357,12 @@ async fn with_the_preference_off_every_path_sends_in_place() {
         park_ask(&f, &live).await;
         let mut rx = plain_daemon(&f);
 
-        let sent = deliver(&f.state, scheduled(&f, &plain, Uuid::new_v4(), None)).await;
+        let sent = deliver(&f.state, scheduled(&f, &plain, Uuid::new_v4(), None), None).await;
         assert!(matches!(sent, Outcome::Sent { .. }), "{pref} scheduled: {sent:?}");
         assert_eq!(replied_in_place(&mut rx, &plain).await, None);
 
         let row = scheduled(&f, &asked, Uuid::new_v4(), Some(json!([[1]])));
-        let sent = deliver(&f.state, row).await;
+        let sent = deliver(&f.state, row, None).await;
         assert!(matches!(sent, Outcome::Sent { .. }), "{pref} scheduled ask: {sent:?}");
         assert_eq!(replied_in_place(&mut rx, &asked).await, Some(vec![vec![1]]));
 

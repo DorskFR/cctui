@@ -1287,6 +1287,7 @@ async fn auto_archive_stale(state: &AppState) -> usize {
                     cctui_proto::adapter::RemoveInitiator::Automatic,
                 )
                 .await;
+                cctui_server_sessions::routes::sessions::forget_live_state(state, id).await;
                 cctui_server_kernel::state_events::record(
                     state,
                     cctui_server_kernel::state_events::Event::new(

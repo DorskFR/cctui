@@ -3350,7 +3350,7 @@
 	"webhooks_error_rate": "Saisissez un nombre entier de {min} à {max}",
 	"webhooks_outcome_over_budget": "Budget dépassé",
 	"webhooks_budget_label": "Plafond de dépense (USD)",
-	"webhooks_budget_hint": "Les appels sont refusés tant que les sessions lancées par ce webhook sur la fenêtre coûtent ce montant. Vide : pas de plafond.",
+	"webhooks_budget_hint": "Les appels sont refusés tant que les sessions lancées par ce webhook sur la fenêtre, avec leurs sous-agents, coûtent ce montant. Vide : pas de plafond.",
 	"webhooks_budget_placeholder": "Pas de plafond",
 	"webhooks_window_label": "Fenêtre (heures)",
 	"webhooks_error_budget": "Saisissez un montant supérieur à 0 et d'au plus {max}, avec deux décimales au maximum",

@@ -174,11 +174,12 @@ pub async fn scheduled_turns(
     Ok(rows.into_iter().collect())
 }
 
-/// The lane worker's delivery, with what the message's author may do now: a
-/// disabled one sends nothing, and a wake needs the right to start a session.
+/// The lane worker's delivery, with what the message's author may do now: one who
+/// may not write to the session sends nothing, and a wake needs the right to
+/// start a session.
 pub async fn deliver_due<S: SessionsContext>(state: &S, row: ClaimedRow) -> Outcome {
     match authorize_author(state, &row).await {
-        Ok(()) => deliver(state, row).await,
+        Ok(()) => deliver(state, row, None).await,
         Err(e) => {
             let (code, axum::Json(e)) = e.into_parts();
             if code.is_server_error() {
@@ -191,21 +192,34 @@ pub async fn deliver_due<S: SessionsContext>(state: &S, row: ClaimedRow) -> Outc
     }
 }
 
+const MAY_NOT_WRITE: &str = "its author may not write to this session any more";
+
 async fn authorize_author<S: SessionsContext>(state: &S, row: &ClaimedRow) -> Result<(), AppError> {
     let Some(author) = acting_as(state.pool(), row.user_id).await? else {
         return Err(AppError::forbidden(OWNER_GONE));
     };
     let Some(status) = row.session_status.as_deref() else { return Ok(()) };
-    if undeliverable_reason(Some(status)).is_some()
-        || !crate::routes::sessions::reply_wakes_worker(status, row.session_tempo.as_deref())
-    {
+    if undeliverable_reason(Some(status)).is_some() {
+        return Ok(());
+    }
+    crate::authz::authorize_session_write(&author, &row.session_id, state.pool())
+        .await
+        .map_err(|code| AppError::new(code, MAY_NOT_WRITE))?;
+    if !crate::routes::sessions::reply_wakes_worker(status, row.session_tempo.as_deref()) {
         return Ok(());
     }
     crate::routes::spawn::authorize_session_launch(state, &author, &row.session_id).await
 }
 
 /// Failures keep the batch, so a retry still carries the scheduled turn id.
-pub async fn deliver<S: SessionsContext>(state: &S, mut row: ClaimedRow) -> Outcome {
+///
+/// A follow-up starts under the rights of `caller`, who sends it now, else
+/// under those of the message's author.
+pub async fn deliver<S: SessionsContext>(
+    state: &S,
+    mut row: ClaimedRow,
+    caller: Option<&crate::auth::AuthContext>,
+) -> Outcome {
     if let Some(reason) = undeliverable_reason(row.session_status.as_deref()) {
         return Outcome::Dead(reason.to_owned());
     }
@@ -221,7 +235,7 @@ pub async fn deliver<S: SessionsContext>(state: &S, mut row: ClaimedRow) -> Outc
     let ask_picks: Option<Vec<Vec<usize>>> =
         row.ask_picks.take().and_then(|v| serde_json::from_value(v).ok());
     let key = row.turn_id.to_string();
-    match follow_up(state, &row, &text, ask_picks.as_deref(), &key).await {
+    match follow_up(state, caller, &row, &text, ask_picks.as_deref(), &key).await {
         Ok(None) => {}
         Ok(Some(followed)) => {
             return Outcome::Delivered {
@@ -249,18 +263,19 @@ pub async fn deliver<S: SessionsContext>(state: &S, mut row: ClaimedRow) -> Outc
 /// hours ago lands, the session it was typed into has usually gone cold.
 async fn follow_up<S: SessionsContext>(
     state: &S,
+    caller: Option<&crate::auth::AuthContext>,
     row: &ClaimedRow,
     text: &str,
     ask_picks: Option<&[Vec<usize>]>,
     key: &str,
 ) -> Result<Option<crate::auto_followup::Followed>, AppError> {
     let msg = crate::auto_followup::cold::Message { text, ask_picks, key: Some(key) };
-    let cold = crate::auto_followup::cold::route(state, None, row.user_id, &row.session_id, msg);
+    let cold = crate::auto_followup::cold::route(state, caller, row.user_id, &row.session_id, msg);
     if let Some(followed) = cold.await? {
         return Ok(Some(followed));
     }
     let followup = if ask_picks.is_some() { SendFollowup::Never } else { SendFollowup::Auto };
-    crate::auto_followup::route(state, None, &row.session_id, followup, text, Some(key)).await
+    crate::auto_followup::route(state, caller, &row.session_id, followup, text, Some(key)).await
 }
 
 /// The suffix of a reason nobody can be sure about.

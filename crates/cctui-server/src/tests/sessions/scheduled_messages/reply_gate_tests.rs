@@ -102,6 +102,59 @@ async fn reply(state: &AppState, ctx: AuthContext, sid: &str) -> Result<(), Stat
     .map_err(|e| e.into_parts().0)
 }
 
+async fn say(
+    state: &AppState,
+    user: Uuid,
+    sid: &str,
+    turn: Uuid,
+) -> Result<cctui_proto::api::SpawnResponse, StatusCode> {
+    let body = serde_json::json!({ "content": "hi", "turn_id": turn });
+    cctui_server_sessions::routes::sessions::send_message(
+        State(state.clone()),
+        Extension(caller(user, SPAWN)),
+        None,
+        Path(sid.to_owned()),
+        Json(serde_json::from_value(body).unwrap()),
+    )
+    .await
+    .map(|(_, Json(sent))| sent)
+    .map_err(|e| e.into_parts().0)
+}
+
+#[tokio::test]
+async fn a_message_sent_again_under_its_turn_reaches_the_agent_once() {
+    let name = "a_message_sent_again_under_its_turn_reaches_the_agent_once";
+    let Some(state) = state(name).await else { return };
+    let pool = state.pool.clone();
+    let (owner, machine) = seed_owner(&pool, SPAWN).await;
+    let live = seed_session(&pool, owner, machine, "idle").await;
+    let turn = Uuid::new_v4();
+
+    let away = say(&state, owner, &live, turn).await.map(|sent| sent.command_id);
+    assert_eq!(away, Err(StatusCode::SERVICE_UNAVAILABLE), "no daemon took it");
+
+    let mut rx = daemon(&state, machine);
+    let first = say(&state, owner, &live, turn).await.unwrap();
+    assert!(replied(&mut rx), "the try that reached nobody does not count");
+    let again = say(&state, owner, &live, turn).await.unwrap();
+    assert_eq!((again.command_id, again.status), (first.command_id, first.status));
+    assert!(rx.try_recv().is_err(), "the agent has it already");
+
+    say(&state, owner, &live, Uuid::new_v4()).await.unwrap();
+    assert!(replied(&mut rx), "the same words in another turn are another message");
+
+    cctui_server_sessions::turn_dedupe::release_command(&pool, Uuid::new_v4(), first.command_id)
+        .await
+        .unwrap();
+    say(&state, owner, &live, turn).await.unwrap();
+    assert!(rx.try_recv().is_err(), "another machine has no say in it");
+    cctui_server_sessions::turn_dedupe::release_command(&pool, machine, first.command_id)
+        .await
+        .unwrap();
+    say(&state, owner, &live, turn).await.unwrap();
+    assert!(replied(&mut rx), "the daemon refused it, so it may be sent again");
+}
+
 async fn queue(state: &AppState, sid: &str, user: Uuid) -> Uuid {
     let at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
     let (_, Json(resp)) = cctui_server_sessions::routes::scheduled_messages::schedule(
@@ -298,7 +351,8 @@ async fn a_due_wake_is_refused_once_its_scheduler_lost_spawn() {
     let live = seed_session(&pool, owner, machine, "idle").await;
     let to_asleep = queue(&state, &asleep, owner).await;
     let to_live = queue(&state, &live, owner).await;
-    set_ceiling(&pool, owner, READ_ONLY).await;
+    let from_reader = queue(&state, &live, owner).await;
+    set_ceiling(&pool, owner, WRITE_NO_WAKE).await;
 
     let row = claim_one(&pool, &asleep, to_asleep).await.unwrap().expect("claimed");
     due(&state, row).await;
@@ -311,6 +365,14 @@ async fn a_due_wake_is_refused_once_its_scheduler_lost_spawn() {
     due(&state, row).await;
     assert_eq!(queue_state(&pool, to_live).await.0, "sent", "a live worker still gets it");
     assert!(replied(&mut rx));
+
+    set_ceiling(&pool, owner, READ_ONLY).await;
+    let row = claim_one(&pool, &live, from_reader).await.unwrap().expect("claimed");
+    due(&state, row).await;
+    let (st, err) = queue_state(&pool, from_reader).await;
+    assert_eq!(st, "dead", "who may only read writes to no session");
+    assert!(err.is_some_and(|e| e.contains("may not write")));
+    assert!(rx.try_recv().is_err());
 
     set_ceiling(&pool, owner, SPAWN).await;
     let again = queue(&state, &asleep, owner).await;
@@ -411,4 +473,28 @@ async fn a_reworded_message_goes_out_under_the_rights_of_whoever_reworded_it() {
     let edited = edit(&admin_key, Method::PATCH, helped, Some(words)).await;
     assert_eq!(edited, StatusCode::NO_CONTENT);
     assert_eq!(author(&pool, helped).await, admin);
+}
+
+#[tokio::test]
+async fn a_former_admins_message_stays_out_of_another_users_live_session() {
+    let name = "a_former_admins_message_stays_out_of_another_users_live_session";
+    let Some(state) = state(name).await else { return };
+    let pool = state.pool.clone();
+    let (owner, machine) = seed_owner(&pool, SPAWN).await;
+    let (admin, _) = seed_owner(&pool, ADMIN).await;
+    let mut rx = daemon(&state, machine);
+    let live = seed_session(&pool, owner, machine, "idle").await;
+    let id = queue(&state, &live, admin).await;
+
+    set_ceiling(&pool, admin, SPAWN).await;
+    let row = claim_one(&pool, &live, id).await.unwrap().expect("claimed");
+    due(&state, row).await;
+    assert_eq!(queue_state(&pool, id).await.0, "dead");
+    assert!(rx.try_recv().is_err());
+
+    set_ceiling(&pool, admin, ADMIN).await;
+    let row = claim_one(&pool, &live, id).await.unwrap().expect("claimed");
+    due(&state, row).await;
+    assert_eq!(queue_state(&pool, id).await.0, "sent");
+    assert!(replied(&mut rx));
 }

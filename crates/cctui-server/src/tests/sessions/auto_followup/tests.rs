@@ -231,6 +231,25 @@ fn scheduled_row(
     }
 }
 
+#[tokio::test]
+async fn a_message_sent_now_starts_no_session_the_sender_may_not_start() {
+    use cctui_server_sessions::inbox::deliver::Outcome;
+    let Some(f) = fixture("auto_followup_sent_now", on_150k()).await else { return };
+    let sid = session_at(&f, 160_000).await;
+    let _daemon =
+        cctui_server_sessions::routes::fs::answer_list_dirs(&f.state, f.machine, Ok(Vec::new()));
+    let mut reader = f.ctx.clone();
+    reader.scopes.retain(|scope| *scope == cctui_server_kernel::auth::Scope::Read);
+    let row = scheduled_row(&f, &sid, Uuid::new_v4());
+    let sent =
+        cctui_server_sessions::scheduled_messages::deliver(&f.state, row, Some(&reader)).await;
+    assert!(
+        !matches!(sent, Outcome::Delivered { delivered_as: "followup", .. }),
+        "the author's right to spawn is not the sender's: {sent:?}"
+    );
+    cleanup(&f).await;
+}
+
 fn inbox_event(f: &Fixture, batch: Uuid) -> cctui_server_sessions::inbox::claim::BatchEvent {
     cctui_server_sessions::inbox::claim::BatchEvent {
         seq: 1,
@@ -259,6 +278,7 @@ async fn a_scheduled_message_and_an_inbox_event_above_the_threshold_follow_up() 
     let sent = cctui_server_sessions::scheduled_messages::deliver(
         &f.state,
         scheduled_row(&f, &scheduled, turn),
+        None,
     )
     .await;
     assert!(
