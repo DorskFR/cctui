@@ -4,7 +4,7 @@ title: Enroll a machine
 description: Install the cctui daemon on Linux or macOS, connect it to your server, check it and remove it.
 ---
 
-To enroll a machine means to install `cctui-daemon` on it and to register it on your server. The daemon starts and follows the coding agents on that machine. You do this once per machine. The computer that runs the server can be one of them.
+To enroll a machine means to install `cctui-daemon` on it and to register it on your server. You do this once per machine. The [Quick start](/) does it for the computer that runs the server.
 
 ## Before you start
 

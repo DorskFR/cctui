@@ -5,6 +5,8 @@
 	import '../app.css';
 	import { AppShell, Link, NavItem, NavSection, ThemePicker } from '@dorsk/tsumikit';
 
+	import Search from '#lib/components/Search.svelte';
+
 	let { data, children } = $props();
 </script>
 
@@ -15,6 +17,7 @@
 			cctui
 		</a>
 		<div class="actions">
+			<Search />
 			<Link href="https://github.com/DorskFR/cctui" tone="muted">GitHub</Link>
 			<ThemePicker auto />
 		</div>
@@ -45,6 +48,8 @@
 	.actions {
 		display: flex;
 		align-items: center;
+		flex: 1;
+		justify-content: flex-end;
 		gap: var(--sp-3);
 		margin-inline-start: auto;
 	}

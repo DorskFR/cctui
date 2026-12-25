@@ -4,7 +4,7 @@ title: Install the server
 description: Run the cctui server with Docker Compose, sign in, put it behind a domain, back it up and remove it.
 ---
 
-This page starts the cctui server, its web page and a PostgreSQL database with Docker Compose. It uses published images, so you build nothing. The daemon that runs your agents is a separate step: [Enroll a machine](/enroll/).
+The [Quick start](/) runs these steps for you. This page explains them: the cctui server, its web page and a PostgreSQL database run with Docker Compose, from published images. The daemon that runs your agents is a separate step: [Enroll a machine](/enroll/).
 
 ## Requirements
 

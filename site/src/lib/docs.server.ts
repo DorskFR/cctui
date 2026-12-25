@@ -8,6 +8,7 @@ import json from 'highlight.js/lib/languages/json';
 import typescript from 'highlight.js/lib/languages/typescript';
 import yaml from 'highlight.js/lib/languages/yaml';
 import { NAV, ORDER } from './nav';
+import { sectionsOf } from './search.ts';
 import shots from './shots.json';
 
 const base = resolve('/').replace(/\/$/, '');
@@ -136,6 +137,11 @@ const href = (slug: string) => (slug === 'index' ? `${base}/` : `${base}/${slug}
 const link = (slug: string) => ({ slug, href: href(slug), title: docs.get(slug)?.title ?? slug });
 
 export const sections = NAV.map(({ label, slugs }) => ({ label, links: slugs.map(link) }));
+
+export const searchIndex = () => {
+	const all = ORDER.map((slug) => docs.get(slug)).filter((doc) => doc !== undefined);
+	return all.flatMap((doc) => sectionsOf(doc, href(doc.slug)));
+};
 
 export function page(slug: string) {
 	const doc = docs.get(slug);
