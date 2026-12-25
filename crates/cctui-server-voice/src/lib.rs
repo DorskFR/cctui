@@ -149,6 +149,12 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         self.client.transcribe(wav, "audio/wav", language, None).await.map_err(|e| e.to_string())
     }
 
+    async fn peek(&self, audio: Bytes, language: Option<&str>) -> Result<String, String> {
+        let wav = Bytes::from(pcm16_to_wav(&audio, UTTERANCE_SAMPLE_RATE));
+        let heard = self.client.transcribe_unseen(wav, "audio/wav", language, None).await;
+        heard.map_err(|e| e.to_string())
+    }
+
     async fn warm_up(&self, language: Option<&str>) -> Result<(), String> {
         let wav = Bytes::from(pcm16_to_wav(&WARM_UP_SILENCE, UTTERANCE_SAMPLE_RATE));
         self.client

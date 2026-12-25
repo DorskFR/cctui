@@ -84,8 +84,8 @@ Functions without a span are named in `functions_without_span.txt` beside it,
 with the reason; a function that gets a span has to leave the list. Functions
 of one line, which only pass a call on, are not counted.
 
-Speech heard while a call is muted is transcribed without a subscriber: it
-leaves no span and no log line.
+Speech heard while a call is muted goes through `peek` and
+`transcribe_unseen`, which leave no span and no log line.
 
 ## Worker pods
 

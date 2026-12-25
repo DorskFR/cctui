@@ -184,6 +184,7 @@ pub async fn cancel(pool: &sqlx::PgPool, bus: &Bus, draft_id: &str) -> sqlx::Res
 }
 
 /// `(launch_at, last_error)` per scheduled draft, for the drafts list.
+#[allow(clippy::type_complexity)]
 #[tracing::instrument(target = "otel", skip_all)]
 pub async fn pending_for(
     pool: &sqlx::PgPool,

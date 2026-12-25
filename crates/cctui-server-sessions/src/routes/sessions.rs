@@ -995,6 +995,7 @@ fn fold_token_totals(
     by_session
 }
 
+#[allow(clippy::type_complexity)]
 #[tracing::instrument(target = "otel", skip_all)]
 async fn fetch_last_messages<S: SessionsContext>(
     state: &S,

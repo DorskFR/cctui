@@ -1,5 +1,5 @@
 # Async functions of the server crates without a span, read by functions_carry_spans.rs.
-# The list only shrinks, but for a function that belongs in one of the first three parts.
+# The list only shrinks, but for a function that belongs in one of the parts before [open].
 
 # Runs per row of a loop, per frame, per streamed chunk or per part of speech, or
 # only on behalf of such a function. The pass around it carries the span.
@@ -65,7 +65,7 @@ cctui-server-sessions/src/targets/daemon/transport.rs: leaves_of next write
 cctui-server-sessions/src/turn_dedupe.rs: release_command
 cctui-server-sessions/src/undo_window.rs: archived_with
 cctui-server-sessions/src/ws.rs: ack_message allows allows allows attach_session count_watch handle_message handle_subscribe hidden hides memoized owner placement placement replay_pending send_event set_daemon_pty_watch shared_with stop_viewing ws_owns_session
-cctui-server-voice/src/engine.rs: announce barge_in block control delta emit_state enqueue enqueue_as go_live handed_off hear hear_chunk heard hushed live_event live_event pause peek play show signal speak speak_one speak_up stream_failed succeed superseded tell_waiting transcribe turn_end unheard utterance utterance_end
+cctui-server-voice/src/engine.rs: announce barge_in block control delta emit_state enqueue enqueue_as go_live handed_off hear hear_chunk heard hushed live_event live_event pause play show signal speak speak_one speak_up stream_failed succeed superseded tell_waiting transcribe turn_end unheard utterance utterance_end
 cctui-server-voice/src/lib.rs: heir_of permits several take_over
 
 # Lives as long as a connection or the process, so its span would never end.
@@ -85,6 +85,12 @@ cctui-server-sessions/src/ws.rs: on_message on_permission_response
 cctui-server-voice/src/engine.rs: warm_up
 cctui-server-voice/src/lib.rs: synthesize transcribe warm_up
 cctui-server-voice/src/speech.rs: send
+
+# Hears what is said while a call is muted: it must leave no trace at all.
+[silent]
+cctui-server-voice/src/engine.rs: peek
+cctui-server-voice/src/lib.rs: peek
+cctui-server-voice/src/speech.rs: transcribe_unseen
 
 # Not looked at yet.
 [open]

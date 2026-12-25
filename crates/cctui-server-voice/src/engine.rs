@@ -14,8 +14,7 @@ use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until};
-use tracing::instrument::WithSubscriber;
-use tracing::{Dispatch, Instrument};
+use tracing::Instrument;
 use uuid::Uuid;
 
 use super::attach::Attachments;
@@ -33,6 +32,12 @@ pub trait VoiceBackend: Send + Sync + 'static {
     /// `language` is the spoken language picked for the session, `None` for
     /// the instance default.
     fn transcribe(
+        &self,
+        audio: Bytes,
+        language: Option<&str>,
+    ) -> impl Future<Output = Result<String, String>> + Send;
+    /// As `transcribe`, for what is said to nobody: leaves no span and no log line.
+    fn peek(
         &self,
         audio: Bytes,
         language: Option<&str>,
@@ -700,7 +705,7 @@ fn spawn_listener<B: VoiceBackend>(
             let outcome = match job {
                 Job::Hear { audio, last } => ear.hear(audio, last).await,
                 Job::End => ear.end().await,
-                Job::Peek(audio) => ear.peek(audio).with_subscriber(Dispatch::none()).await,
+                Job::Peek(audio) => ear.peek(audio).await,
                 Job::Flush => ear.flush().await,
                 Job::Resumed(talking, to) => ear.resume(talking, to).await,
                 Job::Pick(session) => ear.pick(&session).await,
@@ -893,12 +898,12 @@ impl<B: VoiceBackend> Ear<B> {
         let _ = self.heard.send(Heard::Transcript(full)).await;
     }
 
-    /// Neither an error nor what was heard is told: it was said to nobody. Run
-    /// it without a subscriber, so that no span or log line shows it either.
+    /// Neither an error nor what was heard is told: it was said to nobody. No
+    /// span or log line may show it either.
     async fn peek(&self, audio: Bytes) -> Heard {
         let language = language(&self.prefs);
         if audio.len() <= PEEK_BYTES
-            && let Ok(text) = self.backend.transcribe(audio, language.as_deref()).await
+            && let Ok(text) = self.backend.peek(audio, language.as_deref()).await
             && let Some(command) = crate::command::of(&text)
         {
             self.command(command).await;
@@ -2848,6 +2853,9 @@ mod tests {
         async fn transcribe(&self, audio: Bytes, language: Option<&str>) -> Result<String, String> {
             tracing::info_span!("transcribe", bytes = audio.len())
                 .in_scope(|| tracing::warn!("transcribing"));
+            self.peek(audio, language).await
+        }
+        async fn peek(&self, audio: Bytes, language: Option<&str>) -> Result<String, String> {
             self.stt("hear", language);
             let mut unfinished = Unfinished(Some(self.stt_dropped.clone()));
             if let Some(gate) = &self.stt_gate {

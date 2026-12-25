@@ -1,6 +1,6 @@
 mod source;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use source::{crates_dir, is_test_path, production_lines, rust_sources};
 
