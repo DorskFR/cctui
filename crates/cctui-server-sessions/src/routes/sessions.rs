@@ -4783,6 +4783,7 @@ pub async fn fork_session<S: SessionsContext>(
     };
     let mode = mode.as_deref().and_then(cctui_proto::adapter::PermissionMode::from_session_label);
     crate::routes::spawn::log_start("fork", kind.as_deref(), &ctx, mode);
+    crate::routes::spawn::refuse_wider(kind.as_deref(), &ctx, mode)?;
     state.authorize_launch(&ctx, machine_uuid).await?;
     crate::routes::spawn::refuse_foreign_account(&state, &ctx, &session_id).await?;
 
