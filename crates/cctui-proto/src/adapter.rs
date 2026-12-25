@@ -1019,6 +1019,16 @@ impl PermissionMode {
         }
     }
 
+    /// The mode a codex thread with this sandbox and approval policy runs in, if
+    /// it is one of ours; whip runs as yolo there.
+    #[must_use]
+    pub fn from_codex(sandbox: &str, approval: &str) -> Option<Self> {
+        [Self::Ask, Self::Auto, Self::Yolo].into_iter().find(|mode| {
+            let (own_sandbox, own_approval, _) = mode.codex_sandbox_approval();
+            own_sandbox == sandbox && own_approval == approval
+        })
+    }
+
     #[must_use]
     pub const fn is_whip(self) -> bool {
         matches!(self, Self::Whip)
@@ -1242,6 +1252,17 @@ mod tests {
             assert_eq!(back.rank(), mode.rank(), "{mode:?}");
         }
         assert_eq!(PermissionMode::from_session_label("acceptEdits"), Some(PermissionMode::Auto));
+    }
+
+    #[test]
+    fn a_codex_posture_reads_back_as_its_mode() {
+        for mode in PermissionMode::ALL {
+            let (sandbox, approval, _) = mode.codex_sandbox_approval();
+            let back = PermissionMode::from_codex(sandbox, approval).unwrap();
+            assert_eq!(back.rank(), mode.rank(), "{mode:?}");
+        }
+        assert_eq!(PermissionMode::from_codex("danger-full-access", "on-request"), None);
+        assert_eq!(PermissionMode::from_codex("read-only", "never"), None);
     }
 
     #[test]

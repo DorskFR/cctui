@@ -343,6 +343,7 @@ async fn sequential_gateway_env(
         hook_policy: Some(
             cctui_server_accounts::hook_policy::for_session(&state.pool, session_id).await.unwrap(),
         ),
+        permission_mode: None,
         deny_rules: Some(Vec::new()),
     }
 }
@@ -538,6 +539,48 @@ async fn a_codex_thread_without_a_launch_is_told_the_rules_above_it() {
         sqlx::query(sql).bind(&line).execute(&pool).await.ok();
     }
     drop_machines(&pool, &line, &[(uid, mid)]).await;
+}
+
+/// The mode a session reports is what its next launch is told; one that never said has none.
+#[tokio::test]
+async fn gateway_env_serves_the_mode_the_session_last_reported() {
+    use cctui_proto::adapter::{AdapterEvent, PermissionMode};
+    let Some(url) = cctui_server_kernel::test_support::db_url("gateway_env_mode") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+    let state = AppState::for_test(pool.clone());
+    let (uid, mid) = seed_machine(&pool, "genv-mode").await;
+    let sid = seed_owned_session(&pool, uid, mid).await;
+    let mut served = vec![super::gateway_env_for(&state, uid, mid, &sid, true).await];
+    for mode in [PermissionMode::Ask, PermissionMode::Yolo] {
+        let status = AdapterEvent::Status {
+            local_id: sid.clone(),
+            tempo: None,
+            state: None,
+            detail: None,
+            activity: None,
+            name: None,
+            intent: None,
+            model: None,
+            effort: None,
+            permission_mode: Some(mode),
+            children: Vec::new(),
+        };
+        cctui_server_sessions::routes::daemon::events::status::on_status_event(&state, status)
+            .await
+            .expect("status stored");
+        served.push(super::gateway_env_for(&state, uid, mid, &sid, true).await);
+    }
+    let modes: Vec<_> = served.into_iter().map(|r| r.expect("pull").permission_mode).collect();
+    assert_eq!(modes, [None, Some(PermissionMode::Ask), Some(PermissionMode::Yolo)]);
+
+    sqlx::query("DELETE FROM session_spawn_capabilities WHERE session_id = $1")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .ok();
+    drop_machines(&pool, &[sid], &[(uid, mid)]).await;
 }
 
 #[tokio::test]
