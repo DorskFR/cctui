@@ -125,7 +125,9 @@ for (const { name, use } of CASES) {
 			const strip = (await bar.boundingBox())!;
 			const inside = await bar.evaluate((el) => el.scrollWidth <= el.clientWidth);
 			expect(inside).toBe(true);
-			expect(strip.y + strip.height, 'above the field').toBeLessThanOrEqual((await arrow.boundingBox())!.y);
+			const by = (await arrow.boundingBox())!;
+			expect(strip.x, 'in the line of the field').toBeGreaterThanOrEqual(by.x + by.width);
+			expect(Math.abs(strip.y + strip.height / 2 - by.y - by.height / 2)).toBeLessThanOrEqual(1);
 			expect((await bar.locator('.wave').boundingBox())!.width).toBeGreaterThan(24);
 			await shot('whisper');
 
@@ -145,8 +147,8 @@ for (const { name, use } of CASES) {
 
 			await tap(arrow);
 			await tap(row('Whisper'));
-			await expect(bar).toContainText('Listening', { timeout: 30_000 });
 			await expect(composer.locator('textarea')).toHaveValue(/dictated words/);
+			await expect(bar, 'the draft keeps the field').toHaveCount(0);
 			await expect.poll(() => openMics(page)).toEqual(WHISPER);
 			await expect(button).toHaveAttribute('aria-label', 'Leave voice mode');
 			await tap(button);

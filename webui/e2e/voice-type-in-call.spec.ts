@@ -78,55 +78,79 @@ for (const { width, touch } of [
 	test.describe(`${width}px`, () => {
 		test.use({ viewport: { width, height: 844 }, hasTouch: touch, isMobile: touch });
 
-		test('text is typed, pasted and sent while a call runs, and the call goes on', async ({ page }) => {
+		test('the call stands in the line of the message; a tap makes it the message, and the call goes on', async ({ page }) => {
 			test.setTimeout(60_000);
 			const errors = watch(page);
 			const c = await call(page);
 			const text = c.composer.locator('textarea');
+			const line = c.composer.getByRole('button', { name: 'Write a message' });
+			const send = c.composer.getByRole('button', { name: 'Send', exact: true });
+			const mute = c.composer.getByRole('button', { name: 'Mute microphone' });
+			const high = (await c.composer.boundingBox())!;
+			const steady = async (when: string) => {
+				expect(await c.field.boundingBox(), when).toEqual(c.before);
+				expect(await c.composer.boundingBox(), when).toEqual(high);
+			};
 
-			const field = (await c.field.boundingBox())!;
-			expect(field.height, 'the field keeps its size').toBeCloseTo(c.before.height, 0);
-			expect(field.y, 'and its place').toBeCloseTo(c.before.y, 0);
-			const least = touch ? 44 : 24;
-			for (const button of await c.bar.getByRole('button').all()) {
-				const box = (await button.boundingBox())!;
-				expect(box.height).toBeGreaterThanOrEqual(least);
-				expect(box.width).toBeGreaterThanOrEqual(least);
-				expect(box.x + box.width).toBeLessThanOrEqual(width);
-			}
-			expect(
-				await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
-			).toBeLessThanOrEqual(0);
-
+			await steady('the line');
+			await expect(text).toBeHidden();
+			await expect(send).toBeHidden();
+			expect((await c.bar.boundingBox())!.y).toBeGreaterThanOrEqual(c.before.y);
 			const wave = (await c.bar.locator('.wave i').last().boundingBox())!;
 			const said = (await c.bar.locator('.status').boundingBox())!;
 			expect(said.x - wave.x - wave.width, 'the wave stands beside its status').toBeLessThanOrEqual(12);
 			expect(said.x - wave.x - wave.width).toBeGreaterThanOrEqual(0);
+			expect(
+				await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+			).toBeLessThanOrEqual(0);
+			await shot(page, `line-${width}`);
 
-			await text.click();
-			await page.keyboard.type('see ');
-			await page.keyboard.insertText('https://acme.test/widgets');
-			const row = (await c.bar.boundingBox())!;
-			c.tell({ type: 'state', state: 'thinking' });
-			await expect(c.bar).toContainText('Thinking');
+			c.tell({ type: 'state', state: 'speaking' });
+			await expect(c.bar).toContainText('Speaking');
+			await steady('speaking');
+			await shot(page, `speaking-${width}`);
 			c.tell({ type: 'state', state: 'listening' });
 			await expect(c.bar).toContainText('Listening');
-			expect((await c.bar.boundingBox())!.height, 'as high with other buttons').toBe(row.height);
-			await expect(text).toBeFocused();
-			await expect(text).toHaveValue('see https://acme.test/widgets');
-			await shot(page, `typing-${width}`);
-
-			const mute = c.bar.getByRole('button', { name: 'Mute microphone' });
 			await mute.click();
-			await expect(text, 'the caret stays in the message').toBeFocused();
-			await c.bar.getByRole('button', { name: 'Unmute microphone' }).click();
-			await expect(mute).toBeVisible();
+			await expect(c.bar).toContainText('Muted');
+			await steady('muted');
+			await shot(page, `muted-${width}`);
+			await c.composer.getByRole('button', { name: 'Unmute microphone' }).click();
 
-			if (touch) await c.composer.getByRole('button', { name: 'Send', exact: true }).click();
-			else await page.keyboard.press('Enter');
-			await expect.poll(() => c.typed.map((m) => m.content)).toEqual(['see https://acme.test/widgets']);
+			// On the words themselves, not only beside them.
+			await page.mouse.click(said.x + said.width / 2, said.y + said.height / 2);
+			await expect(text).toBeFocused();
+			await expect(c.bar).toHaveCount(0);
+			await expect(mute).toHaveCount(0);
+			await expect(send).toBeVisible();
+			await steady('the field');
+			await shot(page, `writing-${width}`);
+			await page.keyboard.press('Escape');
+			await expect(c.bar).toBeVisible();
+			await expect(c.composer, 'Escape does not close the conversation').toBeVisible();
+
+			await line.focus();
+			await page.keyboard.press('Enter');
+			await expect(text).toBeFocused();
 			await expect(text).toHaveValue('');
+			await text.blur();
+			await expect(c.bar).toBeVisible();
+
+			await line.focus();
+			await page.keyboard.type('see ');
+			await steady('a short draft');
+			await page.keyboard.insertText('https://acme.test/widgets');
+			await expect(text, 'the first letter is not lost').toHaveValue('see https://acme.test/widgets');
+			await text.blur();
+			await expect(text, 'a draft is never hidden').toBeVisible();
+			await shot(page, `draft-${width}`);
+
+			if (touch) await send.click();
+			else await text.press('Enter');
+			await expect.poll(() => c.typed.map((m) => m.content)).toEqual(['see https://acme.test/widgets']);
 			await expect(c.bar).toContainText('Listening');
+			await expect(text).toHaveValue('');
+			await steady('after sending');
 			expect(c.voice.map((m) => m.type)).not.toContain('end');
 			expect(c.voice.map((m) => m.type)).not.toContain('interrupt');
 			expect(errors).toEqual([]);
@@ -135,6 +159,7 @@ for (const { width, touch } of [
 		test('a spoken message stands in the conversation before its row is stored', async ({ page }) => {
 			test.setTimeout(60_000);
 			const c = await call(page);
+			await c.composer.getByRole('button', { name: 'Write a message' }).click();
 			await page.locator('[data-journey="composer"] textarea').fill('x');
 			await c.composer.getByRole('button', { name: 'Send', exact: true }).click();
 			await expect.poll(() => c.typed.length).toBe(1);
