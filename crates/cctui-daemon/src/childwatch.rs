@@ -58,6 +58,8 @@ pub const BG_TASK_QUIET_CAP: Duration = Duration::from_mins(20);
 pub const BG_TASK_TURN_END_HOLD: Duration = Duration::from_mins(3);
 /// How long a roster sighting keeps a child's process counted as alive.
 pub const ALIVE_FRESH: Duration = Duration::from_secs(30);
+/// The `activity` of a child whose failed turn its driver runs again by itself.
+pub const TURN_RETRYING: &str = "retrying";
 /// The one `stop_reason` that means the model handed back rather than lining up
 /// another tool call.
 const TURN_END_STOP_REASON: &str = "end_turn";
@@ -134,6 +136,8 @@ struct WatchState {
     done_since: Option<Instant>,
     ended: bool,
     error: Option<String>,
+    /// When the turn was reported failed, and why.
+    failed: Option<(Instant, String)>,
     /// Reset by anything proving the turn carried on.
     tail: Tail,
     /// When a `Stop` hook reported the turn over. Authoritative, unlike the
@@ -177,6 +181,7 @@ pub struct ChildSnapshot {
     done_since: Option<Instant>,
     ended: bool,
     error: Option<String>,
+    failed: Option<(Instant, String)>,
     registered_at: Instant,
     tail: Tail,
     turn_end_at: Option<Instant>,
@@ -204,7 +209,11 @@ impl ChildSnapshot {
     fn outcome(&self) -> ChildOutcome {
         ChildOutcome {
             final_text: self.final_text.clone(),
-            error: self.error.clone().or_else(|| self.stopped_at.map(|_| STOPPED.to_owned())),
+            error: self
+                .error
+                .clone()
+                .or_else(|| self.stopped_at.map(|_| STOPPED.to_owned()))
+                .or_else(|| self.failed.as_ref().map(|(_, detail)| detail.clone())),
             local_id: self.local_id.clone(),
             tail_is_thinking: self.tail == Tail::Thinking,
         }
@@ -244,6 +253,14 @@ impl ChildSnapshot {
         }
         if self.queued_behind.is_some() || self.waits_on_background(now) {
             return Assessment::Running(self.progress_line());
+        }
+        // The grace covers a driver that says next that it tries again.
+        if let Some((at, _)) = &self.failed {
+            return if now.duration_since(*at) >= DONE_TEXT_GRACE {
+                Assessment::Finished(self.outcome())
+            } else {
+                Assessment::Running(self.progress_line())
+            };
         }
         // A `Stop` hook is the harness itself saying the turn is over, so it
         // outranks every inference below. It can beat the transcript poll that
@@ -540,6 +557,7 @@ impl ChildWatch {
             done_since: w.state.done_since,
             ended: w.state.ended,
             error: w.state.error.clone(),
+            failed: w.state.failed.clone(),
             registered_at: w.registered_at,
             tail: w.state.tail,
             turn_end_at: w.state.turn_end_at,
@@ -753,6 +771,16 @@ fn apply_status(
         Bucket::Done if !reports_finished(state, activity) => Bucket::Working,
         bucket => bucket,
     };
+    if activity == Some(TURN_RETRYING) {
+        w.state.failed = None;
+        clear_text_tail(w);
+    } else if state == Some("failed") && activity == Some("failure") {
+        let why = detail.unwrap_or("the child's turn failed").to_owned();
+        w.state.failed.get_or_insert_with(|| (Instant::now(), why));
+    } else if activity == Some("success") {
+        // A rejected steer also reads as failed while the turn goes on.
+        w.state.failed = None;
+    }
     match bucket {
         // A `working` reading is self-reported and can stand long after the
         // turn's last word, so it must not reopen a turn the text already
@@ -853,6 +881,7 @@ fn apply_task_notification(w: &mut Watch, text: &str) {
 fn start_turn(w: &mut Watch) {
     w.state.final_text = None;
     w.state.done_since = None;
+    w.state.failed = None;
     w.state.tail = Tail::Other;
     w.state.turn_end_at = None;
     w.state.stopped_at = None;
@@ -886,6 +915,7 @@ fn apply_tool_use(w: &mut Watch, payload: &serde_json::Value) {
     // Tool traffic is proof of an in-flight turn.
     w.state.saw_working = true;
     w.state.done_since = None;
+    w.state.failed = None;
     w.state.turn_end_at = None;
     clear_text_tail(w);
     w.notify.notify_waiters();
@@ -2055,6 +2085,49 @@ mod tests {
             reason: EndReason::Crashed { detail: "binary missing".into() },
         });
         assert_eq!(finished(&h).unwrap().error.as_deref(), Some("binary missing"));
+    }
+
+    #[test]
+    fn a_failed_turn_reaches_the_parent_as_a_failure() {
+        let watch = Arc::new(ChildWatch::default());
+        let h = watch.register_bound("child-1");
+        watch.observe(&msg("child-1", "assistant", "Looking at the tests first."));
+        watch.observe(&status("child-1", None, Some("failed"), Some("failure")));
+        // Codex says next that the thread is idle.
+        watch.observe(&status("child-1", None, Some("idle"), None));
+        let snap = h.snapshot().unwrap();
+        let Assessment::Finished(out) = snap.assess(Instant::now() + DONE_TEXT_GRACE) else {
+            panic!("a failed turn ends the wait");
+        };
+        assert!(out.error.is_some(), "narration is not the result of a failed turn");
+    }
+
+    #[test]
+    fn a_turn_that_ends_well_after_a_failed_reading_is_no_failure() {
+        let watch = Arc::new(ChildWatch::default());
+        let h = watch.register_bound("child-1");
+        watch.observe(&status("child-1", None, Some("failed"), Some("failure")));
+        watch.observe(&msg("child-1", "assistant", "all green"));
+        watch.observe(&status("child-1", None, Some("done"), Some("success")));
+        let out = finished(&h).expect("the turn is over");
+        assert_eq!((out.final_text.as_deref(), out.error), (Some("all green"), None));
+    }
+
+    #[test]
+    fn a_failed_turn_with_a_retry_due_keeps_the_parent_waiting() {
+        let watch = Arc::new(ChildWatch::default());
+        let h = watch.register_bound("child-1");
+        watch.observe(&msg("child-1", "assistant", "Looking at the tests first."));
+        watch.observe(&status("child-1", None, Some("failed"), Some("failure")));
+        watch.observe(&status("child-1", Some("active"), Some("working"), Some(TURN_RETRYING)));
+        let snap = h.snapshot().unwrap();
+        let before_the_last_retry = Instant::now() + Duration::from_mins(10);
+        assert!(matches!(snap.assess(before_the_last_retry), Assessment::Running(_)));
+
+        watch.observe(&msg("child-1", "user", "Continue where you left off."));
+        watch.observe(&msg_stopping("child-1", "all green", "end_turn"));
+        let out = finished(&h).expect("the retried turn answers");
+        assert_eq!((out.final_text.as_deref(), out.error), (Some("all green"), None));
     }
 
     #[test]

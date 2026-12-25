@@ -354,7 +354,7 @@ fn map_turn_completed(local_id: &str, v: &Value) -> Incoming {
     turn_completion(local_id, v, crate::adapters::turn_end::supported())
 }
 
-fn turn_failed(v: &Value) -> bool {
+pub(super) fn turn_failed(v: &Value) -> bool {
     v.pointer("/params/turn/status").map_or(TurnStatus::Unknown, parse_status) == TurnStatus::Failed
 }
 
