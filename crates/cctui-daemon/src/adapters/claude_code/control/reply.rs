@@ -39,10 +39,28 @@ fn is_question(needs: &str) -> bool {
 /// Whether `short`'s live roster entry still shows a question form. Checked
 /// before an ESC, which would abort the turn if the form already closed.
 async fn still_asking(sock: &std::path::Path, short: &str) -> bool {
+    listed(sock, short, asking).await
+}
+
+/// Whether `short`'s live roster entry still waits on the tool prompt `needs`.
+/// The last poll may be two seconds old, and the next prompt already up.
+pub(super) async fn still_needs(sock: &std::path::Path, short: &str, needs: &str) -> bool {
+    listed(sock, short, |job| {
+        job.tempo.as_deref() == Some("blocked")
+            && job.needs.as_deref().is_some_and(|n| n.trim() == needs)
+    })
+    .await
+}
+
+async fn listed(
+    sock: &std::path::Path,
+    short: &str,
+    fits: impl Fn(&super::LiveSnapshot) -> bool + Send,
+) -> bool {
     let list = json!({"proto": 1, "op": "list"});
     socket::call::<super::ListResponse>(sock, &list)
         .await
-        .is_ok_and(|resp| resp.jobs.iter().any(|j| j.short == short && asking(j)))
+        .is_ok_and(|resp| resp.jobs.iter().any(|j| j.short == short && fits(j)))
 }
 
 impl Driver {
@@ -1594,6 +1612,83 @@ mod hookless_form_tests {
         let ops = ops.lock().unwrap().clone();
         let typed = typed.lock().unwrap().clone();
         (result, ops, typed)
+    }
+
+    /// Answer `request` while the last poll saw the prompt for `rm` and the
+    /// screen now shows `live_needs`.
+    async fn approve(request: &str, live_needs: &'static str) -> (anyhow::Result<()>, Vec<u8>) {
+        let (mut driver, _events) = super::super::test_support::driver();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let short = format!("s-{}", uuid::Uuid::new_v4());
+        driver.short_by_session.insert("sess".into(), short.clone());
+        let seen = Some("approve Bash: rm -rf build");
+        driver.reconcile_permission(&short, "sess", Some("blocked"), seen, None).await;
+        let request = request.replace("SHORT", &short);
+        let (server, _ops, typed) = fake_daemon(&sock, short, Some(live_needs));
+        let answered = driver.answer_permission(&sock, "sess", &request, true).await;
+        server.abort();
+        let typed = typed.lock().unwrap().clone();
+        (answered, typed)
+    }
+
+    #[tokio::test]
+    async fn an_approval_only_reaches_the_prompt_it_was_given_for() {
+        let (rm, test) = ("approve Bash: rm -rf build", "approve Bash: cargo test");
+        let (answered, typed) = approve("SHORT#perm1", rm).await;
+        answered.unwrap();
+        assert_eq!(typed, b"1\r");
+
+        // The card of a hook that died with the daemon before this one.
+        let (answered, typed) = approve("sess-4242", rm).await;
+        assert!(answered.unwrap_err().to_string().contains("no key was sent"));
+        assert!(typed.is_empty(), "the click on one card approved another command: {typed:?}");
+
+        // Its own prompt was answered in the terminal a moment ago.
+        let (answered, typed) = approve("SHORT#perm1", test).await;
+        assert!(answered.is_err());
+        assert!(typed.is_empty(), "the next prompt was approved unseen: {typed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_card_of_an_earlier_daemon_answers_no_prompt_of_the_next_one() {
+        let prompts = ["approve Bash: rm -rf build", "approve Bash: cargo test"];
+        let (old, _old_events) = super::super::test_support::driver();
+        let mut ids = Vec::new();
+        for needs in prompts {
+            let (events, _rx) = tokio::sync::mpsc::channel(8);
+            let (_tx, commands) = tokio::sync::mpsc::channel(8);
+            let stop = tokio_util::sync::CancellationToken::new();
+            let mut daemon = super::super::Driver::new(old.cfg.clone(), events, commands, stop);
+            daemon.reconcile_permission("s", "sess", Some("blocked"), Some(needs), None).await;
+            ids.push(daemon.pending_perms["s"].request_id.clone());
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_ne!(ids[0], ids[1], "the page would show one prompt and approve the other");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_whose_answer_did_not_get_through_is_raised_again() {
+        let (mut driver, mut events) = super::super::test_support::driver();
+        let needs = Some("approve Bash: rm -rf build");
+        driver.short_by_session.insert("sess".into(), "s".to_owned());
+        driver.reconcile_permission("s", "sess", Some("blocked"), needs, None).await;
+        let nowhere = std::path::Path::new("/nonexistent/control.sock");
+        driver.answer_permission(nowhere, "sess", "s#perm1", true).await.unwrap_err();
+        driver.reconcile_permission("s", "sess", Some("blocked"), needs, None).await;
+        let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                cctui_proto::adapter::AdapterEvent::PermissionRequest { request_id, .. } => {
+                    Some(("asked", request_id))
+                }
+                cctui_proto::adapter::AdapterEvent::PermissionResolved { request_id, .. } => {
+                    Some(("closed", request_id))
+                }
+                _ => None,
+            })
+            .collect();
+        let id = |n: u8| format!("s#perm{n}");
+        assert_eq!(seen, [("asked", id(1)), ("closed", id(1)), ("asked", id(2))]);
     }
 
     #[tokio::test]

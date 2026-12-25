@@ -37,7 +37,7 @@ fn key(event: &ServerEvent) -> Option<(&str, &'static str, &str)> {
 }
 
 /// A Claude Code worker shows one permission prompt at a time and numbers them
-/// `<worker>#perm<n>`; the count restarts with the daemon.
+/// `<worker>#perm<n>`; the count starts at the daemon's start time.
 fn worker_slot(request_id: &str) -> Option<&str> {
     request_id.rsplit_once("#perm").map(|(worker, _)| worker)
 }

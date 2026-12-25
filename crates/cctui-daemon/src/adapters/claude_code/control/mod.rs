@@ -512,6 +512,8 @@ pub struct Driver {
     /// control socket exposes no id for an interactive prompt (the `needs`
     /// string is all we get), so we mint our own purely as a correlation token
     /// the server/clients echo back; the answer is keyed on the worker `short`.
+    /// It starts at the clock: an open page may still show a card of the daemon
+    /// before this one, whose id must not come again for another prompt.
     perm_seq: u64,
     /// Sessions with an `AskUserQuestion` form currently up in the PTY,
     /// maintained by the ask-hook listener. A `reply` injected while
@@ -968,7 +970,7 @@ impl Driver {
             attach,
             pending_perms: HashMap::new(),
             trust_baseline: HashMap::new(),
-            perm_seq: 0,
+            perm_seq: crate::adapters::now_ms(),
             pending_asks: super::PendingAsks::default(),
             pending_perm_hooks: super::PendingPermHooks::default(),
             last_reconcile: Instant::now(),
@@ -1218,7 +1220,7 @@ impl Driver {
     }
 
     async fn answer_permission(
-        &self,
+        &mut self,
         sock: &Path,
         local_id: &str,
         request_id: &str,
@@ -1246,11 +1248,41 @@ impl Driver {
         // prompt surfaced only via the legacy `tempo:"blocked"`/`needs`
         // signal). The control socket's `permission-response` op is a
         // no-op stub, so answer the way a human does — attach to the PTY
-        // and inject `1`+Enter (approve) or ESC (deny).
+        // and inject `1`+Enter (approve) or ESC (deny). The keys answer
+        // whatever prompt is on screen, so only the prompt this id was given
+        // out for may get them: the card of a hook that died with an earlier
+        // daemon, or of a prompt already answered, must not.
         let short = self.resolve_short(local_id)?;
-        socket::attach_permission_response(sock, &short, allow).await?;
+        let asked = self.pending_perms.get(&short).filter(|p| p.request_id == request_id);
+        let on_screen = match asked {
+            Some(p) => reply::still_needs(sock, &short, &p.needs).await,
+            None => false,
+        };
+        if !on_screen {
+            self.forget_permission(&short, local_id, request_id).await;
+            anyhow::bail!(
+                "permission {request_id} is not the prompt {short} shows now; no key was sent"
+            );
+        }
+        if let Err(e) = socket::attach_permission_response(sock, &short, allow).await {
+            self.forget_permission(&short, local_id, request_id).await;
+            return Err(e);
+        }
         tracing::info!(%short, %request_id, allow, "answered permission prompt via attach (fallback)");
         Ok(())
+    }
+
+    /// Closes a card whose answer did not get through. If its prompt is still
+    /// open, the next poll raises it again under a new id.
+    async fn forget_permission(&mut self, short: &str, local_id: &str, request_id: &str) {
+        if self.pending_perms.get(short).is_some_and(|p| p.request_id == request_id) {
+            self.pending_perms.remove(short);
+        }
+        self.emit(AdapterEvent::PermissionResolved {
+            local_id: local_id.to_owned(),
+            request_id: request_id.to_owned(),
+        })
+        .await;
     }
 
     fn pending_trust_short(&self, request_id: &str) -> Option<String> {

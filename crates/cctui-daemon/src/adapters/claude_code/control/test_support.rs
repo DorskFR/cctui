@@ -122,6 +122,7 @@ pub(super) fn driver() -> (Driver, mpsc::Receiver<AdapterEvent>) {
     };
     let mut d = Driver::new(cfg, tx, cmd_rx, CancellationToken::new());
     d.boot_grace = super::boot_grace::BootGrace::new(Duration::ZERO, |_| false);
+    d.perm_seq = 0;
     (d, rx)
 }
 
