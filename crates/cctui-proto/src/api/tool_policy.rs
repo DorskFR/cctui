@@ -29,3 +29,14 @@ pub struct AccountToolPolicy {
     #[serde(default)]
     pub hooks: Vec<crate::hook_policy::HookRule>,
 }
+
+/// What saving the account policy page sends.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SaveAccountToolPolicy {
+    #[serde(flatten)]
+    pub guard: ToolPolicy,
+    /// Absent leaves the stored rules, so a page that does not know them
+    /// cannot drop them; empty ones clear them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<Vec<crate::hook_policy::HookRule>>,
+}
