@@ -373,6 +373,7 @@ impl<S: SessionsContext> Conn<S> {
                 state.preview_detach_session(session).await;
             }
         }
+        state.preview_drop_streams_of(self.id);
         let newest = state.bus().unregister_daemon(machine_id, self.id, tx);
         if newest {
             state.auth_recovery_daemons().remove(&machine_id);

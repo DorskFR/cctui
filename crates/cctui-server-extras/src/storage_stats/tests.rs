@@ -400,6 +400,41 @@ async fn a_shortened_row_keeps_the_hash_it_came_in_with() {
     s.cleanup().await;
 }
 
+/// An ingest that meets the row while it is being shortened has to find the hash.
+#[tokio::test]
+async fn the_hash_is_there_before_the_row_is_shortened() {
+    let Some(s) = Seeded::new("storage_hash_first").await else { return };
+    let id = s.event("tool_use", &result("t1", &json!(noise(60_000))), 30).await;
+    s.event("tool_use", &result("t2", &json!("ok")), 1).await;
+    let mut held = s.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM stream_events WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(id)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let seen = async {
+        let mut noted = 0i64;
+        for _ in 0..100 {
+            noted = sqlx::query_scalar(
+                "SELECT count(*) FROM storage_lifecycle_originals WHERE event_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+            if noted > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        held.rollback().await.unwrap();
+        noted
+    };
+    let (noted, done) = tokio::join!(seen, s.run(vec![TRIM]));
+    assert_eq!((noted, done), (1, (1, 0)), "noted while the row waited to be shortened");
+    s.cleanup().await;
+}
+
 #[tokio::test]
 async fn a_drop_run_removes_only_tool_output() {
     let Some(s) = Seeded::new("storage_drop_only_output").await else { return };
