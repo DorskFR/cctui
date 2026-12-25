@@ -9,6 +9,7 @@
 	import FollowupMarker from './FollowupMarker.svelte';
 	import { THREAD_START_KEY } from './threadView';
 	import LivePrompts from './LivePrompts.svelte';
+	import MessageBubble from './MessageBubble.svelte';
 	import TurnSummaryFooter from './TurnSummaryFooter.svelte';
 	import { latestTodoLineKey } from './format';
 	import { askLineKey, pairAskAnswers } from './askAnswer';
@@ -63,6 +64,7 @@
 		onquote,
 		anchor = null,
 		onopengeneration,
+		writing = false,
 		tail
 	}: {
 		/** Live-stream controller. Passed whole rather than as a dozen
@@ -121,6 +123,8 @@
 		/** Scroll this row to the top once; a new `tick` scrolls again. */
 		anchor?: { key: string; tick: number } | null;
 		onopengeneration?: (sessionId: string) => void;
+		/** What the user just said is being written down. */
+		writing?: boolean;
 		/** Rendered after the last line, inside the scroller. */
 		tail?: Snippet;
 	} = $props();
@@ -281,7 +285,7 @@
 	>
 		{#if isLoading}
 			<EmptyState loading />
-		{:else if lines.length === 0 && stream.perms.length === 0 && !stream.ask && !stream.plan}
+		{:else if lines.length === 0 && !writing && stream.perms.length === 0 && !stream.ask && !stream.plan}
 			<EmptyState size="inline" title={m.conversation_no_events()} />
 		{/if}
 
@@ -362,6 +366,11 @@
 			{/if}
 		{/each}
 
+		{#if writing && !isLoading}
+			<div class="writing" role="status" data-journey="voice-writing" {@attach followTail}>
+				<MessageBubble role="user" html={m.conversation_voice_writing()} />
+			</div>
+		{/if}
 		{#if tail && !isLoading}
 			<div class="conv-tail" {@attach followTail}>{@render tail()}</div>
 		{/if}
@@ -437,6 +446,11 @@
 		.focus-wrap {
 			transition: none;
 		}
+	}
+	.writing {
+		display: flex;
+		flex-direction: column;
+		opacity: 0.6;
 	}
 	.conv-tail {
 		display: flex;

@@ -42,8 +42,8 @@ use crate::speech::{SpeechClient, SpeechError, SttStream};
 use cctui_server_kernel::auth::{AuthContext, Keepalive, KeyKind, SocketCredential};
 use cctui_server_kernel::bus::{VOICE_WATCH_REFRESH, VoiceEvent};
 pub use engine::{
-    AudioStream, Block, Delivery, Heir, Inbound, MERGE_GRACE, Outbound, Parting, Prefs, Queued,
-    Signal, VoiceBackend, picked_language, run_voice_loop,
+    AudioStream, Block, Delivery, Heir, Inbound, MERGE_GRACE, OnItsWay, Outbound, Parting, Prefs,
+    Queued, Signal, VoiceBackend, picked_language, run_voice_loop,
 };
 use text::{UTTERANCE_SAMPLE_RATE, pcm16_to_wav};
 
@@ -211,6 +211,10 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
     fn ends(&self, conversation: String) {
         let scope = self.ctx.user_id.to_string();
         Conversations::shared(self.state.bus()).end(&scope, &conversation);
+    }
+
+    async fn on_their_way(&self) -> Vec<OnItsWay> {
+        self.state.voice_on_their_way(&self.ctx).await
     }
 
     fn publish(&self, event: Parting) {

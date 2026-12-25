@@ -603,7 +603,10 @@ test('a renewed session keeps its bubble where it was, also after a reload', asy
 	ws.send(JSON.stringify({ type: 'session', session_id: SESSIONS[10].id, name: 'Work 2', follows: true }));
 	await expect(named(page, 10)).toHaveClass(/current/);
 	await still(page);
-	expect(await named(page, 10).boundingBox()).toEqual(before);
+	const renewed = (await named(page, 10).boundingBox())!;
+	expect(renewed.x).toBe(before.x);
+	// The row of the call leaves the composer of the old session, and the page has more room.
+	expect(Math.abs(renewed.y - before.y)).toBeLessThan(20);
 	await expect.poll(() => stored.voice.sessions.map((s) => s.id)).toContain(SESSIONS[10].id);
 	await page.reload();
 	await expect(named(page, 10)).toBeVisible();

@@ -61,7 +61,7 @@ const box = async (target: ReturnType<Page['locator']>) => {
 
 for (const width of [390, 1280]) {
 	test.describe(`${width}px`, () => {
-		test('dictation and voice mode share one strip: the end slot is Send, then Mute', async ({ page }) => {
+		test('dictation covers the field, voice mode has a row of its own, and the end slot stays Send', async ({ page }) => {
 			test.setTimeout(60_000);
 			const errors = watch(page);
 			const ortModule = page.waitForResponse((r) => r.url().endsWith('/vad/ort-wasm-simd-threaded.mjs'), { timeout: 0 });
@@ -143,15 +143,12 @@ for (const width of [390, 1280]) {
 			const newest = (await bar.locator('.wave i').last().boundingBox())!;
 			expect(newest.width).toBeGreaterThanOrEqual(2);
 			expect(newest.x + newest.width).toBeLessThanOrEqual(liveWave!.x + liveWave!.width + 0.5);
-			await expect(end).toHaveText('Mute');
-			const mute = await box(end);
-			expect([mute.y, mute.right, mute.bottom]).toEqual([idle.y, idle.right, idle.bottom]);
-			expect(await end.evaluate(radius)).toBe(idleRadius);
-			expect((await box(bar)).right).toBeLessThanOrEqual(mute.x);
+			await expect(send).toBeVisible();
+			expect(await box(slot)).toEqual(idle);
+			expect((await box(bar)).bottom).toBeLessThanOrEqual((await box(field)).y);
 			await shot(page, `${width}-live`);
-			await end.click();
-			await expect(end).toHaveText('Unmute');
-			await expect(end).toHaveAttribute('aria-label', 'Unmute microphone');
+			await bar.getByRole('button', { name: 'Mute microphone' }).click();
+			await expect(bar.getByRole('button', { name: 'Unmute microphone' })).toHaveText('Unmute');
 			await shot(page, `${width}-live-muted`);
 
 			await pick('Mic');

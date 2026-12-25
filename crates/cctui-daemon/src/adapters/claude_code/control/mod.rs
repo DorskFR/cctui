@@ -333,10 +333,29 @@ const CONCURRENT_REMOVALS: usize = 1;
 /// different turn, most likely typed into the native TUI.
 const TURN_ID_WINDOW: Duration = Duration::from_mins(1);
 
+/// How long a reply's own text is waited for: Claude writes a message down when
+/// it takes it, which for one queued behind a long turn is late.
+const TURN_TEXT_WINDOW: Duration = Duration::from_hours(1);
+
+/// Replies per session whose text is waited for.
+const MAX_PENDING_TURNS: usize = 16;
+
 #[derive(Clone, Copy)]
 struct PendingTurn {
     id: uuid::Uuid,
     at: Instant,
+    text: Option<delivered::Fingerprint>,
+    /// When its text was first read back.
+    read: Option<Instant>,
+}
+
+impl PendingTurn {
+    /// The same words typed into the native TUI later on are another turn.
+    fn awaits(&self, text: delivered::Fingerprint) -> bool {
+        self.text.is_some_and(|own| own.same(text))
+            && self.at.elapsed() <= TURN_TEXT_WINDOW
+            && self.read.is_none_or(|read| read.elapsed() <= TURN_ID_WINDOW)
+    }
 }
 
 /// A prepared spawn/fork `dispatch` request whose control-socket round-trip
@@ -518,14 +537,14 @@ pub struct Driver {
     /// session list still shows the model/effort we launched the worker with.
     /// `Mutex` because `spawn` takes `&self` while the poll loop holds `&mut self`.
     spawn_model_effort: std::sync::Mutex<HashMap<String, SpawnModelEffort>>,
-    /// The turn id of the reply most recently injected into each session, with
-    /// the instant it was injected. Claude re-encodes one injected turn as
-    /// several transcript lines, so every user event inside
-    /// [`TURN_ID_WINDOW`] takes the same id; past the window a turn typed
-    /// straight into the native TUI would otherwise inherit it.
+    /// The replies injected into each session, the latest last. A user event
+    /// takes the id of the reply whose text it has. Claude re-encodes one
+    /// injected turn as several transcript lines, so any other user event
+    /// inside [`TURN_ID_WINDOW`] takes the latest id; past the window a turn
+    /// typed straight into the native TUI would otherwise inherit it.
     /// `Mutex` because the reply path takes `&self` while the poll loop holds
     /// `&mut self`.
-    pending_turns: std::sync::Mutex<HashMap<String, PendingTurn>>,
+    pending_turns: std::sync::Mutex<HashMap<String, Vec<PendingTurn>>>,
     /// Peer turns that arrived while an ask form was up, delivered by the poll
     /// once the form is gone so they never decline it.
     deferred_peer: HashMap<String, std::collections::VecDeque<String>>,
@@ -1603,34 +1622,46 @@ impl Driver {
         if let AdapterEvent::Message { local_id, payload, turn_id } = &mut evt
             && turn_id.is_none()
             && payload.get("role").and_then(serde_json::Value::as_str) == Some("user")
-            && let Some(id) = self.turn_for(local_id)
+            && let Some(id) = self.turn_for(
+                local_id,
+                payload.get("text").and_then(serde_json::Value::as_str).unwrap_or_default(),
+            )
         {
             *turn_id = Some(id);
         }
         evt
     }
 
-    fn note_turn(&self, local_id: &str, turn_id: Option<uuid::Uuid>) {
+    fn note_turn(&self, local_id: &str, text: &str, turn_id: Option<uuid::Uuid>) {
         let Ok(mut map) = self.pending_turns.lock() else { return };
-        match turn_id {
-            Some(id) => {
-                map.insert(local_id.to_owned(), PendingTurn { id, at: Instant::now() });
-            }
-            None => {
-                map.remove(local_id);
-            }
+        let Some(id) = turn_id else {
+            map.remove(local_id);
+            return;
+        };
+        let text = delivered::fingerprint(text);
+        let pending = map.entry(local_id.to_owned()).or_default();
+        // The same reply, handed over a second time.
+        pending.retain(|turn| turn.id != id);
+        pending.push(PendingTurn { id, at: Instant::now(), text, read: None });
+        if pending.len() > MAX_PENDING_TURNS {
+            pending.remove(0);
         }
     }
 
-    fn turn_for(&self, local_id: &str) -> Option<uuid::Uuid> {
+    fn turn_for(&self, local_id: &str, text: &str) -> Option<uuid::Uuid> {
         let mut map = self.pending_turns.lock().ok()?;
-        let pending = *map.get(local_id)?;
-        let live = pending.at.elapsed() <= TURN_ID_WINDOW;
-        if !live {
-            map.remove(local_id);
-        }
+        let pending = map.get_mut(local_id)?;
+        let own = delivered::fingerprint(text)
+            .and_then(|text| pending.iter().rposition(|turn| turn.awaits(text)));
+        let latest = pending.last().filter(|turn| turn.at.elapsed() <= TURN_ID_WINDOW);
+        let latest = latest.map(|turn| turn.id);
+        let own = own.map(|own| {
+            let turn = &mut pending[own];
+            turn.read.get_or_insert_with(Instant::now);
+            turn.id
+        });
         drop(map);
-        live.then_some(pending.id)
+        own.or(latest)
     }
 }
 

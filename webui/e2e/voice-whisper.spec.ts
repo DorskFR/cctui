@@ -125,7 +125,7 @@ for (const { name, use } of CASES) {
 			const strip = (await bar.boundingBox())!;
 			const inside = await bar.evaluate((el) => el.scrollWidth <= el.clientWidth);
 			expect(inside).toBe(true);
-			expect(strip.x).toBeGreaterThanOrEqual((await arrow.boundingBox())!.x + 1);
+			expect(strip.y + strip.height, 'above the field').toBeLessThanOrEqual((await arrow.boundingBox())!.y);
 			expect((await bar.locator('.wave').boundingBox())!.width).toBeGreaterThan(24);
 			await shot('whisper');
 

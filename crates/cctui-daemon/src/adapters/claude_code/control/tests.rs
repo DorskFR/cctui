@@ -302,7 +302,7 @@ fn resume_guard_bounds_supervisor_revives_but_yields_to_the_caller() {
 async fn injected_turn_stamps_every_encoding_with_one_id() {
     let (d, mut rx) = driver();
     let id = uuid::Uuid::new_v4();
-    d.note_turn("sess-1", Some(id));
+    d.note_turn("sess-1", "look at this", Some(id));
     // The three shapes Claude stores one attachment-carrying turn in.
     for text in [
         "look at this\nAttached file:\n- /tmp/cctui-uploads/sess-1/shot.png",
@@ -349,8 +349,8 @@ async fn injected_turn_stamps_every_encoding_with_one_id() {
 #[tokio::test]
 async fn a_reply_without_a_turn_id_clears_the_previous_one() {
     let (d, mut rx) = driver();
-    d.note_turn("sess-1", Some(uuid::Uuid::new_v4()));
-    d.note_turn("sess-1", None);
+    d.note_turn("sess-1", "ship it", Some(uuid::Uuid::new_v4()));
+    d.note_turn("sess-1", "", None);
     d.emit_fresh(AdapterEvent::Message {
         local_id: "sess-1".into(),
         payload: json!({"role": "user", "text": "typed in the TUI"}),
@@ -370,9 +370,41 @@ fn a_turn_id_older_than_the_window_is_not_reused() {
     let stale = Instant::now()
         .checked_sub(TURN_ID_WINDOW + Duration::from_secs(1))
         .expect("monotonic clock must already be older than the window");
-    d.pending_turns.lock().unwrap().insert("sess-1".into(), PendingTurn { id, at: stale });
-    assert_eq!(d.turn_for("sess-1"), None);
-    assert!(!d.pending_turns.lock().unwrap().contains_key("sess-1"));
+    let turn = PendingTurn { id, at: stale, text: None, read: None };
+    d.pending_turns.lock().unwrap().insert("sess-1".into(), vec![turn]);
+    assert_eq!(d.turn_for("sess-1", "typed in the TUI"), None);
+}
+
+#[test]
+fn a_line_takes_the_turn_of_the_message_it_repeats() {
+    let (d, _rx) = driver();
+    let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    // Longer than the head that a fingerprint also knows a message by.
+    let spoken = |words: &str| format!("{}\n\n{words}", "The user spoke this aloud. ".repeat(20));
+    d.note_turn("sess-1", &spoken("Is it done?"), Some(first));
+    d.note_turn("sess-1", &spoken("And the tests?"), Some(second));
+    assert_eq!(d.turn_for("sess-1", &spoken("Is it done?")), Some(first));
+    assert_eq!(d.turn_for("sess-1", &spoken("And the tests?")), Some(second));
+    assert_eq!(d.turn_for("sess-1", "[Image #1]something else"), Some(second));
+}
+
+#[test]
+fn a_message_queued_behind_a_long_turn_keeps_its_id_and_lends_it_to_no_other() {
+    let (d, _rx) = driver();
+    let id = uuid::Uuid::new_v4();
+    let Some(ago) = Instant::now().checked_sub(TURN_ID_WINDOW + Duration::from_secs(1)) else {
+        return;
+    };
+    let text = delivered::fingerprint("yes");
+    let hold = |read| {
+        let turn = PendingTurn { id, at: ago, text, read };
+        d.pending_turns.lock().unwrap().insert("sess-1".into(), vec![turn]);
+    };
+    hold(None);
+    assert_eq!(d.turn_for("sess-1", "no"), None);
+    assert_eq!(d.turn_for("sess-1", "yes"), Some(id));
+    hold(Some(ago));
+    assert_eq!(d.turn_for("sess-1", "yes"), None, "typed again in the TUI");
 }
 
 #[test]

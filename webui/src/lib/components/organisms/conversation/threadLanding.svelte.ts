@@ -8,6 +8,7 @@ import type { FollowupResponse } from '@bindings/FollowupResponse';
 import type { FollowupFailed, SessionSuperseded } from '#lib/ws/frames.ts';
 import { sessionHref } from '#lib/sessionFailureToast.ts';
 import { ws } from '#lib/ws.svelte.ts';
+import { isSpoken } from '#lib/ws/spoken.ts';
 import { toasts } from '#lib/toast.svelte.ts';
 import { m } from '#lib/paraglide/messages.js';
 import type { FollowupLine } from './followupLine.svelte';
@@ -67,6 +68,8 @@ export class ThreadLanding {
 	#failed(ev: FollowupFailed) {
 		if (!this.#o.line.fail(ev)) return;
 		toasts.error(m.followup_thread_failed({ error: ev.error }));
+		// The server sends what was spoken to this session instead.
+		if (isSpoken(ev.instruction)) return;
 		this.#o.restoreDraft(ev.instruction);
 	}
 

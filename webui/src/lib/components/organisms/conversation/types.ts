@@ -208,6 +208,8 @@ export interface Line {
 	// Last thinking of a turn that ended without any reply text.
 	noReply?: boolean;
 	pending?: boolean;
+	// A pending line the server delivers by itself: nothing to take back.
+	handed?: boolean;
 	// Set on a pending user line that auto-retry is currently re-attempting
 	//: shows a "retrying (n/m)" hint instead of plain "sending…".
 	retrying?: { attempt: number; max: number };

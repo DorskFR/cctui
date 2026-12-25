@@ -4,7 +4,7 @@ use cctui_server_sessions::auto_followup;
 use cctui_server_voice::context::VoiceContext;
 use cctui_server_voice::desk::Named;
 use cctui_server_voice::speech::{SpeechClient, SpeechConfig};
-use cctui_server_voice::{Delivery, Heir};
+use cctui_server_voice::{Delivery, Heir, OnItsWay};
 use chrono::{DateTime, Utc};
 use tokio::sync::broadcast::Receiver;
 use tokio::sync::broadcast::error::RecvError;
@@ -53,7 +53,18 @@ impl VoiceContext for AppState {
         let kept = store(&self.pool, session_id, &content, op).await?;
         // Not in the voice socket: it may close before the message has arrived.
         tokio::spawn(hand_over(self.clone(), kept, ctx.user_id));
-        Ok(if starting { Delivery::Handed } else { Delivery::Kept(kept) })
+        Ok(if starting {
+            Delivery::Handed { id: kept, instruction: op.is_some() }
+        } else {
+            Delivery::Kept(kept)
+        })
+    }
+
+    async fn voice_on_their_way(&self, ctx: &AuthContext) -> Vec<OnItsWay> {
+        on_their_way(&self.pool, ctx.user_id).await.unwrap_or_else(|err| {
+            tracing::warn!(%err, "voice: could not list the kept messages");
+            Vec::new()
+        })
     }
 
     async fn dispatch_interrupt(&self, session_id: &str, user_id: Uuid) -> Result<Uuid, AppError> {
@@ -190,6 +201,20 @@ async fn forget(pool: &sqlx::PgPool, kept: Uuid) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await
         .map(drop)
+}
+
+async fn on_their_way(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Vec<OnItsWay>, sqlx::Error> {
+    let rows: Vec<(Uuid, String, String, bool)> = sqlx::query_as(
+        "SELECT k.id, k.session_id, k.content, k.followup_id IS NOT NULL \
+           FROM voice_handovers k JOIN sessions s ON s.id = k.session_id \
+          WHERE s.user_id = $1 AND k.created_at > now() - interval '1 hour' \
+          ORDER BY k.created_at LIMIT 20",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    let of = |(id, session_id, text, instruction)| OnItsWay { session_id, id, text, instruction };
+    Ok(rows.into_iter().map(of).collect())
 }
 
 #[derive(sqlx::FromRow)]
@@ -837,6 +862,19 @@ mod tests {
             assert!(text.ends_with(words), "in the order they were said: {text}");
             s.state.bus.publish_server(result_of(id, true));
         }
+    }
+
+    #[tokio::test]
+    async fn a_kept_message_is_on_its_way_for_its_own_user_until_it_arrives() {
+        let _alone = SWEEPS.lock().await;
+        let Some(s) = spoken("voice_on_its_way").await else { return };
+        let id = store(&s.state.pool, &s.session, "water the plants", None).await.unwrap();
+        let (session_id, text) = (s.session.clone(), "water the plants".to_owned());
+        let own = OnItsWay { session_id, id, text, instruction: false };
+        assert_eq!(on_their_way(&s.state.pool, s.ctx.user_id).await.unwrap(), [own]);
+        assert!(on_their_way(&s.state.pool, Uuid::new_v4()).await.unwrap().is_empty());
+        forget(&s.state.pool, id).await.unwrap();
+        assert!(on_their_way(&s.state.pool, s.ctx.user_id).await.unwrap().is_empty());
     }
 
     #[tokio::test]

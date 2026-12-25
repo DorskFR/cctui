@@ -36,6 +36,7 @@
 	import SendButton from './SendButton.svelte';
 	import VoiceControls from './VoiceControls.svelte';
 	import ComposerVoiceOverlay from './ComposerVoiceOverlay.svelte';
+	import LiveVoiceBar from './LiveVoiceBar.svelte';
 	import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 	import { DictationSession } from '#lib/voice/dictationSession.svelte.ts';
 	import { liveSession } from '#lib/voice/liveSession.svelte.ts';
@@ -418,7 +419,7 @@
 		input = next.value;
 		resetHistoryNav();
 		await tick();
-		if (!el || voiceLive) return;
+		if (!el) return;
 		el.focus();
 		el.setSelectionRange(next.caret, next.caret);
 	}
@@ -672,6 +673,9 @@
 				{/if}
 			</span>
 		{/snippet}
+		{#if live && voiceLive}
+			<LiveVoiceBar voice={live} />
+		{/if}
 		<!-- The `#` session-mention panel opens as a dropup above the field
 		     (the composer is pinned to the bottom of the drawer). -->
 		<div class="field">
@@ -699,16 +703,7 @@
 				/>
 				{#snippet trailing()}
 					<span class="trail" bind:offsetWidth={trailW}>
-						{#if live && voiceLive}
-							<Button
-								size="sm"
-								aria-label={live.muted ? m.voice_live_unmute() : m.voice_live_mute()}
-								title={live.muted ? m.voice_live_unmute() : m.voice_live_mute()}
-								onclick={() => live.toggleMute()}
-							>
-								{live.muted ? m.composer_voice_unmute() : m.composer_voice_mute()}
-							</Button>
-						{:else if dictation.active}
+						{#if dictation.active}
 							<Button
 								variant="primary"
 								size="sm"
@@ -741,8 +736,8 @@
 					</span>
 				{/snippet}
 			</InputGroup>
-			{#if dictation.active || voiceLive}
-				<ComposerVoiceOverlay {dictation} {live} lead={leadW} trail={trailW} />
+			{#if dictation.active}
+				<ComposerVoiceOverlay {dictation} lead={leadW} trail={trailW} />
 			{/if}
 		</div>
 	{/if}
