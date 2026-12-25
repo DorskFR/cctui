@@ -42,10 +42,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          # The binaries carry version and commit, so only the tagged commit can use them.
+          tagged="$(git rev-parse -q --verify "refs/tags/v$version^{commit}" || true)"
+          if [ -n "$tagged" ] && [ "$tagged" != "$(git rev-parse HEAD)" ]; then
+            echo "v$version is $tagged: nothing to build for this commit"
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           CCTUI_RELEASED_TAGS="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 \
             --exclude-drafts --json tagName --jq '.[].tagName' | tr '\n' ' ')"
           export CCTUI_RELEASED_TAGS
-          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
           out="$(bash scripts/release-scope.sh "v$version" "$(git rev-parse HEAD)")"
           echo "$out"
           grep '^rust=' <<<"$out" >> "$GITHUB_OUTPUT"
