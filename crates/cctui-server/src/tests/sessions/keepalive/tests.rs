@@ -40,6 +40,52 @@ async fn state(name: &str) -> Option<crate::state::AppState> {
     Some(crate::state::AppState::for_test(pool))
 }
 
+/// A Codex session sends its history again after a daemon restart.
+#[tokio::test]
+async fn an_old_message_sent_again_gives_no_new_tick_budget() {
+    let Some(state) = state("keepalive_history_again").await else { return };
+    let (user, id) =
+        cctui_server_kernel::test_support::seed_session(&state.pool, "history-again").await;
+    let item = |text: &str| serde_json::json!({ "type": "userMessage", "content": [{ "type": "text", "text": text }] });
+    sqlx::query(
+        "INSERT INTO stream_events (session_id, event_type, payload, turn_id) \
+         VALUES ($1, 'message', $2, gen_random_uuid())",
+    )
+    .bind(&id)
+    .bind(item("go on"))
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE sessions SET keepalive_json = \
+           '{\"interval_secs\": 240, \"max_ticks\": 5, \"ticks_sent\": 5, \"until\": null}' \
+         WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO session_timers (session_id, timer_ticks) VALUES ($1, 3)")
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    for (text, left) in [("go on", (5, 3)), ("and now this", (0, 0))] {
+        super::observe_message(&state, &id, &mut item(text)).await;
+        let sent: (i32, i32) = sqlx::query_as(
+            "SELECT (s.keepalive_json->>'ticks_sent')::int, t.timer_ticks \
+             FROM sessions s JOIN session_timers t ON t.session_id = s.id WHERE s.id = $1",
+        )
+        .bind(&id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(sent, left, "{text}");
+    }
+    sqlx::query("DELETE FROM sessions WHERE id = $1").bind(&id).execute(&state.pool).await.ok();
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(user).execute(&state.pool).await.ok();
+}
+
 /// A session with a timer that is due, and that timer.
 async fn due(pool: &sqlx::PgPool, name: &str) -> (uuid::Uuid, super::DueTimer) {
     let (user, id) = cctui_server_kernel::test_support::seed_session(pool, name).await;

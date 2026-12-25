@@ -372,6 +372,7 @@ pub mod tests {
         let (_, axum::Json(res)) = cctui_server_sessions::routes::sessions::fork_session(
             State(state),
             user_ctx(uid),
+            None,
             Path(sid.clone()),
             axum::Json(cctui_proto::api::ForkRequest::default()),
         )

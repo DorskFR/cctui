@@ -7,7 +7,8 @@
 //! says when an event that arrives late took place. So only a session nobody
 //! but cctui can type into is owed one, see [`note`]. It is void once its archive is
 //! gone, once the session is woken, and once a person's message was stored
-//! after the archive; [`BACKLOG`] gives such a message the time to arrive.
+//! after the archive; [`BACKLOG`] gives such a message the time to arrive. What
+//! another session or a room sent says nothing: neither writes to an archived one.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -34,7 +35,9 @@ macro_rules! gone_on {
         "EXISTS (SELECT 1 FROM stream_events e \
                   WHERE e.session_id = s.id AND e.event_type = 'message' \
                     AND e.created_at > s.archived_at \
-                    AND (e.payload->>'role' = 'user' OR e.payload->>'type' = 'userMessage'))"
+                    AND (e.payload->>'role' = 'user' OR e.payload->>'type' = 'userMessage') \
+                    AND COALESCE(e.payload->>'text', e.payload#>>'{content,0,text}', '') \
+                        !~ '^[[:space:]]*<(cctui-peer-message|cross-session-message|cctui-room)[ >]')"
     };
 }
 
@@ -65,15 +68,38 @@ pub async fn note(pool: &PgPool, sessions: &[String]) {
 /// Forget the stop of `session_id`: it was sent, or the session goes on.
 ///
 /// Waits for a [`sweep`] that is sending it, so whatever the caller sends next
-/// arrives after it.
-pub async fn withdraw(pool: &PgPool, session_id: &str) {
+/// arrives after it. Whether there was one.
+pub async fn withdraw(pool: &PgPool, session_id: &str) -> bool {
     let gone = sqlx::query("DELETE FROM owed_stops WHERE session_id = $1")
         .bind(session_id)
         .execute(pool)
         .await;
-    if let Err(err) = gone {
-        tracing::warn!(%session_id, %err, "an owed stop could not be withdrawn");
+    match gone {
+        Ok(done) => done.rows_affected() > 0,
+        Err(err) => {
+            tracing::warn!(%session_id, %err, "an owed stop could not be withdrawn");
+            false
+        }
     }
+}
+
+/// The daemon of `machine` has just connected: what it queued while it was away
+/// arrives from now on, so [`BACKLOG`] starts again.
+pub async fn machine_back(pool: &PgPool, machine: Uuid) {
+    if let Err(err) = put_off(pool, machine).await {
+        tracing::warn!(%machine, %err, "owed stops may meet the machine's backlog");
+    }
+}
+
+async fn put_off(pool: &PgPool, machine: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE owed_stops o SET reachable_since = now() FROM sessions s \
+          WHERE s.id = o.session_id AND s.machine_uuid = $1 AND o.reachable_since IS NOT NULL",
+    )
+    .bind(machine)
+    .execute(pool)
+    .await
+    .map(drop)
 }
 
 /// Send every stop that is due and whose machine is connected.
@@ -121,6 +147,8 @@ async fn send_due<S: SessionsContext>(state: &S) -> sqlx::Result<()> {
     for (session_id, machine) in due {
         if !away.contains(&machine) && !send(state, &session_id).await? {
             away.insert(machine);
+            // The other servers need not find out for themselves.
+            put_off(state.pool(), machine).await?;
         }
     }
     Ok(())

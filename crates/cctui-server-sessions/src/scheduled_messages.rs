@@ -366,10 +366,12 @@ async fn tell_senders<S: SessionsContext>(state: &S) -> sqlx::Result<()> {
         let lane_id = session_lane(pool, op.owner_id, sender).await?;
         let source_id = op.id.to_string();
         let body = format!(
-            "Your message to session {} was not delivered: the follow-up it started failed: \
+            "{}your message to session {} did not arrive: the follow-up it started failed: \
              {}{MAY_START}. That session is as it was. Do not simply send the message again: check first \
              that no follow-up came up, and tell the user if it keeps failing.",
-            op.source_session_id, op.error
+            crate::cold_hold::UNDELIVERED,
+            op.source_session_id,
+            op.error
         );
         let event = NewEvent {
             lane_id,

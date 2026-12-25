@@ -115,6 +115,7 @@ async fn handle<S: SessionsContext>(
     }
     if !shared {
         crate::inbox::deliver::wake_machine(&conn.state, machine_id);
+        crate::owed_stops::machine_back(conn.state.pool(), machine_id).await;
     }
     let mut outbound = tokio::spawn(outbound_pump(sink, rx, priority_rx, keepalive));
     let flusher = spawn_bump_flusher(&conn.bumps, conn.state.pool(), conn.state.bus());

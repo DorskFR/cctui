@@ -25,6 +25,8 @@ use crate::inbox::store::{NewEvent, insert_event, session_lane, session_lane_own
 
 /// How what a sender is told begins.
 const TOLD: &str = "Held message: ";
+/// How the word that a message was lost begins, see [`crate::scheduled_messages`].
+pub const UNDELIVERED: &str = "Undelivered message: ";
 pub const DECISION_EVENT: &str = "cold_hold.decision";
 const PREVIEW_CHARS: usize = 300;
 const REASON_CHARS: usize = 100;
@@ -259,7 +261,8 @@ pub async fn hold<S: SessionsContext>(
 /// without asking anybody.
 #[must_use]
 pub fn inbox_asks(events: &[crate::inbox::claim::BatchEvent]) -> Option<bool> {
-    if events.iter().all(|e| e.body.starts_with(TOLD)) {
+    let told = |body: &str| body.starts_with(TOLD) || body.starts_with(UNDELIVERED);
+    if events.iter().all(|e| told(&e.body)) {
         return Some(false);
     }
     let own = |source: &str| {
@@ -268,7 +271,7 @@ pub fn inbox_asks(events: &[crate::inbox::claim::BatchEvent]) -> Option<bool> {
             Some(Source::Schedule | Source::Timer | Source::Approval | Source::Human)
         )
     };
-    let passes = events.iter().any(|e| own(&e.source) && !e.body.starts_with(TOLD));
+    let passes = events.iter().any(|e| own(&e.source) && !told(&e.body));
     (!passes).then_some(true)
 }
 
@@ -676,6 +679,28 @@ pub async fn pass_on<S: SessionsContext>(state: &S, from: &str, to: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_of_a_lost_message_wakes_no_cold_session() {
+        let event = |source: &str, body: &str| crate::inbox::claim::BatchEvent {
+            seq: 1,
+            user_id: Uuid::nil(),
+            source: source.into(),
+            body: body.into(),
+            sealed_body: None,
+            parent_session_id: None,
+            attempts: 0,
+            batch_id: Uuid::nil(),
+            created_at: Utc::now(),
+            claim_token: Uuid::nil(),
+        };
+        let lost = event("approval", &format!("{UNDELIVERED}your message to session x"));
+        let held = event("approval", &format!("{TOLD}your message to session x"));
+        assert_eq!(inbox_asks(&[lost, held]), Some(false), "held, and nobody is asked");
+        assert_eq!(inbox_asks(&[event("approval", "allowed")]), None, "an answer does wake it");
+        let lost = event("approval", &format!("{UNDELIVERED}your message to session x"));
+        assert_eq!(inbox_asks(&[lost, event("human", "go on")]), None);
+    }
 
     fn row(body: &str) -> Row {
         Row {
