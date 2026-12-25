@@ -3707,6 +3707,7 @@
 	"l3_context_scope_option": "{name} · {count}",
 	"l3_context_scope_offline": "{name} (hors ligne)",
 	"l3_context_scope_new_group": "+ Nouveau groupe",
+	"l6_mode_ask_hint_opencode": "Agent relecteur en lecture seule, ne modifie aucun fichier",
 	"l6_mode_auto_hint_claude": "Un classifieur approuve les actions sûres, bloque les risquées",
 	"l6_mode_auto_hint_codex": "Bac à sable de l'espace de travail, demande au besoin",
 	"l6_mode_auto_hint_opencode": "Agent relecteur en lecture seule, comme Demander",

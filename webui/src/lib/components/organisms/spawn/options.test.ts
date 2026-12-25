@@ -261,6 +261,12 @@ describe('the auto permission hint', () => {
 		}
 	});
 
+	it('does not promise questions where ask is a read-only reviewer', () => {
+		const askOf = (harness: string | null) => modesFor(harness).find((md) => md.v === 'ask')?.hint;
+		expect(askOf('opencode')).toBe('Read-only reviewer agent, cannot edit files');
+		expect(askOf('claude-code')).toBe('Asks before commands and edits');
+	});
+
 	it('never promises claude a sandbox, and stays neutral without a harness', () => {
 		expect(autoOf('claude-code')).not.toMatch(/sandbox/i);
 		expect(autoOf(null)).toBe("The harness's own auto-approval");

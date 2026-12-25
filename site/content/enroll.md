@@ -55,7 +55,7 @@ curl -fsSL https://github.com/DorskFR/cctui/releases/latest/download/install.sh 
 A command with a token in it stays in the history of your shell. Prefer the 15-minute token over the admin token. To keep the token out of the history and the process list, put it into `CCTUI_ENROLL_TOKEN` first and leave out `--token`:
 
 ```sh
-printf 'Token: '; read -r CCTUI_ENROLL_TOKEN && export CCTUI_ENROLL_TOKEN
+printf 'Token: '; stty -echo; read -r CCTUI_ENROLL_TOKEN; stty echo; export CCTUI_ENROLL_TOKEN
 ```
 
 Close the terminal afterwards, or run `unset CCTUI_ENROLL_TOKEN`. `cctui-daemon enroll` reads it too.
