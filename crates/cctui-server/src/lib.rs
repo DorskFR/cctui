@@ -1064,6 +1064,9 @@ fn spawn_sweeps(state: &AppState) {
 
 /// Fits inside Kubernetes' default 30 s termination grace period.
 const SHUTDOWN_DRAIN: std::time::Duration = std::time::Duration::from_secs(20);
+/// On top of [`SHUTDOWN_DRAIN`]: a token refresh may outlive the request behind it.
+const SHUTDOWN_REFRESHES: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 const READY_DB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Presence is withdrawn as soon as the signal lands, before the drain: a peer
@@ -1104,10 +1107,15 @@ async fn serve_until(
     }
     tracing::info!("shutdown signal received, draining connections");
     stop.notify_one();
-    if let Ok(res) = tokio::time::timeout(drain, server).await {
-        res?;
-    } else {
+    let drained = tokio::time::timeout(drain, server).await;
+    if drained.is_err() {
         tracing::warn!(?drain, "connections still open after the drain window; exiting");
+    }
+    if !cctui_server_accounts::gateway::credentials::finish_refreshes(SHUTDOWN_REFRESHES).await {
+        tracing::warn!("a token refresh is still running; exiting");
+    }
+    if let Ok(res) = drained {
+        res?;
     }
     Ok(())
 }
@@ -1545,6 +1553,31 @@ mod tests {
         let started = std::time::Instant::now();
         serve_until(listener, app, async {}, drain).await.unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_a_running_token_refresh() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let refresh = cctui_server_accounts::gateway::credentials::begin_refresh();
+        let drain = std::time::Duration::from_secs(30);
+        let mut server = tokio::spawn(serve_until(listener, app, async {}, drain));
+
+        let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut server).await;
+        assert!(early.is_err(), "the refresh still runs");
+        drop(refresh);
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(4), server).await;
+        assert!(matches!(finished, Ok(Ok(Ok(())))), "nothing is left to wait for");
+
+        // One that hangs, in this test because the count is the process's.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hanging = cctui_server_accounts::gateway::credentials::begin_refresh();
+        let started = std::time::Instant::now();
+        let server = serve_until(listener, axum::Router::new(), async {}, drain);
+        let ended = tokio::time::timeout(super::SHUTDOWN_REFRESHES * 4, server).await;
+        assert!(matches!(ended, Ok(Ok(()))), "a hanging refresh does not keep the server");
+        assert!(started.elapsed() >= super::SHUTDOWN_REFRESHES, "it got its time");
+        drop(hanging);
     }
 
     #[tokio::test]

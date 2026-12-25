@@ -93,6 +93,12 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
         "delete_dispatcher retires the row after the locked may_manage check, beside revoke_dispatcher_keys",
     ),
     (
+        "cctui-server-dispatch/src/targets/dispatcher_management.rs",
+        "dispatchers credential",
+        "insert into dispatchers (user_id, name, kind, revoked_at, deleted_at) select user_id, name, kind, now(), now() from dispatchers where id = $1",
+        "a rename leaves the old name on record as a deleted dispatcher without a key, so it cannot authenticate",
+    ),
+    (
         "cctui-server-dispatch/src/worker_retirement.rs",
         "auth_keys write",
         "with retired as ( update machines set revoked_at = coalesce(revoked_at, now()), deleted_at = now() where kind = 'ephemeral' and deleted_at is null and last_seen_at < $1 returning id ), revoked as ( update auth_keys set revoked_at = coalesce(revoked_at, now()) where machine_id in (select id from retired) returning id ) select id from retired",

@@ -14,7 +14,9 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::context::DispatchCore;
+use crate::targets::dispatcher::{lock_name, refuse_taken_name};
 use cctui_server_kernel::auth::{AuthContext, Scope};
+use cctui_server_kernel::error::AppError;
 use cctui_server_kernel::key_authority::{ManagedKey, may_manage};
 
 pub use cctui_proto::api::dispatchers::{DispatcherInfo, RenameDispatcher};
@@ -128,8 +130,8 @@ pub async fn update_dispatcher<S: DispatchCore>(
 
     // Names are resolved against the dispatcher's OWNER, not the caller: an
     // admin editing someone else's dispatcher must not bind its own accounts.
-    let current: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT user_id, name FROM dispatchers \
+    let owner: Option<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM dispatchers \
          WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2) AND deleted_at IS NULL",
     )
     .bind(id)
@@ -137,22 +139,7 @@ pub async fn update_dispatcher<S: DispatchCore>(
     .fetch_optional(state.pool())
     .await
     .map_err(|e| db_err(&e))?;
-    let Some((owner, current_name)) = current else { return Err(not_found()) };
-
-    let name = req.name.trim();
-    if name != current_name {
-        crate::targets::dispatcher::refuse_reserved_name(
-            state.pool(),
-            state.dispatcher_registry(),
-            &ctx,
-            name,
-        )
-        .await
-        .map_err(|e| {
-            let (status, Json(body)) = e.into_parts();
-            (status, Json(serde_json::json!({ "error": body.error })))
-        })?;
-    }
+    let Some(owner) = owner else { return Err(not_found()) };
 
     let account = resolve_binding_id(
         &state,
@@ -171,23 +158,15 @@ pub async fn update_dispatcher<S: DispatchCore>(
     )
     .await?;
 
-    sqlx::query(
-        "UPDATE dispatchers SET name = $3, \
-           default_account_id = CASE WHEN $4 THEN $5 ELSE default_account_id END, \
-           default_pool_id = CASE WHEN $6 THEN $7 ELSE default_pool_id END, \
-           updated_at = now() \
-         WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2) AND deleted_at IS NULL",
-    )
-    .bind(id)
-    .bind(ctx.owner_filter())
-    .bind(name)
-    .bind(account.is_some())
-    .bind(account.flatten())
-    .bind(pool.is_some())
-    .bind(pool.flatten())
-    .execute(state.pool())
-    .await
-    .map_err(|e| db_err(&e))?;
+    let edit = Edit {
+        name: req.name.trim(),
+        account: (account.is_some(), account.flatten()),
+        pool: (pool.is_some(), pool.flatten()),
+    };
+    save_edit(&state, &ctx, id, &edit).await.map_err(|e| {
+        let (status, Json(body)) = e.into_parts();
+        (status, Json(serde_json::json!({ "error": body.error })))
+    })?;
 
     let row: Option<DispatcherRow> =
         sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {SELECT_COLS} WHERE d.id = $1")))
@@ -197,6 +176,69 @@ pub async fn update_dispatcher<S: DispatchCore>(
             .map_err(|e| db_err(&e))?;
 
     row.map(|r| Json(r.into_info(&state))).ok_or_else(not_found)
+}
+
+/// The values an edit writes; a binding is `(changes, new value)`.
+struct Edit<'a> {
+    name: &'a str,
+    account: (bool, Option<Uuid>),
+    pool: (bool, Option<Uuid>),
+}
+
+/// Check a new name and write the edit in one transaction that holds the name.
+/// The old name stays on record with its owner, as a deleted dispatcher's does.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = %ctx.user_id, dispatcher_id = %id)
+)]
+async fn save_edit(
+    state: &impl DispatchCore,
+    ctx: &AuthContext,
+    id: Uuid,
+    edit: &Edit<'_>,
+) -> Result<(), AppError> {
+    let mut tx = state.pool().begin().await?;
+    lock_name(&mut tx, edit.name).await?;
+    let current: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM dispatchers \
+         WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2) AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(id)
+    .bind(ctx.owner_filter())
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(current) = current else {
+        return Err(AppError::not_found("dispatcher not found"));
+    };
+    if edit.name != current {
+        refuse_taken_name(&mut tx, state.dispatcher_registry(), ctx, edit.name).await?;
+        sqlx::query(
+            "INSERT INTO dispatchers (user_id, name, kind, revoked_at, deleted_at) \
+             SELECT user_id, name, kind, now(), now() FROM dispatchers WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE dispatchers SET name = $2, \
+           default_account_id = CASE WHEN $3 THEN $4 ELSE default_account_id END, \
+           default_pool_id = CASE WHEN $5 THEN $6 ELSE default_pool_id END, \
+           updated_at = now() \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(edit.name)
+    .bind(edit.account.0)
+    .bind(edit.account.1)
+    .bind(edit.pool.0)
+    .bind(edit.pool.1)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::or_conflict(e, "a dispatcher with that name already exists"))?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// What an edit says about one binding field.
