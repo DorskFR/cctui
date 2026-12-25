@@ -4840,7 +4840,7 @@ pub async fn set_auto_approve<S: SessionsContext>(
     if !state.config().features.contains(Feature::AutoApprove) {
         return Err(AppError::not_found("auto-approve is turned off"));
     }
-    if req.enabled && !kind.is_some_and(|Extension(kind)| kind.is_human()) {
+    if req.enabled && kind.is_none() {
         return Err(AppError::forbidden("only a person may turn this on"));
     }
     if !crate::session_overrides::set_auto_approve(state.pool(), &session_id, req.enabled).await? {

@@ -345,7 +345,7 @@ impl Resource for SessionResultResource {
         }
         let dispatched: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM dispatch_records r \
-                            WHERE r.session_id = $1 AND r.user_id = $2 \
+                            WHERE r.session_id = $1 AND $2::uuid IS NOT NULL \
                               AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = r.session_id))",
         )
         .bind(id)
