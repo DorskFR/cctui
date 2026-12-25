@@ -1137,6 +1137,7 @@ mod scenarios {
         scenario!(interrupt_answers_an_open_permission_request_cancelled),
         scenario!(a_kill_mid_turn_flushes_the_buffered_assistant_text),
         scenario!(concurrent_resumes_of_one_session_start_one_agent),
+        scenario!(a_resume_after_the_end_keeps_the_permission_mode),
         scenario!(a_hung_server_does_not_hold_commands_behind_restores),
         scenario!(an_account_bound_launch_with_no_gateway_env_fails_closed),
         scenario!(an_account_bound_goose_launch_gets_its_provider_env_aliased),
@@ -1224,6 +1225,10 @@ mod scenarios {
 
     pub async fn concurrent_resumes_of_one_session_start_one_agent() -> anyhow::Result<()> {
         super::restores::concurrent_resumes().await
+    }
+
+    pub async fn a_resume_after_the_end_keeps_the_permission_mode() -> anyhow::Result<()> {
+        super::restores::resumed_mode().await
     }
 
     pub async fn a_hung_server_does_not_hold_commands_behind_restores() -> anyhow::Result<()> {
@@ -2847,7 +2852,7 @@ mod gateway {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     /// A daemon API whose `gateway-env` answer is fixed.
-    async fn gateway_env_server(reply: Value) -> String {
+    pub async fn gateway_env_server(reply: Value) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -3066,6 +3071,43 @@ mod restores {
         h.until(|e| matches!(e, AdapterEvent::SessionEnded { .. }), Duration::from_secs(15))
             .await?;
         h.finish().await;
+        Ok(())
+    }
+
+    /// The end of a session removes its record: the server's word is left.
+    pub async fn resumed_mode() -> anyhow::Result<()> {
+        let mut script = full_script();
+        script["capabilities"] = json!({ "resume": true });
+        let row = argv_row(&script);
+        let exe = std::env::current_exe().unwrap().display().to_string();
+        for (told, want) in [
+            (json!({ "account_bound": false, "permission_mode": "yolo" }), "yolo"),
+            (json!({ "account_bound": false, "permission_mode": "auto" }), "autoEdit"),
+            (json!({ "account_bound": false }), "default"),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let store = Arc::new(SessionStore::at(tmp.path().join("acp-sessions.json")));
+            let server = ServerClient::new(super::gateway::gateway_env_server(told).await);
+            let mut h = start_in(row, &exe, tmp, store, Some(server));
+            h.send(AdapterCommand::Resume {
+                local_id: RECORDED.to_owned(),
+                working_dir: Some(h.cwd.clone()),
+                env: BTreeMap::new(),
+                command_id: None,
+            })
+            .await;
+            h.until(|e| matches!(e, AdapterEvent::SessionStarted { .. }), Duration::from_secs(30))
+                .await?;
+            let report = h.diagnose(RECORDED).await?;
+            let acp = report.acp.as_ref().ok_or_else(|| anyhow::anyhow!("no acp section"))?;
+            anyhow::ensure!(
+                acp.rpc_tail.iter().any(|f| f.label == "session/set_mode" && f.direction == "out"),
+                "{want} is applied: {:#?}",
+                acp.rpc_tail
+            );
+            anyhow::ensure!(acp.current_mode.as_deref() == Some(want), "{want}: {acp:#?}");
+            h.finish().await;
+        }
         Ok(())
     }
 

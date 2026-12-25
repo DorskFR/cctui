@@ -111,6 +111,9 @@ pub struct SpawnParams {
     pub effort: Option<String>,
     /// `None` leaves the agent on its own default mode.
     pub permission_mode: Option<PermissionMode>,
+    /// Nobody knows the session's mode: an agent that cannot take this one
+    /// still starts.
+    pub mode_assumed: bool,
     pub attachments: Vec<String>,
     pub command_id: Option<Uuid>,
     pub parent_local_id: Option<String>,
@@ -204,6 +207,8 @@ pub struct AcpSession {
     form: Option<PendingForm>,
     current_mode: Option<String>,
     model: Option<String>,
+    /// The effort last reported to the server.
+    effort: Option<String>,
     catalog: super::catalog::Catalog,
     quota: Option<(u64, u64)>,
     context_usage: Option<(u64, Option<f64>)>,
@@ -252,6 +257,7 @@ impl AcpSession {
             form: None,
             current_mode: None,
             model: None,
+            effort: None,
             catalog: super::catalog::Catalog::default(),
             quota: None,
             context_usage: None,
@@ -386,7 +392,12 @@ impl AcpSession {
         self.model = self.catalog.current_model();
         self.session = Some(session);
 
-        self.apply_mode(&session_id).await?;
+        if let Err(err) = self.apply_mode(&session_id).await {
+            if !self.params.mode_assumed {
+                return Err(err);
+            }
+            tracing::warn!(%err, "acp: resumed without a permission mode");
+        }
         if (self.params.model.is_some() || self.params.effort.is_some())
             && let Err(err) = self
                 .set_model(&session_id, self.params.model.clone(), self.params.effort.clone())
@@ -618,6 +629,7 @@ impl AcpSession {
         if let Some(model) = self.model.clone() {
             self.send(AdapterEvent::SessionModel { local_id: local_id.clone(), model }).await;
         }
+        self.report_effort(&local_id).await;
         if let Some(event) = self.catalog.event(self.params.row.id) {
             self.send(event).await;
         }
@@ -799,6 +811,7 @@ impl AcpSession {
                     self.send(status_model(local_id, model)).await;
                 }
                 self.model = model;
+                self.report_effort(local_id).await;
                 if let Some(event) = self.catalog.event(self.params.row.id) {
                     self.send(event).await;
                 }
@@ -1073,6 +1086,16 @@ impl AcpSession {
         self.send(normalize::token_usage(local_id, message_id, &usage)).await;
     }
 
+    /// The server keeps the effort for a resume, as it does the model.
+    async fn report_effort(&mut self, local_id: &str) {
+        let effort = self.catalog.current_effort();
+        if effort.is_some() && effort != self.effort {
+            let fields = StatusFields { effort: effort.clone(), ..StatusFields::default() };
+            self.send(fields.event(local_id)).await;
+            self.effort = effort;
+        }
+    }
+
     /// `set_config_option` when the agent exposes the option, legacy
     /// `set_model` otherwise; the answer's config options refresh the catalog.
     async fn set_model(
@@ -1099,6 +1122,7 @@ impl AcpSession {
             {
                 self.send(status_model(session_id, model)).await;
             }
+            self.report_effort(session_id).await;
             if let Some(event) = self.catalog.event(self.params.row.id) {
                 self.send(event).await;
             }
@@ -1369,6 +1393,7 @@ mod tests {
             model: None,
             effort: None,
             permission_mode: None,
+            mode_assumed: false,
             attachments: Vec::new(),
             command_id: None,
             parent_local_id: None,

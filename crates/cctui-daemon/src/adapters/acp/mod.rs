@@ -20,7 +20,7 @@ mod pty_view;
 pub mod rows;
 pub mod session;
 
-use cctui_proto::adapter::{AdapterEvent, EndReason, SessionSpec};
+use cctui_proto::adapter::{AdapterEvent, EndReason, PermissionMode, SessionSpec};
 use cctui_proto::diagnose::{AcpDiagnose, DiagnoseFact, SessionDiagnose};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -448,6 +448,7 @@ impl Pump {
             model: spec.model.clone(),
             effort: spec.effort.clone(),
             permission_mode: spec.permission_mode,
+            mode_assumed: false,
             attachments,
             command_id,
             parent_local_id: spec.parent_local_id.clone(),
@@ -519,7 +520,7 @@ impl Pump {
     async fn restore_now(
         &self,
         local_id: String,
-        record: persist::Record,
+        mut record: persist::Record,
         claim: RestoreClaim,
         command_id: Option<Uuid>,
     ) {
@@ -540,6 +541,10 @@ impl Pump {
                 return;
             }
         };
+        // The record goes with the session's end: a resume after it starts from
+        // what the server knows.
+        let mode_assumed = self.store.get(&local_id).is_none()
+            && fill_from_server(&mut record, &self.row.modes, &launch);
         let agent_mcp = crate::adapters::agent_mcp::recall(&local_id)
             .or_else(|| record.spawn_relay.then(|| AgentMcp::for_session(&local_id)).flatten())
             .or_else(|| AgentMcp::for_capability(&local_id, launch.spawn_capability.as_ref()));
@@ -555,6 +560,7 @@ impl Pump {
             model: record.model,
             effort: record.effort,
             permission_mode: record.permission_mode,
+            mode_assumed,
             attachments: Vec::new(),
             command_id,
             parent_local_id: record.parent_local_id,
@@ -565,6 +571,25 @@ impl Pump {
             claim: Some(claim),
         });
     }
+}
+
+/// Gives a record made for a resume the mode, model and effort the session last
+/// reported. No recorded mode means that it ran in the agent's own default,
+/// unless the server could not say: then it asks, which is answered `true`.
+fn fill_from_server(
+    record: &mut persist::Record,
+    modes: &modes::ModeTable,
+    launch: &crate::adapters::gateway_env::LaunchEnv,
+) -> bool {
+    record.model.clone_from(&launch.model);
+    record.effort.clone_from(&launch.effort);
+    let expressible = |mode: &PermissionMode| modes.entry(*mode).is_some();
+    record.permission_mode = launch.permission_mode.filter(expressible);
+    let silent = launch.permission_mode.is_none() && launch.hook_policy.is_none();
+    if silent {
+        record.permission_mode = Some(PermissionMode::Ask).filter(expressible);
+    }
+    silent
 }
 
 /// A launch that is neither gateway-routed nor carrying any of the agent's
@@ -718,6 +743,36 @@ mod tests {
             assert!(f.pty_watch(&serde_json::Value::Null), "{}", f.id());
             assert!(!cctui_proto::adapter::is_default_enabled(f.id()), "{}", f.id());
         }
+    }
+
+    #[test]
+    fn a_resume_without_a_record_runs_as_the_session_last_reported() {
+        use crate::adapters::gateway_env::LaunchEnv;
+        let filled = |launch: &LaunchEnv| {
+            let mut record: persist::Record = serde_json::from_value(serde_json::json!({
+                "adapter": "goose", "key": "", "cwd": "/w", "started_at_ms": 1,
+            }))
+            .unwrap();
+            let assumed = fill_from_server(&mut record, &rows::GOOSE.modes, launch);
+            (record.permission_mode, assumed, record.model, record.effort)
+        };
+        for mode in [PermissionMode::Ask, PermissionMode::Auto, PermissionMode::Yolo] {
+            let told = LaunchEnv {
+                permission_mode: Some(mode),
+                model: Some("flash".to_owned()),
+                effort: Some("high".to_owned()),
+                ..LaunchEnv::default()
+            };
+            let want = (Some(mode), false, Some("flash".to_owned()), Some("high".to_owned()));
+            assert_eq!(filled(&told), want);
+        }
+        let never_chosen = LaunchEnv {
+            hook_policy: Some(cctui_proto::hook_policy::SessionHookPolicy::default()),
+            ..LaunchEnv::default()
+        };
+        assert_eq!(filled(&never_chosen), (None, false, None, None), "the agent's own default");
+        let silent = LaunchEnv::default();
+        assert_eq!(filled(&silent), (Some(PermissionMode::Ask), true, None, None));
     }
 
     #[test]

@@ -409,6 +409,11 @@ pub struct GatewayEnvResponse {
     /// or from a server that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<crate::adapter::PermissionMode>,
+    /// The model the session last reported, as its agent names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// The machine user's own deny rules, which `settings` holds too: the daemon
     /// keeps them for a launch while the server is away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
