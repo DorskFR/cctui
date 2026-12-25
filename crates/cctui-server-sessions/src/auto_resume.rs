@@ -476,8 +476,8 @@ fn stuck_notice(
     let anchor_seq = Some(row.event_id);
     let title = format!("Auto-resume gave up: {name}");
     let body = format!(
-        "Session {session_id} is still stuck on \"{}\" after {MAX_ATTEMPTS} automatic nudges. \
-         It needs a look.",
+        "Session {session_id} is still stuck on \"{}\". Automatic nudges ended after \
+         {MAX_ATTEMPTS} tries; a try sends nothing while the prompt cache is gone. It needs a look.",
         row.text.as_deref().unwrap_or("API Error").trim()
     );
     move |owner| NewNotification {

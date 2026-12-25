@@ -1352,7 +1352,8 @@ agent: the agent reads `body`. A key named `env`, `secret(s)`, `token`,
 `password`, `api_key`, `authorization`, `cookie`, `reply_url`,
 `notify_secret`, or ending in `_secret` / `_token` / `_password`, at any
 depth, is refused with `400`. Credentials come from the preset's dispatch,
-never from the event.
+never from the event. A `kind` of `scheduled_message` is refused too: it marks a
+message a person scheduled.
 
 **Lanes.** `session_id` targets that session's lane. `preset` + `topic`
 targets the lane `preset:<id>:<topic>`: one topic per subject (a ticket, a PR)
@@ -1377,6 +1378,9 @@ More than 60 events in an hour pauses the lane and notifies its owner;
 1. (n8n, 2026-11-16T09:02Z) Ticket 42 moved to In Review.
 2. (timer, 2026-11-16T09:30Z) Check the CI run.
 ```
+
+Only the first line of an event starts at the margin; its further lines are set
+in by three spaces, so no text can pass for another event.
 
 How it lands, by lane target (`delivered_as` on the event):
 

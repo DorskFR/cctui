@@ -60,7 +60,7 @@ async fn on_command_result<S: SessionsContext>(
     if !ok {
         tracing::warn!(%command_id, ?error, "command failed on daemon");
     }
-    verdict::on_command_result(state.pool(), machine_id, command_id, ok, error.as_deref()).await;
+    verdict::on_command_result(state, machine_id, command_id, ok, error.as_deref()).await;
     let known = match state.machine_launches_find(&command_id.to_string(), None).await {
         Ok(known) => known,
         Err(error) => {

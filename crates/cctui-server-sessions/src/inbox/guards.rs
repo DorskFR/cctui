@@ -76,6 +76,15 @@ pub async fn trip_ceiling(pool: &PgPool, lane_id: Uuid) -> sqlx::Result<Option<N
     }))
 }
 
+fn dead(lane: &Flagged, batch_id: Uuid, reason: &str) -> NewNotification {
+    lane_notice(
+        lane,
+        "inbox_dead",
+        format!("Inbox events not delivered: {}", lane.key),
+        format!("Batch {batch_id} was dead-lettered: {reason}"),
+    )
+}
+
 #[must_use]
 pub fn dead_lettered(lane: &ClaimedLane, batch_id: Uuid, reason: &str) -> NewNotification {
     let flagged = Flagged {
@@ -84,12 +93,49 @@ pub fn dead_lettered(lane: &ClaimedLane, batch_id: Uuid, reason: &str) -> NewNot
         key: lane.key.clone(),
         session_id: lane.session_id.clone(),
     };
-    lane_notice(
-        &flagged,
-        "inbox_dead",
-        format!("Inbox events not delivered: {}", lane.key),
-        format!("Batch {batch_id} was dead-lettered: {reason}"),
+    dead(&flagged, batch_id, reason)
+}
+
+/// [`dead_lettered`] for a batch no lane worker holds any more.
+pub async fn dead_after_refusal(
+    pool: &PgPool,
+    batch_id: Uuid,
+    reason: &str,
+) -> sqlx::Result<Option<NewNotification>> {
+    let lane: Option<Flagged> = sqlx::query_as(
+        "SELECT l.id, l.user_id, l.key, l.session_id FROM inbox_lanes l \
+         WHERE EXISTS (SELECT 1 FROM inbox_events e \
+                       WHERE e.lane_id = l.id AND e.batch_id = $1 AND e.status = 'dead')",
     )
+    .bind(batch_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(lane.map(|lane| dead(&lane, batch_id, reason)))
+}
+
+/// The result of `session_id` starts no further preset: too many in a row.
+pub async fn chain_stopped(
+    pool: &PgPool,
+    session_id: &str,
+) -> sqlx::Result<Option<NewNotification>> {
+    let owner: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT user_id FROM sessions WHERE id = $1")
+            .bind(session_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(owner.flatten().map(|user| {
+        let title = "A chain of schedules stopped".to_owned();
+        let mut n = NewNotification::new(user, notify::kind::INBOX_STUCK, title);
+        n.severity = "high";
+        n.session_id = Some(session_id.to_owned());
+        n.collapse_key = Some(format!("chain_stopped:{session_id}"));
+        n.body = Some(format!(
+            "More than {} schedules started each other in a row, which looks like a loop. The \
+             result of this session did not start the next one; run it by hand to go on.",
+            super::store::MAX_HOPS
+        ));
+        n
+    }))
 }
 
 /// The user decides what becomes of a scheduled message nobody can vouch for.

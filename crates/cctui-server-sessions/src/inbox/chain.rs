@@ -86,11 +86,18 @@ pub async fn chain(pool: &PgPool, outcome: &SessionOutcome) -> sqlx::Result<Opti
 pub async fn on_outcome<S: SessionsContext>(state: &S, outcome: &SessionOutcome) {
     match chain(state.pool(), outcome).await {
         Ok(Some(Chained::Inserted(lane))) => super::deliver::wake_lane(state, lane),
-        Ok(Some(Chained::TooManyHops)) => tracing::warn!(
-            session_id = %outcome.session_id,
-            "chain stopped: the next event would pass {} hops",
-            store::MAX_HOPS
-        ),
+        Ok(Some(Chained::TooManyHops)) => {
+            tracing::warn!(
+                session_id = %outcome.session_id,
+                "chain stopped: the next event would pass {} hops",
+                store::MAX_HOPS
+            );
+            match super::guards::chain_stopped(state.pool(), &outcome.session_id).await {
+                Ok(Some(notice)) => super::guards::alert(state, notice),
+                Ok(None) => {}
+                Err(e) => tracing::warn!("the stopped chain was not reported: {e}"),
+            }
+        }
         Ok(_) => {}
         Err(e) => tracing::warn!(session_id = %outcome.session_id, "chain event failed: {e}"),
     }
@@ -236,6 +243,8 @@ mod tests {
         let sid = origin(&pool, &owner, first, 8).await;
         let refused = chain(&pool, &outcome(&sid, OutcomeStatus::Result)).await.unwrap();
         assert_eq!(refused, Some(Chained::TooManyHops));
+        let notice = crate::inbox::guards::chain_stopped(&pool, &sid).await.unwrap().unwrap();
+        assert_eq!((notice.user_id, notice.session_id.as_deref()), (owner.user, Some(&*sid)));
         assert!(chained_events(&pool, next).await.is_empty());
 
         let lane = preset_lane(&pool, owner.user, next, "ops").await.unwrap();

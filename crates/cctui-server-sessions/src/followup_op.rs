@@ -782,7 +782,9 @@ async fn prepare<B: SessionsBlobs>(
 ) -> Result<Prepared, AppError> {
     let (source, instruction) = (op.source_session_id.as_str(), op.instruction.as_str());
     let owner = crate::authz::session_owner(source, pool).await?.unwrap_or(ctx.user_id);
-    let Some(target) = crate::inbox::preset::from_session(pool, owner, source).await? else {
+    // Whose pools and accounts the launch looks up.
+    let launcher = ctx.owner_filter().unwrap_or(owner);
+    let Some(target) = crate::inbox::preset::from_session(pool, launcher, source).await? else {
         return Err(AppError::not_found("session not found"));
     };
     if !target.machine_live {

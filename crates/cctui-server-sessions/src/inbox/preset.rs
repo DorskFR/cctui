@@ -208,7 +208,11 @@ const FROM_SESSION_SQL: &str = concat!(
                  JOIN account_providers ap ON ap.id = st.account_id \
                  JOIN accounts a ON a.id = ap.account_id \
                  WHERE st.session_id = s.id ORDER BY st.created_at DESC LIMIT 1) AS account_name, \
-                NULL::text AS pool_name, false AS no_account, \
+                (SELECT po.name FROM session_tokens st \
+                 JOIN account_providers ap ON ap.id = st.account_id \
+                 LEFT JOIN account_pools po ON po.id = st.pool_id AND po.user_id = $2 \
+                 WHERE st.session_id = s.id ORDER BY st.created_at DESC LIMIT 1) AS pool_name, \
+                false AS no_account, \
                 NULL::text AS profile, 0 AS fresh_secs, \
                 'followup' AS on_stale, NULL::text AS notify_url, \
                 m.id IS NOT NULL AS machine_live, NULL::text AS dispatcher_name, \
@@ -240,6 +244,10 @@ pub async fn from_session(
             .and_then(cctui_proto::adapter::PermissionMode::from_session_label)
             .and_then(|mode| serde_json::to_value(mode).ok())
             .and_then(|v| v.as_str().map(ToOwned::to_owned));
+        // Bound to one member, it could not switch once that is used up.
+        if target.pool_name.is_some() {
+            target.account_name = None;
+        }
         target
     }))
 }

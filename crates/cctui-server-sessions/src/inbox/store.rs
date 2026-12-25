@@ -219,11 +219,13 @@ pub enum Retry {
     NotFound,
 }
 
+/// A scheduled message keeps its batch: it goes out alone, in the user's words
+/// and as the turn it was scheduled as.
 pub async fn retry(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result<Retry> {
     let lane_id: Option<Uuid> = sqlx::query_scalar(
         "UPDATE inbox_events \
          SET status = 'pending', attempts = 0, next_attempt_at = now(), last_error = NULL, \
-             batch_id = NULL \
+             batch_id = CASE WHEN payload->>'kind' = 'scheduled_message' THEN batch_id END \
          WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2) AND status = 'dead' \
          RETURNING lane_id",
     )

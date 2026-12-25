@@ -386,6 +386,10 @@ async fn sweep_ticks<S: SessionsContext>(state: &S) {
             tracing::info!(session_id = %row.id, ?reason, "keep-alive tick skipped");
             continue;
         }
+        if being_replaced(state, &row.id).await {
+            tracing::info!(session_id = %row.id, "keep-alive tick skipped: a follow-up starts");
+            continue;
+        }
         if matches!(crate::cold_gate::check(state.pool(), &row.id).await, Ok(Some(_))) {
             tracing::info!(session_id = %row.id, "keep-alive tick skipped: the cache is gone");
             continue;
@@ -393,6 +397,14 @@ async fn sweep_ticks<S: SessionsContext>(state: &S) {
         fire(state, &row.id, tick_prompt(Utc::now())).await;
         tracing::info!(session_id = %row.id, tick = schedule.ticks_sent, "keep-alive tick");
     }
+}
+
+/// What reaches a session its follow-up is about to replace is lost to both.
+async fn being_replaced<S: SessionsContext>(state: &S, session_id: &str) -> bool {
+    crate::followup_op::in_progress(state.pool(), session_id).await.unwrap_or_else(|e| {
+        tracing::warn!(%session_id, "follow-up lookup failed: {e}");
+        false
+    })
 }
 
 #[must_use]
@@ -562,6 +574,10 @@ async fn sweep_timers<S: SessionsContext>(state: &S) {
 
 /// Wakes the session of a claimed timer; one that cannot be sent now stays set.
 pub async fn send_timer<S: SessionsContext>(state: &S, timer: &ClaimedTimer) {
+    if being_replaced(state, &timer.id).await {
+        rearm_later(state.pool(), timer, TIMER_AWAY_RETRY_SECS).await;
+        return;
+    }
     let snap = Snapshot {
         status: &timer.status,
         // Idle or blocked, the claim found no turn and no prompt open.
