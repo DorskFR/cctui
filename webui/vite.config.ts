@@ -6,6 +6,7 @@ import { createReadStream, statSync } from 'node:fs';
 import { dirname, extname, join, resolve as resolvePath, sep } from 'node:path';
 import { defineConfig, type Plugin } from 'vite';
 import { pluginRuntime } from './plugin-runtime.vite';
+import { checkMessages } from './scripts/check-messages.mjs';
 
 // Node global (no @types/node in this project); only used at build time.
 declare const process: { env: Record<string, string | undefined> };
@@ -190,6 +191,13 @@ export default defineConfig({
 			// vitest and svelte-check run without this plugin, so they need the files the CLI writes.
 			outputStructure: 'message-modules'
 		}),
+		{
+			name: 'cctui:every-message-compiled',
+			apply: 'build',
+			buildEnd(error) {
+				if (!error) checkMessages();
+			}
+		},
 
 		sveltekit(kit),
 		pluginRuntime()
