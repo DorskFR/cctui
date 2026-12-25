@@ -298,10 +298,16 @@ mod tests {
 
     #[test]
     fn prompt_names_the_version_and_stays_generic() {
-        let p = prompt(
-            "0.7.305",
-            &update_check::LatestRelease { version: "0.7.309".into(), url: "https://x/y".into() },
-        );
+        let latest = update_check::LatestRelease {
+            version: "0.7.309".into(),
+            url: "https://x/y".into(),
+            server_version: None,
+        };
+        let p = prompt("0.7.305", &latest);
+        assert!(p.contains("reports version 0.7.309,"), "{p}");
+        let page_only =
+            update_check::LatestRelease { server_version: Some("0.7.305".into()), ..latest };
+        assert!(prompt("0.7.305", &page_only).contains("reports version 0.7.305 and"));
         assert!(p.contains("v0.7.309") && p.contains("v0.7.305") && p.contains("https://x/y"));
         assert!(!p.contains("kubectl") && !p.contains("docker"));
     }

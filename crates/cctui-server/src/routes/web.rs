@@ -152,6 +152,7 @@ mod tests {
             "commit_url",
             "latest_version",
             "latest_url",
+            "latest_server_version",
             "instance_name",
             "self_update_ready",
             "self_update_hook",

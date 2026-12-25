@@ -249,6 +249,44 @@ mod tests {
         assert!(!is_newer("0.7.296", "garbage"));
         assert!(is_newer("0.7.296", "0.7.297-rc1"));
         assert!(!is_newer("0.7.10", "0.7.9"));
+        assert!(is_newer("0.36.0-beta.57", "v0.36.0"), "a stable follows its betas");
+        assert!(!is_newer("0.36.0", "0.36.0-beta.57"));
+        assert!(!is_newer("0.36.0-beta.57", "0.36.0-beta.58"));
+        assert!(!is_newer("0.36.0-beta.57", "0.35.9"));
+    }
+
+    #[tokio::test]
+    async fn a_release_of_the_page_alone_names_the_server_it_carries() {
+        let scope = r#"{"version":"999.0.1","prev_tag":"v999.0.0","rust":false,"modes":{},"server_version":"999.0.0"}"#;
+        assert_eq!(server_version_of(scope).as_deref(), Some("999.0.0"));
+        assert_eq!(server_version_of(r#"{"version":"999.0.1","rust":false}"#), None);
+        assert_eq!(server_version_of("not json"), None);
+
+        let c = UpdateCheck::default();
+        c.record("v999.0.1", "u".into()).await;
+        assert_eq!(c.newer().await.unwrap().serves(), "999.0.1", "a silent release serves its tag");
+        c.record_server_version("999.0.2", "1.0.0".into()).await;
+        assert_eq!(c.newer().await.unwrap().serves(), "999.0.1", "an answer about another release");
+        c.record_server_version("999.0.1", "999.0.0".into()).await;
+        assert_eq!(c.newer().await.unwrap().serves(), "999.0.0");
+    }
+
+    #[test]
+    fn finds_the_scope_of_each_release() {
+        let asset = |name: &str| GithubAsset {
+            name: name.into(),
+            browser_download_url: format!("https://example/{name}"),
+        };
+        let with = GithubRelease {
+            assets: vec![asset("SHA256SUMS"), asset(SCOPE_ASSET)],
+            ..rel("v1.0.1", "")
+        };
+        let urls = scope_urls(&[with, rel("v1.0.0", "")]);
+        assert_eq!(
+            urls.get("1.0.1").map(String::as_str),
+            Some("https://example/release-scope.json")
+        );
+        assert_eq!(urls.len(), 1);
     }
 
     #[tokio::test]
@@ -271,6 +309,7 @@ mod tests {
             published_at: Some("2026-09-04T00:00:00Z".into()),
             draft: false,
             prerelease: false,
+            assets: Vec::new(),
         }
     }
 

@@ -1556,9 +1556,11 @@ mod tests {
             run_id: uuid::Uuid::nil(),
             version: "0.7.319".into(),
             release_url: "https://github.com/DorskFR/cctui/releases/tag/v0.7.319".into(),
+            serves: None,
         };
         let json = serde_json::to_string(&f).unwrap();
         assert!(json.contains(r#""type":"run_update_hook""#), "{json}");
+        assert!(!json.contains("serves"), "{json}");
         let back: DaemonFrameDown = serde_json::from_str(&json).unwrap();
         match back {
             DaemonFrameDown::RunUpdateHook { version, .. } => assert_eq!(version, "0.7.319"),
