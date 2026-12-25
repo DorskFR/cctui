@@ -10,6 +10,8 @@ use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
+use tracing::level_filters::LevelFilter;
+use tracing::subscriber::Interest;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -82,6 +84,7 @@ pub fn init(
     let _ = tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_filter(env_filter(default_filter)))
         .with(otel)
+        .with(AskForEach)
         .try_init();
     if let Some(err) = build_error {
         tracing::warn!(%err, "OTLP trace exporter could not be built; tracing export disabled");
@@ -168,6 +171,25 @@ fn resource(service_name: &'static str, service_version: &'static str) -> Resour
         builder = builder.with_attribute(KeyValue::new("deployment.environment", environment));
     }
     builder.build()
+}
+
+/// Has the filters asked for every single event.
+///
+/// Layers with a filter of their own keep its last answer until an event takes
+/// it. The `log` bridge asks without sending one, as sqlx makes it do before
+/// each query, and an event whose filters are not asked again then goes by that
+/// answer: it is lost, whatever its level.
+struct AskForEach;
+
+impl<S: tracing::Subscriber> Layer<S> for AskForEach {
+    fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> Interest {
+        Interest::sometimes()
+    }
+
+    /// Leaves the level to the filters; `None` would let every trace event in.
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(LevelFilter::OFF)
+    }
 }
 
 fn env_filter(default_filter: &str) -> EnvFilter {
