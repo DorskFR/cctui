@@ -115,7 +115,6 @@ async function stub(page: Page, dockWidth?: number) {
 					header_pin: false
 				}))
 			});
-		if (path === '/accounts/usage/closes') return route.fulfill({ json: { closes: [], summary: [] } });
 		const history = /^\/accounts\/([^/]+)\/usage\/history$/.exec(path);
 		if (history) return route.fulfill({ json: { account_id: history[1], samples: [] } });
 		const one = /^\/accounts\/([^/]+)\/usage$/.exec(path);

@@ -1,12 +1,11 @@
 <script lang="ts">
 	import { Popover, Text } from '@dorsk/tsumikit';
 	import { now as clockNow } from '#lib/clock.svelte.ts';
-	import { useAllAccountsUsage, useMachineResources } from '#lib/queries/index.ts';
-	import { worstResetUrgency } from '#lib/components/molecules/limit-reset.ts';
+	import { useMachineResources } from '#lib/queries/index.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import UsageDetail from '#lib/components/molecules/UsageDetail.svelte';
-	import { readingText, useUsageGauge } from '#lib/components/molecules/usageGauge.svelte.ts';
+	import { readingText, useUsageGauge } from '#lib/stats/accounts.svelte.ts';
 	import { isStale, machineLabel, machineTone, pinnedRows, resourceSummary, worstOf } from '#lib/stats/machines.ts';
 
 	const gauge = useUsageGauge();
@@ -14,14 +13,12 @@
 	const machines = useMachineResources(() => pinned.length > 0);
 	const rows = $derived(pinnedRows(machines.data, pinned));
 	const now = $derived(clockNow(30_000));
-	const usage = useAllAccountsUsage(() => true);
-	const resetWarn = $derived(worstResetUrgency(usage.data, now, settings.limitResetWarnDays));
 
 	const tone = $derived(worstOf([...rows.map((r) => machineTone(r, now)), gauge.worst?.tone ?? 'unknown']));
 	const label = $derived(
 		[
 			gauge.worst ? m.header_status_label_usage({ usage: readingText(gauge.worst) }) : m.header_status_label(),
-			resetWarn === 'none' ? null : m.reset_soon_badge()
+			gauge.resetWarn === 'none' ? null : m.reset_soon_badge()
 		]
 			.filter(Boolean)
 			.join(' · ')
@@ -36,8 +33,8 @@
 			<span class="status" data-tone={tone}>
 				<span class="dot" aria-hidden="true"></span>
 				{#if gauge.worst}<Text size="xs" numeric nowrap tone="inherit">{readingText(gauge.worst)}</Text>{/if}
-				{#if resetWarn !== 'none'}
-					<span class="reset-dot" data-reset-warn={resetWarn} title={m.reset_soon_badge()}></span>
+				{#if gauge.resetWarn !== 'none'}
+					<span class="reset-dot" data-reset-warn={gauge.resetWarn} title={m.reset_soon_badge()}></span>
 				{/if}
 			</span>
 		{/snippet}

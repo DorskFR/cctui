@@ -1,5 +1,5 @@
 import type { SoftLimitConfig } from '#lib/queries/index.ts';
-import { countdown } from './usage-battery.logic';
+import { countdown } from '#lib/stats/accounts.ts';
 
 /** A cap parked at 100% is no cap: the stored config drops the window's `cap_pct`. */
 export function capFromBar(cap: number | null): number | null {

@@ -14,7 +14,6 @@ import type {
   AccountUsageEntry,
   ProviderStatus,
   UsageHistory,
-  UsageWindowCloses,
   CreateAccount,
   CreateProvider,
   GrantShare,
@@ -261,14 +260,6 @@ export const useUsageHistory = (
         from: from(),
       }),
     enabled: !!accountId(),
-    ...usagePoll,
-  }));
-
-/** Closed quota windows of every owned credential since `from` (ISO). */
-export const useUsageCloses = (from: () => string) =>
-  createQuery(() => ({
-    queryKey: qk.usageCloses(from()),
-    queryFn: () => api.get<UsageWindowCloses>("/accounts/usage/closes", { from: from() }),
     ...usagePoll,
   }));
 

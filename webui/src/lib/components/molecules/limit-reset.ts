@@ -2,7 +2,7 @@ import { formatTimestamp } from '@dorsk/tsumikit';
 import type { AccountUsageEntry, LimitResetEntry, LimitResetStatus } from '#lib/queries/index.ts';
 import { m } from '#lib/paraglide/messages.js';
 import { providerHref } from '#lib/components/organisms/accounts/account-page/account-nav.logic.ts';
-import { countdown } from './usage-battery.logic.ts';
+import { countdown } from '#lib/stats/accounts.ts';
 
 /** The at-wall program: it comes back at its `expires_at`, it never expires. */
 const AT_WALL = 'juniper_tide';

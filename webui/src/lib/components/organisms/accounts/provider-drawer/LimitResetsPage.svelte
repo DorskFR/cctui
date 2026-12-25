@@ -11,7 +11,7 @@
 		resetRestores,
 		resetTitle
 	} from '#lib/components/molecules/limit-reset.ts';
-	import { countdown } from '#lib/components/molecules/usage-battery.logic.ts';
+	import { countdown } from '#lib/stats/accounts.ts';
 
 	let {
 		entries = [],

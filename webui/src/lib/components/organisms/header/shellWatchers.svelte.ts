@@ -4,7 +4,7 @@ import type { MachineResourcesRow } from '@bindings/MachineResourcesRow';
 import type { SessionListResponse } from '@bindings/SessionListResponse';
 import { ws } from '#lib/ws.svelte.ts';
 import { useSessions, useVersion, qk, usageKeys, type AccountUsageEntry } from '#lib/queries/index.ts';
-import { patchUsageEntries } from '#lib/components/molecules/usage-battery.logic.ts';
+import { patchUsageEntries } from '#lib/stats/accounts.ts';
 import { patchRow } from '#lib/stats/machines.ts';
 import { setUploadCaps } from '#lib/uploadCaps.svelte.ts';
 import { fontScale } from '#lib/fontscale.svelte.ts';

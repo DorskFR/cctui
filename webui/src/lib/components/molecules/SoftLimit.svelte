@@ -2,7 +2,7 @@
 	import { CapBar, Input, Text, Timestamp } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import type { UsagePace } from '#lib/queries/index.ts';
-	import { countdown, paceState, wallInMs } from '#lib/components/molecules/usage-battery.logic.ts';
+	import { countdown, paceState, wallInMs } from '#lib/stats/accounts.ts';
 	import {
 		capFromBar,
 		capToBar,
