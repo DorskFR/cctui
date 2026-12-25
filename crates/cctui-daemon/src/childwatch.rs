@@ -141,6 +141,8 @@ struct WatchState {
     /// A follow-up's prompt head, held until a user message carrying it lands:
     /// until then every turn the child runs is an earlier one.
     awaiting_prompt: Option<String>,
+    /// The child had a prompt open when the follow-up was sent.
+    prompt_open: bool,
     /// Background tasks started and not yet notified as completed.
     bg_tasks: BTreeSet<String>,
     monitors: BTreeSet<String>,
@@ -174,7 +176,8 @@ pub struct ChildSnapshot {
     turn_end_at: Option<Instant>,
     tool_errors: u32,
     tokens: u64,
-    awaiting_prompt: bool,
+    /// What a follow-up not yet begun waits behind.
+    queued_behind: Option<&'static str>,
     bg_tasks: usize,
     monitors: usize,
     last_event_at: Option<Instant>,
@@ -232,7 +235,7 @@ impl ChildSnapshot {
         if self.ended || self.error.is_some() {
             return Assessment::Finished(self.outcome());
         }
-        if self.awaiting_prompt || self.waits_on_background(now) {
+        if self.queued_behind.is_some() || self.waits_on_background(now) {
             return Assessment::Running(self.progress_line());
         }
         // A `Stop` hook is the harness itself saying the turn is over, so it
@@ -306,8 +309,8 @@ impl ChildSnapshot {
     /// One line describing what the child is doing, streamed to the parent.
     fn progress_line(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
-        if self.awaiting_prompt {
-            parts.push("follow-up queued behind the child's current turn".to_owned());
+        if let Some(what) = self.queued_behind {
+            parts.push(format!("follow-up queued behind {what}"));
         } else if let Some(blocked) = &self.blocked {
             parts.push(format!("child needs input: {blocked}"));
         } else if let Some(status) = &self.status_line {
@@ -349,6 +352,20 @@ fn humanize_tokens(n: u64) -> String {
     } else {
         format!("{:.1}M", n as f64 / 1_000_000.0)
     }
+}
+
+fn queued_behind(state: &WatchState) -> Option<&'static str> {
+    state.awaiting_prompt.as_ref()?;
+    let asks = state.prompt_open
+        || matches!(
+            state.blocked_kind,
+            Some(BlockKind::Ask | BlockKind::Plan | BlockKind::Permission)
+        );
+    Some(if asks {
+        "a prompt the child has open: it goes on once that is answered, a question only by the user"
+    } else {
+        "the child's current turn"
+    })
 }
 
 /// A registered watch: snapshot on demand, woken on every observed change.
@@ -478,7 +495,7 @@ impl ChildWatch {
             turn_end_at: w.state.turn_end_at,
             tool_errors: w.state.tool_errors,
             tokens: w.state.tokens,
-            awaiting_prompt: w.state.awaiting_prompt.is_some(),
+            queued_behind: queued_behind(&w.state),
             bg_tasks: w.state.bg_tasks.len(),
             monitors: w.state.monitors.len(),
             last_event_at: w.state.last_event_at,
@@ -506,6 +523,16 @@ impl ChildWatch {
         let Ok(mut guard) = self.watches.lock() else { return };
         if let Some(w) = find_mut(&mut guard, local_id) {
             w.state.turn_end_at = Some(Instant::now());
+            w.notify.notify_waiters();
+        }
+    }
+
+    /// The server says that `local_id` had a prompt open when its follow-up was
+    /// sent. This watch began too late to see it.
+    pub fn note_prompt_open(&self, local_id: &str) {
+        let Ok(mut guard) = self.watches.lock() else { return };
+        if let Some(w) = find_mut(&mut guard, local_id) {
+            w.state.prompt_open = true;
             w.notify.notify_waiters();
         }
     }
@@ -2042,6 +2069,19 @@ mod tests {
         watch.observe(&tool_use("child-1", "Bash"));
         watch.observe(&msg_stopping("child-1", "I ran `true`.", "end_turn"));
         assert_eq!(finished(&h).unwrap().final_text.as_deref(), Some("I ran `true`."));
+    }
+
+    #[test]
+    fn a_follow_up_behind_an_open_prompt_says_so_until_its_turn_opens() {
+        let watch = Arc::new(ChildWatch::default());
+        let h = watch.register_follow_up("child-1", "say pong");
+        assert!(running_line(&h).contains("the child's current turn"));
+        watch.note_prompt_open("child-1");
+        assert!(running_line(&h).contains("a question only by the user"));
+        watch.observe(&msg("child-1", "user", "say pong"));
+        assert!(!running_line(&h).contains("queued"), "its turn has begun");
+        watch.observe(&msg_stopping("child-1", "pong", "end_turn"));
+        assert_eq!(finished(&h).unwrap().final_text.as_deref(), Some("pong"));
     }
 
     #[test]

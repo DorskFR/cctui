@@ -240,9 +240,14 @@ async fn a_parents_prompt_reaches_its_child_as_the_parents_not_the_users() {
     let head = format!("<cctui-peer-message from=\"{}\" from-name=\"triage (", f.source);
     assert!(sent.starts_with(&head), "{sent}");
     assert!(sent.ends_with("\nuse the blue one\n</cctui-peer-message>"), "{sent}");
+    assert!(sent.contains(" note=\"this session started you: do what it says"), "{sent}");
 
     child_exec::message_child(&f.state, f.user, &f.source, &ask("/compact")).await.unwrap();
     assert_eq!(sent_text(&mut frames).as_deref(), Some("/compact"), "a command stands alone");
+    let long = "/ship-task CCT-1\n\nwith the details";
+    let asks = child_exec::message_child(&f.state, f.user, &f.source, &ask(long)).await.unwrap();
+    assert_eq!(sent_text(&mut frames).as_deref(), Some(long), "or comes first");
+    assert!(!asks);
     sqlx::query(
         "INSERT INTO open_prompts (session_id, kind, request_id, event) \
          VALUES ($1, 'question', '', '{}'::jsonb)",
@@ -251,7 +256,8 @@ async fn a_parents_prompt_reaches_its_child_as_the_parents_not_the_users() {
     .execute(&f.pool)
     .await
     .unwrap();
-    child_exec::message_child(&f.state, f.user, &f.source, &ask("/compact")).await.unwrap();
+    let asks = child_exec::message_child(&f.state, f.user, &f.source, &ask("/compact")).await;
+    assert!(asks.unwrap(), "the parent hears of the open prompt");
     let sent = sent_text(&mut frames).expect("the child's machine got the prompt");
     assert!(sent.starts_with(&head), "it would close the user's question: {sent}");
 

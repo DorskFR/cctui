@@ -24,6 +24,11 @@ struct Bound {
     soft_limits_json: Option<serde_json::Value>,
 }
 
+/// How many sessions one sweep of a server lets go on. A window resets for every
+/// session of its account at once, and all of them starting together would be a
+/// rush on the account and on their machines.
+const LIFTS_PER_SWEEP: usize = 4;
+
 const BLOCKED_SQL: &str = concat!(
     "SELECT DISTINCT s.id AS session_id, s.soft_limit_key AS key, p.id AS provider_id, \
             p.soft_limits_json \
@@ -90,7 +95,11 @@ pub async fn sweep(state: &impl AccountsContext) {
             usage.insert(b.provider_id, soft_limit::normalize_usage_windows(&read));
         }
     }
-    for (session_id, key) in free(&bound, &usage, Utc::now()) {
+    let free = free(&bound, &usage, Utc::now());
+    if free.len() > LIFTS_PER_SWEEP {
+        tracing::info!(waiting = free.len(), "limits have reset, sessions go on a few at a time");
+    }
+    for (session_id, key) in free.into_iter().take(LIFTS_PER_SWEEP) {
         crate::gateway::limits::clear_soft_limit_block_under(state, session_id, key).await;
     }
 }
@@ -192,6 +201,34 @@ mod tests {
             let seen = soft_limit::KEY_SESSION;
             crate::gateway::limits::clear_soft_limit_block_under(&host, &spent, seen).await;
             assert!(blocked(&pool, &spent).await, "another limit blocks it by now");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_sessions_of_a_reset_account_go_on_a_few_at_a_time() {
+        use cctui_server_kernel::test_support::{seed_session, with_isolated_database};
+        with_isolated_database("limit_resets_spread", |pool| async move {
+            cctui_server_kernel::schema::core::bootstrap(&pool).await.unwrap();
+            for n in 0..=LIFTS_PER_SWEEP {
+                let (user, session) = seed_session(&pool, &format!("limit-rush-{n}")).await;
+                // Its caps no longer hold the window that blocked it.
+                bind(&pool, user, &session, json!({})).await;
+                block(&pool, &session, soft_limit::KEY_SESSION).await;
+            }
+            let host = crate::test_host::Host::new(pool.clone());
+            let still = async || {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM sessions WHERE soft_limit_reason IS NOT NULL",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            };
+            sweep(&host).await;
+            assert_eq!(still().await, 1);
+            sweep(&host).await;
+            assert_eq!(still().await, 0);
         })
         .await;
     }

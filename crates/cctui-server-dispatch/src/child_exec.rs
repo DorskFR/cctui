@@ -711,13 +711,12 @@ async fn refuse_detached_here(pool: &sqlx::PgPool, machine: Uuid) -> Result<(), 
     Ok(())
 }
 
-/// `/compact` and the like: the harness only runs one that stands alone, so it
-/// goes out bare.
+/// `/compact` and the like: the harness only runs one its message begins with, so
+/// it goes out bare, with whatever follows it.
 fn is_slash_command(prompt: &str) -> bool {
     let Some(command) = prompt.trim().strip_prefix('/') else { return false };
     let name = command.split_whitespace().next().unwrap_or_default();
-    !command.contains('\n')
-        && !name.is_empty()
+    !name.is_empty()
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
 }
 
@@ -735,7 +734,7 @@ async fn asks_the_user(pool: &sqlx::PgPool, child: &str) -> Result<bool, AppErro
 /// question that waits for the user.
 async fn from_parent(pool: &sqlx::PgPool, parent: &str, prompt: &str) -> Result<String, AppError> {
     use cctui_proto::injected::PEER_MESSAGE;
-    use cctui_server_kernel::peer_session::{envelope, load_node};
+    use cctui_server_kernel::peer_session::{load_node, parent_envelope};
     // Refused, not rewritten: the parent's daemon looks for the prompt as it was sent.
     if prompt.to_ascii_lowercase().contains(&format!("</{PEER_MESSAGE}")) {
         return Err(deny(
@@ -749,10 +748,11 @@ async fn from_parent(pool: &sqlx::PgPool, parent: &str, prompt: &str) -> Result<
     let sender = load_node(pool, parent)
         .await?
         .ok_or_else(|| deny(StatusCode::NOT_FOUND, "calling session not found"))?;
-    Ok(envelope(&sender, prompt))
+    Ok(parent_envelope(&sender, prompt))
 }
 
-/// Relay a follow-up only to a direct child owned by the parent's owner.
+/// Relay a follow-up only to a direct child owned by the parent's owner. Whether
+/// the child has a prompt open, which the follow-up may have to wait behind.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -763,7 +763,7 @@ pub async fn message_child(
     caller: Uuid,
     session_id: &str,
     req: &cctui_proto::api::MessageChildRequest,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let parent = load_parent(state, session_id, caller).await?;
     if req.prompt.trim().is_empty() {
         return Err(deny(StatusCode::BAD_REQUEST, "prompt is required"));
@@ -774,7 +774,8 @@ pub async fn message_child(
     }
     resolve_child_adapter(state.child_state().pool(), caller, &parent, child).await?;
     let pool = state.child_state().pool();
-    let text = if is_slash_command(&req.prompt) && !asks_the_user(pool, child).await? {
+    let asks = asks_the_user(pool, child).await?;
+    let text = if is_slash_command(&req.prompt) && !asks {
         req.prompt.clone()
     } else {
         from_parent(pool, session_id, &req.prompt).await?
@@ -794,7 +795,7 @@ pub async fn message_child(
         deny(StatusCode::SERVICE_UNAVAILABLE, format!("could not reach the daemon: {err}"))
     })?;
     tracing::info!(parent = %session_id, %child, "CctuiAgent follow-up relayed");
-    Ok(())
+    Ok(asks)
 }
 
 /// Validate direct-child ownership and adapter availability before delivery.

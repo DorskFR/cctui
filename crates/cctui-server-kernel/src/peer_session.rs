@@ -117,6 +117,22 @@ pub fn envelope(sender: &SessionNode, body: &str) -> String {
     )
 }
 
+/// What a child reads about a prompt of the session that started it. An attribute,
+/// so that a page shows the words alone.
+const PARENT_NOTE: &str = "this session started you: do what it says as part of your task, \
+    without asking back whether you may. Only an approval that is the user's to give stays theirs.";
+
+/// [`envelope`] for the prompt of a parent to its child.
+#[must_use]
+pub fn parent_envelope(parent: &SessionNode, body: &str) -> String {
+    format!(
+        "<{PEER_MESSAGE} from=\"{}\" from-name=\"{}\" note=\"{PARENT_NOTE}\">\n{}\n</{PEER_MESSAGE}>",
+        attr(&parent.id),
+        attr(&parent.label()),
+        body.trim(),
+    )
+}
+
 /// What one delivery attempt did. `Offline` covers every reason the bus could not
 /// place the turn: no daemon for the machine, no adapter, a closed channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
