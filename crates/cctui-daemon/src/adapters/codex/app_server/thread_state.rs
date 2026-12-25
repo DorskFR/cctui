@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use cctui_proto::adapter::AdapterEvent;
@@ -268,6 +268,9 @@ pub(super) struct ThreadState {
     /// `-c model=` up front; while set, that request is part of the handshake.
     pub(super) validating_model: bool,
     pub(super) catalog_sent: bool,
+    /// Threads this one's subagents run in, at any depth. Codex sends their
+    /// events on the same stdio connection.
+    pub(super) subagents: HashSet<String>,
     /// The composer turn id of the last send and when it was sent.
     pub(super) pending_turn: Option<(uuid::Uuid, Instant)>,
 }

@@ -38,6 +38,7 @@ use super::thread_state::{
     turn_lifecycle,
 };
 use crate::adapter_runtime::InterruptQueue;
+use crate::adapters::codex::daemon::{frame_thread, subagent_parent};
 use crate::adapters::codex::model_list;
 use crate::adapters::{StatusFields, session_ended};
 
@@ -639,10 +640,11 @@ impl<'a> EventLoop<'a> {
             return Ok(Flow::Continue);
         };
         self.rings.note_rpc("in", &value);
-        if self.child.is_none()
-            && let Some(event) = subagent_started_event(&self.thread.local_id, &value)
-        {
+        if let Some(event) = self.subagent_started(&value) {
             self.events().send(event).await.ok();
+            return Ok(Flow::Continue);
+        }
+        if self.is_subagent_notification(&value) {
             return Ok(Flow::Continue);
         }
         if let Some(ev) = turn_lifecycle(&value) {
@@ -696,6 +698,29 @@ impl<'a> EventLoop<'a> {
         })
         .await;
         true
+    }
+
+    /// A subagent of this thread, or of one of its subagents, as the child
+    /// session it is.
+    fn subagent_started(&mut self, value: &Value) -> Option<AdapterEvent> {
+        let (child, parent) = subagent_parent(value.get("params")?)?;
+        if parent != self.thread.local_id && !self.thread.subagents.contains(&parent) {
+            return None;
+        }
+        let event = subagent_started_event(&parent, value)?;
+        self.thread.subagents.insert(child);
+        Some(event)
+    }
+
+    /// A subagent's turns and items belong to its own session, which the log
+    /// tail fills. Its requests carry an id and are answered here: nothing else
+    /// would, and the subagent waits on them.
+    fn is_subagent_notification(&self, value: &Value) -> bool {
+        value.get("id").is_none()
+            && value
+                .get("params")
+                .and_then(frame_thread)
+                .is_some_and(|thread| self.thread.subagents.contains(thread))
     }
 
     async fn on_turn_lifecycle(&mut self, ev: &TurnLifecycle, failed: bool) {
@@ -2123,6 +2148,65 @@ done
         let methods = std::fs::read_to_string(&log).unwrap();
         let turns = methods.lines().filter(|m| *m == "turn/start").count();
         assert_eq!(turns, 2, "the new message must start a turn: {methods}");
+    }
+
+    #[tokio::test]
+    async fn a_subagents_events_are_not_taken_for_the_sessions_own() {
+        let frames = [
+            json!({"method": "turn/started", "params": {"threadId": "t-1", "turn": {"id": "own"}}}),
+            json!({"method": "thread/started", "params": {"thread": {
+                "id": "kid", "parentThreadId": "t-1", "cwd": "/tmp"}}}),
+            json!({"method": "turn/started", "params": {"threadId": "kid", "turn": {"id": "k"}}}),
+            json!({"method": "item/completed", "params": {"threadId": "kid", "turnId": "k",
+                "item": {"id": "a", "type": "agentMessage", "text": "from the kid"}}}),
+            json!({"method": "turn/completed", "params": {"threadId": "kid", "turn": {
+                "id": "k", "items": [], "status": "completed"}}}),
+            json!({"method": "item/completed", "params": {"threadId": "t-1", "turnId": "own",
+                "item": {"id": "b", "type": "agentMessage", "text": "own words"}}}),
+        ];
+        let turn: Vec<String> = frames.iter().map(|f| format!("echo '{f}'")).collect();
+        let (_dir, bin) = fake_codex(&turn_server_script(&turn.join("; ")));
+        let (tx, mut rx) = mpsc::channel(64);
+        let shutdown = CancellationToken::new();
+        let session = CodexSession::new_fresh(
+            AppServerConfig { bin, ..AppServerConfig::default() },
+            "/tmp".to_string(),
+            std::collections::BTreeMap::new(),
+            Some("go".to_owned()),
+            None,
+            Vec::new(),
+            None,
+            Some("spawn-key".to_owned()),
+            Some("parent".to_owned()),
+            tx,
+            LiveSessionRegistry::default(),
+            SessionRegistry::default(),
+            shutdown.clone(),
+        );
+        tokio::spawn(session.run());
+        let mut children = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(evt) = rx.recv().await {
+                match evt {
+                    AdapterEvent::SessionStarted { local_id, .. } => children.push(local_id),
+                    AdapterEvent::Status { state, .. } => {
+                        assert_ne!(state.as_deref(), Some("done"), "the kid's end is not ours");
+                    }
+                    AdapterEvent::Message { payload, .. } if payload["text"] == "own words" => {
+                        return;
+                    }
+                    AdapterEvent::Message { payload, .. } => {
+                        assert_ne!(payload["text"], "from the kid");
+                    }
+                    _ => {}
+                }
+            }
+            panic!("the session's own message never arrived");
+        })
+        .await
+        .expect("own message within 10s");
+        shutdown.cancel();
+        assert_eq!(children, ["t-1", "kid"]);
     }
 
     #[tokio::test]
