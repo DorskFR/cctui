@@ -2103,12 +2103,15 @@ mod scenarios {
             .await?;
         let local_id =
             started(&events).ok_or_else(|| anyhow::anyhow!("no SessionStarted"))?.to_owned();
+        let held = cctui_daemon::selfupdate::BusyTurn::held;
+        anyhow::ensure!(held() > 0, "a turn at work holds the daemon update");
         h.send(AdapterCommand::Interrupt {
             local_id: local_id.clone(),
             command_id: Some(INTERRUPT),
         })
         .await;
         let rest = h.until(is_idle, Duration::from_secs(30)).await?;
+        anyhow::ensure!(held() == 0, "an ended turn lets the daemon update go on");
         anyhow::ensure!(
             command_result(&rest, INTERRUPT) == Some((true, None)),
             "interrupt acked: {rest:#?}"
