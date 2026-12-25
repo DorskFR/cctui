@@ -388,24 +388,6 @@ jobs:
       fail-fast: false
       matrix:
         group: [server, rest]
-    services:
-      postgres:
-        # Only the server group's tests reach a database; an empty image skips the service.
-        image: ${{ matrix.group == 'server' && 'pgautoupgrade/pgautoupgrade:18-debian@sha256:5994de3d344b9c9676b571d10ff8259e155013f4e5477c58ceee74a42f6d2d20' || '' }}
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: cctui_test
-          # Every test connects anew, and hashing the password for it took 7 of 8 CPU
-          # seconds of the unoptimised test programs.
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     env:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/cctui_test
       CCTUI_ADMIN_TOKENS: test-admin
@@ -464,6 +446,19 @@ jobs:
           key: ${{ matrix.group }}
           save-if: ${{ env.SAVE_RUST_CACHE }}
 
+      # Not a service: the job would wait for the image before its first step, and
+      # the build takes longer than the pull. Only the server group needs a database.
+      # Every test connects anew, and hashing the password for it took 7 of 8 CPU
+      # seconds of the unoptimised test programs, hence trust.
+      - name: Start Postgres beside the build
+        if: env.WARM_ONLY != 'true' && steps.group.outputs.run == 'true' && matrix.group == 'server'
+        env:
+          IMAGE: pgautoupgrade/pgautoupgrade:18-debian@sha256:5994de3d344b9c9676b571d10ff8259e155013f4e5477c58ceee74a42f6d2d20
+        run: |
+          docker run -d --name postgres -p 5432:5432 \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=cctui_test \
+            -e POSTGRES_HOST_AUTH_METHOD=trust "$IMAGE" >"$RUNNER_TEMP/postgres.log" 2>&1 </dev/null &
+
       - name: cargo test --no-run
         if: steps.cached.outputs.cache-hit != 'true' && (env.WARM_ONLY == 'true' || steps.group.outputs.run == 'true')
         shell: bash
@@ -481,7 +476,18 @@ jobs:
 
       - name: Provision the test database
         if: env.WARM_ONLY != 'true' && steps.group.outputs.run == 'true' && matrix.group == 'server'
-        run: ./target/debug/cctui-server init-db
+        run: |
+          # Over TCP: while the image sets the database up it answers on its socket only.
+          for _ in $(seq 120); do
+            if docker exec postgres pg_isready -q -h 127.0.0.1 -U postgres -d cctui_test 2>/dev/null; then
+              exec ./target/debug/cctui-server init-db
+            fi
+            sleep 1
+          done
+          echo "::error::Postgres did not start" >&2
+          cat "$RUNNER_TEMP/postgres.log" >&2
+          docker logs postgres >&2 || true
+          exit 1
 
       - name: cargo test (affected crates)
         if: env.WARM_ONLY != 'true' && steps.group.outputs.run == 'true'
