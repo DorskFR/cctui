@@ -3,6 +3,10 @@ name: release-mac
 # release.yml publishes without the Mac files when GitHub has no macOS runner
 # free. This repeats that build until it succeeds or the release is too old.
 on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  # In case that is not delivered; GitHub starts schedules hours late.
   schedule:
     - cron: "13,43 * * * *"
   workflow_dispatch: {}
