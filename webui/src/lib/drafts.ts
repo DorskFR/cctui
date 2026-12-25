@@ -68,6 +68,19 @@ export function addToMessage(sessionId: string, text: string) {
 	draftAdded(key);
 }
 
+/** Takes a paragraph out of the message field of a session again, unless it was
+ *  changed since. */
+export function takeFromMessage(sessionId: string, text: string) {
+	const key = composerKey(sessionId);
+	const now = drafts.get(key);
+	const at = `\n\n${now}\n\n`.lastIndexOf(`\n\n${text}\n\n`);
+	if (!text || at < 0) return;
+	const before = now.slice(0, Math.max(0, at - 2));
+	const after = now.slice(at + text.length + 2);
+	drafts.set(key, before && after ? `${before}\n\n${after}` : before || after);
+	draftAdded(key);
+}
+
 export function draftAdded(key: string) {
 	window.dispatchEvent(new CustomEvent(DRAFT_ADDED, { detail: key }));
 }

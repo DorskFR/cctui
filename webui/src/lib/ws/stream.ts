@@ -1,7 +1,11 @@
 import type { AgentEvent } from '@bindings/AgentEvent';
-import { BoundedEventBuffer, KeyedListeners, turnIdOf, userMsgKey } from './frames';
+import { BoundedEventBuffer, KeyedListeners, turnIdOf, userWordsKey } from './frames';
 
 export type StreamCb = (ev: AgentEvent) => void;
+
+/** An echo that came or went without the view's doing: with `lost` its message
+ * goes nowhere, else a stored row or another session has it. */
+export type EchoChange = { shown: AgentEvent } | { gone: AgentEvent; lost?: boolean };
 
 /** Ids remembered per session: far more than can wait at once. */
 const SENT_KEPT = 100;
@@ -24,6 +28,10 @@ export class SessionStreams {
 	 * message, as the daemon stamps every user line with its newest one. */
 	private sent = new Map<string, Map<string, string | null>>();
 	private streamCbs = new KeyedListeners<AgentEvent>();
+	private echoCbs = new KeyedListeners<EchoChange>();
+
+	/** `onRow` hears of every new event, once its echo is gone. */
+	constructor(private onRow: (id: string, ev: AgentEvent, echo: AgentEvent | null) => void = () => {}) {}
 
 	appendEvent(id: string, ev: AgentEvent) {
 		// Defense-in-depth against duplicate live delivery: drop an
@@ -37,7 +45,8 @@ export class SessionStreams {
 		// `▷ User:` text form) confirms an optimistic reply — drop it from the
 		// pending store so it isn't re-seeded as a stale duplicate on resub.
 		const turnId = turnIdOf(ev);
-		const key = userMsgKey(ev);
+		const key = userWordsKey(ev);
+		let echo: AgentEvent | null = null;
 		if (turnId !== null || key !== null) {
 			const opt = this.optimistic.get(id);
 			if (opt) {
@@ -47,10 +56,16 @@ export class SessionStreams {
 				const sent = this.sent.get(id) ?? new Map<string, string | null>();
 				const own = turnId !== null ? sent.get(turnId) : undefined;
 				const known = own !== undefined && (own === key || key === null || ![...sent.values()].includes(key));
-				const at = opt.findIndex((o) => (known ? turnIdOf(o) === turnId : key !== null && userMsgKey(o) === key));
-				if (at >= 0) this.optimistic.set(id, opt.toSpliced(at, 1));
+				const at = opt.findIndex((o) => (known ? turnIdOf(o) === turnId : key !== null && userWordsKey(o) === key));
+				if (at >= 0) {
+					echo = opt[at];
+					this.optimistic.set(id, opt.toSpliced(at, 1));
+					// The view tells the two are one by the turn id alone.
+					if (turnIdOf(echo) !== turnId) this.echoCbs.emit(id, { gone: echo });
+				}
 			}
 		}
+		this.onRow(id, ev, echo);
 		this.streamCbs.emit(id, ev);
 	}
 
@@ -70,7 +85,7 @@ export class SessionStreams {
 		const turnId = turnIdOf(ev);
 		if (turnId === null) return;
 		const sent = this.sent.get(id) ?? new Map<string, string | null>();
-		this.sent.set(id, sent.set(turnId, userMsgKey(ev)));
+		this.sent.set(id, sent.set(turnId, userWordsKey(ev)));
 		if (sent.size > SENT_KEPT) sent.delete(sent.keys().next().value as string);
 	}
 
@@ -80,6 +95,21 @@ export class SessionStreams {
 	dropOptimistic(id: string, ts: number) {
 		const opt = this.optimistic.get(id);
 		if (opt) this.optimistic.set(id, opt.filter((o) => o.ts !== ts));
+	}
+
+	/** An echo of a message that this page did not send itself. */
+	showEcho(id: string, ev: AgentEvent) {
+		this.recordOptimistic(id, ev);
+		this.echoCbs.emit(id, { shown: ev });
+	}
+
+	hideEcho(id: string, ev: AgentEvent, lost = false) {
+		this.dropOptimistic(id, ev.ts);
+		this.echoCbs.emit(id, { gone: ev, lost });
+	}
+
+	onEcho(id: string, cb: (change: EchoChange) => void): () => void {
+		return this.echoCbs.add(id, cb);
 	}
 
 	/** Snapshot of buffered events for a session (seed for a freshly-opened

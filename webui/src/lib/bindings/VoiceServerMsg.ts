@@ -33,7 +33,21 @@ sent: boolean,
 /**
  * It was a command: understood, with nothing to send.
  */
-quiet?: boolean, } | { "type": "attached", id: string, } | { "type": "undelivered", session_id: string, text: string, } | { "type": "pong", } | { "type": "session", session_id: string, name: string, 
+quiet?: boolean, } | { "type": "attached", id: string, } | { "type": "undelivered", session_id: string, text: string, 
+/**
+ * As in `handed`, when there was one for this message.
+ */
+turn_id?: string, } | { "type": "handed", session_id: string, turn_id: string, 
+/**
+ * The whole message as the session gets it, with what cctui wrote
+ * around the words.
+ */
+text: string, 
+/**
+ * A follow-up that is starting has it as its instruction. Only
+ * should that fail does it go to the session itself.
+ */
+instruction?: boolean, } | { "type": "received", session_id: string, turn_id: string, } | { "type": "pong", } | { "type": "session", session_id: string, name: string, 
 /**
  * It continues the one before: what is being said goes on.
  */

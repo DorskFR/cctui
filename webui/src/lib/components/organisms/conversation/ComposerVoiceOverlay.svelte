@@ -1,17 +1,13 @@
 <script lang="ts">
 	import type { DictationSession } from '#lib/voice/dictationSession.svelte.ts';
-	import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 	import DictationBar from './DictationBar.svelte';
-	import LiveVoiceBar from './LiveVoiceBar.svelte';
 
 	let {
 		dictation,
-		live,
 		lead,
 		trail
 	}: {
 		dictation: DictationSession;
-		live?: LiveVoice;
 		/** Widths of the field's leading tools and of its Send slot, left uncovered. */
 		lead: number;
 		trail: number;
@@ -22,11 +18,7 @@
 	<div class="cover"></div>
 	<div class="strip" style:padding-inline-start="{lead}px" style:padding-inline-end="{trail}px">
 		<div class="bar">
-			{#if live?.active}
-				<LiveVoiceBar voice={live} />
-			{:else}
-				<DictationBar {dictation} confirm={false} />
-			{/if}
+			<DictationBar {dictation} confirm={false} />
 		</div>
 	</div>
 </div>

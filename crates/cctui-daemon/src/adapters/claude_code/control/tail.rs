@@ -248,7 +248,7 @@ mod tests {
         let (mut d, mut rx) = driver();
         let turn = uuid::Uuid::new_v4();
         write_main_transcript(&d, "abcd1234", &[&user_line("line-1", "ship it")]);
-        d.note_turn("abcd1234-uuid", Some(turn));
+        d.note_turn("abcd1234-uuid", "ship it", Some(turn));
 
         d.apply_snapshot(vec![snap("abcd1234", "working", None)]).await;
         assert_eq!(

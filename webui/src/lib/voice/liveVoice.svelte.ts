@@ -130,7 +130,11 @@ interface Utterance {
 	messages: (string | ArrayBuffer)[];
 	bytes: number;
 	over: boolean;
+	/** The user has the words back. */
+	returned?: boolean;
 }
+
+const inWriting = (said: readonly Utterance[]) => said.some((u) => u.over && !u.returned);
 
 interface Ping {
 	/** When the wait for a sign of life started. */
@@ -186,7 +190,13 @@ export interface LiveVoiceDeps {
 	/** Voice is over, and its last words did not reach the session. */
 	notSent?: () => void;
 	/** A message that had left did not reach the session. */
-	undelivered?: (sessionId: string, text: string) => void;
+	undelivered?: (sessionId: string, text: string, turn?: string) => void;
+	/** A message left for a session; `turn` is the one it starts there. */
+	handed?: (message: Extract<VoiceServerMsg, { type: 'handed' }>) => void;
+	received?: (sessionId: string, turn: string) => void;
+	/** What was said to this session in `call` is being written down; `null`
+	 *  once nothing is. */
+	writing?: (call: string, sessionId: string | null) => void;
 	/** The call ended before these sessions could say what they had to. */
 	unheard?: (sessions: string[]) => void;
 	/** The files of this `attach` went with a message. */
@@ -293,6 +303,10 @@ export class LiveVoice {
 	/** The start of speech that answers another session, until audio of it is
 	 *  kept: without it the server would take it for the one the talk is with. */
 	private opening: string | null = null;
+	/** Whom the words being written down are for, when not the session the talk
+	 *  is with. */
+	private addressee: string | null = null;
+	private toldWriting: string | null = null;
 	/** Utterances this connection has already delivered. */
 	private delivered = 0;
 	/** Names this conversation to the server across its connections. */
@@ -583,6 +597,7 @@ export class LiveVoice {
 			if (this.question === 'answered') this.closeQuestion();
 			this.undelivered.splice(0, news);
 			this.dealt = utterances;
+			this.tellWriting();
 		}
 		if (this.resuming && this.socket) this.reopened(this.socket);
 	}
@@ -681,10 +696,15 @@ export class LiveVoice {
 		let failed = false;
 		let told = !!sock;
 
+		const to = this.addressee ?? this.sessionId;
+		// Goes on once the call itself has nothing in writing any more.
+		const write = (going = inWriting(left)) => this.deps.writing?.(`${conversation} last`, going ? to : null);
+		write();
 		const deal = (n: number) => {
 			if (n <= 0) return;
 			left.splice(0, n);
 			dealt += n;
+			write();
 		};
 		const say = (s: SocketLike) => {
 			for (const u of left) for (const m of u.messages) s.send(m);
@@ -695,6 +715,7 @@ export class LiveVoice {
 				setTimeout(again, RETRY_MS[Math.min(tries++, RETRY_MS.length - 1)]);
 				return;
 			}
+			write(false);
 			this.toldUnsent = false;
 			this.unsent();
 			this.deps.notSent?.();
@@ -738,7 +759,15 @@ export class LiveVoice {
 						if (!msg.sent) this.deps.notSent?.();
 						break;
 					case 'undelivered':
+						if (!msg.turn_id) write(false);
 						this.returned(msg);
+						break;
+					case 'handed':
+						this.deps.handed?.(msg);
+						write(false);
+						break;
+					case 'received':
+						this.deps.received?.(msg.session_id, msg.turn_id);
 						break;
 					case 'error':
 						failed = true;
@@ -796,6 +825,7 @@ export class LiveVoice {
 
 	private closeQuestion() {
 		this.question = null;
+		this.tellWriting();
 		this.deps.talk?.({ type: 'closed' });
 	}
 
@@ -812,7 +842,11 @@ export class LiveVoice {
 			this.hearing = false;
 		}
 		this.opening = null;
-		for (const u of this.undelivered) u.messages = [JSON.stringify({ type: 'utterance_end' })];
+		for (const u of this.undelivered) {
+			u.messages = [JSON.stringify({ type: 'utterance_end' })];
+			u.returned = true;
+		}
+		this.tellWriting();
 		this.unsent();
 		this.deps.notSent?.();
 	}
@@ -1025,6 +1059,7 @@ export class LiveVoice {
 	/** Takes back the message that is about to go. */
 	cancelHold() {
 		if (this.question) this.question = 'answered';
+		this.tellWriting(false);
 		this.send({ type: 'cancel' });
 		this.deps.talk?.({ type: 'silent' });
 	}
@@ -1032,6 +1067,8 @@ export class LiveVoice {
 	/** Says whom the unclear message was for. */
 	answer(sessionId: string) {
 		if (this.question) this.question = 'answered';
+		this.addressee = sessionId;
+		this.tellWriting();
 		this.lastSentAt = Date.now();
 		this.send({ type: 'answer', session_id: sessionId });
 	}
@@ -1307,6 +1344,7 @@ export class LiveVoice {
 
 	private announce() {
 		const to = this.up.answers(Date.now());
+		if (to || !inWriting(this.undelivered)) this.addressee = to ?? null;
 		this.hushUp();
 		this.send({ type: 'speech_start', ...(to && to !== this.sessionId && { to }) });
 		this.gate.speechStart();
@@ -1458,7 +1496,10 @@ export class LiveVoice {
 				break;
 			case 'transcript':
 				this.transcript = msg.text;
-				if (this.question) this.question = 'answered';
+				if (this.question) {
+					this.question = 'answered';
+					this.tellWriting();
+				}
 				this.deps.talk?.({ type: 'said', session: this.sessionId, text: msg.text });
 				this.error = null;
 				if (!this.chunker.active) {
@@ -1502,13 +1543,29 @@ export class LiveVoice {
 				this.delivered = msg.utterances;
 				if (msg.sent) this.heard = [];
 				if (this.question === 'answered') this.question = null;
+				if (!inWriting(this.undelivered)) this.addressee = null;
+				this.tellWriting();
 				this.dealtWith(msg);
 				this.deps.talk?.({ type: 'settled' });
 				break;
 			case 'undelivered':
+				if (!msg.turn_id) {
+					for (const u of this.undelivered) u.returned = u.over;
+					this.tellWriting();
+				}
 				this.returned(msg);
 				break;
+			case 'handed':
+				this.deps.handed?.(msg);
+				// Now its words stand there; `delivered` follows.
+				this.tellWriting(false);
+				break;
+			case 'received':
+				this.deps.received?.(msg.session_id, msg.turn_id);
+				break;
 			case 'hold':
+				this.addressee = msg.session_id;
+				this.tellWriting();
 				this.deps.talk?.({ type: 'hold', session: msg.session_id, text: msg.text, ms: msg.ms });
 				break;
 			case 'queued':
@@ -1520,6 +1577,7 @@ export class LiveVoice {
 				break;
 			case 'ask':
 				this.question = 'open';
+				this.tellWriting();
 				this.deps.talk?.({ type: 'ask', session: this.sessionId, text: msg.text, sessions: msg.sessions });
 				break;
 			case 'waiting':
@@ -1527,6 +1585,7 @@ export class LiveVoice {
 				break;
 			case 'superseded':
 				this.up.renamed(msg.from, msg.to);
+				if (this.addressee === msg.from) this.addressee = msg.to;
 				this.deps.talk?.({ type: 'superseded', from: msg.from, to: msg.to });
 				this.passOn(msg.from, msg.to);
 				break;
@@ -1562,6 +1621,8 @@ export class LiveVoice {
 					this.minGen = Math.max(this.minGen, this.lineGen + 1);
 				}
 				this.sessionId = msg.session_id;
+				if (!msg.follows) this.addressee = null;
+				this.tellWriting();
 				this.deps.moved?.(msg.session_id, msg.name);
 				if (this.picked === msg.session_id) {
 					const turn = this.up.take(msg.session_id, Date.now());
@@ -1582,11 +1643,19 @@ export class LiveVoice {
 		this.toldUnsent = false;
 	}
 
-	private returned({ session_id, text }: { session_id: string; text: string }) {
+	/** The question is about words that are written down already. */
+	private tellWriting(going = this.question !== 'open' && inWriting(this.undelivered)) {
+		const to = going ? (this.addressee ?? this.sessionId) : null;
+		if (to === this.toldWriting) return;
+		this.toldWriting = to;
+		this.deps.writing?.(this.conversation, to);
+	}
+
+	private returned({ session_id, text, turn_id }: { session_id: string; text: string; turn_id?: string }) {
 		this.toldUnsent = false;
 		this.unsent();
 		this.endAwait();
-		this.deps.undelivered?.(session_id, text);
+		this.deps.undelivered?.(session_id, text, ...(turn_id ? [turn_id] : []));
 	}
 
 	private unsent() {
@@ -1687,6 +1756,7 @@ export class LiveVoice {
 			this.dealt++;
 			if (!this.retry) this.delivered++;
 		}
+		if (last) this.tellWriting();
 	}
 
 	private fail(message: string) {
@@ -1730,6 +1800,8 @@ export class LiveVoice {
 		this.chunker.setLivePartMs(null);
 		this.chunker.setMinPartMs(null);
 		this.undelivered = [];
+		this.tellWriting();
+		this.addressee = null;
 		this.opening = null;
 		this.delivered = 0;
 		this.paused = false;

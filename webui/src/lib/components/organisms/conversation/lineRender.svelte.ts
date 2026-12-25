@@ -17,6 +17,7 @@ export interface LineRendererOpts {
 	events: () => AgentEvent[];
 	scheduledTurns: () => LineBuildCtx['scheduledTurns'];
 	pending: () => DeliveryState['pending'];
+	handed?: () => DeliveryState['handed'];
 	failed: () => DeliveryState['failed'];
 	retrying: () => DeliveryState['retrying'];
 	askPreamble: () => string | null | undefined;
@@ -95,6 +96,7 @@ export class LineRenderer {
 	lines: Line[] = $derived.by(() =>
 		this.#build(this.#o.events(), this.#ctx, {
 			pending: this.#o.pending(),
+			handed: this.#o.handed?.(),
 			failed: this.#o.failed(),
 			retrying: this.#o.retrying()
 		})

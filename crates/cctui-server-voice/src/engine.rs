@@ -96,6 +96,10 @@ pub trait VoiceBackend: Send + Sync + 'static {
     }
     /// The user ended this call.
     fn ends(&self, _conversation: String) {}
+    /// The user's messages that left and have not arrived, oldest first.
+    fn on_their_way(&self) -> impl Future<Output = Vec<OnItsWay>> + Send {
+        async { Vec::new() }
+    }
     /// Tells the user's conversations on every pod.
     fn publish(&self, _event: Parting) {}
     /// Takes `conversation` over from its previous connection, wherever that is.
@@ -214,9 +218,42 @@ pub enum Delivery {
     /// It is kept under this id until its daemon has confirmed it, whatever
     /// becomes of this connection. [`Signal::Settled`] says how it went.
     Kept(Uuid),
-    /// A follow-up starts and gets it, or, should that fail, the session it
-    /// was for: it is not to be sent again.
-    Handed,
+    /// A follow-up is starting. As its `instruction` the follow-up has the
+    /// message already, or, should it fail, the session it was for gets it;
+    /// else it goes to the one that has started. It is kept like
+    /// [`Self::Kept`], and not to be sent again.
+    Handed {
+        id: Uuid,
+        instruction: bool,
+    },
+}
+
+impl Delivery {
+    /// What it is kept under, and whether it is a follow-up's instruction.
+    const fn kept(self) -> Option<(Uuid, bool)> {
+        match self {
+            Self::Sent => None,
+            Self::Kept(id) => Some((id, false)),
+            Self::Handed { id, instruction } => Some((id, instruction)),
+        }
+    }
+}
+
+/// A message that left for `session_id` and has not arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnItsWay {
+    pub session_id: String,
+    pub id: Uuid,
+    /// As it was handed to [`VoiceBackend::send_message`].
+    pub text: String,
+    /// As in [`Delivery::Handed`].
+    pub instruction: bool,
+}
+
+impl From<OnItsWay> for VoiceServerMsg {
+    fn from(OnItsWay { session_id, id, text, instruction }: OnItsWay) -> Self {
+        Self::Handed { session_id, turn_id: id.to_string(), text, instruction }
+    }
 }
 
 /// The session that continues another one.
@@ -1136,6 +1173,7 @@ impl<B: VoiceBackend> Ear<B> {
         let taken = self.attachments.ready(&[named, to.clone()]).await;
         let text = taken.as_ref().map_or_else(|| text.clone(), |t| t.with(&text));
         let message = spoken_prompt(&text, style);
+        let whole = message.clone();
         let _ = self.heard.send(Heard::Sending { to: to.clone(), message: message.clone() }).await;
         let backend = self.backend.clone();
         let left = Arc::new(OnceLock::new());
@@ -1150,15 +1188,22 @@ impl<B: VoiceBackend> Ear<B> {
             let attached = VoiceServerMsg::Attached { id: taken.id };
             let _ = self.out.send(Outbound::Control(attached)).await;
         }
+        if let Some(Ok(())) = &dealt
+            && let Some((id, instruction)) = left.get().copied().and_then(Delivery::kept)
+        {
+            let session_id = session_id.clone();
+            let handed = OnItsWay { session_id, id, text: whole, instruction };
+            let _ = self.out.send(Outbound::Control(handed.into())).await;
+        }
         match dealt {
             Some(Ok(())) => match left.get() {
-                Some(Delivery::Handed) => Heard::Handed(utterances),
+                Some(Delivery::Handed { .. }) => Heard::Handed(utterances),
                 Some(Delivery::Kept(id)) => Heard::Kept(utterances, *id),
                 Some(Delivery::Sent) | None => Heard::Sent(utterances),
             },
             Some(Err(message)) => {
                 self.error(message).await;
-                let lost = VoiceServerMsg::Undelivered { session_id, text: words };
+                let lost = VoiceServerMsg::Undelivered { session_id, text: words, turn_id: None };
                 let _ = self.out.send(Outbound::Control(lost)).await;
                 let _ = self.heard.send(Heard::Say(NOT_DELIVERED.to_owned())).await;
                 Heard::Failed
@@ -1698,6 +1743,8 @@ impl<B: VoiceBackend> Engine<B> {
 
     /// The daemon of `session` has message `id`.
     async fn arrived(&mut self, id: Uuid, session: String) {
+        let (session_id, turn_id) = (session.clone(), id.to_string());
+        self.send(VoiceServerMsg::Received { session_id, turn_id }).await;
         let Some(at) = self.kept.iter().position(|known| *known == id) else {
             self.early.push((id, session));
             let over = self.early.len().saturating_sub(EARLY_FATES);
@@ -1726,7 +1773,8 @@ impl<B: VoiceBackend> Engine<B> {
                     self.turns.unsent();
                     self.turn_active = false;
                 }
-                let lost = VoiceServerMsg::Undelivered { session_id: session, text };
+                let turn_id = Some(id.to_string());
+                let lost = VoiceServerMsg::Undelivered { session_id: session, text, turn_id };
                 self.send(lost).await;
                 self.say(NOT_DELIVERED, None).await;
                 self.emit_state().await;
@@ -1824,6 +1872,12 @@ impl<B: VoiceBackend> Engine<B> {
         let utterances = claim.base();
         *self.claim.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(claim);
         let ticket = self.floor.as_ref().map(|floor| floor.ticket.to_string());
+        if again {
+            // First: a browser that has nothing left to say closes on `resumed`.
+            for message in self.backend.on_their_way().await {
+                self.send(message.into()).await;
+            }
+        }
         self.send(VoiceServerMsg::Resumed { utterances, ticket }).await;
     }
 
@@ -2629,6 +2683,7 @@ mod tests {
         hands_over: AtomicBool,
         /// Messages are kept, under this id, until somebody confirms them.
         keeps: Option<Uuid>,
+        on_their_way: Vec<OnItsWay>,
         refuses: bool,
         /// A plan (`true`) or question open in every session.
         open: Mutex<Option<bool>>,
@@ -2831,10 +2886,13 @@ mod tests {
                 return Err("db error".into());
             }
             Ok(if self.hands_over.load(Ordering::SeqCst) {
-                Delivery::Handed
+                Delivery::Handed { id: Uuid::nil(), instruction: true }
             } else {
                 self.keeps.map_or(Delivery::Sent, Delivery::Kept)
             })
+        }
+        async fn on_their_way(&self) -> Vec<OnItsWay> {
+            self.on_their_way.clone()
         }
         fn desk(&self) -> Option<SharedDesk> {
             self.desk.clone()
@@ -4941,6 +4999,72 @@ mod tests {
         Outbound::Control(VoiceServerMsg::Delivered { utterances: 1, sent, quiet })
     }
 
+    fn is_handed(f: &Outbound) -> bool {
+        matches!(f, Outbound::Control(VoiceServerMsg::Handed { .. }))
+    }
+
+    fn received(session: &str, id: Uuid) -> Outbound {
+        let (session_id, turn_id) = (session.to_owned(), id.to_string());
+        Outbound::Control(VoiceServerMsg::Received { session_id, turn_id })
+    }
+
+    #[tokio::test]
+    async fn the_page_hears_which_session_has_the_words_and_under_which_turn() {
+        let id = Uuid::new_v4();
+        let mut h = keeping(id).await;
+        let frames = hear(&mut h, "Is it done?").await;
+        let text = Mock::log(&h.mock.sent).remove(0);
+        assert!(text.ends_with("Is it done?"), "{text}");
+        let handed = OnItsWay { session_id: "a".into(), id, text, instruction: false };
+        let at = |f: &Outbound| frames.iter().position(|g| g == f);
+        let handed = at(&Outbound::Control(handed.into()));
+        assert!(handed.is_some() && handed < at(&told(true, true)), "{frames:?}");
+        settle(&h, id, "a2", VoiceFate::Arrived).await;
+        assert!(h.quiet().await.contains(&received("a2", id)), "where it went in the end");
+    }
+
+    #[tokio::test]
+    async fn a_message_that_starts_a_follow_up_is_told_as_its_instruction() {
+        let mut h = alone().await;
+        h.mock.hands_over.store(true, Ordering::SeqCst);
+        let frames = hear(&mut h, "Is it done?").await;
+        let instruction = frames.iter().any(|f| {
+            matches!(f, Outbound::Control(VoiceServerMsg::Handed { instruction: true, .. }))
+        });
+        assert!(instruction, "{frames:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_is_still_on_its_way_is_told_again_on_the_next_connection() {
+        let message = OnItsWay {
+            session_id: "a".into(),
+            id: Uuid::new_v4(),
+            text: "Is it done?".into(),
+            instruction: false,
+        };
+        let mock = Arc::new(Mock { on_their_way: vec![message.clone()], ..Mock::default() });
+        let mut h = connect(mock, Prefs::default());
+        let resume = |again| {
+            Inbound::Control(VoiceClientMsg::Resume {
+                conversation: "c".into(),
+                utterances: 0,
+                again,
+                heard: String::new(),
+                ticket: None,
+                device: None,
+                silent: false,
+                plays: false,
+            })
+        };
+        let resumed = |f: &Outbound| matches!(f, Outbound::Control(VoiceServerMsg::Resumed { .. }));
+        h.inbound.send(resume(false)).await.unwrap();
+        let first = h.collect_until(resumed).await;
+        assert!(!first.iter().any(is_handed), "a call that starts has sent nothing: {first:?}");
+        h.inbound.send(resume(true)).await.unwrap();
+        let frames = h.collect_until(resumed).await;
+        assert!(frames.contains(&Outbound::Control(message.into())), "{frames:?}");
+    }
+
     #[tokio::test]
     async fn a_message_counts_as_sent_once_its_daemon_has_confirmed_it() {
         let id = Uuid::new_v4();
@@ -4959,7 +5083,7 @@ mod tests {
         let id = Uuid::new_v4();
         let mut h = keeping(id).await;
         settle(&h, id, "a", VoiceFate::Arrived).await;
-        assert!(h.quiet().await.is_empty());
+        assert_eq!(h.quiet().await, [received("a", id)]);
         h.inbound.send(Inbound::Audio(Bytes::from_static(b"Is it done?"))).await.unwrap();
         assert!(h.quiet().await.contains(&told(true, false)));
     }
@@ -4975,8 +5099,11 @@ mod tests {
         assert!(heard.starts_with("Android can't be reached."), "{heard}");
         settle(&h, id, "a", VoiceFate::Lost { text: "Is it done?".into() }).await;
         let frames = h.quiet().await;
-        let lost =
-            VoiceServerMsg::Undelivered { session_id: "a".into(), text: "Is it done?".into() };
+        let lost = VoiceServerMsg::Undelivered {
+            session_id: "a".into(),
+            text: "Is it done?".into(),
+            turn_id: Some(id.to_string()),
+        };
         assert!(frames.contains(&Outbound::Control(lost)), "{frames:?}");
         assert!(!frames.contains(&told(true, false)), "{frames:?}");
         let heard = Mock::log(&h.mock.synthesized).join(" ");
@@ -4991,9 +5118,13 @@ mod tests {
         let mut h = start(mock, Prefs::default()).await;
         h.inbound.send(Inbound::Audio(Bytes::from_static(b"Is it done?"))).await.unwrap();
         let frames = h.quiet().await;
-        let lost =
-            VoiceServerMsg::Undelivered { session_id: "a".into(), text: "Is it done?".into() };
+        let lost = VoiceServerMsg::Undelivered {
+            session_id: "a".into(),
+            text: "Is it done?".into(),
+            turn_id: None,
+        };
         assert!(frames.contains(&Outbound::Control(lost)), "{frames:?}");
+        assert!(!frames.iter().any(is_handed), "it never left: {frames:?}");
         assert!(Mock::log(&h.mock.synthesized).join(" ").ends_with(NOT_DELIVERED));
     }
 

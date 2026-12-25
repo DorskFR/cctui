@@ -13,6 +13,7 @@ import { echo } from './echo.svelte.ts';
 import { SpokenFiles } from './spokenFiles.ts';
 import { SpeechPlayer } from './player.ts';
 import { TonePlayer } from './tones.ts';
+import { ws } from '#lib/ws.svelte.ts';
 import { sessionVoices } from './sessionVoices.svelte.ts';
 import { inQuietHours } from './quietHours.ts';
 import { remember } from './voiceName.ts';
@@ -65,6 +66,8 @@ export class LiveSession {
 
 	/** Counts the calls: each is told anew what is attached. */
 	calls = $state(0);
+	/** The sessions whose words are being written down, by call. */
+	#writing = $state.raw<ReadonlyMap<string, string>>(new Map());
 	/** What is attached in the message fields, for the next spoken message. */
 	readonly files = new SpokenFiles((session, id, files) => this.voice.attach(session, id, files));
 
@@ -94,13 +97,26 @@ export class LiveSession {
 					if (id) this.onAway?.(device, () => this.start(id, name));
 				},
 				notSent: () => this.onNotSent?.(),
-				undelivered: (id, text) => this.onUndelivered?.(id, text),
+				undelivered: (id, text, turn) => {
+					if (!turn || ws.spokenLost(turn, id, text)) this.onUndelivered?.(id, text);
+				},
+				handed: (message) => ws.spokenHanded(message),
+				received: (id, turn) => ws.spokenArrived(turn, id),
+				writing: (call, id) => {
+					const next = new Map(this.#writing);
+					if (id) next.set(call, id);
+					else next.delete(call);
+					this.#writing = next;
+				},
 				unheard: (ids) => {
 					const names = ids.map((id) => settings.voice.sessions.find((s) => s.id === id)?.name).filter((n) => !!n);
 					if (names.length) this.onUnheard?.(names as string[], ids[0]);
 				},
 				talk: (event) => {
-					if (event.type === 'superseded') this.renewed(event.from, event.to);
+					if (event.type === 'superseded') {
+						this.renewed(event.from, event.to);
+						ws.spokenFollowed(event.from, event.to);
+					}
 					this.talk.on(event);
 				},
 				attached: (id) => this.files.gone(id),
@@ -136,6 +152,11 @@ export class LiveSession {
 	/** What is said may go to this session. */
 	reaches(id: string): boolean {
 		return this.active && (this.sessionId === id || settings.voice.sessions.some((s) => s.id === id));
+	}
+
+	/** What was just said to this session is not in its conversation yet. */
+	writes(id: string): boolean {
+		return [...this.#writing.values()].includes(id);
 	}
 
 	isFor(id: string): boolean {

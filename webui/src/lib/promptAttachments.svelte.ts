@@ -219,8 +219,18 @@ export class PromptAttachments {
 		if (!this.files.length) return text;
 		this.uploading = true;
 		try {
-			const { paths } = await stageFiles(this.files);
-			const prose = prefixImageTokens(rewriteFileTokens(text, this.files, paths), this.files, paths);
+			const staged = [...this.files];
+			const uploaded = await stageFiles(staged);
+			// What a spoken message took along meanwhile does not go a second time.
+			const left = new Set(this.files.map(fileId));
+			const files = staged.filter((f) => left.has(fileId(f)));
+			const paths = uploaded.paths.filter((_, i) => !staged[i] || left.has(fileId(staged[i])));
+			const own = withoutTokens(
+				text,
+				staged.filter((f) => !left.has(fileId(f)))
+			);
+			if (!paths.length) return own;
+			const prose = prefixImageTokens(rewriteFileTokens(own, files, paths), files, paths);
 			const list = paths.map((p) => `- ${p}`).join('\n');
 			const header = paths.length === 1 ? 'Attached file:' : `Attached files (${paths.length}):`;
 			this.files = [];
