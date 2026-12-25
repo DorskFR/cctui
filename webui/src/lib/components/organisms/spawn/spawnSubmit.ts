@@ -40,6 +40,8 @@ export function fileSetKey(files: File[]): string {
  *  re-sent only when the set changed since the last upload; autosave leaves
  *  them in the browser until the user saves, schedules or launches. */
 async function persistDraft(sf: SpawnForm, withFiles: boolean): Promise<string> {
+	const stored = withFiles ? sf.loadDraftFiles() : null;
+	if (stored) await stored;
 	const body = sf.draftBody();
 	const files = withFiles ? [...sf.uploadFiles] : [];
 	const key = fileSetKey(files);
@@ -57,6 +59,7 @@ async function persistDraft(sf: SpawnForm, withFiles: boolean): Promise<string> 
 		}
 	}
 	const res = await sf.actions.spawn({ ...body, save_draft: true }, files);
+	sf.draftFilesLoaded = true;
 	sf.draftId = String(res.command_id);
 	if (withFiles) sf.syncedFileSet = key;
 	return sf.draftId;
@@ -145,6 +148,8 @@ async function launch(sf: SpawnForm, body: SpawnRequest, rewritten: boolean) {
 export async function spawnOnMachine(sf: SpawnForm) {
 	sf.cancelAutosave();
 	sf.spawnFailure = null;
+	const stored = sf.loadDraftFiles();
+	if (stored) await stored;
 	const body: SpawnRequest = sf.buildSpawnBody();
 	if (sf.dictated && body.prompt) body.dictated = true;
 	const invite = hasFeature('federation') ? findInvite(sf.form.prompt) : null;

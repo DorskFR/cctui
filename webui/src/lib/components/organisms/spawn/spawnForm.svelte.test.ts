@@ -34,6 +34,7 @@ const launchDraft = vi.fn();
 const scheduleDraftLaunch = vi.fn();
 const dispatch = vi.fn();
 const attachLabel = vi.fn();
+const sessionAttachments = vi.fn();
 
 vi.mock('#lib/queries/index.ts', () => {
 	const q = <T>(data: T) => ({ data, isLoading: false, isError: false });
@@ -65,7 +66,8 @@ vi.mock('#lib/queries/index.ts', () => {
 		endpoints: {
 			machineDirs: async () => [],
 			sessions: () => listSessions(),
-			session: async () => ({})
+			session: async () => ({}),
+			sessionAttachments: (id: string) => sessionAttachments(id)
 		}
 	};
 });
@@ -135,6 +137,7 @@ beforeEach(async () => {
 	scheduleDraftLaunch.mockReset().mockResolvedValue(undefined);
 	dispatch.mockReset().mockResolvedValue({ dispatcher: 'k8s-a', handle: 'jobs/1' });
 	attachLabel.mockReset().mockResolvedValue(undefined);
+	sessionAttachments.mockReset().mockResolvedValue([]);
 });
 afterEach(() => {
 	stop?.();
@@ -609,6 +612,74 @@ describe('SpawnForm draft attachments', () => {
 	});
 });
 
+
+describe('SpawnForm on a draft saved with files', () => {
+	const prefill = { machine_id: 'm-uuid-1', working_dir: '/w', prompt: 'see [shot.png]', draft_id: 'd-1' };
+	const names = (files: File[]) => files.map((f) => f.name);
+	const fetchBlob = vi.fn();
+
+	beforeEach(() => {
+		sessionAttachments.mockResolvedValue([{ name: 'shot.png', hash: 'h1', content_type: 'image/png' }]);
+		fetchBlob.mockReset().mockImplementation(async () => new Response('png'));
+		vi.stubGlobal('fetch', fetchBlob);
+		spawn.mockResolvedValue({ command_id: 'c-1', session_id: null });
+		updateDraft.mockResolvedValue({ command_id: 'd-1', status: 'draft' });
+		setDraftAttachments.mockResolvedValue([]);
+	});
+	afterEach(() => vi.unstubAllGlobals());
+
+	it('launches with them', async () => {
+		const sf = open({ prefill });
+		await spawnOnMachine(sf);
+		expect(sessionAttachments).toHaveBeenCalledWith('d-1');
+		expect(fetchBlob.mock.calls.some(([url]) => String(url).endsWith('/sessions/d-1/blobs/h1'))).toBe(true);
+		expect(names(spawn.mock.calls[0][1])).toEqual(['shot.png']);
+	});
+
+	it('sends them again only once the set has changed, and then all of it', async () => {
+		await saveDraft(open({ prefill }));
+		expect(setDraftAttachments).not.toHaveBeenCalled();
+		stop?.();
+
+		const sf = open({ prefill });
+		sf.files = [new File(['md'], 'notes.md')];
+		await saveDraft(sf);
+		expect(setDraftAttachments).toHaveBeenCalledTimes(1);
+		expect(names(setDraftAttachments.mock.calls[0][1])).toEqual(['shot.png', 'notes.md']);
+	});
+
+	it('does not bring back one that was removed before the form was closed', async () => {
+		const sf = open({ prefill });
+		await vi.waitFor(() => expect(names(sf.files)).toEqual(['shot.png']));
+		sf.att.remove('shot.png');
+		flushSync();
+		stop?.();
+
+		const again = open();
+		await settle();
+		expect(again.draftId).toBe('d-1');
+		await saveDraft(again);
+		expect(setDraftAttachments.mock.calls).toEqual([['d-1', []]]);
+	});
+
+	it('starts nothing while they cannot be read, and tries again', async () => {
+		fetchBlob.mockImplementation(async () => new Response('{}', { status: 403 }));
+		const sf = open({ prefill });
+		await expect(spawnOnMachine(sf)).rejects.toThrow();
+		expect(spawn).not.toHaveBeenCalled();
+		fetchBlob.mockImplementation(async () => new Response('png'));
+		await spawnOnMachine(sf);
+		expect(names(spawn.mock.calls[0][1])).toEqual(['shot.png']);
+	});
+
+	it('goes on without one the server has lost, and stores the set anew', async () => {
+		fetchBlob.mockImplementation(async () => new Response('', { status: 404 }));
+		const sf = open({ prefill });
+		await vi.waitFor(() => expect(sf.form.prompt).toBe('see'));
+		await saveDraft(sf);
+		expect(setDraftAttachments.mock.calls[0]).toEqual(['d-1', []]);
+	});
+});
 
 describe('SpawnForm native-id launch confirmation', () => {
 	it('clears the dock and its persisted draft when Codex registers without an ack', async () => {

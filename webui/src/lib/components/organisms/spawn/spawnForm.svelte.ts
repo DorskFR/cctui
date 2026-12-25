@@ -28,7 +28,7 @@ import {
 	FOLLOWUP_ARCHIVE_SOURCE,
 	normalizeDir
 } from '#lib/drafts.ts';
-import { attachmentStore } from '#lib/attachmentStore.ts';
+import { attachmentStore, dropMissingTokens } from '#lib/attachmentStore.ts';
 import { PromptAttachments } from '#lib/promptAttachments.svelte.ts';
 import { BRIEF_FILE_NAME, takeFollowupFiles } from '#lib/followup.ts';
 import { settings } from '#lib/settings.svelte.ts';
@@ -58,11 +58,13 @@ import { hasFeature } from '#lib/features.svelte.ts';
 import {
 	autosave,
 	dispatchToK8s,
+	fileSetKey,
 	saveDraft,
 	scheduleLaunch as queueLaunch,
 	scheduleRepeat as queueRepeat,
 	spawnOnMachine
 } from './spawnSubmit';
+import { storedDraftFiles } from './draftFiles';
 import type { RepeatDraftRequest } from '@bindings/RepeatDraftRequest';
 
 const PERSIST_DELAY_MS = 300;
@@ -150,8 +152,15 @@ export class SpawnForm {
 		return this.canAttach ? this.att.files : [];
 	}
 	private filesRestored = $state(false);
-	/** `fileSetKey` of the files the draft row holds; '' = none. */
-	syncedFileSet = '';
+	/** `fileSetKey` of the files the draft row holds; '' = none, null = not to
+	 *  be relied on. */
+	syncedFileSet: string | null = '';
+	/** The files stored with the draft are in the list. */
+	draftFilesLoaded: boolean;
+	private draftFilesLoading: Promise<void> | null = null;
+	private localFiles: Promise<void> = Promise.resolve();
+	private readonly slotOfDraft: boolean;
+	private closed = false;
 	archiveSource = $state(false);
 	busy = $state(false);
 	selectedProfileId = $state<string | null>(null);
@@ -313,6 +322,9 @@ export class SpawnForm {
 		const seed = seedForm(prefill, this.slotKey);
 		this.form = seed.form;
 		this.draftId = seed.draftId;
+		this.draftFilesLoaded = seed.draftFilesLoaded;
+		if (seed.draftFilesLoaded) this.syncedFileSet = null;
+		this.slotOfDraft = seed.slotOfDraft;
 		this.envRows = seed.envRows;
 		this.recall = new SpawnRecall(seed.form, {
 			prefill: !!prefill,
@@ -425,6 +437,13 @@ export class SpawnForm {
 			if (this.persistTimer) this.flushSlot();
 		});
 		$effect(() => this.restoreFiles());
+		// A failed read is told to the user when the form is sent.
+		$effect(() => {
+			untrack(() => this.loadDraftFiles())?.catch(() => {});
+			return () => {
+				this.closed = true;
+			};
+		});
 		$effect(() => {
 			const state = this.watched();
 			if (this.autosaveSnapshot === null) {
@@ -508,6 +527,7 @@ export class SpawnForm {
 			envRows: envKeys,
 			draftId: this.draftId,
 			attachmentNames: this.files.map((f) => f.name),
+			draftFilesLoaded: this.draftFilesLoaded && this.filesRestored,
 			...this.slotLaunch()
 		};
 		drafts.set(this.slotKey, JSON.stringify(payload));
@@ -522,7 +542,7 @@ export class SpawnForm {
 			return;
 		}
 		let live = true;
-		void this.att.restore(this.loadKey).then((ok) => {
+		this.localFiles = this.att.restore(this.loadKey).then((ok) => {
 			if (!live || !ok) return;
 			this.filesRestored = true;
 			if (this.loadKey !== this.slotKey) void attachmentStore.clear(this.loadKey);
@@ -530,6 +550,38 @@ export class SpawnForm {
 		return () => {
 			live = false;
 		};
+	}
+
+	/** Takes the files stored with the draft into the list; null when there is
+	 *  nothing to wait for. Rejects when they cannot be read; the next call tries
+	 *  again. A wait drops the current span, so a launch waits before its span. */
+	loadDraftFiles(): Promise<void> | null {
+		const id = this.draftId;
+		if (!id || this.draftFilesLoaded || !this.canAttach) return null;
+		this.draftFilesLoading ??= this.fetchDraftFiles(id).finally(() => {
+			this.draftFilesLoading = null;
+		});
+		return this.draftFilesLoading;
+	}
+
+	private async fetchDraftFiles(id: string) {
+		const stored = await storedDraftFiles(id);
+		await this.localFiles;
+		if (this.draftId !== id || this.draftFilesLoaded) return;
+		const own = new Set(this.slotOfDraft ? this.files.map((f) => f.name) : []);
+		const taken = stored.files.filter((f) => !own.has(f.name));
+		const names = new Set(taken.map((f) => f.name));
+		if (taken.length) this.files = [...taken, ...this.files.filter((f) => !names.has(f.name))];
+		this.draftFilesLoaded = true;
+		this.syncedFileSet = stored.missing.length ? null : fileSetKey(stored.files);
+		const present = new Set(this.files.map((f) => f.name));
+		const missing = stored.missing.filter((n) => !present.has(n));
+		const { text, dropped } = dropMissingTokens(this.form.prompt, missing);
+		if (dropped) {
+			this.form.prompt = text;
+			toasts.info(m.attachments_missing_dropped({ count: dropped }));
+		}
+		if (!this.closed) this.flushSlot();
 	}
 
 	private withFollowupFiles(files: File[]): File[] {
@@ -650,6 +702,8 @@ export class SpawnForm {
 		promptHistory.push(this.form.prompt);
 		try {
 			if (this.target === 'machine') {
+				const stored = this.loadDraftFiles();
+				if (stored) await stored;
 				await withUserSpan(SPAWN_SPAN, this.spanAttrs('launch'), () => spawnOnMachine(this));
 			} else {
 				await withUserSpan(SPAWN_SPAN, this.spanAttrs('dispatch'), () => dispatchToK8s(this));
@@ -670,6 +724,8 @@ export class SpawnForm {
 		if (!this.draftValid || this.busy) return;
 		this.busy = true;
 		try {
+			const stored = this.loadDraftFiles();
+			if (stored) await stored;
 			await withUserSpan(SPAWN_SPAN, this.spanAttrs('draft'), () => saveDraft(this));
 		} catch (e) {
 			toasts.error(m.spawn_toast_save_draft_failed({ error: errMessage(e) }));

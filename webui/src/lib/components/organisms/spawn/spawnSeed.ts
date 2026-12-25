@@ -58,6 +58,9 @@ export interface Seed {
 	/** Null when neither the prefill nor the slot says. */
 	archiveSource: boolean | null;
 	draftId: string | null;
+	/** The slot is this draft's own. */
+	slotOfDraft: boolean;
+	draftFilesLoaded: boolean;
 	/** A restored slot or an "Edit draft" prefill: memory recall must not overwrite it. */
 	loadedDraft: boolean;
 	/** Values never come back from disk: only the keys are re-proposed, a
@@ -130,6 +133,7 @@ export function seedForm(prefill: SpawnPrefill | null, slotKey: string): Seed {
 			envRows: _envRows,
 			draftId: _draftId,
 			attachmentNames: _names,
+			draftFilesLoaded,
 			context_items: _items,
 			context_auto: _auto,
 			request: _request,
@@ -159,6 +163,8 @@ export function seedForm(prefill: SpawnPrefill | null, slotKey: string): Seed {
 				form.labels = (drafts.get(LAST_SPAWN_LABELS) ?? '').split(',').filter(Boolean);
 			}
 		}
+		const draftId = draft_id ?? saved.draftId ?? null;
+		const slotOfDraft = !!draftId && saved.draftId === draftId;
 		return {
 			form,
 			given: hasKit
@@ -170,7 +176,9 @@ export function seedForm(prefill: SpawnPrefill | null, slotKey: string): Seed {
 				: null,
 			followupParent: stripped.followupParent,
 			archiveSource: stripped.archiveSource,
-			draftId: draft_id ?? saved.draftId ?? null,
+			draftId,
+			slotOfDraft,
+			draftFilesLoaded: slotOfDraft && draftFilesLoaded === true,
 			loadedDraft: (raw || !!draft_id) && !(prefill && !draft_id),
 			envRows: [...keys].map(([key, stored]) => (stored ? { key, value: '', stored } : { key, value: '' }))
 		};
@@ -181,6 +189,8 @@ export function seedForm(prefill: SpawnPrefill | null, slotKey: string): Seed {
 			followupParent: stripPrefill(prefill).followupParent,
 			archiveSource: stripPrefill(prefill).archiveSource,
 			draftId: null,
+			slotOfDraft: false,
+			draftFilesLoaded: false,
 			loadedDraft: false,
 			envRows: []
 		};

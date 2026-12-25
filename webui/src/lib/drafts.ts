@@ -229,6 +229,8 @@ export interface SpawnSlotPayload {
 	/** Server draft row this slot autosaves into, once created. */
 	draftId?: string | null;
 	attachmentNames?: string[];
+	/** The files stored with the draft are among this browser's. */
+	draftFilesLoaded?: boolean;
 	/** The machine launch the form stands for, without prompt, name and env values. */
 	request?: SpawnRequest;
 	/** `request` holds a kit of its own rather than its profile's. */
