@@ -300,21 +300,16 @@ pub async fn revoke_own_machine<S: IdentityContext>(
 ) -> Result<StatusCode, AppError> {
     require_human(state.pool(), &ctx).await?;
     let owner = ctx.user_id;
-    let kind: Option<String> = sqlx::query_scalar(
-        "SELECT kind FROM machines WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
+    let own: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM machines \
+                         WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL)",
     )
     .bind(id)
     .bind(owner)
-    .fetch_optional(state.pool())
+    .fetch_one(state.pool())
     .await?;
-    match kind.as_deref() {
-        None => return Err(AppError::not_found("machine not found")),
-        Some("dispatch") => {
-            return Err(AppError::conflict(
-                "this row stands for your dispatched workers: it has no key to revoke",
-            ));
-        }
-        Some(_) => {}
+    if !own {
+        return Err(AppError::not_found("machine not found"));
     }
     let mut tx = state.pool().begin().await?;
     let caller = person_caller(&mut tx, &ctx, &headers, owner).await?;
@@ -333,6 +328,11 @@ async fn retire_machine<S: IdentityContext>(
     let Some(machine) = machine else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
     };
+    if machine.kind == "dispatch" {
+        return Err(AppError::conflict(
+            "this row stands for dispatched workers: it has no key to revoke",
+        ));
+    }
     let held = machine_scopes(&mut tx, owner, &machine).await?;
     if !may_issue(caller, owner, &held) {
         return Err(AppError::new(StatusCode::FORBIDDEN, WIDER));

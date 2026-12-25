@@ -17,12 +17,19 @@
 	import ResourceShares from '#lib/components/molecules/ResourceShares.svelte';
 	import MachineHistoryModal from './MachineHistoryModal.svelte';
 	import MachineBadge from '#lib/components/molecules/MachineBadge.svelte';
-	import { useHiddenOwnerActions, useHiddenOwners, useMachines, useUserActions } from '#lib/queries/index.ts';
+	import {
+		useHiddenOwnerActions,
+		useHiddenOwners,
+		useMachines,
+		useSessions,
+		useUserActions
+	} from '#lib/queries/index.ts';
 	import { isHiddenOwner } from '#lib/hiddenOwners.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { errMessage } from '#lib/api.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { splitRevoked, visibleRows } from './access.logic';
+	import { enrolledAgain, revokeWarning, runningOn } from './revokeMachine.logic';
 
 	let {
 		userId,
@@ -46,6 +53,12 @@
 	let showRevoked = $state(false);
 	let editMachine = $state<MachineRow | null>(null);
 	let dropTarget = $state<MachineRow | null>(null);
+	const sessions = useSessions(
+		() => false,
+		() => dropTarget !== null,
+		() => true
+	);
+	const live = $derived((machines.data ?? []).filter((mc) => !mc.revoked_at));
 	let historyTarget = $state<MachineRow | null>(null);
 	let shareTarget = $state<MachineRow | null>(null);
 
@@ -254,7 +267,9 @@
 		open
 		tone="danger"
 		title={mc.revoked_at ? m.users_purge() : m.users_revoke()}
-		message={mc.revoked_at ? m.users_confirm_purge_machine() : m.users_confirm_revoke_machine()}
+		message={mc.revoked_at
+			? m.users_confirm_purge_machine()
+			: revokeWarning(runningOn(sessions.data?.sessions, mc.id), enrolledAgain(live, mc.id))}
 		confirmLabel={mc.revoked_at ? m.users_purge() : m.users_revoke()}
 		onconfirm={() => drop(mc)}
 		oncancel={() => (dropTarget = null)}

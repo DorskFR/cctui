@@ -4,7 +4,14 @@
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import SettingSection from '#lib/components/molecules/SettingSection.svelte';
 	import MachineAdaptersGroup from './MachineAdaptersGroup.svelte';
-	import { useAllMachines, useMachineResources, useMe, useUserActions } from '#lib/queries/index.ts';
+	import {
+		useAllMachines,
+		useMachineResources,
+		useMe,
+		useSessions,
+		useUserActions
+	} from '#lib/queries/index.ts';
+	import { enrolledAgain, revokeWarning, runningOn } from '../access/revokeMachine.logic';
 	import { errMessage } from '#lib/api.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { ownMachines, type OwnMachine } from './machineAdapters.logic';
@@ -19,6 +26,11 @@
 
 	const actions = useUserActions();
 	let revokeTarget = $state<OwnMachine | null>(null);
+	const sessions = useSessions(
+		() => false,
+		() => revokeTarget !== null
+	);
+	const entries = $derived((own.data ?? []).map((r) => ({ id: r.machine_id, name: r.name })));
 	function revoke(r: OwnMachine) {
 		revokeTarget = null;
 		actions.revokeOwnMachine(r.id).catch((e: unknown) => toasts.error(errMessage(e)));
@@ -63,7 +75,7 @@
 		open
 		tone="danger"
 		title={`${m.users_revoke()}: ${r.name}`}
-		message={m.users_confirm_revoke_machine()}
+		message={revokeWarning(runningOn(sessions.data?.sessions, r.id), enrolledAgain(entries, r.id))}
 		confirmLabel={m.users_revoke()}
 		onconfirm={() => revoke(r)}
 		oncancel={() => (revokeTarget = null)}

@@ -7,11 +7,15 @@ const revokeOwnMachine = vi.hoisted(() => vi.fn(async (_id: string) => {}));
 const toasts = vi.hoisted(() => ({ ok: vi.fn(), error: vi.fn() }));
 vi.mock('#lib/queries/index.ts', () => {
 	const seen = '2026-01-01T00:00:00Z';
+	const other = { machine_id: 'm2', display_name: 'laptop' };
 	const row = { name: 'old-laptop', display_name: null, liveness: 'offline', last_seen_at: seen };
 	return {
 		useMe: () => ({ data: { user_id: 'u1' } }),
 		useAllMachines: () => ({ data: [{ ...row, id: 'm1', user_id: 'u1', revoked_at: null }] }),
-		useMachineResources: () => ({ data: [{ ...row, machine_id: 'm1' }] }),
+		useMachineResources: () => ({ data: [{ ...row, machine_id: 'm1' }, { ...row, ...other }] }),
+		useSessions: () => ({
+			data: { sessions: [{ machine_id: 'm1', status: 'active' }, { machine_id: 'm2', status: 'active' }] }
+		}),
 		useUserActions: () => ({ revokeOwnMachine })
 	};
 });
@@ -58,6 +62,15 @@ describe('MachinesSection', () => {
 		await confirm();
 		await vi.waitFor(() => expect(revokeOwnMachine).toHaveBeenCalledWith('m1'));
 		expect(toasts.error).not.toHaveBeenCalled();
+	});
+
+	it('says how many sessions end with it, and that the computer has a newer entry', async () => {
+		render(false);
+		revokeButton()?.click();
+		const text = () => document.querySelector('dialog[open]')?.textContent ?? '';
+		await vi.waitFor(() => expect(text()).toContain(m.users_confirm_revoke_machine()));
+		expect(text()).toContain(m.users_confirm_revoke_machine_running({ count: 1 }));
+		expect(text()).toContain(m.users_confirm_revoke_machine_again());
 	});
 
 	it('says why the server refused', async () => {

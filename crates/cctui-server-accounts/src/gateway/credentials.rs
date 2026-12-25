@@ -89,7 +89,8 @@ pub async fn resolve_account(
 /// A live session token's account, unless the session's owner or the user the
 /// token was minted for is revoked or disabled, that user may no longer use the
 /// account — a share revoked since the mint — or the session's machine is revoked:
-/// a token minted while that happened is not among those the revoke ended.
+/// a token minted while that happened is not among those the revoke ended. The row
+/// of dispatched workers is no machine; one revoked in the past means nothing.
 async fn account_row(
     pool: &sqlx::PgPool,
     hash: &str,
@@ -112,7 +113,8 @@ async fn account_row(
                    AND (u.revoked_at IS NOT NULL OR u.disabled_at IS NOT NULL)) \
                AND NOT EXISTS ( \
                  SELECT 1 FROM sessions s JOIN machines m ON m.id = s.machine_uuid \
-                 WHERE s.id = t.session_id AND m.revoked_at IS NOT NULL) \
+                 WHERE s.id = t.session_id AND m.revoked_at IS NOT NULL \
+                   AND m.kind <> 'dispatch') \
                AND NOT EXISTS ( \
                  SELECT 1 FROM users tu WHERE tu.id = t.user_id \
                    AND (tu.revoked_at IS NOT NULL OR tu.disabled_at IS NOT NULL)) \

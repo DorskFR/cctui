@@ -18,6 +18,7 @@ vi.mock('#lib/queries/index.ts', () => {
 		useUserKeys: () => q(state.keys),
 		useMe: () => q({ user_id: 'u1', user_name: 'jeanne', token_preview: 'cctui_u_zz…zz' }),
 		useMachines: () => q([]),
+		useSessions: () => q({ sessions: [] }),
 		useTokens: () => q([]),
 		useUserPasskeys: () => q({ passkeys: [] }),
 		useHiddenOwners: () => q({ owners: [] }),

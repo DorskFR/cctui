@@ -1681,6 +1681,71 @@ async fn mint(pool: &sqlx::PgPool, session: &str, provider: Uuid, token: &str) {
     .unwrap();
 }
 
+/// An account of `user` with one sign-in; returns the sign-in's id.
+async fn login(pool: &sqlx::PgPool, user: Uuid) -> Uuid {
+    let (account, provider) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO accounts (id, user_id, name) VALUES ($1, $2, 'lost laptop')")
+        .bind(account)
+        .bind(user)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO account_providers \
+             (id, user_id, provider, encrypted_refresh_token, account_id) \
+         VALUES ($1, $2, 'anthropic', 'x', $3)",
+    )
+    .bind(provider)
+    .bind(user)
+    .bind(account)
+    .execute(pool)
+    .await
+    .unwrap();
+    provider
+}
+
+/// Revoked, it would cut off every running and later worker of its person.
+#[tokio::test]
+async fn the_row_of_dispatched_workers_is_revoked_by_nobody() {
+    use cctui_server_accounts::gateway::credentials::resolve_account;
+    let name = "the_row_of_dispatched_workers_is_revoked_by_nobody";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let mine = key(&db.pool, me, &USER).await;
+    let admin = seed_user(&db.pool, &Scope::all()).await;
+    let admin_key = key(&db.pool, admin, &Scope::all()).await;
+    let workers = machine(&db.pool, me, None).await;
+    sqlx::query("UPDATE machines SET kind = 'dispatch' WHERE id = $1")
+        .bind(workers.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let provider = login(&db.pool, me).await;
+    let token = worker_token(&db.pool, me, provider, workers.id).await;
+
+    let (code, out) = revoke_own(&db, &mine.token, workers.id).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{out}");
+    let uri = format!("/admin/machines/{}", workers.id);
+    let (code, out) =
+        call(db.state.clone(), admin_key.token.clone(), Method::DELETE, uri, None).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{out}");
+    assert!(resolve_account(&db.state, &token).await.unwrap().is_some());
+
+    sqlx::query("UPDATE machines SET revoked_at = now() - interval '1 year' WHERE id = $1")
+        .bind(workers.id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let served = resolve_account(&db.state, &token).await.unwrap();
+    assert!(served.is_some(), "an older server let an admin revoke it");
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(me)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    cleanup(&db.pool, &[me, admin]).await;
+}
+
 /// A lost laptop: with the machine its sessions lose the accounts, whoever revokes
 /// it. The sessions of another machine go on.
 #[tokio::test]
@@ -1692,24 +1757,7 @@ async fn revoking_a_machine_ends_the_account_access_of_its_sessions() {
     let mine = key(&db.pool, me, &USER).await;
     let admin = seed_user(&db.pool, &Scope::all()).await;
     let admin_key = key(&db.pool, admin, &Scope::all()).await;
-    let (account, provider) = (Uuid::new_v4(), Uuid::new_v4());
-    sqlx::query("INSERT INTO accounts (id, user_id, name) VALUES ($1, $2, 'lost laptop')")
-        .bind(account)
-        .bind(me)
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO account_providers \
-             (id, user_id, provider, encrypted_refresh_token, account_id) \
-         VALUES ($1, $2, 'anthropic', 'x', $3)",
-    )
-    .bind(provider)
-    .bind(me)
-    .bind(account)
-    .execute(&db.pool)
-    .await
-    .unwrap();
+    let provider = login(&db.pool, me).await;
     let spare = machine(&db.pool, me, None).await;
     let kept = worker_token(&db.pool, me, provider, spare.id).await;
     let resolves = async |token: &str| resolve_account(&db.state, token).await.unwrap().is_some();
