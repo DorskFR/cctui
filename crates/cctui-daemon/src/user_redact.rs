@@ -178,16 +178,22 @@ fn mask_delta(local_id: &str, item_id: &str, delta: String) -> String {
     emit
 }
 
+/// A frame may begin or end inside a letter: those bytes pass, the text around
+/// them is masked.
 fn mask_pty(local_id: &str, data: String) -> String {
     use base64::Engine as _;
     let engine = base64::engine::general_purpose::STANDARD;
-    let Ok(text) =
-        engine.decode(&data).map_err(drop).and_then(|b| String::from_utf8(b).map_err(drop))
-    else {
-        return data;
-    };
-    let (out, n) = redact::mask_user_text(&text, &literals_of(local_id));
-    if n == 0 { data } else { engine.encode(out.as_bytes()) }
+    let Ok(bytes) = engine.decode(&data) else { return data };
+    let literals = literals_of(local_id);
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut hits = 0;
+    for chunk in bytes.utf8_chunks() {
+        let (text, n) = redact::mask_user_text(chunk.valid(), &literals);
+        out.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(chunk.invalid());
+        hits += n;
+    }
+    if hits == 0 { data } else { engine.encode(out) }
 }
 
 /// Runs whatever the scrubber config and allowlist say.
