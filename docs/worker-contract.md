@@ -1324,7 +1324,9 @@ refused. The agent reads one of:
 
 - `timer set: this session wakes at <at> …` (tick)
 - `timer queued for <at>: past the cache TTL, so this session will be archived …` (event)
-- `timer queued for <at>: the session is pinned, so it stays …` (event, pinned)
+- `timer queued for <at>: past the cache TTL. This session still has something to finish first …`
+  (event, `waits`: a message to answer, a wake or a subagent holds the archive back)
+- `timer queued for <at>: the session stays and gets the prompt then.` (event, pinned or a subagent)
 - `timer already queued for <at>.` (the same call again)
 - `rejected: <reason>` (out of range, empty prompt, budget spent)
 

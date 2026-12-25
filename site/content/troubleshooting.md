@@ -151,15 +151,11 @@ The message contains "was not found on the daemon's PATH".
 
 **Cause:** the program is missing, or it is in a folder that the service does not search. The service does not read your shell's startup files. This is common for programs installed with `nvm` or another version manager.
 
-**Fix on macOS:** run `~/.local/bin/cctui-daemon service install` in a terminal where the agent works. The service takes over the search path of that terminal.
-
-**Fix on Linux:** in a terminal where the agent works, give the service its search path. The restart ends running Codex and OpenCode sessions.
+**Fix:** in a terminal where the agent works, install the service again. It takes over the search path of that terminal. The restart ends running Codex and OpenCode sessions.
 
 ```sh
-mkdir -p ~/.config/systemd/user/cctui-daemon.service.d
-printf '[Service]\nEnvironment="PATH=%s"\n' "$PATH" > ~/.config/systemd/user/cctui-daemon.service.d/path.conf
-systemctl --user daemon-reload
-systemctl --user restart cctui-daemon
+~/.local/bin/cctui-daemon service install
+~/.local/bin/cctui-daemon service restart
 ```
 
 ### The agent is not signed in, or shows error 401

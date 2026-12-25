@@ -2,8 +2,8 @@
 //! `~/.config/cctui/`).
 //!
 //! Two files are supported:
-//!   - `machine.json` — minted by `cctui-admin enroll` on each agent host;
-//!     consumed by the daemon to authenticate as a `Machine`.
+//!   - `machine.json` — minted by `cctui-admin enroll`; consumed by
+//!     `cctui-admin usage` and `skills`. The daemon has its own `daemon.toml`.
 //!   - `user.json` — minted by `cctui-admin user create` for human users;
 //!     consumed by the TUI and by `cctui-admin enroll`.
 
