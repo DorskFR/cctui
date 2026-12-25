@@ -56,8 +56,33 @@ pub fn merge_reset_status(usage: &mut serde_json::Value, status: &serde_json::Va
     }
 }
 
-/// The account's limit-reset programs, from the per-account cache unless `force`
-/// or the entry is older than [`RESET_STATUS_CACHE_TTL`].
+/// A status read this soon after a claim was sent may still offer the claimed reset.
+const CLAIM_SETTLES_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether a reset was claimed, on any server, since a status that is `age` old was read.
+#[tracing::instrument(target = "otel", skip_all, fields(account_id = %account_id))]
+async fn claimed_since(
+    state: &impl UsageContext,
+    account_id: Uuid,
+    age: std::time::Duration,
+) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM account_limit_resets \
+         WHERE provider_id = $1 AND outcome <> 'pending' \
+           AND at >= now() - make_interval(secs => $2))",
+    )
+    .bind(account_id)
+    .bind((age + CLAIM_SETTLES_WITHIN).as_secs_f64())
+    .fetch_one(state.pool())
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(account = %account_id, "looking up claimed resets failed: {e}");
+        false
+    })
+}
+
+/// The account's limit-reset programs, from the per-account cache unless `force`,
+/// the entry is older than [`RESET_STATUS_CACHE_TTL`], or a claim came after it.
 #[tracing::instrument(target = "otel", skip_all, fields(account_id = %acct.id))]
 pub async fn reset_status(
     state: &impl UsageContext,
@@ -65,11 +90,13 @@ pub async fn reset_status(
     access_token: &str,
     force: bool,
 ) -> Option<serde_json::Value> {
+    let hit = reset_status_cache().get(&acct.id).map(|hit| hit.clone());
     if !force
-        && let Some(hit) = reset_status_cache().get(&acct.id)
+        && let Some(hit) = hit
         && hit.fetched_at.elapsed() < RESET_STATUS_CACHE_TTL
+        && !claimed_since(state, acct.id, hit.fetched_at.elapsed()).await
     {
-        return hit.status.clone();
+        return hit.status;
     }
     let status = fetch_reset_status(state, acct, access_token).await;
     reset_status_cache().insert(

@@ -134,6 +134,7 @@ case, never a _no-`SESSION_ID`_ case.
 | `CONTEXT_PACK_TOKEN_FROM`      | —                                                                    | Name of an env var holding the pack-clone token, when it differs from the task identity's (e.g. the task identity can't read the pack repo). Resolved before the `GITHUB_TOKEN` fallbacks; keeps a specific identity name out of the image.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `GUARD_RULES_FILE`             | `/opt/context/guard-rules.md`                                        | Guard rules path; defaults into the fetched pack (the override/extend layer).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `GUARD_RULES_BASE`             | —                                                                    | Operator base guard-rules parsed **before** `GUARD_RULES_FILE`. When a pack ships `guard-rules.md`, the entrypoint moves any prior `GUARD_RULES_FILE` here so the pack reuses/extends/overrides it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `CCTUI_GUARD_CLAUDE` | off | Reserved like `CCTUI_GUARD_EXEC`: a dispatch env can't set it. `enforce` refuses Claude's tool calls that a step forbids; anything else only logs them (default) |
 | `CCTUI_GUARD_EXEC`             | off                                                                  | `1` (exactly) makes `cctui-guard` authorise every `execve`/`execveat` of the agent tree (see "Exec interception" below). Any other value or unset: off, and the worker runs exactly as without it. Reserved: a dispatch env cannot set it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `CCTUI_LANDLOCK_STRICT`        | strict                                                               | `0` (exactly) lets the supervisor start when the kernel does not enforce Landlock, logging a `WARNING` from both the entrypoint and the supervisor; the agent then runs with seccomp + capability drop but **no filesystem confinement**. Any other value or unset: a kernel without Landlock refuses to start. Per profile or per docker dispatcher (`landlock_strict = false`). Reserved: a dispatch env cannot set it.                                                                                                                                                                                                                                                                                                       |
 | `CCTUI_PREFLIGHT_MODE`         | `enforce`, except `warn` under an explicit `WORKER_NET_MODE=forward` | Pre-flight isolation check mode: `enforce`, `warn` or `off` (see below). An unknown value enforces. Set by the kube dispatcher from `spec.preflight.mode`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -147,7 +148,7 @@ case, never a _no-`SESSION_ID`_ case.
 
 | Var                | Meaning                                                                                                                                                                                                                                                                                                                                 |
 | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `TASK_PROMPT_FILE` | Prompt file; resolves under `/opt/context/prompts/` (absolute path honored as-is). Drives guard activation. When a pack is active (`CONTEXT_PACK_URL` set) and this is unset, the entrypoint derives it from `payload.prompt_file` so the guard engages on the pack's prompt; legacy (no-pack) dispatches are left unguarded as before. |
+| `TASK_PROMPT_FILE` | Prompt file; searched under `/opt/context/prompts/`, then `/prompts/` (absolute path honored as-is). Drives guard activation. When unset, the entrypoint derives it from `payload.prompt_file`, with or without a pack, so the guard engages on every prompt with rules. |
 | `TASK_IDENTITY`    | Selects the credential env set (`GITHUB_TOKEN_<ID>`, …). Absent ⇒ image default.                                                                                                                                                                                                                                                        |
 | `REPLY_URL`        | Result-callback target (a bearer capability — never logged). Set ⇒ exit trap installed. Its host is always-allowed.                                                                                                                                                                                                                     |
 | `RESULT_FILE`      | Where the session writes its verdict. Default `/tmp/cctui-result.json`.                                                                                                                                                                                                                                                                 |
@@ -315,7 +316,10 @@ When a guard runs, the entrypoint exports `CCTUI_GUARD_URL` and the daemon
 mirrors the guard's `GET /state` (step, title, allowed/disallowed, valid
 transitions) up to the server on registration and on every change; the webui
 header shows it and can request a move, which the server relays back down as
-a `POST /transition`. The guard stays the only authority: cctui mirrors and
+a `POST /transition`. Beside the step stands what the guard does about the session's tools, going by the
+calls that reach it (`GET /calls`): *enforced*, *watched*, or *unchecked* when the session ran commands or
+changed files and the guard was not asked, or is no longer asked. Until the first such call it is *not known*. What was only watched is counted per step, tool and rule, and written into the
+transcript as a hidden `cctui/guard-watched` marker, without the calls themselves. The guard stays the only authority: cctui mirrors and
 asks, it never decides a step.
 
 ### Exec interception (`CCTUI_GUARD_EXEC=1`)
@@ -354,7 +358,7 @@ it grants and the last five denials, for when stderr went nowhere or the
 message landed on a wrapper shell (`sh -c "git push"` can be denied at the
 `sh` exec). Agents are told to run it through the
 pack's `AGENTS.md`/`CLAUDE.md`. A prompt without steps and the post-Exit state
-allow every exec; a prompt with a `# Step 0` is refused at startup.
+allow every exec; a prompt with rules and a `# Step 0` is refused at startup.
 
 Environment and flags:
 
@@ -427,8 +431,9 @@ applies a **documented built-in default**, logged loudly at boot
 (`guard: DEFAULT engaged (no guard-rules.md …)`):
 
 - **Tools = all / no gating.** No `cctui-guard` tool-set is enforced; every tool
-  the agent can invoke is allowed. Per-tool gating exists only when a pack ships
-  `guard-rules.md` **and** the prompt carries `# Step N` + `[allowed]` blocks.
+  the agent can invoke is allowed. Per-tool gating exists only when the prompt
+  carries `# Step N` headings and a rule; a pack's `guard-rules.md` names the
+  sets those rules can use.
 - **Network = deny-default + seeded structural hosts.** Egress stays the boot
   `policy.json`: deny-default with only `CCTUI_URL`, `REPLY_URL`, the minted
   model-gateway hosts, and any `WORKER_NET_ALLOW`/`CONTEXT_PACK_URL`/repo host plus the repo's package registries (`WORKER_REPO_REGISTRIES`) allowed. The sandbox floor holds
@@ -1227,6 +1232,9 @@ How a session declares it, strongest first:
 | `text`        | a `result:` / `needs input:` / `failed:` line in the turn's final message | for harnesses without MCP; last such line outside a code fence wins               |
 | `inferred`    | none of the above, no open user action, no live child                     | stored as `ended_without_outcome`; never sent to `notify_url`                     |
 
+A `failed:` line that only counts zero failures (`Failed: 0`, `failed: none`,
+`Failed: 0, Passed: 41`) is the summary of a test run and declares nothing.
+
 `CctuiOutcome` arguments:
 
 ```jsonc
@@ -1316,7 +1324,9 @@ refused. The agent reads one of:
 
 - `timer set: this session wakes at <at> …` (tick)
 - `timer queued for <at>: past the cache TTL, so this session will be archived …` (event)
-- `timer queued for <at>: the session is pinned, so it stays …` (event, pinned)
+- `timer queued for <at>: past the cache TTL. This session still has something to finish first …`
+  (event, `waits`: a message to answer, a wake or a subagent holds the archive back)
+- `timer queued for <at>: the session stays and gets the prompt then.` (event, pinned or a subagent)
 - `timer already queued for <at>.` (the same call again)
 - `rejected: <reason>` (out of range, empty prompt, budget spent)
 
@@ -1555,7 +1565,7 @@ The event's `payload`:
 
 ```jsonc
 {
-  "session_id": "…",
+  "session_id": "…", // when deduplicated, the session of the run it joined
   "dispatcher": "k8s",
   "handle": "jobs/cctui-worker-…",
   "namespace": "cctui", // absent when the dispatcher has none
@@ -1596,8 +1606,12 @@ A dispatcher that does not use `REPLY_URL` reads the outcome from the server
 instead: `GET /api/v1/sessions/{id}/result` (session read policy, the same key
 that dispatched). While the dispatch waits in its dispatcher's queue it answers
 `200` with `{"done": false, "queued": true, "queue_position": 2, …}` (the
-position is a hint from the server's dispatch records). Otherwise it answers
-`404` until the worker registers the session, then:
+position is a hint from the server's dispatch records). A dispatch that was
+refused, or whose worker failed before it registered a session, answers `200`
+with `{"done": true, "end_reason": "spawn_failed", …}` and no text; a more exact
+`end_reason` is given where one is known. Only the user who dispatched it sees
+either answer. Otherwise it answers `404` until the worker registers the
+session, then:
 
 ```jsonc
 {
@@ -1617,6 +1631,11 @@ position is a hint from the server's dispatch records). Otherwise it answers
 
 Poll until `done`; `final_assistant_text` is already populated while the
 session runs (the latest completed message), so a service can show progress.
+
+A `deduplicated` answer names the session of the run it joined, so it can be
+polled like the first one. The server finds that run by its dispatch record,
+kept for 7 days; without one a readable id is answered with a new id that never
+runs.
 
 A dispatched session whose turn ends waiting on a Claude Code background task
 that never reports back is re-prompted once after 10 minutes of quiet
@@ -1760,12 +1779,14 @@ Two parts, surfaced for the daemon to attach as session metadata:
   whether an unenforced ruleset was fatal. `seccomp_blocked` lists the denied
   syscalls: process debugging (`ptrace`, `process_vm_readv`/`writev`), uid/gid
   changes (a no-op to the worker id is allowed), mounts and root changes,
-  kernel/module loading, namespaces (`unshare`, `setns`), kernel attack surface
-  (`bpf`, `perf_event_open`, `userfaultfd`, `io_uring_setup`/`enter`/`register`,
-  `open_by_handle_at`), the keyring (`keyctl`, `add_key`, `request_key`) and
+  kernel/module loading, namespaces (`unshare`, `setns`, `clone` with a
+  namespace flag), kernel attack surface (`bpf`, `perf_event_open`,
+  `userfaultfd`, `io_uring_setup`/`enter`/`register`, `open_by_handle_at`), the keyring (`keyctl`, `add_key`, `request_key`) and
   `personality` except the query and the `PER_LINUX`/`PER_LINUX32`/`UNAME26`
   personas. Denied calls return `EPERM`; libuv (node) and tokio read that as
-  "io_uring unavailable" and use their thread pools.
+  "io_uring unavailable" and use their thread pools. `clone3` returns `ENOSYS`, as
+  under Docker's default profile: a filter can't read its flags, and the C
+  library falls back to `clone`.
   Under `CCTUI_GUARD_EXEC=1` the report also carries `"exec_guarded": true`;
   the key is absent otherwise.
 
@@ -1813,8 +1834,20 @@ start):
    **Pre-flight** — run the isolation probes as the agent uid; fail the
    dispatch on any reachable target under `enforce` (see Pre-flight isolation
    check).
-8. **Guard** — start `cctui-guard` if the resolved prompt has step blocks
-   (`# Step N` + `[allowed]`); always-allow the structural hosts.
+8. **Guard** — start `cctui-guard` if the resolved prompt has any annotation,
+   `[guard]` or `[network-default]` header or `guard` block (`cctui-guard wants`
+   decides); always-allow the structural hosts. The dispatch fails with the
+   reason where a rule would not hold: no answer from the guard, rules without a
+   `# Step N` heading outside code blocks, set names that nothing defines when
+   there is no `guard-rules.md`, a named prompt file that is not
+   found, or rules in a prompt sent as text (`prompt`), which the guard doesn't
+   read. From then on a step without `[network]` reaches only the structural
+   hosts, not the repo's git host, its package registries or the pack's host.
+   Clones made on demand are blobless, so `git diff`, `git log -p` and `git
+   blame` may need the git host, as `git fetch` and `git push` do: name the hosts
+   a step needs, such as `[network]: github.com:443, registry.npmjs.org:443`.
+   `[network]: *` opens **every** public host, more than an unguarded worker
+   reaches.
 9. **Permissions** — seed Claude's bypass-permissions + trust-dialog gates for
    the dispatch workdir and register any context-pack `PreToolUse` hooks.
 10. **Hardening** — append `--use-openssl-ca` to `NODE_OPTIONS` (see Node

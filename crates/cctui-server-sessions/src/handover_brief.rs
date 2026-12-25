@@ -77,6 +77,7 @@ pub fn render(listed: &[(&Member, Option<String>)], more: usize, now: DateTime<U
 
 /// The block for a follow-up that will archive `source`; `None` without
 /// children. What moves is decided again when the follow-up is there.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn block(pool: &PgPool, source: &str) -> sqlx::Result<Option<String>> {
     let mut members = family(pool, source).await?.members;
     if members.is_empty() {
@@ -97,6 +98,7 @@ pub async fn block(pool: &PgPool, source: &str) -> sqlx::Result<Option<String>> 
 
 /// `prompt` behind the block. A follow-up goes out without it rather than not
 /// at all.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn in_front(pool: &PgPool, source: &str, prompt: &str) -> String {
     match block(pool, source).await {
         Ok(Some(block)) => format!("{block}\n\n{prompt}"),

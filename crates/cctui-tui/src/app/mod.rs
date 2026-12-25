@@ -26,6 +26,7 @@ pub mod machines;
 pub mod macros;
 pub mod mentions;
 pub mod notifications;
+pub mod paste;
 pub mod pins;
 pub mod prompt;
 pub mod reduce;

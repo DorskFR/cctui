@@ -20,6 +20,7 @@ fn to_pin(row: PinRow) -> MessagePin {
     MessagePin { session_id: row.0, seq: row.1, message_id: row.2, note: row.3, created_at: row.4 }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn list_pins<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -46,6 +47,7 @@ pub struct CreatePin {
     pub note: Option<String>,
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn create_pin<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -73,6 +75,7 @@ pub async fn create_pin<S: SessionsContext>(
     Ok(Json(to_pin(row)))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn delete_pin<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

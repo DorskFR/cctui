@@ -55,6 +55,7 @@ pub async fn claim(pool: &PgPool, session_id: &str, turn_id: Uuid) -> Result<Cla
 
 /// [`claim`] whose token is the id of the command about to be sent, so that a
 /// refusal which is back before [`confirm`] still finds the claim.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn claim_for(
     pool: &PgPool,
     session_id: &str,
@@ -95,6 +96,7 @@ pub async fn claim_for(
 
 /// Steals an abandoned claim. The `command_id IS NULL` guard is what makes the
 /// steal atomic: only one caller can win it.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn take_over(
     pool: &PgPool,
     session_id: &str,
@@ -117,6 +119,7 @@ async fn take_over(
 
 /// Marks the claim as actually delivered, so later retries are deduped against
 /// a command the client can still resolve a delivery state from.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn confirm(
     db: impl sqlx::PgExecutor<'_>,
     session_id: &str,
@@ -139,6 +142,7 @@ pub async fn confirm(
 
 /// Drops a claim whose dispatch was refused, so the client's retry is dispatched
 /// rather than acked as a duplicate of something that never ran.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn release(
     pool: &PgPool,
     session_id: &str,
@@ -158,6 +162,7 @@ pub async fn release(
 }
 
 /// Drops a confirmed claim whose command the daemon refused.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn release_refused(
     pool: &PgPool,
     session_id: &str,
@@ -198,6 +203,7 @@ pub async fn release_command(
 }
 
 /// Prunes claims past their keep window.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep(pool: &PgPool) {
     let deleted =
         sqlx::query("DELETE FROM dispatched_turns WHERE claimed_at < now() - $1::interval")

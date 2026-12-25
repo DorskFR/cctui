@@ -1,6 +1,7 @@
 //! Seccomp-BPF denylist.
 //!
-//! `EPERM` for a fixed set of dangerous syscalls, everything else allowed.
+//! `EPERM` for a fixed set of dangerous syscalls, everything else allowed;
+//! `clone3` is answered as if the kernel had none.
 //! `seccompiler` emits the program (arch guard, per-syscall comparisons,
 //! default allow) and `apply_filter` sets `PR_SET_NO_NEW_PRIVS` before
 //! installing it.
@@ -89,6 +90,42 @@ fn persona_rule(allowed: &[u64]) -> Result<Vec<SeccompRule>> {
     Ok(vec![SeccompRule::new(conditions).context("seccomp: persona rule")?])
 }
 
+/// Rules denying `clone` as soon as one flag asks for a new namespace, as
+/// `unshare` is denied.
+fn namespace_rules() -> Result<Vec<SeccompRule>> {
+    [
+        libc::CLONE_NEWNS,
+        libc::CLONE_NEWCGROUP,
+        libc::CLONE_NEWUTS,
+        libc::CLONE_NEWIPC,
+        libc::CLONE_NEWUSER,
+        libc::CLONE_NEWPID,
+        libc::CLONE_NEWNET,
+    ]
+    .into_iter()
+    .map(|flag| {
+        let flag = u64::from(flag.cast_unsigned());
+        let op = SeccompCmpOp::MaskedEq(flag);
+        SeccompCondition::new(0, SeccompCmpArgLen::Dword, op, flag)
+            .and_then(|condition| SeccompRule::new(vec![condition]))
+            .context("seccomp: clone rule")
+    })
+    .collect()
+}
+
+/// Answer `clone3` as a kernel without it does. Its flags are in memory, where
+/// no filter can read them, and the C library then falls back to `clone`.
+fn hide_clone3(program: &mut BpfProgram) {
+    let step = |code, jt, jf, k| seccompiler::sock_filter { code, jt, jf, k };
+    // Behind the three steps of the arch check, as in `deny_x32`.
+    let hidden = [
+        step(0x20, 0, 0, 0),
+        step(0x15, 0, 1, libc::SYS_clone3 as u32),
+        step(0x06, 0, 0, u32::from(SeccompAction::Errno(libc::ENOSYS as u32))),
+    ];
+    *program = [&program[..3], &hidden[..], &program[3..]].concat();
+}
+
 /// Deny every x32 call number: x32 shares the architecture of x86-64, so the
 /// arch check passes and no rule knows its numbers. Kernels before 5.4 also take
 /// its numbers 512 to 547 without the bit; x86-64 has no calls there.
@@ -134,6 +171,7 @@ pub fn build(worker_id: u32) -> Result<(BpfProgram, Vec<&'static str>)> {
         };
         rules.insert(b.num, syscall_rules);
     }
+    rules.insert(libc::SYS_clone, namespace_rules()?);
 
     let filter = SeccompFilter::new(
         rules,
@@ -143,8 +181,8 @@ pub fn build(worker_id: u32) -> Result<(BpfProgram, Vec<&'static str>)> {
     )
     .context("building seccomp filter")?;
 
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut program: BpfProgram = filter.try_into().context("compiling seccomp filter")?;
+    hide_clone3(&mut program);
     #[cfg(target_arch = "x86_64")]
     deny_x32(&mut program);
     let names = blocked.iter().map(|b| b.name).collect();
@@ -313,7 +351,6 @@ mod tests {
             "mmap",
             "mprotect",
             "clone",
-            "clone3",
             "execve",
             "epoll_pwait",
             "openat",
@@ -322,6 +359,19 @@ mod tests {
         ] {
             assert_eq!(verdict(name, [0; 6]), RET_ALLOW, "{name} must stay allowed");
         }
+    }
+
+    #[test]
+    fn a_new_process_gets_no_namespace_of_its_own() {
+        const ENOSYS: u32 = 0x0005_0000 | libc::ENOSYS as u32;
+        let plain = u64::from((libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD).cast_unsigned());
+        assert_eq!(verdict("clone", [plain, 0, 0, 0, 0, 0]), RET_ALLOW);
+        for flag in [libc::CLONE_NEWUSER, libc::CLONE_NEWNS, libc::CLONE_NEWNET, libc::CLONE_NEWPID]
+        {
+            let flags = plain | u64::from(flag.cast_unsigned());
+            assert_eq!(verdict("clone", [flags, 0, 0, 0, 0, 0]), RET_EPERM, "{flag:#x}");
+        }
+        assert_eq!(verdict("clone3", [0; 6]), ENOSYS);
     }
 
     /// Runs in the forked child: install the filter, then expect `EPERM` from
@@ -350,6 +400,23 @@ mod tests {
             }
             if libc::getpid() <= 0 {
                 return 15;
+            }
+            if !eperm(libc::syscall(
+                libc::SYS_clone,
+                libc::CLONE_NEWUSER | libc::SIGCHLD,
+                0,
+                0,
+                0,
+                0,
+            )) {
+                return 16;
+            }
+            let child = libc::fork();
+            if child == 0 {
+                libc::_exit(0);
+            }
+            if child < 0 || libc::waitpid(child, std::ptr::null_mut(), 0) != child {
+                return 17;
             }
         }
         0

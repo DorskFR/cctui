@@ -2,7 +2,6 @@
 	import type { SessionListItem } from '@bindings/SessionListItem';
 	import { showsSession } from '#lib/onScreen.svelte.ts';
 	import { ws } from '#lib/ws.svelte.ts';
-	import { withUserSpan } from '#lib/telemetry.ts';
 	import { liveSession } from '#lib/voice/liveSession.svelte.ts';
 	import { Dropzone } from '@dorsk/tsumikit';
 	import { hasFeature } from '#lib/features.svelte.ts';
@@ -19,15 +18,18 @@
 	import SessionEventsPanel from './conversation/SessionEventsPanel.svelte';
 	import TerminalPane from './conversation/TerminalPane.svelte';
 	import SignInLinkCard from './conversation/SignInLinkCard.svelte';
+	import SilentStartNote from './conversation/SilentStartNote.svelte';
 	import Conversation from './conversation/Conversation.svelte';
 	import ConversationComposer from './conversation/ConversationComposer.svelte';
 	import ConversationSearchBar from './conversation/ConversationSearchBar.svelte';
 	import PluginPaneHost from './conversation/PluginPaneHost.svelte';
 	import PaneOverlays from './conversation/PaneOverlays.svelte';
 	import QuickReplyRow from './conversation/QuickReplyRow.svelte';
+	import { answerPermission } from './conversation/answerPermission';
 	import { PaneModel } from './conversation/paneModel.svelte';
 	import { guardEscape } from './conversation/escapeGuard';
 	import { livenessClass } from './conversation/liveness';
+	import { openPromptCount } from './conversation/openPrompts';
 	import type { ConversationChrome } from './conversation/chrome';
 
 	let {
@@ -115,12 +117,8 @@
 		void id;
 		needsYouOpen = false;
 	});
-	const onrespondperm = (rid: string, allow: boolean, optionId?: string) =>
-		withUserSpan(
-			'ui.permission.respond',
-			{ 'cctui.session_id': id, 'cctui.permission.behavior': allow ? 'allow' : 'deny' },
-			() => ws.respondPermission(id, rid, allow, optionId)
-		);
+	const onrespondperm = (rid: string, allow: boolean, optionId?: string): boolean =>
+		answerPermission(id, rid, allow, optionId);
 	const onopenterminal = $derived(canTerminal ? () => (p.terminalOpen = true) : undefined);
 </script>
 
@@ -261,6 +259,13 @@
 				writing={liveSession.writes(id)}
 			>
 				{#snippet tail()}
+					<SilentStartNote
+						{session}
+						events={p.events}
+						loaded={p.history.data !== undefined && !p.history.isFetching}
+						asked={signInUrl !== null || openPromptCount(stream, lines) > 0}
+						onopenterminal={terminalOpen ? undefined : onopenterminal}
+					/>
 					{#if p.quickReplies.shown}
 						<QuickReplyRow onreply={p.quickReplies.reply} />
 					{/if}

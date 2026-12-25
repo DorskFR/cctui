@@ -1,6 +1,7 @@
 /** The app's one live voice conversation. It belongs to no pane: opening,
  *  switching or closing a session leaves it running, and only its own controls
  *  (or starting it in another session) end it. */
+import { auth } from '../auth.svelte';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import { browserLabel } from '#lib/push.ts';
 import { composerKey } from '#lib/drafts.ts';
@@ -77,6 +78,7 @@ export class LiveSession {
 			voice ??
 			new LiveVoice({
 				connect: (url) => new WebSocket(url),
+				signedIn: () => auth.isAuthed !== false,
 				vad: (cb, opts) => {
 					this.#opened = this.#mic;
 					return import('./vad.ts').then((mod) => mod.createVad(cb, opts, settings.voice.micId));
@@ -131,6 +133,11 @@ export class LiveSession {
 		return this.voice.active;
 	}
 
+	/** The person signed out. */
+	forget() {
+		this.voice.forget();
+	}
+
 	/** The speed of the line being played. */
 	get speed(): number {
 		const line = this.voice.sounding;
@@ -167,7 +174,7 @@ export class LiveSession {
 		return {
 			active: this.active,
 			status: this.voice.status,
-			muted: this.voice.muted,
+			muted: this.voice.muted || !!this.voice.asleep,
 			sessionId: this.active ? this.sessionId : null,
 			sessionName: this.active ? this.sessionName : ''
 		};

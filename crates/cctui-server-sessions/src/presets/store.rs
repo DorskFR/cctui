@@ -237,6 +237,7 @@ pub fn files_key(id: Uuid) -> String {
     format!("preset:{id}")
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn next_fire(pool: &PgPool, preset: &ValidPreset) -> sqlx::Result<Option<DateTime<Utc>>> {
     match preset.cron.as_deref() {
         Some(expr) if preset.enabled => {
@@ -252,6 +253,7 @@ async fn exists(pool: &PgPool, sql: &'static str, id: Uuid, owner: Uuid) -> sqlx
 
 /// The target and the chained preset must belong to the preset's owner, and
 /// the timezone must be one Postgres knows.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn check_refs(
     pool: &PgPool,
     owner: Uuid,
@@ -308,6 +310,7 @@ async fn check_refs(
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn check_account(pool: &PgPool, owner: Uuid, target: &Target) -> Result<(), WriteError> {
     let Target::Machine { account, .. } = target else { return Ok(()) };
     let (sql, id, what) = match *account {
@@ -331,6 +334,7 @@ async fn check_account(pool: &PgPool, owner: Uuid, target: &Target) -> Result<()
 }
 
 /// `owner` is [`crate::auth::AuthContext::owner_filter`].
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn list(pool: &PgPool, owner: Option<Uuid>) -> sqlx::Result<Vec<LaunchPreset>> {
     let rows: Vec<Row> = sqlx::query_as(concat!(
         "SELECT ",
@@ -343,6 +347,7 @@ pub async fn list(pool: &PgPool, owner: Option<Uuid>) -> sqlx::Result<Vec<Launch
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn get(
     pool: &PgPool,
     owner: Option<Uuid>,
@@ -370,6 +375,7 @@ pub async fn create(
 
 /// [`create`], recording `writer`, the credential saving it: its key when it is
 /// one of the owner's, and the scopes the preset's runs are held to.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn create_written(
     pool: &PgPool,
     user_id: Uuid,
@@ -454,6 +460,7 @@ pub async fn update(
 }
 
 /// [`update`], recording `writer` as [`create_written`] does.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn update_written(
     pool: &PgPool,
     owner: Option<Uuid>,
@@ -544,6 +551,7 @@ pub async fn update_written(
 }
 
 /// Deleting a preset deletes its lanes, their events and its stored files.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn delete(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result<bool> {
     let done =
         sqlx::query("DELETE FROM presets WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2)")
@@ -563,6 +571,7 @@ pub async fn delete(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Resul
 
 /// Replace a machine preset's stored files, re-attached to every run it
 /// spawns. `Ok(None)` when no preset the caller can see has that id.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn set_files<B: SessionsBlobs>(
     pool: &PgPool,
     owner: Option<Uuid>,
@@ -603,6 +612,7 @@ pub struct FromDraft<'a> {
 }
 
 /// Give preset `id` the draft's sealed prompt, sealed env and stored files.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn adopt_draft(pool: &PgPool, id: Uuid, from: &FromDraft<'_>) -> sqlx::Result<()> {
     let key = files_key(id);
     let mut tx = pool.begin().await?;

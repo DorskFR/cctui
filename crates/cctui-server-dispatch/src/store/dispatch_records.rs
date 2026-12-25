@@ -259,6 +259,36 @@ pub async fn delete(exec: impl PgExecutor<'_>, session_id: &str) -> Result<(), s
     Ok(())
 }
 
+/// The session `user_id` dispatched that runs, or last ran, on `handle`.
+///
+/// A repeat that joined the run leaves a handle row too: its record is deleted
+/// once the dispatcher answered, and `pending` until then.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(user_id = ?user_id, dispatcher = dispatcher_name, handle = handle)
+)]
+pub async fn session_holding(
+    exec: impl PgExecutor<'_>,
+    user_id: Option<Uuid>,
+    dispatcher_name: &str,
+    handle: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT dh.session_id FROM dispatch_handles dh \
+         JOIN dispatch_records r ON r.session_id = dh.session_id \
+         WHERE dh.handle = $1 AND dh.dispatcher_name = $2 \
+           AND r.user_id IS NOT DISTINCT FROM $3 AND r.outcome <> 'pending' \
+         ORDER BY (dh.gone_at IS NULL) DESC, dh.created_at DESC \
+         LIMIT 1",
+    )
+    .bind(handle)
+    .bind(dispatcher_name)
+    .bind(user_id)
+    .fetch_optional(exec)
+    .await
+}
+
 /// Whether a forwarded, unregistered worker waits in its dispatcher's queue.
 ///
 /// Leaving the queue starts its registration clock.

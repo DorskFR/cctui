@@ -28,6 +28,7 @@ pub fn router_with_why(engine: Engine, why: Arc<WhyRing>) -> Router {
         .route("/state", get(get_state).post(post_state))
         .route("/health", get(health))
         .route("/check", post(check))
+        .route("/calls", get(get_calls))
         .route("/transition", post(transition))
         .with_state(Arc::clone(&engine))
         .merge(Router::new().route("/why", get(get_why)).with_state((engine, why)))
@@ -44,6 +45,11 @@ async fn get_why(State((engine, why)): State<(Engine, Arc<WhyRing>)>) -> impl In
 
 async fn health() -> impl IntoResponse {
     Json(json!({ "status": "ok" }))
+}
+
+/// Which harnesses ask the guard, and what became of the calls that were only watched.
+async fn get_calls(State(engine): State<Engine>) -> impl IntoResponse {
+    Json(engine.tally().report())
 }
 
 async fn get_state(State(engine): State<Engine>) -> impl IntoResponse {
@@ -85,6 +91,7 @@ async fn post_state(State(engine): State<Engine>) -> impl IntoResponse {
 
 /// Pre-tool check, answered in the caller's dialect.
 ///
+/// `?mode=watch` comes from a harness that will run the call in any case.
 /// The dialect is named by `?dialect=` or the `X-Guard-Dialect` header; with
 /// neither it is Claude Code's, which is what deployed hooks expect. The body
 /// is parsed by hand so an unreadable request still yields a deny in that
@@ -99,19 +106,23 @@ async fn check(
         query.get("dialect").map(String::as_str),
         headers.get(DIALECT_HEADER).and_then(|v| v.to_str().ok()),
     );
+    let watched = query.get("mode").is_some_and(|mode| mode == "watch");
+    engine.tally().asked(dialect, watched);
     let Ok(data) = serde_json::from_slice::<Value>(&body) else {
         return Json(dialect.fail_closed("malformed /check body — failing closed"));
     };
     let tool = data.get("tool_name").and_then(Value::as_str).unwrap_or("").to_owned();
     let tool_input = data.get("tool_input").cloned().unwrap_or_else(|| json!({}));
-    let decision =
-        tokio::task::spawn_blocking(move || engine.check(&tool, &tool_input)).await.map_or_else(
-            |e| {
-                tracing::error!("guard check task failed: {e}");
-                dialect.fail_closed("internal guard error (check task failed) — failing closed")
-            },
-            |verdict| dialect.render(&verdict),
-        );
+    let judge = move || {
+        if watched { engine.watch(&tool, &tool_input) } else { engine.check(&tool, &tool_input) }
+    };
+    let decision = tokio::task::spawn_blocking(judge).await.map_or_else(
+        |e| {
+            tracing::error!("guard check task failed: {e}");
+            dialect.fail_closed("internal guard error (check task failed) — failing closed")
+        },
+        |verdict| dialect.render(&verdict),
+    );
     Json(decision)
 }
 

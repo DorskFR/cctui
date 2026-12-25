@@ -202,6 +202,7 @@ impl Driver {
     ///
     /// Their subagents follow with that poll.
     pub(super) async fn reannounce_live(&mut self) {
+        self.tell_ends_again().await;
         for subagent in self.subagents.values_mut() {
             subagent.reannounce = true;
         }
@@ -368,7 +369,7 @@ impl Driver {
                 m.remove(short);
             }
             crate::configsweep::remove_session_files(short);
-            self.deferred_peer.remove(local_id);
+            self.deferred_peer.take(local_id);
         }
         // Drop the cached status so a later revive (worker reports
         // alive again) is detected as a change and re-emitted.
@@ -686,7 +687,7 @@ impl Driver {
             let hibernated = StateJson::read(&self.cfg.jobs_root, short).is_some();
             self.drop_stale_ask(&loc.local_id).await;
             if !hibernated {
-                self.deferred_peer.remove(&loc.local_id);
+                self.deferred_peer.take(&loc.local_id);
             }
             if !was_dead && hibernated {
                 self.emit(hibernated_status(&loc.local_id)).await;
@@ -832,12 +833,17 @@ impl Driver {
 
         match pending_needs {
             Some(n) => {
-                // Already surfaced this exact prompt? Nothing to do.
-                if self.pending_perms.get(short).is_some_and(|p| p.needs == n) {
+                let same = self.pending_perms.get(short).filter(|p| p.needs == n);
+                let known = |p: &PendingPerm| {
+                    let settles = super::ANSWER_SETTLES * 2_u32.pow(p.misses.min(6));
+                    p.answered.is_none_or(|at| at.elapsed() < settles)
+                };
+                if same.is_some_and(known) {
                     return;
                 }
-                // A changed `needs` means the prior prompt was superseded —
-                // resolve it before emitting the new one so no stale card lingers.
+                let (repeated, misses) = (same.is_some(), same.map_or(0, |p| p.misses));
+                // The prior prompt was answered or superseded: resolve it before
+                // emitting the new one so no stale card lingers.
                 self.resolve_pending_perm(short).await;
                 self.perm_seq += 1;
                 let request_id = format!("{short}#perm{}", self.perm_seq);
@@ -847,6 +853,9 @@ impl Driver {
                         request_id: request_id.clone(),
                         local_id: local_id.to_owned(),
                         needs: n.clone(),
+                        answered: None,
+                        repeated,
+                        misses,
                     },
                 );
                 let evt = n.strip_prefix(trust_prompt::NEEDS_PREFIX).map_or_else(

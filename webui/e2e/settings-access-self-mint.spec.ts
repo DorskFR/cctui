@@ -87,7 +87,7 @@ test('a plain user mints their own key with dispatch, and the key holds exactly 
 	await expect(ceiling).toContainText('read · spawn · dispatch');
 	await expect(page.getByRole('tab', { name: /Tokens/ })).toHaveCount(0);
 	await expect(page.getByRole('button', { name: 'Edit scopes' })).toHaveCount(0);
-	await expect(page.getByRole('button', { name: 'Revoke key' })).toHaveCount(0);
+	await expect(page.getByRole('button', { name: 'Revoke key' })).toHaveCount(1);
 
 	await page.locator('[data-journey="mint-key"]').click();
 	const dialog = page.getByRole('dialog');

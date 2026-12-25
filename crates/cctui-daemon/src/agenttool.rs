@@ -52,13 +52,17 @@ const PROMPT_GRACE: Duration = Duration::from_secs(10);
 /// its first model call — waiting out `timeout_secs` only delays the failure.
 const SILENT_CHILD_GRACE: Duration = Duration::from_secs(90);
 
-/// How long a follow outlives the call that started it, so a child that
-/// finishes after its caller stopped waiting still reaches the parent.
+/// How long a follow waits on a child that gives no sign any more. A follow
+/// outlives the call that started it, so a child that finishes after its caller
+/// stopped waiting still reaches the parent, however long it works.
 const FOLLOW_CAP: Duration = Duration::from_hours(6);
 
-/// Retries for a completion the parent's machine could not take yet.
+/// Retries for a completion the parent's machine could not take yet: a few
+/// close together, then slow ones for as long as the ledger keeps the result.
 const DELIVERY_ATTEMPTS: u32 = 5;
 const DELIVERY_RETRY: Duration = Duration::from_secs(30);
+const DELIVERY_SLOW_RETRY: Duration = Duration::from_mins(5);
+const DELIVERY_GIVE_UP: Duration = Duration::from_hours(24);
 
 /// Under the server's own cap on a delivered turn; the full text stays one
 /// reattach away.
@@ -911,6 +915,20 @@ fn window_expired_frame(timeout: Duration, child: &str) -> Value {
     })
 }
 
+/// The end of a follow whose child has been silent for the whole cap.
+fn gone_quiet_frame(cap: Duration, child: &str) -> Value {
+    json!({
+        "ok": false,
+        "error": format!(
+            "child agent {child} has given no sign for {}s and is not followed any longer. THIS \
+             IS NOT A CRASH: it may be still running, and whatever it has already written is on \
+             disk. Its final message will not be delivered here. Read it with CctuiHistory, or \
+             send a follow-up: call CctuiAgent with session_id {child:?} and a prompt.",
+            cap.as_secs(),
+        ),
+    })
+}
+
 /// Whether a completed turn's final message reads as a truncated non-answer
 /// rather than a deliverable: empty, or ending on a planning/intent tail (a
 /// trailing colon, or a bare enumeration marker the model never filled in).
@@ -987,8 +1005,10 @@ async fn follow_child_with(
                         ),
                     }));
                 }
-                if now.duration_since(started) >= timeout {
-                    return FollowResult::Error(window_expired_frame(
+                if now.duration_since(started) >= timeout
+                    && snap.quiet_for(now.into_std()) >= timeout
+                {
+                    return FollowResult::Error(gone_quiet_frame(
                         timeout,
                         snap.local_id.as_deref().unwrap_or(child_id),
                     ));
@@ -1280,6 +1300,12 @@ fn render_timer_result(v: &Value) -> Value {
              End your turn now."
         ),
         Some("event") if flag("deduplicated") => format!("timer already queued for {at}."),
+        Some("event") if flag("waits") => format!(
+            "timer queued for {at}: past the cache TTL. This session still has something to finish \
+             first (a message to answer, a wake or a subagent). Once that is done and you have \
+             answered in words, it is archived and a follow-up session picks up your prompt then. \
+             Until then it stays. End your turn with a short answer."
+        ),
         Some("event") if flag("archives") => format!(
             "timer queued for {at}: past the cache TTL, so this session will be archived \
              shortly and a follow-up session picks up your prompt then. End your turn now."
@@ -1581,6 +1607,7 @@ async fn nudge_once(
         tracing::warn!(parent = %ctx.parent, child = %target, %err, "CctuiAgent nudge failed");
         return reply_frame(&original);
     }
+    handle.take_over();
     tracing::info!(parent = %ctx.parent, child = %target, "CctuiAgent nudging truncated child");
     match follow_child_with(&handle, target, FOLLOW_CAP, ctx.silent_grace, ctx.proto, out).await {
         FollowResult::Finished(nudged) if nudged.final_text.is_some() || nudged.error.is_some() => {
@@ -1634,13 +1661,31 @@ fn completion_text(child: &str, frame: &Value) -> String {
     text
 }
 
+/// How long to wait after the failed delivery `attempt`, `waited` into the
+/// retries. `None` once the ledger drops the result as well.
+fn delivery_pause(attempt: u32, waited: Duration) -> Option<Duration> {
+    let pause = if attempt < DELIVERY_ATTEMPTS { DELIVERY_RETRY } else { DELIVERY_SLOW_RETRY };
+    (waited + pause < DELIVERY_GIVE_UP).then_some(pause)
+}
+
+/// Whether `frame` still waits for the parent: not read by a reattach, not
+/// replaced by a newer turn, and its child not detached.
+fn is_undelivered(child: &str, frame: &Value) -> bool {
+    crate::followledger::get(child)
+        .and_then(|entry| entry.finished)
+        .is_some_and(|finished| !finished.delivered && finished.frame == *frame)
+}
+
 /// Hand a result nobody is waiting for to the parent as a turn of its own,
 /// retrying while the parent's machine cannot take it. The ledger keeps it
 /// either way, so a reattach still returns it.
 async fn deliver_to_parent(ctx: &FollowCtx, child: &str, frame: &Value) {
     crate::followledger::finish(child, &ctx.parent, frame, false);
     let text = completion_text(child, frame);
-    for attempt in 1..=DELIVERY_ATTEMPTS {
+    let started = Instant::now();
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
         match ctx.server.child_completion(&ctx.machine_key, child, &text).await {
             Ok(None) => {
                 crate::followledger::mark_delivered(child);
@@ -1661,15 +1706,19 @@ async fn deliver_to_parent(ctx: &FollowCtx, child: &str, frame: &Value) {
                 return;
             }
             Err(err) => {
+                let pause = delivery_pause(attempt, started.elapsed());
                 tracing::warn!(
                     parent = %ctx.parent,
                     %child,
                     attempt,
+                    retry_in = ?pause,
                     %err,
                     "CctuiAgent child completion not delivered yet",
                 );
-                if attempt < DELIVERY_ATTEMPTS {
-                    tokio::time::sleep(DELIVERY_RETRY).await;
+                let Some(pause) = pause else { return };
+                tokio::time::sleep(pause).await;
+                if !is_undelivered(child, frame) {
+                    return;
                 }
             }
         }
@@ -1751,6 +1800,7 @@ async fn start_or_join(
                     return Joined::Ready(json!({ "ok": false, "error": err.to_string() }));
                 }
             }
+            handle.take_over();
             tracing::info!(
                 parent = %ctx.parent,
                 child = %req.session_id,
@@ -2362,6 +2412,9 @@ mod tests {
         assert!(text(json!({ "mode": "tick", "fires_at": at })).contains("this session wakes at"));
         let archived = json!({ "mode": "event", "fires_at": at, "archives": true });
         assert!(text(archived).contains("will be archived"));
+        let waits = json!({ "mode": "event", "fires_at": at, "archives": true, "waits": true });
+        let waits = text(waits);
+        assert!(waits.contains("Until then it stays") && !waits.contains("shortly"), "{waits}");
         let kept = json!({ "mode": "event", "fires_at": at, "archives": false });
         assert!(text(kept).contains("the session stays"));
         let again = json!({ "mode": "event", "fires_at": at, "deduplicated": true });
@@ -3317,6 +3370,58 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_child_that_keeps_working_is_followed_past_the_cap() {
+        let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
+        let handle = watch.register_bound("child-1");
+        let hours = Duration::from_hours;
+        watch.seen_at("child-1", Instant::now().into_std() + hours(5));
+        let mut out: Vec<u8> = Vec::new();
+        let mut follow = Box::pin(follow_child_with(
+            &handle,
+            "child-1",
+            FOLLOW_CAP,
+            SILENT_CHILD_GRACE,
+            1,
+            &mut out,
+        ));
+        let early = tokio::time::timeout(hours(10), &mut follow).await;
+        assert!(early.is_err(), "given up on 5 hours after its last sign");
+        let frame = follow_result_to_frame(
+            tokio::time::timeout(hours(2), follow).await.expect("a silent child is given up on"),
+        );
+        assert!(frame["error"].as_str().unwrap().contains("will not be delivered"), "{frame}");
+    }
+
+    #[test]
+    fn an_undelivered_result_is_offered_for_as_long_as_the_ledger_keeps_it() {
+        let ledger = Duration::from_secs(crate::followledger::RETENTION_SECS.unsigned_abs());
+        assert_eq!(DELIVERY_GIVE_UP, ledger);
+        assert_eq!(delivery_pause(1, Duration::ZERO), Some(DELIVERY_RETRY));
+        let outage = Duration::from_mins(3);
+        assert_eq!(delivery_pause(DELIVERY_ATTEMPTS, outage), Some(DELIVERY_SLOW_RETRY));
+        assert_eq!(delivery_pause(200, Duration::from_hours(20)), Some(DELIVERY_SLOW_RETRY));
+        assert_eq!(delivery_pause(300, DELIVERY_GIVE_UP), None);
+    }
+
+    #[test]
+    fn a_result_somebody_read_or_a_newer_turn_replaced_is_not_offered_again() {
+        let child = "child-offered-again";
+        let frame = json!({ "ok": true, "result": "first" });
+        assert!(!is_undelivered(child, &frame));
+        crate::followledger::finish(child, "parent-o", &frame, false);
+        assert!(is_undelivered(child, &frame));
+        crate::followledger::mark_delivered(child);
+        assert!(!is_undelivered(child, &frame));
+        crate::followledger::finish(
+            child,
+            "parent-o",
+            &json!({ "ok": true, "result": "2" }),
+            false,
+        );
+        assert!(!is_undelivered(child, &frame));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_silent_child_fails_fast_instead_of_waiting_out_the_timeout() {
         let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
         let handle = watch.register("child-1");
@@ -3582,6 +3687,31 @@ mod tests {
             !should_nudge(&outcome),
             "a killed child must never be nudged even on truncated text"
         );
+    }
+
+    #[test]
+    fn a_stopped_child_is_never_told_to_go_on() {
+        for said in [None, Some("Now let me check the callers:")] {
+            let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
+            let handle = watch.register_bound("child-1");
+            if let Some(text) = said {
+                watch.observe(&cctui_proto::adapter::AdapterEvent::Message {
+                    local_id: "child-1".into(),
+                    payload: json!({ "role": "assistant", "text": text }),
+                    turn_id: None,
+                });
+            }
+            watch.note_stopped("child-1");
+            watch.note_turn_end("child-1");
+            let later = std::time::Instant::now() + crate::childwatch::DONE_TEXT_GRACE;
+            let Assessment::Finished(outcome) = handle.snapshot().unwrap().assess(later) else {
+                panic!("a stopped turn is over");
+            };
+            assert!(!should_nudge(&outcome), "{outcome:?}");
+            let frame = reply_frame(&outcome);
+            assert_eq!(frame["ok"], json!(false));
+            assert!(frame["error"].as_str().unwrap().contains("the user stopped"), "{frame}");
+        }
     }
 
     #[test]
@@ -4224,6 +4354,33 @@ mod tests {
         let joined = start_or_join(&ctx_for(&base, "parent-f"), &kind, &mut out).await;
         assert!(matches!(joined, Joined::Ready(_)));
         assert!(out.is_empty(), "no child frame for an undelivered follow-up");
+    }
+
+    #[tokio::test]
+    async fn a_refused_follow_up_leaves_the_running_follow_in_place() {
+        let watch = crate::childwatch::global();
+        let child = "child-follow-up-refused";
+        let rx = start_follow(
+            ctx_for("http://127.0.0.1:9", "parent-r"),
+            watch.register_bound(child),
+            child.to_owned(),
+            tokio::io::sink(),
+        );
+        let (base, _request) = capture_one_request("403 Forbidden").await;
+        let kind = CallKind::Message(MessageChildRequest {
+            session_id: child.to_owned(),
+            prompt: "and now something else".to_owned(),
+            call_id: None,
+        });
+        let mut out = Vec::new();
+        let joined = start_or_join(&ctx_for(&base, "a-sibling"), &kind, &mut out).await;
+        assert!(matches!(joined, Joined::Ready(_)));
+        finish_turn(&watch, child, "the answer the parent waits for");
+        let frame = tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .unwrap()
+            .expect("the refused call ended the follow of the running turn");
+        assert!(frame["result"].as_str().unwrap().starts_with("the answer"), "{frame}");
     }
 
     /// Reads requests, runs `launched` on the first and hangs up on it, as a pod

@@ -210,6 +210,7 @@ pub fn validate(req: CreateEvent, now: DateTime<Utc>) -> Result<ValidEvent, Stri
     })
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -243,6 +244,7 @@ pub async fn create<S: SessionsContext>(
     Ok((StatusCode::ACCEPTED, Json(CreateEventResponse { id: inserted.id, status: status.into() })))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 async fn session_target<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -258,6 +260,7 @@ async fn session_target<S: SessionsContext>(
     Ok(store::session_lane(state.pool(), owner, session_id).await?)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn preset_target<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -277,6 +280,7 @@ async fn preset_target<S: SessionsContext>(
     Ok(crate::inbox::preset::lane(state.pool(), found.user_id, found.id, topic).await?)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -299,6 +303,7 @@ pub async fn get_one<S: SessionsContext>(
     store::get(state.pool(), ctx.owner_filter(), id).await?.map(Json).ok_or_else(not_found)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn set_lane_paused<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -332,6 +337,7 @@ pub async fn resume_lane<S: SessionsContext>(
     set_lane_paused(&state, &ctx, id, false).await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn cancel<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -349,6 +355,7 @@ pub async fn cancel<S: SessionsContext>(
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn retry<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

@@ -6,6 +6,7 @@ use uuid::Uuid;
 use crate::context::SessionsContext;
 
 /// Kept under the launch key: the harness may choose its own session id.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn remember(pool: &PgPool, spawn_key: &str, room: Uuid) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO session_room_intents (spawn_key, room_id) VALUES ($1, $2) \

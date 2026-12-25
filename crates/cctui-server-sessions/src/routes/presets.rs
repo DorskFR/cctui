@@ -50,6 +50,7 @@ pub async fn list<S: SessionsContext>(
     Ok(Json(store::list(state.pool(), ctx.owner_filter()).await?))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -70,6 +71,7 @@ pub async fn get_one<S: SessionsContext>(
     store::get(state.pool(), ctx.owner_filter(), id).await?.map(Json).ok_or_else(not_found)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn update<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -84,6 +86,7 @@ pub async fn update<S: SessionsContext>(
         .ok_or_else(not_found)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn delete<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -100,6 +103,7 @@ pub async fn delete<S: SessionsContext>(
 
 /// `PUT /presets/{id}/attachments` — `multipart/form-data`. Replace the files
 /// every run of the preset gets, the way a draft keeps its own.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn put_attachments<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -118,6 +122,7 @@ pub async fn put_attachments<S: SessionsContext>(
 }
 
 /// `POST /sessions/{id}/schedule-repeat`: the draft becomes a repeating schedule.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn repeat_draft<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -130,6 +135,7 @@ pub async fn repeat_draft<S: SessionsContext>(
     Ok((StatusCode::CREATED, Json(preset)))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn run<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -144,6 +150,7 @@ pub async fn run<S: SessionsContext>(
 
 /// Queue a run of preset `id`, refused up front when it would run a personal
 /// harness login of another user that `ctx` has not confirmed sharing.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn run_confirmed<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,

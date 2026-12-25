@@ -141,6 +141,8 @@ pub enum Delivery {
     Archived,
     Ended,
     Offline,
+    /// Not sent: a follow-up is just taking over from the session.
+    FollowupStarting,
     /// Kept: the session's prompt cache has expired.
     HeldCold,
 }
@@ -153,6 +155,7 @@ impl Delivery {
             Self::Archived => "archived",
             Self::Ended => "ended",
             Self::Offline => "offline",
+            Self::FollowupStarting => "followup_starting",
             Self::HeldCold => "held_cold",
         }
     }

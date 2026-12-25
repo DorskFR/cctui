@@ -164,12 +164,12 @@ async fn a_timer_over_the_ttl_queues_an_event_and_archives_the_session() {
     let pool = &state.pool;
     let (_, sid) = seed_session(pool, "timer-event").await;
     let now = Utc::now();
-    let Accepted::Event { fires_at, event_id, deduplicated, archives } =
+    let Accepted::Event { fires_at, event_id, deduplicated, archives, waits } =
         schedule(&state, &sid, &request(7200), now).await.unwrap().unwrap()
     else {
         panic!("over the TTL is an inbox event");
     };
-    assert!(!deduplicated && archives);
+    assert!(!deduplicated && archives && !waits);
     assert_eq!(fires_at, now + Duration::seconds(7200));
     let (source_id, body, status, not_before, lane_key): EventRow = sqlx::query_as(
         "SELECT e.source_id, e.body, e.status, e.not_before, l.key \
@@ -214,7 +214,11 @@ async fn a_long_timer_leaves_the_session_open_for_a_message_still_to_come() {
     .execute(pool)
     .await
     .unwrap();
-    schedule(&state, &sid, &request(7200), Utc::now()).await.unwrap().unwrap();
+    let set = schedule(&state, &sid, &request(7200), Utc::now()).await.unwrap().unwrap();
+    assert!(
+        matches!(set, Accepted::Event { archives: true, waits: true, .. }),
+        "the agent is not told that its session goes shortly: {set:?}"
+    );
 
     assert!(!archive(&state, &sid).await.unwrap());
     let (status, armed): (String, Option<String>) =

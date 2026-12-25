@@ -25,6 +25,7 @@ pub struct ModelsQuery {
 }
 
 #[allow(clippy::unused_async)]
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn get_harness_models<S: SessionsContext>(
     State(state): State<S>,
     Path(harness): Path<String>,

@@ -107,6 +107,7 @@ fn clean_spec(spec: ProfileSpec) -> Result<ProfileSpec, AppError> {
 }
 
 /// The account must be one the caller can launch on: owned, or shared to them.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn account_usable(
     pool: &PgPool,
     user_id: Option<Uuid>,
@@ -126,6 +127,7 @@ async fn account_usable(
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn pool_owned(
     pool: &PgPool,
     user_id: Option<Uuid>,
@@ -143,6 +145,7 @@ async fn pool_owned(
 
 /// `user_id` is the caller's owner filter: `None` (admin) matches the account
 /// list's own scoping, so the picker cannot offer what this then rejects.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn check_account(
     pool: &PgPool,
     user_id: Option<Uuid>,
@@ -161,6 +164,7 @@ async fn check_account(
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn list_for_user(
     pool: &PgPool,
     user_id: Uuid,
@@ -175,6 +179,7 @@ pub async fn list_for_user(
     Ok(rows.into_iter().map(SessionProfile::from).collect())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn insert(
     pool: &PgPool,
     user_id: Uuid,
@@ -209,6 +214,7 @@ pub async fn insert(
     Ok(row.into())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn update(
     pool: &PgPool,
     user_id: Uuid,
@@ -255,6 +261,7 @@ pub async fn update(
 
 /// `ids` must be a permutation of the caller's current set; anything else
 /// (duplicate, stale, foreign or missing id) fails the whole call.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn reorder(pool: &PgPool, user_id: Uuid, ids: &[Uuid]) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let current: Vec<Uuid> = sqlx::query_scalar(
@@ -287,6 +294,7 @@ pub async fn reorder(pool: &PgPool, user_id: Uuid, ids: &[Uuid]) -> Result<bool,
     Ok(true)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn delete(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<bool, sqlx::Error> {
     let done = sqlx::query("DELETE FROM session_profiles WHERE id = $1 AND user_id = $2")
         .bind(id)
@@ -297,6 +305,7 @@ pub async fn delete(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<bool, sqlx
 }
 
 /// `GET /profiles` — the caller's profiles in their chosen order.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_profiles<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -306,6 +315,7 @@ pub async fn list_profiles<S: SessionsContext>(
 }
 
 /// `POST /profiles` — create; 409 when the caller already has that name.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create_profile<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -319,6 +329,7 @@ pub async fn create_profile<S: SessionsContext>(
 }
 
 /// `PATCH /profiles/{id}` — rename and/or replace the kit.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn update_profile<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -338,6 +349,7 @@ pub async fn update_profile<S: SessionsContext>(
 
 /// `PUT /profiles/order` — persist the panel order; body is the caller's full
 /// id list, most-preferred first.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn reorder_profiles<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -352,6 +364,7 @@ pub async fn reorder_profiles<S: SessionsContext>(
 
 /// `DELETE /profiles/{id}` — the caller's own profile only; sessions spawned
 /// from it are untouched.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn delete_profile<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

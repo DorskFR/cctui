@@ -100,6 +100,8 @@ export class DeliveryTracker {
 	private ackIndex = new Map<string, { sid: string; ts: number }>();
 	private deliveryCbs = new KeyedListeners<DeliverySnapshot>();
 	private handed = new Map<string, Set<number>>();
+	/** Nobody is signed in: sends wait. */
+	private held = false;
 
 	constructor(private host: DeliveryHost) {}
 
@@ -198,6 +200,41 @@ export class DeliveryTracker {
 		this.notifyDelivery(sid);
 	}
 
+	/** The sign-in ran out. What the server has not confirmed goes out again,
+	 * under its turn id, once the same person is back. */
+	hold() {
+		this.held = true;
+		for (const [sid, m] of this.sends) {
+			for (const s of m.values()) if (s.timer) this.wait(s);
+			this.notifyDelivery(sid);
+		}
+	}
+
+	/** Somebody is signed in; the next socket sends what waited. */
+	resume() {
+		this.held = false;
+	}
+
+	private wait(send: TrackedSend) {
+		this.clearTimer(send);
+		send.phase = 'backoff';
+		send.reason = 'not signed in';
+	}
+
+	/** The person signs out: nothing of theirs is kept, written back by a late
+	 * answer, or sent for whoever signs in next. */
+	forgetAll() {
+		const sessions = new Set([...this.sends.keys(), ...this.handed.keys()]);
+		for (const m of this.sends.values()) for (const s of m.values()) this.clearTimer(s);
+		this.sends.clear();
+		this.ackIndex.clear();
+		this.handed.clear();
+		for (const sid of sessions) {
+			unsent.clear(sid);
+			this.notifyDelivery(sid);
+		}
+	}
+
 	/** The server is delivering this message, or has. */
 	setHanded(sid: string, ts: number, on: boolean) {
 		const all = new Set(this.handed.get(sid));
@@ -268,6 +305,11 @@ export class DeliveryTracker {
 	 * ack timeout. A dropped frame (socket down) schedules a backoff retry. */
 	private dispatch(send: TrackedSend): boolean {
 		this.clearTimer(send);
+		if (this.held) {
+			this.wait(send);
+			this.notifyDelivery(send.sid);
+			return false;
+		}
 		send.attempt += 1;
 		const cid =
 			typeof crypto !== 'undefined' && crypto.randomUUID

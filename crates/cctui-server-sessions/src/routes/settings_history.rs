@@ -23,6 +23,7 @@ pub const KEEP_HOURLY_DAYS: i32 = 7;
 ///
 /// Runs in the transaction of that write. Sealed plugin tokens stay out: a
 /// revoked one must not live on here.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn keep(
     tx: &mut sqlx::PgConnection,
     user_id: Uuid,
@@ -64,6 +65,7 @@ pub async fn keep(
 
 /// A copy holds whatever the user once typed into a plugin's fields, and
 /// putting one back can loosen what keeps sessions safe.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn person_only<S: SessionsContext>(state: &S, ctx: &AuthContext) -> Result<(), AppError> {
     if cctui_server_kernel::auth::is_human_credential(state.pool(), ctx).await? {
         return Ok(());
@@ -71,6 +73,7 @@ async fn person_only<S: SessionsContext>(state: &S, ctx: &AuthContext) -> Result
     Err(AppError::new(StatusCode::FORBIDDEN, "only a person can open earlier settings"))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -99,6 +102,7 @@ pub const OTHER_KEY: &str = "this version has a macro with a redacted part that 
      read with its vault key. Nothing was put back";
 
 /// Put an earlier copy back. An ordinary save: what it replaces is kept too.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn restore<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

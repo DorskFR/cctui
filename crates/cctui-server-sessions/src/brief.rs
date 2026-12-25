@@ -690,6 +690,7 @@ async fn readable(reader: Reader<'_>, id: &str, pool: &PgPool) -> sqlx::Result<b
 
 /// The follow-up chain ending at `id`, root first; empty when `id` is unknown.
 /// `id` itself is not checked: the caller already may read it.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn load_chain(pool: &PgPool, reader: Reader<'_>, id: &str) -> sqlx::Result<Vec<Link>> {
     let ids = crate::followup::chain_of(pool, id).await?;
     let mut links = Vec::with_capacity(ids.len());
@@ -704,6 +705,7 @@ pub async fn load_chain(pool: &PgPool, reader: Reader<'_>, id: &str) -> sqlx::Re
     Ok(links)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn session_brief<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

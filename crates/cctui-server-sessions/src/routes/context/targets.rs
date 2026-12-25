@@ -106,6 +106,7 @@ impl Targets {
     }
 
     /// With `every_machine`, the machines of every user, for an all-users item.
+    #[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
     pub async fn load_with(
         pool: &PgPool,
         owner: Uuid,
@@ -239,6 +240,7 @@ impl Targets {
 
 /// 422 when `m` names, by id, a machine of a user other than `owner`, unless
 /// the item reaches all users' machines.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 pub async fn refuse_foreign_machines(
     pool: &PgPool,
     owner: Uuid,
@@ -271,6 +273,7 @@ pub async fn refuse_foreign_machines(
     ))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 pub async fn resolve_spec(
     pool: &PgPool,
     owner: Uuid,

@@ -32,6 +32,7 @@ const MISSED_SQL: &str = "WITH turns AS ( \
                        AND created_at >= s.registered_at + make_interval(secs => $2)))";
 
 /// What a full session never answered, each once; `None` when it isn't full.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn missed(pool: &PgPool, session_id: &str) -> Option<Vec<String>> {
     let found: sqlx::Result<Option<Vec<String>>> = sqlx::query_scalar(MISSED_SQL)
         .bind(session_id)

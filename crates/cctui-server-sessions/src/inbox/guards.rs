@@ -114,6 +114,7 @@ pub async fn dead_after_refusal(
 }
 
 /// The result of `session_id` starts no further preset: too many in a row.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn chain_stopped(
     pool: &PgPool,
     session_id: &str,
@@ -138,11 +139,13 @@ pub async fn chain_stopped(
     }))
 }
 
-/// The user decides what becomes of a scheduled message nobody can vouch for.
+/// The user decides what becomes of a message nobody can vouch for. `scheduled`:
+/// one its conversation shows, any other is an event of the lane.
 pub async fn message_lost(
     pool: &PgPool,
     lane_id: Uuid,
     reason: &str,
+    scheduled: bool,
 ) -> sqlx::Result<Option<NewNotification>> {
     let lane: Option<Flagged> =
         sqlx::query_as("SELECT id, user_id, key, session_id FROM inbox_lanes WHERE id = $1")
@@ -150,12 +153,21 @@ pub async fn message_lost(
             .fetch_optional(pool)
             .await?;
     Ok(lane.map(|lane| {
-        lane_notice(
-            &lane,
-            "inbox_dead",
-            "A scheduled message was not delivered".to_owned(),
-            format!("{reason}. It is kept in its conversation: send it now, or cancel it."),
-        )
+        let (title, body) = if scheduled {
+            (
+                "A scheduled message was not delivered".to_owned(),
+                format!("{reason}. It is kept in its conversation: send it now, or cancel it."),
+            )
+        } else {
+            (
+                format!("Inbox events not delivered: {}", lane.key),
+                format!(
+                    "The follow-up they started failed: {reason}. They are kept as dead events: \
+                     retry or cancel them."
+                ),
+            )
+        };
+        lane_notice(&lane, "inbox_dead", title, body)
     }))
 }
 
@@ -173,6 +185,7 @@ const FLAG_STUCK_SQL: &str = "\
     RETURNING l.id, l.user_id, l.key, l.session_id";
 
 /// One notice per stuck spell: the flag clears once the lane drains.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn flag_stuck(pool: &PgPool, only: Option<Uuid>) -> sqlx::Result<Vec<NewNotification>> {
     sqlx::query(
         "UPDATE inbox_lanes l SET stuck_alerted_at = NULL \
@@ -212,6 +225,7 @@ pub fn alert<S: SessionsContext>(state: &S, notice: NewNotification) {
     state.alert(notice);
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep<S: SessionsContext>(state: &S) {
     match flag_stuck(state.pool(), None).await {
         Ok(notices) => {
@@ -224,6 +238,7 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
 }
 
 /// `owner` is [`crate::auth::AuthContext::owner_filter`].
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn set_paused(
     pool: &PgPool,
     owner: Option<Uuid>,

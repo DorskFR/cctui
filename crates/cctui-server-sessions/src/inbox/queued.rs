@@ -14,6 +14,7 @@ pub const EXPIRED: &str = "the machine's daemon did not come back within 24 hour
 const CANCELLED: &str = "cancelled by the user";
 const EVENT_BODY: &str = "launch the queued spawn once the machine's daemon is back";
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner, session_id = %session_id))]
 pub async fn enqueue(
     pool: &PgPool,
     owner: Uuid,
@@ -42,6 +43,7 @@ pub const OWNER_GONE: &str = "the owner of this work is disabled or no longer ex
 
 /// Acts with the scopes `user` holds now, not those of the key that queued the
 /// work; `None` once `user` is revoked or disabled.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn acting_as(pool: &PgPool, user: Uuid) -> sqlx::Result<Option<AuthContext>> {
     let live: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM users \
@@ -87,6 +89,7 @@ pub async fn launch<S: SessionsContext>(
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn fail(pool: &PgPool, session_id: &str, reason: &str) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE sessions SET status = 'failed', ended_at = now(), end_reason = 'spawn_failed', \
@@ -100,6 +103,7 @@ pub async fn fail(pool: &PgPool, session_id: &str, reason: &str) -> sqlx::Result
     .map(|_| ())
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn cancel_lanes(pool: &PgPool, session_ids: &[String], reason: &str) -> sqlx::Result<u64> {
     sqlx::query(
         "UPDATE inbox_events SET status = 'cancelled', last_error = $2 \
@@ -113,6 +117,7 @@ async fn cancel_lanes(pool: &PgPool, session_ids: &[String], reason: &str) -> sq
     .map(|done| done.rows_affected())
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn expire(pool: &PgPool) -> sqlx::Result<Vec<String>> {
     let expired: Vec<String> = sqlx::query_scalar(
         "UPDATE sessions SET status = 'failed', ended_at = now(), end_reason = 'spawn_failed', \
@@ -131,6 +136,7 @@ pub async fn expire(pool: &PgPool) -> sqlx::Result<Vec<String>> {
 }
 
 /// Cancel a queued spawn's pending events; a no-op for any other session.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn cancel(pool: &PgPool, session_id: &str) -> sqlx::Result<u64> {
     let queued: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND status = 'queued')",

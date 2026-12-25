@@ -17,6 +17,8 @@ pub enum DispatchEvent {
     Received,
     Forwarded,
     Failed,
+    /// The caller's URL never took the result of a run.
+    CallbackLost,
 }
 
 /// Optional host notification; the full host retains its configured delivery.
@@ -49,12 +51,13 @@ pub trait DispatchContext:
     fn spawn_default_capability(
         &self,
     ) -> impl std::future::Future<Output = cctui_proto::api::SpawnCapability> + Send;
+    /// When it wrote a new callback; `None` without one, or when the session had it.
     fn register_completion_webhook(
         &self,
         ctx: &AuthContext,
         req: &DispatchRequest,
         session: &str,
-    ) -> impl std::future::Future<Output = ()> + Send;
+    ) -> impl std::future::Future<Output = Option<chrono::DateTime<chrono::Utc>>> + Send;
     fn remember_dispatch_context(
         &self,
         ctx: &AuthContext,
@@ -1625,6 +1628,7 @@ async fn deduplicated_early(
     state: &impl DispatchContext,
     req: &DispatchRequest,
     v: &ValidatedDispatch,
+    user: Option<uuid::Uuid>,
 ) -> Option<Forwarded> {
     let enrolled = v.enrolled.as_ref()?;
     let spec = DispatchSpec {
@@ -1636,7 +1640,38 @@ async fn deduplicated_early(
     };
     let joined = enrolled.dedup_check(&spec).instrument(step("dedup_check")).await?;
     notify_forwarded(state, req, v, &joined);
-    Some(accepted(v, joined))
+    Some(naming_the_joined_session(state, v, user, accepted(v, joined)).await)
+}
+
+/// Name the session of the worker a `deduplicated` dispatch joined.
+///
+/// A readable id gets a fresh session id per dispatch, so the one of a repeat
+/// never runs. The answer stays as it is when the running session is unknown.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %v.session_id))]
+async fn naming_the_joined_session(
+    state: &impl DispatchContext,
+    v: &ValidatedDispatch,
+    user: Option<uuid::Uuid>,
+    out: Forwarded,
+) -> Forwarded {
+    let (status, Json(mut reply)) = out;
+    if !counts_as_use(&reply.status) && v.dedup_key.as_deref() != Some(v.session_id.as_str()) {
+        let holder = crate::store::dispatch_records::session_holding(
+            state.dispatch_pool(),
+            user,
+            v.dispatcher.id(),
+            &reply.handle,
+        )
+        .await;
+        match holder {
+            Ok(Some(session_id)) => reply.session_id = session_id,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(handle = %reply.handle, error = %e, "joined session not looked up");
+            }
+        }
+    }
+    (status, Json(reply))
 }
 
 /// Refuse `additions` that weaken a rule of an account the dispatch is about
@@ -1722,7 +1757,7 @@ pub async fn execute_dispatch(
     let mut v = validate_dispatch(state, ctx, &req, granted).await?;
     let additions = cctui_server_kernel::accounts_types::dispatch_additions(&req.payload)
         .map_err(|e| bad_request(e.to_string()))?;
-    if let Some(joined) = deduplicated_early(state, &req, &v).await {
+    if let Some(joined) = deduplicated_early(state, &req, &v, real_user).await {
         return Ok(joined);
     }
 
@@ -1741,7 +1776,7 @@ pub async fn execute_dispatch(
     }
 
     attach_hook_policy(state, &req, &v.session_id, &mut v.forwarded_payload).await?;
-    state
+    let callback = state
         .register_completion_webhook(ctx, &req, &v.session_id)
         .instrument(step("register_completion_webhook"))
         .await;
@@ -1763,8 +1798,11 @@ pub async fn execute_dispatch(
         forward_recorded(state, &req, &v, &record)
     })
     .await;
-    if out.is_err() && !outcome_unknown(&out) {
-        crate::webhook::forget_unplaced(state.dispatch_pool(), &v.session_id).await;
+    if let Some(written_at) = callback
+        && out.is_err()
+        && !outcome_unknown(&out)
+    {
+        crate::webhook::forget_unplaced(state.dispatch_pool(), &v.session_id, written_at).await;
     }
     out
 }
@@ -1918,7 +1956,7 @@ async fn forward_recorded(
     if let Err(e) = settled {
         tracing::warn!(session = %sid, error = %e, "dispatch record outcome not stored");
     }
-    out
+    Ok(naming_the_joined_session(state, v, record.user_id, out?).await)
 }
 
 #[must_use]

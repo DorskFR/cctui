@@ -435,6 +435,11 @@ async fn room_name(pool: &PgPool, room_id: Uuid) -> Option<String> {
         .flatten()
 }
 
+/// `false` for a turn worth another try.
+const fn told(sent: Delivery) -> bool {
+    !matches!(sent, Delivery::Offline | Delivery::FollowupStarting)
+}
+
 /// Tell the bound session(s) the link is live. `false` when the bound session
 /// could not take the turn yet; room members are told best-effort.
 #[tracing::instrument(target = "otel", skip_all, fields(link_id = %link.id))]
@@ -442,13 +447,11 @@ async fn announce_active(state: &impl ExtrasContext, link: &Link) -> bool {
     let peer = link.peer_name();
     match (link.kind, link.session_id.as_deref(), link.room_id) {
         (LinkKind::Session, Some(sid), _) => {
-            deliver_local(state, sid, session_preamble(link.id, peer), false).await
-                != Delivery::Offline
+            told(deliver_local(state, sid, session_preamble(link.id, peer), false).await)
         }
         (LinkKind::Room, Some(sid), _) => {
             let room = link.peer_room_name.as_deref().unwrap_or("room");
-            deliver_local(state, sid, room_joiner_preamble(link.id, peer, room), false).await
-                != Delivery::Offline
+            told(deliver_local(state, sid, room_joiner_preamble(link.id, peer, room), false).await)
         }
         (LinkKind::Room, None, Some(room_id)) => {
             let room = room_name(state.pool(), room_id).await.unwrap_or_default();

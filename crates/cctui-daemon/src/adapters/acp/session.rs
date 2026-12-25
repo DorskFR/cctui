@@ -111,6 +111,9 @@ pub struct SpawnParams {
     pub effort: Option<String>,
     /// `None` leaves the agent on its own default mode.
     pub permission_mode: Option<PermissionMode>,
+    /// Nobody knows the session's mode: an agent that cannot take this one
+    /// still starts.
+    pub mode_assumed: bool,
     pub attachments: Vec<String>,
     pub command_id: Option<Uuid>,
     pub parent_local_id: Option<String>,
@@ -204,6 +207,8 @@ pub struct AcpSession {
     form: Option<PendingForm>,
     current_mode: Option<String>,
     model: Option<String>,
+    /// The effort last reported to the server.
+    effort: Option<String>,
     catalog: super::catalog::Catalog,
     quota: Option<(u64, u64)>,
     context_usage: Option<(u64, Option<f64>)>,
@@ -252,6 +257,7 @@ impl AcpSession {
             form: None,
             current_mode: None,
             model: None,
+            effort: None,
             catalog: super::catalog::Catalog::default(),
             quota: None,
             context_usage: None,
@@ -386,7 +392,15 @@ impl AcpSession {
         self.model = self.catalog.current_model();
         self.session = Some(session);
 
-        self.apply_mode(&session_id).await?;
+        if let Err(err) = self.apply_mode(&session_id).await {
+            // What the agent does without asking, the guard never sees.
+            if !self.params.mode_assumed || self.guard.is_some() {
+                return Err(err);
+            }
+            tracing::warn!(%err, "acp: resumed without a permission mode");
+            // Else the next restart takes the assumed mode for the session's own.
+            self.params.permission_mode = None;
+        }
         if (self.params.model.is_some() || self.params.effort.is_some())
             && let Err(err) = self
                 .set_model(&session_id, self.params.model.clone(), self.params.effort.clone())
@@ -618,6 +632,7 @@ impl AcpSession {
         if let Some(model) = self.model.clone() {
             self.send(AdapterEvent::SessionModel { local_id: local_id.clone(), model }).await;
         }
+        self.report_effort(&local_id).await;
         if let Some(event) = self.catalog.event(self.params.row.id) {
             self.send(event).await;
         }
@@ -796,9 +811,10 @@ impl AcpSession {
                 if model != self.model
                     && let Some(model) = model.clone()
                 {
-                    self.send(status_model(local_id, model)).await;
+                    self.report_model(local_id, model).await;
                 }
                 self.model = model;
+                self.report_effort(local_id).await;
                 if let Some(event) = self.catalog.event(self.params.row.id) {
                     self.send(event).await;
                 }
@@ -981,9 +997,12 @@ impl AcpSession {
         let reply = cx.start_request("session/prompt", params, TURN_TIMEOUT);
         let events = self.events.clone();
         let id = local_id.to_owned();
+        let busy = crate::selfupdate::BusyTurn::hold();
         self.turn_task = Some(tokio::spawn(async move {
             let _ = events.send(status(&id, Some("active".to_owned()), None, None)).await;
-            reply.await
+            let answer = reply.await;
+            drop(busy);
+            answer
         }));
         if let Some(command_id) = command_id {
             let events = self.events.clone();
@@ -1069,8 +1088,25 @@ impl AcpSession {
         else {
             return;
         };
-        let message_id = format!("{local_id}-turn-{}", self.turns);
+        // The server counts an id once, and `turns` starts again with the process.
+        let message_id = format!("{local_id}-turn-{}", Uuid::new_v4());
         self.send(normalize::token_usage(local_id, message_id, &usage)).await;
+    }
+
+    /// A status alone fills in a missing model only; a resume needs the last one.
+    async fn report_model(&self, local_id: &str, model: String) {
+        self.send(status_model(local_id, model.clone())).await;
+        self.send(AdapterEvent::SessionModel { local_id: local_id.to_owned(), model }).await;
+    }
+
+    /// The server keeps the effort for a resume, as it does the model.
+    async fn report_effort(&mut self, local_id: &str) {
+        let effort = self.catalog.current_effort();
+        if effort.is_some() && effort != self.effort {
+            let fields = StatusFields { effort: effort.clone(), ..StatusFields::default() };
+            self.send(fields.event(local_id)).await;
+            self.effort = effort;
+        }
     }
 
     /// `set_config_option` when the agent exposes the option, legacy
@@ -1097,8 +1133,9 @@ impl AcpSession {
             if model != self.model
                 && let Some(model) = model.clone()
             {
-                self.send(status_model(session_id, model)).await;
+                self.report_model(session_id, model).await;
             }
+            self.report_effort(session_id).await;
             if let Some(event) = self.catalog.event(self.params.row.id) {
                 self.send(event).await;
             }
@@ -1187,7 +1224,7 @@ impl AcpSession {
             self.emit_out(&local_id, out).await;
         }
         self.ending = true;
-        self.turn = None;
+        self.tell_cut_off(&local_id).await;
         if let Some(task) = self.turn_task.take() {
             task.abort();
         }
@@ -1207,6 +1244,31 @@ impl AcpSession {
             super::process::shutdown(&mut connection.child).await;
         }
         self.live.lock().await.remove(&local_id);
+    }
+
+    /// The next process goes on with neither the turn at work nor the prompts
+    /// behind it, whose senders were told that they arrived.
+    async fn tell_cut_off(&mut self, local_id: &str) {
+        let Some(turn) = self.turn.take() else { return };
+        let mut text = "the daemon restarted for an update and ended this turn".to_owned();
+        let waiting = std::mem::take(&mut self.queued);
+        if !waiting.is_empty() {
+            text.push_str("; the agent never got the messages waiting behind it:");
+        }
+        for (prompt, _) in waiting {
+            text.push_str("\n\n");
+            text.push_str(&prompt);
+        }
+        self.send(AdapterEvent::Message {
+            local_id: local_id.to_owned(),
+            payload: serde_json::json!({
+                "type": "text", "content": text, "role": "assistant", "text": text, "meta": true,
+            }),
+            turn_id: turn.turn_id,
+        })
+        .await;
+        let detail = "turn ended by a daemon update".to_owned();
+        self.send(status(local_id, Some("error".to_owned()), Some(detail), None)).await;
     }
 
     /// Commands outrank the inbox in `serve`, so updates the agent already
@@ -1369,6 +1431,7 @@ mod tests {
             model: None,
             effort: None,
             permission_mode: None,
+            mode_assumed: false,
             attachments: Vec::new(),
             command_id: None,
             parent_local_id: None,
@@ -1467,6 +1530,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_turn_after_a_daemon_restart_is_not_counted_as_an_earlier_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ids = Vec::new();
+        for _process in 0..2 {
+            let (mut session, mut rx) = test_session(dir.path(), false);
+            session.turns = 1;
+            let usage = TurnUsage { input_tokens: 5, ..TurnUsage::default() };
+            session.emit_usage("acp-1", Some(usage)).await;
+            ids.extend(drain(&mut rx).into_iter().filter_map(|event| match event {
+                AdapterEvent::TokenUsage { message_id, .. } => Some(message_id),
+                _ => None,
+            }));
+        }
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    #[tokio::test]
     async fn a_prompt_queued_behind_a_turn_is_answered_at_once() {
         let dir = tempfile::tempdir().unwrap();
         let (mut session, mut rx) = test_session(dir.path(), false);
@@ -1483,6 +1564,29 @@ mod tests {
             event,
             AdapterEvent::CommandResult { command_id, ok: true, .. } if *command_id == id
         )));
+    }
+
+    #[tokio::test]
+    async fn an_update_that_ends_a_turn_says_so_and_names_what_was_never_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, mut rx) = test_session(dir.path(), false);
+        session.queue("and the tests?".to_owned(), None, None).await;
+        session.on_reexec().await;
+        let events = drain(&mut rx);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::Message { payload, .. }
+                if payload["text"].as_str().is_some_and(|t| t.contains("and the tests?"))
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::Status { tempo: Some(tempo), .. } if tempo == "error"
+        )));
+
+        let (mut session, mut rx) = test_session(dir.path(), false);
+        session.turn = None;
+        session.on_reexec().await;
+        assert!(drain(&mut rx).is_empty(), "an idle session has nothing to tell");
     }
 
     #[test]

@@ -705,7 +705,7 @@ async fn a_rolling_restart_keeps_the_preview_once_the_daemon_re_announces_it() {
         .unwrap();
 
     // Pod A goes down: its WS close path detaches the machine's previews.
-    pod_a.preview.detach_machine(&pool, machine).await;
+    pod_a.preview.detach_machine(&pool, "pod-a", machine).await;
     presence::unregister(&pod_a, presence::Kind::Session, session).await;
     drop(pod_a);
 

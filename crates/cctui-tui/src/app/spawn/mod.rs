@@ -45,6 +45,9 @@ pub trait SpawnSection: Send {
     /// change the section's own state.
     fn handle(&mut self, row: usize, key: KeyEvent, fields: &mut SpawnFields) -> Vec<Effect>;
 
+    /// A paste aimed at `row`; a row that takes no text ignores it.
+    fn paste(&mut self, _row: usize, _text: &str, _fields: &mut SpawnFields) {}
+
     /// Request fields this section owns. Runs after the shared builder, so it
     /// must not touch `account`, `provider`, `pool`, `no_account` or
     /// `auto_account`.
@@ -248,12 +251,27 @@ impl SpawnForm {
 
     /// Hands a key to the focused section.
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        self.edit(|section, row, fields| section.handle(row, key, fields))
+    }
+
+    /// Hands a paste to the focused section.
+    pub fn paste(&mut self, text: &str) -> Vec<Effect> {
+        self.edit(|section, row, fields| {
+            section.paste(row, text, fields);
+            Vec::new()
+        })
+    }
+
+    fn edit(
+        &mut self,
+        change: impl FnOnce(&mut dyn SpawnSection, usize, &mut SpawnFields) -> Vec<Effect>,
+    ) -> Vec<Effect> {
         self.errors.clear();
         self.edited = true;
         let before = self.list_key();
         let Focus { section, row } = self.focus;
         let Some(target) = self.sections.get_mut(section) else { return Vec::new() };
-        let mut effects = target.handle(row, key, &mut self.fields);
+        let mut effects = change(target.as_mut(), row, &mut self.fields);
         if self.list_key() != before {
             effects.extend(self.fetch_models());
         }

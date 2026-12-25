@@ -6,7 +6,9 @@ metadata:
   name: automation-guard-pod
   namespace: cctui-workers
 spec:
-  image: ghcr.io/dorskfr/cctui-worker:0.32.0
+  # Your own build of deploy/examples/worker-agents: the published cctui-worker
+  # has no agent and refuses to start a session.
+  image: registry.example.com/my-worker:<version>
   posture: nonroot
   serviceAccountName: automation
   guard:

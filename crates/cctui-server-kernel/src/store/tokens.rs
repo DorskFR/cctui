@@ -38,6 +38,84 @@ pub async fn revoke_by_user(
     Ok(())
 }
 
+/// Revoke every live token of the sessions on one machine, so that a worker still
+/// running there loses its access to the accounts with the machine.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
+pub async fn revoke_by_machine(
+    exec: impl PgExecutor<'_>,
+    machine_id: uuid::Uuid,
+) -> Result<u64, sqlx::Error> {
+    let revoked = sqlx::query(
+        "UPDATE session_tokens SET revoked_at = now() \
+         WHERE revoked_at IS NULL \
+           AND session_id IN (SELECT id FROM sessions WHERE machine_uuid = $1)",
+    )
+    .bind(machine_id)
+    .execute(exec)
+    .await?;
+    Ok(revoked.rows_affected())
+}
+
+/// Delete the revoked tokens of a session on one provider that a later one has
+/// replaced; returns how many.
+///
+/// The totals of a provider count a session's usage once per row, so an old row
+/// beside the new one counts it twice. The newest row stays, live or not: it is
+/// the session's binding. The lock keeps usage that is written meanwhile from
+/// being counted for a row that goes.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(session_id = %session_id, provider_id = %provider_id)
+)]
+pub async fn drop_replaced(
+    pool: &sqlx::PgPool,
+    session_id: &str,
+    provider_id: uuid::Uuid,
+) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "SELECT 1 FROM session_usage_totals WHERE session_id = $1 ORDER BY model FOR UPDATE",
+    )
+    .bind(session_id)
+    .execute(&mut *tx)
+    .await?;
+    let gone = sqlx::query(
+        "DELETE FROM session_tokens t \
+         WHERE t.session_id = $1 AND t.account_id = $2 AND t.revoked_at IS NOT NULL \
+           AND EXISTS (SELECT 1 FROM session_tokens n \
+                        WHERE n.session_id = t.session_id AND n.account_id = t.account_id \
+                          AND n.id <> t.id \
+                          AND (n.revoked_at IS NULL \
+                               OR (n.created_at, n.id) > (t.created_at, t.id)))",
+    )
+    .bind(session_id)
+    .bind(provider_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(gone)
+}
+
+/// [`drop_replaced`] for every session that still has such rows, one at a time.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn drop_all_replaced(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
+    let repeated: Vec<(String, uuid::Uuid)> = sqlx::query_as(
+        "SELECT session_id, account_id FROM session_tokens \
+         GROUP BY session_id, account_id \
+         HAVING count(*) > 1 AND bool_or(revoked_at IS NOT NULL)",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut gone = 0;
+    for (session_id, provider_id) in repeated {
+        gone += drop_replaced(pool, &session_id, provider_id).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    Ok(gone)
+}
+
 const SERVICE_SESSION_PREFIX: &str = "svc:";
 
 /// Whether a token's session id is the synthetic one of a service token, which
@@ -260,6 +338,100 @@ pub async fn stamp_last_used(
 mod tests {
     use sqlx::PgPool;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn a_session_reopened_on_its_account_counts_once_for_it() {
+        let Some(url) = crate::test_support::db_url("token_rows_counted_once") else { return };
+        let pool = PgPool::connect(&url).await.unwrap();
+        let (user, session) = crate::test_support::seed_session(&pool, "reopened").await;
+        let mut providers = Vec::new();
+        for name in ["here", "before"] {
+            let account: Uuid = sqlx::query_scalar(
+                "INSERT INTO accounts (user_id, name) VALUES ($1, $2) RETURNING id",
+            )
+            .bind(user)
+            .bind(name)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let provider: Uuid = sqlx::query_scalar(
+                "INSERT INTO account_providers (user_id, provider, account_id) \
+                 VALUES ($1, 'anthropic', $2) RETURNING id",
+            )
+            .bind(user)
+            .bind(account)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            providers.push(provider);
+        }
+        let (here, before) = (providers[0], providers[1]);
+        sqlx::query(
+            "INSERT INTO session_usage_totals (session_id, model, input_tokens) \
+             VALUES ($1, 'm', 100)",
+        )
+        .bind(&session)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (provider, age, live) in
+            [(before, 5, false), (here, 4, false), (here, 3, false), (here, 2, true)]
+        {
+            sqlx::query(
+                "INSERT INTO session_tokens (token_hash, session_id, account_id, created_at, \
+                                             revoked_at) \
+                 VALUES (gen_random_uuid()::text, $1, $2, now() - make_interval(hours => $3), \
+                         CASE WHEN $4 THEN NULL ELSE now() END)",
+            )
+            .bind(&session)
+            .bind(provider)
+            .bind(age)
+            .bind(live)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let counted = async |provider: Uuid| -> i64 {
+            sqlx::query_scalar(
+                "SELECT input_tokens FROM account_provider_usage_totals \
+                 WHERE provider_id = $1 AND model = 'm'",
+            )
+            .bind(provider)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(counted(here).await, 300, "once per row");
+
+        assert_eq!(super::drop_replaced(&pool, &session, here).await.unwrap(), 2);
+        assert_eq!(super::drop_replaced(&pool, &session, before).await.unwrap(), 0);
+        assert_eq!((counted(here).await, counted(before).await), (100, 100));
+        sqlx::query("UPDATE session_usage_totals SET input_tokens = 110 WHERE session_id = $1")
+            .bind(&session)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(counted(here).await, 110, "and what it uses from now on");
+
+        super::revoke_by_session(&pool, &session).await.unwrap();
+        assert_eq!(super::drop_replaced(&pool, &session, here).await.unwrap(), 0);
+        let bound: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM session_tokens WHERE session_id = $1 AND account_id = $2",
+        )
+        .bind(&session)
+        .bind(here)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(bound, 1, "the newest row still says whose session it is");
+        sqlx::query("DELETE FROM session_usage_totals WHERE session_id = $1")
+            .bind(&session)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sessions WHERE id = $1").bind(&session).execute(&pool).await.ok();
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(user).execute(&pool).await.ok();
+    }
 
     #[tokio::test]
     async fn rebind_does_not_require_workspace_attachment_storage() {

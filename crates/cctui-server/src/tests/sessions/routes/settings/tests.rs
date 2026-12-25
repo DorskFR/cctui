@@ -19,23 +19,23 @@ fn clamp_plugins_keeps_installed_boolean_flags_and_drops_an_empty_block() {
         _ => None,
     };
     let mut data = json!({ "plugins": { "enabled": { "yubisashi": true, "other": "yes", "": true, "gone": true } } });
-    clamp_plugins(&mut data, installed);
+    clamp_plugins(&mut data, None, installed);
     assert_eq!(data["plugins"], json!({ "enabled": { "yubisashi": true } }));
 
     let mut empty = json!({ "plugins": { "enabled": { "x": 1 } } });
-    clamp_plugins(&mut empty, installed);
+    clamp_plugins(&mut empty, None, installed);
     assert_eq!(empty, json!({}));
 
     let mut junk = json!({ "plugins": "on" });
-    clamp_plugins(&mut junk, installed);
+    clamp_plugins(&mut junk, None, installed);
     assert_eq!(junk, json!({}));
 
     let mut absent = json!({ "macros": { "enabled": true } });
-    clamp_plugins(&mut absent, installed);
+    clamp_plugins(&mut absent, None, installed);
     assert_eq!(absent, json!({ "macros": { "enabled": true } }));
 
     let mut none = json!({ "plugins": { "enabled": { "yubisashi": true } } });
-    clamp_plugins(&mut none, |_| None);
+    clamp_plugins(&mut none, None, |_| None);
     assert_eq!(none, json!({}));
 }
 
@@ -53,22 +53,78 @@ fn clamp_plugins_keeps_declared_string_config_only() {
         "ghost": { "host": "dropped, not installed" },
         "y": { "host": long }
     } } });
-    clamp_plugins(&mut data, installed);
+    clamp_plugins(&mut data, None, installed);
     assert_eq!(data["plugins"], json!({ "config": { "yubisashi": { "host": "10.0.0.5" } } }));
 
     let mut both = json!({ "plugins": {
         "enabled": { "yubisashi": false },
         "config": { "yubisashi": { "cert": "/c.pem" } }
     } });
-    clamp_plugins(&mut both, installed);
+    clamp_plugins(&mut both, None, installed);
     assert_eq!(
         both["plugins"],
         json!({ "enabled": { "yubisashi": false }, "config": { "yubisashi": { "cert": "/c.pem" } } })
     );
 
     let mut over = json!({ "plugins": { "config": { "yubisashi": { "host": "a".repeat(513) } } } });
-    clamp_plugins(&mut over, installed);
+    clamp_plugins(&mut over, None, installed);
     assert_eq!(over, json!({}));
+}
+
+#[test]
+fn clamp_plugins_keeps_what_is_stored_of_a_plugin_out_of_use() {
+    let in_use = |id: &str| (id == "yubisashi").then(|| vec!["host".to_owned()]);
+    let stored = json!({ "plugins": {
+        "enabled": { "yubisashi": true, "off": true },
+        "config": { "yubisashi": { "host": "old" }, "off": { "token": "t" } },
+        "hostTokens": { "off": "sealed" }
+    } });
+    let mut data = json!({ "plugins": {
+        "enabled": { "yubisashi": false, "off": false, "never": true },
+        "config": { "off": { "token": "changed" }, "never": { "k": "v" } }
+    } });
+    clamp_plugins(&mut data, Some(&stored), in_use);
+    assert_eq!(
+        data["plugins"],
+        json!({
+            "enabled": { "yubisashi": false, "off": true },
+            "config": { "off": { "token": "t" } }
+        })
+    );
+
+    let mut silent = json!({ "nav": "top" });
+    clamp_plugins(&mut silent, Some(&stored), in_use);
+    assert_eq!(
+        silent["plugins"],
+        json!({ "enabled": { "off": true }, "config": { "off": { "token": "t" } } })
+    );
+}
+
+#[tokio::test]
+async fn a_save_while_a_plugin_is_off_keeps_the_users_choice() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("settings_plugin_off") else {
+        return;
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+    let user_id = a_user(&pool).await;
+    let state = AppState::for_test(pool.clone());
+    let archive = cctui_server_extras::plugin_archive::test_support::demo_tgz(None, "1.0.0");
+    let plugin = cctui_server_extras::plugin_archive::load_archive(&archive, true).unwrap();
+    state.plugins.upsert_installed(plugin);
+    let put = async |data: serde_json::Value| {
+        let read = get_settings(State(state.clone()), Extension(ctx(user_id))).await.unwrap().0;
+        let body = SettingsPayload { version: 1, data, revision: read.revision };
+        put_settings(State(state.clone()), Extension(ctx(user_id)), Json(body)).await.unwrap().0
+    };
+
+    let chosen = json!({ "enabled": { "demo": true } });
+    let saved = put(json!({ "nav": "side", "plugins": chosen })).await;
+    assert_eq!(saved.data["plugins"], chosen);
+    state.plugins.set_installed_enabled("demo", false);
+    let saved = put(json!({ "nav": "top", "plugins": chosen })).await;
+    assert_eq!((&saved.data["nav"], &saved.data["plugins"]), (&json!("top"), &chosen));
+
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
 }
 
 #[test]
@@ -462,7 +518,7 @@ async fn a_page_of_0_35_keeps_the_settings_it_does_not_know() {
     let voice = json!({
         "mode": "whisper", "sessions": [{ "id": "s-1", "name": "build", "color": 0 }],
         "speeds": { "am_onyx": 2 }, "endOfTurnMs": 900, "sentSound": false, "mediaButton": true,
-        "phoneHeadphones": true,
+        "phoneHeadphones": true, "voiceMute": false,
     });
     let top = json!({ "coldHold": true, "coldHoldMinTokens": 50_000, "agentAnswers": true });
     let mut all = top.clone();

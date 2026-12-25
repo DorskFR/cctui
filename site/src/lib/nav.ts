@@ -1,6 +1,6 @@
 /** The sidebar, and the order of the "next page" links. */
 export const NAV: { label: string; slugs: string[] }[] = [
-	{ label: 'Get started', slugs: ['index', 'install', 'enroll', 'first-session', 'accounts'] },
+	{ label: 'Get started', slugs: ['index', 'about', 'install', 'enroll', 'first-session', 'accounts'] },
 	{
 		label: 'Use',
 		slugs: [

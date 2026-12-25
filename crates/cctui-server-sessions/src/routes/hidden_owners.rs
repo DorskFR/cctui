@@ -86,6 +86,7 @@ pub fn invalidate(viewer: Uuid) {
 
 /// The hidden set that filters `ctx`'s listings: `None` for a non-admin, whose
 /// lists are already their own, and for an admin who hides nothing.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn applying_to(
     pool: &sqlx::PgPool,
     ctx: &AuthContext,
@@ -97,6 +98,7 @@ pub async fn applying_to(
     Ok((!set.is_empty()).then_some(set))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn hidden_session_ids(
     pool: &sqlx::PgPool,
     set: &HiddenSet,
@@ -144,6 +146,7 @@ fn viewer(ctx: &AuthContext) -> Result<Uuid, AppError> {
 
 type OwnerRow = (String, Uuid, Option<String>);
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -175,6 +178,7 @@ pub async fn list<S: SessionsContext>(
     Ok(Json(HiddenOwners { owners }))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn target_exists(
     pool: &sqlx::PgPool,
     kind: HiddenOwnerKind,
@@ -194,6 +198,7 @@ fn changed<S: SessionsContext>(state: &S, viewer: Uuid) {
     state.bus().publish_server(ServerEvent::HiddenOwnersChanged { user_id: viewer });
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn hide<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -222,6 +227,7 @@ pub async fn hide<S: SessionsContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn unhide<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

@@ -21,7 +21,7 @@
 	import { paceOk } from '#lib/components/molecules/cap-bar.logic.ts';
 	import { editorWindowKeys } from '#lib/components/molecules/usage-windows.ts';
 	import { pagesFor, type PageId } from './pages.logic';
-	import { knobGroups, knobKeyNames } from './knobs.logic';
+	import { claimedKeys, knobGroups } from './knobs.logic';
 	import { ProviderEdit } from './editor.svelte';
 	import AliasesPage from './AliasesPage.svelte';
 	import LimitsPage from './LimitsPage.svelte';
@@ -83,12 +83,30 @@
 
 	const groups = $derived(knobGroups(catalog.data));
 	const groupsOn = (id: PageId) => (edit.hasCatalog ? groups.filter((g) => g.page === id) : []);
-	const claimed = $derived(new Set(groups.flatMap((g) => knobKeyNames(g.knobs)).concat(['env', 'autoMode'])));
+	const claimed = $derived(claimedKeys(groups));
 	const settableKeys = $derived(new Set((catalog.data?.keys ?? []).map((k) => k.name)));
 	const blockedKeys = $derived(new Set(catalog.data?.blocked ?? []));
 	const catalogLoading = $derived(edit.hasCatalog && !catalog.data && !catalog.error);
 	const catalogFailed = $derived(edit.hasCatalog && !!catalog.error);
-	const changes = $derived(pages.reduce((n, id) => n + edit.changes(groupsOn(id), id), 0));
+	const changes = $derived(
+		pages.reduce((n, id) => n + edit.changes(groupsOn(id), id), 0) +
+			(catalog.data ? edit.unclaimedDiff(groups) : 0)
+	);
+
+	// The account list may be old when the page opens and is fetched again
+	// behind it: an untouched form takes the newer row, an edited one keeps its
+	// values until it is saved or discarded.
+	let adopted = untrack(() => provider);
+	$effect(() => {
+		const row = provider;
+		if (row === adopted || changes > 0 || edit.hasOpenAliasRow) return;
+		adopted = row;
+		untrack(() => {
+			p = row;
+			edit = seed(row, edit.page);
+		});
+	});
+
 	const invalid = $derived(Object.values(edit.soft).some((s) => !paceOk(s.paceCap)));
 
 	const LABELS: Record<PageId, () => string> = {
@@ -149,6 +167,8 @@
 	async function save() {
 		await saving.run(async () => {
 			p = await actions.updateProvider(account.id, p.id, edit.body());
+			// The answer is newer than the row the list still holds.
+			adopted = provider;
 			edit = seed(p, edit.page);
 			toasts.ok(m.accounts_provider_updated());
 		});

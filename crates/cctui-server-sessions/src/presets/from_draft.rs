@@ -19,6 +19,7 @@ struct Draft {
     sealed_env: Option<String>,
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn read(pool: &PgPool, draft_id: &str) -> Result<Draft, AppError> {
     let row: Option<(String, serde_json::Value)> =
         sqlx::query_as("SELECT status, metadata FROM sessions WHERE id = $1")
@@ -48,6 +49,7 @@ fn named(v: Option<&str>) -> Option<&str> {
     v.map(str::trim).filter(|n| !n.is_empty())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
 async fn account_pick(
     pool: &PgPool,
     owner: Uuid,
@@ -137,6 +139,7 @@ fn request_of(
 }
 
 /// The schedule belongs to the draft machine's owner, and replaces the draft.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn repeat<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,

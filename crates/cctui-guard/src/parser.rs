@@ -496,7 +496,7 @@ impl Annotation {
             ("[gate]", Annotation::Field(Field::Gate)),
             ("[compact]", Annotation::Field(Field::Compact)),
         ];
-        TAGS.iter().find(|(tag, _)| lower.starts_with(tag)).map(|&(_, ann)| ann)
+        TAGS.iter().find(|(tag, _)| starts_rule(lower, tag)).map(|&(_, ann)| ann)
     }
 }
 
@@ -533,6 +533,8 @@ enum Questions {
 /// cursors.
 #[derive(Default)]
 struct ParseState {
+    /// The prompt says nothing to the guard: a heading whose number can't be read is prose.
+    plain: bool,
     steps: BTreeMap<u32, Step>,
     /// Each step's prose body lines; joined + trimmed once parsing ends.
     bodies: BTreeMap<u32, Vec<String>>,
@@ -555,7 +557,9 @@ impl ParseState {
         }
         let stripped = raw.trim();
 
-        if let Some((num, title)) = parse_step_heading(stripped) {
+        if let Some((num, title)) = parse_step_heading(stripped)
+            && !(self.plain && num == 0)
+        {
             return self.open_step(num, title);
         }
 
@@ -743,6 +747,32 @@ impl ParseState {
     }
 }
 
+/// Whether the line `lower` begins with `tag` and is no Markdown link with that text. Only a link's
+/// target makes it one: `[disallowed](git push)` is a rule written wrong, which must be refused.
+pub(crate) fn starts_rule(lower: &str, tag: &str) -> bool {
+    let Some(rest) = lower.strip_prefix(tag) else { return false };
+    let link_target = rest.strip_prefix('(').is_some_and(|target| {
+        target.starts_with(['/', '#', '.'])
+            || target.split_whitespace().next().is_some_and(|word| word.contains("://"))
+    });
+    let link_label = rest.strip_prefix('[').is_some_and(|label| {
+        label.split_once(']').is_some_and(|(_, after)| !after.trim_start().starts_with(':'))
+    });
+    !(link_target || link_label)
+}
+
+/// Whether a prompt says anything to the guard: an annotation, a `[guard]` or `[network-default]`
+/// header or a `guard` block. One inside a code block counts too, as a rule may have been meant.
+#[must_use]
+pub fn speaks_to_guard(markdown: &str) -> bool {
+    unmarked(markdown).lines().map(str::trim).any(|line| {
+        let lower = line.to_ascii_lowercase();
+        Annotation::of(&lower).is_some()
+            || ["[guard]", "[network-default]"].iter().any(|header| starts_rule(&lower, header))
+            || fence_marker(line).is_some_and(|fence| is_guard_fence(&fence.info))
+    })
+}
+
 /// Parse step definitions from prompt markdown.
 ///
 /// Looks for headings matching `# Step N` (1–6 `#`, case-insensitive) and
@@ -754,13 +784,19 @@ impl ParseState {
 /// `- question :: violation example`). A malformed block — inline value, no
 /// questions, an empty question, a duplicate block, or more than
 /// [`MAX_JUDGE_QUESTIONS`] questions — is a parse error.
+///
+/// A prompt that says nothing to the guard ([`speaks_to_guard`]) is never refused: no rule can get
+/// lost in it, and headings such as `## Step 1b` are its own business.
 pub fn parse_steps(markdown: &str) -> Result<BTreeMap<u32, Step>, ParseError> {
-    let mut state = ParseState::default();
+    let plain = !speaks_to_guard(markdown);
+    let mut state = ParseState { plain, ..ParseState::default() };
     for line in unmarked(markdown).split('\n') {
         state.feed(line)?;
     }
     let steps = state.finish()?;
-    refuse_lost_sets(markdown, &steps)?;
+    if !plain {
+        refuse_lost_sets(markdown, &steps)?;
+    }
     Ok(steps)
 }
 

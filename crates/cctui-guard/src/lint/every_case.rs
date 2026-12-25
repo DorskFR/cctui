@@ -295,14 +295,14 @@ fn a_misspelt_set_inside_a_set_is_named() {
 }
 
 /// Only a word of the step itself fails the lint: inside a set, which other steps and packs share,
-/// `apt-get` may be a command and `slack-read` a set not everybody defines.
+/// `net-tpyo` may be a set not everybody defines, and `apt-get` beside `make` is a command.
 #[test]
 fn an_unknown_word_in_a_set_is_a_warning() {
     let sets = "[build]: make, apt-get, slack-read\n[net-any]: *, net-tpyo\n";
     let cases: [(&[&str], &[&str], usize, bool); 4] = [
-        (&["build"], &["net-any"], 4, false),
+        (&["build"], &["net-any"], 2, false),
         (&["apt-get"], &[], 1, true),
-        (&["build", "apt-get"], &[], 3, true),
+        (&["build", "apt-get"], &[], 2, true),
         (&["make"], &["net-tpyo"], 1, true),
     ];
     for (allowed, network, findings, fails) in cases {
@@ -314,6 +314,65 @@ fn an_unknown_word_in_a_set_is_a_warning() {
         let got = lint_steps(vec![only], sets, None);
         assert_eq!((got.diagnostics.len(), got.has_errors()), (findings, fails), "{got:?}");
     }
+}
+
+/// Inside a set an unknown word is named unless it is an option or stands beside text, and beside
+/// text too when it is nearly the name of a set. Each word with every choice of neighbours.
+#[test]
+fn a_command_in_a_set_is_no_misspelt_set() {
+    let words = [
+        ("--force", false, false),
+        ("--in-place", false, false),
+        ("sentry-cli", true, false),
+        ("apt-get", true, false),
+        ("code-raed", true, true),
+        ("code-rea", true, true),
+        ("code-reads", true, true),
+        ("code-write", true, false),
+        ("code-read", false, false),
+        ("mcp__my-srv__go", false, false),
+    ];
+    let beside = [
+        ("sentry.io/api", true),
+        ("git log", true),
+        ("make", true),
+        ("Grep", false),
+        ("code-read", false),
+        ("host:443", false),
+        ("mcp__x", false),
+        ("-x-y", true),
+    ];
+    let mut wrong = Vec::new();
+    for (word, alone, always) in words {
+        for picked in 0_u32..1 << beside.len() {
+            let next: Vec<_> =
+                (0..).zip(beside).filter(|(i, _)| (picked >> i) & 1 == 1).map(|(_, b)| b).collect();
+            let names: Vec<&str> = next.iter().map(|b| b.0).collect();
+            let sets = format!(
+                "[code-read]: Read\n[mine]: {}\n",
+                [&[word], &names[..]].concat().join(", ")
+            );
+            let warned = always || (alone && !next.iter().any(|b| b.1));
+            for allowed in [true, false] {
+                let mut only = step(1, Vec::new(), true);
+                if allowed {
+                    only.allowed = rule(&["mine", "Bash"]);
+                } else {
+                    only.disallowed = rule(&["mine"]);
+                }
+                let got = lint_steps(vec![only], &sets, None);
+                if said(&got, 1, "unknown set") != usize::from(warned) || got.has_errors() {
+                    wrong.push(format!("{allowed} {sets:?}: {:?}", got.diagnostics));
+                }
+            }
+        }
+    }
+    // Beside a command in one set, but beside a set in the one the step uses.
+    let sets = "[code-read]: Read\n[tools]: make, apt-get\n[mine]: apt-get, code-read\n";
+    let only = WorkflowStep { allowed: rule(&["mine", "Bash"]), ..step(1, Vec::new(), true) };
+    let got = lint_steps(vec![only], sets, None);
+    assert_eq!(said(&got, 1, "unknown set"), 1, "{got:?}");
+    report((words.len() << (beside.len() + 1)) + 1, &wrong);
 }
 
 /// A step in which no command, or nothing at all, can run says so, and never fails for it.

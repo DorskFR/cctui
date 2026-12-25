@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use super::backend::{Generation, Incoming, NewSession, Signal};
 use super::client::OpenCodeClient;
-use super::config::{ModelRef, SessionHome, session_config};
+use super::config::{ModelRef, SessionHome, default_state_root, session_config};
 use super::events::{OcEvent, SseDecoder};
 use super::normalize::{self, Kind};
 use super::persist::{self, SessionStore};
@@ -38,10 +38,10 @@ use crate::adapters::{
 /// keeps retrying instead of blocking on it.
 const HEALTH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// A live turn always emits part/step updates well inside this window, so
-/// silence this long means the upstream stream is dead rather than slow.
 const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// A connected server sends a heartbeat well inside this window, also while a
+/// command prints nothing, so silence this long means the stream is dead.
 const STREAM_INACTIVITY: std::time::Duration = std::time::Duration::from_mins(2);
 
 pub type LiveRegistry = Arc<Mutex<HashMap<String, LiveSession>>>;
@@ -179,7 +179,7 @@ impl Default for OpenCodeConfig {
         Self {
             bin: "opencode".to_owned(),
             hostname: "127.0.0.1".to_owned(),
-            state_root: std::path::PathBuf::from("/tmp/cctui-opencode"),
+            state_root: default_state_root(),
             startup_timeout_ms: 60_000,
             default_agent: None,
             default_model: None,
@@ -281,6 +281,8 @@ pub struct OpenCodeSession {
     oneshot: bool,
     saw_assistant: bool,
     in_flight: bool,
+    /// The sessions among `owned` that work on a turn, child sessions included.
+    working: HashSet<String>,
     rings: Arc<TrafficRings>,
     sse: Arc<SseStatus>,
     server_url: Option<String>,
@@ -295,6 +297,8 @@ pub struct OpenCodeSession {
     client: Option<Arc<OpenCodeClient>>,
     interrupts: InterruptQueue,
     store: Arc<SessionStore>,
+    /// Keeps a daemon update waiting while `in_flight`.
+    busy: Option<crate::selfupdate::BusyTurn>,
     reexeced: bool,
 }
 
@@ -321,6 +325,7 @@ impl OpenCodeSession {
             oneshot,
             saw_assistant: false,
             in_flight: false,
+            working: HashSet::new(),
             rings: Arc::new(TrafficRings::new(TRANSPORT_HTTP)),
             sse: Arc::new(SseStatus::default()),
             server_url: None,
@@ -333,6 +338,7 @@ impl OpenCodeSession {
             client: None,
             interrupts: InterruptQueue::default(),
             store: persist::global(),
+            busy: None,
             reexeced: false,
         }
     }
@@ -388,7 +394,7 @@ impl OpenCodeSession {
             .as_deref()
             .or(self.params.cfg.default_model.as_deref())
             .and_then(ModelRef::parse);
-        let home = SessionHome::under(&self.params.cfg.state_root, &self.params.key);
+        let home = SessionHome::open(&self.params.cfg.state_root, &self.params.key)?;
         home.write_config(&super::config::with_agent_mcp(
             session_config(model.as_ref(), &self.params.env, &self.params.skill_roots),
             self.params.agent_mcp.as_ref(),
@@ -485,9 +491,13 @@ impl OpenCodeSession {
         }
 
         let mut reattached = false;
+        // The first thing a reconnected stream sends greets any client and does
+        // not show that the server still works.
+        let mut greeting = false;
         let reexec = crate::selfupdate::reexec_prep();
         let interrupts = self.interrupts.clone();
         loop {
+            self.hold_update();
             if !self.in_flight {
                 reattached = false;
             }
@@ -518,8 +528,18 @@ impl OpenCodeSession {
                 }
                 evt = evt_rx.recv() => {
                     let keep = match evt {
-                        Some(Pumped::Event(evt)) => self.on_incoming(&client, *evt).await,
-                        Some(Pumped::Resync) => self.on_resync(&client).await,
+                        Some(Pumped::Event(evt)) => {
+                            reattached &= std::mem::take(&mut greeting);
+                            self.on_incoming(&client, *evt).await
+                        }
+                        Some(Pumped::Alive) => {
+                            reattached &= std::mem::take(&mut greeting);
+                            true
+                        }
+                        Some(Pumped::Resync) => {
+                            greeting = true;
+                            self.on_resync(&client).await
+                        }
                         None => false,
                     };
                     if !keep {
@@ -629,8 +649,24 @@ impl OpenCodeSession {
         tracing::info!("opencode: daemon re-exec, taking `opencode serve` down");
         self.reexeced = true;
         stream.abort();
+        if self.in_flight {
+            let text = "the daemon restarted for an update and ended the turn at work";
+            for id in self.owned.intersection(&self.working) {
+                self.emit_error(id, text).await;
+                let detail = "turn ended by a daemon update".to_owned();
+                self.send(status(id, Some("error".to_owned()), Some(detail), None)).await;
+            }
+        }
         self.fail_buffered_commands().await;
         shutdown_serve(child).await;
+    }
+
+    fn hold_update(&mut self) {
+        if self.in_flight {
+            self.busy.get_or_insert_with(crate::selfupdate::BusyTurn::hold);
+        } else {
+            self.busy = None;
+        }
     }
 
     async fn fail_buffered_commands(&mut self) {
@@ -789,6 +825,7 @@ impl OpenCodeSession {
         match client.send_prompt(session_id, text, model, self.agent()).await {
             Ok(()) => {
                 self.in_flight = true;
+                self.working.insert(session_id.to_owned());
                 None
             }
             Err(err) => {
@@ -974,6 +1011,7 @@ impl OpenCodeSession {
     /// its output is done, since `opencode serve` never exits on its own.
     async fn on_idle(&mut self, session_id: &str) -> bool {
         self.in_flight = false;
+        self.working.remove(session_id);
         self.check_version().await;
         // Sent before the oneshot bail-out so a child's last turn still
         // reports one.
@@ -1107,7 +1145,10 @@ impl OpenCodeSession {
                 })
                 .await;
             }
-            Signal::AssistantActive => self.saw_assistant = true,
+            Signal::AssistantActive => {
+                self.saw_assistant = true;
+                self.working.insert(session_id.to_owned());
+            }
             Signal::Usage(usage) => {
                 self.send(*usage).await;
             }
@@ -1117,6 +1158,7 @@ impl OpenCodeSession {
             Signal::TurnEnded => return self.on_idle(session_id).await,
             Signal::Failed(text) => {
                 self.in_flight = false;
+                self.working.remove(session_id);
                 self.degraded.remove(session_id);
                 self.emit_error(session_id, &text).await;
                 if self.oneshot {
@@ -1225,6 +1267,9 @@ fn status(
 
 enum Pumped {
     Event(Box<Incoming>),
+    /// Bytes that gave no event: opencode v2 keeps a quiet stream alive with
+    /// `: heartbeat` comments.
+    Alive,
     /// Sent ahead of the first event of a reconnected stream.
     Resync,
 }
@@ -1262,6 +1307,7 @@ async fn pump_sse(
                         chunk = stream.next() => {
                             let Some(chunk) = chunk else { break };
                             let Ok(bytes) = chunk else { break };
+                            let mut alive = true;
                             for data in decoder.push(&bytes) {
                                 sse.note_event();
                                 if let Some(rings) = client.rings() {
@@ -1274,6 +1320,7 @@ async fn pump_sse(
                                 }
                                 match client.decode_event(&data) {
                                     Ok(evt) => {
+                                        alive = false;
                                         if out.send(Pumped::Event(Box::new(evt))).await.is_err() {
                                             sse.set_connected(false);
                                             return;
@@ -1283,6 +1330,10 @@ async fn pump_sse(
                                         tracing::debug!(%err, "undecodable opencode event");
                                     }
                                 }
+                            }
+                            if alive && out.send(Pumped::Alive).await.is_err() {
+                                sse.set_connected(false);
+                                return;
                             }
                         }
                     }
@@ -2176,6 +2227,40 @@ mod tests {
         assert!(!session.on_resync(&client).await);
     }
 
+    /// A command that prints nothing for minutes leaves only heartbeats on the
+    /// stream, and they must hold off the stall watchdog.
+    #[tokio::test]
+    async fn a_heartbeat_comment_counts_as_a_live_stream() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = sock.read(&mut request).await.unwrap();
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n: heartbeat\n\n",
+            )
+            .await
+            .unwrap();
+            sock
+        });
+        let (tx, mut rx) = mpsc::channel(4);
+        let pump = tokio::spawn(pump_sse(
+            Arc::new(OpenCodeClient::new(base, "pw".to_owned())),
+            tx,
+            CancellationToken::new(),
+            Arc::new(SseStatus::default()),
+            false,
+        ));
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the heartbeat reaches the driver");
+        assert!(matches!(first, Some(Pumped::Alive)));
+        pump.abort();
+        drop(server.await);
+    }
+
     #[tokio::test]
     async fn a_stalled_stream_reattaches_once_then_crashes_every_session() {
         let (mut session, mut rx, client) = test_session(None);
@@ -2210,6 +2295,19 @@ mod tests {
         assert!(session.in_flight, "assistant output does not end the turn");
         assert!(session.on_event(&client, idle()).await);
         assert!(!session.in_flight, "idle ends the turn — the watchdog must stand down");
+    }
+
+    #[tokio::test]
+    async fn a_turn_in_flight_holds_the_daemon_update() {
+        let (mut session, _rx, client) = test_session(None);
+        session.hold_update();
+        assert!(session.busy.is_none());
+        session.in_flight = true;
+        session.hold_update();
+        assert!(session.busy.is_some());
+        assert!(session.on_event(&client, idle()).await);
+        session.hold_update();
+        assert!(session.busy.is_none());
     }
 
     #[tokio::test]
@@ -2400,6 +2498,34 @@ mod tests {
 
         assert!(session.reexeced, "run() must not report the session ended");
         assert!(persist::load_from(&path).contains_key("ses_1"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_update_tells_only_the_sessions_at_work() {
+        let (mut session, mut rx, _client) = test_session(None);
+        session.owned = HashSet::from(["ses_1".to_owned(), "ses_child".to_owned()]);
+        session.on_signal("ses_1", Signal::AssistantActive).await;
+        session.on_signal("ses_child", Signal::AssistantActive).await;
+        session.on_signal("ses_child", Signal::TurnEnded).await;
+        session.in_flight = true;
+        while rx.try_recv().is_ok() {}
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 300")
+            .stdin(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let stream = tokio::spawn(std::future::pending::<()>());
+        session.on_reexec(&stream, &mut child).await;
+        let mut failed = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AdapterEvent::Status { local_id, .. } = event {
+                failed.push(local_id);
+            }
+        }
+        assert_eq!(failed, ["ses_1"]);
     }
 
     #[tokio::test]

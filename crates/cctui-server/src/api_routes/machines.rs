@@ -4,12 +4,23 @@ use super::GET;
 use crate::authz::Routes;
 use axum::http::Method;
 use cctui_server_kernel::auth;
-use cctui_server_kernel::authz::Authz::{self, Authenticated, Scope as ScopeAz};
+use cctui_server_kernel::authz::Authz::{self, Authenticated, HumanWrite, Scope as ScopeAz};
 use cctui_server_kernel::authz::{Action, Authn, IdFrom, ResourceKind};
 use cctui_server_kernel::routing::{delete, get, post, put};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add(
+        &[Method::DELETE],
+        "/machines/{machine_id}",
+        delete(
+            cctui_server_accounts::identity::admin::revoke_own_machine::<crate::state::AppState>,
+        ),
+        Authn::Bearer,
+        // In-handler: the caller's own machine only, a `404` for any other, also
+        // to an admin, and a key holding every scope of the machine's.
+        HumanWrite,
+    )
+    .add(
         &[GET],
         "/machines/{machine_id}/commands/pending",
         get(cctui_server_sessions::routes::spawn::get_machine_commands::<crate::state::AppState>),

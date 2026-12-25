@@ -49,6 +49,7 @@ pub struct ListDirsResponse {
 // resolves `machines.user_id` and applies `admin || owner == caller` before this
 // handler runs (404 unknown machine / 403 not-your-machine / admin bypass). The
 // handler only needs the machine id to talk to the daemon.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn list_dirs<S: SessionsContext>(
     State(state): State<S>,
     Path(machine_id): Path<String>,
@@ -73,6 +74,7 @@ pub async fn list_dirs<S: SessionsContext>(
 
 /// Whether the daemon on `machine_uuid` reports `path` as absent. A daemon it
 /// cannot reach, a timeout, or a refusal unrelated to existence is not a miss.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn dir_missing<S: SessionsContext>(state: &S, machine_uuid: Uuid, path: &str) -> bool {
     matches!(
         bus::list_dirs(state, machine_uuid, path.to_owned()).await,
@@ -94,6 +96,7 @@ pub struct GitInfoParams {
 }
 
 /// Same ownership guard as [`list_dirs`].
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn git_info<S: SessionsContext>(
     State(state): State<S>,
     Path(machine_id): Path<String>,
@@ -128,6 +131,7 @@ pub struct ReadFileParams {
 /// session-read authz for the caller, a live (non-archived, non-dead) session,
 /// and a path the agent actually linked in that session.
 #[allow(clippy::too_long_first_doc_paragraph)]
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, machine_id = %machine_id))]
 pub async fn read_file<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -156,6 +160,7 @@ pub async fn read_file<S: SessionsContext>(
 /// or, failing that, in the live session that linked it, from whichever machine
 /// that session runs on. The daemon may be connected to any replica; the bus
 /// forwards. The caller passes the same gates as `fs/file` against the owner.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn read_linked_file<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -171,6 +176,7 @@ pub async fn read_linked_file<S: SessionsContext>(
     serve_read(&state, owner.machine_id, &owner.session_id, &path, cwd, &headers).await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn authorize_linked_read(
     pool: &sqlx::PgPool,
     ctx: &AuthContext,
@@ -201,6 +207,7 @@ async fn authorize_linked_read(
     Ok((owner, cwd))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn serve_read<S: SessionsContext>(
     state: &S,
     machine_uuid: Uuid,
@@ -247,6 +254,7 @@ async fn serve_read<S: SessionsContext>(
 /// leaks least: caller may read the session, the session is live, the path was
 /// linked in it. Returns the session's working dir for the daemon's own root
 /// check.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn authorize_read(
     pool: &sqlx::PgPool,
     ctx: &AuthContext,
@@ -313,6 +321,7 @@ const OWNER_CANDIDATES: i64 = 16;
 /// against `/machines/{machine_id}/fs/file` with the owning `session_id`. Every
 /// gate on that route still applies — this route only discloses sessions the
 /// caller may already read.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn linked_file_owner<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -335,6 +344,7 @@ type LinkOwnerRow = (String, Option<Uuid>, String, DateTime<Utc>, DateTime<Utc>)
 
 /// The first session other than `asked` that linked `path`, is live, and the
 /// caller may read. Newest link first, so a re-run of the same work wins.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn find_link_owner(
     pool: &sqlx::PgPool,
     ctx: &AuthContext,
@@ -371,6 +381,7 @@ async fn find_link_owner(
 
 const MAX_LINKS_PER_EVENT: usize = 64;
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn path_is_linked(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -394,6 +405,7 @@ const LINK_BLOBS_SQL: &str = "INSERT INTO session_blob_links (session_id, hash) 
         OR EXISTS (SELECT 1 FROM session_attachments a WHERE a.session_id = $1 AND a.hash = h) \
      ON CONFLICT DO NOTHING";
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 async fn record_blob_link(
     pool: &sqlx::PgPool,
     session_id: &str,

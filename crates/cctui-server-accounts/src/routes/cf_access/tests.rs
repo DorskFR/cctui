@@ -25,6 +25,7 @@ fn claims() -> Value {
         "iss": format!("https://{DOMAIN}"),
         "aud": ["another-app", "cctui-app"],
         "exp": now + 300,
+        "iat": now - 3600,
         "nbf": now - 60,
     })
 }
@@ -56,6 +57,20 @@ async fn verifies_application_identity_and_accepts_optional_nbf() {
     let mut within_clock_skew = claims();
     within_clock_skew["nbf"] = json!(Utc::now().timestamp() + 10);
     assert!(access.verify(&token(&within_clock_skew, "fixture")).await.is_ok());
+}
+
+#[tokio::test]
+async fn the_sign_in_is_as_old_as_the_assertion_and_never_in_the_future() {
+    let access = access("").await;
+    let at = async |iat: Value| {
+        let mut claims = claims();
+        claims["iat"] = iat;
+        access.verify(&token(&claims, "fixture")).await.unwrap().signed_in_at
+    };
+    let now = Utc::now();
+    assert_eq!(at(json!(now.timestamp() - 900)).await.timestamp(), now.timestamp() - 900);
+    assert!(at(json!(now.timestamp() + 900)).await <= Utc::now());
+    assert_eq!(at(Value::Null).await, DateTime::UNIX_EPOCH);
 }
 
 #[tokio::test]
@@ -158,7 +173,7 @@ async fn mapped_cookie_creates_a_short_lived_session_and_logout_revokes_it() {
     assert_eq!(row.0, user);
     assert_eq!(row.1, cctui_server_kernel::key_authority::CF_ACCESS_SESSION_KIND);
     assert!(row.2.timestamp() <= claims["exp"].as_i64().unwrap() + 15);
-    assert!(row.3 <= Utc::now());
+    assert_eq!(row.3.timestamp(), claims["iat"].as_i64().unwrap(), "the exchange is no sign-in");
     assert!(row.4.is_none());
 
     let mut headers = HeaderMap::new();

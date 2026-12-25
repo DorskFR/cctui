@@ -80,6 +80,7 @@ pub struct RecentDirsParams {
 /// `GET /sessions/recent-dirs?machine_id=…` → up to 5 distinct working dirs
 /// most recently used on that machine (most-recent first). With no
 /// `machine_id`, returns the most recent dirs across all machines.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn recent_dirs<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -162,6 +163,7 @@ const SESSION_COUNTS_SQL: &str = "
 /// undercounts once there are more than 25 sessions. This computes the totals
 /// straight from SQL aggregates (`total`, `archived`), and `live` /
 /// `needs_input` by bucketing every non-archived session the way the list does.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn session_stats<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -228,6 +230,7 @@ fn day_start_for_offset(now: DateTime<Utc>, tz_offset_minutes: i32) -> DateTime<
 /// One scan of `session_token_usage` with per-window conditional
 /// aggregates. Each window reports the same three figures the session card
 /// shows (`↑input ↓output ⚡cache_read`). Global, like `session_stats`.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn session_token_stats<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -449,6 +452,7 @@ const USAGE_HEATMAP_SQL: &str = "SELECT \
 /// falls back to the session's own, via the PK join `sessions.id =
 /// stu.session_id`; NULL/empty models bucket under `unknown`. Missing time
 /// buckets are zero-filled client-side, not in SQL.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn session_usage_analytics<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

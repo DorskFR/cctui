@@ -8,10 +8,10 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cctui_proto::adapter::{AdapterCommand, AdapterEvent};
-use cctui_proto::guard_step::{GuardStepState, parse_state, transition_target};
+use cctui_proto::guard_step::{GuardStepState, ToolRules, parse_state, transition_target};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -22,6 +22,11 @@ pub const OWNER_ENV: &str = "SESSION_ID";
 
 const POLL: Duration = Duration::from_secs(3);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often the counts of watched calls are written down while a step goes on.
+const COUNTS_EVERY: Duration = Duration::from_mins(5);
+/// A harness that asked before no longer does when so many calls and so much time went by.
+const QUIET_CALLS: u64 = 5;
+const QUIET_FOR: Duration = Duration::from_mins(2);
 
 static GLOBAL: OnceLock<GuardWatch> = OnceLock::new();
 
@@ -41,15 +46,32 @@ pub fn url() -> Option<String> {
         .filter(|u| !u.is_empty())
 }
 
-/// Live sessions the guard governs (`local_id` → `adapter_id`) and the last
+/// A live session the guard governs.
+#[derive(Default)]
+struct Governed {
+    adapter: String,
+    /// Tool calls seen of it that its harness has to ask the guard about.
+    used: u64,
+    /// `used` at the poll before: by now the guard has been asked about those.
+    used_before: u64,
+    /// The guard's count of questions from this harness, when it last grew, and `used` at that time.
+    asked: u64,
+    asked_at: Option<Instant>,
+    used_when_asked: u64,
+    tools: Option<ToolRules>,
+}
+
+/// Live sessions the guard governs, by `local_id`, and the last
 /// state relayed, so only changes go up.
 #[derive(Default)]
 pub struct GuardWatch {
     /// The dispatch key of the guarded session; `None` mirrors onto every
     /// live session.
     owner: Option<String>,
-    sessions: Mutex<HashMap<String, String>>,
+    sessions: Mutex<HashMap<String, Governed>>,
     last: Mutex<Option<GuardStepState>>,
+    /// The counts of watched calls written down last, and when.
+    counted: Mutex<Option<(serde_json::Value, Instant)>>,
     nudge: Notify,
     /// The shutdown poll ran: the state the worker tears down on is queued.
     settled: AtomicBool,
@@ -89,8 +111,13 @@ impl GuardWatch {
                 self.sessions
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .insert(local_id.clone(), adapter_id.to_owned());
+                    .entry(local_id.clone())
+                    .or_default()
+                    .adapter = adapter_id.into();
                 self.nudge.notify_one();
+            }
+            AdapterEvent::ToolUse { local_id, payload } if is_checkable(payload) => {
+                self.saw_call(local_id);
             }
             AdapterEvent::SessionEnded { local_id, .. } => {
                 self.sessions.lock().unwrap_or_else(PoisonError::into_inner).remove(local_id);
@@ -113,14 +140,104 @@ impl GuardWatch {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .map(|(local_id, adapter_id)| {
+            .map(|(local_id, session)| {
                 (
-                    adapter_id.clone(),
+                    session.adapter.clone(),
                     AdapterEvent::GuardStepState {
                         local_id: local_id.clone(),
-                        state: state.clone(),
+                        state: GuardStepState { tools: session.tools, ..state.clone() },
                     },
                 )
+            })
+            .collect()
+    }
+
+    /// The session ran a command or changed a file, which its harness has to ask the guard about.
+    pub fn saw_call(&self, local_id: &str) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(session) = sessions.get_mut(local_id) {
+            session.used += 1;
+        }
+    }
+
+    /// Notes on each session whether the guard is asked about its tools, going by the calls that
+    /// reached the guard. Returns whether that changed.
+    fn settle_tools(&self, asking: &serde_json::Value, now: Instant) -> bool {
+        let mut changed = false;
+        for session in self.sessions.lock().unwrap_or_else(PoisonError::into_inner).values_mut() {
+            let seen = asking.get(dialect(&session.adapter));
+            let asked = seen.and_then(|seen| seen["calls"].as_u64()).unwrap_or_default();
+            if asked > session.asked {
+                session.asked = asked;
+                session.asked_at = Some(now);
+                session.used_when_asked = session.used;
+            }
+            let unasked = session.used - session.used_when_asked;
+            let silent = session.asked_at.map_or(session.used_before > 0, |at| {
+                unasked >= QUIET_CALLS && now.duration_since(at) >= QUIET_FOR
+            });
+            let tools = match seen {
+                _ if silent => ToolRules::Unchecked,
+                Some(seen) if seen["watched"] == true => ToolRules::Watches,
+                Some(_) => ToolRules::Binds,
+                None => ToolRules::Unknown,
+            };
+            session.used_before = session.used;
+            changed |= session.tools != Some(tools);
+            session.tools = Some(tools);
+        }
+        changed
+    }
+
+    /// The counts of watched calls as a marker in each session, which outlasts the pod. Only new
+    /// numbers, and once per [`COUNTS_EVERY`] unless `at_once`.
+    fn write_counts(
+        &self,
+        watched: &serde_json::Value,
+        now: Instant,
+        at_once: bool,
+    ) -> Vec<(String, AdapterEvent)> {
+        let calls = |list: &serde_json::Value| list.as_u64().unwrap_or_default();
+        let judged: u64 = watched["judged"]
+            .as_object()
+            .into_iter()
+            .flat_map(|steps| steps.values())
+            .map(calls)
+            .sum();
+        let refused: u64 =
+            watched["refused"].as_array().into_iter().flatten().map(|r| calls(&r["calls"])).sum();
+        let sessions: Vec<(String, String)> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(local_id, session)| (local_id.clone(), session.adapter.clone()))
+            .collect();
+        if judged == 0 || sessions.is_empty() {
+            return Vec::new();
+        }
+        {
+            let mut counted = self.counted.lock().unwrap_or_else(PoisonError::into_inner);
+            let known = counted.as_ref().is_some_and(|(last, at)| {
+                last == watched || (!at_once && now.duration_since(*at) < COUNTS_EVERY)
+            });
+            if known {
+                return Vec::new();
+            }
+            *counted = Some((watched.clone(), now));
+        }
+        sessions
+            .into_iter()
+            .map(|(local_id, adapter)| {
+                let payload = serde_json::json!({
+                    "role": "system_marker",
+                    "marker": "cctui/guard-watched",
+                    "text": format!(
+                        "guard watched {judged} tool calls: {refused} would have been refused"
+                    ),
+                    "watched": watched,
+                });
+                (adapter, AdapterEvent::Message { local_id, payload, turn_id: None })
             })
             .collect()
     }
@@ -130,6 +247,31 @@ impl GuardWatch {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner).clear();
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
+}
+
+/// How the shim of a harness names itself to the guard.
+fn dialect(adapter: &str) -> &'static str {
+    match adapter {
+        "claude-code" => "claude",
+        "codex" => "codex",
+        "opencode" => "opencode",
+        _ => "acp",
+    }
+}
+
+/// A shell command or a change of a file: the calls every harness asks about. A web search or a
+/// result says nothing.
+fn is_checkable(payload: &serde_json::Value) -> bool {
+    let word = |key: &str| payload.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
+    matches!(word("type"), "commandExecution" | "fileChange")
+        || matches!(
+            word("tool").to_ascii_lowercase().as_str(),
+            "bash" | "shell" | "edit" | "write" | "multiedit" | "apply_patch"
+            // ACP: the kinds, and the names agents give instead.
+            | "execute" | "delete" | "move" | "run_shell_command" | "write_file" | "replace"
+            | "developer__shell" | "developer__text_editor" | "run_command" | "write_to_file"
+            | "replace_file_content"
+        )
 }
 
 fn client() -> Option<reqwest::Client> {
@@ -172,7 +314,18 @@ async fn watch(
             () = w.nudge.notified() => (true, false),
         };
         let open = match fetch_state(client, url).await {
-            Ok(state) => send_all(event_tx, w.relay(&state, nudged)).await,
+            Ok(state) => {
+                let calls = fetch(client, &format!("{url}/calls")).await.ok();
+                let settled = calls
+                    .as_ref()
+                    .is_some_and(|calls| w.settle_tools(&calls["asking"], Instant::now()));
+                let news = w.relay(&state, nudged || settled);
+                let at_once = last || !news.is_empty();
+                let counts = calls.map_or_else(Vec::new, |calls| {
+                    w.write_counts(&calls["watched"], Instant::now(), at_once)
+                });
+                send_all(event_tx, news).await && send_all(event_tx, counts).await
+            }
             Err(err) => {
                 tracing::debug!(%err, "guard state poll");
                 true
@@ -198,16 +351,14 @@ async fn send_all(
     true
 }
 
+async fn fetch(client: &reqwest::Client, url: &str) -> Result<serde_json::Value, String> {
+    let answer = client.get(url).send().await.and_then(reqwest::Response::error_for_status);
+    answer.map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())
+}
+
 /// `GET /state`.
 pub async fn fetch_state(client: &reqwest::Client, url: &str) -> Result<GuardStepState, String> {
-    let body: serde_json::Value = client
-        .get(format!("{url}/state"))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
+    let body = fetch(client, &format!("{url}/state")).await?;
     parse_state(&body).ok_or_else(|| format!("guard state without a step: {body}"))
 }
 
@@ -447,6 +598,116 @@ mod tests {
         assert_eq!(got.transitions, vec![3]);
         assert!(got.exit);
         assert!(task.await.unwrap().starts_with("GET /state "));
+    }
+
+    /// The state of a session's tool rules follows from what was seen: whether the guard was asked by
+    /// its harness, and whether the session made a call at all. The shapes are those the adapters send.
+    #[test]
+    fn a_session_says_what_the_guard_does_about_its_tools() {
+        let acp = |tool: &str| json!({ "type": "tool_call", "tool": tool, "input": {}, "id": "1" });
+        let claude = json!({ "id": "1", "tool": "Bash", "input": {} });
+        let sent = [
+            ("claude-code", "claude", Some(claude)),
+            ("codex", "codex", Some(json!({ "type": "commandExecution", "command": "ls" }))),
+            ("codex", "codex", None),
+            ("opencode", "opencode", Some(acp("bash"))),
+            ("gemini", "acp", Some(acp("run_shell_command"))),
+            ("qwen", "acp", Some(acp("execute"))),
+        ];
+        let now = Instant::now();
+        for (adapter, name, call) in sent {
+            for (asking, used) in [
+                (json!({ name: { "calls": 1, "watched": true } }), ToolRules::Watches),
+                (json!({ name: { "calls": 9, "watched": false } }), ToolRules::Binds),
+                (json!({ "native": { "calls": 1, "watched": false } }), ToolRules::Unchecked),
+            ] {
+                let w = GuardWatch::default();
+                let tools = || w.sessions.lock().unwrap()["s"].tools;
+                w.observe(adapter, &started("s", json!({})));
+                assert!(w.settle_tools(&json!({}), now));
+                for payload in [json!({ "type": "webSearch" }), json!({ "kind": "tool_result" })] {
+                    w.observe(adapter, &AdapterEvent::ToolUse { local_id: "s".into(), payload });
+                }
+                assert!(!w.settle_tools(&json!({}), now) && !w.settle_tools(&json!({}), now));
+                assert_eq!(tools(), Some(ToolRules::Unknown), "{adapter}: no call to ask about");
+                if let Some(payload) = call.clone() {
+                    w.observe(adapter, &AdapterEvent::ToolUse { local_id: "s".into(), payload });
+                } else {
+                    w.saw_call("s");
+                }
+                assert!(!w.settle_tools(&json!({}), now), "{adapter}: it may be on its way");
+                assert!(w.settle_tools(&asking, now));
+                assert_eq!(tools(), Some(used), "{adapter}");
+                assert!(!w.settle_tools(&asking, now), "no news");
+                let AdapterEvent::GuardStepState { state, .. } = &w.relay(&state(1), true)[0].1
+                else {
+                    panic!("a step");
+                };
+                assert_eq!(state.tools, Some(used));
+            }
+        }
+    }
+
+    /// A hook that is taken out later is noticed after some calls and some time, and one that comes
+    /// back at once.
+    #[test]
+    fn a_guard_that_is_no_longer_asked_is_noticed() {
+        let w = GuardWatch::default();
+        w.observe("claude-code", &started("s", json!({})));
+        let start = Instant::now();
+        let after = |calls: u64, secs: u64| {
+            let asking = json!({ "claude": { "calls": calls, "watched": true } });
+            w.settle_tools(&asking, start + Duration::from_secs(secs));
+            w.sessions.lock().unwrap()["s"].tools
+        };
+        assert_eq!(after(3, 0), Some(ToolRules::Watches));
+        assert_eq!(after(3, 9000), Some(ToolRules::Watches), "an idle session");
+        for _ in 1..QUIET_CALLS {
+            w.saw_call("s");
+        }
+        assert_eq!(after(3, 9000), Some(ToolRules::Watches), "too few calls");
+        assert_eq!(after(4, 9000), Some(ToolRules::Watches));
+        for _ in 0..QUIET_CALLS {
+            w.saw_call("s");
+        }
+        assert_eq!(after(4, 9119), Some(ToolRules::Watches), "too early");
+        assert_eq!(after(4, 9120), Some(ToolRules::Unchecked));
+        assert_eq!(after(5, 9123), Some(ToolRules::Watches));
+    }
+
+    /// The counts go into the transcript when they changed: at once with a new step, else once in
+    /// five minutes.
+    #[test]
+    fn counts_are_written_only_when_they_changed() {
+        let w = GuardWatch::default();
+        let counts = |judged: u64| {
+            json!({ "judged": { "1": judged, "2": 1 }, "refused": [
+                { "step": 1, "tool": "Bash", "rule": "not allowed", "calls": judged },
+            ] })
+        };
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        assert!(w.write_counts(&counts(1), start, true).is_empty(), "no session");
+        w.observe("claude-code", &started("s", json!({})));
+        let none = json!({ "judged": {}, "refused": [] });
+        assert!(w.write_counts(&none, start, true).is_empty(), "nothing was watched");
+        let AdapterEvent::Message { payload, .. } = &w.write_counts(&counts(1), start, false)[0].1
+        else {
+            panic!("a marker");
+        };
+        assert_eq!(payload["watched"], counts(1));
+        assert_eq!(payload["text"], "guard watched 2 tool calls: 1 would have been refused");
+        assert!(payload.get("notice").is_none(), "it stays in the background");
+        for (judged, secs, at_once, written) in [
+            (1, 500, true, false),
+            (2, 299, false, false),
+            (2, 299, true, true),
+            (3, 598, false, false),
+            (3, 599, false, true),
+        ] {
+            let got = w.write_counts(&counts(judged), at(secs), at_once).len();
+            assert_eq!(got, usize::from(written), "{judged} {secs} {at_once}");
+        }
     }
 
     #[tokio::test]

@@ -215,15 +215,39 @@ pub fn stamp_tick(payload: &mut serde_json::Value) -> bool {
     is_user_tick
 }
 
+/// The text of a user message as Codex stores it: the raw item, without a role.
+fn codex_user_text(payload: &serde_json::Value) -> Option<String> {
+    if payload.get("type").and_then(serde_json::Value::as_str) != Some("userMessage") {
+        return None;
+    }
+    let parts = payload.get("content").and_then(serde_json::Value::as_array);
+    let texts = parts.into_iter().flatten().filter_map(|part| part.get("text")?.as_str());
+    Some(texts.collect::<Vec<_>>().join("\n"))
+}
+
 /// Whether a message payload is a genuine human turn (resets `ticks_sent`).
 #[must_use]
 pub fn is_human_message(payload: &serde_json::Value) -> bool {
+    if let Some(text) = codex_user_text(payload) {
+        return !is_tick(&text);
+    }
     payload.get("role").and_then(serde_json::Value::as_str) == Some("user")
         && !payload.get("text").and_then(serde_json::Value::as_str).is_some_and(is_tick)
 }
 
-/// Called for every persisted `message` event: stamps ticks and resets the
-/// tick budget on human activity. A no-op with `automation` off.
+/// SQL: the message `$2` of session `$1` is stored already. A Codex session sends
+/// its whole history again after a daemon restart, partly without the turn ids by
+/// which the insert would know it.
+macro_rules! seen_before {
+    () => {
+        "EXISTS (SELECT 1 FROM stream_events e \
+                  WHERE e.session_id = $1 AND e.event_type = 'message' \
+                    AND e.content_hash = public.digest(($2::jsonb)::text, 'sha256'))"
+    };
+}
+
+/// Called for every `message` event before it is persisted: stamps ticks and
+/// resets the tick budget on human activity. A no-op with `automation` off.
 pub async fn observe_message<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -235,7 +259,7 @@ pub async fn observe_message<S: SessionsContext>(
     if stamp_tick(payload) || !is_human_message(payload) {
         return;
     }
-    let _ = sqlx::query(
+    let _ = sqlx::query(concat!(
         "UPDATE sessions SET keepalive_json = jsonb_set( \
              jsonb_set(keepalive_json, '{ticks_sent}', '0'::jsonb), \
              '{until}', \
@@ -244,16 +268,21 @@ pub async fn observe_message<S: SessionsContext>(
                        (keepalive_json->>'interval_secs')::int \
                        * (keepalive_json->>'max_ticks')::int)) \
                   ELSE 'null'::jsonb END) \
-         WHERE id = $1 AND keepalive_json IS NOT NULL",
-    )
+         WHERE id = $1 AND keepalive_json IS NOT NULL AND NOT ",
+        seen_before!()
+    ))
     .bind(session_id)
+    .bind(&*payload)
     .execute(state.pool())
     .await
     .map_err(|e| tracing::warn!(%session_id, "keep-alive reset failed: {e}"));
-    let _ = sqlx::query(
-        "UPDATE session_timers SET timer_ticks = 0 WHERE session_id = $1 AND timer_ticks > 0",
-    )
+    let _ = sqlx::query(concat!(
+        "UPDATE session_timers SET timer_ticks = 0 \
+         WHERE session_id = $1 AND timer_ticks > 0 AND NOT ",
+        seen_before!()
+    ))
     .bind(session_id)
+    .bind(&*payload)
     .execute(state.pool())
     .await
     .map_err(|e| tracing::warn!(%session_id, "timer budget reset failed: {e}"));
@@ -261,6 +290,7 @@ pub async fn observe_message<S: SessionsContext>(
 
 /// Persist (or clear) a session's schedule. `Ok(None)` when the session does
 /// not exist.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn apply<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -336,11 +366,13 @@ struct ClaimedRow {
 /// One reaper-cadence sweep: claim the due ticks and timers and send each
 /// through the same path as a human reply. A claimed tick that turns out
 /// unsendable is simply deferred to the next interval.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep<S: SessionsContext>(state: &S) {
     sweep_ticks(state).await;
     sweep_timers(state).await;
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn sweep_ticks<S: SessionsContext>(state: &S) {
     let rows: Vec<ClaimedRow> = match sqlx::query_as(CLAIM_SQL)
         .bind(BATCH)
@@ -454,6 +486,7 @@ async fn fire<S: SessionsContext>(
 
 /// Arms the session's one pending timer, replacing an earlier one. `false`
 /// when the timer budget is spent or the session does not exist.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn arm_timer(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -548,6 +581,7 @@ impl DueTimer {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn due_timers(pool: &sqlx::PgPool) -> sqlx::Result<Vec<DueTimer>> {
     sqlx::query_as(TIMERS_DUE_SQL)
         .bind(BATCH)
@@ -628,7 +662,9 @@ async fn settle(
     }
     sqlx::query(
         "UPDATE session_timers \
-         SET timer_ticks = timer_ticks + 1, timer_at = NULLIF(timer_at, $2), \
+         SET timer_ticks = timer_ticks \
+                 + CASE WHEN sent_wake = $3 THEN 0 ELSE 1 END, \
+             timer_at = NULLIF(timer_at, $2), \
              timer_prompt = CASE WHEN timer_at = $2 THEN NULL ELSE timer_prompt END, \
              sent_wake = $3, sent_prompt = $4 \
          WHERE session_id = $1",
@@ -646,7 +682,8 @@ async fn settle(
     Ok(())
 }
 
-async fn put_off(pool: &sqlx::PgPool, timer: &DueTimer, secs: i32) {
+/// `false` when the database did not take it.
+async fn put_off(pool: &sqlx::PgPool, timer: &DueTimer, secs: i32) -> bool {
     let put_off = sqlx::query(
         "UPDATE session_timers \
          SET timer_at = now() + make_interval(secs => $3), \
@@ -659,9 +696,10 @@ async fn put_off(pool: &sqlx::PgPool, timer: &DueTimer, secs: i32) {
     .bind(secs)
     .execute(pool)
     .await;
-    if let Err(e) = put_off {
+    if let Err(e) = &put_off {
         tracing::warn!(session_id = %timer.id, "putting a timer off failed: {e}");
     }
+    put_off.is_ok()
 }
 
 /// The daemon of `machine_id` refused `command_id`. `true` when that was a wake.
@@ -742,6 +780,7 @@ async fn usage_of<S: SessionsContext>(state: &S, session_id: &str) -> Vec<Vec<Us
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn sweep_timers<S: SessionsContext>(state: &S) {
     let timers = match due_timers(state.pool()).await {
         Ok(t) => t,
@@ -804,7 +843,11 @@ async fn send_taken<S: SessionsContext>(
         Err(crate::bus::BusError::Unanswered) => Ok(()),
         Err(_) => {
             let pool = state.pool();
-            put_off(pool, timer, TIMER_AWAY_RETRY_SECS).await;
+            // Still due, its claim must stand: without one, a server that sent the same
+            // wake would take the missing claim for a refusal.
+            if !put_off(pool, timer, TIMER_AWAY_RETRY_SECS).await {
+                return Ok(());
+            }
             crate::turn_dedupe::release(pool, &timer.id, timer.wake_id(), taken.token)
                 .await
                 .map(drop)
@@ -845,6 +888,7 @@ mod tests {
             utilization,
             amount_usd: None,
             resets_at: None,
+            window_seconds: None,
             model_id: None,
             model_display_name: None,
         }
@@ -982,49 +1026,126 @@ mod tests {
         assert!(!is_human_message(&payload));
     }
 
-    /// The refusal is back before the server has noted the wake as sent.
-    #[tokio::test]
-    async fn a_wake_refused_at_once_is_tried_later_and_not_counted() {
+    /// A session with a timer that is due.
+    async fn with_timer(name: &str) -> Option<(sqlx::PgPool, uuid::Uuid, super::DueTimer)> {
         use cctui_server_kernel::test_support::{db_url, seed_session};
-        let Some(url) = db_url("keepalive_refused_at_once") else { return };
-        let pool = sqlx::PgPool::connect(&url).await.unwrap();
-        let (user, id) = seed_session(&pool, "keepalive-refused-at-once").await;
+        let pool = sqlx::PgPool::connect(&db_url(name)?).await.unwrap();
+        let (user, id) = seed_session(&pool, name).await;
         let due_at = Utc::now() - chrono::Duration::seconds(1);
         super::arm_timer(&pool, &id, due_at, "look again").await.unwrap();
-        let timer: super::DueTimer = sqlx::query_as(
+        let timer = read(&pool, &id).await;
+        Some((pool, user, timer))
+    }
+
+    async fn read(pool: &sqlx::PgPool, id: &str) -> super::DueTimer {
+        sqlx::query_as(
             "SELECT s.id, s.status, s.tempo, s.soft_limit_reason, s.ended_at, \
-                    t.timer_prompt AS prompt, t.timer_at AS due_at, t.timer_ticks \
+                    t.timer_prompt AS prompt, t.timer_at AS due_at, t.timer_ticks, \
+                    CASE WHEN t.put_off_to = t.timer_at THEN t.first_due_at END AS first_due_at \
              FROM sessions s JOIN session_timers t ON t.session_id = s.id WHERE s.id = $1",
         )
-        .bind(&id)
-        .fetch_one(&pool)
+        .bind(id)
+        .fetch_one(pool)
         .await
-        .unwrap();
-        let taken = super::take(&pool, &timer).await.unwrap().expect("nobody else sends it");
-        let machine: uuid::Uuid =
-            sqlx::query_scalar("SELECT machine_uuid FROM sessions WHERE id = $1")
-                .bind(&id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        crate::turn_dedupe::release_command(&pool, machine, timer.wake_id()).await.unwrap();
-        super::settle(&pool, &timer, &taken, true).await.unwrap();
-        let (prompt, later, ticks): (Option<String>, Option<bool>, i32) = sqlx::query_as(
+        .unwrap()
+    }
+
+    async fn stored(pool: &sqlx::PgPool, id: &str) -> (Option<String>, Option<bool>, i32) {
+        sqlx::query_as(
             "SELECT timer_prompt, timer_at > now(), timer_ticks FROM session_timers \
              WHERE session_id = $1",
         )
-        .bind(&id)
-        .fetch_one(&pool)
+        .bind(id)
+        .fetch_one(pool)
         .await
-        .unwrap();
-        assert_eq!((prompt.as_deref(), later, ticks), (Some("look again"), Some(true), 0));
+        .unwrap()
+    }
+
+    async fn remove(pool: &sqlx::PgPool, user: uuid::Uuid) {
         for sql in [
             "DELETE FROM sessions WHERE user_id = $1",
             "DELETE FROM machines WHERE user_id = $1",
             "DELETE FROM users WHERE id = $1",
         ] {
-            sqlx::query(sql).bind(user).execute(&pool).await.unwrap();
+            sqlx::query(sql).bind(user).execute(pool).await.unwrap();
         }
+    }
+
+    /// The first server hangs until its claim has run out, and a second takes over.
+    async fn taken_twice(
+        pool: &sqlx::PgPool,
+        timer: &super::DueTimer,
+    ) -> (super::Taken, super::Taken) {
+        let first = super::take(pool, timer).await.unwrap().expect("nobody else sends it");
+        sqlx::query(
+            "UPDATE dispatched_turns SET claimed_at = now() - interval '1 minute' \
+             WHERE session_id = $1",
+        )
+        .bind(&timer.id)
+        .execute(pool)
+        .await
+        .unwrap();
+        let second = super::take(pool, timer).await.unwrap().expect("the claim has run out");
+        (first, second)
+    }
+
+    /// The refusal is back before the server has noted the wake as sent.
+    #[tokio::test]
+    async fn a_wake_refused_at_once_is_tried_later_and_not_counted() {
+        let Some((pool, user, timer)) = with_timer("keepalive_refused_at_once").await else {
+            return;
+        };
+        let taken = super::take(&pool, &timer).await.unwrap().expect("nobody else sends it");
+        let machine: uuid::Uuid =
+            sqlx::query_scalar("SELECT machine_uuid FROM sessions WHERE id = $1")
+                .bind(&timer.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        crate::turn_dedupe::release_command(&pool, machine, timer.wake_id()).await.unwrap();
+        super::settle(&pool, &timer, &taken, true).await.unwrap();
+        let (prompt, later, ticks) = stored(&pool, &timer.id).await;
+        assert_eq!((prompt.as_deref(), later, ticks), (Some("look again"), Some(true), 0));
+        remove(&pool, user).await;
+    }
+
+    #[tokio::test]
+    async fn a_wake_two_servers_sent_is_not_taken_for_a_refused_one() {
+        let Some((pool, user, timer)) = with_timer("keepalive_sent_by_two").await else { return };
+        let (first, second) = taken_twice(&pool, &timer).await;
+        super::settle(&pool, &timer, &second, true).await.unwrap();
+        super::settle(&pool, &timer, &first, true).await.unwrap();
+        assert_eq!(stored(&pool, &timer.id).await, (None, None, 1), "gone, and counted once");
+        remove(&pool, user).await;
+    }
+
+    /// The daemon has the wake from the first server and knows it by its id.
+    #[tokio::test]
+    async fn a_wake_one_server_sent_and_the_other_put_off_goes_out_under_the_same_id() {
+        let Some((pool, user, timer)) = with_timer("keepalive_sent_and_put_off").await else {
+            return;
+        };
+        let (first, second) = taken_twice(&pool, &timer).await;
+        let wake = timer.wake_id();
+        assert!(super::put_off(&pool, &timer, 15).await);
+        crate::turn_dedupe::release(&pool, &timer.id, wake, second.token).await.unwrap();
+        super::settle(&pool, &timer, &first, true).await.unwrap();
+        assert_eq!(read(&pool, &timer.id).await.wake_id(), wake);
+        remove(&pool, user).await;
+    }
+
+    #[test]
+    fn a_codex_user_item_is_human_unless_it_is_a_tick() {
+        let now = Utc.with_ymd_and_hms(2026, 11, 16, 9, 0, 0).unwrap();
+        let item = |kind: &str, text: &str| {
+            let part = serde_json::json!({ "type": "text", "text": text });
+            serde_json::json!({ "type": kind, "content": [part] })
+        };
+        assert!(is_human_message(&item("userMessage", "please continue")));
+        assert!(!is_human_message(&item("userMessage", &tick_prompt(now))));
+        assert!(!is_human_message(&item("userMessage", &timer_prompt(now, "check the CI run"))));
+        assert!(!is_human_message(&item("reasoning", "please continue")));
+        assert!(!is_human_message(&serde_json::json!({ "type": "agentMessage", "text": "ok" })));
     }
 
     #[test]

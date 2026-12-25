@@ -59,6 +59,7 @@ pub fn sniff_image_media_type(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn machine_user<S: SessionsContext>(
     state: &S,
     headers: &header::HeaderMap,
@@ -87,6 +88,7 @@ impl<S: SessionsContext> FromRequestParts<S> for MachineUser {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn upload_session_image<S: SessionsContext>(
     State(state): State<S>,
     MachineUser(user_id): MachineUser,
@@ -158,6 +160,7 @@ pub async fn upload_session_image<S: SessionsContext>(
     Ok(axum::Json(SessionImageUploadResponse { image_id: id.to_string() }))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn get_session_image<S: SessionsContext>(
     State(state): State<S>,
     Path((session_id, image_id)): Path<(String, Uuid)>,

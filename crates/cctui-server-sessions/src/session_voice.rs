@@ -15,6 +15,7 @@ use sqlx::PgPool;
 use crate::context::SessionsContext;
 use crate::error::AppError;
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn of_all(
     pool: &PgPool,
     session_ids: &[String],
@@ -29,12 +30,14 @@ pub async fn of_all(
     Ok(rows.into_iter().map(|(id, voice)| (id, voice.0)).collect())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn of(pool: &PgPool, session_id: &str) -> sqlx::Result<Option<VoiceOverride>> {
     let ids = [session_id.to_owned()];
     Ok(of_all(pool, &ids).await?.remove(session_id))
 }
 
 /// `false` when there is no such session; an empty override clears it.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn set(pool: &PgPool, session_id: &str, over: &VoiceOverride) -> sqlx::Result<bool> {
     let stored = (!over.is_empty()).then_some(sqlx::types::Json(over));
     let done = sqlx::query(
@@ -50,6 +53,7 @@ pub async fn set(pool: &PgPool, session_id: &str, over: &VoiceOverride) -> sqlx:
 }
 
 /// Best-effort: a lost voice leaves the new session on its owner's.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn inherit(pool: &PgPool, new_key: &str, source: &str) {
     let done = sqlx::query(
         "INSERT INTO session_overrides (session_key, voice) \
@@ -66,6 +70,7 @@ pub async fn inherit(pool: &PgPool, new_key: &str, source: &str) {
 }
 
 /// `PUT /sessions/{id}/voice`: both fields null clears the override.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn put_override<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,

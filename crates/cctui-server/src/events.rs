@@ -300,6 +300,7 @@ pub mod tests {
         let (uid, machine) = seed_user_machine(&pool, "ev-kill").await;
         let sid = seed_session(&pool, uid, machine, Some("ship it")).await;
         let state = AppState::for_test(pool.clone());
+        let _daemon = fake_daemon(&state, machine);
         cctui_server_sessions::routes::sessions::kill_session(
             State(state),
             user_ctx(uid),
@@ -371,6 +372,7 @@ pub mod tests {
         let (_, axum::Json(res)) = cctui_server_sessions::routes::sessions::fork_session(
             State(state),
             user_ctx(uid),
+            None,
             Path(sid.clone()),
             axum::Json(cctui_proto::api::ForkRequest::default()),
         )

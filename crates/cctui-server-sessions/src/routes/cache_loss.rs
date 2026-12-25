@@ -10,7 +10,7 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::Deserialize;
 
 use crate::auth::AuthContext;
-use crate::cache_bust::{Reason, Turn, compute, ttl_window};
+use crate::cache_bust::{Reason, Turn, compute, one_hour_cache, ttl_window};
 use crate::context::SessionsContext;
 use crate::error::AppError;
 
@@ -64,9 +64,11 @@ pub fn aggregate(
         .collect()
 }
 
-type UsageRow = (String, String, Option<String>, i64, i64, i64, bool, DateTime<Utc>);
+type UsageRow =
+    (String, String, Option<String>, i64, i64, i64, bool, DateTime<Utc>, Option<String>, bool);
 
 /// `GET /sessions/stats/cache-busts?days=&tz_offset=`
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn cache_loss<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -78,7 +80,8 @@ pub async fn cache_loss<S: SessionsContext>(
     let rows: Vec<UsageRow> = sqlx::query_as(
         "SELECT stu.session_id, stu.message_id, COALESCE(stu.model, s.model), stu.input_tokens, \
                 stu.cache_read_tokens, stu.cache_creation_tokens, stu.gateway_rewrote_body, \
-                stu.created_at \
+                stu.created_at, s.adapter_id, \
+                EXISTS (SELECT 1 FROM session_short_cache sc WHERE sc.session_id = stu.session_id) \
          FROM session_token_usage stu \
          LEFT JOIN sessions s ON s.id = stu.session_id \
          LEFT JOIN machines m ON m.id = s.machine_uuid \
@@ -90,8 +93,11 @@ pub async fn cache_loss<S: SessionsContext>(
     .await?;
 
     let mut by_session: HashMap<String, Vec<Turn>> = HashMap::new();
-    for (session_id, message_id, model, input, cache_read, cache_creation, rewrote, at) in rows {
-        by_session.entry(session_id).or_default().push(Turn {
+    for (sid, message_id, model, input, cache_read, cache_creation, rewrote, at, adapter, short) in
+        rows
+    {
+        let one_hour = one_hour_cache(adapter.as_deref(), model.as_deref(), short);
+        by_session.entry(sid).or_default().push(Turn {
             message_id,
             model,
             input,
@@ -99,6 +105,7 @@ pub async fn cache_loss<S: SessionsContext>(
             cache_creation,
             created_at: at,
             gateway_rewrote_body: rewrote,
+            one_hour_cache: one_hour,
         });
     }
     let ids: Vec<String> = by_session.keys().cloned().collect();

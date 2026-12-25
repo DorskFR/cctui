@@ -269,6 +269,29 @@ pub(super) fn held_draft(screen: &str) -> Option<String> {
     Some(rows[first..end].join("\n"))
 }
 
+/// Whether `draft` holds words that are neither in `message` nor in the draft seen `first`.
+/// Claude swaps pasted text and picture paths for markers, and wraps the rest anew.
+pub(super) fn written_in(draft: &str, first: Option<&str>, message: &str) -> bool {
+    let dense = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let part_of = |whole: &str| {
+        let mut rest = whole.chars();
+        dense(&without_markers(draft)).chars().all(|c| rest.any(|other| other == c))
+    };
+    let message = dense(message);
+    !message.is_empty()
+        && !part_of(&message)
+        && first.is_none_or(|first| !part_of(&dense(&without_markers(first))))
+}
+
+fn without_markers(draft: &str) -> String {
+    let mut left = draft.to_owned();
+    while let Some(at) = ATTACHMENT_MARKERS.iter().filter_map(|marker| left.find(marker)).min() {
+        let end = left[at..].find(']').map_or(left.len(), |len| at + len + 1);
+        left.replace_range(at..end, " ");
+    }
+    left
+}
+
 /// Whether a held draft can be `message`: one of its lines begins there, or claude shows a marker
 /// for it. What a person types and claude's own suggestions are not.
 pub(super) fn is_of(draft: &str, message: &str) -> bool {
@@ -428,6 +451,25 @@ mod tests {
         assert_eq!(held_draft(&box_of("line two")).as_deref(), Some("❯ line one\nline two"));
         assert_ne!(held_draft(&box_of("line two")), held_draft(&box_of("line two and I")));
         assert_eq!(held_draft("> line one\n  12% context\n").as_deref(), Some("> line one"));
+    }
+
+    #[test]
+    fn words_somebody_added_are_told_from_claudes_own_changes() {
+        let message = "Look at the failing test\n\nAttached file(s):\n- /tmp/a-long-name.png";
+        let first =
+            "\u{276f} Look at the failing test\nAttached file(s):\n- /tmp/a-long-\nname.png";
+        for (draft, by_hand) in [
+            (first, false),
+            ("\u{276f} Look at the\nfailing test\nAttached file(s):\n- [Image #6]\u{2588}", false),
+            ("\u{276f} [Pasted text #7 +3 lines]", false),
+            ("\u{276f} [Pasted text #7 +3 lines] and then", true),
+            ("\u{276f} Look at the failing test\nAttached file(s):\n- [Image #6] but wait", true),
+            ("\u{276f} No, Look at the failing test", true),
+        ] {
+            assert_eq!(written_in(draft, Some(first), message), by_hand, "{draft:?}");
+        }
+        let hinted = "\u{276f} Look at the failing test (ctrl+g)";
+        assert!(!written_in(hinted, Some(hinted), message), "it was there from the start");
     }
 
     #[test]

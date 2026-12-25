@@ -37,11 +37,12 @@ fn key(event: &ServerEvent) -> Option<(&str, &'static str, &str)> {
 }
 
 /// A Claude Code worker shows one permission prompt at a time and numbers them
-/// `<worker>#perm<n>`; the count restarts with the daemon.
+/// `<worker>#perm<n>`; the count starts at the daemon's start time.
 fn worker_slot(request_id: &str) -> Option<&str> {
     request_id.rsplit_once("#perm").map(|(worker, _)| worker)
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn save(pool: &PgPool, event: &ServerEvent) -> sqlx::Result<()> {
     let Some((session, kind, request)) = key(event) else { return Ok(()) };
     sqlx::query(
@@ -60,6 +61,7 @@ async fn save(pool: &PgPool, event: &ServerEvent) -> sqlx::Result<()> {
     .map(drop)
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn delete(pool: &PgPool, event: &ServerEvent) -> sqlx::Result<()> {
     let Some((session, kind, request)) = key(event) else { return Ok(()) };
     sqlx::query("DELETE FROM open_prompts WHERE session_id = $1 AND kind = $2 AND request_id = $3")
@@ -117,6 +119,7 @@ async fn publish<S: SessionsContext>(state: &S, event: ServerEvent) {
 
 /// Send a person's answer to the agent's machine. The prompt closes unless
 /// nothing there could take the answer; `parked` is then put back.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn deliver<S: SessionsContext>(
     state: &S,
     session_id: String,
@@ -148,6 +151,7 @@ pub async fn deliver<S: SessionsContext>(
 
 /// Answer the permission prompt a notice of `seen_at` stands for with a plain
 /// yes or no.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn answer<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -187,6 +191,7 @@ pub async fn answer<S: SessionsContext>(
 
 /// Answer a folder-trust prompt. Only for a caller that decided on this folder,
 /// never for a plain yes to a notice.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn answer_trust<S: SessionsContext>(
     state: &S,
     session_id: &str,
@@ -205,6 +210,7 @@ pub async fn answer_trust<S: SessionsContext>(
 
 /// Take over a prompt event from another pod. It is written here as well: a pod
 /// of the previous release tells its peers but does not know the table.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn mirror<S: SessionsContext>(state: &S, event: &ServerEvent) {
     let Some((session, _, request)) = key(event) else { return };
     let raised = matches!(
@@ -244,6 +250,7 @@ fn resolution(session_id: String, kind: &str, request_id: String) -> ServerEvent
 /// away is still blocked when it returns, and its prompt is not raised again.
 /// Only Claude Code reports `blocked`, so for other agents a later message says
 /// nothing about the prompt.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn dead(pool: &PgPool) -> sqlx::Result<Vec<(String, String, String)>> {
     sqlx::query_as(
         "SELECT p.session_id, p.kind, p.request_id \
@@ -275,6 +282,7 @@ async fn dead(pool: &PgPool) -> sqlx::Result<Vec<(String, String, String)>> {
 }
 
 /// Every open prompt, oldest first.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<(ServerEvent, DateTime<Utc>)>> {
     let rows: Vec<(serde_json::Value, DateTime<Utc>)> =
         sqlx::query_as("SELECT event, raised_at FROM open_prompts ORDER BY raised_at, session_id")
@@ -293,6 +301,7 @@ pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<(ServerEvent, DateTime<Utc>
 }
 
 /// Close dead prompts, then [`load`].
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep<S: SessionsContext>(state: &S) {
     match dead(state.pool()).await {
         Ok(rows) => {
@@ -306,6 +315,7 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
 }
 
 /// Bring this pod's store in line with the table.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn load<S: SessionsContext>(state: &S) {
     let asked = Utc::now();
     match list(state.pool()).await {

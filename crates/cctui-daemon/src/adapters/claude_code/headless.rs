@@ -147,6 +147,7 @@ struct LiveChild {
     /// The stdout pump task; aborted on kill so a dead child leaves no orphan
     /// reader.
     pump: JoinHandle<()>,
+    _own: crate::ownchild::OwnChild,
 }
 
 impl LiveChild {
@@ -462,9 +463,10 @@ impl SdkDriver {
         ));
 
         self.stdins.lock().insert(local_id.to_owned(), Arc::clone(&stdin));
+        let own = crate::ownchild::OwnChild::hold(local_id);
         // Replace any stale slot (a dead child already reaped by ensure_child).
         if let Some(old) =
-            self.children.insert(local_id.to_owned(), LiveChild { child, stdin, pump })
+            self.children.insert(local_id.to_owned(), LiveChild { child, stdin, pump, _own: own })
         {
             old.terminate().await;
         }
@@ -845,7 +847,10 @@ mod tests {
         let stdin: SharedStdin = Arc::new(tokio::sync::Mutex::new(cat.stdin.take().unwrap()));
         let stdout = cat.stdout.take().unwrap();
         let pump = tokio::spawn(async {});
-        d.children.insert("sid-1".to_owned(), LiveChild { child: cat, stdin, pump });
+        d.children.insert(
+            "sid-1".to_owned(),
+            LiveChild { child: cat, stdin, pump, _own: crate::ownchild::OwnChild::hold("sid-1") },
+        );
         d.send_user_turn("sid-1", "hello", Delivery::Human(None)).await.unwrap();
         let line = tokio::time::timeout(
             std::time::Duration::from_secs(5),

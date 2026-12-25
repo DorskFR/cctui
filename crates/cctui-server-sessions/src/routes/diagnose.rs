@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::context::SessionsContext;
 use crate::error::AppError;
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn diagnose_session<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,

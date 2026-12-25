@@ -177,6 +177,7 @@ pub mod spans {
     use std::fmt::Debug;
     use std::sync::{Arc, Mutex, OnceLock};
 
+    use tracing::Event;
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Id, Record};
     use tracing_subscriber::Layer;
@@ -200,6 +201,7 @@ pub mod spans {
     #[derive(Clone, Default)]
     pub struct SpanCapture {
         spans: Arc<Mutex<Vec<CapturedSpan>>>,
+        events: Arc<Mutex<Vec<CapturedSpan>>>,
     }
 
     struct Slot(usize);
@@ -238,6 +240,12 @@ pub mod spans {
                 capture.on_record(id, values, ctx);
             }
         }
+
+        fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+            if let Some(capture) = CURRENT.with(|c| c.borrow().clone()) {
+                capture.on_event(event, ctx);
+            }
+        }
     }
 
     struct Fields<'a>(&'a mut BTreeMap<String, String>);
@@ -274,6 +282,15 @@ pub mod spans {
             self.spans.lock().unwrap().clone()
         }
 
+        /// The log lines, each with its text as the field `message`.
+        ///
+        /// # Panics
+        /// If a recording thread panicked while holding the lock.
+        #[must_use]
+        pub fn events(&self) -> Vec<CapturedSpan> {
+            self.events.lock().unwrap().clone()
+        }
+
         #[must_use]
         pub fn find(&self, name: &str) -> Option<CapturedSpan> {
             self.spans().into_iter().find(|s| s.name == name)
@@ -304,6 +321,17 @@ pub mod spans {
             let Some(&Slot(slot)) = span.extensions().get::<Slot>() else { return };
             let mut spans = self.spans.lock().unwrap();
             values.record(&mut Fields(&mut spans[slot].fields));
+        }
+
+        fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+            let mut fields = BTreeMap::new();
+            event.record(&mut Fields(&mut fields));
+            let meta = event.metadata();
+            self.events.lock().unwrap().push(CapturedSpan {
+                name: meta.name(),
+                target: meta.target().to_owned(),
+                fields,
+            });
         }
     }
 }

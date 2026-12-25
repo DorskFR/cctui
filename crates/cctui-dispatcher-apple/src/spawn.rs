@@ -15,7 +15,9 @@
 //! + host come from the dispatcher's own config.
 #![allow(clippy::doc_markdown)]
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use cctui_dispatcher_core::{
     Dispatcher, HandleState, SpawnOutcome, build_env, dedup_source, worker_name,
@@ -23,7 +25,7 @@ use cctui_dispatcher_core::{
 use cctui_proto::worker_env::check_payload_env;
 use cctui_proto::ws::WireDispatchSpec;
 
-use crate::cli::ContainerCli;
+use crate::cli::{CliOutput, ContainerCli};
 
 /// A machine-key secret staged on the host: a file mounted into the guest, or
 /// the `--env-file` in `secret_via_env` mode.
@@ -43,12 +45,14 @@ pub struct Spawner<C: ContainerCli> {
     secret_mount_path: String,
     secret_dir: PathBuf,
     secret_via_env: bool,
+    /// The container names being dispatched, one lock each.
+    names: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl<C: ContainerCli> Spawner<C> {
     #[allow(clippy::too_many_arguments)]
     #[must_use]
-    pub const fn new(
+    pub fn new(
         cli: C,
         image: String,
         network: Option<String>,
@@ -69,7 +73,16 @@ impl<C: ContainerCli> Spawner<C> {
             secret_mount_path,
             secret_dir,
             secret_via_env,
+            names: Mutex::default(),
         }
+    }
+
+    /// The lock on `name`: a repeat must not replace a container that another
+    /// dispatch of the same key is about to start.
+    fn name_lock(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
+        names.retain(|_, lock| Arc::strong_count(lock) > 1);
+        names.entry(name.to_owned()).or_default().clone()
     }
 
     /// The guest path a `host:guest[:ro]` mount exposes.
@@ -216,6 +229,51 @@ impl<C: ContainerCli> Spawner<C> {
     }
 }
 
+impl<C: ContainerCli> Spawner<C> {
+    /// Runs `args` in place of a container that ended under `name`; answers
+    /// with `refused`, the run that found the name taken, when it still works.
+    async fn replace_ended(
+        &self,
+        name: &str,
+        args: Vec<String>,
+        refused: CliOutput,
+    ) -> anyhow::Result<CliOutput> {
+        if self.status(name).await?.0 == HandleState::Running {
+            return Ok(refused);
+        }
+        self.keep_logs(name).await;
+        let del = self.cli.exec(vec!["delete".to_owned(), name.to_owned()]).await?;
+        if !del.ok() && !Self::is_not_found(&del.stderr) {
+            anyhow::bail!("`container delete` failed ({:?}): {}", del.code, del.stderr.trim());
+        }
+        self.cli.exec(args).await
+    }
+
+    /// The logs go with the container: those of the last ended run stay beside
+    /// the key files as `<name>.log`. Without them the next run still starts.
+    async fn keep_logs(&self, name: &str) {
+        let kept = async {
+            let logs = self.cli.exec(vec!["logs".to_owned(), name.to_owned()]).await?;
+            anyhow::ensure!(logs.ok(), "`container logs` failed: {}", logs.stderr.trim());
+            let file = self.secret_dir.join(format!("{name}.log"));
+            write_private(
+                &self.secret_dir,
+                &file,
+                format!("{}{}", logs.stdout, logs.stderr).as_bytes(),
+            )?;
+            anyhow::Ok(file)
+        };
+        match kept.await {
+            Ok(file) => {
+                tracing::info!(container = %name, logs = %file.display(), "replacing an ended container");
+            }
+            Err(error) => {
+                tracing::warn!(container = %name, %error, "replacing an ended container, its logs are lost");
+            }
+        }
+    }
+}
+
 /// The `status` of an Apple `container inspect` record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -257,14 +315,16 @@ impl<C: ContainerCli> Dispatcher for Spawner<C> {
     }
 
     /// Spawn a worker container for the session. Idempotent: a repeat dispatch of
-    /// the same key reuses the deterministic name; `container run` failing
-    /// because that name is already in use is reported as `deduplicated` rather
-    /// than clobbering the running worker.
+    /// the same key reuses the deterministic name; a name held by a running
+    /// worker is reported as `deduplicated` rather than clobbered, and one held
+    /// by a container that already ended is replaced.
     async fn dispatch(&self, spec: &WireDispatchSpec) -> anyhow::Result<SpawnOutcome> {
         if spec.session_id.is_empty() {
             anyhow::bail!("session_id is required");
         }
         let name = worker_name(dedup_source(spec));
+        let lock = self.name_lock(&name);
+        let _turn = lock.lock().await;
 
         let secret = match Self::payload_machine_key(spec) {
             Some(k) => Some(self.stage_secret(&name, &k)?),
@@ -272,11 +332,13 @@ impl<C: ContainerCli> Dispatcher for Spawner<C> {
         };
 
         let args = self.build_run_args(spec, &name, secret.as_ref())?;
-        let out = self.cli.exec(args).await;
+        let first = self.cli.exec(args.clone()).await;
+        let held = first.as_ref().is_ok_and(|o| !o.ok() && Self::is_name_in_use(&o.stderr));
+        let out = if held { self.replace_ended(&name, args, first?).await } else { first };
         // `--env-file` is read at spawn time; a mounted key must outlive the run.
         if let Some(s) = &secret
             && (self.secret_via_env
-                || !out.as_ref().is_ok_and(|o| o.ok() || Self::is_name_in_use(&o.stderr)))
+                || !out.as_ref().map_or(held, |o| o.ok() || Self::is_name_in_use(&o.stderr)))
         {
             std::fs::remove_file(&s.host_file).ok();
         }
@@ -328,12 +390,9 @@ impl<C: ContainerCli> Dispatcher for Spawner<C> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use serde_json::json;
 
     use super::*;
-    use crate::cli::CliOutput;
 
     #[test]
     fn inspect_status_fixtures_map_to_handle_states() {
@@ -373,6 +432,7 @@ mod tests {
     impl ContainerCli for MockCli {
         async fn exec(&self, args: Vec<String>) -> anyhow::Result<CliOutput> {
             self.calls.lock().unwrap().push(args);
+            tokio::task::yield_now().await;
             let mut r = self.responses.lock().unwrap();
             Ok(if r.is_empty() {
                 CliOutput { code: Some(0), stdout: String::new(), stderr: String::new() }
@@ -592,10 +652,66 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_dedups_on_name_in_use() {
-        let cli = MockCli::with_responses(vec![err(1, "Error: container already exists")]);
+        let cli = MockCli::with_responses(vec![
+            err(1, "Error: container already exists"),
+            ok(r#"[{"status":"running"}]"#),
+        ]);
         let sp = spawner(cli);
-        let out = sp.dispatch(&spec("sess-d", json!({}))).await.unwrap();
+        let s = spec("sess-d", json!({ "cctui_machine_key": "TOPSECRET" }));
+        let out = sp.dispatch(&s).await.unwrap();
         assert_eq!(out.status, "deduplicated");
+        let ran: Vec<String> = sp.cli.calls().into_iter().map(|c| c[0].clone()).collect();
+        assert_eq!(ran, ["run", "inspect"], "a running worker is left alone");
+        let key = format!("{}.key", worker_name(dedup_source(&s)));
+        assert!(sp.secret_dir.join(key).exists(), "the running worker keeps its key");
+        std::fs::remove_dir_all(&sp.secret_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn two_dispatches_of_one_key_replace_an_ended_run_once() {
+        let taken = || err(1, "Error: container already exists");
+        let sp = spawner(MockCli::with_responses(vec![
+            taken(),
+            ok(r#"[{"status":"stopped","exitCode":0}]"#),
+            ok("last night\n"),
+            ok(""),
+            ok(""),
+            taken(),
+            ok(r#"[{"status":"running"}]"#),
+        ]));
+        let s = spec("sess-twice", json!({}));
+        let (first, second) = tokio::join!(sp.dispatch(&s), sp.dispatch(&s));
+        assert_eq!([first.unwrap().status, second.unwrap().status], ["dispatched", "deduplicated"]);
+        let ran: Vec<String> = sp.cli.calls().into_iter().map(|c| c[0].clone()).collect();
+        assert_eq!(ran, ["run", "inspect", "logs", "delete", "run", "run", "inspect"]);
+        std::fs::remove_dir_all(&sp.secret_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn an_ended_run_gives_its_name_to_the_next_one_and_leaves_its_logs() {
+        for ended in
+            [r#"[{"status":"stopped","exitCode":0}]"#, r#"[{"status":"stopped","exitCode":1}]"#]
+        {
+            let sp = spawner(MockCli::with_responses(vec![
+                err(1, "Error: container already exists"),
+                ok(ended),
+                ok("last night\n"),
+                ok(""),
+                ok(""),
+            ]));
+            let s = spec("sess-n", json!({ "cctui_machine_key": "TOPSECRET" }));
+            let out = sp.dispatch(&s).await.unwrap();
+            assert_eq!(out.status, "dispatched");
+            let calls = sp.cli.calls();
+            let ran: Vec<&str> = calls.iter().map(|c| c[0].as_str()).collect();
+            assert_eq!(ran, ["run", "inspect", "logs", "delete", "run"]);
+            assert_eq!(calls[0], calls[4]);
+            let name = worker_name(dedup_source(&s));
+            let kept = std::fs::read_to_string(sp.secret_dir.join(format!("{name}.log"))).unwrap();
+            assert_eq!(kept, "last night\n");
+            assert!(sp.secret_dir.join(format!("{name}.key")).exists());
+            std::fs::remove_dir_all(&sp.secret_dir).ok();
+        }
     }
 
     #[tokio::test]

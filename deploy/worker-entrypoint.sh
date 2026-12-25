@@ -174,6 +174,36 @@ mkdir_worker() {
     done
 }
 
+# Makes directory $1 ready for the worker to write to. In a home that outlives a
+# worker an agent may have left a link in its place, so root must not follow it.
+worker_dir() {
+    case "$1" in
+        "/home/${WORKER_USER}"/*) pack_home_dir "$1" ;;
+        *)
+            mkdir -p "$1" || return 1
+            if is_root; then chown -R "${WORKER_UID}:${WORKER_UID}" "$1" 2>/dev/null || true; fi ;;
+    esac
+}
+
+# worker_json <file> <jq args...>: rewrites the worker's JSON file with a jq
+# filter, reading and writing it as the worker. A missing file counts as {}; one
+# that is no JSON is left alone.
+worker_json() {
+    _wj_file=$1; shift
+    _wj_own=$(mktemp)
+    _wj_new=$(mktemp)
+    # `cat` would wait for ever at a pipe left there.
+    { as_worker test -f "$_wj_file" && as_worker cat "$_wj_file"; } > "$_wj_own" 2>/dev/null || true
+    [ -s "$_wj_own" ] || printf '{}\n' > "$_wj_own"
+    _wj_rc=1
+    if jq "$@" "$_wj_own" > "$_wj_new" 2>/dev/null; then
+        _wj_rc=0
+        pack_put "$_wj_new" "$_wj_file" 600 as_worker || _wj_rc=1
+    fi
+    rm -f "$_wj_own" "$_wj_new"
+    return "$_wj_rc"
+}
+
 # The ACP agents the image bakes (crates/cctui-daemon/src/adapters/acp/rows.rs).
 ACP_AGENTS="gemini qwen goose"
 
@@ -330,29 +360,22 @@ phase_acp_config() {
             _dir="${_home}/.${TASK_ADAPTER}"
             _auth=gemini-api-key
             [ "$TASK_ADAPTER" = qwen ] && _auth=openai
-            mkdir -p "$_dir"
-            [ -s "$_dir/settings.json" ] || printf '{}\n' > "$_dir/settings.json"
-            _t=$(mktemp)
-            if jq --arg auth "$_auth" '
+            worker_dir "$_dir" || true
+            worker_json "$_dir/settings.json" --arg auth "$_auth" '
                 .general.usageStatisticsEnabled = false
                 | .telemetry.enabled = false
                 | .tools.sandbox = false
                 | .security.auth.selectedType = (.security.auth.selectedType // $auth)
-            ' "$_dir/settings.json" > "$_t" 2>/dev/null; then
-                mv "$_t" "$_dir/settings.json"
-            else
-                rm -f "$_t"
-                log "WARNING: acp: ${TASK_ADAPTER} settings.json unreadable; left as is"
-            fi
+            ' || log "WARNING: acp: ${TASK_ADAPTER} settings.json could not be rewritten; left as is"
             ;;
         goose)
             _dir="${_home}/.config/goose"
-            mkdir -p "$_dir" "${_home}/.local/share/goose"
-            [ -e "$_dir/config.yaml" ] || : > "$_dir/config.yaml"
+            worker_dir "$_dir" || true
+            worker_dir "${_home}/.local/share/goose" || true
+            [ -e "$_dir/config.yaml" ] || as_worker touch "$_dir/config.yaml" || true
             ;;
         *) return 0 ;;
     esac
-    chown -R "${WORKER_UID}:${WORKER_UID}" "$_dir" 2>/dev/null || true
     log "acp: ${TASK_ADAPTER} state ready under ${_dir} (sandbox + telemetry off)"
 }
 
@@ -489,32 +512,31 @@ wire_gpg_forwarding() {
 
     _home="/home/${WORKER_USER}"
     _gnupg="${_home}/.gnupg"
-    mkdir -p "$_gnupg" && chmod 700 "$_gnupg"
+    worker_dir "$_gnupg" && as_worker chmod 700 "$_gnupg" || true
+    gpg_home() { as_worker env HOME="$_home" GNUPGHOME="$_gnupg" "$@"; }
 
     if [ -s "${GPG_AGENT_DIR}/pubkey.asc" ]; then
-        HOME="$_home" GNUPGHOME="$_gnupg" gpg --batch --import "${GPG_AGENT_DIR}/pubkey.asc" >/dev/null 2>&1 || true
+        gpg_home gpg --batch --import < "${GPG_AGENT_DIR}/pubkey.asc" >/dev/null 2>&1 || true
     fi
 
     # Point gpg at the forwarded socket. gpgconf reports where THIS gpg expects
     # the agent socket; symlink both that path and the homedir fallback so gpg
     # finds it whether or not a /run/user socketdir exists in this container.
-    _sock=$(HOME="$_home" GNUPGHOME="$_gnupg" gpgconf --list-dirs agent-socket 2>/dev/null || true)
+    _sock=$(gpg_home gpgconf --list-dirs agent-socket 2>/dev/null || true)
     if [ -n "$_sock" ]; then
-        mkdir -p "$(dirname "$_sock")" 2>/dev/null || true
-        ln -sf "$GPG_EXTRA_SOCKET" "$_sock" 2>/dev/null || true
+        as_worker mkdir -p "$(dirname "$_sock")" 2>/dev/null || true
+        as_worker ln -sf "$GPG_EXTRA_SOCKET" "$_sock" 2>/dev/null || true
     fi
-    ln -sf "$GPG_EXTRA_SOCKET" "${_gnupg}/S.gpg-agent" 2>/dev/null || true
+    as_worker ln -sf "$GPG_EXTRA_SOCKET" "${_gnupg}/S.gpg-agent" 2>/dev/null || true
 
     _signkey=""
     [ -s "${GPG_AGENT_DIR}/signingkey" ] && _signkey=$(head -n1 "${GPG_AGENT_DIR}/signingkey" 2>/dev/null)
-    [ -n "$_signkey" ] || _signkey=$(HOME="$_home" GNUPGHOME="$_gnupg" gpg --list-keys --with-colons 2>/dev/null \
+    [ -n "$_signkey" ] || _signkey=$(gpg_home gpg --list-keys --with-colons 2>/dev/null \
         | awk -F: '$1=="fpr"{print $10; exit}')
 
-    chown -R "${WORKER_UID}:${WORKER_UID}" "$_gnupg" 2>/dev/null || true
     if [ -n "$_signkey" ]; then
-        HOME="$_home" git config --global user.signingkey "$_signkey" 2>/dev/null || true
-        HOME="$_home" git config --global commit.gpgsign true 2>/dev/null || true
-        [ -e "${_home}/.gitconfig" ] && chown "${WORKER_UID}:${WORKER_UID}" "${_home}/.gitconfig" 2>/dev/null || true
+        gpg_home git config --global user.signingkey "$_signkey" 2>/dev/null || true
+        gpg_home git config --global commit.gpgsign true 2>/dev/null || true
         log "remote signing wired: user.signingkey=$_signkey (agent socket forwarded from sidecar)"
     else
         log "WARNING: forwarded gpg socket present but no public key resolved; commit.gpgsign left off"
@@ -1041,7 +1063,7 @@ pack_put() {
     chmod "${3:-644}" "$1"
     if is_root; then chown "${WORKER_UID}:${WORKER_UID}" "$1" 2>/dev/null || true; fi
     ${4:-} mv -fT "$1" "$2" 2>/dev/null && return 0
-    log "WARNING: context pack: could not write $2"
+    log "WARNING: could not write $2"
     rm -f "$1"
     return 1
 }
@@ -1052,7 +1074,7 @@ pack_home_dir() {
     as_worker mkdir -p "$1" 2>/dev/null || true
     _phd="$1"
     while [ ! -d "$_phd" ]; do _phd=$(dirname "$_phd"); done
-    if pack_dir_inside "$_phd" "$(cd -P "$_home" 2>/dev/null && pwd -P)"; then
+    if pack_dir_inside "$_phd" "$(cd -P "/home/${WORKER_USER}" 2>/dev/null && pwd -P)"; then
         mkdir_worker "$1" || return 1
         if is_root; then chown -R "${WORKER_UID}:${WORKER_UID}" "$1" 2>/dev/null || true; fi
     fi
@@ -1393,16 +1415,20 @@ projects projects"
     if [ -f "$CONTEXT_DIR/mcp.json" ] && [ "$(adapter_kind)" = claude ]; then
         _mcpf="${_home}/.mcp.json"
         _t=$(mktemp)
-        if [ -f "$_mcpf" ]; then
-            jq -s '.[0] * {mcpServers: ((.[0].mcpServers // {}) + (.[1].mcpServers // {}))}' \
-                "$_mcpf" "$CONTEXT_DIR/mcp.json" > "$_t" 2>/dev/null \
-                && mv -fT "$_t" "$_mcpf" || rm -f "$_t"
+        _own=$(mktemp)
+        # In a home that outlives a worker an agent may have left a link or a
+        # pipe here; `cat` would wait at the pipe for ever.
+        { as_worker test -f "$_mcpf" && as_worker cat "$_mcpf"; } > "$_own" 2>/dev/null \
+            || printf '{}' > "$_own"
+        if jq -s '.[0] * {mcpServers: ((.[0].mcpServers // {}) + (.[1].mcpServers // {}))}' \
+                "$_own" "$CONTEXT_DIR/mcp.json" > "$_t" 2>/dev/null; then
+            if pack_put "$_t" "$_mcpf" 600 as_worker; then
+                log "context pack: merged mcp.json -> ${_mcpf}"
+            fi
         else
-            jq '{mcpServers: (.mcpServers // {})}' "$CONTEXT_DIR/mcp.json" > "$_t" 2>/dev/null \
-                && mv -fT "$_t" "$_mcpf" || rm -f "$_t"
+            log "WARNING: context pack: mcp.json not merged, it or ${_mcpf} is no JSON object"
         fi
-        [ -f "$_mcpf" ] && chown -h "${WORKER_UID}:${WORKER_UID}" "$_mcpf" 2>/dev/null || true
-        log "context pack: merged mcp.json -> ${_mcpf}"
+        rm -f "$_t" "$_own"
     fi
 
     # Resolve the guard-rules seam. The pack's guard-rules.md is the override/
@@ -1418,14 +1444,26 @@ projects projects"
     log "context pack: fetched ref=${CONTEXT_PACK_REF:-<default-branch>} into $CONTEXT_DIR"
 }
 
-# Resolve the dispatched prompt file path. TASK_PROMPT_FILE resolves under the
-# context pack's prompts/ dir; an absolute path is honored as-is. Echoes the
-# resolved path (empty if none).
+# Resolve the dispatched prompt file path. TASK_PROMPT_FILE is searched in the
+# context pack's prompts/ dir, then /prompts; an absolute path is honored as-is.
+# Echoes the resolved path (empty if none).
 resolve_prompt_path() {
     [ -n "${TASK_PROMPT_FILE:-}" ] || return 0
     case "$TASK_PROMPT_FILE" in
         /*) printf '%s' "$TASK_PROMPT_FILE" ;;
-        *)  printf '%s/prompts/%s' "$CONTEXT_DIR" "$TASK_PROMPT_FILE" ;;
+        *)
+            # The daemon's own search (resolve_dispatch_prompt): another file here
+            # would guard the wrong prompt.
+            _dirs="${CCTUI_DISPATCH_PROMPT_DIRS-$CONTEXT_DIR/prompts:/prompts}:"
+            while [ -n "$_dirs" ]; do
+                _dir=${_dirs%%:*}
+                _dirs=${_dirs#*:}
+                [ -n "$_dir" ] && [ -f "$_dir/$TASK_PROMPT_FILE" ] || continue
+                printf '%s/%s' "$_dir" "$TASK_PROMPT_FILE"
+                return 0
+            done
+            printf '%s/prompts/%s' "$CONTEXT_DIR" "$TASK_PROMPT_FILE"
+            ;;
     esac
 }
 
@@ -1473,16 +1511,16 @@ codex_mcp_toml() {
 phase_codex_package() {
     [ -n "${CODEX_PACKAGE_DIR:-}" ] && [ -x "$CODEX_PACKAGE_DIR/codex" ] || return 0
     _cfgdir="${CODEX_HOME:-/home/${WORKER_USER}/.codex}"
+    worker_dir "$_cfgdir" || true
     # Without a selected package codex copies its own, 0.5 GB, into the home. A
     # link that leaves `releases/` also keeps its updater from running.
     for _owner in standalone app-server-daemon; do
         _current="$_cfgdir/packages/$_owner/current"
         [ -e "$_current" ] && continue
-        mkdir -p "${_current%/*}"
-        ln -s "$CODEX_PACKAGE_DIR" "$_current"
-        log "codex: package linked ($_current -> $CODEX_PACKAGE_DIR)"
+        if as_worker mkdir -p "${_current%/*}" && as_worker ln -s "$CODEX_PACKAGE_DIR" "$_current"; then
+            log "codex: package linked ($_current -> $CODEX_PACKAGE_DIR)"
+        fi
     done
-    chown -R "${WORKER_UID}:${WORKER_UID}" "$_cfgdir" 2>/dev/null || true
 }
 
 phase_codex_config() {
@@ -1494,8 +1532,7 @@ phase_codex_config() {
     fi
     _cfgdir="${CODEX_HOME:-/home/${WORKER_USER}/.codex}"
     _cfg="$_cfgdir/config.toml"
-    mkdir -p "$_cfgdir"
-    if is_root; then chown -R "${WORKER_UID}:${WORKER_UID}" "$_cfgdir" 2>/dev/null || true; fi
+    worker_dir "$_cfgdir" || true
 
     # Model + reasoning effort, pinned per-pod so one-off `codex exec` needs no
     # --model/-c flags — config.toml owns them. Model names are BARE (no `-codex` suffix); default is the gpt-5.6-sol frontier.
@@ -1584,8 +1621,7 @@ phase_codex_pack() {
     # the cwd ancestry, so codex reads it without a copy here. Staging into
     # CCTUI_DISPATCH_WORKDIR would write INSIDE the checkout (it resolves to
     # /workspace/${TASK_REPO}) and clobber a repo that commits its own AGENTS.md.
-    mkdir -p "$_cfgdir"
-    if is_root; then chown -R "${WORKER_UID}:${WORKER_UID}" "$_cfgdir" 2>/dev/null || true; fi
+    worker_dir "$_cfgdir" || true
     _instr=""
     [ -f "$CONTEXT_DIR/AGENTS.md" ] && _instr="$CONTEXT_DIR/AGENTS.md"
     [ -z "$_instr" ] && [ -f "$CONTEXT_DIR/CLAUDE.md" ] && _instr="$CONTEXT_DIR/CLAUDE.md"
@@ -1644,11 +1680,12 @@ phase_callback() {
 }
 
 # ── Phase 6: Workflow guard daemon ──────────────────────────────────────────
-# If the resolved prompt contains step definitions (`# Step` + `[allowed]`),
+# If the resolved prompt has rules, which `cctui-guard wants` tells,
 # start cctui-guard (root) against the prompt + GUARD_RULES_FILE (default
 # /opt/context/guard-rules.md), always-allowing the seeded structural hosts, and
 # export the PreToolUse hook env for Claude Code. Skipped when there is no
-# prompt or no step markers.
+# prompt or no rule in it. A rule never goes unguarded: without a guard for it the
+# dispatch fails.
 GUARD_ON=off
 # A process that has ended stays as a zombie until this shell waits for it.
 guard_ended() {
@@ -1659,23 +1696,49 @@ guard_ended() {
     return 1
 }
 
+# Whether the prompt in $1 has rules. The guard's own parser decides; without its
+# answer the agent must not start, as the prompt may forbid something.
+prompt_wants_guard() {
+    _wants=0
+    _says=$(timeout 10 cctui-guard wants "$1" 2>&1) || _wants=$?
+    case "$_wants" in
+        0) return 0 ;;
+        3) return 1 ;;
+        124) _says="no answer within 10 seconds" ;;
+    esac
+    fail_dispatch "cctui-guard can't tell whether the prompt has rules (exit $_wants), so the agent was not started: $(printf '%s\n' "$_says" | grep -m 1 .)"
+}
+
+# $1 says why the agent runs without a guard.
+unguarded() {
+    [ -f "$_rules" ] \
+        || log "guard: DEFAULT engaged (no guard-rules.md at $_rules) — tools=ALL (no gating); network=deny-default + seeded structural hosts only. Give the prompt steps with rules to gate its tools."
+    log "guard: $1, running without guard"
+}
+
 phase_guard() {
     _rules="${GUARD_RULES_FILE:-$CONTEXT_DIR/guard-rules.md}"
-    if [ ! -f "$_rules" ]; then
-        log "guard: DEFAULT engaged (no guard-rules.md at $_rules) — tools=ALL (no gating); network=deny-default + seeded structural hosts only. Ship a pack guard-rules.md to gate tools per workflow step."
+    _inline=""
+    [ -z "${TASK_PAYLOAD_JSON:-}" ] \
+        || _inline=$(printf '%s' "$TASK_PAYLOAD_JSON" | jq -r '.prompt | strings' 2>/dev/null || true)
+    if [ -n "$_inline" ]; then
+        # The agent gets this text, whatever file is named beside it.
+        _t=$(mktemp)
+        printf '%s\n' "$_inline" > "$_t"
+        if prompt_wants_guard "$_t"; then
+            rm -f "$_t"
+            fail_dispatch "the prompt was sent as text and has rules, but the guard only reads a prompt file, so the agent was not started: send it as prompt_file"
+        fi
+        rm -f "$_t"
     fi
     _prompt=$(resolve_prompt_path)
-    [ -n "$_prompt" ] || { log "guard: no prompt, running without guard"; return 0; }
+    [ -n "$_prompt" ] || { unguarded "no prompt"; return 0; }
     if [ ! -f "$_prompt" ]; then
-        log "guard: prompt $_prompt not found, running without guard"
-        return 0
+        [ -z "$_inline" ] || { unguarded "prompt $_prompt not found and not used"; return 0; }
+        fail_dispatch "prompt file $_prompt not found, so the agent was not started"
     fi
-    # Step markers: a `# Step` heading AND at least one `[allowed]` line.
-    if ! grep -qiE '^#+[[:space:]]+step[[:space:]]+[0-9]' "$_prompt" 2>/dev/null \
-       || ! grep -qiE '^\[allowed\]' "$_prompt" 2>/dev/null; then
-        log "guard: no step markers in prompt, running without guard"
-        return 0
-    fi
+    prompt_wants_guard "$_prompt" || { unguarded "$_says"; return 0; }
+    [ -f "$_rules" ] || log "guard: no guard-rules.md at $_rules; only the prompt's own rules and sets hold"
 
     mkdir -p "$(dirname "$GUARD_STATE")" "$(dirname "$POLICY_FILE")"
 
@@ -2026,36 +2089,54 @@ install_guard_shims() {
     [ "${GUARD_ON:-}" = on ] || return 0
     _shims="${GUARD_SHIMS_DIR:-/usr/local/share/cctui/guard-shims}"
     if [ ! -d "$_shims" ]; then
-        log "WARNING: guard: no shims at $_shims; codex/opencode tool calls are not steered"
+        log "WARNING: guard: no shims at $_shims; codex, opencode and claude tool calls are not steered"
         return 0
     fi
     _home="/home/${WORKER_USER}"
 
     _ocdir="${OPENCODE_CONFIG_DIR:-${_home}/.config/cctui/opencode}"
-    mkdir_worker "$_ocdir/plugins"
-    cp -f "$_shims/opencode/plugins/cctui-guard.js" "$_ocdir/plugins/cctui-guard.js"
+    worker_dir "$_ocdir" || true
     export OPENCODE_CONFIG_DIR="$_ocdir"
-    chown -R "${WORKER_UID}:${WORKER_UID}" "$_ocdir" 2>/dev/null || true
-    log "guard: opencode plugin installed in $_ocdir/plugins"
+    if as_worker mkdir -p "$_ocdir/plugins" && as_worker cp --remove-destination \
+            "$_shims/opencode/plugins/cctui-guard.js" "$_ocdir/plugins/cctui-guard.js"; then
+        log "guard: opencode plugin installed in $_ocdir/plugins"
+    else
+        log "WARNING: guard: cannot write $_ocdir/plugins; opencode tool calls are not steered"
+    fi
 
     _cxdir="${CODEX_HOME:-${_home}/.codex}"
     _hooks="$_cxdir/hooks.json"
     _cmd="$_shims/codex/pretool.sh"
-    mkdir -p "$_cxdir"
-    [ -s "$_hooks" ] || printf '{}\n' > "$_hooks"
-    _t=$(mktemp)
-    if jq --arg cmd "$_cmd" \
+    worker_dir "$_cxdir" || true
+    if worker_json "$_hooks" --arg cmd "$_cmd" \
         '.hooks = ((.hooks // {})
          | .PreToolUse = ((.PreToolUse // [])
            | if any(.[]?; ((.hooks // [])[]?.command // "") == $cmd) then .
-             else . + [{hooks: [{type: "command", command: $cmd}]}] end))' \
-        "$_hooks" > "$_t"; then
-        mv "$_t" "$_hooks"
-        chown "${WORKER_UID}:${WORKER_UID}" "$_hooks" 2>/dev/null || true
+             else . + [{hooks: [{type: "command", command: $cmd}]}] end))'; then
         log "guard: codex PreToolUse shim registered in $_hooks"
     else
-        rm -f "$_t"
-        log "WARNING: guard: $_hooks is not valid JSON; codex tool calls are not steered"
+        log "WARNING: guard: $_hooks is not valid JSON or not writable; codex tool calls are not steered"
+    fi
+
+    # Claude is watched unless CCTUI_GUARD_CLAUDE says enforce: its calls are
+    # judged and logged, not refused.
+    _mode=watch
+    [ "${CCTUI_GUARD_CLAUDE:-}" != enforce ] || _mode=enforce
+    _hooks="${CLAUDE_CONFIG_DIR:-${_home}/.claude}/settings.json"
+    _cmd="$_shims/claude/pretool.sh $_mode ${CCTUI_GUARD_URL:-}"
+    worker_dir "${_hooks%/*}" || true
+    if worker_json "$_hooks" --arg cmd "$_cmd" --arg shim "$_shims/claude/pretool.sh" \
+        '.hooks = ((.hooks // {})
+         | .PreToolUse = ([(.PreToolUse // [])[]
+             | select(any(.hooks[]?; (.command // "") | startswith($shim)) | not)]
+           + [{matcher: "*", hooks: [{type: "command", command: $cmd, timeout: 15}]}]))'; then
+        if [ "$_mode" = watch ]; then
+            log "guard: claude is watched only: what its step forbids is logged as WATCH, not refused (CCTUI_GUARD_CLAUDE=enforce refuses)"
+        else
+            log "guard: claude PreToolUse shim registered in $_hooks"
+        fi
+    else
+        log "WARNING: guard: $_hooks is not valid JSON or not writable; claude tool calls are not steered"
     fi
 }
 
@@ -2065,30 +2146,17 @@ install_guard_shims() {
 phase_permissions() {
     _cfgdir="${CLAUDE_CONFIG_DIR:-/home/${WORKER_USER}/.claude}"
     _cwd="${CCTUI_DISPATCH_WORKDIR:-/workspace}"
-    mkdir -p "$_cfgdir"
-    _cfg="$_cfgdir/.claude.json"
-    if [ -f "$_cfg" ]; then
-        _t=$(mktemp) && jq --arg cwd "$_cwd" \
-            '. + {bypassPermissionsModeAccepted: true}
-             | .projects = ((.projects // {}) | .[$cwd] = ((.[$cwd] // {}) + {hasTrustDialogAccepted: true}))' \
-            "$_cfg" > "$_t" && mv "$_t" "$_cfg"
-    else
-        jq -nc --arg cwd "$_cwd" \
-            '{bypassPermissionsModeAccepted: true, projects: {($cwd): {hasTrustDialogAccepted: true}}}' \
-            > "$_cfg"
-    fi
+    worker_dir "$_cfgdir" || true
     _settings="$_cfgdir/settings.json"
-    if [ -f "$_settings" ]; then
-        _t=$(mktemp) && jq --arg cwd "$_cwd" \
-            '. + {skipDangerousModePermissionPrompt: true}
-             | .permissions = ((.permissions // {}) + {defaultMode: "bypassPermissions"}
-               | .additionalDirectories = (((.additionalDirectories // []) + [$cwd]) | unique))' \
-            "$_settings" > "$_t" && mv "$_t" "$_settings"
-    else
-        jq -nc --arg cwd "$_cwd" \
-            '{skipDangerousModePermissionPrompt: true, permissions: {defaultMode: "bypassPermissions", additionalDirectories: [$cwd]}}' \
-            > "$_settings"
-    fi
+    worker_json "$_cfgdir/.claude.json" --arg cwd "$_cwd" \
+        '. + {bypassPermissionsModeAccepted: true}
+         | .projects = ((.projects // {}) | .[$cwd] = ((.[$cwd] // {}) + {hasTrustDialogAccepted: true}))' \
+        || log "WARNING: permissions: $_cfgdir/.claude.json is not valid JSON or not writable"
+    worker_json "$_settings" --arg cwd "$_cwd" \
+        '. + {skipDangerousModePermissionPrompt: true}
+         | .permissions = ((.permissions // {}) + {defaultMode: "bypassPermissions"}
+           | .additionalDirectories = (((.additionalDirectories // []) + [$cwd]) | unique))' \
+        || log "WARNING: permissions: $_settings is not valid JSON or not writable"
     # Register context-pack PreToolUse hooks: every *.sh the pack
     # staged into ~/.claude/hooks becomes a PreToolUse entry. Claude Code unions
     # hooks across settings sources, so these run ALONGSIDE the daemon-managed
@@ -2099,19 +2167,15 @@ phase_permissions() {
     if [ -d "$_hooksdir" ]; then
         for _hk in "$_hooksdir"/*.sh; do
             [ -f "$_hk" ] || continue
-            _t=$(mktemp) && jq --arg cmd "$_hk" \
+            worker_json "$_settings" --arg cmd "$_hk" \
                 '.hooks = ((.hooks // {})
                  | .PreToolUse = ((.PreToolUse // [])
                    | if any(.[]?; ((.hooks // [])[]?.command // "") == $cmd) then .
-                     else . + [{matcher: "*", hooks: [{type: "command", command: $cmd}]}] end))' \
-                "$_settings" > "$_t" && mv "$_t" "$_settings"
+                     else . + [{matcher: "*", hooks: [{type: "command", command: $cmd}]}] end))' || continue
             log "permissions: registered PreToolUse hook $(basename "$_hk")"
         done
     fi
     install_guard_shims
-    # .claude is a per-pod emptyDir (not the NFS home), so a recursive chown
-    # is safe here (unlike the home).
-    chown -R "${WORKER_UID}:${WORKER_UID}" "$_cfgdir" 2>/dev/null || true
     log "permissions: seeded bypass + trust gates (cwd=$_cwd)"
 }
 
@@ -2181,15 +2245,13 @@ if [ -z "${CCTUI_DISPATCH_WORKDIR:-}" ] && [ -n "${TASK_REPO:-}" ] \
     log "dispatch: CCTUI_DISPATCH_WORKDIR defaulted to /workspace/${TASK_REPO} (edit-in-place)"
 fi
 phase_context_pack
-# When a pack is active, drive cctui-guard from the dispatched prompt: derive
-# TASK_PROMPT_FILE from payload.prompt_file so resolve_prompt_path finds the
-# pack's prompt and the guard enforces its [allowed]/[network] steps. Scoped to
-# pack flows (CONTEXT_PACK_URL set) so legacy configMap dispatches keep their
-# current — unguarded — behavior until they migrate to a pack.
-if [ -z "${TASK_PROMPT_FILE:-}" ] && [ -n "${CONTEXT_PACK_URL:-}" ] && [ -n "${TASK_PAYLOAD_JSON:-}" ]; then
+# Drive cctui-guard from the dispatched prompt: derive TASK_PROMPT_FILE from
+# payload.prompt_file so resolve_prompt_path finds what the daemon will run, in
+# a context pack or under /prompts, and the guard enforces its rules.
+if [ -z "${TASK_PROMPT_FILE:-}" ] && [ -n "${TASK_PAYLOAD_JSON:-}" ]; then
     TASK_PROMPT_FILE=$(printf '%s' "$TASK_PAYLOAD_JSON" | jq -r '.prompt_file // empty' 2>/dev/null || true)
     [ -n "${TASK_PROMPT_FILE:-}" ] && export TASK_PROMPT_FILE \
-        && log "prompt: TASK_PROMPT_FILE=${TASK_PROMPT_FILE} (from payload; pack active → guard will engage if the prompt has steps)"
+        && log "prompt: TASK_PROMPT_FILE=${TASK_PROMPT_FILE} (from payload; the guard will engage if the prompt has rules)"
 fi
 phase_extensions
 phase_codex_package

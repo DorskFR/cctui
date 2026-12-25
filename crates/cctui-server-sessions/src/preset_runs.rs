@@ -67,6 +67,7 @@ const BACKFILL_BATCH: i64 = 500;
 ///
 /// One pod reads one batch at a time, newest sessions first, until the cursor
 /// of the migration is used up.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn backfill(pool: &PgPool) {
     if let Err(e) = backfill_batch(pool, BACKFILL_BATCH).await {
         tracing::warn!(error = %e, "past preset runs not read, trying again");
@@ -74,6 +75,7 @@ pub async fn backfill(pool: &PgPool) {
 }
 
 /// Whether there is more to read.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn backfill_batch(pool: &PgPool, limit: i64) -> sqlx::Result<bool> {
     let mut tx = pool.begin().await?;
     let cursor: Option<(DateTime<Utc>, String)> = sqlx::query_as(
@@ -135,6 +137,7 @@ const NESTED_SQL: &str = "\
     ON CONFLICT DO NOTHING";
 
 /// The run each of `session_ids` belongs to, as its `metadata` shows it.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn of_sessions(
     pool: &PgPool,
     session_ids: &[String],

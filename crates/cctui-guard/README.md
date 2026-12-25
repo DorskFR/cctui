@@ -120,7 +120,8 @@ Explore; do not modify anything.
   Omitting `[network]` on a guarded step is default-**deny** (only the always-allow
   hosts reachable); a document-level `[network-default]: allow` header above the
   first step restores the legacy open behavior for every step that omits
-  `[network]`. A prompt with no steps is unguarded and stays default-allow.
+  `[network]`. A guard started on a prompt without steps and rules allows
+  everything; the worker doesn't start it for one and keeps its closed network.
 - **`[gate]`** — an optional deterministic completion check: a shell command run
   (in `--gate-cwd`, default `/workspace`) before any numeric transition *out* of
   the step is allowed. A non-zero exit refuses the transition and returns the
@@ -205,7 +206,12 @@ models — re-injection re-anchors context without discarding it unless a step
 explicitly asks to trim.
 
 Steps are numbered from 1: a `# Step 0` would not be guarded, so it refuses
-startup. The engine starts on the lowest-numbered step.
+startup, as do `# Step 1b` and a number used twice. The engine starts on the
+lowest-numbered step. A prompt that says nothing to the guard (no annotation, no
+`[guard]` or `[network-default]` header, no `guard` block) is never refused,
+whatever its headings are. `cctui-guard wants PROMPT` tells the two apart: exit
+code 0 for a prompt with rules, 3 for one without, any other if it can't be
+told. Rules without a `# Step N` heading refuse startup: they would not hold.
 
 ## Compiled IR + JSON schema
 
@@ -247,7 +253,13 @@ lint (separate ticket) validates the IR, covering both frontends for free.
   **every** segment must pass. A segment is matched as the text `Bash <segment>`
   after normalizing away git's global flags (`git -C <path> fetch` → `git fetch`,
   `git -c k=v --no-pager log` → `git log`) so allowlist phrases like `git fetch`
-  match however the working dir/config is passed.
+  match however the working dir/config is passed. A quote inside a `#` comment
+  opens nothing. Without a `Bash` grant a segment is refused when it hides another
+  command: substitution, output to a file, a function definition or any other
+  unquoted `(` inside it, `$'…'` with an escaped quote.
+  With a `Bash` grant the command in a `$(…)`, `` `…` `` or `<(…)` is judged against
+  `[disallowed]` like any other. Where its end can't be read for sure, a forbidden
+  phrase refuses the call wherever it stands.
 - **Built-in tools** (`Read`, `Edit`, `Write`, `Grep`, …) are matched by tool
   name. These built-in names are *stripped* from the allow/disallow lists when
   evaluating Bash, so the bare keyword `Write` can't substring-collide with shell

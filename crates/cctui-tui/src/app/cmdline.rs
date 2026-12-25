@@ -256,16 +256,10 @@ fn clamp_cursor(app: &mut App, session_id: &str) {
         visible.iter().copied().find(|i| *i > cursor).or_else(|| visible.last().copied());
 }
 
-/// Puts a paste into the open prompt; `false` when there is none. The prompt is
-/// one line, so control characters come out as one space between what they part.
-pub fn paste(app: &mut App, text: &str) -> bool {
-    if app.cmdline.open.is_none() {
-        return false;
-    }
-    let parts: Vec<&str> = text.split(char::is_control).filter(|part| !part.is_empty()).collect();
-    app.cmdline.input.push_str(&parts.join(" "));
+/// Puts a paste, already made one line, into the open prompt.
+pub fn paste(app: &mut App, line: &str) {
+    app.cmdline.input.push_str(line);
     narrow(app);
-    true
 }
 
 /// Searching narrows as it is typed; a command only runs on Enter.

@@ -33,15 +33,16 @@ pkg() {
   out="${out%,}]"
   printf '{"name":"%s","manifest_path":"%s/crates/%s/Cargo.toml","dependencies":%s}' "$name" "$repo" "$name" "$out"
 }
-printf '{"workspace_root":"%s","packages":[%s,%s,%s,%s,%s,%s,%s]}' "$repo" \
+printf '{"workspace_root":"%s","packages":[%s,%s,%s,%s,%s,%s,%s,%s,%s]}' "$repo" \
   "$(pkg cctui-proto "")" "$(pkg cctui-crypto "")" "$(pkg core "cctui-proto cctui-crypto")" \
   "$(pkg server "core")" "$(pkg tui "cctui-proto")" "$(pkg leaf "")" "$(pkg tools "core:dev")" \
+  "$(pkg cctui-guard-proxy "")" "$(pkg cctui-tui "")" \
   >"$tmp/metadata.json"
 export CCTUI_CARGO_METADATA="$tmp/metadata.json"
 
 write Cargo.toml '[workspace.package]
 version = "0.1.0"'
-for c in cctui-proto cctui-crypto core server tui leaf tools; do
+for c in cctui-proto cctui-crypto cctui-guard-proxy cctui-tui core server tui leaf tools; do
   write "crates/$c/Cargo.toml" "[package]
 name = \"$c\""
   write "crates/$c/src/lib.rs" '// a'
@@ -71,7 +72,7 @@ affected() {
   bash scripts/affected-crates.sh "$base" HEAD | tr '\n' ' '
 }
 
-everything="cctui-crypto cctui-proto core leaf server tools tui "
+everything="cctui-crypto cctui-guard-proxy cctui-proto cctui-tui core leaf server tools tui "
 check "a leaf change is only the leaf" "leaf " "$(affected write crates/leaf/src/lib.rs '// b')"
 check "a shared crate pulls in its dependents, dev ones too" "core server tools " \
   "$(affected write crates/core/src/lib.rs '// b')"
@@ -90,6 +91,10 @@ check "a committed binding belongs to cctui-proto" "cctui-proto core server tool
   "$(affected write webui/src/lib/bindings/A.ts 'export type A = 1;')"
 check "the scrub detector copy belongs to cctui-crypto" "cctui-crypto core server tools " \
   "$(affected write webui/src/lib/scrubDetectors.generated.ts 'x')"
+check "a source cctui-guard-proxy includes tests it too" "cctui-guard-proxy cctui-proto core server tools tui " \
+  "$(affected write crates/cctui-proto/src/dispatch_identity.rs '// b')"
+check "a silence text belongs to cctui-tui" "cctui-tui " \
+  "$(affected write webui/messages/en.json '{ "diagnose_codex_idle": "x" }')"
 check "--all lists every crate" "$everything" "$(bash scripts/affected-crates.sh --all | tr '\n' ' ')"
 check "--needed follows dependencies, dev ones too" "cctui-crypto cctui-proto core tools " \
   "$(bash scripts/affected-crates.sh --needed tools | tr '\n' ' ')"
@@ -136,14 +141,14 @@ tui ran in $repo/crates/tui manifest=$repo/crates/tui args=" "$(grep ' ran' "$lo
 check "a failing binary fails the run" 101 "$(run_tests server tui)"
 check "the binaries after a failure still run" "server ran
 tui ran in $repo/crates/tui manifest=$repo/crates/tui args=" "$(grep ' ran' "$log")"
-check "every package is a plain workspace run" 0 "$(run_tests tools leaf tui server core cctui-proto cctui-crypto -- --locked)"
+check "every package is a plain workspace run" 0 "$(run_tests tools leaf tui server core cctui-proto cctui-crypto cctui-guard-proxy cctui-tui -- --locked)"
 check "the plain run passes the caller's args" "cargo test --workspace --locked --" "$(cat "$log")"
 check "binary args reach every binary" "core ran in $repo/crates/core manifest=$repo/crates/core args=--ignored a::b" \
   "$(run_tests core -- --locked --lib -- --ignored a::b >/dev/null; grep ' ran' "$log")"
 check "cargo args shape the build" "cargo test --workspace --locked --lib --no-run --message-format=json-render-diagnostics" \
   "$(head -n1 "$log")"
 check "binary args reach a plain workspace run" "cargo test --workspace --locked -- --ignored" \
-  "$(run_tests tools leaf tui server core cctui-proto cctui-crypto -- --locked -- --ignored >/dev/null; cat "$log")"
+  "$(run_tests tools leaf tui server core cctui-proto cctui-crypto cctui-guard-proxy cctui-tui -- --locked -- --ignored >/dev/null; cat "$log")"
 run_jobs() { : >"$log"; CCTUI_TEST_JOBS=2 PATH="$stub:$PATH" bash scripts/affected-crates.sh test "$@" >"$tmp/jobs.out" 2>&1 && echo 0 || echo $?; }
 
 check "jobs: named packages pass" 0 "$(run_jobs core tui -- --locked)"
@@ -159,9 +164,9 @@ check "jobs: the failure is named" 1 "$(grep -c 'affected-crates: failed: .*serv
 check "jobs: every package builds once and adds the doc tests" \
   "cargo test --workspace --locked --doc --
 cargo test --workspace --locked --no-run --message-format=json-render-diagnostics" \
-  "$(run_jobs tools leaf tui server core cctui-proto cctui-crypto -- --locked >/dev/null; grep '^cargo' "$log" | sort)"
+  "$(run_jobs tools leaf tui server core cctui-proto cctui-crypto cctui-guard-proxy cctui-tui -- --locked >/dev/null; grep '^cargo' "$log" | sort)"
 check "jobs: a target selection runs no doc tests" "" \
-  "$(run_jobs tools leaf tui server core cctui-proto cctui-crypto -- --locked --lib >/dev/null; grep -- '--doc' "$log")"
+  "$(run_jobs tools leaf tui server core cctui-proto cctui-crypto cctui-guard-proxy cctui-tui -- --locked --lib >/dev/null; grep -- '--doc' "$log")"
 
 check "build scope: the build covers only the named packages" \
   "cargo test -p core -p tui --locked --no-run --message-format=json-render-diagnostics" \

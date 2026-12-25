@@ -55,6 +55,7 @@ impl Attachments {
     }
 
     /// The files for a message to one of `sessions`, once they are uploaded.
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn ready(&self, sessions: &[Option<String>]) -> Option<Taken> {
         let uploaded = async {
             let mut changes = self.0.subscribe();

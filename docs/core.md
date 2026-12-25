@@ -248,7 +248,7 @@ is; [the worker contract](./worker-contract.md) lists the fields it reads.
 `GET /api/v1/sessions/{id}/conversation` returns the transcript,
 `GET /api/v1/sessions/{id}/result` the outcome, and
 `POST /api/v1/sessions/{id}/kill` stops the worker without archiving the
-session.
+session; it answers `503` when the worker could not be reached and may still run.
 
 ### 7. Limits and resets
 

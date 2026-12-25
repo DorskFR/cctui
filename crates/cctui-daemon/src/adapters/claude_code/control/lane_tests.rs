@@ -239,6 +239,9 @@ async fn a_removal_drops_a_message_not_typed_yet() {
     assert_eq!(typed, [("reply".to_owned(), "on its way".to_owned())]);
 }
 
+/// The session whose prompt the worker's daemon lists, and the prompt.
+const PROMPTED: (&str, &str) = ("abababab", "approve Bash: make");
+
 /// A worker with a permission prompt over a typed message. The prompt goes with `1`, the message
 /// with the Enter after its `answer` keys. Returns every key typed.
 fn worker_with_a_prompt(d: &Driver, answer: usize) -> Arc<Mutex<Vec<u8>>> {
@@ -261,7 +264,11 @@ fn worker_with_a_prompt(d: &Driver, answer: usize) -> Arc<Mutex<Vec<u8>>> {
                 let _ = reader.read_line(&mut line).await;
                 killed.fetch_or(line.contains("\"kill\""), Ordering::SeqCst);
                 let alive = !killed.load(Ordering::SeqCst);
-                let said = json!({ "ok": true, "alive": alive, "jobs": [] });
+                let mut said = json!({ "ok": true, "alive": alive, "jobs": [] });
+                if seen.lock().unwrap().is_empty() {
+                    let (short, needs) = PROMPTED;
+                    said["jobs"] = json!([{ "short": short, "tempo": "blocked", "needs": needs }]);
+                }
                 let _ = write.write_all(format!("{said}\n").as_bytes()).await;
                 if !line.contains("\"attach\"") {
                     return;
@@ -288,13 +295,15 @@ fn worker_with_a_prompt(d: &Driver, answer: usize) -> Arc<Mutex<Vec<u8>>> {
 async fn a_message_behind_a_prompt_lets_the_answer_pass() {
     let (mut d, mut rx) = driver();
     let keys = worker_with_a_prompt(&d, 2);
-    let session = live(&mut d, "abababab");
+    let (short, needs) = PROMPTED;
+    let session = live(&mut d, short);
+    d.reconcile_permission(short, &session, Some("blocked"), Some(needs), None).await;
     let events = d.events.clone();
     let (cmd, id) = reply(&session, "line one\nline two");
     d.route_command(&events, cmd).await;
     let answer = AdapterCommand::PermissionResponse {
         local_id: session.clone(),
-        request_id: "r1".to_owned(),
+        request_id: format!("{short}#perm1"),
         allow: true,
         option_id: None,
     };
@@ -328,6 +337,34 @@ async fn removing_a_session_calls_a_waiting_message_off() {
     d.route_command(&events, remove).await;
     assert_eq!(next_result(&mut d, &mut rx).await, remove_id, "never {reply_id}");
     assert!(keys.lock().unwrap().is_empty(), "no key into the prompt");
+}
+
+/// A message of another session that waits for its worker is on disk for the next daemon, until
+/// the session is removed.
+#[tokio::test]
+async fn a_peer_message_that_waits_in_its_lane_outlives_the_daemon() {
+    let (mut d, mut rx) = driver();
+    d.cfg.claude_bin = "/nonexistent/claude-bin".to_owned();
+    let _keys = worker_with_a_prompt(&d, 9);
+    let session = live(&mut d, "bcbcbcbc");
+    let store = d.cfg.peer_queue_path.clone();
+    let kept = |id: &str| super::peer_queue::PeerQueue::open(store.clone()).contains_key(id);
+    let peer = "<cctui-peer-message from=\"x\">\nhi\n</cctui-peer-message>";
+    d.send_message(session.clone(), peer.to_owned()).await.unwrap();
+    finish_next_lane(&mut d).await;
+    assert!(d.lanes.is_waiting(&session));
+    assert!(kept(&session), "a restart now must not lose it");
+
+    let events = d.events.clone();
+    let remove_id = uuid::Uuid::new_v4();
+    let remove = AdapterCommand::Remove {
+        local_id: session.clone(),
+        command_id: Some(remove_id),
+        initiator: RemoveInitiator::User,
+    };
+    d.route_command(&events, remove).await;
+    assert_eq!(next_result(&mut d, &mut rx).await, remove_id);
+    assert!(!kept(&session), "called off with its session");
 }
 
 /// The next command that reports, with the lanes served meanwhile.

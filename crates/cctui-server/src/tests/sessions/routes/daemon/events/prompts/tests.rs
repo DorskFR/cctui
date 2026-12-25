@@ -18,17 +18,17 @@ fn request(local_id: &str) -> AdapterEvent {
 }
 
 #[tokio::test]
-async fn auto_approve_feature_on_reads_the_session_toggle() {
+async fn a_toggle_that_cannot_be_read_parks_the_request_for_a_human() {
     let state = state_with(cctui_proto::features::FeatureSet::all());
-    state.permission_store.write().await.set_auto_approve("s1", true);
-    assert!(auto_approve_on(&state, "s1").await);
-    assert!(!auto_approve_on(&state, "s2").await);
+    assert!(!auto_approve_on(&state, "s1").await);
+
+    on_permission_request(&state, &Bumps::default(), request("s1")).await;
+    assert_eq!(state.permission_store.read().await.list_pending().len(), 1);
 }
 
 #[tokio::test]
 async fn auto_approve_feature_off_parks_the_request_for_a_human() {
     let state = state_with(cctui_proto::features::FeatureSet::all().without(Feature::AutoApprove));
-    state.permission_store.write().await.set_auto_approve("s1", true);
     assert!(!auto_approve_on(&state, "s1").await);
 
     on_permission_request(&state, &Bumps::default(), request("s1")).await;

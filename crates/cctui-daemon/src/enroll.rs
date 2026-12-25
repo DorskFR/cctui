@@ -229,9 +229,14 @@ chmod 600 "$HOME/.config/cctui/daemon.toml"
 
 /// Everything after the unit file lands: linger (best-effort — may need
 /// polkit), daemon-reload, enable, then start or restart per `%ACTION%`.
+/// A `PATH` that `service install` wrote on the machine itself is kept: this
+/// shell does not know it.
 const SERVICE_SCRIPT: &str = r#"set -e
 mkdir -p "$HOME/.config/systemd/user"
-cat > "$HOME/.config/systemd/user/cctui-daemon.service"
+unit="$HOME/.config/systemd/user/cctui-daemon.service"
+path="$(grep '^Environment="PATH=' "$unit" 2>/dev/null || true)"
+cat > "$unit"
+[ -z "$path" ] || printf '\n[Service]\n%s\n' "$path" >> "$unit"
 loginctl enable-linger "$(id -un)" 2>/dev/null || echo "warn: loginctl enable-linger failed (daemon will stop at logout until linger is enabled)"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"

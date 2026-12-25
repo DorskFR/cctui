@@ -158,6 +158,32 @@ if [ "$(id -u)" = 0 ]; then
     check "outside it: the owner stays" 0 "$(stat -c %u "$T/host/system")"
 fi
 
+echo "== 9. MCP servers are merged into the home's file with the worker's rights =="
+adapter_kind() { echo claude; }
+servers() { as_worker jq -r '[.mcpServers // {} | keys[]] + [.secret // empty] | join(" ")' "$T/home/.mcp.json"; }
+setup_mcp() {
+    setup; mkdir -p "$T/home"
+    printf '{"mcpServers":{"pack":{}}}' > "$T/pack/sub/mcp.json"
+    command chown "$WORKER_UID" "$T/home" 2>/dev/null
+}
+setup_mcp
+check "no file yet" "0 pack" "$(run) $(servers)"
+setup_mcp; printf '{"secret":"kept","mcpServers":{"own":{}}}' > "$T/home/.mcp.json"
+chmod 644 "$T/home/.mcp.json"
+check "beside the worker's own" "0 own pack kept" "$(run) $(servers)"
+setup_mcp; printf 'not json' > "$T/home/.mcp.json"
+check "no JSON stays as it is" "0 not json" "$(run) $(cat "$T/home/.mcp.json")"
+setup_mcp; printf '{"secret":"ROOT","mcpServers":{}}' > "$T/host/closed/json"
+chmod 0 "$T/host/closed/json"; ln -s "$T/host/closed/json" "$T/home/.mcp.json"
+check "through a link to a closed file" "0 pack" "$(run) $(servers)"
+check "the link is replaced" file "$(state "$T/home/.mcp.json")"
+setup_mcp; mkfifo "$T/home/.mcp.json"
+# Ends a reader that waits at the pipe.
+{ sleep 5; [ ! -p "$T/home/.mcp.json" ] || timeout 1 sh -c ': > "$1"' _ "$T/home/.mcp.json"; } 2>/dev/null &
+_from=$(date +%s)
+check "a pipe is replaced" "0 pack file" "$(run) $(servers) $([ -f "$T/home/.mcp.json" ] && echo file)"
+check "and nobody waits at it" yes "$([ $(($(date +%s) - _from)) -lt 4 ] && echo yes)"
+
 echo
 [ "$fail" = 0 ] && echo "ALL PASS" || echo "FAILURES"
 exit "$fail"

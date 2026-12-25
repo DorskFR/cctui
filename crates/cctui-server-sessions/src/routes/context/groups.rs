@@ -63,6 +63,7 @@ pub fn clean(spec: &MachineGroupSpec) -> Result<(String, Vec<Uuid>), AppError> {
 }
 
 /// 422 unless every id is a live machine, and the caller's own unless an admin.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn check_members(pool: &PgPool, ctx: &AuthContext, ids: &[Uuid]) -> Result<(), AppError> {
     if ids.is_empty() {
         return Ok(());
@@ -89,6 +90,7 @@ async fn check_members(pool: &PgPool, ctx: &AuthContext, ids: &[Uuid]) -> Result
     ))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn list(pool: &PgPool, user_id: Uuid) -> Result<Vec<MachineGroup>, sqlx::Error> {
     let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLS} FROM machine_groups WHERE user_id = $1 ORDER BY lower(name), id"
@@ -99,6 +101,7 @@ pub async fn list(pool: &PgPool, user_id: Uuid) -> Result<Vec<MachineGroup>, sql
     Ok(rows.into_iter().map(group).collect())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create(
     pool: &PgPool,
     ctx: &AuthContext,
@@ -126,6 +129,7 @@ pub async fn create(
     Ok(group(row))
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn update(
     pool: &PgPool,
     ctx: &AuthContext,
@@ -150,6 +154,7 @@ pub async fn update(
 
 /// 409 while an item of the owner's still names the group: dropping the key
 /// would silently widen that item to every machine in its reach.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn delete(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<(), AppError> {
     let users: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM context_items \
@@ -206,6 +211,7 @@ pub async fn update_group<S: SessionsContext>(
 }
 
 /// `DELETE /context/groups/{id}`.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn delete_group<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

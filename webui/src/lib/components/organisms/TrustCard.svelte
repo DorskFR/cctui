@@ -11,7 +11,8 @@
 		onopenterminal
 	}: {
 		req: PermReq;
-		onrespond: (rid: string, allow: boolean, optionId?: string) => void;
+		/** Returns `false` when the answer could not be sent. */
+		onrespond: (rid: string, allow: boolean, optionId?: string) => unknown;
 		onopenterminal?: () => void;
 	} = $props();
 
@@ -20,8 +21,7 @@
 	let answered = $state(false);
 
 	function answer(allow: boolean) {
-		answered = true;
-		onrespond(req.request_id, allow, allow ? 'trust' : 'cancel');
+		answered = onrespond(req.request_id, allow, allow ? 'trust' : 'cancel') !== false;
 	}
 </script>
 

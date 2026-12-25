@@ -1,10 +1,9 @@
 <script lang="ts">
 	// The sessions one talks with, as round bubbles over every page. Each keeps
 	// the place it was dragged to on this device.
-	import { Button, Icon, SettingRow, Switch } from '@dorsk/tsumikit';
+	import { Button, Icon, SettingRow, Switch, Text, VoiceBead, type VoiceState } from '@dorsk/tsumikit';
 	import { scale } from 'svelte/transition';
 	import { goto } from '$app/navigation';
-	import AccountBadge from '#lib/components/molecules/AccountBadge.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { sessionHref } from '#lib/sessionFailureToast.ts';
 	import { sessionLabel } from '#lib/sessionLabel.ts';
@@ -135,6 +134,7 @@
 		dragged = false;
 		if (ends) return;
 		byKey = !e.detail;
+		announce(c.id, TAPPED_MS);
 		if (talk.speech?.kind === 'ask') {
 			const asked = talk.speech.sessions.includes(c.id);
 			talk.close();
@@ -160,14 +160,47 @@
 		else if (c.id !== current && talk.waiting.includes(c.id)) parts.push(m.voice_bubble_new({ name: c.name }));
 		return parts.join('. ');
 	}
-	/** Nobody hears the user at the moment. */
-	const deaf = $derived(
-		voice.muted ||
-			voice.mic === 'unavailable' ||
-			voice.paused ||
-			['connecting', 'reconnecting', 'warming'].includes(voice.status)
-	);
+	const muted = $derived(voice.muted || voice.asleep);
+	/** The user is not heard at the moment. */
+	const deaf = $derived(muted || voice.mic === 'unavailable' || voice.paused);
 	const speaking = (id: string) => talk.session === id && talk.speech?.kind === 'speaks';
+
+	/** What the light in a bubble shows. */
+	function look(c: VoiceCall): VoiceState {
+		if (speaking(c.id)) return 'speaking';
+		if (talk.session === c.id && talk.speech?.kind === 'ask') return 'needs-you';
+		if (c.id === current) {
+			if (voice.status === 'speaking' && !speaker) return 'speaking';
+			if (['connecting', 'reconnecting', 'warming', 'thinking'].includes(voice.status)) return 'working';
+			return deaf ? 'muted' : 'listening';
+		}
+		if (talk.queued.includes(c.id) || talk.waiting.includes(c.id)) return 'waiting';
+		const bucket = info(c)?.bucket;
+		return bucket === 'blocked' ? 'needs-you' : bucket === 'working' ? 'working' : 'idle';
+	}
+
+	const TAPPED_MS = 1800;
+	const STARTS_MS = 1600;
+	let pointed = $state<string | null>(null);
+	/** Its name shows for a moment. */
+	let named = $state<string | null>(null);
+	let naming: ReturnType<typeof setTimeout> | undefined;
+	function announce(id: string, ms: number) {
+		clearTimeout(naming);
+		named = id;
+		naming = setTimeout(() => (named = null), ms);
+	}
+	const speaker = $derived(talk.speech?.kind === 'speaks' ? talk.session : null);
+	$effect(() => {
+		if (speaker) announce(speaker, STARTS_MS);
+	});
+	$effect(() => () => clearTimeout(naming));
+	/** The name beside a bubble, unless its words or its menu are there. */
+	function caption(c: VoiceCall): string | undefined {
+		if (drag || (shown && beside?.id === c.id)) return undefined;
+		if (pointed === c.id) return c.id === current ? `${c.name} · ${liveLabel(voice)}` : c.name;
+		return named === c.id ? c.name : undefined;
+	}
 
 	/** What is read aloud is in the conversation already where that is on screen. */
 	const speech = $derived(
@@ -268,17 +301,23 @@
 			<div
 				class="bubble"
 				class:current={c.id === current}
-				class:off={!session.active || (c.id === current && deaf)}
-				class:lost={c.id === current && ['connecting', 'reconnecting', 'warming'].includes(voice.status)}
 				class:drag={drag?.id === c.id}
 				class:caught={drag?.id === c.id && drag.over}
 				class:speaking={speaking(c.id)}
-				class:busy={info(c)?.bucket === 'working' && !speaking(c.id)}
-				style="--call:{VOICE_COLORS[c.color]};width:{size(c.id)}px;height:{size(c.id)}px;transform:translate({p.x}px,{p.y}px)"
+				style="width:{size(c.id)}px;height:{size(c.id)}px;transform:translate({p.x}px,{p.y}px)"
 				data-session={c.id}
 				data-status={c.id === current ? voice.status : 'off'}
 			>
-				<span class="face"></span>
+				<span class="glass">
+					<VoiceBead
+						state={look(c)}
+						color={VOICE_COLORS[c.color]}
+						active={c.id === current}
+						level={() => voice.loudness}
+						label={caption(c)}
+						labelSide={p.x + size(c.id) / 2 > width / 2 ? 'left' : 'right'}
+					/>
+				</span>
 				<Button
 					variant="ghost"
 					pill
@@ -293,23 +332,19 @@
 					}}
 					onpointerdown={(e: PointerEvent) => press(e, c.id)}
 					onpointermove={move}
+					onpointerenter={(e: PointerEvent) => {
+						if (e.pointerType === 'mouse') pointed = c.id;
+					}}
+					onpointerleave={() => (pointed = null)}
+					onfocus={(e: FocusEvent) => {
+						if ((e.currentTarget as HTMLElement).matches(':focus-visible')) pointed = c.id;
+					}}
+					onblur={() => (pointed = null)}
 					onpointerup={release}
 					onpointercancel={release}
 					onclick={(e: MouseEvent) => click(e, c)}
 					onkeydown={(e: KeyboardEvent) => key(e, c.id)}
-				>
-					<span class="mark">
-						{#if c.id === current && voice.muted}
-							<Icon name="mic-off" size={26} style="margin: 0; vertical-align: 0" />
-						{:else}
-							<span class="letter">{c.name[0].toUpperCase()}</span>
-						{/if}
-					</span>
-				</Button>
-				{#if info(c)?.account_name}
-					<span class="account"><AccountBadge name={info(c)?.account_name} /></span>
-				{/if}
-				{#if talk.queued.includes(c.id) || (talk.waiting.includes(c.id) && c.id !== current)}<span class="new"></span>{/if}
+				></Button>
 			</div>
 			{#if beside?.id === c.id && shown}
 				<div
@@ -338,19 +373,22 @@
 								/>
 							</SettingRow>
 						{/if}
+						{#if beside.id === current && muted}
+							<div class="state"><Text tone="muted" size="sm">{liveLabel(voice)}</Text></div>
+						{/if}
 						<div class="tiles" data-tiles>
 							{#if beside.id === current}
-								{@const mute = voice.muted ? m.voice_live_unmute() : m.voice_live_mute()}
+								{@const mute = muted ? m.voice_live_unmute() : m.voice_live_mute()}
 								<Button
 									variant="ghost"
 									layout="stacked"
-									glyph={voice.muted ? 'mic' : 'mic-off'}
+									glyph={muted ? 'mic' : 'mic-off'}
 									style={TILE}
 									aria-label={mute}
 									title={mute}
 									onclick={() => act(() => voice.toggleMute())}
 								>
-									{voice.muted ? m.voice_tile_unmute() : m.voice_tile_mute()}
+									{muted ? m.voice_tile_unmute() : m.voice_tile_mute()}
 								</Button>
 							{/if}
 							<Button
@@ -410,18 +448,16 @@
 	}
 	.bubble {
 		position: absolute;
+		border: 0;
+		background: none;
 		inset: 0 auto auto 0;
 		z-index: 1;
-		color: var(--bg);
-		font-size: 1.25rem;
-		font-weight: 800;
 		cursor: grab;
 		pointer-events: auto;
 		transition: transform 0.3s cubic-bezier(0.2, 1.2, 0.4, 1);
 	}
 	.bubble.current {
 		z-index: 2;
-		font-size: 1.7rem;
 	}
 	.bubble.drag {
 		z-index: 3;
@@ -458,91 +494,12 @@
 	.bin.over::before {
 		transform: scale(1.4);
 	}
-	.face {
-		position: absolute;
-		inset: 0;
-		border-radius: 50%;
-		background: var(--call);
-		box-shadow:
-			0 0 0 1px var(--border),
-			var(--shadow-lg);
-	}
-	.current .face {
-		box-shadow:
-			0 0 0 3px var(--bg),
-			0 0 0 6px var(--call),
-			var(--shadow-lg);
-	}
-	.bubble:not(.current) .face {
-		filter: saturate(0.8) brightness(0.88);
-	}
-	.off .face {
-		opacity: 0.75;
-	}
-	.speaking .face::after,
-	.lost .face::after,
-	.busy .face::after {
-		content: '';
-		position: absolute;
-		inset: calc(-1 * var(--sp-1));
-		border-radius: 50%;
-		border: 2px solid transparent;
-	}
-	.speaking .face::after {
-		border-color: var(--call);
-		animation: ring 1.1s infinite;
-	}
-	.lost .face::after,
-	.busy .face::after {
-		border-top-color: var(--call);
-		animation: turn 1.2s linear infinite;
-	}
-	@keyframes ring {
-		to {
-			opacity: 0;
-			transform: scale(1.3);
-		}
-	}
-	@keyframes turn {
-		to {
-			transform: rotate(1turn);
-		}
-	}
-	/* Fills the button, whose own label is a line of text with a gap after an icon. */
-	.mark {
+	.glass {
 		position: absolute;
 		inset: 0;
 		display: grid;
 		place-items: center;
-	}
-	.letter {
-		line-height: 1;
-		text-box: trim-both cap alphabetic;
-	}
-	.account {
-		position: absolute;
-		right: calc(-1 * var(--sp-1));
-		bottom: calc(-1 * var(--sp-1));
-		display: grid;
-		place-items: center;
-		font-size: 0;
-		line-height: 0;
-		min-width: 22px;
-		height: 22px;
-		border-radius: 50%;
-		background: var(--bg-elevated-2);
-		box-shadow: 0 0 0 1px var(--border);
 		pointer-events: none;
-	}
-	.new {
-		position: absolute;
-		top: calc(-1 * var(--sp-0-5));
-		right: calc(-1 * var(--sp-0-5));
-		width: 16px;
-		height: 16px;
-		border-radius: 50%;
-		border: 2px solid var(--bg);
-		background: var(--danger);
 	}
 	.speech {
 		position: absolute;
@@ -564,6 +521,9 @@
 		background: var(--overlay-fill);
 		box-shadow: var(--overlay-shadow);
 	}
+	.state {
+		padding: var(--sp-1) var(--sp-3) 0;
+	}
 	.tiles {
 		display: grid;
 		grid-auto-columns: 1fr;
@@ -583,10 +543,7 @@
 		.bin::before {
 			transition: none;
 		}
-		.speech,
-		.speaking .face::after,
-		.lost .face::after,
-		.busy .face::after {
+		.speech {
 			animation: none;
 		}
 	}

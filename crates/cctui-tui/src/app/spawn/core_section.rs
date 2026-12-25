@@ -168,6 +168,23 @@ impl SpawnSection for CoreSection {
         Vec::new()
     }
 
+    fn paste(&mut self, row: usize, text: &str, f: &mut SpawnFields) {
+        let target = match shown_rows(f).get(row) {
+            Some(Row::Machine) => &mut f.machine_id,
+            Some(Row::Dir) => &mut f.working_dir,
+            Some(Row::Name) => &mut f.name,
+            Some(Row::Model) => f.model_mut(),
+            Some(Row::Effort) if f.adapter_id == "codex" => &mut f.effort_codex,
+            Some(Row::Effort) => &mut f.effort_claude,
+            Some(Row::Prompt) => {
+                f.prompt.push_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                return;
+            }
+            Some(Row::Harness | Row::ServiceTier | Row::Account | Row::Mode) | None => return,
+        };
+        target.push_str(&crate::app::paste::one_line(text));
+    }
+
     fn apply(&self, _request: &mut SpawnRequest) {
         // The core fields reach the request through the shared builder, which
         // reads `fields` directly; there is nothing to add on top.

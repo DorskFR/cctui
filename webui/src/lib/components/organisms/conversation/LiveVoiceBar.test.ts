@@ -40,7 +40,7 @@ describe('LiveVoiceBar', () => {
 
 	it('offers Send now only once there is speech to send', () => {
 		render({ hearing: false });
-		expect(sendNow()?.disabled).toBe(true);
+		expect(sendNow()).toBeNull();
 	});
 
 	it('has no Send now while a reply is spoken', () => {
@@ -57,9 +57,11 @@ describe('LiveVoiceBar', () => {
 
 	it('shows a speech-to-text failure in the bar instead of listening', () => {
 		const message = 'speech-to-text unavailable: transcription failed: 500';
-		render({ error: message });
+		render({ error: message, hearing: true });
 		expect(status()?.textContent).toBe(message);
 		expect(status()?.classList.contains('error')).toBe(true);
 		expect(document.body.textContent).not.toContain('Listening');
+		expect(document.querySelector('.wave'), 'the words get the room').toBeNull();
+		expect(sendNow()).toBeNull();
 	});
 });

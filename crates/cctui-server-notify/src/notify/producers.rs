@@ -177,7 +177,36 @@ async fn approval(
     n.body.clone_from(&outcome.body);
     n.anchor_seq = outcome.turn_seq;
     n.actions = approval_buttons();
-    store::emit(pool, routing, n).await.map(Some)
+    let replaces = outdated_question(pool, &n).await?.map(|id| (id, SUPERSEDED));
+    store::emit_replacing(pool, routing, n, replaces).await.map(Some)
+}
+
+/// An open question told again keeps its notice, read or not. It is another
+/// question when it says something else, or when the user wrote to the session
+/// since the open one was asked.
+const OUTDATED_QUESTION_SQL: &str = "\
+    SELECT n.id FROM notifications n \
+    WHERE n.user_id = $1 AND n.collapse_key = $2 \
+      AND n.state IN ('pending', 'delivered', 'read') \
+      AND n.subject_id IS DISTINCT FROM $3 \
+      AND (n.title <> $4 OR n.body IS DISTINCT FROM $5 OR EXISTS ( \
+        SELECT 1 FROM stream_events e \
+         WHERE e.session_id = n.session_id AND e.id > n.anchor_seq \
+           AND e.event_type = 'message' \
+           AND (e.payload->>'role' = 'user' OR e.payload->>'type' = 'userMessage') \
+           AND (e.payload->'meta') IS DISTINCT FROM 'true'::jsonb))";
+
+/// The open notice of an earlier question than `n`: collapsed onto it, the new
+/// one would stay read, with its push cancelled.
+async fn outdated_question(pool: &PgPool, n: &NewNotification) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(OUTDATED_QUESTION_SQL)
+        .bind(n.user_id)
+        .bind(n.collapse_key.as_deref())
+        .bind(n.subject_id.as_deref())
+        .bind(n.title.as_str())
+        .bind(n.body.as_deref().map(store::clip))
+        .fetch_optional(pool)
+        .await
 }
 
 async fn supersede_approval(

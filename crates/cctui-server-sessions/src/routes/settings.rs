@@ -266,16 +266,30 @@ const MAX_PLUGIN_ID_CHARS: usize = 64;
 /// Normalize the `plugins` block the webui stores:
 ///
 /// `{ enabled: { id: bool }, config: { id: { key: string } } }`. `declared`
-/// gives an installed plugin's setting keys (`None` = not installed). Unknown
-/// plugins and keys are dropped, values are strings of at most
-/// [`cctui_server_kernel::extras_types::MAX_SETTING_VALUE_CHARS`], and the key goes away when
-/// nothing is left.
-pub fn clamp_plugins(data: &mut Value, declared: impl Fn(&str) -> Option<Vec<String>>) {
+/// gives the setting keys of a plugin in use on this server. Of any other, one
+/// an admin turned off or that did not load, the entries `stored` holds stay
+/// and new ones are dropped. Unknown keys are dropped, values are strings of
+/// at most [`cctui_server_kernel::extras_types::MAX_SETTING_VALUE_CHARS`], and
+/// the key goes away when nothing is left.
+pub fn clamp_plugins(
+    data: &mut Value,
+    stored: Option<&Value>,
+    declared: impl Fn(&str) -> Option<Vec<String>>,
+) {
     let Some(obj) = data.as_object_mut() else { return };
-    let Some(raw) = obj.get("plugins") else { return };
+    let raw = obj.get("plugins");
+    let out_of_use = |part: &str| -> serde_json::Map<String, Value> {
+        stored
+            .and_then(|s| s.get("plugins")?.get(part)?.as_object())
+            .into_iter()
+            .flatten()
+            .filter(|(id, _)| declared(id).is_none())
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect()
+    };
     let valid_id = |k: &String| !k.is_empty() && k.chars().count() <= MAX_PLUGIN_ID_CHARS;
-    let enabled: serde_json::Map<String, Value> = raw
-        .get("enabled")
+    let mut enabled: serde_json::Map<String, Value> = raw
+        .and_then(|r| r.get("enabled"))
         .and_then(Value::as_object)
         .map(|m| {
             m.iter()
@@ -285,8 +299,8 @@ pub fn clamp_plugins(data: &mut Value, declared: impl Fn(&str) -> Option<Vec<Str
                 .collect()
         })
         .unwrap_or_default();
-    let config: serde_json::Map<String, Value> = raw
-        .get("config")
+    let mut config: serde_json::Map<String, Value> = raw
+        .and_then(|r| r.get("config"))
         .and_then(Value::as_object)
         .map(|m| {
             m.iter()
@@ -310,6 +324,8 @@ pub fn clamp_plugins(data: &mut Value, declared: impl Fn(&str) -> Option<Vec<Str
                 .collect()
         })
         .unwrap_or_default();
+    enabled.extend(out_of_use("enabled"));
+    config.extend(out_of_use("config"));
     let mut block = serde_json::Map::new();
     if !enabled.is_empty() {
         block.insert("enabled".to_owned(), Value::Object(enabled));
@@ -332,6 +348,7 @@ pub fn clamp_auto_resume(data: &mut Value) {
     }
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn get_settings<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -360,6 +377,7 @@ pub async fn get_settings<S: SessionsContext>(
     Ok(Json(payload))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn clamp_notifications<S: SessionsContext>(
     state: &S,
     data: &mut Value,
@@ -370,8 +388,16 @@ async fn clamp_notifications<S: SessionsContext>(
 
 /// What the web page of 0.35 does not know, at the top and inside `voice`.
 const NEWER_THAN_0_35: [&str; 3] = ["coldHold", "coldHoldMinTokens", "agentAnswers"];
-const VOICE_NEWER_THAN_0_35: [&str; 7] =
-    ["mode", "sessions", "speeds", "endOfTurnMs", "sentSound", "mediaButton", "phoneHeadphones"];
+const VOICE_NEWER_THAN_0_35: [&str; 8] = [
+    "mode",
+    "sessions",
+    "speeds",
+    "endOfTurnMs",
+    "sentSound",
+    "mediaButton",
+    "phoneHeadphones",
+    "voiceMute",
+];
 
 fn sent_by_0_35(data: &Value) -> bool {
     data.get("voice").is_some_and(|v| v.get("inputMode").is_some() && v.get("mode").is_none())
@@ -389,6 +415,7 @@ fn carry(into: &mut Value, from: &Value, keys: &[&str]) {
 
 /// A page of 0.35 that is still open saves the whole blob under a current
 /// revision, without what it never knew. It does not mean to clear that.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 async fn keep_what_0_35_drops(
     pool: &sqlx::PgPool,
     user_id: uuid::Uuid,
@@ -407,6 +434,7 @@ async fn keep_what_0_35_drops(
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn put_settings<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -420,6 +448,7 @@ pub async fn put_settings<S: SessionsContext>(
 
 /// Check, clean and store a whole settings blob, and tell the machines when it
 /// changes how they run.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub(super) async fn save<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -444,7 +473,6 @@ pub(super) async fn save<S: SessionsContext>(
     state.dispatch_archive_clamp(&mut data);
     clamp_macros(&mut data);
     crate::routes::spawn_memory::clamp(&mut data);
-    clamp_plugins(&mut data, |id| state.plugin_setting_keys(id));
     let new_mode = harness_mode_of(&data);
     let new_scrub = serde_json::to_value(secret_scrub_of(&data)).unwrap_or(Value::Null);
 
@@ -467,6 +495,7 @@ pub(super) async fn save<S: SessionsContext>(
         (None, None) => {}
     }
     let prev = stored.map(|(data, _)| data);
+    clamp_plugins(&mut data, prev.as_ref(), |id| state.plugin_setting_keys(id));
     if touches_safety(&mut data, prev.as_ref())?
         && !cctui_server_kernel::auth::is_human_credential(state.pool(), ctx).await?
     {
@@ -517,6 +546,7 @@ pub(super) async fn save<S: SessionsContext>(
 /// Replace the stored blob and keep the one it replaces, both or neither. The
 /// caller's look at the revision can race another write; the condition here
 /// closes that. Without a revision only a first row is written.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 async fn store(
     pool: &sqlx::PgPool,
     user_id: uuid::Uuid,

@@ -4,7 +4,7 @@ title: Enroll a machine
 description: Install the cctui daemon on Linux or macOS, connect it to your server, check it and remove it.
 ---
 
-To enroll a machine means to install `cctui-daemon` on it and to register it on your server. The daemon starts and follows the coding agents on that machine. You do this once per machine. The computer that runs the server can be one of them.
+To enroll a machine means to install `cctui-daemon` on it and to register it on your server. You do this once per machine. The [Quick start](/) does it for the computer that runs the server.
 
 ## Before you start
 
@@ -52,7 +52,15 @@ curl -fsSL https://github.com/DorskFR/cctui/releases/latest/download/install.sh 
 | `--name`       | Name shown in cctui. Default: the host name                 |
 | `--again`      | Enroll a machine that is enrolled already, with a new key   |
 
-A command with a token in it stays in the history of your shell. Prefer the 15-minute token over the admin token.
+A command with a token in it stays in the history of your shell. Prefer the 15-minute token over the admin token. To keep the token out of the history and the process list, put it into `CCTUI_ENROLL_TOKEN` first and leave out `--token`:
+
+```sh
+printf 'Token: '; stty -echo; read -r CCTUI_ENROLL_TOKEN; stty echo; export CCTUI_ENROLL_TOKEN
+```
+
+Close the terminal afterwards, or run `unset CCTUI_ENROLL_TOKEN`. `cctui-daemon enroll` reads it too.
+
+`--again` adds a new entry. The old one stays in the list and its key stays valid until you [revoke it](#2-revoke-its-key).
 
 ## What it installs
 
@@ -150,6 +158,6 @@ rm ~/Library/LaunchAgents/dev.claude.daemon.plist
 
 ### 2. Revoke its key
 
-An admin opens **Settings › Users & keys**, the user, then the **Machines** tab, and presses the trash can (**Revoke**) in the row of the machine. Its key stops working. To delete the entry as well, press **Show revoked**, then the trash can (**Purge**) in the same row. Other users have no button for this and must ask an admin.
+Open **Settings › Accounts › Machines** and press **Revoke** at your machine. An admin opens **Settings › Users & keys**, the user, then the **Machines** tab, and presses the trash can (**Revoke**) in the row of the machine. Its key stops working. To delete the entry as well, press **Show revoked**, then the trash can (**Purge**) in the same row.
 
 If the machine is lost or stolen, do this step first.

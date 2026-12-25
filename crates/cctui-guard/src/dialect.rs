@@ -45,6 +45,18 @@ impl Dialect {
         }
     }
 
+    /// The name [`Self::parse`] reads.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+            Self::Acp => "acp",
+        }
+    }
+
     /// Resolve the dialect from the query parameter, then the header, then
     /// the default.
     #[must_use]

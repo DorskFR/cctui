@@ -144,13 +144,22 @@ fn what_a_row_and_the_header_say() {
     app.sessions = vec![session("s-a", "a", "active", "blocked")];
     for number in [-2, -1, 0, 1, 12] {
         for (title, shown) in [("", ""), ("  ", ""), ("unknown", ""), (" Plan ", ": Plan")] {
-            app.guard_steps.insert("s-a".to_owned(), step(number, title));
-            let want = if number < 0 {
-                "guard exited".to_owned()
-            } else {
-                format!("step {number}{shown}")
-            };
-            assert_eq!(guard_step_badge(&app, "s-a"), Some(want));
+            for (tools, note) in [
+                (None, ""),
+                (Some(ToolRules::Binds), ""),
+                (Some(ToolRules::Watches), " (only watched)"),
+                (Some(ToolRules::Unchecked), " (tools unchecked)"),
+                (Some(ToolRules::Unknown), " (tools not known)"),
+            ] {
+                let state = GuardStepState { tools, ..step(number, title) };
+                app.guard_steps.insert("s-a".to_owned(), state);
+                let want = if number < 0 {
+                    "guard exited".to_owned()
+                } else {
+                    format!("step {number}{shown}{note}")
+                };
+                assert_eq!(guard_step_badge(&app, "s-a"), Some(want));
+            }
         }
     }
     let tiers = [

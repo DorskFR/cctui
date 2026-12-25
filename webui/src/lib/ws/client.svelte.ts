@@ -36,6 +36,7 @@ import { SessionStreams, type EchoChange, type StreamCb } from './stream';
 import { SpokenEchoes, type Handed } from './spoken';
 import { LiveSocket, type Status } from './socket.svelte';
 import { DeliveryTracker, type DeliverySnapshot } from './delivery';
+import { owner } from '../owner';
 import type { UnsentMessage } from './unsent';
 import { takeFromMessage } from '../drafts';
 import { StreamCatchUp } from './catchup';
@@ -635,6 +636,8 @@ export class WsClient {
 		dictated?: boolean,
 		followup: SendFollowup = 'auto'
 	): boolean {
+		// Another tab may have signed somebody else in, on the cookie all tabs share.
+		if (!owner.holds()) return false;
 		return this.send({
 			type: 'message',
 			session_id: id,
@@ -677,6 +680,21 @@ export class WsClient {
 		this.delivery.clearDelivery(sid);
 	}
 
+	/** The sign-in ran out: messages wait for their person. */
+	holdMessages() {
+		this.delivery.hold();
+	}
+
+	resumeMessages() {
+		this.delivery.resume();
+	}
+
+	/** Typed and spoken messages that have not arrived, at a sign-out. */
+	forgetMessages() {
+		this.spoken.forgetAll();
+		this.delivery.forgetAll();
+	}
+
 	deliverySnapshot(sid: string): DeliverySnapshot {
 		return this.delivery.deliverySnapshot(sid);
 	}
@@ -685,8 +703,14 @@ export class WsClient {
 		return this.delivery.onDelivery(sid, cb);
 	}
 
-	respondPermission(sessionId: string, requestId: string, allow: boolean, optionId?: string) {
-		this.send({
+	/** False when the socket is down: nothing went out and the prompt stays. */
+	respondPermission(
+		sessionId: string,
+		requestId: string,
+		allow: boolean,
+		optionId?: string
+	): boolean {
+		const sent = this.send({
 			type: 'permission_response',
 			session_id: sessionId,
 			request_id: requestId,
@@ -694,7 +718,8 @@ export class WsClient {
 			...(optionId ? { option_id: optionId } : {}),
 			...traced()
 		});
-		this.prompts.removePerm(sessionId, requestId);
+		if (sent) this.prompts.removePerm(sessionId, requestId);
+		return sent;
 	}
 
 	/** Resolve when the server reports a result for `commandId`; see

@@ -4,7 +4,7 @@ title: Install the server
 description: Run the cctui server with Docker Compose, sign in, put it behind a domain, back it up and remove it.
 ---
 
-This page starts the cctui server, its web page and a PostgreSQL database with Docker Compose. It uses published images, so you build nothing. The daemon that runs your agents is a separate step: [Enroll a machine](/enroll/).
+The [Quick start](/) runs these steps for you. This page explains them: the cctui server, its web page and a PostgreSQL database run with Docker Compose, from published images. The daemon that runs your agents is a separate step: [Enroll a machine](/enroll/).
 
 ## Requirements
 
@@ -150,9 +150,11 @@ Use the same cctui version. Put the saved `.env` back at `deploy/local/.env` fir
 ```sh
 make local/up
 docker compose -f deploy/local/docker-compose.yaml --env-file deploy/local/.env stop cctui-server
-docker compose -f deploy/local/docker-compose.yaml --env-file deploy/local/.env exec -T postgres pg_restore -U postgres -d cctui --clean --if-exists < cctui.dump
+docker compose -f deploy/local/docker-compose.yaml --env-file deploy/local/.env exec -T postgres pg_restore -U postgres -d cctui --clean --if-exists --exit-on-error < cctui.dump
 make local/up
 ```
+
+Run the last command only when the restore has ended without an error. After an error, repeat the restore: a server that runs on half a database misses data and may take images for leftovers.
 
 ## Remove it
 

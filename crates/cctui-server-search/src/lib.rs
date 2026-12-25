@@ -163,6 +163,7 @@ fn chunk_rows(rows: Vec<SourceRow>) -> Vec<Chunked> {
 
 /// Rebuild the chunks of events whose payload was rewritten in place (privacy
 /// redaction), so the old text stops matching and stops showing in snippets.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn reindex(pool: &PgPool, ids: &[i64]) -> Result<(), sqlx::Error> {
     if ids.is_empty() {
         return Ok(());
@@ -293,6 +294,7 @@ impl Backfill {
 
     /// Index the next batch in one short transaction. Returns how many events
     /// it read; 0 when caught up or another replica holds the walk.
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn step(&mut self, pool: &PgPool) -> Result<usize, sqlx::Error> {
         let max_id: i64 = sqlx::query_scalar("SELECT COALESCE(max(id), 0) FROM stream_events")
             .fetch_one(pool)

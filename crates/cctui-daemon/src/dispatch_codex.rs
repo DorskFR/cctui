@@ -322,18 +322,7 @@ impl CodexDispatch {
             .await;
         }
         if let Some(usage) = &outcome.usage {
-            publish(
-                sink.as_ref(),
-                AdapterEvent::TokenUsage {
-                    local_id: session_id.to_owned(),
-                    message_id: format!("codex-dispatch:{session_id}"),
-                    input_tokens: usage["input_tokens"].as_u64().unwrap_or_default(),
-                    output_tokens: usage["output_tokens"].as_u64().unwrap_or_default(),
-                    cache_read_tokens: usage["cached_input_tokens"].as_u64().unwrap_or_default(),
-                    cache_creation_tokens: 0,
-                },
-            )
-            .await;
+            publish(sink.as_ref(), usage_event(session_id, usage)).await;
         }
         publish(
             sink.as_ref(),
@@ -382,6 +371,9 @@ impl CodexDispatch {
             let mut buf = String::new();
             while let Some(line) = lines.next_line().await? {
                 register_thread_started_line(session_id.as_deref(), &line);
+                if let Some(id) = session_id.as_deref().filter(|_| tells_of_a_call(&line)) {
+                    crate::guardwatch::global().saw_call(id);
+                }
                 buf.push_str(&line);
                 buf.push('\n');
             }
@@ -491,6 +483,21 @@ fn toml_inline(value: &Value) -> String {
     }
 }
 
+/// The `turn.completed` usage as an event. Its `input_tokens` includes cached
+/// input; subtract it, as the other codex paths do, or it is counted twice.
+fn usage_event(session_id: &str, usage: &Value) -> AdapterEvent {
+    let count = |key: &str| usage[key].as_u64().unwrap_or_default();
+    let cached = count("cached_input_tokens");
+    AdapterEvent::TokenUsage {
+        local_id: session_id.to_owned(),
+        message_id: format!("codex-dispatch:{session_id}"),
+        input_tokens: count("input_tokens").saturating_sub(cached),
+        output_tokens: count("output_tokens"),
+        cache_read_tokens: cached,
+        cache_creation_tokens: 0,
+    }
+}
+
 async fn publish(sink: Option<&crate::dispatch::EventSink>, event: AdapterEvent) {
     if let Some(sink) = sink
         && let Err(err) = sink.send(("codex".to_owned(), event)).await
@@ -525,6 +532,14 @@ impl CodexOutcome {
             thread_id: None,
         }
     }
+}
+
+/// Whether a line of `codex exec --json` tells of a command that ran or a file that changed.
+fn tells_of_a_call(line: &str) -> bool {
+    serde_json::from_str::<Value>(line).is_ok_and(|event| {
+        event["type"] == "item.completed"
+            && matches!(event["item"]["type"].as_str(), Some("command_execution" | "file_change"))
+    })
 }
 
 /// Parse a `codex exec --json` JSONL stream into a [`CodexOutcome`].
@@ -706,6 +721,32 @@ mod tests {
             .filter(|w| w[0] == "-c" && w[1].starts_with(&prefix))
             .map(|w| w[1].as_str())
             .collect()
+    }
+
+    #[test]
+    fn a_command_or_a_changed_file_is_a_call() {
+        for (line, is) in [
+            (
+                r#"{"type":"item.completed","item":{"id":"1","type":"command_execution","command":"ls","exit_code":0}}"#,
+                true,
+            ),
+            (
+                r#"{"type":"item.completed","item":{"id":"2","type":"file_change","changes":[]}}"#,
+                true,
+            ),
+            (
+                r#"{"type":"item.started","item":{"id":"1","type":"command_execution","command":"ls"}}"#,
+                false,
+            ),
+            (
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"command_execution"}}"#,
+                false,
+            ),
+            (r#"{"type":"item.completed","item":{"type":"web_search"}}"#, false),
+            ("command_execution", false),
+        ] {
+            assert_eq!(tells_of_a_call(line), is, "{line}");
+        }
     }
 
     #[test]
@@ -894,6 +935,26 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(&d.result_file).unwrap()).unwrap();
             assert_eq!(result["status"], if success { "success" } else { "failed" });
         }
+    }
+
+    #[test]
+    fn cached_input_is_not_counted_as_fresh_input_too() {
+        let usage = json!({
+            "input_tokens": 1_000_000, "cached_input_tokens": 900_000, "output_tokens": 5
+        });
+        let event = usage_event("s", &usage);
+        assert!(
+            matches!(
+                event,
+                AdapterEvent::TokenUsage {
+                    input_tokens: 100_000,
+                    output_tokens: 5,
+                    cache_read_tokens: 900_000,
+                    ..
+                }
+            ),
+            "{event:?}"
+        );
     }
 
     #[test]

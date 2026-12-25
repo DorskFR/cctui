@@ -82,12 +82,6 @@ pub struct PermissionStore {
     /// When each answered request was settled, kept until the database has
     /// caught up.
     decisions: HashMap<RequestKey, DateTime<Utc>>,
-    /// Sessions with auto-approve enabled. A cctui-layer
-    /// convenience: incoming `PermissionRequest`s for these sessions are
-    /// answered `allow` immediately instead of prompting the user. Distinct
-    /// from the agent's own `auto` permission mode — this works even when the
-    /// agent is launched in `ask` mode. In-memory and reset on restart.
-    auto_approve: std::collections::HashSet<String>,
 }
 
 impl PermissionStore {
@@ -99,7 +93,6 @@ impl PermissionStore {
             asks: HashMap::new(),
             plans: HashMap::new(),
             decisions: HashMap::new(),
-            auto_approve: std::collections::HashSet::new(),
         }
     }
 
@@ -217,20 +210,6 @@ impl PermissionStore {
         self.plans.get(session_id).cloned()
     }
 
-    /// Enable/disable auto-approve for a session.
-    pub fn set_auto_approve(&mut self, session_id: &str, enabled: bool) {
-        if enabled {
-            self.auto_approve.insert(session_id.to_string());
-        } else {
-            self.auto_approve.remove(session_id);
-        }
-    }
-
-    #[must_use]
-    pub fn is_auto_approve(&self, session_id: &str) -> bool {
-        self.auto_approve.contains(session_id)
-    }
-
     /// Mirror a prompt event; other events change nothing.
     pub fn apply(&mut self, event: &ServerEvent, at: DateTime<Utc>) {
         match event.clone() {
@@ -315,6 +294,7 @@ pub struct PendingPermissionView {
 
 /// List all currently-pending permission requests (for web client
 /// reconciliation on (re)connect).
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_pending<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,

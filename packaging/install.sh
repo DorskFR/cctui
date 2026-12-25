@@ -5,7 +5,8 @@
 #     sh -s -- --server-url https://cctui.example.net --token <token>
 #
 # Options: --name NAME (default: this host's name), --again (enroll a machine
-# that is enrolled already).
+# that is enrolled already). The token can also come from CCTUI_ENROLL_TOKEN,
+# which keeps it out of the process list and the shell history.
 set -eu
 
 REPO=https://github.com/DorskFR/cctui
@@ -76,7 +77,8 @@ start_service() {
 }
 
 main() {
-  server_url='' token='' again='' name="$(uname -n)"
+  server_url='' token="${CCTUI_ENROLL_TOKEN:-}" again='' name="$(uname -n)"
+  unset CCTUI_ENROLL_TOKEN
   while [ $# -gt 0 ]; do
     case "$1" in
       --again) again=1 && shift && continue ;;
@@ -91,7 +93,7 @@ main() {
     shift 2
   done
   [ -n "$server_url" ] || die "--server-url is missing"
-  [ -n "$token" ] || die "--token is missing"
+  [ -n "$token" ] || die "--token is missing (or set CCTUI_ENROLL_TOKEN)"
   [ "$(id -u)" != 0 ] || [ -n "${CCTUI_ALLOW_ROOT:-}" ] ||
     die "run it as the user who runs your agents, not as root (CCTUI_ALLOW_ROOT=1 to do it anyway)"
 
@@ -108,8 +110,10 @@ main() {
   # On its own: a failure inside an argument would not end the script.
   platform="$(target)"
   install_binary "$platform"
-  "$bin" enroll --server-url "$server_url" --token "$token" --name "$name"
+  CCTUI_ENROLL_TOKEN="$token" "$bin" enroll --server-url "$server_url" --name "$name"
   start_service
+  [ -z "$enrolled_before" ] ||
+    say "The old entry of this machine stays in cctui and its key stays valid: revoke it under Settings > Accounts > Machines, as an admin under Settings > Users & keys."
   say "Done. $name shows up in cctui within a few seconds."
 }
 

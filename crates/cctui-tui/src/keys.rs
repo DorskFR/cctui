@@ -484,7 +484,7 @@ fn to_action(id: ActionId, chord: Chord) -> Option<Action> {
 /// composer types it, the recall picker filters on it, every other view
 /// ignores it. A permission card claims only its answer keys, so anything
 /// else still reaches the composer.
-const fn unbound(context: Context, key: KeyEvent) -> Option<Action> {
+pub const fn unbound(context: Context, key: KeyEvent) -> Option<Action> {
     match context {
         Context::CmdLine => Some(Action::CmdLine(CmdAction::Key(key))),
         Context::ListSearch => Some(Action::ListSearch(ListSearchAction::Key(key))),

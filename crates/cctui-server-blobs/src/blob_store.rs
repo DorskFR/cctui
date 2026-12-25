@@ -288,6 +288,8 @@ pub struct SweepOutcome {
 pub struct SweepMetrics {
     pub failed_collections_total: u64,
     pub oldest_uncollected_age_secs: Option<u64>,
+    /// Whether this server deletes from the external store, once it knows.
+    pub store_owned: Option<bool>,
 }
 
 static CURSOR: SweepCursor = SweepCursor::new();
@@ -301,6 +303,7 @@ pub fn sweep_metrics() -> SweepMetrics {
     SweepMetrics {
         failed_collections_total: FAILED_COLLECTIONS.load(Ordering::Relaxed),
         oldest_uncollected_age_secs: (age != u64::MAX).then_some(age),
+        store_owned: crate::blob_owner::owned(),
     }
 }
 
@@ -309,9 +312,37 @@ pub async fn sweep(pool: &sqlx::PgPool) {
         Ok(store) => store,
         Err(e) => return tracing::warn!("blob sweep: {e}"),
     };
+    sweep_store(pool, store).await;
+}
+
+async fn sweep_store(pool: &sqlx::PgPool, store: &BlobStore) {
+    let owned = match crate::blob_owner::claim(pool, store).await {
+        Ok(owned) => owned,
+        Err(e) => {
+            tracing::warn!("blob store claim: {e}");
+            crate::blob_owner::note_owned(false);
+            false
+        }
+    };
+    match sqlx::query_scalar(RESTORED_SQL).fetch_one(pool).await {
+        Ok(true) => {}
+        Ok(false) => {
+            if store.is_external() {
+                crate::blob_owner::note_owned(false);
+            }
+            return tracing::warn!(
+                "no blob is deleted: the database lacks primary keys, so a restore did not \
+                 finish. Restore it again, see docs/image-blobs.md"
+            );
+        }
+        Err(e) => return tracing::warn!("blob sweep: {e}"),
+    }
     match sweep_pass_with(pool, store, UNLINKED_BLOB_GRACE, &CURSOR, SWEEP_PASS_BUDGET).await {
         Ok(outcome) => record(&outcome),
         Err(e) => tracing::warn!("blob sweep: {e}"),
+    }
+    if !owned {
+        return;
     }
     match crate::blob_orphans::reconcile_with(pool, store, UNLINKED_BLOB_GRACE, &ORPHAN_CURSOR)
         .await
@@ -502,6 +533,12 @@ async fn collect_page(
     u64::try_from(page.len()).unwrap_or(u64::MAX)
 }
 
+/// Whether no restore stopped half way. `pg_restore` adds a table's key after
+/// its rows, so without all four keys a blob in use may look unreferenced.
+const RESTORED_SQL: &str = "SELECT count(*) = 4 FROM pg_constraint WHERE contype = 'p' \
+     AND conrelid IN (to_regclass('daemon_blobs'), to_regclass('plugins'), \
+                      to_regclass('session_attachments'), to_regclass('session_blob_links'))";
+
 /// Every table that points at a `daemon_blobs` row.
 const REFERENCED_SQL: &str = "SELECT EXISTS (SELECT 1 FROM plugins WHERE archive_hash = $1) \
      OR EXISTS (SELECT 1 FROM session_attachments WHERE hash = $1) \
@@ -537,7 +574,9 @@ enum Collection {
 
 /// With `older_than`, the age is checked on the locked row, so a re-upload
 /// that restarted its grace period while the sweep waited keeps it. A failed
-/// object delete rolls back and keeps the row for the next sweep.
+/// object delete rolls back and keeps the row for the next sweep. In a store of
+/// another server only the row goes; a store not
+/// taken yet loses the object to the orphan pass later.
 async fn collect_outcome(
     pool: &sqlx::PgPool,
     store: &BlobStore,
@@ -556,11 +595,14 @@ async fn collect_outcome(
     let Some(file_stored) = row else { return Ok(Collection::Kept) };
     let referenced: bool =
         sqlx::query_scalar(REFERENCED_SQL).bind(hash).fetch_one(&mut *tx).await?;
-    if referenced {
+    if referenced || !sqlx::query_scalar::<_, bool>(RESTORED_SQL).fetch_one(&mut *tx).await? {
         return Ok(Collection::Kept);
     }
     sqlx::query("DELETE FROM daemon_blobs WHERE hash = $1").bind(hash).execute(&mut *tx).await?;
-    if file_stored && let Err(e) = store.delete_external(hash).await {
+    if file_stored
+        && !crate::blob_owner::foreign(&mut tx, store).await?
+        && let Err(e) = store.delete_external(hash).await
+    {
         tracing::warn!(hash, "external blob delete failed, kept for the next sweep: {e:#}");
         return Ok(Collection::Failed);
     }
@@ -787,7 +829,14 @@ mod tests {
         )
     }
 
+    /// Stores a blob in a store of this database's own.
     async fn store(pool: &sqlx::PgPool, store: &BlobStore, tag: &str) -> String {
+        let mut conn = pool.acquire().await.unwrap();
+        let foreign = crate::blob_owner::foreign(&mut conn, store).await.unwrap();
+        drop(conn);
+        if foreign {
+            crate::blob_owner::own(pool, store).await;
+        }
         let bytes = format!("{tag} {}", uuid::Uuid::new_v4()).into_bytes();
         let mut conn = pool.acquire().await.unwrap();
         crate::routes::store_blob_with(&mut conn, store, &bytes, None).await.unwrap().hash
@@ -1242,6 +1291,62 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_sweep_removes_objects_without_a_row_only_from_its_own_store() {
+        crate::test_db::with_isolated_blobs("blob_sweep_own_store", |pool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let store_ = BlobStore::File(dir.path().to_owned());
+            let object = dir.path().join(hex::encode(sha2::Sha256::digest(b"of another server")));
+            std::fs::write(&object, b"of another server").unwrap();
+            let two_days_ago = std::time::SystemTime::now() - std::time::Duration::from_hours(48);
+            let file = std::fs::File::options().write(true).open(&object).unwrap();
+            file.set_modified(two_days_ago).unwrap();
+
+            sweep_store(&pool, &store_).await;
+            sweep_store(&pool, &store_).await;
+            assert!(object.exists(), "nothing here says that the store is this server's");
+
+            crate::blob_owner::own(&pool, &store_).await;
+            sweep_store(&pool, &store_).await;
+            assert!(!object.exists(), "a leftover in its own store goes");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_restore_costs_no_blob() {
+        crate::test_db::with_isolated_blobs("blob_sweep_no_keys", |pool| async move {
+            let run = async |sql: String| {
+                sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await.unwrap();
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let store_ = BlobStore::File(dir.path().to_owned());
+            let hash = store(&pool, &store_, "restored").await;
+            run("UPDATE daemon_blobs SET created_at = now() - interval '3 days'".into()).await;
+            for table in ["daemon_blobs", "plugins", "session_attachments", "session_blob_links"] {
+                let (name, key): (String, String) = sqlx::query_as(
+                    "SELECT conname::text, pg_get_constraintdef(oid) FROM pg_constraint \
+                     WHERE contype = 'p' AND conrelid = to_regclass($1)",
+                )
+                .bind(table)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                run(format!("ALTER TABLE {table} DROP CONSTRAINT {name} CASCADE")).await;
+                sweep_store(&pool, &store_).await;
+                assert!(row_exists(&pool, &hash).await, "swept while {table} was restored");
+                delete_unreferenced_with(&pool, &store_, &hash).await;
+                assert!(row_exists(&pool, &hash).await, "deleted while {table} was restored");
+                assert!(dir.path().join(&hash).exists(), "lost while {table} was restored");
+                run(format!("ALTER TABLE {table} ADD CONSTRAINT {name} {key}")).await;
+            }
+            sweep_store(&pool, &store_).await;
+            assert!(!row_exists(&pool, &hash).await, "a finished restore is swept as ever");
+            assert!(!dir.path().join(&hash).exists());
+        })
+        .await;
     }
 
     #[tokio::test]

@@ -15,16 +15,19 @@ export interface Spot {
 	size: number;
 }
 
-export const SMALL_PX = 52;
-export const LARGE_PX = 68;
-const EDGE_PX = 10;
-const BETWEEN_PX = 14;
+/** What a finger hits; the glass in it may be smaller. */
+export const SMALL_PX = 46;
+export const LARGE_PX = 56;
+const EDGE_PX = 6;
+const BETWEEN_PX = 6;
 
 const clamp = (v: number, max: number) => Math.max(0, Math.min(max, v));
 
 export function position({ place, size }: Spot, field: Field): { x: number; y: number } {
+	// Large and small ones have their centres on one line.
+	const edge = EDGE_PX + (LARGE_PX - size) / 2;
 	return {
-		x: place.side === 'left' ? EDGE_PX : Math.max(EDGE_PX, field.width - size - EDGE_PX),
+		x: place.side === 'left' ? edge : Math.max(edge, field.width - size - edge),
 		y: clamp(place.y, 1) * Math.max(0, field.height - size)
 	};
 }

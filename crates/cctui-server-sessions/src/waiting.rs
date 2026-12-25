@@ -128,6 +128,7 @@ fn prompt(event: ServerEvent, label: String, at: DateTime<Utc>) -> Option<Waitin
     Some(out)
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn prompts(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
     let rows: Vec<(serde_json::Value, String, DateTime<Utc>)> =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -151,6 +152,7 @@ const STILL_ASKED: &str = "(s.status <> 'archived' OR EXISTS (SELECT 1 FROM noti
        WHERE n.subject_kind = 'user_action' AND n.subject_id = a.id::text \
          AND n.state IN ('pending', 'delivered', 'read')))";
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn user_actions(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
     let rows: Vec<ActionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT a.id, a.title, a.detail, a.blocking, s.id, {LABEL}, a.created_at, \
@@ -183,6 +185,7 @@ async fn user_actions(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem
 /// The flag: the notice is about a held message.
 type ApprovalRow = (Uuid, String, Option<String>, bool, String, String, DateTime<Utc>);
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn approvals(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
     let rows: Vec<ApprovalRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT n.id, n.title, n.body, COALESCE(n.subject_kind = 'held_message', false), s.id, {LABEL}, n.created_at \
@@ -217,6 +220,7 @@ type OrphanRow = (Uuid, String, Option<String>, String, String, DateTime<Utc>);
 
 /// What children asked their parent for before it was gone. There is no open
 /// notice of it, so nothing to approve here: the row opens the session.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn orphans(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
     let rows: Vec<OrphanRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT o.id, o.headline, o.body, s.id, {LABEL}, o.created_at \
@@ -251,6 +255,7 @@ async fn orphans(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
 type ProposalRow = (Uuid, String, String, DateTime<Utc>, Option<String>);
 
 /// An admin settles every user's proposals; another user's names its owner.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 async fn proposals(pool: &PgPool, ctx: &AuthContext) -> sqlx::Result<Vec<WaitingItem>> {
     let rows: Vec<ProposalRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT c.id, COALESCE(NULLIF(c.pending ->> 'title', ''), NULLIF(c.title, ''), c.name), \
@@ -276,6 +281,7 @@ async fn proposals(pool: &PgPool, ctx: &AuthContext) -> sqlx::Result<Vec<Waiting
 
 type LinkRow = (i64, Uuid, Option<String>, String, Jsonb<serde_json::Value>, DateTime<Utc>);
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn link_messages(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
     let rows: Vec<LinkRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT c.id, l.id, \

@@ -25,6 +25,7 @@ use crate::error::AppError;
 ///
 /// Feeds both the per-session
 /// label picker and the sessions-page filter.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn list_labels<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -57,6 +58,7 @@ pub async fn list_labels<S: SessionsContext>(
 /// The label joins the caller's vocabulary. An admin sees every user's labels
 /// and may name the session or machine the label is meant for: it then joins
 /// that owner's vocabulary, the one a session's labels always live in.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create_label<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -85,6 +87,7 @@ pub async fn create_label<S: SessionsContext>(
 
 /// The owner of the session, else of the machine, an admin's label request
 /// names. `None` when it names neither (or neither resolves).
+#[tracing::instrument(target = "otel", skip_all)]
 async fn admin_label_owner<S: SessionsContext>(
     state: &S,
     req: &CreateLabelRequest,
@@ -111,6 +114,7 @@ async fn admin_label_owner<S: SessionsContext>(
 /// label in place so the picker's edit dialog can rename without orphaning the
 /// old name. A rename that collides with another label's (case-insensitive) name
 /// is rejected with 409.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn update_label<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -146,6 +150,7 @@ pub async fn update_label<S: SessionsContext>(
 
 /// `DELETE /api/v1/labels/{id}` — delete one of the caller's labels; cascades
 /// to detach it from every session carrying it.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn delete_label<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -166,6 +171,7 @@ pub async fn delete_label<S: SessionsContext>(
 /// the caller sees; another user's label (an admin's pick, or the caller's own
 /// on a session it may write but does not own) lands as the session owner's
 /// label of the same name, so a session only ever carries its owner's labels.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn attach_label<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -192,6 +198,7 @@ pub async fn attach_label<S: SessionsContext>(
 
 /// `DELETE /api/v1/sessions/{id}/labels/{label_id}` — detach a label from a
 /// session (leaves the label definition intact for other sessions).
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn detach_label<S: SessionsContext>(
     State(state): State<S>,
     Path((session_id, label_id)): Path<(String, String)>,

@@ -147,6 +147,7 @@ export const ROUTES = [
   { id: "get_capabilities", method: "GET", path: "/capabilities", summary: "List server capabilities/feature flags.", request: null, response: "CapabilitiesResponse", feature: null },
   { id: "post_enroll", method: "POST", path: "/enroll", summary: "Enroll this machine and mint its machine key.", request: null, response: null, feature: "machine_spawn" },
   { id: "get_machines_resources", method: "GET", path: "/machines/resources", summary: "The caller's daemon machines with their last host CPU/memory/disk snapshot.", request: null, response: null, feature: "machine_spawn" },
+  { id: "delete_machines_by_machine", method: "DELETE", path: "/machines/{machine_id}", summary: "Revoke one of your own machines: its key stops working.", request: null, response: null, feature: "machine_spawn" },
   { id: "get_machines_by_machine_status", method: "GET", path: "/machines/{machine_id}/status", summary: "Machine connectivity/liveness snapshot (remote-enroll verification).", request: null, response: null, feature: "machine_spawn" },
   { id: "post_deenroll", method: "POST", path: "/deenroll", summary: "Deenroll the current machine.", request: null, response: null, feature: "machine_spawn" },
   { id: "get_version", method: "GET", path: "/version", summary: "Server version and build info. Public; deployment fields need a token.", request: null, response: "VersionInfo", feature: null },

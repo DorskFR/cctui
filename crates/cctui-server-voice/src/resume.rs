@@ -136,6 +136,7 @@ impl Ledger {
     }
 
     /// Gives the conversation to `owner`, once a message being sent has left.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn give(&self, owner: u64, utterances: u32) -> u32 {
         let mut dealt = self.dealt.lock().await;
         dealt.owner = dealt.owner.max(owner);
@@ -172,6 +173,7 @@ impl Conversations {
     /// Takes conversation `id` over from its previous connection, once a
     /// message that one is sending has left. `utterances` is how many the
     /// browser knows to be dealt with, `again` that it was connected before.
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn take_over(&self, scope: &str, id: &str, utterances: u32, again: bool) -> Claim {
         let id: String = id.chars().take(MAX_ID_LEN).collect();
         let (ledger, owner, taken_over, known) = self.hold(scope, &id);
@@ -306,6 +308,7 @@ impl Conversations {
 
     /// Asks the other pods to let go of a conversation; how many utterances the
     /// one that held it had dealt with.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn ask(&self, scope: &str, conversation: String) -> Option<u32> {
         let claim = Uuid::new_v4();
         let (tx, mut answers) = mpsc::unbounded_channel();
@@ -414,6 +417,7 @@ impl Claim {
     /// Runs `message`, which deals with the first `utterances` of this
     /// connection; `None` when a later connection has taken over. A `message`
     /// that has started finishes, even when the caller is dropped.
+    #[tracing::instrument(target = "otel", skip_all)]
     pub async fn deal<E: Send + 'static>(
         self: Arc<Self>,
         utterances: u32,

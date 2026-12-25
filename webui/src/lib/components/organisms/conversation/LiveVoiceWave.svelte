@@ -4,7 +4,7 @@
 	import { liveColor } from './liveLabel';
 	import VoiceWave from './VoiceWave.svelte';
 
-	let { voice }: { voice: Pick<LiveVoice, 'status' | 'muted' | 'level'> } = $props();
+	let { voice }: { voice: Pick<LiveVoice, 'status' | 'muted' | 'asleep' | 'level'> } = $props();
 
 	const TICK_MS = 80;
 	/** `LiveVoice.level` is the frame RMS times this. */
@@ -13,11 +13,11 @@
 	let levels = $state<number[]>([]);
 	$effect(() => {
 		const ticker = setInterval(() => {
-			const height = voice.muted ? 0 : barHeight(voice.level / LEVEL_GAIN);
+			const height = voice.muted || voice.asleep ? 0 : barHeight(voice.level / LEVEL_GAIN);
 			levels = [...levels, height].slice(-WAVE_BARS);
 		}, TICK_MS);
 		return () => clearInterval(ticker);
 	});
 </script>
 
-<VoiceWave {levels} color={liveColor(voice)} dim={voice.muted} />
+<VoiceWave {levels} color={liveColor(voice)} dim={voice.muted || voice.asleep} snug />

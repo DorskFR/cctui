@@ -38,13 +38,15 @@ pub fn decide(facts: &TurnFacts) -> Option<DeclareOutcomeRequest> {
 }
 
 /// The turn starts at the newest non-meta user message; an outcome whose
-/// `turn_seq` is at or past it belongs to this turn.
+/// `turn_seq` is at or past it belongs to this turn. Codex messages are stored
+/// as their raw item, without a role.
 macro_rules! turn_start {
     ($session:literal) => {
         concat!(
             "COALESCE((SELECT id FROM stream_events WHERE session_id = ",
             $session,
-            " AND event_type = 'message' AND payload->>'role' = 'user' \
+            " AND event_type = 'message' \
+               AND (payload->>'role' = 'user' OR payload->>'type' = 'userMessage') \
                AND (payload->'meta') IS DISTINCT FROM 'true'::jsonb \
              ORDER BY id DESC LIMIT 1), 0)"
         )
@@ -66,7 +68,7 @@ pub(super) const FACTS_SQL: &str = concat!(
                         WHEN 'string' THEN se.payload->>'content' END) \
          FROM stream_events se \
          WHERE se.session_id = $1 AND se.event_type = 'message' \
-           AND se.payload->>'role' = 'assistant' \
+           AND (se.payload->>'role' = 'assistant' OR se.payload->>'type' = 'agentMessage') \
            AND (se.payload->'meta') IS DISTINCT FROM 'true'::jsonb AND se.id > turn.start \
          ORDER BY se.id DESC LIMIT 1) AS final_text, \
         (SELECT count(*) FROM session_user_actions \
@@ -77,6 +79,7 @@ pub(super) const FACTS_SQL: &str = concat!(
     FROM turn"
 );
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn evaluate<S: SessionsContext>(state: &S, session_id: &str) -> Result<(), AppError> {
     let mut tx = state.pool().begin().await?;
     super::lock_session(&mut tx, session_id).await?;

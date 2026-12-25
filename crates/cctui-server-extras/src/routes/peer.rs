@@ -20,7 +20,7 @@ use cctui_proto::api::PeerMessageRequest;
 use crate::context::ExtrasContext;
 use crate::peer_policy::{self, Refusal, Relation, SessionNode};
 use cctui_server_kernel::error::AppError;
-use cctui_server_kernel::sessions_types::Incoming;
+use cctui_server_kernel::sessions_types::{Incoming, peer_message_key};
 
 pub use cctui_server_kernel::peer_limits::{
     HISTORY_PER_MIN, Limiter, MAX_MESSAGE_BYTES, SEND_PER_MIN, limiter,
@@ -110,7 +110,8 @@ pub struct Origin<'a> {
 /// `bus::dispatch` resolves the target's own machine and routes across replicas,
 /// so this is transport-agnostic. A session mid-turn is not special-cased:
 /// it receives the turn exactly as it would a message the human sent while it was
-/// working.
+/// working. One that a follow-up is taking over from receives nothing: it may be
+/// archived before it answers, and the follow-up would not know of the turn.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %target_id))]
 pub async fn deliver(
     state: &impl ExtrasContext,
@@ -126,9 +127,18 @@ pub async fn deliver(
         text: &text,
         ask: from.ask,
     };
-    if target_state == "live" && from.source != PERSON && state.hold_cold(&message).await.is_some()
-    {
-        return Delivery::HeldCold;
+    if target_state == "live" {
+        match state.refuse_while_pending(state.pool(), target_id).await {
+            Ok(()) => {}
+            Err(AppError::Status(..)) => return Delivery::FollowupStarting,
+            Err(err) => {
+                tracing::warn!(target = %target_id, %err, "follow-up state unknown, turn not sent");
+                return Delivery::Offline;
+            }
+        }
+        if from.source != PERSON && state.hold_cold(&message).await.is_some() {
+            return Delivery::HeldCold;
+        }
     }
     cctui_server_kernel::peer_session::deliver(
         state.pool(),
@@ -303,7 +313,8 @@ pub async fn message_peer<S: ExtrasContext>(
 
     let text = envelope(&caller, body);
     let auto = cctui_proto::api::auto_followup::SendFollowup::Auto;
-    if let Some(followed) = state.route(None, &target.id, auto, &text, None).await? {
+    let key = peer_message_key(&session_id);
+    if let Some(followed) = state.route(None, &target.id, auto, &text, Some(&key)).await? {
         let note = format!("sent a peer message to {} as a follow-up", target.label());
         audit(state.pool(), &session_id, &note).await;
         return Ok(Json(json!({

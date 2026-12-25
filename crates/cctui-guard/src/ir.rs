@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::parser::{
     JudgeQuestion, ParseError, Step, expand_set, parse_prompt_sets, parse_rules_imports,
-    parse_steps, parse_transitions, step_heading_numbers,
+    parse_steps, parse_transitions, starts_rule, step_heading_numbers,
 };
 
 /// The IR schema version. Authored as a `[guard]: v1` header line (or the
@@ -346,7 +346,7 @@ fn above_steps(markdown: &str) -> Vec<&str> {
 fn parse_version_header(markdown: &str) -> Result<Version, ParseError> {
     for stripped in above_steps(markdown) {
         let lower = stripped.to_ascii_lowercase();
-        if lower.starts_with("[guard]") {
+        if starts_rule(&lower, "[guard]") {
             let value = stripped.split_once(':').map_or("", |(_, v)| v.trim());
             let digits = value.trim_start_matches(['v', 'V']).trim();
             return match digits {
@@ -369,7 +369,7 @@ fn parse_version_header(markdown: &str) -> Result<Version, ParseError> {
 fn parse_network_default_header(markdown: &str) -> Result<Option<NetworkDefault>, ParseError> {
     for stripped in above_steps(markdown) {
         let lower = stripped.to_ascii_lowercase();
-        if lower.starts_with("[network-default]") {
+        if starts_rule(&lower, "[network-default]") {
             let value = stripped.split_once(':').map_or("", |(_, v)| v.trim()).to_ascii_lowercase();
             return match value.as_str() {
                 "allow" => Ok(Some(NetworkDefault::Allow)),

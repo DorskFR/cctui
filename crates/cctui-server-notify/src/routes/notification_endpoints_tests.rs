@@ -115,6 +115,28 @@ async fn a_browser_subscribing_twice_keeps_one_row() {
 }
 
 #[tokio::test]
+async fn a_shared_browser_belongs_to_the_user_who_subscribed_last() {
+    let Some(state) = state("notif_endpoints_shared_browser").await else { return };
+    let (alice, bob) = (user(&state).await, user(&state).await);
+    let shared = push_subscription("https://1.1.1.1/push/shared");
+    add(&state, alice, "web_push", shared.clone()).await.unwrap();
+    let phone =
+        add(&state, alice, "web_push", push_subscription("https://1.1.1.1/push/phone")).await;
+    let phone = phone.unwrap().id;
+
+    let mut guessed = shared.clone();
+    guessed["keys"]["auth"] = json!("b3RoZXI");
+    add(&state, bob, "web_push", guessed).await.unwrap();
+    assert_eq!(listed(&state, alice).await.len(), 2, "an address alone takes nothing away");
+
+    let bobs = add(&state, bob, "web_push", shared).await.unwrap().id;
+    let ids = |all: Vec<NotificationEndpoint>| all.iter().map(|e| e.id).collect::<Vec<_>>();
+    assert_eq!(ids(listed(&state, alice).await), [phone], "her other browser stays");
+    assert_eq!(ids(listed(&state, bob).await), [bobs]);
+    drop_users(&state, &[alice, bob]).await;
+}
+
+#[tokio::test]
 async fn an_ntfy_token_is_sealed_and_never_returned() {
     cctui_server_kernel::crypto::install_vault_key(vec![0x5a; 32]);
     let Some(state) = state("notif_endpoints_ntfy_token").await else { return };

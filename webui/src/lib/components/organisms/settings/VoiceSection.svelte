@@ -145,6 +145,12 @@
 						label={m.settings_voice_sent_sound_label()}
 					/>
 				</SettingRow>
+				<SettingRow label={m.settings_voice_mute_label()} help={m.settings_voice_mute_help()}>
+					<Switch
+						bind:checked={() => settings.voice.voiceMute, (v) => settings.setVoice({ voiceMute: v })}
+						label={m.settings_voice_mute_label()}
+					/>
+				</SettingRow>
 				<SettingRow label={m.settings_voice_bargein_label()} help={m.settings_voice_bargein_help()}>
 					<Switch
 						bind:checked={() => settings.voice.bargeIn, (v) => settings.setVoice({ bargeIn: v })}

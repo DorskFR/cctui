@@ -4,6 +4,8 @@
 //! starts. Nothing here can touch the hook policy, the soft limits or the
 //! scrubbing of secrets.
 
+use std::collections::HashSet;
+
 use cctui_proto::api::SpawnRequest;
 use cctui_proto::api::profiles::AutoModeRules;
 use serde_json::{Value, json};
@@ -87,6 +89,7 @@ impl Overrides {
 }
 
 /// The overrides of a launch.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn of(pool: &PgPool, key: &str) -> sqlx::Result<Overrides> {
     let found: Option<Row> = sqlx::query_as(
         "SELECT auto_mode, allow_worktrees, skip_rules FROM session_overrides \
@@ -99,6 +102,7 @@ pub async fn of(pool: &PgPool, key: &str) -> sqlx::Result<Overrides> {
 }
 
 /// Keep the auto mode rules of the profile a Claude Code session starts with.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn remember_profile(
     pool: &PgPool,
     spawn_key: &str,
@@ -124,6 +128,7 @@ pub async fn remember_profile(
 
 /// Keep what `req` chose that the session will not show: to run without an
 /// account, and a speed. Its follow-ups are launched with the same.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn remember_launch(pool: &PgPool, spawn_key: &str, req: &SpawnRequest) {
     let named = req.account.as_deref().is_some_and(|a| !a.trim().is_empty());
     let own_login = req.no_account && !named;
@@ -153,6 +158,7 @@ pub async fn remember_launch(pool: &PgPool, spawn_key: &str, req: &SpawnRequest)
 /// A list its own profile brings replaces that list, the others are the
 /// source's. Without this a session could shed its rules by starting another.
 /// What a person allowed the one session stays with it.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn inherit(pool: &PgPool, new_key: &str, source: &str) {
     let done = sqlx::query(
         "INSERT INTO session_overrides (session_key, auto_mode) \
@@ -170,8 +176,30 @@ pub async fn inherit(pool: &PgPool, new_key: &str, source: &str) {
     }
 }
 
-/// Later launches ask by session id: copy what the launch key holds, save the
-/// right to answer for children, which a person gives to one session.
+/// Give a fork the speed that was chosen for its source, and return it. `None`:
+/// nobody chose one, the account decides.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %new_key))]
+pub async fn inherit_speed(pool: &PgPool, new_key: &str, source: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "INSERT INTO session_overrides (session_key, service_tier) \
+         SELECT $1, service_tier FROM session_overrides \
+          WHERE session_key = $2 AND service_tier IS NOT NULL \
+         ON CONFLICT (session_key) DO UPDATE SET service_tier = EXCLUDED.service_tier \
+         RETURNING service_tier",
+    )
+    .bind(new_key)
+    .bind(source)
+    .fetch_optional(pool)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(%new_key, %source, error = %e, "the speed was not inherited");
+        None
+    })
+}
+
+/// Later launches ask by session id: copy what the launch key holds, save what
+/// a person gives to one session: the right to answer for its children, and
+/// auto-approve.
 pub async fn claim(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
     let Some(spawn_key) = spawn_key.filter(|k| *k != session_id) else { return };
     let done = sqlx::query(
@@ -192,6 +220,7 @@ pub async fn claim(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
 }
 
 /// Change what is `Some`; the rest stays.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn set(
     pool: &PgPool,
     session_id: &str,
@@ -212,6 +241,39 @@ pub async fn set(
     .fetch_one(pool)
     .await?;
     Ok(row.into())
+}
+
+/// Those of `sessions` whose tool permission prompts are answered `allow`
+/// without asking.
+///
+/// Distinct from the agent's own `auto` permission mode: it works in `ask`
+/// mode too.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn auto_approving(pool: &PgPool, sessions: &[String]) -> sqlx::Result<HashSet<String>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT session_key FROM session_overrides \
+          WHERE session_key = ANY($1) AND auto_approve",
+    )
+    .bind(sessions)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// `false` when there is no such session.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn set_auto_approve(pool: &PgPool, session_id: &str, on: bool) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "INSERT INTO session_overrides (session_key, auto_approve) \
+         SELECT id, $2 FROM sessions WHERE id = $1 \
+         ON CONFLICT (session_key) DO UPDATE SET \
+             auto_approve = EXCLUDED.auto_approve, updated_at = now()",
+    )
+    .bind(session_id)
+    .bind(on)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
 }
 
 /// The JSON a profile stores: `{}` clears its rules, `None` leaves them.

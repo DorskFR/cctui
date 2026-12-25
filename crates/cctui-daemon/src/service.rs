@@ -87,7 +87,7 @@ pub fn print_unit() {
     if cfg!(target_os = "macos") {
         print!("{}", macos::rendered_plist().unwrap_or_else(|_| PLIST_TEMPLATE.into()));
     } else {
-        print!("{UNIT_TEMPLATE}");
+        print!("{}", linux::render_unit(&crate::childenv::child_path()));
     }
 }
 
@@ -214,8 +214,21 @@ pub(crate) mod linux {
             .status();
     }
 
+    /// systemd starts a user unit with a `PATH` of its own, which misses what
+    /// a shell's startup files add (nvm, mise). `service install` runs in the
+    /// user's terminal, so the unit takes over that one, as the plist does.
+    pub fn render_unit(path: &str) -> String {
+        let path = path.replace('\\', r"\\").replace('"', "\\\"").replace('%', "%%");
+        UNIT_TEMPLATE.replacen(
+            "[Service]\n",
+            &format!("[Service]\nEnvironment=\"PATH={path}\"\n"),
+            1,
+        )
+    }
+
     fn write_unit(path: &Path) -> Result<()> {
-        std::fs::write(path, UNIT_TEMPLATE).with_context(|| format!("write {}", path.display()))?;
+        std::fs::write(path, render_unit(&crate::childenv::child_path()))
+            .with_context(|| format!("write {}", path.display()))?;
         Ok(())
     }
 }
@@ -459,6 +472,15 @@ mod tests {
             UNIT_TEMPLATE.lines().any(|l| l.trim() == "OOMPolicy=continue"),
             "an OOM-killed agent tool must not stop the unit and kill every session:\n{UNIT_TEMPLATE}"
         );
+    }
+
+    #[test]
+    fn the_linux_service_searches_where_the_terminal_does() {
+        let unit = linux::render_unit("/home/u/.nvm/versions/node/v22/bin:/a \"b\" 100%:/bin");
+        let service = unit.split("[Service]\n").nth(1).unwrap();
+        let want = r#"Environment="PATH=/home/u/.nvm/versions/node/v22/bin:/a \"b\" 100%%:/bin""#;
+        assert_eq!(service.lines().next(), Some(want));
+        assert_eq!(unit.lines().count(), UNIT_TEMPLATE.lines().count() + 1);
     }
 
     #[test]

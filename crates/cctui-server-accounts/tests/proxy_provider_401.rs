@@ -195,6 +195,7 @@ impl Fixture {
         for ddl in [
             "CREATE TEMP TABLE users (LIKE public.users INCLUDING ALL)",
             "CREATE TEMP TABLE machines (LIKE public.machines INCLUDING ALL)",
+            "CREATE TEMP TABLE machine_launches (LIKE public.machine_launches INCLUDING ALL)",
             "CREATE TEMP TABLE accounts (LIKE public.accounts INCLUDING ALL)",
             "CREATE TEMP TABLE account_providers (LIKE public.account_providers INCLUDING ALL)",
             "CREATE TEMP TABLE session_tokens (LIKE public.session_tokens INCLUDING ALL)",

@@ -77,6 +77,15 @@ pub struct VoiceQueued {
     pub urgent: bool,
 }
 
+/// Said to the page itself, not to a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceCommand {
+    Mute,
+    Unmute,
+}
+
 /// Browser → server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
@@ -99,6 +108,11 @@ pub enum VoiceClientMsg {
     /// The next binary frame is a non-final part of the utterance; a binary
     /// frame without this marker ends it, so a bare binary is a whole utterance.
     Part {},
+    /// The next binary frame is a short piece of what the microphone hears, only
+    /// to tell whether it is a [`VoiceCommand`]: it is part of no utterance, and
+    /// nothing of it is kept, sent on or told. Only to a server that said
+    /// `commands`.
+    Peek {},
     /// The streamed utterance ended with no more audio to send.
     UtteranceEnd {},
     /// The user started talking: a message held for more speech keeps waiting.
@@ -186,6 +200,9 @@ pub enum VoiceClientMsg {
         /// Spoken language, e.g. `fr`; empty or `auto` for the instance default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         language: Option<String>,
+        /// An utterance that is only a [`VoiceCommand`] to mute is one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commands: Option<bool>,
     },
 }
 
@@ -197,6 +214,12 @@ pub enum VoiceServerMsg {
     /// What the utterance was heard as, before it goes to the session.
     Transcript {
         text: String,
+    },
+    /// This server knows `peek`. Answers a `mode` that turns `commands` on.
+    Commands {},
+    /// What a `peek` or an utterance was, and nothing else.
+    Command {
+        command: VoiceCommand,
     },
     State {
         state: VoiceState,
@@ -351,7 +374,8 @@ mod tests {
                 barge_in: Some(false),
                 spoken_style: Some(SpokenStyle::Verbose),
                 voice: None,
-                language: None
+                language: None,
+                commands: None
             }
         );
         let legacy: VoiceClientMsg =
@@ -362,7 +386,8 @@ mod tests {
                 barge_in: None,
                 spoken_style: None,
                 voice: Some("harper".into()),
-                language: None
+                language: None,
+                commands: None
             }
         );
         let state =
@@ -404,6 +429,11 @@ mod tests {
     fn utterance_part_markers_are_bare_tags() {
         let part = serde_json::to_string(&VoiceClientMsg::Part {}).unwrap();
         assert_eq!(part, r#"{"type":"part"}"#);
+        let peek: VoiceClientMsg = serde_json::from_str(r#"{"type":"peek"}"#).unwrap();
+        assert_eq!(peek, VoiceClientMsg::Peek {});
+        let command = VoiceServerMsg::Command { command: VoiceCommand::Unmute };
+        let command = serde_json::to_string(&command).unwrap();
+        assert_eq!(command, r#"{"type":"command","command":"unmute"}"#);
         let end: VoiceClientMsg = serde_json::from_str(r#"{"type":"utterance_end"}"#).unwrap();
         assert_eq!(end, VoiceClientMsg::UtteranceEnd {});
         let now = serde_json::to_string(&VoiceClientMsg::SendNow {}).unwrap();

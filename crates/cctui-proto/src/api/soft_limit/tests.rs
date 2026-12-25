@@ -257,6 +257,30 @@ fn a_refusal_says_window_use_cap_and_reset() {
     );
 }
 
+/// A length the upstream reports counts, not the usual one of the key it is filed under.
+#[test]
+fn a_thirty_day_window_is_paced_over_thirty_days() {
+    const DAY: i64 = 24 * HOUR;
+    let limits =
+        caps(&[(KEY_WEEKLY_ALL, SoftLimit { pace_cap: Some(1.5), ..SoftLimit::default() })]);
+    let on_day = |day: i64, used: f64| {
+        let resets_at = (now() + Duration::seconds((30 - day) * DAY)).to_rfc3339();
+        normalize_usage_windows(&json!({
+            "five_hour": { "utilization": used, "resets_at": resets_at, "window_seconds": 30 * DAY },
+        }))
+    };
+    let pace = |windows: &[UsageWindow]| {
+        crate::api::pace::for_window(now(), &windows[0], None).unwrap().expected_pct
+    };
+    let calm = on_day(24, 60.0);
+    assert!((pace(&calm) - 80.0).abs() < 1e-9);
+    assert_eq!(evaluate_soft_limit(&calm, &limits, None, now()), Decision::Allow);
+    let hasty = on_day(15, 90.0);
+    assert!((pace(&hasty) - 50.0).abs() < 1e-9);
+    let refused = blocked(evaluate_soft_limit(&hasty, &limits, None, now())).unwrap();
+    assert!(refused.2.contains("50% expected by now (1.8x"), "{}", refused.2);
+}
+
 /// Every string up to four characters over the kinds a name can hold: the slug has only
 /// `[a-z0-9._-]`, no dash at either end, does not change when slugged again, and differs from the
 /// name only where a run of other characters became one dash.

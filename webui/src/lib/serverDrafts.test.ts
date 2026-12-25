@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('$app/environment', () => ({ browser: true }));
 
@@ -16,6 +16,9 @@ async function fresh() {
 	const serverMod = await import('./serverDrafts');
 	return { ...draftsMod, serverDrafts: serverMod.serverDrafts };
 }
+
+// The first import compiles the modules, which can outlast a test on a busy machine.
+beforeAll(async () => void (await fresh()), 30_000);
 
 beforeEach(() => {
 	localStorage.clear();
@@ -352,6 +355,24 @@ describe('account boundary', () => {
 		vi.runAllTimers();
 
 		expect(put).not.toHaveBeenCalled();
+	});
+
+	it('a sign-in that ran out sends nothing, and the newer text wins when the person is back', async () => {
+		const { drafts, composerKey, suspendDrafts, serverDrafts } = await fresh();
+		await serverDrafts.load();
+		const key = composerKey('s1');
+		drafts.set(key, 'typed just before');
+		suspendDrafts();
+		drafts.set(composerKey('s2'), 'typed while it closed');
+		await vi.runAllTimersAsync();
+		await serverDrafts.retry();
+		expect(put).not.toHaveBeenCalled();
+
+		get.mockResolvedValueOnce(listOf(key, 'older'));
+		await serverDrafts.load();
+		await vi.runAllTimersAsync();
+		expect(drafts.get(key)).toBe('typed just before');
+		expect(put.mock.calls.map(([, body]) => body.text)).toEqual(['typed just before', 'typed while it closed']);
 	});
 
 	it('pulls again after a failed pull', async () => {

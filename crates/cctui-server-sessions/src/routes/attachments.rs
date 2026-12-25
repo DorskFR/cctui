@@ -34,6 +34,7 @@ fn media_type_for(upload: &RawUpload) -> String {
 ///
 /// `staged_names` are the daemon's final (collision-suffixed) names, index
 /// aligned with `uploads`; a missing entry falls back to the upload name.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn record_uploads<B: SessionsBlobs>(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -46,6 +47,7 @@ pub async fn record_uploads<B: SessionsBlobs>(
 
 /// [`record_uploads`] on an explicit connection, so a caller can pair it with
 /// other writes in one transaction.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn record_uploads_in<B: SessionsBlobs>(
     conn: &mut sqlx::PgConnection,
     session_id: &str,
@@ -78,6 +80,7 @@ pub async fn record_uploads_in<B: SessionsBlobs>(
 
 /// Undo a [`record_uploads`] batch whose operation then failed. Blobs stay:
 /// they are content-addressed and may be shared with another attachment.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn delete_attachments(
     pool: &sqlx::PgPool,
     ids: &[uuid::Uuid],
@@ -97,6 +100,7 @@ pub async fn delete_attachments(
 /// The conversation
 /// matches chips to the paths printed under the message, so the row has to carry
 /// the staged name — which is only known once staging has succeeded.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn set_attachment_names(
     pool: &sqlx::PgPool,
     rows: &[SessionAttachment],
@@ -115,6 +119,7 @@ pub async fn set_attachment_names(
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn list_session_attachments(
     pool: &sqlx::PgPool,
     session_id: &str,
@@ -131,6 +136,7 @@ pub async fn list_session_attachments(
     .await
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn get_session_attachments<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,

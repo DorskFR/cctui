@@ -182,12 +182,15 @@ pub fn reduce_attach(app: &mut App, action: AttachAction) -> Vec<Effect> {
             app.toast(Level::Error, message);
             Vec::new()
         }
-        AttachAction::LargePaste(text)
-            if !app.features.contains(cctui_proto::features::Feature::Uploads) =>
-        {
-            super::reduce(app, super::Action::PasteText(text))
+        AttachAction::LargePaste(text) => {
+            if let Some(effects) = super::paste::into_field(app, &text) {
+                effects
+            } else if app.features.contains(cctui_proto::features::Feature::Uploads) {
+                large_paste(app, text)
+            } else {
+                super::reduce(app, super::Action::PasteText(text))
+            }
         }
-        AttachAction::LargePaste(text) => large_paste(app, text),
         AttachAction::FocusChips => {
             focus_chips(app);
             Vec::new()

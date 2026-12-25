@@ -497,7 +497,8 @@ fn a_set_gives_the_words_it_reaches() {
     finish(cases, &wrong);
 }
 
-/// The engine takes step 0 for "no guard", so a step written with that number is refused.
+/// The engine takes step 0 for "no guard", so a step written with that number is refused, unless
+/// the prompt has no rule at all.
 #[test]
 fn a_step_zero_is_refused() {
     let mut cases = 0;
@@ -506,7 +507,7 @@ fn a_step_zero_is_refused() {
         for rest in ["", "\n[allowed]: Read", "\n[disallowed]: *\n# Step 1\n[allowed]: Read"] {
             cases += 1;
             let text = format!("{heading}{rest}");
-            if parse_steps(&text).is_ok() {
+            if parse_steps(&text).is_ok() != rest.is_empty() {
                 wrong.push(text);
             }
         }

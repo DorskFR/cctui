@@ -386,6 +386,16 @@ fn render_blob_sweep(snap: &Snapshot, out: &mut String) {
     let name = "cctui_blob_sweep_failed_collections_total";
     family(out, name, "counter", "Unreferenced blobs a sweep failed to collect.");
     let _ = writeln!(out, "{name} {}", snap.blob_sweep.failed_collections_total);
+    if let Some(owned) = snap.blob_sweep.store_owned {
+        family(
+            out,
+            "cctui_blob_store_owned",
+            "gauge",
+            "1 when this server deletes leftovers from its external blob store, 0 when deletes \
+             are stopped until a person decides (the log says why).",
+        );
+        let _ = writeln!(out, "cctui_blob_store_owned {}", u8::from(owned));
+    }
     let Some(age) = snap.blob_sweep.oldest_uncollected_age_secs else { return };
     family(
         out,
@@ -552,6 +562,7 @@ mod tests {
                     utilization: 42.5,
                     amount_usd: None,
                     resets_at: None,
+                    window_seconds: None,
                     model_id: None,
                     model_display_name: None,
                 }]),
@@ -611,16 +622,19 @@ mod tests {
         let unknown = render(&empty());
         assert!(unknown.contains("cctui_blob_sweep_failed_collections_total 0"));
         assert!(!unknown.contains("cctui_blob_sweep_oldest_uncollected_age_seconds"));
+        assert!(!unknown.contains("cctui_blob_store_owned"));
         let snap = Snapshot {
             blob_sweep: SweepMetrics {
                 failed_collections_total: 7,
                 oldest_uncollected_age_secs: Some(90_000),
+                store_owned: Some(false),
             },
             ..empty()
         };
         let text = render(&snap);
         assert!(text.contains("cctui_blob_sweep_failed_collections_total 7"));
         assert!(text.contains("cctui_blob_sweep_oldest_uncollected_age_seconds 90000"));
+        assert!(text.contains("cctui_blob_store_owned 0"));
     }
 
     #[test]

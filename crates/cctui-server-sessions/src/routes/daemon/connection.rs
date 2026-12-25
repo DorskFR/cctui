@@ -34,6 +34,7 @@ const PRIORITY_CAPACITY: usize = 16;
 
 // ---- /api/v1/daemon/ws ----
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn ws<S: SessionsContext>(
     ws: WebSocketUpgrade,
     State(state): State<S>,
@@ -75,6 +76,7 @@ pub async fn ws<S: SessionsContext>(
 /// `dispatch` machine, so a whole fleet shares one machine id and — on the
 /// pre-ephemeral-key path — one key. A per-key cap would refuse them, so they
 /// stay uncapped; the dispatcher bounds how many pods exist.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 async fn dispatch_machine<S: SessionsContext>(state: &S, machine_id: Uuid) -> bool {
     sqlx::query_scalar::<_, String>("SELECT kind FROM machines WHERE id = $1")
         .bind(machine_id)
@@ -115,6 +117,7 @@ async fn handle<S: SessionsContext>(
     }
     if !shared {
         crate::inbox::deliver::wake_machine(&conn.state, machine_id);
+        crate::owed_stops::machine_back(conn.state.pool(), machine_id).await;
     }
     let mut outbound = tokio::spawn(outbound_pump(sink, rx, priority_rx, keepalive));
     let flusher = spawn_bump_flusher(&conn.bumps, conn.state.pool(), conn.state.bus());
@@ -196,6 +199,7 @@ impl<S: SessionsContext> Conn<S> {
         }
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn register(
         &self,
         tx: &mpsc::Sender<DaemonFrameDown>,
@@ -282,8 +286,14 @@ impl<S: SessionsContext> Conn<S> {
                     None => return false,
                 }
             }
-            if let Some(local_id) = preview_session(&frame)
-                && !self.owners.reaches(self.state.pool(), local_id).await
+            if !takes_preview(
+                &mut self.owners,
+                self.state.pool(),
+                self.state.bus(),
+                self.id,
+                &frame,
+            )
+            .await
             {
                 continue;
             }
@@ -349,6 +359,7 @@ impl<S: SessionsContext> Conn<S> {
     /// bus's `unregister_daemon` applies the same-channel guard. The
     /// presence row mirrors it, with its own pod guard for the cross-pod twin
     /// of the same race.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn close(&self, tx: &mpsc::Sender<DaemonFrameDown>) {
         let (state, machine_id) = (&self.state, self.machine_id);
         let sessions: Vec<String> =
@@ -360,10 +371,14 @@ impl<S: SessionsContext> Conn<S> {
             state.unregister_conn(kind, session, self.id).await;
         }
         // Detach, don't close: a rolling restart reconnects the daemon (maybe
-        // on another pod) and it re-announces these previews by id.
+        // on another pod) and it re-announces these previews by id. Those of a
+        // session it brought back on a newer connection are already served there.
         for session in &sessions {
-            state.preview_detach_session(session).await;
+            if !on_another_conn(state.bus(), machine_id, session, self.id) {
+                state.preview_detach_session(session).await;
+            }
         }
+        state.preview_drop_streams_of(self.id);
         let newest = state.bus().unregister_daemon(machine_id, self.id, tx);
         if newest {
             state.auth_recovery_daemons().remove(&machine_id);
@@ -396,6 +411,30 @@ impl<S: SessionsContext> Conn<S> {
     }
 }
 
+/// Whether `conn` may act on the session of a preview frame; true for any other
+/// frame. A port opened for a session of its own makes it the session's connection.
+async fn takes_preview(
+    owners: &mut SessionOwners,
+    pool: &sqlx::PgPool,
+    bus: &crate::bus::Bus,
+    conn: Uuid,
+    frame: &DaemonFrameUp,
+) -> bool {
+    let Some(local_id) = preview_session(frame) else { return true };
+    if !owners.reaches(pool, local_id).await {
+        return false;
+    }
+    if matches!(frame, DaemonFrameUp::PreviewOpen { .. }) {
+        claim_announced(owners, pool, bus, conn, local_id).await;
+    }
+    true
+}
+
+/// Whether a connection of `machine` other than `conn` has `session` by now.
+fn on_another_conn(bus: &crate::bus::Bus, machine: Uuid, session: &str, conn: Uuid) -> bool {
+    bus.session_conn(machine, session).is_some_and(|holder| holder != conn)
+}
+
 /// The session a preview frame opens or closes a port for.
 fn preview_session(frame: &DaemonFrameUp) -> Option<&str> {
     match frame {
@@ -407,6 +446,7 @@ fn preview_session(frame: &DaemonFrameUp) -> Option<&str> {
 
 /// Every flapping connect re-emits under one collapse key: flaps from all replicas land
 /// on one notice, and repeats update it instead of pinging again.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, machine_id = %machine_id))]
 async fn report_connect_flap<S: SessionsContext>(state: &S, machine_id: Uuid, user_id: Uuid) {
     let Some(flap) = state.connect_tracker().record(machine_id) else {
         return;
@@ -472,6 +512,7 @@ async fn admitted(owners: &mut SessionOwners, pool: &sqlx::PgPool, local_id: &st
 /// `false` when one of them cannot be loaded. The connection must end then: a
 /// daemon that hears nothing would send on without masking, or without the rows
 /// the server is missing.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn send_initial_frames<S: SessionsContext>(
     state: &S,
     machine_id: Uuid,
@@ -579,6 +620,27 @@ mod tests {
         let pool = cctui_server_kernel::test_support::unreachable_pool();
         let mut owners = super::SessionOwners::new(Uuid::new_v4(), Uuid::new_v4());
         assert_eq!(super::admitted(&mut owners, &pool, "s").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_dead_connection_gives_up_only_the_sessions_no_newer_one_has() {
+        use super::on_another_conn;
+        use uuid::Uuid;
+
+        let bus = crate::bus::Bus::new(Box::new(crate::bus::NoopTransport));
+        let (machine, old, new) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (old_tx, _old_rx) = tokio::sync::mpsc::channel(1);
+        let (new_tx, _new_rx) = tokio::sync::mpsc::channel(1);
+        bus.register_exclusive_daemon(machine, old, old_tx);
+        bus.bind_session_conn("back", old);
+        bus.bind_session_conn("gone", old);
+        assert!(!on_another_conn(&bus, machine, "back", old));
+
+        bus.register_exclusive_daemon(machine, new, new_tx);
+        bus.bind_session_conn("back", new);
+        assert!(on_another_conn(&bus, machine, "back", old));
+        assert!(!on_another_conn(&bus, machine, "gone", old));
+        assert!(!on_another_conn(&bus, machine, "never announced", old));
     }
 
     #[tokio::test(start_paused = true)]

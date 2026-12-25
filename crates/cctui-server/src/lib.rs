@@ -119,6 +119,14 @@ pub async fn run() -> anyhow::Result<()> {
     serve(&config, app, &state).await
 }
 
+async fn drop_replaced_tokens(pool: sqlx::PgPool) {
+    match cctui_server_kernel::store::tokens::drop_all_replaced(&pool).await {
+        Ok(0) => {}
+        Ok(rows) => tracing::info!(rows, "dropped session tokens that were replaced"),
+        Err(err) => tracing::warn!(%err, "replaced session tokens not dropped"),
+    }
+}
+
 /// `check-plugin-archive <archive.tgz> <id> <version>`: the catalog check's
 /// hook into the installer's own validation.
 fn check_plugin_archive(args: &[String]) -> anyhow::Result<()> {
@@ -473,6 +481,8 @@ async fn start_background_tasks(state: &AppState) {
         let search = state.config.features.contains(Feature::TranscriptSearch);
         move || index_backfill::task(pool.clone(), search)
     });
+
+    tokio::spawn(drop_replaced_tokens(state.pool.clone()));
 
     // Off the startup path: every replica sweeps, and the scan is IO over a
     // shared volume.
@@ -1334,6 +1344,7 @@ async fn reaper_sweep(state: &AppState) {
     let archived = auto_archive_stale(state).await;
     auto_archive::sweep(state).await;
     cctui_server_sessions::undo_window::revoke_orphaned_tokens(state).await;
+    cctui_server_sessions::owed_stops::sweep(state).await;
     dispatch_archive::sweep(state).await;
     let events_pruned = cctui_server_kernel::state_events::prune(&state.pool).await;
     if archived > 0 || events_pruned > 0 {
@@ -1826,6 +1837,7 @@ mod tests {
             "DELETE /labels/{id} Bearer Write",
             "PATCH /labels/{id} Bearer Write",
             "GET /machines/resources Bearer Authenticated",
+            "DELETE /machines/{machine_id} Bearer HumanWrite",
             r#"GET /machines/{machine_id}/adapters Bearer Resource(Machine, Read, Path("machine_id"))"#,
             "DELETE /machines/{machine_id}/adapters/{adapter} Bearer Scope(Admin)",
             "PUT /machines/{machine_id}/adapters/{adapter} Bearer Scope(Admin)",
@@ -1968,7 +1980,7 @@ mod tests {
             r#"GET /sessions/{id}/previews Bearer Resource(Session, Read, Path("id"))"#,
             r#"POST /sessions/{id}/previews/{pid}/ticket Bearer Resource(Session, Read, Path("id"))"#,
             r#"GET /sessions/{id}/rebinds Bearer Resource(Session, Read, Path("id"))"#,
-            r#"GET /sessions/{id}/result Bearer Resource(Session, Read, Path("id"))"#,
+            r#"GET /sessions/{id}/result Bearer Resource(SessionResult, Read, Path("id"))"#,
             r#"POST /sessions/{id}/resume Bearer Resource(Session, Write, Path("id"))"#,
             r#"DELETE /sessions/{id}/room Bearer Resource(Session, Write, Path("id"))"#,
             r#"PUT /sessions/{id}/room Bearer Resource(Session, Write, Path("id"))"#,
@@ -2129,6 +2141,7 @@ mod feature_gate_tests {
         "POST /sessions/register",
         "GET /sessions/recent-dirs",
         "GET /machines/resources",
+        "DELETE /machines/{machine_id}",
         "GET /machines/{machine_id}/status",
         "GET /machines/{machine_id}/adapters",
         "PUT /machines/{machine_id}/adapters/{adapter}",

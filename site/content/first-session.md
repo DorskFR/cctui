@@ -4,7 +4,7 @@ title: Start a first session
 description: Start an agent on your machine from the web page, answer its permission question and send it a message.
 ---
 
-This page starts one agent in an empty folder, lets it ask for permission, and answers it. It takes an [installed server](/install/) and an [enrolled machine](/enroll/).
+This page starts one agent in an empty folder from the web page, lets it ask for permission, and answers it. It takes an [installed server](/install/) and an [enrolled machine](/enroll/). If you used the [Quick start](/), its session already waits for you: go on at [Answer the questions](#answer-the-questions).
 
 ## Before you start
 

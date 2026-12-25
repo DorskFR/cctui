@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { tick, untrack } from 'svelte';
+	import { flushSync, tick, untrack } from 'svelte';
 	import type { FollowupReason } from '@bindings/FollowupReason';
 	import type { FollowupResponse } from '@bindings/FollowupResponse';
 	import type { SendFollowup } from '@bindings/SendFollowup';
@@ -36,13 +36,13 @@
 	import SendButton from './SendButton.svelte';
 	import VoiceControls from './VoiceControls.svelte';
 	import ComposerVoiceOverlay from './ComposerVoiceOverlay.svelte';
-	import LiveVoiceBar from './LiveVoiceBar.svelte';
 	import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 	import { DictationSession } from '#lib/voice/dictationSession.svelte.ts';
 	import { liveSession } from '#lib/voice/liveSession.svelte.ts';
 	import { pushToTalk } from '#lib/voice/pushToTalk.ts';
 	import { CacheColdClock } from './cacheCold.svelte';
 	import { followupDue } from './contextMeter';
+	import { removeFileToken } from '#lib/attachments.ts';
 	import { PromptAttachments } from '#lib/promptAttachments.svelte.ts';
 	import { filePickGuard } from '#lib/filePickGuard.ts';
 	import { scheduleBody } from './scheduleBody';
@@ -107,6 +107,7 @@
 
 	let focused = $state(false);
 	const voiceLive = $derived(live?.active === true);
+	const callMuted = $derived(live?.muted || live?.asleep);
 	$effect(() => {
 		if (archived && voiceLive) onvoicelive?.();
 	});
@@ -326,6 +327,7 @@
 		revealed = new Set();
 		resetHistoryNav();
 		drafts.clear(composerKey(id));
+		void closeField();
 	}
 
 	/** Start the follow-up with the draft as its instruction. Staged files are
@@ -404,11 +406,69 @@
 		input = draft.text;
 		dictatedDraft = draft.dictated;
 		resetHistoryNav();
-		scroll.textarea?.focus();
+		openField();
 	}
 
 	export function focus() {
-		scroll.textarea?.focus();
+		openField();
+	}
+
+	/** While a call runs, the field's box shows the call until it is opened to
+	 *  type, and for as long as something is typed in it. */
+	let writing = $state(false);
+	/** More than the markers of attached files, which go with what is said. */
+	const typed = $derived(
+		att.files.reduce((text, f) => removeFileToken(text, f.name), input).trim() !== ''
+	);
+	const callLine = $derived(voiceLive && !writing && !typed);
+	let fieldEl = $state<HTMLElement>();
+	let trailEl = $state<HTMLElement>();
+	let lineButton = $state<HTMLButtonElement>();
+	$effect(() => {
+		void sid;
+		void voiceLive;
+		writing = false;
+	});
+
+	/** Focus moves within the event: a phone opens its keyboard only then, and
+	 *  a key that opened the field is typed into it. */
+	function openField() {
+		const covered = callLine;
+		if (voiceLive) {
+			writing = true;
+			flushSync();
+		}
+		const el = scroll.textarea;
+		el?.focus();
+		if (covered) el?.setSelectionRange(el.value.length, el.value.length);
+	}
+
+	async function closeField() {
+		if (!writing) return;
+		const here = !!fieldEl?.contains(document.activeElement);
+		writing = false;
+		await tick();
+		if (here && !coarsePointer) lineButton?.focus();
+	}
+
+	function onFieldBlur(e: FocusEvent) {
+		// The line's own button goes away as the field opens.
+		if (e.target === lineButton) return;
+		// Another window took the focus; it comes back to the field.
+		if (!document.hasFocus()) return;
+		if (e.relatedTarget instanceof Node && trailEl?.contains(e.relatedTarget)) return;
+		if (!typed) writing = false;
+	}
+
+	function pasteOnLine(e: ClipboardEvent) {
+		if (supportsAttachments) att.onPaste(e);
+		const text = e.clipboardData?.getData('text/plain');
+		if (e.defaultPrevented || !text) return;
+		e.preventDefault();
+		openField();
+		input += text;
+		flushSync();
+		scroll.textarea?.setSelectionRange(input.length, input.length);
 	}
 
 	/** Drop a block at the caret (a plugin pane's context), keeping the draft. */
@@ -564,6 +624,12 @@
 	// always-available mod+Enter chord, the redact wrap and the quote toggle are
 	// handled here.
 	function onKey(e: KeyboardEvent) {
+		if (e.key === 'Escape' && writing && !typed) {
+			e.preventDefault();
+			e.stopPropagation();
+			void closeField();
+			return;
+		}
 		if (e.key.toLowerCase() === 'r' && e.shiftKey && (e.ctrlKey || e.metaKey) && !e.altKey) {
 			e.preventDefault();
 			void editSelection(wrapRedacted);
@@ -673,37 +739,60 @@
 				{/if}
 			</span>
 		{/snippet}
-		{#if live && voiceLive}
-			<LiveVoiceBar voice={live} />
-		{/if}
 		<!-- The `#` session-mention panel opens as a dropup above the field
 		     (the composer is pinned to the bottom of the drawer). -->
-		<div class="field">
+		<div
+			class="field"
+			bind:this={fieldEl}
+			onfocusin={(e) => {
+				if (voiceLive && e.target === scroll.textarea) writing = true;
+			}}
+			onfocusout={onFieldBlur}
+		>
 			<InputGroup leading={supportsAttachments || voiceEnabled ? leadingTools : undefined}>
-				<PromptField
-					att={supportsAttachments ? att : undefined}
-					bind:value={input}
-					bind:el={scroll.textarea}
-					excludeId={session.id}
-					{revealed}
-					placement="up"
-					rows={1}
-					autoresize
-					resize="top"
-					maxHeight="40vh"
-					submitOn={coarsePointer ? 'mod-enter' : 'enter'}
-					onsubmit={submit}
-					data-journey="message"
-					aria-label={m.a11y_composer_message()}
-					placeholder={coarsePointer
-						? m.composer_placeholder_message()
-						: m.composer_placeholder_message_enter()}
-					onkeydown={onKey}
-					oninput={() => resetHistoryNav()}
-				/>
+				<div class:covered={callLine}>
+					<PromptField
+						att={supportsAttachments ? att : undefined}
+						bind:value={input}
+						bind:el={scroll.textarea}
+						excludeId={session.id}
+						{revealed}
+						placement="up"
+						rows={1}
+						autoresize
+						resize="top"
+						maxHeight="40vh"
+						submitOn={coarsePointer ? 'mod-enter' : 'enter'}
+						onsubmit={submit}
+						data-journey="message"
+						aria-label={m.a11y_composer_message()}
+						placeholder={coarsePointer
+							? m.composer_placeholder_message()
+							: m.composer_placeholder_message_enter()}
+						onkeydown={onKey}
+						oninput={() => resetHistoryNav()}
+					/>
+				</div>
 				{#snippet trailing()}
-					<span class="trail" bind:offsetWidth={trailW}>
-						{#if dictation.active}
+					<!-- svelte-ignore a11y_no_static_element_interactions -->
+					<span
+						class="trail"
+						bind:this={trailEl}
+						bind:offsetWidth={trailW}
+						onmousedown={(e) => {
+							if (writing) e.preventDefault();
+						}}
+					>
+						{#if live && callLine}
+							<Button
+								size="sm"
+								aria-label={callMuted ? m.voice_live_unmute() : m.voice_live_mute()}
+								title={callMuted ? m.voice_live_unmute() : m.voice_live_mute()}
+								onclick={() => live.toggleMute()}
+							>
+								{callMuted ? m.composer_voice_unmute() : m.composer_voice_mute()}
+							</Button>
+						{:else if dictation.active}
 							<Button
 								variant="primary"
 								size="sm"
@@ -736,8 +825,16 @@
 					</span>
 				{/snippet}
 			</InputGroup>
-			{#if dictation.active}
-				<ComposerVoiceOverlay {dictation} lead={leadW} trail={trailW} />
+			{#if dictation.active || callLine}
+				<ComposerVoiceOverlay
+					{dictation}
+					live={callLine ? live : undefined}
+					lead={leadW}
+					trail={trailW}
+					bind:lineButton
+					onopen={openField}
+					onpaste={pasteOnLine}
+				/>
 			{/if}
 		</div>
 	{/if}
@@ -790,6 +887,10 @@
 	}
 	.field {
 		position: relative;
+	}
+	/* Under the line of the call: out of the tab order, its height kept. */
+	.covered {
+		visibility: hidden;
 	}
 	.trail {
 		display: flex;

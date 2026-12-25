@@ -1,5 +1,5 @@
-//! In memory only: a restart inside the window drops the teardown, and the
-//! daemon's reconcile removes the job instead.
+//! In memory only: a restart inside the window drops the teardown, and
+//! [`crate::owed_stops`] stops the session instead.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,6 +60,7 @@ impl PendingTeardowns {
 /// A restart inside the window loses the teardown. A row is inside the window
 /// while a recent `session.archived` event names it, as subject or descendant;
 /// an archive with no event counts as old.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn revoke_orphaned_tokens<S: SessionsContext>(state: &S) -> usize {
     let ids: Vec<String> = match sqlx::query_scalar(
         "SELECT DISTINCT s.id FROM session_tokens t JOIN sessions s ON s.id = t.session_id \

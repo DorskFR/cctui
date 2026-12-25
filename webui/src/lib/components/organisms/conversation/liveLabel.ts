@@ -2,8 +2,9 @@ import { m } from '#lib/paraglide/messages.js';
 import type { LiveVoice, MicWait } from '#lib/voice/liveVoice.svelte.ts';
 
 export function liveLabel(
-	voice: Pick<LiveVoice, 'status' | 'muted'> & { paused?: boolean; mic?: MicWait | null }
+	voice: Pick<LiveVoice, 'status' | 'muted'> & { asleep?: boolean; paused?: boolean; mic?: MicWait | null }
 ): string {
+	if (voice.asleep && (voice.status === 'listening' || voice.status === 'thinking')) return m.composer_voice_asleep();
 	if (voice.muted && voice.status === 'listening') return m.composer_voice_muted();
 	if (voice.mic && voice.status === 'listening') {
 		return voice.mic === 'opening' ? m.voice_dictate_starting() : m.voice_dictate_no_audio();

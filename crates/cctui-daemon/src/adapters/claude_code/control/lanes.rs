@@ -8,11 +8,12 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
+use super::peer_queue::PeerTurn;
 use super::{AdapterEvent, Driver};
 
 pub(super) struct LaneDone {
     local_id: String,
-    undelivered: Vec<String>,
+    undelivered: Vec<PeerTurn>,
     /// Not done: the op waits for the worker to take a message, or no longer does.
     waiting: Option<bool>,
 }
@@ -23,6 +24,16 @@ struct Lane {
     running: usize,
     waiting: bool,
     stop: CancellationToken,
+    /// Keeps a daemon update out while something is typed. A message that waits
+    /// for the worker can wait for hours and lets it pass.
+    busy: Option<crate::selfupdate::BusyTurn>,
+}
+
+impl Lane {
+    fn set_waiting(&mut self, waiting: bool) {
+        self.waiting = waiting;
+        self.busy = (!waiting).then(crate::selfupdate::BusyTurn::hold);
+    }
 }
 
 /// What lets a delivery wait in its lane for as long as the session lives.
@@ -67,7 +78,7 @@ pub(super) struct CalledOff;
 
 pub(super) struct LaneOutcome {
     pub(super) result: anyhow::Result<()>,
-    pub(super) undelivered: Vec<String>,
+    pub(super) undelivered: Vec<PeerTurn>,
 }
 
 impl From<anyhow::Result<()>> for LaneOutcome {
@@ -167,7 +178,7 @@ fn ordered_session(cmd: &AdapterCommand) -> Option<&str> {
 /// Frees the lane on drop, so a panicking op cannot wedge its session.
 struct LaneTicket {
     local_id: String,
-    undelivered: Vec<String>,
+    undelivered: Vec<PeerTurn>,
     done: mpsc::UnboundedSender<LaneDone>,
 }
 
@@ -198,7 +209,11 @@ impl Driver {
     where
         F: Future<Output = LaneOutcome> + Send + 'static,
     {
-        self.lanes.busy.entry(local_id.to_owned()).or_default().running += 1;
+        let lane = self.lanes.busy.entry(local_id.to_owned()).or_default();
+        lane.running += 1;
+        if !lane.waiting {
+            lane.busy.get_or_insert_with(crate::selfupdate::BusyTurn::hold);
+        }
         let mut ticket = LaneTicket {
             local_id: local_id.to_owned(),
             undelivered: Vec::new(),
@@ -231,23 +246,25 @@ impl Driver {
             Some(true) => return self.release_answers(events, &local_id).await,
             Some(false) => {
                 if let Some(lane) = self.lanes.busy.get_mut(&local_id) {
-                    lane.waiting = false;
+                    lane.set_waiting(false);
                 }
                 return;
             }
             None => {}
         }
         if !undelivered.is_empty() {
-            let queue = self.deferred_peer.entry(local_id.clone()).or_default();
-            for text in undelivered.into_iter().rev() {
-                queue.push_front(text);
-            }
+            self.deferred_peer.settled(&local_id);
+            self.deferred_peer.put_back(&local_id, undelivered);
         }
         if let Some(lane) = self.lanes.busy.get_mut(&local_id) {
             lane.running = lane.running.saturating_sub(1);
             if lane.running > 0 {
                 return;
             }
+        }
+        // A daemon that stops calls its lanes off: the next one goes on.
+        if !self.shutdown.is_cancelled() {
+            self.deferred_peer.settled(&local_id);
         }
         let mut queued = self.lanes.busy.remove(&local_id).unwrap_or_default().queue;
         // What was said before the session was ended is not typed into it any more. Reported as
@@ -276,7 +293,7 @@ impl Driver {
     /// The op of this lane waits: the permission answers behind it go ahead.
     async fn release_answers(&mut self, events: &mpsc::Sender<AdapterEvent>, local_id: &str) {
         let Some(lane) = self.lanes.busy.get_mut(local_id) else { return };
-        lane.waiting = true;
+        lane.set_waiting(true);
         for cmd in std::mem::take(&mut lane.queue) {
             self.route_command(events, cmd).await;
         }
@@ -316,19 +333,33 @@ fn undelivered(err: &anyhow::Error) -> bool {
         || menu == Some(&super::socket::QuestionOpen::BeforeTyping)
 }
 
-pub(super) async fn deliver_in_order(jobs: Vec<(super::reply::ReplyJob, String)>) -> LaneOutcome {
+/// Turns that did not reach the worker come back as `undelivered`. One that
+/// failed after typing began is not tried again: it may have landed.
+pub(super) async fn deliver_in_order(jobs: Vec<(super::reply::ReplyJob, PeerTurn)>) -> LaneOutcome {
     let mut jobs = jobs.into_iter();
-    while let Some((job, text)) = jobs.next() {
+    while let Some((job, turn)) = jobs.next() {
         match Box::pin(job.deliver()).await {
             Ok(()) => {}
             Err(err) if err.is::<CalledOff>() => {
                 return LaneOutcome { result: Err(err), undelivered: Vec::new() };
             }
             Err(err) if undelivered(&err) => {
-                let undelivered = std::iter::once(text).chain(jobs.map(|(_, t)| t)).collect();
+                let undelivered = std::iter::once(turn).chain(jobs.map(|(_, t)| t)).collect();
                 return LaneOutcome { result: Ok(()), undelivered };
             }
-            Err(err) => tracing::warn!(%err, "peer turn not delivered"),
+            Err(err) => {
+                tracing::warn!(%err, "peer turn not delivered");
+                let retry = if err.is::<super::reply::WorkerDown>() {
+                    turn.clone().failed(std::time::Instant::now())
+                } else {
+                    None
+                };
+                if let Some(turn) = retry {
+                    let undelivered = std::iter::once(turn).chain(jobs.map(|(_, t)| t)).collect();
+                    return LaneOutcome { result: Ok(()), undelivered };
+                }
+                job.report_lost(&turn, &err).await;
+            }
         }
     }
     Ok(()).into()

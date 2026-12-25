@@ -438,6 +438,18 @@ impl SpeechClient {
         language: Option<&str>,
         model: Option<&str>,
     ) -> Result<String, SpeechError> {
+        self.transcribe_unseen(audio, mime, language, model).await
+    }
+
+    /// As [`Self::transcribe`], without a span: nobody may see that something
+    /// was said. No span or log line belongs in here or in what it calls.
+    pub async fn transcribe_unseen(
+        &self,
+        audio: Bytes,
+        mime: &str,
+        language: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<String, SpeechError> {
         if !self.can_transcribe() {
             return Err(SpeechError::NotConfigured);
         }
@@ -535,6 +547,7 @@ impl SpeechClient {
         Ok(stream)
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn speech_request(
         &self,
         text: &str,
@@ -558,6 +571,7 @@ impl SpeechClient {
 
     /// `wanted`, else the instance voice; when the model lists voices
     /// without it, the instance voice if listed, else the model's first.
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn resolve_voice(&self, wanted: Option<&str>) -> String {
         let instance = self.config.tts_voice.as_str();
         let voice = wanted.unwrap_or(instance);
@@ -852,6 +866,23 @@ mod tests {
         assert_eq!(span.target, "otel");
         assert_eq!(span.field("code.function.name"), Some("transcribe"));
         assert_eq!(span.field("audio_bytes"), Some("4"));
+    }
+
+    #[tokio::test]
+    async fn transcribe_unseen_emits_no_span_and_no_log_line() {
+        use cctui_server_kernel::test_support::spans::SpanCapture;
+
+        let (base, _) = mock(serde_json::json!([])).await;
+        let c = client(&base, None);
+        let capture = SpanCapture::default();
+        let _guard = capture.install();
+        let audio = Bytes::from_static(b"OggS");
+        let heard = c.transcribe_unseen(audio, "audio/ogg", None, None).await.unwrap();
+        assert_eq!(heard, "hello there");
+        let mut seen = capture.spans();
+        seen.extend(capture.events());
+        seen.retain(|s| s.target == "otel" || s.target.starts_with("cctui"));
+        assert!(seen.is_empty(), "{seen:?}");
     }
 
     #[tokio::test]

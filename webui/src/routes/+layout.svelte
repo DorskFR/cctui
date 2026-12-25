@@ -151,6 +151,8 @@
 	};
 
 	$effect(() => auth.onSignOut(() => void purgeQueryCache(queryClient, persister)));
+	$effect(() => auth.onSignOut(() => ws.holdMessages()));
+	$effect(() => auth.onForget(() => ws.forgetMessages()));
 
 	// Restore-time reconciliation: drop persisted conversations, and IndexedDB
 	// attachment records, whose session is archived or no longer in the
@@ -205,8 +207,10 @@
 
 	// Keep the websocket alive whenever we hold a valid cookie session.
 	$effect(() => {
-		if (workspaceAvailable === true && auth.isAuthed) ws.connect();
-		else ws.disconnect();
+		if (workspaceAvailable === true && auth.isAuthed) {
+			ws.resumeMessages();
+			ws.connect();
+		} else ws.disconnect();
 	});
 
 	$effect(() => ws.onSessionEnded((ev) => sessionFailureToast(ev, (href) => void goto(href))));

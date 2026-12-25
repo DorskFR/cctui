@@ -103,11 +103,13 @@ pub fn judge(s: &Signals, now: DateTime<Utc>) -> Option<Cold> {
         return None;
     }
     let lost = u64::try_from(est_tokens).unwrap_or(0);
+    let model = s.model.as_deref();
+    let one_hour = crate::cache_bust::one_hour_cache(s.adapter_id.as_deref(), model, s.short_cache);
     Some(Cold {
         idle_secs: idle.num_seconds(),
         ttl_secs,
         est_tokens,
-        est_usd: crate::cache_bust::lost_usd(s.catalog.as_ref(), s.model.as_deref(), lost),
+        est_usd: crate::cache_bust::lost_usd(s.catalog.as_ref(), model, lost, one_hour),
     })
 }
 
@@ -145,6 +147,24 @@ mod tests {
         assert!(judge(&new, now).is_none(), "half an hour");
         let other = Signals { adapter_id: Some("opencode".into()), ..new };
         assert!(judge(&other, now).is_none(), "the model decides, not the harness");
+    }
+
+    #[test]
+    fn the_price_is_that_of_the_cache_the_account_writes() {
+        let now = Utc::now();
+        let hour = Signals {
+            model: Some("claude-opus-5".into()),
+            catalog: Some(serde_json::json!([{
+                "model": "claude-opus-5",
+                "price_input_per_mtok": 15.0,
+                "price_cached_input_per_mtok": 1.5,
+            }])),
+            ..idle(90, now)
+        };
+        let usd = |s: &Signals| judge(s, now).unwrap().est_usd;
+        assert!((usd(&hour) - (331_000.0 * 28.5 / 1_000_000.0)).abs() < 1e-9);
+        let short = Signals { short_cache: true, ..hour };
+        assert!((usd(&short) - (331_000.0 * 17.25 / 1_000_000.0)).abs() < 1e-9);
     }
 
     #[test]
