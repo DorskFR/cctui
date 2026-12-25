@@ -89,8 +89,22 @@ impl DispatchContext for Host {
     async fn spawn_default_capability(&self) -> SpawnCapability {
         SpawnCapability::machine_default()
     }
-    async fn register_completion_webhook(&self, _: &AuthContext, _: &DispatchRequest, _: &str) {
+    /// The tests write the callbacks themselves; those of task `new` count as
+    /// written by the dispatch under way.
+    async fn register_completion_webhook(
+        &self,
+        _: &AuthContext,
+        _: &DispatchRequest,
+        session: &str,
+    ) -> Option<chrono::DateTime<chrono::Utc>> {
         self.callbacks.lock().unwrap().push("webhook");
+        sqlx::query_scalar(
+            "SELECT created_at FROM session_webhooks WHERE session_id = $1 AND task_id = 'new'",
+        )
+        .bind(session)
+        .fetch_optional(&self.pool)
+        .await
+        .unwrap()
     }
     async fn remember_dispatch_context(&self, _: &AuthContext, _: &DispatchRequest, _: &str) {
         self.callbacks.lock().unwrap().push("context");
@@ -1273,7 +1287,7 @@ async fn a_refused_dispatch_leaves_no_callback_behind() {
     let Some(mut f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
     let _ = scripted(&mut f, || Some(Err("offline")));
     let pool = &f.host.pool;
-    let (refused, running) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    let [refused, running, repeated] = [(); 3].map(|()| Uuid::new_v4().to_string());
     sqlx::query(
         "INSERT INTO dispatch_handles (session_id, dispatcher_name, handle) \
          VALUES ($1, 'scripted', 'jobs/earlier')",
@@ -1282,13 +1296,14 @@ async fn a_refused_dispatch_leaves_no_callback_behind() {
     .execute(pool)
     .await
     .unwrap();
-    for sid in [&refused, &running] {
+    for (sid, task) in [(&refused, "new"), (&running, "new"), (&repeated, "earlier")] {
         sqlx::query(
             "INSERT INTO session_webhooks (session_id, user_id, notify_url, task_id) \
-             VALUES ($1, $2, 'https://example.test/hook', 't')",
+             VALUES ($1, $2, 'https://example.test/hook', $3)",
         )
         .bind(sid)
         .bind(f.ctx.user_id)
+        .bind(task)
         .execute(pool)
         .await
         .unwrap();
@@ -1297,11 +1312,14 @@ async fn a_refused_dispatch_leaves_no_callback_behind() {
             .unwrap_err();
         assert_eq!(error.0, StatusCode::BAD_GATEWAY);
     }
-    let left: Vec<String> = sqlx::query_scalar("SELECT session_id FROM session_webhooks")
-        .fetch_all(pool)
-        .await
-        .unwrap();
-    assert_eq!(left, [running]);
+    let left: std::collections::BTreeSet<String> =
+        sqlx::query_scalar("SELECT session_id FROM session_webhooks")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+    assert_eq!(left, [running, repeated].into());
 }
 
 #[tokio::test]

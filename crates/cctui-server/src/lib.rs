@@ -119,6 +119,14 @@ pub async fn run() -> anyhow::Result<()> {
     serve(&config, app, &state).await
 }
 
+async fn drop_replaced_tokens(pool: sqlx::PgPool) {
+    match cctui_server_kernel::store::tokens::drop_all_replaced(&pool).await {
+        Ok(0) => {}
+        Ok(rows) => tracing::info!(rows, "dropped session tokens that were replaced"),
+        Err(err) => tracing::warn!(%err, "replaced session tokens not dropped"),
+    }
+}
+
 /// `check-plugin-archive <archive.tgz> <id> <version>`: the catalog check's
 /// hook into the installer's own validation.
 fn check_plugin_archive(args: &[String]) -> anyhow::Result<()> {
@@ -471,6 +479,8 @@ async fn start_background_tasks(state: &AppState) {
         let search = state.config.features.contains(Feature::TranscriptSearch);
         move || index_backfill::task(pool.clone(), search)
     });
+
+    tokio::spawn(drop_replaced_tokens(state.pool.clone()));
 
     // Off the startup path: every replica sweeps, and the scan is IO over a
     // shared volume.

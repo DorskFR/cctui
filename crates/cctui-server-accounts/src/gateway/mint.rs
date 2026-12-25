@@ -626,6 +626,13 @@ async fn mint_env_trusted(
             token
         };
 
+    if let Err(e) =
+        cctui_server_kernel::store::tokens::drop_replaced(state.pool(), session_id, account_id)
+            .await
+    {
+        tracing::warn!(%session_id, error = %e, "old token rows stay: the session counts twice");
+    }
+
     let base = state.external_url().trim_end_matches('/');
     let mut env = std::collections::BTreeMap::new();
     // Per-account custom env: decrypt the account's `env_json` blob and

@@ -80,6 +80,7 @@ impl Fixture {
             "CREATE TEMP TABLE resource_shares (LIKE public.resource_shares INCLUDING DEFAULTS INCLUDING GENERATED)",
             "CREATE TEMP TABLE account_pools (LIKE public.account_pools INCLUDING DEFAULTS)",
             "CREATE TEMP TABLE session_token_usage (session_id text)",
+            "CREATE TEMP TABLE session_usage_totals (LIKE public.session_usage_totals)",
             "CREATE TEMP TABLE session_spawn_capabilities (session_id text PRIMARY KEY, capability jsonb)",
             "CREATE TEMP TABLE auth_keys (LIKE public.auth_keys INCLUDING DEFAULTS INCLUDING GENERATED)",
         ] {
@@ -169,16 +170,18 @@ async fn stable_family_tokens_survive_remint_and_rotate_after_revocation() {
     let resumed = resume_env_for_session(&f.host, &session).await;
     assert_ne!(resumed["ANTHROPIC_AUTH_TOKEN"], anthropic["ANTHROPIC_AUTH_TOKEN"]);
     assert_ne!(resumed["OPENAI_API_KEY"], openai["OPENAI_API_KEY"]);
-    let old_revoked: bool = sqlx::query_scalar(
-        "SELECT revoked_at IS NOT NULL FROM session_tokens WHERE token_hash = $1",
+    let rows: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT token_hash, revoked_at IS NULL FROM session_tokens WHERE account_id = $1",
     )
-    .bind(cctui_server_kernel::auth::sha256_hex(&anthropic["ANTHROPIC_AUTH_TOKEN"]))
-    .fetch_one(&f.host.pool)
+    .bind(f.anthropic)
+    .fetch_all(&f.host.pool)
     .await
     .unwrap();
-    assert!(
-        old_revoked,
-        "resuming must create a fresh credential without reviving a revoked token"
+    let fresh = cctui_server_kernel::auth::sha256_hex(&resumed["ANTHROPIC_AUTH_TOKEN"]);
+    assert_eq!(
+        rows,
+        [(fresh, true)],
+        "resuming must create a fresh credential, and the revoked one goes"
     );
 }
 
