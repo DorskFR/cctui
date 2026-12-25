@@ -36,7 +36,7 @@ const RUNS: [&str; 26] = [
     "perl --check x.pl",
 ];
 
-const REFUSED: [&str; 55] = [
+const REFUSED: [&str; 59] = [
     "rm x",
     "git push",
     "git fetch-pack x",
@@ -92,6 +92,10 @@ const REFUSED: [&str; 55] = [
     "ls \"${\nrm x; }\"",
     "ls \"$\\\n(rm x)\"",
     "ls #'\nls \"${x-\"a # b\"}\"; rm x #'",
+    "ls #'\nls \"$\\\n{x-\"a # b\"}\"; rm x #'",
+    "ls $\\\n'\\'' ; rm x; ls \\'",
+    "ls \"${x#'\"'}\"; rm x #'",
+    "ls \"${x:-\"}'\"}\"; rm x #'",
 ];
 
 fn list(words: &[&str]) -> Vec<String> {
@@ -235,6 +239,12 @@ fn nothing_hides_the_command_behind_it() {
         "echo $'a\\' #'; ",
         "echo $'a\\'b';",
         "echo $'\\''; ",
+        "echo $\\\n'\\''; ",
+        "echo \"${x#'\"'}\"; ",
+        "echo \"$\\\n{x#'\"'}\"; ",
+        "echo \"${x:-${y}'\"'}\"; ",
+        "echo \"$(echo '\"')\"; ",
+        "echo \"`echo '\"'`\"; ",
         "echo a\\\n#b; ",
         "echo a\r#b; ",
         "echo a\u{a0}#b; ",

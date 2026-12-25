@@ -280,7 +280,50 @@ fn without_comments(cmd: &str) -> String {
 /// comment then hides the commands behind it from both.
 pub(crate) fn comments_are_unsure(cmd: &str) -> bool {
     let quotes = |text: &str| text.matches(['\'', '"']).count();
-    (cmd.contains("${") || cmd.contains("$[")) && quotes(cmd) != quotes(&without_comments(cmd))
+    let joined = cmd.replace("\\\n", "");
+    nests_quotes(cmd)
+        || (joined.contains("${") || joined.contains("$["))
+            && quotes(cmd) != quotes(&without_comments(cmd))
+}
+
+/// Whether a quote stands in an expansion within double quotes, as in
+/// `"${x#'"'}"`. The shell reads it afresh there, while [`split_bash_segments`]
+/// takes it for the end of the outer one.
+fn nests_quotes(cmd: &str) -> bool {
+    let text = without_comments(cmd).replace("\\\n", "");
+    let mut quote = None;
+    let mut ends: Vec<char> = Vec::new();
+    let mut last = ' ';
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && quote != Some('\'') {
+            chars.next();
+            last = c;
+            continue;
+        }
+        if matches!(c, '\'' | '"') {
+            if !ends.is_empty() {
+                return true;
+            }
+            if quote == Some(c) {
+                quote = None;
+            } else if quote.is_none() {
+                quote = Some(c);
+            }
+        } else if quote == Some('"') {
+            if ends.last() == Some(&c) {
+                ends.pop();
+            } else if c == '`' {
+                ends.push(c);
+            } else if c == '(' && (last == '$' || ends.last() == Some(&')')) {
+                ends.push(')');
+            } else if last == '$' && matches!(c, '{' | '[') {
+                ends.push(if c == '{' { '}' } else { ']' });
+            }
+        }
+        last = c;
+    }
+    false
 }
 
 /// Every segment a rule has to judge: those of `cmd` as written and those left
@@ -399,7 +442,10 @@ pub(crate) fn segment_needs_bash_grant(seg: &str) -> bool {
     if marks.iter().any(|m| seg.contains(m) || joined.contains(m)) {
         return true;
     }
-    if has_file_output_redirect(seg) || has_escaped_ansi_quote(seg) {
+    if has_file_output_redirect(seg)
+        || has_escaped_ansi_quote(seg)
+        || has_escaped_ansi_quote(&joined)
+    {
         return true;
     }
     let toks =
@@ -491,13 +537,14 @@ fn holds_phrase(text: &str, keyword: &str) -> bool {
 }
 
 /// Whether the shell may see the quotes of a command elsewhere than [`split_bash_segments`] does. It
-/// knows no comments, here-documents or `$'…'`, so an apostrophe in one of them opens a quote that
-/// can hide the commands behind it. One that stays open leaves a segment without words; one that a
-/// later apostrophe closes runs over the end of a line.
+/// knows no comments, here-documents, `$'…'` or quotes nested in `"${…}"`, so an apostrophe in one
+/// of them opens a quote that can hide the commands behind it. One that stays open leaves a segment
+/// without words; one that a later apostrophe closes runs over the end of a line.
 pub(crate) fn quotes_may_be_astray(cmd: &str, segments: &[String]) -> bool {
     segments.iter().any(|seg| shlex::split(seg).is_none())
         || ((cmd.contains("<<") || cmd.contains('#')) && segments.iter().any(|s| s.contains('\n')))
-        || (cmd.contains("$'") && cmd.contains("\\'"))
+        || (cmd.replace("\\\n", "").contains("$'") && cmd.contains("\\'"))
+        || nests_quotes(cmd)
 }
 
 /// The command with the lines joined that a `\` continues. In a comment it continues nothing, and
@@ -866,6 +913,13 @@ mod tests {
         for cmd in ["git log --format=$'%h\\t%s'", "git log $'a\\\\' b", "ls '(a)' \"(b)\" \\(c"] {
             assert!(bash(cmd, &["git log", "ls"], &[]).0, "{cmd}");
         }
+        for cmd in
+            ["ls \"${a%b} it's\"", "ls '\"${a' \"b\"", "ls \"\\${a\" \"b\"", "ls ${a:-\"b\"}"]
+        {
+            assert!(bash(cmd, &["ls"], &["git push"]).0, "{cmd}");
+        }
+        let done = "echo \"$(date (a)) it's\" 'git push'";
+        assert!(bash(done, &["Bash"], &["git push"]).0, "the expansion ends before the quote");
         assert!(bash("[[ a =~ (b) ]]", &[], &["git push"]).0, "no list of allowed commands");
         assert!(bash("f () { ls; }; f", &["Bash"], &["git push"]).0);
     }
