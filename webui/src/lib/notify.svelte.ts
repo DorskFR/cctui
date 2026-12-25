@@ -1,4 +1,5 @@
 import { sessionLabel } from "#lib/sessionLabel.ts";
+import { messageText } from './messageText.ts';
 import { browser } from "$app/env";
 import { goto } from "$app/navigation";
 import { m } from "#lib/paraglide/messages.js";
@@ -119,7 +120,7 @@ class Notifier {
       if (covered.has(s.id)) continue;
       // Don't notify for a session you're already staring at.
       if (document.visibilityState === "visible" && this.#open.has(s.id)) continue;
-      const shown = this.fire(s, m.notify_needs_input_title(), s.last_message_text);
+      const shown = this.fire(s, m.notify_needs_input_title(), messageText(s.last_message_text));
       if (shown) this.fired.set(s.id, shown);
     }
   }

@@ -265,7 +265,7 @@ impl AdapterBinary {
         Some(format!(
             "{adapter_id} is not installed on this machine: `{}` was not found on the daemon's \
              PATH. Install it, or point the `{}` key of the {adapter_id} adapter config \
-             (Settings → Machine adapters) at the binary",
+             (Settings › Instance › Machines & harnesses) at the binary",
             self.bin, self.config_key
         ))
     }
