@@ -443,7 +443,9 @@ fn incoming_actions(incoming: Incoming, ever_connected: &mut bool) -> Vec<Action
             if std::mem::replace(ever_connected, true) {
                 vec![healthy, Action::Reconnected]
             } else {
-                vec![healthy]
+                // What was opened before now missed the events since.
+                let missed = app::conversation::ConversationAction::Resync { session_id: None };
+                vec![healthy, Action::Conversation(missed)]
             }
         }
         Incoming::Disconnected(reason) => {
