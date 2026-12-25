@@ -661,6 +661,8 @@ struct SubagentState {
     path: PathBuf,
     /// Consecutive polls during which the transcript did not grow.
     idle_ticks: u32,
+    /// A new connection has not heard of it yet.
+    reannounce: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

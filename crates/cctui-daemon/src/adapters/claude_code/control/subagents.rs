@@ -81,20 +81,25 @@ impl Driver {
                     tracing::info!(%agent_id, "subagent transcript grew after its end; reviving");
                     self.ended_subagents.remove(&agent_id);
                 }
-                if !self.subagents.contains_key(&agent_id) && self.was_over(&agent_id, &path) {
+                let known = self.subagents.get_mut(&agent_id);
+                let known = known.map(|st| std::mem::take(&mut st.reannounce));
+                if known.is_none() && self.was_over(&agent_id, &path) {
                     // The end is sent again: the server may have missed it.
                     self.end_subagent(agent_id).await;
                     continue;
                 }
-                if !self.subagents.contains_key(&agent_id) {
+                if known.is_none() {
                     self.subagents.insert(
                         agent_id.clone(),
                         SubagentState {
                             parent_local_id: parent_id.clone(),
                             path: path.clone(),
                             idle_ticks: 0,
+                            reannounce: false,
                         },
                     );
+                }
+                if known != Some(false) {
                     self.emit(AdapterEvent::SessionStarted {
                         local_id: agent_id.clone(),
                         meta: SessionMeta {
@@ -642,6 +647,25 @@ mod tests {
             let got = lifecycle_over(&mut d, &mut rx, agent, 3).await;
             assert_eq!(got, want, "silent for {silent_secs} s, read: {read}, last line {line}");
         }
+    }
+
+    /// The server ends the row of a subagent when the daemon stays away too
+    /// long; only its registration takes that back.
+    #[tokio::test]
+    async fn a_new_connection_hears_of_a_working_subagent_again() {
+        let (mut d, mut rx) = driver();
+        let agent = "a0c0ffee000000006";
+        write_subagent(
+            &d,
+            "abcd1234",
+            agent,
+            &[
+                r#"{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]}}"#,
+            ],
+        );
+        assert_eq!(lifecycle_over(&mut d, &mut rx, agent, 2).await, (1, 0));
+        d.reannounce_live().await;
+        assert_eq!(lifecycle_over(&mut d, &mut rx, agent, 3).await, (1, 0), "once, not each poll");
     }
 
     /// A subagent with a backlog larger than one poll's budget catches up over
