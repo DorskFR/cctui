@@ -77,7 +77,7 @@ test('card, header and composer line up', async ({ page }) => {
 			const cut = await name.locator('[data-tsu="Text"], span').first().evaluate((el) => el.scrollWidth - el.clientWidth);
 			// The narrowest phone with large text shortens it by a few letters.
 			expect.soft(cut, 'the name is readable').toBeLessThanOrEqual(width === 360 && text > 1 ? 20 : 1);
-			await expect.soft(page.locator('[data-journey="head-meta"]')).toContainText('◎ overlord');
+			await expect.soft(page.locator('[data-journey="head-meta"]')).not.toContainText('◎');
 
 			const field = page.locator('[data-journey="message"]');
 			const off = await field.evaluate((el) => {

@@ -40,7 +40,6 @@
 			? [machine]
 			: [
 					machine,
-					session.room_name ? `◎ ${session.room_name}` : null,
 					branch,
 					showDir ? session.working_dir.split('/').filter(Boolean).pop() : null
 				]

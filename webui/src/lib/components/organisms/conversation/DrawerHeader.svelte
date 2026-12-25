@@ -158,7 +158,6 @@
 				<RebindTrail sessionId={session.id} />
 				<DrawerTitle
 					{session}
-					{collapsed}
 					{renaming}
 					bind:name={newName}
 					onsubmit={doRename}
