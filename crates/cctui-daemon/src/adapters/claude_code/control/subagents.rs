@@ -255,6 +255,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_new_process_goes_on_at_the_servers_mark_of_a_subagent() {
+        let agent = "a8412884de5cc5396";
+        let line = |text: &str| {
+            format!(
+                r#"{{"type":"assistant","isSidechain":true,"agentId":"{agent}","message":{{"content":[{{"type":"text","text":"{text}"}}]}}}}"#
+            )
+        };
+        let (mut d, mut rx) = driver();
+        let (old, new) = (line("stored"), line("not stored yet"));
+        write_subagent(&d, "abcd1234", agent, &[&old, &new]);
+        let mark = u64::try_from(old.len() + 1).unwrap();
+        d.apply_resume_marks(vec![(agent.to_owned(), mark)]).await;
+
+        d.apply_snapshot(vec![snap("abcd1234", "working", None)]).await;
+
+        assert_eq!(drain_messages(&mut rx), ["not stored yet"]);
+    }
+
+    #[tokio::test]
     async fn workflow_subagent_carries_workflow_meta() {
         // a Workflow-tool agent under subagents/workflows/<runId>/ is
         // discovered and its SessionStarted meta.extra carries workflow context.
