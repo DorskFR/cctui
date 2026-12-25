@@ -11,7 +11,8 @@ import type { SessionParentStub } from '@bindings/SessionParentStub';
 import type { SearchTotal } from '@bindings/SearchTotal';
 import type { SpawnRequest } from '@bindings/SpawnRequest';
 import { normalizeDir, spawnSlotDirty, type SpawnSlotPayload } from '#lib/drafts.ts';
-import { NO_ACCOUNT } from '#lib/components/organisms/spawn/options.ts';
+import { NO_ACCOUNT, poolName } from '#lib/components/organisms/spawn/options.ts';
+import { requestPrefill } from '#lib/components/organisms/spawn/requestKit.ts';
 import { SYSTEM_MACHINE_KINDS } from '#lib/queries/index.ts';
 import { hashHue } from '#lib/format.ts';
 import { labelHue } from '#lib/labels.ts';
@@ -852,28 +853,20 @@ export function draftRowSession(s: SessionListItem, accounts: { id: string; name
 }
 
 /** Prefill for editing a draft: its stored payload, falling back to the row.
- * Only carries what the draft actually holds, so a blank draft field never
- * wipes what the open form has; `draft_id` ties the form back to the row,
+ * Only carries what the draft actually holds; `draft_id` ties the form back to the row,
  * `env_keys` re-proposes the env var names (values are re-entered) and
  * `label_ids` the labels, from the payload and the draft card alike. */
 export function draftEditPrefill(s: SessionListItem): Record<string, string> {
 	const d = draftPayload(s);
 	const adapter = (typeof d.adapter_id === 'string' && d.adapter_id) || s.adapter_id || 'claude-code';
-	const modelField = adapter === 'codex' ? 'model_codex' : 'model_claude';
-	const effortField = adapter === 'codex' ? 'effort_codex' : 'effort_claude';
 	const str = (v: unknown) => (typeof v === 'string' ? v : '');
 	const full: Record<string, string> = {
 		draft_id: s.id,
 		machine_id: str(d.machine_id) || s.machine_id,
 		working_dir: str(d.working_dir) || s.working_dir,
-		adapter_id: adapter,
 		name: str(d.name),
 		prompt: str(d.prompt),
-		account: str(d.account),
-		account_provider: str(d.provider),
-		permission_mode: str(d.permission_mode),
-		[modelField]: str(d.model),
-		[effortField]: str(d.effort),
+		...requestPrefill(d, adapter),
 		env_keys: Array.isArray(d.env_keys) ? d.env_keys.filter((k) => typeof k === 'string').join(',') : '',
 		label_ids: draftLabelIds(d, s).join(','),
 		auto_archive: d.auto_archive === true ? '1' : '0'
@@ -911,8 +904,24 @@ export function spawnRequestFromSlot(p: SpawnSlotPayload): SpawnRequest | null {
 	const working_dir = normalizeDir(p.working_dir?.trim() ?? '');
 	const prompt = p.prompt?.trim() ?? '';
 	if (!machine_id || !working_dir || !prompt) return null;
+	const envKeys = (p.envRows ?? []).map((r) => r.key.trim()).filter(Boolean);
+	if (p.request) {
+		return {
+			...p.request,
+			machine_id,
+			working_dir,
+			name: p.name?.trim() || null,
+			prompt,
+			env: {},
+			env_keys: envKeys,
+			attachment_names: p.attachmentNames ?? [],
+			label_ids: p.labels ?? []
+		};
+	}
 	const adapter = p.adapter_id || 'claude-code';
+	const pool = poolName(p.account ?? '') ?? null;
 	const noAccount = p.account === NO_ACCOUNT;
+	const account = noAccount || pool ? null : p.account?.trim() || null;
 	const model = p.model_account || (adapter === 'codex' ? p.model_codex : p.model_claude) || null;
 	const effort = (adapter === 'codex' ? p.effort_codex : p.effort_claude) || null;
 	return {
@@ -926,12 +935,13 @@ export function spawnRequestFromSlot(p: SpawnSlotPayload): SpawnRequest | null {
 		effort,
 		model,
 		env: {},
-		account: noAccount ? null : p.account?.trim() || null,
-		provider: noAccount ? null : p.account_provider || null,
+		account,
+		provider: noAccount || pool ? null : p.account_provider || null,
 		no_account: noAccount,
-		auto_account: !noAccount && !p.account?.trim(),
+		auto_account: !noAccount && !pool && !account,
+		pool,
 		save_draft: false,
-		env_keys: (p.envRows ?? []).map((r) => r.key.trim()).filter(Boolean),
+		env_keys: envKeys,
 		attachment_names: p.attachmentNames ?? [],
 		label_ids: p.labels ?? []
 	};

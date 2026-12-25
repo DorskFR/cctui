@@ -12,7 +12,7 @@
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { ws } from '#lib/ws.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
-	import { macroProblems, spawnBodyFor } from './macros.logic';
+	import { macroProblems, macroRunNotice, spawnBodyFor } from './macros.logic';
 
 	const actions = useSessionActions();
 	let pending = $state<MacroSpec | null>(null);
@@ -39,7 +39,8 @@
 		running = mac.id;
 		try {
 			const res = await actions.spawn(spawnBodyFor(mac), []);
-			toasts.info(m.macros_toast_started({ title: mac.title }));
+			toasts.info(macroRunNotice(mac, res));
+			if (res.status === 'queued') return;
 			const result = await ws.awaitSpawn(res.command_id, res.session_id);
 			if (result.ok && res.session_id) {
 				void goto(`/sessions/${res.session_id}`);

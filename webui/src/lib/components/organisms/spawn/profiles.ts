@@ -47,19 +47,24 @@ export const SPEC_FIELDS = [
 	'service_tier'
 ] as const;
 
-type SpecForm = Pick<
-	Form,
-	| 'adapter_id'
-	| 'account'
-	| 'account_provider'
-	| 'model_claude'
-	| 'model_codex'
-	| 'model_account'
-	| 'effort_claude'
-	| 'effort_codex'
-	| 'permission_mode'
-	| 'service_tier'
->;
+/** The form fields a kit fills. */
+export const KIT_FORM_FIELDS = [
+	'adapter_id',
+	'account',
+	'account_provider',
+	'model_claude',
+	'model_codex',
+	'model_account',
+	'effort_claude',
+	'effort_codex',
+	'permission_mode',
+	'service_tier'
+] as const;
+
+export type SpecForm = Pick<Form, (typeof KIT_FORM_FIELDS)[number]>;
+
+export const kitOfForm = (form: SpecForm): SpecForm =>
+	Object.fromEntries(KIT_FORM_FIELDS.map((f) => [f, form[f]])) as unknown as SpecForm;
 
 const blank = (v: string | null | undefined): string | null => (v?.trim() ? v.trim() : null);
 
@@ -178,6 +183,26 @@ export function applySpec<T extends SpecForm>(
 	else out.effort_claude = spec.effort ?? '';
 	return out;
 }
+
+const ACCOUNT_KNOBS: readonly PropertyKey[] = ['account_id', 'pool_id', 'no_account'];
+
+/** The form's kit fields with one knob turned. An account the lists do not
+ *  know stays as it is until the account itself is picked anew. */
+export function turnKnob(
+	form: SpecForm,
+	knob: PropertyKey,
+	value: unknown,
+	accounts: readonly OAuthAccount[],
+	pools: readonly AccountPoolView[]
+): SpecForm {
+	const spec = { ...specFromForm(form, accounts, pools), [knob]: value };
+	const turned = applySpec(kitOfForm(form), spec, accounts, pools);
+	return ACCOUNT_KNOBS.includes(knob) ? turned : { ...turned, account: form.account };
+}
+
+/** Whether two specs launch with the same knobs, whatever else they carry. */
+export const sameKnobs = (a: ProfileSpecForm, b: ProfileSpecForm): boolean =>
+	SPEC_FIELDS.every((f) => (a[f] ?? null) === (b[f] ?? null));
 
 /** How many knobs differ between two specs (the adjust panel's "N changes"). */
 const rulesKey = (r: AutoModeRules | undefined): string =>

@@ -155,6 +155,25 @@ export function followupPrompt(
 	return { prompt: `${open}\n${brief}\n${close}\n\n${ask}`, file: null };
 }
 
+const MILLION_TOKENS = 1_000_000;
+
+/** The harness reports its model without the `[1m]` it was started with; the
+ *  session's context window still tells. */
+function modelOf(session: SessionListItem): string {
+	const model = session.model ?? '';
+	const bare = (session.adapter_id ?? 'claude-code') === 'claude-code' && !/\[1m\]/i.test(model);
+	const wide = (session.context_window ?? 0) >= MILLION_TOKENS;
+	return model && bare && wide ? `${model}[1m]` : model;
+}
+
+/** Claude Code's own names for cctui's permission modes. */
+const HARNESS_MODES: Record<string, string> = {
+	default: 'ask',
+	plan: 'ask',
+	acceptEdits: 'auto',
+	bypassPermissions: 'yolo'
+};
+
 const carried = new Map<string, File[]>();
 
 /** The files a follow-up of `parentId` starts with, handed over once. */
@@ -181,10 +200,10 @@ export function followupPrefill(
 		adapter_id: adapter,
 		name: followupName(session),
 		prompt,
-		[codex ? 'model_codex' : 'model_claude']: session.model ?? '',
+		[codex ? 'model_codex' : 'model_claude']: modelOf(session),
 		[codex ? 'effort_codex' : 'effort_claude']: session.effort ?? '',
 		account: session.account_name ?? '',
-		permission_mode: session.permission_mode ?? '',
+		permission_mode: HARNESS_MODES[session.permission_mode ?? ''] ?? session.permission_mode ?? '',
 		label_ids: session.labels.map((l) => l.id).join(','),
 		relation: FOLLOWUP_RELATION,
 		parent_session_id: session.id,

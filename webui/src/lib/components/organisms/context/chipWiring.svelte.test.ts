@@ -25,6 +25,7 @@ describe('Applies-to chips', () => {
 			target: document.body,
 			props: {
 				match: { ...emptyMatch(), groups: ['g-workers'], adapters: ['claude-code'] },
+				kind: 'rule',
 				owner: 'alice',
 				world: { me: 'alice', machines: [], groups: [] },
 				isAdmin: false,

@@ -164,6 +164,16 @@ it('fills the form of the next one', () => {
 					}).sort());
 					same('files', [takeFollowupFiles('s').length, takeFollowupFiles('s').length], [staged?.length ?? 0, 0]);
 				}
+	const ran = { id: 's', machine_id: 'm', working_dir: '/w', labels: [] };
+	for (const [adapter_id, model, context_window, want] of [
+		['claude-code', 'claude-opus-5-5', 1_000_000, 'claude-opus-5-5[1m]'], [null, 'claude-opus-5-5', 1_000_000, 'claude-opus-5-5[1m]'],
+		['claude-code', 'opus[1m]', 1_000_000, 'opus[1m]'], ['claude-code', 'claude-opus-5-5', 200_000, 'claude-opus-5-5'],
+		['claude-code', 'claude-opus-5-5', null, 'claude-opus-5-5'], ['claude-code', null, 1_000_000, undefined]
+	] as const)
+		same([adapter_id, model, context_window], followupPrefill({ ...ran, adapter_id, model, context_window } as unknown as SessionListItem, 'b').model_claude, want);
+	same('codex', followupPrefill({ ...ran, adapter_id: 'codex', model: 'gpt', context_window: 1_000_000 } as unknown as SessionListItem, 'b').model_codex, 'gpt');
+	for (const [reported, mode] of [['bypassPermissions', 'yolo'], ['acceptEdits', 'auto'], ['default', 'ask'], ['plan', 'ask'], ['whip', 'whip'], [null, undefined]] as const)
+		same(reported, followupPrefill({ ...ran, permission_mode: reported } as unknown as SessionListItem, 'b').permission_mode, mode);
 	const long = 'x'.repeat(INLINE_BRIEF_MAX_BYTES + 1);
 	const s = { id: 's', machine_id: 'm', working_dir: '/w', labels: [] } as unknown as SessionListItem;
 	same('file', followupPrefill(s, long).followup_file, followupPrompt(s, long).file);

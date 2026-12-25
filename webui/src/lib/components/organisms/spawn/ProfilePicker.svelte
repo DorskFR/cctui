@@ -14,6 +14,7 @@
 	let {
 		profiles,
 		selectedId,
+		looseKit = null,
 		open = $bindable(false),
 		attached = false,
 		editing = false,
@@ -28,6 +29,8 @@
 		/** Already in display order. */
 		profiles: SessionProfile[];
 		selectedId: string | null;
+		/** What the card shows while no profile is selected. */
+		looseKit?: ProfileSpecForm | null;
 		open?: boolean;
 		/** A form hangs under the card. */
 		attached?: boolean;
@@ -248,6 +251,14 @@
 						badge={badgeOf(specFor(current))}
 						variant="card"
 					/>
+				{:else if looseKit}
+					<ProfileRow
+						id="none"
+						name={m.spawn_profile_none()}
+						chain={chainOf(looseKit)}
+						badge={badgeOf(looseKit)}
+						variant="card"
+					/>
 				{:else}
 					<span class="placeholder">{m.spawn_profiles_aria()}</span>
 				{/if}
@@ -288,12 +299,12 @@
 			</div>
 		</div>
 	</Popover>
-	{#if current}
+	{#if current || looseKit}
 		<span class="tools">
 			<span class="cog">
 				<IconButton
 					icon="settings"
-					label={m.spawn_profile_adjust()}
+					label={current ? m.spawn_profile_adjust() : m.spawn_profile_new()}
 					inline
 					size={14}
 					pressed={editing}

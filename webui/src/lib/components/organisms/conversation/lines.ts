@@ -1,6 +1,6 @@
 import type { AgentEvent } from "@bindings/AgentEvent";
 import { USER_PREFIX } from "#lib/ws.svelte.ts";
-import { looksKeepaliveTick } from "./keepalive";
+import { looksKeepaliveTick, timerWake } from "./keepalive";
 import { inboxBatchMarkdown, parseInboxBatch } from "./inboxBatch";
 import { m } from "#lib/paraglide/messages.js";
 import {
@@ -213,6 +213,12 @@ function userOrSystem(
       text: prose,
       inbox: inbox.count,
     };
+  }
+  const wake = timerWake(content);
+  if (wake !== null) {
+    if (!ctx.visible("system")) return null;
+    const prose = m.conversation_timer_wake({ prompt: wake });
+    return { role: "system", ts, html: ctx.renderMarkdown(prose), text: prose };
   }
   if (looksKeepaliveTick(content)) {
     if (!ctx.visible("marker")) return null;

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionProfile } from '@bindings/SessionProfile';
 import type { OAuthAccount } from '#lib/queries/index.ts';
 import Host from './ProfileList.host.test.svelte';
-import type { ProfileSpecForm } from './profiles';
+import { EMPTY_SPEC, type ProfileSpecForm } from './profiles';
 
 vi.mock('#lib/queries/index.ts', () => {
 	const q = (data: unknown) => ({ data, isLoading: false, isError: false });
@@ -139,6 +139,21 @@ describe('ProfileList picker', () => {
 		const rule = cog.closest('.tools')?.querySelector<HTMLElement>(':scope > [aria-hidden="true"]');
 		expect(rule).toBeTruthy();
 		expect([...(rule?.classList ?? [])].filter((c) => reserved.has(c))).toEqual([]);
+	});
+});
+
+describe('a kit without a profile', () => {
+	it('shows on the card and opens as a new profile', () => {
+		render();
+		held.selectedId = null;
+		held.oneOff = { ...EMPTY_SPEC, harness: 'codex', effort: 'high', permission_mode: 'ask' };
+		flushSync();
+		expect(trigger().textContent).toContain('No profile');
+		expect(trigger().textContent).toContain('high · Ask');
+		document.querySelector<HTMLButtonElement>('.tools button')?.click();
+		flushSync();
+		expect(profileForm()?.dataset.mode).toBe('create');
+		expect(mode('ask').getAttribute('aria-checked')).toBe('true');
 	});
 });
 

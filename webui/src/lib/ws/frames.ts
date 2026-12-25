@@ -31,7 +31,10 @@ export type PermReq = EventOf<'permission_request'>;
 export const USER_PREFIX = '▷ User:';
 
 const INJECTED_HEAD =
-	/^\s*<(cctui-session-context|session-context|cctui-previous-sessions|cctui-previous-conversation|previous-conversation)(?:\s[^>]*)?>[\s\S]*?<\/\1>/;
+	/^\s*<(cctui-session-context|session-context|cctui-children|cctui-held-messages|cctui-previous-sessions|cctui-previous-conversation|previous-conversation)(?:\s[^>]*)?>[\s\S]*?<\/\1>/;
+
+const PEER_ENVELOPE =
+	/^\s*<(cctui-peer-message|cross-session-message|agent-message|cctui-room)(?:\s[^>]*)?>([\s\S]*?)<\/\1>\s*$/;
 
 /** The prose after the wrappers cctui puts ahead of a prompt, or the whole
  *  body when nothing follows them. */
@@ -39,7 +42,8 @@ function withoutInjected(body: string): string {
 	let rest = body;
 	for (let m = INJECTED_HEAD.exec(rest); m; m = INJECTED_HEAD.exec(rest))
 		rest = rest.slice(m[0].length);
-	return rest.trim() ? rest : body;
+	if (!rest.trim()) return body;
+	return PEER_ENVELOPE.exec(rest)?.[2] ?? rest;
 }
 
 /** Mirrors the server's `preview_last_message` (drop the leading wrappers,

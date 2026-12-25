@@ -177,7 +177,8 @@ export async function spawnOnMachine(sf: SpawnForm) {
 	// records the operator's intent.
 	settings.rememberSpawn(machineMemoryKey(memoryMachine, memoryCwd), {
 		...entryFromForm(sf.effectiveForm),
-		profile_id: profile?.id
+		// A launch without a profile leaves the machine's last-used one in place.
+		profile_id: profile?.id ?? settings.lastEntryFor(memoryMachine)?.profile_id
 	});
 	if (res.status === 'queued') {
 		toasts.ok(m.spawn_toast_queued());
@@ -244,7 +245,9 @@ export async function dispatchToK8s(sf: SpawnForm) {
 	drafts.set(LAST_SPAWN_NAME, sf.form.name.trim());
 	settings.rememberSpawn(dispatchMemoryKey(sf.form.dispatcher, sf.form.repo), entryFromForm(sf.form));
 	if (sf.canLabel) drafts.set(LAST_SPAWN_LABELS, labelIds.join(','));
-	void attachLabelsTo(sf.labelApi, dispatchedId, labelIds);
+	void attachLabelsTo(sf.labelApi, dispatchedId, labelIds).then((missed) => {
+		if (missed.length) toasts.error(m.spawn_toast_labels_missed({ count: missed.length }));
+	});
 	toasts.ok(m.spawn_toast_dispatched({ dispatcher: res.dispatcher, handle: res.handle }));
 	sf.pendingDispatchId = null;
 	sf.discardMirror();

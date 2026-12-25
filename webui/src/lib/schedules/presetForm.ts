@@ -1,5 +1,6 @@
 import type { LaunchPreset } from '@bindings/LaunchPreset';
 import type { LaunchPresetRequest } from '@bindings/LaunchPresetRequest';
+import type { OnStale } from '@bindings/OnStale';
 import type { Overlap } from '@bindings/Overlap';
 import type { PermissionMode } from '@bindings/PermissionMode';
 import type { SpawnTemplate } from '@bindings/SpawnTemplate';
@@ -21,6 +22,8 @@ export interface PresetForm {
 	repeat: Repeat;
 	timezone: string;
 	overlap: Overlap;
+	/** Unset until picked: the server's default then stands. */
+	on_stale?: OnStale;
 	enabled: boolean;
 }
 
@@ -120,6 +123,7 @@ export function formFromPreset(preset: LaunchPreset, fallbackTimezone: string): 
 		repeat: repeatFromCron(preset.cron),
 		timezone: preset.cron === null ? fallbackTimezone : preset.timezone || 'UTC',
 		overlap: preset.overlap,
+		on_stale: preset.on_stale,
 		enabled: preset.enabled
 	};
 }
@@ -220,7 +224,8 @@ export function requestFromForm(
 				cron: cronFromRepeat(form.repeat),
 				timezone: form.timezone || null,
 				enabled: form.enabled,
-				overlap: form.overlap
+				overlap: form.overlap,
+				...(form.on_stale ? { on_stale: form.on_stale } : {})
 			}
 		: {};
 	return {

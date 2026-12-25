@@ -34,9 +34,9 @@ const tag = (name: string, body: string) => `<${name} n="1">\n${body}\n</${name}
 // The line under a session is the user's words alone, without what cctui put before them unless there
 // is nothing else, on one line and cut after 200 characters, counted as people see them.
 it('writes the last message in one line', () => {
-	const heads = [tag('cctui-session-context', 'c'), tag('previous-conversation', 'p'), tag('cctui-previous-sessions', tag('cctui-previous-conversation', 'x'))];
+	const heads = [tag('cctui-session-context', 'c'), tag('previous-conversation', 'p'), tag('cctui-previous-sessions', tag('cctui-previous-conversation', 'x')), tag('cctui-children', 'k'), tag('cctui-held-messages', 'h')];
 	for (const text of words(['a', ' ', '\n'], 4))
-		for (const before of [[], [heads[0]], [heads[1]], [heads[0], heads[1]], [heads[2]]])
+		for (const before of [[], [heads[0]], [heads[1]], [heads[0], heads[1]], [heads[2]], [heads[3]], [heads[4], heads[3]]])
 			for (const mark of ['', '▷ User: ']) {
 				const line = (text.match(/a+/g) ?? []).join(' ');
 				const all = [...before, text].join('\n\n').split(/\s+/).filter((w) => w !== '').join(' ');
@@ -44,6 +44,8 @@ it('writes the last message in one line', () => {
 			}
 	for (const sign of ['x', 'é', '😀'])
 		for (const n of [199, 200, 201, 400]) same([sign, n], lastMessageExcerpt(sign.repeat(n)), n > 200 ? `${sign.repeat(200)}…` : sign.repeat(n));
+	for (const name of ['cctui-peer-message', 'cross-session-message', 'agent-message', 'cctui-room'])
+		same(name, lastMessageExcerpt(`▷ User: ${heads[0]}\n\n${tag(name, 'tests\npass')}`), 'tests pass');
 	same('another tag', lastMessageExcerpt('<b>x</b> y'), '<b>x</b> y');
 	settle();
 });

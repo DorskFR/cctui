@@ -1,9 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { LaunchPreset } from '@bindings/LaunchPreset';
 import { withExternalSources } from '#lib/webhooks/externalSources.ts';
-import {
-	requestFromPreset,
-} from './presetForm';
+import { emptyForm, formFromPreset, requestFromForm, requestFromPreset } from './presetForm';
 
 const template = {
 	effort: 'high',
@@ -47,6 +45,18 @@ const preset = (over: Partial<LaunchPreset> = {}): LaunchPreset => ({
 	created_at: '2026-11-01T00:00:00Z',
 	updated_at: '2026-11-01T00:00:00Z',
 	...over
+});
+
+describe('what a later run starts from', () => {
+	it('is kept as stored, changes when picked and is left to the server when untouched', () => {
+		const p = preset();
+		const form = formFromPreset(p, 'UTC');
+		expect(form.on_stale).toBe('new');
+		expect(requestFromForm(form, { schedule: true, base: p }).on_stale).toBe('new');
+		const picked = { ...form, on_stale: 'followup' as const };
+		expect(requestFromForm(picked, { schedule: true, base: p }).on_stale).toBe('followup');
+		expect(requestFromForm(emptyForm({ timezone: 'UTC' }), { schedule: true }).on_stale).toBeNull();
+	});
 });
 
 describe('the external-sources round trip', () => {
