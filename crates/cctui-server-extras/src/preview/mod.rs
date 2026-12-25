@@ -31,6 +31,11 @@ pub const MIN_PORT: u16 = 1024;
 /// Response body chunks buffered per stream before the daemon link is
 /// paused (each chunk ≤ `PREVIEW_CHUNK_BYTES`).
 const BODY_BACKLOG: usize = 32;
+/// How long a full stream may pause the daemon link, which carries every
+/// session of the machine. A browser on a slow link is safe as long as it takes
+/// one chunk in that time, about 6.5 kB/s; the daemon's one minute per request
+/// ends a large download slower than that anyway.
+const BODY_STALL: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The `:port` of `external_url`, or `""` when it is the scheme's default.
 ///
@@ -359,7 +364,8 @@ impl Registry {
 
     /// Park a new tunnelled stream; the daemon's head and body arrive on the
     /// returned receivers. Bounded: a slow browser pauses the daemon link
-    /// once `BODY_BACKLOG` chunks are queued instead of buffering in memory.
+    /// once `BODY_BACKLOG` chunks are queued instead of buffering in memory,
+    /// and loses the stream after `BODY_STALL`.
     #[must_use]
     pub fn open_stream(&self, preview_id: &str) -> OpenedStream {
         let stream_id = Uuid::new_v4().simple().to_string();
@@ -495,7 +501,7 @@ pub async fn on_frame(
                 .map(|data| Inbound { data: Bytes::from(data), text, end })
                 .map_err(|e| format!("malformed preview chunk: {e}"));
             let closes = end || item.is_err();
-            if stream.body.send(item).await.is_err() {
+            if !relay_body(&stream, &stream_id, item).await {
                 registry.drop_stream(&stream_id);
                 abort_stream(state, registry, &stream.preview_id, &stream_id).await;
             } else if closes {
@@ -512,12 +518,26 @@ pub async fn on_frame(
                     let _ = waiter.send(Err(error));
                 }
                 None => {
-                    let _ = stream.body.send(Err(error)).await;
+                    relay_body(&stream, &stream_id, Err(error)).await;
                 }
             }
         }
         _ => {}
     }
+}
+
+/// Queue one body piece for the browser. `false`: it went away, or read nothing
+/// for [`BODY_STALL`].
+async fn relay_body(stream: &Stream, stream_id: &str, item: Result<Inbound, String>) -> bool {
+    let sent = tokio::time::timeout(BODY_STALL, stream.body.send(item)).await;
+    if sent.is_err() {
+        tracing::warn!(
+            preview_id = %stream.preview_id,
+            %stream_id,
+            "preview stream cut: the browser stopped reading it",
+        );
+    }
+    matches!(sent, Ok(Ok(())))
 }
 
 /// Tell the daemon the browser side of a stream went away.
@@ -604,6 +624,37 @@ mod tests {
         assert_eq!(a.len(), 24);
         assert!(is_preview_id(&a));
         assert_ne!(a, b);
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn piece() -> Result<Inbound, String> {
+        Ok(Inbound { data: Bytes::from_static(b"x"), text: false, end: false })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_browser_that_stops_reading_holds_the_daemon_link_only_briefly() {
+        let reg = registry();
+        let (id, _head, mut body) = reg.open_stream("p");
+        let stream = reg.stream(&id).unwrap();
+        for _ in 0..BODY_BACKLOG {
+            assert!(relay_body(&stream, &id, piece()).await);
+        }
+        let started = tokio::time::Instant::now();
+        assert!(!relay_body(&stream, &id, piece()).await, "nothing was read");
+        assert_eq!(started.elapsed(), BODY_STALL);
+
+        let slow = tokio::spawn(async move {
+            for _ in 0..3 {
+                tokio::time::sleep(BODY_STALL / 2).await;
+                assert!(body.recv().await.is_some());
+            }
+            body
+        });
+        for _ in 0..3 {
+            assert!(relay_body(&stream, &id, piece()).await, "a slow browser keeps its stream");
+        }
+        drop(slow.await.unwrap());
+        assert!(!relay_body(&stream, &id, piece()).await, "and one that left has none");
     }
 
     async fn test_user(pool: &sqlx::PgPool) -> Uuid {
