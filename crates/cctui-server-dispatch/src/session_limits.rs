@@ -261,7 +261,7 @@ pub async fn inspect(
         .await
         .map(|acct| acct.soft_limits)
         .unwrap_or_default();
-    let budget = state.child_state().session_usd_budgets().get(session_id).map(|b| *b);
+    let budget = child_budget(state, session_id).await;
     let caps = cctui_server_kernel::accounts_types::merge_session_budget(&account_caps, budget);
 
     let mut spend = BTreeMap::new();
@@ -314,6 +314,24 @@ pub async fn inspect(
         age_secs,
         stale: cache_stale,
     })
+}
+
+/// The budget a `CctuiAgent` parent set, from memory or, in a process that did
+/// not start the child, from its spawn record.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn child_budget(state: &impl SessionLimitsContext, session_id: &str) -> Option<f64> {
+    let known = state.child_state().session_usd_budgets().get(session_id).map(|b| *b);
+    if known.is_some() {
+        return known;
+    }
+    let pool = state.child_state().pool();
+    match cctui_server_kernel::store::spawn_capabilities::get(pool, session_id).await {
+        Ok(cap) => cap.and_then(|c| c.budget_usd),
+        Err(e) => {
+            tracing::warn!(%session_id, error = %e, "reading the child's budget failed");
+            None
+        }
+    }
 }
 
 #[cfg(test)]

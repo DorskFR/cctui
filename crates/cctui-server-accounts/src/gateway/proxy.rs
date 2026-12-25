@@ -751,8 +751,8 @@ async fn authenticate(
 /// upstream before evaluating and a stale one is served while it refreshes in
 /// the background. Fetch errors fail open.
 /// A `CctuiAgent` child carries its own `session_usd` cap, which the account's
-/// stored limits know nothing about. Overlay it here; the map is empty on the
-/// ordinary path, so this costs a lock-free length check per request.
+/// stored limits know nothing about. Overlay it here; a session this process
+/// started no child budget for costs one indexed read.
 ///
 /// Then the gateway rate limit: a pay-per-token provider's RPM/TPM tier is
 /// shared by every session on the account, so throttle at the proxy. Requests
