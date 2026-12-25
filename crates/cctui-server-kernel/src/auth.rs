@@ -608,8 +608,12 @@ impl AuthConfig {
     /// of an earlier configuration.
     #[must_use]
     pub fn refusal(&self, token: &str) -> Response {
-        let dropped = self.dropped_admins.read().unwrap_or_else(PoisonError::into_inner);
-        if !dropped.contains(&sha256_hex(token)) {
+        let dropped = self
+            .dropped_admins
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&sha256_hex(token));
+        if !dropped {
             return StatusCode::UNAUTHORIZED.into_response();
         }
         let body = serde_json::json!({
