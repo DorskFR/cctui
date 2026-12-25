@@ -13,7 +13,6 @@
 		model = null,
 		effort = null,
 		context = null,
-		cost = null,
 		brief = false,
 		ringOnly = false,
 		box = 'md',
@@ -28,7 +27,6 @@
 		/** `fill` is 0..1 of the window, null when the window is unknown; `text`
 		 *  is what the pill prints (a percentage, else a token count). */
 		context?: { fill: number | null; text: string } | null;
-		cost?: string | null;
 		/** Logo and context only, for a narrow header. */
 		brief?: boolean;
 		/** On a phone the logo stands for the pill; it and the button's edge
@@ -48,7 +46,6 @@
 	const MIN_LEVEL = 0.03;
 	const modelText = $derived(model ? modelShort(model) : null);
 	const showModel = $derived(!brief && (!!modelText || !!effort));
-	const showCost = $derived(!brief && !!cost);
 	const fill = $derived(context?.fill ?? null);
 	const tone = $derived(fill === null ? 'ok' : fill >= 0.9 ? 'danger' : fill >= 0.7 ? 'warn' : 'ok');
 	const glass = $derived(ringOnly && fill !== null);
@@ -96,9 +93,6 @@
 					{/if}
 					{#if !glass}<span class="pp-num">{context.text}</span>{/if}
 				</span>
-			{/if}
-			{#if showCost}
-				<span class="pp-cost pp-num" data-testid="provider-pill-cost">{cost}</span>
 			{/if}
 		</span>
 	{/snippet}

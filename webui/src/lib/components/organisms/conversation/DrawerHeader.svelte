@@ -8,7 +8,6 @@
 	import { settings } from '#lib/settings.svelte.ts';
 	import { runHeaderKey } from './headerKeys';
 	import type { LabelHandlers } from './headerLabels';
-	import RebindTrail from '#lib/components/molecules/RebindTrail.svelte';
 	import SessionGlyphs from '#lib/components/molecules/SessionGlyphs.svelte';
 	import { IconButton, Toolbar } from '@dorsk/tsumikit';
 	import HeaderSubtitle from './HeaderSubtitle.svelte';
@@ -149,11 +148,10 @@
 					{session}
 					{livenessClass}
 					stack="never"
-					showMachine={!collapsed}
+					showMachine={false}
 					showAccountName={settings.accountNames}
 					{onAccountClick}
 				/>
-				<RebindTrail sessionId={session.id} />
 				<DrawerTitle
 					{session}
 					{renaming}

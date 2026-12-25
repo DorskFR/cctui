@@ -84,6 +84,7 @@
 			><Text variant="code" size="xs" tone="muted" truncate>{subLine}</Text></span
 		>
 	{:else}
+		<span class="machine" title={machine}><Text variant="code" size="xs" tone="muted" truncate>{machine}</Text></span>
 		{#if branch}
 			<span class="branch">
 				<Badge mono title={m.sessions_branch_title({ branch })} style="display:inline-flex;align-items:center;gap:0.25em;min-width:0;max-width:100%">
@@ -130,6 +131,7 @@
 		gap: var(--sp-1);
 	}
 	.subtext,
+	.machine,
 	.branch,
 	.cwd {
 		display: inline-flex;
@@ -141,6 +143,10 @@
 	}
 	.collapsed .subtext {
 		flex-shrink: 4;
+	}
+	.machine {
+		flex: 0 0 auto;
+		max-width: 10rem;
 	}
 	.branch {
 		flex: 0 3 auto;

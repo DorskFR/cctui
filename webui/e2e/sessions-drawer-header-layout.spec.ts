@@ -291,7 +291,7 @@ test('the drawer header is two rows on a phone and one at 1280px, nothing overla
 		const pill = page.locator('[data-journey="head-details"]');
 		await expect(pill.getByTestId('provider-pill-model')).toHaveText('opus-5-5[1m] · high');
 		await expect(pill.getByTestId('provider-pill-context')).toHaveText('28%');
-		await expect(pill.getByTestId('provider-pill-cost')).toHaveText('Σ30.2M');
+		await expect(pill).not.toContainText(/[$Σ]/);
 		await checkQuickToggles(page);
 		await checkQuickLabels(page, true);
 		await expect(page.locator('[data-journey="header"] .tsub')).toContainText('feature/a-really-long');
