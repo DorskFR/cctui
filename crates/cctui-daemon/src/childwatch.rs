@@ -294,6 +294,12 @@ impl ChildSnapshot {
         self.last_event_at.is_some() || self.tokens > 0
     }
 
+    /// How long ago the child last gave any event, or was registered.
+    #[must_use]
+    pub fn quiet_for(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.last_event_at.unwrap_or(self.registered_at))
+    }
+
     /// Whether the adapter listed the child's process alive within [`ALIVE_FRESH`].
     #[must_use]
     pub fn process_alive(&self, now: Instant) -> bool {
@@ -491,6 +497,16 @@ impl ChildWatch {
         }
         self.proposed.lock().unwrap().remove(&generation);
         drop(watches);
+    }
+
+    /// Dates the last event of `key`: tests with a paused clock cannot make the
+    /// child act at a later hour.
+    #[cfg(test)]
+    pub fn seen_at(&self, key: &str, at: Instant) {
+        let Ok(mut guard) = self.watches.lock() else { return };
+        if let Some(w) = guard.get_mut(key) {
+            w.state.last_event_at = Some(at);
+        }
     }
 
     #[cfg(test)]
