@@ -203,7 +203,13 @@ async fn refresh_locked(
     };
     // On its own task: a caller that goes away must not drop the exchange between
     // the provider rotating the pair and the save.
-    let exchanged = tokio::spawn(exchange.run().in_current_span()).await.map_err(|e| {
+    let running = RUNNING_REFRESHES.begin();
+    let task = async move {
+        let result = exchange.run().await;
+        drop(running);
+        result
+    };
+    let exchanged = tokio::spawn(task.in_current_span()).await.map_err(|e| {
         tracing::error!(account = %acct.id, "oauth refresh task failed: {e}");
         StatusCode::BAD_GATEWAY
     })??;
@@ -219,6 +225,44 @@ async fn refresh_locked(
             Ok(rotated.access_token)
         }
     }
+}
+
+static RUNNING_REFRESHES: LazyLock<RunningRefreshes> = LazyLock::new(RunningRefreshes::default);
+
+/// How many token refreshes are between their request and the save.
+#[derive(Default)]
+struct RunningRefreshes(tokio::sync::watch::Sender<usize>);
+
+/// One running refresh, counted until it is dropped.
+pub struct RunningRefresh(&'static RunningRefreshes);
+
+impl RunningRefreshes {
+    fn begin(&'static self) -> RunningRefresh {
+        self.0.send_modify(|n| *n += 1);
+        RunningRefresh(self)
+    }
+}
+
+impl Drop for RunningRefresh {
+    fn drop(&mut self) {
+        self.0.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+/// Count a refresh as running without starting one.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn begin_refresh() -> RunningRefresh {
+    RUNNING_REFRESHES.begin()
+}
+
+/// Wait up to `limit` for the running token refreshes; `false` when one is left.
+///
+/// The provider has already spent the old refresh token, so a server that stops
+/// before the save would lose the account's login.
+pub async fn finish_refreshes(limit: Duration) -> bool {
+    let mut running = RUNNING_REFRESHES.0.subscribe();
+    tokio::time::timeout(limit, running.wait_for(|n| *n == 0)).await.is_ok()
 }
 
 /// The transaction that holds an account's refresh lock.
@@ -1239,6 +1283,47 @@ mod host_boundary_tests {
                 .expect("the next caller must not hang");
         assert_eq!(next.unwrap(), "fresh-access", "the next caller finds the saved pair");
         assert_eq!(calls.load(Ordering::SeqCst), 1, "the spent token is not sent again");
+        let stored = reload_account(&host, prov).await.unwrap();
+        assert_eq!(stored.refresh_token.as_deref(), Some("rotated-refresh"));
+        server.abort();
+        sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
+    }
+
+    #[tokio::test]
+    async fn the_stop_waits_until_a_refresh_without_a_caller_is_saved() {
+        let Some(url) = cctui_server_kernel::test_support::db_url("gateway_refresh_at_stop") else {
+            return;
+        };
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().max_connections(4).connect(&url).await.unwrap();
+        let (uid, prov) = seed_shared_provider(&pool, "old-refresh").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_url = format!("http://{}/token", listener.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route("/token", axum::routing::post(slow_token))
+            .with_state(calls.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let host = Host::new(pool.clone(), token_url);
+        let mut acct = account("oauth");
+        acct.id = prov;
+        acct.access_token = None;
+        acct.refresh_token = Some("old-refresh".into());
+
+        let spent = async {
+            while calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            token = current_access_token(&host, &acct) => {
+                panic!("the refresh ended before its caller left: {token:?}")
+            }
+            () = spent => {}
+        }
+
+        assert!(!finish_refreshes(Duration::from_millis(1)).await, "the wait is bounded");
+        assert!(finish_refreshes(Duration::from_secs(10)).await);
         let stored = reload_account(&host, prov).await.unwrap();
         assert_eq!(stored.refresh_token.as_deref(), Some("rotated-refresh"));
         server.abort();
