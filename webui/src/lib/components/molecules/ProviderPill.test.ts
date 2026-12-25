@@ -21,7 +21,6 @@ function render(props: Record<string, unknown> = {}) {
 			model: 'claude-opus-5-5',
 			effort: 'high',
 			context: { fill: 0.28, text: '28%' },
-			cost: '$2.38',
 			label: 'Session details',
 			children: details,
 			'data-journey': 'head-details',
@@ -35,7 +34,7 @@ function render(props: Record<string, unknown> = {}) {
 const byId = (id: string) => document.querySelector(`[data-testid="${id}"]`);
 
 describe('ProviderPill', () => {
-	it('shows logo, short model, effort, context and cost in one trigger', () => {
+	it('shows logo, short model, effort and context in one trigger, and no cost', () => {
 		const trigger = render();
 		expect(trigger.tagName).toBe('BUTTON');
 		expect(trigger.getAttribute('aria-label')).toBe('Session details');
@@ -43,7 +42,7 @@ describe('ProviderPill', () => {
 		expect(byId('provider-pill-model')?.textContent).toBe('opus-5-5 · high');
 		expect(byId('provider-pill-context')?.textContent?.trim()).toBe('28%');
 		expect(byId('provider-pill-context')?.querySelector('svg.ring')).not.toBeNull();
-		expect(byId('provider-pill-cost')?.textContent).toBe('$2.38');
+		expect(trigger.textContent).not.toMatch(/[$Σ]/);
 	});
 
 	it('draws the ring arc as the context fill', () => {
@@ -133,14 +132,12 @@ describe('ProviderPill', () => {
 		expect(document.querySelector('.adapter')).not.toBeNull();
 		expect(byId('provider-pill-context')).not.toBeNull();
 		expect(byId('provider-pill-model')).toBeNull();
-		expect(byId('provider-pill-cost')).toBeNull();
 	});
 
 	it('drops what the session does not have', () => {
-		render({ model: null, effort: null, context: null, cost: null });
+		render({ model: null, effort: null, context: null });
 		expect(byId('provider-pill-model')).toBeNull();
 		expect(byId('provider-pill-context')).toBeNull();
-		expect(byId('provider-pill-cost')).toBeNull();
 	});
 
 	it('opens a popover holding the details', async () => {

@@ -5,9 +5,10 @@
 	import ProviderPill from '#lib/components/molecules/ProviderPill.svelte';
 	import AdapterIcon from '#lib/components/atoms/AdapterIcon.svelte';
 	import AccountBadge from '#lib/components/molecules/AccountBadge.svelte';
+	import RebindTrail from '#lib/components/molecules/RebindTrail.svelte';
 	import ContextMeter from './ContextMeter.svelte';
 	import { contextMeter } from './contextMeter';
-	import { headerCost, pillCost } from './headerCost';
+	import { headerCost } from './headerCost';
 	import { langfuseCostLabel } from '#lib/spend.ts';
 	import { Badge, Divider, Icon, IconButton, Select, Switch, Text } from '@dorsk/tsumikit';
 	import { harnessModelsFallback } from '#lib/domainTables.ts';
@@ -233,7 +234,6 @@
 	model={session.model}
 	effort={session.effort}
 	context={pillContext}
-	cost={pillCost(cost, totals.total)}
 	{brief}
 	{ringOnly}
 	{box}
@@ -246,7 +246,7 @@
 			<span class="mp-key"><Text size="xs" tone="faint">{m.drawer_details_model()}</Text></span>
 			<span class="mp-val" data-testid="details-model">
 				<span class="mp-brand"
-					><AdapterIcon adapter={session.adapter_id} size={14} /><AccountBadge name={session.account_name} /></span
+					><AdapterIcon adapter={session.adapter_id} size={14} /><AccountBadge name={session.account_name} /><RebindTrail sessionId={session.id} /></span
 				>{@render modelMeta()}
 			</span>
 		</div>
