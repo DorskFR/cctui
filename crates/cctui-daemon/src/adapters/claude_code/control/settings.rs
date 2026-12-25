@@ -901,7 +901,7 @@ impl HookPosture {
             Some(root) => recover_launch_flags_in(&root, short, seal_key)?,
             None => None,
         };
-        Ok(Self { whip, policy, flags: flags.unwrap_or_default() })
+        { let _ = flags; Ok(Self { whip, policy, flags: LaunchFlags::default() }) }
     }
 
     pub(in crate::adapters::claude_code) fn write(

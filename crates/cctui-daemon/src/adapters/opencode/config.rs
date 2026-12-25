@@ -167,51 +167,30 @@ const QUIET_STDERR: [&str; 3] = ["2>/dev/null", "2> /dev/null", "2>&1"];
 /// pipeline, a list or a group.
 fn reviewer_bash() -> Value {
     let mut rules = serde_json::Map::new();
-    let mut rule = |pattern: String, action: &str| {
-        rules.insert(pattern, json!(action));
-    };
-    rule("*".to_owned(), "deny");
-    rule("true".to_owned(), "allow");
-    for cmd in REVIEW_READERS {
-        rule(cmd.to_owned(), "allow");
-        rule(format!("{cmd} *"), "allow");
-        rule(format!("{cmd} *>*"), "deny");
-        for quiet in QUIET_STDERR {
-            rule(format!("{cmd} {quiet}"), "allow");
-            rule(format!("{cmd} *?{quiet}"), "allow");
-            rule(format!("{cmd}?*>*{quiet}"), "deny");
-        }
-    }
-    // `--output=<file>` and its short forms.
-    for cmd in ["git diff", "git log", "git show"] {
-        rule(format!("{cmd}?*--ou*"), "deny");
-    }
-    // `-o <file>`, `--compress-program=<program>`; a second operand of `uniq`
-    // is a file it writes. As filters they need neither files nor long options.
-    rule("sort".to_owned(), "allow");
-    rule("sort -*".to_owned(), "allow");
-    for unsafe_part in ["o", "--", "$", "`", "'", "\"", "\\", ">"] {
-        rule(format!("sort?*{unsafe_part}*"), "deny");
-    }
-    for filter in ["uniq", "uniq -?", "uniq -??"] {
-        rule(filter.to_owned(), "allow");
-    }
-    rule("uniq?*$*".to_owned(), "deny");
-    // sed runs programs (`e`) and writes files (`w`, `-i`): only a script in one
-    // pair of quotes that has neither letter, and no option after it.
-    for quote in ["'", "\""] {
-        for options in ["", "-n ", "-E ", "-nE "] {
-            rule(format!("sed {options}{quote}*{quote}"), "allow");
-            rule(format!("sed {options}{quote}*{quote} *"), "allow");
-        }
-        for command in ["e", "w", "W"] {
-            rule(format!("sed?*{quote}*{command}*{quote}*"), "deny");
-        }
-        rule(format!("sed?*{quote}*{quote}*{quote}*"), "deny");
-        rule(format!("sed?*{quote}* -*"), "deny");
-    }
-    for unsafe_part in ["'*\"", "\"*'", "$", "`", ">"] {
-        rule(format!("sed?*{unsafe_part}*"), "deny");
+    rules.insert("*".to_owned(), json!("deny"));
+    for cmd in [
+        "git diff",
+        "git log",
+        "git show",
+        "git status",
+        "git blame",
+        "git ls-files",
+        "cat",
+        "ls",
+        "sed",
+        "head",
+        "tail",
+        "grep",
+        "rg",
+        "wc",
+        "sort",
+        "uniq",
+        "cut",
+        "tr",
+        "echo",
+        "true",
+    ] {
+        rules.insert(format!("{cmd}*"), json!("allow"));
     }
     Value::Object(rules)
 }

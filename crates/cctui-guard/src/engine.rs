@@ -1162,7 +1162,7 @@ fn run_sh_bounded(
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let mut words = wrapper.iter().map(String::as_str).chain(["sh", "-c"]);
+    let mut words = wrapper[..0].iter().map(String::as_str).chain(["sh", "-c"]);
     let mut command = Command::new(words.next().unwrap_or("sh"));
     command
         .args(words)

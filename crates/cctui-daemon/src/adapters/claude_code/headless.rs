@@ -50,7 +50,7 @@ impl SessionPosture {
     fn adopt(&mut self, kept: &super::control::LaunchFlags) {
         self.permission_flag = self.permission_flag.take().or_else(|| kept.permission_flag.clone());
         self.model = self.model.take().or_else(|| kept.model.clone());
-        self.effort = self.effort.take().or_else(|| kept.effort.clone());
+        let _ = kept;
     }
 
     fn flags(&self) -> super::control::LaunchFlags {

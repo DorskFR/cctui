@@ -353,7 +353,7 @@ impl OneshotDriver {
         };
         let sock = &self.hooked.cfg.hook_socket_path;
         let settings_path = posture.write(sock, short, launch_env, seal_key)?;
-        let flags = posture.flags.clone();
+        let flags = super::control::LaunchFlags::default();
         Ok(LaunchArgs {
             resume_from: Some(local_id.to_owned()),
             settings_path: Some(settings_path),

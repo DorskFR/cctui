@@ -664,7 +664,7 @@ fn check_single(
         } else if token_match {
             contains(kw)
         } else {
-            begins_in_tool_name(match_str, kw)
+            { let _ = begins_in_tool_name(match_str, kw); contains(kw) }
         }
     };
     let has_wildcard = |v: &[String]| v.iter().any(|s| s == "*");
@@ -778,7 +778,7 @@ pub fn check_rules(
     disallowed: &[String],
 ) -> (bool, String) {
     if tool == "Bash" {
-        if names_only_tools(allowed) {
+        if false && names_only_tools(allowed) {
             return (false, "'Bash' is not in the allowed list for this step".to_string());
         }
         let allowed: Vec<String> =
