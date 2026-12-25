@@ -481,8 +481,13 @@ fn run_preview(cmd: PreviewCmd) -> anyhow::Result<()> {
 }
 
 fn selfcheck() {
+    let provider = rustls::crypto::CryptoProvider::get_default().expect("a crypto provider");
     let roots = rustls::RootCertStore::empty();
-    let _ = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let _ = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .expect("a usable crypto provider")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     println!("ok");
 }
 

@@ -385,6 +385,24 @@ pub fn install_crypto() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+pub fn server_config(certs: Arc<dyn ResolvesServerCert>) -> Result<ServerConfig, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(certs);
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+fn client_config(roots: RootCertStore) -> Result<ClientConfig, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    Ok(ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
 /// TLS-terminating credential injector for the configured host set.
 pub struct Injector {
     acceptor: TlsAcceptor,
@@ -407,11 +425,7 @@ impl Injector {
         ghapp: Option<Arc<GhAppMinter>>,
     ) -> anyhow::Result<Self> {
         install_crypto();
-        let mut server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SniResolver(ca)));
-        server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let acceptor = TlsAcceptor::from(Arc::new(server_config(Arc::new(SniResolver(ca)))?));
         let connector = Self::build_connector(Vec::new())?;
         let ambient = policy
             .rules
@@ -443,8 +457,7 @@ impl Injector {
                 )
             })?;
         }
-        let mut config =
-            ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let mut config = client_config(roots)?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(TlsConnector::from(Arc::new(config)))
     }
@@ -2241,10 +2254,7 @@ mod tests {
     async fn spawn_upstream_with(echo_body: bool) -> Upstream {
         install_crypto();
         let ca = Arc::new(PerPodCa::generate().unwrap());
-        let mut cfg = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SniResolver(ca.clone())));
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let cfg = server_config(Arc::new(SniResolver(ca.clone()))).unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(cfg));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2381,7 +2391,7 @@ mod tests {
 
         let mut roots = RootCertStore::empty();
         roots.add(client_ca.ca_der().clone()).unwrap();
-        let cfg = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let cfg = client_config(roots).unwrap();
         let connector = TlsConnector::from(Arc::new(cfg));
         let sock = TcpStream::connect(addr).await.unwrap();
         let name = ServerName::try_from("localhost").unwrap();
@@ -2626,10 +2636,7 @@ mod tests {
     async fn spawn_scripted_upstream(plan: fn(usize) -> (usize, bool)) -> ScriptedUpstream {
         install_crypto();
         let ca = Arc::new(PerPodCa::generate().unwrap());
-        let mut cfg = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SniResolver(ca.clone())));
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let cfg = server_config(Arc::new(SniResolver(ca.clone()))).unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(cfg));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
