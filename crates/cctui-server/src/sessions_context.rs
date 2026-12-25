@@ -674,9 +674,15 @@ impl ChildExecutionContext for AppState {
         &self,
         parent: &Parent,
         child: Uuid,
-        spec: cctui_proto::adapter::SessionSpec,
+        mut spec: cctui_proto::adapter::SessionSpec,
     ) -> Result<(), AppError> {
         use cctui_server_dispatch::launch::launch_durable;
+        cctui_server_sessions::routes::spawn_child::apply_template(
+            &self.pool,
+            &child.to_string(),
+            &mut spec,
+        )
+        .await;
         let failed = cctui_server_kernel::commands::FailedSpawnRow {
             session_id: child.to_string(),
             machine_id: parent.machine_uuid,

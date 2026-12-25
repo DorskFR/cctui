@@ -433,7 +433,7 @@ async fn remember_context<S: SessionsContext>(
     }
     let ((), context) = tokio::join!(
         crate::spawn_labels::remember_intent(state.pool(), spawn_key, &label_ids),
-        resolve_spawn_context(state, req, &scope),
+        resolve_spawn_context(state, req, &scope, ctx.user_id),
     );
     crate::routes::context::remember_intent(state.pool(), spawn_key, &context, &scope).await;
     context
@@ -476,34 +476,51 @@ async fn resolve_spawn_context<S: SessionsContext>(
     state: &S,
     req: &SpawnRequest,
     scope: &crate::routes::context::StoredScope,
+    picker: Uuid,
 ) -> Vec<crate::routes::context::ContextItem> {
     let uid = scope.user_id;
     let asked = req.context.clone().unwrap_or_default();
     let found = tokio::try_join!(
         crate::routes::context::list_for_user(state.pool(), uid),
         crate::routes::context::list_shared_rules(state.pool(), uid),
+        picked_from(state.pool(), picker, uid),
     );
     let (items, shared) = match found {
-        Ok(found) => found,
+        Ok((own, shared, mut items)) => {
+            items.extend(own);
+            (items, shared)
+        }
         Err(e) => {
             tracing::warn!(error = %e, "context lookup failed; spawning without it");
             return Vec::new();
         }
     };
-    let mut picks = asked.items;
-    picks.extend(profile_context_names(state, req, uid, &items).await);
+    // Pins first: they say by id which of two entries a shared name means.
+    let mut picks = profile_pins(state, req, uid).await;
+    picks.extend(asked.items);
     crate::routes::context::resolve_for_spawn(&items, &shared, &picks, &scope.coords)
 }
 
-/// The names of the items the request's profile pins. Empty when the request
+/// The notes and templates of an admin who starts a session for `owner`: the
+/// names they picked come from their own library. Never their rules, which are
+/// the session owner's own.
+async fn picked_from(
+    pool: &sqlx::PgPool,
+    picker: Uuid,
+    owner: Uuid,
+) -> Result<Vec<crate::routes::context::ContextItem>, sqlx::Error> {
+    if picker == owner {
+        return Ok(Vec::new());
+    }
+    let mut items = crate::routes::context::list_for_user(pool, picker).await?;
+    items.retain(|i| i.kind != "rule");
+    Ok(items)
+}
+
+/// The ids of the items the request's profile pins. Empty when the request
 /// names no profile — the webui also applies a profile by filling the form,
 /// and doing both is harmless because picks are unioned by id.
-async fn profile_context_names<S: SessionsContext>(
-    state: &S,
-    req: &SpawnRequest,
-    uid: Uuid,
-    items: &[crate::routes::context::ContextItem],
-) -> Vec<String> {
+async fn profile_pins<S: SessionsContext>(state: &S, req: &SpawnRequest, uid: Uuid) -> Vec<String> {
     let Some(profile_id) = req.profile_id else { return Vec::new() };
     let pinned: Option<Vec<Uuid>> = traced(
         "SELECT context_items FROM session_profiles WHERE id = $1 AND user_id = $2",
@@ -511,12 +528,7 @@ async fn profile_context_names<S: SessionsContext>(
     )
     .await
     .unwrap_or_default();
-    pinned
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|id| items.iter().find(|i| &i.id == id))
-        .map(|i| i.name.clone())
-        .collect()
+    pinned.unwrap_or_default().iter().map(Uuid::to_string).collect()
 }
 
 #[tracing::instrument(target = "otel", skip_all)]
@@ -619,15 +631,22 @@ fn templated_prompt(
     let Some(template) = context.iter().find(|i| i.kind == "prompt") else {
         return typed;
     };
-    let expanded = crate::routes::context::expand_template(
+    Some(fill_template(
         &template.body,
         &req.working_dir,
         req.name.as_deref().unwrap_or_default(),
-        typed.as_deref().unwrap_or_default(),
-    );
+        typed.as_deref(),
+    ))
+}
+
+/// `template` as a first turn, with what was `typed` in its topic or under it.
+#[must_use]
+pub fn fill_template(template: &str, cwd: &str, name: &str, typed: Option<&str>) -> String {
+    let expanded =
+        crate::routes::context::expand_template(template, cwd, name, typed.unwrap_or_default());
     match typed {
-        Some(typed) if !expanded.contains(&typed) => Some(format!("{expanded}\n\n{typed}")),
-        _ => Some(expanded),
+        Some(typed) if !expanded.contains(typed) => format!("{expanded}\n\n{typed}"),
+        _ => expanded,
     }
 }
 
