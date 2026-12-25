@@ -158,6 +158,8 @@ impl Preflight {
     }
 
     async fn run_on(&self, local_id: Option<&str>) {
+        // The first turn lives only in this task: a re-exec now would lose it.
+        let _launching = crate::selfupdate::BusyTurn::hold();
         let card = local_id.or(self.card_id.as_deref());
         self.hold(card, local_id.is_some()).await;
         self.await_relay().await;
@@ -437,6 +439,19 @@ mod tests {
         let (base, hits) = serve(vec![(404, UNREGISTERED), (404, UNREGISTERED), (200, ALLOWED)]);
         preflight(base).run_bound("ses_1").await;
         assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_launch_defers_the_update_reexec() {
+        let blocked = r#"{"decision":{"allow":false,"retry_after_secs":600}}"#;
+        let (base, hits) = serve(vec![(200, blocked)]);
+        let pf = preflight(base);
+        let mut launch = std::pin::pin!(pf.run_bound("ses_1"));
+        while hits.load(Ordering::SeqCst) == 0 {
+            let step = tokio::time::timeout(Duration::from_millis(20), launch.as_mut()).await;
+            assert!(step.is_err(), "a blocked model holds the launch");
+        }
+        assert!(crate::selfupdate::turns_in_flight() > 0);
     }
 
     #[tokio::test]
