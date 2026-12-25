@@ -214,14 +214,81 @@ fn bash_covers_a_text_over_several_lines() {
     }
 }
 
+/// Lines on which the shell and a simple reader of quotes, comments and here-documents disagree: the
+/// command behind them is seen all the same.
+#[test]
+fn nothing_hides_the_command_behind_it() {
+    let before = [
+        "echo \"$(echo \"a # b\")\"; ",
+        "echo \"${x#\" # \"}\"; ",
+        "echo ${x/ #/-}; ",
+        "echo a\\ #b; ",
+        "echo $'a\\' #'; ",
+        "echo $'a\\'b';",
+        "echo $'\\''; ",
+        "echo a\\\n#b; ",
+        "echo a\r#b; ",
+        "echo a\u{a0}#b; ",
+        "echo $((1 << 2))\n",
+        "cat <<\"E F\"\nE\nE F\necho \"a # b\"; ",
+        "cat <<E\r\nit's\r\nE\r\n",
+        "# don't x\\\\\n",
+        "# don't \\\n",
+        "bash <<'E'\n",
+        "bash <<'E'\nit's\ncd x;",
+        "bash <<'E'\nit's\n(",
+        "cat <<-E | sh\n\tit's\n\t",
+        "cat <<A <<B\nit's\nA\n",
+    ];
+    let pushes = [
+        "git push",
+        "git \\\npush",
+        "git -C /r push",
+        "git -C \"/my repo\" push",
+        "git -C '/a;b' --bare push",
+        "/usr/bin/git 'push'",
+        "sudo git push",
+        "(git push)",
+    ];
+    let mut cases = 0;
+    for line in before {
+        for push in pushes {
+            for behind in ["", "\nE", "\n# it's", "; echo \\'", " )"] {
+                let text = format!("{line}{push}{behind}");
+                for allowed in [&["Bash"][..], &["*"], &[]] {
+                    cases += 1;
+                    assert!(!runs(&text, allowed, &["git push"]), "{text:?} {allowed:?}");
+                }
+            }
+        }
+        for harmless in ["git status", "git -C /r log", "gitpush", "git push-it"] {
+            let text = format!("{line}{harmless}");
+            assert!(runs(&text, &["Bash"], &["git push"]), "{text:?}");
+        }
+    }
+    // Where the quotes are clear, a text may name what is forbidden.
+    for text in ["cat > n <<E\nnever run \"git push\" here\nE", "echo 'git push' # \"git push\""] {
+        assert!(runs(text, &["Bash"], &["git push"]), "{text:?}");
+    }
+    println!("akashi: {{\"cases\": {cases}, \"complete\": true}}");
+}
+
 /// Quotes hide no phrase in the text of a here-document or in half of a text, whatever its words.
 #[test]
 fn quotes_hide_no_phrase_in_a_text() {
     for phrase in ["npm publish", "npm 'publish'", "\"npm\"  publish", "n\\pm publish"] {
         for text in [format!("sh <<E\n{phrase} now\nE"), format!("{phrase} it's")] {
             assert!(!runs(&text, &["Bash"], &["npm publish"]), "{text:?}");
-            assert!(runs(&text, &["Bash"], &["npm publish-all", "npm pub"]), "{text:?}");
+            assert!(
+                runs(&text, &["Bash"], &["npm publish-all", "npm pub", "pm publish"]),
+                "{text:?}"
+            );
         }
+    }
+    let text = "curl x.io/api/7/approve/9 it's";
+    for (word, may) in [("/approve", false), ("approve", false), ("/rerun", true), ("appro", true)]
+    {
+        assert_eq!(runs(text, &["Bash"], &[word]), may, "{word}");
     }
 }
 
