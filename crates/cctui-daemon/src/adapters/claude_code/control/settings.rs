@@ -2684,11 +2684,17 @@ mod tests {
         assert!(KEPT_WHIPS.lock().unwrap().contains_key(&posture));
         assert!(PINNED_SETTINGS.lock().unwrap().contains_key(&settings));
 
-        let later = std::time::SystemTime::now() + std::time::Duration::from_hours(2);
+        let later = std::time::SystemTime::now()
+            + crate::configsweep::MAX_AGE
+            + std::time::Duration::from_hours(1);
         let live = std::collections::HashSet::<String>::new();
-        let removed =
-            crate::configsweep::sweep_dir(tmp.path(), &live, later, crate::configsweep::MAX_AGE)
-                .unwrap();
+        let removed = crate::configsweep::sweep_dir(
+            tmp.path(),
+            Some(&live),
+            later,
+            crate::configsweep::MAX_AGE,
+        )
+        .unwrap();
         assert_eq!(removed, 3);
 
         assert!(!KEPT_POLICIES.lock().unwrap().contains_key(&policy));
