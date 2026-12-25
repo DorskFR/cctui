@@ -332,6 +332,67 @@ async fn settling_a_question_of_an_archived_session_starts_nothing() {
     }
 }
 
+/// opencode and ACP agents report that they work while a prompt is open.
+#[tokio::test]
+async fn the_list_and_the_tile_say_which_sessions_ask_whatever_the_agent_reports() {
+    use cctui_proto::classifier::Bucket;
+    use cctui_server_sessions::routes::{sessions, stats};
+    let Some(pool) = test_pool("list_says_which_sessions_ask").await else { return };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let (asks, blocked, works, gone) = (
+        session(&pool, me).await,
+        session(&pool, me).await,
+        session(&pool, me).await,
+        session(&pool, me).await,
+    );
+    for s in [&asks, &blocked, &works, &gone] {
+        set(&pool, s, "tempo = 'active', agent_state = 'working'").await;
+    }
+    raise(&state, permission(&asks, "call_1")).await;
+    raise(&state, permission(&gone, "call_1")).await;
+    set(&pool, &gone, "status = 'ended', ended_at = now(), end_reason = 'daemon_lost'").await;
+    for (s, blocking) in [(&blocked, true), (&works, false)] {
+        sqlx::query(
+            "INSERT INTO session_user_actions (session_id, title, blocking) VALUES ($1, 'x', $2)",
+        )
+        .bind(s)
+        .bind(blocking)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let Json(tile) = stats::session_stats(
+        State(state.clone()),
+        Extension(ctx(me)),
+        axum::extract::Query(stats::SessionStatsParams::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!((tile.live, tile.needs_input), (1, 2));
+    let response = sessions::list_sessions(
+        State(state),
+        Extension(ctx(me)),
+        None,
+        axum::extract::Query(sessions::ListParams::default()),
+        axum::http::HeaderMap::new(),
+    )
+    .await
+    .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let list: cctui_proto::api::SessionListResponse = serde_json::from_slice(&body).unwrap();
+    for (s, want) in [
+        (&asks, Bucket::Blocked),
+        (&blocked, Bucket::Blocked),
+        (&works, Bucket::Working),
+        (&gone, Bucket::Done),
+    ] {
+        let row = list.sessions.iter().find(|row| row.id == *s).expect("listed");
+        assert_eq!(row.bucket, want);
+        assert_eq!(row.attention.is_some(), want == Bucket::Blocked);
+    }
+}
+
 #[tokio::test]
 async fn an_open_prompt_outlives_a_night_and_a_restart() {
     let _alone = SWEEPS.lock().await;

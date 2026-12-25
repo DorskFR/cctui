@@ -17,14 +17,28 @@ use crate::error::AppError;
 use crate::live_sessions::live_sessions_predicate;
 use crate::store::sessions::SessionRowStatus;
 
-/// `status`, `ended`, `tempo`, `agent_state`, `activity`, `soft_limit_reason`.
-type SignalRow = (String, bool, Option<String>, Option<String>, Option<String>, Option<String>);
+/// `status`, `ended`, `tempo`, `agent_state`, `activity`, `soft_limit_reason`,
+/// whether it asks the user something, the status of its newest outcome.
+type SignalRow = (
+    String,
+    bool,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+    Option<String>,
+);
 
-/// The bucket the session list files a row under, without PR attention:
+/// The group the session list files a row under, without PR attention:
 /// that only turns a non-working row Blocked, so it never moves the Working count.
 fn listed_bucket(row: &SignalRow) -> Bucket {
-    let (status, ended, tempo, agent_state, activity, soft_limit_reason) = row;
-    classify(
+    let (status, ended, tempo, agent_state, activity, soft_limit_reason, asks, outcome) = row;
+    let ended = *ended || matches!(status.as_str(), "ended" | "failed");
+    if *asks && !ended {
+        return Bucket::Blocked;
+    }
+    let bucket = classify(
         &ClassifyInput {
             tempo: tempo.as_deref(),
             state: agent_state.as_deref(),
@@ -32,10 +46,14 @@ fn listed_bucket(row: &SignalRow) -> Bucket {
             children: &[],
             q: None,
             soft_limit_blocked: soft_limit_reason.as_deref(),
-            ended: *ended || matches!(status.as_str(), "ended" | "failed"),
+            ended,
         },
         &HashMap::<String, PrStatus<'_>>::new(),
-    )
+    );
+    match outcome.as_deref() {
+        Some("needs_input" | "failed") if bucket == Bucket::Done => Bucket::Blocked,
+        _ => bucket,
+    }
 }
 
 /// `(working, needs_input)` over non-draft rows, matching the list's
@@ -163,7 +181,10 @@ pub async fn session_stats<S: SessionsContext>(
 
     let signal_rows: Vec<SignalRow> = sqlx::query_as(concat!(
         "SELECT s.status, s.ended_at IS NOT NULL, s.tempo, s.agent_state, s.activity, \
-                s.soft_limit_reason \
+                s.soft_limit_reason, ",
+        crate::waiting::asks_user_sql!(),
+        ", (SELECT o.status FROM session_outcomes o WHERE o.session_id = s.id \
+             ORDER BY o.created_at DESC LIMIT 1) \
          FROM sessions s LEFT JOIN machines m ON m.id = s.machine_uuid \
          WHERE ",
         live_sessions_predicate!("s"),
@@ -539,7 +560,24 @@ mod tests {
     }
 
     fn row(status: &str, ended: bool, tempo: Option<&str>, state: Option<&str>) -> SignalRow {
-        (status.into(), ended, tempo.map(Into::into), state.map(Into::into), None, None)
+        let (tempo, state) = (tempo.map(Into::into), state.map(Into::into));
+        (status.into(), ended, tempo, state, None, None, false, None)
+    }
+
+    #[test]
+    fn a_session_that_asks_counts_as_needs_input_like_in_the_list() {
+        let count = |ended: bool, tempo: &str, asks: bool, outcome: Option<&str>| {
+            let mut asking = row("active", ended, Some(tempo), None);
+            (asking.6, asking.7) = (asks, outcome.map(Into::into));
+            bucket_counts(&[asking])
+        };
+        assert_eq!(count(false, "active", true, None), (0, 1), "a prompt while it works");
+        assert_eq!(count(true, "active", true, None), (0, 0), "nobody takes that answer");
+        for said in ["needs_input", "failed"] {
+            assert_eq!(count(false, "idle", false, Some(said)), (0, 1), "{said}");
+            assert_eq!(count(false, "active", false, Some(said)), (1, 0), "{said}, and went on");
+        }
+        assert_eq!(count(false, "idle", false, Some("result")), (0, 0));
     }
 
     #[test]

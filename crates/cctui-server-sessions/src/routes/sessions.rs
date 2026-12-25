@@ -781,6 +781,8 @@ pub struct EnrichContext {
     account_names: HashMap<String, String>,
     with_credentials: HashSet<String>,
     traffic_observed: HashSet<String>,
+    /// Those that run and ask the user something.
+    asking: HashSet<String>,
     auto_approve: HashSet<String>,
     last_turns: HashMap<String, LastTurn>,
     auto_followup: HashMap<String, crate::auto_followup::Prefs>,
@@ -903,6 +905,7 @@ impl EnrichContext {
             account_names: fetch_account_names(state, session_ids).await?,
             with_credentials: fetch_token_holders(state, session_ids).await?,
             traffic_observed: fetch_traffic_observed(state, session_ids).await?,
+            asking: fetch_asking(state.pool(), session_ids).await?,
             ..Self::default()
         })
     }
@@ -1197,6 +1200,23 @@ pub async fn fetch_traffic_observed<S: SessionsContext>(
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
+/// The harness need not say that it waits: opencode reports `working` and an ACP
+/// agent `active` while a prompt is open, and no item shows in a status.
+async fn fetch_asking(
+    pool: &sqlx::PgPool,
+    session_ids: &[String],
+) -> Result<HashSet<String>, sqlx::Error> {
+    let ids: Vec<String> = sqlx::query_scalar(concat!(
+        "SELECT s.id FROM sessions s WHERE s.id = ANY($1) AND s.ended_at IS NULL \
+           AND s.status NOT IN ('archived', 'ended', 'failed') AND ",
+        crate::waiting::asks_user_sql!()
+    ))
+    .bind(session_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
 /// Cold-cache surfacing. The per-message cache split lives in
 /// `session_token_usage`; the running totals flatten it, so the two most
 /// recent rows per session derive `cache_cold`, `last_activity_at` (lets the
@@ -1259,6 +1279,10 @@ pub fn enrich(
             apply_signals(s, row, &pr_cache, ctx.archive_after_secs);
             held
         });
+        if ctx.asking.contains(&s.id) {
+            s.bucket = Bucket::Blocked;
+            s.attention = attention_from_bucket(s.bucket);
+        }
         if let Some(labels) = ctx.labels.remove(&s.id) {
             s.labels = labels;
         }

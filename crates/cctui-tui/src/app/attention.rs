@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 use cctui_proto::adapter::WORKSPACE_TRUST_TOOL;
 use cctui_proto::api::SessionListItem;
+use cctui_proto::api::outcome::OutcomeStatus;
 use cctui_proto::classifier::Bucket;
 use cctui_proto::models::{Attention, SessionEndReason, SessionStatus};
 use cctui_proto::session_end::{EndTone, end_badge_detail};
@@ -300,14 +301,20 @@ fn jump_to_attention(app: &mut App) -> Vec<Effect> {
     effects
 }
 
-/// Whether this session is waiting on the operator.
+/// Whether this session is waiting on the operator. A declared need for input
+/// counts until the next turn starts.
 #[must_use]
 pub fn needs_input(app: &App, session: &SessionListItem) -> bool {
     session.end_reason.is_none()
         && (app.permissions.has(&session.id)
             || app.prompt_marker(&session.id).is_some()
             || session.attention == Some(Attention::NeedsInput)
-            || session.bucket == Bucket::Blocked)
+            || session.bucket == Bucket::Blocked
+            || (session.bucket == Bucket::Done
+                && session
+                    .latest_outcome
+                    .as_ref()
+                    .is_some_and(|o| o.status == OutcomeStatus::NeedsInput)))
 }
 
 /// The waiting sessions in list order, which is the order `Ctrl+g` cycles.
@@ -679,6 +686,26 @@ mod tests {
         assert_eq!(app.selected_session_id().as_deref(), Some(order[1].as_str()));
         attention(&mut app, AttentionAction::JumpToAttention);
         assert_eq!(app.selected_session_id().as_deref(), Some(order[0].as_str()), "it wraps");
+    }
+
+    #[test]
+    fn a_declared_need_for_input_waits_until_the_session_works_again() {
+        let mut app = app();
+        app.sessions[0].bucket = Bucket::Done;
+        let declared = |status: &str| {
+            serde_json::from_value(serde_json::json!({
+                "id": uuid::Uuid::nil(), "session_id": "s-a", "status": status,
+                "headline": "Ship it?", "source": "tool", "created_at": "2026-11-16T10:00:00Z",
+            }))
+            .expect("an outcome")
+        };
+        app.sessions[0].latest_outcome = Some(declared("needs_input"));
+        assert_eq!(super::waiting_ids(&app), ["s-a"]);
+        app.sessions[0].bucket = Bucket::Working;
+        assert_eq!(super::waiting_count(&app), 0);
+        app.sessions[0].bucket = Bucket::Done;
+        app.sessions[0].latest_outcome = Some(declared("result"));
+        assert_eq!(super::waiting_count(&app), 0);
     }
 
     #[test]
