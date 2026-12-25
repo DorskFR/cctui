@@ -64,6 +64,8 @@ pub async fn list_prompts<S: SessionsContext>(
     Ok(Json(rows))
 }
 
+/// `409` when the caller already has a prompt of that name, or, for any kind
+/// but `general`, one for that scope.
 pub async fn create_prompt<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
@@ -88,7 +90,10 @@ pub async fn create_prompt<S: SessionsContext>(
     .bind(ctx.user_id)
     .fetch_one(state.pool())
     .await
-    .map_err(|e| db_err(&e))?;
+    .map_err(|e| match &e {
+        sqlx::Error::Database(db) if db.is_unique_violation() => StatusCode::CONFLICT,
+        _ => db_err(&e),
+    })?;
     Ok((StatusCode::CREATED, Json(row)))
 }
 
@@ -121,18 +126,21 @@ pub async fn resolve_prompt<S: SessionsContext>(
     // the precedence decision is made by the pure `most_specific` below so it is
     // testable and the rule lives in one place. Owner-scoped: a
     // non-admin only resolves their own prompts; an admin (or env token, NULL
-    // god-view) resolves across all owners.
+    // god-view) resolves across all owners. Of several with the same scope the
+    // last row wins: the caller's own, then the newest.
     let candidates: Vec<Prompt> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SELECT_COLS} FROM prompts \
          WHERE kind = $1 AND ($4::uuid IS NULL OR user_id = $4) AND ( \
              (scope_owner IS NULL AND scope_repo IS NULL) OR \
              (scope_owner = $2 AND scope_repo IS NULL) OR \
-             (scope_owner = $2 AND scope_repo = $3) )"
+             (scope_owner = $2 AND scope_repo = $3) ) \
+         ORDER BY (user_id = $5) NULLS FIRST, created_at, id"
     )))
     .bind(kind)
     .bind(&q.owner)
     .bind(&q.repo)
     .bind(ctx.owner_filter())
+    .bind(ctx.user_id)
     .fetch_all(state.pool())
     .await
     .map_err(|e| db_err(&e))?;
@@ -158,14 +166,12 @@ fn scope_rank(p: &Prompt, owner: &str, repo: &str) -> Option<u8> {
 
 /// Most-specific-wins resolution: among `candidates`, return the one whose scope
 /// best matches `owner/repo` (exact repo > owner-wide > global). Candidates that
-/// don't apply are ignored. Deterministic on ties via prompt id (the partial
-/// unique indexes make real ties impossible, but a defensive tiebreak keeps the
-/// pure function total).
+/// don't apply are ignored, and the last of equally specific ones wins.
 fn most_specific(candidates: Vec<Prompt>, owner: &str, repo: &str) -> Option<Prompt> {
     candidates
         .into_iter()
         .filter_map(|p| scope_rank(&p, owner, repo).map(|r| (r, p)))
-        .max_by(|(ra, pa), (rb, pb)| ra.cmp(rb).then_with(|| pa.id.cmp(&pb.id)))
+        .max_by_key(|(rank, _)| *rank)
         .map(|(_, p)| p)
 }
 
@@ -243,6 +249,12 @@ mod tests {
         let cands = vec![prompt("global", None, None), prompt("other-owner", Some("other"), None)];
         let got = most_specific(cands, "acme", "widgets").unwrap();
         assert_eq!(got.name, "global");
+    }
+
+    #[test]
+    fn the_last_of_equally_specific_prompts_wins() {
+        let cands = vec![prompt("older", None, None), prompt("newer", None, None)];
+        assert_eq!(most_specific(cands, "acme", "widgets").unwrap().name, "newer");
     }
 
     #[test]
