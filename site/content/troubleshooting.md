@@ -110,7 +110,7 @@ The developer tools of the browser show error 403 for a WebSocket connection.
 | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | "there is no cctui-daemon for"                         | This system is not supported. See [Enroll a machine](/enroll/#before-you-start)                                                                                                     |
 | "cannot download"                                      | Check the internet connection. On a Mac, the release may not have its Mac build yet: try later                                                                                      |
-| "this machine is enrolled already"                     | Add `--again` to enroll it with a new key. The old entry stays in the list until an admin revokes it                                                                                |
+| "this machine is enrolled already"                     | Add `--again` to enroll it with a new key. The old entry stays in the list until you revoke it                                                                                     |
 | "run it as the user who runs your agents, not as root" | Run it without `sudo`                                                                                                                                                               |
 | "error sending request"                                | The machine cannot reach the address after `--server-url`. `localhost` works only on the computer that runs the server                                                              |
 | "enroll failed (401"                                   | The token is wrong or older than 15 minutes. Create a new one                                                                                                                       |
@@ -151,15 +151,11 @@ The message contains "was not found on the daemon's PATH".
 
 **Cause:** the program is missing, or it is in a folder that the service does not search. The service does not read your shell's startup files. This is common for programs installed with `nvm` or another version manager.
 
-**Fix on macOS:** run `~/.local/bin/cctui-daemon service install` in a terminal where the agent works. The service takes over the search path of that terminal.
-
-**Fix on Linux:** in a terminal where the agent works, give the service its search path. The restart ends running Codex and OpenCode sessions.
+**Fix:** in a terminal where the agent works, install the service again. It takes over the search path of that terminal. The restart ends running Codex and OpenCode sessions.
 
 ```sh
-mkdir -p ~/.config/systemd/user/cctui-daemon.service.d
-printf '[Service]\nEnvironment="PATH=%s"\n' "$PATH" > ~/.config/systemd/user/cctui-daemon.service.d/path.conf
-systemctl --user daemon-reload
-systemctl --user restart cctui-daemon
+~/.local/bin/cctui-daemon service install
+~/.local/bin/cctui-daemon service restart
 ```
 
 ### The agent is not signed in, or shows error 401
