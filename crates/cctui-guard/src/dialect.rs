@@ -109,6 +109,8 @@ impl Dialect {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
 

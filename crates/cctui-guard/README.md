@@ -106,6 +106,9 @@ Explore; do not modify anything.
 
 - **`[allowed]` / `[disallowed]`** — comma-separated keywords and/or tool-set
   names (expanded from the rules file). `*` is a wildcard. Empty = unrestricted.
+  An `[allowed]` of tool names only (`Read, Edit, Write`) says nothing about the
+  shell, so every command runs: name the ones the step needs (`npm test`). An
+  `[allowed]` whose sets are all empty allows nothing.
 - **`[transition]`** — the valid next steps. A comma-separated list of step
   numbers and/or `Exit`. Numbers are extracted by digit-run, so `Step 9, Step 11`
   and `9, 11` are equivalent. Transitioning to a step not listed is rejected.
@@ -201,8 +204,8 @@ by default because compaction is lossy and counter-productive on large-context
 models — re-injection re-anchors context without discarding it unless a step
 explicitly asks to trim.
 
-Step `0` or an unknown current step means "no guard" (everything allowed). The
-engine starts on the lowest-numbered step.
+Steps are numbered from 1: a `# Step 0` would not be guarded, so it refuses
+startup. The engine starts on the lowest-numbered step.
 
 ## Compiled IR + JSON schema
 
@@ -229,7 +232,9 @@ lint (separate ticket) validates the IR, covering both frontends for free.
   `version` field of a `workflow.json`) selects the IR version; missing ⇒ `v1`.
   An unsupported version fails loudly at startup.
 - **`workflow.json` frontend** — machine writers can skip markdown and hand the
-  daemon a `workflow.json` that deserializes straight into `Workflow`.
+  daemon a `workflow.json` that deserializes straight into `Workflow`. An unknown
+  key refuses startup, also one that a newer version added: the rule behind it
+  would not be enforced. `"$schema"` at the top is allowed, for editors.
 - **No behavior change** — the IR lowers back into the same internal step model
   the engine enforces, so its allow/deny decisions are identical to the markdown
   path. `tests/ir_parity.rs` builds one engine from the markdown parser and one
@@ -281,8 +286,8 @@ sets and are expanded recursively (circular references are broken safely).
 ```
 
 > Note: `Bash` is deliberately excluded from `code-read`/`code-write`. Git/GitHub
-> keywords match Bash commands by substring, so read-only steps that omit `Bash`
-> only permit Bash commands that match a specific keyword. Add `Bash` explicitly
+> keywords match Bash commands by substring, so steps that omit `Bash`
+> but name a command only permit Bash commands that match one. Add `Bash` explicitly
 > to `[allowed]` when a step needs arbitrary shell (e.g. `npm test`, `tsc`).
 
 ### Inline sets + `[rules]` imports (prompt owns its control surface)
