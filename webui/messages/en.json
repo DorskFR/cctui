@@ -2965,7 +2965,7 @@
 	"settings_voice_sent_sound_label": "Sound when a message is sent",
 	"settings_voice_sent_sound_help": "In live voice, two soft wooden taps, rising, once what you said has reached the session, and two low ones when it was not sent or nothing was understood.",
 	"settings_voice_mute_label": "Mute and unmute by voice",
-	"settings_voice_mute_help": "Say “mute” or “mute yourself” in a call. The microphone then listens only for “unmute” or “I’m back”: nothing else is sent, shown or kept. A tap on Mute turns the microphone off, and only a tap turns it on again.",
+	"settings_voice_mute_help": "Say “mute” or “mute yourself” in a call. No session hears you then, and nothing is shown or kept. Short sounds still go to the speech service, which listens for “unmute” or “I’m back”. A tap on Mute turns the microphone off altogether, and only a tap turns it on again.",
 	"settings_voice_bargein_label": "Interrupt by talking",
 	"settings_voice_bargein_help": "Speaking while a reply is being read aloud stops the playback. Use headphones: through speakers the reply itself is heard by the microphone and cuts itself off.",
 	"settings_voice_reply_delay_label": "Wait before replying",
