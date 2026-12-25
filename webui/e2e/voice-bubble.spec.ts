@@ -674,7 +674,7 @@ test('nothing in the conversation but its own controls ends voice; the bubble ke
 		const action = conversation.getByRole('button', { name: label }).last();
 		await action.scrollIntoViewIfNeeded();
 		await action.click({ force: true });
-		await expect(bar(page)).toBeVisible();
+		await says(page, 'Listening');
 	}
 	await conversation.getByRole('button', { name: 'More actions' }).click();
 	await page.keyboard.press('Escape');
