@@ -31,6 +31,8 @@
 
 <style>
 	.live-bar {
+		--meter-w: 6rem;
+		--meter-gap: var(--sp-2);
 		flex: none;
 		display: flex;
 		align-items: center;
@@ -39,17 +41,16 @@
 		font-size: var(--fs-sm);
 	}
 	.live-bar.compact {
-		gap: var(--sp-1);
+		--meter-w: 1.125rem;
+		--meter-gap: var(--sp-1);
+		gap: var(--meter-gap);
 		padding-inline: var(--sp-1) 0;
 		font-size: var(--fs-xs);
 	}
 	.meter {
 		flex: none;
 		display: flex;
-		width: 6rem;
-	}
-	.compact .meter {
-		width: 1.125rem;
+		width: var(--meter-w);
 	}
 	/* Every word lies in one cell, so another word moves nothing. */
 	.state {
@@ -66,18 +67,11 @@
 		white-space: nowrap;
 	}
 	.long .state {
-		padding-inline-start: calc(6rem + var(--sp-2));
-	}
-	.compact.long .state {
-		padding-inline-start: calc(1.125rem + var(--sp-1));
+		padding-inline-start: calc(var(--meter-w) + var(--meter-gap));
 	}
 	.long .status {
-		margin-inline-start: calc(-6rem - var(--sp-2));
-		min-width: calc(100% + 6rem + var(--sp-2));
-	}
-	.compact.long .status {
-		margin-inline-start: calc(-1.125rem - var(--sp-1));
-		min-width: calc(100% + 1.125rem + var(--sp-1));
+		margin-inline-start: calc(-1 * (var(--meter-w) + var(--meter-gap)));
+		min-width: calc(100% + var(--meter-w) + var(--meter-gap));
 	}
 	.status {
 		/* The words alone set the width. */
