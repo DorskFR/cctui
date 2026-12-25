@@ -131,14 +131,44 @@ fn reject_command(
     event_tx: &mpsc::Sender<(String, AdapterEvent)>,
     frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
 ) {
-    let event = AdapterEvent::CommandResult { command_id, ok: false, error: Some(error) };
+    crate::replyledger::settle(command_id, false);
+    answer_command(adapter_id, command_id, Some(error), event_tx, frame_up_tx);
+}
+
+/// The answer to a reply that was here before; its result may have been lost
+/// with the link.
+fn answer_repeat(
+    adapter_id: String,
+    command_id: uuid::Uuid,
+    repeat: crate::replyledger::Repeat,
+    event_tx: &mpsc::Sender<(String, AdapterEvent)>,
+    frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
+) {
+    use crate::replyledger::Repeat;
+    tracing::info!(%adapter_id, %command_id, ?repeat, "reply was here before; not given again");
+    let error = match repeat {
+        Repeat::Working => return,
+        Repeat::Delivered => None,
+        Repeat::Failed(why) => Some(why.to_owned()),
+    };
+    answer_command(adapter_id, command_id, error, event_tx, frame_up_tx);
+}
+
+fn answer_command(
+    adapter_id: String,
+    command_id: uuid::Uuid,
+    error: Option<String>,
+    event_tx: &mpsc::Sender<(String, AdapterEvent)>,
+    frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
+) {
+    let event = AdapterEvent::CommandResult { command_id, ok: error.is_none(), error };
     if let Err(err) = event_tx.try_send((adapter_id, event)) {
         let (mpsc::error::TrySendError::Full((adapter_id, event))
         | mpsc::error::TrySendError::Closed((adapter_id, event))) = err;
         if let Err(err) = frame_up_tx.try_send(DaemonFrameUp::Event { adapter_id, event }) {
             tracing::error!(
                 %err,
-                "command rejection reached neither lane; the caller will time out"
+                "command result reached neither lane; the caller will time out"
             );
         }
     }
@@ -651,14 +681,19 @@ impl Supervisor {
         if let Some(t) = active.as_mut()
             && t.id == transfer_id
         {
-            t.record_ack(highest_contiguous_chunk);
-            if t.is_complete() {
-                {
-                    let mut guard = self.guard.lock().unwrap();
-                    guard.complete(&t.id);
-                    guard.flush();
+            let after = t.on_ack(highest_contiguous_chunk, &mut self.guard.lock().unwrap());
+            match after {
+                AfterAck::Sending => {}
+                AfterAck::Done => *active = None,
+                AfterAck::GaveUp => {
+                    tracing::warn!(
+                        transfer_id = %t.id,
+                        attempts = MAX_ATTEMPTS,
+                        sessions = ?t.session_ids(),
+                        "give-up: the server keeps refusing the transfer; tombstoned and dropped",
+                    );
+                    *active = None;
                 }
-                *active = None;
             }
         }
     }
@@ -869,6 +904,12 @@ impl Supervisor {
                     tracing::info!(%adapter_id, %local_id, %id, "message was here before; dropped");
                     return;
                 }
+                if let AdapterCommand::Reply { command_id: Some(id), .. } = command.as_ref()
+                    && let Some(repeat) = crate::replyledger::repeated(*id)
+                {
+                    answer_repeat(adapter_id, *id, repeat, event_tx, frame_up_tx);
+                    return;
+                }
                 if let AdapterCommand::Reply { local_id, text, command_id, .. } = command.as_ref()
                     && cctui_proto::injected::is_spoken_prompt(text)
                 {
@@ -979,8 +1020,8 @@ impl Supervisor {
             DaemonFrameDown::TranscriptAudit { request_id, dry_run } => {
                 crate::transcript_scrub::serve_audit(request_id, dry_run, frame_up_tx.clone());
             }
-            DaemonFrameDown::RunUpdateHook { run_id, version, release_url } => {
-                self.spawn_update_hook(run_id, version, release_url);
+            DaemonFrameDown::RunUpdateHook { run_id, version, release_url, serves } => {
+                self.spawn_update_hook(run_id, version, release_url, serves);
             }
             DaemonFrameDown::HarnessUpdatePolicy { policy } => {
                 crate::harness_update::set_policy(policy);
@@ -1007,14 +1048,19 @@ impl Supervisor {
     /// Deliberately not a correlated request: the hook restarts the server that
     /// sent the frame, so there is no reply to send back — progress goes over
     /// HTTP instead, to whichever server process is alive by then.
-    fn spawn_update_hook(&self, run_id: uuid::Uuid, version: String, release_url: String) {
+    fn spawn_update_hook(
+        &self,
+        run_id: uuid::Uuid,
+        version: String,
+        release_url: String,
+        serves: Option<String>,
+    ) {
         crate::updatehook::spawn(
             self.client.http(),
             self.client.base_url().to_owned(),
             self.machine_key.clone(),
             run_id,
-            version,
-            release_url,
+            crate::updatehook::Release { version, url: release_url, serves },
         );
     }
 
@@ -1205,6 +1251,22 @@ struct PendingTransfer {
     /// Highest chunk index ever emitted, so a re-sent chunk after a resume is
     /// billed as a retransmit rather than forward.
     sent_high_water: Option<u32>,
+    /// Chunks of this connection without an ack; the server acks each one, in order.
+    in_flight: u32,
+    /// How many of them were sent before the last restart: their `None` is old news.
+    stale: u32,
+    /// Going on from an ack of an earlier connection, which the server may have forgotten.
+    resumed: bool,
+    /// The server refused the transfer, or lost chunks it had acked on this connection.
+    refused: bool,
+}
+
+/// What a chunk ack leaves of a transfer.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterAck {
+    Sending,
+    Done,
+    GaveUp,
 }
 
 impl PendingTransfer {
@@ -1224,6 +1286,10 @@ impl PendingTransfer {
             cursor: 0,
             codec,
             sent_high_water: None,
+            in_flight: 0,
+            stale: 0,
+            resumed: false,
+            refused: false,
         })
     }
 
@@ -1233,6 +1299,9 @@ impl PendingTransfer {
 
     fn rewind_to_ack(&mut self) {
         self.cursor = self.resume_index();
+        self.in_flight = 0;
+        self.stale = 0;
+        self.resumed = self.highest_acked.is_some();
     }
 
     const fn has_unsent(&self) -> bool {
@@ -1252,18 +1321,50 @@ impl PendingTransfer {
             self.codec.as_deref(),
         );
         self.cursor = self.cursor.saturating_add(1);
+        self.in_flight = self.in_flight.saturating_add(1);
         if self.sent_high_water.is_none_or(|hw| idx > hw) {
             self.sent_high_water = Some(idx);
         }
         (frame, retransmit)
     }
 
+    /// `None` says that the server has no first chunk: a new connection starts with an empty
+    /// reassembler, and a refused chunk empties it. Then all of it is sent again, once.
     fn record_ack(&mut self, highest_contiguous: Option<u32>) {
-        if let Some(h) = highest_contiguous
-            && self.highest_acked.is_none_or(|cur| h > cur)
-        {
-            self.highest_acked = Some(h);
+        self.in_flight = self.in_flight.saturating_sub(1);
+        let stale = self.stale > 0;
+        self.stale = self.stale.saturating_sub(1);
+        if let Some(h) = highest_contiguous {
+            self.resumed = false;
+            if self.highest_acked.is_none_or(|cur| h > cur) {
+                self.highest_acked = Some(h);
+            }
+            // After a restart the server may hold more than was sent again.
+            self.cursor = self.cursor.max(self.resume_index());
+        } else if !stale {
+            self.highest_acked = None;
+            self.cursor = 0;
+            self.stale = self.in_flight;
+            self.refused = !std::mem::take(&mut self.resumed);
         }
+    }
+
+    /// Takes in one ack. A refusal counts as a failed attempt, or a server that refuses the
+    /// transfer each time would be sent the same chunks for ever.
+    fn on_ack(&mut self, highest_contiguous: Option<u32>, guard: &mut SendGuard) -> AfterAck {
+        let progress = u64::from(self.resume_index());
+        self.record_ack(highest_contiguous);
+        if self.is_complete() {
+            guard.complete(&self.id);
+            guard.flush();
+            return AfterAck::Done;
+        }
+        if !std::mem::take(&mut self.refused) {
+            return AfterAck::Sending;
+        }
+        let gave_up = guard.note_failed_attempt(&self.id, progress);
+        guard.flush();
+        if gave_up { AfterAck::GaveUp } else { AfterAck::Sending }
     }
 
     fn is_complete(&self) -> bool {
@@ -1648,6 +1749,7 @@ fn observe_event(adapter_id: &str, event: &AdapterEvent) {
     crate::childwatch::global().observe(event);
     crate::guardwatch::global().observe(adapter_id, event);
     crate::toolblock_followup::observe(adapter_id, event);
+    crate::replyledger::observe(event);
 }
 
 /// Claude Code requests `thinking.display: "omitted"`, so the API returns
@@ -2005,8 +2107,8 @@ mod tests {
     use cctui_proto::ws::DaemonFrameUp;
 
     use super::{
-        AdapterRunning, Duration, LIVENESS_TIMEOUT, Lane, PING_INTERVAL, PendingTransfer,
-        Supervisor, compile_scrub, is_textless_thinking, lane, scrub_event,
+        AdapterRunning, AfterAck, Duration, LIVENESS_TIMEOUT, Lane, PING_INTERVAL, PendingTransfer,
+        SendGuard, Supervisor, compile_scrub, is_textless_thinking, lane, scrub_event,
     };
 
     #[test]
@@ -2471,6 +2573,69 @@ mod tests {
             }
             other => panic!("expected a failed CommandResult, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_reply_sent_twice_reaches_the_agent_once_and_is_answered_twice() {
+        let supervisor = Supervisor::new(
+            ServerClient::new("http://localhost"),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let shutdown = CancellationToken::new();
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let (frame_up_tx, _frame_up_rx) = mpsc::channel(8);
+        let (commands_tx, mut commands_rx) = mpsc::channel(8);
+        let mut running: std::collections::HashMap<String, AdapterRunning> =
+            std::collections::HashMap::new();
+        running.insert(
+            "claude-code".to_owned(),
+            AdapterRunning {
+                shutdown: CancellationToken::new(),
+                config: serde_json::json!({}),
+                commands_tx,
+                maintenance: None,
+                pty_watch_tx: None,
+                interrupts: None,
+                tasks: Vec::new(),
+            },
+        );
+        let mut scrub = cctui_crypto::redact::CompiledPatterns::disabled();
+        let command_id = uuid::Uuid::new_v4();
+        let reply = || cctui_proto::ws::DaemonFrameDown::Command {
+            adapter_id: "claude-code".to_owned(),
+            command: Box::new(AdapterCommand::Reply {
+                local_id: "s".to_owned(),
+                recover_auth: false,
+                text: "water the plants".to_owned(),
+                ask_picks: None,
+                env: std::collections::BTreeMap::new(),
+                command_id: Some(command_id),
+                turn_id: None,
+            }),
+            trace: None,
+        };
+        for _ in 0..2 {
+            supervisor
+                .handle_frame(reply(), &mut running, &event_tx, &frame_up_tx, &mut scrub, &shutdown)
+                .await;
+        }
+        assert!(matches!(commands_rx.try_recv(), Ok(AdapterCommand::Reply { .. })));
+        assert!(commands_rx.try_recv().is_err(), "once");
+        assert!(event_rx.try_recv().is_err(), "its own result is still to come");
+
+        super::observe_event(
+            "claude-code",
+            &AdapterEvent::CommandResult { command_id, ok: true, error: None },
+        );
+        supervisor
+            .handle_frame(reply(), &mut running, &event_tx, &frame_up_tx, &mut scrub, &shutdown)
+            .await;
+        assert!(commands_rx.try_recv().is_err(), "still once");
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok((_, AdapterEvent::CommandResult { command_id: got, ok: true, .. })) if got == command_id
+        ));
     }
 
     /// A live view must never share the command queue's fate: with the command
@@ -3438,6 +3603,75 @@ mod tests {
         counters.add(Subsystem::Forward, text.len() as u64);
         assert_eq!(counters.summary().forward, text.len() as u64);
         assert!(counters.summary().forward > 0);
+    }
+
+    /// A transfer cut after any number of its four chunks arrives once and whole on the next
+    /// connection, whose server knows none of them, with one, two or eight chunks on the way
+    /// at a time. No chunk goes out twice but those sent before the server said so.
+    #[test]
+    fn a_transfer_cut_by_a_reconnect_completes_on_the_new_connection() {
+        let payload = vec![9u8; cctui_proto::chunk::CHUNK_SIZE * 3 + 1];
+        for sent_before in 0..4 {
+            for window in [1, 2, 8] {
+                let mut guard = SendGuard::open(None);
+                let mut sender = PendingTransfer::new(payload.clone(), None).unwrap();
+                for index in 0..sent_before {
+                    sender.next_frame();
+                    assert_eq!(sender.on_ack(Some(index), &mut guard), AfterAck::Sending);
+                }
+                sender.rewind_to_ack();
+                let mut server = Reassembler::new(64 * 1024 * 1024);
+                let mut acks = std::collections::VecDeque::new();
+                let mut arrived = Vec::new();
+                let mut sent = 0;
+                let mut end = AfterAck::Sending;
+                while end == AfterAck::Sending {
+                    if sender.has_unsent() && acks.len() < window {
+                        sent += 1;
+                        let (id, idx, total, data) = chunk_parts(sender.next_frame().0);
+                        acks.push_back(match server.accept(&id, idx, total, &data) {
+                            Accept::Pending(highest) => highest,
+                            Accept::Complete(bytes) => {
+                                arrived.push(bytes);
+                                Some(total - 1)
+                            }
+                            Accept::Restart => None,
+                        });
+                    } else {
+                        let ack = acks.pop_front().expect("nothing to send and nothing to hear");
+                        end = sender.on_ack(ack, &mut guard);
+                    }
+                }
+                assert_eq!(end, AfterAck::Done, "cut after {sent_before}, {window} at a time");
+                assert!(
+                    arrived == [payload.clone()],
+                    "cut after {sent_before}, {window} at a time"
+                );
+                assert!(sent <= 4 + window, "{sent} chunks, cut after {sent_before}");
+            }
+        }
+    }
+
+    /// A server that refuses the first chunk, or loses the transfer at the third each time, gets
+    /// it a few times and not for ever.
+    #[test]
+    fn a_transfer_refused_again_and_again_is_given_up() {
+        let answers: [fn(u32) -> Option<u32>; 2] = [|_| None, |index| (index < 2).then_some(index)];
+        for answer in answers {
+            let mut guard = SendGuard::open(None);
+            let payload = vec![9u8; cctui_proto::chunk::CHUNK_SIZE * 3 + 1];
+            let mut sender = PendingTransfer::new(payload, None).unwrap();
+            let mut sent = 0;
+            let mut end = AfterAck::Sending;
+            while end == AfterAck::Sending {
+                assert!(sender.has_unsent() && sent < 20, "stuck or endless after {sent} chunks");
+                sent += 1;
+                let (_, index, _, _) = chunk_parts(sender.next_frame().0);
+                end = sender.on_ack(answer(index), &mut guard);
+            }
+            assert_eq!(end, AfterAck::GaveUp);
+            assert!(guard.is_tombstoned(&sender.id));
+        }
     }
 
     #[test]
