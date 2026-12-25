@@ -162,6 +162,7 @@ pub const MIGRATIONS: &[Migration] = &[
     migration!(version: 63, include_str!("../schema/0063_session_voice.sql")),
     migration!(version: 64, include_str!("../schema/0064_user_settings_history.sql")),
     migration!(version: 65, include_str!("../schema/0065_prompts_per_user.sql")),
+    migration!(version: 66, include_str!("../schema/0066_privacy_scan_preview.sql")),
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -400,7 +401,8 @@ mod tests {
                     (62, "bootstrap".to_owned()),
                     (63, "bootstrap".to_owned()),
                     (64, "bootstrap".to_owned()),
-                    (65, "bootstrap".to_owned())
+                    (65, "bootstrap".to_owned()),
+                    (66, "bootstrap".to_owned())
                 ]
             );
 
@@ -514,7 +516,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&65));
+            assert_eq!(versions.last(), Some(&66));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");

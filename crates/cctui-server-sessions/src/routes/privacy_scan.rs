@@ -25,6 +25,7 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -179,66 +180,95 @@ fn db_error(e: &sqlx::Error) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
-/// Whether everything a request reaches lies within what a preview covered.
-fn within_preview(
-    preview_sessions: Option<&[String]>,
-    preview_since: Option<chrono::DateTime<chrono::Utc>>,
-    req: &RescrubRequest,
-) -> bool {
-    let sessions = preview_sessions.is_none_or(|seen| {
-        req.session_ids.as_ref().is_some_and(|ids| ids.iter().all(|id| seen.contains(id)))
-    });
-    let period = preview_since.is_none_or(|from| req.since.is_some_and(|since| since >= from));
-    sessions && period
+/// What an apply may touch: exactly what its preview showed. The originals are
+/// not recoverable, so anything newer or found otherwise needs a new preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bound {
+    /// [`patterns_hash`] of the preview.
+    pub patterns: String,
+    /// The newest event there was at the preview.
+    pub last_event: i64,
+    /// The machines whose transcripts the preview scanned.
+    pub machines: Vec<String>,
 }
 
-/// Whether an apply reaches rows the preview right before it did not cover.
-/// Without a preview as the last job there is nothing to compare with.
-pub async fn beyond_preview(
+/// Names the detectors a scan used: the user's patterns and, by the version,
+/// the built-in ones.
+#[must_use]
+pub fn patterns_hash(user: &[(String, String)]) -> String {
+    let named = serde_json::json!([env!("CARGO_PKG_VERSION"), user]);
+    hex::encode(Sha256::digest(named.to_string()))
+}
+
+async fn user_patterns(pool: &PgPool, user_id: Uuid) -> Result<Vec<(String, String)>, sqlx::Error> {
+    let data = cctui_server_kernel::store::settings::user_settings(pool, user_id)
+        .await?
+        .unwrap_or(Value::Null);
+    Ok(secret_scrub_of(&data).patterns.into_iter().map(|p| (p.name, p.regex)).collect())
+}
+
+/// The job that applies the finished preview `preview`; `None` when it is not
+/// one of this user, or the patterns changed since.
+pub async fn applying(
     pool: &PgPool,
     user_id: Uuid,
-    req: &RescrubRequest,
-) -> Result<bool, sqlx::Error> {
-    type Scope = (bool, Option<Vec<String>>, Option<chrono::DateTime<chrono::Utc>>);
-    let last: Option<Scope> = sqlx::query_as(
-        "SELECT dry_run, session_ids, since FROM privacy_scan_jobs \
-         WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1",
+    preview: Option<&str>,
+) -> Result<Option<JobSpec>, sqlx::Error> {
+    type Seen =
+        (Option<Vec<String>>, Option<chrono::DateTime<chrono::Utc>>, String, i64, Option<Value>);
+    let Some(preview) = preview.and_then(|id| Uuid::parse_str(id).ok()) else { return Ok(None) };
+    let seen: Option<Seen> = sqlx::query_as(
+        "SELECT session_ids, since, patterns_hash, last_event_id, local_transcripts \
+           FROM privacy_scan_jobs \
+          WHERE id = $1 AND user_id = $2 AND dry_run AND status = 'completed' \
+            AND patterns_hash IS NOT NULL AND last_event_id IS NOT NULL",
     )
+    .bind(preview)
     .bind(user_id)
     .fetch_optional(pool)
     .await?;
-    Ok(last.is_some_and(|(dry_run, sessions, since)| {
-        dry_run && !within_preview(sessions.as_deref(), since, req)
-    }))
+    let Some((session_ids, since, patterns, last_event, machines)) = seen else { return Ok(None) };
+    if patterns != patterns_hash(&user_patterns(pool, user_id).await?) {
+        return Ok(None);
+    }
+    let machines = local::scanned(machines);
+    let bound = Some(Bound { patterns, last_event, machines });
+    let id = Uuid::new_v4();
+    Ok(Some(JobSpec { id, user_id, dry_run: false, session_ids, since, bound }))
 }
 
 /// `POST /api/v1/settings/rescrub`: start a scan and return its job id
 /// immediately. One scan per user at a time.
 ///
-/// An apply that would rewrite more than the preview before it showed is
-/// refused with 409: the originals are not recoverable.
+/// An apply names its preview and rewrites what that one covered. Without one,
+/// or when the patterns changed since, it is refused with 409.
 pub async fn start<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
     Json(req): Json<RescrubRequest>,
 ) -> Result<Json<PrivacyScanJob>, StatusCode> {
     reap_stale(state.pool(), ctx.user_id).await.map_err(|e| db_error(&e))?;
-    if !req.dry_run
-        && beyond_preview(state.pool(), ctx.user_id, &req).await.map_err(|e| db_error(&e))?
-    {
-        return Err(StatusCode::CONFLICT);
-    }
+    let spec = if req.dry_run {
+        let (session_ids, since) = (req.session_ids, req.since);
+        let id = Uuid::new_v4();
+        JobSpec { id, user_id: ctx.user_id, dry_run: true, session_ids, since, bound: None }
+    } else {
+        applying(state.pool(), ctx.user_id, req.preview.as_deref())
+            .await
+            .map_err(|e| db_error(&e))?
+            .ok_or(StatusCode::CONFLICT)?
+    };
 
-    let id = Uuid::new_v4();
+    let id = spec.id;
     let inserted = sqlx::query(
         "INSERT INTO privacy_scan_jobs (id, user_id, dry_run, session_ids, since, status) \
          VALUES ($1, $2, $3, $4, $5, 'running') ON CONFLICT DO NOTHING",
     )
     .bind(id)
     .bind(ctx.user_id)
-    .bind(req.dry_run)
-    .bind(req.session_ids.as_deref())
-    .bind(req.since)
+    .bind(spec.dry_run)
+    .bind(spec.session_ids.as_deref())
+    .bind(spec.since)
     .execute(state.pool())
     .await
     .map_err(|e| db_error(&e))?;
@@ -246,13 +276,6 @@ pub async fn start<S: SessionsContext>(
         return Err(StatusCode::CONFLICT);
     }
 
-    let spec = JobSpec {
-        id,
-        user_id: ctx.user_id,
-        dry_run: req.dry_run,
-        session_ids: req.session_ids,
-        since: req.since,
-    };
     let worker_state = state.clone();
     tokio::spawn(async move { run(worker_state, spec).await });
 
@@ -304,6 +327,14 @@ pub struct JobSpec {
     pub dry_run: bool,
     pub session_ids: Option<Vec<String>>,
     pub since: Option<chrono::DateTime<chrono::Utc>>,
+    /// Every apply has one, a preview none.
+    pub bound: Option<Bound>,
+}
+
+/// What [`prepare`] settled before anything is read or rewritten.
+struct Ready {
+    patterns: Vec<(String, String)>,
+    last_event: i64,
 }
 
 #[derive(Default)]
@@ -510,9 +541,9 @@ async fn finish(pool: &PgPool, id: Uuid, status: &str, error: Option<String>) {
 /// Drive one job to a terminal state. Public so a test can await the sweep
 /// instead of racing the spawned task.
 pub async fn run<S: SessionsContext>(state: S, spec: JobSpec) {
-    let outcome = match local::start(&state, spec.id, spec.user_id, spec.dry_run).await {
-        Ok(local) => sweep_with_local(&state, &spec, local).await,
-        Err(e) => Err(e.into()),
+    let outcome = match prepare(state.pool(), &spec).await {
+        Ok(ready) => sweep_with_local(&state, &spec, ready).await,
+        Err(e) => Err(e),
     };
     match outcome {
         Ok(Swept { status: "completed", left }) if left > 0 => {
@@ -527,12 +558,39 @@ pub async fn run<S: SessionsContext>(state: S, spec: JobSpec) {
     }
 }
 
+/// Settles the patterns and the newest event of a job, and notes them on a
+/// preview for its apply. An apply whose patterns changed ends here.
+async fn prepare(pool: &PgPool, spec: &JobSpec) -> Result<Ready, SweepError> {
+    let patterns = user_patterns(pool, spec.user_id).await?;
+    let hash = patterns_hash(&patterns);
+    if !spec.dry_run {
+        let bound = spec.bound.as_ref().filter(|b| b.patterns == hash);
+        let last_event =
+            bound.ok_or("the patterns changed since the preview, scan again")?.last_event;
+        return Ok(Ready { patterns, last_event });
+    }
+    let last_event: i64 = sqlx::query_scalar("SELECT COALESCE(max(id), 0) FROM stream_events")
+        .fetch_one(pool)
+        .await?;
+    sqlx::query(
+        "UPDATE privacy_scan_jobs SET patterns_hash = $2, last_event_id = $3 WHERE id = $1",
+    )
+    .bind(spec.id)
+    .bind(hash)
+    .bind(last_event)
+    .execute(pool)
+    .await?;
+    Ok(Ready { patterns, last_event })
+}
+
 async fn sweep_with_local<S: SessionsContext>(
     state: &S,
     spec: &JobSpec,
-    local: Option<local::Running>,
+    ready: Ready,
 ) -> Result<Swept, SweepError> {
-    let outcome = sweep(state, spec).await;
+    let only = spec.bound.as_ref().map(|b| b.machines.as_slice());
+    let local = local::start(state, spec.id, spec.user_id, spec.dry_run, only).await?;
+    let outcome = sweep(state, spec, ready).await;
     let Some(mut running) = local else { return outcome };
     if matches!(outcome, Ok(Swept { status: "completed", .. }))
         && local::wait(state.pool(), spec.id, &mut running).await
@@ -548,12 +606,12 @@ async fn sweep_with_local<S: SessionsContext>(
 
 type SweepError = Box<dyn std::error::Error + Send + Sync>;
 
-async fn sweep<S: SessionsContext>(state: &S, spec: &JobSpec) -> Result<Swept, SweepError> {
-    let data = cctui_server_kernel::store::settings::user_settings(state.pool(), spec.user_id)
-        .await?
-        .unwrap_or(Value::Null);
-    let user: Vec<(String, String)> =
-        secret_scrub_of(&data).patterns.into_iter().map(|p| (p.name, p.regex)).collect();
+async fn sweep<S: SessionsContext>(
+    state: &S,
+    spec: &JobSpec,
+    ready: Ready,
+) -> Result<Swept, SweepError> {
+    let Ready { patterns: user, last_event } = ready;
     // The defaults always apply on an explicit re-scrub, regardless of the live
     // `secretScrubEnabled` toggle.
     let patterns = Arc::new(
@@ -568,11 +626,12 @@ async fn sweep<S: SessionsContext>(state: &S, spec: &JobSpec) -> Result<Swept, S
         "SELECT count(*) FROM stream_events se JOIN sessions s ON s.id = se.session_id \
          WHERE s.user_id = $1 \
            AND ($2::text[] IS NULL OR se.session_id = ANY($2)) \
-           AND ($3::timestamptz IS NULL OR se.created_at >= $3)",
+           AND ($3::timestamptz IS NULL OR se.created_at >= $3) AND se.id <= $4",
     )
     .bind(spec.user_id)
     .bind(spec.session_ids.as_deref())
     .bind(spec.since)
+    .bind(last_event)
     .fetch_one(state.pool())
     .await?;
     sqlx::query("UPDATE privacy_scan_jobs SET rows_total = $2, updated_at = now() WHERE id = $1")
@@ -591,7 +650,7 @@ async fn sweep<S: SessionsContext>(state: &S, spec: &JobSpec) -> Result<Swept, S
         let rows: Vec<(i64, Value)> = sqlx::query_as(
             "SELECT se.id, se.payload FROM stream_events se \
              JOIN sessions s ON s.id = se.session_id \
-             WHERE s.user_id = $1 AND se.id > $2 \
+             WHERE s.user_id = $1 AND se.id > $2 AND se.id <= $6 \
                AND ($3::text[] IS NULL OR se.session_id = ANY($3)) \
                AND ($4::timestamptz IS NULL OR se.created_at >= $4) \
              ORDER BY se.id LIMIT $5",
@@ -601,6 +660,7 @@ async fn sweep<S: SessionsContext>(state: &S, spec: &JobSpec) -> Result<Swept, S
         .bind(spec.session_ids.as_deref())
         .bind(spec.since)
         .bind(BATCH)
+        .bind(last_event)
         .fetch_all(state.pool())
         .await?;
         let fetched = i64::try_from(rows.len()).unwrap_or(i64::MAX);
@@ -705,24 +765,14 @@ mod tests {
     }
 
     #[test]
-    fn an_apply_stays_within_its_preview() {
-        let at = |day| {
-            use chrono::TimeZone;
-            chrono::Utc.with_ymd_and_hms(2026, 12, day, 0, 0, 0).single()
+    fn the_hash_tells_patterns_apart() {
+        let list = |pairs: &[(&str, &str)]| {
+            let pairs = pairs.iter().map(|(n, r)| ((*n).to_owned(), (*r).to_owned()));
+            super::patterns_hash(&pairs.collect::<Vec<_>>())
         };
-        let ids = |list: &[&str]| Some(list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
-        let apply =
-            |session_ids, since| super::RescrubRequest { dry_run: false, session_ids, since };
-
-        assert!(super::within_preview(None, None, &apply(None, None)));
-        assert!(super::within_preview(None, at(18), &apply(None, at(18))));
-        assert!(super::within_preview(None, at(18), &apply(None, at(19))));
-        assert!(!super::within_preview(None, at(18), &apply(None, at(17))));
-        assert!(!super::within_preview(None, at(18), &apply(None, None)), "all of the history");
-
-        let seen = ids(&["a", "b"]);
-        assert!(super::within_preview(seen.as_deref(), None, &apply(ids(&["b"]), None)));
-        assert!(!super::within_preview(seen.as_deref(), None, &apply(ids(&["c"]), None)));
-        assert!(!super::within_preview(seen.as_deref(), None, &apply(None, None)));
+        assert_eq!(list(&[("a", "x")]), list(&[("a", "x")]));
+        assert_ne!(list(&[("a", "x")]), list(&[("a", "x.*")]));
+        assert_ne!(list(&[("a", "x")]), list(&[]));
+        assert_ne!(list(&[("ab", "c")]), list(&[("a", "bc")]));
     }
 }

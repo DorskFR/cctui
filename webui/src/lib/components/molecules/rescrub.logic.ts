@@ -76,7 +76,12 @@ export function rescrubPreview(job: PrivacyScanJob | null): PrivacyScanJob | nul
 
 /** Rewrites what the preview covered, whatever the scope control says now. */
 export function rescrubApplyRequest(preview: PrivacyScanJob): RescrubRequest {
-  return { dry_run: false, session_ids: preview.session_ids, since: preview.since };
+  return {
+    dry_run: false,
+    session_ids: preview.session_ids,
+    since: preview.since,
+    preview: preview.id,
+  };
 }
 
 export type RescrubMachineNote =

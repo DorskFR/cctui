@@ -11,6 +11,7 @@
 	} from '@dorsk/tsumikit';
 	import SettingRow from './SettingRow.svelte';
 	import { useRescrub } from '#lib/queries/settings.ts';
+	import { ApiError } from '#lib/api.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
@@ -132,7 +133,7 @@
 	});
 
 	const scan = () =>
-		startScan({ dry_run: true, session_ids: null, since: rescrubScopeSince(scope) });
+		startScan({ dry_run: true, session_ids: null, since: rescrubScopeSince(scope), preview: null });
 
 	function pickScope(next: RescrubScope) {
 		if (next === scope) return;
@@ -147,6 +148,11 @@
 			watched = job.id;
 			if (job.status !== 'running') settle(job);
 		} catch (e) {
+			if (!req.dry_run && e instanceof ApiError && e.status === 409) {
+				toasts.error(m.settings_rescrub_preview_again());
+				dismiss();
+				return;
+			}
 			toasts.error(e instanceof Error ? e.message : String(e));
 		} finally {
 			starting = false;
@@ -251,6 +257,9 @@
 					{m.settings_rescrub_preview_since({
 						date: new Date(preview.since).toLocaleString(getLocale())
 					})}
+					{#if preview.local_transcripts}
+						{m.settings_rescrub_preview_local()}
+					{/if}
 				{/if}
 			</Callout>
 			{#if warnings.length > 0}

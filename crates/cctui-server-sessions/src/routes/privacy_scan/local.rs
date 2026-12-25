@@ -75,17 +75,28 @@ pub fn cancel_pending(machines: &mut [MachineTranscriptScan]) {
     }
 }
 
-/// `None` when the user has not opted in.
+/// The machines a stored job did scan.
+#[must_use]
+pub fn scanned(stored: Option<Value>) -> Vec<String> {
+    let machines: Vec<MachineTranscriptScan> =
+        stored.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+    let done = machines.into_iter().filter(|m| m.state == MachineScanState::Scanned);
+    done.map(|m| m.machine_id).collect()
+}
+
+/// `None` when the user has not opted in, or `only` names no machine. `only`
+/// leaves out every machine it does not name.
 pub async fn start<S: SessionsContext>(
     state: &S,
     job: Uuid,
     user_id: Uuid,
     dry_run: bool,
+    only: Option<&[String]>,
 ) -> Result<Option<Running>, sqlx::Error> {
     let data = cctui_server_kernel::store::settings::user_settings(state.pool(), user_id)
         .await?
         .unwrap_or(Value::Null);
-    if !secret_scrub_of(&data).local_transcripts {
+    if !secret_scrub_of(&data).local_transcripts || only.is_some_and(<[String]>::is_empty) {
         return Ok(None);
     }
     let rows: Vec<MachineRow> = sqlx::query_as(
@@ -102,6 +113,7 @@ pub async fn start<S: SessionsContext>(
     .await?;
     let entries: Vec<MachineTranscriptScan> = rows
         .into_iter()
+        .filter(|(id, ..)| only.is_none_or(|ids| ids.contains(&id.to_string())))
         .map(|(id, name, online, capable)| initial(id, name, online, capable))
         .collect();
     save(state.pool(), job, &entries).await?;

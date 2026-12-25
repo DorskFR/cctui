@@ -65,7 +65,12 @@ describe("rescrubPreview", () => {
 
   it("is applied with exactly what it covered", () => {
     expect(rescrubPreview(done)).toBe(done);
-    expect(rescrubApplyRequest(done)).toEqual({ dry_run: false, session_ids: ["s-1"], since });
+    expect(rescrubApplyRequest(done)).toEqual({
+      dry_run: false,
+      session_ids: ["s-1"],
+      since,
+      preview: done.id,
+    });
   });
 
   it("is not offered while running, after an apply or without a finding", () => {

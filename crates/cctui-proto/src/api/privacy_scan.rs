@@ -13,6 +13,10 @@ pub struct RescrubRequest {
     pub dry_run: bool,
     pub session_ids: Option<Vec<String>>,
     pub since: Option<chrono::DateTime<chrono::Utc>>,
+    /// The finished preview an apply rewrites. It decides what is covered, not
+    /// the two fields above; an apply without one is refused.
+    #[serde(default)]
+    pub preview: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
