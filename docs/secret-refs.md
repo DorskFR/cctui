@@ -43,7 +43,9 @@ A rotated `CCTUI_ADMIN_TOKENS` swaps the whole list at once: the new tokens
 work from the swap on, then the tokens dropped from the list have their
 `auth_keys` rows revoked and their cached sessions purged on every replica.
 A revoked env token stays revoked, so putting it back in the list does not
-revive it; add a new token instead.
+revive it; add a new token instead. A restart with another list has nothing to
+compare with and revokes no row, but a token that is not in the current list is
+refused all the same.
 
 The TTL is off by default. `CCTUI_SECRETS_TTL=<seconds>` sets it for every
 ref of a server or dispatcher; `CCTUI_SECRETS_TTL_<NAME>` sets it for one
