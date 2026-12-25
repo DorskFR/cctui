@@ -702,7 +702,7 @@ mod tests {
         task.note_trust_prompt(&mut detector, frame.as_bytes());
         assert!(status.lock().unwrap()["aaaaaaaa"].trust_prompt);
         assert_eq!(status.lock().unwrap()["aaaaaaaa"].trust_keys, [b"\r".as_slice()]);
-        task.note_trust_prompt(&mut detector, "─".repeat(200).as_bytes());
+        task.note_trust_prompt(&mut detector, "x".repeat(300).as_bytes());
         assert!(!status.lock().unwrap()["aaaaaaaa"].trust_prompt);
     }
 

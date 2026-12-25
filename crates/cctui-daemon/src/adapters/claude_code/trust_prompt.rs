@@ -8,8 +8,11 @@ use serde_json::json;
 const WINDOW: usize = 8192;
 const CLEAR_AFTER: usize = 256;
 
-const QUESTIONS: &[&[u8]] =
-    &[b"isthisaprojectyoucreatedoroneyoutrust", b"doyoutrustthefilesinthisfolder"];
+const QUESTIONS: &[&[u8]] = &[
+    b"trustthisfolder?",
+    b"isthisaprojectyoucreatedoroneyoutrust",
+    b"doyoutrustthefilesinthisfolder",
+];
 const ACCEPTS: &[&[u8]] = &[b"yes,itrustthisfolder", b"yes,proceed"];
 const EXIT: &[u8] = b"no,exit";
 const CURSOR: &[u8] = "\u{276f}".as_bytes();
@@ -96,7 +99,14 @@ impl TrustPromptDetector {
         } else {
             self.since_match = self.since_match.saturating_add(added);
         }
-        if self.since_match >= settle {
+        let mut redraw = 0;
+        if settle == CLEAR_AFTER {
+            redraw = first_rule(&self.window);
+            if QUESTIONS.iter().any(|q| last(&self.window, q).is_some()) {
+                settle = WINDOW;
+            }
+        }
+        if self.since_match.saturating_sub(redraw) >= settle {
             self.done = true;
             self.window = Vec::new();
             now = false;
@@ -141,6 +151,14 @@ impl TrustPromptDetector {
     }
 }
 
+/// Bytes of the first horizontal line in `window`. A redraw of the dialog begins
+/// with one as wide as the terminal, which is no output past the dialog.
+fn first_rule(window: &[u8]) -> usize {
+    let dash = "\u{2500}".as_bytes();
+    let Some(from) = window.windows(dash.len()).position(|w| w == dash) else { return 0 };
+    window[from..].chunks_exact(dash.len()).take_while(|c| *c == dash).count() * dash.len()
+}
+
 fn last(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).rposition(|w| w == needle)
 }
@@ -166,8 +184,8 @@ fn options_in(window: &[u8]) -> bool {
         && last(window, CURSOR).is_some()
 }
 
-/// The accept keys, whether the question sits above both options, and the
-/// end of the later option.
+/// The accept keys, whether the question sits above both options, and where
+/// the dialog ends: what follows may belong to the next one.
 fn locate(window: &[u8]) -> Option<(Keys, bool, usize)> {
     let question = QUESTIONS.iter().find_map(|q| last(window, q))?;
     let (yes, yes_len) = ACCEPTS.iter().find_map(|a| last(window, a).map(|at| (at, a.len())))?;
@@ -183,7 +201,10 @@ fn locate(window: &[u8]) -> Option<(Keys, bool, usize)> {
         (false, _, true) => ACCEPT_BELOW,
         (false, true, false) => ACCEPT_ABOVE,
     };
-    Some((keys, question < yes.min(no), (yes + yes_len).max(no + EXIT.len())))
+    let end = (yes + yes_len).max(no + EXIT.len());
+    // Between the options the question may begin a redraw whose rest is still to come.
+    let end = if (yes < question) == (no < question) { end } else { question };
+    Some((keys, question < yes.min(no), end))
 }
 
 /// Claude Code's Bash permission prompt for a command that quotes the
@@ -214,6 +235,9 @@ mod tests {
     const RECORDED: &[u8] = include_bytes!("fixtures/trust_dialog_2.1.345.bin");
     /// Its repaint after one Down arrow: the cursor moves onto "Yes".
     const RECORDED_DOWN: &[u8] = include_bytes!("fixtures/trust_dialog_2.1.345_down.bin");
+
+    /// The first paint in 2.1.358, which words the question anew.
+    const RECORDED_358: &[u8] = include_bytes!("fixtures/trust_dialog_2.1.358.bin");
 
     /// A layout with numbered options and "Yes" preselected.
     fn numbered_dialog_frame() -> Vec<u8> {
@@ -259,11 +283,16 @@ mod tests {
 
     #[test]
     fn trust_prompt_matches_recorded_dialog_split_anywhere() {
-        for mid in 1..RECORDED.len() {
-            let mut d = TrustPromptDetector::default();
-            let seen = [d.feed(&RECORDED[..mid]), d.feed(&RECORDED[mid..])];
-            assert_eq!(seen.iter().flatten().collect::<Vec<_>>(), [&true], "split at {mid}");
-            assert_eq!(d.accept_keys(), DEFAULT_ACCEPT, "split at {mid}");
+        let long = String::from_utf8(RECORDED_358.to_vec())
+            .unwrap()
+            .replace("/home/alice/cctui-test", &"/a-long-folder-name".repeat(30));
+        for recorded in [RECORDED, RECORDED_358, long.as_bytes()] {
+            for mid in 1..recorded.len() {
+                let mut d = TrustPromptDetector::default();
+                let seen = [d.feed(&recorded[..mid]), d.feed(&recorded[mid..])];
+                assert_eq!(seen.iter().flatten().collect::<Vec<_>>(), [&true], "split at {mid}");
+                assert_eq!(d.accept_keys(), DEFAULT_ACCEPT, "split at {mid}");
+            }
         }
     }
 
@@ -283,10 +312,12 @@ mod tests {
 
     #[test]
     fn real_startup_trust_dialog_is_still_detected() {
-        let mut d = TrustPromptDetector::default();
-        assert_eq!(d.feed(RECORDED), Some(true));
-        assert_eq!(d.accept_keys(), ACCEPT_BELOW);
-        assert_eq!(accept_keys_on_screen(RECORDED), Some(ACCEPT_BELOW));
+        for recorded in [RECORDED, RECORDED_358] {
+            let mut d = TrustPromptDetector::default();
+            assert_eq!(d.feed(recorded), Some(true));
+            assert_eq!(d.accept_keys(), ACCEPT_BELOW);
+            assert_eq!(accept_keys_on_screen(recorded), Some(ACCEPT_BELOW));
+        }
         assert_eq!(accept_keys_on_screen(&numbered_dialog_frame()), Some(ACCEPT_SELECTED));
     }
 
