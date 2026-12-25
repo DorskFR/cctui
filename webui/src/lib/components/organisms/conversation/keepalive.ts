@@ -8,8 +8,17 @@ export const MIN_INTERVAL_SECS = MIN;
 /** Must match the server's `keepalive::TICK_MARKER`. */
 export const TICK_MARKER = '[cctui keep-alive';
 
+/** The server's `timer_prompt`: the tick marker, so the wake never counts as a
+ *  human message, then what the agent asked to be told. */
+const TIMER_WAKE = /^\s*\[cctui keep-alive timer [^\]\n]*\]([\s\S]*)$/;
+
+/** What the agent's own timer tells it, or null for any other text. */
+export function timerWake(text: string): string | null {
+	return TIMER_WAKE.exec(text)?.[1].trim() ?? null;
+}
+
 export function looksKeepaliveTick(text: string): boolean {
-	return text.trimStart().startsWith(TICK_MARKER);
+	return text.trimStart().startsWith(TICK_MARKER) && timerWake(text) === null;
 }
 
 export function defaultIntervalSecs(adapterId: string | null, model: string | null): number {

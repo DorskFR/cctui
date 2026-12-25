@@ -141,6 +141,13 @@ describe('applyMemory (precedence)', () => {
 		expect(patch).not.toHaveProperty('adapter_id'); // already equal — no write
 	});
 
+	it('a field the stored entry lacks stays as it is', () => {
+		const { name: _name, ...rest } = entry();
+		const patch = applyMemory(MACHINE_MEMORY_FIELDS, fields(), fields(), null, rest as SpawnMemoryEntry);
+		expect(patch).not.toHaveProperty('name');
+		expect(patch).toHaveProperty('model_claude');
+	});
+
 	it('an explicit user edit in the open modal wins over the memory', () => {
 		const initial = fields({ model_claude: 'sonnet' });
 		const current = { ...initial, model_claude: 'haiku', account: 'personal' };

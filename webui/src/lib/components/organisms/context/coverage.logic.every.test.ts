@@ -47,7 +47,7 @@ const world = (me: string | null) => ({
 }) as unknown as World;
 
 // An entry reaches its owner's machines, or everybody's when it says so, and of these only the ones
-// it names, by themselves or by a group. A target is covered when the entry names it or reaches all of
+// it names, by themselves or by a group; a note never leaves its owner's. A target is covered when the entry names it or reaches all of
 // its machines, never when it has none; "mine" of someone else is not mine. Every set of three
 // machines and four groups, both reaches, both owners, three readers, every target.
 it('says what an entry covers', () => {
@@ -75,6 +75,8 @@ it('says what an entry covers', () => {
 						for (const x of MACHINES) same([input, x], coverMachine(item, x, w), via(x));
 						same([input, 'gone'], coverMachine(item, 'gone', w), null);
 						same(input, reachedMachines(item, w).map((x) => x.id), MACHINES.filter(via));
+						const note = { ...item, kind: 'memory' };
+						same([input, 'note'], reachedMachines(note, w).map((x) => x.id), MACHINES.filter((x) => owner(x) === user_id && via(x)));
 						for (const t of [MINE, ALL, 'own', 'mixed', 'empty', ...MACHINES]) {
 							const named = targetsOf(match).includes(t) && (t !== MINE || user_id === me);
 							const list = MACHINES.includes(t) ? [t] : members(t);

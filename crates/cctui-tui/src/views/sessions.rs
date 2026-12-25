@@ -567,7 +567,7 @@ pub fn format_tool_input(tool: &str, input: &serde_json::Value) -> String {
     }
 
     let s = serde_json::to_string(input).unwrap_or_default();
-    if s.len() > 100 { format!("{}...", &s[..100]) } else { s }
+    if s.len() > 100 { format!("{}...", &s[..s.floor_char_boundary(100)]) } else { s }
 }
 
 #[cfg(test)]
@@ -594,6 +594,15 @@ mod tests {
         app.sessions = vec![s];
         app.update_aggregates();
         app
+    }
+
+    #[test]
+    fn a_long_input_is_never_cut_inside_a_character() {
+        for shift in 0..4 {
+            let text = format!("{}{}", "a".repeat(shift), "日ü".repeat(60));
+            let shown = super::format_tool_input("mcp", &serde_json::json!({ "text": text }));
+            assert!(shown.ends_with("..."), "{shown}");
+        }
     }
 
     #[test]

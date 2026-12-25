@@ -11,6 +11,7 @@
 
 	let {
 		match = $bindable(),
+		kind,
 		owner,
 		world,
 		isAdmin,
@@ -23,6 +24,7 @@
 		name = (id) => id
 	}: {
 		match: ContextMatch;
+		kind: string;
 		/** The entry's owner, whose machines the default reach covers. */
 		owner: string;
 		world: World;
@@ -40,7 +42,7 @@
 	const picked = $derived(targetsOf(match));
 	const visibleOwners = $derived(owners.filter((o) => o.owner === owner || wide));
 	const foreign = $derived(wide ? [] : foreignMachines(match, world.machines, owner));
-	const reached = $derived(reachedMachines({ user_id: owner, match }, world));
+	const reached = $derived(reachedMachines({ user_id: owner, match, kind }, world));
 	let pathsText = $state(untrack(() => match.paths.join('\n')));
 	const commaList = (text: string) =>
 		text

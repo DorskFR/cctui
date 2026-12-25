@@ -104,7 +104,7 @@
 			{/if}
 
 			{#if schedule}
-				<ScheduleFields bind:form {problems} showErrors={tried} />
+				<ScheduleFields bind:form {problems} showErrors={tried} showHistory />
 			{/if}
 
 			{#if failure}

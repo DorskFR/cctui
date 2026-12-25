@@ -80,6 +80,36 @@ pub struct SpawnFields {
     pub context_auto: bool,
 }
 
+impl SpawnFields {
+    /// Whether the account's own models apply instead of the harness's.
+    #[must_use]
+    pub fn uses_account_model(&self) -> bool {
+        is_compatible_provider(&self.account_provider)
+    }
+
+    /// The model the request will carry.
+    #[must_use]
+    pub fn model(&self) -> &str {
+        if self.uses_account_model() {
+            &self.model_account
+        } else if self.adapter_id == "codex" {
+            &self.model_codex
+        } else {
+            &self.model_claude
+        }
+    }
+
+    pub fn model_mut(&mut self) -> &mut String {
+        if self.uses_account_model() {
+            &mut self.model_account
+        } else if self.adapter_id == "codex" {
+            &mut self.model_codex
+        } else {
+            &mut self.model_claude
+        }
+    }
+}
+
 /// Empty string to `None`, trimming first.
 fn some_trimmed(value: &str) -> Option<String> {
     let trimmed = value.trim();

@@ -1,6 +1,7 @@
 import { browser } from '$app/env';
 import { attachmentStore } from './attachmentStore';
 import { redactUserSpans } from './redactTag';
+import type { SpawnRequest } from '@bindings/SpawnRequest';
 
 /** Where a roaming key's value is mirrored to, once `serverDrafts` installs
  *  itself. Kept as an injected hook rather than an import so this module stays
@@ -228,6 +229,10 @@ export interface SpawnSlotPayload {
 	/** Server draft row this slot autosaves into, once created. */
 	draftId?: string | null;
 	attachmentNames?: string[];
+	/** The machine launch the form stands for, without prompt, name and env values. */
+	request?: SpawnRequest;
+	/** `request` holds a kit of its own rather than its profile's. */
+	ownKit?: boolean;
 	[k: string]: unknown;
 }
 

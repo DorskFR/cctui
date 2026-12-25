@@ -102,7 +102,7 @@ pub const fn of_effect(effect: &Effect) -> Option<Feature> {
         | Effect::FetchMachines
         | Effect::FetchRecentDirs
         | Effect::FetchSpawnMemory
-        | Effect::PutSpawnMemory { .. } => Some(Feature::MachineSpawn),
+        | Effect::RememberSpawn { .. } => Some(Feature::MachineSpawn),
         Effect::UploadAttachments { .. } => Some(Feature::Uploads),
         Effect::OpenLinkedFile { .. }
         | Effect::FetchGitInfo { .. }

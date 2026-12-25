@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use cctui_clientcore::uploads::{
     UploadCaps, append_file_tokens, cap_error, default_caps, fmt_size, merge_renamed,
-    next_paste_index, rewrite_file_tokens,
+    next_paste_index, rewrite_file_tokens, with_attached_files,
 };
 
 use super::action::Effect;
@@ -209,18 +209,7 @@ pub fn reduce_attach(app: &mut App, action: AttachAction) -> Vec<Effect> {
             super::drafts::on_input(app)
         }
         AttachAction::Uploaded { session_id, content, names, paths } => {
-            let content = rewrite_file_tokens(&content, &names, &paths);
-            app.attachments
-                .stage_mut(&session_id)
-                .used_names
-                .extend(paths.iter().map(|p| p.rsplit('/').next().unwrap_or(p).to_owned()));
-            app.attachments.stage_mut(&session_id).items.clear();
-            app.attachments.chip_cursor = None;
-            // The upload is the second half of a composer submit, so this is
-            // where that draft is finally spent.
-            let mut effects = super::drafts::on_send(app, &session_id, &content);
-            effects.extend(super::send::submit(app, session_id, content, None));
-            effects
+            uploaded(app, session_id, &content, &names, &paths)
         }
         AttachAction::UploadFailed { session_id, content, message } => {
             // The staged files stay put so the send can be retried; the composer
@@ -231,6 +220,31 @@ pub fn reduce_attach(app: &mut App, action: AttachAction) -> Vec<Effect> {
             Vec::new()
         }
     }
+}
+
+/// The files are on the machine: the message goes out naming their paths.
+fn uploaded(
+    app: &mut App,
+    session_id: String,
+    content: &str,
+    names: &[String],
+    paths: &[String],
+) -> Vec<Effect> {
+    let prose = rewrite_file_tokens(content, names, paths);
+    let stage = app.attachments.stage_mut(&session_id);
+    let images: Vec<bool> = names
+        .iter()
+        .map(|name| stage.items.iter().any(|item| item.name == *name && item.is_image()))
+        .collect();
+    let message = with_attached_files(&prose, paths, &images);
+    stage.used_names.extend(paths.iter().map(|p| p.rsplit('/').next().unwrap_or(p).to_owned()));
+    stage.items.clear();
+    app.attachments.chip_cursor = None;
+    // The upload is the second half of a composer submit, so this is where that
+    // draft is finally spent. A recalled prompt names files, not their paths.
+    let mut effects = super::drafts::on_send(app, &session_id, &prose);
+    effects.extend(super::send::submit(app, session_id, message, None));
+    effects
 }
 
 /// Stage one file, renaming a clash and rejecting a cap breach with the same
@@ -586,7 +600,10 @@ mod tests {
         );
         assert!(effects.iter().any(|e| matches!(e, Effect::SendMessage { .. })));
         let sent = app.outbox.tracked().next().expect("a tracked send");
-        assert_eq!(sent.content, "see [paste-1-1.txt]", "the token follows the staged name");
+        assert_eq!(
+            sent.content, "see [paste-1-1.txt]\n\nAttached file:\n- /w/paste-1-1.txt",
+            "the token follows the staged name and the agent learns the path"
+        );
         assert!(app.attachments.is_empty("s-a"), "the chips go with the send");
     }
 

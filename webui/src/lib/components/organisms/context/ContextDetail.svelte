@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { Button, ConfirmModal, IconButton, Input, Switch, Text } from '@dorsk/tsumikit';
+	import { Button, ConfirmModal, IconButton, Input, SegmentedControl, Switch, Text } from '@dorsk/tsumikit';
 	import DetailTabs from './DetailTabs.svelte';
 	import Pill from './Pill.svelte';
 	import type { ContextItem } from '@bindings/ContextItem';
@@ -119,6 +119,14 @@
 		if (next.ok) draft = next.spec;
 		else if (next.reason === 'body_size') error = m.context_page_enforce_too_long();
 	}
+	const KINDS = $derived([
+		{ value: 'memory', label: m.context_page_kind_note() },
+		{ value: 'prompt', label: m.context_page_kind_prompt() }
+	]);
+	function pickKind(kind: string) {
+		if (kind === 'prompt') draft = { ...draft, kind, must_deliver: false };
+		else if (draft.kind === 'prompt') draft.kind = kind;
+	}
 	function onTitle(v: string) {
 		const suggested = draft.name === slugify(draft.title);
 		draft.title = v;
@@ -149,8 +157,16 @@
 			<span class="close"><IconButton icon="x" box="sm" variant="ghost" label={m.common_close()} onclick={onclose} /></span>
 		</div>
 		<div class="row">
+			{#if !item}
+				<SegmentedControl
+					size="sm"
+					options={KINDS}
+					label={m.context_page_kind_label()}
+					bind:value={() => (draft.kind === 'prompt' ? 'prompt' : 'memory'), pickKind}
+				/>
+			{/if}
 			{#if draft.kind === 'prompt'}
-				<Pill>{m.context_page_prompt_template()}</Pill>
+				{#if item}<Pill>{m.context_page_prompt_template()}</Pill>{/if}
 			{:else}
 				<Switch size="sm" labelVisible label={m.context_page_col_enforced()} bind:checked={() => draft.kind === 'rule', enforce} />
 				{#if draft.kind === 'rule'}
@@ -189,6 +205,7 @@
 		{:else if tab === 'applies'}
 			<AppliesToTab
 				bind:match={draft.match}
+				kind={draft.kind}
 				owner={item?.user_id ?? world.me ?? ''}
 				{world}
 				{isAdmin}

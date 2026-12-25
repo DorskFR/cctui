@@ -6,8 +6,9 @@ import ContextDetail from './ContextDetail.svelte';
 import { emptyMatch } from './context.logic';
 
 vi.mock('$app/navigation', () => ({ goto: vi.fn(), beforeNavigate: vi.fn() }));
+const create = vi.fn();
 vi.mock('#lib/queries/index.ts', () => ({
-	useContextActions: () => ({}),
+	useContextActions: () => ({ create }),
 	useContextRevisions: () => ({ data: [], isLoading: false })
 }));
 
@@ -40,7 +41,7 @@ afterEach(() => {
 	document.body.innerHTML = '';
 });
 
-function render(entry: ContextItem) {
+function render(entry: ContextItem | null) {
 	comp = mount(ContextDetail, {
 		target: document.body,
 		props: {
@@ -73,6 +74,45 @@ function headerTexts(): string[] {
 }
 const count = (texts: string[], needle: string) =>
 	texts.reduce((n, t) => n + t.split(needle).length - 1, 0);
+
+describe('a new entry', () => {
+	const press = (text: string) => {
+		const button = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === text);
+		if (!button) throw new Error(`no button ${text}`);
+		button.click();
+		flushSync();
+	};
+	const type = (selector: string, value: string) => {
+		const field = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector);
+		if (!field) throw new Error(`no field ${selector}`);
+		field.value = value;
+		field.dispatchEvent(new Event('input', { bubbles: true }));
+		flushSync();
+	};
+
+	it('can be a prompt template', async () => {
+		create.mockImplementation(async (spec) => item({ ...spec }));
+		render(null);
+		expect(document.body.textContent).toContain('Enforced');
+		press('Prompt template');
+		expect(document.body.textContent).not.toContain('Enforced');
+		type('[data-detail-title]', 'Review a diff');
+		type('textarea', 'Review {{cwd}}');
+		press('Save');
+		await vi.waitFor(() => expect(create).toHaveBeenCalledTimes(1));
+		expect(create.mock.calls[0][0]).toMatchObject({ kind: 'prompt', name: 'review-a-diff', body: 'Review {{cwd}}' });
+	});
+
+	it('is a note unless said otherwise, and a stored entry keeps its kind', () => {
+		render(null);
+		press('Prompt template');
+		press('Note');
+		expect(document.body.textContent).toContain('Enforced');
+		if (comp) unmount(comp);
+		render(item({ kind: 'prompt' }));
+		expect([...document.querySelectorAll('button')].some((b) => b.textContent?.trim() === 'Note')).toBe(false);
+	});
+});
 
 describe('ContextDetail header', () => {
 	it('shows an untitled item by its slug once', () => {

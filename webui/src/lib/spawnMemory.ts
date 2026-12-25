@@ -169,7 +169,8 @@ export function applyMemory(
 		if (current[f] !== reference) continue;
 		let v = f === 'account' ? recalledAccount(entry[f]) : entry[f];
 		if (f === 'name' && v && v === lastGlobalName) v = nextSessionName(v);
-		if (v !== current[f]) patch[f] = v;
+		// An entry stored without the field says nothing about it.
+		if (v !== undefined && v !== current[f]) patch[f] = v;
 	}
 	return patch;
 }
