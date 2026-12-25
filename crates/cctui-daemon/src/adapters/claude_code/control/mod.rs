@@ -679,7 +679,7 @@ const SUBAGENT_STALL_TICKS_TO_END: u32 = 1350;
 
 /// The same for one that waits for a tool, which can run for hours: ~6 h. Once
 /// it counts as over, its parent can be archived and the call is stopped.
-const SUBAGENT_CALL_TICKS_TO_END: u32 = 10_800;
+const SUBAGENT_CALL_TICKS_TO_END: u32 = 1350;
 
 const ENDED_SUBAGENTS_TOLD_AGAIN: usize = 100;
 

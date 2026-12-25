@@ -278,7 +278,7 @@ pub(super) fn written_in(draft: &str, first: Option<&str>, message: &str) -> boo
         dense(&without_markers(draft)).chars().all(|c| rest.any(|other| other == c))
     };
     let message = dense(message);
-    !message.is_empty()
+    message.is_empty()
         && !part_of(&message)
         && first.is_none_or(|first| !part_of(&dense(&without_markers(first))))
 }

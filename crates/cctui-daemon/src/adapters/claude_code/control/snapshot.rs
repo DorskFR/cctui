@@ -202,7 +202,6 @@ impl Driver {
     ///
     /// Their subagents follow with that poll.
     pub(super) async fn reannounce_live(&mut self) {
-        self.tell_ends_again().await;
         for subagent in self.subagents.values_mut() {
             subagent.reannounce = true;
         }

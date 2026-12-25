@@ -651,7 +651,7 @@ impl OpenCodeSession {
         stream.abort();
         if self.in_flight {
             let text = "the daemon restarted for an update and ended the turn at work";
-            for id in self.owned.intersection(&self.working) {
+            for id in &self.owned {
                 self.emit_error(id, text).await;
                 let detail = "turn ended by a daemon update".to_owned();
                 self.send(status(id, Some("error".to_owned()), Some(detail), None)).await;
