@@ -41,8 +41,10 @@ export const drafts = {
 		return browser ? localStorage.getItem(key) ?? '' : '';
 	},
 	set(key: string, value: string) {
+		const same = !!value && value === drafts.get(key);
 		hydrateLocal(key, value);
-		if (!isRoamingKey(key)) return;
+		// Sent again, a text nobody changed would undo what another device wrote.
+		if (same || !isRoamingKey(key)) return;
 		if (value) remote?.put(key, value);
 		else remote?.del(key);
 	},

@@ -172,3 +172,10 @@ export function headlinePct(windows: UsageWindow[], capOf: CapOf, providerId: st
 		return pct !== null && (max === null || pct > max) ? pct : max;
 	}, null);
 }
+
+/** How full the fullest window of a credential is, in percent; `null` where the
+ *  viewer may not see its use. */
+export function fullestWindow(usage: AccountUsageEntry[] | undefined, credId: string): number | null {
+	const windows = usage?.find((u) => u.account_id === credId)?.windows ?? [];
+	return windows.length ? Math.max(...windows.map((w) => w.utilization ?? 0)) : null;
+}

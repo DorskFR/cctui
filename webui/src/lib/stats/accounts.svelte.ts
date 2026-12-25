@@ -12,6 +12,7 @@ import {
 	batteryEntries,
 	capsOf,
 	entryReadings,
+	fullestWindow,
 	worstReading,
 	type BatteryEntry,
 	type GaugeReading,
@@ -60,6 +61,12 @@ export function useUsageGauge(which: 'pinned' | 'all' = 'pinned') {
 			return resetWarn;
 		}
 	};
+}
+
+/** [`fullestWindow`] by credential, as the usage comes in. Call during component init. */
+export function useFullestWindow(enabled: () => boolean) {
+	const usage = useAllAccountsUsage(enabled);
+	return (credId: string) => fullestWindow(usage.data, credId);
 }
 
 const HOUR_MS = 3_600_000;
