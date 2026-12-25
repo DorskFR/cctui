@@ -321,6 +321,7 @@ pub async fn validate_spawn<S: SessionsContext>(
         },
         state.remember_spawner(key, ctx.user_id, req.name.as_deref()),
         async {
+            crate::session_overrides::remember_launch(state.pool(), key, req).await;
             let profile_owner = ctx.owner_filter().unwrap_or(owner);
             crate::session_overrides::remember_profile(
                 state.pool(),

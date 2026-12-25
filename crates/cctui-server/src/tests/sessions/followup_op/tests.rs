@@ -402,6 +402,176 @@ async fn the_followup_gets_the_messages_and_the_wake_still_to_come() {
     cleanup(&f).await;
 }
 
+/// Started without an account, fast and to be archived when done, a session is
+/// followed up the same way, though its user has an account that would do.
+#[tokio::test]
+async fn a_followup_stays_on_the_own_login_at_the_same_speed_and_is_archived_when_done() {
+    use cctui_server_sessions::session_overrides::{claim, remember_launch};
+    let Some(f) = fixture("followup_op_launch_choices").await else { return };
+    sqlx::query(
+        "WITH a AS (INSERT INTO accounts (user_id, name) VALUES ($1, 'work') RETURNING id) \
+         INSERT INTO account_providers (user_id, provider, account_id) \
+         SELECT $1, 'openai', id FROM a",
+    )
+    .bind(f.user)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE sessions SET adapter_id = 'codex', \
+             metadata = metadata || '{\"auto_archive\": true}'::jsonb WHERE id = $1",
+    )
+    .bind(&f.source)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let launch: cctui_proto::api::SpawnRequest = serde_json::from_value(serde_json::json!({
+        "machine_id": f.machine.to_string(),
+        "working_dir": "/w",
+        "no_account": true,
+        "service_tier": "fast",
+    }))
+    .unwrap();
+    let launch_key = Uuid::new_v4().to_string();
+    remember_launch(&f.pool, &launch_key, &launch).await;
+    claim(&f.pool, &f.source, Some(&launch_key)).await;
+    let daemon =
+        cctui_server_sessions::routes::fs::answer_list_dirs(&f.state, f.machine, Ok(Vec::new()));
+
+    let full = FollowupRequest { reason: FollowupReason::Auto, ..request("k1", "go on") };
+    start(&f.state, &f.ctx, &f.source, &full).await.unwrap();
+
+    let mut rx = daemon.await.unwrap();
+    let Some(cctui_proto::ws::DaemonFrameDown::Command { command, .. }) = rx.recv().await else {
+        panic!("expected a command frame")
+    };
+    let cctui_proto::adapter::AdapterCommand::Spawn { spec, session_id, .. } = *command else {
+        panic!("expected a spawn")
+    };
+    assert_eq!(spec.service_tier.as_deref(), Some("fast"));
+    let key = session_id.expect("a spawn key").to_string();
+    let (bound, archived_when_done, kept): (bool, bool, bool) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM session_tokens WHERE session_id = $1), \
+                EXISTS (SELECT 1 FROM session_auto_archive WHERE spawn_key = $1), \
+                EXISTS (SELECT 1 FROM session_overrides WHERE session_key = $1 \
+                         AND own_login AND service_tier = 'fast')",
+    )
+    .bind(&key)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(!bound, "it runs on the machine's own login");
+    assert!(archived_when_done);
+    assert!(kept, "for the follow-up of the follow-up");
+    cleanup(&f).await;
+}
+
+async fn archives_when_done(pool: &PgPool, spawn_key: &str) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM session_auto_archive WHERE spawn_key = $1)")
+        .bind(spawn_key)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Send in a cold session, and the follow-up dialog left as it opens.
+#[tokio::test]
+async fn a_session_a_person_goes_on_with_does_not_vanish_when_it_is_done() {
+    let Some(f) = fixture("followup_op_person_goes_on").await else { return };
+    let other = session(&f.pool, f.user, f.machine).await;
+    for source in [&f.source, &other] {
+        sqlx::query(
+            "UPDATE sessions SET metadata = COALESCE(metadata, '{}'::jsonb) \
+                 || '{\"auto_archive\": true}'::jsonb WHERE id = $1",
+        )
+        .bind(source)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO session_overrides (session_key, own_login) VALUES ($1, true)")
+            .bind(source)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    }
+
+    let daemon =
+        cctui_server_sessions::routes::fs::answer_list_dirs(&f.state, f.machine, Ok(Vec::new()));
+    let cold = request("k1", "go on");
+    assert_eq!(cold.reason, FollowupReason::Cold);
+    start(&f.state, &f.ctx, &f.source, &cold).await.unwrap();
+    let mut rx = daemon.await.unwrap();
+    let Some(cctui_proto::ws::DaemonFrameDown::Command { command, .. }) = rx.recv().await else {
+        panic!("expected a command frame")
+    };
+    let cctui_proto::adapter::AdapterCommand::Spawn { session_id, .. } = *command else {
+        panic!("expected a spawn")
+    };
+    let key = session_id.expect("a spawn key").to_string();
+    assert!(!archives_when_done(&f.pool, &key).await, "Send in a cold session");
+
+    let dialog = serde_json::from_value(serde_json::json!({
+        "machine_id": f.machine.to_string(),
+        "working_dir": "/w",
+        "permission_mode": "yolo",
+        "no_account": true,
+        "relation": "followup",
+        "parent_session_id": other,
+    }))
+    .unwrap();
+    let daemon =
+        cctui_server_sessions::routes::fs::answer_list_dirs(&f.state, f.machine, Ok(Vec::new()));
+    let (_, Json(started)) = cctui_server_sessions::routes::spawn::dispatch_spawn(
+        &f.state,
+        &f.ctx,
+        dialog,
+        Vec::new(),
+        Vec::new(),
+    )
+    .await
+    .map_err(|(code, Json(e))| (code, e.error))
+    .unwrap();
+    drop(daemon.await.unwrap());
+    let key = started.session_id.expect("claude-code sessions are named at the start").to_string();
+    assert!(!archives_when_done(&f.pool, &key).await, "the follow-up dialog");
+    cleanup(&f).await;
+}
+
+#[tokio::test]
+async fn archiving_goes_along_only_while_the_wish_of_the_launch_stands() {
+    let Some(f) = fixture("followup_op_archive_wish").await else { return };
+    let armed = "2026-01-01T00:00:00Z";
+    for (metadata, along) in [
+        (serde_json::json!({ "auto_archive": true }), true),
+        (serde_json::json!({ "auto_archive": false }), false),
+        (serde_json::json!({ "auto_archive": true, "auto_archive_armed_at": armed }), false),
+        (serde_json::json!({ "auto_archive": true, "auto_archive_woken_at": armed }), true),
+        (serde_json::json!({ "auto_archive": true, "superseded": true }), false),
+        (serde_json::json!({}), false),
+    ] {
+        sqlx::query("UPDATE sessions SET metadata = $2 WHERE id = $1")
+            .bind(&f.source)
+            .bind(&metadata)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let mut req: cctui_proto::api::SpawnRequest = serde_json::from_value(serde_json::json!({
+            "machine_id": f.machine.to_string(),
+            "working_dir": "/w",
+        }))
+        .unwrap();
+        for (automatic, archived) in [(true, along), (false, false)] {
+            cctui_server_sessions::followup_op::carry_settings(
+                &f.pool, &f.source, &mut req, automatic,
+            )
+            .await
+            .unwrap();
+            assert_eq!(req.auto_archive, archived, "automatic: {automatic}, {metadata}");
+        }
+    }
+    cleanup(&f).await;
+}
+
 #[tokio::test]
 async fn a_followup_from_the_dialog_keeps_the_limits_of_its_source() {
     use cctui_proto::api::{SpawnCapability, SpawnRequest};

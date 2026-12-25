@@ -444,6 +444,15 @@ async fn a_session_follow_up_keeps_the_account_its_parent_ran_on() {
     let unbound = super::preset::from_session(&pool, owner.user, &sid).await.unwrap().unwrap();
     assert_eq!((unbound.account_name, unbound.pool_name, unbound.no_account), (None, None, false));
 
+    sqlx::query("INSERT INTO session_overrides (session_key, own_login) VALUES ($1, true)")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let own = super::preset::from_session(&pool, owner.user, &sid).await.unwrap().unwrap();
+    let req = spawn_request(&own, &Plan::Followup { parent: sid.clone() }, "go").unwrap();
+    assert!(req.no_account, "it was started without an account");
+
     let account: Uuid = sqlx::query_scalar(
         "INSERT INTO accounts (user_id, name) VALUES ($1, 'personal') RETURNING id",
     )
@@ -471,6 +480,7 @@ async fn a_session_follow_up_keeps_the_account_its_parent_ran_on() {
     .unwrap();
     let bound = super::preset::from_session(&pool, owner.user, &sid).await.unwrap().unwrap();
     assert_eq!(bound.account_name.as_deref(), Some("personal"));
+    assert!(!bound.no_account, "moved to an account since");
     let req = spawn_request(&bound, &Plan::Followup { parent: sid.clone() }, "go").unwrap();
     assert_eq!((req.account.as_deref(), req.auto_account), (Some("personal"), false));
 
