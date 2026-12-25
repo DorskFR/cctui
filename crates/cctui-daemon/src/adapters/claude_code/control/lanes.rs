@@ -24,6 +24,16 @@ struct Lane {
     running: usize,
     waiting: bool,
     stop: CancellationToken,
+    /// Keeps a daemon update out while something is typed. A message that waits
+    /// for the worker can wait for hours and lets it pass.
+    busy: Option<crate::selfupdate::BusyTurn>,
+}
+
+impl Lane {
+    fn set_waiting(&mut self, waiting: bool) {
+        self.waiting = waiting;
+        self.busy = (!waiting).then(crate::selfupdate::BusyTurn::hold);
+    }
 }
 
 /// What lets a delivery wait in its lane for as long as the session lives.
@@ -199,7 +209,11 @@ impl Driver {
     where
         F: Future<Output = LaneOutcome> + Send + 'static,
     {
-        self.lanes.busy.entry(local_id.to_owned()).or_default().running += 1;
+        let lane = self.lanes.busy.entry(local_id.to_owned()).or_default();
+        lane.running += 1;
+        if !lane.waiting {
+            lane.busy.get_or_insert_with(crate::selfupdate::BusyTurn::hold);
+        }
         let mut ticket = LaneTicket {
             local_id: local_id.to_owned(),
             undelivered: Vec::new(),
@@ -232,18 +246,25 @@ impl Driver {
             Some(true) => return self.release_answers(events, &local_id).await,
             Some(false) => {
                 if let Some(lane) = self.lanes.busy.get_mut(&local_id) {
-                    lane.waiting = false;
+                    lane.set_waiting(false);
                 }
                 return;
             }
             None => {}
         }
-        self.deferred_peer.put_back(&local_id, undelivered);
+        if !undelivered.is_empty() {
+            self.deferred_peer.settled(&local_id);
+            self.deferred_peer.put_back(&local_id, undelivered);
+        }
         if let Some(lane) = self.lanes.busy.get_mut(&local_id) {
             lane.running = lane.running.saturating_sub(1);
             if lane.running > 0 {
                 return;
             }
+        }
+        // A daemon that stops calls its lanes off: the next one goes on.
+        if !self.shutdown.is_cancelled() {
+            self.deferred_peer.settled(&local_id);
         }
         let mut queued = self.lanes.busy.remove(&local_id).unwrap_or_default().queue;
         // What was said before the session was ended is not typed into it any more. Reported as
@@ -272,7 +293,7 @@ impl Driver {
     /// The op of this lane waits: the permission answers behind it go ahead.
     async fn release_answers(&mut self, events: &mpsc::Sender<AdapterEvent>, local_id: &str) {
         let Some(lane) = self.lanes.busy.get_mut(local_id) else { return };
-        lane.waiting = true;
+        lane.set_waiting(true);
         for cmd in std::mem::take(&mut lane.queue) {
             self.route_command(events, cmd).await;
         }
