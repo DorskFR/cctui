@@ -209,6 +209,179 @@ async fn a_remove_racing_a_reply_on_one_session_runs_after_the_reply() {
     assert!(at("reply") < at("kill"), "the worker is killed only after the reply: {order:?}");
 }
 
+/// A worker with a permission prompt over a typed message. The prompt goes with `1`, the message
+/// with the Enter after its `answer` keys. Returns every key typed.
+fn worker_with_a_prompt(d: &Driver, answer: usize) -> Arc<Mutex<Vec<u8>>> {
+    use tokio::io::AsyncReadExt as _;
+    let dir = d.cfg.jobs_root.parent().unwrap().join("daemon").join("00000000");
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = tokio::net::UnixListener::bind(dir.join("control.sock")).unwrap();
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&keys);
+    let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { return };
+            let (seen, killed) = (Arc::clone(&seen), Arc::clone(&killed));
+            tokio::spawn(async move {
+                use std::sync::atomic::Ordering;
+                let (read, mut write) = stream.into_split();
+                let mut reader = tokio::io::BufReader::new(read);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                killed.fetch_or(line.contains("\"kill\""), Ordering::SeqCst);
+                let alive = !killed.load(Ordering::SeqCst);
+                let said = json!({ "ok": true, "alive": alive, "jobs": [] });
+                let _ = write.write_all(format!("{said}\n").as_bytes()).await;
+                if !line.contains("\"attach\"") {
+                    return;
+                }
+                let screen = match seen.lock().unwrap().as_slice() {
+                    [] => " Do you want to proceed?\n > 1. Yes\n   2. No\n",
+                    typed if typed.len() == answer + 1 => "────\n❯ \n────\n",
+                    _ => "────\n❯ line one\n  line two\n────\n",
+                };
+                let _ = write.write_all(screen.as_bytes()).await;
+                let mut key = [0_u8; 16];
+                while let Ok(n @ 1..) = reader.read(&mut key).await {
+                    seen.lock().unwrap().extend_from_slice(&key[..n]);
+                }
+            });
+        }
+    });
+    keys
+}
+
+/// A message behind a permission prompt waits, is not confirmed, and lets the answer pass that it
+/// waits for; its own Enter follows the answer.
+#[tokio::test]
+async fn a_message_behind_a_prompt_lets_the_answer_pass() {
+    let (mut d, mut rx) = driver();
+    let keys = worker_with_a_prompt(&d, 2);
+    let session = live(&mut d, "abababab");
+    let events = d.events.clone();
+    let (cmd, id) = reply(&session, "line one\nline two");
+    d.route_command(&events, cmd).await;
+    let answer = AdapterCommand::PermissionResponse {
+        local_id: session.clone(),
+        request_id: "r1".to_owned(),
+        allow: true,
+        option_id: None,
+    };
+    d.route_command(&events, answer).await;
+    assert_eq!(d.lanes.queued(&session), 1, "no answer into a message being typed");
+    finish_next_lane(&mut d).await;
+    assert_eq!(d.lanes.queued(&session), 0, "the answer went ahead");
+    assert!(d.lanes.is_busy(&session), "the message still waits");
+    assert!(command_result(&mut rx, id).await, "taken once the prompt was gone");
+    assert_eq!(keys.lock().unwrap().as_slice(), b"1\r\r");
+}
+
+/// Removing a session ends the wait of a message in its input line. Nothing is reported for it:
+/// a sender told of a failure would send again and wake the session.
+#[tokio::test]
+async fn removing_a_session_calls_a_waiting_message_off() {
+    let (mut d, mut rx) = driver();
+    d.cfg.claude_bin = "/nonexistent/claude-bin".to_owned();
+    let keys = worker_with_a_prompt(&d, 2);
+    let session = live(&mut d, "cdcdcdcd");
+    let events = d.events.clone();
+    let (cmd, reply_id) = reply(&session, "line one\nline two");
+    d.route_command(&events, cmd).await;
+    finish_next_lane(&mut d).await;
+    let remove_id = uuid::Uuid::new_v4();
+    let remove = AdapterCommand::Remove {
+        local_id: session.clone(),
+        command_id: Some(remove_id),
+        initiator: RemoveInitiator::User,
+    };
+    d.route_command(&events, remove).await;
+    assert_eq!(next_result(&mut d, &mut rx).await, remove_id, "never {reply_id}");
+    assert!(keys.lock().unwrap().is_empty(), "no key into the prompt");
+}
+
+/// The next command that reports, with the lanes served meanwhile.
+async fn next_result(d: &mut Driver, rx: &mut mpsc::Receiver<AdapterEvent>) -> uuid::Uuid {
+    let events = d.events.clone();
+    let reported = tokio::time::timeout(BOUND * 4, async {
+        loop {
+            tokio::select! {
+                done = d.lanes.done_rx.recv() => {
+                    let done = done.unwrap();
+                    d.finish_lane(&events, done).await;
+                }
+                event = rx.recv() => {
+                    if let AdapterEvent::CommandResult { command_id, .. } = event.unwrap() {
+                        return command_id;
+                    }
+                }
+            }
+        }
+    });
+    reported.await.expect("a command reports")
+}
+
+/// What was said before the session is removed is not typed into it any more, and holds up nothing.
+#[tokio::test]
+async fn a_removal_drops_every_message_before_it() {
+    let (mut d, mut rx) = driver();
+    d.cfg.claude_bin = "/nonexistent/claude-bin".to_owned();
+    let keys = worker_with_a_prompt(&d, 2);
+    let session = live(&mut d, "efefefef");
+    let events = d.events.clone();
+    for text in ["line one\nline two", "line three\nline four"] {
+        let (cmd, _) = reply(&session, text);
+        d.route_command(&events, cmd).await;
+    }
+    finish_next_lane(&mut d).await;
+    let remove_id = uuid::Uuid::new_v4();
+    let remove = AdapterCommand::Remove {
+        local_id: session.clone(),
+        command_id: Some(remove_id),
+        initiator: RemoveInitiator::User,
+    };
+    d.route_command(&events, remove).await;
+    assert_eq!(d.lanes.queued(&session), 2);
+    assert_eq!(next_result(&mut d, &mut rx).await, remove_id);
+    assert!(keys.lock().unwrap().is_empty(), "no key into the prompt");
+}
+
+/// A message waits behind an open question. The answer picked on the page goes to the form at
+/// once and is reported; the message follows it. Words of one's own close the form and are typed
+/// behind the message.
+#[tokio::test]
+async fn an_answer_reaches_its_question_past_a_waiting_message() {
+    let asked = json!([{ "question": "Go on?", "options": [{"label":"Yes"},{"label":"No"}] }]);
+    for picked in [true, false] {
+        let (mut d, mut rx) = driver();
+        let keys = worker_with_a_prompt(&d, 1);
+        let session = live(&mut d, "a9a9a9a9");
+        let events = d.events.clone();
+        let (cmd, message) = reply(&session, "line one\nline two");
+        d.route_command(&events, cmd).await;
+        finish_next_lane(&mut d).await;
+        assert!(d.lanes.is_waiting(&session));
+        d.pending_asks.lock().unwrap().insert(session.clone(), Some(asked.clone()));
+
+        let (mut cmd, answer) = reply(&session, "Yes");
+        if let AdapterCommand::Reply { ask_picks, .. } = &mut cmd {
+            *ask_picks = picked.then(|| vec![vec![0]]);
+        }
+        d.route_command(&events, cmd).await;
+        assert_eq!(d.lanes.queued(&session), usize::from(!picked));
+        let first = tokio::time::timeout(BOUND, async {
+            while keys.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            keys.lock().unwrap().clone()
+        });
+        let want: &[u8] = if picked { b"1" } else { b"\x1b" };
+        assert_eq!(first.await.expect("the form is answered"), want);
+        let next = if picked { answer } else { message };
+        assert!(command_result(&mut rx, next).await);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_reseed_skips_sessions_pulled_within_the_interval_and_runs_off_the_loop() {
     let (mut d, _rx) = driver();

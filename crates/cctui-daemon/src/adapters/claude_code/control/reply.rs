@@ -5,6 +5,22 @@ use super::{AdapterEvent, Driver, json, socket, transcript};
 const TAKEN_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 const TAKEN_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// How long a message may stand in the input line before the session's timeline says so.
+const STANDS_LONG: std::time::Duration = std::time::Duration::from_mins(1);
+const STANDS_LONG_TEXT: &str = "Not taken yet: the last message still stands in Claude Code's \
+     input line. cctui presses Enter again until it is taken, unless a question is open there.";
+const ENDED_TEXT: &str = "Not taken: the session ended while the last message stood in Claude \
+     Code's input line.";
+const QUESTION_TEXT: &str = "Not taken yet: Claude Code asks something in its terminal, and the \
+     last message waits for the answer.";
+const OUT_OF_SIGHT_TEXT: &str = "cctui cannot see whether the last message was taken. Look into \
+     the terminal before you send it again.";
+
+/// The worker ended with the message still in its input line.
+#[derive(Debug, thiserror::Error)]
+#[error("message not sent: the session ended while it stood in the input line")]
+pub(super) struct NotTaken;
+
 /// Whether `job` sits on an open `AskUserQuestion` form. Without hooks such a
 /// form is invisible to cctui except through the roster.
 pub(super) fn asking(job: &super::LiveSnapshot) -> bool {
@@ -244,8 +260,13 @@ impl Driver {
             pinned_transcript: self.transcript_locations.get(short).map(|loc| loc.path.clone()),
             pending_asks: self.pending_asks.clone(),
             form_open: self.last_status.get(short).is_some_and(|s| s.asking),
+            blocked: self
+                .last_status
+                .get(short)
+                .is_some_and(|s| s.tempo.as_deref() == Some("blocked")),
             voice: std::sync::Arc::clone(&self.voice),
             launcher: self.launcher(),
+            patience: None,
         }
     }
 
@@ -271,6 +292,70 @@ impl Driver {
     }
 }
 
+/// An open question form, to be answered past a message that waits.
+pub(super) struct OpenForm {
+    sock: std::path::PathBuf,
+    short: String,
+    local_id: String,
+    events: tokio::sync::mpsc::Sender<AdapterEvent>,
+    pending_asks: super::super::PendingAsks,
+    asked: Option<serde_json::Value>,
+    /// The keys that pick the options; without them the form is closed.
+    keys: Option<Vec<Vec<u8>>>,
+}
+
+impl OpenForm {
+    pub(super) const fn picked(&self) -> bool {
+        self.keys.is_some()
+    }
+
+    pub(super) async fn answer(self) -> anyhow::Result<()> {
+        let done = match &self.keys {
+            Some(keys) => socket::attach_answer_keys(&self.sock, &self.short, keys).await,
+            None => socket::attach_interrupt(&self.sock, &self.short).await,
+        };
+        if let Err(err) = done {
+            // Still open: the next try finds it again.
+            if let Ok(mut asks) = self.pending_asks.lock() {
+                asks.entry(self.local_id).or_insert(self.asked);
+            }
+            return Err(err);
+        }
+        let local_id = self.local_id;
+        let _ = self.events.send(AdapterEvent::AskResolved { local_id: local_id.clone() }).await;
+        let _ = self.events.send(AdapterEvent::PlanResolved { local_id }).await;
+        Ok(())
+    }
+}
+
+impl Driver {
+    /// The form `local_id` has open: `asked` from its hook, else what the roster last showed.
+    #[allow(clippy::option_option)]
+    pub(super) fn open_form(
+        &self,
+        local_id: &str,
+        asked: Option<Option<serde_json::Value>>,
+        picks: Option<&[Vec<usize>]>,
+    ) -> Option<OpenForm> {
+        let short = self.resolve_short(local_id).ok()?;
+        if asked.is_none() && !self.last_status.get(&short).is_some_and(|s| s.asking) {
+            return None;
+        }
+        let asked = asked.flatten();
+        let keys =
+            asked.as_ref().zip(picks).and_then(|(asked, picks)| ask_keystrokes(asked, picks));
+        Some(OpenForm {
+            sock: self.cfg.discovery.locate()?,
+            short,
+            local_id: local_id.to_owned(),
+            events: self.events.clone(),
+            pending_asks: self.pending_asks.clone(),
+            asked,
+            keys,
+        })
+    }
+}
+
 /// One reply on its way into a worker. The loop-owned state it needs is
 /// read when the job is built: the session's lane keeps every other command
 /// for it waiting until the job is done.
@@ -286,8 +371,12 @@ pub(super) struct ReplyJob {
     pending_asks: super::super::PendingAsks,
     /// The last roster poll showed a question form no hook reported.
     form_open: bool,
+    /// The last roster poll showed the worker waiting for somebody.
+    blocked: bool,
     voice: std::sync::Arc<super::voice::VoiceClocks>,
     launcher: super::spawn::Launcher,
+    /// Without it a message that is not taken at once is let go.
+    pub(super) patience: Option<super::lanes::Patience>,
 }
 
 impl ReplyJob {
@@ -370,7 +459,9 @@ impl ReplyJob {
         Box::pin(self.submit_text(had_pending_ask)).await
     }
 
-    /// Type the text into the worker's composer and see it submitted.
+    /// Type the text into the worker's composer and see it submitted. Fails
+    /// with [`socket::QuestionOpen`] when a menu is in the way.
+    #[allow(clippy::cognitive_complexity)]
     async fn submit_text(&self, had_pending_ask: bool) -> anyhow::Result<()> {
         let (sock, short, local_id, text) =
             (self.sock.as_path(), self.short.as_str(), self.local_id.as_str(), self.text.as_str());
@@ -392,7 +483,15 @@ impl ReplyJob {
             tracing::debug!(%short, composer_clear = "skipped_known_empty", "pre-reply clear");
             hop("composer clear skipped");
         } else if may_clear {
-            let clear = socket::attach_clear_composer_unless_empty(sock, short).await;
+            let mut clear = socket::attach_clear_composer_unless_empty(sock, short).await;
+            if matches!(&clear, Err(err) if err.is::<socket::QuestionOpen>()) {
+                self.wait_for_answer().await?;
+                clear = socket::attach_clear_composer_unless_empty(sock, short).await;
+            }
+            let clear = match clear {
+                Err(err) if err.is::<socket::QuestionOpen>() => return Err(err),
+                clear => clear,
+            };
             let outcome = clear.unwrap_or_else(|err| {
                 tracing::warn!(%err, %short, "failed to clear composer before reply");
                 socket::ComposerClear::Cleared
@@ -402,6 +501,10 @@ impl ReplyJob {
                 socket::ComposerClear::Skipped => "composer empty on screen",
                 socket::ComposerClear::Cleared => "composer cleared",
             });
+        }
+        // Typed into an open prompt, the text would choose an option.
+        if self.blocked && !had_pending_ask && socket::menu_is_open(sock, short).await {
+            self.wait_for_answer().await?;
         }
         // Baseline before the reply op: a build that auto-submits multiline
         // replies grows the transcript immediately, and a later baseline would
@@ -420,7 +523,7 @@ impl ReplyJob {
                 true
             } else if let Err(err) = Box::pin(socket::attach_submit(sock, short, &confirm)).await {
                 tracing::warn!(%err, %short, "failed to submit multiline reply draft");
-                false
+                Box::pin(self.see_it_taken(&confirm, err)).await?
             } else {
                 hop("draft submitted");
                 true
@@ -432,6 +535,99 @@ impl ReplyJob {
             socket::note_composer_emptied(short, epoch);
         }
         Ok(())
+    }
+
+    /// Wait for a message that `failed` to submit: no confirmation while it stands in the input
+    /// line, and no failure either, since a sender told of one sends it again and it would stand
+    /// there twice. `false` when nothing shows where it is.
+    async fn see_it_taken(
+        &self,
+        confirm: &socket::SubmitConfirm,
+        failed: anyhow::Error,
+    ) -> anyhow::Result<bool> {
+        let question = failed.downcast_ref::<socket::QuestionOpen>();
+        let Some(patience) = &self.patience else {
+            return if question.is_some() { Err(failed) } else { Ok(false) };
+        };
+        self.begin_waiting(patience).await;
+        let since = tokio::time::Instant::now();
+        let message = socket::Standing {
+            text: &self.text,
+            confirm,
+            pressed: question != Some(&socket::QuestionOpen::BeforeEnter),
+            stop: &patience.stop,
+            slow_after: STANDS_LONG,
+        };
+        let say = |menu| self.say_in_timeline(if menu { QUESTION_TEXT } else { STANDS_LONG_TEXT });
+        let wait = socket::attach_submit_patiently(&self.sock, &self.short, &message, say);
+        let stood = Box::pin(wait).await;
+        patience.end();
+        match stood {
+            socket::Stood::Taken => {
+                tracing::info!(short = %self.short, "a message that stood in the input line was taken");
+                Ok(true)
+            }
+            socket::Stood::Unclear => Ok(false),
+            socket::Stood::OutOfSight => {
+                self.say_in_timeline(OUT_OF_SIGHT_TEXT).await;
+                Ok(false)
+            }
+            socket::Stood::Lost if patience.stop.is_cancelled() => {
+                Err(super::lanes::CalledOff.into())
+            }
+            socket::Stood::Lost => {
+                // The page and the terminal app stopped listening for the result long ago.
+                if since.elapsed() >= STANDS_LONG {
+                    self.say_in_timeline(ENDED_TEXT).await;
+                }
+                Err(NotTaken.into())
+            }
+        }
+    }
+
+    async fn begin_waiting(&self, patience: &super::lanes::Patience) {
+        patience.begin();
+        if let Some(held) = patience.held() {
+            let _ = self.launcher.events.send(held).await;
+        }
+    }
+
+    /// Nothing is typed while a question or a permission prompt is open: wait until somebody has
+    /// answered it.
+    async fn wait_for_answer(&self) -> anyhow::Result<()> {
+        const LOOK: std::time::Duration =
+            std::time::Duration::from_millis(if cfg!(test) { 100 } else { 3000 });
+        let Some(patience) = &self.patience else {
+            return Err(socket::QuestionOpen::BeforeTyping.into());
+        };
+        self.begin_waiting(patience).await;
+        let since = tokio::time::Instant::now();
+        let mut said = false;
+        while socket::menu_is_open(&self.sock, &self.short).await {
+            if !said && since.elapsed() >= STANDS_LONG {
+                said = true;
+                self.say_in_timeline(QUESTION_TEXT).await;
+            }
+            tokio::select! {
+                () = patience.stop.cancelled() => return Err(super::lanes::CalledOff.into()),
+                () = tokio::time::sleep(LOOK) => {}
+            }
+        }
+        patience.end();
+        Ok(())
+    }
+
+    async fn say_in_timeline(&self, text: &str) {
+        let payload = json!({
+            "role": "system_marker",
+            "marker": "cctui/message-stands",
+            "text": text,
+            "notice": true,
+            "at": chrono::Utc::now().timestamp_millis(),
+        });
+        let local_id = self.local_id.clone();
+        let said = AdapterEvent::Message { local_id, payload, turn_id: None };
+        let _ = self.launcher.events.send(said).await;
     }
 
     /// Whether an idle worker took a reply sent at `sent_at` (epoch ms) on its
@@ -1366,7 +1562,7 @@ mod hookless_form_tests {
     async fn a_form_already_closed_on_screen_gets_no_escape() {
         let (result, ops, typed) = deliver("B2, ship it", None).await;
         result.unwrap();
-        assert_eq!(ops, ["has", "list", "reply"]);
+        assert_eq!(ops, ["has", "list", "attach", "reply"], "one look for another prompt");
         assert!(typed.is_empty(), "an ESC would abort the running turn: {typed:?}");
     }
 

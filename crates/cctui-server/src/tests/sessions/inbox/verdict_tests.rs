@@ -164,6 +164,24 @@ async fn a_refused_reply_goes_back_to_retry_and_releases_its_turn() {
     assert_eq!(lane.row().await.verdict.as_deref(), Some("awaiting"));
 }
 
+/// A message sent from the page belongs to no inbox batch. Refused by the daemon, its retry under
+/// the same turn has to be dispatched, not acked as a duplicate.
+#[tokio::test]
+async fn a_refused_message_of_a_client_releases_its_turn() {
+    use cctui_server_sessions::turn_dedupe::{Claim, claim, confirm};
+    let Some(lane) = Fixture::seed("client_verdict_refused").await else { return };
+    let (turn, command) = (Uuid::new_v4(), Uuid::new_v4());
+    let pool = &lane.state.pool;
+    let Claim::Granted { token } = claim(pool, &lane.session, turn).await.unwrap() else {
+        panic!("a new turn is granted");
+    };
+    confirm(pool, &lane.session, turn, token, command).await.unwrap();
+    assert!(lane.turn_claimed(turn).await);
+
+    lane.verdict_on(&lane.state, command, false).await;
+    assert!(!lane.turn_claimed(turn).await, "the retry reaches the daemon");
+}
+
 #[tokio::test]
 async fn a_reply_with_no_verdict_is_marked_unconfirmed_and_not_resent() {
     let Some(mut lane) = Fixture::seed("inbox_verdict_unconfirmed").await else { return };
