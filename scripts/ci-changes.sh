@@ -7,7 +7,7 @@
 # area of a spec (its filename up to the first dash, e.g. tiles-docks → tile).
 set -euo pipefail
 
-keys=(ci rust webui webtest deps schema deploy worker e2e scripts)
+keys=(ci rust webui webtest deps schema deploy worker e2e scripts site)
 
 if [ "${1:-}" = "--all" ]; then
   for k in "${keys[@]}"; do echo "$k=true"; done
@@ -75,7 +75,7 @@ names_e2e_area() {
   return 1
 }
 
-ci=false rust=false webui=false webtest=false deps=false schema=false deploy=false worker=false e2e=false scripts=false
+ci=false rust=false webui=false webtest=false deps=false schema=false deploy=false worker=false e2e=false scripts=false site=false
 rust_files=()
 while IFS= read -r f; do
   [ -n "$f" ] || continue
@@ -110,6 +110,7 @@ while IFS= read -r f; do
   esac
   case "$f" in
     scripts/* | .github/*) scripts=true ;;
+    site/*) site=true ;;
   esac
   case "$f" in
     .cargo/*) deps=true ;;
@@ -162,3 +163,4 @@ echo "deploy=$deploy"
 echo "worker=$worker"
 echo "e2e=$e2e"
 echo "scripts=$scripts"
+echo "site=$site"
