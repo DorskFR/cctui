@@ -261,6 +261,9 @@ pub async fn inspect(
     let budget = child_budget(state, session_id).await;
     let caps = cctui_server_kernel::accounts_types::merge_session_budget(&account_caps, budget);
 
+    let no_prices = caps.limits.contains_key(soft_limit::KEY_SESSION_USD)
+        && lacks_prices(state.child_state().pool(), binding.provider_id).await;
+
     let mut spend = BTreeMap::new();
     if let Some(spent) =
         crate::hooks::DispatchUsage::session_spend_usd(state, binding.provider_id, session_id).await
@@ -303,6 +306,7 @@ pub async fn inspect(
         windows: views,
         caps,
         spend,
+        note: no_prices.then_some(NO_PRICES),
         decision,
         per_model,
         block: soft_limit_reason.map(|reason| BlockView { reason, key: soft_limit_key }),
@@ -311,6 +315,27 @@ pub async fn inspect(
         age_secs,
         stale: cache_stale,
     })
+}
+
+const NO_PRICES: &str = "cctui knows no prices for this account's models, so everything counts \
+     as $0.00 and the dollar limit never stops this session.";
+
+/// Whether the credential's catalog names no price at all, as that of a Claude
+/// or `ChatGPT` login does unless somebody filled it in.
+#[tracing::instrument(target = "otel", skip_all, fields(provider_id = %provider_id))]
+async fn lacks_prices(pool: &sqlx::PgPool, provider_id: Uuid) -> bool {
+    let catalog: Result<Option<Option<serde_json::Value>>, sqlx::Error> =
+        sqlx::query_scalar("SELECT models FROM account_providers WHERE id = $1")
+            .bind(provider_id)
+            .fetch_optional(pool)
+            .await;
+    match catalog {
+        Ok(catalog) => !cctui_server_kernel::cost::has_prices(catalog.flatten().as_ref()),
+        Err(e) => {
+            tracing::warn!(%provider_id, error = %e, "reading an account's prices failed");
+            false
+        }
+    }
 }
 
 /// The soft limits set on the credential the session runs on.
@@ -594,6 +619,14 @@ mod tests {
             .await
             .expect("set a cap");
         let caps = account_caps(&pool, provider).await;
+        assert!(lacks_prices(&pool, provider).await, "a dollar limit would be no limit");
+        sqlx::query("UPDATE account_providers SET models = $2 WHERE id = $1")
+            .bind(provider)
+            .bind(serde_json::json!([{ "model": "m", "price_input_per_mtok": 1.0 }]))
+            .execute(&pool)
+            .await
+            .expect("set a price");
+        assert!(!lacks_prices(&pool, provider).await);
         forget_owner(&pool, owner, &[]).await;
         assert_eq!(caps.limits[soft_limit::KEY_SESSION].cap_pct, Some(90));
     }
