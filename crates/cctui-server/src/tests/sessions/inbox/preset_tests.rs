@@ -629,6 +629,42 @@ async fn a_schedule_fires_a_spawn_with_its_effort_labels_and_files() {
     assert!(intents.contains(&label), "{intents:?}");
 }
 
+/// Recorded before the dispatcher is asked, so none needs to answer.
+#[tokio::test]
+async fn a_scheduled_container_run_carries_its_presets_name_as_a_label() {
+    let Some(pool) = pool("inbox_preset_container_label").await else { return };
+    let owner = seed_owner(&pool, "preset-container-label").await;
+    grant_dispatch(&pool, owner.user).await;
+    let preset_id = container_preset(&pool, &owner).await;
+    let lane_id = lane(&pool, owner.user, preset_id, "ci").await.unwrap();
+    let event = add_event(&pool, lane_id, owner.user).await;
+    let batch = Uuid::new_v4();
+    strand(&pool, event, batch).await;
+    let mut state = AppState::for_test(pool.clone());
+    state.dispatchers = std::sync::Arc::new(
+        cctui_server_dispatch::dispatchers::Registry::new()
+            .with_hold(std::time::Duration::from_millis(200)),
+    );
+
+    deliver_due(&state, 1, only(lane_id)).await;
+
+    let (_, _, _, error, ..) = event_row(&pool, event).await;
+    let labels: Vec<(String,)> = sqlx::query_as(
+        "SELECT l.name FROM session_label_intents i JOIN labels l ON l.id = ANY(i.label_ids) \
+         WHERE i.spawn_key = $1",
+    )
+    .bind(batch.to_string())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let name: String = sqlx::query_scalar("SELECT name FROM presets WHERE id = $1")
+        .bind(preset_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(labels, [(name,)], "{error:?}");
+}
+
 type OpRow = (String, String, bool, Uuid, Option<String>, String);
 
 #[tokio::test]

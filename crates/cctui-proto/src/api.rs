@@ -1527,6 +1527,9 @@ pub struct DispatchRequest {
     /// At most one per provider family. Takes precedence over `account`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<DispatchAccount>,
+    /// Labels the session gets when its worker registers. Not forwarded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub label_ids: Vec<String>,
 }
 
 /// One `(account, provider)` entry in [`DispatchRequest::accounts`].

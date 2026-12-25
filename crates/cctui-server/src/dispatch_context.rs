@@ -7,9 +7,11 @@ use cctui_server_extras::presence;
 use cctui_server_kernel::bus::Bus;
 use cctui_server_notify::notify::producers;
 use cctui_server_sessions::routes::context;
+use cctui_server_sessions::spawn_labels;
 use uuid::Uuid;
 
 use cctui_proto::api::DispatchRequest;
+use cctui_proto::features::Feature;
 use cctui_server_dispatch::dispatch::{DispatchContext, DispatchEvent, DispatchNotification};
 use cctui_server_dispatch::routes::dispatch::payload_adapter;
 use cctui_server_kernel::auth::AuthContext;
@@ -142,24 +144,33 @@ impl DispatchContext for AppState {
     }
     async fn remember_dispatch_context(
         &self,
-        real_user: Option<uuid::Uuid>,
+        ctx: &AuthContext,
         req: &DispatchRequest,
         session: &str,
     ) {
-        if let Some(uid) = real_user {
-            if context_record_is_callers(&self.pool, session, uid).await {
-                let scope = dispatch_context_scope(uid, &req.dispatcher, &req.payload);
-                if self.config.features.contains(cctui_proto::features::Feature::Context) {
-                    context::remember_intent(&self.pool, session, &[], &scope).await;
-                } else {
-                    context::ownership::record(&self.pool, session, &scope).await;
-                }
-            } else {
-                tracing::warn!(
-                    %session,
-                    "dispatch names another user's session; its context set is left alone"
-                );
-            }
+        let uid = ctx.user_id;
+        if uid.is_nil() {
+            return;
+        }
+        if !context_record_is_callers(&self.pool, session, uid).await {
+            tracing::warn!(
+                %session,
+                "dispatch names another user's session; its context set is left alone"
+            );
+            return;
+        }
+        let features = self.config.features;
+        let mut scope = dispatch_context_scope(uid, &req.dispatcher, &req.payload);
+        if features.contains(Feature::Organising) {
+            let visible_to = ctx.owner_filter();
+            let labels = spawn_labels::for_spawn(&self.pool, &req.label_ids, visible_to, uid).await;
+            spawn_labels::remember_intent(&self.pool, session, &labels).await;
+            scope.coords.label_ids = labels;
+        }
+        if features.contains(Feature::Context) {
+            context::remember_intent(&self.pool, session, &[], &scope).await;
+        } else {
+            context::ownership::record(&self.pool, session, &scope).await;
         }
     }
 }

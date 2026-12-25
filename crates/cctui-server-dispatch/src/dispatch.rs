@@ -57,7 +57,7 @@ pub trait DispatchContext:
     ) -> impl std::future::Future<Output = ()> + Send;
     fn remember_dispatch_context(
         &self,
-        user: Option<uuid::Uuid>,
+        ctx: &AuthContext,
         req: &DispatchRequest,
         session: &str,
     ) -> impl std::future::Future<Output = ()> + Send;
@@ -1742,7 +1742,7 @@ pub async fn execute_dispatch(
     persist_spawn_capability(state, &v.session_id, &mut v.forwarded_payload, policy.is_some())
         .await?;
     state
-        .remember_dispatch_context(real_user, &req, &v.session_id)
+        .remember_dispatch_context(ctx, &req, &v.session_id)
         .instrument(step("remember_dispatch_context"))
         .await;
     let record = crate::store::dispatch_records::NewRecord::from_request(

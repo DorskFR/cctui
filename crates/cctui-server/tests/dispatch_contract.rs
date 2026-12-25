@@ -92,7 +92,7 @@ impl DispatchContext for Host {
     async fn register_completion_webhook(&self, _: &AuthContext, _: &DispatchRequest, _: &str) {
         self.callbacks.lock().unwrap().push("webhook");
     }
-    async fn remember_dispatch_context(&self, _: Option<Uuid>, _: &DispatchRequest, _: &str) {
+    async fn remember_dispatch_context(&self, _: &AuthContext, _: &DispatchRequest, _: &str) {
         self.callbacks.lock().unwrap().push("context");
     }
 }
@@ -208,6 +208,7 @@ impl Fixture {
             account: None,
             provider: None,
             accounts: Vec::new(),
+            label_ids: Vec::new(),
         }
     }
 }

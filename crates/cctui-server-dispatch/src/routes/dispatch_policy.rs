@@ -99,6 +99,7 @@ mod tests {
             account: None,
             provider: None,
             accounts: Vec::new(),
+            label_ids: Vec::new(),
         }
     }
 

@@ -534,6 +534,7 @@ pub fn dispatch_request(
         account: None,
         provider: None,
         accounts: Vec::new(),
+        label_ids: Vec::new(),
     }
 }
 
@@ -876,7 +877,8 @@ async fn dispatch<S: SessionsContext>(
         Ok(env) => env,
         Err(reason) => return Outcome::Dead(reason.to_owned()),
     };
-    let req = dispatch_request(preset, dispatcher, batch_id, &instruction(preset, &text), &env);
+    let mut req = dispatch_request(preset, dispatcher, batch_id, &instruction(preset, &text), &env);
+    req.label_ids = run_labels(state, preset, events).await;
     crate::preset_runs::remember(state.pool(), batch_id, preset.id, &preset.name).await;
     match state.execute_preset_dispatch(&ctx, req).await {
         Ok((_, Json(done))) => {

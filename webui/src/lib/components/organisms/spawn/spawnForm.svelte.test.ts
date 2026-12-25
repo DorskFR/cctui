@@ -6,7 +6,7 @@ import { BRIEF_FILE_NAME, FOLLOWUP_RELATION, INLINE_BRIEF_MAX_BYTES, followupPre
 import type { SessionListItem } from '@bindings/SessionListItem';
 import { attachmentStore } from '#lib/attachmentStore.ts';
 import { SpawnForm, type SpawnFormOptions } from './spawnForm.svelte';
-import { saveDraft, spawnOnMachine } from './spawnSubmit';
+import { dispatchToK8s, saveDraft, spawnOnMachine } from './spawnSubmit';
 import { dictateIntoPrompt } from './spawnDictation';
 import { NO_ACCOUNT } from './options';
 import { setCapabilitiesForTest } from '#lib/features.svelte.ts';
@@ -32,6 +32,8 @@ const listSessions = vi.fn();
 const discardDraft = vi.fn();
 const launchDraft = vi.fn();
 const scheduleDraftLaunch = vi.fn();
+const dispatch = vi.fn();
+const attachLabel = vi.fn();
 
 vi.mock('#lib/queries/index.ts', () => {
 	const q = <T>(data: T) => ({ data, isLoading: false, isError: false });
@@ -56,9 +58,15 @@ vi.mock('#lib/queries/index.ts', () => {
 			setDraftAttachments,
 			discardDraft,
 			launchDraft,
-			scheduleDraftLaunch
+			scheduleDraftLaunch,
+			dispatch,
+			attachLabel
 		}),
-		endpoints: { machineDirs: async () => [], sessions: () => listSessions() }
+		endpoints: {
+			machineDirs: async () => [],
+			sessions: () => listSessions(),
+			session: async () => ({})
+		}
 	};
 });
 
@@ -125,6 +133,8 @@ beforeEach(async () => {
 	discardDraft.mockReset().mockResolvedValue(undefined);
 	launchDraft.mockReset();
 	scheduleDraftLaunch.mockReset().mockResolvedValue(undefined);
+	dispatch.mockReset().mockResolvedValue({ dispatcher: 'k8s-a', handle: 'jobs/1' });
+	attachLabel.mockReset().mockResolvedValue(undefined);
 });
 afterEach(() => {
 	stop?.();
@@ -414,6 +424,20 @@ describe('SpawnForm validation', () => {
 		expect(sf.valid).toBe(true);
 		sf.setTarget('anything-else');
 		expect(sf.target).toBe('machine');
+	});
+});
+
+describe('SpawnForm dispatch labels', () => {
+	it('sends them along, so they stay when the page is closed', async () => {
+		dispatcherList = ['k8s-a'];
+		const sf = open();
+		sf.setTarget('dispatch');
+		sf.form.prompt = 'run';
+		await dispatchToK8s(sf);
+		expect(dispatch.mock.calls[0][0]).not.toHaveProperty('label_ids');
+		sf.form.labels = ['l1'];
+		await dispatchToK8s(sf);
+		expect(dispatch.mock.calls[1][0].label_ids).toEqual(['l1']);
 	});
 });
 

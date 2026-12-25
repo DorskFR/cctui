@@ -240,6 +240,7 @@ export async function dispatchToK8s(sf: SpawnForm) {
 	sf.pendingDispatchId ??= crypto.randomUUID();
 	const body = buildDispatchBody(sf.form, envMap(sf.envRows), sf.dispatchProvider, sf.pendingDispatchId);
 	const labelIds = [...sf.labelIds];
+	if (labelIds.length) body.label_ids = labelIds;
 	const dispatchedId = sf.pendingDispatchId;
 	const res = await sf.actions.dispatch(body);
 	drafts.set(LAST_SPAWN_NAME, sf.form.name.trim());
