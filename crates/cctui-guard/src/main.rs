@@ -130,6 +130,12 @@ struct Cli {
 enum Command {
     /// Validate a prompt + rules and dump the resolved policy, without serving.
     Lint(LintArgs),
+    /// Say whether a prompt has steps with rules, so that a guard has to run: exit code 0
+    /// if so, 3 if not, any other when that can't be told.
+    Wants {
+        /// Prompt markdown, or a `workflow.json`, which always wants one.
+        prompt: PathBuf,
+    },
     /// Print the most recent exec denials ("Permission denied" on a command).
     Why(WhyArgs),
     /// Print a capability's effective binaries, argv predicates and hosts,
@@ -395,6 +401,18 @@ fn run_lint(args: &LintArgs) -> anyhow::Result<bool> {
     Ok(ok)
 }
 
+/// The exit code of `wants` for a prompt that needs no guard.
+const NO_GUARD: i32 = 3;
+
+/// Whether the prompt needs a guard. It does too when the guard then refuses it: a rule nobody
+/// can read must stop the start, not vanish.
+fn wants_guard(prompt: &Path) -> anyhow::Result<bool> {
+    let text = std::fs::read_to_string(prompt)
+        .map_err(|e| anyhow::anyhow!("prompt file {}: {e}", prompt.display()))?;
+    let json = prompt.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+    Ok(json || (speaks_to_guard(&text) && !step_heading_numbers(&text).is_empty()))
+}
+
 /// The first step number used twice: the later step would drop the rules of the
 /// earlier one.
 fn repeated_step(ids: &[u32]) -> Option<u32> {
@@ -443,6 +461,14 @@ async fn main() -> anyhow::Result<()> {
 
     if let Some(Command::Lint(args)) = &cli.command {
         return if run_lint(args)? { Ok(()) } else { std::process::exit(1) };
+    }
+    if let Some(Command::Wants { prompt }) = &cli.command {
+        if wants_guard(prompt)? {
+            println!("steps with rules in {}", prompt.display());
+            return Ok(());
+        }
+        println!("no steps with rules in {}", prompt.display());
+        std::process::exit(NO_GUARD);
     }
     if let Some(Command::Why(args)) = &cli.command {
         print!("{}", cctui_guard::exec::why::fetch(guard_addr(&args.guard))?);
@@ -645,6 +671,49 @@ mod tests {
                 assert!(start(&text).is_err(), "{text}");
             }
         }
+    }
+
+    /// A step and any one thing said to the guard want one, wherever the start would be refused
+    /// too; one without the other does not, and a file that can't be read is an error.
+    #[test]
+    fn every_rule_wants_a_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let wants = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            wants_guard(&path)
+        };
+        let said = [
+            "[allowed]: Read",
+            "  [Allowed]: Read",
+            "[allowed] Read",
+            "[disallowed]: git push",
+            "[transition]: Exit",
+            "[network]: *",
+            "[gate]: make test",
+            "[compact]",
+            "[llmjudge]\n- Is it done?",
+            "```guard\nexit: true\n```",
+            "[guard]: v1",
+            "[network-default]: allow",
+        ];
+        for rule in said {
+            for heading in ["# Step 1: One", "  ## STEP 2", "### Step 1b", "# Step 0"] {
+                for text in [format!("{heading}\n{rule}\n"), format!("{rule}\r\n\r\n{heading}\r\n")]
+                {
+                    assert!(wants("p.md", &text).unwrap(), "{text}");
+                }
+            }
+            assert!(!wants("p.md", &format!("Fix it.\n{rule}\n")).unwrap(), "no step: {rule}");
+        }
+        for plain in
+            ["", "Fix it.", "# Step 1: One\ntext", "## Step 1b\n[docs]: x\n[x] done\n[allow]: y"]
+        {
+            assert!(!wants("p.md", plain).unwrap(), "{plain}");
+        }
+        assert!(wants("p.json", "{}").unwrap());
+        assert!(wants_guard(&dir.path().join("none.md")).is_err());
+        assert!(wants_guard(dir.path()).is_err());
     }
 
     #[test]

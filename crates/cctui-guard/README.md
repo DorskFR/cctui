@@ -208,7 +208,9 @@ Steps are numbered from 1: a `# Step 0` would not be guarded, so it refuses
 startup, as do `# Step 1b` and a number used twice. The engine starts on the
 lowest-numbered step. A prompt that says nothing to the guard (no annotation, no
 `[guard]` or `[network-default]` header, no `guard` block) is never refused,
-whatever its headings are.
+whatever its headings are. `cctui-guard wants PROMPT` tells the two apart: exit
+code 0 for a prompt with steps and rules, 3 for one without, any other if it
+can't be told.
 
 ## Compiled IR + JSON schema
 

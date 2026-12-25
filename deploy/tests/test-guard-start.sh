@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # A guard that refuses its prompt or rules ends the worker with a failure; one
-# that is only slow to answer does not.
+# that is only slow to answer does not. The guard itself says whether the prompt
+# needs it, and without that answer the agent does not start.
 set -u
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -21,7 +22,7 @@ chmod +x "$work/bin/curl"
     echo 'resolve_prompt_path() { echo "$WORK/prompt.md"; }'
     echo 'url_hostport() { :; }; gateway_hostports() { :; }; guard_proxy_ready_addr() { :; }'
     echo 'guard_exec_on() { return 1; }; is_root() { return 0; }'
-    echo 'CONTEXT_DIR=$WORK GUARD_STATE=$WORK/s/state POLICY_FILE=$WORK/s/policy GUARD_PORT=1 CCTUI_BASE_URL=x GUARD_ON=off RESULT_FILE=$WORK/result.json TERMINATION_LOG=$WORK/termination'
+    echo 'CONTEXT_DIR=$WORK GUARD_STATE=$WORK/s/state POLICY_FILE=$WORK/s/policy GUARD_PORT=1 GUARD_PID= CCTUI_BASE_URL=x GUARD_ON=off RESULT_FILE=$WORK/result.json TERMINATION_LOG=$WORK/termination'
     for fn in guard_ended fail_dispatch phase_guard; do awk "/^${fn}\\(\\)/,/^}/" "$ENTRY"; done
     echo 'phase_guard'
     echo 'echo "agent started, guard $GUARD_ON"'
@@ -29,7 +30,7 @@ chmod +x "$work/bin/curl"
 } > "$work/start.sh"
 
 start() {
-    printf '#!/bin/sh\n%s\n' "$1" > "$work/bin/cctui-guard"
+    printf '#!/bin/sh\n[ "$1" != wants ] || { %s; }\n%s\n' "${2:-exit 0}" "$1" > "$work/bin/cctui-guard"
     chmod +x "$work/bin/cctui-guard"
     out=$(WORK="$work" PATH="$work/bin:$PATH" sh "$work/start.sh" 2>&1)
     code=$?
@@ -42,4 +43,14 @@ check "the caller learns why" 1 "$(jq -r .error "$work/result.json" | grep -c 'd
 check "so does the pod's end" 1 "$(grep -c 'defined twice' "$work/termination")"
 start 'exec sleep 30'
 check "a slow guard does not" "0 1" "$code $started"
+check "with the guard on" 1 "$(grep -c 'agent started, guard on' <<<"$out")"
+start 'exec sleep 30' 'echo "no steps with rules"; exit 3'
+check "a prompt without rules runs without a guard" "0 1" "$code $(grep -c 'agent started, guard off' <<<"$out")"
+for answer in 'echo "unrecognized subcommand" >&2; exit 2' 'exit 1' 'exit 101' 'kill -9 $$'; do
+    start 'exec sleep 30' "$answer"
+    check "no answer, no agent: $answer" "1 0" "$code $started"
+done
+rm "$work/bin/cctui-guard"
+out=$(WORK="$work" PATH="$work/bin:$PATH" sh "$work/start.sh" 2>&1)
+check "no guard installed, no agent" "1 0" "$? $(grep -c 'agent started' <<<"$out")"
 exit "$fail"

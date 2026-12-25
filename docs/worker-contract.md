@@ -427,8 +427,9 @@ applies a **documented built-in default**, logged loudly at boot
 (`guard: DEFAULT engaged (no guard-rules.md …)`):
 
 - **Tools = all / no gating.** No `cctui-guard` tool-set is enforced; every tool
-  the agent can invoke is allowed. Per-tool gating exists only when a pack ships
-  `guard-rules.md` **and** the prompt carries `# Step N` + `[allowed]` blocks.
+  the agent can invoke is allowed. Per-tool gating exists only when the prompt
+  carries `# Step N` headings and a rule; a pack's `guard-rules.md` names the
+  sets those rules can use.
 - **Network = deny-default + seeded structural hosts.** Egress stays the boot
   `policy.json`: deny-default with only `CCTUI_URL`, `REPLY_URL`, the minted
   model-gateway hosts, and any `WORKER_NET_ALLOW`/`CONTEXT_PACK_URL`/repo host plus the repo's package registries (`WORKER_REPO_REGISTRIES`) allowed. The sandbox floor holds
@@ -1813,8 +1814,11 @@ start):
    **Pre-flight** — run the isolation probes as the agent uid; fail the
    dispatch on any reachable target under `enforce` (see Pre-flight isolation
    check).
-8. **Guard** — start `cctui-guard` if the resolved prompt has step blocks
-   (`# Step N` + `[allowed]`); always-allow the structural hosts.
+8. **Guard** — start `cctui-guard` if the resolved prompt has a `# Step N`
+   heading and any annotation, `[guard]` or `[network-default]` header or
+   `guard` block (`cctui-guard wants` decides, and without its answer the
+   dispatch fails); always-allow the structural hosts. From then on a step
+   without `[network]` reaches only those hosts.
 9. **Permissions** — seed Claude's bypass-permissions + trust-dialog gates for
    the dispatch workdir and register any context-pack `PreToolUse` hooks.
 10. **Hardening** — append `--use-openssl-ca` to `NODE_OPTIONS` (see Node

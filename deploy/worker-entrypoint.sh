@@ -1644,11 +1644,11 @@ phase_callback() {
 }
 
 # ── Phase 6: Workflow guard daemon ──────────────────────────────────────────
-# If the resolved prompt contains step definitions (`# Step` + `[allowed]`),
+# If the resolved prompt has steps with rules, which `cctui-guard wants` tells,
 # start cctui-guard (root) against the prompt + GUARD_RULES_FILE (default
 # /opt/context/guard-rules.md), always-allowing the seeded structural hosts, and
 # export the PreToolUse hook env for Claude Code. Skipped when there is no
-# prompt or no step markers.
+# prompt or no such step.
 GUARD_ON=off
 # A process that has ended stays as a zombie until this shell waits for it.
 guard_ended() {
@@ -1670,12 +1670,15 @@ phase_guard() {
         log "guard: prompt $_prompt not found, running without guard"
         return 0
     fi
-    # Step markers: a `# Step` heading AND at least one `[allowed]` line.
-    if ! grep -qiE '^#+[[:space:]]+step[[:space:]]+[0-9]' "$_prompt" 2>/dev/null \
-       || ! grep -qiE '^\[allowed\]' "$_prompt" 2>/dev/null; then
-        log "guard: no step markers in prompt, running without guard"
-        return 0
-    fi
+    # The guard's own parser decides. Without its answer the agent must not start:
+    # the prompt may forbid something.
+    _wants=0
+    _says=$(timeout 10 cctui-guard wants "$_prompt" 2>&1) || _wants=$?
+    case "$_wants" in
+        0) ;;
+        3) log "guard: $_says, running without guard"; return 0 ;;
+        *) fail_dispatch "cctui-guard can't tell whether the prompt has rules (exit $_wants), so the agent was not started: $(printf '%s' "$_says" | tail -n 1)" ;;
+    esac
 
     mkdir -p "$(dirname "$GUARD_STATE")" "$(dirname "$POLICY_FILE")"
 
