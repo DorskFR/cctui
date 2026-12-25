@@ -1849,6 +1849,10 @@ where
     out
 }
 
+fn names_callback(req: &DispatchRequest) -> bool {
+    [&req.notify_url, &req.reply_url].into_iter().flatten().any(|url| !url.trim().is_empty())
+}
+
 /// A replay that coalesced onto another session's run leaves no record: its
 /// own session never registers.
 #[tracing::instrument(target = "otel", skip_all)]
@@ -1863,7 +1867,12 @@ async fn forward_recorded(
     if let Err(e) = records::insert(state.dispatch_pool(), record).await {
         tracing::warn!(session = %sid, error = %e, "dispatch record not stored");
     }
+    let pool = state.dispatch_pool();
+    let spent = names_callback(req) && crate::webhook::is_spent(pool, sid).await;
     let out = forward_dispatch(state, req, v).await;
+    if spent && out.as_ref().is_ok_and(|(_, r)| counts_as_use(&r.status)) {
+        crate::webhook::rearm(pool, sid).await;
+    }
     let settled = match &out {
         Ok((_, r)) if !counts_as_use(&r.status) && v.dedup_key.as_deref() != Some(sid) => {
             records::delete(state.dispatch_pool(), sid).await

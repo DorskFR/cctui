@@ -895,6 +895,49 @@ async fn an_outcome_revives_a_superseded_callback_but_never_replaces_a_death_ver
     assert!(!queue_outcome(pool, "never-dispatched", &outcome).await.unwrap());
 }
 
+#[tokio::test]
+async fn a_second_run_under_one_session_id_reports_its_own_outcome() {
+    use cctui_proto::api::outcome::DeclareOutcomeRequest;
+    use cctui_server_dispatch::webhook::queue_outcome;
+
+    let outcome =
+        DeclareOutcomeRequest::from_result_file(&json!({ "status": "success", "message": "ok" }));
+    for (answer, second_run) in [("redispatched", true), ("deduplicated", false)] {
+        let response = json!({"handle": "job/review", "status": answer});
+        let Some(f) = Fixture::new(StatusCode::OK, response).await else { return };
+        let pool = &f.host.pool;
+        let sid = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO session_webhooks (session_id, notify_url, task_id, state, payload, \
+             sent_at) VALUES ($1, 'https://1.1.1.1/hook', 'T-1', 'sent', \
+             '{\"task_id\":\"T-1\",\"status\":\"failed\",\"error\":\"OOMKilled\"}', now())",
+        )
+        .bind(&sid)
+        .execute(pool)
+        .await
+        .unwrap();
+        let mut request = Fixture::request(json!({}));
+        request.session_id = Some(sid.clone());
+        request.notify_url = Some("https://1.1.1.1/hook".into());
+        let _ = execute_dispatch(&f.host, &f.ctx, Credential::Server, request).await.unwrap();
+
+        assert_eq!(
+            queue_outcome(pool, &sid, &outcome).await.unwrap(),
+            second_run,
+            "{answer}: only a fresh run has a callback of its own"
+        );
+        if second_run {
+            let body: Value =
+                sqlx::query_scalar("SELECT payload FROM session_webhooks WHERE session_id = $1")
+                    .bind(&sid)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!((&body["status"], &body["task_id"]), (&json!("success"), &json!("T-1")));
+        }
+    }
+}
+
 /// A dispatcher reached under a tracked request id whose answer is scripted:
 /// `None` loses the ack, as a connection dropped before the reply.
 struct ScriptedAck {
