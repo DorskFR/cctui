@@ -178,6 +178,40 @@ async fn a_question_holds_a_webhook_but_not_the_users_message_or_the_agents_wake
 }
 
 #[tokio::test]
+async fn a_scheduled_message_waits_until_the_machine_of_its_session_is_back() {
+    const BACK: &str = "UPDATE sessions SET status = 'active', ended_at = NULL, end_reason = NULL \
+         WHERE id = $1";
+    let Some(pool) = pool("inbox_machine_away").await else { return };
+    let (lane, sid) = lane_with_events(&pool, "machine-away", &[]).await;
+    queue_the_users_message_and_a_wake(&pool, lane, &sid).await;
+    exec(&pool, "DELETE FROM inbox_events WHERE source = 'timer' AND parent_session_id = $1", &sid)
+        .await;
+    for away in [
+        "UPDATE sessions SET status = 'ended', ended_at = now(), end_reason = 'daemon_lost' \
+         WHERE id = $1",
+        "UPDATE sessions SET status = 'ended', ended_at = now(), end_reason = 'machine_offline' \
+         WHERE id = $1",
+    ] {
+        exec(&pool, away, &sid).await;
+        assert!(!claimable(&pool, lane).await, "it is not given up, nor does it cost a try");
+        assert!(claim_batch(&pool, lane).await.unwrap().is_empty());
+        exec(&pool, BACK, &sid).await;
+        assert!(claimable(&pool, lane).await, "the machine is back");
+    }
+
+    let over = "UPDATE sessions SET status = 'ended', ended_at = now(), end_reason = 'exited' \
+         WHERE id = $1";
+    exec(&pool, over, &sid).await;
+    assert!(claimable(&pool, lane).await, "nothing brings this one back");
+    exec(&pool, "UPDATE sessions SET end_reason = 'daemon_lost' WHERE id = $1", &sid).await;
+    assert!(!claimable(&pool, lane).await);
+    let aged = "UPDATE inbox_events SET not_before = now() - interval '8 days' \
+         WHERE lane_id = $1::uuid";
+    exec(&pool, aged, &lane.to_string()).await;
+    assert!(claimable(&pool, lane).await, "after a week the user hears that it failed");
+}
+
+#[tokio::test]
 async fn a_queued_spawn_is_claimable_only_while_its_machine_is_reachable() {
     let Some(pool) = pool("inbox_queued_claimable").await else { return };
     let (lane, sid) = lane_with_events(&pool, "queued-claim", &["launch"]).await;

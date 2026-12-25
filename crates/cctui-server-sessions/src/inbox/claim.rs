@@ -85,6 +85,17 @@ macro_rules! passes_a_question_sql {
     };
 }
 
+/// SQL: event `e` is a message the user scheduled, and session `s` only counts as
+/// ended because its machine is away. It is revived when the machine is back, so
+/// the message waits, but not for ever: after a week it fails like any other.
+macro_rules! waits_for_the_machine_sql {
+    () => {
+        "COALESCE(e.source = 'human' AND e.payload->>'kind' = 'scheduled_message' \
+            AND e.not_before > now() - interval '7 days' \
+            AND s.status = 'ended' AND s.end_reason IN ('daemon_lost', 'machine_offline'), false)"
+    };
+}
+
 /// The outer lease predicate is what keeps two replicas from both winning a lane.
 /// The mid-turn gates read only a live session: a dead one keeps whatever
 /// `agent_state` it last reported, and its lane resolves to a fresh run anyway.
@@ -99,7 +110,10 @@ const CLAIM_LANES_SQL: &str = concat!(
           AND (l.claimed_until IS NULL OR l.claimed_until < now()) \
           AND EXISTS (SELECT 1 FROM inbox_events e \
                       WHERE e.lane_id = l.id AND e.status = 'pending' \
-                        AND e.not_before <= now() AND e.next_attempt_at <= now()) \
+                        AND e.not_before <= now() AND e.next_attempt_at <= now() \
+                        AND NOT ",
+    waits_for_the_machine_sql!(),
+    ") \
           AND (s.status IN ('ended', 'archived', 'failed', 'inactive') \
                OR (s.soft_limit_reason IS NULL AND (NOT ",
     busy_or_asking_sql!(),
@@ -153,7 +167,9 @@ const CLAIM_BATCH_SQL: &str = concat!(
         LEFT JOIN sessions s ON s.id = l.session_id \
         WHERE e.lane_id = $1 AND e.status = 'pending' \
           AND e.not_before <= now() AND e.next_attempt_at <= now() \
-          AND (NOT ",
+          AND NOT ",
+    waits_for_the_machine_sql!(),
+    " AND (NOT ",
     busy_or_asking_sql!(),
     " OR s.status IN ('ended', 'archived', 'failed', 'inactive') OR ",
     passes_a_question_sql!(),
