@@ -11,10 +11,13 @@ use uuid::Uuid;
 
 use super::config::{AppServerConfig, shared_eligible, shared_overlay};
 use super::diagnose::{DiagnoseRings, stderr_tail};
-use super::registry::{LiveSessionRegistry, SessionCommand, SessionRecord, SessionRegistry};
+use super::registry::{
+    CommandChannel, LiveSessionRegistry, SessionCommand, SessionRecord, SessionRegistry,
+    command_channel, release_live,
+};
 use super::requests::{ThreadConfig, thread_name_set_req};
 use super::rpc::{ID_THREAD_START, PendingRpcs, RPC_TIMEOUT, RpcStdin};
-use crate::adapters::{StatusFields, command_result};
+use crate::adapters::{StatusFields, command_result, session_ended};
 
 /// Holds the spawn/fork `command_id` until the launch outcome is known: the
 /// success ack is deferred to `thread/start`/`thread/resume`/`thread/fork`
@@ -96,6 +99,8 @@ pub struct CodexSession {
     /// The launch key the notes are staged under. A fork has no `spawn_key`
     /// but does have a launch key, and staging needs one of them.
     pub(super) staging_key: Option<String>,
+    /// The channel a resume claimed its thread with; a launch makes its own.
+    pub(super) inbox: Option<CommandChannel>,
     pub(super) events: mpsc::Sender<AdapterEvent>,
     pub(super) live: LiveSessionRegistry,
     pub(super) registry: SessionRegistry,
@@ -126,6 +131,12 @@ impl CodexSession {
     ) -> Self {
         self.context = context;
         self.staging_key = staging_key;
+        self
+    }
+
+    #[must_use]
+    pub fn with_inbox(mut self, inbox: CommandChannel) -> Self {
+        self.inbox = Some(inbox);
         self
     }
 
@@ -164,6 +175,7 @@ impl CodexSession {
             skills: crate::plugins::SessionSkills::none(),
             context: Vec::new(),
             staging_key: None,
+            inbox: None,
             events,
             live,
             registry,
@@ -199,6 +211,7 @@ impl CodexSession {
             skills: crate::plugins::SessionSkills::none(),
             context: Vec::new(),
             staging_key: None,
+            inbox: None,
             events,
             live,
             registry,
@@ -231,6 +244,7 @@ impl CodexSession {
             skills: crate::plugins::SessionSkills::none(),
             context: Vec::new(),
             staging_key: None,
+            inbox: None,
             events,
             live,
             registry,
@@ -245,7 +259,8 @@ impl CodexSession {
     pub async fn run(mut self) -> Result<()> {
         let mut ack = SpawnAck { command_id: self.command_id.take(), events: self.events.clone() };
         let rings = Arc::new(DiagnoseRings::default());
-        let res = self.run_inner(&mut ack, &rings).await;
+        let (cmd_tx, mut cmd_rx) = self.inbox.take().unwrap_or_else(command_channel);
+        let res = self.run_inner(&mut ack, &rings, &cmd_tx, &mut cmd_rx).await;
         match &res {
             Err(err) => {
                 let detail = format!("{err}{}", stderr_tail(&rings));
@@ -253,7 +268,29 @@ impl CodexSession {
             }
             Ok(()) => ack.fail("codex app-server exited before the thread was started").await,
         }
+        self.end_claim(&cmd_tx, &mut cmd_rx).await;
         res
+    }
+
+    /// Give up the thread a resume claimed. When the resume failed, the
+    /// commands that waited behind it fail with it.
+    async fn end_claim(
+        &self,
+        cmd_tx: &mpsc::Sender<SessionCommand>,
+        cmd_rx: &mut mpsc::Receiver<SessionCommand>,
+    ) {
+        let SessionLaunch::Resume { thread_id, .. } = &self.launch else { return };
+        release_live(&self.live, thread_id, cmd_tx).await;
+        cmd_rx.close();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(cmd, SessionCommand::Kill { .. }) {
+                self.registry.lock().await.remove(thread_id);
+                crate::adapters::codex::persist::save(&self.registry).await;
+                session_ended(&self.events, thread_id.as_str(), EndReason::Killed).await;
+            } else {
+                self.fail_dropped_command(thread_id, &cmd).await;
+            }
+        }
     }
 
     /// Resolve the spawn ack as failed. A resume has no `command_id`, so its
@@ -573,6 +610,7 @@ pub fn resume_relay(
 pub fn spawn_resumed_session(
     record: SessionRecord,
     thread_id: &str,
+    inbox: CommandChannel,
     commands: Vec<SessionCommand>,
     skills: crate::plugins::SessionSkills,
     context: Vec<cctui_proto::api::SessionContextItem>,
@@ -606,6 +644,7 @@ pub fn spawn_resumed_session(
         registry,
         shutdown,
     )
+    .with_inbox(inbox)
     .with_agent_mcp(relay)
     .with_skills(skills)
     .with_session_context(context, None);
@@ -923,6 +962,7 @@ mod tests {
             skills: crate::plugins::SessionSkills::none(),
             context: Vec::new(),
             staging_key: None,
+            inbox: None,
             events,
             live: LiveSessionRegistry::default(),
             registry: SessionRegistry::default(),
