@@ -20,4 +20,4 @@
 	});
 </script>
 
-<VoiceWave {levels} color={liveColor(voice)} dim={voice.muted} snug />
+<VoiceWave {levels} color={liveColor(voice)} dim={voice.muted} />

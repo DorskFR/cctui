@@ -4,9 +4,8 @@
 	let {
 		levels,
 		color = 'var(--danger)',
-		dim = false,
-		snug = false
-	}: { levels: number[]; color?: string; dim?: boolean; snug?: boolean } = $props();
+		dim = false
+	}: { levels: number[]; color?: string; dim?: boolean } = $props();
 
 	const DELAYS = Array.from({ length: WAVE_BARS }, (_, i) => ((i * 7) % 10) / 10);
 	const metered = $derived(levels.length > 0);
@@ -15,7 +14,7 @@
 	);
 </script>
 
-<span class="wave" class:metered class:dim class:snug aria-hidden="true" style:color>
+<span class="wave" class:metered class:dim aria-hidden="true" style:color>
 	{#each heights as h, i (i)}
 		<i
 			style:transform={metered ? `scaleY(${Math.max(0.08, h)})` : undefined}
@@ -35,9 +34,6 @@
 		min-width: 0;
 		overflow: hidden;
 		transition: color var(--dur-fast) ease;
-	}
-	.wave.snug {
-		flex: 0 1 auto;
 	}
 	.wave.dim {
 		opacity: 0.4;
