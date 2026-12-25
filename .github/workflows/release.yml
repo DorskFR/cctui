@@ -190,10 +190,11 @@ jobs:
           retention-days: 1
           path: ci-bins/release-image-bins-server/
 
+  # Runs the server binary this release ships, through its own archive check.
   plugin-catalog:
     name: plugin catalog resolves
-    needs: [meta]
-    if: needs.meta.outputs.rust == 'true'
+    needs: [meta, ci-bins, build-server]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && needs.meta.outputs.rust == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -202,24 +203,19 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.meta.outputs.sha }}
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - name: Keep only the pinned toolchain
-        run: rustup toolchain list --quiet | awk -v pinned="$RUST_VERSION" '$1 != pinned && index($1, pinned "-") != 1 { print $1 }' | while read -r tc; do rustup toolchain uninstall "$tc"; done
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
-        with:
-          shared-key: release-server
-          save-if: false
+          name: image-bins-server
+          path: image-bins
 
       - name: Guard its own schema rules
         run: bash scripts/check-plugin-catalog.test.sh
 
       - name: Every entry resolves, matches its sha256 and installs
-        env:
-          SQLX_OFFLINE: "true"
-        run: bash scripts/check-plugin-catalog.sh
+        run: |
+          chmod 0755 image-bins/cctui-server
+          CCTUI_ARCHIVE_CHECK="$PWD/image-bins/cctui-server check-plugin-archive" bash scripts/check-plugin-catalog.sh
 
   build:
     name: build ${{ matrix.os }}-${{ matrix.arch }}
