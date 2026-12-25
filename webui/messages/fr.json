@@ -2556,7 +2556,7 @@
 	"users_confirm_purge_machine": "Retirer définitivement cette machine révoquée ?",
 	"users_confirm_purge_user": "Supprimer définitivement {name} ? Cette action est irréversible.",
 	"users_confirm_revoke_key": "Révoquer la clé {key} ? Elle cesse de fonctionner immédiatement.",
-	"users_confirm_revoke_machine": "Révoquer cette machine ? Sa clé cesse de fonctionner. Les sessions en cours sur elle perdent aussitôt l'accès aux comptes : elles s'arrêtent et ne peuvent pas être reprises. Les fichiers de la machine restent.",
+	"users_confirm_revoke_machine": "Révoquer cette machine ? Sa clé cesse de fonctionner. Les sessions en cours sur elle perdent aussitôt l'accès aux comptes : elles s'arrêtent et ne peuvent pas être reprises. Les fichiers de la machine restent. Si l'ordinateur est perdu, révoquez aussi les clés personnelles, connexions et jetons de service qu'il contient : ils ne sont pas liés à la machine.",
 	"users_confirm_revoke_machine_again": "Une autre entrée porte le même nom : cet ordinateur a sans doute été réenrôlé. Seules les sessions lancées sous cette entrée s'arrêtent ; celles de l'autre continuent.",
 	"users_confirm_revoke_machine_running": "En cours sur elle, maintenant ou lors de son dernier signe de vie : {count}.",
 	"users_confirm_revoke_token": "Révoquer ce jeton ?",

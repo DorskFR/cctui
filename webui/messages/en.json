@@ -2556,7 +2556,7 @@
 	"users_confirm_purge_machine": "Permanently remove this revoked machine?",
 	"users_confirm_purge_user": "Permanently delete {name}? This cannot be undone.",
 	"users_confirm_revoke_key": "Revoke key {key}? It stops working immediately.",
-	"users_confirm_revoke_machine": "Revoke this machine? Its key stops working. Sessions running on it lose access to the accounts at once: they end and cannot be resumed. Files on the machine stay.",
+	"users_confirm_revoke_machine": "Revoke this machine? Its key stops working. Sessions running on it lose access to the accounts at once: they end and cannot be resumed. Files on the machine stay. If the computer is lost, also revoke the personal keys, sign-ins and service tokens kept on it: they are not tied to the machine.",
 	"users_confirm_revoke_machine_again": "Another entry has the same name, so this computer was probably enrolled again. Only sessions started under this entry end; those of the other one go on.",
 	"users_confirm_revoke_machine_running": "Running on it now, or when it was last heard from: {count}.",
 	"users_confirm_revoke_token": "Revoke this token?",

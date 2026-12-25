@@ -1796,6 +1796,61 @@ async fn revoking_a_machine_ends_the_account_access_of_its_sessions() {
     cleanup(&db.pool, &[me, admin]).await;
 }
 
+/// Its token was minted before the session registered, and now it never will.
+#[tokio::test]
+async fn a_launch_in_flight_loses_the_accounts_with_its_machine() {
+    use cctui_server_accounts::gateway::credentials::resolve_account;
+    let name = "a_launch_in_flight_loses_the_accounts_with_its_machine";
+    let Some(db) = db(name).await else { return };
+    let me = seed_user(&db.pool, &USER).await;
+    let mine = key(&db.pool, me, &USER).await;
+    let provider = login(&db.pool, me).await;
+    let (lost, spare) = (machine(&db.pool, me, None).await, machine(&db.pool, me, None).await);
+    let launch = async |machine: Uuid| {
+        let (session, token) = (Uuid::new_v4().to_string(), format!("cctui_s_{}", Uuid::new_v4()));
+        mint(&db.pool, &session, provider, &token).await;
+        sqlx::query(
+            "INSERT INTO machine_launches (command_id, session_id, machine_id, user_id, \
+             acting_user_id, adapter_id, working_dir) \
+             VALUES (gen_random_uuid(), $1, $2, $3, $3, 'claude-code', '/w')",
+        )
+        .bind(&session)
+        .bind(machine)
+        .bind(me)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        (session, token)
+    };
+    let resolves = async |token: &str| resolve_account(&db.state, token).await.unwrap().is_some();
+    let (moved, in_flight) = launch(lost.id).await;
+    let (_, elsewhere) = launch(spare.id).await;
+    assert!(resolves(&in_flight).await && resolves(&elsewhere).await, "live before");
+
+    let (code, out) = revoke_own(&db, &mine.token, lost.id).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{out}");
+    assert!(!resolves(&in_flight).await);
+    assert!(resolves(&elsewhere).await, "the other machine's launch goes on");
+
+    sqlx::query(
+        "INSERT INTO sessions (id, machine_id, working_dir, user_id, machine_uuid, adapter_id) \
+         VALUES ($1, 'm', '/w', $2, $3, 'claude-code')",
+    )
+    .bind(&moved)
+    .bind(me)
+    .bind(spare.id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(resolves(&in_flight).await, "a registered session is where its row says");
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(me)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    cleanup(&db.pool, &[me]).await;
+}
+
 #[tokio::test]
 async fn nobody_revokes_somebody_elses_machine_as_their_own() {
     let name = "nobody_revokes_somebody_elses_machine_as_their_own";
