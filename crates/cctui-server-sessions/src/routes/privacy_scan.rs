@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -312,14 +313,43 @@ struct Progress {
     substitutions: i64,
     by_category: BTreeMap<String, i64>,
     samples: BTreeMap<String, StoredSamples>,
+    /// Rows an apply could not write; they still hold what was found.
+    left: usize,
+}
+
+impl Progress {
+    fn add(&mut self, outcome: &BatchOutcome, left: &[i64]) {
+        self.rows_scanned += outcome.scanned;
+        self.left += left.len();
+        for (id, hits) in &outcome.hits {
+            if left.contains(id) {
+                continue;
+            }
+            self.rows_changed += 1;
+            for (cat, c) in hits {
+                let c = i64::try_from(*c).unwrap_or(i64::MAX);
+                *self.by_category.entry(cat.clone()).or_insert(0) += c;
+                self.substitutions += c;
+            }
+        }
+        for (cat, s) in &outcome.samples {
+            self.samples.entry(cat.clone()).or_default().merge(s);
+        }
+    }
+}
+
+/// How a sweep ended, and how many rows it could not mask.
+struct Swept {
+    status: &'static str,
+    left: usize,
 }
 
 struct BatchOutcome {
     scanned: i64,
     updates: Vec<(i64, Value)>,
-    stats: BTreeMap<String, usize>,
+    /// What was found in each row of `updates`, by category.
+    hits: Vec<(i64, BTreeMap<String, usize>)>,
     samples: BTreeMap<String, cctui_crypto::redact::CategorySamples>,
-    changed: i64,
     cursor: i64,
 }
 
@@ -333,9 +363,8 @@ fn scan_batch(
     let mut out = BatchOutcome {
         scanned: 0,
         updates: Vec::new(),
-        stats: BTreeMap::new(),
+        hits: Vec::new(),
         samples: BTreeMap::new(),
-        changed: 0,
         cursor: 0,
     };
     for (id, mut payload) in rows {
@@ -355,10 +384,7 @@ fn scan_batch(
         if hits.is_empty() {
             continue;
         }
-        out.changed += 1;
-        for (cat, c) in hits {
-            *out.stats.entry(cat).or_insert(0) += c;
-        }
+        out.hits.push((id, hits));
         out.updates.push((id, payload));
     }
     out
@@ -368,46 +394,76 @@ const SET_SQL: &str = "UPDATE stream_events SET payload = u.payload \
                        FROM UNNEST($1::bigint[], $2::jsonb[]) AS u (id, payload) \
                        WHERE stream_events.id = u.id";
 
+/// Pauses between the attempts to rebuild search text.
+const REINDEX_DELAYS: [Duration; 3] =
+    [Duration::ZERO, Duration::from_secs(1), Duration::from_secs(4)];
+
 /// Write one batch of redacted payloads. A single statement is its own
 /// transaction, so a cancel between batches leaves whole rows behind, never a
-/// partially rewritten one. Returns how many rows were written.
-async fn apply_batch<S: SessionsContext>(state: &S, updates: &[(i64, Value)]) -> usize {
+/// partially rewritten one. Returns the rows that still hold what was found.
+///
+/// The old search text goes first: a failure later on leaves a message that is
+/// not found, never one that is found by its secret.
+async fn apply_batch<S: SessionsContext>(state: &S, updates: &[(i64, Value)]) -> Vec<i64> {
     let pool = state.pool();
     if updates.is_empty() {
-        return 0;
+        return Vec::new();
     }
     let ids: Vec<i64> = updates.iter().map(|(id, _)| *id).collect();
-    let written = write_batch(pool, &ids, updates).await;
-    if let Err(e) = state.reindex(&ids).await {
-        tracing::warn!("privacy scan search reindex failed: {e}");
+    if let Err(e) = sqlx::query("DELETE FROM search_chunks WHERE event_id = ANY($1)")
+        .bind(&ids)
+        .execute(pool)
+        .await
+    {
+        tracing::warn!("privacy scan could not clear the search text: {e}");
+        return ids;
     }
-    written
-}
-
-async fn write_batch(pool: &PgPool, ids: &[i64], updates: &[(i64, Value)]) -> usize {
-    let payloads: Vec<Value> = updates.iter().map(|(_, p)| p.clone()).collect();
-    match sqlx::query(SET_SQL).bind(ids).bind(&payloads).execute(pool).await {
-        Ok(_) => ids.len(),
-        Err(e) => {
-            // A redacted payload can collide with an existing redacted row on
-            // the (session, type, content_hash, turn) dedup index, which aborts
-            // the whole statement; retry row by row and skip the collisions.
-            tracing::warn!("privacy scan batch update fell back to per-row: {e}");
-            let mut written = 0;
-            for (id, payload) in updates {
-                match sqlx::query("UPDATE stream_events SET payload = $1 WHERE id = $2")
-                    .bind(payload)
-                    .bind(id)
-                    .execute(pool)
-                    .await
-                {
-                    Ok(_) => written += 1,
-                    Err(e) => tracing::warn!(id, "privacy scan update skipped: {e}"),
-                }
-            }
-            written
+    let left = write_batch(pool, &ids, updates).await;
+    for delay in REINDEX_DELAYS {
+        tokio::time::sleep(delay).await;
+        match state.reindex(&ids).await {
+            Ok(()) => break,
+            Err(e) => tracing::warn!("privacy scan search reindex failed: {e}"),
         }
     }
+    left
+}
+
+async fn write_batch(pool: &PgPool, ids: &[i64], updates: &[(i64, Value)]) -> Vec<i64> {
+    let payloads: Vec<Value> = updates.iter().map(|(_, p)| p.clone()).collect();
+    let Err(e) = sqlx::query(SET_SQL).bind(ids).bind(&payloads).execute(pool).await else {
+        return Vec::new();
+    };
+    // A redacted payload can collide with an existing redacted row on a dedup
+    // index, which aborts the whole statement; retry row by row.
+    tracing::warn!("privacy scan batch update fell back to per-row: {e}");
+    let mut left = Vec::new();
+    for (id, payload) in updates {
+        if let Err(e) = write_row(pool, *id, payload).await {
+            tracing::warn!(id, "privacy scan update failed: {e}");
+            left.push(*id);
+        }
+    }
+    left
+}
+
+/// Where the redacted row is stored already, the original is a second copy of
+/// it that still holds the secret, so it goes.
+async fn write_row(pool: &PgPool, id: i64, payload: &Value) -> Result<(), sqlx::Error> {
+    let written = sqlx::query("UPDATE stream_events SET payload = $1 WHERE id = $2")
+        .bind(payload)
+        .bind(id)
+        .execute(pool)
+        .await;
+    match written {
+        Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
+            sqlx::query("DELETE FROM stream_events WHERE id = $1").bind(id).execute(pool).await?;
+        }
+        written => {
+            written?;
+        }
+    }
+    Ok(())
 }
 
 async fn save_progress(pool: &PgPool, id: Uuid, p: &Progress) -> Result<(), sqlx::Error> {
@@ -459,7 +515,11 @@ pub async fn run<S: SessionsContext>(state: S, spec: JobSpec) {
         Err(e) => Err(e.into()),
     };
     match outcome {
-        Ok(status) => finish(state.pool(), spec.id, status, None).await,
+        Ok(Swept { status: "completed", left }) if left > 0 => {
+            let error = format!("{left} messages could not be masked, run the scan again");
+            finish(state.pool(), spec.id, "failed", Some(error)).await;
+        }
+        Ok(swept) => finish(state.pool(), spec.id, swept.status, None).await,
         Err(e) => {
             tracing::error!("privacy scan failed: {e}");
             finish(state.pool(), spec.id, "failed", Some(e.to_string())).await;
@@ -471,20 +531,24 @@ async fn sweep_with_local<S: SessionsContext>(
     state: &S,
     spec: &JobSpec,
     local: Option<local::Running>,
-) -> Result<&'static str, SweepError> {
+) -> Result<Swept, SweepError> {
     let outcome = sweep(state, spec).await;
     let Some(mut running) = local else { return outcome };
-    if matches!(outcome, Ok("completed")) && local::wait(state.pool(), spec.id, &mut running).await
+    if matches!(outcome, Ok(Swept { status: "completed", .. }))
+        && local::wait(state.pool(), spec.id, &mut running).await
     {
         return outcome;
     }
     local::abort(state.pool(), spec.id, running).await;
-    outcome.map(|status| if status == "completed" { "cancelled" } else { status })
+    outcome.map(|swept| match swept.status {
+        "completed" => Swept { status: "cancelled", ..swept },
+        _ => swept,
+    })
 }
 
 type SweepError = Box<dyn std::error::Error + Send + Sync>;
 
-async fn sweep<S: SessionsContext>(state: &S, spec: &JobSpec) -> Result<&'static str, SweepError> {
+async fn sweep<S: SessionsContext>(state: &S, spec: &JobSpec) -> Result<Swept, SweepError> {
     let data = cctui_server_kernel::store::settings::user_settings(state.pool(), spec.user_id)
         .await?
         .unwrap_or(Value::Null);
@@ -522,7 +586,7 @@ async fn sweep<S: SessionsContext>(state: &S, spec: &JobSpec) -> Result<&'static
     loop {
         if cancel_requested(state.pool(), spec.id).await {
             save_progress(state.pool(), spec.id, &progress).await?;
-            return Ok("cancelled");
+            return Ok(Swept { status: "cancelled", left: progress.left });
         }
         let rows: Vec<(i64, Value)> = sqlx::query_as(
             "SELECT se.id, se.payload FROM stream_events se \
@@ -551,24 +615,9 @@ async fn sweep<S: SessionsContext>(state: &S, spec: &JobSpec) -> Result<&'static
             .map_err(|e| format!("scan worker panicked: {e}"))?;
         cursor = outcome.cursor;
 
-        let changed = if spec.dry_run {
-            outcome.changed
-        } else {
-            i64::try_from(apply_batch(state, &outcome.updates).await).unwrap_or(i64::MAX)
-        };
-
-        progress.rows_scanned += outcome.scanned;
-        progress.rows_changed += changed;
-        if changed > 0 || spec.dry_run {
-            for (cat, c) in &outcome.stats {
-                let c = i64::try_from(*c).unwrap_or(i64::MAX);
-                *progress.by_category.entry(cat.clone()).or_insert(0) += c;
-                progress.substitutions += c;
-            }
-        }
-        for (cat, s) in &outcome.samples {
-            progress.samples.entry(cat.clone()).or_default().merge(s);
-        }
+        let left =
+            if spec.dry_run { Vec::new() } else { apply_batch(state, &outcome.updates).await };
+        progress.add(&outcome, &left);
         save_progress(state.pool(), spec.id, &progress).await?;
 
         if fetched < BATCH {
@@ -576,7 +625,9 @@ async fn sweep<S: SessionsContext>(state: &S, spec: &JobSpec) -> Result<&'static
         }
     }
     save_progress(state.pool(), spec.id, &progress).await?;
-    if cancel_requested(state.pool(), spec.id).await { Ok("cancelled") } else { Ok("completed") }
+    let cancelled = cancel_requested(state.pool(), spec.id).await;
+    let status = if cancelled { "cancelled" } else { "completed" };
+    Ok(Swept { status, left: progress.left })
 }
 
 #[cfg(test)]
@@ -593,11 +644,29 @@ mod tests {
         let none = cctui_crypto::redact::CompiledPatterns::disabled();
         let out = super::scan_batch(rows, &none, true);
         assert_eq!(out.scanned, 3);
-        assert_eq!(out.changed, 1);
-        assert_eq!(out.stats.get(cctui_crypto::redact::USER_CATEGORY), Some(&1));
+        let user = cctui_crypto::redact::USER_CATEGORY.to_owned();
+        assert_eq!(out.hits, vec![(1, [(user, 1)].into())]);
         let masked = json!({"role": "user", "text": "pw [REDACTED:user] ok"});
         assert_eq!(out.updates, vec![(1, masked)]);
     }
+
+    #[test]
+    fn a_row_that_could_not_be_written_is_not_counted_as_masked() {
+        let found = |n| std::collections::BTreeMap::from([("github_token".to_owned(), n)]);
+        let outcome = super::BatchOutcome {
+            scanned: 3,
+            updates: Vec::new(),
+            hits: vec![(1, found(2)), (2, found(5))],
+            samples: std::collections::BTreeMap::new(),
+            cursor: 3,
+        };
+        let mut progress = super::Progress::default();
+        progress.add(&outcome, &[2]);
+        assert_eq!((progress.rows_scanned, progress.rows_changed, progress.left), (3, 1, 1));
+        assert_eq!(progress.substitutions, 2);
+        assert_eq!(progress.by_category.get("github_token"), Some(&2));
+    }
+
     fn stored_machine(report: &serde_json::Value) -> serde_json::Value {
         json!([{"machine_id": "m-1", "machine_name": "laptop", "state": "scanned",
                 "reason": null, "detail": null, "report": report}])

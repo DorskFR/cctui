@@ -280,6 +280,36 @@ async fn apply_pass_is_idempotent_and_scoped() {
     cleanup(&pool, uid, machine).await;
 }
 
+/// The daemon can send a line again after its masked copy was stored, and the
+/// other way round: the two share a dedup key once both are masked.
+#[tokio::test]
+async fn an_original_beside_its_masked_copy_does_not_keep_the_secret() {
+    let Some((pool, uid, machine)) = setup("privacy_scan_twin").await else { return };
+    let sid = seed_session(&pool, uid, machine).await;
+    let text = format!("export TOKEN={TOKEN}");
+    let state = AppState::for_test(pool.clone());
+    seed_event(&pool, &sid, &text).await;
+    let first = insert_job(&pool, uid, false).await;
+    run(state.clone(), spec(first, uid, false)).await;
+    seed_event(&pool, &sid, &text).await;
+    seed_event(&pool, &sid, &format!("another {TOKEN}")).await;
+
+    let second = insert_job(&pool, uid, false).await;
+    run(state, spec(second, uid, false)).await;
+
+    let j = job(&pool, second).await;
+    assert_eq!((j.status.as_str(), j.rows_changed), ("completed", 2));
+    let texts: Vec<String> =
+        sqlx::query_scalar("SELECT payload ->> 'text' FROM stream_events WHERE session_id = $1")
+            .bind(&sid)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts.iter().all(|t| !t.contains(TOKEN)), "{texts:?}");
+    cleanup(&pool, uid, machine).await;
+}
+
 #[tokio::test]
 async fn one_running_job_per_user() {
     let Some((pool, uid, machine)) = setup("privacy_scan_single").await else { return };
