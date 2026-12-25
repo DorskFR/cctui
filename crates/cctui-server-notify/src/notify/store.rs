@@ -203,10 +203,12 @@ async fn watched(conn: &mut PgConnection, n: &NewNotification) -> sqlx::Result<b
 }
 
 /// Pushes are counted per notice over the last hour; a notice that already pushes keeps
-/// its rows, so a collapse is never throttled.
+/// its rows, so a collapse is never throttled. Nor is a notice that replaces a pushed one
+/// (`$3`): that push is taken back, and nothing would be left on the phone.
 const CAP_SQL: &str = "\
     SELECT EXISTS (SELECT 1 FROM notification_deliveries \
-                   WHERE notification_id = $2 AND channel <> 'in_app'), \
+                   WHERE channel <> 'in_app' AND (notification_id = $2 \
+                      OR notification_id = $3 AND sent_at IS NOT NULL)), \
            (SELECT count(DISTINCT d.notification_id) FROM notification_deliveries d \
             JOIN notifications n ON n.id = d.notification_id \
             WHERE n.user_id = $1 AND d.notification_id <> $2 AND d.channel <> 'in_app' \
@@ -217,10 +219,15 @@ async fn over_cap(
     conn: &mut PgConnection,
     user_id: Uuid,
     notification_id: Uuid,
+    replaced: Option<Uuid>,
     cap: u32,
 ) -> sqlx::Result<bool> {
-    let (pushing, recent): (bool, i64) =
-        sqlx::query_as(CAP_SQL).bind(user_id).bind(notification_id).fetch_one(conn).await?;
+    let (pushing, recent): (bool, i64) = sqlx::query_as(CAP_SQL)
+        .bind(user_id)
+        .bind(notification_id)
+        .bind(replaced)
+        .fetch_one(conn)
+        .await?;
     Ok(!pushing && recent >= i64::from(cap))
 }
 
@@ -229,6 +236,7 @@ async fn shape(
     n: &NewNotification,
     settings: &NotificationSettings,
     notification_id: Uuid,
+    replaced: Option<Uuid>,
     mut routes: Vec<Route>,
 ) -> sqlx::Result<(Vec<Route>, bool)> {
     if routes.is_empty() {
@@ -253,7 +261,7 @@ async fn shape(
             }
         }
     }
-    if over_cap(conn, n.user_id, notification_id, settings.max_push_per_hour).await? {
+    if over_cap(conn, n.user_id, notification_id, replaced, settings.max_push_per_hour).await? {
         return Ok((Vec::new(), true));
     }
     Ok((routes, false))
@@ -369,19 +377,34 @@ async fn upsert_delivery(
     Ok(())
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(user_id = %n.user_id, kind = n.kind))]
 pub async fn emit(
     pool: &PgPool,
     routing: Routing,
     n: NewNotification,
 ) -> sqlx::Result<NotificationRecord> {
+    emit_replacing(pool, routing, n, None).await
+}
+
+/// [`emit`] that closes the open notice `replaces`, with a reason, in the same transaction.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %n.user_id, kind = n.kind))]
+pub(super) async fn emit_replacing(
+    pool: &PgPool,
+    routing: Routing,
+    n: NewNotification,
+    replaces: Option<(Uuid, &str)>,
+) -> sqlx::Result<NotificationRecord> {
     let mut tx = pool.begin().await?;
+    let closed = match replaces {
+        Some((id, reason)) => transition_in(&mut tx, id, Edge::Resolve { reason }).await?,
+        None => None,
+    };
     let settings = prefs::load(&mut tx, n.user_id).await?;
     let key = prefs::route_key(n.kind, n.blocking);
     let in_app = prefs::stage(&settings, key, prefs::channel::IN_APP) != NotificationStage::Off;
     let record = upsert(&mut tx, &n, in_app).await?;
     let planned = routing.plan(&mut tx, &n, &settings).await?;
-    let (routes, throttled) = shape(&mut tx, &n, &settings, record.id, planned).await?;
+    let (routes, throttled) =
+        shape(&mut tx, &n, &settings, record.id, closed.as_ref().map(|c| c.id), planned).await?;
     for route in routes {
         upsert_delivery(&mut tx, record.id, route).await?;
     }
@@ -392,6 +415,9 @@ pub async fn emit(
         None
     };
     tx.commit().await?;
+    if let Some(closed) = &closed {
+        super::in_app::changed(pool, closed).await;
+    }
     super::in_app::changed(pool, &record).await;
     if let Some(notice) = &notice {
         super::in_app::changed(pool, notice).await;

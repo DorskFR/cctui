@@ -203,9 +203,13 @@ pub async fn list<S: KernelContext>(
 }
 
 /// A browser subscribing again replaces its earlier row rather than doubling every push.
+///
+/// Also the row of another user who had the browser before: the same secret
+/// proves that it is the same subscription.
 const DROP_SAME_PUSH_SQL: &str = "\
     DELETE FROM notification_endpoints \
-    WHERE user_id = $1 AND channel = 'web_push' AND config ->> 'endpoint' = $2";
+    WHERE channel = 'web_push' AND config ->> 'endpoint' = $2 \
+      AND (user_id = $1 OR config -> 'keys' ->> 'auth' = $3)";
 
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create<S: KernelContext>(
@@ -221,6 +225,7 @@ pub async fn create<S: KernelContext>(
         sqlx::query(DROP_SAME_PUSH_SQL)
             .bind(ctx.user_id)
             .bind(config.get("endpoint").and_then(Value::as_str))
+            .bind(config.pointer("/keys/auth").and_then(Value::as_str))
             .execute(&mut *tx)
             .await?;
     }

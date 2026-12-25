@@ -9,6 +9,7 @@ import {
   SW_URL,
   browserLabel,
   decodeKey,
+  dropSubscription,
   pushState,
   subscribe,
   unsubscribe,
@@ -164,6 +165,14 @@ describe("push subscription", () => {
     await unsubscribe(api);
     expect(api.list).not.toHaveBeenCalled();
     expect(api.remove).not.toHaveBeenCalled();
+  });
+
+  it("sign-out drops the browser subscription without asking the server", async () => {
+    await expect(dropSubscription()).resolves.toBeUndefined();
+    const sub = new FakeSubscription(ENDPOINT, { applicationServerKey: null });
+    current = sub;
+    await dropSubscription();
+    expect(sub.unsubscribe).toHaveBeenCalledTimes(1);
   });
 
   it("is on only when the server still lists this browser's subscription", async () => {

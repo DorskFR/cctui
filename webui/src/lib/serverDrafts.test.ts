@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('$app/environment', () => ({ browser: true }));
 
@@ -16,6 +16,9 @@ async function fresh() {
 	const serverMod = await import('./serverDrafts');
 	return { ...draftsMod, serverDrafts: serverMod.serverDrafts };
 }
+
+// The first import compiles the modules, which can outlast a test on a busy machine.
+beforeAll(async () => void (await fresh()), 30_000);
 
 beforeEach(() => {
 	localStorage.clear();
