@@ -820,13 +820,14 @@ impl EnrichContext {
             Self::fetch_transcript(state, &session_ids),
             Self::fetch_rows(state, &session_ids),
         )?;
-        let mut ctx = Self {
+        Ok(Self {
             machines: people.machines,
             unread: people.unread,
             user_actions: people.user_actions,
             auto_followup: people.auto_followup,
             voices: people.voices,
             answer_children: people.answer_children,
+            auto_approve: people.auto_approve,
             scheduled_launches: people.scheduled_launches,
             token_usage: transcript.token_usage,
             last_messages: transcript.last_messages,
@@ -835,17 +836,11 @@ impl EnrichContext {
             automation: state.config().features.contains(Feature::Automation),
             archive_after_secs: state.config().archive_after_secs,
             ..rows
-        };
-        if state.config().features.contains(Feature::AutoApprove) {
-            let store = state.permission_store().read().await;
-            ctx.auto_approve =
-                session_ids.iter().filter(|id| store.is_auto_approve(id)).cloned().collect();
-        }
-        Ok(ctx)
+        })
     }
 
     /// Machines, the viewer's unread counts, open user actions, follow-up
-    /// preferences and queued draft launches.
+    /// preferences, auto-approve and queued draft launches.
     async fn fetch_people<S: SessionsContext>(
         state: &S,
         viewer: Option<uuid::Uuid>,
@@ -866,6 +861,10 @@ impl EnrichContext {
         ctx.user_actions = fetch_user_actions(state, session_ids).await?;
         ctx.auto_followup = crate::auto_followup::prefs_for(state.pool(), session_ids).await?;
         ctx.answer_children = crate::child_answers::granted(state.pool(), session_ids).await?;
+        if state.config().features.contains(Feature::AutoApprove) {
+            ctx.auto_approve =
+                crate::session_overrides::auto_approving(state.pool(), session_ids).await?;
+        }
         if state.config().features.contains(Feature::Voice) {
             ctx.voices = crate::session_voice::of_all(state.pool(), session_ids).await?;
         }
@@ -4820,13 +4819,12 @@ pub async fn fork_session<S: SessionsContext>(
 
 /// The session's auto-approve toggle as shown to clients; off with the feature off.
 async fn auto_approve_shown<S: SessionsContext>(state: &S, session_id: &str) -> bool {
-    state.config().features.contains(Feature::AutoApprove)
-        && state.permission_store().read().await.is_auto_approve(session_id)
+    crate::routes::daemon::events::prompts::auto_approve_on(state, session_id).await
 }
 
 /// `POST /api/v1/sessions/{id}/auto-approve` — toggle cctui-side auto-approve.
 /// When on, incoming permission requests for this session are
-/// answered `allow` immediately. In-memory; reset on server restart.
+/// answered `allow` immediately, by every replica and across restarts.
 pub async fn set_auto_approve<S: SessionsContext>(
     State(state): State<S>,
     Path(session_id): Path<String>,
@@ -4835,7 +4833,9 @@ pub async fn set_auto_approve<S: SessionsContext>(
     if !state.config().features.contains(Feature::AutoApprove) {
         return Err(AppError::not_found("auto-approve is turned off"));
     }
-    state.permission_store().write().await.set_auto_approve(&session_id, req.enabled);
+    if !crate::session_overrides::set_auto_approve(state.pool(), &session_id, req.enabled).await? {
+        return Err(AppError::not_found("session not found"));
+    }
     tracing::info!(session_id = %session_id, enabled = req.enabled, "auto-approve toggled");
     Ok(StatusCode::NO_CONTENT)
 }

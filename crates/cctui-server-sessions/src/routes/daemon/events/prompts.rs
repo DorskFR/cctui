@@ -18,11 +18,22 @@ fn should_auto_approve(tool: &str, auto_approve_enabled: bool) -> bool {
     auto_approve_enabled && !is_auto_approve_excluded(tool)
 }
 
-/// Whether the session's auto-approve toggle is on. With the feature off the
-/// toggle set is never read.
+/// Whether the session's auto-approve toggle is on.
+///
+/// With the feature off the toggle is never read. One that cannot be read
+/// counts as off, so a person is asked.
 pub async fn auto_approve_on<S: SessionsContext>(state: &S, session_id: &str) -> bool {
-    state.config().features.contains(Feature::AutoApprove)
-        && state.permission_store().read().await.is_auto_approve(session_id)
+    if !state.config().features.contains(Feature::AutoApprove) {
+        return false;
+    }
+    let ids = [session_id.to_owned()];
+    match crate::session_overrides::auto_approving(state.pool(), &ids).await {
+        Ok(on) => on.contains(session_id),
+        Err(e) => {
+            tracing::warn!(%session_id, error = %e, "auto-approve not readable, taken as off");
+            false
+        }
+    }
 }
 
 /// Permission, question and plan prompts: parked for clients and broadcast live.
