@@ -4,6 +4,8 @@
 //! starts. Nothing here can touch the hook policy, the soft limits or the
 //! scrubbing of secrets.
 
+use std::collections::HashSet;
+
 use cctui_proto::api::SpawnRequest;
 use cctui_proto::api::profiles::AutoModeRules;
 use serde_json::{Value, json};
@@ -170,8 +172,9 @@ pub async fn inherit(pool: &PgPool, new_key: &str, source: &str) {
     }
 }
 
-/// Later launches ask by session id: copy what the launch key holds, save the
-/// right to answer for children, which a person gives to one session.
+/// Later launches ask by session id: copy what the launch key holds, save what
+/// a person gives to one session: the right to answer for its children, and
+/// auto-approve.
 pub async fn claim(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
     let Some(spawn_key) = spawn_key.filter(|k| *k != session_id) else { return };
     let done = sqlx::query(
@@ -212,6 +215,37 @@ pub async fn set(
     .fetch_one(pool)
     .await?;
     Ok(row.into())
+}
+
+/// Those of `sessions` whose tool permission prompts are answered `allow`
+/// without asking.
+///
+/// Distinct from the agent's own `auto` permission mode: it works in `ask`
+/// mode too.
+pub async fn auto_approving(pool: &PgPool, sessions: &[String]) -> sqlx::Result<HashSet<String>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT session_key FROM session_overrides \
+          WHERE session_key = ANY($1) AND auto_approve",
+    )
+    .bind(sessions)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// `false` when there is no such session.
+pub async fn set_auto_approve(pool: &PgPool, session_id: &str, on: bool) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "INSERT INTO session_overrides (session_key, auto_approve) \
+         SELECT id, $2 FROM sessions WHERE id = $1 \
+         ON CONFLICT (session_key) DO UPDATE SET \
+             auto_approve = EXCLUDED.auto_approve, updated_at = now()",
+    )
+    .bind(session_id)
+    .bind(on)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
 }
 
 /// The JSON a profile stores: `{}` clears its rules, `None` leaves them.
