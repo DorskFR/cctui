@@ -967,7 +967,8 @@ mod tests {
             let pre = config["hooks"]["PreToolUse"].as_array().unwrap();
             assert_eq!(pre.len(), 3, "{params}");
             assert_eq!(pre[0]["matcher"], "Bash");
-            assert_eq!(pre[0]["hooks"][0]["command"], "deny-shell");
+            let shell = pre[0]["hooks"][0]["command"].as_str().unwrap();
+            assert!(shell.ends_with("apply-patch --tools any --run 'deny-shell'"), "{shell}");
             assert_eq!(pre[1]["matcher"], "apply_patch");
             let edit = pre[1]["hooks"][0]["command"].as_str().unwrap();
             assert!(

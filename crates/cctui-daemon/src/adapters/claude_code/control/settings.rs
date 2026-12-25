@@ -1813,7 +1813,7 @@ mod tests {
                 .filter(|c| c.starts_with("p-"))
                 .collect()
         };
-        assert_eq!(only("PreToolUse", "Bash"), ["p-shell"]);
+        assert_eq!(only("PreToolUse", "Bash|Monitor"), ["p-shell"]);
         assert_eq!(only("PreToolUse", "Edit|MultiEdit|NotebookEdit"), ["p-edit"]);
         assert_eq!(only("PreToolUse", "Write"), ["p-write"]);
         assert_eq!(only("PreToolUse", "*"), ["p-any"]);

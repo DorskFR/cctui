@@ -9,6 +9,7 @@
 //! Exit 0 allows. Exit 2 denies with the reason on stderr; so does anything the
 //! shim cannot read or parse, since harnesses fail open on every other code.
 
+use cctui_proto::adapter::{is_harness_package as is_package, is_harness_program};
 use serde_json::Value;
 
 use super::shell::{
@@ -16,9 +17,6 @@ use super::shell::{
     parse, passes_stdin, runs, shell_command, shell_source,
 };
 
-const HARNESSES: &[&str] = &["claude", "codex", "opencode", "gemini"];
-const PACKAGES: &[&str] =
-    &["@anthropic-ai/claude-code", "@openai/codex", "opencode-ai", "@google/gemini-cli"];
 const INFO_FLAGS: &[&str] = &["--version", "-v", "-V", "--help", "-h"];
 
 #[must_use]
@@ -31,6 +29,9 @@ pub fn decide(payload: &str) -> (i32, Option<String>) {
     let Ok(payload) = serde_json::from_str::<Value>(payload) else {
         return (BLOCK, Some("cctui: the hook payload is not JSON".to_owned()));
     };
+    if watches_a_socket(&payload) {
+        return (0, None);
+    }
     let Some(command) = shell_command(&payload) else {
         return (BLOCK, Some("cctui: the hook payload carries no shell command".to_owned()));
     };
@@ -53,6 +54,15 @@ pub fn decide(payload: &str) -> (i32, Option<String>) {
             ),
         ),
     }
+}
+
+/// Claude's `Monitor` runs a command or, as here, listens to a WebSocket.
+fn watches_a_socket(payload: &Value) -> bool {
+    let has = |key| payload.pointer(key).is_some_and(|v| !v.is_null());
+    payload["tool_name"] == "Monitor"
+        && has("/tool_input/ws")
+        && !has("/tool_input/command")
+        && !has("/tool_input/cmd")
 }
 
 /// The harness `command` would start, if any.
@@ -97,7 +107,7 @@ fn check_simple(
         return Ok(Some("a harness".to_owned()));
     }
     let name = basename(&program.text);
-    if HARNESSES.contains(&name) && !only_info_flags(args) {
+    if starts_harness(name, args) {
         return Ok(Some(name.to_owned()));
     }
     if SHELLS.contains(&name) {
@@ -122,7 +132,7 @@ fn check_simple(
 /// Whether a substitution names a harness: `$(which claude) -p x`.
 fn names_harness(commands: &[Simple]) -> bool {
     commands.iter().any(|c| {
-        c.words.iter().any(|w| HARNESSES.contains(&basename(&w.text)))
+        c.words.iter().any(|w| is_harness_program(basename(&w.text)))
             || c.inner().any(names_harness)
     })
 }
@@ -157,7 +167,7 @@ fn runner_package<'w>(name: &str, args: &'w [Word]) -> Option<&'w str> {
         "npm" | "pnpm" | "yarn" | "bun" => {
             let global = ["--prefix", "-C", "--dir", "--cwd", "-w", "--workspace", "--loglevel"];
             let (sub, after) = args.get(options(args, &global).next..)?.split_first()?;
-            if name != "npm" && HARNESSES.contains(&sub.text.as_str()) && !only_info_flags(after) {
+            if name != "npm" && starts_harness(&sub.text, after) {
                 return Some(&sub.text);
             }
             if !matches!(sub.text.as_str(), "exec" | "x" | "dlx") {
@@ -177,7 +187,31 @@ fn is_harness_package(package: &str) -> bool {
         || package.split('@').next().unwrap_or(package),
         |scoped| scoped.split_once('@').map_or(package, |(name, _)| &package[..=name.len()]),
     );
-    PACKAGES.contains(&bare) || HARNESSES.contains(&basename(bare))
+    is_package(bare) || is_harness_program(basename(bare))
+}
+
+fn starts_harness(name: &str, args: &[Word]) -> bool {
+    is_harness_program(name)
+        && !only_info_flags(args)
+        && (name != "goose" || starts_the_goose_agent(args))
+}
+
+/// `goose` is also the name of a database migration tool, with commands of its own: only what
+/// starts the agent counts. Alone it opens a session.
+fn starts_the_goose_agent(args: &[Word]) -> bool {
+    const AGENT: &[&str] = &[
+        "run", "session", "s", "acp", "serve", "web", "tui", "term", "recipe", "schedule", "sched",
+        "bench", "project", "p", "projects", "ps",
+    ];
+    const VALUED: &[&str] = &["dir", "table", "env", "certfile", "ssl-cert", "ssl-key", "timeout"];
+    let mut words = args.iter().map(|w| w.text.as_str());
+    while let Some(word) = words.next() {
+        let Some(option) = word.strip_prefix('-') else { return AGENT.contains(&word) };
+        if VALUED.contains(&option.trim_start_matches('-')) {
+            words.next();
+        }
+    }
+    true
 }
 
 fn only_info_flags(args: &[Word]) -> bool {

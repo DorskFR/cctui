@@ -10,7 +10,7 @@ const EVENTS: [HookEvent; 5] = [
 ];
 /// What Claude Code calls the tools of each family.
 const TOOLS: [(ToolClass, &str); 5] = [
-    (ToolClass::Shell, "Bash"),
+    (ToolClass::Shell, "Bash|Monitor"),
     (ToolClass::FileEdit, "Edit|MultiEdit|NotebookEdit"),
     (ToolClass::FileWrite, "Write"),
     (ToolClass::Subagent, "Task|Agent"),

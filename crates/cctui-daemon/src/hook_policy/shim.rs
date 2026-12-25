@@ -7,7 +7,7 @@
 //! sent: `Add File` and `Delete File` become `Write` (`content` is empty for a
 //! delete), `Update File` becomes `Edit` (`old_string` / `new_string` from the
 //! hunks; a `Move to` also runs the guard on the destination). Any other
-//! payload reaches the guard unchanged.
+//! payload, a shell call say, reaches the guard unchanged.
 //!
 //! Codex fails open on a hook that exits 1, prints bad JSON or answers `ask`,
 //! so the shim never does: its own failures exit 2, and a guard's `ask` is
@@ -375,6 +375,25 @@ mod tests {
             "tool_name": "apply_patch",
             "tool_input": { "command": patch },
         })
+    }
+
+    /// Codex runs the call after an `ask`, so a shell rule that asks must refuse.
+    #[test]
+    fn a_shell_guard_that_asks_refuses() {
+        let call = json!({ "tool_name": "Bash", "tool_input": { "command": "git push" } });
+        let say = |decision: &str| {
+            let answer = json!({ "hookSpecificOutput": { "permissionDecision": decision } });
+            decide(&call.to_string(), Tools::Any, |p| {
+                assert_eq!(p, &call);
+                run_guard(&format!("cat >/dev/null; echo '{answer}'"), p)
+            })
+        };
+        for (decision, told) in [("ask", "deny"), ("deny", "deny"), ("allow", "allow")] {
+            let out = say(decision);
+            let answer: Value = serde_json::from_str(&out.stdout).unwrap();
+            assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], told, "{out:?}");
+            assert_eq!(out.code, 0);
+        }
     }
 
     #[test]
