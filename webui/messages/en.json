@@ -3090,6 +3090,7 @@
 	"composer_voice_transcribing": "Transcribing…",
 	"composer_voice_mute": "Mute",
 	"composer_voice_unmute": "Unmute",
+	"composer_voice_write": "Write a message",
 	"composer_voice_muted": "Muted",
 	"composer_voice_notif_history": "History",
 	"cctuiverse_linked_marker": "Linked with {peer} via cctuiverse",
