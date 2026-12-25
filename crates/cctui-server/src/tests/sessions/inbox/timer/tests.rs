@@ -144,3 +144,33 @@ async fn a_timer_over_the_ttl_queues_an_event_and_archives_the_session() {
         .unwrap();
     assert_eq!(status, "archived");
 }
+
+#[tokio::test]
+async fn a_long_timer_leaves_the_session_open_for_a_message_still_to_come() {
+    let Some(state) = state("a_long_timer_leaves_the_session_open").await else { return };
+    let pool = &state.pool;
+    let (uid, sid) = seed_session(pool, "timer-message").await;
+    let lane = cctui_server_sessions::inbox::store::session_lane(pool, uid, &sid).await.unwrap();
+    sqlx::query(
+        "INSERT INTO inbox_events (lane_id, user_id, source, body, payload, not_before, \
+                                   next_attempt_at, batch_id) \
+         VALUES ($1, $2, 'human', 'go on', '{\"kind\": \"scheduled_message\"}'::jsonb, \
+                 now() + interval '1 hour', now() + interval '1 hour', gen_random_uuid())",
+    )
+    .bind(lane)
+    .bind(uid)
+    .execute(pool)
+    .await
+    .unwrap();
+    schedule(&state, &sid, &request(7200), Utc::now()).await.unwrap().unwrap();
+
+    assert!(!archive(&state, &sid).await.unwrap());
+    let (status, armed): (String, Option<String>) =
+        sqlx::query_as("SELECT status, metadata->>'auto_archive' FROM sessions WHERE id = $1")
+            .bind(&sid)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "active", "the archive would lose the message");
+    assert_eq!(armed.as_deref(), Some("true"), "it is archived once the message was answered");
+}

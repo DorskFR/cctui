@@ -173,9 +173,12 @@ pub async fn schedule<S: SessionsContext>(
     }))
 }
 
-/// False when the session stays open: pinned, or a subagent still works in it.
+/// False when the session stays open: pinned, a subagent still works in it, or
+/// a message is still to come for it.
 pub async fn archive<S: SessionsContext>(state: &S, session_id: &str) -> sqlx::Result<bool> {
-    if crate::handover::works_inside(state, session_id).await? {
+    if crate::handover::works_inside(state, session_id).await?
+        || crate::auto_archive::still_to_come(state.pool(), session_id).await?
+    {
         crate::auto_archive::arm(state.pool(), session_id, true).await?;
         return Ok(false);
     }

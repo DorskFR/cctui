@@ -1302,6 +1302,11 @@ models; each minus a two-minute margin):
 | under the TTL | `tick`  | the same session gets `[cctui keep-alive timer <at>] <prompt>` as its next turn at the due time. One pending tick per session: a new one replaces it.                                                                                                                                                                                                         |
 | past the TTL  | `event` | the prompt is queued as an inbox event (`source: timer`, `not_before` the due time) on the session's lane, or on its preset lane when a preset launched it, and the session is archived ten seconds later unless pinned. At the due time the lane delivers it like any inbox event: an archived session gets a follow-up session that inherits a brief of it. |
 
+A session is not archived, neither for a timer nor for silence nor by "archive
+when done", while a scheduled message, another event of its own lane or a tick
+is still to come for it: those would be lost with it. Once they are delivered
+and answered it is archived.
+
 Six ticks in a row without a human message are the limit; the seventh is
 refused. The agent reads one of:
 
