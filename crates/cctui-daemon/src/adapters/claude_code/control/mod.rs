@@ -1300,8 +1300,9 @@ impl Driver {
         Ok(Handled::Deferred)
     }
 
-    fn enqueue_reply(&mut self, job: reply::ReplyJob, command_id: Option<uuid::Uuid>) {
+    fn enqueue_reply(&mut self, mut job: reply::ReplyJob, command_id: Option<uuid::Uuid>) {
         let local_id = job.local_id().to_owned();
+        job.patience = Some(self.lanes.patience(&local_id, &self.shutdown, command_id));
         let (voice, hop_id) = (Arc::clone(&self.voice), local_id.clone());
         self.run_in_lane(&local_id, command_id, async move {
             let delivered = Box::pin(job.deliver()).await;
@@ -1310,6 +1311,13 @@ impl Driver {
             }
             delivered.into()
         });
+    }
+
+    fn deliver_turns(&mut self, local_id: &str, mut jobs: Vec<(reply::ReplyJob, String)>) {
+        for (job, _) in &mut jobs {
+            job.patience = Some(self.lanes.patience(local_id, &self.shutdown, None));
+        }
+        self.run_in_lane(local_id, None, lanes::deliver_in_order(jobs));
     }
 
     async fn report_command(
@@ -1519,7 +1527,7 @@ impl Driver {
                     }
                 })
                 .collect();
-            self.run_in_lane(&local_id, None, lanes::deliver_in_order(jobs));
+            self.deliver_turns(&local_id, jobs);
         }
     }
 
@@ -1640,7 +1648,7 @@ impl SessionDriver for Driver {
         let sock = self.ensure_socket().await?;
         let env = std::collections::BTreeMap::default();
         let job = self.reply_job(&sock, &local_id, &text, None, env, None)?;
-        self.run_in_lane(&local_id, None, lanes::deliver_in_order(vec![(job, text)]));
+        self.deliver_turns(&local_id, vec![(job, text)]);
         Ok(Handled::Deferred)
     }
 

@@ -3,7 +3,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::bumps::Bumps;
-use super::ingest::Stored;
+use super::ingest::{Stored, retrying};
 use crate::context::SessionsContext;
 
 pub mod lost_launch;
@@ -39,7 +39,7 @@ pub async fn handle_event<S: SessionsContext>(
             stream::on_stream_event(state, machine_id, user_id, e, stored).await?
         }
         e @ AdapterEvent::TokenUsage { .. } => {
-            state.on_token_usage(e).await?;
+            retrying(|| state.on_token_usage(e.clone())).await?;
             Inserted::UNSTORED
         }
         e @ (AdapterEvent::SessionStarted { .. }
@@ -70,6 +70,7 @@ pub async fn handle_event<S: SessionsContext>(
         | AdapterEvent::SignInLink { .. }
         | AdapterEvent::TextDelta { .. }
         | AdapterEvent::GuardStepState { .. }
+        | AdapterEvent::ReplyHeld { .. }
         | AdapterEvent::CommandResult { .. }) => {
             relay::on_relay_event(state, machine_id, user_id, e).await;
             Inserted::UNSTORED

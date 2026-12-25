@@ -143,8 +143,13 @@ pub struct Tracker {
     emitted_parts: HashSet<String>,
     emitted_usage: HashSet<String>,
     emitted_failures: HashSet<String>,
-    /// Bytes of each streaming text part already forwarded as deltas.
-    streamed: HashMap<String, usize>,
+    /// The text of each streaming part already forwarded as deltas.
+    streamed: HashMap<String, String>,
+    /// Text and reasoning not known to be whole yet, as last seen.
+    waiting: Vec<Part>,
+    completed: HashSet<String>,
+    /// What was told of a part before it had an end.
+    cut: HashMap<String, String>,
 }
 
 impl Tracker {
@@ -182,6 +187,17 @@ impl Tracker {
             out.push(Signal::AssistantActive);
         }
         self.roles.insert(info.id.clone(), info.role.clone());
+        if info.time.completed.is_some() {
+            self.completed.insert(info.id.clone());
+        }
+        let (due, waiting): (Vec<Part>, Vec<Part>) =
+            std::mem::take(&mut self.waiting).into_iter().partition(|p| {
+                p.message_id() == Some(info.id.as_str()) && self.is_whole(p, &info.role)
+            });
+        self.waiting = waiting;
+        for part in due {
+            out.extend(self.tell(&part, &info.role));
+        }
         if let Some(usage) = token_usage(session_id, info)
             && self.emitted_usage.insert(info.id.clone())
         {
@@ -199,7 +215,14 @@ impl Tracker {
     /// parts had streamed in: only what was not already emitted comes out.
     pub fn catch_up(&mut self, session_id: &str, messages: &[MessageWithParts]) -> Vec<Signal> {
         let mut out = Vec::new();
-        for message in messages {
+        let start = self.resume_at(messages);
+        for (at, message) in messages.iter().enumerate() {
+            if at < start && message.info.time.completed.is_some() {
+                let cut = message.parts.iter().filter(|p| !is_final(p, &message.info.role));
+                self.emitted_parts.extend(cut.map(|p| p.id().to_owned()));
+            }
+            // The parts below are newer than what the stream showed of them.
+            self.waiting.retain(|p| p.message_id() != Some(message.info.id.as_str()));
             out.extend(self.message(session_id, &message.info));
             for part in &message.parts {
                 out.extend(self.part(session_id, part));
@@ -208,20 +231,72 @@ impl Tracker {
         out
     }
 
+    /// The first message this process streamed, else the last turn. An answer
+    /// stopped before that is an earlier process's to tell: the server would
+    /// put it below everything said since.
+    fn resume_at(&self, messages: &[MessageWithParts]) -> usize {
+        messages
+            .iter()
+            .position(|m| self.roles.contains_key(&m.info.id))
+            .or_else(|| messages.iter().rposition(|m| m.info.role == "user"))
+            .unwrap_or(0)
+    }
+
     fn part(&mut self, session_id: &str, part: &Part) -> Vec<Signal> {
         let role = part
             .message_id()
             .and_then(|id| self.roles.get(id))
             .map_or("assistant", String::as_str)
             .to_owned();
-        if !is_final(part, &role) {
-            return self.stream_delta(session_id, part, &role).into_iter().collect();
+        self.waiting.retain(|p| p.id() != part.id());
+        if is_final(part, &role)
+            && let Some(rest) = self.rest(part)
+        {
+            return vec![Signal::Rows(part_payloads(&rest, &role))];
         }
+        if self.is_whole(part, &role) {
+            return self.tell(part, &role);
+        }
+        if self.emitted_parts.contains(part.id()) {
+            return Vec::new();
+        }
+        if has_words(part) {
+            self.waiting.push(part.clone());
+        }
+        self.stream_delta(session_id, part, &role).into_iter().collect()
+    }
+
+    /// A part of a completed message has no more to come, even without an end:
+    /// a stopped answer never gets one.
+    fn is_whole(&self, part: &Part, role: &str) -> bool {
+        is_final(part, role)
+            || (has_words(part) && part.message_id().is_some_and(|id| self.completed.contains(id)))
+    }
+
+    /// The words of an ended part that came after what was told of it. An end
+    /// can trim the blanks the text ended in.
+    fn rest(&mut self, part: &Part) -> Option<Part> {
+        let told = self.cut.remove(part.id())?;
+        let mut rest = part.clone();
+        if let Part::Text { text, .. } | Part::Reasoning { text, .. } = &mut rest
+            && let Some(more) = text.strip_prefix(told.trim_end()).map(str::to_owned)
+        {
+            *text = more;
+        }
+        Some(rest)
+    }
+
+    fn tell(&mut self, part: &Part, role: &str) -> Vec<Signal> {
         self.streamed.remove(part.id());
         if !self.emitted_parts.insert(part.id().to_owned()) {
             return Vec::new();
         }
-        vec![Signal::Rows(part_payloads(part, &role))]
+        if let Part::Text { text, .. } | Part::Reasoning { text, .. } = part
+            && !is_final(part, role)
+        {
+            self.cut.insert(part.id().to_owned(), text.clone());
+        }
+        vec![Signal::Rows(part_payloads(part, role))]
     }
 
     /// The text a streaming assistant part grew by since its last snapshot,
@@ -237,9 +312,19 @@ impl Tracker {
             return None;
         }
         let seen = self.streamed.entry(id.clone()).or_default();
-        let delta = text.get(*seen..).filter(|d| !d.is_empty());
-        *seen = text.len();
+        let delta = text.strip_prefix(seen.as_str()).filter(|d| !d.is_empty());
+        text.clone_into(seen);
         delta.map(|delta| Signal::TextDelta { item_id: id.clone(), delta: delta.to_owned() })
+    }
+}
+
+/// A blank part is one whose words are still to come, not one to be told.
+fn has_words(part: &Part) -> bool {
+    match part {
+        Part::Text { text, synthetic: None | Some(false), .. } | Part::Reasoning { text, .. } => {
+            !text.trim().is_empty()
+        }
+        _ => false,
     }
 }
 
@@ -254,6 +339,8 @@ fn status_signal(kind: StatusKind) -> Signal {
     Signal::Tempo { tempo, detail }
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;

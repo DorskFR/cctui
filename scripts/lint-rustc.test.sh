@@ -32,5 +32,19 @@ check "a plain library is not linted a second time" "rustc src/lib.rs --crate-ty
 check "a program is linted by clippy" "clippy src/main.rs --crate-type bin --cap-lints warn" \
   CARGO_PKG_NAME=core "${run[@]}" src/main.rs --crate-type bin
 
+scoped=(STUB_DIR=/stub "GROUP_CRATES=tui" "NEEDED_CRATES=core tui")
+check "an affected package's tests compile" "clippy src/lib.rs --test --cap-lints warn" \
+  "${scoped[@]}" CARGO_PKG_NAME=tui "${run[@]}" src/lib.rs --test
+check "a needed library compiles" "rustc src/lib.rs --crate-type lib --cap-lints warn" \
+  "${scoped[@]}" CARGO_PKG_NAME=core "${run[@]}" src/lib.rs --crate-type lib
+check "the tests of a package the change does not reach are empty" "rustc /stub/stub.rs --test --cap-lints allow" \
+  "${scoped[@]}" CARGO_PKG_NAME=core "${run[@]}" src/lib.rs --test
+check "a package nothing affected needs is empty" "rustc /stub/stub.rs --crate-type lib --cap-lints allow" \
+  "${scoped[@]}" CARGO_PKG_NAME=daemon "${run[@]}" src/lib.rs --crate-type lib
+check "names are compared whole" "rustc /stub/stub.rs --crate-type lib --cap-lints allow" \
+  "${scoped[@]}" CARGO_PKG_NAME=cor "${run[@]}" src/lib.rs --crate-type lib
+check "build scripts always compile" "clippy build.rs --crate-type bin --cap-lints warn" \
+  "${scoped[@]}" CARGO_PKG_NAME=daemon CARGO_CRATE_NAME=build_script_build "${run[@]}" build.rs --crate-type bin
+
 [ "$failures" -eq 0 ] || exit 1
 echo "all lint-rustc cases passed"

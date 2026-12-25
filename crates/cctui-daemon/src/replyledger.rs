@@ -3,7 +3,7 @@
 //! A server that lost the link before it heard how a reply went sends it again
 //! under the same id. The agent must get it once, and the server its answer.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
@@ -40,13 +40,15 @@ struct Ledger {
     entries: Vec<Entry>,
     /// Those this process took: the others were cut short unless delivered.
     ours: HashSet<Uuid>,
+    /// Those that wait for their worker, with its session.
+    held: HashMap<Uuid, String>,
     store: Option<PathBuf>,
 }
 
 impl Ledger {
     fn open(store: Option<PathBuf>) -> Self {
         let entries = store.as_deref().map(crate::jsonfile::load).unwrap_or_default();
-        Self { entries, ours: HashSet::new(), store }
+        Self { entries, store, ..Self::default() }
     }
 
     /// `None` when `id` is new, and then remembered.
@@ -72,6 +74,7 @@ impl Ledger {
 
     /// A reply that failed here may be sent again.
     fn settle(&mut self, id: Uuid, ok: bool) {
+        self.held.remove(&id);
         let Some(at) = self.entries.iter().position(|e| e.id == id && !e.delivered) else { return };
         if ok {
             self.entries[at].delivered = true;
@@ -120,9 +123,21 @@ pub fn settle(id: Uuid, ok: bool) {
 }
 
 pub fn observe(event: &AdapterEvent) {
-    if let AdapterEvent::CommandResult { command_id, ok, .. } = event {
-        settle(*command_id, *ok);
+    match event {
+        AdapterEvent::CommandResult { command_id, ok, .. } => settle(*command_id, *ok),
+        AdapterEvent::ReplyHeld { local_id, command_id } => {
+            ledger().held.insert(*command_id, local_id.clone());
+        }
+        _ => {}
     }
+}
+
+/// What tells a server again that reply `id` is held: one that sends it a second time has lost
+/// what it heard the first time.
+#[must_use]
+pub fn still_held(id: Uuid) -> Option<AdapterEvent> {
+    let local_id = ledger().held.get(&id).cloned()?;
+    Some(AdapterEvent::ReplyHeld { local_id, command_id: id })
 }
 
 #[cfg(test)]
@@ -140,6 +155,21 @@ mod tests {
         ledger.settle(id, false);
         assert_eq!(ledger.take(id, 3), Some(Repeat::Delivered), "a late failure changes nothing");
         assert_eq!(ledger.take(Uuid::new_v4(), 3), None);
+    }
+
+    #[test]
+    fn a_held_reply_is_called_held_until_its_result() {
+        let id = Uuid::new_v4();
+        assert_eq!(repeated(id), None);
+        assert!(still_held(id).is_none());
+        observe(&AdapterEvent::ReplyHeld { local_id: "s".to_owned(), command_id: id });
+        for _ in 0..2 {
+            assert_eq!(repeated(id), Some(Repeat::Working));
+            assert!(matches!(still_held(id),
+                Some(AdapterEvent::ReplyHeld { local_id, command_id }) if local_id == "s" && command_id == id));
+        }
+        observe(&AdapterEvent::CommandResult { command_id: id, ok: true, error: None });
+        assert!(still_held(id).is_none());
     }
 
     #[test]

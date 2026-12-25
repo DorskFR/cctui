@@ -86,6 +86,8 @@ struct Partial {
     chunks: Vec<Option<Vec<u8>>>,
     bytes: usize,
     created: Instant,
+    /// When its last chunk came.
+    touched: Instant,
 }
 
 impl Partial {
@@ -164,7 +166,9 @@ impl Reassembler {
             chunks: vec![None; total as usize],
             bytes: 0,
             created: Instant::now(),
+            touched: Instant::now(),
         });
+        entry.touched = Instant::now();
         let slot = index as usize;
         match entry.chunks[slot].as_ref().map(Vec::len) {
             None => entry.bytes = entry.bytes.saturating_add(bytes.len()),
@@ -198,12 +202,15 @@ impl Reassembler {
         }
     }
 
-    /// Drop partial transfers older than `max_age`.
+    /// Drop partial transfers that got no chunk for `max_age`. One that is still coming in
+    /// over a slow link stays, or it would begin again and again.
     pub fn evict_older_than(&mut self, max_age: Duration) {
-        self.transfers.retain(|_, p| p.created.elapsed() < max_age);
+        self.transfers.retain(|_, p| p.touched.elapsed() < max_age);
     }
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;

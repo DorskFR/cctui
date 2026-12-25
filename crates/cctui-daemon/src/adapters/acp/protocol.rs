@@ -328,7 +328,7 @@ pub fn permission_response(options: &[PermissionOption], allow: bool) -> Value {
         });
     match picked {
         Some(o) => json!({ "outcome": { "outcome": "selected", "optionId": o.id } }),
-        None if allow => options.first().map_or(
+        None if allow => options.iter().find(|o| !o.kind.starts_with("reject")).map_or(
             json!({ "outcome": { "outcome": "cancelled" } }),
             |o| json!({ "outcome": { "outcome": "selected", "optionId": o.id } }),
         ),
@@ -349,6 +349,8 @@ pub fn auth_required_detail(row: &super::rows::AgentRow, machine: Option<&str>) 
     detail
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;

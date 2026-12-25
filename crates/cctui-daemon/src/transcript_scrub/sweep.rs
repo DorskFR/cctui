@@ -46,6 +46,12 @@ pub fn configure(cfg: &SecretScrubConfig) {
     *slot = Some(Running { key, stop });
 }
 
+/// The settings of the last `Reconcile`; `None` before the first one.
+#[must_use]
+pub fn last_config() -> Option<SecretScrubConfig> {
+    LAST_CONFIG.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
 /// The local sweep follows the main secret scrub: it never runs without it.
 pub(super) const fn sweeps(cfg: &SecretScrubConfig) -> bool {
     cfg.enabled && cfg.local_transcripts
@@ -96,8 +102,7 @@ fn sweep_once(cfg: &SecretScrubConfig, key: &str, stop: &CancellationToken) -> R
 /// the local sweep is off.
 #[must_use]
 pub fn audit_for_server(dry_run: bool) -> TranscriptAuditReport {
-    let user = LAST_CONFIG.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    let user = user.unwrap_or_default();
+    let user = last_config().unwrap_or_default();
     let mode = audit_mode(dry_run, &user);
     let cfg = SecretScrubConfig { enabled: true, ..user };
     let roots = Roots::of_machine();

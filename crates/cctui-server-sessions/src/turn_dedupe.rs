@@ -152,6 +152,24 @@ pub async fn release_refused(
     .map(|_| ())
 }
 
+/// Drops the claim of a command its daemon refused, whoever sent it: the page and the terminal app
+/// send the same turn again, and acked as a duplicate it would never reach the agent.
+pub async fn release_command(
+    pool: &PgPool,
+    machine_id: Uuid,
+    command_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM dispatched_turns t USING sessions s \
+         WHERE s.id = t.session_id AND s.machine_uuid = $1 AND t.command_id = $2",
+    )
+    .bind(machine_id)
+    .bind(command_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
 /// Prunes claims past their keep window.
 pub async fn sweep(pool: &PgPool) {
     let deleted =

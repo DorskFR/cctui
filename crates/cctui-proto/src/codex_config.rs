@@ -153,6 +153,8 @@ pub fn overrides_from_block(block: &str) -> Vec<(String, String)> {
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;

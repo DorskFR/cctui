@@ -24,7 +24,9 @@ use tokio_util::sync::CancellationToken;
 pub use self::audit::Finding;
 pub use self::liveness::Liveness;
 pub use self::rewrite::{FileOutcome, Mode, Stamp, process_file};
-pub use self::sweep::{Ledger, audit_for_server, compile, configure, scrub_machine, serve_audit};
+pub use self::sweep::{
+    Ledger, audit_for_server, compile, configure, last_config, scrub_machine, serve_audit,
+};
 
 pub const IDLE: Duration = Duration::from_mins(30);
 

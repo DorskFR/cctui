@@ -1263,6 +1263,10 @@ entries and a structured entry's `summary`.
 }
 ```
 
+The callback belongs to the user who dispatched, admins included. A dispatch
+made with a `CCTUI_ADMIN_TOKENS` token has no such user and gets no callback:
+use a key of a user account.
+
 The first declared outcome of a dispatch is the one delivered; later
 declarations still update the session row. A worker lost before declaring one
 still gets the failure body `{ task_id, status: "failed", error }` from the
@@ -1302,6 +1306,11 @@ models; each minus a two-minute margin):
 | under the TTL | `tick`  | the same session gets `[cctui keep-alive timer <at>] <prompt>` as its next turn at the due time. One pending tick per session: a new one replaces it.                                                                                                                                                                                                         |
 | past the TTL  | `event` | the prompt is queued as an inbox event (`source: timer`, `not_before` the due time) on the session's lane, or on its preset lane when a preset launched it, and the session is archived ten seconds later unless pinned. At the due time the lane delivers it like any inbox event: an archived session gets a follow-up session that inherits a brief of it. |
 
+A session is not archived, neither for a timer nor for silence nor by "archive
+when done", while a scheduled message, another event of its own lane or a tick
+is still to come for it: those would be lost with it. Once they are delivered
+and answered it is archived.
+
 Six ticks in a row without a human message are the limit; the seventh is
 refused. The agent reads one of:
 
@@ -1310,6 +1319,12 @@ refused. The agent reads one of:
 - `timer queued for <at>: the session is pinned, so it stays …` (event, pinned)
 - `timer already queued for <at>.` (the same call again)
 - `rejected: <reason>` (out of range, empty prompt, budget spent)
+
+A pinned session and a subagent stay open and get the prompt in place. The
+follow-up of an archived one keeps its limits for subagents, its effort and its
+labels, and is told which running subagents it takes over; one that a preset
+launched keeps the limits and has the preset's settings, whatever `on_stale`
+says about the preset's next run.
 
 ## Inbox events
 

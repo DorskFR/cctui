@@ -118,7 +118,7 @@ async function heardIn(page: Page, pcm: Buffer, clip: Buffer) {
 
 async function talk(page: Page, mode: 'voice' | 'whisper', echo: number, bargeIn = true) {
 	await page.addInitScript(room, echo);
-	await stubDrawer(page);
+	await stubDrawer(page, { turns: 3 });
 	await page.route('**/api/v1/settings', (r) =>
 		r.fulfill({ json: { data: { voice: { mode, bargeIn, replyDelayMs: 0, endOfTurnMs: 1500 } } } })
 	);

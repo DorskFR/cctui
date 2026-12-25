@@ -2761,12 +2761,19 @@ mod relay {
         let server = ServerClient::new(url);
         let stop = CancellationToken::new();
         let sock = cctui_daemon::agenttool::socket_for_launch().to_path_buf();
-        tokio::spawn(cctui_daemon::agenttool::serve(
-            sock,
+        let listening = tokio::spawn(cctui_daemon::agenttool::serve(
+            sock.clone(),
             server.clone(),
             MACHINE_KEY.to_owned(),
             stop.clone(),
         ));
+        // The agent calls as soon as it runs; the socket must be there first.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while tokio::net::UnixStream::connect(&sock).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
 
         let script = json!({ "turn": "relay", "capabilities": { "resume": true } });
         let exe = std::env::current_exe().unwrap().display().to_string();
@@ -2816,6 +2823,8 @@ mod relay {
         }
         h.finish().await;
         stop.cancel();
+        // The next test serves the same path: this one must have let go of it.
+        let _ = tokio::time::timeout(Duration::from_secs(10), listening).await;
         Ok(())
     }
 }

@@ -89,6 +89,26 @@ fn persona_rule(allowed: &[u64]) -> Result<Vec<SeccompRule>> {
     Ok(vec![SeccompRule::new(conditions).context("seccomp: persona rule")?])
 }
 
+/// Deny every x32 call number: x32 shares the architecture of x86-64, so the
+/// arch check passes and no rule knows its numbers. Kernels before 5.4 also take
+/// its numbers 512 to 547 without the bit; x86-64 has no calls there.
+#[cfg(target_arch = "x86_64")]
+fn deny_x32(program: &mut BpfProgram) {
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+    let step = |code, jt, jf, k| seccompiler::sock_filter { code, jt, jf, k };
+    // Behind the three steps of the arch check: load the number, go to the
+    // denial from the x32 bit on, skip it below 512 and above 547, deny.
+    let deny = u32::from(SeccompAction::Errno(libc::EPERM as u32));
+    let denial = [
+        step(0x20, 0, 0, 0),
+        step(0x35, 2, 0, X32_SYSCALL_BIT),
+        step(0x35, 0, 2, 512),
+        step(0x25, 1, 0, 547),
+        step(0x06, 0, 0, deny),
+    ];
+    *program = [&program[..3], &denial[..], &program[3..]].concat();
+}
+
 /// Build the denylist BPF program for a payload running as `worker_id` (used as
 /// both the uid and gid the worker is dropped to).
 ///
@@ -123,7 +143,10 @@ pub fn build(worker_id: u32) -> Result<(BpfProgram, Vec<&'static str>)> {
     )
     .context("building seccomp filter")?;
 
-    let program: BpfProgram = filter.try_into().context("compiling seccomp filter")?;
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    let mut program: BpfProgram = filter.try_into().context("compiling seccomp filter")?;
+    #[cfg(target_arch = "x86_64")]
+    deny_x32(&mut program);
     let names = blocked.iter().map(|b| b.name).collect();
     Ok((program, names))
 }
@@ -137,6 +160,8 @@ pub fn apply(worker_id: u32) -> Result<Vec<&'static str>> {
     Ok(names)
 }
 
+#[cfg(test)]
+mod every_case;
 #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod tests {
     use seccompiler::sock_filter;

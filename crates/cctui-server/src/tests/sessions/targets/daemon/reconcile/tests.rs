@@ -136,7 +136,10 @@ async fn secrets_are_masked_for_an_owner_who_never_saved_a_setting() {
         .await
         .unwrap();
     let state = crate::state::AppState::for_test(pool.clone());
-    assert!(super::load_scrub_config(&state, machine).await.enabled, "the page says it is on");
+    assert!(
+        super::load_scrub_config(&state, machine).await.unwrap().enabled,
+        "the page says it is on"
+    );
 
     sqlx::query(
         "INSERT INTO user_settings (user_id, version, data) \
@@ -146,7 +149,10 @@ async fn secrets_are_masked_for_an_owner_who_never_saved_a_setting() {
     .execute(&pool)
     .await
     .unwrap();
-    assert!(!super::load_scrub_config(&state, machine).await.enabled, "switched off stays off");
+    assert!(
+        !super::load_scrub_config(&state, machine).await.unwrap().enabled,
+        "switched off stays off"
+    );
     for sql in [
         "DELETE FROM sessions WHERE user_id = $1",
         "DELETE FROM machines WHERE user_id = $1",

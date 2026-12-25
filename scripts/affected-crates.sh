@@ -4,6 +4,8 @@
 #        affected-crates.sh --group server|rest
 #          The packages one CI test runner builds and tests: those with
 #          database tests (the server family and telemetry), or everything else.
+#        affected-crates.sh --needed <package>...
+#          These packages and every workspace package they depend on.
 #        affected-crates.sh test <package>... [-- <cargo test args>... [-- <test binary args>...]]
 #          Runs only these packages' test binaries out of one build of the
 #          workspace (or of CCTUI_TEST_BUILD): a -p selection of just these
@@ -37,6 +39,17 @@ if [ "${1:-}" = --group ]; then
     rest) printf '%s\n' "${members[@]}" | grep -vE "$db_group" ;;
     *) echo "affected-crates: unknown group '${2:-}'" >&2; exit 2 ;;
   esac
+  exit 0
+fi
+
+if [ "${1:-}" = --needed ]; then
+  shift
+  jq -r --arg names "$*" '
+    [.packages[].name] as $m
+    | (.packages | map({key: .name, value: [.dependencies[] | select(.path != null) | .name | select(IN($m[]))]})
+      | from_entries) as $deps
+    | def close: (. + [.[] | $deps[.][]] | unique) as $more | if $more == unique then $more else ($more | close) end;
+      $names | split(" ") | close | .[]' <<<"$meta"
   exit 0
 fi
 
