@@ -174,6 +174,9 @@ fn delivery_status(d: Delivery) -> Result<(), AppError> {
         Delivery::Offline => {
             Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, "peer session offline"))
         }
+        Delivery::FollowupStarting => {
+            Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, "peer session is being continued"))
+        }
     }
 }
 
@@ -332,7 +335,7 @@ pub async fn messages<S: ExtrasContext>(
     };
     let status = match delivery {
         Delivery::Delivered | Delivery::HeldCold => "delivered",
-        Delivery::Offline => "queued",
+        Delivery::Offline | Delivery::FollowupStarting => "queued",
         Delivery::Archived | Delivery::Ended => "failed",
     };
     settle(state.pool(), row, status).await;
@@ -568,6 +571,7 @@ mod tests {
             (Delivery::Archived, StatusCode::CONFLICT),
             (Delivery::Ended, StatusCode::CONFLICT),
             (Delivery::Offline, StatusCode::SERVICE_UNAVAILABLE),
+            (Delivery::FollowupStarting, StatusCode::SERVICE_UNAVAILABLE),
         ] {
             assert_eq!(delivery_status(d).unwrap_err().status(), code);
         }

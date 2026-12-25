@@ -215,6 +215,38 @@ async fn a_session_that_runs_on_after_its_archive_never_posts_as_the_human() {
     cleanup(&f).await;
 }
 
+#[tokio::test]
+async fn a_post_says_which_member_a_followup_is_replacing() {
+    use cctui_server_sessions::followup_op::{Begun, NewOp, begin};
+
+    let Some(f) = fixture("room_post_followup").await else { return };
+    let (stays, leaves) = (session(&f).await, session(&f).await);
+    join(&f, &stays).await.unwrap();
+    let room = join(&f, &leaves).await.unwrap();
+    let op = NewOp {
+        source: &leaves,
+        owner: Some(f.user),
+        key: "k1",
+        reason: cctui_proto::api::followup::FollowupReason::Manual,
+        instruction: "go on",
+        archive_source: true,
+        command_id: Uuid::new_v4(),
+    };
+    assert!(matches!(begin(&f.pool, &op).await.unwrap(), Begun::Started(_)));
+    let (tx, mut frames) = tokio::sync::mpsc::channel(16);
+    f.state.bus.register_daemon(f.machine, Uuid::new_v4(), tx);
+
+    let room = load(&f.pool, room, f.user).await.unwrap().unwrap();
+    let cast = post(&f.state, &room, None, "the gate is green").await.unwrap();
+    let outcome = |id: &str| cast.receipts.iter().find(|r| r.session_id == id).unwrap().outcome;
+    assert_eq!(outcome(&stays), "delivered");
+    assert_eq!(outcome(&leaves), "followup_starting");
+    assert_eq!(cast.delivered(), 1);
+    assert!(frames.try_recv().is_ok());
+    assert!(frames.try_recv().is_err(), "the session being replaced takes no turn");
+    cleanup(&f).await;
+}
+
 async fn rooms_of(f: &Fixture, id: &str) -> Vec<Uuid> {
     rooms_of_session(&f.pool, id).await.unwrap().into_iter().map(|(id, _)| id).collect()
 }
