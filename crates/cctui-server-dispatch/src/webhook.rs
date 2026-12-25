@@ -25,7 +25,7 @@ use cctui_proto::backoff::Backoff;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-use crate::dispatch::DispatchContext;
+use crate::dispatch::{DispatchContext, DispatchEvent, DispatchNotification};
 use crate::dispatchers::HandleStatus;
 use cctui_server_kernel::store::sessions::SessionRowStatus;
 
@@ -557,8 +557,7 @@ pub async fn forget_unplaced(pool: &sqlx::PgPool, session_id: &str) {
     fields(webhook_id = %row.id, session_id = %row.session_id)
 )]
 async fn deliver(state: &impl DispatchContext, row: &PendingRow, payload: &serde_json::Value) {
-    let (id, url, secret, attempts) =
-        (row.id, row.notify_url.as_str(), row.secret.as_deref(), row.attempts);
+    let (id, url, secret) = (row.id, row.notify_url.as_str(), row.secret.as_deref());
     let body = serde_json::to_vec(payload).unwrap_or_default();
     let mut req =
         delivery_client().post(url).header("content-type", "application/json").body(body.clone());
@@ -594,9 +593,10 @@ async fn deliver(state: &impl DispatchContext, row: &PendingRow, payload: &serde
         other => {
             let err = match other {
                 Ok(resp) => format!("non-success status {}", resp.status()),
-                Err(e) => format!("transport error: {e}"),
+                // The URL may carry the secret of whoever waits there.
+                Err(e) => format!("transport error: {}", e.without_url()),
             };
-            schedule_retry(state, id, attempts, &err).await;
+            schedule_retry(state, row, &err).await;
         }
     }
 }
@@ -609,13 +609,37 @@ fn refused_for_good(status: reqwest::StatusCode) -> bool {
         && status != reqwest::StatusCode::TOO_MANY_REQUESTS
 }
 
+/// Tells the dispatch's owner that whoever waits for this run heard nothing.
+fn lost_callback(row: &PendingRow, attempts: i32, err: &str) -> DispatchNotification {
+    let host = reqwest::Url::parse(&row.notify_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "the caller".to_owned());
+    DispatchNotification {
+        event: DispatchEvent::CallbackLost,
+        session_id: row.session_id.clone(),
+        title: format!("Result not delivered to {host}"),
+        message: format!(
+            "session: {}\ntask: {}\ngave up after {attempts} attempts: {err}",
+            row.session_id, row.task_id
+        ),
+        owner: row.user_id,
+        registered: row.session_status.is_some(),
+    }
+}
+
 /// Bump the attempt count and either schedule the next backoff attempt or
 /// dead-letter the row once the budget is exhausted.
-#[tracing::instrument(target = "otel", skip_all, fields(webhook_id = %id, attempts = attempts))]
-async fn schedule_retry(state: &impl DispatchContext, id: uuid::Uuid, attempts: i32, err: &str) {
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(webhook_id = %row.id, attempts = row.attempts)
+)]
+async fn schedule_retry(state: &impl DispatchContext, row: &PendingRow, err: &str) {
+    let (id, attempts) = (row.id, row.attempts);
     let next = attempts + 1;
     if next >= MAX_ATTEMPTS {
-        let _ = sqlx::query(
+        let died = sqlx::query(
             "UPDATE session_webhooks SET state = 'dead', attempts = $2, last_error = $3 \
              WHERE id = $1 AND payload IS NOT NULL",
         )
@@ -629,6 +653,9 @@ async fn schedule_retry(state: &impl DispatchContext, id: uuid::Uuid, attempts: 
             attempts = next,
             "completion webhook dead-lettered after exhausting retries: {err}"
         );
+        if died.is_ok_and(|done| done.rows_affected() == 1) {
+            state.notify(lost_callback(row, next, err));
+        }
         return;
     }
     let backoff = retry_schedule().delay_secs_for(u32::try_from(attempts).unwrap_or(u32::MAX));

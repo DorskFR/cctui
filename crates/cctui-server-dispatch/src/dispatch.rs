@@ -17,6 +17,8 @@ pub enum DispatchEvent {
     Received,
     Forwarded,
     Failed,
+    /// The caller's URL never took the result of a run.
+    CallbackLost,
 }
 
 /// Optional host notification; the full host retains its configured delivery.

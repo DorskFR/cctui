@@ -86,7 +86,7 @@ impl cctui_server_dispatch::hooks::DispatchSessionArchive for AppState {
 const fn notice_kind(event: DispatchEvent) -> &'static str {
     match event {
         DispatchEvent::Received | DispatchEvent::Forwarded => kind::DISPATCH_INFO,
-        DispatchEvent::Failed => kind::DISPATCH_FAILED,
+        DispatchEvent::Failed | DispatchEvent::CallbackLost => kind::DISPATCH_FAILED,
     }
 }
 
@@ -96,6 +96,8 @@ pub fn dispatch_notice(owner: uuid::Uuid, notice: DispatchNotification) -> NewNo
         DispatchEvent::Received => ("info", "inbox_tray", "dispatch"),
         DispatchEvent::Forwarded => ("info", "white_check_mark", "dispatch"),
         DispatchEvent::Failed => ("critical", "rotating_light", kind::DISPATCH_FAILED),
+        // Beside the notice of the failed run, not in its place.
+        DispatchEvent::CallbackLost => ("high", "warning", "dispatch_callback"),
     };
     NewNotification {
         severity,

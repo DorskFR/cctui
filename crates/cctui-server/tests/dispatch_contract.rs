@@ -896,6 +896,31 @@ async fn an_outcome_revives_a_superseded_callback_but_never_replaces_a_death_ver
 }
 
 #[tokio::test]
+async fn a_callback_that_dies_undelivered_is_announced_once() {
+    let Some(f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
+    let pool = &f.host.pool;
+    sqlx::query(
+        "INSERT INTO session_webhooks (session_id, notify_url, task_id, state, payload, \
+         attempts, next_attempt_at) \
+         VALUES ('lost', 'https://127.0.0.1:1/hook', 'T-1', 'pending', '{}', 9, now())",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let announced = || f.host.callbacks.lock().unwrap().iter().filter(|c| **c == "notify").count();
+    for (state, notices) in [("pending", 0), ("dead", 1), ("dead", 1)] {
+        sqlx::query("UPDATE session_webhooks SET next_attempt_at = now()")
+            .execute(pool)
+            .await
+            .unwrap();
+        cctui_server_dispatch::webhook::sweep(&f.host).await;
+        let now: String =
+            sqlx::query_scalar("SELECT state FROM session_webhooks").fetch_one(pool).await.unwrap();
+        assert_eq!((now.as_str(), announced()), (state, notices));
+    }
+}
+
+#[tokio::test]
 async fn a_second_run_under_one_session_id_reports_its_own_outcome() {
     use cctui_proto::api::outcome::DeclareOutcomeRequest;
     use cctui_server_dispatch::webhook::queue_outcome;
