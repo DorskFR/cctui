@@ -209,6 +209,36 @@ async fn a_remove_racing_a_reply_on_one_session_runs_after_the_reply() {
     assert!(at("reply") < at("kill"), "the worker is killed only after the reply: {order:?}");
 }
 
+/// A message queued behind another is not typed any more once the session is removed.
+#[tokio::test]
+async fn a_removal_drops_a_message_not_typed_yet() {
+    let (mut d, mut rx) = driver();
+    d.cfg.claude_bin = "/nonexistent/claude-bin".to_owned();
+    let release = Arc::new(Notify::new());
+    let ops = fake_daemon(&d, "d5d5d5d5", Arc::clone(&release));
+    let session = live(&mut d, "d5d5d5d5");
+    let events = d.events.clone();
+    for text in ["on its way", "too late"] {
+        d.route_command(&events, reply(&session, text).0).await;
+    }
+    let remove_id = uuid::Uuid::new_v4();
+    let remove = AdapterCommand::Remove {
+        local_id: session.clone(),
+        command_id: Some(remove_id),
+        initiator: RemoveInitiator::User,
+    };
+    d.route_command(&events, remove).await;
+    until_op(&ops, "d5d5d5d5", "reply", 1).await;
+    // One permit for each reply that comes, so that a wrong second one shows instead of hanging.
+    release.notify_one();
+    finish_next_lane(&mut d).await;
+    release.notify_one();
+    while next_result(&mut d, &mut rx).await != remove_id {}
+    let typed: Vec<_> =
+        ops_for(&ops, "d5d5d5d5").into_iter().filter(|(op, _)| op == "reply").collect();
+    assert_eq!(typed, [("reply".to_owned(), "on its way".to_owned())]);
+}
+
 /// A worker with a permission prompt over a typed message. The prompt goes with `1`, the message
 /// with the Enter after its `answer` keys. Returns every key typed.
 fn worker_with_a_prompt(d: &Driver, answer: usize) -> Arc<Mutex<Vec<u8>>> {
