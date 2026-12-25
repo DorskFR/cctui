@@ -267,7 +267,7 @@ fn values_that_overlap_leave_nothing() {
 fn start(sid: &str, dir: Option<&str>, key: Option<&str>) {
     let extra = key.map_or(Value::Null, |key| json!({"spawn_key": key}));
     let meta = SessionMeta { working_dir: dir.map(str::to_owned), extra, ..SessionMeta::default() };
-    mask_event(AdapterEvent::SessionStarted { local_id: sid.to_owned(), meta });
+    let _ = mask_event(AdapterEvent::SessionStarted { local_id: sid.to_owned(), meta });
 }
 
 fn command(kind: &str, dir: Option<&str>, key: Option<&str>, value: &str) {
@@ -337,7 +337,10 @@ fn a_session_hides_its_own_values() {
                     known[1].push(one);
                 }
                 _ => {
-                    mask_event(AdapterEvent::TurnEnd { local_id: SIDS[0].to_owned(), ts: None });
+                    let _ = mask_event(AdapterEvent::TurnEnd {
+                        local_id: SIDS[0].to_owned(),
+                        ts: None,
+                    });
                 }
             }
         }

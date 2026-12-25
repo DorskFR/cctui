@@ -94,8 +94,9 @@ fn line_mark(line: &str) -> String {
         .collect()
 }
 
-/// Hosts whose links name a document by 44 random characters; what follows the host is its path.
-const LINK_HOSTS: [&str; 2] = ["://docs.google.com", "://drive.google.com"];
+/// Hosts whose links name a document by 44 random characters; the run begins with the `com`
+/// of the host.
+const LINK_HOSTS: [&str; 2] = ["://docs.google.", "://drive.google."];
 
 /// `sha`, `sha256`, `shasum`, `shake256`, but not the start of `shared`.
 fn names_a_digest(label: &str) -> bool {
@@ -124,7 +125,7 @@ pub fn base64_secret(hay: &str, start: usize, end: usize) -> bool {
     let b = run.as_bytes();
     if b.len() < MIN_BASE64_LEN
         || SRI_PREFIXES.iter().any(|p| run.starts_with(p))
-        || LINK_HOSTS.iter().any(|host| hay[..start].ends_with(host))
+        || (run.starts_with("com/") && LINK_HOSTS.iter().any(|host| hay[..start].ends_with(host)))
         || in_public_oauth_param(hay, start, end)
     {
         return false;
