@@ -230,6 +230,55 @@ async fn the_callback_of_another_user_is_not_replaced() {
     assert_eq!(kept, want);
 }
 
+/// The same dispatch twice at once: the one that is refused must not take the
+/// callback of the one that was placed, whichever came first.
+#[tokio::test]
+async fn a_refused_repeat_leaves_the_callback_of_the_placed_run() {
+    use cctui_server_dispatch::dispatch::DispatchContext as _;
+    use cctui_server_dispatch::webhook::forget_unplaced;
+    let Some(url) = crate::routes::gateway::test_db_url("dispatch_refused_repeat") else { return };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let state = crate::state::AppState::for_test(pool.clone());
+    let person = seed_user(&pool).await;
+    let request: cctui_proto::api::DispatchRequest = serde_json::from_value(serde_json::json!({
+        "dispatcher": "worker",
+        "notify_url": "https://1.1.1.1/hook",
+        "payload": {},
+    }))
+    .unwrap();
+    let ctx = cctui_server_kernel::auth::AuthContext {
+        user_id: person,
+        key_id: uuid::Uuid::new_v4(),
+        machine_id: None,
+        scopes: std::iter::once(cctui_server_kernel::auth::Scope::Dispatch).collect(),
+        expires_at: None,
+    };
+    let session = uuid::Uuid::new_v4().to_string();
+    let register = async || state.register_completion_webhook(&ctx, &request, &session).await;
+    let left = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM session_webhooks WHERE session_id = $1")
+            .bind(&session)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+
+    let first = register().await.expect("a new callback");
+    assert_eq!(register().await, None, "the repeat found it and takes nothing back");
+    forget_unplaced(&pool, &session, first).await;
+    assert_eq!(left().await, 1, "the repeat took it over and may have been placed");
+
+    sqlx::query("DELETE FROM session_webhooks WHERE session_id = $1")
+        .bind(&session)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let alone = register().await.expect("a new callback");
+    forget_unplaced(&pool, &session, alone).await;
+    assert_eq!(left().await, 0, "a refused dispatch on its own leaves none");
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(person).execute(&pool).await.ok();
+}
+
 /// An admin who is a person gets the callback; the env admin token, whose
 /// reserved user is no one, does not.
 #[tokio::test]

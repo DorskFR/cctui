@@ -51,12 +51,13 @@ pub trait DispatchContext:
     fn spawn_default_capability(
         &self,
     ) -> impl std::future::Future<Output = cctui_proto::api::SpawnCapability> + Send;
+    /// When it wrote a new callback; `None` without one, or when the session had it.
     fn register_completion_webhook(
         &self,
         ctx: &AuthContext,
         req: &DispatchRequest,
         session: &str,
-    ) -> impl std::future::Future<Output = ()> + Send;
+    ) -> impl std::future::Future<Output = Option<chrono::DateTime<chrono::Utc>>> + Send;
     fn remember_dispatch_context(
         &self,
         ctx: &AuthContext,
@@ -1775,7 +1776,7 @@ pub async fn execute_dispatch(
     }
 
     attach_hook_policy(state, &req, &v.session_id, &mut v.forwarded_payload).await?;
-    state
+    let callback = state
         .register_completion_webhook(ctx, &req, &v.session_id)
         .instrument(step("register_completion_webhook"))
         .await;
@@ -1797,8 +1798,11 @@ pub async fn execute_dispatch(
         forward_recorded(state, &req, &v, &record)
     })
     .await;
-    if out.is_err() && !outcome_unknown(&out) {
-        crate::webhook::forget_unplaced(state.dispatch_pool(), &v.session_id).await;
+    if let Some(written_at) = callback
+        && out.is_err()
+        && !outcome_unknown(&out)
+    {
+        crate::webhook::forget_unplaced(state.dispatch_pool(), &v.session_id, written_at).await;
     }
     out
 }
