@@ -704,6 +704,8 @@ pub(super) struct LaunchEnv {
     /// The server's record of the session's launch policy; `None` when the
     /// pull did not happen or the server predates it.
     pub hook_policy: Option<cctui_proto::hook_policy::SessionHookPolicy>,
+    /// The permission mode the server has stored, `None` likewise.
+    pub permission_mode: Option<cctui_proto::adapter::PermissionMode>,
 }
 
 /// Resolve a launch env into a full [`LaunchEnv`] from the server pull, shared
@@ -763,6 +765,7 @@ pub(super) async fn resolve_launch_env_for(
                 context: resp.context,
                 pulled: true,
                 hook_policy: resp.hook_policy,
+                permission_mode: resp.permission_mode,
             })
         }
         Err(e) => {
