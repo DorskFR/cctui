@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { session, stubApi, watch } from './tiles.fixture';
+import { resize, session, stubApi, watch } from './tiles.fixture';
 
 const SHOTS = process.env.USAGE_AXIS_SHOTS;
 
@@ -96,14 +96,16 @@ test('usage chart axis never overlaps in the 460px stats dock', async ({ page })
 	expect(errors).toEqual([]);
 });
 
-for (const width of [1600, 460]) {
-	test(`usage chart axis never overlaps on the home page at ${width}px`, async ({ page }) => {
-		const errors = watch(page);
-		await page.setViewportSize({ width, height: 1000 });
-		await stub(page);
-		await page.goto('/', { waitUntil: 'domcontentloaded' });
-		await expect(page.locator('.chart')).toBeVisible({ timeout: 30_000 });
-		await checkRanges(page, `home-${width}`, '[data-journey="range"]');
-		expect(errors).toEqual([]);
-	});
-}
+test('usage chart axis never overlaps on the home page at 1600px and 460px', async ({ page }) => {
+	const errors = watch(page);
+	await page.setViewportSize({ width: 1600, height: 1000 });
+	await stub(page);
+	await page.goto('/', { waitUntil: 'domcontentloaded' });
+	await expect(page.locator('.chart')).toBeVisible({ timeout: 30_000 });
+	for (const width of [1600, 460])
+		await test.step(`${width}px`, async () => {
+			await resize(page, { width, height: 1000 });
+			await checkRanges(page, `home-${width}`, '[data-journey="range"]');
+		});
+	expect(errors).toEqual([]);
+});

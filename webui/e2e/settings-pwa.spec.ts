@@ -5,8 +5,9 @@ type Icon = { src: string; sizes: string; type: string; purpose?: string };
 
 test.beforeEach(({ page }) => stubDrawer(page));
 
-test('the web manifest is linked, served as a manifest and installable', async ({ page, request }) => {
+test('the web manifest is linked, served as a manifest and installable, and the iOS install explained', async ({ page, request }) => {
 	await page.goto('/settings/notifications');
+	await expect(page.getByText('Add to Home Screen').filter({ visible: true })).toHaveCount(1);
 	const href = await page.locator('link[rel="manifest"]').getAttribute('href');
 	expect(href).toMatch(/manifest\.webmanifest$/);
 
@@ -73,9 +74,4 @@ test.describe('service worker', () => {
 		}
 		expect(shells.size).toBe(1);
 	});
-});
-
-test('notifications settings explain the iOS home-screen install', async ({ page }) => {
-	await page.goto('/settings/notifications');
-	await expect(page.getByText('Add to Home Screen').filter({ visible: true })).toHaveCount(1);
 });

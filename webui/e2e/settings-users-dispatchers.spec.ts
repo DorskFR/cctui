@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { ALL_FEATURES } from '../src/lib/features.fixture';
-import { session, stubApi } from './tiles.fixture';
+import { visit } from './drawer.fixture';
+import { resize, session, stubApi } from './tiles.fixture';
 
 // Keeps the Instance sections this spec does not stub from calling their endpoints.
 const OFF = ['self_update', 'child_sessions', 'voice', 'plugins', 'uploads', 'profiles'];
@@ -74,27 +75,30 @@ const nav = (page: Page, slug: string) =>
 const bob = (page: Page) => pane(page, 'users').locator('[data-journey="user"][data-journey-key="bob"]');
 const worker = (page: Page) => pane(page, 'dispatchers').getByText('acme-kube');
 
-for (const width of [390, 1280]) {
-	test(`${width}px: users and dispatchers are pages, not sheets, and fit the width`, async ({ page }) => {
-		await page.setViewportSize({ width, height: 844 });
-		await stubServer(page, 'admin');
-		const overflow = () =>
-			page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-		await page.goto('/settings/users');
-		await expect(bob(page)).toBeVisible();
-		expect(await overflow()).toBeLessThanOrEqual(0);
-		await bob(page).click();
-		await expect(pane(page, 'users').locator('[data-journey="tab"]')).toBeVisible();
-		expect(await overflow()).toBeLessThanOrEqual(0);
+test('users and dispatchers are pages, not sheets, and fit the width', async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	await stubServer(page, 'admin');
+	const overflow = () =>
+		page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+	await page.goto('/settings/users');
+	for (const width of [390, 1280])
+		await test.step(`${width}px`, async () => {
+			await resize(page, { width, height: 844 });
+			await visit(page, '/settings/users');
+			await expect(bob(page)).toBeVisible();
+			expect(await overflow()).toBeLessThanOrEqual(0);
+			await bob(page).click();
+			await expect(pane(page, 'users').locator('[data-journey="tab"]')).toBeVisible();
+			expect(await overflow()).toBeLessThanOrEqual(0);
 
-		await page.goto('/settings/dispatchers');
-		await expect(worker(page)).toBeVisible();
-		expect(await overflow()).toBeLessThanOrEqual(0);
-		await expect(page.locator('dialog[open]')).toHaveCount(0);
-	});
-}
+			await visit(page, '/settings/dispatchers');
+			await expect(worker(page)).toBeVisible();
+			expect(await overflow()).toBeLessThanOrEqual(0);
+			await expect(page.locator('dialog[open]')).toHaveCount(0);
+		});
+});
 
-test('an admin reaches both pages from the settings navigation, each reading its own data only', async ({ page }) => {
+test('an admin reaches both pages from the navigation, each reading its own data only, and from the search; a new key does not come back', async ({ page }) => {
 	await page.setViewportSize({ width: 1280, height: 900 });
 	const calls = await stubServer(page, 'admin');
 	await page.goto('/settings/appearance');
@@ -108,6 +112,35 @@ test('an admin reaches both pages from the settings navigation, each reading its
 	await expect(page).toHaveURL(/\/settings\/dispatchers$/);
 	await expect(worker(page)).toBeVisible();
 	await expect(bob(page)).toHaveCount(0);
+
+	await test.step('a new key stays up until it is closed, and does not come back after leaving the page', async () => {
+		await nav(page, 'appearance').click();
+		await expect(page).toHaveURL(/\/settings\/appearance$/);
+		await nav(page, 'users').click();
+		await pane(page, 'users').getByRole('button', { name: 'New user' }).click();
+		await page.locator('dialog[open] input').fill('carol');
+		await page.locator('dialog[open]').getByRole('button', { name: 'Create user' }).click();
+		const secret = page.locator('dialog[open]').getByText(NEW_KEY);
+		await expect(secret).toBeVisible();
+		await expect(nav(page, 'dispatchers').click({ timeout: 1_000 })).rejects.toThrow();
+		await expect(secret).toBeVisible();
+
+		await page.goBack();
+		await expect(page).toHaveURL(/\/settings\/appearance$/);
+		await expect(page.getByText(NEW_KEY)).toHaveCount(0);
+		await page.goForward();
+		await expect(bob(page)).toBeVisible();
+		await expect(page.getByText(NEW_KEY)).toHaveCount(0);
+	});
+	await test.step('the settings search finds both pages', async () => {
+		await nav(page, 'appearance').click();
+		await expect(page).toHaveURL(/\/settings\/appearance$/);
+		const search = page.locator('nav.toc input[type="search"]');
+		await search.fill('dispatch policy');
+		await expect(page).toHaveURL(/\/settings\/users$/);
+		await search.fill('dispatchers');
+		await expect(page).toHaveURL(/\/settings\/dispatchers$/);
+	});
 });
 
 // Which anchor goes where is settings.logic.test.ts; here, each page that forwards.
@@ -149,36 +182,4 @@ test('a non-admin opening an admin page gets no nav entry, no panel and no reque
 			expect(calls).toEqual([]);
 		});
 	}
-});
-
-test('a new key stays up until it is closed, and does not come back after leaving the page', async ({ page }) => {
-	await page.setViewportSize({ width: 1280, height: 900 });
-	await stubServer(page, 'admin');
-	await page.goto('/settings/appearance');
-	await nav(page, 'users').click();
-	await pane(page, 'users').getByRole('button', { name: 'New user' }).click();
-	await page.locator('dialog[open] input').fill('carol');
-	await page.locator('dialog[open]').getByRole('button', { name: 'Create user' }).click();
-	const secret = page.locator('dialog[open]').getByText(NEW_KEY);
-	await expect(secret).toBeVisible();
-	await expect(nav(page, 'dispatchers').click({ timeout: 1_000 })).rejects.toThrow();
-	await expect(secret).toBeVisible();
-
-	await page.goBack();
-	await expect(page).toHaveURL(/\/settings\/appearance$/);
-	await expect(page.getByText(NEW_KEY)).toHaveCount(0);
-	await page.goForward();
-	await expect(bob(page)).toBeVisible();
-	await expect(page.getByText(NEW_KEY)).toHaveCount(0);
-});
-
-test('the settings search finds both pages', async ({ page }) => {
-	await page.setViewportSize({ width: 1280, height: 900 });
-	await stubServer(page, 'admin');
-	await page.goto('/settings/appearance');
-	const search = page.locator('nav.toc input[type="search"]');
-	await search.fill('dispatch policy');
-	await expect(page).toHaveURL(/\/settings\/users$/);
-	await search.fill('dispatchers');
-	await expect(page).toHaveURL(/\/settings\/dispatchers$/);
 });

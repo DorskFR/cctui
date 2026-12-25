@@ -50,10 +50,13 @@ async function openList(page: Page) {
 	await page.locator(`[data-session-id="${SESSIONS[0].id}"]`).waitFor();
 }
 
-test('an error toast leaves the bottom nav tappable', async ({ page }) => {
+test('an error toast leaves the bottom nav tappable, and the router scroll capture error makes none', async ({ page }) => {
 	await openList(page);
+	await raise(page, `can't access property "scroll", F[e] is undefined`, 'TypeError');
 	await raise(page, 'boom');
 	await toastSettled(page);
+	await expect(toast(page)).toHaveCount(1);
+	await expect(toast(page)).toContainText('boom');
 
 	const hits = await hitsAtCentre(page, 'nav [data-journey="nav"]');
 	expect(hits.length).toBeGreaterThan(0);
@@ -83,13 +86,4 @@ test('an error toast leaves the composer Send button tappable', async ({ page })
 	const composerTop = (await page.locator('[data-journey="composer"]').boundingBox())!.y;
 	const toastBox = (await toast(page).first().boundingBox())!;
 	expect(toastBox.y + toastBox.height).toBeLessThanOrEqual(composerTop + 1);
-});
-
-test('the router scroll capture error is not toasted', async ({ page }) => {
-	await openList(page);
-	await raise(page, `can't access property "scroll", F[e] is undefined`, 'TypeError');
-	await raise(page, 'boom');
-	await toastSettled(page);
-	await expect(toast(page)).toHaveCount(1);
-	await expect(toast(page)).toContainText('boom');
 });

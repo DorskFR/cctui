@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { waitForDrawerOpen } from './drawer.fixture';
+import { visit, waitForDrawerOpen } from './drawer.fixture';
 import { resize, session, stubApi, transcript } from './tiles.fixture';
 
 const NAME = 'header layout stress session with a rather long descriptive title';
@@ -255,8 +255,9 @@ const PHONES = [
 	{ width: 360, height: 800 },
 	{ width: 390, height: 844 }
 ];
+const WIDTHS = [...PHONES, { width: 1280, height: 900 }];
 
-test('on a phone the drawer header is two rows, nothing overlaps, and the provider popover fits', async ({ page }) => {
+test('the drawer header is two rows on a phone and one at 1280px, nothing overlaps, and the provider popover fits', async ({ page }) => {
 	await open(page, PHONES[0]);
 	for (const viewport of PHONES) {
 		const w = viewport.width;
@@ -283,9 +284,34 @@ test('on a phone the drawer header is two rows, nothing overlaps, and the provid
 			await shutDetails(page);
 		});
 	}
+	await test.step('1280px: header and toolbar are one row each, the pill spelled out', async () => {
+		await resize(page, { width: 1280, height: 900 });
+		await checkLayout(page, 1280);
+
+		const pill = page.locator('[data-journey="head-details"]');
+		await expect(pill.getByTestId('provider-pill-model')).toHaveText('opus-5-5[1m] · high');
+		await expect(pill.getByTestId('provider-pill-context')).toHaveText('28%');
+		await expect(pill.getByTestId('provider-pill-cost')).toHaveText('Σ30.2M');
+		await checkQuickToggles(page);
+		await checkQuickLabels(page, true);
+		await expect(page.locator('[data-journey="header"] .tsub')).toContainText('feature/a-really-long');
+		await shoot(page, 'drawer-header-1280.png');
+
+		const header = page.locator('[data-journey="header"]');
+		await expect(header.getByLabel('Pin session')).toHaveCount(0);
+		await header.locator('[data-journey="actions"]').click();
+		await expect(page.getByRole('menuitemcheckbox', { name: 'Pin session' })).toBeVisible();
+		await expect(page.getByRole('menuitem', { name: 'Labels' })).toBeVisible();
+		await expect(page.getByRole('menuitem', { name: 'Archive' })).toBeVisible();
+		await header.locator('[data-journey="actions"]').click();
+
+		await pill.click();
+		await checkPanel(page, 1280);
+		await shoot(page, 'drawer-header-1280-details.png', '[data-journey="head-details"] + [popover]');
+	});
 });
 
-test('a nearly empty window still draws a readable meter', async ({ page }) => {
+test('a nearly empty window still draws a readable meter, and a long model option never scrolls the popover sideways', async ({ page }) => {
 	await open(page, PHONES[0], FRESH);
 	for (const viewport of PHONES) {
 		const w = viewport.width;
@@ -313,70 +339,43 @@ test('a nearly empty window still draws a readable meter', async ({ page }) => {
 			await shutDetails(page);
 		});
 	}
-});
-
-test('1280px: header and toolbar are one row each, the pill spelled out', async ({ page }) => {
-	await open(page, { width: 1280, height: 900 });
-	await checkLayout(page, 1280);
-
-	const pill = page.locator('[data-journey="head-details"]');
-	await expect(pill.getByTestId('provider-pill-model')).toHaveText('opus-5-5[1m] · high');
-	await expect(pill.getByTestId('provider-pill-context')).toHaveText('28%');
-	await expect(pill.getByTestId('provider-pill-cost')).toHaveText('Σ30.2M');
-	await checkQuickToggles(page);
-	await checkQuickLabels(page, true);
-	await expect(page.locator('[data-journey="header"] .tsub')).toContainText('feature/a-really-long');
-	await shoot(page, 'drawer-header-1280.png');
-
-
-	const header = page.locator('[data-journey="header"]');
-	await expect(header.getByLabel('Pin session')).toHaveCount(0);
-	await header.locator('[data-journey="actions"]').click();
-	await expect(page.getByRole('menuitemcheckbox', { name: 'Pin session' })).toBeVisible();
-	await expect(page.getByRole('menuitem', { name: 'Labels' })).toBeVisible();
-	await expect(page.getByRole('menuitem', { name: 'Archive' })).toBeVisible();
-	await header.locator('[data-journey="actions"]').click();
-
-	await pill.click();
-	await checkPanel(page, 1280);
-	await shoot(page, 'drawer-header-1280-details.png', '[data-journey="head-details"] + [popover]');
-});
-
-const WIDTHS = [...PHONES, { width: 1280, height: 900 }];
-
-test('a long model option never scrolls the popover sideways', async ({ page }) => {
-	await open(page, WIDTHS[0], CODEX);
-	for (const viewport of WIDTHS) {
-		await test.step(`${viewport.width}px`, async () => {
-			await resize(page, viewport);
-			await page.locator('[data-journey="head-details"]').click();
-			const panel = page.locator('[data-journey="head-details"] + [popover]');
-			await expect(panel).toBeVisible();
-			await panel.getByTestId('details-model').getByRole('button').first().click();
-			const picker = panel.locator('#drawer-details-model');
-			await expect(picker).toBeVisible();
-			await picker.evaluate((el) => {
-				const select = el instanceof HTMLSelectElement ? el : el.querySelector('select');
-				if (!select) throw new Error('no select');
-				const o = new Option('GPT-6.2-Sol — needs codex ≥ 0.166.0, catalog is 0.150.0', 'gpt-6.2-sol-long');
-				select.add(o);
-				select.value = o.value;
-				select.dispatchEvent(new Event('change', { bubbles: true }));
+	await test.step('a long model option', async () => {
+		await resize(page, WIDTHS[0]);
+		await visit(page, `/sessions/${codex.id}`);
+		await waitForDrawerOpen(page);
+		await expect(page.locator('[data-journey="header"]')).toContainText(CODEX);
+		for (const viewport of WIDTHS) {
+			await test.step(`${viewport.width}px`, async () => {
+				await resize(page, viewport);
+				await page.locator('[data-journey="head-details"]').click();
+				const panel = page.locator('[data-journey="head-details"] + [popover]');
+				await expect(panel).toBeVisible();
+				await panel.getByTestId('details-model').getByRole('button').first().click();
+				const picker = panel.locator('#drawer-details-model');
+				await expect(picker).toBeVisible();
+				await picker.evaluate((el) => {
+					const select = el instanceof HTMLSelectElement ? el : el.querySelector('select');
+					if (!select) throw new Error('no select');
+					const o = new Option('GPT-6.2-Sol — needs codex ≥ 0.166.0, catalog is 0.150.0', 'gpt-6.2-sol-long');
+					select.add(o);
+					select.value = o.value;
+					select.dispatchEvent(new Event('change', { bubbles: true }));
+				});
+				const spill = await panel.evaluate((el) => {
+					const bad = [el, ...el.querySelectorAll<HTMLElement>('*')].filter(
+						(n) => n.scrollWidth - n.clientWidth > 1 && ['auto', 'scroll'].includes(getComputedStyle(n).overflowX)
+					);
+					const r = el.getBoundingClientRect();
+					const out = [...el.querySelectorAll<HTMLElement>('*')].filter((n) => n.getBoundingClientRect().right > r.right + 1);
+					return { scroll: bad.map((n) => n.className.toString()), out: out.map((n) => n.className.toString()) };
+				});
+				expect(spill.scroll, 'nothing in the popover scrolls sideways').toEqual([]);
+				expect(spill.out, 'nothing sticks out of the popover').toEqual([]);
+				await page.screenshot({ path: test.info().outputPath(`popover-model-edit-${viewport.width}.png`) });
+				await shutDetails(page);
 			});
-			const spill = await panel.evaluate((el) => {
-				const bad = [el, ...el.querySelectorAll<HTMLElement>('*')].filter(
-					(n) => n.scrollWidth - n.clientWidth > 1 && ['auto', 'scroll'].includes(getComputedStyle(n).overflowX)
-				);
-				const r = el.getBoundingClientRect();
-				const out = [...el.querySelectorAll<HTMLElement>('*')].filter((n) => n.getBoundingClientRect().right > r.right + 1);
-				return { scroll: bad.map((n) => n.className.toString()), out: out.map((n) => n.className.toString()) };
-			});
-			expect(spill.scroll, 'nothing in the popover scrolls sideways').toEqual([]);
-			expect(spill.out, 'nothing sticks out of the popover').toEqual([]);
-			await page.screenshot({ path: test.info().outputPath(`popover-model-edit-${viewport.width}.png`) });
-			await shutDetails(page);
-		});
-	}
+		}
+	});
 });
 
 test('a wide drawer labels every toolbar control', async ({ page }) => {
