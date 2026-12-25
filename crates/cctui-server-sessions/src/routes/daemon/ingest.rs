@@ -114,7 +114,7 @@ pub async fn ingest_run<S: SessionsContext>(
 }
 
 /// Pauses between the attempts of [`retrying`].
-const RETRY_DELAYS: [Duration; 3] =
+pub(super) const RETRY_DELAYS: [Duration; 3] =
     [Duration::from_millis(200), Duration::from_millis(800), Duration::from_secs(2)];
 
 /// SQLSTATE classes that say nothing about the statement itself: connection,
@@ -128,7 +128,7 @@ fn has_sqlstate(err: &sqlx::Error, is: impl Fn(&str) -> bool) -> bool {
 }
 
 /// Whether the same statement may well succeed later.
-fn is_outage(err: &sqlx::Error) -> bool {
+pub(super) fn is_outage(err: &sqlx::Error) -> bool {
     match err {
         sqlx::Error::Io(_)
         | sqlx::Error::Tls(_)
