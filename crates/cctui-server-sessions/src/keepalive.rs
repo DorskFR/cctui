@@ -500,7 +500,8 @@ pub(crate) use at_rest_sql;
 /// Waits only for a turn or an open prompt.
 pub const TIMERS_DUE_SQL: &str = concat!(
     "SELECT t.session_id AS id, s.status, s.tempo, s.soft_limit_reason, s.ended_at, \
-            t.timer_prompt AS prompt, t.timer_at AS due_at, t.timer_ticks \
+            t.timer_prompt AS prompt, t.timer_at AS due_at, t.timer_ticks, \
+            CASE WHEN t.put_off_to = t.timer_at THEN t.first_due_at END AS first_due_at \
        FROM session_timers t JOIN sessions s ON s.id = t.session_id \
       WHERE t.timer_at <= now() AND t.timer_prompt IS NOT NULL \
         AND s.status = ANY($2) \
@@ -529,12 +530,18 @@ pub struct DueTimer {
     pub prompt: String,
     pub due_at: DateTime<Utc>,
     pub timer_ticks: i32,
+    /// When it was put off: the time it was set for.
+    #[sqlx(default)]
+    pub first_due_at: Option<DateTime<Utc>>,
 }
 
 impl DueTimer {
-    /// Names this wake to the other servers and to the daemon.
-    fn wake_id(&self) -> uuid::Uuid {
-        let what = format!("timer:{}", self.due_at.timestamp_micros());
+    /// Names this wake to the other servers and to the daemon, also once it was
+    /// put off: whether the daemon has it already is not always known.
+    #[must_use]
+    pub fn wake_id(&self) -> uuid::Uuid {
+        let set_for = self.first_due_at.unwrap_or(self.due_at);
+        let what = format!("timer:{}", set_for.timestamp_micros());
         crate::turn_dedupe::repeatable_id(&self.id, &what)
     }
 }
@@ -559,8 +566,9 @@ struct Taken {
 /// another time.
 async fn take(pool: &sqlx::PgPool, timer: &DueTimer) -> sqlx::Result<Option<Taken>> {
     use crate::turn_dedupe::Claim;
+    let wake = timer.wake_id();
     let Claim::Granted { token } =
-        crate::turn_dedupe::claim(pool, &timer.id, timer.wake_id()).await?
+        crate::turn_dedupe::claim_for(pool, &timer.id, wake, wake).await?
     else {
         return Ok(None);
     };
@@ -607,11 +615,14 @@ async fn settle(
     sqlx::query(
         "UPDATE session_timers \
          SET timer_ticks = timer_ticks + 1, timer_at = NULLIF(timer_at, $2), \
-             timer_prompt = CASE WHEN timer_at = $2 THEN NULL ELSE timer_prompt END \
+             timer_prompt = CASE WHEN timer_at = $2 THEN NULL ELSE timer_prompt END, \
+             sent_wake = $3, sent_prompt = $4 \
          WHERE session_id = $1",
     )
     .bind(&timer.id)
     .bind(timer.due_at)
+    .bind(woken.then_some(wake))
+    .bind(woken.then_some(timer.prompt.as_str()))
     .execute(&mut *tx)
     .await?;
     tx.commit().await
@@ -619,7 +630,10 @@ async fn settle(
 
 async fn put_off(pool: &sqlx::PgPool, timer: &DueTimer, secs: i32) {
     let put_off = sqlx::query(
-        "UPDATE session_timers SET timer_at = now() + make_interval(secs => $3) \
+        "UPDATE session_timers \
+         SET timer_at = now() + make_interval(secs => $3), \
+             put_off_to = now() + make_interval(secs => $3), \
+             first_due_at = CASE WHEN put_off_to = timer_at THEN first_due_at ELSE timer_at END \
          WHERE session_id = $1 AND timer_at = $2",
     )
     .bind(&timer.id)
@@ -630,6 +644,31 @@ async fn put_off(pool: &sqlx::PgPool, timer: &DueTimer, secs: i32) {
     if let Err(e) = put_off {
         tracing::warn!(session_id = %timer.id, "putting a timer off failed: {e}");
     }
+}
+
+/// The daemon of `machine_id` refused `command_id`. If that was a wake, its timer
+/// is set again, unless the session has set another since. The wake stays
+/// counted, so this ends.
+pub async fn wake_refused(
+    pool: &sqlx::PgPool,
+    machine_id: uuid::Uuid,
+    command_id: uuid::Uuid,
+) -> sqlx::Result<bool> {
+    let again = sqlx::query(
+        "UPDATE session_timers t \
+         SET timer_at = now() + make_interval(secs => $3), timer_prompt = t.sent_prompt, \
+             sent_wake = NULL, sent_prompt = NULL \
+         FROM sessions s \
+         WHERE s.id = t.session_id AND s.machine_uuid = $1 AND t.sent_wake = $2 \
+           AND t.timer_at IS NULL AND t.timer_ticks < $4",
+    )
+    .bind(machine_id)
+    .bind(command_id)
+    .bind(TIMER_AWAY_RETRY_SECS)
+    .bind(i32::try_from(DEFAULT_MAX_TICKS).unwrap_or(i32::MAX))
+    .execute(pool)
+    .await?;
+    Ok(again.rows_affected() > 0)
 }
 
 async fn usage_of<S: SessionsContext>(state: &S, session_id: &str) -> Vec<Vec<UsageWindow>> {
@@ -706,8 +745,11 @@ async fn send_taken<S: SessionsContext>(
         // The daemon may have it: the next try goes out under the same id.
         Err(crate::bus::BusError::Unanswered) => Ok(()),
         Err(_) => {
-            put_off(state.pool(), timer, TIMER_AWAY_RETRY_SECS).await;
-            Ok(())
+            let pool = state.pool();
+            put_off(pool, timer, TIMER_AWAY_RETRY_SECS).await;
+            crate::turn_dedupe::release(pool, &timer.id, timer.wake_id(), taken.token)
+                .await
+                .map(drop)
         }
     }
 }
