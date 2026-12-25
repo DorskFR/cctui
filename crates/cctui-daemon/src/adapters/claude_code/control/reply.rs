@@ -384,6 +384,12 @@ impl ReplyJob {
         &self.local_id
     }
 
+    pub(super) async fn report_lost(&self, turn: &super::PeerTurn, err: &anyhow::Error) {
+        let payload = super::peer_queue::lost_payload(turn, &err.to_string());
+        let lost = crate::adapters::message(&self.local_id, payload);
+        let _ = self.launcher.events.send(lost).await;
+    }
+
     async fn resolved(&self) {
         let local_id = self.local_id.clone();
         let events = &self.launcher.events;
@@ -403,7 +409,10 @@ impl ReplyJob {
     pub(super) async fn deliver(&self) -> anyhow::Result<()> {
         let (sock, short, local_id) = (self.sock.as_path(), self.short.as_str(), &self.local_id);
         // A reply to an exited worker is ENOJOB'd and lost: revive it first.
-        self.launcher.resume_if_hibernated(sock, short, local_id, &self.env).await?;
+        self.launcher
+            .resume_if_hibernated(sock, short, local_id, &self.env)
+            .await
+            .map_err(WorkerDown)?;
         // A bare `reply` into an open AskUserQuestion form presses Enter on the
         // highlighted option and swallows the text.
         let peer = crate::adapters::is_peer_envelope(&self.text);
@@ -828,6 +837,12 @@ pub(super) fn ask_keystrokes(
 #[derive(Debug, thiserror::Error)]
 #[error("an ask form is open; the peer turn waits for it")]
 pub(super) struct AskOpened;
+
+/// The worker could not be started, so nothing was typed: trying again later
+/// cannot deliver the text twice.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct WorkerDown(anyhow::Error);
 
 #[cfg(test)]
 mod tests {
