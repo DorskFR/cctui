@@ -277,6 +277,15 @@ pub(super) struct ThreadState {
 const TURN_ID_WINDOW: Duration = Duration::from_mins(1);
 
 impl ThreadState {
+    /// Forget the parked questions codex no longer waits on: all of them once
+    /// their turn is over, else the one request it says is resolved. `true`
+    /// when one was open.
+    pub(super) fn drop_questions(&mut self, resolved: Option<&Value>) -> bool {
+        let before = self.pending_questions.len();
+        self.pending_questions.retain(|(rpc_id, _)| resolved.is_some_and(|id| id != rpc_id));
+        self.pending_questions.len() < before
+    }
+
     pub(super) fn note_turn(&mut self, turn_id: Option<uuid::Uuid>) {
         self.pending_turn = turn_id.map(|id| (id, Instant::now()));
     }
@@ -335,6 +344,19 @@ mod tests {
         assert_eq!(active.id(), Some("turn-1"));
         active.apply(&TurnLifecycle::Completed { turn_id: "turn-1".to_owned() });
         assert_eq!(active.id(), None);
+    }
+
+    #[test]
+    fn a_question_is_dropped_with_its_request_or_its_turn() {
+        let mut thread = ThreadState::default();
+        for id in [7, 8] {
+            thread.pending_questions.push_back((json!(id), vec!["q".to_owned()]));
+        }
+        assert!(!thread.drop_questions(Some(&json!(9))));
+        assert!(thread.drop_questions(Some(&json!(7))));
+        assert_eq!(thread.pending_questions.len(), 1);
+        assert!(thread.drop_questions(None));
+        assert!(!thread.drop_questions(None), "nothing is left to resolve");
     }
 
     #[test]
