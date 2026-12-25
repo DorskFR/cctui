@@ -38,6 +38,15 @@ pub async fn revoke_by_user(
     Ok(())
 }
 
+const SERVICE_SESSION_PREFIX: &str = "svc:";
+
+/// Whether a token's session id is the synthetic one of a service token, which
+/// names no session.
+#[must_use]
+pub fn is_service_session(session_id: &str) -> bool {
+    session_id.starts_with(SERVICE_SESSION_PREFIX)
+}
+
 /// Mint a non-expiring service token on `provider_id` for `user_id`.
 ///
 /// Only the hash is stored; the plaintext is returned once. The synthetic session id keeps
@@ -58,7 +67,7 @@ pub async fn mint_service(
         "WITH t AS ( \
            INSERT INTO session_tokens \
                (token_hash, session_id, account_id, user_id, kind, label, expires_at) \
-           VALUES ($1, 'svc:' || gen_random_uuid()::text, $2, $3, 'service', $4, NULL) \
+           VALUES ($1, $5 || gen_random_uuid()::text, $2, $3, 'service', $4, NULL) \
            RETURNING id, label, account_id, created_at, last_used_at) \
          SELECT t.id, t.label, t.account_id AS provider_id, ap.provider, t.created_at, \
                 t.last_used_at \
@@ -68,6 +77,7 @@ pub async fn mint_service(
     .bind(provider_id)
     .bind(user_id)
     .bind(label)
+    .bind(SERVICE_SESSION_PREFIX)
     .fetch_one(exec)
     .await?;
     Ok((token, row))

@@ -1126,6 +1126,7 @@ mod tests {
 
         super::record_metered_usage(
             pool.clone(),
+            prov,
             Family::Fireworks,
             session_id.clone(),
             Some("accounts/fireworks/models/kimi-k3".to_owned()),

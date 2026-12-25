@@ -2,7 +2,10 @@ use super::config::{
     Family, FireworksSettings, GatewayPathError, SESSION_AFFINITY_HEADER, gateway_path_permitted,
     google_path_model, tees_response,
 };
-use super::credentials::{Account, current_access_token, refresh_after_rejection, resolve_account};
+use super::credentials::{
+    Account, current_access_token, forced_refresh_held, hold_forced_refresh,
+    refresh_after_rejection, resolve_account,
+};
 use super::failover::{failover_retry_response, pick_failover_target, rebind_session};
 use super::limits::{
     LimitContext, clear_account_reauth, clear_soft_limit_block, clear_soft_limit_block_for_token,
@@ -748,8 +751,8 @@ async fn authenticate(
 /// upstream before evaluating and a stale one is served while it refreshes in
 /// the background. Fetch errors fail open.
 /// A `CctuiAgent` child carries its own `session_usd` cap, which the account's
-/// stored limits know nothing about. Overlay it here; the map is empty on the
-/// ordinary path, so this costs a lock-free length check per request.
+/// stored limits know nothing about. Overlay it here; a session this process
+/// started no child budget for costs one indexed read.
 ///
 /// Then the gateway rate limit: a pay-per-token provider's RPM/TPM tier is
 /// shared by every session on the account, so throttle at the proxy. Requests
@@ -1282,8 +1285,9 @@ async fn send_upstream(
 /// Providers revoke OAuth access tokens before their stored expiry, so an
 /// upstream 401 on an OAuth account gets one forced refresh and one replay.
 /// The account is flagged for re-login only when that refresh fails or the
-/// replay is refused too. An account already flagged is not refreshed again,
-/// which bounds a storm of 401s to one refresh.
+/// replay is refused too. A refreshed token that is refused holds back further
+/// refreshes, which bounds a storm of 401s to one refresh. The re-login flag
+/// does not: a usage read or a passing refresh failure may have set it.
 async fn after_provider_401(
     state: &impl ProxyContext,
     acct: &Account,
@@ -1295,7 +1299,7 @@ async fn after_provider_401(
         flag_account_reauth(state, acct.id, reason);
         Err(Ok(auth_error(AuthStage::ProviderOauth, is_anthropic)))
     };
-    let Some(replay) = replay.filter(|_| !state.account_reauth().contains_key(&acct.id)) else {
+    let Some(replay) = replay.filter(|r| !forced_refresh_held(acct.id, &r.rejected_token)) else {
         return refused("upstream provider rejected account credentials");
     };
     let Ok(fresh) = refresh_after_rejection(state, acct, &replay.rejected_token).await else {
@@ -1310,6 +1314,7 @@ async fn after_provider_401(
     let request = replay.client.request(replay.method, &replay.url).headers(headers).body(body);
     let upstream = send_counted(state, acct, request).await?;
     if upstream.status() == reqwest::StatusCode::UNAUTHORIZED {
+        hold_forced_refresh(acct.id, &fresh);
         return refused("upstream provider rejected the account's refreshed credentials");
     }
     tracing::info!(account = %acct.id, "provider 401 recovered by a token refresh");
@@ -1515,7 +1520,7 @@ fn spawn_observer(
     // TPM accounting rides the same per-response usage the metering path captures
     // (Fireworks, Google): the running window total the next request gates against.
     let counts_tokens = acct.rate_limits.tpm.is_some();
-    let rate_provider = acct.id;
+    let provider_id = acct.id;
     let langfuse = obs.langfuse;
     let mut digest = langfuse.as_ref().and_then(|sink| sink.response_digest(family));
     let keep_body = usage_session.is_some() || (langfuse.is_some() && digest.is_none());
@@ -1544,9 +1549,10 @@ fn spawn_observer(
                 let total = u64::try_from(u.input).unwrap_or(0)
                     + u64::try_from(u.cached_input).unwrap_or(0)
                     + u64::try_from(u.output).unwrap_or(0);
-                super::ratelimit::record_tokens(&pool, rate_provider, total).await;
+                super::ratelimit::record_tokens(&pool, provider_id, total).await;
             }
-            record_metered_usage(pool, family, session_id, request_model, captured).await;
+            record_metered_usage(pool, provider_id, family, session_id, request_model, captured)
+                .await;
         }
         if let Some(langfuse) = langfuse {
             let shape = request_shape.as_ref().and_then(|shape| shape.get());

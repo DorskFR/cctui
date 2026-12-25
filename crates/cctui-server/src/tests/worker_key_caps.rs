@@ -80,7 +80,7 @@ async fn seeding_the_env_admin_on_every_boot_keeps_one_working_admin_key() {
         .await
         .unwrap();
     assert_eq!(rows, 1);
-    let fresh = AuthConfig::new(vec![], pool.clone());
+    let fresh = AuthConfig::new(vec![token.clone()], pool.clone());
     let ctx = fresh.validate(&token).await.expect("the seeded admin key authenticates");
     assert!(ctx.has(Scope::Admin));
 }

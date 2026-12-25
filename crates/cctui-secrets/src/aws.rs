@@ -5,11 +5,15 @@ use anyhow::Context as _;
 use cctui_aws::sigv4::{self, Request, Scope};
 use cctui_aws::{AmbientAws, Clock, EnvLookup};
 
-use crate::{Credential, SecretError, SecretRef};
+use crate::{Credential, SecretError, SecretRef, Transient};
 
 const SERVICE: &str = "secretsmanager";
 const TARGET: &str = "secretsmanager.GetSecretValue";
 const CONTENT_TYPE: &str = "application/x-amz-json-1.1";
+
+/// Throttling comes as a 400.
+const THROTTLED: [&str; 3] =
+    ["ThrottlingException", "TooManyRequestsException", "RequestLimitExceeded"];
 
 pub struct AwsSecretsManager {
     http: reqwest::Client,
@@ -50,9 +54,12 @@ impl AwsSecretsManager {
             Ok(Fetched::Value(v)) => v,
             Ok(Fetched::Missing) => return Err(SecretError::not_found(r)),
             Err(e) => {
-                return Err(SecretError::Backend(anyhow::anyhow!(
-                    "aws secrets manager get {name}: {e:#}"
-                )));
+                let msg = format!("aws secrets manager get {name}: {e:#}");
+                return Err(if may_clear(&e) {
+                    SecretError::transient(msg)
+                } else {
+                    SecretError::Backend(anyhow::anyhow!(msg))
+                });
             }
         };
         let Some(field) = field else { return Ok(Credential::new(value)) };
@@ -99,7 +106,11 @@ impl AwsSecretsManager {
         if code == "ResourceNotFoundException" {
             return Ok(Fetched::Missing);
         }
-        anyhow::bail!("{code} ({status}): {message}")
+        let msg = format!("{code} ({status}): {message}");
+        if retryable(status) || THROTTLED.contains(&code.as_str()) {
+            return Err(anyhow::Error::new(Transient(msg)));
+        }
+        anyhow::bail!(msg)
     }
 
     fn var(&self, name: &str) -> Option<String> {
@@ -121,6 +132,21 @@ impl AwsSecretsManager {
             .unwrap_or_else(|| default_endpoint(region));
         reqwest::Url::parse(&url).with_context(|| format!("secrets manager endpoint {url:?}"))
     }
+}
+
+fn retryable(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+/// Whether a retry may clear `e`, from Secrets Manager or from the credential
+/// endpoint asked before it: no answer, a 5xx, a 429 or throttling.
+fn may_clear(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause.is::<Transient>()
+            || cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|e| e.status().map_or_else(|| !e.is_builder(), retryable))
+    })
 }
 
 fn arn_region(name: &str) -> Option<&str> {
@@ -268,6 +294,20 @@ mod tests {
                         )
                             .into_response();
                     }
+                    Some("cctui/throttled") => {
+                        return json_error(
+                            StatusCode::BAD_REQUEST,
+                            "ThrottlingException",
+                            "Rate exceeded",
+                        );
+                    }
+                    Some("cctui/down") => {
+                        return json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "InternalServiceError",
+                            "try again",
+                        );
+                    }
                     Some("cctui/namespaced") => {
                         return json_error(
                             StatusCode::BAD_REQUEST,
@@ -345,6 +385,54 @@ mod tests {
         let badsig = backend_error(&engines, "aws-sm:cctui/badsig").await;
         assert!(badsig.contains("InvalidSignatureException (400 Bad Request)"), "{badsig}");
         assert!(!badsig.contains("internal.amazon.com"), "{badsig}");
+    }
+
+    async fn is_transient(engines: &Engines, r: &str) -> bool {
+        engines.resolve(&SecretRef::parse(r).unwrap()).await.unwrap_err().is_transient()
+    }
+
+    #[tokio::test]
+    async fn aws_sm_failures_a_retry_may_clear_are_transient() {
+        let engines = sm_engines(&spawn_sm_mock().await);
+        for r in ["aws-sm:cctui/throttled", "aws-sm:cctui/down"] {
+            assert!(is_transient(&engines, r).await, "{r}");
+        }
+        for r in ["aws-sm:cctui/denied", "aws-sm:cctui/badsig", "aws-sm:cctui/nope"] {
+            assert!(!is_transient(&engines, r).await, "{r}");
+        }
+        let unreachable = sm_engines("http://127.0.0.1:9");
+        assert!(is_transient(&unreachable, "aws-sm:cctui/plain").await);
+    }
+
+    /// The first call of a pod is the one for its credentials.
+    #[tokio::test]
+    async fn an_unanswered_credential_endpoint_is_transient_and_a_refusal_is_not() {
+        use axum::routing::get;
+
+        cctui_tls::install_crypto_provider();
+        let app = axum::Router::new()
+            .route("/down", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+            .route("/refused", get(|| async { StatusCode::FORBIDDEN }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (uri, transient) in [
+            (format!("{base}/down"), true),
+            (format!("{base}/refused"), false),
+            ("http://127.0.0.1:9/creds".to_owned(), true),
+        ] {
+            let endpoint = uri.clone();
+            let chain = cctui_aws::DefaultChain::with_env(Arc::new(move |k: &str| {
+                (k == "AWS_CONTAINER_CREDENTIALS_FULL_URI").then(|| endpoint.clone())
+            }))
+            .unwrap();
+            let env: EnvLookup =
+                Arc::new(|k: &str| (k == "AWS_REGION").then(|| "us-east-1".to_owned()));
+            let ambient = AmbientAws::new(Box::new(chain), clock());
+            let sm = AwsSecretsManager::new(ambient, env, clock()).unwrap();
+            let engines = Engines::new().with_aws(sm);
+            assert_eq!(is_transient(&engines, "aws-sm:cctui/plain").await, transient, "{uri}");
+        }
     }
 
     #[tokio::test]

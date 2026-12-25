@@ -9,6 +9,7 @@ fn headless_selection_preserves_provider_and_reauthentication_boundaries() {
     assert!(Family::from_adapter("unknown-harness").is_err());
     assert_eq!(Family::from_adapter("codex-app-server").unwrap(), Family::Openai);
     let candidates = [Candidate {
+        id: uuid::Uuid::nil(),
         name: "automation".into(),
         windows: vec![],
         limits: cctui_proto::api::soft_limit::SoftLimits::default(),

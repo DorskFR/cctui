@@ -264,6 +264,15 @@ fn spawning_past_max_depth_is_denied() {
 }
 
 #[test]
+fn a_child_records_the_budget_it_was_granted_and_no_other() {
+    let root = cap(&["codex"], Some(4.0), None);
+    assert_eq!(root.budget_usd, None);
+    let child = root.inherited("root", Some(1.5), None);
+    assert_eq!(child.budget_usd, Some(1.5));
+    assert_eq!(child.inherited("child", None, None).budget_usd, None);
+}
+
+#[test]
 fn machine_default_caps_depth_only() {
     let root = SpawnCapability::machine_default();
     assert_eq!(root.max_depth, Some(cctui_proto::api::DEFAULT_MAX_DEPTH));

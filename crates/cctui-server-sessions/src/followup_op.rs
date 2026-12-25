@@ -639,6 +639,8 @@ async fn limits_of(
             if c.tree_root.is_none() {
                 c.max_permission_mode = None;
             }
+            // Granted to the source for its own work, not to the user's follow-up.
+            c.budget_usd = None;
             c
         }))
 }

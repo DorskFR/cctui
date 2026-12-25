@@ -159,13 +159,16 @@ impl DefaultChain {
             .send()
             .await
             .context("sts AssumeRoleWithWebIdentity")?;
-        let status = resp.status();
+        let refused = resp.error_for_status_ref().err();
         let body = resp.text().await?;
-        anyhow::ensure!(
-            status.is_success(),
-            "sts AssumeRoleWithWebIdentity: {status}: {}",
-            crate::s3::xml_element(&body, "Message").map(str::trim).unwrap_or_default()
-        );
+        // The status stays in the error chain: a caller may retry a 5xx.
+        if let Some(e) = refused {
+            let message = crate::s3::xml_element(&body, "Message").map(str::trim);
+            return Err(anyhow::Error::new(e).context(format!(
+                "sts AssumeRoleWithWebIdentity: {}",
+                message.unwrap_or_default()
+            )));
+        }
         parse_sts_credentials(&body)
     }
 
@@ -199,9 +202,11 @@ impl DefaultChain {
         if let Some(token) = self.container_token().await? {
             req = req.header(reqwest::header::AUTHORIZATION, token);
         }
-        let resp = req.send().await.context("container credentials endpoint")?;
-        let status = resp.status();
-        anyhow::ensure!(status.is_success(), "container credentials endpoint: {status}");
+        let resp = req
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .context("container credentials endpoint")?;
         parse_json_credentials(&resp.text().await?)
     }
 

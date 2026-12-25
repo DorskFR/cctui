@@ -31,6 +31,25 @@ pub async fn get(
     Ok(row.and_then(|v| serde_json::from_value(v).ok()))
 }
 
+/// The dollar budget of the child session behind a live gateway token. `None`
+/// for a session that is no child or whose spawn set no budget.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn budget_by_token_hash(
+    exec: impl PgExecutor<'_>,
+    token_hash: &str,
+) -> Result<Option<f64>, sqlx::Error> {
+    let budget: Option<Option<f64>> = sqlx::query_scalar(
+        "SELECT (c.capability->>'budget_usd')::float8 \
+           FROM session_tokens t \
+           JOIN session_spawn_capabilities c ON c.session_id = t.session_id \
+          WHERE t.token_hash = $1 AND t.revoked_at IS NULL",
+    )
+    .bind(token_hash)
+    .fetch_optional(exec)
+    .await?;
+    Ok(budget.flatten())
+}
+
 /// Re-key a capability from the spawn key onto the id the harness registered
 /// under, mirroring the token rebind so a rebound session keeps its capability.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
