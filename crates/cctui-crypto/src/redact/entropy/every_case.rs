@@ -283,6 +283,26 @@ fn a_document_link_stays_usable() {
     }
 }
 
+/// File names and links to one version of a file stay readable; a secret among words in a path is
+/// still found.
+#[test]
+fn a_long_file_name_is_no_secret() {
+    let patterns = compile(true, &[], b"");
+    let commit = "3f2a8c1e9b4d4e7a8f6b2c1d0e9a7b3c1a2b3c4d";
+    for path in [
+        "tests/e2e_flows/UserProfilePictureUploadHandlesJpeg2048AndWebpV2Test.java",
+        "UserProfilePictureUploadHandlesJpeg2048AndWebpV2Test.java",
+        &format!("https://github.com/NVIDIA/cutlass/blob/{commit}/test/unit_tests"),
+        &format!("https://github.com/Org/Some-Repo2/blob/{commit}/src/lib/KeepAlive12.ts"),
+    ] {
+        assert_eq!(masked(path, &patterns), path);
+    }
+    for front in ["/services/incoming/webhooks/", "/api_v2/incoming/webhooks/"] {
+        let text = format!("{front}{ALNUM}");
+        assert!(!masked(&text, &patterns).contains(&ALNUM[..12]), "{text}");
+    }
+}
+
 /// A secret stays one when a flag, a name or a path is glued to it. The regex takes all of it as
 /// one run.
 #[test]

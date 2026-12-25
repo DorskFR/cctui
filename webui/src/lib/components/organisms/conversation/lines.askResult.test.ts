@@ -66,6 +66,32 @@ describe("AskUserQuestion results", () => {
     expect(lines.map((l) => l.toolUseId)).toEqual(["a", "b", "a", "b", "c", "c"]);
   });
 
+  it("show equal results of two commands", () => {
+    const call = (seq: number, id: string) => ({
+      type: "tool_call",
+      tool: "Bash",
+      input: { command: "true" },
+      ts: seq,
+      seq,
+      tool_use_id: id,
+    });
+    const result = (seq: number, id: string) => ({
+      type: "tool_result",
+      output_summary: "(no output)",
+      ts: seq,
+      seq,
+      tool_use_id: id,
+    });
+    const events = [call(1, "a"), call(2, "b"), result(3, "a"), result(4, "b"), result(5, "b")];
+    const lines = buildLines(mergeEventSources(events as unknown as AgentEvent[], [], []), ctx(true));
+    expect(lines.map((l) => [l.role, l.toolUseId])).toEqual([
+      ["tool", "a"],
+      ["tool", "b"],
+      ["result", "a"],
+      ["result", "b"],
+    ]);
+  });
+
   it("leave other results to the filter", () => {
     const lines = buildLines(events("Bash", { command: "ls" }), ctx(false));
     expect(lines.map((l) => l.role)).toEqual(["tool"]);

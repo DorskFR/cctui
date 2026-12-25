@@ -94,6 +94,8 @@ fn line_mark(line: &str) -> String {
         .collect()
 }
 
+const WORDY_PERCENT: usize = 40;
+
 /// Hosts whose links name a document by 44 random characters; the run begins with the `com`
 /// of the host.
 const LINK_HOSTS: [&str; 2] = ["://docs.google.", "://drive.google."];
@@ -108,9 +110,24 @@ fn names_a_digest(label: &str) -> bool {
         })
 }
 
+/// Whether words make up most of `run`, as in a file name: their letters stand in rows of small
+/// ones. Of random runs of 40 characters about 3 in 1,000 look like that, of longer ones less.
+fn is_wordy(run: &str) -> bool {
+    let rows = run.split(|c: char| !c.is_ascii_lowercase()).map(str::len).filter(|len| *len >= 4);
+    rows.sum::<usize>() * 100 >= run.len() * WORDY_PERCENT
+}
+
+/// Whether a part of the path `run` is a digest, as in a link to one version of a file.
+fn has_digest_part(run: &str) -> bool {
+    run.contains('/')
+        && run.split('/').any(|part| {
+            DIGEST_HEX_LENS.contains(&part.len()) && part.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
 /// Whether a piece of `run` between two of `separators` is a secret: the regex
 /// takes a path or a flag in front of a secret into the run.
-fn holds_secret(hay: &str, start: usize, run: &str, separators: [char; 2]) -> bool {
+fn holds_secret(hay: &str, start: usize, run: &str, separators: &[char]) -> bool {
     let mut next = start;
     run.split(separators).any(|part| {
         let from = next;
@@ -137,8 +154,12 @@ pub fn base64_secret(hay: &str, start: usize, end: usize) -> bool {
         // A digest's name may be glued itself, as in a diff: `+sha512-`.
         let digest = SRI_PREFIXES.iter().filter_map(|p| run.find(p)).min();
         let run = &run[..digest.unwrap_or(run.len())];
-        return holds_secret(hay, start, run, ['-', '_'])
-            || holds_secret(hay, start, run, ['+', '/']);
+        return holds_secret(hay, start, run, &['-', '_'])
+            || holds_secret(hay, start, run, &['+', '/']);
+    }
+    // A path: only a part of it can be a secret.
+    if is_wordy(run) || has_digest_part(run) {
+        return run.contains('/') && holds_secret(hay, start, run, &['/']);
     }
     if count(|c| matches!(*c, b'/' | b'-' | b'_')) * MAX_SEPARATOR_RATIO > b.len() {
         return false;
