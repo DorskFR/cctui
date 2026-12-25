@@ -3193,6 +3193,8 @@ async fn message_usage<S: SessionsContext>(
     let wanted: HashSet<&str> = message_ids.iter().map(String::as_str).collect();
     let owned_id = session_id.to_owned();
     let catalog = session_catalogs(state, std::slice::from_ref(&owned_id)).await.remove(session_id);
+    let (adapter_id, short_cache) =
+        crate::cache_bust::cache_facts(state.pool(), session_id).await?;
     let turns: Vec<crate::cache_bust::Turn> = usage_rows
         .iter()
         .map(|(message_id, model, input, _, cache_read, cache_creation, rewrote, at)| {
@@ -3204,6 +3206,11 @@ async fn message_usage<S: SessionsContext>(
                 cache_creation: *cache_creation,
                 created_at: *at,
                 gateway_rewrote_body: *rewrote,
+                one_hour_cache: crate::cache_bust::one_hour_cache(
+                    adapter_id.as_deref(),
+                    model.as_deref(),
+                    short_cache,
+                ),
             }
         })
         .collect();
