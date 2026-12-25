@@ -61,6 +61,9 @@ pub const ALIVE_FRESH: Duration = Duration::from_secs(30);
 /// The one `stop_reason` that means the model handed back rather than lining up
 /// another tool call.
 const TURN_END_STOP_REASON: &str = "end_turn";
+/// Why a turn the user stopped has no answer.
+const STOPPED: &str = "the user stopped its turn before it was done. Ask them before you let it \
+                       go on";
 
 /// How a finished child is reported to the parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +151,9 @@ struct WatchState {
     monitors: BTreeSet<String>,
     last_event_at: Option<Instant>,
     alive_at: Option<Instant>,
+    /// When the user pressed Stop. The turn still ends by the usual signs; the
+    /// next one clears it.
+    stopped_at: Option<Instant>,
 }
 
 struct Watch {
@@ -182,6 +188,7 @@ pub struct ChildSnapshot {
     monitors: usize,
     last_event_at: Option<Instant>,
     alive_at: Option<Instant>,
+    stopped_at: Option<Instant>,
 }
 
 /// What the tool handler should do with the current snapshot.
@@ -197,7 +204,7 @@ impl ChildSnapshot {
     fn outcome(&self) -> ChildOutcome {
         ChildOutcome {
             final_text: self.final_text.clone(),
-            error: self.error.clone(),
+            error: self.error.clone().or_else(|| self.stopped_at.map(|_| STOPPED.to_owned())),
             local_id: self.local_id.clone(),
             tail_is_thinking: self.tail == Tail::Thinking,
         }
@@ -543,7 +550,17 @@ impl ChildWatch {
             monitors: w.state.monitors.len(),
             last_event_at: w.state.last_event_at,
             alive_at: w.state.alive_at,
+            stopped_at: w.state.stopped_at,
         })
+    }
+
+    /// The user stopped the turn `local_id` is on: however it ends, it is no
+    /// answer, and nobody may tell the child to go on.
+    pub fn note_stopped(&self, local_id: &str) {
+        let Ok(mut guard) = self.watches.lock() else { return };
+        if let Some(w) = find_mut(&mut guard, local_id) {
+            w.state.stopped_at = Some(Instant::now());
+        }
     }
 
     fn on_started(
@@ -827,6 +844,7 @@ fn apply_task_notification(w: &mut Watch, text: &str) {
         w.state.done_since = None;
         w.state.tail = Tail::Other;
         w.state.turn_end_at = None;
+        w.state.stopped_at = None;
     }
     w.notify.notify_waiters();
 }
@@ -838,6 +856,7 @@ fn start_turn(w: &mut Watch) {
     w.state.done_since = None;
     w.state.tail = Tail::Other;
     w.state.turn_end_at = None;
+    w.state.stopped_at = None;
     w.state.tool_errors = 0;
 }
 
@@ -2050,6 +2069,24 @@ mod tests {
             error: Some("adapter offline".into()),
         });
         assert_eq!(finished(&h).unwrap().error.as_deref(), Some("adapter offline"));
+    }
+
+    #[test]
+    fn a_stopped_turn_ends_as_stopped_and_the_next_one_does_not() {
+        let watch = Arc::new(ChildWatch::default());
+        let h = watch.register_bound("child-1");
+        watch.observe(&msg("child-1", "assistant", "Now let me check the callers:"));
+        watch.note_stopped("child-1");
+        watch.note_turn_end("child-1");
+        let stopped = finished(&h).unwrap();
+        assert_eq!(stopped.error.as_deref(), Some(STOPPED));
+        assert_eq!(stopped.final_text.as_deref(), Some("Now let me check the callers:"));
+
+        watch.observe(&msg("child-1", "user", "only the tests, please"));
+        watch.observe(&msg_stopping("child-1", "all green", "end_turn"));
+        let next = finished(&h).unwrap();
+        assert_eq!(next.error, None);
+        assert_eq!(next.final_text.as_deref(), Some("all green"));
     }
 
     #[test]
