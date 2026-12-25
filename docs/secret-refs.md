@@ -4,12 +4,12 @@ Secret config values can name where the secret lives instead of holding it.
 Errors name the variable and the ref, never the value. A ref that does not
 resolve at startup stops the process.
 
-| Consumer | Values that accept a ref |
-| --- | --- |
-| Full server | `DATABASE_URL`, `CCTUI_VAULT_KEY`, `CCTUI_ADMIN_TOKENS`, `CCTUI_GITHUB_TOKEN`, `GH_TOKEN`, `CCTUI_NTFY_TOKEN`, `CCTUI_CLAUDE_LITELLM_TOKEN`, `CCTUI_EMOJI_TOKEN`, `CCTUI_LANGFUSE_SECRET_KEY`, each `token` in `CCTUI_HTTP_DISPATCHERS` and in the `kind:"http"` entries of `CCTUI_DISPATCHERS` |
-| Core server | `DATABASE_URL`, `CCTUI_VAULT_KEY`, `CCTUI_ADMIN_TOKENS`, `CCTUI_GITHUB_TOKEN`, `GH_TOKEN`, each `token` in `CCTUI_HTTP_DISPATCHERS` |
-| Dispatchers | `dispatcher_key` in `dispatcher.toml` |
-| Guard proxy | every secret in the inject config (refs only, no literals) |
+| Consumer    | Values that accept a ref                                                                                                                                                                                                                                                                                          |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Full server | `DATABASE_URL`, `CCTUI_VAULT_KEY`, `CCTUI_ADMIN_TOKENS`, `CCTUI_GITHUB_TOKEN`, `GH_TOKEN`, `CCTUI_NTFY_TOKEN`, `CCTUI_CLAUDE_LITELLM_TOKEN`, `CCTUI_EMOJI_TOKEN`, `CCTUI_SMTP_URL`, `CCTUI_LANGFUSE_SECRET_KEY`, each `token` in `CCTUI_HTTP_DISPATCHERS` and in the `kind:"http"` entries of `CCTUI_DISPATCHERS` |
+| Core server | `DATABASE_URL`, `CCTUI_VAULT_KEY`, `CCTUI_ADMIN_TOKENS`, `CCTUI_GITHUB_TOKEN`, `GH_TOKEN`, each `token` in `CCTUI_HTTP_DISPATCHERS`                                                                                                                                                                               |
+| Dispatchers | `dispatcher_key` in `dispatcher.toml`                                                                                                                                                                                                                                                                             |
+| Guard proxy | every secret in the inject config (refs only, no literals)                                                                                                                                                                                                                                                        |
 
 `CCTUI_ADMIN_TOKENS` is resolved as a whole: the ref yields the
 comma-separated list. A dispatcher token is resolved per entry
@@ -28,12 +28,12 @@ Refs re-resolve without a restart, on `SIGHUP` and on an optional TTL. A
 refresh swaps the value atomically; one that fails keeps the previous value
 and logs a warning with the variable name and the ref.
 
-| Consumer | Follows a rotation | Picked up |
-| --- | --- | --- |
-| Full server | every ref above except `CCTUI_VAULT_KEY` | new pool connections; the next request that uses the token |
-| Core server | every ref above except `CCTUI_VAULT_KEY` | new pool connections; the next request that uses the token |
-| Dispatchers | `dispatcher_key` | the next connection to the server; the kube dispatcher's next Job registration |
-| Guard proxy | every inject-config secret | the next request after the refresh |
+| Consumer    | Follows a rotation                       | Picked up                                                                      |
+| ----------- | ---------------------------------------- | ------------------------------------------------------------------------------ |
+| Full server | every ref above except `CCTUI_VAULT_KEY` | new pool connections; the next request that uses the token                     |
+| Core server | every ref above except `CCTUI_VAULT_KEY` | new pool connections; the next request that uses the token                     |
+| Dispatchers | `dispatcher_key`                         | the next connection to the server; the kube dispatcher's next Job registration |
+| Guard proxy | every inject-config secret               | the next request after the refresh                                             |
 
 Open pool connections keep their session until the pool recycles them. A
 rotated `CCTUI_CLAUDE_LITELLM_TOKEN` re-runs the litellm shim, so the managed
@@ -58,13 +58,13 @@ dropped.
 
 ## Forms
 
-| Ref | Reads |
-| --- | --- |
-| `env:<VAR>` | another environment variable |
-| `file:<path>` | a file, with one trailing newline (`\n` or `\r\n`) stripped |
-| `k8s:[<namespace>/]<secret>#<key>` | a Kubernetes Secret through the API with the pod's service account (no mount); the namespace defaults to the pod's |
-| `bao:<mount>/data/<path>#<field>` | an OpenBao/Vault KV v2 field, logging in with the pod's service-account token through Kubernetes auth. `vault:` is the same; prefer `bao:` in pod env, where the bank-vaults webhook rewrites `vault:` values |
-| `aws-sm:<secret-id>[#<json-key>]` | AWS Secrets Manager with ambient credentials (see below). With `#<json-key>` the secret must be a JSON object |
+| Ref                                | Reads                                                                                                                                                                                                         |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `env:<VAR>`                        | another environment variable                                                                                                                                                                                  |
+| `file:<path>`                      | a file, with one trailing newline (`\n` or `\r\n`) stripped                                                                                                                                                   |
+| `k8s:[<namespace>/]<secret>#<key>` | a Kubernetes Secret through the API with the pod's service account (no mount); the namespace defaults to the pod's                                                                                            |
+| `bao:<mount>/data/<path>#<field>`  | an OpenBao/Vault KV v2 field, logging in with the pod's service-account token through Kubernetes auth. `vault:` is the same; prefer `bao:` in pod env, where the bank-vaults webhook rewrites `vault:` values |
+| `aws-sm:<secret-id>[#<json-key>]`  | AWS Secrets Manager with ambient credentials (see below). With `#<json-key>` the secret must be a JSON object                                                                                                 |
 
 The `bao:` engine for the servers and dispatchers is configured by
 `CCTUI_SECRETS_VAULT_ADDR` and `CCTUI_SECRETS_VAULT_ROLE`, plus

@@ -1,0 +1,97 @@
+---
+
+title: Voice
+description: Dictate messages, have replies read aloud, and talk with one or several sessions.
+---
+
+You can dictate a message, listen to replies, or hold a spoken conversation with a session. All of it needs a speech service that you run or rent. cctui does not include one, and voice is off until an admin sets it up.
+
+## Set up the speech service
+
+The service must offer the OpenAI audio API for speech-to-text, text-to-speech, or both. This needs admin rights.
+
+1. Open **Settings › Instance › Integrations › Speech service**.
+2. Turn on **Enable voice features**.
+3. Enter the **Base URL**, for example `https://speech.example.com/v1`, and the **API key** if the service needs one.
+4. Pick a **Speech-to-text model** and a **Text-to-speech model**. **Refresh models and voices** loads the lists from the service.
+5. Pick a **Voice**, then choose **Test**. You hear a sentence.
+
+| Configured          | What users get              |
+| ------------------- | --------------------------- |
+| Speech-to-text only | Dictation                   |
+| Text-to-speech only | Reading aloud, voice notes  |
+| Both                | All of that, and live voice |
+
+**Summary model** is optional. With it, long messages can be read as a short summary first.
+
+What you say and what is read aloud goes to this service. The browser gives a page the microphone only over HTTPS or on `localhost`.
+
+## Dictate a message
+
+The microphone button is beside the message box. Tap it, speak, and tap again to stop. Or hold it while you speak. The text appears in the message box, where you can correct it before you send it. To send without a check, press **Send** while you record.
+
+With **Send dictation automatically** in your voice settings, every dictation is sent as soon as you stop the recording. It is off by default.
+
+## Listen to a reply
+
+Each reply has a **Read aloud** button. If a summary model is set, the first tap on a long message reads a summary. Tap again, or press long, for the full text.
+
+Agents can also post a voice note: a short recording with its text, shown in the conversation. It does not play by itself unless you turn on **Auto-play voice notes**.
+
+## Live voice
+
+In live voice you speak and the session answers aloud. The microphone stays open, and a pause ends your turn.
+
+1. Open the arrow beside the microphone button.
+2. Choose **Voice**, or **Whisper** if you talk quietly.
+3. The first time, give the session a short name, a color and a voice, then choose **Start talking**.
+
+The session becomes a round bubble that stays on every page. Tap it for its menu: name, voice, speed, mute, **Open session** and **End voice**. A change of voice or speed counts at once. Drag the bubble to move it, or onto the cross to end voice.
+
+Permission requests are not answered by voice. Answer them on screen.
+
+![The voice menu open beside the microphone button](shot:voice-menu)
+
+### Talk with several sessions
+
+Start live voice in up to five sessions. What you say goes to one of them, the large bubble. Tap another bubble to change, or say it:
+
+| Say                        | Effect                                          |
+| -------------------------- | ----------------------------------------------- |
+| "Switch to Backlog"        | You talk with Backlog                           |
+| "Ask Backlog what is left" | The same, and it gets the question              |
+| "Next"                     | You hear the next waiting answer                |
+| "Wrong session"            | The session is told to ignore your last message |
+| "Go back"                  | You return to the session before                |
+| "Never mind"               | Drops the message or question that is open      |
+
+Commands work in English and French. If it is not clear who you mean, cctui asks. Pick names that do not sound alike and do not start ordinary sentences.
+
+Other sessions can speak up after a few seconds of silence. Turn this off with **Let others speak up** in the bubble menu. They also stay silent during your [quiet hours](/notifications/#quiet-hours-and-the-hourly-cap).
+
+Only one device has the voice. If you start it on your phone, the computer stops, with a button to take it back.
+
+## Settings
+
+The voice menu, behind the arrow, sets the voice and speed of this conversation only. **Default** follows your own settings. It also has the microphone and, where the browser allows it, the speaker.
+
+Your own settings are in **Settings › Notifications & Voice › Voice**:
+
+| Setting                  | Default          | Effect                                                                                          |
+| ------------------------ | ---------------- | ----------------------------------------------------------------------------------------------- |
+| **Echo cancelling**      | On               | Keeps the microphone from hearing replies. Saved per device. Off can sound better on headphones |
+| **Spoken language**      | Auto             | Auto, English or French                                                                         |
+| **Voice**                | Instance default | Used where a conversation has none of its own                                                   |
+| **Playback speed**       | 1×               | 0.75× to 2×                                                                                     |
+| **Interrupt by talking** | Off              | Your voice stops the reply. Use headphones                                                      |
+| **Wait before replying** | 1 s              | How long a reply waits after you stop talking                                                   |
+| **End of turn after**    | 2 s              | The silence that ends your turn                                                                 |
+| **Spoken reply style**   | Brief            | How long spoken replies should be                                                               |
+
+## If something is missing
+
+- No microphone button: speech-to-text is off, or the service is not set up.
+- No arrow beside the microphone button: live voice needs both models.
+- The microphone does not start: allow it for this site in the browser, and check that the address starts with `https://`.
+- The reply interrupts itself: turn off **Interrupt by talking**, or use headphones.
+- On Android, **Speaker** set to **Headphones** sends replies to Bluetooth headphones. Echo cancelling is then off.

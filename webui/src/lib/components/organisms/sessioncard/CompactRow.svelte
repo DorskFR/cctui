@@ -391,7 +391,7 @@
 	}
 	.prov {
 		display: inline-flex;
-		width: 14px;
+		min-width: 14px;
 		justify-content: center;
 	}
 
