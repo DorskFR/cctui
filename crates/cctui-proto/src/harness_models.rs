@@ -198,9 +198,9 @@ pub fn catalog_efforts_for(catalog: &CodexModelCatalog, model_id: &str) -> Vec<S
 ///
 /// `model` is the id already selected, so `efforts` are the ones it supports.
 /// A harness other than the three native ones is catalog-driven when a
-/// daemon reported one (an ACP agent's config options or legacy `models`)
-/// and otherwise gets the claude shape, which is also what a free-text
-/// picker needs.
+/// daemon reported one (an ACP agent's config options or legacy `models`).
+/// Without one its models are unknown: only its own default is offered, and
+/// the picker takes any other as free text.
 #[must_use]
 pub fn harness_models(
     harness: &str,
@@ -209,8 +209,8 @@ pub fn harness_models(
 ) -> HarnessModels {
     let (models, efforts) = match (harness, catalog) {
         ("codex", _) => (codex_models_for(catalog), codex_efforts_for(catalog, model)),
-        ("opencode", _) => (vec![default_option()], Vec::new()),
-        ("claude-code", _) | (_, None) => (claude_models(), claude_efforts()),
+        ("claude-code", _) => (claude_models(), claude_efforts()),
+        ("opencode", _) | (_, None) => (vec![default_option()], Vec::new()),
         (_, Some(reported)) => (codex_models_for(catalog), catalog_efforts_for(reported, model)),
     };
     HarnessModels { harness: harness.to_owned(), models, efforts }

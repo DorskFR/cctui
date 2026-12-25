@@ -172,6 +172,26 @@ pub async fn inherit(pool: &PgPool, new_key: &str, source: &str) {
     }
 }
 
+/// Give a fork the speed that was chosen for its source, and return it. `None`:
+/// nobody chose one, the account decides.
+pub async fn inherit_speed(pool: &PgPool, new_key: &str, source: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "INSERT INTO session_overrides (session_key, service_tier) \
+         SELECT $1, service_tier FROM session_overrides \
+          WHERE session_key = $2 AND service_tier IS NOT NULL \
+         ON CONFLICT (session_key) DO UPDATE SET service_tier = EXCLUDED.service_tier \
+         RETURNING service_tier",
+    )
+    .bind(new_key)
+    .bind(source)
+    .fetch_optional(pool)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(%new_key, %source, error = %e, "the speed was not inherited");
+        None
+    })
+}
+
 /// Later launches ask by session id: copy what the launch key holds, save what
 /// a person gives to one session: the right to answer for its children, and
 /// auto-approve.
