@@ -436,6 +436,7 @@ fn rand_unit() -> f64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResponseFormat {
     Anthropic,
+    /// The Responses API and chat completions, told apart by their fields.
     Openai,
     Gemini,
 }
@@ -502,8 +503,12 @@ fn whole_body(format: ResponseFormat, trimmed: &str) -> Option<(Option<String>, 
     match format {
         ResponseFormat::Anthropic => (v.get("content").is_some() || v.get("usage").is_some())
             .then(|| (anthropic_output_text(&v), v.get("usage").map(normalize_usage))),
-        ResponseFormat::Openai => (v.get("output").is_some() || v.get("usage").is_some())
-            .then(|| (openai_output_text(&v), v.get("usage").map(openai_usage))),
+        ResponseFormat::Openai => {
+            ["output", "choices", "usage"].iter().any(|k| v.get(k).is_some()).then(|| {
+                let text = openai_output_text(&v).or_else(|| chat_text(&v, "message"));
+                (text, v.get("usage").map(openai_usage))
+            })
+        }
         ResponseFormat::Gemini => {
             (v.get("candidates").is_some() || v.get("usageMetadata").is_some()).then(|| {
                 let mut fold = Fold::<String>::new(format);
@@ -627,6 +632,15 @@ impl<T: TextOut> Fold<T> {
             }
             Some("response.completed" | "response.incomplete") => {
                 if let Some(u) = ev.pointer("/response/usage") {
+                    self.usage = Some(openai_usage(u));
+                }
+            }
+            // A chat completions chunk names no type.
+            None => {
+                if let Some(t) = chat_text(ev, "delta") {
+                    self.text.append(&t);
+                }
+                if let Some(u) = ev.get("usage").filter(|u| u.is_object()) {
                     self.usage = Some(openai_usage(u));
                 }
             }
@@ -779,14 +793,25 @@ fn openai_output_text(v: &Value) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// Map an `OpenAI` Responses `usage` object into the shared Langfuse
+/// The answer in a chat completions object: `choices[].message` when whole,
+/// `choices[].delta` when streamed. Reasoning is left out, as for Gemini.
+fn chat_text(v: &Value, part: &str) -> Option<String> {
+    let choices = v.get("choices")?.as_array()?;
+    let s: String = choices.iter().filter_map(|c| c.get(part)?.get("content")?.as_str()).collect();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Map an `OpenAI` Responses or chat completions `usage` object into the shared Langfuse
 /// `usageDetails` shape. `input` is billed non-cached input, so it subtracts the
 /// cached (saturating) tokens; the cached count is reported as
 /// `cache_read_input_tokens`. `OpenAI` has no cache-creation class.
 fn openai_usage(u: &Value) -> Value {
-    let input_tokens = u.get("input_tokens").and_then(Value::as_u64);
-    let cached = u.pointer("/input_tokens_details/cached_tokens").and_then(Value::as_u64);
-    let output_tokens = u.get("output_tokens").and_then(Value::as_u64);
+    let num = |responses: &str, chat: &str| {
+        u.pointer(responses).or_else(|| u.pointer(chat)).and_then(Value::as_u64)
+    };
+    let input_tokens = num("/input_tokens", "/prompt_tokens");
+    let cached = num("/input_tokens_details/cached_tokens", "/prompt_tokens_details/cached_tokens");
+    let output_tokens = num("/output_tokens", "/completion_tokens");
     let input = input_tokens.map(|i| i.saturating_sub(cached.unwrap_or(0)));
     usage_details(input, output_tokens, cached, None)
 }
@@ -1002,6 +1027,38 @@ mod tests {
         assert_eq!(u["output"], json!(5));
         assert_eq!(u["cache_read_input_tokens"], json!(10));
         assert!(u.get("cache_creation_input_tokens").is_none());
+    }
+
+    #[test]
+    fn reconstruct_openai_chat_completions_stream() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"plan\"}}],\"usage\":null}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"}}],\"usage\":null}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}],\"usage\":null}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"prompt_tokens_details\":{\"cached_tokens\":40},\"completion_tokens\":12,\"total_tokens\":112}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (out, usage) = reconstruct_openai(sse.as_bytes());
+        assert_eq!(out.as_deref(), Some("Hello"));
+        assert_eq!(
+            usage.unwrap(),
+            json!({"input": 60, "output": 12, "cache_read_input_tokens": 40})
+        );
+    }
+
+    #[test]
+    fn reconstruct_openai_chat_completions_non_streaming() {
+        let body = serde_json::to_vec(&json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "hello world"},
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35},
+        }))
+        .unwrap();
+        let (out, usage) = reconstruct_openai(&body);
+        assert_eq!(out.as_deref(), Some("hello world"));
+        assert_eq!(usage.unwrap(), json!({"input": 30, "output": 5}));
     }
 
     #[test]

@@ -180,15 +180,15 @@ const fn response_format(family: Family) -> cctui_server_extras::langfuse::Respo
 /// The trace a capture becomes, before its cache annotation.
 fn trace_payload(capture: TraceCapture) -> TracePayload {
     let output_redacted = capture.response_summary.is_some();
-    let (output, usage) = match capture.response_summary {
-        Some(summary) => (
-            summary.output_chars.map(cctui_server_extras::langfuse::redacted_output),
-            summary.usage,
-        ),
-        None => cctui_server_extras::langfuse::reconstruct(
+    let (output, usage) = if let Some(summary) = capture.response_summary {
+        (summary.output_chars.map(cctui_server_extras::langfuse::redacted_output), summary.usage)
+    } else {
+        let (output, usage) = cctui_server_extras::langfuse::reconstruct(
             response_format(capture.family),
             &capture.response,
-        ),
+        );
+        let scrub = capture.outbound_scrub.as_deref();
+        (output.map(|text| scrubbed(text, scrub)), usage)
     };
     TracePayload {
         ctx: cctui_server_extras::langfuse::TraceContext {
@@ -205,6 +205,15 @@ fn trace_payload(capture: TraceCapture) -> TracePayload {
         output_redacted,
     }
 }
+
+/// What a user has scrubbed on its way to a model stays out of the trace too.
+fn scrubbed(text: String, patterns: Option<&cctui_crypto::redact::CompiledPatterns>) -> String {
+    let Some(patterns) = patterns else { return text };
+    let mut value = serde_json::Value::String(text);
+    cctui_crypto::redact::redact_json(&mut value, patterns);
+    value.as_str().unwrap_or_default().to_owned()
+}
+
 struct FullVoiceTee {
     bus: cctui_server_kernel::bus::Bus,
     voice: cctui_server_accounts::routes::gateway::voicetee::VoiceTee,
@@ -430,6 +439,7 @@ mod tests {
             request_redacted: false,
             response: Vec::new(),
             response_summary: None,
+            outbound_scrub: None,
         }
     }
 
@@ -490,6 +500,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_fireworks_trace_counts_its_tokens_and_holds_its_text_back() {
+        let golden =
+            buffered_trace(Family::Fireworks, None, FIREWORKS_REQUEST, FIREWORKS_SSE.as_bytes());
+        let batch: Value = serde_json::from_str(&golden).unwrap();
+        let generation = &batch["batch"][1]["body"];
+        assert_eq!(generation["usageDetails"], json!({"input": 9, "output": 2}));
+        assert_eq!(generation["output"], json!("[redacted: 6 chars]"));
+    }
+
+    #[test]
+    fn a_captured_answer_goes_through_the_users_outbound_scrub() {
+        let secret = format!("{}{}", "gl", "pat-abcdef0123456789ABCD");
+        let answer = json!({"choices": [{"message": {"content": format!("key {secret} end")}}]});
+        let traced = |outbound_scrub| {
+            let capture = TraceCapture {
+                response: answer.to_string().into_bytes(),
+                outbound_scrub,
+                ..capture(Family::Fireworks, None, None)
+            };
+            ingestion_batch(trace_payload(capture), true, &ids()).to_string()
+        };
+        assert!(traced(None).contains(&secret), "nothing asked to hold it back");
+        let patterns = cctui_crypto::redact::compile(true, &[], b"fixture");
+        let held = traced(Some(std::sync::Arc::new(patterns)));
+        assert!(!held.contains(&secret), "{held}");
+        assert!(held.contains("key [REDACTED:"), "{held}");
     }
 
     #[test]

@@ -56,6 +56,8 @@ pub struct TraceCapture {
     /// Empty when `response_summary` is set.
     pub response: Vec<u8>,
     pub response_summary: Option<ResponseSummary>,
+    /// The user's outbound scrub: `request` went through it, `response` did not.
+    pub outbound_scrub: Option<Arc<cctui_crypto::redact::CompiledPatterns>>,
 }
 
 /// Optional tracing sink. Sampling is decided once per request.
@@ -1515,6 +1517,7 @@ fn spawn_observer(
     usage_headers: Option<(Option<String>, Option<String>)>,
 ) -> tokio::sync::mpsc::UnboundedSender<Bytes> {
     let RequestInfo { traced_request, request_redacted, request_shape, request_model, .. } = info;
+    let outbound_scrub = obs.outbound_scrub;
     let trace_session_id = obs.trace_session_id;
     let trace_account_id = acct.id.to_string();
     let trace_model = request_model.clone();
@@ -1573,6 +1576,7 @@ fn spawn_observer(
                     request_redacted,
                     response,
                     response_summary,
+                    outbound_scrub,
                 })
                 .await;
         }
