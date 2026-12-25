@@ -124,6 +124,7 @@ const SAMPLE: i64 = 50;
 ///
 /// The credentials decide, and only without any the macros sealed so far: more of them must
 /// open than not. One may be left from an older key, or be added under a mistaken one.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn key_is_proven(pool: &PgPool, key: &[u8]) -> Result<bool, sqlx::Error> {
     for sql in [
         "(SELECT encrypted_key FROM api_keys WHERE encrypted_key LIKE 'v1:%' LIMIT $1) \
@@ -158,6 +159,7 @@ async fn key_is_proven(pool: &PgPool, key: &[u8]) -> Result<bool, sqlx::Error> {
 ///
 /// One pass over each table in key order, a batch at a time. It keeps no place: a
 /// pass that is cut off starts over, and what it had sealed costs only a read.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn seal_stored(pool: &PgPool) -> Option<[Tally; 2]> {
     let key = vault_key();
     if !key.is_empty() {
@@ -211,6 +213,7 @@ pub async fn seal_stored(pool: &PgPool) -> Option<[Tally; 2]> {
     Some(tallies)
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn seal_rows(
     pool: &PgPool,
     select: &'static str,
