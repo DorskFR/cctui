@@ -42,6 +42,9 @@ use app_server::{
     SessionCommand, SessionRegistry, route_or_prepare_resume, spawn_resumed_session,
 };
 use cctui_proto::diagnose::{CodexDiagnose, SessionDiagnose};
+use cctui_proto::hook_policy::{
+    HookPolicy, HookPolicyStatus, SessionHookPolicy, no_direct_harness_rule,
+};
 
 static LIVE: std::sync::Mutex<Option<LiveSessionRegistry>> = std::sync::Mutex::new(None);
 
@@ -918,17 +921,14 @@ enum DispatchOutcome {
 }
 
 /// A fork keeps every rule its parent thread ran under and adds its own.
-fn inherit_hook_policy(
-    parent: Option<cctui_proto::hook_policy::HookPolicy>,
-    own: Option<cctui_proto::hook_policy::HookPolicy>,
-) -> Option<cctui_proto::hook_policy::HookPolicy> {
+fn inherit_hook_policy(parent: Option<HookPolicy>, own: Option<HookPolicy>) -> Option<HookPolicy> {
     let mut rules = parent.map(|p| p.rules).unwrap_or_default();
     for rule in own.into_iter().flat_map(|p| p.rules) {
         if !rules.contains(&rule) {
             rules.push(rule);
         }
     }
-    (!rules.is_empty()).then_some(cctui_proto::hook_policy::HookPolicy { rules })
+    (!rules.is_empty()).then_some(HookPolicy { rules })
 }
 
 /// The key a fork's own context set is recorded under when its env is pulled
@@ -973,6 +973,12 @@ async fn dispatch(
             let context = if resume_needs_env_pull(&record.env) {
                 match resolve_launch(server, machine_key, local_id, &record.env).await {
                     Ok(launch) => {
+                        let asked = server.is_some() && machine_key.is_some();
+                        if let Err(err) =
+                            restore_hook_policy(&mut record.cfg, launch.hook_policy.as_ref(), asked)
+                        {
+                            return refuse_resume(events, local_id, &command, err).await;
+                        }
                         let settings = launch.settings;
                         skills = crate::plugins::resolve_session_skills(
                             server,
@@ -992,10 +998,7 @@ async fn dispatch(
                         launch.context
                     }
                     Err(err) => {
-                        tracing::error!(%local_id, %err, "codex resume: refusing env-less launch");
-                        let _ = events.send(failed_status(local_id, &err.to_string())).await;
-                        fail_command(events, &command, &err.to_string()).await;
-                        return DispatchOutcome::Handled(false);
+                        return refuse_resume(events, local_id, &command, &err.to_string()).await;
                     }
                 }
             } else {
@@ -1033,6 +1036,43 @@ async fn dispatch(
         }
         RouteAction::Missing => DispatchOutcome::Missing,
     }
+}
+
+async fn refuse_resume(
+    events: &mpsc::Sender<AdapterEvent>,
+    local_id: &str,
+    command: &SessionCommand,
+    error: &str,
+) -> DispatchOutcome {
+    tracing::error!(%local_id, %error, "codex resume: refused");
+    let _ = events.send(failed_status(local_id, error)).await;
+    fail_command(events, command, error).await;
+    DispatchOutcome::Handled(false)
+}
+
+/// The rules a resumed thread runs under: what the server recorded for its
+/// launch, and what this daemon still knows. A thread it knows nothing about
+/// does not resume while the server is silent, and without a record it gets the
+/// rule every launch carries.
+fn restore_hook_policy(
+    cfg: &mut AppServerConfig,
+    recorded: Option<&SessionHookPolicy>,
+    asked: bool,
+) -> Result<(), &'static str> {
+    if recorded.is_some_and(|r| r.status == Some(HookPolicyStatus::Applied) && r.rules.is_empty()) {
+        return Err("the server recorded an applied hook policy but served no rules");
+    }
+    if recorded.is_none() && asked && cfg.hook_policy.is_none() {
+        return Err("the server did not say which hook rules this session runs under, so it was \
+                    not resumed without them. Reopen it first if it is archived, else try again.");
+    }
+    let recorded = recorded.map(|r| HookPolicy { rules: r.rules.clone() });
+    let mut policy = inherit_hook_policy(recorded, cfg.hook_policy.take());
+    if policy.is_none() && asked {
+        policy = Some(HookPolicy { rules: vec![no_direct_harness_rule()] });
+    }
+    cfg.hook_policy = policy;
+    Ok(())
 }
 
 async fn fail_command(events: &mpsc::Sender<AdapterEvent>, cmd: &SessionCommand, error: &str) {
@@ -1273,7 +1313,7 @@ mod tests {
 
     #[test]
     fn a_fork_keeps_its_parents_hook_rules_and_adds_its_own() {
-        use cctui_proto::hook_policy::{HookEvent, HookPolicy, HookRule, ToolClass};
+        use cctui_proto::hook_policy::{HookEvent, HookRule, ToolClass};
         let rule = |command: &str| HookRule {
             event: HookEvent::PreToolUse,
             tool: ToolClass::Shell,
@@ -1615,6 +1655,192 @@ mod tests {
             "never the minting gateway-env route: {head}"
         );
         assert!(head.to_ascii_lowercase().contains("authorization: bearer mk-1"), "{head}");
+    }
+
+    const THREAD: &str = "01a19cfc-f34c-7ef3-87f4-0288c6c8ab69";
+
+    /// Writes the `thread/resume` line to `$MARKER` and answers every request.
+    const FAKE_RESUME_SERVER: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^.*"id":\([0-9][0-9]*\).*$/\1/p')
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"method":"initialize"'*) result='{"userAgent":"codex/0.166.0"}' ;;
+    *'"method":"thread/resume"'*)
+      printf '%s\n' "$line" > "$MARKER.part"; mv "$MARKER.part" "$MARKER"
+      result='{"thread":{"id":"$THREAD","cwd":"/tmp"}}' ;;
+    *) result='{}' ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+
+    /// How the daemon comes to resume a thread.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Resumed {
+        /// Archived, reopened, then messaged.
+        Reopened,
+        /// Messaged when nothing here knows it any more.
+        Forgotten,
+        /// Messaged after a restart, its record read back from the state file.
+        Restarted,
+        /// The same with a record that an older daemon rebuilt without rules.
+        RestartedBare,
+    }
+
+    /// The record of the thread as a restarted daemon reads it back, from one
+    /// that saved it with a rule or, `with_rule` off, rebuilt it without any.
+    fn read_back(
+        app_cfg: AppServerConfig,
+        with_rule: bool,
+    ) -> std::collections::HashMap<String, app_server::SessionRecord> {
+        use cctui_proto::hook_policy::{HookEvent, HookRule, ToolClass};
+        let kept = HookRule {
+            event: HookEvent::PreToolUse,
+            tool: ToolClass::Shell,
+            command: "kept".to_owned(),
+            timeout_secs: None,
+        };
+        let record = app_server::SessionRecord {
+            cfg: AppServerConfig {
+                hook_policy: with_rule.then(|| HookPolicy { rules: vec![kept] }),
+                ..app_cfg
+            },
+            cwd: "/tmp".to_owned(),
+            name: None,
+            env: std::collections::BTreeMap::new(),
+            spawn_relay: false,
+            started_at_ms: None,
+        };
+        let saved = persist::to_json(&std::iter::once((THREAD.to_owned(), record)).collect());
+        persist::from_json(&saved)
+    }
+
+    /// The shell commands of the hooks codex is told to run when `resumed` is
+    /// messaged and the server answers `response`; the error when it is refused.
+    async fn hooks_after(resumed: Resumed, response: String) -> Result<Vec<String>, String> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, bin) = (dir.path().join("resume"), dir.path().join("codex"));
+        let script = FAKE_RESUME_SERVER
+            .replace("$MARKER", &marker.to_string_lossy())
+            .replace("$THREAD", THREAD);
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let socket = dir.path().join("app-server.sock");
+        let _codex = daemon::testserver::spawn(&socket, |method, _| match method {
+            "thread/list" => serde_json::json!({ "data": [], "nextCursor": null }),
+            "thread/read" => serde_json::json!({ "thread": {
+                "id": THREAD, "cwd": "/tmp", "source": "vscode", "originator": "cctui",
+            }}),
+            _ => serde_json::json!({}),
+        });
+        let (base, _request) = serve_once(response).await;
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let (events, mut rx) = mpsc::channel(64);
+        let app_cfg =
+            AppServerConfig::from_value(&serde_json::json!({ "codex_bin": bin.to_string_lossy() }));
+        let pump = CommandPump {
+            events,
+            live: LiveSessionRegistry::default(),
+            registry: SessionRegistry::default(),
+            shared: daemon::SharedDaemon::from_endpoint(
+                daemon::DaemonEndpoint { socket },
+                shutdown.clone(),
+            ),
+            app_cfg: app_cfg.clone(),
+            shutdown: shutdown.clone(),
+            server: Some(ServerClient::new(base)),
+            machine_key: Some("machine-key".to_owned()),
+            marks: log_tail::ResumeMarks::default(),
+        };
+        match resumed {
+            Resumed::Reopened => pump.reopen(THREAD).await.expect("reopened"),
+            Resumed::Forgotten => {}
+            Resumed::Restarted | Resumed::RestartedBare => {
+                let records = read_back(app_cfg, resumed == Resumed::Restarted);
+                persist::merge(&pump.registry, records).await;
+            }
+        }
+        let command_id = uuid::Uuid::new_v4();
+        let message = SessionCommand::Send {
+            text: "go on".to_owned(),
+            command_id: Some(command_id),
+            turn_id: None,
+        };
+        pump.forward(THREAD, message).await;
+        let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(line) = std::fs::read_to_string(&marker) {
+                    let sent: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let groups = &sent["params"]["config"]["hooks"]["PreToolUse"];
+                    return Ok(groups
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|group| group["hooks"][0]["command"].as_str())
+                        .map(str::to_owned)
+                        .collect());
+                }
+                while let Ok(event) = rx.try_recv() {
+                    if let AdapterEvent::CommandResult { command_id: id, ok: false, error } = event
+                        && id == command_id
+                    {
+                        return Err(error.unwrap_or_default());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let outcome = outcome.await.expect("resumed or refused");
+        shutdown.cancel();
+        outcome
+    }
+
+    fn launch_answer(hook_policy: &str) -> String {
+        http_json("200 OK", &format!(r#"{{"account_bound":false,"env":{{}}{hook_policy}}}"#))
+    }
+
+    /// However a thread comes back, it runs under the rules its launch was recorded with, and under
+    /// those this daemon still knows; the ban on interactive shells comes with every shell rule.
+    #[tokio::test]
+    async fn a_resumed_thread_runs_under_the_rules_of_its_launch() {
+        let recorded = launch_answer(
+            r#","hook_policy":{"status":"applied","rules":[
+                {"event":"PreToolUse","tool":"shell","command":"recorded"}]}"#,
+        );
+        for (resumed, want) in [
+            (Resumed::Reopened, &["recorded"][..]),
+            (Resumed::Forgotten, &["recorded"][..]),
+            (Resumed::Restarted, &["recorded", "kept"][..]),
+            (Resumed::RestartedBare, &["recorded"][..]),
+        ] {
+            let hooks = hooks_after(resumed, recorded.clone()).await.expect("resumed");
+            let (last, rest) = hooks.split_last().expect("a resumed thread has hooks");
+            assert_eq!(rest, want, "{resumed:?}");
+            assert!(last.contains("no-interactive-shell"), "{resumed:?}: {last}");
+        }
+    }
+
+    /// Without the server's word a thread this daemon knows nothing about stays closed, and one it
+    /// knows keeps its rules. Where no launch was recorded, the rule of every launch still applies.
+    #[tokio::test]
+    async fn a_thread_never_resumes_unguarded_for_want_of_an_answer() {
+        let silent = [http_json("500 Internal Server Error", "{}"), launch_answer("")];
+        let unusable = launch_answer(r#","hook_policy":{"status":"applied","rules":[]}"#);
+        for resumed in [Resumed::Reopened, Resumed::Forgotten, Resumed::RestartedBare] {
+            for answer in silent.iter().chain([&unusable]) {
+                let refused = hooks_after(resumed, answer.clone()).await;
+                assert!(refused.is_err_and(|e| e.contains("rules")), "{resumed:?}: {answer}");
+            }
+            let bare = launch_answer(r#","hook_policy":{"rules":[],"status":null}"#);
+            let hooks = hooks_after(resumed, bare).await.expect("resumed");
+            assert!(hooks[0].contains("no-direct-harness"), "{resumed:?}: {hooks:?}");
+        }
+        for answer in silent {
+            let hooks = hooks_after(Resumed::Restarted, answer).await.expect("resumed");
+            assert_eq!(hooks[0], "kept");
+        }
     }
 
     #[tokio::test]

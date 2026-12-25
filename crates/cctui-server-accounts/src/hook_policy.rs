@@ -103,6 +103,25 @@ pub async fn record_for_session(
     Ok(())
 }
 
+/// Records the policy of the launch `launch_key` for `session_id` too: a harness
+/// that names its own forks runs them under an id the launch could not know.
+///
+/// # Errors
+/// The row could not be written.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn adopt(pool: &PgPool, launch_key: &str, session_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO session_hook_policies (session_id, policy, created_at) \
+         SELECT $2, policy, created_at FROM session_hook_policies WHERE session_id = $1 \
+         ON CONFLICT (session_id) DO NOTHING",
+    )
+    .bind(launch_key)
+    .bind(session_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// The policy the session's newest launch carried; empty when none did.
 ///
 /// # Errors
@@ -124,6 +143,42 @@ pub async fn for_session(
     .fetch_optional(pool)
     .await?;
     Ok(stored.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
+}
+
+/// The policy a session is relaunched with.
+///
+/// A thread that codex started itself, or forked before its rules were kept, has
+/// no launch of its own: it runs under the rules of the nearest session above it
+/// that has. Other harnesses keep a copy on their machine, which must not lose
+/// against a guess.
+///
+/// # Errors
+/// A lookup failed.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn for_relaunch(
+    pool: &PgPool,
+    session_id: &str,
+) -> Result<SessionHookPolicy, sqlx::Error> {
+    const GENERATIONS: usize = 16;
+    let own = for_session(pool, session_id).await?;
+    let mut id = session_id.to_owned();
+    let mut found = own.clone();
+    for generation in 0..GENERATIONS {
+        if found != SessionHookPolicy::default() {
+            return Ok(found);
+        }
+        let parent: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT parent_id FROM sessions WHERE id = $1 AND ($2 OR adapter_id = 'codex')",
+        )
+        .bind(&id)
+        .bind(generation > 0)
+        .fetch_optional(pool)
+        .await?;
+        let Some(parent) = parent.flatten() else { break };
+        found = for_session(pool, &parent).await?;
+        id = parent;
+    }
+    Ok(own)
 }
 
 /// What a session spawned from `parent` inherits: the policy the parent was

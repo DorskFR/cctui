@@ -301,8 +301,22 @@ async fn on_session_started<S: SessionsContext>(
     claim_context(state, &local_id, spawn_key_hint.as_deref()).await;
     state.claim_spawner(&local_id, spawn_key_hint.as_deref()).await;
     if let Some(context_key) = meta.extra.get("context_key").and_then(serde_json::Value::as_str) {
-        claim_fork_context(state, &local_id, context_key, user_id).await;
-        state.claim_spawner(&local_id, Some(context_key)).await;
+        claim_fork(state, machine_id, user_id, &local_id, context_key).await?;
+    }
+    Ok(())
+}
+
+async fn claim_fork<S: SessionsContext>(
+    state: &S,
+    machine_id: Uuid,
+    user_id: Uuid,
+    session_id: &str,
+    context_key: &str,
+) -> Result<(), sqlx::Error> {
+    claim_fork_context(state, session_id, context_key, user_id).await;
+    state.claim_spawner(session_id, Some(context_key)).await;
+    if rebind_permitted(state, machine_id, user_id, context_key, session_id).await {
+        state.adopt_hook_policy(context_key, session_id).await?;
     }
     Ok(())
 }

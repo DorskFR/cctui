@@ -663,8 +663,8 @@ pub fn record_for(
     Some(record_from_entry(entry, app))
 }
 
-/// Codex's on-disk thread state holds no gateway env, so the record starts
-/// without one and its first resume pulls it.
+/// Codex's on-disk thread state holds no gateway env and no hook rules, so the
+/// record starts without them and its first resume pulls both.
 fn record_from_entry(entry: &ThreadEntry, app: &AppServerConfig) -> SessionRecord {
     SessionRecord {
         cfg: app.clone(),
