@@ -832,12 +832,17 @@ impl Driver {
 
         match pending_needs {
             Some(n) => {
-                // Already surfaced this exact prompt? Nothing to do.
-                if self.pending_perms.get(short).is_some_and(|p| p.needs == n) {
+                let same = self.pending_perms.get(short).filter(|p| p.needs == n);
+                let known = |p: &PendingPerm| {
+                    let settles = super::ANSWER_SETTLES * 2_u32.pow(p.misses.min(6));
+                    p.answered.is_none_or(|at| at.elapsed() < settles)
+                };
+                if same.is_some_and(known) {
                     return;
                 }
-                // A changed `needs` means the prior prompt was superseded —
-                // resolve it before emitting the new one so no stale card lingers.
+                let (repeated, misses) = (same.is_some(), same.map_or(0, |p| p.misses));
+                // The prior prompt was answered or superseded: resolve it before
+                // emitting the new one so no stale card lingers.
                 self.resolve_pending_perm(short).await;
                 self.perm_seq += 1;
                 let request_id = format!("{short}#perm{}", self.perm_seq);
@@ -847,6 +852,9 @@ impl Driver {
                         request_id: request_id.clone(),
                         local_id: local_id.to_owned(),
                         needs: n.clone(),
+                        answered: None,
+                        repeated,
+                        misses,
                     },
                 );
                 let evt = n.strip_prefix(trust_prompt::NEEDS_PREFIX).map_or_else(
