@@ -751,15 +751,14 @@ impl ParseState {
 /// target makes it one: `[disallowed](git push)` is a rule written wrong, which must be refused.
 pub(crate) fn starts_rule(lower: &str, tag: &str) -> bool {
     let Some(rest) = lower.strip_prefix(tag) else { return false };
-    let is_link = if let Some(target) = rest.strip_prefix('(') {
+    let link_target = rest.strip_prefix('(').is_some_and(|target| {
         target.starts_with(['/', '#', '.'])
             || target.split_whitespace().next().is_some_and(|word| word.contains("://"))
-    } else if let Some(label) = rest.strip_prefix('[') {
+    });
+    let link_label = rest.strip_prefix('[').is_some_and(|label| {
         label.split_once(']').is_some_and(|(_, after)| !after.trim_start().starts_with(':'))
-    } else {
-        false
-    };
-    !is_link
+    });
+    !(link_target || link_label)
 }
 
 /// Whether a prompt says anything to the guard: an annotation, a `[guard]` or `[network-default]`
