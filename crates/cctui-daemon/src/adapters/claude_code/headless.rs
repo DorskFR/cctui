@@ -23,7 +23,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::hooked::{Hooked, idle_status, short_of, spawn_dir};
+use super::hooked::{Hooked, first_turn, idle_status, short_of, spawn_dir};
 use super::launch::LaunchArgs;
 use super::streamjson;
 use crate::adapter_runtime::{
@@ -254,6 +254,8 @@ impl SdkDriver {
             self.machine_key.as_deref(),
         )?;
 
+        let first = first_turn(&session_id, spec, &launch_env.context, fork_parent.is_some())?;
+
         let mut base = LaunchArgs::from_spec(spec, Some(settings));
         base.plugin_dirs.clone_from(&launch_env.plugin_dirs);
         let posture = SessionPosture {
@@ -288,8 +290,8 @@ impl SdkDriver {
         self.launch_child(&session_id, &cwd, launch.to_argv(), &env).await?;
 
         // First turn, if any, over the persistent child's stdin.
-        if let Some(prompt) = spec.prompt.as_deref().filter(|p| !p.trim().is_empty()) {
-            self.send_user_turn(&session_id, prompt, Delivery::Human(None)).await?;
+        if let Some(first) = first {
+            self.send_user_turn(&session_id, &first, Delivery::Human(None)).await?;
         }
         Ok(())
     }

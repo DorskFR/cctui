@@ -538,25 +538,24 @@ impl AcpSession {
     /// The spawn prompt behind the neutral preamble, delivered even when the
     /// spawn carried no prompt, as the opencode adapter does.
     fn first_turn(&self) -> Option<String> {
-        let prompt = self.params.prompt.clone().unwrap_or_default();
-        let files: Vec<&String> = self
+        // An agent that takes no images is told where they are instead.
+        let files: Vec<&str> = self
             .params
             .attachments
             .iter()
-            .filter(|p| !crate::adapters::uploads::is_image_path(p))
+            .map(String::as_str)
+            .filter(|p| !(self.init.image_prompts && crate::adapters::uploads::is_image_path(p)))
             .collect();
-        let body = if files.is_empty() {
-            prompt.trim().to_owned()
-        } else {
-            let list: Vec<&str> = files.iter().map(|s| s.as_str()).collect();
-            format!("{prompt}\n\nAttached files:\n{}", list.join("\n")).trim().to_owned()
-        };
+        let body = crate::adapters::uploads::with_file_list(
+            self.params.prompt.as_deref().unwrap_or_default(),
+            &files,
+        );
         let preamble = crate::preamble::for_launch(
             Some(self.params.key.as_str()).filter(|k| !k.is_empty()),
             &self.params.context,
             self.params.agent_mcp.is_some(),
         );
-        crate::preamble::merge(preamble, (!body.is_empty()).then_some(body))
+        crate::preamble::merge(preamble, body)
     }
 
     fn images(&self) -> Vec<protocol::Image> {
@@ -1457,6 +1456,27 @@ mod tests {
         assert_eq!(
             turn_detail(Some("turn stopped: token limit reached".to_owned()), true).as_deref(),
             Some("turn degraded: runaway model output trimmed; turn stopped: token limit reached"),
+        );
+    }
+
+    #[test]
+    fn an_image_is_listed_as_a_file_for_an_agent_that_takes_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut session, _rx) = test_session(tmp.path(), false);
+        session.params.prompt = Some("look".to_owned());
+        session.params.attachments = vec!["/up/shot.png".to_owned(), "/up/notes.txt".to_owned()];
+
+        session.init.image_prompts = false;
+        assert_eq!(
+            session.first_turn().as_deref(),
+            Some("look\n\nAttached files:\n- /up/shot.png\n- /up/notes.txt")
+        );
+
+        session.init.image_prompts = true;
+        assert_eq!(
+            session.first_turn().as_deref(),
+            Some("look\n\nAttached files:\n- /up/notes.txt"),
+            "an agent that takes images gets the picture itself"
         );
     }
 

@@ -1171,6 +1171,7 @@ mod scenarios {
             effort: None,
             timeout: Duration::from_mins(1),
             agent_mcp: None,
+            context: Vec::new(),
         };
         let (sink, mut forwarded) = tokio::sync::mpsc::channel(512);
         let outcome = one.run(Some(sink)).await;

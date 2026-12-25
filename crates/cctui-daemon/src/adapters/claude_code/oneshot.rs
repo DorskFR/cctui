@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 #[cfg(test)]
 use tokio_util::sync::CancellationToken;
 
-use super::hooked::{Hooked, idle_status, short_of, spawn_dir};
+use super::hooked::{Hooked, first_turn, idle_status, short_of, spawn_dir};
 use super::launch::LaunchArgs;
 use super::streamjson;
 use crate::adapter_runtime::{
@@ -101,6 +101,7 @@ impl OneshotDriver {
             &launch_env,
             self.machine_key.as_deref(),
         )?;
+        let first = first_turn(&session_id, spec, &launch_env.context, fork_parent.is_some())?;
         self.hook_postures.insert(session_id.clone(), posture);
 
         let mut launch = LaunchArgs::from_spec(spec, Some(settings));
@@ -124,7 +125,7 @@ impl OneshotDriver {
         .await;
 
         let env = launch_env.env;
-        let prompt = spec.prompt.clone().unwrap_or_default();
+        let prompt = first.unwrap_or_default();
         self.launch_turn(&session_id, &cwd, launch.to_argv(), &prompt, &env).await
     }
 
