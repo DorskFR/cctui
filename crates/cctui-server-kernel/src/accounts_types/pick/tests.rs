@@ -42,6 +42,7 @@ fn used(key: &str, percent: f64, reset_minutes: Option<i64>) -> UsageWindow {
         utilization: percent,
         amount_usd: None,
         resets_at: reset_minutes.map(|m| now() + Duration::minutes(m)),
+        window_seconds: None,
         model_id: None,
         model_display_name: None,
     }

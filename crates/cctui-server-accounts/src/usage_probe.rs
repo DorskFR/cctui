@@ -330,6 +330,7 @@ impl UsageProbe for SyntheticProbe {
             utilization: used / limit * 100.0,
             amount_usd: None,
             resets_at,
+            window_seconds: None,
             model_id: None,
             model_display_name: None,
         }]
@@ -541,6 +542,7 @@ mod tests {
             utilization: 42.0,
             amount_usd: None,
             resets_at: Some(now()),
+            window_seconds: None,
             model_id: None,
             model_display_name: None,
         }];
@@ -561,6 +563,7 @@ mod tests {
                 utilization: 10.0,
                 amount_usd: None,
                 resets_at: None,
+                window_seconds: None,
                 model_id: None,
                 model_display_name: None,
             },
@@ -581,6 +584,7 @@ mod tests {
             utilization: 5.0,
             amount_usd: None,
             resets_at: None,
+            window_seconds: None,
             model_id: Some("glm-5".to_owned()),
             model_display_name: Some("GLM 5".to_owned()),
         }];

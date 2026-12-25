@@ -147,6 +147,7 @@ fn measured(w: UsageWindowView) -> UsageWindow {
         utilization: w.utilization.unwrap_or(0.0),
         amount_usd: w.amount_usd,
         resets_at: w.resets_at,
+        window_seconds: None,
         model_id: w.model_id,
         model_display_name: w.model_display_name,
     }

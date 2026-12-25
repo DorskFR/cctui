@@ -171,7 +171,7 @@ async fn aggregate_families(
                 weight: f64::from(row.pool_weight),
                 utilization: w.utilization,
                 resets_at: w.resets_at,
-                duration: cctui_proto::api::pace::window_duration(&w.key),
+                duration: cctui_proto::api::pace::window_length(&w),
                 previous: prev,
             });
         }

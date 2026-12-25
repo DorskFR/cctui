@@ -414,6 +414,7 @@ mod tests {
             utilization,
             amount_usd: None,
             resets_at: Some(Utc::now() + chrono::Duration::hours(3)),
+            window_seconds: None,
             model_id: model.map(str::to_owned),
             model_display_name: None,
         }

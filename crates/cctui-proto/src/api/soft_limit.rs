@@ -250,6 +250,11 @@ pub struct UsageWindow {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(type = "string | null", optional))]
     pub resets_at: Option<DateTime<Utc>>,
+    /// Length upstream reported for the window, in seconds. `None` when it named
+    /// none: the key's usual length then applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(type = "number | null", optional))]
+    pub window_seconds: Option<i64>,
     /// Stable upstream model id for a scoped window, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(type = "string | null", optional))]
@@ -335,6 +340,7 @@ fn normalize_structured_limit(entry: &serde_json::Value) -> Option<UsageWindow> 
             utilization,
             amount_usd: None,
             resets_at,
+            window_seconds: None,
             model_id: None,
             model_display_name: None,
         }),
@@ -345,6 +351,7 @@ fn normalize_structured_limit(entry: &serde_json::Value) -> Option<UsageWindow> 
             utilization,
             amount_usd: None,
             resets_at,
+            window_seconds: None,
             model_id: None,
             model_display_name: None,
         }),
@@ -367,6 +374,7 @@ fn normalize_structured_limit(entry: &serde_json::Value) -> Option<UsageWindow> 
                 utilization,
                 amount_usd: None,
                 resets_at,
+                window_seconds: None,
                 model_id,
                 model_display_name,
             })
@@ -421,6 +429,10 @@ fn normalize_fixed_fields(usage: &serde_json::Value) -> Vec<UsageWindow> {
                 utilization,
                 amount_usd: None,
                 resets_at: parse_resets_at(w),
+                window_seconds: w
+                    .get("window_seconds")
+                    .and_then(serde_json::Value::as_i64)
+                    .filter(|secs| *secs > 0),
                 model_id: model.map(str::to_owned),
                 model_display_name: None,
             });
@@ -467,6 +479,7 @@ pub fn usd_window(key: &str, amount_usd: f64, resets_at: Option<DateTime<Utc>>) 
         utilization: 0.0,
         amount_usd: Some(amount_usd),
         resets_at,
+        window_seconds: None,
         model_id: None,
         model_display_name: None,
     }
@@ -620,7 +633,7 @@ fn evaluate_pace(
         // Waiting this long re-earns the budget already spent: the elapsed span
         // grows until `expected_pct` has caught up with the current burn.
         let elapsed_secs = pace.elapsed_fraction
-            * crate::api::pace::window_duration(&win.key).map_or(0.0, |d| d.num_seconds() as f64);
+            * crate::api::pace::window_length(win).map_or(0.0, |d| d.num_seconds() as f64);
         let retry = (elapsed_secs * (pace.ratio / cap - 1.0)).round() as i64;
         blocking.push((
             retry.clamp(PACE_RETRY_MIN_SECS, PACE_RETRY_MAX_SECS),

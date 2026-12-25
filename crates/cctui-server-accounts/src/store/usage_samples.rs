@@ -13,7 +13,7 @@ use chrono::{DateTime, Duration, Utc};
 use sqlx::PgExecutor;
 use uuid::Uuid;
 
-use cctui_proto::api::pace::{Sample, window_duration};
+use cctui_proto::api::pace::{Sample, window_length};
 use cctui_proto::api::soft_limit::UsageWindow;
 
 /// Youngest a previous sample may be for a slope to mean anything:
@@ -93,7 +93,7 @@ pub fn detect_close(
     now: DateTime<Utc>,
 ) -> Option<WindowClose> {
     let prev_reset = last.resets_at?;
-    if prev_reset > now || unstarted(last, &current.key) {
+    if prev_reset > now || unstarted(last, current) {
         return None;
     }
     let moved = current.resets_at.is_some_and(|r| (r - prev_reset).num_seconds() > 60);
@@ -103,11 +103,11 @@ pub fn detect_close(
 
 /// Until first use upstream reports an idle window as resetting one window
 /// length after the reading, so its `resets_at` slides with every sample.
-fn unstarted(last: &LastSample, key: &str) -> bool {
+fn unstarted(last: &LastSample, window: &UsageWindow) -> bool {
     last.utilization <= 0.0
         && last
             .resets_at
-            .zip(window_duration(key))
+            .zip(window_length(window))
             .is_some_and(|(r, len)| r - last.sampled_at >= len - UNSTARTED_SLACK)
 }
 
@@ -324,8 +324,9 @@ pub async fn previous_for(
     now: DateTime<Utc>,
 ) -> Result<Vec<PreviousSample>, sqlx::Error> {
     let cutoff = now - SLOPE_MIN_AGE;
-    // No window is longer than a week, so this only trims the scan; the
-    // per-window bound is applied in `matches_window`.
+    // This only trims the scan: the newest sample past the cutoff is wanted, and
+    // one older than a week says little about the rate now. The per-window bound
+    // is applied in `matches_window`.
     let oldest = now - Duration::days(7);
     let rows: Vec<PreviousSample> = sqlx::query_as(
         "SELECT DISTINCT ON (window_key) window_key, utilization, resets_at, sampled_at \
@@ -348,7 +349,7 @@ pub fn matches_window(row: &PreviousSample, windows: &[UsageWindow], now: DateTi
     let Some(w) = windows.iter().find(|w| w.key == row.window_key) else {
         return false;
     };
-    let Some(len) = window_duration(&w.key) else {
+    let Some(len) = window_length(w) else {
         return false;
     };
     if now - row.sampled_at > len {
@@ -376,6 +377,7 @@ mod tests {
             utilization: 50.0,
             amount_usd: None,
             resets_at: Some(t(resets)),
+            window_seconds: None,
             model_id: None,
             model_display_name: None,
         }
@@ -412,6 +414,15 @@ mod tests {
         let w = [window("session", "2026-09-11T13:00:00Z")];
         let r = row("session", "2026-09-11T13:00:00Z", "2026-09-11T06:00:00Z");
         assert!(!matches_window(&r, &w, now));
+    }
+
+    #[test]
+    fn a_reported_length_bounds_the_match() {
+        let now = t("2026-09-11T12:00:00Z");
+        let mut w = [window("session", "2026-09-11T13:00:00Z")];
+        w[0].window_seconds = Some(86_400);
+        let r = row("session", "2026-09-11T13:00:00Z", "2026-09-11T06:00:00Z");
+        assert!(matches_window(&r, &w, now));
     }
 
     #[test]
