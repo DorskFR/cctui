@@ -1,7 +1,7 @@
 //! Room routes.
 //!
-//! Rooms carry no `ResourceKind`, so they are `Authenticated` here and every
-//! handler scopes its own queries by `user_id`. The per-session routes are
+//! Rooms carry no `ResourceKind`, so reads are `Authenticated` and changes
+//! `Write` here, and every handler scopes its own queries by `user_id`. The per-session routes are
 //! ownership-gated by the route guard like the rest of the `/sessions/{id}`
 //! family. There is no timeline route: the room has no human-facing page.
 
@@ -9,7 +9,7 @@ use super::{GET, sess_write};
 use crate::authz::Routes;
 use axum::http::Method;
 use cctui_server_kernel::authz::Authn;
-use cctui_server_kernel::authz::Authz::Authenticated;
+use cctui_server_kernel::authz::Authz::{Authenticated, Write};
 use cctui_server_kernel::routing::{erase, get};
 
 pub(super) fn register(r: Routes) -> Routes {
@@ -28,7 +28,7 @@ pub(super) fn register(r: Routes) -> Routes {
         )
         .delete(erase(cctui_server_extras::routes::rooms::delete_room::<crate::state::AppState>)),
         Authn::Bearer,
-        Authenticated,
+        Write,
     )
     .add(
         &[Method::PUT, Method::DELETE],

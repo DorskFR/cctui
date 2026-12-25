@@ -5,8 +5,8 @@ use crate::authz::Routes;
 use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
 use cctui_server_kernel::authz::Authn;
-use cctui_server_kernel::authz::Authz::Authenticated;
-use cctui_server_kernel::routing::{erase, get, put};
+use cctui_server_kernel::authz::Authz::{Authenticated, Write};
+use cctui_server_kernel::routing::{get, put};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add(
@@ -33,12 +33,17 @@ pub(super) fn register(r: Routes) -> Routes {
         Authenticated,
     )
     .add(
-        &[Method::PUT, GET],
+        &[GET],
         "/skills/{name}",
-        put(cctui_server_extras::skills::put)
-            .get(erase(cctui_server_extras::skills::get))
-            .layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
+        get(cctui_server_extras::skills::get),
         Authn::Bearer,
         Authenticated,
+    )
+    .add(
+        &[Method::PUT],
+        "/skills/{name}",
+        put(cctui_server_extras::skills::put).layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
+        Authn::Bearer,
+        Write,
     )
 }

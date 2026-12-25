@@ -1,9 +1,9 @@
 use axum::http::Method;
-use cctui_server_kernel::routing::{erase, get, post};
+use cctui_server_kernel::routing::{erase, get, post, put};
 
 use crate::authz::Routes;
 use cctui_server_kernel::authz::Authn;
-use cctui_server_kernel::authz::Authz::{Authenticated, Public};
+use cctui_server_kernel::authz::Authz::{Authenticated, Public, Write};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add(
@@ -14,28 +14,40 @@ pub(super) fn register(r: Routes) -> Routes {
         Public,
     )
     .add(
-        &[Method::GET, Method::POST],
+        &[Method::GET],
         "/webhooks",
-        get(cctui_server_sessions::routes::hooks::list::<crate::state::AppState>)
-            .post(erase(cctui_server_sessions::routes::hooks::create::<crate::state::AppState>)),
+        get(cctui_server_sessions::routes::hooks::list::<crate::state::AppState>),
         Authn::Bearer,
         Authenticated,
     )
     .add(
-        &[Method::GET, Method::PUT, Method::DELETE],
+        &[Method::POST],
+        "/webhooks",
+        post(cctui_server_sessions::routes::hooks::create::<crate::state::AppState>),
+        Authn::Bearer,
+        Write,
+    )
+    .add(
+        &[Method::GET],
         "/webhooks/{id}",
-        get(cctui_server_sessions::routes::hooks::get_one::<crate::state::AppState>)
-            .put(erase(cctui_server_sessions::routes::hooks::update::<crate::state::AppState>))
-            .delete(erase(cctui_server_sessions::routes::hooks::delete::<crate::state::AppState>)),
+        get(cctui_server_sessions::routes::hooks::get_one::<crate::state::AppState>),
         Authn::Bearer,
         Authenticated,
+    )
+    .add(
+        &[Method::PUT, Method::DELETE],
+        "/webhooks/{id}",
+        put(cctui_server_sessions::routes::hooks::update::<crate::state::AppState>)
+            .delete(erase(cctui_server_sessions::routes::hooks::delete::<crate::state::AppState>)),
+        Authn::Bearer,
+        Write,
     )
     .add(
         &[Method::POST],
         "/webhooks/{id}/secret",
         post(cctui_server_sessions::routes::hooks::rotate_secret::<crate::state::AppState>),
         Authn::Bearer,
-        Authenticated,
+        Write,
     )
     .add(
         &[Method::GET],

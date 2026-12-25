@@ -4,20 +4,23 @@ use super::{GET, sess_read};
 use crate::authz::Routes;
 use axum::http::Method;
 use cctui_server_kernel::authz::Authn;
-use cctui_server_kernel::authz::Authz::Human;
-use cctui_server_kernel::routing::{erase, get, patch};
+use cctui_server_kernel::authz::Authz::{Human, HumanWrite};
+use cctui_server_kernel::routing::{erase, get, patch, post};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add(
-        &[GET, Method::POST],
+        &[GET],
         "/profiles",
-        get(cctui_server_sessions::routes::profiles::list_profiles::<crate::state::AppState>).post(
-            erase(
-                cctui_server_sessions::routes::profiles::create_profile::<crate::state::AppState>,
-            ),
-        ),
+        get(cctui_server_sessions::routes::profiles::list_profiles::<crate::state::AppState>),
         Authn::Bearer,
         Human,
+    )
+    .add(
+        &[Method::POST],
+        "/profiles",
+        post(cctui_server_sessions::routes::profiles::create_profile::<crate::state::AppState>),
+        Authn::Bearer,
+        HumanWrite,
     )
     .add(
         &[Method::PUT],
@@ -26,7 +29,7 @@ pub(super) fn register(r: Routes) -> Routes {
             cctui_server_sessions::routes::profiles::reorder_profiles::<crate::state::AppState>,
         ),
         Authn::Bearer,
-        Human,
+        HumanWrite,
     )
     .add(
         &[Method::PATCH, Method::DELETE],
@@ -36,19 +39,23 @@ pub(super) fn register(r: Routes) -> Routes {
                 cctui_server_sessions::routes::profiles::delete_profile::<crate::state::AppState>,
             )),
         Authn::Bearer,
-        Human,
+        HumanWrite,
     )
     // Account pools: the durable "these accounts are interchangeable"
     // statement that bounds both auto-binding and mid-session failover.
     .add(
-        &[GET, Method::POST],
+        &[GET],
         "/account-pools",
-        get(cctui_server_accounts::routes::account_pools::list_pools::<crate::state::AppState>)
-            .post(erase(
-                cctui_server_accounts::routes::account_pools::create_pool::<crate::state::AppState>,
-            )),
+        get(cctui_server_accounts::routes::account_pools::list_pools::<crate::state::AppState>),
         Authn::Bearer,
         Human,
+    )
+    .add(
+        &[Method::POST],
+        "/account-pools",
+        post(cctui_server_accounts::routes::account_pools::create_pool::<crate::state::AppState>),
+        Authn::Bearer,
+        HumanWrite,
     )
     .add(
         &[GET],
@@ -65,7 +72,7 @@ pub(super) fn register(r: Routes) -> Routes {
                 cctui_server_accounts::routes::account_pools::delete_pool::<crate::state::AppState>,
             )),
         Authn::Bearer,
-        Human,
+        HumanWrite,
     )
     .add(
         &[GET],

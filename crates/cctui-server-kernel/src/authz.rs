@@ -97,6 +97,9 @@ pub enum Authz {
     /// A human principal: a user or admin token with `Read`, never a machine,
     /// dispatcher, worker or plugin key.
     Human,
+    /// [`Authz::Human`] plus a write-class scope ([`WRITE_SCOPES`]): a person's
+    /// route that changes accounts, profiles, context or other settings.
+    HumanWrite,
     /// A capability gate, no object: `ctx.requires(scope)`.
     Scope(Scope),
     /// A per-object gate checked by [`authorize_resource`].
@@ -111,6 +114,7 @@ impl std::fmt::Debug for Authz {
             Self::Authenticated => write!(f, "Authenticated"),
             Self::Write => write!(f, "Write"),
             Self::Human => write!(f, "Human"),
+            Self::HumanWrite => write!(f, "HumanWrite"),
             Self::Scope(s) => write!(f, "Scope({s:?})"),
             Self::Resource(k, a, i) => write!(f, "Resource({k:?}, {a:?}, {i:?})"),
             Self::Custom(_) => write!(f, "Custom(..)"),
@@ -119,7 +123,7 @@ impl std::fmt::Debug for Authz {
 }
 
 /// The scopes that let a principal message, kill, fork or reconfigure a
-/// session, or edit settings.
+/// session, or edit settings, accounts and what else a person configures.
 ///
 /// Both already confer making an agent run: `spawn` starts sessions,
 /// `dispatch` routes work into them.
@@ -146,6 +150,7 @@ impl Authz {
             Self::Authenticated => can_read(ctx),
             Self::Write => can_read(ctx) && can_write(ctx),
             Self::Human => crate::auth::human_reader(ctx, kind),
+            Self::HumanWrite => crate::auth::human_reader(ctx, kind) && can_write(ctx),
             Self::Scope(s) => ctx.has(*s),
             Self::Resource(resource, action, _) => {
                 can_read(ctx) && role_permits(ctx, *resource, *action)
@@ -162,9 +167,12 @@ impl Authz {
         pool: Option<&PgPool>,
     ) -> Result<(), StatusCode> {
         match self {
-            Self::Public | Self::Authenticated | Self::Write | Self::Human | Self::Scope(_) => {
-                Ok(())
-            }
+            Self::Public
+            | Self::Authenticated
+            | Self::Write
+            | Self::Human
+            | Self::HumanWrite
+            | Self::Scope(_) => Ok(()),
             Self::Resource(kind, action, _id_from) => {
                 // The caller supplies the pool for every `Resource` policy; its
                 // absence is a wiring bug, not a client error.
@@ -184,7 +192,7 @@ impl Authz {
 
     #[must_use]
     pub const fn human_only(&self) -> bool {
-        matches!(self, Self::Human)
+        matches!(self, Self::Human | Self::HumanWrite)
     }
 
     /// The minimum [`Scope`] advertised in `OpenAPI`/`llms.txt`: `s` for
@@ -194,7 +202,9 @@ impl Authz {
     pub const fn doc_scope(&self) -> Scope {
         match self {
             Self::Scope(s) => *s,
-            Self::Write | Self::Resource(_, Action::Write | Action::Admin, _) => Scope::Spawn,
+            Self::Write
+            | Self::HumanWrite
+            | Self::Resource(_, Action::Write | Action::Admin, _) => Scope::Spawn,
             _ => Scope::Read,
         }
     }
@@ -1044,6 +1054,9 @@ mod tests {
             assert_eq!(read.permits_scopes(&ctx, &kind), reads, "{scopes:?}");
             assert_eq!(write.permits_scopes(&ctx, &kind), writes, "{scopes:?}");
             assert_eq!(Authz::Write.permits_scopes(&ctx, &kind), writes, "{scopes:?}");
+            let human = Authz::Human.permits_scopes(&ctx, &kind) && writes;
+            assert_eq!(Authz::HumanWrite.permits_scopes(&ctx, &kind), human, "{scopes:?}");
+            assert!(!Authz::HumanWrite.permits_scopes(&ctx, &KeyKind::Machine), "{scopes:?}");
         }
         let enroll = holding(&[Scope::Enroll]);
         assert!(
@@ -1072,6 +1085,7 @@ mod tests {
         let read = Authz::Resource(ResourceKind::Session, Action::Read, IdFrom::Path("id"));
         assert_eq!(write.doc_scope(), Scope::Spawn);
         assert_eq!(Authz::Write.doc_scope(), Scope::Spawn);
+        assert_eq!(Authz::HumanWrite.doc_scope(), Scope::Spawn);
         assert_eq!(read.doc_scope(), Scope::Read);
         assert_eq!(Authz::Authenticated.doc_scope(), Scope::Read);
     }

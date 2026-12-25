@@ -4,7 +4,7 @@ use super::{GET, sess_write};
 use crate::authz::Routes;
 use axum::http::Method;
 use cctui_server_kernel::authz::Authn;
-use cctui_server_kernel::authz::Authz::Authenticated;
+use cctui_server_kernel::authz::Authz::{Authenticated, Write};
 use cctui_server_kernel::routing::{erase, get, post};
 
 pub(super) fn register(r: Routes) -> Routes {
@@ -12,15 +12,18 @@ pub(super) fn register(r: Routes) -> Routes {
         // Session labels: global label definitions (no owner) +
         // per-session attach/detach (authorize_session in the handler).
         .add(
-            &[GET, Method::POST],
+            &[GET],
             "/labels",
-            get(cctui_server_sessions::routes::labels::list_labels::<crate::state::AppState>).post(
-                erase(
-                    cctui_server_sessions::routes::labels::create_label::<crate::state::AppState>,
-                ),
-            ),
+            get(cctui_server_sessions::routes::labels::list_labels::<crate::state::AppState>),
             Authn::Bearer,
             Authenticated,
+        )
+        .add(
+            &[Method::POST],
+            "/labels",
+            post(cctui_server_sessions::routes::labels::create_label::<crate::state::AppState>),
+            Authn::Bearer,
+            Write,
         )
         .add(
             &[Method::PATCH, Method::DELETE],
@@ -32,7 +35,7 @@ pub(super) fn register(r: Routes) -> Routes {
                 cctui_server_sessions::routes::labels::delete_label::<crate::state::AppState>,
             )),
             Authn::Bearer,
-            Authenticated,
+            Write,
         )
         .add(
             &[Method::POST],

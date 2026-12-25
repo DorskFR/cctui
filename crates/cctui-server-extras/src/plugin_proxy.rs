@@ -23,7 +23,7 @@ use sha2::Sha256;
 use std::sync::LazyLock;
 
 use crate::context::ExtrasContext;
-use cctui_server_kernel::auth::AuthContext;
+use cctui_server_kernel::auth::{AuthContext, KeyKind};
 
 pub const USER_ID_HEADER: &str = "x-cctui-user-id";
 pub const USER_NAME_HEADER: &str = "x-cctui-user-name";
@@ -173,6 +173,13 @@ pub async fn backend<S: ExtrasContext>(
 ) -> Response {
     if ctx.requires(cctui_server_kernel::auth::Scope::Read).is_err() {
         return text(StatusCode::FORBIDDEN, "this credential may not reach plugin backends");
+    }
+    // The backend sees a user, not what their key may do. The plugin's own host
+    // token holds only `read` and may still write there.
+    let kind = request.extensions().get::<KeyKind>().cloned();
+    let own_token = matches!(kind, Some(KeyKind::Plugin(_)));
+    if !request.method().is_safe() && !own_token && !cctui_server_kernel::authz::can_write(&ctx) {
+        return text(StatusCode::FORBIDDEN, "this key may only read");
     }
     if state.plugins().get(&id).is_none() {
         crate::plugin_store::sync_or_warn(state.pool(), state.plugins(), &state).await;

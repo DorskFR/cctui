@@ -7,7 +7,7 @@ use crate::authz::Routes;
 use axum::http::Method;
 use cctui_server_extras::routes::cctuiverse as h;
 use cctui_server_kernel::authz::Authn;
-use cctui_server_kernel::authz::Authz::{Authenticated, Human};
+use cctui_server_kernel::authz::Authz::{Authenticated, Human, HumanWrite};
 use cctui_server_kernel::routing::{get, patch, post};
 
 const POST: Method = Method::POST;
@@ -20,20 +20,26 @@ pub(super) fn register(r: Routes) -> Routes {
         Authn::Bearer,
         Authenticated,
     )
-    .add(&[POST], "/cctuiverse/join", post(h::join::<crate::state::AppState>), Authn::Bearer, Human)
+    .add(
+        &[POST],
+        "/cctuiverse/join",
+        post(h::join::<crate::state::AppState>),
+        Authn::Bearer,
+        HumanWrite,
+    )
     .add(
         &[Method::PATCH],
         "/cctuiverse/links/{id}",
         patch(h::update::<crate::state::AppState>),
         Authn::Bearer,
-        Human,
+        HumanWrite,
     )
     .add(
         &[POST],
         "/cctuiverse/links/{id}/close",
         post(h::close::<crate::state::AppState>),
         Authn::Bearer,
-        Human,
+        HumanWrite,
     )
     .add(
         &[GET],
@@ -47,28 +53,28 @@ pub(super) fn register(r: Routes) -> Routes {
         "/cctuiverse/links/{id}/messages/{msg}/approve",
         post(h::approve::<crate::state::AppState>),
         Authn::Bearer,
-        Human,
+        HumanWrite,
     )
     .add(
         &[POST],
         "/cctuiverse/links/{id}/messages/{msg}/drop",
         post(h::drop_message::<crate::state::AppState>),
         Authn::Bearer,
-        Human,
+        HumanWrite,
     )
     .add(
         &[POST],
         "/cctuiverse/links/{id}/messages/{msg}/release",
         post(h::release::<crate::state::AppState>),
         Authn::Bearer,
-        Human,
+        HumanWrite,
     )
     .add(
         &[POST],
         "/rooms/{id}/cctuiverse/invites",
         post(h::invite_room::<crate::state::AppState>),
         Authn::Bearer,
-        Human,
+        HumanWrite,
     )
     .add(
         &[GET],

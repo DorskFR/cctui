@@ -5,7 +5,7 @@ use crate::authz::Routes;
 use axum::http::Method;
 use cctui_server_kernel::auth;
 use cctui_server_kernel::authz::Authn;
-use cctui_server_kernel::authz::Authz::{Authenticated, Scope as ScopeAz};
+use cctui_server_kernel::authz::Authz::{Authenticated, Scope as ScopeAz, Write};
 use cctui_server_kernel::routing::{erase, get, patch, post};
 
 pub(super) fn register(r: Routes) -> Routes {
@@ -51,7 +51,7 @@ pub(super) fn register(r: Routes) -> Routes {
         ),
         Authn::Bearer,
         // owner_filter() SQL filter in the handler.
-        Authenticated,
+        Write,
     )
     .add(
         &[Method::POST],
@@ -63,7 +63,7 @@ pub(super) fn register(r: Routes) -> Routes {
         ),
         Authn::Bearer,
         // owner_filter() SQL filter in the handler.
-        Authenticated,
+        Write,
     )
     // Enrolled-dispatcher management: list with liveness, rename,
     // remove. Enrollment itself is `POST /dispatcher/enroll` below.

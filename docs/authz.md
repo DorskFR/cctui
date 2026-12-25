@@ -34,10 +34,10 @@ semantics, so they are intentionally left inline.
 ## cctuiverse
 
 The owner API under `/cctuiverse/*`, `/rooms/{id}/cctuiverse/*` and
-`/sessions/{id}/cctuiverse/*` refuses machine keys: `Human` on the first two
-families, and an explicit check in the handler on the session routes, which
-keep the session guard. Every handler also scopes the link, room or session to
-the caller, so an admin gets the same `404` as anyone else. The server-to-server
+`/sessions/{id}/cctuiverse/*` refuses machine keys: `Human` (`HumanWrite` for a
+change) on the first two families, and an explicit check in the handler on the
+session routes, which keep the session guard. Every handler also scopes the
+link, room or session to the caller, so an admin gets the same `404` as anyone else. The server-to-server
 routes under `/cctuiverse/v1` sit outside `/api/v1`: each request proves itself
 with the link's Ed25519 signature (see `docs/cctuiverse.md`).
 
@@ -49,12 +49,14 @@ Two orthogonal, declarative axes are demanded per route:
     `None` is `/health` only; everything else proves a principal. `Bearer`
     resolves from the `Authorization` header or the `HttpOnly` auth cookie.
   * **Authz** — what the principal may do: [`Authz`] `{Public, Authenticated,
-    Write, Human, Scope, Resource, Custom}`.
+    Write, Human, HumanWrite, Scope, Resource, Custom}`.
 
 Scopes are checked before any object lookup, in one place
 ([`Authz::permits_scopes`]): `Authenticated` and `Resource` need `read`;
 `Write` and `Resource(.., Write | Admin, ..)` also need a write-class scope
-(`spawn` or `dispatch`, [`WRITE_SCOPES`]); `Scope(s)` needs exactly `s`;
+(`spawn` or `dispatch`, [`WRITE_SCOPES`]); `Human` is `read` held by a person's
+key, and `HumanWrite`, for a person's route that changes something, adds the
+write-class scope; `Scope(s)` needs exactly `s`;
 `admin` implies all of them. The `/api/v1/ws` socket applies the same write
 rule to messages and permission answers.
 
