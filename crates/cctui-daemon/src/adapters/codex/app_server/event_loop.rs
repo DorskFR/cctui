@@ -513,10 +513,7 @@ impl<'a> EventLoop<'a> {
                 return Flow::Break;
             }
             self.command_result(command_id, None).await;
-            self.events()
-                .send(AdapterEvent::AskResolved { local_id: self.thread.local_id.clone() })
-                .await
-                .ok();
+            self.ask_resolved().await;
             return Flow::Continue;
         }
         let next_id = self.next_id;
@@ -654,6 +651,12 @@ impl<'a> EventLoop<'a> {
                 self.on_turn_outcome(&value).await;
             }
         }
+        if value.get("method").and_then(Value::as_str) == Some("serverRequest/resolved")
+            && let Some(request) = value.pointer("/params/requestId")
+            && self.thread.drop_questions(Some(request))
+        {
+            self.ask_resolved().await;
+        }
         self.thread.items.note(&value);
         let value = self.thread.items.enrich_completed(value);
         match classify(&self.thread.local_id, &value) {
@@ -668,16 +671,17 @@ impl<'a> EventLoop<'a> {
         }
     }
 
+    async fn ask_resolved(&self) {
+        let local_id = self.thread.local_id.clone();
+        self.events().send(AdapterEvent::AskResolved { local_id }).await.ok();
+    }
+
     async fn on_turn_lifecycle(&mut self, ev: &TurnLifecycle) {
         self.thread.active_turn.apply(ev);
-        // Codex waits for no answer once the turn that asked is over: the next
-        // message would be spent on it.
-        if self.thread.active_turn.id().is_none() && !self.thread.pending_questions.is_empty() {
-            self.thread.pending_questions.clear();
-            self.events()
-                .send(AdapterEvent::AskResolved { local_id: self.thread.local_id.clone() })
-                .await
-                .ok();
+        // An answer to a question whose turn is over reaches nobody: the next
+        // message has to start a turn.
+        if self.thread.active_turn.id().is_none() && self.thread.drop_questions(None) {
+            self.ask_resolved().await;
         }
         // A spawned child's caller is parked on turn completion; codex has no
         // state.json to flip, so emit the done status childwatch classifies
@@ -1988,6 +1992,66 @@ done
         // At most the one command the loop had already picked runs first.
         let at = after_turn.iter().position(|m| *m == "turn/interrupt");
         assert!(at.is_some_and(|at| at <= 1), "{methods}");
+    }
+
+    #[tokio::test]
+    async fn a_message_after_stop_on_a_question_starts_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("methods.log");
+        let question = concat!(
+            r#"echo '{"jsonrpc":"2.0","id":7,"method":"item/tool/requestUserInput","params":"#,
+            r#"{"threadId":"t-interrupt","turnId":"turn-1","itemId":"i","isBlocking":true,"#,
+            r#""questions":[{"id":"q","question":"Which one?"}]}}'"#,
+        );
+        let stopped = concat!(
+            r#"echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":"#,
+            r#"{"id":"turn-1","status":"interrupted"}}}'"#,
+        );
+        let script = FAKE_TURN_LOGGER
+            .replace("\"$LOG\"", &format!("'{}'", log.to_string_lossy()))
+            .replace("turn/start)\n", &format!("turn/start)\n      {question}\n"))
+            .replace("turn/interrupt) ", &format!("turn/interrupt) {stopped}; "));
+        let (_bin_dir, bin) = fake_codex(&script);
+        let (tx, mut rx) = mpsc::channel(256);
+        let shutdown = CancellationToken::new();
+        let live = LiveSessionRegistry::default();
+        let session = CodexSession::new_fresh(
+            AppServerConfig { bin, ..AppServerConfig::default() },
+            "/tmp".to_string(),
+            std::collections::BTreeMap::new(),
+            None,
+            None,
+            Vec::new(),
+            Some(Uuid::new_v4()),
+            None,
+            None,
+            tx,
+            live.clone(),
+            SessionRegistry::default(),
+            shutdown.clone(),
+        );
+        tokio::spawn(session.run());
+        let (ok, error) = spawn_result(&mut rx).await;
+        assert!(ok, "spawn failed: {error:?}");
+        let sender = live.lock().await.get("t-interrupt").cloned().expect("registered on ack");
+        let send = |text: &str, id| SessionCommand::Send {
+            text: text.to_owned(),
+            command_id: Some(id),
+            turn_id: None,
+        };
+
+        let (first, stop, second) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        sender.send(send("go", first)).await.unwrap();
+        assert!(command_result_for(&mut rx, first).await);
+        sender.send(SessionCommand::Interrupt { command_id: Some(stop) }).await.unwrap();
+        assert!(command_result_for(&mut rx, stop).await);
+        sender.send(send("do this instead", second)).await.unwrap();
+        assert!(command_result_for(&mut rx, second).await);
+        shutdown.cancel();
+
+        let methods = std::fs::read_to_string(&log).unwrap();
+        let turns = methods.lines().filter(|m| *m == "turn/start").count();
+        assert_eq!(turns, 2, "the new message must start a turn: {methods}");
     }
 
     #[tokio::test]
