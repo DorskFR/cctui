@@ -257,6 +257,9 @@ lint (separate ticket) validates the IR, covering both frontends for free.
   opens nothing. Without a `Bash` grant a segment is refused when it hides another
   command: substitution, output to a file, a function definition or any other
   unquoted `(` inside it, `$'…'` with an escaped quote.
+  With a `Bash` grant the command in a `$(…)`, `` `…` `` or `<(…)` is judged against
+  `[disallowed]` like any other. Where its end can't be read for sure, a forbidden
+  phrase refuses the call wherever it stands.
 - **Built-in tools** (`Read`, `Edit`, `Write`, `Grep`, …) are matched by tool
   name. These built-in names are *stripped* from the allow/disallow lists when
   evaluating Bash, so the bare keyword `Write` can't substring-collide with shell

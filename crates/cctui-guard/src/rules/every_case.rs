@@ -299,6 +299,91 @@ fn nothing_hides_the_command_behind_it() {
     println!("akashi: {{\"cases\": {cases}, \"complete\": true}}");
 }
 
+/// Every way to run a command within another, two deep: it is judged as if it stood alone, whatever
+/// quotes surround it, and one that only names a forbidden phrase runs.
+#[test]
+fn a_command_in_a_substitution_is_judged_like_any_other() {
+    let around = [
+        ("echo \"$(", ")\""),
+        ("echo $(", ")"),
+        ("x=$(", "); echo \"$x\""),
+        ("echo \"it's $(", ") \\\" here\""),
+        ("echo \"$(basename \"$x\") $(", ")\""),
+        ("echo \"${x:-$(", ")}\""),
+        ("for p in $(", "); do echo \"$(basename \"$p\")\"; done"),
+        ("diff <(", ") <(ls \"$x\")"),
+        ("echo $(( $(", ") + 1 ))"),
+        ("cat <<E\nit's $(", ")\nE"),
+        ("echo \"$(cat <<'E' # )\n\" ' )\nE\n", ")\""),
+        ("echo \"$(ls # it's )\n", ")\""),
+        ("echo \"$( (ls); ", ")\""),
+        ("echo \"$(case a in a) ", ";; esac)\""),
+    ];
+    let forbidden = ["git push", "ls && git -C \"$r\" push -q", "'git' push 2>&1 | tail -n 1"];
+    let free = [
+        "pgrep -f 'git push'",
+        "basename \"$x\"",
+        "grep -c \"^git push\" \"$f\" | tr -d ' '",
+        "git log -1 --format='%h \"%s\"'",
+        "cat <<'E'\nit's \"one\"\nE\n",
+        "ls",
+    ];
+    let mut cases = 0;
+    let mut check = |line: &str, want: bool| {
+        cases += 1;
+        assert_eq!(runs(line, &["Bash"], &["git push"]), want, "{line:?}");
+        assert!(runs(line, &["Bash"], &[]), "{line:?}");
+        assert!(!runs(line, &["echo", "ls", "git log"], &[]), "{line:?}");
+    };
+    for (i, (open, close)) in around.iter().enumerate() {
+        // Behind a `case`, a comment or a here-document a forbidden phrase counts wherever it is.
+        let clear = !["case", "# ", "<<"].iter().any(|unsure| open.contains(unsure));
+        for command in forbidden {
+            check(&format!("{open}{command}{close}"), false);
+            check(&format!("{open}ls{close}; {command} #'"), false);
+        }
+        for command in free {
+            check(&format!("{open}{command}{close}"), clear || !command.contains("push"));
+        }
+        for (outer, end) in around.iter().skip(i % 2).step_by(2) {
+            check(&format!("{outer}{open}git push{close}{end}"), false);
+            check(&format!("{outer}{open}git status{close}{end}"), true);
+        }
+    }
+    println!("akashi: {{\"cases\": {cases}, \"complete\": true}}");
+}
+
+/// What can't be read for sure runs unless a forbidden phrase stands in it, even as a mere mention.
+#[test]
+fn a_substitution_that_cannot_be_read_hides_nothing() {
+    let deep = format!("echo {}ls{}", "$(".repeat(40), ")".repeat(40));
+    let unread = [
+        "echo \"${x:-\"y\"}\"",
+        "echo \"${x#'\"'}\"",
+        "echo $((ls); ls)",
+        "echo `echo \\`ls\\``",
+        "echo \"$(cat <<E\nx\nE)\"",
+        "echo \"$(cat <<E \"a\nb\"\nE\n)\"",
+        "echo $((1 << 2)) \"$(ls",
+        "echo $\\\n(ls)",
+        "echo ${ ls; }",
+        "(( x = 1 <<E ))\n:\nE",
+        "echo $'\\''",
+        &deep,
+    ];
+    for line in unread {
+        assert!(substitution::commands_apart(line).is_none(), "{line:?}");
+        assert!(runs(line, &["Bash"], &["git push"]), "{line:?}");
+        for text in [line.replace("ls", "git push"), format!("{line}; git push")] {
+            assert!(!text.contains("push") || !runs(&text, &["Bash"], &["git push"]), "{text:?}");
+        }
+    }
+    let apart = |line: &str| substitution::commands_apart(line).unwrap_or_default();
+    assert_eq!(apart("echo \"$(a \"$(b)\")\" '$(c)'"), ["echo \"$()\" '$(c)'", "b", "a \"$()\""]);
+    assert_eq!(apart("cat <<'E'\n$(a)\nE\n"), ["cat <<'E'\n$(a)\nE\n"]);
+    assert_eq!(apart("ls `a` <(b) # $(c)"), ["ls $() <() ", "a", "b"]);
+}
+
 /// Quotes hide no phrase in the text of a here-document or in half of a text, whatever its words.
 #[test]
 fn quotes_hide_no_phrase_in_a_text() {

@@ -3,6 +3,8 @@
 
 use serde_json::Value;
 
+mod substitution;
+
 /// Built-in Claude Code tool names. These keywords denote *tools*, not shell
 /// phrases, so they must only match a tool call by identity — never as a
 /// substring of a Bash command's text. Without this guard the bare keyword
@@ -541,10 +543,14 @@ fn holds_phrase(text: &str, keyword: &str) -> bool {
 /// of them opens a quote that can hide the commands behind it. One that stays open leaves a segment
 /// without words; one that a later apostrophe closes runs over the end of a line.
 pub(crate) fn quotes_may_be_astray(cmd: &str, segments: &[String]) -> bool {
+    text_may_hide_quotes(cmd, segments) || nests_quotes(cmd)
+}
+
+/// [`quotes_may_be_astray`] for a text whose expansions are read elsewhere.
+fn text_may_hide_quotes(cmd: &str, segments: &[String]) -> bool {
     segments.iter().any(|seg| shlex::split(seg).is_none())
         || ((cmd.contains("<<") || cmd.contains('#')) && segments.iter().any(|s| s.contains('\n')))
         || (cmd.replace("\\\n", "").contains("$'") && cmd.contains("\\'"))
-        || nests_quotes(cmd)
 }
 
 /// The command with the lines joined that a `\` continues. In a comment it continues nothing, and
@@ -704,6 +710,43 @@ fn build_match_string(tool: &str, tool_input: &Value) -> String {
     }
 }
 
+/// The verdict on each segment of a shell command. In an `unread` one, whose substitutions can't be
+/// told apart for sure, a forbidden phrase counts wherever it stands.
+fn check_command(
+    cmd: &str,
+    allowed: &[String],
+    disallowed: &[String],
+    unread: bool,
+) -> (bool, String) {
+    let guarded = !allowed.is_empty() || !disallowed.is_empty();
+    let astray = text_may_hide_quotes(cmd, &split_bash_segments(cmd)) || unread;
+    let unsure = !allowed.is_empty() && comments_are_unsure(cmd);
+    for seg in segments_to_judge(cmd) {
+        let hidden = unsure
+            || segment_needs_bash_grant(&seg)
+            || (!allowed.is_empty() && has_inner_paren(&seg));
+        if guarded && hidden && !grants_full_bash(allowed) {
+            return (
+                false,
+                "shell substitution/indirection/redirection requires 'Bash' in the allowed list"
+                    .to_string(),
+            );
+        }
+        let match_str = format!("Bash {}", normalize_bash_segment(&seg));
+        let (ok, reason) = check_single(&match_str, allowed, disallowed, true, true);
+        if !ok {
+            return (false, reason);
+        }
+    }
+    if astray
+        && !disallowed.iter().any(|kw| kw == "*")
+        && let Some(kw) = disallowed.iter().find(|kw| stands_in_a_line(cmd, kw))
+    {
+        return (false, format!("'{kw}' is disallowed in this step"));
+    }
+    (true, String::new())
+}
+
 /// Check whether a tool call is permitted under the current step's rules.
 /// Returns `(is_allowed, reason)`.
 ///
@@ -723,33 +766,13 @@ pub fn check_rules(
         let disallowed: Vec<String> =
             disallowed.iter().filter(|kw| !is_builtin_tool_keyword(kw)).cloned().collect();
         let cmd = tool_input.get("command").and_then(Value::as_str).unwrap_or("");
-        let guarded = !allowed.is_empty() || !disallowed.is_empty();
-        let astray = quotes_may_be_astray(cmd, &split_bash_segments(cmd));
-        let unsure = !allowed.is_empty() && comments_are_unsure(cmd);
-        for seg in segments_to_judge(cmd) {
-            let hidden = unsure
-                || segment_needs_bash_grant(&seg)
-                || (!allowed.is_empty() && has_inner_paren(&seg));
-            if guarded && hidden && !grants_full_bash(&allowed) {
-                return (
-                    false,
-                    "shell substitution/indirection/redirection requires 'Bash' in the allowed list"
-                        .to_string(),
-                );
-            }
-            let match_str = format!("Bash {}", normalize_bash_segment(&seg));
-            let (ok, reason) = check_single(&match_str, &allowed, &disallowed, true, true);
-            if !ok {
-                return (false, reason);
-            }
-        }
-        if astray
-            && !disallowed.iter().any(|kw| kw == "*")
-            && let Some(kw) = disallowed.iter().find(|kw| stands_in_a_line(cmd, kw))
-        {
-            return (false, format!("'{kw}' is disallowed in this step"));
-        }
-        return (true, String::new());
+        let apart = substitution::commands_apart(cmd);
+        let verdict = check_command(cmd, &allowed, &disallowed, apart.is_none());
+        // What runs in a substitution is judged like any other command.
+        let pieces = apart.filter(|pieces| pieces.len() > 1 && !disallowed.is_empty());
+        return pieces.unwrap_or_default().iter().fold(verdict, |verdict, piece| {
+            if verdict.0 { check_command(piece, &allowed, &disallowed, false) } else { verdict }
+        });
     }
 
     let match_str = build_match_string(tool, tool_input);
