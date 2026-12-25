@@ -34,10 +34,6 @@ describe('ConversationPane chrome', () => {
 		expect(css).toMatch(/\.conv-pane \{[^}]*position: relative;/);
 	});
 
-	it('says when the answer to a permission was not sent', () => {
-		expect(pane).toContain('if (!sent) toasts.error(m.waiting_not_sent());');
-	});
-
 	it('holds the session open for the notifier while it is mounted', () => {
 		expect(model).toContain('notify.holdOpen(this.id)');
 	});

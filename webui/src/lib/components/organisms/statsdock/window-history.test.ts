@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect } from 'vitest';
 import type { UsageHistorySample } from '#lib/queries/index.ts';
-import { polyline, windowLines } from './window-history';
+import { lookbackMs, polyline, windowLines, windowMs } from './window-history';
 
 const sample = (sampledAt: string, resetsAt: string, utilization: number): UsageHistorySample => ({
 	window_key: 'session',
@@ -27,6 +27,15 @@ describe('windowLines', () => {
 		expect(lines[0].points).toEqual([{ x: 0.5, y: 50 }]);
 		expect(lines[1].points.map((p) => p.y)).toEqual([10, 30]);
 		expect(lines[1].points[0].x).toBeCloseTo(0.1);
+	});
+
+	it('spreads a window of 30 days over its whole length', () => {
+		const len = windowMs('weekly_all', 30 * 86_400);
+		const day = (at: string) => ({ ...sample(at, '2026-10-31T00:00:00Z', 40), window_key: 'weekly_all' });
+		const [line] = windowLines([day('2026-10-04T00:00:00Z'), day('2026-10-16T00:00:00Z')], 'weekly_all', len);
+		expect(line.points.map((p) => p.x)).toEqual([expect.closeTo(0.1), expect.closeTo(0.5)]);
+		expect(lookbackMs('weekly_all', len)).toBe(90 * 86_400_000);
+		expect(lookbackMs('weekly_all', windowMs('weekly_all'))).toBe(35 * 86_400_000);
 	});
 
 	it('ignores unknown windows and samples without a reset', () => {

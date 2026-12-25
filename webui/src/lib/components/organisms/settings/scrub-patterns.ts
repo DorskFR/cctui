@@ -1,4 +1,5 @@
 import type { SecretScrubPattern } from "#lib/settings.svelte.ts";
+import { mergeEdits } from "#lib/settingsMerge.ts";
 
 export interface ScrubPatternIssue {
   /** 1-based. */
@@ -47,4 +48,20 @@ export function parseScrubPatterns(text: string): ParsedScrubPatterns {
     patterns.push({ name: "custom", regex, enabled: true });
   });
   return { patterns, issues };
+}
+
+/** What typing made of the patterns in `base`, on top of those saved now: one
+ *  another device added meanwhile stays. `text` is what the field goes on
+ *  showing for the sake of a line that can't be saved. */
+export function editScrubPatterns(
+  base: SecretScrubPattern[],
+  text: string,
+  saved: SecretScrubPattern[],
+): { patterns: SecretScrubPattern[]; text: string | null } {
+  const typed = parseScrubPatterns(text);
+  const patterns = mergeEdits(base, typed.patterns, saved) as SecretScrubPattern[];
+  if (!typed.issues.length) return { patterns, text: null };
+  const known = new Set(typed.patterns.map((p) => p.regex));
+  const added = patterns.map((p) => p.regex).filter((regex) => !known.has(regex));
+  return { patterns, text: [text, ...added].join("\n") };
 }

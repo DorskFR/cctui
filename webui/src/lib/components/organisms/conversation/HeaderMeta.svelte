@@ -182,7 +182,9 @@
 						options={modelOptions}
 						aria-label={m.drawer_model_aria()}
 					/>
-					<span class="keep"><CodexModelsRefresh machineId={session.machine_id} size={14} /></span>
+					{#if harness.startsWith('codex')}
+						<span class="keep"><CodexModelsRefresh machineId={session.machine_id} size={14} /></span>
+					{/if}
 					<Select
 						variant="embedded"
 						width="auto"

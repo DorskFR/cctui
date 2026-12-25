@@ -15,9 +15,9 @@ const stored = {
 type Put = [string, { revision?: string; data: typeof stored.data & { sessionEmojiPrefix: boolean } }];
 
 /** A page of its own: settings are read once per page. */
-async function page(cached?: object) {
+async function page(cached?: object, storage: "fresh" | "kept" = "fresh") {
   vi.resetModules();
-  localStorage.clear();
+  if (storage === "fresh") localStorage.clear();
   if (cached) localStorage.setItem(KEY, JSON.stringify(cached));
   const { settings } = await import("./settings.svelte");
   const { auth } = await import("./auth.svelte");
@@ -106,6 +106,33 @@ describe("settings that could not be read", { timeout: 20_000 }, () => {
     expect(body.revision).toBe("r7");
     expect(body.data.sessionEmojiPrefix).toBe(true);
     expect(body.data.macros.items).toHaveLength(1);
+  });
+
+  it("a change made before the first read outlives the page and goes onto the server's copy", async () => {
+    const first = await page();
+    first.get.mockReturnValue(new Promise(() => {}));
+    void first.settings.load();
+    first.settings.setSessionEmojiPrefix(true);
+    vi.useRealTimers();
+
+    const { settings, get, put } = await page(undefined, "kept");
+    get.mockResolvedValue(stored);
+    await settings.load();
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const [, body] = put.mock.calls[0] as unknown as Put;
+    expect(body.revision).toBe("r7");
+    expect(body.data.sessionEmojiPrefix).toBe(true);
+    expect(body.data.sessionList.sort).toBe("name");
+    expect(settings.saveStatus).toBe("saved");
+    vi.useRealTimers();
+
+    const third = await page(undefined, "kept");
+    third.get.mockResolvedValue(stored);
+    await third.settings.load();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(third.put, "saved once").not.toHaveBeenCalled();
+    expect(third.settings.state.sessionEmojiPrefix).toBe(false);
   });
 
   it("coming back to the page saves a change that failed, and does not drop it", async () => {

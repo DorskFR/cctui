@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseScrubPatterns } from "./scrub-patterns";
+import { editScrubPatterns, parseScrubPatterns } from "./scrub-patterns";
 
 describe("parseScrubPatterns", () => {
   it("keeps one entry per non-empty line", () => {
@@ -36,5 +36,27 @@ describe("parseScrubPatterns", () => {
 
   it("has nothing to save and nothing to complain about when empty", () => {
     expect(parseScrubPatterns("\n  \n")).toEqual({ patterns: [], issues: [] });
+  });
+});
+
+describe("editScrubPatterns", () => {
+  const list = (...lines: string[]) => parseScrubPatterns(lines.join("\n")).patterns;
+  const names = (edit: { patterns: { regex: string }[] }) => edit.patterns.map((p) => p.regex).sort();
+
+  it("keeps a pattern another device added while one was typed here", () => {
+    const edit = editScrubPatterns(list("a", "b"), "a\nb\nhere", list("a", "b", "there"));
+    expect(names(edit)).toEqual(["a", "b", "here", "there"]);
+    expect(edit.text).toBeNull();
+  });
+
+  it("takes out what was taken out here", () => {
+    const edit = editScrubPatterns(list("a", "b"), "a", list("a", "b", "there"));
+    expect(names(edit)).toEqual(["a", "there"]);
+  });
+
+  it("goes on showing a line that can't be saved, with the pattern from elsewhere below it", () => {
+    const edit = editScrubPatterns(list("a"), "a\n*_token", list("a", "there"));
+    expect(names(edit)).toEqual(["a", "there"]);
+    expect(edit.text).toBe("a\n*_token\nthere");
   });
 });

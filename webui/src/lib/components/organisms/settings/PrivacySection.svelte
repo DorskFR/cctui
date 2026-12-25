@@ -4,7 +4,7 @@
 	// daemon's compiled defaults. A line that does not compile is flagged here and
 	// withheld from the save; the server stays authoritative (Rust regex syntax).
 	import { Button, Callout, Switch, Text, Textarea } from '@dorsk/tsumikit';
-	import { parseScrubPatterns } from './scrub-patterns';
+	import { editScrubPatterns, parseScrubPatterns } from './scrub-patterns';
 	import DetectorList from '#lib/components/molecules/DetectorList.svelte';
 	import RescrubPanel from '#lib/components/molecules/RescrubPanel.svelte';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
@@ -20,13 +20,20 @@
 	// the valid lines are handed to the store, so one bad pattern can't make every
 	// later settings save fail.
 	let draft = $state<string | null>(null);
+	let base = settings.secretScrubPatterns;
 	const scrubPatternsText = $derived(
 		draft ?? settings.secretScrubPatterns.map((p) => p.regex).join('\n')
 	);
 	const issues = $derived(parseScrubPatterns(scrubPatternsText).issues);
-	function setScrubPatternsText(text: string) {
+	function typeScrubPatterns(text: string) {
+		if (draft === null) base = settings.secretScrubPatterns;
 		draft = text;
-		settings.setSecretScrubPatterns(parseScrubPatterns(text).patterns);
+	}
+	function saveScrubPatterns(text: string) {
+		const edit = editScrubPatterns(base, text, settings.secretScrubPatterns);
+		settings.setSecretScrubPatterns(edit.patterns);
+		base = edit.patterns;
+		draft = edit.text;
 	}
 </script>
 
@@ -97,8 +104,8 @@
 				style="width:100%;min-height:9rem"
 				value={scrubPatternsText}
 				placeholder={'ACME-[0-9]{6}\nMYCORP_[A-Za-z0-9]{20,}'}
-				oninput={(e) => (draft = (e.currentTarget as HTMLTextAreaElement).value)}
-				onchange={(e) => setScrubPatternsText((e.currentTarget as HTMLTextAreaElement).value)}
+				oninput={(e) => typeScrubPatterns((e.currentTarget as HTMLTextAreaElement).value)}
+				onchange={(e) => saveScrubPatterns((e.currentTarget as HTMLTextAreaElement).value)}
 			/>
 			{#each issues as issue (issue.line)}
 				<Text size="xs" tone="danger" as="div">

@@ -407,9 +407,9 @@ export class SpawnForm {
 		// First open with no profile yet: seed "Default" from the spawn memory.
 		$effect(() => {
 			if (this.given || this.seededDefault || this.profilesQuery.data === undefined || this.profiles.length) return;
-			if (!this.form.machine_id || this.accounts.data === undefined || this.pools.data === undefined) {
-				return;
-			}
+			if (!this.form.machine_id || this.accounts.data === undefined) return;
+			// Never read while accounts can't be shared.
+			if (this.pools.data === undefined && hasFeature('account_sharing')) return;
 			this.seededDefault = true;
 			void this.profileActions
 				.create({
