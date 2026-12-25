@@ -9,6 +9,7 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use cctui_proto::drafts::{
     DRAFT_CAP_PER_USER, DRAFT_KEY_MAX, DRAFT_TEXT_MAX, Draft, DraftList, PutDraftRequest,
+    composer_draft_key,
 };
 
 use crate::auth::AuthContext;
@@ -98,6 +99,33 @@ pub async fn put_draft<S: SessionsContext>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Puts `text` into the message field of `session_id`, below what is there.
+/// Twice changes nothing.
+pub async fn add_to_message(
+    pool: &sqlx::PgPool,
+    user_id: uuid::Uuid,
+    session_id: &str,
+    text: &str,
+) -> Result<(), sqlx::Error> {
+    let text = cctui_crypto::redact::mask_user_spans(text);
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO user_drafts (user_id, key, text, updated_at) VALUES ($1, $2, $3, now()) \
+         ON CONFLICT (user_id, key) DO UPDATE SET updated_at = now(), text = CASE \
+           WHEN strpos(user_drafts.text, EXCLUDED.text) > 0 THEN user_drafts.text \
+           WHEN btrim(user_drafts.text) = '' THEN EXCLUDED.text \
+           ELSE user_drafts.text || E'\\n\\n' || EXCLUDED.text END",
+    )
+    .bind(user_id)
+    .bind(composer_draft_key(session_id))
+    .bind(text.as_ref())
+    .execute(&mut *tx)
+    .await?;
+    evict_over_cap(&mut tx, user_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Drop the least recently updated drafts past [`DRAFT_CAP_PER_USER`].
 ///
 /// Runs in the put's transaction, after the upsert: the row just written is the
@@ -107,7 +135,7 @@ pub async fn put_draft<S: SessionsContext>(
 async fn evict_over_cap(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: uuid::Uuid,
-) -> Result<(), AppError> {
+) -> Result<(), sqlx::Error> {
     let over = i64::try_from(DRAFT_CAP_PER_USER).unwrap_or(i64::MAX);
     sqlx::query(
         "DELETE FROM user_drafts WHERE user_id = $1 AND key IN ( \

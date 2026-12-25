@@ -51,6 +51,19 @@ export const drafts = {
 	}
 };
 
+/** Text was added to a message field from elsewhere; `detail` is its key. */
+export const DRAFT_ADDED = 'cctui:draft-added';
+
+/** Puts words the user would miss into the message field of a session, below
+ *  what is there. Twice changes nothing: the server may have done it already. */
+export function addToMessage(sessionId: string, text: string) {
+	const key = composerKey(sessionId);
+	const now = drafts.get(key);
+	if (now.includes(text)) return;
+	drafts.set(key, now.trim() ? `${now}\n\n${text}` : text);
+	window.dispatchEvent(new CustomEvent(DRAFT_ADDED, { detail: key }));
+}
+
 /** Write the local mirror only. Used by `serverDrafts` when applying what the
  *  server already holds, which must not bounce straight back as a write. */
 export function hydrateLocal(key: string, value: string) {

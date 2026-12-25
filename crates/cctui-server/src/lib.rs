@@ -1350,10 +1350,10 @@ fn spawn_reaper_sweeps(state: &AppState) {
     spawn_sweep(state, "usage_history", |state| async move { usage_history::sweep(&state) });
     if Task::FollowUp.enabled(features) {
         spawn_sweep(state, "followup", |state| async move { followup::sweep(&state).await });
-        spawn_sweep(state, "voice_handovers", |state| async move {
-            voice_context::sweep(&state).await;
-        });
     }
+    spawn_sweep(state, "voice_handovers", |state| async move {
+        voice_context::sweep(&state).await;
+    });
     spawn_sweep(state, "preset_runs_backfill", |state| async move {
         cctui_server_sessions::preset_runs::backfill(&state.pool).await;
     });

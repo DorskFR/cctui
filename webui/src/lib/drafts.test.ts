@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { attachmentStore } from './attachmentStore';
 import {
+	addToMessage,
 	clearSpawnSlot,
 	composerKey,
 	drafts,
@@ -21,6 +22,17 @@ const file = (name: string) => new File(['xxx'], name, { type: 'text/plain' });
 beforeEach(async () => {
 	localStorage.clear();
 	await attachmentStore.clearAll();
+});
+
+describe('addToMessage', () => {
+	it('keeps what is in the message field, and adds the words once', () => {
+		addToMessage('s1', 'water the plants');
+		expect(drafts.get(composerKey('s1'))).toBe('water the plants');
+		drafts.set(composerKey('s1'), 'half a thought');
+		addToMessage('s1', 'water the plants');
+		addToMessage('s1', 'water the plants');
+		expect(drafts.get(composerKey('s1'))).toBe('half a thought\n\nwater the plants');
+	});
 });
 
 describe('clearSpawnSlot', () => {

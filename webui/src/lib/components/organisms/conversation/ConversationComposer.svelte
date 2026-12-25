@@ -47,7 +47,7 @@
 	import { scheduleBody } from './scheduleBody';
 	import { coldSendItems, scheduleMenuItems } from './scheduleMenu';
 	import { parseCustom, toLocalInput } from './scheduleTimes';
-	import { drafts, composerKey, history as msgHistory } from '#lib/drafts.ts';
+	import { drafts, composerKey, DRAFT_ADDED, history as msgHistory } from '#lib/drafts.ts';
 	import { serverDrafts } from '#lib/serverDrafts.ts';
 	import { HistoryNav } from '#lib/historyNav.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
@@ -124,6 +124,14 @@
 			else input = own;
 		}
 		drafts.set(composerKey(id), input);
+	});
+	$effect(() => {
+		const key = composerKey(session.id);
+		const added = (e: Event) => {
+			if ((e as CustomEvent).detail === key) input = drafts.get(key);
+		};
+		window.addEventListener(DRAFT_ADDED, added);
+		return () => window.removeEventListener(DRAFT_ADDED, added);
 	});
 	let dictatedDraft = $state(false);
 	$effect(() => {

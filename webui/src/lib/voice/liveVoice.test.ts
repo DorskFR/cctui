@@ -120,6 +120,7 @@ function harness(
 		moved?: (id: string, name: string) => void;
 		talk?: (event: TalkEvent) => void;
 		notSent?: () => void;
+		undelivered?: (id: string, text: string) => void;
 		attached?: (id: string) => void;
 	} = {}
 ) {
@@ -169,6 +170,7 @@ function harness(
 		voiceOf: opts.voiceOf,
 		talk: opts.talk,
 		notSent: opts.notSent,
+		undelivered: opts.undelivered,
 		attached: opts.attached,
 		wakeLock: async () => release,
 		prefs: () => ({
@@ -1785,6 +1787,21 @@ describe('LiveVoice on a connection that stays open and goes silent', () => {
 		expect(h.socket).toBe(sock);
 		expect(h.tones.play.mock.lastCall?.[0]).toBe('sent');
 		expect(notSent).not.toHaveBeenCalled();
+	});
+
+	it('calls a message sent once it is confirmed, and hands one back that is lost', async () => {
+		const undelivered = vi.fn();
+		const h = await live(true, { undelivered, sentSound: true });
+		const tones = () => h.tones.play.mock.calls.map(([t]) => t);
+		say(h, 320);
+		const sock = h.socket as FakeSocket;
+		sock.frame({ type: 'delivered', utterances: 1, sent: true, quiet: true });
+		expect(tones()).toEqual([]);
+		sock.frame({ type: 'delivered', utterances: 1, sent: true });
+		expect(tones()).toEqual(['sent']);
+		sock.frame({ type: 'undelivered', session_id: 'b', text: 'Is it done?' });
+		expect(tones()).toEqual(['sent', 'unsent']);
+		expect(undelivered).toHaveBeenCalledExactlyOnceWith('b', 'Is it done?');
 	});
 
 	it('says that it was not sent when no connection comes back after the end', async () => {

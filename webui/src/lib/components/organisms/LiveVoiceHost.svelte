@@ -4,6 +4,7 @@
 	import { untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { auth } from '#lib/auth.svelte.ts';
+	import { addToMessage } from '#lib/drafts.ts';
 	import { locale } from '#lib/locale.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { isOnScreen } from '#lib/onScreen.svelte.ts';
@@ -94,9 +95,17 @@
 			});
 		};
 		liveSession.onNotSent = () => toasts.error(m.voice_not_sent());
+		liveSession.onUndelivered = (id, text) => {
+			addToMessage(id, text);
+			toasts.error(m.voice_undelivered({ text }), 0, {
+				label: m.voice_bubble_open(),
+				run: () => void goto(sessionHref(id))
+			});
+		};
 		return () => {
 			liveSession.onAway = null;
 			liveSession.onNotSent = null;
+			liveSession.onUndelivered = null;
 			liveSession.onUnheard = null;
 		};
 	});

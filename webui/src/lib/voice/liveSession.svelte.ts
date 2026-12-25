@@ -55,6 +55,8 @@ export class LiveSession {
 	onAway: ((device: string | null, back: () => void) => void) | null = null;
 	/** Voice is over and its last words could not be sent. */
 	onNotSent: (() => void) | null = null;
+	/** A message that had left did not reach its session. */
+	onUndelivered: ((sessionId: string, text: string) => void) | null = null;
 	/** The call ended before these could say what they had to. */
 	onUnheard: ((names: string[], first: string) => void) | null = null;
 	/** How the microphone was last opened. */
@@ -92,6 +94,7 @@ export class LiveSession {
 					if (id) this.onAway?.(device, () => this.start(id, name));
 				},
 				notSent: () => this.onNotSent?.(),
+				undelivered: (id, text) => this.onUndelivered?.(id, text),
 				unheard: (ids) => {
 					const names = ids.map((id) => settings.voice.sessions.find((s) => s.id === id)?.name).filter((n) => !!n);
 					if (names.length) this.onUnheard?.(names as string[], ids[0]);

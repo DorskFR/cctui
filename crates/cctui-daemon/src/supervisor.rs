@@ -131,14 +131,44 @@ fn reject_command(
     event_tx: &mpsc::Sender<(String, AdapterEvent)>,
     frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
 ) {
-    let event = AdapterEvent::CommandResult { command_id, ok: false, error: Some(error) };
+    crate::replyledger::settle(command_id, false);
+    answer_command(adapter_id, command_id, Some(error), event_tx, frame_up_tx);
+}
+
+/// The answer to a reply that was here before; its result may have been lost
+/// with the link.
+fn answer_repeat(
+    adapter_id: String,
+    command_id: uuid::Uuid,
+    repeat: crate::replyledger::Repeat,
+    event_tx: &mpsc::Sender<(String, AdapterEvent)>,
+    frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
+) {
+    use crate::replyledger::Repeat;
+    tracing::info!(%adapter_id, %command_id, ?repeat, "reply was here before; not given again");
+    let error = match repeat {
+        Repeat::Working => return,
+        Repeat::Delivered => None,
+        Repeat::Failed(why) => Some(why.to_owned()),
+    };
+    answer_command(adapter_id, command_id, error, event_tx, frame_up_tx);
+}
+
+fn answer_command(
+    adapter_id: String,
+    command_id: uuid::Uuid,
+    error: Option<String>,
+    event_tx: &mpsc::Sender<(String, AdapterEvent)>,
+    frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
+) {
+    let event = AdapterEvent::CommandResult { command_id, ok: error.is_none(), error };
     if let Err(err) = event_tx.try_send((adapter_id, event)) {
         let (mpsc::error::TrySendError::Full((adapter_id, event))
         | mpsc::error::TrySendError::Closed((adapter_id, event))) = err;
         if let Err(err) = frame_up_tx.try_send(DaemonFrameUp::Event { adapter_id, event }) {
             tracing::error!(
                 %err,
-                "command rejection reached neither lane; the caller will time out"
+                "command result reached neither lane; the caller will time out"
             );
         }
     }
@@ -867,6 +897,12 @@ impl Supervisor {
                     && !crate::callrepeat::first_sight(*id)
                 {
                     tracing::info!(%adapter_id, %local_id, %id, "message was here before; dropped");
+                    return;
+                }
+                if let AdapterCommand::Reply { command_id: Some(id), .. } = command.as_ref()
+                    && let Some(repeat) = crate::replyledger::repeated(*id)
+                {
+                    answer_repeat(adapter_id, *id, repeat, event_tx, frame_up_tx);
                     return;
                 }
                 if let AdapterCommand::Reply { local_id, text, command_id, .. } = command.as_ref()
@@ -1652,6 +1688,7 @@ fn observe_event(adapter_id: &str, event: &AdapterEvent) {
     crate::childwatch::global().observe(event);
     crate::guardwatch::global().observe(adapter_id, event);
     crate::toolblock_followup::observe(adapter_id, event);
+    crate::replyledger::observe(event);
 }
 
 /// Claude Code requests `thinking.display: "omitted"`, so the API returns
@@ -2449,6 +2486,69 @@ mod tests {
             }
             other => panic!("expected a failed CommandResult, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_reply_sent_twice_reaches_the_agent_once_and_is_answered_twice() {
+        let supervisor = Supervisor::new(
+            ServerClient::new("http://localhost"),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let shutdown = CancellationToken::new();
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let (frame_up_tx, _frame_up_rx) = mpsc::channel(8);
+        let (commands_tx, mut commands_rx) = mpsc::channel(8);
+        let mut running: std::collections::HashMap<String, AdapterRunning> =
+            std::collections::HashMap::new();
+        running.insert(
+            "claude-code".to_owned(),
+            AdapterRunning {
+                shutdown: CancellationToken::new(),
+                config: serde_json::json!({}),
+                commands_tx,
+                maintenance: None,
+                pty_watch_tx: None,
+                interrupts: None,
+                tasks: Vec::new(),
+            },
+        );
+        let mut scrub = cctui_crypto::redact::CompiledPatterns::disabled();
+        let command_id = uuid::Uuid::new_v4();
+        let reply = || cctui_proto::ws::DaemonFrameDown::Command {
+            adapter_id: "claude-code".to_owned(),
+            command: Box::new(AdapterCommand::Reply {
+                local_id: "s".to_owned(),
+                recover_auth: false,
+                text: "water the plants".to_owned(),
+                ask_picks: None,
+                env: std::collections::BTreeMap::new(),
+                command_id: Some(command_id),
+                turn_id: None,
+            }),
+            trace: None,
+        };
+        for _ in 0..2 {
+            supervisor
+                .handle_frame(reply(), &mut running, &event_tx, &frame_up_tx, &mut scrub, &shutdown)
+                .await;
+        }
+        assert!(matches!(commands_rx.try_recv(), Ok(AdapterCommand::Reply { .. })));
+        assert!(commands_rx.try_recv().is_err(), "once");
+        assert!(event_rx.try_recv().is_err(), "its own result is still to come");
+
+        super::observe_event(
+            "claude-code",
+            &AdapterEvent::CommandResult { command_id, ok: true, error: None },
+        );
+        supervisor
+            .handle_frame(reply(), &mut running, &event_tx, &frame_up_tx, &mut scrub, &shutdown)
+            .await;
+        assert!(commands_rx.try_recv().is_err(), "still once");
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok((_, AdapterEvent::CommandResult { command_id: got, ok: true, .. })) if got == command_id
+        ));
     }
 
     /// A live view must never share the command queue's fate: with the command
