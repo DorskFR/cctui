@@ -1100,6 +1100,43 @@ async fn a_dispatch_whose_ack_is_lost_is_reconciled_once_on_dispatcher_reconnect
     assert!(reconciled_notice("scripted", &failed).is_none());
 }
 
+/// The callback is armed before the forward: one that placed nothing takes it
+/// back, unless an earlier run under the id still needs it.
+#[tokio::test]
+async fn a_refused_dispatch_leaves_no_callback_behind() {
+    let Some(mut f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
+    let _ = scripted(&mut f, || Some(Err("offline")));
+    let pool = &f.host.pool;
+    let (refused, running) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    sqlx::query(
+        "INSERT INTO dispatch_handles (session_id, dispatcher_name, handle) \
+         VALUES ($1, 'scripted', 'jobs/earlier')",
+    )
+    .bind(&running)
+    .execute(pool)
+    .await
+    .unwrap();
+    for sid in [&refused, &running] {
+        sqlx::query(
+            "INSERT INTO session_webhooks (session_id, notify_url, task_id) \
+             VALUES ($1, 'https://example.test/hook', 't')",
+        )
+        .bind(sid)
+        .execute(pool)
+        .await
+        .unwrap();
+        let error = execute_dispatch(&f.host, &f.ctx, Credential::Server, scripted_request(sid))
+            .await
+            .unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_GATEWAY);
+    }
+    let left: Vec<String> = sqlx::query_scalar("SELECT session_id FROM session_webhooks")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(left, [running]);
+}
+
 #[tokio::test]
 async fn a_reply_from_another_dispatcher_is_refused_and_leaves_the_dispatch_pending() {
     use cctui_server_dispatch::dispatch::{Reconciled, reconcile_unconfirmed};

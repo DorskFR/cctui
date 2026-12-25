@@ -50,6 +50,10 @@ const fn retry_schedule() -> Backoff {
 
 pub use cctui_server_kernel::outbound::OutboundUrlError as NotifyUrlError;
 
+/// How long a callback is polled for a run that has neither a session nor a
+/// workload handle: past any queue or start-up, nothing is coming.
+const UNPLACED_MAX_DAYS: i64 = 2;
+
 /// Rows fetched per sweep, and how many of them are processed at once.
 const SWEEP_LIMIT: i64 = 50;
 const DELIVERY_CONCURRENCY: usize = 8;
@@ -196,7 +200,7 @@ const CLAIM_SQL: &str = "\
         WHERE q.id IN ( \
             SELECT id FROM session_webhooks \
             WHERE state = 'pending' AND next_attempt_at <= now() \
-            ORDER BY next_attempt_at \
+            ORDER BY (payload IS NULL), next_attempt_at \
             LIMIT $2 \
             FOR UPDATE SKIP LOCKED) \
         RETURNING q.id, q.session_id, q.user_id, q.notify_url, q.secret, q.task_id, \
@@ -479,15 +483,51 @@ async fn process(state: &impl DispatchContext, row: PendingRow) {
         Outcome::Wait => {
             // Back off the next liveness poll without bumping the retry
             // budget (that budget is for delivery failures, not polling).
-            let _ = sqlx::query(
-                "UPDATE session_webhooks \
-                 SET next_attempt_at = now() + ($2 || ' seconds')::interval WHERE id = $1",
-            )
-            .bind(row.id)
-            .bind(POLL_INTERVAL_SECS.to_string())
-            .execute(state.dispatch_pool())
-            .await;
+            poll_later(state.dispatch_pool(), row.id).await;
         }
+    }
+}
+
+/// Look at an undecided row again after [`POLL_INTERVAL_SECS`], or close it
+/// once nothing can decide it any more. A late outcome still revives it.
+#[tracing::instrument(target = "otel", skip_all, fields(webhook_id = %id))]
+async fn poll_later(pool: &sqlx::PgPool, id: uuid::Uuid) {
+    let _ = sqlx::query(
+        "UPDATE session_webhooks q \
+         SET next_attempt_at = now() + ($2 || ' seconds')::interval, \
+             state = CASE WHEN q.payload IS NULL \
+                           AND q.created_at < now() - ($3 || ' days')::interval \
+                           AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = q.session_id) \
+                           AND NOT EXISTS (SELECT 1 FROM dispatch_handles h \
+                                            WHERE h.session_id = q.session_id) \
+                          THEN 'superseded' ELSE q.state END \
+         WHERE q.id = $1",
+    )
+    .bind(id)
+    .bind(POLL_INTERVAL_SECS.to_string())
+    .bind(UNPLACED_MAX_DAYS.to_string())
+    .execute(pool)
+    .await;
+}
+
+/// Drop the callback of a dispatch that placed nothing: its caller was told
+/// so, and no run will ever settle the row.
+///
+/// An earlier run under the same session id keeps it.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn forget_unplaced(pool: &sqlx::PgPool, session_id: &str) {
+    let res = sqlx::query(
+        "DELETE FROM session_webhooks q \
+         WHERE q.session_id = $1 AND q.state = 'pending' AND q.payload IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = q.session_id) \
+           AND NOT EXISTS (SELECT 1 FROM dispatch_handles h WHERE h.session_id = q.session_id) \
+           AND NOT EXISTS (SELECT 1 FROM dispatch_pending p WHERE p.session_id = q.session_id)",
+    )
+    .bind(session_id)
+    .execute(pool)
+    .await;
+    if let Err(e) = res {
+        tracing::warn!(%session_id, "completion webhook of a refused dispatch not dropped: {e}");
     }
 }
 
@@ -844,5 +884,52 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_callback_nothing_can_settle_stops_being_polled_and_never_delays_a_due_one() {
+        let name = "webhook_unplaced";
+        let Some(url) = cctui_server_kernel::test_support::db_url(name) else { return };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        // Session-private copies: other tests claim from the shared table.
+        for ddl in [
+            "CREATE TEMP TABLE session_webhooks (LIKE public.session_webhooks INCLUDING ALL)",
+            "CREATE TEMP TABLE dispatch_handles (LIKE public.dispatch_handles INCLUDING ALL)",
+            "CREATE TEMP TABLE sessions (LIKE public.sessions INCLUDING ALL)",
+            "INSERT INTO dispatch_handles (session_id, dispatcher_name, handle) \
+             VALUES ('placed', 'k8s', 'jobs/a')",
+            "INSERT INTO session_webhooks (session_id, notify_url, task_id, created_at) \
+             VALUES ('old', 'https://example.com/hook', 't', now() - interval '3 days'), \
+                    ('placed', 'https://example.com/hook', 't', now() - interval '3 days'), \
+                    ('fresh', 'https://example.com/hook', 't', now())",
+        ] {
+            sqlx::query(ddl).execute(&pool).await.unwrap();
+        }
+        for row in claim_due(&pool).await.unwrap() {
+            super::poll_later(&pool, row.id).await;
+        }
+        let states: Vec<(String, String)> =
+            sqlx::query_as("SELECT session_id, state FROM session_webhooks ORDER BY session_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let want = [("fresh", "pending"), ("old", "superseded"), ("placed", "pending")];
+        assert_eq!(states, want.map(|(id, state)| (id.to_owned(), state.to_owned())));
+
+        for sql in [
+            "INSERT INTO session_webhooks (session_id, notify_url, task_id, next_attempt_at) \
+             SELECT 'backlog-' || n, 'https://example.com/hook', 't', now() - interval '1 hour' \
+             FROM generate_series(1, 200) n",
+            "INSERT INTO session_webhooks (session_id, notify_url, task_id, payload) \
+             VALUES ('finished', 'https://example.com/hook', 't', '{}')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let first = claim_due(&pool).await.unwrap();
+        assert!(first.iter().any(|r| r.session_id == "finished"), "a result goes out first");
     }
 }

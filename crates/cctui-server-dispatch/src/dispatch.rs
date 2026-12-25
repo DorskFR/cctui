@@ -1757,10 +1757,14 @@ pub async fn execute_dispatch(
         payload_adapter(&req.payload),
     );
     let bound = real_user.zip(policy.as_ref().map(|p| &p.rules));
-    forward_within_policy(state.dispatch_pool(), bound, &v.session_id, || {
+    let out = forward_within_policy(state.dispatch_pool(), bound, &v.session_id, || {
         forward_recorded(state, &req, &v, &record)
     })
-    .await
+    .await;
+    if out.is_err() && !outcome_unknown(&out) {
+        crate::webhook::forget_unplaced(state.dispatch_pool(), &v.session_id).await;
+    }
+    out
 }
 
 /// A dispatch step implemented outside this module, exported under `name`.
