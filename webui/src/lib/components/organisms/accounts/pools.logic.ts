@@ -84,7 +84,7 @@ export function exhaustedWindow(
 }
 
 /**
- * Owner sent with a new pool. A non-admin sends none (`owners` is empty) and
+ * Owner sent with a new pool or account. A non-admin sends none (`owners` is empty) and
  * the server takes the caller. An admin's pool belongs to the account dropped
  * on it, else to the admin themself when they are a listed user, and only
  * then to the first listed user: defaulting to the list head handed pools to
