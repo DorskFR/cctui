@@ -251,7 +251,9 @@ async fn install_vault_key(pool: &sqlx::PgPool) -> anyhow::Result<()> {
                 "INSECURE VAULT KEY: {reason}. Starting anyway because the vault already holds \
                  credentials written under this key{}. Rotate it: generate a new key with \
                  `openssl rand -hex 32`, set CCTUI_VAULT_KEY, then re-enter every stored \
-                 credential (provider accounts, API keys, account env).",
+                 credential (provider accounts, API keys, account env). The redacted parts of \
+                 macros are stored under this key as well and cannot be read under a new one: \
+                 keep the old key, or copy them out of the settings first.",
                 if key.is_empty() { " (stored UNENCRYPTED)" } else { "" }
             );
             cctui_server_kernel::crypto::install_vault_key(key);
@@ -493,6 +495,16 @@ async fn start_background_tasks(state: &AppState) {
             }
         });
     }
+
+    spawn_periodic("macro_seal", MACRO_SEAL_PERIOD, {
+        let pool = state.pool.clone();
+        move || {
+            let pool = pool.clone();
+            async move {
+                cctui_server_sessions::macro_seal::seal_stored(&pool).await;
+            }
+        }
+    });
 
     // Replica-aware WS presence: registered only when the pod knows
     // its routable IP; the heartbeat task keeps this pod's rows trusted and
@@ -1348,6 +1360,7 @@ async fn reaper_sweep(state: &AppState) {
 }
 
 const REAPER_PERIOD: std::time::Duration = std::time::Duration::from_secs(30);
+const MACRO_SEAL_PERIOD: std::time::Duration = std::time::Duration::from_hours(1);
 const PLUGIN_SYNC_PERIOD: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn webhook_sweep(state: AppState) {

@@ -17,7 +17,9 @@ pub async fn has_vault_data<'e, E: sqlx::PgExecutor<'e>>(db: E) -> Result<bool, 
              OR EXISTS (SELECT 1 FROM sessions \
                         WHERE status = 'draft' AND metadata ? 'draft_sealed_prompt') \
              OR EXISTS (SELECT 1 FROM sessions WHERE metadata ? 'draft_sealed_env') \
-             OR EXISTS (SELECT 1 FROM presets WHERE sealed_env IS NOT NULL)",
+             OR EXISTS (SELECT 1 FROM presets WHERE sealed_env IS NOT NULL) \
+             OR EXISTS (SELECT 1 FROM user_settings \
+                        WHERE data @? '$.macros.items[*].sealed_prompt')",
     )
     .fetch_one(db)
     .await
@@ -168,6 +170,38 @@ mod tests {
             .execute(&mut *tx)
             .await
             .unwrap();
+            assert!(has_vault_data(&mut *tx).await.unwrap());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn has_vault_data_sees_a_sealed_macro_alone() {
+        let name = "has_vault_data_sees_a_sealed_macro_alone";
+        alone(name, async |tx| {
+            let uid = uuid::Uuid::new_v4();
+            sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
+                .bind(uid)
+                .bind(format!("{name}-{uid}"))
+                .bind(format!("h-{uid}"))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let macros =
+                |item: serde_json::Value| serde_json::json!({ "macros": { "items": [item] } });
+            sqlx::query("INSERT INTO user_settings (user_id, version, data) VALUES ($1, 1, $2)")
+                .bind(uid)
+                .bind(macros(serde_json::json!({ "prompt": "tidy up the sealed_prompt" })))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            assert!(!has_vault_data(&mut *tx).await.unwrap(), "a readable macro is not vault data");
+            sqlx::query("UPDATE user_settings SET data = $2 WHERE user_id = $1")
+                .bind(uid)
+                .bind(macros(serde_json::json!({ "prompt": "x", "sealed_prompt": "v1:00" })))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
             assert!(has_vault_data(&mut *tx).await.unwrap());
         })
         .await;

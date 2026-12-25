@@ -64,6 +64,18 @@ pub fn decrypt(value: &str, key: &[u8]) -> Option<String> {
     xor_deobfuscate(value, key)
 }
 
+/// Whether [`decrypt`] would open `value`, without a word in the log.
+#[must_use]
+pub fn opens(value: &str, key: &[u8]) -> bool {
+    if key.is_empty() {
+        return true;
+    }
+    value.strip_prefix(V1_PREFIX).map_or_else(
+        || xor_deobfuscate(value, key).is_some(),
+        |body| try_decrypt_v1(body, key).is_ok(),
+    )
+}
+
 fn decrypt_v1(body: &str, key: &[u8]) -> Option<String> {
     match try_decrypt_v1(body, key) {
         Ok(s) => Some(s),
@@ -283,6 +295,8 @@ mod tests {
     #[test]
     fn new_writes_carry_the_version_marker() {
         assert!(encrypt("x", KEY).starts_with("v1:"));
+        assert!(opens(&encrypt("x", KEY), KEY));
+        assert!(!opens(&encrypt("x", KEY), &[9; 32]));
     }
 
     #[test]
