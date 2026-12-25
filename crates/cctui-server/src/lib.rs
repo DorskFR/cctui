@@ -1321,6 +1321,7 @@ async fn reaper_sweep(state: &AppState) {
     let archived = auto_archive_stale(state).await;
     auto_archive::sweep(state).await;
     cctui_server_sessions::undo_window::revoke_orphaned_tokens(state).await;
+    cctui_server_sessions::owed_stops::sweep(state).await;
     dispatch_archive::sweep(state).await;
     let events_pruned = cctui_server_kernel::state_events::prune(&state.pool).await;
     if archived > 0 || events_pruned > 0 {
