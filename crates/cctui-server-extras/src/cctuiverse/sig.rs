@@ -215,6 +215,9 @@ pub fn from_headers(h: &axum::http::HeaderMap) -> Option<Signed> {
 }
 
 #[cfg(test)]
+mod every_case;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

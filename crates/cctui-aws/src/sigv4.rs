@@ -126,9 +126,10 @@ pub fn canonical_query(query: &str) -> String {
     pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")
 }
 
-pub(crate) fn uri_encode(s: &str, keep_slash: bool) -> String {
+pub(crate) fn uri_encode(s: &(impl AsRef<[u8]> + ?Sized), keep_slash: bool) -> String {
+    let s = s.as_ref();
     let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
+    for &b in s {
         let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
         if unreserved || (keep_slash && b == b'/') {
             out.push(char::from(b));
@@ -139,12 +140,15 @@ pub(crate) fn uri_encode(s: &str, keep_slash: bool) -> String {
     out
 }
 
-fn form_decode(s: &str) -> String {
+fn form_decode(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        let hex_pair = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+        let hex_pair = bytes
+            .get(i + 1..i + 3)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| std::str::from_utf8(h).ok());
         match (bytes[i], hex_pair.and_then(|h| u8::from_str_radix(h, 16).ok())) {
             (b'%', Some(decoded)) => {
                 out.push(decoded);
@@ -160,7 +164,7 @@ fn form_decode(s: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 fn amz_date(now: SystemTime) -> String {
@@ -184,7 +188,15 @@ fn canonical_headers(
     if let Some(token) = &creds.session_token {
         headers.push(("x-amz-security-token".to_owned(), token.clone()));
     }
-    headers.sort();
+    headers.sort_by(|a, b| a.0.cmp(&b.0));
+    headers.dedup_by(|next, kept| {
+        let same = next.0 == kept.0;
+        if same {
+            kept.1.push(',');
+            kept.1.push_str(&next.1);
+        }
+        same
+    });
     headers
 }
 
@@ -234,6 +246,9 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.update(data);
     mac.finalize().into_bytes().to_vec()
 }
+
+#[cfg(test)]
+mod every_case;
 
 #[cfg(test)]
 mod tests {

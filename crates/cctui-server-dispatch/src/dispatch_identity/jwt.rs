@@ -242,13 +242,13 @@ fn check_signature(token: &Unverified, jwks: &Jwks) -> Result<(), Rejection> {
 }
 
 fn check_times(claims: &Claims, now: i64) -> Result<(), Rejection> {
-    if claims.exp + LEEWAY_SECS <= now {
+    if claims.exp.saturating_add(LEEWAY_SECS) <= now {
         return Err(Rejection::Expired);
     }
-    if claims.nbf.is_some_and(|nbf| nbf - LEEWAY_SECS > now) {
+    if claims.nbf.is_some_and(|nbf| nbf.saturating_sub(LEEWAY_SECS) > now) {
         return Err(Rejection::NotYetValid);
     }
-    let lifetime = claims.exp - claims.iat.unwrap_or(now);
+    let lifetime = claims.exp.saturating_sub(claims.iat.map_or(now, |iat| iat.min(now)));
     if lifetime > MAX_LIFETIME_SECS + LEEWAY_SECS {
         return Err(Rejection::LifetimeTooLong(lifetime));
     }
@@ -297,6 +297,9 @@ pub fn check_binding(id: &PodIdentity, namespace: &str, job_name: &str) -> Resul
         Err(Rejection::WrongPod { job: job_name.to_owned(), pod: id.pod_name.clone() })
     }
 }
+
+#[cfg(test)]
+mod every_case;
 
 #[cfg(test)]
 pub mod test_keys {
