@@ -889,14 +889,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> UpstreamConn<S> {
         Self { stream, ubuf: HttpBuf { buf: Vec::new() }, reused: false }
     }
 
+    /// The final response head. Interim ones are dropped: by now the request is
+    /// sent whole, so its client no longer waits for a `100 Continue`.
     async fn read_response_head(&mut self, host: &str) -> ResponseHead {
-        match self.ubuf.read_head(&mut self.stream).await {
-            Ok(Some(head)) => ResponseHead::Head(head),
-            Ok(None) => ResponseHead::ClosedEarly,
-            Err(_) if self.ubuf.buf.is_empty() => ResponseHead::ClosedEarly,
-            Err(e) => {
-                tracing::warn!("upstream {host} broke mid response head: {e}");
-                ResponseHead::Broken
+        let mut interim = false;
+        loop {
+            match self.ubuf.read_head(&mut self.stream).await {
+                Ok(Some(head)) if is_interim(&head) => interim = true,
+                Ok(Some(head)) => return ResponseHead::Head(head),
+                // An upstream that said `100` has taken the request: no replay.
+                Ok(None) if interim => {
+                    tracing::warn!("upstream {host} closed after an interim response");
+                    return ResponseHead::Broken;
+                }
+                Ok(None) => return ResponseHead::ClosedEarly,
+                Err(_) if !interim && self.ubuf.buf.is_empty() => {
+                    return ResponseHead::ClosedEarly;
+                }
+                Err(e) => {
+                    tracing::warn!("upstream {host} broke mid response head: {e}");
+                    return ResponseHead::Broken;
+                }
             }
         }
     }
@@ -1527,6 +1540,11 @@ pub fn response_status(head: &[u8]) -> Option<u16> {
     let mut parts = line.split(|&b| b == b' ');
     parts.next()?; // HTTP/1.1
     std::str::from_utf8(parts.next()?).ok()?.trim().parse().ok()
+}
+
+/// A 1xx that precedes the real answer; `101` is itself the answer.
+fn is_interim(head: &[u8]) -> bool {
+    response_status(head).is_some_and(|s| s != 101 && (100..200).contains(&s))
 }
 
 pub fn wants_close(head: &[u8]) -> bool {
@@ -2737,6 +2755,32 @@ mod tests {
         assert_eq!(response_status(&head), Some(502), "{}", as_text(&head));
         assert!(wants_close(&head));
         assert_eq!(up.conns.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_interim_response_is_not_the_answer() {
+        let created = "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n";
+        for (before, answer) in [
+            ("", created),
+            ("HTTP/1.1 100 Continue\r\n\r\n", created),
+            ("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\n", created),
+            ("", "HTTP/1.1 101 Switching Protocols\r\n\r\n"),
+        ] {
+            let (stream, mut upstream) = tokio::io::duplex(1024);
+            upstream.write_all(format!("{before}{answer}ok").as_bytes()).await.unwrap();
+            let mut conn = UpstreamConn::fresh(stream);
+            let ResponseHead::Head(head) = conn.read_response_head("up").await else {
+                panic!("no answer after {before:?}");
+            };
+            assert_eq!(as_text(&head), answer);
+            assert_eq!(conn.ubuf.buffered(), b"ok", "the body stays for the relay");
+        }
+
+        let (stream, mut upstream) = tokio::io::duplex(1024);
+        upstream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.unwrap();
+        drop(upstream);
+        let mut conn = UpstreamConn::fresh(stream);
+        assert!(matches!(conn.read_response_head("up").await, ResponseHead::Broken));
     }
 
     #[tokio::test]
