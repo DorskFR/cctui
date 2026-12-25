@@ -167,7 +167,8 @@ async fn session_row(
 }
 
 /// The account the session's live token is pinned to. Ordered so a live token
-/// wins over a revoked one, matching how the spawn path resolves the same row.
+/// wins over a revoked one, and the token of the harness's own provider over
+/// those a multi-provider account adds beside it.
 #[derive(Debug, sqlx::FromRow)]
 struct Binding {
     provider_id: Uuid,
@@ -183,6 +184,20 @@ async fn binding_for(
     pool: &sqlx::PgPool,
     session_id: &str,
 ) -> Result<Option<Binding>, sqlx::Error> {
+    // Before the harness registers the session, its dispatch names the adapter.
+    let adapter: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE( \
+             (SELECT adapter_id FROM sessions WHERE id = $1), \
+             (SELECT COALESCE(adapter, 'claude-code') FROM dispatch_records \
+               WHERE session_id = $1))",
+    )
+    .bind(session_id)
+    .fetch_one(pool)
+    .await?;
+    let family = adapter
+        .as_deref()
+        .and_then(cctui_server_kernel::accounts_types::Family::try_from_adapter)
+        .map(cctui_server_kernel::accounts_types::Family::label);
     sqlx::query_as(
         "SELECT st.account_id AS provider_id, a.id AS account_id, a.name, a.emoji, \
                 ap.provider, p.name AS pool \
@@ -191,9 +206,12 @@ async fn binding_for(
          JOIN accounts a ON a.id = ap.account_id \
          LEFT JOIN account_pools p ON p.id = st.pool_id \
          WHERE st.session_id = $1 \
-         ORDER BY (st.revoked_at IS NULL) DESC, st.created_at DESC LIMIT 1",
+         ORDER BY (st.revoked_at IS NULL) DESC, COALESCE(ap.family = $2, false) DESC, \
+                  st.created_at DESC \
+         LIMIT 1",
     )
     .bind(session_id)
+    .bind(family)
     .fetch_optional(pool)
     .await
 }
@@ -697,6 +715,97 @@ mod tests {
         assert_eq!(row.soft_limit_reason.as_deref(), Some("weekly cap"));
 
         forget_owner(&pool, owner, &[dispatched.as_str(), spawned.as_str(), orphan.as_str()]).await;
+    }
+
+    /// A dispatch mints one token per provider of the account, the harness's
+    /// own not last: the worker still reads the limits of its own provider.
+    #[tokio::test]
+    async fn a_worker_on_a_two_provider_account_is_bound_to_its_own_harness() {
+        let Some(url) = test_db_url("limits_two_providers") else {
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .expect("connect test db");
+        let owner = seed_owner(&pool).await;
+        let (uid, acct, anthropic) = owner;
+        let openai = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO account_providers \
+                 (id, user_id, provider, encrypted_refresh_token, account_id) \
+             VALUES ($1, $2, 'openai', 'x', $3)",
+        )
+        .bind(openai)
+        .bind(uid)
+        .bind(acct)
+        .execute(&pool)
+        .await
+        .expect("seed second provider");
+        let sid = |name: &str| format!("limits-{name}-{uid}");
+        let (claude, codex, bare) = (sid("claude"), sid("codex"), sid("bare"));
+        for (session, adapter) in [(&claude, None), (&codex, Some("codex"))] {
+            sqlx::query(
+                "INSERT INTO dispatch_records (session_id, user_id, dispatcher_name, adapter) \
+                 VALUES ($1, $2, 'k8s', $3)",
+            )
+            .bind(session)
+            .bind(uid)
+            .bind(adapter)
+            .execute(&pool)
+            .await
+            .expect("seed dispatch record");
+        }
+        for session in [&claude, &codex, &bare] {
+            for (provider, age_secs) in [(anthropic, 1.0), (openai, 0.0)] {
+                sqlx::query(
+                    "INSERT INTO session_tokens \
+                         (token_hash, session_id, account_id, user_id, created_at) \
+                     VALUES ($1, $2, $3, $4, now() - make_interval(secs => $5))",
+                )
+                .bind(format!("th-{session}-{provider}"))
+                .bind(session)
+                .bind(provider)
+                .bind(uid)
+                .bind(age_secs)
+                .execute(&pool)
+                .await
+                .expect("seed token");
+            }
+        }
+
+        let mut bound = Vec::new();
+        for session in [&claude, &codex, &bare] {
+            bound.push(binding_for(&pool, session).await.unwrap().expect("bound").provider_id);
+        }
+        sqlx::query(
+            "INSERT INTO sessions (id, machine_id, working_dir, user_id, status, adapter_id) \
+             VALUES ($1, 'm1', '/w', $2, 'active', 'claude-code')",
+        )
+        .bind(&claude)
+        .bind(uid)
+        .execute(&pool)
+        .await
+        .expect("seed session");
+        bound.push(binding_for(&pool, &claude).await.unwrap().expect("bound").provider_id);
+
+        sqlx::query("DELETE FROM session_tokens WHERE account_id = $1")
+            .bind(openai)
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("DELETE FROM account_providers WHERE id = $1")
+            .bind(openai)
+            .execute(&pool)
+            .await
+            .ok();
+        forget_owner(&pool, owner, &[claude.as_str(), codex.as_str(), bare.as_str()]).await;
+        assert_eq!(
+            bound,
+            [anthropic, openai, openai, anthropic],
+            "claude, codex, unknown, registered"
+        );
     }
 
     #[tokio::test]

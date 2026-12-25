@@ -740,7 +740,8 @@ async fn validate_dispatch(
     Ok(ValidatedDispatch { dispatcher, enrolled, session_id, dedup_key, caller, forwarded_payload })
 }
 
-/// Refuse a dispatch that names a session of another user.
+/// Refuse a dispatch that names a session of another user, or of nobody: that
+/// one is the env admin token's.
 ///
 /// The callback, the spawn ceiling, the hook record and the workload handle
 /// are all keyed by the session id, so the dispatch would overwrite theirs.
@@ -751,10 +752,14 @@ async fn refuse_foreign_session(
     session_id: &str,
 ) -> DispatchResult<()> {
     let foreign: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND user_id <> $2) \
+        "SELECT EXISTS (SELECT 1 FROM sessions s LEFT JOIN machines m ON m.id = s.machine_uuid \
+                         WHERE s.id = $1 \
+                           AND COALESCE(s.user_id, m.user_id) IS DISTINCT FROM $2) \
              OR EXISTS (SELECT 1 FROM dispatch_records \
-                         WHERE session_id = $1 AND user_id <> $2 \
-                           AND outcome IN ('pending', 'forwarded'))",
+                         WHERE session_id = $1 AND user_id IS DISTINCT FROM $2 \
+                           AND outcome IN ('pending', 'forwarded')) \
+             OR EXISTS (SELECT 1 FROM session_webhooks \
+                         WHERE session_id = $1 AND user_id IS DISTINCT FROM $2)",
     )
     .bind(session_id)
     .bind(uid)
@@ -1290,7 +1295,7 @@ async fn forward_dispatch(
                 owner: None,
                 registered: false,
             });
-            return Err(unconfirmed(session_id, &e));
+            return Err(unconfirmed(req.session_id.as_deref().unwrap_or(session_id), &e));
         }
         Err(e) => return Err(not_placed(state, req, v, &e)),
     };
@@ -1551,7 +1556,8 @@ pub fn reconciled_notice(
 }
 
 /// The answer to a dispatch that may have started a worker: a gateway timeout,
-/// never a refusal, naming the session a retry must reuse to join the run.
+/// never a refusal, naming the `session_id` a retry must send to join the run:
+/// the caller's own, not the fresh UUID a readable id was given.
 fn unconfirmed(session_id: &str, e: &DispatchError) -> (StatusCode, Json<ApiError>) {
     (
         StatusCode::GATEWAY_TIMEOUT,
@@ -1753,10 +1759,14 @@ pub async fn execute_dispatch(
         payload_adapter(&req.payload),
     );
     let bound = real_user.zip(policy.as_ref().map(|p| &p.rules));
-    forward_within_policy(state.dispatch_pool(), bound, &v.session_id, || {
+    let out = forward_within_policy(state.dispatch_pool(), bound, &v.session_id, || {
         forward_recorded(state, &req, &v, &record)
     })
-    .await
+    .await;
+    if out.is_err() && !outcome_unknown(&out) {
+        crate::webhook::forget_unplaced(state.dispatch_pool(), &v.session_id).await;
+    }
+    out
 }
 
 /// A dispatch step implemented outside this module, exported under `name`.
@@ -1845,6 +1855,10 @@ where
     out
 }
 
+fn names_callback(req: &DispatchRequest) -> bool {
+    [&req.notify_url, &req.reply_url].into_iter().flatten().any(|url| !url.trim().is_empty())
+}
+
 /// A replay that coalesced onto another session's run leaves no record: its
 /// own session never registers.
 #[tracing::instrument(target = "otel", skip_all)]
@@ -1859,7 +1873,15 @@ async fn forward_recorded(
     if let Err(e) = records::insert(state.dispatch_pool(), record).await {
         tracing::warn!(session = %sid, error = %e, "dispatch record not stored");
     }
+    let pool = state.dispatch_pool();
+    let spent = names_callback(req) && crate::webhook::is_spent(pool, sid).await;
     let out = forward_dispatch(state, req, v).await;
+    if spent
+        && let Some(owner) = record.user_id
+        && out.as_ref().is_ok_and(|(_, r)| counts_as_use(&r.status))
+    {
+        crate::webhook::rearm(pool, sid, owner).await;
+    }
     let settled = match &out {
         Ok((_, r)) if !counts_as_use(&r.status) && v.dedup_key.as_deref() != Some(sid) => {
             records::delete(state.dispatch_pool(), sid).await

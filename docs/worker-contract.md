@@ -1583,6 +1583,13 @@ counted against the dispatch policy caps, and the dispatch record stays
 `pending`. Retry with the same `session_id`, which joins that run if it
 started (`deduplicated`) and starts it otherwise.
 
+A dispatcher configured with `CCTUI_HTTP_DISPATCHERS` gets the key of the run in
+the `X-CCTUI-Dedup-Key` header: a hash, equal for every dispatch sent with the
+same `session_id`, while the `session_id` in its body is new each time unless the
+caller sent a UUID. The endpoint should answer a key whose worker still runs with
+that worker's handle and `"status": "deduplicated"`. A lost connection, a `504`
+or a `2xx` without a readable handle counts as unconfirmed and is answered `504`.
+
 ## Polling for the result
 
 A dispatcher that does not use `REPLY_URL` reads the outcome from the server

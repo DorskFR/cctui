@@ -8,6 +8,13 @@ use tokio::sync::watch;
 
 use super::{DispatchError, DispatchHandle, DispatchSpec, Dispatcher};
 
+/// The run a dispatch belongs to: equal for repeats of one dispatch, though
+/// each carries a fresh `session_id`.
+///
+/// A header and not a body field, so an endpoint that refuses fields it does
+/// not know keeps working.
+const DEDUP_HEADER: &str = "X-CCTUI-Dedup-Key";
+
 /// A bearer token read at each dispatch, so a rotation lands on the next one
 /// (`cctui_secrets::Secret::subscribe`).
 pub type Token = watch::Receiver<Arc<str>>;
@@ -45,7 +52,24 @@ struct DispatchReply {
     exposure: Option<cctui_proto::api::DispatchExposure>,
 }
 
+/// Hashed, since the caller's own id may hold bytes a header cannot carry.
+fn dedup_value(spec: &DispatchSpec<'_>) -> String {
+    let key = spec.dedup_key.filter(|k| !k.is_empty()).unwrap_or(spec.session_id);
+    cctui_server_kernel::auth::sha256_hex(key)
+}
+
 impl HttpDispatcher {
+    /// Only a request that never reached the endpoint placed nothing; after
+    /// that the worker may have started, whatever became of the answer.
+    fn send_error(&self, e: &reqwest::Error) -> DispatchError {
+        let msg = format!("POST {}: {e}", self.url);
+        if e.is_connect() || e.is_builder() {
+            DispatchError::Backend(msg)
+        } else {
+            DispatchError::Unconfirmed(msg)
+        }
+    }
+
     pub fn new(
         id: impl Into<String>,
         url: impl Into<String>,
@@ -81,31 +105,29 @@ impl Dispatcher for HttpDispatcher {
             payload: spec.payload,
         };
 
-        let mut builder = self.client.post(&self.url).json(&body);
+        let mut builder =
+            self.client.post(&self.url).header(DEDUP_HEADER, dedup_value(spec)).json(&body);
         if let Some(token) = &self.token {
             let current = token.borrow().clone();
             builder = builder.bearer_auth(current);
         }
-        let resp = builder
-            .send()
-            .await
-            .map_err(|e| DispatchError::Backend(format!("POST {}: {e}", self.url)))?;
+        let resp = builder.send().await.map_err(|e| self.send_error(&e))?;
 
         let status = resp.status();
         if !status.is_success() {
             let detail = resp.text().await.unwrap_or_default();
             let msg = format!("dispatcher returned {status}: {detail}");
-            return Err(if status == reqwest::StatusCode::BAD_REQUEST {
-                DispatchError::InvalidIntent(msg)
-            } else {
-                DispatchError::Backend(msg)
+            return Err(match status {
+                reqwest::StatusCode::BAD_REQUEST => DispatchError::InvalidIntent(msg),
+                reqwest::StatusCode::GATEWAY_TIMEOUT => DispatchError::Unconfirmed(msg),
+                _ => DispatchError::Backend(msg),
             });
         }
 
         let reply: DispatchReply = resp
             .json()
             .await
-            .map_err(|e| DispatchError::Backend(format!("decoding dispatcher reply: {e}")))?;
+            .map_err(|e| DispatchError::Unconfirmed(format!("decoding dispatcher reply: {e}")))?;
 
         Ok(DispatchHandle {
             handle: reply.handle,
