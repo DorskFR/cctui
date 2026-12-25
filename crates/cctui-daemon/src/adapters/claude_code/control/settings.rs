@@ -597,25 +597,28 @@ fn posture_mac(key: &str, short: &str, whip: bool) -> [u8; 32] {
     hmac_sha256(key.as_bytes(), &[b"cctui-hook-posture\0", short.as_bytes(), b"\0", mode])
 }
 
-/// The whip posture `short` was launched with. A missing record is not whip;
-/// an unsealed or edited one is refused.
-pub(super) fn recover_whip(short: &str, seal_key: Option<&str>) -> Result<bool, TamperedPolicy> {
-    config_root().map_or(Ok(false), |root| recover_whip_in(&root, short, seal_key))
+/// The whip posture `short` was launched with, `None` without a record. An
+/// unsealed or edited record is refused.
+pub(super) fn recover_whip(
+    short: &str,
+    seal_key: Option<&str>,
+) -> Result<Option<bool>, TamperedPolicy> {
+    config_root().map_or(Ok(None), |root| recover_whip_in(&root, short, seal_key))
 }
 
 fn recover_whip_in(
     root: &std::path::Path,
     short: &str,
     seal_key: Option<&str>,
-) -> Result<bool, TamperedPolicy> {
+) -> Result<Option<bool>, TamperedPolicy> {
     let path = hook_posture_path(root, short);
     let kept = KEPT_WHIPS.lock().unwrap_or_else(PoisonError::into_inner).get(&path).copied();
-    if let Some(whip) = kept {
-        return Ok(whip);
+    if kept.is_some() {
+        return Ok(kept);
     }
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(TamperedPolicy),
     };
     let key = seal_key.ok_or(TamperedPolicy)?;
@@ -625,7 +628,7 @@ fn recover_whip_in(
     if !same_mac(&mac, &posture_mac(key, short, whip)) {
         return Err(TamperedPolicy);
     }
-    Ok(whip)
+    Ok(Some(whip))
 }
 
 fn hook_policy_path(root: &std::path::Path, short: &str) -> PathBuf {
@@ -806,16 +809,21 @@ impl HookPosture {
         }
     }
 
-    /// The posture of a session this daemon process did not launch.
-    /// `recorded` is the server's record of the launch, which wins over the
-    /// agent-writable disk copy.
+    /// The posture of a session this daemon process did not launch. The
+    /// server's record of the policy wins over the agent-writable disk copy;
+    /// its permission mode counts only without a sealed record of whip, since
+    /// it follows what the running agent reports.
     pub(in crate::adapters::claude_code) fn recover(
         short: &str,
         seal_key: Option<&str>,
-        recorded: Option<&SessionHookPolicy>,
+        launch: &super::LaunchEnv,
     ) -> Result<Self, UnrecoverablePosture> {
+        let recorded = launch.hook_policy.as_ref();
         let policy = resume_hook_policy(recorded, || recover_hook_policy(short, seal_key))?;
-        Ok(Self { whip: recover_whip(short, seal_key)?, policy })
+        let whip = recover_whip(short, seal_key)?.unwrap_or_else(|| {
+            launch.permission_mode.is_some_and(cctui_proto::adapter::PermissionMode::is_whip)
+        });
+        Ok(Self { whip, policy })
     }
 
     pub(in crate::adapters::claude_code) fn write(
@@ -2568,10 +2576,12 @@ mod tests {
         assert_eq!(resume_hook_policy(None, kept), Ok(None));
 
         let _root = ConfigRootOverride::set(tmp.path());
-        let posture = HookPosture::recover("gone0001", Some(SEAL_KEY), Some(&recorded)).unwrap();
+        let served =
+            |policy| super::super::LaunchEnv { hook_policy: Some(policy), ..Default::default() };
+        let posture = HookPosture::recover("gone0001", Some(SEAL_KEY), &served(recorded)).unwrap();
         assert_eq!(posture.policy, Some(stop_policy()));
         assert_eq!(
-            HookPosture::recover("gone0001", Some(SEAL_KEY), Some(&withheld)).unwrap_err(),
+            HookPosture::recover("gone0001", Some(SEAL_KEY), &served(withheld)).unwrap_err(),
             UnrecoverablePosture::Withheld,
             "the resume is refused"
         );
@@ -2601,7 +2611,11 @@ mod tests {
         let whip = HookPosture { whip: true, policy: None };
         let path = whip.write_in(tmp.path(), sock, "whip0001", &launch, Some(SEAL_KEY)).unwrap();
         std::fs::write(&path, br#"{"hooks":{"Stop":[]}}"#).unwrap();
-        assert_eq!(restart("whip0001"), Ok(true), "stripping the whip hook does not downgrade");
+        assert_eq!(
+            restart("whip0001"),
+            Ok(Some(true)),
+            "stripping the whip hook does not downgrade"
+        );
 
         let calm = HookPosture::default();
         let path = calm.write_in(tmp.path(), sock, "calm0001", &launch, Some(SEAL_KEY)).unwrap();
@@ -2610,7 +2624,11 @@ mod tests {
             br#"{"hooks":{"Stop":[{"hooks":[{"command":"x whip-stop-hook"}]}]}}"#,
         )
         .unwrap();
-        assert_eq!(restart("calm0001"), Ok(false), "the settings file is never read for whip");
+        assert_eq!(
+            restart("calm0001"),
+            Ok(Some(false)),
+            "the settings file is never read for whip"
+        );
 
         let sealed = hook_posture_path(tmp.path(), "calm0001");
         let mut doc: serde_json::Value =
@@ -2620,8 +2638,33 @@ mod tests {
         assert_eq!(restart("calm0001"), Err(TamperedPolicy), "a forged posture is refused");
 
         std::fs::remove_file(&sealed).unwrap();
-        assert_eq!(restart("calm0001"), Ok(false));
-        assert_eq!(recover_whip_in(tmp.path(), "none0001", None), Ok(false));
+        assert_eq!(restart("calm0001"), Ok(None));
+        assert_eq!(recover_whip_in(tmp.path(), "none0001", None), Ok(None));
+    }
+
+    #[test]
+    fn a_lost_whip_record_is_filled_in_from_the_server_and_a_kept_one_is_not() {
+        use cctui_proto::adapter::PermissionMode;
+        let tmp = tempfile::tempdir().unwrap();
+        let _root = ConfigRootOverride::set(tmp.path());
+        let sock = std::path::Path::new("/run/c.sock");
+        let served =
+            |permission_mode| super::super::LaunchEnv { permission_mode, ..Default::default() };
+        let whip = |short: &str, mode| {
+            HookPosture::recover(short, Some(SEAL_KEY), &served(mode)).map(|p| p.whip)
+        };
+        assert!(whip("lost0001", Some(PermissionMode::Whip)).unwrap());
+        assert!(!whip("lost0001", Some(PermissionMode::Yolo)).unwrap());
+        assert!(!whip("lost0001", None).unwrap(), "a server that predates the field");
+
+        HookPosture::default()
+            .write_in(tmp.path(), sock, "calm0002", &served(None), Some(SEAL_KEY))
+            .unwrap();
+        forget_session_file(&hook_posture_path(tmp.path(), "calm0002"));
+        assert!(
+            !whip("calm0002", Some(PermissionMode::Whip)).unwrap(),
+            "the sealed record decides"
+        );
     }
 
     #[test]
