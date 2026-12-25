@@ -678,7 +678,7 @@ jobs:
         working-directory: webui
         env:
           HEADER_E2E_PORT: "5291"
-        run: npx playwright test --project hermetic --project drawer --project drawer-header --workers=4
+        run: npx playwright test --project voice --project hermetic --project drawer --project drawer-header --workers=4
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: failure()
