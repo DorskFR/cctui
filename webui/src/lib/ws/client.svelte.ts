@@ -614,8 +614,14 @@ export class WsClient {
 		return this.delivery.onDelivery(sid, cb);
 	}
 
-	respondPermission(sessionId: string, requestId: string, allow: boolean, optionId?: string) {
-		this.send({
+	/** False when the socket is down: nothing went out and the prompt stays. */
+	respondPermission(
+		sessionId: string,
+		requestId: string,
+		allow: boolean,
+		optionId?: string
+	): boolean {
+		const sent = this.send({
 			type: 'permission_response',
 			session_id: sessionId,
 			request_id: requestId,
@@ -623,7 +629,8 @@ export class WsClient {
 			...(optionId ? { option_id: optionId } : {}),
 			...traced()
 		});
-		this.prompts.removePerm(sessionId, requestId);
+		if (sent) this.prompts.removePerm(sessionId, requestId);
+		return sent;
 	}
 
 	/** Resolve when the server reports a result for `commandId`; see

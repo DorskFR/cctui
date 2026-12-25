@@ -3,6 +3,7 @@
 	import { showsSession } from '#lib/onScreen.svelte.ts';
 	import { ws } from '#lib/ws.svelte.ts';
 	import { withUserSpan } from '#lib/telemetry.ts';
+	import { toasts } from '#lib/toast.svelte.ts';
 	import { Dropzone } from '@dorsk/tsumikit';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { forksFromTranscript } from '#lib/harnesses.ts';
@@ -114,12 +115,15 @@
 		void id;
 		needsYouOpen = false;
 	});
-	const onrespondperm = (rid: string, allow: boolean, optionId?: string) =>
-		withUserSpan(
+	const onrespondperm = (rid: string, allow: boolean, optionId?: string): boolean => {
+		const sent = withUserSpan(
 			'ui.permission.respond',
 			{ 'cctui.session_id': id, 'cctui.permission.behavior': allow ? 'allow' : 'deny' },
 			() => ws.respondPermission(id, rid, allow, optionId)
 		);
+		if (!sent) toasts.error(m.waiting_not_sent());
+		return sent;
+	};
 	const onopenterminal = $derived(canTerminal ? () => (p.terminalOpen = true) : undefined);
 </script>
 
