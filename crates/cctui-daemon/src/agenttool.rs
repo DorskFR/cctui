@@ -1581,6 +1581,7 @@ async fn nudge_once(
         tracing::warn!(parent = %ctx.parent, child = %target, %err, "CctuiAgent nudge failed");
         return reply_frame(&original);
     }
+    handle.take_over();
     tracing::info!(parent = %ctx.parent, child = %target, "CctuiAgent nudging truncated child");
     match follow_child_with(&handle, target, FOLLOW_CAP, ctx.silent_grace, ctx.proto, out).await {
         FollowResult::Finished(nudged) if nudged.final_text.is_some() || nudged.error.is_some() => {
@@ -1751,6 +1752,7 @@ async fn start_or_join(
                     return Joined::Ready(json!({ "ok": false, "error": err.to_string() }));
                 }
             }
+            handle.take_over();
             tracing::info!(
                 parent = %ctx.parent,
                 child = %req.session_id,
@@ -4224,6 +4226,33 @@ mod tests {
         let joined = start_or_join(&ctx_for(&base, "parent-f"), &kind, &mut out).await;
         assert!(matches!(joined, Joined::Ready(_)));
         assert!(out.is_empty(), "no child frame for an undelivered follow-up");
+    }
+
+    #[tokio::test]
+    async fn a_refused_follow_up_leaves_the_running_follow_in_place() {
+        let watch = crate::childwatch::global();
+        let child = "child-follow-up-refused";
+        let rx = start_follow(
+            ctx_for("http://127.0.0.1:9", "parent-r"),
+            watch.register_bound(child),
+            child.to_owned(),
+            tokio::io::sink(),
+        );
+        let (base, _request) = capture_one_request("403 Forbidden").await;
+        let kind = CallKind::Message(MessageChildRequest {
+            session_id: child.to_owned(),
+            prompt: "and now something else".to_owned(),
+            call_id: None,
+        });
+        let mut out = Vec::new();
+        let joined = start_or_join(&ctx_for(&base, "a-sibling"), &kind, &mut out).await;
+        assert!(matches!(joined, Joined::Ready(_)));
+        finish_turn(&watch, child, "the answer the parent waits for");
+        let frame = tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .unwrap()
+            .expect("the refused call ended the follow of the running turn");
+        assert!(frame["result"].as_str().unwrap().starts_with("the answer"), "{frame}");
     }
 
     /// Reads requests, runs `launched` on the first and hangs up on it, as a pod
