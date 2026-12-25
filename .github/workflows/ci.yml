@@ -374,6 +374,12 @@ jobs:
         if: ${{ !cancelled() && needs.changes.outputs.check == 'true' }}
         run: bash scripts/quickstart.test.sh
 
+      - name: The README keeps its logo, pictures and links
+        if: ${{ !cancelled() && needs.changes.outputs.check == 'true' }}
+        run: |
+          bash scripts/check-readme.test.sh
+          bash scripts/check-readme.sh
+
       - name: Install actionlint
         if: ${{ !cancelled() && needs.changes.outputs.check == 'true' }}
         run: |
