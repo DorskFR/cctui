@@ -102,9 +102,10 @@ impl Remover {
     /// unacknowledged kill falls back to the CLI's own session registry and
     /// signals the pid directly.
     ///
-    /// An occupancy is resolved in-band — the occupant is removed, or its pid
-    /// signalled, and the removal retried at once — rather than reported as a
-    /// failure for the purge to re-attempt on a timer, which cannot help.
+    /// For a user's archive an occupancy is resolved in-band: the occupant is
+    /// removed, or its pid signalled, and the removal retried at once. An
+    /// automatic removal leaves the occupant alone and fails, so the purge
+    /// tries again once it is gone (see [`clear_occupant`]).
     pub(super) async fn remove_job(
         &self,
         sock: &std::path::Path,
@@ -135,21 +136,19 @@ impl Remover {
                 }
                 ClaudeRmOutcome::Occupied { pid, kind, job, detail } => {
                     self.report_occupied(local_id, &detail).await;
-                    let occupant = job.filter(|j| {
-                        j != &target
-                            && !stack.contains(j)
-                            && Driver::removal_allowed(&self.foreign_shorts, j, initiator)
-                    });
-                    if let Some(occupant) = occupant {
-                        tracing::info!(%target, %occupant, "removing the occupant first");
-                        stack.push(occupant);
-                    } else if let Some(pid) =
-                        pid.filter(|p| session_registry::proc_start_of(*p).is_some())
-                    {
-                        tracing::info!(%target, pid, ?kind, "terminating the occupant pid");
-                        session_registry::terminate(pid).await;
-                    } else {
-                        anyhow::bail!("claude rm {target} kept the job: {detail}");
+                    let pid = pid.filter(|p| session_registry::proc_start_of(*p).is_some());
+                    match clear_occupant(initiator, &stack, job, pid) {
+                        Clear::Remove(occupant) => {
+                            tracing::info!(%target, %occupant, "removing the occupant first");
+                            stack.push(occupant);
+                        }
+                        Clear::Terminate(pid) => {
+                            tracing::info!(%target, pid, ?kind, "terminating the occupant pid");
+                            session_registry::terminate(pid).await;
+                        }
+                        Clear::Keep => {
+                            anyhow::bail!("claude rm {target} kept the job: {detail}");
+                        }
                     }
                 }
                 ClaudeRmOutcome::Refused(detail) => {
@@ -201,6 +200,34 @@ impl Remover {
         };
         let _ = self.events.send(status.event(local_id)).await;
     }
+}
+
+/// What to do about the live session that holds the worktree of a job.
+#[derive(Debug, PartialEq, Eq)]
+enum Clear {
+    Remove(String),
+    Terminate(i32),
+    Keep,
+}
+
+/// `stack` ends on the job being removed. Only a user's archive may stop
+/// another session: the server leaves the live children of a swept session
+/// running, and a person may work in that worktree from a terminal. What an
+/// automatic one may stop is a left-over process of the job itself.
+fn clear_occupant(
+    initiator: RemoveInitiator,
+    stack: &[String],
+    job: Option<String>,
+    pid: Option<i32>,
+) -> Clear {
+    let own = job.is_some() && job.as_ref() == stack.last();
+    if initiator != RemoveInitiator::User && !own {
+        return Clear::Keep;
+    }
+    job.filter(|j| !stack.contains(j))
+        .map(Clear::Remove)
+        .or_else(|| pid.map(Clear::Terminate))
+        .unwrap_or(Clear::Keep)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -341,6 +368,69 @@ mod tests {
             .await
             .expect_err("a user remove must reach `claude rm`");
         assert!(err.to_string().contains("/nonexistent/claude-bin"), "{err}");
+    }
+
+    /// Written by a child process: a write handle of this one, copied into the
+    /// fork of another test, would make the run fail with ETXTBSY.
+    fn write_script(path: &std::path::Path, body: &str) {
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf %s \"$1\" > \"$2\" && chmod +x \"$2\"", "sh", body])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(written.success());
+    }
+
+    #[test]
+    fn only_a_users_archive_stops_whoever_holds_the_worktree() {
+        let stack = ["229a5a4f".to_owned()];
+        let child = || Some("d6df7150".to_owned());
+        let own = || Some("229a5a4f".to_owned());
+        let user = RemoveInitiator::User;
+        let sweep = RemoveInitiator::Automatic;
+
+        let clear = |by, job, pid| clear_occupant(by, &stack, job, pid);
+        assert_eq!(clear(user, child(), Some(42)), Clear::Remove("d6df7150".to_owned()));
+        assert_eq!(clear(user, None, Some(42)), Clear::Terminate(42));
+        assert_eq!(clear(user, None, None), Clear::Keep);
+        assert_eq!(clear(sweep, child(), Some(42)), Clear::Keep, "a child the server spared");
+        assert_eq!(clear(sweep, None, Some(42)), Clear::Keep, "a person's terminal session");
+        assert_eq!(clear(sweep, own(), Some(42)), Clear::Terminate(42), "its own left-over");
+    }
+
+    #[tokio::test]
+    async fn an_automatic_remove_leaves_the_session_in_the_worktree_running() {
+        let (mut d, _rx) = driver();
+        let mut occupant = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("claude");
+        let kept = "worktree is the working directory of a background session";
+        let script = format!(
+            "#!/bin/sh\necho \"$2\" >> '{}'\necho \"kept $2 - {kept} job-child, pid {}\"\nexit 1\n",
+            tmp.path().join("removed").display(),
+            occupant.id(),
+        );
+        write_script(&bin, &script);
+        d.cfg.claude_bin = bin.to_string_lossy().into_owned();
+
+        let removed = d
+            .remover()
+            .remove_job(
+                std::path::Path::new("/nonexistent/control.sock"),
+                "job-swept",
+                "sess-1",
+                RemoveInitiator::Automatic,
+            )
+            .await;
+        let running = occupant.try_wait().unwrap().is_none();
+        let _ = occupant.kill();
+        let _ = occupant.wait();
+
+        assert!(running, "the session in the worktree was stopped");
+        let err = removed.expect_err("the job was kept, so the purge has to try again");
+        assert!(err.to_string().contains("kept the job"), "{err}");
+        let asked = std::fs::read_to_string(tmp.path().join("removed")).unwrap();
+        assert_eq!(asked, "job-swept\n", "`claude rm` ran only for the archived session");
     }
 
     #[test]
