@@ -5,6 +5,8 @@ import type { SessionListItem } from '@bindings/SessionListItem';
 import type { ScrollController } from './scroll.svelte';
 import ConversationComposer from './ConversationComposer.svelte';
 import type { LiveStatus, LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
+import { liveSession } from '#lib/voice/liveSession.svelte.ts';
+import { attachmentStore } from '#lib/attachmentStore.ts';
 import { settings } from '#lib/settings.svelte.ts';
 
 const { postForm } = vi.hoisted(() => ({ postForm: vi.fn(async () => ({ text: 'dictated words' })) }));
@@ -48,10 +50,11 @@ class FakeRecorder {
 }
 
 const ID = 'aaaaaaaa-0000-0000-0000-000000000001';
-let comp: ReturnType<typeof mount> | null = null;
+let comp: (ReturnType<typeof mount> & { addFiles: (files: File[]) => void }) | null = null;
 
-beforeEach(() => {
+beforeEach(async () => {
 	localStorage.clear();
+	await attachmentStore.clearAll();
 	vi.useFakeTimers();
 	vi.stubGlobal('navigator', {
 		...navigator,
@@ -87,7 +90,12 @@ class FakeLive {
 }
 
 function render(
-	over: { onvoicelive?: () => void; live?: FakeLive; supportsAttachments?: boolean } = {}
+	over: {
+		onvoicelive?: () => void;
+		live?: FakeLive;
+		supportsAttachments?: boolean;
+		stageFiles?: (files: File[]) => Promise<{ paths: string[] }>;
+	} = {}
 ) {
 	const props = $state({
 		session: { id: ID, adapter_id: 'claude-code', status: 'active' } as SessionListItem,
@@ -96,18 +104,21 @@ function render(
 		supportsAttachments: over.supportsAttachments ?? false,
 		scroll: { textarea: null } as unknown as ScrollController,
 		onsend: vi.fn(),
-		stageFiles: async () => ({ paths: [] }),
+		stageFiles: over.stageFiles ?? (async () => ({ paths: [] })),
 		onNewFromScript: vi.fn(),
 		voiceEnabled: true,
 		live: over.live as unknown as LiveVoice | undefined,
 		onvoicelive: over.onvoicelive
 	});
-	comp = mount(ConversationComposer, { target: document.body, props });
+	comp = mount(ConversationComposer, { target: document.body, props }) as typeof comp;
 	flushSync();
 	return props;
 }
 
-function renderLive(status: LiveStatus = 'listening', over: { supportsAttachments?: boolean } = {}) {
+function renderLive(
+	status: LiveStatus = 'listening',
+	over: { supportsAttachments?: boolean; stageFiles?: (files: File[]) => Promise<{ paths: string[] }> } = {}
+) {
 	const live = new FakeLive();
 	const onvoicelive = vi.fn(() => {
 		live.status = live.active ? 'off' : 'listening';
@@ -264,6 +275,44 @@ describe('composer inline dictation', () => {
 		expect(box().value).toBe('half a thought');
 	});
 
+	describe('with something attached', () => {
+		const shot = () => new File(['x'], 'shot.png', { type: 'image/png' });
+		const notes = () => new File(['log'], 'notes.txt', { type: 'text/plain' });
+		const uploaded = async (files: File[]) => ({ paths: files.map((f) => `/up/${f.name}`) });
+		async function dictate(file: File, stageFiles: typeof uploaded, draft = '') {
+			const props = render({ onvoicelive: vi.fn(), supportsAttachments: true, stageFiles });
+			await settle();
+			if (draft) type(draft);
+			comp?.addFiles([file]);
+			await vi.waitFor(() => expect(document.querySelector('.attachments')?.textContent).toContain(file.name));
+			await tap(mic());
+			vi.advanceTimersByTime(4_000);
+			fire(trailing()[0], 'click');
+			await settle();
+			await settle();
+			return props;
+		}
+
+		it.each([
+			['a picture', shot, '[shot.png]\ndictated words\n\nAttached file:\n- /up/shot.png'],
+			['a file', notes, 'dictated words\n\nAttached file:\n- /up/notes.txt']
+		])('Send takes %s along, and leaves what was typed', async (_, file, sent) => {
+			const props = await dictate(file(), uploaded, 'half a thought');
+			expect(props.onsend).toHaveBeenCalledWith(sent, true);
+			expect(box().value).toBe('half a thought');
+			expect(document.querySelector('.attachments')).toBeNull();
+		});
+
+		it('an upload that fails sends nothing and keeps both', async () => {
+			const props = await dictate(notes(), async () => {
+				throw new Error('refused');
+			});
+			expect(props.onsend).not.toHaveBeenCalled();
+			expect(box().value).toContain('dictated words');
+			expect(document.querySelector('.attachments')?.textContent).toContain('notes.txt');
+		});
+	});
+
 	it('holds Send while the clip is transcribed', async () => {
 		let reply: (v: { text: string }) => void = () => {};
 		postForm.mockImplementationOnce(() => new Promise<{ text: string }>((r) => (reply = r)));
@@ -345,9 +394,29 @@ describe('composer voice mode', () => {
 		expect(document.querySelector('[data-journey="composer"]')?.textContent).not.toContain('what is two plus two');
 	});
 
-	it('takes no attachment while talking', () => {
-		renderLive('listening', { supportsAttachments: true });
-		expect(document.querySelector<HTMLButtonElement>('[data-journey="attach"]')?.disabled).toBe(true);
+	it('what is attached while talking goes with the next message, then leaves the field', async () => {
+		const reaches = vi.spyOn(liveSession, 'reaches').mockReturnValue(true);
+		const attach = vi.spyOn(liveSession.voice, 'attach').mockImplementation(() => {});
+		const stageFiles = vi.fn(async (files: File[]) => ({ paths: files.map((f) => `/up/${f.name}`) }));
+		const { props } = renderLive('listening', { supportsAttachments: true, stageFiles });
+		await settle();
+		expect(document.querySelector<HTMLButtonElement>('[data-journey="attach"]')?.disabled).toBe(false);
+		type('a thought');
+		comp?.addFiles([new File(['x'], 'shot.png', { type: 'image/png' })]);
+		await vi.waitFor(() => expect(attach).toHaveBeenLastCalledWith(ID, expect.any(String), ['/up/shot.png']));
+		// The list refreshes: a new object, the same session.
+		for (let i = 0; i < 3; i++) {
+			props.session = { ...props.session };
+			await settle();
+		}
+		expect(document.querySelector('.attachments')?.textContent).toContain('shot.png');
+		expect(stageFiles).toHaveBeenCalledTimes(1);
+		liveSession.files.gone(attach.mock.lastCall![1]);
+		flushSync();
+		expect(document.querySelector('.attachments')).toBeNull();
+		expect(box().value.trim()).toBe('a thought');
+		reaches.mockRestore();
+		attach.mockRestore();
 	});
 });
 

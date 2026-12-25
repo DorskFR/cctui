@@ -6,6 +6,7 @@
 //! speech down); text frames carry [`VoiceClientMsg`] / [`VoiceServerMsg`]
 //! JSON.
 
+mod attach;
 mod audio;
 pub mod context;
 pub mod desk;

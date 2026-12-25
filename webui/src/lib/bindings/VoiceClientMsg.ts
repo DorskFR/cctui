@@ -39,7 +39,11 @@ silent?: boolean,
 /**
  * Each line heard is reported with `played`.
  */
-plays?: boolean, } | { "type": "end", } | { "type": "unheard", last: string | null, queued: Array<VoiceQueued>, } | { "type": "mode", barge_in?: boolean | null, spoken_style?: SpokenStyle | null, voice?: string | null, 
+plays?: boolean, } | { "type": "end", } | { "type": "unheard", last: string | null, queued: Array<VoiceQueued>, } | { "type": "attach", id: string, session_id: string, 
+/**
+ * `None` while they are being uploaded: the message waits for them.
+ */
+files: Array<string> | null, } | { "type": "mode", barge_in?: boolean | null, spoken_style?: SpokenStyle | null, voice?: string | null, 
 /**
  * Spoken language, e.g. `fr`; empty or `auto` for the instance default.
  */

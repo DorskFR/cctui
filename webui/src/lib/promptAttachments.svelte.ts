@@ -5,6 +5,7 @@ import {
 	attachFiles,
 	expandFileToken,
 	fileCapError,
+	fileId,
 	fmtSize,
 	isHeic,
 	makeClipboardFiles,
@@ -17,7 +18,8 @@ import {
 	rewriteFileTokens,
 	type FileTokenMode
 } from '#lib/attachments.ts';
-import { attachmentDraftSync, restoreDraftTokens } from '#lib/attachmentStore.ts';
+import { attachmentDraftSync, attachmentStore, restoreDraftTokens } from '#lib/attachmentStore.ts';
+import { drafts } from '#lib/drafts.ts';
 import { uploadCaps } from '#lib/uploadCaps.svelte.ts';
 import { imageAttachments } from '#lib/imageAttachments.svelte.ts';
 import { toasts } from '#lib/toast.svelte.ts';
@@ -37,6 +39,20 @@ export interface PromptAttachmentsOpts {
 	sync?: ReturnType<typeof attachmentDraftSync>;
 }
 
+const withoutTokens = (text: string, files: readonly File[]) =>
+	files.reduce((t, f) => removeFileToken(t, f.name), text);
+
+/** Takes files that were sent out of a draft nobody has open. */
+export async function dropFromDraft(draftKey: string, files: readonly File[]): Promise<void> {
+	const sent = new Set(files.map(fileId));
+	const { files: kept } = await attachmentStore.get(draftKey);
+	await attachmentStore.set(
+		draftKey,
+		kept.filter((f) => !sent.has(fileId(f)))
+	);
+	drafts.set(draftKey, withoutTokens(drafts.get(draftKey), files));
+}
+
 export class PromptAttachments {
 	#o: PromptAttachmentsOpts;
 	#sync: ReturnType<typeof attachmentDraftSync>;
@@ -49,6 +65,10 @@ export class PromptAttachments {
 	// switch never writes the old list under the new key.
 	#key = $state<string | null>(null);
 	error = $derived(fileCapError(this.files, uploadCaps));
+	/** What was attached here earlier is still being read. */
+	get restoring(): boolean {
+		return this.#key === null && !!this.#o.draftKey;
+	}
 
 	constructor(o: PromptAttachmentsOpts) {
 		this.#o = o;
@@ -137,6 +157,19 @@ export class PromptAttachments {
 		const text = this.#o.input();
 		const next = removeFileToken(text, name);
 		if (next !== text) this.#o.setInput(next);
+	};
+
+	/** They were sent some other way than with the draft. */
+	drop = (sent: readonly File[]): void => {
+		const ids = new Set(sent.map(fileId));
+		this.files = this.files.filter((f) => !ids.has(fileId(f)));
+		const kept = new Set(this.files.map((f) => f.name));
+		this.#o.setInput(
+			withoutTokens(
+				this.#o.input(),
+				sent.filter((f) => !kept.has(f.name))
+			)
+		);
 	};
 
 	/** Turn a masked paste back into prompt text at the caret. */

@@ -687,8 +687,25 @@ fn collapse_user_blocks<'a>(
     Some(if has_attachment && joined.trim().is_empty() {
         "[image attachment]".to_owned()
     } else {
-        joined
+        context_first(joined)
     })
+}
+
+/// Claude names the pictures of a turn ahead of its text, also ahead of the
+/// blocks cctui wrapped it in, which are only known at the very front.
+fn context_first(text: String) -> String {
+    let mut rest = text.trim_start();
+    while let Some((number, after)) = rest.strip_prefix("[Image #").and_then(|r| r.split_once(']'))
+        && number.bytes().all(|b| b.is_ascii_digit())
+    {
+        rest = after.trim_start();
+    }
+    let markers = text[..text.len() - rest.len()].trim();
+    let (blocks, prose) = cctui_proto::injected::split_injected(rest);
+    if markers.is_empty() || blocks.is_empty() {
+        return text;
+    }
+    format!("{}{markers} {prose}", &rest[..rest.len() - prose.len()])
 }
 
 fn file_history_detail(kind: &str, line: &Value) -> String {
@@ -2247,6 +2264,19 @@ mod tests {
         let text = msgs[0].get("text").and_then(Value::as_str).unwrap();
         assert!(text.starts_with("just testing"));
         assert!(text.contains("paste-1-2.txt"), "the staged-path block survives: {text}");
+    }
+
+    #[test]
+    fn the_pictures_of_a_spoken_message_are_named_after_its_context() {
+        let spoken = "<cctui-session-context voice=\"spoken\">\nn\n</cctui-session-context>\n\n";
+        let said = "[shot.png]\nlook\n\nAttached file:\n- /up/shot.png";
+        let text = context_first(format!("[Image #1][Image #2]{spoken}{said}"));
+        assert_eq!(text, format!("{spoken}[Image #1][Image #2] {said}"));
+        assert!(cctui_proto::injected::is_spoken_prompt(&text));
+        for kept in ["[Image #1]I'm on", "look at [Image #1]", "[Image #1]", said, "[Image #x]<b>"]
+        {
+            assert_eq!(context_first(kept.to_owned()), kept);
+        }
     }
 
     #[test]

@@ -120,6 +120,7 @@ function harness(
 		moved?: (id: string, name: string) => void;
 		talk?: (event: TalkEvent) => void;
 		notSent?: () => void;
+		attached?: (id: string) => void;
 	} = {}
 ) {
 	let socket: FakeSocket | null = null;
@@ -168,6 +169,7 @@ function harness(
 		voiceOf: opts.voiceOf,
 		talk: opts.talk,
 		notSent: opts.notSent,
+		attached: opts.attached,
 		wakeLock: async () => release,
 		prefs: () => ({
 			...DEFAULT_VOICE,
@@ -2444,5 +2446,43 @@ describe('a microphone to be opened with other settings', () => {
 		await h.settle();
 		await h.settle();
 		expect(h.opened).toHaveLength(2);
+	});
+});
+
+describe('files that go with what is said', () => {
+	const asked = (h: ReturnType<typeof harness>) => h.socket?.asked('attach') as unknown as { id: string; files: string[] | null }[];
+
+	it('are named again on a new connection until they have gone', async () => {
+		vi.useFakeTimers();
+		const attached = vi.fn();
+		const h = harness({ attached });
+		void h.voice.start('s1');
+		h.voice.attach('s1', '1', ['/up/shot.png']);
+		h.socket?.open();
+		await h.settle();
+		expect(asked(h)).toEqual([{ type: 'attach', id: '1', session_id: 's1', files: ['/up/shot.png'] }]);
+		h.socket?.drop();
+		await vi.advanceTimersByTimeAsync(RETRY_MS[0] + 1000);
+		h.socket?.open();
+		expect(asked(h), 'the first one is gone with its connection').toHaveLength(1);
+		h.socket?.frame({ type: 'attached', id: '1' });
+		expect(attached).toHaveBeenCalledWith('1');
+		h.socket?.drop();
+		await vi.advanceTimersByTimeAsync(RETRY_MS[1] + 1000);
+		h.socket?.open();
+		expect(asked(h)).toEqual([]);
+		h.voice.stop();
+		vi.useRealTimers();
+	});
+
+	it('follow a session to the one that continues it', async () => {
+		const h = harness();
+		void h.voice.start('s1');
+		h.socket?.open();
+		await h.settle();
+		h.voice.attach('s1', '1', null);
+		h.socket?.frame({ type: 'superseded', from: 's1', to: 's2' });
+		expect(asked(h).at(-1)).toMatchObject({ id: '1', session_id: 's2', files: null });
+		h.voice.stop();
 	});
 });

@@ -3,11 +3,14 @@
  *  (or starting it in another session) end it. */
 import type { SessionListItem } from '@bindings/SessionListItem';
 import { browserLabel } from '#lib/push.ts';
+import { composerKey } from '#lib/drafts.ts';
+import { dropFromDraft } from '#lib/promptAttachments.svelte.ts';
 import { settings } from '#lib/settings.svelte.ts';
 import { LiveVoice, type LiveStatus } from './liveVoice.svelte.ts';
 import { ttsMime } from './mime.ts';
 import { isDictating, isPlayingAloud } from './playback.ts';
 import { echo } from './echo.svelte.ts';
+import { SpokenFiles } from './spokenFiles.ts';
 import { SpeechPlayer } from './player.ts';
 import { TonePlayer } from './tones.ts';
 import { sessionVoices } from './sessionVoices.svelte.ts';
@@ -58,7 +61,13 @@ export class LiveSession {
 	#opened = '';
 	readonly talk = new VoiceTalk();
 
+	/** Counts the calls: each is told anew what is attached. */
+	calls = $state(0);
+	/** What is attached in the message fields, for the next spoken message. */
+	readonly files = new SpokenFiles((session, id, files) => this.voice.attach(session, id, files));
+
 	constructor(voice?: LiveVoice) {
+		this.files.forget = (session, files) => void dropFromDraft(composerKey(session), files);
 		this.voice =
 			voice ??
 			new LiveVoice({
@@ -91,6 +100,7 @@ export class LiveSession {
 					if (event.type === 'superseded') this.renewed(event.from, event.to);
 					this.talk.on(event);
 				},
+				attached: (id) => this.files.gone(id),
 				moved: (id, name) => {
 					this.sessionId = id;
 					this.sessionName = name;
@@ -120,6 +130,11 @@ export class LiveSession {
 		if (this.active && this.#mic !== this.#opened) this.voice.micChanged();
 	}
 
+	/** What is said may go to this session. */
+	reaches(id: string): boolean {
+		return this.active && (this.sessionId === id || settings.voice.sessions.some((s) => s.id === id));
+	}
+
 	isFor(id: string): boolean {
 		return this.active && this.sessionId === id;
 	}
@@ -144,6 +159,8 @@ export class LiveSession {
 			return this.voice.focus(id);
 		}
 		if (this.active) this.voice.finish();
+		this.files.reset();
+		this.calls++;
 		this.talk.clear();
 		this.sessionId = id;
 		this.sessionName = name;
