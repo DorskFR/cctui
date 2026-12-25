@@ -3707,6 +3707,7 @@
 	"l3_context_scope_option": "{name} · {count}",
 	"l3_context_scope_offline": "{name} (offline)",
 	"l3_context_scope_new_group": "+ New group",
+	"l6_mode_ask_hint_opencode": "Read-only reviewer agent, cannot edit files",
 	"l6_mode_auto_hint_claude": "Classifier approves safe actions, blocks risky ones",
 	"l6_mode_auto_hint_codex": "Workspace sandbox, asks when it needs more",
 	"l6_mode_auto_hint_opencode": "Read-only reviewer agent, like Ask",

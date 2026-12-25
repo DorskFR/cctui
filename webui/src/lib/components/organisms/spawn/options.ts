@@ -80,7 +80,12 @@ export const modesFor = (harness: string | null | undefined): typeof modes => {
 	const allowed = harnessPermissionModes(harness);
 	return modes
 		.filter((md) => allowed.includes(md.v))
-		.map((md) => (md.v === 'auto' ? { v: md.v, label: md.label, hint: autoHint(harness) } : md));
+		.map((md) => {
+			if (md.v === 'auto') return { v: md.v, label: md.label, hint: autoHint(harness) };
+			if (md.v === 'ask' && harness === 'opencode')
+				return { v: md.v, label: md.label, hint: m.l6_mode_ask_hint_opencode() };
+			return md;
+		});
 };
 
 export { declaredModelOptions, withDeclaredModels } from '#lib/harnessModels.ts';
