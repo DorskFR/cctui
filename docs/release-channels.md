@@ -135,13 +135,13 @@ carries from a release whose images are missing.
 ## A release without Mac files
 
 GitHub cancels a job that waits 15 minutes for a macOS runner. The release then
-goes out without the Mac files and says so in its notes. `release-mac.yml` looks
-every half hour, repeats that build for the newest release of each channel, and
+goes out without the Mac files and says so in its notes. `release-mac.yml` runs
+after every release run, and on a schedule, repeats that build for the newest release of each channel, and
 the repeated run adds the files, renews `SHA256SUMS` and removes the line. After
 20 hours it gives up: the Linux binaries of the run are kept for a day only.
 Macs pick the files up with their next update check.
 
-GitHub starts schedules from the default branch only, so `release-mac.yml` and
+GitHub starts such workflows from the default branch only, so `release-mac.yml` and
 `scripts/release-mac.sh` count as they are on `main`.
 
 ## macOS code signing and privacy grants
