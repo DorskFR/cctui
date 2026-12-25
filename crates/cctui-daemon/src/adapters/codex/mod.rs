@@ -1801,6 +1801,11 @@ done
         http_json("200 OK", &format!(r#"{{"account_bound":false,"env":{{}}{hook_policy}}}"#))
     }
 
+    /// The account's rule behind the shim that turns an `ask` into a refusal.
+    fn rule_of(command: &str) -> &str {
+        command.rsplit_once(" --run ").map_or(command, |(_, rule)| rule.trim_matches('\''))
+    }
+
     /// However a thread comes back, it runs under the rules its launch was recorded with, and under
     /// those this daemon still knows; the ban on interactive shells comes with every shell rule.
     #[tokio::test]
@@ -1817,6 +1822,7 @@ done
         ] {
             let hooks = hooks_after(resumed, recorded.clone()).await.expect("resumed");
             let (last, rest) = hooks.split_last().expect("a resumed thread has hooks");
+            let rest: Vec<_> = rest.iter().map(|command| rule_of(command)).collect();
             assert_eq!(rest, want, "{resumed:?}");
             assert!(last.contains("no-interactive-shell"), "{resumed:?}: {last}");
         }
@@ -1839,7 +1845,7 @@ done
         }
         for answer in silent {
             let hooks = hooks_after(Resumed::Restarted, answer).await.expect("resumed");
-            assert_eq!(hooks[0], "kept");
+            assert_eq!(rule_of(&hooks[0]), "kept");
         }
     }
 
