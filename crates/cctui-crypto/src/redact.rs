@@ -625,18 +625,19 @@ const BUILTINS: &[Builtin] = &[
     },
     // The run detectors go last so a known shape claims its span first; their
     // regexes are deliberately loose, `entropy` decides. A colour code ends in
-    // a letter, which must not count as part of the run.
+    // a letter, which must not count as part of the run, and so does a `\n` written
+    // out in a JSON string: masking its letter would leave a lone backslash.
     B {
         category: "high_entropy_hex",
         family: "generic",
-        regex: r"(?:(?-u:\b)|\x1b\[[0-9;]*m)([0-9a-fA-F]{32,})(?-u:\b)",
+        regex: r"(?:(?-u:\b)|\\[nrt]|\[[0-9;]*m)([0-9a-fA-F]{32,})(?-u:\b)",
         group: 1,
         high_entropy: true,
     },
     B {
         category: "high_entropy_base64",
         family: "generic",
-        regex: r"(?:\x1b\[[0-9;]*m)?([A-Za-z0-9+/_-]{32,}={0,2})",
+        regex: r"(?:\[[0-9;]*m|\\[nrt])?([A-Za-z0-9+/_-]{32,}={0,2})",
         group: 1,
         high_entropy: true,
     },
