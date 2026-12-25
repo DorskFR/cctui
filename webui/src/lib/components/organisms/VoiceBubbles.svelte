@@ -1,7 +1,7 @@
 <script lang="ts">
 	// The sessions one talks with, as round bubbles over every page. Each keeps
 	// the place it was dragged to on this device.
-	import { Button, Icon } from '@dorsk/tsumikit';
+	import { Button, Icon, SettingRow, Switch } from '@dorsk/tsumikit';
 	import { scale } from 'svelte/transition';
 	import { goto } from '$app/navigation';
 	import AccountBadge from '#lib/components/molecules/AccountBadge.svelte';
@@ -23,7 +23,7 @@
 	const TAP_PX = 7;
 	const HOLD_MS = 500;
 	const BESIDE_PX = 14;
-	const ITEM = 'justify-content: flex-start; min-height: 44px; border-radius: 0';
+	const TILE = 'min-height: 44px; background: var(--bg-elevated-2); border-color: transparent';
 
 	const voice = $derived(session.voice);
 	const calls = $derived(settings.voice.sessions);
@@ -176,14 +176,15 @@
 	/** The one whose words or menu show; only one at a time. */
 	const beside = $derived(calls.find((c) => c.id === (menu ?? (drag ? drag.id : talk.session))));
 	const shown = $derived(!!beside && (menu === beside.id || (talk.session === beside.id && !!speech)));
-	const spot = $derived.by(() => {
-		if (!beside) return '';
+	const spot = $derived.by((): { style: string; from: 'left' | 'right'; tail: number } => {
+		if (!beside) return { style: '', from: 'right', tail: 0 };
 		const p = at(beside.id);
 		const s = size(beside.id);
 		const right = p.x + s / 2 > width / 2;
 		const y = Math.max(0, Math.min(height - speechHeight, p.y + s / 2 - Math.min(speechHeight / 2, SMALL_PX / 2 + 8)));
 		const room = (right ? p.x : width - p.x - s) - BESIDE_PX - 8;
-		return `max-height:${height}px;max-width:${Math.max(120, Math.min(280, room))}px;top:${y}px;${right ? `right:${width - p.x + BESIDE_PX}px` : `left:${p.x + s + BESIDE_PX}px`};--from:${right ? '100%' : '0%'}`;
+		const style = `max-height:${height}px;max-width:${Math.max(120, Math.min(280, room))}px;top:${y}px;${right ? `right:${width - p.x + BESIDE_PX}px` : `left:${p.x + s + BESIDE_PX}px`};--from:${right ? '100%' : '0%'}`;
+		return { style, from: right ? 'right' : 'left', tail: p.y + s / 2 - y };
 	});
 
 	/** What a bubble shows goes first; the page behind it stays. */
@@ -230,7 +231,7 @@
 	/** A menu opened by key is entered. */
 	const enter = (node: HTMLElement) => {
 		escaped = false;
-		if (byKey) node.querySelector<HTMLElement>('button')?.focus();
+		if (byKey) (node.querySelector<HTMLElement>('[data-tiles] button') ?? node.querySelector('button'))?.focus();
 	};
 	let byKey = false;
 
@@ -313,7 +314,8 @@
 			{#if beside?.id === c.id && shown}
 				<div
 					class="speech"
-					style="--call:{VOICE_COLORS[beside.color]};{spot}"
+					class:menu={!!menu}
+					style={spot.style}
 					role={menu ? 'group' : 'status'}
 					aria-live={menu ? undefined : 'off'}
 					aria-label={beside.name}
@@ -321,35 +323,69 @@
 					{@attach enter}
 				>
 					{#if menu}
-						<VoiceBubbleEdit call={beside} dropped={() => escaped} />
-						{#if beside.id === current}
-							<Button variant="ghost" block style={ITEM} onclick={() => act(() => voice.toggleMute())}>
-								<Icon name={voice.muted ? 'mic' : 'mic-off'} size={18} />{voice.muted ? m.voice_live_unmute() : m.voice_live_mute()}
-							</Button>
-						{/if}
-						<Button variant="ghost" block style={ITEM} onclick={() => act(() => void goto(sessionHref(beside.id)))}>
-							<Icon name="arrow-right" size={18} />{m.voice_bubble_open()}
-						</Button>
+						<VoiceBubbleEdit
+							call={beside}
+							title={title(beside)}
+							account={info(beside)?.account_name}
+							dropped={() => escaped}
+						/>
 						{#if beside.id === current && voice.several}
+							<SettingRow label={m.voice_bubble_others()}>
+								<Switch
+									label={m.voice_bubble_others()}
+									checked={voice.othersSpeak}
+									onclick={() => voice.setOthersSpeak(!voice.othersSpeak)}
+								/>
+							</SettingRow>
+						{/if}
+						<div class="tiles" data-tiles>
+							{#if beside.id === current}
+								{@const mute = voice.muted ? m.voice_live_unmute() : m.voice_live_mute()}
+								<Button
+									variant="ghost"
+									layout="stacked"
+									glyph={voice.muted ? 'mic' : 'mic-off'}
+									style={TILE}
+									aria-label={mute}
+									title={mute}
+									onclick={() => act(() => voice.toggleMute())}
+								>
+									{voice.muted ? m.voice_tile_unmute() : m.voice_tile_mute()}
+								</Button>
+							{/if}
 							<Button
 								variant="ghost"
-								block
-								style={ITEM}
-								aria-pressed={voice.othersSpeak}
-								onclick={() => voice.setOthersSpeak(!voice.othersSpeak)}
+								layout="stacked"
+								glyph="arrow-right"
+								style={TILE}
+								aria-label={m.voice_bubble_open()}
+								title={m.voice_bubble_open()}
+								onclick={() => act(() => void goto(sessionHref(beside.id)))}
 							>
-								<Icon name={voice.othersSpeak ? 'check' : 'x'} size={18} />{m.voice_bubble_others()}
+								{m.voice_tile_open()}
 							</Button>
-						{/if}
-						<Button variant="ghost" block tone="danger" style={ITEM} onclick={() => act(() => session.leave(beside.id))}>
-							<Icon name="x" size={18} />{m.voice_bubble_end()}
-						</Button>
+							<Button
+								variant="ghost"
+								layout="stacked"
+								glyph="x"
+								tone="danger"
+								style={TILE}
+								aria-label={m.voice_bubble_end()}
+								title={m.voice_bubble_end()}
+								onclick={() => act(() => session.leave(beside.id))}
+							>
+								{m.voice_tile_end()}
+							</Button>
+						</div>
 					{:else if speech}
 						<VoiceSpeech
 							{speech}
 							name={beside.name}
 							{calls}
 							{current}
+							color={VOICE_COLORS[beside.color]}
+							from={spot.from}
+							tail={spot.tail}
 							oncancel={cancel}
 							onanswer={(id) => {
 								voice.answer(id);
@@ -514,15 +550,26 @@
 		display: flex;
 		flex-direction: column;
 		width: max-content;
-		overflow: hidden;
-		border: 1.5px solid var(--call);
-		border-radius: 16px;
-		background: var(--bg-elevated-2);
 		color: var(--text);
-		box-shadow: var(--shadow-lg);
 		pointer-events: auto;
 		transform-origin: var(--from) 40%;
 		animation: pop 0.2s ease-out;
+	}
+	.menu {
+		width: 17rem;
+		padding: var(--sp-1);
+		overflow: hidden auto;
+		border: var(--edge-width) solid var(--overlay-edge);
+		border-radius: var(--r-lg);
+		background: var(--overlay-fill);
+		box-shadow: var(--overlay-shadow);
+	}
+	.tiles {
+		display: grid;
+		grid-auto-columns: 1fr;
+		grid-auto-flow: column;
+		gap: var(--sp-1);
+		padding: var(--sp-2) var(--sp-1) var(--sp-1);
 	}
 	@keyframes pop {
 		from {

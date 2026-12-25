@@ -13,6 +13,7 @@
 		none,
 		label,
 		size,
+		variant,
 		onpick
 	}: {
 		config: VoiceConfigInfo | undefined;
@@ -21,6 +22,8 @@
 		none: string;
 		label: string;
 		size?: 'sm' | 'md';
+		/** `ghost` covers the row it is in, which shows the value. */
+		variant?: 'ghost';
 		onpick: (voice: string) => void;
 	} = $props();
 
@@ -56,6 +59,7 @@
 	value={value ?? ''}
 	style="width:100%"
 	{size}
+	{variant}
 	aria-label={label}
 	onchange={(e: Event) => onpick((e.currentTarget as HTMLSelectElement).value)}
 >
