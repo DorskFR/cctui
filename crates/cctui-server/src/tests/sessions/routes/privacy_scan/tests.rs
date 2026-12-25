@@ -2,8 +2,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-    AppState, JobSpec, PgPool, PrivacyScanJob, RescrubRequest, StoredSamples, beyond_preview, load,
-    run, to_job,
+    AppState, Bound, JobSpec, PgPool, PrivacyScanJob, Refusal, StoredSamples, applying, load,
+    patterns_hash, run, to_job,
 };
 
 const TOKEN: &str = "ghp_ABCDEFGHIJKLMNOPQRSTUVWX0123";
@@ -69,7 +69,13 @@ async fn cleanup(pool: &PgPool, uid: Uuid, machine: Uuid) {
 }
 
 fn spec(id: Uuid, uid: Uuid, dry_run: bool) -> JobSpec {
-    JobSpec { id, user_id: uid, dry_run, session_ids: None, since: None }
+    // An apply as after a preview with the default patterns.
+    let bound = (!dry_run).then(|| Bound {
+        patterns: patterns_hash(&[]),
+        last_event: i64::MAX,
+        machines: Vec::new(),
+    });
+    JobSpec { id, user_id: uid, dry_run, session_ids: None, since: None, bound }
 }
 
 async fn insert_job(pool: &PgPool, uid: Uuid, dry_run: bool) -> Uuid {
@@ -237,6 +243,7 @@ async fn apply_pass_is_idempotent_and_scoped() {
             dry_run: true,
             session_ids: Some(vec![fresh.clone()]),
             since: None,
+            bound: None,
         },
     )
     .await;
@@ -252,6 +259,7 @@ async fn apply_pass_is_idempotent_and_scoped() {
             dry_run: true,
             session_ids: Some(vec!["not-a-uuid".to_owned()]),
             since: None,
+            bound: None,
         },
     )
     .await;
@@ -280,6 +288,73 @@ async fn apply_pass_is_idempotent_and_scoped() {
     cleanup(&pool, uid, machine).await;
 }
 
+/// The daemon can send a line again after its masked copy was stored, and the
+/// other way round: the two share a dedup key once both are masked.
+#[tokio::test]
+async fn an_original_beside_its_masked_copy_does_not_keep_the_secret() {
+    let Some((pool, uid, machine)) = setup("privacy_scan_twin").await else { return };
+    let sid = seed_session(&pool, uid, machine).await;
+    let text = format!("export TOKEN={TOKEN}");
+    let state = AppState::for_test(pool.clone());
+    seed_event(&pool, &sid, &text).await;
+    let first = insert_job(&pool, uid, false).await;
+    run(state.clone(), spec(first, uid, false)).await;
+    seed_event(&pool, &sid, &text).await;
+    seed_event(&pool, &sid, &format!("another {TOKEN}")).await;
+
+    let second = insert_job(&pool, uid, false).await;
+    run(state, spec(second, uid, false)).await;
+
+    let j = job(&pool, second).await;
+    assert_eq!((j.status.as_str(), j.rows_changed), ("completed", 2));
+    let texts: Vec<String> =
+        sqlx::query_scalar("SELECT payload ->> 'text' FROM stream_events WHERE session_id = $1")
+            .bind(&sid)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts.iter().all(|t| !t.contains(TOKEN)), "{texts:?}");
+    cleanup(&pool, uid, machine).await;
+}
+
+/// Only the two indexes over the content of a row prove that a copy exists.
+/// Any other unique index makes the write an error, and the row stays.
+#[tokio::test]
+async fn a_violation_of_another_unique_index_deletes_nothing() {
+    let Some((pool, uid, machine)) = setup("privacy_scan_other_index").await else { return };
+    let sid = seed_session(&pool, uid, machine).await;
+    let index = format!("privacy_scan_test_{}", machine.simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE UNIQUE INDEX {index} ON stream_events ((payload ->> 'mark')) \
+          WHERE session_id = '{sid}' AND payload ->> 'text' LIKE '%[REDACTED:%'"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    for text in ["one", "two"] {
+        sqlx::query(
+            "INSERT INTO stream_events (session_id, event_type, payload) \
+             VALUES ($1, 'message', $2)",
+        )
+        .bind(&sid)
+        .bind(json!({ "role": "user", "mark": "same", "text": format!("{text} {TOKEN}") }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let id = insert_job(&pool, uid, false).await;
+    run(AppState::for_test(pool.clone()), spec(id, uid, false)).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP INDEX {index}"))).execute(&pool).await.unwrap();
+
+    let j = job(&pool, id).await;
+    assert_eq!((j.status.as_str(), j.rows_changed), ("failed", 1), "{:?}", j.error);
+    let texts = texts(&pool, uid).await;
+    assert_eq!(texts.len(), 2, "no row is gone: {texts:?}");
+    assert_eq!(texts.iter().filter(|t| t.contains(TOKEN)).count(), 1, "{texts:?}");
+    cleanup(&pool, uid, machine).await;
+}
+
 #[tokio::test]
 async fn one_running_job_per_user() {
     let Some((pool, uid, machine)) = setup("privacy_scan_single").await else { return };
@@ -302,25 +377,94 @@ async fn one_running_job_per_user() {
     cleanup(&pool, uid, machine).await;
 }
 
-#[tokio::test]
-async fn an_apply_beyond_the_last_preview_is_recognised() {
-    let Some((pool, uid, machine)) = setup("privacy_scan_scope").await else { return };
-    let apply = |since| RescrubRequest { dry_run: false, session_ids: None, since };
-    assert!(!beyond_preview(&pool, uid, &apply(None)).await.unwrap(), "no preview to hold it to");
-
-    let preview = insert_job(&pool, uid, true).await;
-    sqlx::query(
-        "UPDATE privacy_scan_jobs SET status = 'completed', since = now() - interval '7 days' \
-         WHERE id = $1",
+/// The texts of the user's messages, oldest first.
+async fn texts(pool: &PgPool, uid: Uuid) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT se.payload ->> 'text' FROM stream_events se \
+           JOIN sessions s ON s.id = se.session_id WHERE s.user_id = $1 ORDER BY se.id",
     )
-    .bind(preview)
+    .bind(uid)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn previewed(state: &AppState, uid: Uuid) -> String {
+    let id = insert_job(&state.pool, uid, true).await;
+    run(state.clone(), spec(id, uid, true)).await;
+    assert_eq!(job(&state.pool, id).await.status, "completed");
+    id.to_string()
+}
+
+/// A line written after the preview keeps its text: nobody saw that match.
+#[tokio::test]
+async fn an_apply_leaves_what_came_after_its_preview() {
+    let Some((pool, uid, machine)) = setup("privacy_scan_bound").await else { return };
+    let sid = seed_session(&pool, uid, machine).await;
+    let state = AppState::for_test(pool.clone());
+    seed_event(&pool, &sid, &format!("before {TOKEN}")).await;
+    let preview = previewed(&state, uid).await;
+    seed_event(&pool, &sid, &format!("after {TOKEN}")).await;
+
+    let apply = applying(&pool, uid, Some(&preview)).await.unwrap().expect("the preview stands");
+    sqlx::query(
+        "INSERT INTO privacy_scan_jobs (id, user_id, dry_run, status) \
+         VALUES ($1, $2, false, 'running')",
+    )
+    .bind(apply.id)
+    .bind(uid)
     .execute(&pool)
     .await
     .unwrap();
-    let shown = job(&pool, preview).await;
-    assert!(shown.since.is_some(), "the job says what it covered");
-    assert!(!beyond_preview(&pool, uid, &apply(shown.since)).await.unwrap());
-    assert!(beyond_preview(&pool, uid, &apply(None)).await.unwrap());
+    let id = apply.id;
+    run(state, apply).await;
+    let done = job(&pool, id).await;
+    assert_eq!(
+        (done.status.as_str(), done.rows_total, done.rows_changed),
+        ("completed", Some(1), 1)
+    );
+    let texts = texts(&pool, uid).await;
+    assert!(!texts[0].contains(TOKEN), "{texts:?}");
+    assert!(texts[1].contains(TOKEN), "{texts:?}");
+    cleanup(&pool, uid, machine).await;
+}
+
+#[tokio::test]
+async fn an_apply_needs_a_preview_with_the_same_patterns() {
+    let Some((pool, uid, machine)) = setup("privacy_scan_patterns").await else { return };
+    let sid = seed_session(&pool, uid, machine).await;
+    seed_event(&pool, &sid, &format!("a {TOKEN} and more words")).await;
+    let state = AppState::for_test(pool.clone());
+    assert_eq!(applying(&pool, uid, None).await.unwrap().err(), Some(Refusal::NoPreview));
+    let preview = previewed(&state, uid).await;
+    let foreign = applying(&pool, Uuid::new_v4(), Some(&preview)).await.unwrap();
+    assert_eq!(foreign.err(), Some(Refusal::NoPreview));
+    let early = applying(&pool, uid, Some(&preview)).await.unwrap().expect("the preview stands");
+
+    sqlx::query("INSERT INTO user_settings (user_id, version, data) VALUES ($1, 1, $2)")
+        .bind(uid)
+        .bind(json!({
+            "secretScrubPatterns": [{ "name": "wide", "regex": "words", "enabled": true }]
+        }))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let changed = applying(&pool, uid, Some(&preview)).await.unwrap();
+    assert_eq!(changed.err(), Some(Refusal::PatternsChanged));
+
+    // Changed between the request and the job: nothing is rewritten either.
+    let id = insert_job(&pool, uid, false).await;
+    run(state, JobSpec { id, ..early }).await;
+    let ended = job(&pool, id).await;
+    assert_eq!((ended.status.as_str(), ended.rows_changed), ("failed", 0));
+    assert!(ended.error.unwrap().contains("scan again"));
+    assert!(texts(&pool, uid).await[0].contains(TOKEN));
+
+    sqlx::query("DELETE FROM user_settings WHERE user_id = $1")
+        .bind(uid)
+        .execute(&pool)
+        .await
+        .unwrap();
     cleanup(&pool, uid, machine).await;
 }
 
@@ -505,17 +649,24 @@ mod local_transcripts {
 
         let state = AppState::for_test(pool.clone());
         let daemon = fake_daemon(&state, machine, report(false, "github_token", 4, 3));
+        // Away at the preview, back now: its files stay as they are.
+        let woken = add_machine(&pool, uid, "woken").await;
+        machine_state(&pool, woken, true, 0).await;
         let id = insert_job(&pool, uid, false).await;
-        run(state, spec(id, uid, false)).await;
+        let mut apply = spec(id, uid, false);
+        apply.bound.as_mut().unwrap().machines = vec![machine.to_string()];
+        run(state, apply).await;
         assert_eq!(daemon.await.unwrap(), Some(false), "an apply run is not a dry run");
 
         let j = job(&pool, id).await;
         assert_eq!(j.status, "completed");
         let local = j.local_transcripts.expect("local section");
         assert_eq!(local.files_changed, 3);
+        assert_eq!(local.machines.len(), 1, "only the machine of the preview");
         let scanned = &local.machines[0];
         assert_eq!(scanned.state, MachineScanState::Scanned);
         assert_eq!(scanned.report.as_ref().map(|r| r.files_changed), Some(3));
+        sqlx::query("DELETE FROM machines WHERE id = $1").bind(woken).execute(&pool).await.unwrap();
         cleanup(&pool, uid, machine).await;
     }
 

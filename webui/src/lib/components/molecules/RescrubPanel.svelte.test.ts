@@ -16,6 +16,8 @@ vi.mock('#lib/toast.svelte.ts', () => ({ toasts: { ok: vi.fn(), error: vi.fn() }
 
 import RescrubPanel from './RescrubPanel.svelte';
 import { m } from '#lib/paraglide/messages.js';
+import { ApiError } from '#lib/api.ts';
+import { toasts } from '#lib/toast.svelte.ts';
 
 const SINCE = '2026-12-18T12:00:00Z';
 const preview: PrivacyScanJob = {
@@ -64,7 +66,28 @@ describe('RescrubPanel', () => {
 		await vi.waitFor(() => expect(document.querySelector('dialog[open]')).toBeTruthy());
 		button(m.settings_rescrub_confirm_ok(), document.querySelector('dialog[open]') as HTMLElement)?.click();
 		await vi.waitFor(() => expect(rescrub.start).toHaveBeenCalledOnce());
-		expect(rescrub.start).toHaveBeenCalledWith({ dry_run: false, session_ids: null, since: SINCE });
+		expect(rescrub.start).toHaveBeenCalledWith({ dry_run: false, session_ids: null, since: SINCE, preview: 'job-1' });
+	});
+
+	it('asks for a new preview when the server refuses the old one', async () => {
+		await reopen();
+		rescrub.start.mockRejectedValue(new ApiError(409, 'conflict', 'preview_patterns'));
+		applyButton()?.click();
+		await vi.waitFor(() => expect(document.querySelector('dialog[open]')).toBeTruthy());
+		button(m.settings_rescrub_confirm_ok(), document.querySelector('dialog[open]') as HTMLElement)?.click();
+		await vi.waitFor(() => expect(applyButton()).toBeUndefined());
+		expect(toasts.error).toHaveBeenCalledWith(m.settings_rescrub_preview_again());
+	});
+
+	it('shows the scan of another tab when that one is in the way', async () => {
+		await reopen();
+		rescrub.start.mockRejectedValue(new ApiError(409, 'conflict', 'scan_running'));
+		rescrub.poll.mockResolvedValue({ ...preview, id: 'job-9', status: 'running', finished_at: null });
+		applyButton()?.click();
+		await vi.waitFor(() => expect(document.querySelector('dialog[open]')).toBeTruthy());
+		button(m.settings_rescrub_confirm_ok(), document.querySelector('dialog[open]') as HTMLElement)?.click();
+		await vi.waitFor(() => expect(button(m.settings_rescrub_cancel())).toBeTruthy());
+		expect(toasts.error).toHaveBeenCalledWith(m.settings_rescrub_running_elsewhere());
 	});
 
 	it('drops the preview when another period is picked', async () => {

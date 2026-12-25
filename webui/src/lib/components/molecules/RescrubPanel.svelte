@@ -11,6 +11,7 @@
 	} from '@dorsk/tsumikit';
 	import SettingRow from './SettingRow.svelte';
 	import { useRescrub } from '#lib/queries/settings.ts';
+	import { ApiError } from '#lib/api.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
@@ -132,12 +133,18 @@
 	});
 
 	const scan = () =>
-		startScan({ dry_run: true, session_ids: null, since: rescrubScopeSince(scope) });
+		startScan({ dry_run: true, session_ids: null, since: rescrubScopeSince(scope), preview: null });
 
 	function pickScope(next: RescrubScope) {
 		if (next === scope) return;
 		scope = next;
 		if (preview) dismiss();
+	}
+
+	function refusal(code: string | undefined): string {
+		if (code === 'preview_updated') return m.settings_rescrub_preview_updated();
+		if (code === 'scan_running') return m.settings_rescrub_running_elsewhere();
+		return m.settings_rescrub_preview_again();
 	}
 
 	async function startScan(req: RescrubRequest) {
@@ -147,6 +154,13 @@
 			watched = job.id;
 			if (job.status !== 'running') settle(job);
 		} catch (e) {
+			if (!req.dry_run && e instanceof ApiError && e.status === 409) {
+				toasts.error(refusal(e.code));
+				const stale = job?.id;
+				await refresh();
+				if (job?.id === stale) dismiss();
+				return;
+			}
 			toasts.error(e instanceof Error ? e.message : String(e));
 		} finally {
 			starting = false;
@@ -235,6 +249,11 @@
 			<Button onclick={dismiss}>{m.common_close()}</Button>
 		{/if}
 
+		{#if job?.status === 'completed' && !job.dry_run && job.error}
+			<Callout tone="warn" title={m.settings_rescrub_note_title()}>{job.error}</Callout>
+			<Button onclick={dismiss}>{m.common_close()}</Button>
+		{/if}
+
 		{#if job?.status === 'completed' && job.dry_run && !rescrubHasFindings(job)}
 			<EmptyState size="compact" title={m.settings_rescrub_empty()} />
 			<Button onclick={dismiss}>{m.common_close()}</Button>
@@ -247,10 +266,14 @@
 					changed: preview.rows_changed,
 					values: preview.substitutions
 				})}
+				{m.settings_rescrub_preview_copies()}
 				{#if preview.since}
 					{m.settings_rescrub_preview_since({
 						date: new Date(preview.since).toLocaleString(getLocale())
 					})}
+					{#if preview.local_transcripts}
+						{m.settings_rescrub_preview_local()}
+					{/if}
 				{/if}
 			</Callout>
 			{#if warnings.length > 0}
