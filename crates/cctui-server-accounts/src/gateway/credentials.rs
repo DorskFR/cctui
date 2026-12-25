@@ -1408,7 +1408,7 @@ mod host_boundary_tests {
             .route("/token", axum::routing::post(slow_token))
             .with_state(calls.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let host = Host::new(pool.clone(), token_url);
+        let host = Host::new(pool.clone(), token_url.clone());
         let mut acct = account("oauth");
         acct.id = prov;
         acct.access_token = None;
@@ -1430,6 +1430,14 @@ mod host_boundary_tests {
         assert!(finish_refreshes(Duration::from_secs(10)).await);
         let stored = reload_account(&host, prov).await.unwrap();
         assert_eq!(stored.refresh_token.as_deref(), Some("rotated-refresh"));
+
+        // The next server read the account before the save.
+        let next_pool =
+            sqlx::postgres::PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
+        let next = Host::new(next_pool, token_url);
+        assert_eq!(current_access_token(&next, &acct).await.unwrap(), "fresh-access");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the spent token is not sent again");
+        assert!(next.reauth.is_empty(), "the login stands");
         server.abort();
         sqlx::query("DELETE FROM users WHERE id = $1").bind(uid).execute(&pool).await.ok();
     }

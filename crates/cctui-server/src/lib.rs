@@ -1065,7 +1065,8 @@ fn spawn_sweeps(state: &AppState) {
 /// Fits inside Kubernetes' default 30 s termination grace period.
 const SHUTDOWN_DRAIN: std::time::Duration = std::time::Duration::from_secs(20);
 /// On top of [`SHUTDOWN_DRAIN`]: a token refresh may outlive the request behind it.
-const SHUTDOWN_REFRESHES: std::time::Duration = std::time::Duration::from_secs(5);
+const SHUTDOWN_REFRESHES: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 const READY_DB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Presence is withdrawn as soon as the signal lands, before the drain: a peer
@@ -1567,6 +1568,16 @@ mod tests {
         drop(refresh);
         let finished = tokio::time::timeout(std::time::Duration::from_secs(4), server).await;
         assert!(matches!(finished, Ok(Ok(Ok(())))), "nothing is left to wait for");
+
+        // One that hangs, in this test because the count is the process's.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hanging = cctui_server_accounts::gateway::credentials::begin_refresh();
+        let started = std::time::Instant::now();
+        let server = serve_until(listener, axum::Router::new(), async {}, drain);
+        let ended = tokio::time::timeout(super::SHUTDOWN_REFRESHES * 4, server).await;
+        assert!(matches!(ended, Ok(Ok(()))), "a hanging refresh does not keep the server");
+        assert!(started.elapsed() >= super::SHUTDOWN_REFRESHES, "it got its time");
+        drop(hanging);
     }
 
     #[tokio::test]
