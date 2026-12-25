@@ -388,11 +388,15 @@ pub async fn persist_session_end(
     // `ended` is sticky: read paths treat it as terminal regardless of
     // heartbeat age, whereas `inactive` would be re-derived to Active from a
     // still-recent heartbeat. Resume can revive the row.
+    //
+    // The same end reported again changes nothing: a daemon repeats the ends of
+    // finished subagents when it starts.
     let flipped = sqlx::query(concat!(
         "UPDATE sessions SET status = 'ended', ended_at = now(), end_reason = $2, \
                  end_detail = $3, ",
         ended_signals!(),
-        " WHERE id = $1 AND machine_uuid = $4 AND user_id = $5 AND ",
+        " WHERE id = $1 AND machine_uuid = $4 AND user_id = $5 \
+             AND (status, end_reason, end_detail) IS DISTINCT FROM ('ended', $2, $3) AND ",
         live_sessions_predicate!()
     ))
     .bind(local_id)

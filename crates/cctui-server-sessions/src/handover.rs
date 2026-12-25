@@ -548,7 +548,7 @@ pub async fn archive_superseded<S: SessionsContext>(
         return failed(moved, e);
     }
     let left = if stays {
-        match crate::auto_archive::arm(state.pool(), from, true).await {
+        match crate::auto_archive::arm_superseded(state.pool(), from).await {
             Ok(_) => Superseded {
                 archived: false,
                 error: Some(STILL_WORKING.to_owned()),
