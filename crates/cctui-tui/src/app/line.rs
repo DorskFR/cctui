@@ -1,4 +1,4 @@
-use cctui_proto::injected::{InjectedBlock, InjectedKind, attr_value, split_injected};
+use cctui_proto::injected::{InjectedBlock, InjectedKind, split_injected};
 use cctui_proto::ws::AgentEvent;
 
 use super::state::{
