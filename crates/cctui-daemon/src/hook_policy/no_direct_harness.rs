@@ -193,47 +193,25 @@ fn is_harness_package(package: &str) -> bool {
 fn starts_harness(name: &str, args: &[Word]) -> bool {
     is_harness_program(name)
         && !only_info_flags(args)
-        && !(name == "goose" && migrates_a_database(args))
+        && (name != "goose" || starts_the_goose_agent(args))
 }
 
-/// `goose` is also the name of a database migration tool. Its first word is a
-/// database or one of its own commands, none of which the agent knows.
-fn migrates_a_database(args: &[Word]) -> bool {
-    const VALUED: &[&str] = &["dir", "table", "env", "certfile", "ssl-cert", "ssl-key", "timeout"];
-    const FIRST: &[&str] = &[
-        "postgres",
-        "mysql",
-        "sqlite3",
-        "sqlite",
-        "mssql",
-        "redshift",
-        "tidb",
-        "clickhouse",
-        "vertica",
-        "ydb",
-        "turso",
-        "starrocks",
-        "up",
-        "up-by-one",
-        "up-to",
-        "down",
-        "down-to",
-        "redo",
-        "reset",
-        "status",
-        "version",
-        "create",
-        "fix",
-        "validate",
+/// `goose` is also the name of a database migration tool, with commands of its own: only what
+/// starts the agent counts. Alone it opens a session.
+fn starts_the_goose_agent(args: &[Word]) -> bool {
+    const AGENT: &[&str] = &[
+        "run", "session", "s", "acp", "serve", "web", "tui", "term", "recipe", "schedule", "sched",
+        "bench", "project", "p", "projects", "ps",
     ];
-    let mut args = args.iter().map(|w| w.text.as_str());
-    while let Some(arg) = args.next() {
-        let Some(option) = arg.strip_prefix('-') else { return FIRST.contains(&arg) };
+    const VALUED: &[&str] = &["dir", "table", "env", "certfile", "ssl-cert", "ssl-key", "timeout"];
+    let mut words = args.iter().map(|w| w.text.as_str());
+    while let Some(word) = words.next() {
+        let Some(option) = word.strip_prefix('-') else { return AGENT.contains(&word) };
         if VALUED.contains(&option.trim_start_matches('-')) {
-            args.next();
+            words.next();
         }
     }
-    false
+    true
 }
 
 fn only_info_flags(args: &[Word]) -> bool {

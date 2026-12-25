@@ -135,6 +135,8 @@ fn a_harness_is_refused_wherever_it_is_started() {
         ("goose up", false),
         ("goose -dir db -v postgres \"$DSN\" up", false),
         ("goose --dir=run sqlite3 a.db status", false),
+        ("goose -dir db $DRIVER \"$DSN\" up", false),
+        ("goose session --resume", true),
         ("yarn goose status", false),
         ("qwen --version", false),
         ("claude --version", false),
