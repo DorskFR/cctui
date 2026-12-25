@@ -1058,7 +1058,7 @@ mod tests {
                     23, 24, 25, 26
                 ]
             );
-            let every: Vec<_> = (1..=65).map(|v| (v, "bootstrap".to_owned())).collect();
+            let every: Vec<_> = (1..=66).map(|v| (v, "bootstrap".to_owned())).collect();
             assert_eq!(installations(&pool, "workspace").await, every);
             let rows: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM dispatch_identities WHERE dispatch_id=$1")
