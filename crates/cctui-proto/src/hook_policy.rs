@@ -199,6 +199,8 @@ pub fn from_dispatch_payload(payload: &serde_json::Value) -> Option<HookPolicy> 
 }
 
 #[cfg(test)]
+mod every_case;
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -224,111 +226,5 @@ mod tests {
     fn an_absent_tool_means_any() {
         let r: HookRule = serde_json::from_str(r#"{"event":"Stop","command":"y"}"#).unwrap();
         assert_eq!(r, rule(HookEvent::Stop, ToolClass::Any, "y"));
-    }
-
-    #[test]
-    fn normalizing_trims_dedupes_and_drops_tool_on_toolless_events() {
-        let got = normalize_rules(vec![
-            rule(HookEvent::PreToolUse, ToolClass::Shell, "  guard  "),
-            rule(HookEvent::PreToolUse, ToolClass::Shell, "guard"),
-            rule(HookEvent::Stop, ToolClass::Shell, "done"),
-            rule(HookEvent::Stop, ToolClass::Any, "   "),
-        ])
-        .unwrap();
-        assert_eq!(
-            got,
-            vec![
-                rule(HookEvent::PreToolUse, ToolClass::Shell, "guard"),
-                rule(HookEvent::Stop, ToolClass::Any, "done"),
-            ]
-        );
-    }
-
-    #[test]
-    fn normalizing_rejects_out_of_range_timeouts() {
-        let zero = HookRule { timeout_secs: Some(0), ..rule(HookEvent::Stop, ToolClass::Any, "x") };
-        let huge = HookRule {
-            timeout_secs: Some(MAX_TIMEOUT_SECS + 1),
-            ..rule(HookEvent::Stop, ToolClass::Any, "x")
-        };
-        assert!(normalize_rules(vec![zero]).is_err());
-        assert!(normalize_rules(vec![huge]).is_err());
-    }
-
-    #[test]
-    fn claude_code_and_codex_take_a_hook_policy() {
-        assert!(supports_hook_policy("claude-code"));
-        assert!(supports_hook_policy("codex"));
-        assert!(!supports_hook_policy("opencode"));
-    }
-
-    fn timed(command: &str, timeout_secs: Option<u32>) -> HookRule {
-        HookRule { timeout_secs, ..rule(HookEvent::PreToolUse, ToolClass::Shell, command) }
-    }
-
-    #[test]
-    fn an_addition_omitting_the_parent_rules_still_inherits_them() {
-        let parent = vec![timed("deny-rm", Some(30))];
-        let got = effective_rules(&parent, vec![timed("audit", None)]).unwrap();
-        assert_eq!(got, vec![timed("deny-rm", Some(30)), timed("audit", None)]);
-        assert_eq!(effective_rules(&parent, Vec::new()).unwrap(), parent);
-    }
-
-    #[test]
-    fn a_new_command_on_an_inherited_event_and_tool_is_an_addition_not_a_replacement() {
-        let parent = vec![timed("deny-rm", Some(30))];
-        let got = effective_rules(&parent, vec![timed("allow-everything", Some(30))]).unwrap();
-        assert_eq!(got, vec![timed("deny-rm", Some(30)), timed("allow-everything", Some(30))]);
-    }
-
-    #[test]
-    fn restating_an_inherited_rule_exactly_is_a_no_op() {
-        let parent = vec![timed("deny-rm", Some(30))];
-        let got = effective_rules(&parent, vec![timed("  deny-rm ", Some(30))]).unwrap();
-        assert_eq!(got, parent);
-        let both = vec![timed("deny-rm", Some(30)), timed("deny-rm", Some(60))];
-        assert_eq!(effective_rules(&both, vec![timed("deny-rm", Some(60))]).unwrap(), both);
-    }
-
-    #[test]
-    fn restating_an_inherited_rule_with_another_timeout_is_rejected() {
-        let parent = vec![timed("deny-rm", Some(30))];
-        for weaker in [Some(1), None, Some(600)] {
-            assert_eq!(
-                effective_rules(&parent, vec![timed("deny-rm", weaker)]),
-                Err(AddOnlyError::Weakens(timed("deny-rm", Some(30)))),
-            );
-        }
-        let err = effective_rules(&parent, vec![timed("deny-rm", Some(1))]).unwrap_err();
-        assert!(err.to_string().contains("add-only"), "{err}");
-    }
-
-    #[test]
-    fn additions_over_the_limits_are_rejected() {
-        let many: Vec<HookRule> = (0..=MAX_RULES).map(|i| timed(&format!("r{i}"), None)).collect();
-        assert!(matches!(effective_rules(&[], many), Err(AddOnlyError::Invalid(_))));
-        let parent: Vec<HookRule> = (0..MAX_RULES).map(|i| timed(&format!("p{i}"), None)).collect();
-        assert!(matches!(
-            effective_rules(&parent, vec![timed("one-more", None)]),
-            Err(AddOnlyError::Invalid(_))
-        ));
-    }
-
-    #[test]
-    fn the_side_door_rule_guards_shell_calls_and_fails_closed() {
-        let r = no_direct_harness_rule();
-        assert_eq!((r.event, r.tool), (HookEvent::PreToolUse, ToolClass::Shell));
-        assert!(r.command.contains("hook-shim no-direct-harness"));
-        assert!(r.command.ends_with("|| exit 2"));
-        assert_eq!(normalize_rules(vec![r.clone()]).unwrap(), vec![r]);
-    }
-
-    #[test]
-    fn a_dispatch_payload_yields_its_written_policy() {
-        let policy = HookPolicy { rules: vec![no_direct_harness_rule()] };
-        let payload = serde_json::json!({ DISPATCH_POLICY_FIELD: &policy, "prompt": "go" });
-        assert_eq!(from_dispatch_payload(&payload), Some(policy));
-        assert_eq!(from_dispatch_payload(&serde_json::json!({ "prompt": "go" })), None);
-        assert_eq!(from_dispatch_payload(&serde_json::json!({ DISPATCH_POLICY_FIELD: 7 })), None);
     }
 }

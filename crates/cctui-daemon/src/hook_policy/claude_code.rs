@@ -47,44 +47,4 @@ impl HookPolicySink for ClaudeCode {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rule(event: HookEvent, tool: ToolClass, command: &str, timeout: Option<u32>) -> HookRule {
-        HookRule { event, tool, command: command.into(), timeout_secs: timeout }
-    }
-
-    #[test]
-    fn tool_classes_map_to_claude_matchers() {
-        assert_eq!(matcher(ToolClass::Shell), "Bash");
-        assert_eq!(matcher(ToolClass::FileEdit), "Edit|MultiEdit|NotebookEdit");
-        assert_eq!(matcher(ToolClass::FileWrite), "Write");
-        assert_eq!(matcher(ToolClass::Subagent), "Task|Agent");
-        assert_eq!(matcher(ToolClass::Any), "*");
-    }
-
-    #[test]
-    fn rules_append_after_existing_groups_and_only_tool_events_get_a_matcher() {
-        let mut hooks = json!({ "PreToolUse": [{ "matcher": "AskUserQuestion", "hooks": [] }] });
-        let policy = HookPolicy {
-            rules: vec![
-                rule(HookEvent::PreToolUse, ToolClass::FileWrite, "no-write", Some(7)),
-                rule(HookEvent::UserPromptSubmit, ToolClass::Shell, "audit", None),
-            ],
-        };
-        ClaudeCode.apply(&policy, &mut hooks).unwrap();
-        assert_eq!(
-            hooks,
-            json!({
-                "PreToolUse": [
-                    { "matcher": "AskUserQuestion", "hooks": [] },
-                    {
-                        "matcher": "Write",
-                        "hooks": [{ "type": "command", "command": "no-write", "timeout": 7 }],
-                    },
-                ],
-                "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "audit" }] }],
-            })
-        );
-    }
-}
+mod every_case;

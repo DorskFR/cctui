@@ -15,8 +15,9 @@ export interface Knob {
 	loc: 'setting' | 'env';
 	name: string;
 	values?: string[];
-	/** Env twin of a settings key: written when the value is outside the key's
-	 *  own enum (mirrors the daemon's effortLevel / CLAUDE_CODE_EFFORT_LEVEL split). */
+	/** Env twin of a settings key: read when the key is unset, cleared when the
+	 *  row is set, and written when the value is outside the key's own enum
+	 *  (mirrors the daemon's effortLevel / CLAUDE_CODE_EFFORT_LEVEL split). */
 	envName?: string;
 	settingsValues?: string[];
 	note: string;
@@ -46,6 +47,7 @@ function settingKnob(k: SettingKey, twin?: EnvVar): Knob {
 		loc: 'setting',
 		name: k.name,
 		values,
+		envName: twin?.name,
 		note: k.notes ?? ''
 	};
 }
@@ -147,7 +149,9 @@ export function setEnv(
 export function getKnob(settings: Record<string, unknown>, k: Knob): string {
 	if (k.control === 'tristate') {
 		const v = settings[k.name];
-		return v === true ? 'true' : v === false ? 'false' : '';
+		if (typeof v === 'boolean') return String(v);
+		const env = k.envName ? envObj(settings)[k.envName] : undefined;
+		return env ? String(/^(1|true|yes|on)$/i.test(env)) : '';
 	}
 	if (k.loc === 'setting') {
 		const v = settings[k.name];
@@ -163,21 +167,24 @@ export function setKnob(
 	k: Knob,
 	v: string
 ): Record<string, unknown> {
+	const setKey = (value: unknown) => {
+		const next = setSetting(settings, k.name, value);
+		return k.envName ? setEnv(next, k.envName, '') : next;
+	};
 	if (k.control === 'tristate') {
-		return setSetting(settings, k.name, v === 'true' ? true : v === 'false' ? false : undefined);
+		return setKey(v === 'true' ? true : v === 'false' ? false : undefined);
 	}
 	if (k.loc !== 'setting') return setEnv(settings, k.name, v);
 	// A numeric settings key must persist as a JSON number: the config renderer
-	// type-checks each value and silently drops a stringified one.
+	// type-checks each value and silently drops a stringified or fractional one.
 	if (k.control === 'number') {
 		const n = Number(v);
-		return setSetting(settings, k.name, v === '' || !Number.isFinite(n) ? undefined : n);
+		return setKey(v === '' || !Number.isFinite(n) ? undefined : Math.trunc(n));
 	}
 	if (k.envName && k.settingsValues && v !== '' && !k.settingsValues.includes(v)) {
 		return setEnv(setSetting(settings, k.name, undefined), k.envName, v);
 	}
-	const next = setSetting(settings, k.name, v);
-	return k.envName ? setEnv(next, k.envName, '') : next;
+	return setKey(v);
 }
 
 export function overriddenCount(settings: Record<string, unknown>, knobs: Knob[]): number {
