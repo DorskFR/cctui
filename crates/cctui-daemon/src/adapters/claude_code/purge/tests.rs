@@ -275,4 +275,7 @@ fn a_job_of_another_conversation_is_left_alone() {
     assert_eq!(job(serde_json::json!({ "sessionId": other })), Err(PurgeKept::ForeignJob));
     let moved = serde_json::json!({ "sessionId": ID, "resumeSessionId": other });
     assert_eq!(job(moved), Err(PurgeKept::OtherId));
+    assert_eq!(job(serde_json::json!({})), Err(PurgeKept::ForeignJob), "it does not say whose");
+    m.write("jobs/0b7e1c5e/state.json", "{ half");
+    assert_eq!(own_job(&jobs, "0b7e1c5e", ID), Err(PurgeKept::ForeignJob), "unreadable");
 }

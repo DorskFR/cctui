@@ -230,12 +230,11 @@ pub(super) fn look(roots: &Roots, order: &PurgeOrder, now: SystemTime) -> Result
 
 /// Whether the job at `short`, if there is one, is of exactly this conversation.
 pub(super) fn own_job(jobs_root: &Path, short: &str, id: &str) -> Result<(), PurgeKept> {
-    let Some(state) = plain(&jobs_root.join(short))?
-        .and_then(|_| super::state::StateJson::read(jobs_root, short))
-    else {
+    if plain(&jobs_root.join(short))?.is_none() {
         return Ok(());
-    };
-    if state.session_id.is_some_and(|other| other != id) {
+    }
+    let state = super::state::StateJson::read(jobs_root, short).ok_or(PurgeKept::ForeignJob)?;
+    if state.session_id.as_deref() != Some(id) {
         return Err(PurgeKept::ForeignJob);
     }
     if state.resume_session_id.is_some_and(|other| other != id) {
