@@ -225,17 +225,16 @@ function assertCapZone(l: Layout, tag: string) {
 }
 
 test.describe('account card', () => {
-	test('the stats panel has one row per account, the card stays on the accounts page', async ({ page }) => {
+	test('the stats panel has a card per account, with its bars', async ({ page }) => {
 		const errors = watch(page);
 		await page.setViewportSize({ width: 1400, height: 1100 });
-		await stub(page, 360);
+		await stub(page, 314);
 		await page.goto('/sessions', { waitUntil: 'domcontentloaded' });
 		const list = page.locator('aside.dock [data-journey="account-usage"]');
-		await expect(list.locator('.usage-row')).toHaveCount(
-			PROVIDERS.filter((p) => WINDOWS[p.id].some((w) => w.key === 'session' || w.key === 'weekly_all')).length
-		);
-		await expect(list).toContainText('5h');
-		await expect(page.locator('aside.dock article.acct')).toHaveCount(0);
+		await expect(list.locator('.card')).toHaveCount(1);
+		await expect(list.locator('.provider')).toHaveCount(PROVIDERS.length);
+		await expect(list.getByText('alpha', { exact: true })).toHaveCount(1);
+		await expect(list.locator('[data-tsu="CapBar"]')).toHaveCount(8);
 		const inside = await list.evaluate((el) => el.scrollWidth <= el.clientWidth);
 		expect(inside, 'nothing runs out of the panel').toBe(true);
 		if (SHOTS) await page.locator('aside.dock').screenshot({ path: `${SHOTS}/panel-accounts.png` });

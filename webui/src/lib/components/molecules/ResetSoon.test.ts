@@ -118,6 +118,24 @@ describe('the reset chip', () => {
 		expect(chip()?.textContent?.trim()).toBe('2 resets · 20d');
 	});
 
+	it('quiet, is the count alone, and names the time once it presses', () => {
+		const quiet = (hours: number) => {
+			comp = mount(ResetSoonChip, {
+				target: document.body,
+				props: { quiet: true, rows: [row('a1', 'p1', [credit(inHours(hours), { resets_left: 2 })])] }
+			});
+			flushSync();
+			const c = chip();
+			const seen = [c?.textContent?.trim(), c?.getAttribute('href'), c?.getAttribute('aria-label')];
+			unmount(comp);
+			comp = null;
+			return seen;
+		};
+		const page = '/accounts/a1/providers/p1/resets';
+		expect(quiet(24 * 73 + 1)).toEqual(['2', page, '2 resets · 73d']);
+		expect(quiet(50.5)).toEqual(['2 · 2d', page, '2 resets · 2d 2h']);
+	});
+
 	it('renders nothing without a claimable reset', () => {
 		comp = mount(ResetSoonChip, { target: document.body, props: { rows: [row('a1', 'p1', [])] } });
 		flushSync();

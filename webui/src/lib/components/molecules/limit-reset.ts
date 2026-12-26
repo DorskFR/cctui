@@ -198,7 +198,7 @@ export function worstResetUrgency(
 	return worst;
 }
 
-function timeLeft(s: ResetSummary): string | null {
+export function resetTimeLeft(s: ResetSummary): string | null {
 	if (s.msLeft === null) return null;
 	return s.urgency === 'none' ? `${Math.round(s.msLeft / DAY_MS)}d` : countdown(s.msLeft);
 }
@@ -206,7 +206,7 @@ function timeLeft(s: ResetSummary): string | null {
 /** Always names the soonest expiry: "2d" and "41d" must not read the same. */
 export function resetChipText(s: ResetSummary): string {
 	const head = m.reset_soon_count({ n: s.count });
-	const time = timeLeft(s);
+	const time = resetTimeLeft(s);
 	return time === null ? head : `${head} · ${time}`;
 }
 
@@ -214,7 +214,7 @@ export function resetChipTitle(s: ResetSummary): string {
 	const lines = [resetTitle(s.entry)];
 	const restores = resetRestores(s.entry);
 	if (restores) lines.push(m.sessions_limit_reset_clears({ windows: restores }));
-	const time = timeLeft(s);
+	const time = resetTimeLeft(s);
 	if (time !== null) {
 		lines.push(
 			s.count > 1

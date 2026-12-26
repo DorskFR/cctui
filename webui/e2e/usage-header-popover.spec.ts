@@ -41,7 +41,7 @@ async function openPopover(page: Page, trigger: string) {
 	await page.goto('/sessions?view=list');
 	await page.locator(trigger).click();
 	const panel = page.locator('header.hd .pop-panel:popover-open');
-	await expect(panel.locator('[data-reset-soon]')).toHaveText(['12 resets · 5d 13h', '3 resets · 94d']);
+	await expect(panel.locator('[data-reset-soon]')).toHaveText(['12 · 5d', '3']);
 	await page.evaluate(() => document.fonts.ready);
 	await panel.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
 	return panel;
@@ -95,6 +95,9 @@ for (const { width, height, trigger } of [
 			expect.soft(badgeText.left, `${name.text}: badge text starts in its pill`).toBeGreaterThanOrEqual(badge.left);
 			expect.soft(badgeText.right, `${name.text}: badge text ends in its pill`).toBeLessThanOrEqual(badge.right);
 			expect(badge.right).toBeLessThanOrEqual(row.right + 0.5);
+			const middle = (box: { top: number; bottom: number }) => (box.top + box.bottom) / 2;
+			for (const box of [badge, ...readings])
+				expect(Math.abs(middle(box) - middle(name)), `${name.text}: one line`).toBeLessThan(5);
 			expect(name.right - name.left, `${name.text}: useful name width`).toBeGreaterThanOrEqual(40);
 		}
 		expect(rows[0].name.clipped, 'the long name is cut with an ellipsis').toBe(true);
