@@ -304,15 +304,16 @@ impl Driver {
 
         // Surface (or clear) a tool-permission prompt from the live
         // `tempo`/`needs` signal, before the Status emit below.
-        let trust_cwd = self.trust_dialog_cwd(job, on_disk.as_ref());
+        let trust = self.trust_dialog(job, on_disk.as_ref());
         self.reconcile_permission(
             &job.short,
             &local_id,
             job.tempo.as_deref(),
             job.needs.as_deref(),
-            trust_cwd,
+            trust,
         )
         .await;
+        self.watch_start_question(job, &local_id, on_disk.as_ref());
 
         self.pin_transcript(job, &local_id, on_disk.as_ref()).await;
         self.emit_status(job, local_id, on_disk.as_ref(), observed_efforts).await;
@@ -819,15 +820,15 @@ impl Driver {
         local_id: &str,
         tempo: Option<&str>,
         needs: Option<&str>,
-        trust_cwd: Option<&str>,
+        trust: Option<String>,
     ) {
         // `tempo:"blocked"` + an `approve …` need is the interactive
         // tool-permission prompt. Other `needs`/blocked states (e.g. a
         // background "needs input") are not permission prompts. It wins over
         // a trust card: answering that one would press keys on this prompt.
-        let pending_needs = match (trust_cwd, needs.map(str::trim)) {
+        let pending_needs = match (trust, needs.map(str::trim)) {
             (_, Some(n)) if is_tool_permission(tempo, n) => Some(n.to_owned()),
-            (Some(cwd), _) => Some(format!("{}{cwd}", trust_prompt::NEEDS_PREFIX)),
+            (Some(trust), _) => Some(trust),
             _ => None,
         };
 
@@ -858,7 +859,7 @@ impl Driver {
                         misses,
                     },
                 );
-                let evt = n.strip_prefix(trust_prompt::NEEDS_PREFIX).map_or_else(
+                let evt = trust_prompt::parse_needs(&n).map_or_else(
                     || {
                         let (tool, description) = parse_permission_needs(&n);
                         AdapterEvent::PermissionRequest {
@@ -869,7 +870,9 @@ impl Driver {
                             options: Vec::new(),
                         }
                     },
-                    |cwd| trust_prompt::permission_request(local_id, request_id.clone(), cwd),
+                    |(scope, cwd)| {
+                        trust_prompt::permission_request(local_id, request_id.clone(), scope, cwd)
+                    },
                 );
                 self.emit(evt).await;
             }
@@ -877,15 +880,11 @@ impl Driver {
         }
     }
 
-    /// The cwd to raise a folder-trust card for, while the attach sees Claude
+    /// The `needs` to raise a folder-trust card for, while the attach sees Claude
     /// Code's dialog and the worker is still at its startup: no tool prompt
     /// pending and no prompt run since it was first seen. Past that the
     /// dialog cannot appear, so detection is disarmed for good.
-    fn trust_dialog_cwd<'a>(
-        &mut self,
-        job: &'a LiveSnapshot,
-        on_disk: Option<&StateJson>,
-    ) -> Option<&'a str> {
+    fn trust_dialog(&mut self, job: &LiveSnapshot, on_disk: Option<&StateJson>) -> Option<String> {
         let short = job.short.as_str();
         let attach = self.attach.snapshot(short);
         if attach.as_ref().is_some_and(|a| a.trust_disarmed) {
@@ -904,11 +903,12 @@ impl Driver {
             self.attach.disarm_trust(short);
             return None;
         }
-        attach.trust_prompt.then(|| job.cwd.as_deref().unwrap_or_default())
+        let cwd = job.cwd.as_deref().unwrap_or_default();
+        attach.trust_prompt.then(|| trust_prompt::needs(attach.trust_scope, cwd))
     }
 
     /// Bytes in the worker's live transcript, 0 before Claude Code writes one.
-    fn transcript_len(&self, job: &LiveSnapshot, on_disk: Option<&StateJson>) -> u64 {
+    pub(super) fn transcript_len(&self, job: &LiveSnapshot, on_disk: Option<&StateJson>) -> u64 {
         let pinned = self.transcript_locations.get(&job.short).map(|loc| loc.path.clone());
         let path = pinned.or_else(|| {
             let sess = on_disk
@@ -935,6 +935,7 @@ impl Driver {
     /// `PermissionResolved` so clients dismiss a prompt whose session is gone.
     pub(super) async fn clear_permission(&mut self, short: &str) {
         self.trust_baseline.remove(short);
+        self.start_questions.forget(short);
         self.resolve_pending_perm(short).await;
     }
 
@@ -1456,7 +1457,7 @@ mod tests {
         while let Ok(evt) = rx.try_recv() {
             if let AdapterEvent::PermissionRequest { request_id, tool, input, .. } = evt {
                 assert_eq!(tool, cctui_proto::adapter::WORKSPACE_TRUST_TOOL);
-                assert_eq!(input, json!({ "cwd": "/tmp" }));
+                assert_eq!(input, json!({ "cwd": "/tmp", "covers": "folder" }));
                 request = Some(request_id);
             }
         }
@@ -1491,7 +1492,7 @@ mod tests {
                 "e",
                 Some("blocked"),
                 Some("approve Bash: x"),
-                Some("/tmp"),
+                Some("trust folder /tmp".to_owned()),
             )
             .await;
         let tools: Vec<_> = std::iter::from_fn(|| direct_rx.try_recv().ok())
