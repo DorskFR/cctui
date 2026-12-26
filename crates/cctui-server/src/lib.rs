@@ -2000,6 +2000,7 @@ mod tests {
             r#"PUT /sessions/{id}/settings Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/switch-account Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/thread Bearer Resource(Session, Read, Path("id"))"#,
+            r#"GET /sessions/{id}/text Bearer Resource(Session, Read, Path("id"))"#,
             r#"GET /sessions/{id}/tool-guard Bearer Resource(Session, Write, Path("id"))"#,
             r#"PUT /sessions/{id}/tool-guard Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/unarchive Bearer Resource(Session, Write, Path("id"))"#,
