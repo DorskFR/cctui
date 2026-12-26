@@ -17,7 +17,7 @@ pub use self::unredacted::{
     CLOSE as UNREDACTED_CLOSE, MAX_SPAN as UNREDACTED_MAX_SPAN, OPEN as UNREDACTED_OPEN,
 };
 
-pub use self::stream::{STREAM_HOLD_MAX, split_streamed_secrets};
+pub use self::stream::{HELD_ITEMS, Held, STREAM_HOLD_MAX, split_streamed_secrets};
 
 pub use self::user::{
     MIN_ECHO_LITERAL_LEN, USER_CATEGORY, USER_PLACEHOLDER, UserLiterals, collect_user_literals,

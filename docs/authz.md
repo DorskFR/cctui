@@ -113,6 +113,12 @@ because its profile or machine was deleted, authenticates nothing.
   subscribing, watching text and messaging its own sessions, and nothing of any
   other session or of the user. The key is checked again on every command and
   every five seconds.
+- **Text as it is written.** `watch_text` gives `text_delta` events of a session the
+  key started. A background session of Claude Code sends them only while it runs
+  over an account of cctui, since they are read off the model's answer in the
+  gateway. They hold the words of the reply alone, no thinking, tool input or
+  subagent, with secrets masked as in the finished message. A delta can be missing:
+  the finished message is the truth and replaces them.
 - **Answers.** It answers no question, plan or permission request. A message to a
   session that waits for one is a `409`, since the text would count as the answer,
   and one that opens on `/` or `!` is a `400`, since the harness would run it.

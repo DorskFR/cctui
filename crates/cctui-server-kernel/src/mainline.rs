@@ -4,6 +4,13 @@
 
 use std::collections::VecDeque;
 
+use cctui_proto::ws::AgentEvent;
+
+/// How the session stream renders a prompt the agent received.
+const USER_PREFIX: &str = "▷ User:";
+/// The annotation claude-code writes when a turn is over.
+const TURN_DURATION: &str = "turn_duration";
+
 const PROMPTS: usize = 4;
 const REQUESTS: usize = 16;
 /// Held per request until a prompt claims it: the echo can trail the request.
@@ -33,8 +40,31 @@ pub struct MainThread {
     turn: Option<Source>,
 }
 
+#[must_use]
 pub fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The prompt `event` echoes.
+#[must_use]
+pub fn prompt_of(event: &AgentEvent) -> Option<&str> {
+    match event {
+        AgentEvent::Text { content, kind: None, .. } => {
+            content.strip_prefix(USER_PREFIX).map(str::trim)
+        }
+        _ => None,
+    }
+}
+
+#[must_use]
+pub fn ends_turn(event: &AgentEvent) -> bool {
+    match event {
+        AgentEvent::TurnEnd { .. } => true,
+        AgentEvent::Text { content, kind: Some(kind), .. } => {
+            kind == "turn_annotation" && content.starts_with(TURN_DURATION)
+        }
+        _ => false,
+    }
 }
 
 fn gateway_request(item: &str) -> Option<&str> {
@@ -77,6 +107,11 @@ impl MainThread {
             self.requests.pop_front();
         }
         self.requests.push_back((id, req));
+    }
+
+    /// Text was missed: what is left of the answers under way has a gap.
+    pub fn forget_requests(&mut self) {
+        self.requests.clear();
     }
 
     pub fn delta(&mut self, item: String, text: String) -> Vec<Delta> {

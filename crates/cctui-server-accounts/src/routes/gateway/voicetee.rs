@@ -7,6 +7,7 @@ use futures_util::{Stream, StreamExt};
 use serde_json::Value;
 
 use super::toolguard::{SseEvent, event_end};
+use cctui_crypto::redact::{UserLiterals, collect_user_literals};
 use cctui_server_kernel::bus::{Bus, VoiceEvent};
 
 const MAX_USER_TEXT: usize = 16 * 1024;
@@ -24,6 +25,7 @@ pub struct VoiceTee {
     session_id: String,
     request_id: String,
     user_text: String,
+    literals: Vec<String>,
 }
 
 impl VoiceTee {
@@ -35,7 +37,9 @@ impl VoiceTee {
         }
         let user_text = latest_user_text(body)?;
         let request_id = uuid::Uuid::new_v4().simple().to_string();
-        Some(Self { session_id, request_id, user_text })
+        let mut hidden = UserLiterals::new();
+        collect_user_literals(&body["messages"], &mut hidden);
+        Some(Self { session_id, request_id, user_text, literals: hidden.values().to_vec() })
     }
 }
 
@@ -101,22 +105,40 @@ fn tail(s: &str, max: usize) -> &str {
 #[derive(Default)]
 pub struct TextTee {
     pending: Vec<u8>,
+    /// The text block under way.
+    open: Option<u64>,
 }
 
 impl TextTee {
+    /// Each piece of text with its block's index; an empty one is the block's end.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<(u64, String)> {
         self.pending.extend_from_slice(chunk);
         let mut out = Vec::new();
         while let Some(end) = event_end(&self.pending) {
             let raw: Vec<u8> = self.pending.drain(..end).collect();
-            if raw.windows(12).any(|w| w == b"\"text_delta\"")
-                && let Some(delta) = text_delta(&SseEvent::parse(raw))
+            let names = |word: &[u8]| raw.windows(word.len()).any(|w| w == word);
+            if names(b"\"text_delta\"") {
+                if let Some(delta) = text_delta(&SseEvent::parse(raw)) {
+                    self.open = Some(delta.0);
+                    out.push(delta);
+                }
+            } else if let Some(index) = self.open
+                && names(b"\"content_block_stop\"")
+                && stops(&SseEvent::parse(raw), index)
             {
-                out.push(delta);
+                self.open = None;
+                out.push((index, String::new()));
             }
         }
         out
     }
+}
+
+fn stops(ev: &SseEvent, index: u64) -> bool {
+    ev.json().is_some_and(|v| {
+        v.get("type").and_then(Value::as_str) == Some("content_block_stop")
+            && v.get("index").and_then(Value::as_u64) == Some(index)
+    })
 }
 
 fn text_delta(ev: &SseEvent) -> Option<(u64, String)> {
@@ -141,20 +163,23 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
     E: Send + 'static,
 {
-    let VoiceTee { session_id, request_id, user_text } = tee;
+    let VoiceTee { session_id, request_id, user_text, literals } = tee;
     bus.publish_voice(VoiceEvent::Request {
         session_id: session_id.clone(),
         request_id: request_id.clone(),
         user_text,
+        literals,
     });
     let mut reader = TextTee::default();
     inner.map(move |chunk| {
         if let Ok(bytes) = &chunk {
             for (index, delta) in reader.push(bytes) {
-                bus.publish_voice(VoiceEvent::Delta {
-                    session_id: session_id.clone(),
-                    item_id: format!("gw:{request_id}:{index}"),
-                    delta,
+                let (session_id, item_id) =
+                    (session_id.clone(), format!("gw:{request_id}:{index}"));
+                bus.publish_voice(if delta.is_empty() {
+                    VoiceEvent::DeltaEnd { session_id, item_id }
+                } else {
+                    VoiceEvent::Delta { session_id, item_id, delta }
                 });
             }
         }
@@ -213,7 +238,12 @@ mod tests {
     }
 
     fn tee() -> VoiceTee {
-        VoiceTee { session_id: "s".into(), request_id: "r1".into(), user_text: "go".into() }
+        VoiceTee {
+            session_id: "s".into(),
+            request_id: "r1".into(),
+            user_text: "go".into(),
+            literals: Vec::new(),
+        }
     }
 
     #[tokio::test]
@@ -231,6 +261,7 @@ mod tests {
             session_id: "s".into(),
             request_id: "r1".into(),
             user_text: "go".into(),
+            literals: Vec::new(),
         };
         assert_eq!(rx.try_recv().unwrap(), request);
         let delta = |d: &str| VoiceEvent::Delta {
@@ -240,6 +271,8 @@ mod tests {
         };
         assert_eq!(rx.try_recv().unwrap(), delta("Hello, "));
         assert_eq!(rx.try_recv().unwrap(), delta("wörld."));
+        let end = VoiceEvent::DeltaEnd { session_id: "s".into(), item_id: "gw:r1:1".into() };
+        assert_eq!(rx.try_recv().unwrap(), end);
         assert!(rx.try_recv().is_err());
     }
 

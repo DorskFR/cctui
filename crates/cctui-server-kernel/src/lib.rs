@@ -25,6 +25,7 @@ pub mod headers;
 pub mod http_cache;
 pub mod key_authority;
 mod live_sessions;
+pub mod mainline;
 pub mod normalize;
 pub mod notify_types;
 pub mod outbound;

@@ -140,6 +140,11 @@ impl UserLiterals {
     }
 
     #[must_use]
+    pub fn values(&self) -> &[String] {
+        &self.values
+    }
+
+    #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
