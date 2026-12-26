@@ -228,6 +228,45 @@ fn files_touched_lately_keep_the_session_whichever_they_are() {
 }
 
 #[test]
+fn an_open_session_is_as_quiet_as_its_last_line_says() {
+    let ago = |hours: u64| {
+        let at =
+            chrono::DateTime::<chrono::Utc>::from(SystemTime::now() - Duration::from_hours(hours));
+        format!("{{\"type\":\"user\",\"timestamp\":\"{}\"}}\n", at.to_rfc3339())
+    };
+    let undated = "{\"type\":\"last-prompt\"}\n{\"type\":\"mode\"}\n";
+    let looks = |body: &str, age: Duration| {
+        let m = machine();
+        let transcript = format!("projects/-w/{ID}.jsonl");
+        m.write(&transcript, body);
+        for dir in [format!("projects/-w/{ID}"), format!("up/{ID}")] {
+            std::fs::remove_dir_all(m.path(&dir)).unwrap();
+        }
+        let file = std::fs::File::options().write(true).open(m.path(&transcript)).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+        let order = PurgeOrder { seen_bytes: body.len() as u64, ..order(ID) };
+        look(&m.roots, &order, SystemTime::now())
+    };
+    let now = Duration::ZERO;
+    assert_eq!(looks(&ago(25), now), Ok(Look::There), "touched, nothing written");
+    assert_eq!(looks(&format!("{}{undated}", ago(25)), now), Ok(Look::There));
+    let long = QUIET * 2;
+    assert_eq!(looks(&ago(23), long), Err(PurgeKept::Busy), "its line is younger than the file");
+    for unclear in [
+        format!("{}{}", ago(25), TURN),
+        format!("{}{undated}{{\"type\":\"something-new\"}}\n", ago(25)),
+        format!("{}{{\"type\":\"us", ago(25)),
+        format!("{}no json\n", ago(25)),
+        "{\"type\":\"user\",\"timestamp\":\"yesterday\"}\n".to_owned(),
+        undated.to_owned(),
+        String::new(),
+    ] {
+        assert_eq!(looks(&unclear, now), Err(PurgeKept::Busy), "{unclear}");
+        assert!(looks(&unclear, long) != Err(PurgeKept::Busy), "then the file's time counts");
+    }
+}
+
+#[test]
 fn a_conversation_the_server_has_not_read_keeps_the_session() {
     let transcript = format!("projects/-w/{ID}.jsonl");
     for more in [

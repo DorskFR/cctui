@@ -185,7 +185,7 @@ A session stays when anything is unclear, with one of these as its `reason`:
 | `offspring` | a child, fork or follow-up of it stays |
 | `key_ended`, `key_changed`, `not_wanted` | the key is revoked or over, or was changed after the session's last activity |
 | `other_harness`, `other_machine`, `old_daemon`, `not_supported` | the deletion is not possible there |
-| `busy`, `unread` | its files were touched too lately, or hold more than the server has read |
+| `busy`, `unread` | it was written to too lately (its last line counts, not the hourly touch of an open session), or holds more than the server has read |
 | `not_found`, `other_id`, `link`, `foreign_job`, `bad_id`, `failed`, `late`, `unknown` | the machine did not find it as expected |
 
 A note that a background task of the session ended counts as nobody's message if Claude Code

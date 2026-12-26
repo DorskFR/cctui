@@ -1547,10 +1547,14 @@ impl Driver {
                 crate::adapter_runtime::report_purge(&events, id, command, outcome).await;
                 return Ok(()).into();
             }
+            let workers = removal::Remover::workers(&short);
             let job = remover
                 .remove_job(&sock, &short, &order.local_id, RemoveInitiator::Automatic)
-                .await
-                .and_then(|()| removal::Remover::ensure_ended(&short));
+                .await;
+            let job = match job {
+                Ok(()) => removal::Remover::ensure_ended(&short, &workers).await,
+                Err(err) => Err(err),
+            };
             let outcome = match job {
                 Ok(()) => {
                     let outcome = purge::delete(&roots, &order);
