@@ -18,19 +18,24 @@ function stamp(iso: string | null | undefined): number {
  * already resolved. Re-sorts rather than trusting the payload order: the list
  * arrives from both an HTTP read and a ws push, and blocking items must lead
  * either way. `null` when nothing is open: resolved items only render
- * alongside open ones.
+ * alongside open ones. One in `settling` was just answered and keeps its place
+ * among the open ones for as long as the answer can be taken back.
  */
-export function groupUserActions(list: UserAction[] | undefined): UserActionGroups | null {
+export function groupUserActions(
+	list: UserAction[] | undefined,
+	settling: ReadonlySet<string> = new Set()
+): UserActionGroups | null {
 	const all = list ?? [];
+	const shown = (a: UserAction) => a.status === 'open' || settling.has(a.id);
 	const open = all
-		.filter((a) => a.status === 'open')
+		.filter(shown)
 		.sort((a, b) => {
 			if (a.blocking !== b.blocking) return a.blocking ? -1 : 1;
 			return stamp(a.created_at) - stamp(b.created_at);
 		});
 	if (!open.length) return null;
 	const resolved = all
-		.filter((a) => a.status !== 'open')
+		.filter((a) => !shown(a))
 		.sort((a, b) => stamp(a.resolved_at) - stamp(b.resolved_at));
 	return { open, resolved, blocking: open.filter((a) => a.blocking).length };
 }

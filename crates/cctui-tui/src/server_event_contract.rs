@@ -86,6 +86,9 @@ fn user_action() -> UserAction {
         created_at: now(),
         resolved_at: None,
         resolved_by: None,
+        options: Vec::new(),
+        multi: false,
+        undo_until: None,
     }
 }
 

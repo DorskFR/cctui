@@ -85,6 +85,7 @@ function waitingFor(items: WaitingItem[], api: Partial<WaitingApi> = {}) {
 		list: async () => ({ items }),
 		permission: vi.fn(() => true),
 		tick: vi.fn(async () => ({})),
+		pick: vi.fn(async () => ({})),
 		approve: vi.fn(async () => ({})),
 		...api
 	});

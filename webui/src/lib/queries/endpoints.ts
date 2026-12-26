@@ -24,6 +24,8 @@ import type { UsageAnalytics } from "@bindings/UsageAnalytics";
 import type { SessionListItem } from "@bindings/SessionListItem";
 import type { AgentEvent } from "@bindings/AgentEvent";
 import type { MessagePin } from "@bindings/MessagePin";
+import type { AnswerUserActionRequest } from "@bindings/AnswerUserActionRequest";
+import type { UserActionAnswered } from "@bindings/UserActionAnswered";
 import type { UserActionList } from "@bindings/UserActionList";
 import type { UserActionStatus } from "@bindings/UserActionStatus";
 import type { NotificationList } from "@bindings/NotificationList";
@@ -553,6 +555,11 @@ export const endpoints = {
    *  an opening pane reads the list once here. */
   userActions: (id: string) =>
     api.get<UserActionList>(`/sessions/${id}/user-actions`),
+  /** Stored at once, delivered to the agent a few seconds later. */
+  answerUserAction: (id: string, actionId: string, answer: AnswerUserActionRequest) =>
+    api.post<UserActionAnswered>(`/sessions/${id}/user-actions/${actionId}/answer`, answer),
+  takeBackAnswer: (id: string, actionId: string) =>
+    api.del<UserActionAnswered>(`/sessions/${id}/user-actions/${actionId}/answer`),
   tickUserAction: (id: string, actionId: string, status: UserActionStatus) =>
     api.post<UserActionList>(`/sessions/${id}/user-actions/${actionId}/tick`, {
       status,

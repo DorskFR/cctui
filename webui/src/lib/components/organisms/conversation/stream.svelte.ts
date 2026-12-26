@@ -8,9 +8,11 @@
 // singleton's keyed state does NOT re-run on mutation (see ws.svelte.ts header).
 import { untrack } from 'svelte';
 import type { AgentEvent } from '@bindings/AgentEvent';
+import type { AnswerUserActionRequest } from '@bindings/AnswerUserActionRequest';
 import type { SendFollowup } from '@bindings/SendFollowup';
 import type { TodoEntry } from '@bindings/TodoEntry';
 import type { UserAction } from '@bindings/UserAction';
+import type { UserActionAnswered } from '@bindings/UserActionAnswered';
 import type { UserActionStatus } from '@bindings/UserActionStatus';
 import {
 	ws,
@@ -603,6 +605,24 @@ export class ConversationStream {
 		this.softLimit = null;
 		ws.clearSoftLimit(id);
 		this.#opts.invalidateSessions();
+	}
+
+	/** Answers an item. `applied` is false when it was answered before, here or
+	 *  on another device: the list then shows that answer. */
+	async answerUserAction(actionId: string, answer: AnswerUserActionRequest): Promise<UserActionAnswered> {
+		const id = this.#opts.id();
+		const res = await endpoints.answerUserAction(id, actionId, answer);
+		ws.setUserActions(id, res.items);
+		this.#opts.invalidateSessions();
+		return res;
+	}
+
+	async takeBackAnswer(actionId: string): Promise<UserActionAnswered> {
+		const id = this.#opts.id();
+		const res = await endpoints.takeBackAnswer(id, actionId);
+		ws.setUserActions(id, res.items);
+		this.#opts.invalidateSessions();
+		return res;
 	}
 
 	// Tick one "needs you" item as the user. The server answers with the whole

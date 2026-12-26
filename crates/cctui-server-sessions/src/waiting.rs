@@ -2,7 +2,8 @@
 
 use axum::extract::State;
 use axum::{Extension, Json};
-use cctui_proto::adapter::WORKSPACE_TRUST_TOOL;
+use cctui_proto::adapter::{PermissionChoice, WORKSPACE_TRUST_TOOL};
+use cctui_proto::api::UserActionOption;
 use cctui_proto::api::waiting::{WaitingItem, WaitingKind, WaitingList};
 use cctui_proto::features::Feature;
 use cctui_proto::ws::ServerEvent;
@@ -150,7 +151,29 @@ async fn prompts(pool: &PgPool, ctx: &AuthContext) -> sqlx::Result<Vec<WaitingIt
         .collect())
 }
 
-type ActionRow = (Uuid, String, Option<String>, bool, String, String, DateTime<Utc>, bool);
+type ActionRow = (
+    Uuid,
+    String,
+    Option<String>,
+    bool,
+    String,
+    String,
+    DateTime<Utc>,
+    bool,
+    Option<Jsonb<Vec<UserActionOption>>>,
+    bool,
+);
+
+/// An item's options as an answer names them: by position.
+fn picks(options: Vec<UserActionOption>, multi: bool) -> Vec<PermissionChoice> {
+    let kind = if multi { "pick_many" } else { "pick" };
+    let choice = |(at, o): (usize, UserActionOption)| PermissionChoice {
+        option_id: at.to_string(),
+        name: o.label,
+        kind: kind.to_owned(),
+    };
+    options.into_iter().enumerate().map(choice).collect()
+}
 
 /// An archived session's question counts for as long as its notice is open.
 const STILL_ASKED: &str = "(s.status <> 'archived' OR EXISTS (SELECT 1 FROM notifications n \
@@ -161,7 +184,7 @@ const STILL_ASKED: &str = "(s.status <> 'archived' OR EXISTS (SELECT 1 FROM noti
 async fn user_actions(pool: &PgPool, ctx: &AuthContext) -> sqlx::Result<Vec<WaitingItem>> {
     let rows: Vec<ActionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT a.id, a.title, a.detail, a.blocking, s.id, {LABEL}, a.created_at, \
-                s.status = 'archived' \
+                s.status = 'archived', a.options, a.multi \
          FROM session_user_actions a JOIN sessions s ON s.id = a.session_id \
          LEFT JOIN machines m ON m.id = s.machine_uuid \
          WHERE a.status = 'open' AND {ASKED} \
@@ -173,10 +196,11 @@ async fn user_actions(pool: &PgPool, ctx: &AuthContext) -> sqlx::Result<Vec<Wait
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, title, detail, blocking, session, label, at, archived)| {
+        .map(|(id, title, detail, blocking, session, label, at, archived, options, multi)| {
             let (detail, cut) = clip(&detail.unwrap_or_default());
             WaitingItem {
                 archived,
+                options: picks(options.map(|o| o.0).unwrap_or_default(), multi),
                 session_id: Some(session),
                 session_label: Some(label),
                 detail,

@@ -1747,6 +1747,18 @@ tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 
 [[route]]
+id = "post_sessions_by_id_user_actions_by_aid_answer"
+# POST /sessions/{id}/user-actions/{aid}/answer — Answer one user action with its options or own words; the agent gets it as a message.
+tui = "waived"
+reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
+
+[[route]]
+id = "delete_sessions_by_id_user_actions_by_aid_answer"
+# DELETE /sessions/{id}/user-actions/{aid}/answer — Take an answer back, as long as it has not gone to the agent.
+tui = "waived"
+reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
+
+[[route]]
 id = "get_presets"
 # GET /presets — List your launch presets, or save one.
 tui = "waived"

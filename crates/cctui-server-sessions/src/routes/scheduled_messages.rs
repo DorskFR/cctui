@@ -9,7 +9,7 @@ use cctui_proto::api::SpawnResponse;
 use crate::auth::AuthContext;
 use crate::context::SessionsContext;
 use crate::error::AppError;
-use crate::scheduled_messages::{KIND, claim_one, deliver, parse_deliver_at, seal, settle};
+use crate::scheduled_messages::{ANSWER, KIND, claim_one, deliver, parse_deliver_at, seal, settle};
 
 type ApiResult<T> = Result<T, AppError>;
 
@@ -78,6 +78,36 @@ pub struct ScheduledMessage {
     pub sent_at: Option<DateTime<Utc>>,
 }
 
+/// A person's message for a session that goes out at `deliver_at`.
+#[derive(Debug)]
+pub struct Later {
+    pub lane_id: uuid::Uuid,
+    /// Whose rights it is delivered under.
+    pub author: uuid::Uuid,
+    pub body: String,
+    pub sealed_body: Option<String>,
+    pub origin: &'static str,
+    pub deliver_at: DateTime<Utc>,
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %later.author))]
+pub async fn enqueue(exec: impl sqlx::PgExecutor<'_>, later: &Later) -> sqlx::Result<uuid::Uuid> {
+    sqlx::query_scalar(
+        "INSERT INTO inbox_events \
+           (lane_id, user_id, source, body, sealed_body, payload, not_before, next_attempt_at, \
+            batch_id) \
+         VALUES ($1, $2, 'human', $3, $4, $5, $6, $6, gen_random_uuid()) RETURNING id",
+    )
+    .bind(later.lane_id)
+    .bind(later.author)
+    .bind(&later.body)
+    .bind(&later.sealed_body)
+    .bind(serde_json::json!({ "kind": KIND, "origin": later.origin }))
+    .bind(later.deliver_at)
+    .fetch_one(exec)
+    .await
+}
+
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
 pub async fn schedule<S: SessionsContext>(
     state: &S,
@@ -96,20 +126,9 @@ pub async fn schedule<S: SessionsContext>(
         .ok_or_else(|| AppError::not_found("no session with that id"))?
         .unwrap_or(ctx.user_id);
     let lane_id = crate::inbox::store::session_lane(state.pool(), owner, session_id).await?;
-    let id: uuid::Uuid = sqlx::query_scalar(
-        "INSERT INTO inbox_events \
-           (lane_id, user_id, source, body, sealed_body, payload, not_before, next_attempt_at, \
-            batch_id) \
-         VALUES ($1, $2, 'human', $3, $4, $5, $6, $6, gen_random_uuid()) RETURNING id",
-    )
-    .bind(lane_id)
-    .bind(ctx.user_id)
-    .bind(body)
-    .bind(sealed_body)
-    .bind(serde_json::json!({ "kind": KIND, "origin": "human" }))
-    .bind(deliver_at)
-    .fetch_one(state.pool())
-    .await?;
+    let later =
+        Later { lane_id, author: ctx.user_id, body, sealed_body, origin: "human", deliver_at };
+    let id = enqueue(state.pool(), &later).await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(SpawnResponse {
@@ -136,11 +155,13 @@ pub async fn list<S: SessionsContext>(
                 e.delivered_at AS sent_at \
          FROM inbox_events e JOIN inbox_lanes l ON l.id = e.lane_id \
          WHERE l.key = 'session:' || $1::text AND e.payload->>'kind' = 'scheduled_message' \
+           AND NOT (COALESCE(e.payload->>'origin', '') = $2 AND e.status <> 'dead') \
            AND (e.status IN ('pending', 'claimed', 'dead') \
                 OR (e.status = 'delivered' AND e.delivered_at > now() - interval '1 day')) \
          ORDER BY e.not_before"
     ))
     .bind(&session_id)
+    .bind(ANSWER)
     .fetch_all(state.pool())
     .await?;
     Ok(Json(rows))

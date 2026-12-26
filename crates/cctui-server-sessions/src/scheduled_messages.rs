@@ -89,6 +89,9 @@ pub fn delivery_text(
 }
 
 pub const KIND: &str = "scheduled_message";
+/// The `origin` of an answer to an item of the "needs you" list. It waits for
+/// seconds only, so that it can be taken back, and reads as any other message.
+pub const ANSWER: &str = "user_action";
 
 #[derive(sqlx::FromRow)]
 pub struct ClaimedRow {
@@ -104,6 +107,7 @@ pub struct ClaimedRow {
     pub session_status: Option<String>,
     pub session_tempo: Option<String>,
     pub claim_token: uuid::Uuid,
+    pub origin: Option<String>,
 }
 
 impl ClaimedRow {
@@ -117,7 +121,7 @@ const CLAIMED_SQL: &str = "\
     SELECT e.id, substr(l.key, 9) AS session_id, e.body, e.sealed_body, \
            e.payload->'ask_picks' AS ask_picks, e.attempts, e.batch_id AS turn_id, e.user_id, \
            e.not_before AS deliver_at, s.status AS session_status, s.tempo AS session_tempo, \
-           e.claim_token \
+           e.claim_token, e.payload->>'origin' AS origin \
     FROM inbox_events e \
     JOIN inbox_lanes l ON l.id = e.lane_id \
     LEFT JOIN sessions s ON s.id = l.session_id \
@@ -138,7 +142,7 @@ const CLAIM_ONE_SQL: &str = "\
     SELECT c.id, $2::text AS session_id, c.body, c.sealed_body, \
            c.payload->'ask_picks' AS ask_picks, c.attempts, c.batch_id AS turn_id, c.user_id, \
            c.not_before AS deliver_at, s.status AS session_status, s.tempo AS session_tempo, \
-           c.claim_token \
+           c.claim_token, c.payload->>'origin' AS origin \
     FROM claimed c LEFT JOIN sessions s ON s.id = c.lane_session";
 
 /// The scheduled message a lane worker just claimed, when it is the whole batch.
@@ -255,7 +259,9 @@ pub async fn deliver<S: SessionsContext>(
         crate::inbox::verdict::dispatch(state, &row.session_id, row.held(), reply).await;
     match dispatch {
         Ok(()) => {
-            if let Err(e) = record_turn(state.pool(), &row).await {
+            if row.origin.as_deref() != Some(ANSWER)
+                && let Err(e) = record_turn(state.pool(), &row).await
+            {
                 tracing::warn!(event_id = %row.id, "scheduled turn not recorded: {e}");
             }
             Outcome::Sent { session_id: row.session_id, command_id }

@@ -4,19 +4,32 @@
 	import { renderMarkdown } from '#lib/markdown.ts';
 	import type { UserAction } from '@bindings/UserAction';
 	import type { UserActionStatus } from '@bindings/UserActionStatus';
+	import type { AnswerUserActionRequest } from '@bindings/AnswerUserActionRequest';
+	import type { UserActionAnswered } from '@bindings/UserActionAnswered';
+	import { untrack } from 'svelte';
+	import { errMessage } from '#lib/api.ts';
+	import { toasts } from '#lib/toast.svelte.ts';
+	import UserActionOptions from './UserActionOptions.svelte';
 	import { foldOf, rememberFold } from './conversation/needsYouFold';
 	import { groupUserActions } from './conversation/userActions';
 
 	let {
-		actions,
+		actions = [],
 		interactive,
 		ontick,
-		scope
+		onanswer,
+		onundo,
+		scope,
+		undoMs = 6000
 	}: {
-		actions: UserAction[];
+		actions?: UserAction[];
 		/** False for an archived or ended session: the list stays readable, ticks stop. */
 		interactive: boolean;
 		ontick: (id: string, status: UserActionStatus) => void;
+		onanswer: (id: string, answer: AnswerUserActionRequest) => Promise<UserActionAnswered>;
+		onundo: (id: string) => Promise<UserActionAnswered>;
+		/** How long Undo is offered. */
+		undoMs?: number;
 		/** The session its fold is remembered for; without one it starts open. */
 		scope?: string;
 	} = $props();
@@ -24,7 +37,53 @@
 	/** Open rows shown before "show N more"; blocking rows are never folded. */
 	const VISIBLE_OPEN = 8;
 
-	const groups = $derived(groupUserActions(actions));
+	/** Details up to this many characters are open under a question: they are to be
+	 *  read before the tap. */
+	const LONG_DETAIL = 700;
+
+	/** When Undo ends, by item, on this device's own clock. */
+	let undoEnds = $state<Record<string, number>>({});
+	let now = $state(Date.now());
+
+	$effect(() => {
+		const waiting = actions.filter((a) => a.undo_until);
+		untrack(() => {
+			for (const a of waiting) undoEnds[a.id] ??= Date.now() + undoMs;
+			for (const id of Object.keys(undoEnds)) {
+				if (!waiting.some((a) => a.id === id)) delete undoEnds[id];
+			}
+			now = Date.now();
+		});
+	});
+	const settling = $derived(
+		new Set(actions.filter((a) => a.undo_until && (undoEnds[a.id] ?? Infinity) > now).map((a) => a.id))
+	);
+	$effect(() => {
+		const next = Math.min(...[...settling].map((id) => undoEnds[id] ?? Infinity));
+		if (!Number.isFinite(next)) return;
+		const timer = setTimeout(() => (now = Date.now()), Math.max(0, next - Date.now()) + 20);
+		return () => clearTimeout(timer);
+	});
+
+	let busy = $state<Record<string, boolean>>({});
+	async function run(id: string, act: () => Promise<UserActionAnswered>, refused: string) {
+		if (busy[id]) return;
+		busy[id] = true;
+		try {
+			const res = await act();
+			if (!res.applied) toasts.info(refused);
+			else if (res.items.find((i) => i.id === id)?.status !== 'open' && !res.sent) toasts.info(m.user_actions_kept());
+		} catch (e) {
+			toasts.error(errMessage(e));
+		} finally {
+			delete busy[id];
+		}
+	}
+	const give = (id: string, answer: AnswerUserActionRequest) =>
+		run(id, () => onanswer(id, answer), m.user_actions_already_answered());
+	const undo = (id: string) => run(id, () => onundo(id), m.user_actions_already_sent());
+
+	const groups = $derived(groupUserActions(actions, settling));
 	let showAll = $state(false);
 
 	let folded = $derived(foldOf(scope));
@@ -69,14 +128,14 @@
 
 {#snippet item(a: UserAction)}
 	<li class="ua-item" class:ua-blocking={a.blocking} data-ua-row data-blocking={a.blocking || undefined}>
-		{#if interactive}
+		{#if interactive && !a.options?.length && !settling.has(a.id)}
 			<span class="ua-check">
 				<Checkbox label={a.title} labelHidden checked={false} onchange={() => ontick(a.id, 'done')} />
 			</span>
 		{/if}
 		<div class="ua-body">
 			{#if a.detail}
-				<Disclosure chevron={false} flush>
+				<Disclosure chevron={false} flush open={!!a.options?.length && a.detail.length <= LONG_DETAIL}>
 					{#snippet header({ open })}
 						<span class="ua-line">{@render title(a)}{@render chevron(open)}</span>
 					{/snippet}
@@ -84,6 +143,21 @@
 				</Disclosure>
 			{:else}
 				{@render title(a)}
+			{/if}
+			{#if settling.has(a.id)}
+				<div class="ua-given" role="status">
+					<Icon name="check-circle" tone="ok" />
+					<Text size="sm">{m.user_actions_answered({ answer: a.note ?? '' })}</Text>
+					<Button variant="link" size="sm" disabled={busy[a.id]} onclick={() => undo(a.id)}>{m.user_actions_undo()}</Button>
+				</div>
+			{:else if interactive && a.options?.length}
+				<UserActionOptions
+					title={a.title}
+					options={a.options}
+					multi={a.multi}
+					disabled={busy[a.id]}
+					onanswer={(answer) => give(a.id, answer)}
+				/>
 			{/if}
 		</div>
 	</li>
@@ -259,6 +333,12 @@
 		text-align: start;
 		overflow-wrap: anywhere;
 		min-width: 0;
+	}
+	.ua-given {
+		display: flex;
+		align-items: center;
+		gap: var(--sp-2);
+		min-height: var(--touch-target);
 	}
 	.ua-more {
 		display: flex;

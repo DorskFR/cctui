@@ -267,8 +267,8 @@ fn perform(client: &ServerClient, machine_key: &str, action: Action) {
             let body = serde_json::to_value(cctui_proto::api::AddUserActionRequest {
                 title: NEEDS_YOU_TITLE.to_owned(),
                 detail: Some(needs_you_detail(&block, cap)),
-                kind: cctui_proto::api::UserActionKind::Action,
                 blocking: true,
+                ..Default::default()
             })
             .unwrap_or_default();
             let client = client.clone();
