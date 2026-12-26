@@ -696,6 +696,118 @@ test('nothing in the conversation but its own controls ends voice; the bubble ke
 	});
 });
 
+test.describe('a bubble goes with the voice of its session', () => {
+	test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+	const bubbles = (page: Page) => page.locator('[data-journey="voice-bubbles"] [data-session]');
+	type Row = Record<string, unknown> & { id: string };
+	/** A server that keeps settings, and a list one can take a session from. */
+	async function server(page: Page, calls = [WORK]) {
+		const socks = await setup(page, {}, calls);
+		const it = { socks, stored: { voice: { sessions: calls } }, revision: 1, unlisted: '', answers: [] as Row[] };
+		await page.route('**/api/v1/settings', (r) => {
+			const sent = r.request().postDataJSON();
+			if (sent) [it.stored, it.revision] = [sent.data, it.revision + 1];
+			return r.fulfill({ json: { data: it.stored, revision: String(it.revision) } });
+		});
+		const rows = () => SESSIONS.filter((s) => s.id !== it.unlisted);
+		await page.route(/\/api\/v1\/sessions(\?|$)/, (r) => r.fulfill({ json: { sessions: rows(), total: 30 } }));
+		await page.route(`**/api/v1/sessions/${WORK.id}`, (r) =>
+			r.fulfill({ json: (it.answers.length > 1 ? it.answers.shift() : it.answers[0]) ?? SESSIONS[1] })
+		);
+		await page.route('**/archive?force=true', (r) => {
+			it.unlisted = WORK.id;
+			it.answers = [archived];
+			return r.fulfill({ json: {} });
+		});
+		return it;
+	}
+	const open1 = { ...SESSIONS[1] } as Row;
+	const archived = { ...open1, status: 'archived' };
+	const refetch = (page: Page) =>
+		page.evaluate(() => ['offline', 'online'].forEach((e) => dispatchEvent(new Event(e))));
+	const kept = (it: { stored: { voice: { sessions: { id: string }[] } } }) => it.stored.voice.sessions.map((s) => s.id);
+	const shot = async (page: Page, id: string) => {
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}/off-${id}.png` });
+	};
+
+	test('switched off in the conversation: gone at once and after a reload; on again, under its old name', async ({ page }) => {
+		const it = await server(page);
+		await goVoice(page, 1);
+		await expect(bubbles(page)).toHaveCount(1);
+		await page.getByRole('button', { name: 'Leave voice mode' }).click();
+		await page.waitForTimeout(700);
+		await shot(page, 'switched');
+		await expect(bubbles(page)).toHaveCount(0, { timeout: 1000 });
+		await expect.poll(() => kept(it)).toEqual([]);
+		await page.reload();
+		await expect(page.locator('[data-journey="composer"]')).toBeVisible();
+		await expect(bubbles(page)).toHaveCount(0);
+		await startVoice(page);
+		await expect(bubbles(page)).toHaveCount(1);
+		await expect.poll(() => it.stored.voice.sessions).toMatchObject([{ id: WORK.id, name: 'Work' }]);
+	});
+
+	for (const talking of [true, false]) {
+		test(`archived on this page, voice ${talking ? 'on' : 'off'}: gone at once`, async ({ page }) => {
+			const it = await server(page);
+			if (talking) await goVoice(page, 1);
+			else await open(page, 1);
+			await expect(bubbles(page)).toHaveCount(1);
+			await page.getByRole('button', { name: 'Archive', exact: true }).first().click();
+			await page.waitForTimeout(700);
+			await shot(page, `archived-${talking}`);
+			await expect(bubbles(page)).toHaveCount(0, { timeout: 1000 });
+			await expect.poll(() => kept(it)).toEqual([]);
+			await expect.poll(() => mics(page)).toBe(0);
+		});
+	}
+
+	test('archived elsewhere, the list ahead of the server: gone, and no voice is started for it', async ({ page }) => {
+		const it = await server(page);
+		await open(page, 4);
+		await expect(bubbles(page)).toHaveCount(1);
+		it.answers = [open1, archived];
+		it.unlisted = WORK.id;
+		await refetch(page);
+		await expect(bubbles(page)).toHaveCount(0, { timeout: 20_000 });
+		await expect.poll(() => kept(it), { timeout: 12_000 }).toEqual([]);
+		expect(it.socks).toHaveLength(0);
+	});
+
+	test('archived elsewhere while one talks, and voice switched off before it ends by itself', async ({ page }) => {
+		const it = await server(page);
+		await goVoice(page, 1);
+		it.answers = [archived];
+		it.unlisted = WORK.id;
+		const asked = page.waitForResponse(`**/api/v1/sessions/${WORK.id}`);
+		await refetch(page);
+		await asked;
+		await page.getByRole('button', { name: 'Leave voice mode' }).click();
+		await expect(bubbles(page)).toHaveCount(0, { timeout: 8000 });
+		await expect.poll(() => kept(it)).toEqual([]);
+	});
+
+	test('followed by a new session: its bubble goes on with that one', async ({ page }) => {
+		const it = await server(page);
+		await page.route(`**/api/v1/sessions/${SESSIONS[7].id}`, (r) => r.fulfill({ json: SESSIONS[7] }));
+		await open(page, 4);
+		it.answers = [archived, { ...archived, next_session_id: SESSIONS[7].id }];
+		it.unlisted = WORK.id;
+		await refetch(page);
+		await expect(named(page, 7)).toBeVisible({ timeout: 25_000 });
+		await expect(bubbles(page)).toHaveCount(1);
+		await expect.poll(() => it.stored.voice.sessions).toMatchObject([{ id: SESSIONS[7].id, name: 'Work' }]);
+	});
+
+	test('ended on another device: gone here without a reload', async ({ page }) => {
+		const it = await server(page);
+		await open(page, 4);
+		await expect(bubbles(page)).toHaveCount(1);
+		[it.stored, it.revision] = [{ voice: { sessions: [] } }, 9];
+		await expect(bubbles(page)).toHaveCount(0, { timeout: 14_000 });
+	});
+});
+
 test('dictating in another session is not heard by the live one', async ({ page }) => {
 	const socks = await setup(page, {}, [WORK], true);
 	await page.route('**/api/v1/voice/transcribe', (r) => r.fulfill({ json: { text: 'dictated words' } }));
