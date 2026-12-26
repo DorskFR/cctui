@@ -13,6 +13,7 @@ export interface AudioLike {
 	onerror: ((ev: Event | string) => void) | null;
 	play(): Promise<void>;
 	pause(): void;
+	preload?: string;
 	load?(): void;
 	removeAttribute?(name: string): void;
 }
@@ -46,6 +47,14 @@ export interface PlayerOptions {
 /** How coarsely a browser may report the play position. */
 const POSITION_SLACK_S = 0.25;
 
+/** The next line, loaded while the one before still plays: on a busy computer loading
+ *  it only then leaves a hole between two sentences. */
+interface Ready {
+	blob: Blob;
+	audio: AudioLike;
+	url: string;
+}
+
 interface Pending {
 	lineId: string;
 	chunks: Uint8Array[];
@@ -60,6 +69,7 @@ export class SpeechPlayer {
 	private currentLine: Blob | null = null;
 	private current: AudioLike | null = null;
 	private currentUrl: string | null = null;
+	private ready: Ready | null = null;
 	private unlocked = false;
 	private held = false;
 	private readonly idleListeners = new Set<(idle: boolean) => void>();
@@ -127,6 +137,7 @@ export class SpeechPlayer {
 		this.ids.set(blob, lineId);
 		this.queue.push(blob);
 		if (!this.current && !this.held) this.next();
+		else this.prepare();
 	}
 
 	/** Held lines queue up without starting; what already plays goes on. */
@@ -144,6 +155,7 @@ export class SpeechPlayer {
 		this.currentLine = null;
 		if (cur) releaseAudio(cur);
 		this.releaseUrl();
+		this.dropReady();
 		this.idle(true);
 	}
 
@@ -152,6 +164,10 @@ export class SpeechPlayer {
 		const dropped = (blob: Blob | null) => !!blob && ids.has(this.ids.get(blob) ?? '');
 		if (this.open && ids.has(this.open.lineId)) this.open = null;
 		this.queue = this.queue.filter((blob) => !dropped(blob));
+		if (this.ready && !this.queue.includes(this.ready.blob)) {
+			this.dropReady();
+			this.prepare();
+		}
 		if (!this.current || !dropped(this.currentLine)) return;
 		releaseAudio(this.current);
 		this.next();
@@ -167,19 +183,40 @@ export class SpeechPlayer {
 			return;
 		}
 		this.idle(false);
-		const a = this.opts.createAudio?.() ?? new Audio();
+		this.releaseUrl();
+		const { audio: a, url } = this.ready?.blob === blob ? this.ready : this.load(blob);
+		this.ready = null;
 		routeToSpeaker(a, this.opts.speaker?.());
 		this.current = a;
+		this.currentUrl = url;
 		this.currentLine = blob;
 		const id = this.ids.get(blob);
 		if (id) for (const fn of this.lineListeners) fn(id);
-		this.releaseUrl();
-		this.currentUrl = this.opts.createUrl?.(blob) ?? URL.createObjectURL(blob);
-		a.src = this.currentUrl;
 		a.playbackRate = this.opts.speed?.() ?? 1;
 		a.onended = () => this.finished(a);
 		a.onerror = () => this.finished(a);
 		void a.play().catch(() => this.finished(a));
+		this.prepare();
+	}
+
+	private load(blob: Blob): Ready {
+		const audio = this.opts.createAudio?.() ?? new Audio();
+		const url = this.opts.createUrl?.(blob) ?? URL.createObjectURL(blob);
+		audio.preload = 'auto';
+		audio.src = url;
+		return { blob, audio, url };
+	}
+
+	private prepare() {
+		const blob = this.queue[0];
+		if (this.current && blob && !this.ready) this.ready = this.load(blob);
+	}
+
+	private dropReady() {
+		if (!this.ready) return;
+		releaseAudio(this.ready.audio);
+		(this.opts.revokeUrl ?? URL.revokeObjectURL)(this.ready.url);
+		this.ready = null;
 	}
 
 	/** `onerror` and a rejected `play()` can both report the same element;

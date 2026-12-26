@@ -687,6 +687,7 @@ async fn handle_voice_ws<S: VoiceContext>(
     ));
     let backend = Arc::new(backend);
 
+    tracing::info!(%session_id, "voice call: connection opened");
     let prefs = Prefs { barge_in: true, language, merge_grace: MERGE_GRACE, ..Prefs::default() };
     run_voice_loop(backend, prefs, in_rx, sig_rx, out_tx)
         .instrument(tracing::info_span!("voice", session = %session_id))
@@ -696,7 +697,7 @@ async fn handle_voice_ws<S: VoiceContext>(
     cancel.cancel();
     let _ = relay.await;
     writer.abort();
-    tracing::debug!(%session_id, "voice WebSocket disconnected");
+    tracing::info!(%session_id, "voice call: connection closed");
 }
 
 #[cfg(test)]

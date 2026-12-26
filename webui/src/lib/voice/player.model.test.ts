@@ -11,9 +11,10 @@ class Sound implements AudioLike {
 	late: (() => void)[] = [];
 	paused = true;
 	constructor(readonly world: World) {
-		world.sounds.push(this);
+		world.made.push(this);
 	}
 	play() {
+		this.world.sounds.push(this);
 		this.paused = false;
 		this.world.heard.push(this.src);
 		const { onended, onerror } = this;
@@ -30,7 +31,9 @@ class Sound implements AudioLike {
 
 /** A server that sends lines, a user who interrupts, and what should be heard. */
 class World {
+	/** Those that were started, and all, the one loaded ahead too. */
 	sounds: Sound[] = [];
+	made: Sound[] = [];
 	heard: string[] = [];
 	lines: string[] = [];
 	idle: boolean[] = [];
@@ -43,18 +46,22 @@ class World {
 	held = false;
 	speed = 1;
 	private count = 0;
+	private readonly ids = new WeakMap<Blob, string>();
 	player = new SpeechPlayer({
 		mime: () => 'audio/ogg',
 		speed: () => this.speed,
 		createAudio: () => new Sound(this),
-		createUrl: () => {
-			const url = `line ${this.lines.at(-1)}`;
+		createUrl: (blob) => {
+			const url = `line ${this.ids.get(blob)}`;
 			this.urls.add(url);
 			return url;
 		},
 		revokeUrl: (url) => void this.urls.delete(url),
-		// biome-ignore lint/suspicious/noThenProperty: a promise that never settles
-		envelope: () => ({ then: () => {} }) as unknown as Promise<null>
+		envelope: (blob) => {
+			this.ids.set(blob, this.open?.id ?? '');
+			// biome-ignore lint/suspicious/noThenProperty: a promise that never settles
+			return { then: () => {} } as unknown as Promise<null>;
+		}
 	});
 
 	constructor() {
@@ -130,7 +137,11 @@ class World {
 		if (this.heard.join() !== this.want.join()) return `heard ${this.heard}, not ${this.want}`;
 		if (this.lines.map((id) => `line ${id}`).join() !== this.want.join()) return `told ${this.lines}`;
 		if (this.player.playing !== (this.now !== null) || on.length !== (this.now ? 1 : 0)) return 'two sounds or none';
-		if ([...this.urls].join() !== (this.now ? `line ${this.now}` : '')) return `kept ${[...this.urls]}`;
+		const next = this.queue.length ? `line ${this.queue[0]}` : null;
+		const kept = [...this.urls].filter((url) => url !== next);
+		if (kept.join() !== (this.now ? `line ${this.now}` : '')) return `kept ${kept}`;
+		if (this.now && next && !this.urls.has(next)) return 'the next line is not loaded ahead';
+		if (this.made.some((s) => !this.sounds.includes(s) && s.src && s.src !== next)) return 'a dropped line is still loaded';
 		if (this.now && on[0].playbackRate !== this.speed) return 'another speed';
 		if (this.sounds.some((s) => s.paused && (s.src || s.onended || s.onerror))) return 'an old sound can start again';
 		if (this.heard.length && this.idle.at(-1) !== (this.now === null)) return 'wrong word on being idle';
@@ -142,7 +153,8 @@ class World {
  * Whatever the order of lines and pieces arriving, sounds ending, breaking or being refused, holds,
  * stops, skips and changes of speed: every whole line is heard once, in the order it came, one at a
  * time and at the speed chosen, unless it was stopped or skipped; one report of an old sound moves
- * nothing on, and nothing old is kept. Bound: every history of four steps after two whole lines.
+ * nothing on, and nothing old is kept, only
+ * the next line loaded ahead. Bound: every history of four steps after two whole lines.
  */
 describe('reading aloud', () => {
 	it('plays each line once and in order, after any history', () => {

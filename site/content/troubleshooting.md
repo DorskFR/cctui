@@ -136,13 +136,15 @@ The developer tools of the browser show error 403 for a WebSocket connection.
 
 ### macOS: "folder access denied" or "macOS needs permission approvals"
 
-**Cause:** macOS blocks the daemon or Claude Code from a protected folder or from the local network. cctui refuses to start Claude Code sessions on this Mac until it is fixed.
+**Cause:** macOS blocks the daemon or Claude Code from a protected folder or from the local network. With a blocked network cctui starts no Claude Code session on this Mac until it is fixed; with a blocked folder only the sessions inside that folder are refused.
 
 **Fix:** do the step [Full Disk Access](/enroll/#full-disk-access-on-a-mac), then run this at the Mac and accept its questions:
 
 ```sh
 ~/.local/bin/cctui-daemon doctor --grant
 ```
+
+The line "the running daemon" is the one that counts: the command makes the daemon check again, and prints what is still missing. "from this terminal" can say "ok" at the same time, because macOS gives the terminal its own permissions.
 
 ## The agent
 

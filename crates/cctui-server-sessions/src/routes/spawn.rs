@@ -330,7 +330,8 @@ pub async fn validate_spawn<S: SessionsContext>(
     authorize_source(state.pool(), ctx, req).await?;
     refuse_missing_cwd(state, machine_uuid, &req.working_dir).await?;
 
-    let adapter_id = state.spawn_adapter_on(machine_uuid, req.adapter_id.as_deref()).await?;
+    let adapter_id =
+        state.spawn_adapter_on(machine_uuid, req.adapter_id.as_deref(), &req.working_dir).await?;
     sharing::refuse_unconfirmed(state.pool(), ctx.user_id, machine_uuid, owner, &adapter_id)
         .await?;
     let (pre_session_id, token_key) = spawn_ids(&adapter_id, command_id);
