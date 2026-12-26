@@ -25,7 +25,7 @@
 	const TILE = 'min-height: 44px; background: var(--bg-elevated-2); border-color: transparent';
 
 	const voice = $derived(session.voice);
-	const calls = $derived(settings.voice.sessions);
+	const calls = $derived(settings.voice.sessions.filter((c) => session.isOpen(c.id)));
 	const current = $derived(session.active ? session.sessionId : null);
 	const talk = $derived(session.talk);
 
@@ -69,7 +69,7 @@
 	// A renewed session has another id and the same bubble.
 	let before: VoiceCall[] = [];
 	$effect(() => {
-		const now = calls;
+		const now = settings.voice.sessions;
 		for (const c of now) {
 			if (places[c.id]) continue;
 			const old = before.find((b) => b.name === c.name && !now.some((n) => n.id === b.id));

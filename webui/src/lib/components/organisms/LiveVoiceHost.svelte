@@ -155,6 +155,15 @@
 		};
 	});
 
+	/** Voice ended on another device takes its bubble away here too. */
+	const SAME_ELSEWHERE_MS = 10_000;
+	const anyBubble = $derived(settings.voice.sessions.length > 0);
+	$effect(() => {
+		if (!anyBubble) return;
+		const look = setInterval(() => document.hidden || settings.resync(), SAME_ELSEWHERE_MS);
+		return () => clearInterval(look);
+	});
+
 	const words = $derived(liveSession.talk.words);
 	const addressee = $derived(
 		words && !isOnScreen(words.session)
