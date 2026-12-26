@@ -142,6 +142,12 @@ enum Command {
         /// Prompt markdown, or a `workflow.json`, which always wants one.
         prompt: PathBuf,
     },
+    /// List the steps of a context pack that behave differently since 0.37.0, by file and
+    /// number and with the reason, without any text of the prompts. Reads only.
+    UpgradeCheck {
+        /// The pack's folder, the one with `prompts/`.
+        pack: PathBuf,
+    },
     /// Print the most recent exec denials ("Permission denied" on a command).
     Why(WhyArgs),
     /// Print a capability's effective binaries, argv predicates and hosts,
@@ -432,6 +438,47 @@ fn wants_guard(prompt: &Path) -> anyhow::Result<bool> {
     Ok(json || speaks_to_guard(&text) || sent())
 }
 
+/// Print what 0.37.0 changes for `pack`. `false` when a prompt could not be read as a worker
+/// would read it, so that its steps are not told.
+fn run_upgrade_check(pack: &Path) -> anyhow::Result<bool> {
+    let prompts = cctui_guard::upgrade::prompts(pack)
+        .map_err(|e| anyhow::anyhow!("no prompts to read in {}: {e}", pack.display()))?;
+    let rules = cctui_guard::upgrade::rules_file(pack);
+    println!("rules: {}", rules.as_deref().map_or_else(|| "none".into(), Path::to_string_lossy));
+    let rules = rules.unwrap_or_else(|| pack.join("guard-rules.md"));
+    let (mut checked, mut steps, mut changed, mut unread) = (0, 0, 0, 0);
+    for path in &prompts {
+        let name = path.strip_prefix(pack).unwrap_or(path).display();
+        if !wants_guard(path)? {
+            continue;
+        }
+        let Ok((workflow, _)) = load_workflow(path) else {
+            println!("{name}: not readable as a prompt with steps, `cctui-guard lint` says why");
+            unread += 1;
+            continue;
+        };
+        let resolved = resolve_sets(None, &rules, path, &workflow);
+        if !resolved.import_errors.is_empty() || !undefined_sets(&workflow, &resolved).is_empty() {
+            println!("{name}: uses a set that is not defined, `cctui-guard lint` says which");
+            unread += 1;
+            continue;
+        }
+        checked += 1;
+        steps += workflow.steps.len();
+        let told = cctui_guard::upgrade::of_workflow(&workflow, &resolved.sets);
+        changed += told.iter().map(|(step, _)| step).collect::<HashSet<_>>().len();
+        for (step, change) in told {
+            println!("{name}: step {step}: {change}");
+        }
+    }
+    println!(
+        "{changed} of {steps} steps change, in {checked} prompts with rules ({} without, {unread} \
+         not checked)",
+        prompts.len() - checked - unread
+    );
+    Ok(unread == 0)
+}
+
 /// The first step number used twice: the later step would drop the rules of the
 /// earlier one.
 fn repeated_step(ids: &[u32]) -> Option<u32> {
@@ -510,6 +557,9 @@ async fn main() -> anyhow::Result<()> {
         }
         println!("no rules in {}", prompt.display());
         std::process::exit(NO_GUARD);
+    }
+    if let Some(Command::UpgradeCheck { pack }) = &cli.command {
+        return if run_upgrade_check(pack)? { Ok(()) } else { std::process::exit(1) };
     }
     if let Some(Command::Why(args)) = &cli.command {
         print!("{}", cctui_guard::exec::why::fetch(guard_addr(&args.guard))?);

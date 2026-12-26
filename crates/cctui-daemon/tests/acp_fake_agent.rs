@@ -2210,7 +2210,7 @@ mod scenarios {
 
 mod durable {
     use super::{
-        AdapterEvent, Duration, EndReason, PermissionMode, REPLY, SPAWN, Value, argv_row,
+        AdapterEvent, DIAGNOSE, Duration, EndReason, PermissionMode, REPLY, SPAWN, Value, argv_row,
         command_result, full_script, is_idle, messages, start, started,
     };
 
@@ -2261,7 +2261,7 @@ mod durable {
         anyhow::ensure!(h.store.get(&local_id).is_some(), "a live session is recorded");
 
         let mut h = h.restart(pid).await?;
-        let back = h
+        let mut back = h
             .until(|e| matches!(e, AdapterEvent::SessionStarted { .. }), Duration::from_secs(30))
             .await?;
         anyhow::ensure!(
@@ -2273,7 +2273,28 @@ mod durable {
             !back.iter().any(|e| matches!(e, AdapterEvent::SessionEnded { .. })),
             "not ended: {back:#?}"
         );
-        let report = h.diagnose(&local_id).await?;
+        // The session is listed before the agent has been spoken to.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let report = loop {
+            h.send(cctui_proto::adapter::AdapterCommand::Diagnose {
+                local_id: local_id.clone(),
+                request_id: DIAGNOSE,
+            })
+            .await;
+            back.extend(
+                h.until(|e| matches!(e, AdapterEvent::Diagnose { .. }), Duration::from_secs(10))
+                    .await?,
+            );
+            let Some(AdapterEvent::Diagnose { report, .. }) = back.pop() else { unreachable!() };
+            let settled = report.acp.as_ref().is_some_and(|acp| {
+                acp.current_mode.as_deref() == Some("autoEdit")
+                    && acp.rpc_tail.iter().any(|f| f.label == "session/set_mode")
+            });
+            if settled || tokio::time::Instant::now() >= deadline {
+                break report;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
         let acp = report.acp.as_ref().ok_or_else(|| anyhow::anyhow!("no acp section"))?;
         anyhow::ensure!(acp.agent_pid.is_some_and(|p| p != pid), "a fresh agent: {acp:#?}");
         anyhow::ensure!(
