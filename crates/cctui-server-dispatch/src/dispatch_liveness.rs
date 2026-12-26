@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use cctui_proto::api::WorkerExit;
+use cctui_proto::api::worker_jobs::NoRoom;
 use cctui_proto::models::SessionEndReason;
 use uuid::Uuid;
 
@@ -62,6 +63,7 @@ pub fn end_reason_for(reason: &str) -> SessionEndReason {
         | "CreateContainerError"
         | "CreateContainerConfigError" => SessionEndReason::SpawnFailed,
         _ if reason.starts_with("pod pending")
+            || NoRoom::names(reason)
             || reason.starts_with("preflight:")
             || reason.starts_with("launch refused:") =>
         {
@@ -277,7 +279,7 @@ async fn probe(state: &impl DispatchLivenessContext, row: LiveHandle) {
             Some(end) => end,
             None => return,
         },
-        HandleStatus::Running | HandleStatus::Queued => return,
+        HandleStatus::Running | HandleStatus::Queued(_) => return,
     };
     if !end_session(state.dispatch_pool(), &row.session_id, end_reason, &detail).await {
         return;
@@ -419,7 +421,7 @@ async fn probe_unregistered(
     else {
         return;
     };
-    let queued = match status {
+    let (queued, waits_for) = match status {
         HandleStatus::Failed(reason) => {
             let detail = failure_text(reason, exit.as_ref());
             let dead = Unregistered {
@@ -431,11 +433,19 @@ async fn probe_unregistered(
             mark_failed(state, &dead, &detail).await;
             return;
         }
-        HandleStatus::Queued => true,
-        HandleStatus::Running => false,
-        HandleStatus::Complete | HandleStatus::Gone => return,
+        HandleStatus::Queued(waits_for) => (true, waits_for),
+        // A vanished workload leaves the queue too, so its record turns up as
+        // one that never started.
+        HandleStatus::Running | HandleStatus::Gone => (false, None),
+        HandleStatus::Complete => return,
     };
-    if let Err(err) = dispatch_records::set_queued(state.dispatch_pool(), &session_id, queued).await
+    if let Err(err) = dispatch_records::set_queued(
+        state.dispatch_pool(),
+        &session_id,
+        queued,
+        waits_for.as_deref(),
+    )
+    .await
     {
         tracing::warn!(%err, %session_id, "dispatch record queue state not stored");
     }
@@ -472,9 +482,24 @@ async fn mark_failed(state: &impl DispatchLivenessContext, dead: &Unregistered<'
             let label = dispatch_label(state.dispatch_pool(), session_id).await;
             let notice = Failure { session_id, owner: user_id, label: &label };
             state.notify(notice.notification(end_reason, detail, false));
+            if NoRoom::names(detail) {
+                give_up_waiting(state, dead).await;
+            }
         }
         Ok(false) => {}
         Err(err) => tracing::warn!(%err, %session_id, "dispatch record update failed"),
+    }
+}
+
+/// Take a worker given up for want of room out of the cluster, where it would
+/// still start once there is room. A failure here is made up for before the job
+/// is run again.
+#[tracing::instrument(target = "otel", skip_all)]
+async fn give_up_waiting(state: &impl DispatchLivenessContext, dead: &Unregistered<'_>) {
+    if let Err(err) =
+        crate::routes::dispatch::remove_workload(state, dead.session_id, dead.user_id).await
+    {
+        tracing::warn!(session_id = %dead.session_id, %err, "waiting workload not removed");
     }
 }
 
@@ -528,6 +553,8 @@ mod tests {
                 "preflight: k8s API reachable (kubernetes.default.svc:443)",
                 SessionEndReason::SpawnFailed,
             ),
+            ("no room for memory in 240 minutes", SessionEndReason::SpawnFailed),
+            ("Evicted: The node was low on resource: memory.", SessionEndReason::Crashed),
             ("launch refused: hook policy unavailable", SessionEndReason::SpawnFailed),
             (
                 "launch refused: the daemon exited before registering the session",

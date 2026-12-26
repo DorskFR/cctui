@@ -1511,7 +1511,7 @@ pub async fn reconcile_unconfirmed(
         .rows_affected()
             > 0;
         if advanced && refused.is_none() {
-            records::set_queued(&mut *tx, sid, status == "queued").await?;
+            records::set_queued(&mut *tx, sid, status == "queued", None).await?;
             if let Some(exposure) = exposure {
                 records::set_exposure(&mut *tx, sid, *exposure).await?;
             }
@@ -1928,7 +1928,7 @@ async fn forward_recorded(
             let forwarded =
                 match records::set_outcome(state.dispatch_pool(), sid, "forwarded", None).await {
                     Ok(()) if r.status == "queued" => {
-                        records::set_queued(state.dispatch_pool(), sid, true).await.map(drop)
+                        records::set_queued(state.dispatch_pool(), sid, true, None).await.map(drop)
                     }
                     other => other,
                 };

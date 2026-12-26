@@ -49,6 +49,7 @@ DELETE /dispatchers/{id}
 PATCH /dispatchers/{id}
 POST /dispatch-records/dismiss-all
 GET /dispatch-records/failed
+GET /dispatch-records/worker-jobs
 POST /dispatch-records/{id}/dismiss
 POST /dispatch-records/{id}/redispatch
 GET /events

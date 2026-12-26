@@ -1,4 +1,4 @@
-//! What a client key's socket is given to relay: the server's events, and for the
+//! What a reader's socket is given to relay: the server's events, and for the
 //! sessions whose text it watches also what the gateway reads off the model's
 //! answers, since the daemon of a background session streams no text.
 //!
@@ -119,7 +119,7 @@ impl<S: SessionsContext> Merge<S> {
                 },
                 _ = refresh.tick() => {
                     // A socket nobody reads from never gets to its own check of the key.
-                    if credential.standing().await == Standing::Lapsed {
+                    if !self.watched.is_empty() && credential.standing().await == Standing::Lapsed {
                         self.release();
                     }
                     for session in self.watched.keys() {

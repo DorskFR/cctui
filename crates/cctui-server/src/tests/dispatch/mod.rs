@@ -4,6 +4,7 @@ mod dispatch_policy;
 mod execution_failures;
 mod machine_liveness;
 mod machine_resources;
+mod worker_jobs;
 
 /// A live key for `uid` holding `read` and `dispatch`, and the context and
 /// header the dispatch route receives with it.

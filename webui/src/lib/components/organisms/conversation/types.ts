@@ -176,6 +176,8 @@ export interface FollowupMark {
 }
 
 export interface Line {
+	/** Still being written; its finished message takes its place. */
+	draft?: boolean;
 	role:
 		| 'assistant'
 		| 'thinking'

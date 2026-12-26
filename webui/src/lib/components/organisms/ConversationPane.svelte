@@ -224,6 +224,7 @@
 				sessionId={id}
 				viewKey={p.viewKey}
 				{lines}
+				drafts={renderer.draftLines(stream.drafts)}
 				isLoading={p.history.isLoading && lines.length === 0}
 				canFetchOlder={earlier.canFetch || (p.threadShown && line.canFetchOlder)}
 				fetchingOlder={earlier.fetching || line.fetching}

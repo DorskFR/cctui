@@ -436,7 +436,7 @@ async fn decide(state: &impl DispatchContext, row: &PendingRow) -> Outcome {
         }
         // Still running, or the dispatcher can't introspect (http) / a transient
         // error — wait.
-        Ok(HandleStatus::Running | HandleStatus::Queued) | Err(_) => Outcome::Wait,
+        Ok(HandleStatus::Running | HandleStatus::Queued(_)) | Err(_) => Outcome::Wait,
     }
 }
 

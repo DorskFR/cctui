@@ -427,7 +427,7 @@ impl Dispatcher for EnrolledDispatcher {
                     }
                     Some(ReportedState::Failed) => Ok((HandleStatus::Failed(error), worker_exit)),
                     Some(ReportedState::Gone) => Ok((HandleStatus::Gone, None)),
-                    Some(ReportedState::Queued) => Ok((HandleStatus::Queued, None)),
+                    Some(ReportedState::Queued) => Ok((HandleStatus::Queued(error), None)),
                     Some(ReportedState::Running | ReportedState::Unknown) => {
                         Ok((HandleStatus::Running, None))
                     }

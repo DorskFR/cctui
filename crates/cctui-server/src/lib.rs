@@ -1815,6 +1815,7 @@ mod tests {
             "POST /deenroll Bearer Authenticated",
             "POST /dispatch-records/dismiss-all Bearer Write",
             "GET /dispatch-records/failed Bearer Authenticated",
+            "GET /dispatch-records/worker-jobs Bearer Authenticated",
             "POST /dispatch-records/{id}/dismiss Bearer Write",
             "POST /dispatch-records/{id}/redispatch Bearer Scope(Dispatch)",
             "POST /dispatcher/enroll Bearer Scope(Enroll)",

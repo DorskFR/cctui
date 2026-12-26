@@ -24,6 +24,7 @@ import {
 	type SoftLimitBlock,
 	type ToolBlock
 } from '#lib/ws.svelte.ts';
+import type { Draft } from '#lib/ws/liveText.ts';
 import { traceSend } from '#lib/telemetry.ts';
 import { eventDedup, markLive, parseAsk, parseTodos, todoProgress as deriveTodoProgress } from './format';
 import { resultAnswers } from './lines';
@@ -96,6 +97,8 @@ export class ConversationStream {
 	#opts: StreamOpts;
 
 	live = $state<AgentEvent[]>([]);
+	/** Answers still being written; the finished message takes their place. */
+	drafts = $state.raw<readonly Draft[]>([]);
 	perms = $state<PermReq[]>([]);
 	// Live AskUserQuestion: delivered by the daemon's PreToolUse hook the
 	// instant the form renders. Null when none pending.
@@ -152,6 +155,11 @@ export class ConversationStream {
 
 	constructor(opts: StreamOpts) {
 		this.#opts = opts;
+	}
+
+	/** The draft a finished message was drawn as, if this page saw it written. */
+	draftOf(ts: number, text: string): string | undefined {
+		return ws.draftOf(this.#opts.id(), ts, text);
 	}
 
 	// (Re)subscribe + register listeners for a session. Call from a component
@@ -231,6 +239,9 @@ export class ConversationStream {
 			this.#trackActivity(ev);
 			this.working = workingAfter(this.working, ev);
 			this.lastAgentAt = untrack(() => agentActivityAt(this.lastAgentAt, ev));
+		});
+		const offDrafts = ws.onDrafts(sid, (drafts) => {
+			this.drafts = drafts;
 		});
 		const offEcho = ws.onEcho(sid, (change) => {
 			if ('shown' in change) {
@@ -318,6 +329,7 @@ export class ConversationStream {
 			if (this.#taskRefresh) clearTimeout(this.#taskRefresh);
 			this.#taskRefresh = null;
 			offStream();
+			offDrafts();
 			offEcho();
 			offPerms();
 			offAsk();
