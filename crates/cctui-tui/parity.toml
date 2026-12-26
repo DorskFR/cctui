@@ -1597,6 +1597,12 @@ tui = "handled"
 module = "app/effects.rs"
 
 [[route]]
+id = "get_sessions_by_id_text"
+# GET /sessions/{id}/text — Follow a session's reply text as newline-delimited JSON, with a client key only.
+tui = "waived"
+reason = "for a program with a client key; a person's client gets the same text over the socket"
+
+[[route]]
 id = "get_sessions_by_id_result"
 # GET /sessions/{id}/result — Completion state and final assistant text of a session.
 tui = "waived"
