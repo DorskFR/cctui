@@ -305,15 +305,9 @@ async fn handle_hook_connection(
         // it returns to Claude Code — no attach + keystroke in the common case.
         if let Some(req) = parse_perm_request(line, &session_map) {
             record_hook(&hook_log, &req.local_id, "perm-request");
-            let asked = req.asked.is_some();
-            // The hook writes nothing more, so the next read ends when its process does.
-            let gone = async move {
-                if asked {
-                    while matches!(lines.next_line().await, Ok(Some(_))) {}
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            };
+            // The hook writes nothing more, so the next read ends when its process does: Claude ends
+            // it with the turn, or with the subagent, that asked.
+            let gone = async move { while matches!(lines.next_line().await, Ok(Some(_))) {} };
             let decision = wait_for_perm_decision(req, gone, &events, &pending_perm_hooks).await;
             let _ = write_half.write_all(decision.as_bytes()).await;
             let _ = write_half.write_all(b"\n").await;
@@ -963,14 +957,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_end_of_a_dialog_hooks_process_closes_its_card_at_once() {
-        let (process, hooks, mut rx, served) = hook(PERM_ASK).await;
-        drop(process);
-        let bound = std::time::Duration::from_secs(2);
-        let closed = tokio::time::timeout(bound, rx.recv()).await.expect("at once");
-        assert!(matches!(closed, Some(AdapterEvent::PermissionResolved { .. })));
-        served.await.unwrap().unwrap();
-        assert!(hooks.lock().unwrap().is_empty());
+    async fn the_end_of_a_hooks_process_closes_its_card_at_once() {
+        for line in [PERM_ASK, PERM] {
+            let (process, hooks, mut rx, served) = hook(line).await;
+            drop(process);
+            let bound = std::time::Duration::from_secs(2);
+            let closed = tokio::time::timeout(bound, rx.recv()).await.expect("at once");
+            assert!(matches!(closed, Some(AdapterEvent::PermissionResolved { .. })));
+            // Its answer finds nobody.
+            let _ = served.await.unwrap();
+            assert!(hooks.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test(start_paused = true)]
