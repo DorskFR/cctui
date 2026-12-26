@@ -10,18 +10,24 @@
 
 	const DELAYS = Array.from({ length: WAVE_BARS }, (_, i) => ((i * 7) % 10) / 10);
 	const metered = $derived(levels.length > 0);
-	const heights = $derived(
-		Array.from({ length: WAVE_BARS }, (_, i) => levels[i - (WAVE_BARS - levels.length)] ?? 0)
+	/** One path for all bars: a transform on each made the browser rebuild its layers
+	 *  with every beat. */
+	const bars = $derived(
+		Array.from({ length: WAVE_BARS }, (_, i) => {
+			const reach = Math.max(0.01, (levels[i - (WAVE_BARS - levels.length)] ?? 0) * 12 - 1.5);
+			return `M${i * 6 + 1.5} ${12 - reach}V${12 + reach}`;
+		}).join('')
 	);
 </script>
 
 <span class="wave" class:metered class:dim class:snug aria-hidden="true" style:color>
-	{#each heights as h, i (i)}
-		<i
-			style:transform={metered ? `scaleY(${Math.max(0.08, h)})` : undefined}
-			style:animation-delay={metered ? undefined : `-${DELAYS[i]}s`}
-		></i>
-	{/each}
+	{#if metered}
+		<svg width={WAVE_BARS * 6 - 3} height="24"><path d={bars} /></svg>
+	{:else}
+		{#each DELAYS as delay, i (i)}
+			<i style:animation-delay="-{delay}s"></i>
+		{/each}
+	{/if}
 </span>
 
 <style>
@@ -59,8 +65,12 @@
 		transform-origin: center;
 		animation: level 0.9s ease-in-out infinite alternate;
 	}
-	.wave.metered i {
-		animation: none;
+	svg {
+		flex: none;
+		margin-inline: auto;
+		stroke: currentColor;
+		stroke-width: 3;
+		stroke-linecap: round;
 	}
 	@keyframes level {
 		from {

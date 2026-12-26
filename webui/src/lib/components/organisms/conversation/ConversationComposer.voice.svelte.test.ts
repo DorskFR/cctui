@@ -4,6 +4,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import type { ScrollController } from './scroll.svelte';
 import ConversationComposer from './ConversationComposer.svelte';
+import { waveHeights } from './voiceWave.testing';
 import type { LiveStatus, LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 import { liveSession } from '#lib/voice/liveSession.svelte.ts';
 import { attachmentStore } from '#lib/attachmentStore.ts';
@@ -469,13 +470,12 @@ describe('composer voice mode', () => {
 		live.level = 0.4;
 		vi.advanceTimersByTime(400);
 		flushSync();
-		const last = () => liveBar()!.querySelector<HTMLElement>('.wave i:last-child')!.style.transform;
-		const loud = last();
-		expect(loud).toMatch(/^scaleY\(0\.[2-9]/);
+		const last = () => waveHeights(liveBar()).at(-1);
+		expect(last()).toBeGreaterThan(0.2);
 		live.toggleMute();
 		vi.advanceTimersByTime(400);
 		flushSync();
-		expect(last()).toBe('scaleY(0.08)');
+		expect(last()).toBeLessThan(0.13);
 	});
 
 	it('leaves what the user says to the subtitles', () => {

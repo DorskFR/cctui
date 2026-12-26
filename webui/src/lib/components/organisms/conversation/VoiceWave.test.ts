@@ -4,6 +4,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import { WAVE_BARS } from '#lib/voice/dictationSession.svelte.ts';
 import VoiceWave from './VoiceWave.svelte';
+import { waveHeights } from './voiceWave.testing';
 
 let comp: ReturnType<typeof mount> | null = null;
 afterEach(() => {
@@ -31,35 +32,25 @@ function render() {
 
 const wave = () => document.querySelector('.wave');
 const bars = () => [...document.querySelectorAll<HTMLElement>('.wave i')];
-const transforms = () => bars().map((b) => b.style.transform);
 const delays = () => bars().map((b) => b.style.animationDelay);
 
 const IDLE_DELAYS = Array.from({ length: WAVE_BARS }, (_, i) => `-${((i * 7) % 10) / 10}s`);
-const NONE = Array.from({ length: WAVE_BARS }, () => '');
 
 function expectIdle() {
 	expect(wave()?.classList.contains('metered')).toBe(false);
 	expect(delays()).toEqual(IDLE_DELAYS);
-	expect(transforms()).toEqual(NONE);
+	expect(waveHeights()).toEqual([]);
 }
 
 describe('VoiceWave', () => {
-	it('keeps the same bar elements when levels arrive and when they empty again', () => {
+	it('draws every level into the one path it began with', () => {
 		const setLevels = render();
-		const before = bars();
-		expect(before).toHaveLength(WAVE_BARS);
-		const expectSameBars = () => {
-			const now = bars();
-			expect(now).toHaveLength(WAVE_BARS);
-			expect(now.every((b, i) => b === before[i])).toBe(true);
-		};
-
 		setLevels([0.5]);
-		expectSameBars();
+		const path = document.querySelector('.wave path');
 		setLevels([0.5, 0.9]);
-		expectSameBars();
-		setLevels([]);
-		expectSameBars();
+		expect(document.querySelectorAll('.wave path')).toHaveLength(1);
+		expect(document.querySelector('.wave path')).toBe(path);
+		expect(document.querySelectorAll('.wave [style*="transform"]')).toHaveLength(0);
 	});
 
 	it('staggers the idle animation and sets no height', () => {
@@ -71,12 +62,11 @@ describe('VoiceWave', () => {
 		const setLevels = render();
 		setLevels([0.5, 0.9]);
 		expect(wave()?.classList.contains('metered')).toBe(true);
-		expect(transforms()).toEqual([
-			...Array.from({ length: WAVE_BARS - 2 }, () => 'scaleY(0.08)'),
-			'scaleY(0.5)',
-			'scaleY(0.9)'
-		]);
-		expect(delays()).toEqual(NONE);
+		const heights = waveHeights();
+		expect(heights).toHaveLength(WAVE_BARS);
+		expect(heights.slice(-2).map((h) => h.toFixed(2))).toEqual(['0.50', '0.90']);
+		expect(Math.max(...heights.slice(0, -2))).toBeLessThan(0.13);
+		expect(bars()).toEqual([]);
 	});
 
 	it('returns to the idle look once levels empty', () => {

@@ -140,7 +140,7 @@ for (const width of [390, 1280]) {
 			await expect(bar.locator('.wave')).toBeVisible();
 			const liveWave = await bar.locator('.wave').boundingBox();
 			expect(liveWave?.width ?? 0).toBeGreaterThan(width < 600 ? 12 : 48);
-			const newest = (await bar.locator('.wave i').last().boundingBox())!;
+			const newest = (await bar.locator('.wave path').boundingBox())!;
 			expect(newest.width).toBeGreaterThanOrEqual(2);
 			expect(newest.x + newest.width).toBeLessThanOrEqual(liveWave!.x + liveWave!.width + 0.5);
 			const last = end.last();

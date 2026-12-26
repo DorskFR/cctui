@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import Host from './VoiceControls.host.test.svelte';
+import { waveHeights } from './voiceWave.testing';
 import { HOLD_MS, MIN_CLIP_MS } from '#lib/voice/tapHold.ts';
 import { GHOST_CLICK_MS, MIC_DEADLINE_MS, WAVE_BARS, barHeight } from '#lib/voice/dictationSession.svelte.ts';
 
@@ -263,7 +264,7 @@ describe('VoiceControls recording waveform', () => {
 			}
 		);
 	}
-	const bars = () => [...(recordingPanel()?.querySelectorAll<HTMLElement>('.wave i') ?? [])];
+	const bars = () => waveHeights(recordingPanel());
 
 	it('follows the microphone level, newest bar last', async () => {
 		room(0.09);
@@ -272,20 +273,20 @@ describe('VoiceControls recording waveform', () => {
 		flushSync();
 		expect(recordingPanel()?.querySelector('.wave.metered')).not.toBeNull();
 		expect(bars()).toHaveLength(WAVE_BARS);
-		const scale = (el?: HTMLElement) => Number(el?.style.transform.match(/scaleY\((.+)\)/)?.[1]);
-		expect(scale(bars().at(-1))).toBeCloseTo(barHeight(0.09));
-		expect(bars()[0].style.transform).toBe('scaleY(0.08)');
+		expect(bars().at(-1)).toBeCloseTo(barHeight(0.09));
+		expect(bars()[0]).toBeLessThan(0.13);
 	});
 
 	it('falls back to the animated waveform where the level cannot be read', async () => {
+		const idle = () => [...(recordingPanel()?.querySelectorAll<HTMLElement>('.wave i') ?? [])];
 		vi.stubGlobal('AudioContext', undefined);
 		await press(80);
 		vi.advanceTimersByTime(500);
 		flushSync();
 		expect(recordingPanel()?.querySelector('.wave')).not.toBeNull();
 		expect(recordingPanel()?.querySelector('.wave.metered')).toBeNull();
-		expect(bars()).toHaveLength(WAVE_BARS);
-		expect(bars()[0].style.transform).toBe('');
+		expect(idle()).toHaveLength(WAVE_BARS);
+		expect(idle()[0].style.transform).toBe('');
 	});
 });
 
