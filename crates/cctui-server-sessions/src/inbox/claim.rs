@@ -100,6 +100,26 @@ macro_rules! waits_for_the_machine_sql {
     };
 }
 
+/// Apply the same gate when taking the lane and when taking its events. A turn
+/// can start after the lane was taken, including in an inactive session whose
+/// daemon has not sent a fresh heartbeat yet.
+macro_rules! can_take_event_sql {
+    () => {
+        concat!(
+            "(NOT ",
+            waits_for_the_machine_sql!(),
+            " AND (s.id IS NULL OR s.status IN ('ended', 'archived', 'failed') \
+                OR (s.soft_limit_reason IS NULL AND ",
+            at_rest_sql!(),
+            " AND (s.status = 'inactive' OR NOT ",
+            busy_or_asking_sql!(),
+            " OR ",
+            passes_a_question_sql!(),
+            "))))"
+        )
+    };
+}
+
 /// The outer lease predicate is what keeps two replicas from both winning a lane.
 /// The mid-turn gates read only a live session: a dead one keeps whatever
 /// `agent_state` it last reported, and its lane resolves to a fresh run anyway.
@@ -115,20 +135,9 @@ const CLAIM_LANES_SQL: &str = concat!(
           AND EXISTS (SELECT 1 FROM inbox_events e \
                       WHERE e.lane_id = l.id AND e.status = 'pending' \
                         AND e.not_before <= now() AND e.next_attempt_at <= now() \
-                        AND NOT ",
-    waits_for_the_machine_sql!(),
+                        AND ",
+    can_take_event_sql!(),
     ") \
-          AND (s.status IN ('ended', 'archived', 'failed', 'inactive') \
-               OR (s.soft_limit_reason IS NULL AND (NOT ",
-    busy_or_asking_sql!(),
-    " OR (EXISTS (SELECT 1 FROM inbox_events e \
-                    WHERE e.lane_id = l.id AND e.status = 'pending' \
-                      AND e.not_before <= now() AND e.next_attempt_at <= now() \
-                      AND ",
-    passes_a_question_sql!(),
-    ") AND ",
-    at_rest_sql!(),
-    ")))) \
           AND (s.status IS DISTINCT FROM 'queued' OR $3::uuid IS NOT NULL \
                OR m.last_seen_at > now() - $4::bigint * interval '1 second') \
         ORDER BY l.claimed_until NULLS FIRST \
@@ -172,13 +181,9 @@ const CLAIM_BATCH_SQL: &str = concat!(
         LEFT JOIN sessions s ON s.id = l.session_id \
         WHERE e.lane_id = $1 AND e.status = 'pending' \
           AND e.not_before <= now() AND e.next_attempt_at <= now() \
-          AND NOT ",
-    waits_for_the_machine_sql!(),
-    " AND (NOT ",
-    busy_or_asking_sql!(),
-    " OR s.status IN ('ended', 'archived', 'failed', 'inactive') OR ",
-    passes_a_question_sql!(),
-    ")), \
+          AND ",
+    can_take_event_sql!(),
+    "), \
     stranded AS ( \
         SELECT batch_id FROM due WHERE batch_id IS NOT NULL ORDER BY seq LIMIT 1), \
     pick AS ( \

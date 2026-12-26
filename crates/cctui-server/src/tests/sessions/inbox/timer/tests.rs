@@ -62,11 +62,14 @@ async fn a_timer_under_the_ttl_arms_a_tick_that_waits_for_its_session() {
                  VALUES ($1, 'message', gen_random_uuid(), \
                  '{\"role\": \"assistant\", \"text\": \"ok\"}'::jsonb)";
     let close = "DELETE FROM open_prompts WHERE session_id = $1";
+    let end = "INSERT INTO stream_events (session_id, event_type, payload) \
+                VALUES ($1, 'message', '{\"role\":\"turn_annotation\",\"annotation\":\"turn_duration\"}')";
     for (tempo, state, change, fires) in [
         ("active", "working", reply, false),
         ("idle", "working", ask, false),
         ("blocked", "blocked", reply, false),
-        ("idle", "working", close, true),
+        ("idle", "working", close, false),
+        ("idle", "working", end, true),
         ("blocked", "blocked", tool, false),
         ("blocked", "blocked", reply, true),
     ] {
