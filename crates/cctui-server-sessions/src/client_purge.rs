@@ -85,6 +85,7 @@ async fn finish<S: SessionsContext>(state: &S) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn finish_one<S: SessionsContext>(state: &S, id: &str) -> Result<(), sqlx::Error> {
     match stays(state.pool(), id).await? {
         Some(why) => hold(state.pool(), id, &why).await,
