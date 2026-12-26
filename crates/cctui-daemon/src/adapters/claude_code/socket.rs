@@ -17,7 +17,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
-use super::composer;
+use super::{ask_dialog, composer};
 
 /// PTY read-buffer size. Heap-allocated at every call site: these buffers live
 /// across awaits, and an inline array makes the reply future large enough to
@@ -174,11 +174,11 @@ pub async fn attach_interrupt(socket: &Path, short: &str) -> Result<()> {
 /// worker returns to `tempo:"idle"`.
 pub async fn attach_permission_response(socket: &Path, short: &str, allow: bool) -> Result<()> {
     note_foreign_keys(short);
-    if allow {
-        attach_send_keys(socket, short, b"1\r").await
-    } else {
-        attach_send_keys(socket, short, b"\x1b").await
-    }
+    attach_send_keys(socket, short, permission_keys(allow)).await
+}
+
+const fn permission_keys(allow: bool) -> &'static [u8] {
+    if allow { b"1\r" } else { b"\x1b" }
 }
 
 /// A menu (a permission prompt, a question) is open in the worker's terminal,
@@ -791,6 +791,51 @@ async fn read_frame_until(
         }
     }
     Ok(frame)
+}
+
+/// The permission dialog on a fresh repaint, over as soon as one picture is whole.
+async fn read_ask(reader: &mut BufReader<OwnedReadHalf>) -> Result<ask_dialog::Screen> {
+    const WINDOW: Duration = wait_ms(1500);
+    let frame =
+        read_frame_until(reader, WINDOW, WINDOW, |f| ask_dialog::picture(f).is_some()).await?;
+    Ok(ask_dialog::read(&frame))
+}
+
+const ASK_BOUND: Duration = wait_ms(5000);
+
+pub(super) async fn ask_on_screen(socket: &Path, short: &str) -> ask_dialog::Screen {
+    let look = async { read_ask(&mut attach_handshake(socket, short).await?.0).await };
+    match tokio::time::timeout(ASK_BOUND, look).await {
+        Ok(Ok(screen)) => screen,
+        Ok(Err(err)) => {
+            tracing::debug!(%err, %short, "look for a permission dialog failed");
+            ask_dialog::Screen::Unreadable
+        }
+        Err(_) => ask_dialog::Screen::Unreadable,
+    }
+}
+
+/// Answer the permission dialog of `short` if it still asks what `asked` does. The look and the
+/// keys share one attach, so nothing can come up between them. `false`: no key was sent.
+pub(super) async fn answer_ask_dialog(
+    socket: &Path,
+    short: &str,
+    asked: &ask_dialog::Dialog,
+    allow: bool,
+) -> Result<bool> {
+    let answer = async {
+        let (mut reader, mut write_half) = attach_handshake(socket, short).await?;
+        match read_ask(&mut reader).await? {
+            ask_dialog::Screen::Dialog(open) if open.asks_the_same(asked) => {}
+            _ => return Ok(false),
+        }
+        note_foreign_keys(short);
+        write_paced(&mut write_half, &[permission_keys(allow).to_vec()]).await?;
+        Ok(true)
+    };
+    tokio::time::timeout(ASK_BOUND, answer)
+        .await
+        .map_err(|_| anyhow::anyhow!("the look at the permission dialog timed out"))?
 }
 
 /// What a fresh repaint showed when a folder-trust answer probed the screen.

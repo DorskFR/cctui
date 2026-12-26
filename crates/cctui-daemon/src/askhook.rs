@@ -51,6 +51,11 @@ pub fn run(event: &str, sock: &Path, deny: bool) -> anyhow::Result<()> {
         return Ok(());
     };
 
+    if event == "perm-ask" {
+        run_perm_ask(sock, session_id, &payload);
+        return Ok(());
+    }
+
     if event == "perm" {
         run_perm(sock, session_id, &payload);
         return Ok(());
@@ -320,6 +325,33 @@ fn run_perm(sock: &Path, session_id: &str, payload: &Value) {
             eprintln!("cctui-daemon ask-hook: perm decision unavailable: {err}");
         }
     }
+}
+
+/// Handle a `PermissionRequest` hook. It fires only when Claude Code shows its dialog, in any mode,
+/// so no mode is skipped. Without an answer it prints nothing and the dialog stays.
+fn run_perm_ask(sock: &Path, session_id: &str, payload: &Value) {
+    let request = json!({
+        "kind": "perm-request",
+        "dialog": true,
+        "session_id": session_id,
+        "hook_id": format!("{session_id}-{}", std::process::id()),
+        "tool": payload.get("tool_name").and_then(Value::as_str).unwrap_or_default(),
+        "input": payload.get("tool_input").cloned().unwrap_or(Value::Null),
+    });
+    match request_decision(sock, &request.to_string()) {
+        Ok(decision) => {
+            if let Some(decision) = decision.filter(answers_dialog) {
+                println!("{decision}");
+            }
+        }
+        Err(err) => eprintln!("cctui-daemon ask-hook: perm decision unavailable: {err}"),
+    }
+}
+
+/// A daemon older than this hook answers in the `PreToolUse` format.
+fn answers_dialog(decision: &Value) -> bool {
+    decision.pointer("/hookSpecificOutput/hookEventName").and_then(Value::as_str)
+        == Some("PermissionRequest")
 }
 
 /// Send `line` to the daemon and block reading a single newline-delimited JSON
@@ -790,5 +822,17 @@ mod tests {
             assert!(worktree_isolation_decision(&payload).is_none(), "{payload}");
         }
         assert!(worktree_isolation_decision(&json!({"tool_name": "Agent"})).is_none());
+    }
+
+    #[test]
+    fn a_dialog_hook_repeats_only_an_answer_to_a_dialog() {
+        let answer = json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest"}});
+        assert!(answers_dialog(&answer));
+        for other in [
+            Value::Null,
+            json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "defer"}}),
+        ] {
+            assert!(!answers_dialog(&other), "{other}");
+        }
     }
 }

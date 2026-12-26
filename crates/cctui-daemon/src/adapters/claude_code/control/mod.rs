@@ -43,10 +43,14 @@ mod hookless_turn;
 mod lane_tests;
 mod lanes;
 mod liveness;
+mod open_calls;
 mod peer_queue;
 mod removal;
 mod reply;
 mod reseed;
+mod screen_ask;
+#[cfg(test)]
+mod screen_ask_tests;
 mod settings;
 mod snapshot;
 mod spawn;
@@ -513,6 +517,7 @@ pub struct Driver {
     /// ran, so the session is past its startup.
     trust_baseline: HashMap<String, u64>,
     start_questions: start_question::Watch,
+    screen_asks: screen_ask::Watch,
     /// Monotonic counter minting synthesized permission `request_id`s. Claude's
     /// control socket exposes no id for an interactive prompt (the `needs`
     /// string is all we get), so we mint our own purely as a correlation token
@@ -993,6 +998,7 @@ impl Driver {
             pending_perms: HashMap::new(),
             trust_baseline: HashMap::new(),
             start_questions: start_question::Watch::default(),
+            screen_asks: screen_ask::Watch::default(),
             perm_seq: crate::adapters::now_ms(),
             pending_asks: super::PendingAsks::default(),
             pending_perm_hooks: super::PendingPermHooks::default(),
@@ -1280,6 +1286,11 @@ impl Driver {
         if asked.is_some_and(|p| p.answered.is_some()) {
             anyhow::bail!("permission {request_id} is answered already; no key was sent");
         }
+        if let Some(needs) =
+            asked.map(|p| p.needs.clone()).filter(|n| n.starts_with(screen_ask::NEEDS_PREFIX))
+        {
+            return self.answer_screen(sock, &short, (local_id, request_id), &needs, allow).await;
+        }
         if asked.is_some_and(|p| p.repeated) && !socket::menu_is_open(sock, &short).await {
             self.note_answered(&short, false);
             self.close_card(local_id, request_id).await;
@@ -1301,6 +1312,32 @@ impl Driver {
         }
         self.note_answered(&short, true);
         tracing::info!(%short, %request_id, allow, "answered permission prompt via attach (fallback)");
+        Ok(())
+    }
+
+    /// Answers a question that was read off the screen, with a key only into that very question.
+    async fn answer_screen(
+        &mut self,
+        sock: &Path,
+        short: &str,
+        (local_id, request_id): (&str, &str),
+        needs: &str,
+        allow: bool,
+    ) -> anyhow::Result<()> {
+        let pressed = match self.screen_asks.still_open(short, needs) {
+            Some(ask) => screen_ask::answer(sock, short, &ask, allow).await,
+            None => Ok(false),
+        };
+        self.screen_asks.answered(short);
+        if !matches!(pressed, Ok(true)) {
+            self.forget_permission(short, local_id, request_id).await;
+            pressed?;
+            anyhow::bail!(
+                "permission {request_id} is not the prompt {short} shows now; no key was sent"
+            );
+        }
+        self.note_answered(short, true);
+        tracing::info!(%short, %request_id, allow, "answered a permission dialog on the screen");
         Ok(())
     }
 

@@ -73,7 +73,8 @@ enum Cmd {
     AskHook {
         /// Hook phase: `pre` (question appeared), `post` (answered), or `perm`
         /// (a tool-permission `PreToolUse` hook that blocks and long-polls the
-        /// daemon for an allow/deny decision).
+        /// daemon for an allow/deny decision), or `perm-ask` (the same for a
+        /// `PermissionRequest` hook, while the dialog is on the screen).
         #[arg(long)]
         event: String,
         /// Daemon socket to deliver to.
