@@ -266,7 +266,7 @@ watch: then it refuses nothing and stops nothing, whatever fails.
 | `claude/pretool.sh` | `PreToolUse` command hook, `dialect=claude` | every Claude tool | exit 2, reason on stderr. The worker registers it **watching** by default: what a step forbids is logged as `WATCH [Step n] … would be refused` and as verdict `watch` in the decision log, but runs. `CCTUI_GUARD_CLAUDE=enforce` in the pod's environment refuses it |
 
 The worker entrypoint installs the shims only when the guard is running, since they
-would block every tool without one. Claude's goes into `settings.json`, beside the hooks of the context pack. It copies the plugin into `OPENCODE_CONFIG_DIR`, because OpenCode sessions get an
+would block every tool without one. Claude's is part of the image's managed settings (`/etc/claude-code/managed-settings.json`), which outrank every other settings file and which the agent can't write; it asks the guard on the socket `/var/run/workflow-guard/guard.sock`. An image without that file gets the hook in `settings.json`, beside the hooks of the context pack. It copies the plugin into `OPENCODE_CONFIG_DIR`, because OpenCode sessions get an
 ephemeral `XDG_CONFIG_HOME`. It registers the Codex shim once in `$CODEX_HOME/hooks.json` and sets
 `features.hooks = true` in the managed `config.toml` block.
 

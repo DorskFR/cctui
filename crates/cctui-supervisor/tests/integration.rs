@@ -354,3 +354,28 @@ fn report_records_landlock_strictness() {
     assert_eq!(v["landlock_strict"].as_bool(), Some(true), "{v}");
     assert!(!stderr.contains("WARNING: CCTUI_LANDLOCK_STRICT"), "{stderr}");
 }
+
+/// A nonroot worker has the same uid as the workflow guard beside it. It may stop its own children,
+/// not the guard.
+#[test]
+fn the_payload_signals_only_what_it_started() {
+    if !landlock_available() {
+        skip_or_fail_in_ci("the_payload_signals_only_what_it_started", "landlock not available");
+        return;
+    }
+    let mut outside = Command::new("sleep").arg("30").spawn().expect("spawn sleep");
+    let script = format!(
+        "sleep 30 & kill -9 $! && echo own; for s in 0 STOP TERM KILL; do kill -$s {} \
+         2>/dev/null && echo reached $s; done; true",
+        outside.id()
+    );
+    let out = Command::new(bin())
+        .args(["--no-privdrop", "--rw", "/", "--", "sh", "-c", &script])
+        .output()
+        .expect("run supervisor");
+    let alive = outside.try_wait().expect("look at sleep").is_none();
+    let _ = outside.kill();
+    let _ = outside.wait();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "own\n");
+    assert!(alive, "the process outside was killed");
+}

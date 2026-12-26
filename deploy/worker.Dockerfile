@@ -99,6 +99,8 @@ COPY deploy/guard-proxy-entrypoint.sh /usr/local/bin/cctui-guard-proxy-entrypoin
 # Fail-closed pre-tool shims (opencode plugin, codex hook) that the entrypoint
 # installs when the guard is on.
 COPY --chmod=0755 deploy/guard-shims/ /usr/local/share/cctui/guard-shims/
+# Claude's hook to the guard, where the agent can neither edit nor outrank it.
+COPY --chmod=0644 deploy/claude-managed-settings.json /etc/claude-code/managed-settings.json
 
 # Sandbox state dirs the entrypoint and proxy/guard write into. /opt/context is
 # the context-pack mount target (read-only after fetch). /workspace and

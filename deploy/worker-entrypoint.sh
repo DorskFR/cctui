@@ -91,6 +91,12 @@ landlock_strict_flags() {
     printf '%s\n' --strict
 }
 
+# A guard that binds must not be one the agent can stop.
+signal_scope_flags() {
+    [ "${GUARD_ON:-}" = on ] && [ "${CCTUI_GUARD_CLAUDE:-}" = enforce ] && ! is_root || return 0
+    printf '%s\n' --require-signal-scope
+}
+
 # Must match the adapters' default binaries (deploy/tests/test-agent-probe.sh)
 # and the daemon's lookup dirs (childenv::child_path).
 AGENT_BINS="claude codex opencode gemini qwen goose agy"
@@ -1760,6 +1766,7 @@ phase_guard() {
     set -- --prompt "$_prompt" \
            --rules "$_rules" \
            --listen "127.0.0.1:${GUARD_PORT}" \
+           --listen-unix "$(dirname "$GUARD_STATE")/guard.sock" \
            --state "$GUARD_STATE" \
            --policy-out "$POLICY_FILE"
     # When a pack supplies guard-rules, GUARD_RULES_BASE holds the operator base
@@ -2142,6 +2149,13 @@ install_guard_shims() {
     # judged and logged, not refused.
     _mode=watch
     [ "${CCTUI_GUARD_CLAUDE:-}" != enforce ] || _mode=enforce
+    _managed="${CLAUDE_MANAGED_SETTINGS:-/etc/claude-code/managed-settings.json}"
+    if grep -qF "$_shims/claude/pretool.sh managed" "$_managed" 2>/dev/null; then
+        printf '%s\n' "$_mode" > "$(dirname "$GUARD_STATE")/claude-mode" \
+            || fail_dispatch "the guard's mode for claude can't be written, so the agent was not started"
+        log "guard: claude asks the guard ($_mode), registered in $_managed"
+        return 0
+    fi
     _hooks="${CLAUDE_CONFIG_DIR:-${_home}/.claude}/settings.json"
     _cmd="$_shims/claude/pretool.sh $_mode ${CCTUI_GUARD_URL:-}"
     worker_dir "${_hooks%/*}" || true
@@ -2301,6 +2315,7 @@ run_supervised_daemon() {
         $(agent_sandbox) \
         $(guard_exec_flags) \
         $(landlock_strict_flags) \
+        $(signal_scope_flags) \
         --report /tmp/hardening.json \
         -- cctui-daemon run --no-auto-update "$@"
 }
@@ -2349,6 +2364,11 @@ guard_exited() {
     [ -f "$GUARD_STATE_FILE" ] || return 1
     _step=$(jq -r '.step // empty' "$GUARD_STATE_FILE" 2>/dev/null || true)
     [ "$_step" = "-1" ]
+}
+
+# The guard is gone before the job was done. The agent must not go on without it.
+guard_lost() {
+    [ "$GUARD_ON" = on ] && ! guard_exited && ! result_valid && guard_ended
 }
 
 # The session wrote a valid result JSON, ignoring the guard gate.
@@ -2464,6 +2484,10 @@ await_dispatch_done() {
         if guard_exited; then
             log "wait: guard signalled completion (step=-1)"
             return 0
+        fi
+        if guard_lost; then
+            stop_daemon_gracefully
+            fail_dispatch "stopped: the guard of this job ended while the job was running"
         fi
         if result_ready; then
             log "wait: result file ready (guard-less done)"

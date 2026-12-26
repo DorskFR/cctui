@@ -24,6 +24,9 @@ WORKER_UID="$(id -u)"
 GUARD_SHIMS_DIR="$(cd "$here/../guard-shims" && pwd)"
 CLAUDE_CONFIG_DIR="$tmp/claude"
 CCTUI_GUARD_URL=http://127.0.0.1:9999
+CLAUDE_MANAGED_SETTINGS="$tmp/managed.json"
+GUARD_STATE="$tmp/guard/state"
+fail_dispatch() { echo "$1" > "$tmp/failed"; exit 1; }
 claude_cmds() { jq -c '[.hooks.PreToolUse[] | .matcher as $m | .hooks[] | "\($m) \(.command)"]' "$CLAUDE_CONFIG_DIR/settings.json"; }
 shim_cmd="$GUARD_SHIMS_DIR/codex/pretool.sh"
 count_cmd() { jq --arg c "$shim_cmd" '[.hooks.PreToolUse[].hooks[] | select(.command == $c)] | length' "$1"; }
@@ -73,6 +76,21 @@ printf 'not json' > "$tmp/claude/settings.json"
 (GUARD_ON=on; CODEX_HOME="$tmp/c7"; OPENCODE_CONFIG_DIR="$tmp/o7"; install_guard_shims)
 check "invalid settings are left untouched" "not json" "$(cat "$tmp/claude/settings.json")"
 rm -rf "${tmp:?}/claude"
+
+echo "== an image with managed settings gets the mode only =="
+sed "s#/usr/local/share/cctui/guard-shims#$GUARD_SHIMS_DIR#" "$here/../claude-managed-settings.json" > "$tmp/managed.json"
+check "its hook is this shim" "$GUARD_SHIMS_DIR/claude/pretool.sh managed" \
+    "$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$tmp/managed.json")"
+managed() { (GUARD_ON=on; CCTUI_GUARD_CLAUDE=$1; CODEX_HOME="$tmp/c8"; OPENCODE_CONFIG_DIR="$tmp/o8"; install_guard_shims); }
+managed enforce
+check "no mode, no agent" 1 "$(grep -c "can't be written" "$tmp/failed")"
+mkdir "$tmp/guard"
+for value in '' enforce; do
+    managed "$value"
+    check "[$value] is written down" "${value:-watch}" "$(cat "$tmp/guard/claude-mode")"
+done
+check "nothing in the agent's own settings" no "$([ -e "$tmp/claude/settings.json" ] && echo yes || echo no)"
+rm -f "$tmp/managed.json"
 
 echo "== 5. invalid hooks.json is left untouched =="
 mkdir -p "$tmp/c5"
