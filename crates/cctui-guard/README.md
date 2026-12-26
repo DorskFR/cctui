@@ -110,9 +110,9 @@ Explore; do not modify anything.
 
 - **`[allowed]` / `[disallowed]`** — comma-separated keywords and/or tool-set
   names (expanded from the rules file). `*` is a wildcard. Empty = unrestricted.
-  An `[allowed]` of tool names only (`Read, Edit, Write`) says nothing about the
-  shell, so every command runs: name the ones the step needs (`npm test`). An
-  `[allowed]` whose sets are all empty allows nothing.
+  An `[allowed]` of tool names only (`Read, Edit, Write`) runs no shell command:
+  name the ones the step needs (`npm test`), or `Bash` for all. An `[allowed]`
+  whose sets are all empty allows nothing.
 - **`[transition]`** — the valid next steps. A comma-separated list of step
   numbers and/or `Exit`. Numbers are extracted by digit-run, so `Step 9, Step 11`
   and `9, 11` are equivalent. Transitioning to a step not listed is rejected.
