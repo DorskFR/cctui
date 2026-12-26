@@ -46,7 +46,7 @@ fn is_injected(line: &Value) -> bool {
         && (line.get("sourceToolUseID").is_some() || user_text_is_meta(&user_text(line)))
 }
 
-fn user_text(line: &Value) -> String {
+pub(super) fn user_text(line: &Value) -> String {
     let content = line.get("message").and_then(|m| m.get("content"));
     if let Some(text) = content.and_then(Value::as_str) {
         return text.to_owned();

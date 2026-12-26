@@ -768,6 +768,7 @@ struct StatusSnapshot {
     /// native daemon revived from one that is genuinely mid-turn.
     source: Option<String>,
     started_at: Option<i64>,
+    version: Option<String>,
     /// An `AskUserQuestion` form is open on screen, read from `needs`: a
     /// hookless worker never reports it any other way.
     asking: bool,

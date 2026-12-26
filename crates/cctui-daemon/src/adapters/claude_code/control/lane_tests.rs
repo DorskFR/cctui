@@ -63,6 +63,7 @@ fn live(d: &mut Driver, short: &str) -> String {
         model: None,
         effort: None,
         source: None,
+        version: None,
         started_at: None,
         asking: false,
     };

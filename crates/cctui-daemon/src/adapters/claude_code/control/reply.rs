@@ -1,5 +1,7 @@
 use super::{AdapterEvent, Driver, json, socket, transcript};
 
+mod past_line;
+
 /// How long Claude Code may take to show it took a spoken multiline reply on
 /// its own before the Enter-driven submit takes over.
 const TAKEN_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -297,6 +299,9 @@ impl Driver {
             env,
             busy: self.is_busy(short),
             started: self.last_status.get(short).and_then(|s| s.started_at),
+            past_line: past_line::holds_for(
+                self.last_status.get(short).and_then(|s| s.version.as_deref()),
+            ),
             pinned_transcript: self.transcript_locations.get(short).map(|loc| loc.path.clone()),
             pending_asks: self.pending_asks.clone(),
             form_open: self.last_status.get(short).is_some_and(|s| s.asking),
@@ -399,6 +404,7 @@ impl Driver {
 /// One reply on its way into a worker. The loop-owned state it needs is
 /// read when the job is built: the session's lane keeps every other command
 /// for it waiting until the job is done.
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct ReplyJob {
     sock: std::path::PathBuf,
     short: String,
@@ -409,6 +415,8 @@ pub(super) struct ReplyJob {
     busy: bool,
     /// When the worker started, as the last roster poll said.
     started: Option<i64>,
+    /// See [`past_line`].
+    past_line: bool,
     pinned_transcript: Option<std::path::PathBuf>,
     pending_asks: super::super::PendingAsks,
     /// The last roster poll showed a question form no hook reported.
@@ -547,14 +555,24 @@ impl ReplyJob {
                 socket::ComposerClear::SeenAtOnce => "composer empty at once",
                 socket::ComposerClear::Skipped => "composer empty on screen",
                 socket::ComposerClear::Cleared => "composer cleared",
+                socket::ComposerClear::Kept => "composer left as it is",
             });
         }
         // Typed into an open prompt, the text would choose an option.
         if self.blocked && !had_pending_ask && socket::menu_is_open(sock, short).await {
             self.wait_for_answer().await?;
         }
+        let watch = self.past_line.then(|| past_line::Watch::begin(self)).flatten();
         let (confirm, sent_at) = self.reply_once_it_runs().await?;
         hop("reply op acked");
+        // An Enter would send what somebody has begun to write there.
+        if self.past_line {
+            if let Some(watch) = watch {
+                tokio::spawn(watch.compare());
+            }
+            socket::note_composer_emptied(short, epoch, self.started);
+            return Ok(());
+        }
         let submitted = if text.contains('\n') {
             if spoken && self.prompt_taken(&confirm, sent_at).await {
                 hop("submitted without an Enter");
@@ -577,17 +595,20 @@ impl ReplyJob {
         Ok(())
     }
 
-    /// Leave nothing in the composer that the text could be glued to, and wait out a menu.
+    /// Leave nothing in the composer that the text could be glued to, if it could, and wait out a
+    /// menu.
     async fn empty_composer(&self, at_once: bool) -> anyhow::Result<socket::ComposerClear> {
         let (sock, short) = (self.sock.as_path(), self.short.as_str());
+        let keep = self.past_line;
         let looked = std::time::Instant::now();
-        let mut clear = socket::attach_clear_composer_unless_empty(sock, short, at_once).await;
+        let mut clear =
+            socket::attach_clear_composer_unless_empty(sock, short, at_once, keep).await;
         let ms = u64::try_from(looked.elapsed().as_millis()).unwrap_or(u64::MAX);
         let way = clear.as_ref().map_or("question_or_error", |clear| clear.as_str());
         tracing::info!(%short, way, ms, "look at the composer before a message");
         if matches!(&clear, Err(err) if err.is::<socket::QuestionOpen>()) {
             self.wait_for_answer().await?;
-            clear = socket::attach_clear_composer_unless_empty(sock, short, false).await;
+            clear = socket::attach_clear_composer_unless_empty(sock, short, false, keep).await;
         }
         let clear = match clear {
             Err(err) if err.is::<socket::QuestionOpen>() => return Err(err),
@@ -1047,6 +1068,7 @@ mod auth_recovery_tests {
             model: None,
             effort: None,
             source: None,
+            version: None,
             started_at: None,
             asking: false,
         };
@@ -1265,6 +1287,7 @@ mod auth_recovery_tests {
             model: None,
             effort: None,
             source: Some("respawn".into()),
+            version: None,
             started_at: Some(started_at),
             asking: false,
         }
@@ -1471,6 +1494,7 @@ mod submit_tests {
             model: None,
             effort: None,
             source: None,
+            version: None,
             started_at,
             asking: false,
         }
@@ -1503,6 +1527,17 @@ mod submit_tests {
         busy: bool,
         taken: Taken,
     ) -> (anyhow::Result<()>, Vec<String>, Vec<u8>) {
+        send_with(screen, text, known, busy, taken, false).await
+    }
+
+    async fn send_with(
+        screen: &'static str,
+        text: &str,
+        known: Option<i64>,
+        busy: bool,
+        taken: Taken,
+        past_line: bool,
+    ) -> (anyhow::Result<()>, Vec<String>, Vec<u8>) {
         let (mut driver, _events) = super::super::test_support::driver();
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("control.sock");
@@ -1528,6 +1563,7 @@ mod submit_tests {
             fake_daemon(&sock, transcript, (jobs_root, short.clone()), taken, screen);
         let env = std::collections::BTreeMap::default();
         let mut job = driver.reply_job_for(&sock, &short, "sess", text, None, env);
+        job.past_line = past_line;
         job.busy = busy;
         let submit = Box::pin(job.submit_text(false));
         let sent = tokio::time::timeout(std::time::Duration::from_secs(10), submit).await.unwrap();
@@ -1638,6 +1674,31 @@ mod submit_tests {
                 assert_eq!(ops, ["attach", "attach", "reply"], "{known:?}: looked until quiet");
             }
         }
+    }
+
+    /// Every key typed here would erase or send what somebody has begun to write.
+    #[tokio::test]
+    async fn a_claude_that_takes_messages_past_the_line_gets_no_key() {
+        for screen in [WHOLE_DRAFT, WHOLE_EMPTY, "  Read(foo.rs)\n", ""] {
+            for text in ["one line", "line one\nline two", "look\n/tmp/a/shot.png", SPOKEN] {
+                for (busy, wanted) in [(false, &["attach", "reply"][..]), (true, &["reply"])] {
+                    for taken in [Taken::UserLine, Taken::Never] {
+                        let (sent, ops, typed) =
+                            send_with(screen, text, None, busy, taken, true).await;
+                        sent.unwrap();
+                        assert_eq!(ops, wanted, "{text:?} on {screen:?}, busy {busy}");
+                        assert!(typed.is_empty(), "{text:?} on {screen:?}: {typed:?}");
+                    }
+                }
+            }
+        }
+        let menu = drawn(&[
+            "\x1b[?2026h\x1b[2J\x1b[HDo you want to proceed?\r\n\u{276f} 1. Yes\r\n  2. No\r\n",
+            "Esc to cancel\x1b[?2026l",
+        ]);
+        let (sent, ops, _) = send_with(menu, "one\ntwo", None, false, Taken::Never, true).await;
+        assert!(sent.unwrap_err().is::<socket::QuestionOpen>());
+        assert_eq!(ops, ["attach"], "a question is waited for as before");
     }
 
     #[tokio::test]
@@ -1978,6 +2039,7 @@ mod hookless_form_tests {
                 model: None,
                 effort: None,
                 source: None,
+                version: None,
                 started_at: None,
                 asking: true,
             },
@@ -2393,6 +2455,7 @@ mod live_after_end_recovery_tests {
                 model: None,
                 effort: None,
                 source: None,
+                version: None,
                 started_at: None,
                 asking: false,
             },
