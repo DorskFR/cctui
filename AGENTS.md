@@ -26,6 +26,8 @@ wrong: say so and ask, don't build it.
 - **Message actions show on hover, not behind a menu.** (CCT-2086)
 - **The header keeps the theme and font pickers and the bell**; Settings are in
   the user menu. (CCT-2086, CCT-2089, CCT-2375)
+- **The header of an open session keeps only Stop and Archive**: no font size and no
+  search button. (CCT-2086)
 - **Section controls of the session list are always visible**, not only on hover.
   (CCT-2087)
 - **Sessions come as List or Cards.** Tiles stay removed. (CCT-2374)
