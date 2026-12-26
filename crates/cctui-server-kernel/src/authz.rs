@@ -107,6 +107,9 @@ pub enum Authz {
     /// [`Authz::Human`] plus a write-class scope ([`WRITE_SCOPES`]): a person's
     /// route that changes accounts, profiles, context or other settings.
     HumanWrite,
+    /// The policy behind it, for a human principal alone; anybody else reads
+    /// the sentence.
+    ByPerson(&'static Self, &'static str),
     /// A capability gate, no object: `ctx.requires(scope)`.
     Scope(Scope),
     /// A per-object gate checked by [`authorize_resource`].
@@ -123,6 +126,7 @@ impl std::fmt::Debug for Authz {
             Self::Human => write!(f, "Human"),
             Self::HumanOrClient => write!(f, "HumanOrClient"),
             Self::HumanWrite => write!(f, "HumanWrite"),
+            Self::ByPerson(policy, _) => write!(f, "ByPerson({policy:?})"),
             Self::Scope(s) => write!(f, "Scope({s:?})"),
             Self::Resource(k, a, i) => write!(f, "Resource({k:?}, {a:?}, {i:?})"),
             Self::Custom(_) => write!(f, "Custom(..)"),
@@ -162,6 +166,9 @@ impl Authz {
                 crate::auth::human_reader(ctx, kind) || crate::auth::client_reader(ctx, kind)
             }
             Self::HumanWrite => crate::auth::human_reader(ctx, kind) && can_write(ctx),
+            Self::ByPerson(policy, _) => {
+                crate::auth::human_reader(ctx, kind) && policy.permits_scopes(ctx, kind)
+            }
             Self::Scope(s) => ctx.has(*s),
             Self::Resource(resource, action, _) => {
                 can_read(ctx) && role_permits(ctx, *resource, *action)
@@ -173,6 +180,9 @@ impl Authz {
     fn refusal(&self, ctx: &AuthContext, kind: &KeyKind) -> String {
         let person = kind.is_human() && ctx.machine_id.is_none();
         let client = matches!(self, Self::HumanOrClient) && kind.client().is_some();
+        if let (Self::ByPerson(_, why), false) = (self, person) {
+            return (*why).to_owned();
+        }
         if self.human_only() && !person && !client {
             return "a person's key is needed: machine, dispatcher, worker and plugin keys are \
                     refused here"
@@ -198,13 +208,15 @@ impl Authz {
         id: Option<String>,
         pool: Option<&PgPool>,
     ) -> Result<(), StatusCode> {
-        match self {
+        let policy = if let Self::ByPerson(policy, _) = self { *policy } else { self };
+        match policy {
             Self::Public
             | Self::Authenticated
             | Self::Write
             | Self::Human
             | Self::HumanOrClient
             | Self::HumanWrite
+            | Self::ByPerson(..)
             | Self::Scope(_) => Ok(()),
             Self::Resource(kind, action, _id_from) => {
                 // The caller supplies the pool for every `Resource` policy; its
@@ -219,13 +231,14 @@ impl Authz {
     const fn id_from(&self) -> Option<IdFrom> {
         match self {
             Self::Resource(_, _, id_from) => Some(*id_from),
+            Self::ByPerson(policy, _) => policy.id_from(),
             _ => None,
         }
     }
 
     #[must_use]
     pub const fn human_only(&self) -> bool {
-        matches!(self, Self::Human | Self::HumanOrClient | Self::HumanWrite)
+        matches!(self, Self::Human | Self::HumanOrClient | Self::HumanWrite | Self::ByPerson(..))
     }
 
     /// The minimum [`Scope`] advertised in `OpenAPI`/`llms.txt`: `s` for
@@ -235,6 +248,7 @@ impl Authz {
     pub const fn doc_scope(&self) -> Scope {
         match self {
             Self::Scope(s) => *s,
+            Self::ByPerson(policy, _) => policy.doc_scope(),
             Self::Write
             | Self::HumanWrite
             | Self::Resource(_, Action::Write | Action::Admin, _) => Scope::Spawn,

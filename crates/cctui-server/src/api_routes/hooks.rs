@@ -1,9 +1,10 @@
 use axum::http::Method;
 use cctui_server_kernel::routing::{erase, get, post, put};
 
+use super::SCHEDULE_WRITE;
 use crate::authz::Routes;
 use cctui_server_kernel::authz::Authn;
-use cctui_server_kernel::authz::Authz::{Authenticated, Public, Write};
+use cctui_server_kernel::authz::Authz::{Authenticated, Public};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add(
@@ -25,7 +26,7 @@ pub(super) fn register(r: Routes) -> Routes {
         "/webhooks",
         post(cctui_server_sessions::routes::hooks::create::<crate::state::AppState>),
         Authn::Bearer,
-        Write,
+        SCHEDULE_WRITE,
     )
     .add(
         &[Method::GET],
@@ -40,14 +41,14 @@ pub(super) fn register(r: Routes) -> Routes {
         put(cctui_server_sessions::routes::hooks::update::<crate::state::AppState>)
             .delete(erase(cctui_server_sessions::routes::hooks::delete::<crate::state::AppState>)),
         Authn::Bearer,
-        Write,
+        SCHEDULE_WRITE,
     )
     .add(
         &[Method::POST],
         "/webhooks/{id}/secret",
         post(cctui_server_sessions::routes::hooks::rotate_secret::<crate::state::AppState>),
         Authn::Bearer,
-        Write,
+        SCHEDULE_WRITE,
     )
     .add(
         &[Method::GET],

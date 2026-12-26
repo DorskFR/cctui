@@ -1490,6 +1490,11 @@ named after its preset, so `label:<preset name>` lists the preset's history;
 `GET /inbox/events?lane=preset:<id>:default` lists its runs. Deleting a preset
 deletes its lanes and events and leaves the sessions it launched alone.
 
+Only a person's key writes presets and webhooks: a sign-in or the person's own
+API key. The keys of machines, dispatchers, workers, plugins and clients get a
+`403` there and keep reading and running presets as far as their scopes go. An
+agent proposes a schedule with [`CctuiSchedule`](#schedules-cctuischedule).
+
 ### Signed webhooks
 
 `POST /api/v1/hooks/{id}` takes a delivery from a third party (GitHub, n8n, a
@@ -1498,7 +1503,7 @@ so the URL and the secret can be pasted into another product's webhook form.
 
 A webhook is bound to a preset that has `external_sources` on, and is managed
 with `GET|POST /webhooks`, `GET|PUT|DELETE /webhooks/{id}` (`dispatch` scope
-to write). `POST /webhooks` and `POST /webhooks/{id}/secret` reply with the
+and a person's key to write). `POST /webhooks` and `POST /webhooks/{id}/secret` reply with the
 signing secret, once; it is stored sealed with the vault key.
 
 ```jsonc

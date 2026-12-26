@@ -15,6 +15,7 @@ mod notify_tests;
 mod preset_writer_scopes;
 mod provisioning;
 mod schedule_tool;
+mod schedules_by_a_person;
 mod self_mint;
 #[path = "sessions/mod.rs"]
 mod sessions_tests;

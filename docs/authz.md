@@ -49,7 +49,9 @@ Two orthogonal, declarative axes are demanded per route:
   `None` is `/health` only; everything else proves a principal. `Bearer`
   resolves from the `Authorization` header or the `HttpOnly` auth cookie.
 - **Authz** — what the principal may do: [`Authz`] `{Public, Authenticated,
-    Write, Human, HumanOrClient, HumanWrite, Scope, Resource, Custom}`.
+    Write, Human, HumanOrClient, HumanWrite, ByPerson, Scope, Resource, Custom}`.
+  `ByPerson` puts a person's key in front of another policy: writes to presets
+  and webhooks, which start sessions by themselves.
 
 Scopes are checked before any object lookup, in one place
 ([`Authz::permits_scopes`]): `Authenticated` and `Resource` need `read`;

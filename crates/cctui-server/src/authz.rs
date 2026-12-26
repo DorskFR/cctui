@@ -126,7 +126,7 @@ mod tests {
             } else if d.path.starts_with("/sessions/{id}") {
                 assert!(
                     matches!(
-                        d.authz,
+                        object_policy(&d.authz),
                         Authz::Resource(ResourceKind::Session, _, IdFrom::Path("id"))
                     ),
                     "{} {} must declare a Session resource policy, found {:?}",
@@ -136,6 +136,11 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// What a policy says of the object, whoever has to ask.
+    const fn object_policy(authz: &Authz) -> &Authz {
+        if let Authz::ByPerson(policy, _) = authz { policy } else { authz }
     }
 
     #[test]
@@ -290,7 +295,8 @@ mod tests {
         let mut found: Vec<&str> = descriptors()
             .iter()
             .filter(|d| {
-                matches!(d.authz, Authz::Authenticated | Authz::Write) && d.path.contains('{')
+                matches!(object_policy(&d.authz), Authz::Authenticated | Authz::Write)
+                    && d.path.contains('{')
             })
             .map(|d| d.path)
             .collect();
