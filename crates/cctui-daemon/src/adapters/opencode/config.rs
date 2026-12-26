@@ -196,7 +196,8 @@ fn reviewer_bash() -> Value {
     for unsafe_part in ["o", "--", "$", "`", "'", "\"", "\\", ">"] {
         rule(format!("sort?*{unsafe_part}*"), "deny");
     }
-    for filter in ["uniq", "uniq -?", "uniq -??"] {
+    // Named one by one: in `uniq - x` a `?` would stand for the space before a file.
+    for filter in ["uniq", "uniq -c", "uniq -d", "uniq -u", "uniq -i", "uniq -ci", "uniq -di"] {
         rule(filter.to_owned(), "allow");
     }
     rule("uniq?*$*".to_owned(), "deny");
@@ -687,6 +688,25 @@ mod tests {
             "sed -n '1p;'$X' id' README.md",
             "sed -n -f payload.sed README.md",
             "sed -n '1p' README.md > src/main.rs",
+            "bash -c 'touch x'",
+            "sh -c 'touch x'",
+            "env touch x",
+            "xargs touch x",
+            "find . -exec touch x ;",
+            "find . -delete",
+            "awk 'BEGIN{print > \"x\"}'",
+            "sort a -o x",
+            "git -c core.pager='touch x' log",
+            "git --paginate log",
+            "nohup touch x",
+            "command touch x",
+            "eval 'touch x'",
+            "tee x",
+            "python3 -c 'open(1)'",
+            "git grep -O'touch x' one",
+            "GIT_PAGER='touch x' git log",
+            "uniq - x",
+            "uniq -\tx",
         ] {
             assert!(!bash_allows(command), "{command}");
         }
