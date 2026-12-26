@@ -188,8 +188,14 @@ A session stays when anything is unclear, with one of these as its `reason`:
 | `busy`, `unread` | its files were touched too lately, or hold more than the server has read |
 | `not_found`, `other_id`, `link`, `foreign_job`, `bad_id`, `failed`, `late`, `unknown` | the machine did not find it as expected |
 
+A note that a background task of the session ended counts as nobody's message if Claude Code
+marks the turn so (`origin.kind`), the text is that note alone, and it names the task's
+output in the session's own folder. Any other turn the key did not send, such as a monitor's
+event, keeps the session (`person_wrote`).
+
 It does not reach database backups and disk snapshots, exported traces, what the model's
-provider keeps, or what the session wrote into files and saved as context.
+provider keeps, what the session wrote into files and saved as context, or what other
+sessions and programs, such as a journal, copied from it.
 
 ## Recent sign-in before a lasting credential or a passkey removal
 

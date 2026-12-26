@@ -660,7 +660,7 @@ fn attachment_annotation(local_id: &str, line: &Value, out: &mut Vec<AdapterEven
         if let (Some(id), Some(obj)) = (id, payload.as_object_mut()) {
             obj.insert("line_id".to_owned(), Value::String(id.to_owned()));
         }
-        out.push(message(local_id, payload));
+        out.push(message(local_id, with_task_origin(payload, att)));
         return;
     }
     record_ignored(&format!("attachment/{kind}"));
@@ -1160,6 +1160,7 @@ fn compact_summary_text(line: &Value) -> String {
 /// Claude writes this user line when ESC (or ESC ESC) aborts a turn. It also
 /// means the TUI composer likely holds the restored previous prompt.
 const INTERRUPTED_MARKER: &str = "[Request interrupted by user";
+const TASK_ORIGIN: &str = "task-notification";
 
 fn interrupted_marker_payload(text: &str) -> Option<Value> {
     text.trim_start()
@@ -1186,6 +1187,19 @@ fn with_line_id(mut payload: Value, line: &Value) -> Value {
     payload
 }
 
+/// Claude marks beside the text that it wrote a turn itself because a task
+/// ended. The server takes this for a turn of nobody, so only this mark counts.
+fn with_task_origin(mut payload: Value, source: &Value) -> Value {
+    let kind = source.get("origin").and_then(|o| o.get("kind")).and_then(Value::as_str);
+    if kind == Some(TASK_ORIGIN)
+        && payload.get("role").and_then(Value::as_str) == Some("user")
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("origin".to_owned(), Value::String(TASK_ORIGIN.to_owned()));
+    }
+    payload
+}
+
 fn parse_user(local_id: &str, line: &Value, out: &mut Vec<AdapterEvent>) {
     // User lines can be plain text or carry tool_result blocks.
     let Some(content) = line.get("message").and_then(|m| m.get("content")) else {
@@ -1195,7 +1209,7 @@ fn parse_user(local_id: &str, line: &Value, out: &mut Vec<AdapterEvent>) {
         let payload = interrupted_marker_payload(text).unwrap_or_else(
             || json!({"role": "user", "text": text, "meta": user_text_is_meta(text)}),
         );
-        out.push(message(local_id, with_line_id(payload, line)));
+        out.push(message(local_id, with_task_origin(with_line_id(payload, line), line)));
         return;
     }
     let Some(blocks) = content.as_array() else { return };
@@ -1204,7 +1218,7 @@ fn parse_user(local_id: &str, line: &Value, out: &mut Vec<AdapterEvent>) {
         let payload = interrupted_marker_payload(&joined).unwrap_or_else(
             || json!({"role": "user", "text": joined, "meta": user_text_is_meta(&joined)}),
         );
-        out.push(message(local_id, with_line_id(payload, line)));
+        out.push(message(local_id, with_task_origin(with_line_id(payload, line), line)));
     }
     let blocked = super::auto_mode::blocked_notice(line);
     out.extend(tool_results.into_iter().map(|block| {
@@ -2260,6 +2274,37 @@ mod tests {
         let msgs = message_payloads(&out);
         assert_eq!(msgs[0].get("operation").and_then(Value::as_str), Some("removed"));
         assert_eq!(msgs[0].get("reason").and_then(Value::as_str), Some("user_cancelled"));
+    }
+
+    #[test]
+    fn only_claudes_own_mark_makes_a_turn_that_of_a_task() {
+        let note = "<task-notification><task-id>b1</task-id></task-notification>";
+        let origin = |line: Value| {
+            let mut out = Vec::new();
+            parse_line("s", &line, &mut out);
+            message_payloads(&out)[0].get("origin").cloned()
+        };
+        let user =
+            |origin: Value| json!({"type":"user","origin":origin,"message":{"content":note}});
+        let queued = |origin: Value| {
+            json!({"type":"attachment",
+                   "attachment":{"type":"queued_command","prompt":note,"origin":origin}})
+        };
+        let task = json!({"kind":"task-notification"});
+        assert_eq!(origin(user(task.clone())), Some(json!("task-notification")));
+        assert_eq!(origin(queued(task.clone())), Some(json!("task-notification")));
+        let blocks = json!({"type":"user","origin":task,
+                            "message":{"content":[{"type":"text","text":note}]}});
+        assert_eq!(origin(blocks), Some(json!("task-notification")));
+        for other in [
+            json!({"kind":"human"}),
+            json!({"kind":"new"}),
+            json!("task-notification"),
+            Value::Null,
+        ] {
+            assert_eq!(origin(user(other.clone())), None, "{other}");
+            assert_eq!(origin(queued(other.clone())), None, "{other}");
+        }
     }
 
     #[test]

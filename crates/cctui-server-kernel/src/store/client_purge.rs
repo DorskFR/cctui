@@ -70,6 +70,35 @@ fn is_picture_note(text: &str, session_id: &str) -> bool {
     lines.peek().is_some() && lines.all(note)
 }
 
+/// Claude Code's word that a background task of this very session ended, which
+/// it keeps as a turn of the user. Its own mark beside the text decides; on top
+/// the text has to be that one block with nothing beside it, and the task's
+/// output has to lie in the session's own folder.
+fn is_task_note(turn: &Value, session_id: &str) -> bool {
+    let word = |key: &str| turn.get(key).and_then(Value::as_str);
+    let (Some("user"), Some("task-notification"), Some(text)) =
+        (word("role"), word("origin"), word("text"))
+    else {
+        return false;
+    };
+    let block = text
+        .trim()
+        .strip_prefix("<task-notification>")
+        .and_then(|t| t.strip_suffix("</task-notification>"))
+        .filter(|t| !t.contains("task-notification>"));
+    let field = |name: &str| {
+        let (_, rest) = block?.split_once(&format!("<{name}>"))?;
+        rest.split_once(&format!("</{name}>")).map(|(value, _)| value)
+    };
+    let (Some(task), Some(output)) = (field("task-id"), field("output-file")) else {
+        return false;
+    };
+    !task.is_empty()
+        && task.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        && output.starts_with('/')
+        && output.ends_with(&format!("/{session_id}/tasks/{task}.output"))
+}
+
 /// What the user said in a stored turn. `None`: it holds the words of somebody
 /// else, or of nobody known.
 fn said<'a>(text: &'a str, session_id: &str, first: bool) -> Option<&'a str> {
@@ -206,17 +235,21 @@ fn all_sent(sent: &[Vec<u8>], turns: &[Value], session_id: &str) -> bool {
     for one in sent {
         *left.entry(one).or_default() += 1;
     }
-    let known = left.clone();
+    let mut known: HashSet<Vec<u8>> = sent.iter().cloned().collect();
+    let notes = turns.iter().filter(|turn| is_task_note(turn, session_id));
+    known.extend(notes.filter_map(|turn| turn.get("text")?.as_str()).map(digest));
     let mut first = true;
     turns.iter().all(|turn| {
         let text = |key: &str| turn.get(key).and_then(Value::as_str);
         if text("role") != Some("user") {
             // A queued message comes as a turn once it is taken; here it only
-            // has to be one of the key's.
-            return text("queue_text").is_some_and(|t| known.contains_key(digest(t).as_slice()));
+            // has to be one of those. The line that it was taken has no words.
+            return text("queue_text").is_some_and(|t| {
+                known.contains(&digest(t)) || t.is_empty() && text("operation") == Some("dequeued")
+            });
         }
         let Some(body) = text("text") else { return false };
-        if is_picture_note(body, session_id) {
+        if is_picture_note(body, session_id) || is_task_note(turn, session_id) {
             return true;
         }
         let Some(said) = said(body, session_id, std::mem::take(&mut first)) else { return false };
@@ -410,6 +443,68 @@ mod tests {
         assert!(!ok(&["hello"], &[json!({ "text": "hello" })]), "a turn of nobody");
         let task = "<task-notification>\n<status>completed</status>\n</task-notification>";
         assert!(!ok(&["hello"], &[user("hello"), user(task)]), "nobody can say whose that is");
+    }
+
+    const TASK: &str = "task-notification";
+
+    fn note(id: &str, task: &str) -> String {
+        format!(
+            "<task-notification>\n<task-id>{task}</task-id>\n<tool-use-id>toolu_1</tool-use-id>\n\
+             <output-file>/tmp/claude-1000/-w/{id}/tasks/b3.output</output-file>\n\
+             <status>completed</status>\n</task-notification>"
+        )
+    }
+
+    fn marked(text: &str, origin: &str) -> Value {
+        json!({ "role": "user", "text": text, "meta": true, "origin": origin })
+    }
+
+    fn queue(operation: &str, text: &str) -> Value {
+        json!({ "role": "system_marker", "marker": "queue-operation",
+                "operation": operation, "queue_text": text })
+    }
+
+    #[test]
+    fn a_task_of_the_session_itself_reports_without_a_person() {
+        let ok = |more: &[Value]| {
+            let turns: Vec<Value> =
+                [user("hello")].into_iter().chain(more.iter().cloned()).collect();
+            all_sent(&sent(&["hello"]), &turns, ID)
+        };
+        let own = note(ID, "b3");
+        assert!(ok(&[marked(&own, TASK)]));
+        assert!(ok(&[queue("queued", &own), queue("dequeued", ""), marked(&own, TASK)]));
+        assert!(!ok(&[queue("queued", &own)]), "a queued note without its turn has no mark");
+        assert!(!ok(&[queue("queued", "")]), "something was queued, and nobody knows what");
+        assert!(!ok(&[queue("queued", &own), marked("and mine", "human")]));
+    }
+
+    #[test]
+    fn what_only_looks_like_a_task_note_keeps_the_session() {
+        let own = note(ID, "b3");
+        let foreign = note("0b7e1c5e-1111-4222-8333-444455556667", "b3");
+        let kept = |turn: Value| !all_sent(&sent(&["hello"]), &[user("hello"), turn], ID);
+        for pasted in [&own, &foreign] {
+            assert!(kept(user(pasted)), "a person pasted it: no mark");
+            assert!(kept(marked(pasted, "human")), "a person pasted it: their mark");
+        }
+        assert!(kept(marked(&own, "task-notification-2")), "an unknown mark");
+        let files = format!("Attached files:\n- /tmp/cctui-uploads/{ID}/a.png");
+        for text in [
+            format!("{own} yes"),
+            format!("yes\n{own}"),
+            format!("{own}\nyes\n{own}"),
+            format!("{own}\n\n{files}"),
+            format!("[Image #1]{own}"),
+            format!("{own}\n[Image: source: /tmp/cctui-uploads/{ID}/a.png]"),
+            foreign,
+            note(ID, "b4"),
+            note(ID, "a person's words"),
+            "<task-notification>\n<task-id>b3</task-id>\n</task-notification>".to_owned(),
+            "<task-note>b3</task-note>".to_owned(),
+        ] {
+            assert!(kept(marked(&text, TASK)), "{text}");
+        }
     }
 
     #[test]
