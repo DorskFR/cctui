@@ -497,6 +497,18 @@ impl ServerClient {
         answer(resp, "timer not set").await
     }
 
+    /// Relay one `CctuiSchedule` call; the server acts as the session's owner.
+    pub async fn schedule_call(
+        &self,
+        machine_key: &str,
+        session_id: &str,
+        req: &cctui_proto::api::presets::ScheduleToolRequest,
+    ) -> anyhow::Result<cctui_proto::api::presets::ScheduleToolResponse> {
+        let url = self.session_url(session_id, "schedule");
+        let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
+        answer(resp, "schedules unavailable").await
+    }
+
     /// A refused declaration is `DeclareOutcomeResult::error`, not an HTTP failure.
     pub async fn outcome_call(
         &self,

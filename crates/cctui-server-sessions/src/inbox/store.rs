@@ -94,7 +94,16 @@ pub async fn session_lane(pool: &PgPool, user_id: Uuid, session_id: &str) -> sql
 }
 
 pub async fn insert_event(pool: &PgPool, event: &NewEvent<'_>) -> sqlx::Result<Inserted> {
-    insert(pool, event, Lineage::default()).await
+    insert_event_as(pool, event, None).await
+}
+
+/// [`insert_event`] under an id the caller already gave away.
+pub async fn insert_event_as(
+    pool: &PgPool,
+    event: &NewEvent<'_>,
+    id: Option<Uuid>,
+) -> sqlx::Result<Inserted> {
+    insert(pool, event, Lineage::default(), id).await
 }
 
 pub const MAX_HOPS: i16 = 8;
@@ -115,7 +124,7 @@ pub async fn insert_traced(
     if !(0..=MAX_HOPS).contains(&lineage.hops) {
         return Ok(None);
     }
-    insert(pool, event, lineage).await.map(Some)
+    insert(pool, event, lineage, None).await.map(Some)
 }
 
 #[tracing::instrument(target = "otel", skip_all)]
@@ -123,12 +132,14 @@ async fn insert(
     pool: &PgPool,
     event: &NewEvent<'_>,
     lineage: Lineage<'_>,
+    id: Option<Uuid>,
 ) -> sqlx::Result<Inserted> {
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO inbox_events \
            (lane_id, user_id, source, source_id, body, payload, not_before, next_attempt_at, \
-            expires_at, hops, parent_session_id) \
-         VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, now()), COALESCE($7, now()), $8, $9, $10) \
+            expires_at, hops, parent_session_id, id) \
+         VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, now()), COALESCE($7, now()), $8, $9, $10, \
+                 COALESCE($11, gen_random_uuid())) \
          ON CONFLICT (lane_id, source, source_id) DO NOTHING \
          RETURNING id",
     )
@@ -142,6 +153,7 @@ async fn insert(
     .bind(event.expires_at)
     .bind(lineage.hops)
     .bind(lineage.parent_session_id)
+    .bind(id)
     .fetch_optional(pool)
     .await?;
     if let Some(id) = inserted {

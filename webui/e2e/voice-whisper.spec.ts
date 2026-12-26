@@ -155,12 +155,13 @@ for (const { name, use } of CASES) {
 			await expect(bar).toHaveCount(0);
 			await expect.poll(() => openMics(page)).toEqual([]);
 
-			await expect.poll(saved).toMatchObject({ voice: { mode: 'whisper' } });
+			await expect.poll(saved).toMatchObject({ voice: { mode: 'whisper', sessions: [] } });
 			await page.evaluate(() => localStorage.clear());
 			await page.reload();
 			await openSession(page);
 			await expect(button).toHaveAttribute('data-mode', 'whisper');
 			await tap(button);
+			await nameForVoice(page, 'Work');
 			await expect(bar).toContainText('Listening', { timeout: 30_000 });
 			await expect.poll(() => openMics(page)).toEqual(WHISPER);
 

@@ -229,8 +229,17 @@ pub async fn deliver<S: SessionsContext>(
     mut row: ClaimedRow,
     caller: Option<&crate::auth::AuthContext>,
 ) -> Outcome {
+    let settled = match crate::schedule_tool::proposals::settle(state, &row).await {
+        Ok(settled) => settled,
+        Err(e) => return Outcome::RetryKept(e),
+    };
     if let Some(reason) = undeliverable_reason(row.session_status.as_deref()) {
-        return Outcome::Dead(reason.to_owned());
+        return match settled.filter(|settled| settled.approved) {
+            None => Outcome::Dead(reason.to_owned()),
+            // It may be read yet, when the session's machine comes back.
+            Some(settled) if settled.now => Outcome::Skip,
+            Some(_) => Outcome::Delivered { session_id: row.session_id, delivered_as: "applied" },
+        };
     }
     match crate::followup_op::in_progress(state.pool(), &row.session_id).await {
         Ok(false) => {}
@@ -240,6 +249,10 @@ pub async fn deliver<S: SessionsContext>(
     let text = match delivery_text(&row, crate::crypto::vault_key) {
         Ok(text) => text,
         Err(reason) => return Outcome::Dead(reason.to_owned()),
+    };
+    let text = match settled {
+        Some(settled) => format!("{text}\n\n{}", settled.text),
+        None => text,
     };
     let ask_picks: Option<Vec<Vec<usize>>> =
         row.ask_picks.take().and_then(|v| serde_json::from_value(v).ok());

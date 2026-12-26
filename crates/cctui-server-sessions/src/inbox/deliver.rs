@@ -6,6 +6,7 @@ use super::claim::{self, BatchEvent, ClaimedLane, Held, LaneFilter};
 use crate::auth::AuthContext;
 use crate::context::SessionsContext;
 use crate::outbox::{CLAIM_BATCH, Retry};
+use crate::scheduled_messages::ANSWER;
 use crate::store::sessions::SessionRowStatus;
 use crate::turn_dedupe::Claim;
 use cctui_server_kernel::sessions_types::Incoming;
@@ -302,7 +303,15 @@ async fn deliver_claimed<S: SessionsContext>(state: &S, lane: &ClaimedLane) -> s
                 orphaned(state, lane, &events, "session no longer exists").await?
             }
         },
-        Route::Undeliverable(reason) => orphaned(state, lane, &events, reason).await?,
+        Route::Undeliverable(reason) => {
+            match crate::scheduled_messages::claimed(state.pool(), &events).await? {
+                // What it approves counts, whoever is left to read it.
+                Some(message) if message.origin.as_deref() == Some(ANSWER) => {
+                    crate::scheduled_messages::deliver_due(state, message).await
+                }
+                _ => orphaned(state, lane, &events, reason).await?,
+            }
+        }
     };
     settle(state, lane, &route, held, outcome).await?;
     if let Route::Draft(draft_id) = &route {

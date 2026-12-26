@@ -162,6 +162,15 @@ pub trait SessionsDispatch: Send + Sync + 'static {
         session_id: &str,
         req: &SpawnChildRequest,
     ) -> impl Future<Output = Result<SpawnChildResponse, AppError>> + Send;
+    /// Holds a slot and a budget, as for a child, for the session that `key`
+    /// will start for the person. The limits it starts with.
+    fn reserve_start(
+        &self,
+        caller: Uuid,
+        session_id: &str,
+        req: &SpawnChildRequest,
+        key: Uuid,
+    ) -> impl Future<Output = Result<SpawnCapability, AppError>> + Send;
     fn message_child(
         &self,
         caller: Uuid,

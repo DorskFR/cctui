@@ -27,7 +27,7 @@ pub fn write_error(e: WriteError) -> AppError {
     }
 }
 
-fn writable(ctx: &AuthContext, req: &LaunchPresetRequest) -> ApiResult<ValidPreset> {
+pub(crate) fn writable(ctx: &AuthContext, req: &LaunchPresetRequest) -> ApiResult<ValidPreset> {
     ctx.requires(Scope::Spawn)
         .map_err(|code| AppError::new(code, "changing a preset needs the spawn scope"))?;
     let preset = validate(req).map_err(AppError::bad_request)?;
@@ -79,7 +79,7 @@ pub async fn update<S: SessionsContext>(
     Json(req): Json<LaunchPresetRequest>,
 ) -> ApiResult<Json<LaunchPreset>> {
     let preset = writable(&ctx, &req)?;
-    store::update_written(state.pool(), ctx.owner_filter(), id, &preset, Some(&ctx))
+    store::update_written(state.pool(), ctx.owner_filter(), id, &preset, Some(&ctx), None)
         .await
         .map_err(write_error)?
         .map(Json)
@@ -157,6 +157,18 @@ pub async fn run_confirmed<S: SessionsContext>(
     id: Uuid,
     confirmed_machine: Option<&str>,
 ) -> ApiResult<(StatusCode, Json<PresetRun>)> {
+    run_started(state, ctx, id, confirmed_machine, None).await
+}
+
+/// [`run_confirmed`], for a session that starts the run within its own limits.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+pub(crate) async fn run_started<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    id: Uuid,
+    confirmed_machine: Option<&str>,
+    start: Option<&crate::inbox::schedule::Start>,
+) -> ApiResult<(StatusCode, Json<PresetRun>)> {
     let preset = store::get(state.pool(), ctx.owner_filter(), id).await?.ok_or_else(not_found)?;
     if preset.dispatcher_id.is_some() {
         dispatches(ctx)?;
@@ -171,9 +183,10 @@ pub async fn run_confirmed<S: SessionsContext>(
         )
         .await?;
     }
-    let (lane_id, event) = crate::inbox::schedule::run_now(state.pool(), ctx.owner_filter(), id)
-        .await?
-        .ok_or_else(not_found)?;
+    let (lane_id, event) =
+        crate::inbox::schedule::run_as(state.pool(), ctx.owner_filter(), id, start)
+            .await?
+            .ok_or_else(not_found)?;
     crate::inbox::deliver::wake_lane(state, lane_id);
     Ok((StatusCode::ACCEPTED, Json(PresetRun { event_id: event.id, lane_id })))
 }

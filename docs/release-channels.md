@@ -6,6 +6,7 @@ The tag decides the channel. `scripts/release-channel.sh` refuses any other shap
 |-----------------|---------|----------------------------|------------------------|
 | `vX.Y.Z`        | stable  | full release, marked latest | `:X.Y.Z`, `:latest`   |
 | `vX.Y.Z-beta.N` | beta    | pre-release, never latest   | `:X.Y.Z-beta.N`, `:beta` |
+| `vX.Y.Z`, dispatched with `candidate` | stable | pre-release, never latest | `:X.Y.Z`, `:candidate` |
 
 Both channels go through the same green-CI gate, and every asset is minisign-signed
 and verified the same way. A release rebuilds only what changed since the
@@ -83,6 +84,20 @@ for the rollout.
   channel, is compiled into every binary, so `vX.Y.Z` never carries anything
   from a beta: the first stable of a line is always a full build from its own tag.
   Tag the same commit the beta came from to ship identical code.
+- **A candidate → the stable.** To test the final images before anybody gets them,
+  dispatch the release workflow on `main` with `tag: vX.Y.Z` and `candidate: true`.
+  No update check, `install.sh` or `:latest` offers a candidate. Note the digests
+  of the five images, test those, then promote the same bytes:
+
+  ```sh
+  docker buildx imagetools create --tag "$image:latest" --tag "$image:X.Y" "$image@$digest"
+  gh release edit vX.Y.Z --prerelease=false --latest
+  gh workflow run site.yml
+  ```
+
+  Never dispatch it a second time without `candidate`: that builds other images
+  and leaves the pre-release mark. A candidate that fails stays a pre-release, and
+  the repair gets the next number.
 
 ## Component-scoped releases
 

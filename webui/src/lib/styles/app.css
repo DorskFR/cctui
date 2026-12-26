@@ -147,6 +147,14 @@ code {
     opacity: 0.7;
   }
 }
+/* Text that is read before a decision: a code block breaks its lines instead of
+   running out of sight, and keeps clear of its copy button. */
+.md-read pre {
+  margin-block: var(--sp-1);
+  padding-inline-end: var(--touch-target);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 /* Agent-posted inline images. Constrained max-height so a screenshot
    sits in the bubble; click opens the full-size lightbox overlay. Rendered

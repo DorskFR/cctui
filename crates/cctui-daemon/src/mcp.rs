@@ -1,7 +1,7 @@
 //! `cctui-daemon mcp-agent` — the stdio MCP server a session is launched with.
 //!
 //! It exposes the `CctuiAgent`, `CctuiAgentArchive`, `CctuiAgentDetach`, `CctuiUsage`, peer, room,
-//! user-action, `CctuiOutcome`, `CctuiTimer`, `CctuiSpeak` and `CctuiContext` tools.
+//! user-action, `CctuiOutcome`, `CctuiTimer`, `CctuiSchedule`, `CctuiSpeak` and `CctuiContext` tools.
 //!
 //! The subcommand is a thin relay, mirroring `ask-hook`: it speaks MCP on
 //! stdio and forwards each `tools/call` to the long-lived daemon over its local
@@ -38,6 +38,7 @@ pub const USER_ACTION_ADD_TOOL_NAME: &str = "CctuiUserActionAdd";
 pub const USER_ACTION_TICK_TOOL_NAME: &str = "CctuiUserActionTick";
 pub const OUTCOME_TOOL_NAME: &str = "CctuiOutcome";
 pub const TIMER_TOOL_NAME: &str = "CctuiTimer";
+pub const SCHEDULE_TOOL_NAME: &str = "CctuiSchedule";
 pub const SPEAK_TOOL_NAME: &str = "CctuiSpeak";
 pub const CONTEXT_TOOL_NAME: &str = "CctuiContext";
 
@@ -65,6 +66,7 @@ const ROUND_TRIP_KINDS: &[(&str, &str)] = &[
     (USER_ACTION_TICK_TOOL_NAME, "user_action_tick"),
     (OUTCOME_TOOL_NAME, "outcome"),
     (TIMER_TOOL_NAME, "timer"),
+    (SCHEDULE_TOOL_NAME, "schedule"),
     (SPEAK_TOOL_NAME, "speak"),
     (CONTEXT_TOOL_NAME, "context"),
 ];
@@ -804,8 +806,85 @@ pub fn timer_tool_schema() -> Value {
     )
 }
 
+#[must_use]
+pub fn schedule_tool_schema() -> Value {
+    tool(
+        SCHEDULE_TOOL_NAME,
+        "The person's schedules: work that starts again and again, without you, in a new session \
+    each time. Use it when they ask for something \"every morning\" or \"at 18:00\". To be woken \
+    yourself, in this session, use CctuiTimer instead. `list` and `show` read. `create`, `update`, \
+    `pause`, `resume` and `delete` are proposals: they go onto the person's \"needs you\" list with \
+    Approve and Reject, change nothing before that, and the answer reaches you as a message. \
+    `run_now` starts one run of a schedule and `once` starts one session at a time you name; both \
+    count against your limits for CctuiAgent, but the session is the person's own and does not \
+    answer you. A schedule never gets more permissions than this session has. A session that \
+    another session or a dispatcher started may only `list` and `show`.",
+        json!({
+            "action": {
+                "type": "string",
+                "enum": ["list", "show", "create", "update", "delete", "pause", "resume",
+                         "run_now", "once"],
+            },
+            "schedule": {
+                "type": "string",
+                "description": "Name or id of the schedule, for every action but `list`, \
+        `create` and `once`.",
+            },
+            "name": {
+                "type": "string",
+                "description": "Name of a new schedule or session, or the new name in `update`.",
+            },
+            "prompt": {
+                "type": "string",
+                "description": "The task, written for a session that knows nothing of this one. \
+        Required for `create` and `once`. At most 8000 characters.",
+            },
+            "times": {
+                "type": "string",
+                "description": "For `create` and `update`: \"every day at 07:17\", \"every \
+        weekday 9:00\", \"every monday and friday 18:30\", \"every 2 hours\", or 5 cron fields \
+        such as \"17 7 * * *\".",
+            },
+            "at": {
+                "type": "string",
+                "description": "For `once`, at most 30 days ahead: \"in 2 hours\", \"tomorrow \
+        07:00\", \"2026-12-31 18:30\" or an RFC 3339 time.",
+            },
+            "timezone": {
+                "type": "string",
+                "description": "Zone the times are in, e.g. \"Asia/Tokyo\". Default: the \
+        person's.",
+            },
+            "machine": {
+                "type": "string",
+                "description": "Name or id of the person's machine. Default: this session's.",
+            },
+            "working_dir": {
+                "type": "string",
+                "description": "Absolute path. Default: this session's.",
+            },
+            "adapter": {
+                "type": "string",
+                "description": "Harness, e.g. claude-code, codex or opencode. Default: this \
+        session's.",
+            },
+            "model": {
+                "type": "string",
+                "description": "Default: this session's model. Required with another adapter.",
+            },
+            "effort": { "type": "string" },
+            "permission_mode": {
+                "type": "string",
+                "enum": ["ask", "auto", "yolo"],
+                "description": "At most this session's own, which is the default.",
+            },
+        }),
+        &["action"],
+    )
+}
+
 /// Every tool name, in [`tool_schemas`] order.
-pub const TOOL_NAMES: [&str; 15] = [
+pub const TOOL_NAMES: [&str; 16] = [
     TOOL_NAME,
     USAGE_TOOL_NAME,
     ARCHIVE_TOOL_NAME,
@@ -819,6 +898,7 @@ pub const TOOL_NAMES: [&str; 15] = [
     USER_ACTION_TICK_TOOL_NAME,
     OUTCOME_TOOL_NAME,
     TIMER_TOOL_NAME,
+    SCHEDULE_TOOL_NAME,
     SPEAK_TOOL_NAME,
     CONTEXT_TOOL_NAME,
 ];
@@ -835,7 +915,7 @@ pub fn tool_feature(name: &str) -> Option<Feature> {
         }
         SPEAK_TOOL_NAME => Some(Feature::Voice),
         CONTEXT_TOOL_NAME => Some(Feature::Context),
-        TIMER_TOOL_NAME => Some(Feature::Automation),
+        TIMER_TOOL_NAME | SCHEDULE_TOOL_NAME => Some(Feature::Automation),
         _ => None,
     }
 }
@@ -900,6 +980,7 @@ pub fn tool_schemas() -> Vec<Value> {
         user_action_tick_schema(),
         outcome_tool_schema(),
         timer_tool_schema(),
+        schedule_tool_schema(),
         speak_tool_schema(),
         context_tool_schema(),
     ]
@@ -917,8 +998,8 @@ const CLIENT_FIELDS: [&str; 4] =
     ["wait_for_previous", "description", "subagent_type", "run_in_background"];
 
 /// Tools that refuse a field they don't know. Misread, it starts a child that costs money or
-/// saves a rule for everything; the other tools leave it out.
-const STRICT_TOOLS: [&str; 2] = [TOOL_NAME, CONTEXT_TOOL_NAME];
+/// saves a rule or a schedule that is not what was meant; the other tools leave it out.
+const STRICT_TOOLS: [&str; 3] = [TOOL_NAME, CONTEXT_TOOL_NAME, SCHEDULE_TOOL_NAME];
 
 /// The largest whole number a JSON float holds exactly.
 const MAX_WHOLE_FLOAT: f64 = 9_007_199_254_740_992.0;
@@ -1684,6 +1765,7 @@ mod tests {
                 USER_ACTION_TICK_TOOL_NAME,
                 OUTCOME_TOOL_NAME,
                 TIMER_TOOL_NAME,
+                SCHEDULE_TOOL_NAME,
                 SPEAK_TOOL_NAME,
                 CONTEXT_TOOL_NAME,
             ]
@@ -2459,15 +2541,16 @@ mod tests {
         let without = |f: Feature| offered_tools(FeatureSet::all().without(f));
         let child = without(Feature::ChildSessions);
         assert!(!child.contains(&TOOL_NAME) && !child.contains(&ARCHIVE_TOOL_NAME));
-        assert_eq!(child.len(), 11);
+        assert_eq!(child.len(), 12);
         let rooms = without(Feature::Rooms);
         for tool in [PEERS_TOOL_NAME, SEND_TOOL_NAME, HISTORY_TOOL_NAME, ROOM_TOOL_NAME] {
             assert!(!rooms.contains(&tool), "{tool} needs rooms");
         }
-        assert_eq!(rooms.len(), 11);
-        assert_eq!(without(Feature::Voice).len(), 14);
+        assert_eq!(rooms.len(), 12);
+        assert_eq!(without(Feature::Voice).len(), 15);
         assert_eq!(without(Feature::Automation).len(), 14);
         assert!(!without(Feature::Automation).contains(&TIMER_TOOL_NAME));
+        assert!(!without(Feature::Automation).contains(&SCHEDULE_TOOL_NAME));
         assert!(!without(Feature::Voice).contains(&SPEAK_TOOL_NAME));
         assert!(!without(Feature::Context).contains(&CONTEXT_TOOL_NAME));
         assert_eq!(without(Feature::Files), TOOL_NAMES, "no tool reads files");

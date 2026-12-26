@@ -1759,6 +1759,8 @@
 	"settings_agent_answers_help": "Désactivé : vous seul répondez. Activé : une session que vous y autorisez, dans son menu, peut autoriser ou refuser un outil demandé par sa propre sous-session, et seulement si elle-même n'a rien à demander. Les questions et les plans restent à vous. La conversation de la sous-session dit qui a répondu.",
 	"settings_agent_answers_trust_label": "Les agents peuvent approuver des dossiers pour leurs sous-sessions",
 	"settings_agent_answers_trust_help": "De même pour la question de Claude Code sur la confiance accordée à un dossier.",
+	"settings_schedules_without_asking_label": "Les agents peuvent modifier les planifications sans demander",
+	"settings_schedules_without_asking_help": "Désactivé : une session propose une modification de vos planifications et vous l'approuvez d'un geste. Activé : elle s'applique aussitôt, sauf pour les planifications avec des secrets, des fichiers ou un dispatcher. Dans les deux cas, une planification n'a jamais plus de permissions que la session.",
 	"session_answers_children": "Répond aux demandes de ses sous-sessions",
 	"session_answers_children_title": "Laisser cette session autoriser ou refuser ce que ses sous-sessions demandent, dans la limite de vos réglages",
 	"settings_auto_resume_label": "Reprise automatique après une coupure",

@@ -117,6 +117,9 @@ pub struct SpawnCapability {
     /// The gateway holds it to this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_usd: Option<f64>,
+    /// Another session wrote this one's prompt, though it is no child of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_agent: bool,
 }
 
 impl SpawnCapability {
@@ -164,6 +167,7 @@ impl SpawnCapability {
             max_tree_budget_usd: None,
             tree_root: None,
             budget_usd: None,
+            by_agent: false,
         }
     }
 
@@ -203,6 +207,7 @@ impl SpawnCapability {
             max_tree_budget_usd: self.max_tree_budget_usd,
             tree_root: Some(self.tree_root.clone().unwrap_or_else(|| self_id.to_owned())),
             budget_usd: child_budget,
+            by_agent: self.by_agent,
         }
     }
 }

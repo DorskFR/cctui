@@ -771,6 +771,11 @@ fn daemon_routes(r: OuterRoutes) -> OuterRoutes {
             "/api/v1/daemon/sessions/{id}/timer",
             post(inbox::timer::daemon_timer::<crate::state::AppState>),
         )
+        .feature(
+            Feature::Automation,
+            "/api/v1/daemon/sessions/{id}/schedule",
+            post(cctui_server_sessions::schedule_tool::schedule_tool::<crate::state::AppState>),
+        )
         .launch_context()
         .route(
             "/api/v1/daemon/sessions/{id}/user-actions/tick",

@@ -5676,13 +5676,20 @@ pub async fn update_draft<S: SessionsContext>(
         .map_err(|_| AppError::bad_request("session id must be a uuid"))?;
     let (machine_uuid, _) = state.resolve_owned_machine(&ctx, &req.machine_id).await?;
     let mut fields = DraftRowFields::from_request(&req);
-    let stored_env: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT metadata->>'draft_sealed_env' FROM sessions WHERE id = $1 AND status = 'draft'",
+    type Limits = sqlx::types::Json<cctui_proto::api::SpawnCapability>;
+    let stored: Option<(Option<String>, Option<Limits>)> = sqlx::query_as(
+        "SELECT metadata->>'draft_sealed_env', \
+                NULLIF(metadata->'draft'->'spawn_capability', 'null'::jsonb) \
+           FROM sessions WHERE id = $1 AND status = 'draft'",
     )
     .bind(&session_id)
     .fetch_optional(state.pool())
     .await?;
-    let stored_env = stored_env.ok_or_else(|| AppError::not_found("draft not found"))?;
+    let (stored_env, limits) = stored.ok_or_else(|| AppError::not_found("draft not found"))?;
+    // The page does not know these, and saves whenever a draft is open.
+    if let Some(limits) = limits.filter(|limits| limits.by_agent) {
+        fields.payload.spawn_capability = Some(limits.0);
+    }
     fields.payload.env = crate::routes::spawn::edited_draft_env(
         stored_env.as_deref(),
         &req.env_keys,

@@ -27,6 +27,7 @@ A tool always acts for the session it runs in. An agent cannot act as another se
 | [CctuiUserActionTick](#cctuiuseractiontick) | Close such a request               | always on        |
 | [CctuiOutcome](#cctuioutcome)               | Say how the work ended             | always on        |
 | [CctuiTimer](#cctuitimer)                   | Wake up later                      | `automation`     |
+| [CctuiSchedule](#cctuischedule)             | Start work again and again         | `automation`     |
 | [CctuiSpeak](#cctuispeak)                   | Post a voice note                  | `voice`          |
 | [CctuiContext](#cctuicontext)               | Keep and read notes                | `context`        |
 
@@ -234,6 +235,48 @@ What happens depends on the delay. The border is about 58 minutes for Claude Cod
 {
   "delay_secs": 1200,
   "prompt": "Check whether the build of acme/widgets has finished. If it failed, read the log."
+}
+```
+
+## CctuiSchedule
+
+Reads and changes the user's schedules: work that starts in a new session each time, without the agent. An agent that only wants to wake up itself uses [CctuiTimer](#cctuitimer).
+
+| Action                                          | What it does                                | Needs your approval |
+| ----------------------------------------------- | ------------------------------------------- | ------------------- |
+| `list`, `show`                                  | Read the schedules                          | no                  |
+| `create`, `update`, `pause`, `resume`, `delete` | Change a schedule                           | yes                 |
+| `run_now`                                       | Start one run of a schedule                 | no                  |
+| `once`                                          | Start one session at a time, within 30 days | no                  |
+
+| Parameter         | Default             | Meaning                                                                                                                    |
+| ----------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `schedule`        | none                | Name or id. Required except for `list`, `create` and `once`.                                                               |
+| `name`            | none                | Required for `create`                                                                                                      |
+| `prompt`          | none                | Required for `create` and `once`, at most 8000 characters                                                                  |
+| `times`           | none                | `every day at 07:17`, `every weekday 9:00`, `every monday and friday 18:30`, `every 2 hours`, or a cron line with 5 fields |
+| `at`              | none                | For `once`: `in 2 hours`, `tomorrow 07:00`, `2026-12-31 18:30` or an RFC 3339 time                                         |
+| `timezone`        | the user's          | The zone of your quiet hours, else of the schedule you changed last                                                        |
+| `machine`         | the session's       | Name or id of a machine of the user                                                                                        |
+| `working_dir`     | the session's       | Absolute path                                                                                                              |
+| `adapter`         | the session's       | The harness                                                                                                                |
+| `model`, `effort` | the session's model | `model` is required with another harness                                                                                   |
+| `permission_mode` | the session's       | `ask`, `auto` or `yolo`, never more than the session has                                                                   |
+
+A change becomes an item with "Approve" and "Reject" on your list. It shows the times in words, the next three runs, what starts and where, and the old values. It takes effect a few seconds after you approve, when the answer can no longer be taken back, also if the session has ended by then. An answer in your own words changes nothing.
+
+The setting `schedulesWithoutAsking` lets your sessions change schedules without asking. It is off by default, and only a person can turn it on.
+
+`run_now` and `once` count against the agent's limits for [CctuiAgent](#cctuiagent). The session they start is yours, not a child, so its answer does not go back to the agent.
+
+Children, dispatched jobs and sessions that a client key started can only list and show schedules, without the prompts.
+
+```json
+{
+  "action": "create",
+  "name": "Disk check",
+  "prompt": "Check the free space on every disk of this machine. Report only what is over 85%.",
+  "times": "every day at 07:17"
 }
 ```
 

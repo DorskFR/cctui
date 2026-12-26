@@ -139,7 +139,7 @@
 					{#snippet header({ open })}
 						<span class="ua-line">{@render title(a)}{@render chevron(open)}</span>
 					{/snippet}
-					<div class="ua-detail">{@html renderMarkdown(a.detail ?? '')}</div>
+					<div class="ua-detail md-read">{@html renderMarkdown(a.detail ?? '')}</div>
 				</Disclosure>
 			{:else}
 				{@render title(a)}

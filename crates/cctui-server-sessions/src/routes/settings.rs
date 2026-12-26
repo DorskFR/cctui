@@ -348,6 +348,14 @@ pub fn clamp_auto_resume(data: &mut Value) {
     }
 }
 
+/// Anything but `true` keeps the person's approval in the way.
+fn clamp_schedules_without_asking(data: &mut Value) {
+    let Some(obj) = data.as_object_mut() else { return };
+    if obj.get(crate::schedule_tool::SETTING_KEY).is_some_and(|v| *v != Value::Bool(true)) {
+        obj.remove(crate::schedule_tool::SETTING_KEY);
+    }
+}
+
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn get_settings<S: SessionsContext>(
     State(state): State<S>,
@@ -387,7 +395,8 @@ async fn clamp_notifications<S: SessionsContext>(
 }
 
 /// What the web page of 0.35 does not know, at the top and inside `voice`.
-const NEWER_THAN_0_35: [&str; 3] = ["coldHold", "coldHoldMinTokens", "agentAnswers"];
+const NEWER_THAN_0_35: [&str; 4] =
+    ["coldHold", "coldHoldMinTokens", "agentAnswers", crate::schedule_tool::SETTING_KEY];
 const VOICE_NEWER_THAN_0_35: [&str; 8] = [
     "mode",
     "sessions",
@@ -470,6 +479,7 @@ pub(super) async fn save<S: SessionsContext>(
     clamp_locale(&mut data);
     clamp_session_emoji_prefix(&mut data);
     clamp_auto_resume(&mut data);
+    clamp_schedules_without_asking(&mut data);
     state.dispatch_archive_clamp(&mut data);
     clamp_macros(&mut data);
     crate::routes::spawn_memory::clamp(&mut data);
@@ -576,7 +586,7 @@ async fn store(
 
 /// What the user's sessions are held to. A session can reach its machine's key,
 /// so that key must not loosen any of it.
-const SAFETY_KEYS: [&str; 7] = [
+const SAFETY_KEYS: [&str; 8] = [
     "secretScrubEnabled",
     "secretScrubPatterns",
     "secretScrubOutbound",
@@ -584,6 +594,7 @@ const SAFETY_KEYS: [&str; 7] = [
     crate::child_answers::SETTING_KEY,
     crate::cold_gate::HOLD_KEY,
     crate::cold_gate::MIN_TOKENS_KEY,
+    crate::schedule_tool::SETTING_KEY,
 ];
 
 fn touches_safety(data: &mut Value, stored: Option<&Value>) -> Result<bool, AppError> {

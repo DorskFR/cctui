@@ -40,6 +40,7 @@ pub mod presets;
 pub mod results;
 pub mod room_intents;
 pub mod routes;
+pub mod schedule_tool;
 pub mod scheduled_messages;
 pub mod scheduled_spawns;
 pub mod sealed_env;
