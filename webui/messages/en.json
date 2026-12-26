@@ -2606,7 +2606,7 @@
 	"client_key_machine": "Machine",
 	"client_key_choose": "Choose…",
 	"client_key_folder": "Folder",
-	"client_key_folder_help": "Its sessions start here. What the folder itself allows Claude Code does not count: name the tools below.",
+	"client_key_folder_help": "Its sessions start here. The first one makes Claude Code trust this folder: from then on its own settings count, for every session there.",
 	"client_key_folder_bad": "A full path, starting with /.",
 	"client_key_expiry": "Ends after",
 	"client_key_days": "{count} days",

@@ -146,8 +146,10 @@ because its profile or machine was deleted, authenticates nothing.
 - **Folder trust.** Claude Code's trust dialog for exactly that folder, in a
   session such a key started, is accepted by the server. One about a repository is
   accepted only when the daemon says that the folder is its root, one that covers
-  more goes to a person. A background session shows no such dialog: there the
-  `permissions.allow` of an untrusted folder does not count, its `deny` does.
+  more goes to a person. Accepted once, the folder is trusted for every session
+  there, also those of a person, and its own `permissions.allow` counts. Below a
+  folder that is trusted already, or in a session that shows no dialog, an untrusted
+  folder's `allow` does not count, its `deny` does.
 - **Tools without asking.** `allowed_tools` names up to the tools of MCP servers that
   the key's sessions run without a question: `mcp__server__tool`, or
   `mcp__server__*` for all of one named server. Nothing wider, no tool of Claude

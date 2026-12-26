@@ -2606,7 +2606,7 @@
 	"client_key_machine": "Machine",
 	"client_key_choose": "Choisir…",
 	"client_key_folder": "Dossier",
-	"client_key_folder_help": "Ses sessions démarrent ici. Ce que le dossier autorise lui-même à Claude Code ne compte pas : nommez les outils ci-dessous.",
+	"client_key_folder_help": "Ses sessions démarrent ici. Avec la première, Claude Code fait confiance à ce dossier : ses propres réglages comptent alors, pour toute session qui y tourne.",
 	"client_key_folder_bad": "Un chemin complet, commençant par /.",
 	"client_key_expiry": "Expire après",
 	"client_key_days": "{count} jours",
