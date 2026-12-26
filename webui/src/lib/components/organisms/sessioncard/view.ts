@@ -2,6 +2,7 @@ import type { Label } from '@bindings/Label';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import { escapeHtml } from '#lib/markdown.ts';
 import { m } from '#lib/paraglide/messages.js';
+import { stuckShort } from '#lib/guardRefusals.ts';
 import { highlightTerms } from '#lib/search.ts';
 import { type SessionEnd, sessionEnd } from '#lib/sessionEnd.ts';
 import { displayNameOf } from '#lib/sessionName.ts';
@@ -43,6 +44,8 @@ export interface SessionView {
 	needsInput: boolean;
 	/** Launched with a message that has not been taken for a minute. */
 	unheard: boolean;
+	/** The call the workflow guard refuses again and again, in words. */
+	stuck: string | null;
 	rail: Rail;
 	end: SessionEnd | null;
 	showStatusBadge: boolean;
@@ -226,6 +229,7 @@ export function buildView(
 		livenessClass: livenessClassOf(s, stale),
 		needsInput,
 		unheard,
+		stuck: s.guard_stuck && !s.match_snippet ? stuckShort(s.guard_stuck) : null,
 		rail: railOf(s, needsInput || unheard, stale, end),
 		end,
 		showStatusBadge: s.status === 'new',

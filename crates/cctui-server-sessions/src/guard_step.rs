@@ -14,8 +14,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use cctui_proto::api::guard_step::GuardTransitionRequest;
-use cctui_proto::guard_step::GuardStepState;
+use cctui_proto::guard_step::{GuardAgain, GuardCalls, GuardStepState, STEP_EXITED};
 use cctui_proto::ws::ServerEvent;
+use cctui_server_kernel::notify_types::{self, NewNotification};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -183,10 +184,92 @@ async fn delete(pool: &PgPool, session_id: &str) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// `GET /api/v1/sessions/{id}/guard` — the mirrored step, `null` for a
-/// session whose pod runs no guard (or has not reported yet).
-pub async fn guard_step(Path(session_id): Path<String>) -> Json<Option<GuardStepState>> {
-    Json(lookup(&session_id).await)
+/// The call the session is stuck on, as far as this replica knows.
+#[must_use]
+pub fn stuck_on(session_id: &str) -> Option<GuardAgain> {
+    mirror().get(session_id).and_then(|state| state.stuck_on().cloned())
+}
+
+/// Raise a notice when the guard starts to refuse the same call again and again: one per session,
+/// step and call. `machine_id` is the machine that reports `now`.
+pub async fn notice_stuck<S: SessionsContext>(
+    state: &S,
+    machine_id: uuid::Uuid,
+    session_id: &str,
+    now: &GuardStepState,
+) {
+    let Some(again) = now.stuck_on() else { return };
+    let same = |last: &GuardAgain| last.step == again.step && last.call == again.call;
+    if stuck_on(session_id).is_some_and(|last| same(&last)) {
+        return;
+    }
+    let key = format!("guard:{session_id}:{}:{}", again.step, again.call);
+    let session: Result<Option<(Option<uuid::Uuid>, Option<String>)>, _> = sqlx::query_as(
+        "SELECT COALESCE(m.user_id, s.user_id), s.session_name \
+         FROM sessions s LEFT JOIN machines m ON m.id = s.machine_uuid \
+         WHERE s.id = $1 AND s.machine_uuid = $2 \
+           AND NOT EXISTS (SELECT 1 FROM notifications WHERE session_id = $1 AND collapse_key = $3)",
+    )
+    .bind(session_id)
+    .bind(machine_id)
+    .bind(&key)
+    .fetch_optional(state.pool())
+    .await;
+    match session {
+        Ok(Some((Some(owner), name))) => {
+            let name = name.unwrap_or_else(|| session_id.to_owned());
+            state.alert(NewNotification {
+                tags: Some("warning".to_owned()),
+                collapse_key: Some(key),
+                session_id: Some(session_id.to_owned()),
+                body: Some(format!("{name}: step {}, {} times", again.step, again.times)),
+                ..NewNotification::new(
+                    owner,
+                    notify_types::kind::SESSION_STUCK,
+                    format!("Stopped by the guard: {}", again.call),
+                )
+            });
+        }
+        Ok(_) => {}
+        Err(err) => tracing::warn!(%err, %session_id, "guard notice not raised"),
+    }
+}
+
+/// The state of a session that is over, from the counts its transcript keeps.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn from_transcript(
+    pool: &PgPool,
+    session_id: &str,
+) -> Result<Option<GuardStepState>, sqlx::Error> {
+    let calls: Option<sqlx::types::Json<GuardCalls>> = sqlx::query_scalar(
+        "SELECT e.payload->'calls' FROM sessions s \
+         JOIN LATERAL (SELECT payload FROM stream_events \
+              WHERE session_id = s.id AND event_type = 'message' \
+                AND payload->>'marker' = 'cctui/guard-watched' \
+                AND jsonb_typeof(payload->'calls') = 'object' \
+              ORDER BY created_at DESC LIMIT 1) e ON true \
+         WHERE s.id = $1 AND (s.ended_at IS NOT NULL OR s.status IN ('inactive', 'archived'))",
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(calls.map(|calls| GuardStepState {
+        step: STEP_EXITED,
+        calls: Some(GuardCalls { again: None, ..calls.0 }),
+        ..GuardStepState::default()
+    }))
+}
+
+/// `GET /api/v1/sessions/{id}/guard` — the mirrored step, `null` for a session whose pod runs no
+/// guard (or has not reported yet). A session that is over answers with what was refused in it.
+pub async fn guard_step<S: SessionsContext>(
+    State(state): State<S>,
+    Path(session_id): Path<String>,
+) -> Result<Json<Option<GuardStepState>>, AppError> {
+    if let Some(live) = lookup(&session_id).await {
+        return Ok(Json(Some(live)));
+    }
+    Ok(Json(from_transcript(state.pool(), &session_id).await?))
 }
 
 /// `POST /api/v1/sessions/{id}/guard/transition` — ask the pod's guard to

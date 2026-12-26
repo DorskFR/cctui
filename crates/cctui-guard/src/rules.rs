@@ -1,7 +1,7 @@
 //! Rule evaluation: Bash segment splitting, git-flag normalization, and the
 //! allow/disallow keyword matcher.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 mod substitution;
 
@@ -762,6 +762,42 @@ fn check_command(
         return (false, format!("'{kw}' is disallowed in this step"));
     }
     (true, String::new())
+}
+
+/// Each command of a refused shell line that the rules refuse by itself, as they read it, with the
+/// reason. Empty when only the line as a whole breaks a rule. Where one needs full `Bash`, the rest
+/// may be the text of a here-document, and `Bash` allows what is missing anyway.
+pub(crate) fn refused_commands(
+    cmd: &str,
+    allowed: &[String],
+    disallowed: &[String],
+) -> Vec<(String, String)> {
+    let mut refused: Vec<(String, String)> = Vec::new();
+    for seg in segments_to_judge(cmd) {
+        let (ok, reason) = check_rules("Bash", &json!({ "command": seg }), allowed, disallowed);
+        let seg = normalize_bash_segment(&seg);
+        if !ok && !refused.iter().any(|(known, _)| *known == seg) {
+            refused.push((seg, reason));
+        }
+    }
+    let shell = refused.iter().position(|(_, reason)| reason.contains("requires 'Bash'"));
+    if let Some(shell) = shell.map(|at| refused[at].0.clone()) {
+        refused.retain(|(seg, reason)| *seg == shell || reason.contains("is disallowed in"));
+    }
+    // Forbidden however long the list gets, as in a substitution.
+    let input = json!({ "command": cmd });
+    let (ok, reason) = check_rules("Bash", &input, &["Bash".to_owned()], disallowed);
+    if !ok && !refused.iter().any(|(_, known)| *known == reason) {
+        refused.push((cmd.to_owned(), reason));
+    }
+    refused
+}
+
+/// A command without the variables set in front of it.
+pub(crate) fn without_env(cmd: &str) -> String {
+    let words = shlex::split(cmd).unwrap_or_default();
+    let set = words.iter().take_while(|w| *w == "env" || is_env_assignment(w)).count();
+    words[set..].join(" ")
 }
 
 /// Check whether a tool call is permitted under the current step's rules.

@@ -318,8 +318,12 @@ transitions) up to the server on registration and on every change; the webui
 header shows it and can request a move, which the server relays back down as
 a `POST /transition`. Beside the step stands what the guard does about the session's tools, going by the
 calls that reach it (`GET /calls`): *enforced*, *watched*, or *unchecked* when the session ran commands or
-changed files and the guard was not asked, or is no longer asked. Until the first such call it is *not known*. What was only watched is counted per step, tool and rule, and written into the
-transcript as a hidden `cctui/guard-watched` marker, without the calls themselves. The guard stays the only authority: cctui mirrors and
+changed files and the guard was not asked, or is no longer asked. Until the first such call it is *not known*. The calls are counted per step, and what a step
+refuses, or would refuse while it is only watched, also by the command's or tool's name, with the word its
+`[allowed]` list lacks. These counts go up with the step (`calls`) and are written into the transcript as a
+hidden `cctui/guard-watched` marker, from which `GET /sessions/{id}/guard` answers once the session is over;
+arguments are never kept. The same call refused three times in one step is said on the session's row and in
+the bell. The guard stays the only authority: cctui mirrors and
 asks, it never decides a step. If the guard ends before the job is done, the entrypoint stops the job and
 says so in its end reason.
 

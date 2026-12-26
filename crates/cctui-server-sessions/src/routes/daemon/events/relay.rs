@@ -40,6 +40,7 @@ pub async fn on_relay_event<S: SessionsContext>(
             });
         }
         AdapterEvent::GuardStepState { local_id, state: step } => {
+            crate::guard_step::notice_stuck(state, machine_id, &local_id, &step).await;
             crate::guard_step::record_and_broadcast(state.bus(), local_id, step);
         }
         AdapterEvent::ReplyHeld { command_id, .. } => {

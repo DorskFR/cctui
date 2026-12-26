@@ -63,3 +63,16 @@ describe('the session row status tag', () => {
 		expect(buildView(row({ status: 'archived' }), OPTS).showStatusBadge).toBe(false);
 	});
 });
+
+describe('a session the guard stops', () => {
+	const guard_stuck = { step: 1, call: 'git push', times: 3 };
+
+	it('says on its row what it is stuck on, and nothing without it', () => {
+		expect(buildView(row({ guard_stuck }), OPTS).stuck).toBe('guard refused git push, 3 times');
+		expect(buildView(row({}), OPTS).stuck).toBeNull();
+	});
+
+	it('keeps the match of a search in view', () => {
+		expect(buildView(row({ guard_stuck, match_snippet: 'found' }), OPTS).stuck).toBeNull();
+	});
+});

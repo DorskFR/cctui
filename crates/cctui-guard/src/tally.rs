@@ -1,7 +1,7 @@
 //! Counts of the calls that reach the guard, and what the rules made of them.
 //!
 //! The ones that were only watched count apart. Of a call only its tool's name is kept, of a refused
-//! one also the command's.
+//! one also the names of the commands that were refused.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
@@ -27,8 +27,31 @@ struct Counts {
 struct Judged {
     /// Calls per step.
     calls: BTreeMap<i64, u64>,
-    /// Calls a rule forbids, per step, tool and rule.
-    refused: BTreeMap<(i64, &'static str, String), u64>,
+    /// Those of them a rule refuses.
+    stopped: BTreeMap<i64, u64>,
+    refused: BTreeMap<Entry, u64>,
+}
+
+/// The step, the tool and what was refused.
+type Entry = (i64, &'static str, Refused);
+
+/// One thing the rules refuse. A line of several commands can hold more than one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Refused {
+    /// The command or the tool, without arguments. Empty for what no longer fits into the counts.
+    pub call: String,
+    rule: String,
+    /// The step forbids it by name; it is not only missing in the list.
+    forbidden: bool,
+}
+
+impl Refused {
+    #[must_use]
+    pub fn new(call: String, reason: &str) -> Self {
+        let forbidden = reason.ends_with(" is disallowed in this step")
+            || reason == "All tools blocked in this step";
+        Self { call, rule: rule_of(reason), forbidden }
+    }
 }
 
 impl Judged {
@@ -36,17 +59,30 @@ impl Judged {
         let refused: Vec<_> = self
             .refused
             .iter()
-            .map(|((step, tool, rule), calls)| {
-                json!({ "step": step, "tool": tool, "rule": rule, "calls": calls })
+            .map(|((step, tool, what), calls)| {
+                json!({
+                    "step": step, "tool": tool, "rule": what.rule, "call": what.call,
+                    "forbidden": what.forbidden, "calls": calls,
+                })
             })
             .collect();
-        json!({ "judged": self.calls, "refused": refused })
+        json!({ "judged": self.calls, "stopped": self.stopped, "refused": refused })
+    }
+
+    fn add(&mut self, step: i64, tool: &'static str, what: Refused) {
+        let mut entry = (step, tool, what);
+        if self.refused.len() >= ENTRIES && !self.refused.contains_key(&entry) {
+            entry.2 = Refused { call: String::new(), rule: "other".to_owned(), forbidden: false };
+        }
+        *self.refused.entry(entry).or_default() += 1;
     }
 }
 
 /// So many refusals of the same thing in one step are worth a person's look.
 const AGAIN_AND_AGAIN: u64 = 3;
 const NAMES: usize = 64;
+/// So many different refusals are told apart.
+const ENTRIES: usize = 128;
 
 impl Tally {
     pub fn asked(&self, dialect: Dialect, watched: bool) {
@@ -57,13 +93,17 @@ impl Tally {
         drop(counts);
     }
 
-    /// A call was judged; `reason` is why the rules refuse it, or would if it were not only `watched`.
-    pub fn judged(&self, step: i64, tool: &str, reason: Option<&str>, watched: bool) {
+    /// A call was judged; `refused` is what the rules refuse of it, or would if it were not only
+    /// `watched`.
+    pub fn judged(&self, step: i64, tool: &str, refused: Vec<Refused>, watched: bool) {
         let mut counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let judged = if watched { &mut counts.watched } else { &mut counts.bound };
         *judged.calls.entry(step).or_default() += 1;
-        if let Some(reason) = reason {
-            *judged.refused.entry((step, tool_of(tool), rule_of(reason))).or_default() += 1;
+        if !refused.is_empty() {
+            *judged.stopped.entry(step).or_default() += 1;
+        }
+        for what in refused {
+            judged.add(step, tool_of(tool), what);
         }
     }
 
@@ -146,7 +186,9 @@ fn rule_of(reason: &str) -> String {
         reason
     } else if reason.contains("requires 'Bash'") {
         "needs 'Bash'"
-    } else if reason.contains("not in allowed list") {
+    } else if reason.contains("not in allowed list")
+        || reason.contains("is not in the allowed list")
+    {
         "not allowed"
     } else {
         "other"
@@ -172,6 +214,8 @@ mod tests {
             let (ok, reason) = check_rules("Bash", &input, &words(allowed), &words(disallowed));
             assert!(!ok);
             assert_eq!(rule_of(&reason), rule, "{reason}");
+            let forbidden = Refused::new(String::new(), &reason).forbidden;
+            assert_eq!(forbidden, rule != "not allowed", "{reason}");
         }
         let input = json!({ "command": "ls $(hunter2)" });
         let (_, reason) = check_rules("Bash", &input, &words(&["ls"]), &[]);
@@ -194,11 +238,14 @@ mod tests {
         tally.asked(Dialect::Claude, true);
         tally.asked(Dialect::Codex, false);
         tally.asked(Dialect::Codex, false);
-        tally.judged(1, "Bash", None, true);
-        tally.judged(1, "Bash", Some("'rm' is disallowed in this step"), true);
-        tally.judged(1, "Bash", Some("'rm' is disallowed in this step"), true);
-        tally.judged(2, "Edit", Some("Tool not in allowed list for this step"), true);
-        tally.judged(1, "Codex", None, false);
+        let rm = || Refused::new("rm".to_owned(), "'rm' is disallowed in this step");
+        let missing =
+            |call: &str| Refused::new(call.to_owned(), "Tool not in allowed list for this step");
+        tally.judged(1, "Bash", vec![], true);
+        tally.judged(1, "Bash", vec![rm()], true);
+        tally.judged(1, "Bash", vec![rm(), missing("cat")], true);
+        tally.judged(2, "Edit", vec![missing("Edit")], true);
+        tally.judged(1, "Codex", vec![], false);
         assert_eq!(
             tally.report(),
             json!({
@@ -208,15 +255,34 @@ mod tests {
                 },
                 "watched": {
                     "judged": { "1": 3, "2": 1 },
+                    "stopped": { "1": 2, "2": 1 },
                     "refused": [
-                        { "step": 1, "tool": "Bash", "rule": "'rm' is disallowed", "calls": 2 },
-                        { "step": 2, "tool": "Edit", "rule": "not allowed", "calls": 1 },
+                        { "step": 1, "tool": "Bash", "rule": "not allowed", "call": "cat",
+                          "forbidden": false, "calls": 1 },
+                        { "step": 1, "tool": "Bash", "rule": "'rm' is disallowed", "call": "rm",
+                          "forbidden": true, "calls": 2 },
+                        { "step": 2, "tool": "Edit", "rule": "not allowed", "call": "Edit",
+                          "forbidden": false, "calls": 1 },
                     ],
                 },
-                "bound": { "judged": { "1": 1 }, "refused": [] },
+                "bound": { "judged": { "1": 1 }, "stopped": {}, "refused": [] },
                 "again": null,
             })
         );
+    }
+
+    #[test]
+    fn the_kinds_of_refusals_are_bounded() {
+        let tally = Tally::default();
+        for n in 0..ENTRIES * 2 {
+            let missing = Refused::new(format!("tool{n}"), "Tool not in allowed list");
+            tally.judged(1, "Bash", vec![missing], true);
+        }
+        let report = tally.report();
+        let refused = report["watched"]["refused"].as_array().unwrap();
+        assert_eq!(refused.len(), ENTRIES + 1);
+        let rest = refused.iter().find(|r| r["call"] == "").unwrap();
+        assert_eq!(rest["calls"], ENTRIES, "the rest is still counted");
     }
 
     #[test]
