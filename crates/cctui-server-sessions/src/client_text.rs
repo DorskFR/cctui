@@ -214,6 +214,7 @@ impl<S: SessionsContext> Merge<S> {
         self.show(&session, deltas);
     }
 
+    #[tracing::instrument(target = "otel", skip_all)]
     async fn on_request(
         &mut self,
         session: &str,
