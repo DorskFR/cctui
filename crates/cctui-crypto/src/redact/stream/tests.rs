@@ -140,12 +140,20 @@ fn a_short_pattern_over_words_holds_no_more_than_it_can_reach() {
 
 #[test]
 fn a_pattern_that_can_match_a_space_is_told_from_one_that_cannot() {
-    for regex in
-        [r"NEST \d+", r"a.c", r"pass:\s*\S+", r"x[^,]+", r"\D{9}", r"[[:print:]]+", r"a\u{20}b"]
-    {
+    for regex in [
+        r"NEST \d+",
+        r"a.c",
+        r"pass:\s*\S+",
+        r"x[^,]+",
+        r"\D{9}",
+        r"[[:print:]]+",
+        r"a\u{20}b",
+        r"a\\.b",
+    ] {
         assert!(matches_over_words(regex), "{regex}");
     }
-    for regex in [r"NEST-\d{4}", r"acme\.com/\w+", r"tok_\S+", r"key-[^\s,]+"] {
+    for regex in [r"NEST-\d{4}", r"acme\.com/\w+", r"tok_\S+", r"key-[^\s,]+", r"a\\\.b", r"a\\sb"]
+    {
         assert!(!matches_over_words(regex), "{regex}");
     }
 }

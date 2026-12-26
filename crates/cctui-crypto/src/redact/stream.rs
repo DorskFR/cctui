@@ -60,7 +60,7 @@ const REACH_MAX: usize = 256;
 
 /// Rather too often than once too few: a wrong yes only makes the text come later.
 fn matches_over_words(regex: &str) -> bool {
-    let regex = regex.replace(r"\.", "").replace(r"[^\s", "[");
+    let regex = regex.replace(r"\\", "_").replace(r"\.", "").replace(r"[^\s", "[");
     let escapes = [r"\s", r"\W", r"\D", r"\n", r"\r", r"\t", r"\v", r"\f", r"\a"];
     let codes = [r"\x", r"\u", r"\U", r"\p", r"\P", r"\0"];
     regex.contains(char::is_whitespace)

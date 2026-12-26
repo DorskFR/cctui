@@ -542,24 +542,7 @@ impl ReplyJob {
         let at_once = socket::take_known_empty(short, self.started);
         let may_clear = !had_pending_ask && !self.busy;
         if may_clear {
-            let looked = std::time::Instant::now();
-            let mut clear = socket::attach_clear_composer_unless_empty(sock, short, at_once).await;
-            let ms = u64::try_from(looked.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let way = clear.as_ref().map_or("question_or_error", |clear| clear.as_str());
-            tracing::info!(%short, way, ms, "look at the composer before a message");
-            if matches!(&clear, Err(err) if err.is::<socket::QuestionOpen>()) {
-                self.wait_for_answer().await?;
-                clear = socket::attach_clear_composer_unless_empty(sock, short, false).await;
-            }
-            let clear = match clear {
-                Err(err) if err.is::<socket::QuestionOpen>() => return Err(err),
-                clear => clear,
-            };
-            let outcome = clear.unwrap_or_else(|err| {
-                tracing::warn!(%err, %short, "failed to clear composer before reply");
-                socket::ComposerClear::Cleared
-            });
-            tracing::debug!(%short, composer_clear = outcome.as_str(), "pre-reply clear");
+            let outcome = self.empty_composer(at_once).await?;
             hop(match outcome {
                 socket::ComposerClear::SeenAtOnce => "composer empty at once",
                 socket::ComposerClear::Skipped => "composer empty on screen",
@@ -592,6 +575,30 @@ impl ReplyJob {
             socket::note_composer_emptied(short, epoch, self.started);
         }
         Ok(())
+    }
+
+    /// Leave nothing in the composer that the text could be glued to, and wait out a menu.
+    async fn empty_composer(&self, at_once: bool) -> anyhow::Result<socket::ComposerClear> {
+        let (sock, short) = (self.sock.as_path(), self.short.as_str());
+        let looked = std::time::Instant::now();
+        let mut clear = socket::attach_clear_composer_unless_empty(sock, short, at_once).await;
+        let ms = u64::try_from(looked.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let way = clear.as_ref().map_or("question_or_error", |clear| clear.as_str());
+        tracing::info!(%short, way, ms, "look at the composer before a message");
+        if matches!(&clear, Err(err) if err.is::<socket::QuestionOpen>()) {
+            self.wait_for_answer().await?;
+            clear = socket::attach_clear_composer_unless_empty(sock, short, false).await;
+        }
+        let clear = match clear {
+            Err(err) if err.is::<socket::QuestionOpen>() => return Err(err),
+            clear => clear,
+        };
+        let outcome = clear.unwrap_or_else(|err| {
+            tracing::warn!(%err, %short, "failed to clear composer before reply");
+            socket::ComposerClear::Cleared
+        });
+        tracing::debug!(%short, composer_clear = outcome.as_str(), "pre-reply clear");
+        Ok(outcome)
     }
 
     /// The `reply` op, tried again while the worker is starting. Returns what a submit is
@@ -646,6 +653,11 @@ impl ReplyJob {
                 .resume_if_hibernated(sock, short, &self.local_id, &self.env)
                 .await
                 .map_err(WorkerDown)?;
+            // The new worker may stand in a dialog, or have a draft restored.
+            self.empty_composer(false).await?;
+            if let Some(patience) = &self.patience {
+                patience.begin();
+            }
         }
     }
 
@@ -1776,10 +1788,15 @@ mod restart_tests {
     const RESTARTING: &str =
         "{\"ok\":false,\"code\":\"ERESPAWNING\",\"error\":\"the session is still starting\"}\n";
 
-    /// Refuses the first `refused` replies as claude 2.1.358 does; returns every op it got.
+    const TRUST: &str = "\x1b[?2026h\x1b[2J\x1b[HDo you trust this folder?\r\n\u{276f} 1. Yes, \
+         proceed\r\n  2. No, exit\r\nEnter to confirm\x1b[?2026l";
+
+    /// Refuses the first `refused` replies as claude 2.1.358 does, and shows `screen` to whoever
+    /// attaches; returns every op it got.
     fn restarting_daemon(
         sock: &std::path::Path,
         refused: usize,
+        screen: &'static str,
     ) -> (tokio::task::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
         let listener = tokio::net::UnixListener::bind(sock).unwrap();
         let ops = Arc::new(Mutex::new(Vec::new()));
@@ -1803,16 +1820,27 @@ mod restart_tests {
                     }
                 };
                 write.write_all(ack.as_bytes()).await.unwrap();
+                if op == "attach" {
+                    let _ = write.write_all(screen.as_bytes()).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
             }
         });
         (server, ops)
     }
 
     async fn send(refused: usize) -> (anyhow::Result<()>, usize, Vec<String>) {
+        send_onto(refused, "").await
+    }
+
+    async fn send_onto(
+        refused: usize,
+        screen: &'static str,
+    ) -> (anyhow::Result<()>, usize, Vec<String>) {
         let (driver, mut events) = super::super::test_support::driver();
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("control.sock");
-        let (server, ops) = restarting_daemon(&sock, refused);
+        let (server, ops) = restarting_daemon(&sock, refused, screen);
         let short = format!("s-{}", uuid::Uuid::new_v4());
         let mut job = driver.reply_job_for(
             &sock,
@@ -1851,6 +1879,13 @@ mod restart_tests {
         let err = sent.unwrap_err();
         assert!(err.is::<NotBack>(), "{err}");
         assert_eq!(said, [NOT_BACK_TEXT]);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_typed_into_a_dialog_the_new_worker_stands_in() {
+        let (sent, replies, _) = send_onto(1, TRUST).await;
+        assert!(sent.unwrap_err().is::<socket::QuestionOpen>());
+        assert_eq!(replies, 1, "the refused one alone");
     }
 }
 
