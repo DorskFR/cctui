@@ -506,6 +506,12 @@ tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 
 [[route]]
+id = "get_dispatch_records_worker_jobs"
+# GET /dispatch-records/worker-jobs — Worker jobs that were lost and need the user, and those waiting for room on a node.
+tui = "waived"
+reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
+
+[[route]]
 id = "post_dispatch_records_by_id_redispatch"
 # POST /dispatch-records/{id}/redispatch — Send a recorded dispatch again as a new dispatch.
 tui = "waived"

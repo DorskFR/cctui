@@ -339,6 +339,8 @@ pub const ROUTES: &[Route] = routes! {
         "List dispatch targets available for a spawn.";
     "get_dispatch_records_failed": Get "/dispatch-records/failed" gives "FailedDispatch[]",
         "Dispatches the dispatcher refused or whose worker never ran to a session.";
+    "get_dispatch_records_worker_jobs": Get "/dispatch-records/worker-jobs" gives "WorkerJobs",
+        "Worker jobs that were lost and need the user, and those waiting for room on a node.";
     "post_dispatch_records_by_id_redispatch": Post "/dispatch-records/{id}/redispatch" gives "DispatchResponse",
         "Send a recorded dispatch again as a new dispatch.";
     "post_dispatch_records_by_id_dismiss": Post "/dispatch-records/{id}/dismiss",

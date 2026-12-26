@@ -1613,6 +1613,12 @@ still suspended, `deduplicated` carries
 `queue_position` too. `queue_position` counts the profile's suspended Jobs
 oldest first, the order they are resumed in.
 
+A worker whose pod no node has room for (the scheduler names memory, cpu or
+disk) waits the same way: its pod stays at the scheduler, its status is
+`queued` with what it waits for and since when, and the wait is not taken from
+its `timeout`. After 4 hours it fails with `no room for …` and its Job is
+deleted. A pod that is `Pending` for another reason fails after 300 s.
+
 A `409` means the `session_id` belongs to a session of another user.
 
 A `502` means nothing was placed: the dispatcher was offline or refused the

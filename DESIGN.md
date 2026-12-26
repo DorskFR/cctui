@@ -89,6 +89,23 @@ Check every screen against these before it ships.
   title sits 16px above its subtitle, and the title group 24px above the
   content.
 
+## Lost and waiting worker jobs
+
+The session list opens with two short sections, each shown only when it has
+something (`routes/sessions/WorkerJobRows.svelte`):
+
+- **Needs you**: one card per worker job that was lost (out of memory, evicted,
+  killed, never started, no room for hours). A job that ended normally, was
+  stopped by a person or was refused at once has none. A card says what ended
+  the job and after how long, how far it got, and links its session. "Not
+  known" is said where the log can't tell; never guess.
+- **Waiting for room**: jobs no node has room for, with what they wait for and
+  since when. Nothing to press.
+
+A lost job is never repeated by itself: only its button starts it, once. When
+the job had already posted, the button says so in its own label. The card goes
+when it is dismissed, run again, or when its trigger starts the same job.
+
 ## Settings rows
 
 Every setting is a `SettingRow` and reads the same way, so a page can be

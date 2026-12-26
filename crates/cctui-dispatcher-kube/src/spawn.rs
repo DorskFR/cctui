@@ -48,12 +48,16 @@ mod guard_pod;
 mod handle;
 mod queue_hold;
 mod registry;
+mod room;
+#[cfg(test)]
+mod room_flow_tests;
 mod worker_exit;
 
 pub use registry::DispatchRegistry;
 
-/// A pod wedged `Pending` longer than this (no schedulable node / image still
-/// failing to pull) is reported `Failed` rather than `Running`.
+/// A pod wedged `Pending` longer than this (no node it may use / image still
+/// failing to pull) is reported `Failed` rather than `Running`. One that only
+/// lacks room waits longer: see [`room`].
 const PENDING_FAILURE_SECS: i64 = 300;
 
 /// Auto-reap a finished worker Job (`Complete`/`Failed`) this many seconds after
@@ -829,7 +833,10 @@ impl Spawner {
             }
         }
 
-        let queued: Vec<&Job> = by_profile.values().flat_map(|(_, q)| q.iter().copied()).collect();
+        let running: Vec<&Job> = by_profile.values().flat_map(|(r, _)| r.iter().copied()).collect();
+        let mut queued: Vec<&Job> =
+            by_profile.values().flat_map(|(_, q)| q.iter().copied()).collect();
+        queued.extend(self.keep_waiting_jobs(&running).await);
         self.hold_queued(&queued, holds).await;
 
         let profiles: Api<WorkerProfile> = Api::namespaced(self.client.clone(), &self.namespace);
@@ -1077,6 +1084,9 @@ impl Spawner {
                 if let Some(oom) = self.pod_oom_reason(&job).await {
                     return Ok((HandleState::Failed, Some(oom)));
                 }
+                if let Some(evicted) = self.pod_eviction(&job).await {
+                    return Ok((HandleState::Failed, Some(evicted)));
+                }
                 if let Some(message) = self.worker_termination_message(&job).await {
                     return Ok((HandleState::Failed, Some(message)));
                 }
@@ -1090,10 +1100,11 @@ impl Spawner {
         }
         // Job not terminal — look for a doomed pod the Job condition won't
         // surface until backoff is exhausted.
-        Ok(self
-            .pod_failure_reason(&job)
-            .await
-            .map_or((HandleState::Running, None), |reason| (HandleState::Failed, Some(reason))))
+        if let Some(reason) = self.pod_failure_reason(&job).await {
+            return Ok((HandleState::Failed, Some(reason)));
+        }
+        let wait = self.room_wait(&job).await;
+        Ok(wait.map_or((HandleState::Running, None), |w| (HandleState::Queued, Some(w))))
     }
 
     async fn worker_queue_position(&self, handle: &str) -> Option<u32> {
@@ -1132,6 +1143,22 @@ impl Spawner {
     /// listing error reads as no OOM kill, so the status still answers.
     async fn pod_oom_reason(&self, job: &Job) -> Option<String> {
         oom_killed(&self.pods().list(&pods_of(job)).await.ok()?.items)
+    }
+
+    /// What the Job's pod waits for when no node has room for it.
+    async fn room_wait(&self, job: &Job) -> Option<String> {
+        let pods = self.pods().list(&pods_of(job)).await.ok()?.items;
+        let now = k8s_openapi::jiff::Timestamp::now();
+        pods.iter().find_map(|pod| match room::of_pod(pod, now)? {
+            room::Room::Waiting(wait) => Some(wait.to_string()),
+            room::Room::GivenUp(_) => None,
+        })
+    }
+
+    /// Why the cluster took the Job's pod off its node, which the Job's backoff
+    /// condition hides.
+    async fn pod_eviction(&self, job: &Job) -> Option<String> {
+        self.pods().list(&pods_of(job)).await.ok()?.items.iter().find_map(eviction)
     }
 
     /// Inspect the Job's pods for a terminal-but-not-yet-Job-Failed condition:
@@ -1180,13 +1207,21 @@ impl Spawner {
             // Pod wedged Pending (unschedulable / image still pulling) past the
             // grace window: treat as failed so an unschedulable Job doesn't read
             // as alive forever.
-            if status.phase.as_deref() == Some("Pending")
-                && let Some(created) = pod.metadata.creation_timestamp.as_ref()
-            {
-                let age = k8s_openapi::jiff::Timestamp::now().duration_since(created.0).as_secs();
-                if age >= PENDING_FAILURE_SECS {
-                    return Some(format!("pod pending for {age}s (unschedulable?)"));
+            if status.phase.as_deref() == Some("Pending") {
+                let now = k8s_openapi::jiff::Timestamp::now();
+                match room::of_pod(&pod, now) {
+                    Some(room::Room::GivenUp(no_room)) => return Some(no_room.to_string()),
+                    Some(room::Room::Waiting(_)) => continue,
+                    None => {}
                 }
+                if let Some(age) =
+                    room::pending_secs(&pod, now).filter(|age| *age >= PENDING_FAILURE_SECS)
+                {
+                    return Some(pending_reason(&pod, age));
+                }
+            }
+            if let Some(evicted) = eviction(&pod) {
+                return Some(evicted);
             }
             if status.phase.as_deref() == Some("Failed") {
                 return Some(status.reason.clone().unwrap_or_else(|| "pod failed".to_owned()));
@@ -1332,6 +1367,38 @@ fn oom_killed(pods: &[Pod]) -> Option<String> {
             })
             .map(|cs| oom_reason(memory_limit(pod, &cs.name)))
     })
+}
+
+/// A wedged pod's age, with what the scheduler says about it.
+fn pending_reason(pod: &Pod, age: i64) -> String {
+    let conditions = pod.status.as_ref().and_then(|s| s.conditions.as_deref()).unwrap_or_default();
+    let why = conditions
+        .iter()
+        .find(|c| c.type_ == "PodScheduled" && c.status == "False")
+        .and_then(|c| c.message.as_deref());
+    format!("pod pending for {age}s ({})", why.unwrap_or("unschedulable?"))
+}
+
+/// Why the cluster ended a pod itself: node pressure, preemption, a drain or a
+/// node shutdown.
+fn eviction(pod: &Pod) -> Option<String> {
+    let status = pod.status.as_ref()?;
+    let by_node = status
+        .reason
+        .as_deref()
+        .filter(|r| {
+            matches!(*r, "Evicted" | "Preempting" | "NodeLost" | "NodeShutdown" | "Terminated")
+        })
+        .map(|_| status.message.as_deref());
+    let disrupted = || {
+        let found = status.conditions.iter().flatten();
+        found
+            .into_iter()
+            .find(|c| c.type_ == "DisruptionTarget" && c.status == "True")
+            .map(|c| c.message.as_deref().or(c.reason.as_deref()))
+    };
+    let why = by_node.or_else(disrupted)?;
+    Some(why.map_or_else(|| "Evicted".to_owned(), |why| format!("Evicted: {}", why.trim())))
 }
 
 /// `OOMKilled`, naming the limit the container ran into when it is known.

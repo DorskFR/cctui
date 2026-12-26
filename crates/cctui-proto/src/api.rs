@@ -54,6 +54,7 @@ pub mod usage_history;
 pub mod version;
 pub mod waiting;
 pub mod webhooks;
+pub mod worker_jobs;
 
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
