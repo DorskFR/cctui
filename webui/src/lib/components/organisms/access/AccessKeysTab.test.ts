@@ -95,7 +95,7 @@ afterEach(() => {
 });
 
 describe('a program key', () => {
-	const bound = { profile_id: 'p1', profile_name: 'kestrel', machine_id: 'm1', machine_name: 'desk', working_dir: '/home/me/kestrel', usable: true };
+	const bound = { profile_id: 'p1', profile_name: 'kestrel', machine_id: 'm1', machine_name: 'desk', working_dir: '/home/me/kestrel', usable: true, allowed_tools: [] as string[] };
 
 	it('says what it is bound to, has no scopes to edit, and warns once it is dead', () => {
 		state.rows = [row('k1', 'Kestrel', { kind: 'client', scopes: [], client: bound })];
@@ -140,6 +140,49 @@ describe('a program key', () => {
 		expect([user, label]).toEqual(['u1', 'Kestrel']);
 		expect(client).toEqual({ profile_id: 'p1', machine_id: 'm1', working_dir: '/home/me/kestrel' });
 		expect(Math.round(((ends as Date).getTime() - Date.now()) / 86_400_000)).toBe(90);
+	});
+
+	it('says in words which tools it uses without asking', () => {
+		const client = { ...bound, allowed_tools: ['mcp__kestrel__turn', 'mcp__notes__*'] };
+		state.rows = [row('k1', 'Kestrel', { kind: 'client', scopes: [], client })];
+		render();
+		const words = [m.client_tools_one({ tool: 'turn', server: 'kestrel' }), m.client_tools_all({ server: 'notes' })];
+		expect(document.querySelector('[data-part="client-key"]')?.textContent).toContain(
+			m.client_tools_says({ tools: words.join(', ') })
+		);
+	});
+
+	it('takes named tools of a program, and nothing that would allow more', async () => {
+		state.mintClientKey = vi.fn(async () => ({ key: 'secret' }));
+		render(true, true, { canMint: true });
+		button(m.client_key_new())?.click();
+		flushSync();
+		const set = (el: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, value: string) => {
+			el.value = value;
+			el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true }));
+			flushSync();
+		};
+		const [name, folder] = document.querySelectorAll<HTMLInputElement>('dialog input');
+		const [profile, machine] = document.querySelectorAll<HTMLSelectElement>('dialog select');
+		const tools = document.querySelector<HTMLTextAreaElement>('dialog textarea')!;
+		set(name, 'Kestrel');
+		set(profile, 'p1');
+		set(machine, 'm1');
+		set(folder, '/home/me/kestrel');
+		for (const no of ['*', 'Bash', 'mcp__*', 'mcp__kestrel__t*', 'mcp__cctui__CctuiSend', 'mcp__kestrel__turn Bash']) {
+			set(tools, no);
+			expect(button(m.client_key_make())?.disabled, no).toBe(true);
+			expect(document.querySelector('[data-part="tools-in-words"]'), no).toBeNull();
+		}
+		set(tools, 'mcp__kestrel__turn\nmcp__notes__*, mcp__kestrel__turn');
+		expect(document.querySelector('[data-part="tools-in-words"]')?.textContent).toContain(
+			m.client_tools_all({ server: 'notes' })
+		);
+		button(m.client_key_make())?.click();
+		await vi.waitFor(() => expect(state.mintClientKey).toHaveBeenCalledOnce());
+		expect(vi.mocked(state.mintClientKey).mock.calls[0][2]).toMatchObject({
+			allowed_tools: ['mcp__kestrel__turn', 'mcp__notes__*']
+		});
 	});
 
 	it('is offered only on your own account', () => {

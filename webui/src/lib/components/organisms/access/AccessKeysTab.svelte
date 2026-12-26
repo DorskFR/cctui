@@ -20,6 +20,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { getLocale } from '#lib/paraglide/runtime.js';
 	import ClientKeyModal from './ClientKeyModal.svelte';
+	import { toolWords } from './client-tools.ts';
 	import KeyScopesModal from './KeyScopesModal.svelte';
 	import { keyIcon, lacking, scopeCells, splitRevoked, visibleRows } from './access.logic';
 
@@ -175,6 +176,11 @@
 				>{m.client_key_bound({ profile: k.client.profile_name, machine: k.client.machine_name })}</Text
 			>
 			<Text size="xs" tone="muted" variant="code">{k.client.working_dir}</Text>
+			{#if k.client.allowed_tools?.length}
+				<Text size="xs" tone="muted" title={k.client.allowed_tools.join('\n')}
+					>{m.client_tools_says({ tools: k.client.allowed_tools.map(toolWords).join(', ') })}</Text
+				>
+			{/if}
 		{/if}
 		{#if !k.revoked_at && !k.client?.usable}
 			<Text size="xs" tone="warn">{m.client_key_unusable()}</Text>

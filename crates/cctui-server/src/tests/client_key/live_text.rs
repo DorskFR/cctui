@@ -267,6 +267,9 @@ async fn text_arrives_while_the_answer_is_written() {
     answer.text("Over the ");
     let first = ws.until(is_text).await;
     assert!(!answer.harness.is_finished(), "the upstream still writes");
+    // A socket gets a heartbeat whenever it is due.
+    let first: Vec<_> =
+        first.into_iter().filter(|e| !matches!(e, ServerEvent::Heartbeat { .. })).collect();
     let [ServerEvent::TextDelta { session_id, item_id, delta }] = first.as_slice() else {
         panic!("{first:?}")
     };

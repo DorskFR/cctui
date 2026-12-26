@@ -4,4 +4,8 @@ export type ClientKeyInfo = { profile_id: string, profile_name: string, machine_
 /**
  * `false` once the machine is revoked: the key authenticates nothing.
  */
-usable: boolean, };
+usable: boolean, 
+/**
+ * See [`ClientKeySpec::allowed_tools`].
+ */
+allowed_tools: Array<string>, };

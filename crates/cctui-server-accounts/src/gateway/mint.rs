@@ -1015,7 +1015,38 @@ pub async fn binding_settings(
             None => merged = Some(s),
         }
     }
-    merged
+    match cctui_server_kernel::store::client_keys::allowed_tools(state.pool(), session_id).await {
+        Ok(tools) => with_allowed_tools(merged, &tools),
+        // Without them the session asks.
+        Err(e) => {
+            tracing::error!(%session_id, "db error (allowed tools): {e}");
+            merged
+        }
+    }
+}
+
+/// Claude Code heeds a rule of these settings in a folder nobody trusted, where
+/// one of the folder's own does not count.
+fn with_allowed_tools(
+    settings: Option<serde_json::Value>,
+    tools: &[String],
+) -> Option<serde_json::Value> {
+    if tools.is_empty() {
+        return settings;
+    }
+    let mut settings =
+        settings.filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+    let rules =
+        settings.as_object_mut()?.entry("permissions").or_insert_with(|| serde_json::json!({}));
+    if !rules.is_object() {
+        *rules = serde_json::json!({});
+    }
+    let allow = rules.as_object_mut()?.entry("allow").or_insert_with(|| serde_json::json!([]));
+    if !allow.is_array() {
+        *allow = serde_json::json!([]);
+    }
+    allow.as_array_mut()?.extend(tools.iter().map(|tool| serde_json::json!(tool)));
+    Some(settings)
 }
 
 #[tracing::instrument(
@@ -1543,4 +1574,28 @@ pub async fn session_id_for_token(
         .await
         .ok()
         .flatten()
+}
+
+#[cfg(test)]
+mod allowed_tools_tests {
+    use serde_json::json;
+
+    use super::with_allowed_tools;
+
+    #[test]
+    fn tools_join_the_rules_of_the_account_and_change_no_other() {
+        let tools = ["mcp__a__t".to_owned()];
+        let account = json!({ "model": "opus", "permissions": { "deny": ["EnterWorktree"], "allow": ["Read"] } });
+        assert_eq!(
+            with_allowed_tools(Some(account.clone()), &tools).unwrap(),
+            json!({ "model": "opus",
+                "permissions": { "deny": ["EnterWorktree"], "allow": ["Read", "mcp__a__t"] } })
+        );
+        assert_eq!(with_allowed_tools(Some(account.clone()), &[]), Some(account));
+        assert_eq!(with_allowed_tools(None, &[]), None);
+        assert_eq!(
+            with_allowed_tools(None, &tools).unwrap(),
+            json!({ "permissions": { "allow": ["mcp__a__t"] } })
+        );
+    }
 }
