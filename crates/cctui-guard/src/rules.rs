@@ -32,8 +32,8 @@ pub(crate) fn is_builtin_tool_keyword(kw: &str) -> bool {
     BUILTIN_TOOL_KEYWORDS.contains(&lower.as_str())
 }
 
-/// Whether an allowed list holds built-in tool names and nothing else. Bash is
-/// not judged by those, so such a step lets every shell command run.
+/// Whether an allowed list holds built-in tool names and nothing else, so that it
+/// allows no shell command.
 pub(crate) fn names_only_tools(allowed: &[String]) -> bool {
     !allowed.is_empty() && allowed.iter().all(|kw| is_builtin_tool_keyword(kw))
 }
@@ -761,6 +761,9 @@ pub fn check_rules(
     disallowed: &[String],
 ) -> (bool, String) {
     if tool == "Bash" {
+        if names_only_tools(allowed) {
+            return (false, "'Bash' is not in the allowed list for this step".to_string());
+        }
         let allowed: Vec<String> =
             allowed.iter().filter(|kw| !is_builtin_tool_keyword(kw)).cloned().collect();
         let disallowed: Vec<String> =
@@ -871,6 +874,25 @@ mod tests {
         assert!(ok);
         let (denied, _) = check_rules("mcp__fs__read", &input, &[], &["curlx".to_string()]);
         assert!(!denied);
+    }
+
+    /// A step that names tools and no command allows no command; an empty list allows all.
+    #[test]
+    fn a_list_of_tool_names_allows_no_command() {
+        for allowed in [&["Read"][..], &["read", "Grep", "GLOB"], &["Edit", "Write"]] {
+            for disallowed in [&[][..], &["Write"], &["git push"], &["*"]] {
+                for command in ["ls", "echo read", "read x", "git log"] {
+                    let (ok, why) = bash(command, allowed, disallowed);
+                    assert!(!ok, "{command} {allowed:?} {disallowed:?}");
+                    assert!(why.contains("Bash"), "{why}");
+                }
+            }
+        }
+        assert!(bash("ls", &[], &["Write"]).0, "an empty list allows all");
+        assert!(bash("ls", &["Read", "Bash"], &[]).0);
+        assert!(bash("ls", &["Read", "*"], &[]).0);
+        assert!(bash("git log -1", &["Read", "git log"], &[]).0);
+        assert!(!bash("ls", &["Read", "git log"], &[]).0);
     }
 
     #[test]
