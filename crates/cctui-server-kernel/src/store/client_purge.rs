@@ -468,7 +468,7 @@ mod tests {
     fn a_task_of_the_session_itself_reports_without_a_person() {
         let ok = |more: &[Value]| {
             let turns: Vec<Value> =
-                [user("hello")].into_iter().chain(more.iter().cloned()).collect();
+                std::iter::once(user("hello")).chain(more.iter().cloned()).collect();
             all_sent(&sent(&["hello"]), &turns, ID)
         };
         let own = note(ID, "b3");
