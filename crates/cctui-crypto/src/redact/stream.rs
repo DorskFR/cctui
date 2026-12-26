@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::{CompiledPatterns, redact_string};
 
@@ -65,6 +65,36 @@ pub fn split_streamed_secrets(s: &str, patterns: &CompiledPatterns) -> (String, 
     let emit =
         redact_string(ready, patterns, &mut BTreeMap::new()).unwrap_or_else(|| ready.to_owned());
     (emit, hold.to_owned())
+}
+
+/// Text held back from the delta streams of each session's items.
+///
+/// The item fed last stands at the end. Nothing says that an item is over, and a server without the
+/// turn-end signal gets none, so only the newest are kept.
+#[derive(Default)]
+pub struct Held(HashMap<String, Vec<(String, String)>>);
+
+/// Far more than ever stream at the same time.
+pub const HELD_ITEMS: usize = 64;
+
+impl Held {
+    pub fn take(&mut self, local_id: &str, item_id: &str) -> String {
+        let Some(items) = self.0.get_mut(local_id) else { return String::new() };
+        let at = items.iter().position(|(id, _)| id == item_id);
+        at.map_or_else(String::new, |at| items.remove(at).1)
+    }
+
+    pub fn put(&mut self, local_id: &str, item_id: &str, text: String) {
+        let items = self.0.entry(local_id.to_owned()).or_default();
+        if items.len() >= HELD_ITEMS {
+            items.remove(0);
+        }
+        items.push((item_id.to_owned(), text));
+    }
+
+    pub fn forget(&mut self, local_id: &str) {
+        self.0.remove(local_id);
+    }
 }
 
 #[cfg(test)]

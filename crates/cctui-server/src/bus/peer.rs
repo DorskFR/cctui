@@ -1260,6 +1260,66 @@ mod tests {
         ));
     }
 
+    /// During a rollout a pod without `delta_end` and `literals` reads the batch of
+    /// one that has them, and the other way round.
+    #[test]
+    fn a_pod_before_the_end_of_a_block_reads_the_words_around_it() {
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum OldVoice {
+            Request { user_text: String },
+            Delta { delta: String },
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum OldKnown {
+            Voice { event: OldVoice },
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum OldRelayed {
+            Known(Box<OldKnown>),
+            Unknown(serde::de::IgnoredAny),
+        }
+        let s = || "s".to_owned();
+        let delta = |item_id: &str, delta: &str| VoiceEvent::Delta {
+            session_id: s(),
+            item_id: item_id.into(),
+            delta: delta.into(),
+        };
+        let sent = [
+            VoiceEvent::Request {
+                session_id: s(),
+                request_id: "r".into(),
+                user_text: "go".into(),
+                literals: vec!["hush".into()],
+            },
+            delta("gw:r:0", "Hi"),
+            VoiceEvent::DeltaEnd { session_id: s(), item_id: "gw:r:0".into() },
+            delta("gw:r:1", "there"),
+        ]
+        .map(|e| serde_json::to_string(&WireBusEvent::from(&BusEvent::Voice(e))).unwrap().into());
+        let read: Vec<OldRelayed> = serde_json::from_str(&batch_body(&sent)).unwrap();
+        let read: Vec<_> = read
+            .into_iter()
+            .map(|e| match e {
+                OldRelayed::Known(known) => match *known {
+                    OldKnown::Voice { event: OldVoice::Request { user_text } } => user_text,
+                    OldKnown::Voice { event: OldVoice::Delta { delta } } => delta,
+                },
+                OldRelayed::Unknown(_) => "skipped".into(),
+            })
+            .collect();
+        assert_eq!(read, ["go", "Hi", "skipped", "there"]);
+
+        let old = r#"[{"kind":"voice","event":{"op":"request","session_id":"s","request_id":"r","user_text":"go"}}]"#;
+        let read: Vec<RelayedEvent> = serde_json::from_str(old).unwrap();
+        let [RelayedEvent::Known(known)] = &read[..] else { panic!("{read:?}") };
+        assert!(
+            matches!(&**known, WireBusEvent::Voice { event: VoiceEvent::Request { literals, .. } } if literals.is_empty())
+        );
+    }
+
     /// Cross-replica forwarding keys on the session, so a machine-scoped
     /// frame and a session-scoped one must be told apart from the frame alone.
     #[test]

@@ -10,6 +10,7 @@ cctui-server-sessions/src/auto_followup.rs: claim_intent
 cctui-server-sessions/src/auto_resume.rs: claim_attempt exhaust fire
 cctui-server-sessions/src/brief.rs: last_reply load readable
 cctui-server-sessions/src/client_scope.rs: allows started
+cctui-server-sessions/src/client_text.rs: on_voice
 cctui-server-sessions/src/cold_gate.rs: check
 cctui-server-sessions/src/cold_hold.rs: as_follow_up ask_again claim close decide finish lapse pass_on send_now settle_one tell
 cctui-server-sessions/src/daemon_checkpoints.rs: ack_transcript_mark update_transcript_mark
@@ -72,6 +73,7 @@ cctui-server-voice/src/lib.rs: heir_of permits several take_over
 # Lives as long as a connection or the process, so its span would never end.
 [endless]
 cctui-server-search/src/lib.rs: run
+cctui-server-sessions/src/client_text.rs: run
 cctui-server-sessions/src/routes/daemon/connection.rs: handle read_loop until_ended
 cctui-server-sessions/src/targets/daemon/transport.rs: new outbound_pump
 cctui-server-sessions/src/ws.rs: handle_tui_ws relay_server_frames run_tui_socket sync_then_relay

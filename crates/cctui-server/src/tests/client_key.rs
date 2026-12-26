@@ -22,6 +22,8 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
+mod live_text;
+
 const FOLDER: &str = "/home/alice/kestrel";
 /// Longer than the socket's own check of a program's key.
 const SOCKET_ENDS: Duration = Duration::from_secs(12);

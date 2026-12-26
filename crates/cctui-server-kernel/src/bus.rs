@@ -215,12 +215,20 @@ pub enum VoiceEvent {
         session_id: String,
         request_id: String,
         user_text: String,
+        /// Hidden by the user in this conversation, so an echo of one is masked.
+        #[serde(default)]
+        literals: Vec<String>,
     },
     /// `item_id` is `gw:{request_id}:{block index}`.
     Delta {
         session_id: String,
         item_id: String,
         delta: String,
+    },
+    /// The block is over. A stream that breaks off has none.
+    DeltaEnd {
+        session_id: String,
+        item_id: String,
     },
     /// The session has something to say to the user when it is quiet.
     Queued {

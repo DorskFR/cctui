@@ -12,7 +12,6 @@ mod command;
 pub mod context;
 pub mod desk;
 mod engine;
-mod mainline;
 mod question;
 mod resume;
 pub mod routes;
@@ -42,6 +41,7 @@ use crate::resume::{Claim, Conversations, Floor};
 use crate::speech::{SpeechClient, SpeechError, SttStream};
 use cctui_server_kernel::auth::{AuthContext, Keepalive, KeyKind, SocketCredential};
 use cctui_server_kernel::bus::{VOICE_WATCH_REFRESH, VoiceEvent};
+use cctui_server_kernel::mainline;
 pub use engine::{
     AudioStream, Block, Delivery, Heir, Inbound, MERGE_GRACE, OnItsWay, Outbound, Parting, Prefs,
     Queued, Signal, VoiceBackend, picked_language, run_voice_loop,
@@ -59,10 +59,6 @@ const WARM_UP_SILENCE: [u8; 16_000] = [0; 16_000];
 const FOLLOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 /// Longest the start of a conversation waits for the list of voices.
 const VOICES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-/// How the session stream renders a prompt the agent received.
-const USER_PREFIX: &str = "▷ User:";
-/// The annotation claude-code writes when a turn is over.
-const TURN_DURATION: &str = "turn_duration";
 
 #[derive(Debug, Deserialize)]
 pub struct VoiceQuery {
@@ -384,17 +380,13 @@ async fn read_socket(
 /// What a session event means to the loop: a prompt echo starts a turn,
 /// visible assistant prose is read out.
 fn signal_of(event: &AgentEvent) -> Option<Signal> {
+    if mainline::ends_turn(event) {
+        return Some(Signal::TurnEnd);
+    }
+    if let Some(prompt) = mainline::prompt_of(event) {
+        return Some(Signal::TurnStart(prompt.to_owned()));
+    }
     match event {
-        AgentEvent::TurnEnd { .. } => Some(Signal::TurnEnd),
-        AgentEvent::Text { content, kind: Some(kind), .. }
-            if kind == "turn_annotation" && content.starts_with(TURN_DURATION) =>
-        {
-            Some(Signal::TurnEnd)
-        }
-        AgentEvent::Text { content, kind: None, .. } if content.starts_with(USER_PREFIX) => {
-            let prompt = content.strip_prefix(USER_PREFIX).unwrap_or_default();
-            Some(Signal::TurnStart(prompt.trim().to_owned()))
-        }
         AgentEvent::Text { content, meta: false, kind: None, seq, .. } => {
             Some(Signal::Text(Block { content: content.clone(), seq: *seq }))
         }
@@ -404,7 +396,7 @@ fn signal_of(event: &AgentEvent) -> Option<Signal> {
 
 fn voice_signal(event: VoiceEvent, session_id: &str) -> Option<Signal> {
     match event {
-        VoiceEvent::Request { session_id: sid, request_id, user_text } if sid == session_id => {
+        VoiceEvent::Request { session_id: sid, request_id, user_text, .. } if sid == session_id => {
             Some(Signal::Request { id: request_id, user_text })
         }
         VoiceEvent::Delta { session_id: sid, item_id, delta } if sid == session_id => {
@@ -827,6 +819,7 @@ mod tests {
             session_id: "s".into(),
             request_id: "r".into(),
             user_text: "go".into(),
+            literals: Vec::new(),
         };
         assert_eq!(
             voice_signal(request, "s"),

@@ -13,6 +13,7 @@ pub mod brief;
 pub mod cache_bust;
 pub mod child_answers;
 pub mod client_scope;
+mod client_text;
 pub mod cold_gate;
 pub mod cold_hold;
 pub mod context;

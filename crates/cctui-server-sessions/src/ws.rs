@@ -528,7 +528,7 @@ async fn run_tui_socket<S: SessionsContext>(
     mut stream: impl futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
     state: S,
     ctx: AuthContext,
-    client: Option<(uuid::Uuid, SocketCredential)>,
+    client: Option<(uuid::Uuid, SocketCredential, crate::client_text::Watches)>,
     event_tx: FrameTx,
     replays: ReplayTx,
     text_watches: TextWatches,
@@ -564,7 +564,7 @@ async fn run_tui_socket<S: SessionsContext>(
         let span = frame_span(&frame, cctui_telemetry::enabled());
         let cmd = frame.command;
 
-        if let Some((key, credential)) = &client {
+        if let Some((key, credential, _)) = &client {
             // A program's key is checked on every command, not only at the next tick.
             if credential.standing().await == crate::auth::Standing::Lapsed {
                 break;
@@ -625,6 +625,9 @@ async fn run_tui_socket<S: SessionsContext>(
                 }
                 let changed = toggle(&mut held(&text_watches), &session_id, watch);
                 if changed {
+                    if let Some((.., watches)) = &client {
+                        let _ = watches.send((session_id.clone(), watch)).await;
+                    }
                     count_watch(&state, Streamed::Text, &session_id, watch).await;
                 }
             }
@@ -1282,7 +1285,13 @@ async fn handle_tui_ws<S: SessionsContext>(
     credential: SocketCredential,
 ) {
     let (sink, stream) = socket.split();
-    let sender = client.map(|key| (key, credential.clone()));
+    let (frames, sender) = client.map_or_else(
+        || (state.bus().subscribe_server(), None),
+        |key| {
+            let (frames, watches) = crate::client_text::merged(state.clone(), credential.clone());
+            (frames, Some((key, credential.clone(), watches)))
+        },
+    );
     let period = if client.is_some() { CLIENT_KEEPALIVE } else { TUI_KEEPALIVE };
     let (keepalive, lapse) = Keepalive::new(period, credential);
     let stream = stream.take_until(Box::pin(lapse.wait()));
@@ -1309,7 +1318,7 @@ async fn handle_tui_ws<S: SessionsContext>(
     let filter = client_scope::ClientScoped::new(filter, client, state.pool());
     let (replay_tx, requests) = mpsc::channel(32);
     let replays = Replays { store: state.permission_store().clone(), requests };
-    tokio::spawn(sync_then_relay(state.bus().subscribe_server(), filter, replays, tx.clone()));
+    tokio::spawn(sync_then_relay(frames, filter, replays, tx.clone()));
 
     spawn_send_task(sink, rx, keepalive);
     run_tui_socket(stream, state, ctx, sender, tx, replay_tx, text_watches, viewing).await;
