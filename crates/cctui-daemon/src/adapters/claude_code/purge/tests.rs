@@ -359,3 +359,24 @@ fn a_deletion_whose_time_ran_out_while_it_waited_is_not_begun() {
     let after = at + Duration::from_secs(1);
     assert_eq!(look_again(&m.roots, &order, after), Err(PurgeKept::Late));
 }
+
+#[test]
+fn a_history_that_changed_since_it_was_read_is_left_as_it_is() {
+    let m = machine();
+    let (first, second) = ("{\"a\":\"one\"}", "{\"b\":\"two\"}");
+    let path = m.path("claude/history.jsonl");
+    let blank = [b' '; 11];
+    // The CLI cut the file: the line moved up, or is not there any more.
+    for now in [format!("{second}\n"), format!("{second}\n{first}\n{second}\n"), String::new()] {
+        m.write("claude/history.jsonl", &now);
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        for at in [0, 24] {
+            assert!(overwrite(&file, at, first.as_bytes(), &blank).is_err(), "{now:?} at {at}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), now);
+    }
+    m.write("claude/history.jsonl", &format!("{first}\n{second}\n"));
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    overwrite(&file, 0, first.as_bytes(), &blank).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("           \n{second}\n"));
+}

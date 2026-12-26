@@ -310,11 +310,22 @@ fn blank_history(path: &Path, id: &str) -> std::io::Result<u64> {
             return Ok(blanked);
         }
         if let Some(blank) = without_words(&line[..read - 1], id) {
-            file.write_all_at(&blank, at)?;
+            overwrite(&file, at, &line[..read - 1], &blank)?;
             blanked += 1;
         }
         at += read as u64;
     }
+}
+
+/// Puts `blank` over `line`, unless something else stands there by now: the CLI
+/// may have cut or rewritten the file since it was read.
+fn overwrite(file: &std::fs::File, at: u64, line: &[u8], blank: &[u8]) -> std::io::Result<()> {
+    let mut there = vec![0; line.len()];
+    file.read_exact_at(&mut there, at)?;
+    if there != line {
+        return Err(std::io::Error::other("the prompt history changed while it was read"));
+    }
+    file.write_all_at(blank, at)
 }
 
 /// `line` with no words and just as long, when it is of session `id` and has some.
