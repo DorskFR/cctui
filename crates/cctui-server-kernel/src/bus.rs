@@ -210,7 +210,14 @@ pub enum VoiceEvent {
         session_id: String,
         watcher: Uuid,
         on: bool,
+        /// With `on` false: the reader may be back soon, so what is written
+        /// meanwhile is kept for it.
+        #[serde(default)]
+        lingers: bool,
     },
+    /// What an answer under way said before `watcher` came. A block that is
+    /// over is left out: its finished message says it.
+    SoFar(Box<SoFar>),
     Request {
         session_id: String,
         request_id: String,
@@ -220,47 +227,19 @@ pub enum VoiceEvent {
         literals: Vec<String>,
     },
     /// `item_id` is `gw:{request_id}:{block index}`.
-    Delta {
-        session_id: String,
-        item_id: String,
-        delta: String,
-    },
+    Delta { session_id: String, item_id: String, delta: String },
     /// The block is over. A stream that breaks off has none.
-    DeltaEnd {
-        session_id: String,
-        item_id: String,
-    },
+    DeltaEnd { session_id: String, item_id: String },
     /// The session has something to say to the user when it is quiet.
-    Queued {
-        session_id: String,
-        note_id: String,
-        text: String,
-        urgent: bool,
-        replaces: bool,
-    },
+    Queued { session_id: String, note_id: String, text: String, urgent: bool, replaces: bool },
     /// A live voice conversation goes on in a connection to pod `from`: the pod
     /// that held it lets go, and answers with `TakenOver` for this `claim`.
-    TakeOver {
-        from: Uuid,
-        claim: Uuid,
-        scope: String,
-        conversation: String,
-    },
+    TakeOver { from: Uuid, claim: Uuid, scope: String, conversation: String },
     /// The device that speaks for a user from now on: the greatest `ticket`
     /// wins, and a pod that knows of a greater one answers with that.
-    Speaks {
-        from: Uuid,
-        scope: String,
-        conversation: String,
-        ticket: i64,
-        device: Option<String>,
-    },
+    Speaks { from: Uuid, scope: String, conversation: String, ticket: i64, device: Option<String> },
     /// The user ended this call, on the device that spoke.
-    Ended {
-        from: Uuid,
-        scope: String,
-        conversation: String,
-    },
+    Ended { from: Uuid, scope: String, conversation: String },
     /// What the device before had not said yet, for the one of `scope` that
     /// speaks now.
     HandOff {
@@ -272,14 +251,9 @@ pub enum VoiceEvent {
     },
     /// Utterances dealt with; `None` while a last message is on its way, and
     /// then the count follows.
-    TakenOver {
-        claim: Uuid,
-        utterances: Option<u32>,
-    },
+    TakenOver { claim: Uuid, utterances: Option<u32> },
     /// The daemon has the message kept under `id` and waits for its agent to take it.
-    Held {
-        id: Uuid,
-    },
+    Held { id: Uuid },
     /// What became of a message `scope` said, which was kept under `id`.
     Settled {
         scope: String,
@@ -305,6 +279,30 @@ pub enum VoiceFate {
 pub const VOICE_WATCH_REFRESH: std::time::Duration = std::time::Duration::from_secs(20);
 /// A crashed pod's watch lapses after this.
 const VOICE_WATCH_TTL: std::time::Duration = std::time::Duration::from_mins(1);
+/// How long after its last reader a session's answers are still kept.
+const VOICE_LINGER: std::time::Duration = std::time::Duration::from_mins(10);
+
+/// What a reader that came in the middle of an answer missed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SoFar {
+    pub watcher: Uuid,
+    pub session_id: String,
+    pub request_id: String,
+    pub user_text: String,
+    #[serde(default)]
+    pub literals: Vec<String>,
+    /// The open block's `gw:{request_id}:{block index}` and its text.
+    pub open: Option<(String, String)>,
+}
+
+/// One reader of a session's text.
+#[derive(Debug)]
+struct VoiceWatch {
+    watcher: Uuid,
+    until: std::time::Instant,
+    /// Gone, but its answers are still kept for it.
+    reads: bool,
+}
 
 /// A [`ServerEvent`] with its JSON wire form, encoded once at publish so every
 /// socket relays the same bytes instead of re-serializing per subscriber.
@@ -479,7 +477,7 @@ struct Inner {
     text_watchers: DashMap<String, usize>,
     /// Sockets on this pod with each session open, by session id.
     view_watchers: DashMap<String, usize>,
-    voice_watches: DashMap<String, Vec<(Uuid, std::time::Instant)>>,
+    voice_watches: DashMap<String, Vec<VoiceWatch>>,
     voice_tx: broadcast::Sender<VoiceEvent>,
     closing: tokio::sync::watch::Sender<bool>,
     transport: Box<dyn Transport>,
@@ -824,9 +822,18 @@ impl Bus {
         self.voice_watched_at(session, std::time::Instant::now())
     }
 
+    /// Who reads `session` now, without those that only linger.
+    #[must_use]
+    pub fn voice_watchers(&self, session: &str) -> Vec<Uuid> {
+        let now = std::time::Instant::now();
+        let reads = |w: &&VoiceWatch| w.reads && w.until > now;
+        let watches = self.inner.voice_watches.get(session);
+        watches.map(|w| w.iter().filter(reads).map(|w| w.watcher).collect()).unwrap_or_default()
+    }
+
     fn voice_watched_at(&self, session: &str, now: std::time::Instant) -> bool {
-        let live = |w: &mut Vec<(Uuid, std::time::Instant)>| {
-            w.retain(|(_, until)| *until > now);
+        let live = |w: &mut Vec<VoiceWatch>| {
+            w.retain(|w| w.until > now);
             !w.is_empty()
         };
         let watched =
@@ -837,11 +844,18 @@ impl Bus {
         watched
     }
 
-    fn note_voice_watch(&self, session: &str, watcher: Uuid, on: bool, now: std::time::Instant) {
+    fn note_voice_watch(
+        &self,
+        session: &str,
+        watcher: Uuid,
+        (on, lingers): (bool, bool),
+        now: std::time::Instant,
+    ) {
         let mut entry = self.inner.voice_watches.entry(session.to_owned()).or_default();
-        entry.retain(|(w, _)| *w != watcher);
-        if on {
-            entry.push((watcher, now + VOICE_WATCH_TTL));
+        entry.retain(|w| w.watcher != watcher);
+        if on || lingers {
+            let keep = if on { VOICE_WATCH_TTL } else { VOICE_LINGER };
+            entry.push(VoiceWatch { watcher, until: now + keep, reads: on });
         }
         let empty = entry.is_empty();
         drop(entry);
@@ -1189,8 +1203,9 @@ impl Bus {
                 }
             }
             BusEvent::Voice(voice_event) => {
-                if let VoiceEvent::Watch { session_id, watcher, on } = &voice_event {
-                    self.note_voice_watch(session_id, *watcher, *on, std::time::Instant::now());
+                if let VoiceEvent::Watch { session_id, watcher, on, lingers } = &voice_event {
+                    let how = (*on, *lingers);
+                    self.note_voice_watch(session_id, *watcher, how, std::time::Instant::now());
                 }
                 let _ = self.inner.voice_tx.send(voice_event);
             }
@@ -1959,27 +1974,44 @@ mod tests {
         let t0 = std::time::Instant::now();
         assert!(!bus.any_voice_watch());
         assert!(!bus.voice_watched_at("s", t0));
-        bus.note_voice_watch("s", a, true, t0);
-        bus.note_voice_watch("s", b, true, t0 + VOICE_WATCH_REFRESH);
+        bus.note_voice_watch("s", a, (true, false), t0);
+        bus.note_voice_watch("s", b, (true, false), t0 + VOICE_WATCH_REFRESH);
         assert!(bus.any_voice_watch());
         assert!(bus.voice_watched_at("s", t0));
         assert!(!bus.voice_watched_at("other", t0));
-        bus.note_voice_watch("s", b, false, t0);
+        bus.note_voice_watch("s", b, (false, false), t0);
         assert!(bus.voice_watched_at("s", t0), "a's watch still holds");
         assert!(!bus.voice_watched_at("s", t0 + VOICE_WATCH_TTL), "an unrefreshed watch lapses");
         assert!(!bus.any_voice_watch(), "a lapsed session is dropped");
-        bus.note_voice_watch("s", a, true, t0);
-        bus.note_voice_watch("s", a, true, t0 + VOICE_WATCH_TTL);
+        bus.note_voice_watch("s", a, (true, false), t0);
+        bus.note_voice_watch("s", a, (true, false), t0 + VOICE_WATCH_TTL);
         assert!(bus.voice_watched_at("s", t0 + VOICE_WATCH_TTL), "a refresh extends it");
-        bus.note_voice_watch("s", a, false, t0);
+        bus.note_voice_watch("s", a, (false, false), t0);
         assert!(!bus.any_voice_watch());
+    }
+
+    #[test]
+    fn a_reader_that_left_lingers_without_reading() {
+        let bus = bus();
+        let (a, t0) = (Uuid::new_v4(), std::time::Instant::now());
+        bus.note_voice_watch("s", a, (true, false), t0);
+        assert_eq!(bus.voice_watchers("s"), [a]);
+        bus.note_voice_watch("s", a, (false, true), t0);
+        assert!(bus.voice_watchers("s").is_empty());
+        assert!(bus.voice_watched_at("s", t0 + VOICE_LINGER / 2), "its answers are kept");
+        assert!(!bus.voice_watched_at("s", t0 + VOICE_LINGER));
     }
 
     #[tokio::test]
     async fn a_published_voice_watch_reaches_the_watched_set_and_subscribers() {
         let bus = bus();
         let mut rx = bus.subscribe_voice();
-        let watch = VoiceEvent::Watch { session_id: "s".into(), watcher: Uuid::new_v4(), on: true };
+        let watch = VoiceEvent::Watch {
+            session_id: "s".into(),
+            watcher: Uuid::new_v4(),
+            on: true,
+            lingers: false,
+        };
         bus.deliver_local(BusEvent::Voice(watch.clone()));
         assert!(bus.voice_watched("s"));
         assert_eq!(rx.try_recv().unwrap(), watch);

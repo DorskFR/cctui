@@ -16,6 +16,13 @@ export type StartedSession = Pick<
 	| 'last_tool_at'
 >;
 
+/** Whether the first message still waits after a minute, as far as a list can
+ *  tell: the start of any answer sets `last_message_at`. */
+export function firstMessageWaits(s: StartedSession, now: number): boolean {
+	const since = silentSince(s, []);
+	return since !== null && now - since >= SILENT_AFTER_MS;
+}
+
 /** What the user sent and the markers cctui adds do not come from the harness. */
 function fromHarness(e: AgentEvent): boolean {
 	return e.type !== 'reply' && !(e.type === 'text' && e.kind === 'system_marker');

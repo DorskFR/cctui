@@ -1145,6 +1145,8 @@ mod tests {
             .connect(&url)
             .await
             .expect("connect test db");
+        // A leftover of a run that was killed makes the sweep wait past the one word below.
+        sqlx::query("DELETE FROM voice_handovers").execute(&pool).await.unwrap();
         let (_, id) = cctui_server_sessions::routes::daemon::test_support::seed_session(
             &pool,
             "claude-code",

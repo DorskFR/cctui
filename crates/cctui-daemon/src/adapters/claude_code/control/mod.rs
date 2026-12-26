@@ -308,6 +308,7 @@ impl LiveSnapshot {
             exited: self.is_dead() || self.state.as_deref() == Some("failed"),
             detail: self.detail.clone().filter(|d| !d.trim().is_empty()),
             started_at_ms: self.started_at,
+            asks: false,
         }
     }
 
@@ -452,6 +453,8 @@ pub struct Driver {
     shutdown: CancellationToken,
     roster: HashSet<String>,
     last_status: HashMap<String, StatusSnapshot>,
+    /// Workers reported as blocked by the folder-trust dialog.
+    trust_told: std::collections::HashSet<String>,
     /// Shorts re-announced on a connect edge whose next Status goes out even
     /// if unchanged: the one `last_status` remembers may have died with the
     /// previous connection.
@@ -990,6 +993,7 @@ impl Driver {
             shutdown,
             roster: HashSet::new(),
             last_status: HashMap::new(),
+            trust_told: std::collections::HashSet::new(),
             status_resend: HashSet::new(),
             hookless_turn_ends: HashMap::new(),
             transcript_reads: HashMap::new(),
@@ -1741,8 +1745,11 @@ impl Driver {
             }
         };
         self.liveness.set_host(&sock);
-        let canary_roster: Vec<_> = resp.jobs.iter().map(LiveSnapshot::canary_view).collect();
+        let mut canary_roster: Vec<_> = resp.jobs.iter().map(LiveSnapshot::canary_view).collect();
         self.apply_snapshot(resp.jobs).await;
+        for worker in &mut canary_roster {
+            worker.asks = self.asks_for_trust(&worker.short);
+        }
         self.check_canaries(&canary_roster).await;
         self.probe_liveness(&sock).await;
         let reattached = self.churned;

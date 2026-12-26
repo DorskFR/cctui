@@ -213,7 +213,12 @@ async fn no_other_session_opens_or_is_heard() {
     s.echo(&second, PROMPT);
     for session in [&others, &persons, &second] {
         let (session_id, watcher) = (session.clone(), Uuid::new_v4());
-        s.w.state.bus.publish_voice(VoiceEvent::Watch { session_id, watcher, on: true });
+        s.w.state.bus.publish_voice(VoiceEvent::Watch {
+            session_id,
+            watcher,
+            on: true,
+            lingers: false,
+        });
         s.echo(session, PROMPT);
         let mut answer = s.asks(session, json!([{ "role": "user", "content": PROMPT }])).await;
         answer.text("not this one ");

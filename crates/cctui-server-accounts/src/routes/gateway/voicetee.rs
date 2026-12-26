@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::toolguard::{SseEvent, event_end};
 use cctui_crypto::redact::{UserLiterals, collect_user_literals};
-use cctui_server_kernel::bus::{Bus, VoiceEvent};
+use cctui_server_kernel::bus::{Bus, SoFar, VoiceEvent};
 
 const MAX_USER_TEXT: usize = 16 * 1024;
 
@@ -163,28 +163,78 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
     E: Send + 'static,
 {
-    let VoiceTee { session_id, request_id, user_text, literals } = tee;
-    bus.publish_voice(VoiceEvent::Request {
-        session_id: session_id.clone(),
-        request_id: request_id.clone(),
-        user_text,
-        literals,
-    });
+    let mut told = Told::new(bus, tee);
     let mut reader = TextTee::default();
     inner.map(move |chunk| {
         if let Ok(bytes) = &chunk {
+            told.newcomers();
             for (index, delta) in reader.push(bytes) {
-                let (session_id, item_id) =
-                    (session_id.clone(), format!("gw:{request_id}:{index}"));
-                bus.publish_voice(if delta.is_empty() {
-                    VoiceEvent::DeltaEnd { session_id, item_id }
-                } else {
-                    VoiceEvent::Delta { session_id, item_id, delta }
-                });
+                told.text(index, delta);
             }
         }
         chunk
     })
+}
+
+/// Who has heard what of one answer. Nothing is published while nobody reads.
+struct Told {
+    bus: Bus,
+    tee: VoiceTee,
+    /// The readers that know this answer.
+    know: Vec<uuid::Uuid>,
+    /// The open block and its text so far.
+    open: Option<(String, String)>,
+}
+
+impl Told {
+    fn new(bus: Bus, tee: VoiceTee) -> Self {
+        let know = bus.voice_watchers(&tee.session_id);
+        if !know.is_empty() {
+            let VoiceTee { session_id, request_id, user_text, literals } = tee.clone();
+            bus.publish_voice(VoiceEvent::Request { session_id, request_id, user_text, literals });
+        }
+        Self { bus, tee, know, open: None }
+    }
+
+    /// Tell a reader that came in the middle what it missed.
+    fn newcomers(&mut self) {
+        let now = self.bus.voice_watchers(&self.tee.session_id);
+        for watcher in now.iter().filter(|w| !self.know.contains(w)) {
+            let VoiceTee { session_id, request_id, user_text, literals } = self.tee.clone();
+            self.bus.publish_voice(VoiceEvent::SoFar(Box::new(SoFar {
+                watcher: *watcher,
+                session_id,
+                request_id,
+                user_text,
+                literals,
+                open: self.open.clone(),
+            })));
+        }
+        self.know = now;
+    }
+
+    fn text(&mut self, index: u64, delta: String) {
+        let (session_id, item_id) =
+            (self.tee.session_id.clone(), format!("gw:{}:{index}", self.tee.request_id));
+        let over = delta.is_empty();
+        if over {
+            self.open = None;
+        } else {
+            let (open, said) = self.open.get_or_insert_with(|| (item_id.clone(), String::new()));
+            if *open != item_id {
+                (*open, *said) = (item_id.clone(), String::new());
+            }
+            said.push_str(&delta);
+        }
+        if self.know.is_empty() {
+            return;
+        }
+        self.bus.publish_voice(if over {
+            VoiceEvent::DeltaEnd { session_id, item_id }
+        } else {
+            VoiceEvent::Delta { session_id, item_id, delta }
+        });
+    }
 }
 
 #[must_use]
@@ -249,6 +299,7 @@ mod tests {
     #[tokio::test]
     async fn a_teed_stream_forwards_bytes_unchanged_and_publishes_its_text() {
         let bus = bus();
+        reads(&bus, uuid::Uuid::new_v4());
         let mut rx = bus.subscribe_voice();
         let body = fixture();
         let chunks: Vec<Result<Bytes, ()>> =
@@ -276,6 +327,53 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    fn reads(bus: &Bus, watcher: uuid::Uuid) {
+        let (session_id, on, lingers) = ("s".into(), true, false);
+        let watch = VoiceEvent::Watch { session_id, watcher, on, lingers };
+        bus.deliver_local(cctui_server_kernel::bus::BusEvent::Voice(watch));
+    }
+
+    #[tokio::test]
+    async fn who_comes_in_the_middle_hears_what_was_said_of_the_open_block() {
+        let bus = bus();
+        let mut rx = bus.subscribe_voice();
+        let body = String::from_utf8(fixture()).unwrap();
+        let events: Vec<Result<Bytes, ()>> =
+            body.split_inclusive("\n\n").map(|e| Ok(e.to_owned().into())).collect();
+        let chunks = futures_util::stream::iter(events);
+        let mut teed = std::pin::pin!(tee_stream(chunks, bus.clone(), tee()));
+        // The first eight end with "Hello, ".
+        for _ in 0..8 {
+            teed.next().await;
+        }
+        assert!(rx.try_recv().is_err(), "nobody reads, nothing is published");
+        let [first, second] = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
+        reads(&bus, first);
+        rx.try_recv().unwrap();
+        let so_far = |watcher, open: Option<&str>| {
+            VoiceEvent::SoFar(Box::new(SoFar {
+                watcher,
+                session_id: "s".into(),
+                request_id: "r1".into(),
+                user_text: "go".into(),
+                literals: Vec::new(),
+                open: open.map(|text| ("gw:r1:1".into(), text.into())),
+            }))
+        };
+        teed.next().await;
+        assert_eq!(rx.try_recv().unwrap(), so_far(first, Some("Hello, ")));
+        let delta = "wörld.".into();
+        let more = VoiceEvent::Delta { session_id: "s".into(), item_id: "gw:r1:1".into(), delta };
+        assert_eq!(rx.try_recv().unwrap(), more);
+        teed.next().await;
+        assert!(matches!(rx.try_recv().unwrap(), VoiceEvent::DeltaEnd { .. }));
+        reads(&bus, second);
+        rx.try_recv().unwrap();
+        while teed.next().await.is_some() {}
+        assert_eq!(rx.try_recv().unwrap(), so_far(second, None), "the finished block is no news");
+        assert!(rx.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn an_unwatched_session_is_not_teed() {
         let bus = bus();
@@ -294,6 +392,7 @@ mod tests {
             session_id: "s".into(),
             watcher: uuid::Uuid::new_v4(),
             on: true,
+            lingers: false,
         }));
         assert_eq!(watched_session(&bus, Some("s".into())).as_deref(), Some("s"));
     }

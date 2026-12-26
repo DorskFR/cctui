@@ -7,6 +7,7 @@ import { type SessionEnd, sessionEnd } from '#lib/sessionEnd.ts';
 import { displayNameOf } from '#lib/sessionName.ts';
 import { outcomeBucket, outcomeHeadline } from '#lib/outcome.ts';
 import { messageText } from '#lib/messageText.ts';
+import { firstMessageWaits } from '../conversation/silentStart';
 import {
 	type ToolActivity,
 	branchOf,
@@ -40,6 +41,8 @@ export interface SessionView {
 	act: ToolActivity;
 	livenessClass: string;
 	needsInput: boolean;
+	/** Launched with a message that has not been taken for a minute. */
+	unheard: boolean;
 	rail: Rail;
 	end: SessionEnd | null;
 	showStatusBadge: boolean;
@@ -202,6 +205,7 @@ export function buildView(
 ): SessionView {
 	const stale = isStaleWorking(s, opts.now);
 	const needsInput = s.attention === 'needs_input' && s.status !== 'archived';
+	const unheard = firstMessageWaits(s, opts.now);
 	const end = sessionEnd(s);
 	return {
 		s,
@@ -221,7 +225,8 @@ export function buildView(
 		act: toolActivity(s, opts.now),
 		livenessClass: livenessClassOf(s, stale),
 		needsInput,
-		rail: railOf(s, needsInput, stale, end),
+		unheard,
+		rail: railOf(s, needsInput || unheard, stale, end),
 		end,
 		showStatusBadge: s.status === 'new',
 		branch: branchOf(s),

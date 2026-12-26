@@ -124,6 +124,7 @@ fn a_launch_is_warned_about_exactly_what_is_missing() {
                         short: "short".to_owned(),
                         exited: poll.job != Job::Live,
                         detail: None,
+                        asks: false,
                         started_at_ms: Some(T0_MS - i64::from(poll.job == Job::Leftover)),
                     });
                     let now = start + Duration::from_secs(poll.at);

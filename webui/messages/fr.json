@@ -1716,6 +1716,8 @@
 	"sessions_token_out_hint": "↓ — tokens de sortie (générés), additionnés sur la session.",
 	"sessions_token_sum_hint": "Σ — utilisation cumulée de la session (↑ + ↓ + ⚡), additionnée à chaque tour. Il s'agit du débit total de type facturation, PAS de la taille du contexte actuel : ⚡ recompte le contexte mis en cache à chaque tour, donc Σ dépasse largement ce que /context indique comme chargé actuellement.",
 	"sessions_unarchive": "Désarchiver",
+	"sessions_unheard": "Premier message pas encore pris",
+	"sessions_unheard_short": "Pas démarrée",
 	"sessions_unpin_aria": "Désépingler la session",
 	"sessions_unpin_title": "Désépingler",
 	"sessions_unread_title": "{count} message(s) non lu(s)",

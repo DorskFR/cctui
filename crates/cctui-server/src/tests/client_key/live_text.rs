@@ -215,6 +215,17 @@ impl Stage {
         panic!("watched is not {on}");
     }
 
+    /// Nobody reads the session any more, though its answers may still be kept.
+    async fn unread(&self) {
+        for _ in 0..500 {
+            if self.w.state.bus.voice_watchers(&self.own).is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("still read");
+    }
+
     /// A socket of the key that watches its own session's text, the prompt known.
     async fn listener(&self) -> Socket {
         let mut ws = self.w.socket(&self.key.token).await.expect("admitted");
@@ -335,7 +346,12 @@ async fn no_other_session_is_heard() {
     for foreign in [&others, &persons] {
         // Somebody else has the gateway read them.
         let (session_id, watcher) = (foreign.clone(), Uuid::new_v4());
-        s.w.state.bus.publish_voice(VoiceEvent::Watch { session_id, watcher, on: true });
+        s.w.state.bus.publish_voice(VoiceEvent::Watch {
+            session_id,
+            watcher,
+            on: true,
+            lingers: false,
+        });
         ws.refusal(json!({ "type": "watch_text", "session_id": foreign, "watch": true })).await;
         s.echo(foreign, PROMPT);
         let mut answer = s.asks(foreign, json!([{ "role": "user", "content": PROMPT }])).await;
@@ -625,7 +641,7 @@ async fn a_persons_text_has_one_source_and_none_without_a_watch() {
     let unwatched = idle.until(|e| matches!(e, ServerEvent::Status { .. })).await;
     assert_eq!(text_of(&unwatched), "", "{unwatched:?}");
     drop(ws);
-    s.teed(&s.own, false).await;
+    s.unread().await;
     s.w.gone().await;
 }
 
@@ -658,6 +674,44 @@ async fn a_person_reads_along_on_their_own_session_only() {
 
     // The last page that shows the session is closed.
     drop(ws);
-    s.teed(&s.own, false).await;
+    s.unread().await;
+    s.w.gone().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_that_comes_back_in_the_middle_gets_what_was_written() {
+    let Some(s) = stage("live_text_comes_back").await else { return };
+    sqlx::query(
+        "INSERT INTO stream_events (session_id, event_type, payload) VALUES ($1, 'message', $2)",
+    )
+    .bind(&s.own)
+    .bind(json!({ "role": "user", "text": PROMPT }))
+    .execute(&s.w.pool)
+    .await
+    .unwrap();
+    let watch = json!({ "type": "watch_text", "session_id": s.own, "watch": true });
+    let mut ws = s.w.socket(&s.w.person).await.unwrap();
+    ws.send(watch.clone()).await;
+    s.teed(&s.own, true).await;
+    drop(ws);
+    s.unread().await;
+
+    let mut answer = s.sings().await;
+    answer.text("Over the hills ");
+    answer.text("and far ");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut ws = s.w.socket(&s.w.person).await.unwrap();
+    ws.send(watch).await;
+    for _ in 0..500 {
+        if !s.w.state.bus.voice_watchers(&s.own).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    answer.text("away ");
+    answer.stop();
+    answer.ends().await;
+    assert_eq!(text_of(&s.heard(&mut ws).await), "Over the hills and far away ");
+    drop(ws);
     s.w.gone().await;
 }
