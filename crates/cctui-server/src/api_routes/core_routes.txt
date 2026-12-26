@@ -110,6 +110,7 @@ POST /sessions/{id}/set-model
 GET /sessions/{id}/settings
 PUT /sessions/{id}/settings
 POST /sessions/{id}/switch-account
+GET /sessions/{id}/text
 GET /sessions/{id}/tool-guard
 PUT /sessions/{id}/tool-guard
 POST /sessions/{id}/unarchive

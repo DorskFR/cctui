@@ -1106,6 +1106,7 @@ async fn serve(config: &Config, app: Router, state: &AppState) -> anyhow::Result
     let signal = async {
         shutdown_signal().await;
         presence::withdraw(&state.pool, &state.presence).await;
+        state.bus.close_streams();
     };
     serve_until(listener, app, signal, SHUTDOWN_DRAIN).await
 }
@@ -1998,6 +1999,7 @@ mod tests {
             r#"GET /sessions/{id}/settings Bearer Resource(Session, Write, Path("id"))"#,
             r#"PUT /sessions/{id}/settings Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/switch-account Bearer Resource(Session, Write, Path("id"))"#,
+            r#"GET /sessions/{id}/text Bearer Resource(Session, Read, Path("id"))"#,
             r#"GET /sessions/{id}/thread Bearer Resource(Session, Read, Path("id"))"#,
             r#"GET /sessions/{id}/tool-guard Bearer Resource(Session, Write, Path("id"))"#,
             r#"PUT /sessions/{id}/tool-guard Bearer Resource(Session, Write, Path("id"))"#,

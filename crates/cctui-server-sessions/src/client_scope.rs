@@ -125,7 +125,8 @@ pub const UNKNOWN_COMMAND: &str = "not a command this server knows";
 ///
 /// Any other is withheld, one added later included. Left out on purpose: a
 /// terminal's screen and a sign-in link, which are for the person.
-fn session_of(event: &ServerEvent) -> Option<&str> {
+#[must_use]
+pub fn session_of(event: &ServerEvent) -> Option<&str> {
     match event {
         ServerEvent::Stream { session_id, .. }
         | ServerEvent::Status { session_id, .. }

@@ -6,7 +6,7 @@ use crate::routes;
 use axum::http::Method;
 use cctui_server_kernel::authz::{Action, Authn, Authz, IdFrom, ResourceKind};
 use cctui_server_kernel::routing::{get, patch};
-use cctui_server_sessions::routes::{attachments, diagnose, fs, sessions};
+use cctui_server_sessions::routes::{attachments, diagnose, fs, sessions, text_stream};
 
 pub(super) fn register(r: Routes) -> Routes {
     r
@@ -29,6 +29,13 @@ pub(super) fn register(r: Routes) -> Routes {
             patch(sessions::rename_session::<crate::state::AppState>),
             Authn::Bearer,
             sess_write(),
+        )
+        .add(
+            &[GET],
+            "/sessions/{id}/text",
+            get(text_stream::session_text::<crate::state::AppState>),
+            Authn::Bearer,
+            sess_read(),
         )
         .add(
             &[GET],

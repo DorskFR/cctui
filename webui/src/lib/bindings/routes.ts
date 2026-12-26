@@ -279,6 +279,7 @@ export const ROUTES = [
   { id: "get_sessions_by_id", method: "GET", path: "/sessions/{id}", summary: "Get one session's details.", request: null, response: null, feature: null },
   { id: "patch_sessions_by_id", method: "PATCH", path: "/sessions/{id}", summary: "Rename a session.", request: null, response: null, feature: null },
   { id: "get_sessions_by_id_conversation", method: "GET", path: "/sessions/{id}/conversation", summary: "Fetch a session's normalized conversation transcript.", request: null, response: null, feature: null },
+  { id: "get_sessions_by_id_text", method: "GET", path: "/sessions/{id}/text", summary: "Follow a session's reply text as newline-delimited JSON, with a client key only.", request: null, response: null, feature: null },
   { id: "get_sessions_by_id_result", method: "GET", path: "/sessions/{id}/result", summary: "Completion state and final assistant text of a session.", request: null, response: "SessionResult", feature: null },
   { id: "get_sessions_by_id_search", method: "GET", path: "/sessions/{id}/search", summary: "Find-in-conversation hit list for one session's transcript.", request: null, response: null, feature: "transcript_search" },
   { id: "get_sessions_by_id_images_by_image", method: "GET", path: "/sessions/{id}/images/{image_id}", summary: "Fetch an agent-posted image blob.", request: null, response: null, feature: null },

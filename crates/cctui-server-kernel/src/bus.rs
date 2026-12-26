@@ -481,6 +481,7 @@ struct Inner {
     view_watchers: DashMap<String, usize>,
     voice_watches: DashMap<String, Vec<(Uuid, std::time::Instant)>>,
     voice_tx: broadcast::Sender<VoiceEvent>,
+    closing: tokio::sync::watch::Sender<bool>,
     transport: Box<dyn Transport>,
 }
 
@@ -518,6 +519,7 @@ impl Bus {
                 view_watchers: DashMap::new(),
                 voice_watches: DashMap::new(),
                 voice_tx: broadcast::channel(CHANNEL_CAPACITY * 4).0,
+                closing: tokio::sync::watch::Sender::new(false),
                 transport,
             }),
         }
@@ -780,6 +782,18 @@ impl Bus {
 
     pub fn view_watch_dec(&self, session: &str) -> bool {
         watch_dec(&self.inner.view_watchers, session)
+    }
+
+    /// The pod stops. An endless HTTP answer would hold the drain to its limit,
+    /// where a `WebSocket` does not.
+    pub fn close_streams(&self) {
+        self.inner.closing.send_replace(true);
+    }
+
+    /// Resolves once [`Self::close_streams`] was called.
+    pub async fn streams_close(&self) {
+        let mut closing = self.inner.closing.subscribe();
+        let _ = closing.wait_for(|closing| *closing).await;
     }
 
     /// Sessions some socket on this pod has open.
