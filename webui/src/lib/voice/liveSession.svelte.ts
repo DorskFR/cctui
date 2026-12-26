@@ -6,7 +6,7 @@ import type { SessionListItem } from '@bindings/SessionListItem';
 import { browserLabel } from '#lib/push.ts';
 import { composerKey } from '#lib/drafts.ts';
 import { dropFromDraft } from '#lib/promptAttachments.svelte.ts';
-import { settings } from '#lib/settings.svelte.ts';
+import { MAX_VOICE_CALLS, settings } from '#lib/settings.svelte.ts';
 import { LiveVoice, type LiveStatus } from './liveVoice.svelte.ts';
 import { ttsMime } from './mime.ts';
 import { isDictating, isPlayingAloud } from './playback.ts';
@@ -17,7 +17,7 @@ import { TonePlayer } from './tones.ts';
 import { ws } from '#lib/ws.svelte.ts';
 import { sessionVoices } from './sessionVoices.svelte.ts';
 import { inQuietHours } from './quietHours.ts';
-import { remember } from './voiceName.ts';
+import { remember, remembered } from './voiceName.ts';
 import { VoiceTalk } from './voiceTalk.svelte.ts';
 import { acquireWakeLock } from './wakeLock.ts';
 
@@ -42,6 +42,8 @@ export class LiveSession {
 	sessionName = $state('');
 	/** The open sessions, for what the bubbles tell of theirs. */
 	open = $state.raw<readonly SessionListItem[]>([]);
+	/** Sessions in voice that are gone from the list, unless the server says they are open. */
+	#shut = $state.raw<ReadonlySet<string>>(new Set());
 	/** Is to be taken into voice, and asked for its short name first. */
 	naming = $state<{ id: string; title: string } | null>(null);
 	/** The audio format the server speaks in. */
@@ -180,10 +182,37 @@ export class LiveSession {
 		};
 	}
 
+	shut(id: string, is: boolean) {
+		if (this.#shut.has(id) === is) return;
+		const next = new Set(this.#shut);
+		if (is) next.add(id);
+		else next.delete(id);
+		this.#shut = next;
+	}
+
+	/** One may talk with it. A running call shows until it has ended, or nobody
+	 *  could mute it. */
+	isOpen(id: string): boolean {
+		return this.isFor(id) || !this.#shut.has(id);
+	}
+
+	/** Takes a session into voice that was in it before, under the name it had.
+	 *  False when it has to be named. Must run from a user gesture. */
+	rejoin(id: string, title: string): boolean {
+		const { sessions } = settings.voice;
+		if (!sessions.some((s) => s.id === id)) {
+			const call = remembered(id, sessions.map((s) => s.name));
+			if (!call || sessions.length >= MAX_VOICE_CALLS) return false;
+			settings.setVoice({ sessions: [...sessions, call] });
+		}
+		this.start(id, title);
+		return true;
+	}
+
 	/** Must run from a user gesture. Live voice in another session ends first,
 	 *  what was said there still being delivered. */
 	start(id: string, name: string) {
-		if (this.isFor(id)) return;
+		if (this.isFor(id) || !this.isOpen(id)) return;
 		this.away = false;
 		if (this.active && this.voice.several && settings.voice.sessions.some((s) => s.id === id)) {
 			this.voice.syncSessions();
@@ -207,10 +236,10 @@ export class LiveSession {
 
 	/** Takes the session out of voice; the others stay. Returns what brings it
 	 *  back, which must run from a user gesture. */
-	leave(id: string): () => void {
+	leave(id: string, keep = true): () => void {
 		const live = this.isFor(id);
 		const { sessionName } = this;
-		if (live) this.end(true);
+		if (live) this.end(keep);
 		else if (this.talk.session === id && this.talk.speech?.kind === 'speaks') this.voice.interrupt();
 		const at = settings.voice.sessions.findIndex((s) => s.id === id);
 		const call = settings.voice.sessions[at];
@@ -241,7 +270,7 @@ export class LiveSession {
 			this.publish();
 		} else if (!this.active) return;
 		else if (name === 'mute' || name === 'unmute') this.voice.setMuted(name === 'mute');
-		else if (name === 'stop') this.end(true);
+		else if (name === 'stop' && this.sessionId) this.leave(this.sessionId);
 	}
 
 	publish(state: LiveSessionState = this.state) {
