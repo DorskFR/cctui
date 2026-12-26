@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
-	import { Button, ConfirmModal, NotificationCenter, Switch } from '@dorsk/tsumikit';
+	import { Button, ConfirmModal, NotificationCenter, Switch, type NotificationData } from '@dorsk/tsumikit';
 	import { errMessage } from '#lib/api.ts';
 	import {
 		REDISPATCH,
@@ -25,14 +25,20 @@
 	import { failedDispatchEndpoints } from '#lib/queries/failedDispatches.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
+	import type { JobsEntry } from './WorkJobs.svelte';
+
+	const JOBS = 'work-jobs';
 
 	let {
+		jobs = null,
 		store = notifications,
 		waiting = waitingStore,
 		open = $bindable(false),
 		redispatch = failedDispatchEndpoints.redispatch,
 		settleMs = 600
 	}: {
+		/** Stopped work jobs: one entry and one count for all of them. */
+		jobs?: JobsEntry | null;
 		store?: NotificationStore;
 		waiting?: WaitingStore;
 		open?: boolean;
@@ -116,11 +122,28 @@
 	const news = $derived(
 		store.items.filter(
 			(n) =>
-				n.kind !== 'needs_input' && !listed.has(n.id) && !(n.subject_id && listed.has(n.subject_id))
+				n.kind !== 'needs_input' &&
+				!listed.has(n.id) &&
+				!(n.subject_id && listed.has(n.subject_id)) &&
+				!jobs?.records.includes(failedDispatchOf(n) ?? '')
 		)
 	);
+	const jobsRow = (j: JobsEntry): NotificationData => ({
+		id: JOBS,
+		title: j.title,
+		time: j.time,
+		icon: 'alert-circle',
+		tone: j.counts ? 'warn' : 'neutral',
+		fixed: true,
+		actions: [{ id: JOBS, label: m.common_open() }]
+	});
+	function openJobs() {
+		open = false;
+		jobs?.open();
+	}
 	const items = $derived([
 		...rows.map((r) => waitingRow(r.item, r.state, noticeIsUnread(r.item.ref_id))),
+		...(jobs ? [jobsRow(jobs)] : []),
 		...news.map(toItem)
 	]);
 	const freshNews = $derived(news.filter(isUnread).length);
@@ -173,6 +196,7 @@
 	});
 
 	async function onaction(id: string, action: string) {
+		if (id === JOBS) return openJobs();
 		if (rows.some((r) => waitingId(r.item) === id)) return answer(id, action);
 		const notice = store.items.find((n) => n.id === id);
 		const failed = notice ? failedDispatchOf(notice) : null;
@@ -246,6 +270,7 @@
 	}
 
 	function onitemopen(id: string) {
+		if (id === JOBS) return openJobs();
 		if (items.find((n) => n.id === id)?.href) open = false;
 	}
 </script>
@@ -271,7 +296,7 @@
 <NotificationCenter
 	compact
 	{items}
-	unread={waiting.count}
+	unread={waiting.count + (jobs?.counts ? 1 : 0)}
 	dot={freshNews > 0}
 	dotLabel={m.waiting_bell_news()}
 	loading={store.loading || (waiting.loading && waiting.count === 0)}

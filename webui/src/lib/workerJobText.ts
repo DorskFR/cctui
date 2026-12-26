@@ -5,13 +5,13 @@ import { m } from '#lib/paraglide/messages.js';
 import { getLocale } from '#lib/paraglide/runtime.js';
 
 /** "14 minutes", "4 hours": the largest unit that still says something. */
-export function spanText(secs: number, locale: string = getLocale()): string {
+export function spanText(secs: number, locale: string = getLocale(), unitDisplay: 'long' | 'short' = 'long'): string {
 	const [value, unit] =
 		secs < 60 ? [secs, 'second'] : secs < 5400 ? [secs / 60, 'minute'] : [secs / 3600, 'hour'];
 	return new Intl.NumberFormat(locale, {
 		style: 'unit',
 		unit: unit as string,
-		unitDisplay: 'long',
+		unitDisplay,
 		maximumFractionDigits: unit === 'hour' ? 1 : 0
 	}).format(value as number);
 }
@@ -25,36 +25,55 @@ export function roomsText(rooms: NodeRoom[], locale: string = getLocale()): stri
 	return new Intl.ListFormat(locale).format(rooms.map((r) => words[r]));
 }
 
-/** What ended the job, with how long it had run when that is known. */
-export function endText(job: Pick<LostWorkerJob, 'end' | 'after_secs' | 'rooms'>): string {
-	const span = job.after_secs != null && job.after_secs > 0 ? spanText(job.after_secs) : null;
+export const jobTitle = (job: { name?: string | null; session_id: string }): string =>
+	job.name?.trim() || job.session_id.slice(0, 8);
+
+/** What ended the job and after how long, for one line beside others. */
+export function endShort(job: Pick<LostWorkerJob, 'end' | 'after_secs' | 'rooms'>): string {
+	const span = job.after_secs ? spanText(job.after_secs, getLocale(), 'short') : null;
 	const what = {
 		out_of_memory: m.worker_job_end_out_of_memory,
 		evicted: m.worker_job_end_evicted,
 		killed: m.worker_job_end_killed,
 		out_of_time: m.worker_job_end_out_of_time,
-		crashed: m.worker_job_end_crashed
-	};
-	if (job.end === 'never_started') return m.worker_job_end_never_started();
-	if (job.end === 'no_room')
-		return m.worker_job_end_no_room({ rooms: roomsText(job.rooms ?? []), span: span ?? '' });
-	return span
-		? m.worker_job_end_timed({ what: what[job.end](), span })
-		: m.worker_job_end_plain({ what: what[job.end]() });
+		crashed: m.worker_job_end_crashed,
+		never_started: m.worker_job_end_never_started,
+		no_room: m.worker_job_end_no_room
+	}[job.end]({ rooms: roomsText(job.rooms ?? []) });
+	return span && job.end !== 'never_started' ? m.worker_job_end_timed({ what, span }) : what;
 }
 
-export function progressText({ end, progress }: Pick<LostWorkerJob, 'end' | 'progress'>): string {
+/** What the job had already done outside, `null` for the normal case: nothing. */
+export function didText({ progress, end }: Pick<LostWorkerJob, 'progress' | 'end'>): string | null {
 	if (progress.pushed && progress.posted) return m.worker_job_did_both();
 	if (progress.posted) return m.worker_job_had_posted();
 	if (progress.pushed) return m.worker_job_did_push();
-	if (!progress.known) return m.worker_job_did_unknown();
-	return end === 'never_started' || end === 'no_room'
-		? m.worker_job_did_not_begin()
-		: m.worker_job_did_nothing_seen();
+	return progress.known || end === 'never_started' || end === 'no_room' ? null : m.worker_job_did_unknown();
 }
 
-export function rerunText({ progress }: Pick<LostWorkerJob, 'progress'>): string {
-	return progress.posted ? m.worker_job_run_again_posted() : m.worker_job_run_again();
+/** The list's one line for all of them. */
+export function jobsLine(lost: LostWorkerJob[], waiting: { session_id: string }[]): string {
+	const only = lost.length === 1 && waiting.length === 0 ? lost[0] : null;
+	if (only) return `${jobTitle(only)} · ${endShort(only)}`;
+	return [
+		lost.length > 0 ? m.worker_jobs_stopped({ count: lost.length }) : '',
+		waiting.length > 0 ? m.worker_jobs_wait({ count: waiting.length }) : ''
+	]
+		.filter(Boolean)
+		.join(' · ');
+}
+
+/** Before paid work starts: what is started twice if one of them had acted. */
+export function rerunQuestion(jobs: LostWorkerJob[]): string {
+	const acted = jobs.filter((j) => j.progress.pushed || j.progress.posted).length;
+	const unknown = jobs.filter((j) => !j.progress.known && !j.progress.pushed && !j.progress.posted).length;
+	return [
+		m.worker_jobs_again_text(),
+		acted > 0 ? m.worker_jobs_again_acted({ count: acted }) : '',
+		unknown > 0 ? m.worker_jobs_again_unknown({ count: unknown }) : ''
+	]
+		.filter(Boolean)
+		.join(' ');
 }
 
 export function blockedText(why: RerunBlocker): string {

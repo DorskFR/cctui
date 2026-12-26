@@ -1,10 +1,13 @@
 <script lang="ts">
 	import { QueryClientProvider, type QueryClient } from '@tanstack/svelte-query';
-	import WorkerJobRows from './WorkerJobRows.svelte';
+	import NotificationBell from './NotificationBell.svelte';
+	import WorkJobs from './WorkJobs.svelte';
 
 	let { client }: { client: QueryClient } = $props();
 </script>
 
 <QueryClientProvider {client}>
-	<WorkerJobRows />
+	<WorkJobs>
+		{#snippet children(jobs)}<NotificationBell {jobs} />{/snippet}
+	</WorkJobs>
 </QueryClientProvider>

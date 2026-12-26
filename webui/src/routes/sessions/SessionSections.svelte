@@ -11,7 +11,6 @@
 	import ArchivedRows from './ArchivedRows.svelte';
 	import DraftRows from './DraftRows.svelte';
 	import PendingSpawnRows from './PendingSpawnRows.svelte';
-	import WorkerJobRows from './WorkerJobRows.svelte';
 
 	// The session list body: live buckets (or group-by sections), drafts, and
 	// the paged archive browse / search results, each under a group header.
@@ -165,7 +164,6 @@
 {/snippet}
 
 {#snippet liveSections()}
-		<WorkerJobRows />
 		<PendingSpawnRows {sp} />
 		{#if sp.sessionsLoading}
 			<div class="placeholder"><Spinner label={m.common_loading()} /></div>

@@ -29,6 +29,10 @@ vi.mock('#lib/queries/index.ts', () => ({
 	useMachineResources: () => ({ data: [] }),
 	usePlugins: () => ({ data: [] })
 }));
+vi.mock('#lib/queries/workerJobs.ts', () => ({
+	useWorkerJobs: () => ({ data: undefined }),
+	useWorkerJobAnswers: () => ({ runAgain: vi.fn(), dismiss: vi.fn() })
+}));
 vi.mock('@tanstack/svelte-query', () => ({
 	useQueryClient: () => ({ invalidateQueries: vi.fn(), setQueryData: vi.fn() })
 }));

@@ -89,22 +89,29 @@ Check every screen against these before it ships.
   title sits 16px above its subtitle, and the title group 24px above the
   content.
 
-## Lost and waiting worker jobs
+## The Sessions page shows sessions only
 
-The session list opens with two short sections, each shown only when it has
-something (`routes/sessions/WorkerJobRows.svelte`):
+Decided by the owner, more than once: **no failure lists, no cards, no notices
+above, between or below the session rows.** What a session needs stands on its
+own row (its badge and bar). Everything else goes into the bell, without a
+pop-up. Search, filter, New session and the group headings are the page's
+controls and stay; a heading carries no news either.
 
-- **Needs you**: one card per worker job that was lost (out of memory, evicted,
-  killed, never started, no room for hours). A job that ended normally, was
-  stopped by a person or was refused at once has none. A card says what ended
-  the job and after how long, how far it got, and links its session. "Not
-  known" is said where the log can't tell; never guess.
-- **Waiting for room**: jobs no node has room for, with what they wait for and
-  since when. Nothing to press.
+`routes/sessions/onlySessions.guard.test.ts` and `e2e/sessions-only.spec.ts`
+fail when something else is put there. Don't widen them: ask the owner.
 
-A lost job is never repeated by itself: only its button starts it, once. When
-the job had already posted, the button says so in its own label. The card goes
-when it is dismissed, run again, or when its trigger starts the same job.
+## Stopped worker jobs
+
+One entry in the bell stands for all worker jobs that were lost (out of memory,
+evicted, killed, never started, no room for hours) or wait for room, and counts
+as one (`organisms/WorkJobs.svelte`). It opens a dense list: a row per job with
+its title, what ended it and when; only the exception is said, in the warning
+tone ("had already pushed"). "Not known" is said where the log can't tell; never
+guess. Decisions are made on the rows: a box each, one for all, and one bar with
+Run again and Dismiss, with Undo after Dismiss.
+
+A lost job is never repeated by itself. Running several again, or one that had
+acted, asks once: it starts paid work.
 
 ## Settings rows
 
