@@ -522,18 +522,29 @@ macro_rules! claude_turn_ended_sql {
             FROM stream_events r WHERE r.session_id = s.id \
               AND (r.event_type = 'tool_use' OR (r.event_type = 'message' \
                    AND (r.payload->>'role' IN ('user', 'assistant', 'assistant_thinking') \
-                        OR r.payload->>'annotation' = 'turn_duration'))) \
+                        OR r.payload->>'annotation' = 'turn_duration' \
+                        OR r.payload->>'text' LIKE '[Request interrupted by user%'))) \
             ORDER BY r.id DESC LIMIT 1), false)"
     };
 }
 
-/// SQL: nothing was heard of session `s` for longer than a tool of Claude may run. It died in its turn
-/// and nobody reported that.
-macro_rules! silent_sql {
+/// SQL: the turn of session `s` is over although `tempo` may still say `active`.
+///
+/// Either nothing was heard of it for longer than a tool of Claude may run: it died and nobody
+/// reported that. Or its newest activity is an interruption: Claude reports no state after one in a
+/// session's first turn. A message sent right after it has 20 seconds to show up.
+macro_rules! turn_cut_off_sql {
     () => {
-        "(COALESCE(s.last_heartbeat, s.registered_at) < now() - interval '10 minutes' \
-          AND NOT EXISTS (SELECT 1 FROM stream_events r WHERE r.session_id = s.id \
-                          AND r.created_at > now() - interval '10 minutes'))"
+        "((COALESCE(s.last_heartbeat, s.registered_at) < now() - interval '10 minutes' \
+           AND NOT EXISTS (SELECT 1 FROM stream_events r WHERE r.session_id = s.id \
+                           AND r.created_at > now() - interval '10 minutes')) \
+          OR COALESCE((SELECT r.payload->>'text' LIKE '[Request interrupted by user%' \
+                AND r.created_at < now() - interval '20 seconds' \
+              FROM stream_events r WHERE r.session_id = s.id \
+                AND (r.event_type = 'tool_use' OR (r.event_type = 'message' \
+                     AND (r.payload->>'role' IN ('user', 'assistant', 'assistant_thinking') \
+                          OR r.payload->>'text' LIKE '[Request interrupted by user%'))) \
+              ORDER BY r.id DESC LIMIT 1), false))"
     };
 }
 
@@ -545,7 +556,7 @@ macro_rules! at_rest_sql {
     () => {
         concat!(
             "((COALESCE(s.tempo, '') <> 'active' OR ",
-            $crate::keepalive::silent_sql!(),
+            $crate::keepalive::turn_cut_off_sql!(),
             ") \
           AND (s.tempo IS NOT NULL OR COALESCE(s.agent_state, '') NOT IN ('working', 'running')) \
           AND (s.adapter_id IS DISTINCT FROM 'claude-code' OR s.tempo IS DISTINCT FROM 'idle' \
@@ -565,7 +576,7 @@ macro_rules! at_rest_sql {
 }
 pub(crate) use at_rest_sql;
 pub(crate) use claude_turn_ended_sql;
-pub(crate) use silent_sql;
+pub(crate) use turn_cut_off_sql;
 
 /// Waits only for a turn or an open prompt.
 pub const TIMERS_DUE_SQL: &str = concat!(

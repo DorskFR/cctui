@@ -216,7 +216,8 @@ async fn a_wake_waits_if_a_turn_starts_after_the_lane_was_claimed() {
 #[tokio::test]
 async fn a_turn_without_an_end_holds_nothing_for_ever() {
     const INTERRUPTS: &str = "INSERT INTO stream_events (session_id, event_type, payload) \
-         VALUES ($1, 'message', '{\"role\": \"user\", \"text\": \"[Request interrupted by user]\"}')";
+         VALUES ($1, 'message', \
+             '{\"role\": \"system_marker\", \"text\": \"[Request interrupted by user for tool use]\"}')";
     const FAILS: &str = "INSERT INTO stream_events (session_id, event_type, payload) \
          VALUES ($1, 'message', '{\"role\": \"assistant\", \"text\": \"API Error: 500\"}')";
     const LATER: &str = "UPDATE stream_events SET created_at = now() - interval '3 minutes' \
@@ -236,6 +237,7 @@ async fn a_turn_without_an_end_holds_nothing_for_ever() {
     let Some(pool) = pool("inbox_turn_without_end").await else { return };
     let cases = [
         ("interrupted", IDLE, INTERRUPTS, None),
+        ("interrupted-first-turn", ACTIVE, INTERRUPTS, Some(LATER)),
         ("failed", IDLE, FAILS, Some(LATER)),
         ("died-idle", AWAY, CALLS_ANOTHER, Some(LATER)),
         ("killed", ACTIVE, CALLS_ANOTHER, Some(MUCH_LATER)),
