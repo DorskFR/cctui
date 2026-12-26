@@ -631,7 +631,7 @@ fn phrase_matches_anchored(match_str: &str, keyword: &str) -> bool {
 
 /// Match an allow keyword in `mcp <tool-name> <json-input>` only where it
 /// begins in the tool's name: the name says which tool it is, the input does not.
-fn begins_in_tool_name(match_str: &str, keyword: &str) -> bool {
+pub(crate) fn begins_in_tool_name(match_str: &str, keyword: &str) -> bool {
     let name_end = match_str.match_indices(' ').nth(1).map_or(match_str.len(), |(at, _)| at);
     match_str
         .to_ascii_lowercase()

@@ -431,6 +431,23 @@ Put the guarantee for destructive operations (force-push, branch deletion) in
 GitHub branch protection / rulesets, and record that reliance in the
 capability's `assumes`.
 
+### Before an update to 0.37.0
+
+```
+cctui-guard upgrade-check path/to/pack
+```
+
+lists the steps of a context pack that behave differently since 0.37.0, by file and
+number and with what to change. It prints no text of the prompts, reads only, and
+takes the rules file a worker would take (`pack.toml`'s `base` included). Without the
+program at hand, the worker image has it:
+
+```
+docker run --rm -v "$PWD:/packs:ro" --entrypoint cctui-guard ghcr.io/dorskfr/cctui-worker:<version> upgrade-check /packs/<pack>
+```
+
+A tool that a step reaches in a way its text doesn't show can't be told from here.
+
 ### Lint and explain
 
 `lint` reports a grant that does not resolve (error), a capability in
