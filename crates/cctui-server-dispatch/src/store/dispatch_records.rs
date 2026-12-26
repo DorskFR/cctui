@@ -344,13 +344,16 @@ pub async fn set_queued(
     Ok(done.rows_affected() > 0)
 }
 
-/// `(session id, name, repo, what it waits for)` of the queued workers whose
+/// Session id, name, repo and what it waits for.
+type WaitingRow = (String, Option<String>, Option<String>, String);
+
+/// The queued workers whose
 /// dispatcher said what they wait for, longest first.
 #[tracing::instrument(target = "otel", skip_all, fields(owner = ?owner))]
 pub async fn waiting_for_room(
     exec: impl PgExecutor<'_>,
     owner: Option<Uuid>,
-) -> Result<Vec<(String, Option<String>, Option<String>, String)>, sqlx::Error> {
+) -> Result<Vec<WaitingRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT session_id, name, repo, detail FROM dispatch_records \
          WHERE ($1::uuid IS NULL OR user_id = $1) \

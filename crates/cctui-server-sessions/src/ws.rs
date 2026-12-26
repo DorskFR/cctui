@@ -647,8 +647,8 @@ async fn run_tui_socket<S: SessionsContext>(
     for session_id in pty_watches {
         count_watch(&state, Streamed::Terminal, &session_id, false).await;
     }
-    let watched = std::mem::take(&mut *held(&text_watches));
-    for session_id in watched {
+    let open_texts = std::mem::take(&mut *held(&text_watches));
+    for session_id in open_texts {
         count_watch(&state, Streamed::Text, &session_id, false).await;
     }
 }

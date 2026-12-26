@@ -632,8 +632,8 @@ async fn a_persons_text_has_one_source_and_none_without_a_watch() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_person_reads_along_on_their_own_session_only() {
     let Some(s) = stage("live_text_person").await else { return };
-    let nest = json!({ "name": "nest", "regex": r"NEST-\d{4}", "enabled": true });
-    s.settings(json!({ "secretScrubPatterns": [nest] })).await;
+    let hidden = json!({ "name": "nest", "regex": r"NEST-\d{4}", "enabled": true });
+    s.settings(json!({ "secretScrubPatterns": [hidden] })).await;
     let (_, stranger) =
         user_with_key(&s.w.pool, &[Scope::Read, Scope::Spawn, Scope::Dispatch]).await;
     let mut ws = s.w.socket(&s.w.person).await.expect("admitted");
