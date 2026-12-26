@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use cctui_proto::harness::MachineHealth;
+use cctui_proto::harness::{MachineHealth, folders_detail};
 use tokio_util::sync::CancellationToken;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -38,10 +38,10 @@ pub fn last() -> Option<MachineHealth> {
     LAST.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// Why a spawn on this machine must not start, or `None`.
+/// Why a session in `working_dir` must not start here, or `None`.
 #[must_use]
-pub fn spawn_refusal() -> Option<String> {
-    last()?.refusal("this machine")
+pub fn spawn_refusal(working_dir: &str) -> Option<String> {
+    last()?.refusal("this machine", working_dir)
 }
 
 /// Only an explicit refusal or a blocked listing is a denial.
@@ -60,15 +60,18 @@ pub fn classify(
     {
         return MachineHealth::NetworkDenied { detail: format!("connect to {addr}: {err}") };
     }
-    let denied = folders.iter().find_map(|(path, res)| match res {
+    let denied = folders.iter().filter_map(|(path, res)| match res {
         Err(err)
             if matches!(err.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::TimedOut) =>
         {
-            Some(format!("list {}: {err}", path.display()))
+            Some((path.to_str()?, err.to_string()))
         }
         _ => None,
     });
-    denied.map_or(MachineHealth::Ok, |detail| MachineHealth::FolderDenied { detail })
+    match folders_detail(denied) {
+        none if none.is_empty() => MachineHealth::Ok,
+        detail => MachineHealth::FolderDenied { detail },
+    }
 }
 
 /// The folders a probe lists. macOS: the TCC-gated user folders that exist.
@@ -281,11 +284,17 @@ mod tests {
         let verdict = probe(vec![dir.path().to_path_buf()], None).await;
         assert!(verdict.is_ok());
         assert_eq!(last(), Some(MachineHealth::Ok));
-        assert!(spawn_refusal().is_none());
+        assert!(spawn_refusal("/x").is_none());
+
+        let folder =
+            classify(&[(PathBuf::from("/Users/me/Downloads"), blocked(LIST_TIMEOUT))], None);
+        *LAST.lock().unwrap() = Some(folder);
+        assert!(spawn_refusal("/Users/me/code").is_none(), "one blocked folder stops no other");
+        assert!(spawn_refusal("/Users/me/Downloads/x").is_some());
 
         let denied = MachineHealth::NetworkDenied { detail: "connect to x: EHOSTUNREACH".into() };
         *LAST.lock().unwrap() = Some(denied);
-        let refusal = spawn_refusal().expect("refused");
+        let refusal = spawn_refusal("/x").expect("refused");
         assert!(refusal.contains("cctui-daemon doctor --grant"), "{refusal}");
         assert!(refusal.contains("EHOSTUNREACH"), "{refusal}");
 
@@ -299,7 +308,7 @@ mod tests {
             })
             .await
             .expect("a reconnect re-probes a stale network denial");
-            assert!(spawn_refusal().is_none());
+            assert!(spawn_refusal("/x").is_none());
         }
         *LAST.lock().unwrap() = None;
     }
