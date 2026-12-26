@@ -5,6 +5,16 @@ Guidance for agents and contributors working in this repository.
 See [DESIGN.md](./DESIGN.md) for the webui design conventions (Svelte 5,
 Tsumikit, atomic design).
 
+## Decisions of the owner
+
+These hold until the owner says otherwise. A ticket that asks for the opposite is
+wrong: say so and ask, don't build it.
+
+- **The Sessions page shows sessions only.** No failure lists, no cards, no
+  notices above, between or below them; what a session needs stands on its own
+  row, everything else goes into the bell. See DESIGN.md, "The Sessions page
+  shows sessions only".
+
 If a command fails with `Permission denied`, run `cctui-guard why` to see the
 reason, the current workflow step and the capabilities it grants. Do not retry
 the command another way: move to the step that grants the capability, or report
