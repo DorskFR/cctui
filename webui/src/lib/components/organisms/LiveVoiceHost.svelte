@@ -46,9 +46,10 @@
 		const { mode } = settings.voice;
 		if (mode !== 'mic') voice.setWhisper(mode === 'whisper');
 	});
+	/** Every field: a new name or voice counts, the same settings read again do not. */
+	const calls = $derived(JSON.stringify(settings.voice.sessions));
 	$effect(() => {
-		// Reads every field: a new name or voice counts.
-		void JSON.stringify(settings.voice.sessions);
+		void calls;
 		untrack(() => voice.active && voice.syncSessions());
 	});
 	$effect(() => {
@@ -61,8 +62,9 @@
 		for (const id of [liveSession.sessionId, ...settings.voice.sessions.map((s) => s.id)]) if (id) sessionVoices.own(id);
 		untrack(() => voice.syncVoice());
 	});
+	const byVoice = $derived(settings.voice.voiceMute);
 	$effect(() => {
-		void settings.voice.voiceMute;
+		void byVoice;
 		untrack(() => voice.syncCommands());
 	});
 	$effect(() => {
@@ -153,6 +155,15 @@
 			window.removeEventListener('online', retry);
 			document.removeEventListener('visibilitychange', seen);
 		};
+	});
+
+	/** Voice ended on another device takes its bubble away here too. */
+	const SAME_ELSEWHERE_MS = 10_000;
+	const anyBubble = $derived(settings.voice.sessions.length > 0);
+	$effect(() => {
+		if (!anyBubble) return;
+		const look = setInterval(() => document.hidden || settings.resync(), SAME_ELSEWHERE_MS);
+		return () => clearInterval(look);
 	});
 
 	const words = $derived(liveSession.talk.words);

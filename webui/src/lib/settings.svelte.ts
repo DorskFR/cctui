@@ -1044,7 +1044,7 @@ class Settings {
   /** A save PUTs the whole blob, so a tab still holding what it loaded earlier
    *  would write that back over another tab's changes. Coming back to a tab
    *  re-reads the server copy, unless this tab has a write of its own pending. */
-  private resync() {
+  resync() {
     if (!auth.isAuthed || !this.loading) return;
     // A change that could not be saved goes first: the server's copy lacks it.
     if (this.unsaved) this.scheduleSave();
@@ -1066,6 +1066,7 @@ class Settings {
     try {
       const payload = await api.get<SettingsPayload>("/settings");
       if (edits !== this.edits || this.saveStatus === "pending") return;
+      if (this.read && payload.revision && payload.revision === this.revision) return;
       this.adopt(payload);
     } catch {
       // 401 / offline / decode error — keep the cached or default state.
