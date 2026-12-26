@@ -426,6 +426,7 @@ export class LiveVoice {
 	/** An utterance that began by level may be a noise of the room: it is recorded
 	 *  and sent, but nothing waits for it until it is likely someone. */
 	private unsure = false;
+	private unsureFor = 0;
 	/** The utterance is loud enough over the room to be one, whatever the detector says. */
 	private audible = false;
 	private readonly sampleRate: number;
@@ -1603,6 +1604,7 @@ export class LiveVoice {
 	private endFaint() {
 		this.faint = null;
 		this.unsure = this.audible = false;
+		this.unsureFor = 0;
 	}
 
 	/** In whisper mode what is audible over the room is heard, even if the
@@ -1614,6 +1616,11 @@ export class LiveVoice {
 		if (this.unsure && this.hiss.likely) {
 			this.unsure = false;
 			this.announce();
+		}
+		// Well before a part of it would go out unannounced.
+		if (this.unsure) {
+			this.unsureFor += frame.length;
+			if (this.unsureFor * 1000 >= TRAIL_MAX_MS * this.sampleRate) return this.endSpeech();
 		}
 		if (this.faint !== null) {
 			this.faint += frame.length;

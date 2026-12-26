@@ -81,6 +81,8 @@ async function live(mode: 'whisper' | 'voice' = 'whisper', model = 'parakeet') {
 		cb: () => cb as VadCallbacks,
 		/** Seconds of each utterance sent. */
 		heard: () => sent.filter((d) => d instanceof ArrayBuffer).map((d) => (d as ArrayBuffer).byteLength / 2 / RATE),
+		/** Everything sent, in order. */
+		order: () => sent.map((d) => (typeof d === 'string' ? (JSON.parse(d).type as string) : 'audio')),
 		said: (type: string) => kinds().filter((k) => k === type).length
 	};
 }
@@ -158,11 +160,13 @@ describe('a whisper the detector never scores', () => {
 	});
 
 	it('ends after fifteen seconds of noise that comes and goes', async () => {
-		const h = await live();
-		h.hear(3000);
-		h.hear(20_000, whisper());
-		expect(h.heard()).toHaveLength(1);
-		expect(h.heard()[0]).toBeLessThan(19);
+		for (const prob of [0.01, 0.06]) {
+			const h = await live();
+			h.hear(3000);
+			h.hear(20_000, whisper(), prob);
+			expect(h.heard()).toHaveLength(1);
+			expect(h.heard()[0]).toBeLessThan(19);
+		}
 	});
 
 	it('is announced only when it is likely someone, and shows nothing before', async () => {
@@ -208,6 +212,18 @@ describe('a whisper the detector never scores', () => {
 		h.cb().onSpeechEnd();
 		h.hear(FRAME_MS);
 		expect(h.heard()).toHaveLength(1);
+	});
+
+	it('sends no part before it is announced, though the detector never lets it end', async () => {
+		for (const model of ['parakeet', 'whisper']) {
+			const h = await live('whisper', model);
+			h.hear(3000);
+			h.hear(1000, whisper());
+			h.cb().onSpeechStart();
+			h.hear(40_000, whisper());
+			const told = h.order().filter((k) => ['speech_start', 'part', 'audio', 'utterance_end'].includes(k));
+			expect(told).toEqual(model === 'parakeet' ? ['speech_start', 'audio', 'speech_start', 'audio'] : []);
+		}
 	});
 
 	it('is not announced by one high score, nor while it goes on after the detector', async () => {
