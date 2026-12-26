@@ -24,7 +24,7 @@ WORKER_UID="$(id -u)"
 GUARD_SHIMS_DIR="$(cd "$here/../guard-shims" && pwd)"
 CLAUDE_CONFIG_DIR="$tmp/claude"
 CCTUI_GUARD_URL=http://127.0.0.1:9999
-CLAUDE_MANAGED_SETTINGS="$tmp/managed.json"
+GUARD_CLAUDE_SETTINGS="$tmp/managed.json"
 GUARD_STATE="$tmp/guard/state"
 fail_dispatch() { echo "$1" > "$tmp/failed"; exit 1; }
 claude_cmds() { jq -c '[.hooks.PreToolUse[] | .matcher as $m | .hooks[] | "\($m) \(.command)"]' "$CLAUDE_CONFIG_DIR/settings.json"; }

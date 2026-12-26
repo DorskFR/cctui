@@ -2149,7 +2149,7 @@ install_guard_shims() {
     # judged and logged, not refused.
     _mode=watch
     [ "${CCTUI_GUARD_CLAUDE:-}" != enforce ] || _mode=enforce
-    _managed="${CLAUDE_MANAGED_SETTINGS:-/etc/claude-code/managed-settings.json}"
+    _managed="${GUARD_CLAUDE_SETTINGS:-/etc/claude-code/managed-settings.json}"
     if grep -qF "$_shims/claude/pretool.sh managed" "$_managed" 2>/dev/null; then
         printf '%s\n' "$_mode" > "$(dirname "$GUARD_STATE")/claude-mode" \
             || fail_dispatch "the guard's mode for claude can't be written, so the agent was not started"
