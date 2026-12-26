@@ -531,6 +531,7 @@ impl Driver {
             effort: effort.clone(),
             source: job.source.clone(),
             started_at: job.started_at,
+            version: job.cli_version.clone(),
             asking: super::reply::asking(job),
         };
         // Only the report says so: how a message goes in is decided by the roster.

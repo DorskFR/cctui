@@ -1013,6 +1013,8 @@ pub enum ComposerClear {
     Skipped,
     /// The clear ran: the probe saw a draft or could not read the screen.
     Cleared,
+    /// What stands there stays: the message goes past it.
+    Kept,
 }
 
 impl ComposerClear {
@@ -1023,6 +1025,7 @@ impl ComposerClear {
             Self::SeenAtOnce => "empty_at_once",
             Self::Skipped => "skipped_empty_screen",
             Self::Cleared => "cleared",
+            Self::Kept => "kept",
         }
     }
 }
@@ -1031,16 +1034,20 @@ impl ComposerClear {
 ///
 /// A draft or an unreadable screen gets the full [`attach_clear_composer`]; an
 /// open menu gets no key and is an error, as the reply would choose an option.
-/// `at_once`: see [`probe_composer_settled`].
+/// `at_once`: see [`probe_composer_settled`]. With `keep` nothing is cleared.
 pub async fn attach_clear_composer_unless_empty(
     socket: &Path,
     short: &str,
     at_once: bool,
+    keep: bool,
 ) -> Result<ComposerClear> {
     match probe_composer_settled(socket, short, at_once).await {
         (composer::ComposerState::Empty, true) => Ok(ComposerClear::SeenAtOnce),
         (composer::ComposerState::Empty, false) => Ok(ComposerClear::Skipped),
         (composer::ComposerState::Menu, _) => Err(QuestionOpen::BeforeTyping.into()),
+        (composer::ComposerState::Holding | composer::ComposerState::Unknown, _) if keep => {
+            Ok(ComposerClear::Kept)
+        }
         (composer::ComposerState::Holding | composer::ComposerState::Unknown, _) => {
             attach_clear_composer(socket, short).await?;
             Ok(ComposerClear::Cleared)
@@ -1519,7 +1526,8 @@ mod tests {
         let (server, attaches, typed) = spawn_idle_worker(listener, frame);
 
         let started = tokio::time::Instant::now();
-        let outcome = attach_clear_composer_unless_empty(&sock, "aaaaaaaa", false).await.unwrap();
+        let outcome =
+            attach_clear_composer_unless_empty(&sock, "aaaaaaaa", false, false).await.unwrap();
         let took = started.elapsed();
         assert_eq!(outcome, ComposerClear::Skipped);
         assert!(took < wait_ms(700), "the probe must settle early, took {took:?}");
@@ -1547,7 +1555,7 @@ mod tests {
             let (server, attaches, typed) = spawn_idle_worker(listener, frame);
 
             let outcome =
-                attach_clear_composer_unless_empty(&sock, "aaaaaaaa", false).await.unwrap();
+                attach_clear_composer_unless_empty(&sock, "aaaaaaaa", false, false).await.unwrap();
             assert_eq!(outcome, ComposerClear::Cleared, "frame {frame:?}");
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert_eq!(attaches.load(Ordering::SeqCst), 2, "probe then clear, frame {frame:?}");
@@ -1582,7 +1590,9 @@ mod tests {
                     QuestionOpen::BeforeEnter,
                 ),
                 None => (
-                    attach_clear_composer_unless_empty(&sock, "aaaaaaaa", false).await.map(|_| ()),
+                    attach_clear_composer_unless_empty(&sock, "aaaaaaaa", false, false)
+                        .await
+                        .map(|_| ()),
                     QuestionOpen::BeforeTyping,
                 ),
             };
