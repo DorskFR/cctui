@@ -96,6 +96,7 @@ above, between or below the session rows.** What a session needs stands on its
 own row (its badge and bar). Everything else goes into the bell, without a
 pop-up. Search, filter, New session and the group headings are the page's
 controls and stay; a heading carries no news either.
+A session that is starting is a row; one that failed to start is in the bell.
 
 `routes/sessions/onlySessions.guard.test.ts` and `e2e/sessions-only.spec.ts`
 fail when something else is put there. Don't widen them: ask the owner.

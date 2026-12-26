@@ -15,6 +15,7 @@ const { toasts } = vi.hoisted(() => ({
 }));
 vi.mock('#lib/toast.svelte.ts', () => ({ toasts }));
 
+import { pendingSpawns } from '#lib/pendingSpawns.svelte.ts';
 import NotificationBell from './NotificationBell.svelte';
 import { m } from '#lib/paraglide/messages.js';
 
@@ -544,4 +545,21 @@ describe('desktop notifications switch', () => {
 		expect(toggle()?.getAttribute('aria-checked')).toBe('false');
 		expect(toasts.info).toHaveBeenCalledWith(m.nav_notify_off());
 	});
+});
+
+it('says that a session did not start, counts it, and lets it be dismissed', async () => {
+	pendingSpawns.add({ commandId: 'c1', sessionId: 's1', machineId: 'm', name: 'Fix the build', workingDir: '/w' });
+	setup({});
+	const badge = () => document.querySelector('[data-tsu="NotificationCenter"] [aria-haspopup="dialog"]')?.textContent;
+	expect(badge()).not.toContain('1');
+	pendingSpawns.resolve('c1', false, 'the folder is gone');
+	flushSync();
+	expect(badge()).toContain('1');
+	await openPanel();
+	const row = document.querySelector<HTMLElement>('[data-id="start:c1"]');
+	expect(row?.textContent).toContain('Fix the build did not start');
+	expect(row?.textContent).toContain('the folder is gone');
+	row?.querySelector<HTMLButtonElement>('[aria-label*="ismiss"]')?.click();
+	flushSync();
+	expect(pendingSpawns.items).toEqual([]);
 });

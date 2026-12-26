@@ -3,8 +3,8 @@ import { findSpawnedSession } from '#lib/components/organisms/spawn/spawnMatch.t
 import { ws } from '#lib/ws.svelte.ts';
 
 /** A spawn the daemon acknowledged but that had not registered a session when
- *  the form stopped waiting. It stays on the list as a card until the session
- *  appears, the daemon reports the failure, or the user dismisses it. */
+ *  the form stopped waiting. It is a row of the list until the session appears or
+ *  the user dismisses it; once the daemon reports a failure it is in the bell. */
 export type PendingSpawn = {
 	commandId: string;
 	sessionId: string | null;
@@ -25,8 +25,8 @@ class PendingSpawns {
 		this.items = [...this.items, { ...entry, since: Date.now(), failure: null }];
 	}
 
-	/** The daemon's late verdict: a failure turns the card red, a success means
-	 *  the session is about to appear and the card has done its job. */
+	/** The daemon's late verdict: a failure moves it to the bell, a success
+	 *  means the session is about to appear. */
 	resolve(commandId: string, ok: boolean, error?: string | null) {
 		const p = this.items.find((x) => x.commandId === commandId);
 		if (!p) return;
@@ -64,10 +64,14 @@ class PendingSpawns {
 		this.items = this.items.filter((p) => p.commandId !== commandId);
 	}
 
-	/** Cards whose session is not on the list yet, failures included. */
-	visible(knownSessionIds: Iterable<string>): PendingSpawn[] {
+	get failed(): PendingSpawn[] {
+		return this.items.filter((p) => p.failure !== null);
+	}
+
+	/** Those still starting whose session is not on the list yet. */
+	starting(knownSessionIds: Iterable<string>): PendingSpawn[] {
 		const known = new Set(knownSessionIds);
-		return this.items.filter((p) => p.failure !== null || !p.sessionId || !known.has(p.sessionId));
+		return this.items.filter((p) => p.failure === null && (!p.sessionId || !known.has(p.sessionId)));
 	}
 
 	private wire() {
