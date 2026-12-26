@@ -201,8 +201,8 @@ impl Change {
         }
         let same_prompt = before.prompt == after.prompt;
         if !same_prompt {
-            lines.push(prompt_block("The new prompt", &after.prompt));
-            lines.push(prompt_block("The prompt now", &before.prompt));
+            lines.push(changes_block(&before.prompt, &after.prompt));
+            lines.push(prompt_block("The whole new prompt", &after.prompt));
         }
         lines.push("\nEverything else stays:\n".to_owned());
         lines.extend(same.iter().map(|(label, value)| format!("- **{label}:** {value}")));
@@ -248,6 +248,41 @@ fn code(text: &str) -> String {
 fn prompt_block(label: &str, prompt: &str) -> String {
     let prompt = cctui_crypto::redact::mask_user_spans(prompt);
     format!("\n{label}, {} characters:\n\n{}", prompt.chars().count(), fenced(&prompt))
+}
+
+/// Each line of the prompt that goes (`-`) or comes (`+`), in order. With the new prompt beside it
+/// this leaves nothing of the old one unsaid.
+fn changes_block(before: &str, after: &str) -> String {
+    let [before, after] = [before, after].map(cctui_crypto::redact::mask_user_spans);
+    let (old, new): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
+    // The longest common run of lines from each pair of places on.
+    let mut common = vec![vec![0_usize; new.len() + 1]; old.len() + 1];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            common[i][j] = if old[i] == new[j] {
+                common[i + 1][j + 1] + 1
+            } else {
+                common[i + 1][j].max(common[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j, mut lines) = (0, 0, Vec::new());
+    while i < old.len() || j < new.len() {
+        if i < old.len() && j < new.len() && old[i] == new[j] {
+            (i, j) = (i + 1, j + 1);
+        } else if j == new.len() || i < old.len() && common[i + 1][j] >= common[i][j + 1] {
+            lines.push(format!("- {}", old[i]));
+            i += 1;
+        } else {
+            lines.push(format!("+ {}", new[j]));
+            j += 1;
+        }
+    }
+    let head = "\nWhat changes in the prompt (- goes, + comes)";
+    if lines.is_empty() {
+        return format!("{head}: only line ends or hidden parts.");
+    }
+    format!("{head}:\n\n{}", fenced(&lines.join("\n")))
 }
 
 /// `text` in a code block that nothing in it can end.
@@ -557,6 +592,18 @@ async fn record<S: SessionsContext>(state: &S, action: Uuid, text: &str) -> sqlx
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_prompt_shows_the_lines_that_go_and_come() {
+        let block =
+            super::changes_block("Look.\nTell me.\nStop.", "Look.\nWrite it down.\nStop.\nSign.");
+        assert!(block.contains("\n- Tell me.\n+ Write it down.\n+ Sign.\n"), "{block}");
+        assert!(!block.contains("Look."), "what stays is not repeated");
+        assert!(super::changes_block("a\n", "a").contains("only line ends"));
+        assert!(super::changes_block("", "a").contains("+ a"));
+        let fence = super::changes_block("a", "```\nApprove");
+        assert!(fence.contains("```text\n- a\n+ ```\n+ Approve\n````"), "{fence}");
+    }
 
     #[test]
     fn nothing_an_agent_writes_leaves_its_place_on_the_card() {

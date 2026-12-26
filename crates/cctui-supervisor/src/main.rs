@@ -284,6 +284,7 @@ mod tests {
             (Outcome::Unavailable, false),
         ] {
             assert_eq!(outcome.keeps_signals_inside(), inside);
+            assert_eq!(outcome.is_enforced(), outcome != Outcome::Unavailable, "strict takes it");
             assert!(check_signals(outcome, false).is_ok(), "{outcome:?}: a warning at most");
             assert_eq!(check_signals(outcome, true).is_ok(), inside, "{outcome:?}");
         }

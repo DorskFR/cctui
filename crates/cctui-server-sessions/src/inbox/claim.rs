@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::keepalive::at_rest_sql;
+use crate::keepalive::{at_rest_sql, silent_sql};
 use crate::outbox::{CLAIM_LEASE_SECS, MAX_ATTEMPTS, Retry, retry_after_failure};
 
 /// The most events of one turn on a lane without a preset, which sets its own.
@@ -102,16 +102,22 @@ macro_rules! waits_for_the_machine_sql {
 
 /// Apply the same gate when taking the lane and when taking its events. A turn
 /// can start after the lane was taken, including in an inactive session whose
-/// daemon has not sent a fresh heartbeat yet.
+/// daemon has not sent a fresh heartbeat yet. An inactive session nobody hears of has died
+/// in its turn, whatever state it reported last.
 macro_rules! can_take_event_sql {
     () => {
         concat!(
             "(NOT ",
             waits_for_the_machine_sql!(),
             " AND (s.id IS NULL OR s.status IN ('ended', 'archived', 'failed') \
+                OR (s.status = 'inactive' AND ",
+            silent_sql!(),
+            ") \
                 OR (s.soft_limit_reason IS NULL AND ",
             at_rest_sql!(),
-            " AND (s.status = 'inactive' OR NOT ",
+            " AND (s.status = 'inactive' OR ",
+            silent_sql!(),
+            " OR NOT ",
             busy_or_asking_sql!(),
             " OR ",
             passes_a_question_sql!(),

@@ -212,6 +212,51 @@ async fn a_wake_waits_if_a_turn_starts_after_the_lane_was_claimed() {
     assert!(claim_batch(&pool, lane).await.unwrap().is_empty());
 }
 
+/// A turn that is interrupted, fails or dies has no `turn_duration`. Nothing may wait for it.
+#[tokio::test]
+async fn a_turn_without_an_end_holds_nothing_for_ever() {
+    const INTERRUPTS: &str = "INSERT INTO stream_events (session_id, event_type, payload) \
+         VALUES ($1, 'message', '{\"role\": \"user\", \"text\": \"[Request interrupted by user]\"}')";
+    const FAILS: &str = "INSERT INTO stream_events (session_id, event_type, payload) \
+         VALUES ($1, 'message', '{\"role\": \"assistant\", \"text\": \"API Error: 500\"}')";
+    const LATER: &str = "UPDATE stream_events SET created_at = now() - interval '3 minutes' \
+         WHERE session_id = $1";
+    const MUCH_LATER: &str = "WITH old AS (UPDATE stream_events \
+             SET created_at = now() - interval '11 minutes' WHERE session_id = $1) \
+         UPDATE sessions SET last_heartbeat = now() - interval '11 minutes' WHERE id = $1";
+    const CALLS_ANOTHER: &str = "INSERT INTO stream_events (session_id, event_type, payload) \
+         VALUES ($1, 'tool_use', '{\"tool\": \"Bash\"}')";
+    const IDLE: &str = "UPDATE sessions SET tempo = 'idle', agent_state = 'working' WHERE id = $1";
+    const ACTIVE: &str =
+        "UPDATE sessions SET tempo = 'active', agent_state = 'working' WHERE id = $1";
+    const AWAY: &str = "UPDATE sessions SET status = 'inactive', tempo = 'idle', \
+         agent_state = 'working' WHERE id = $1";
+    const AWAY_ACTIVE: &str = "UPDATE sessions SET status = 'inactive', tempo = 'active', \
+         agent_state = 'working' WHERE id = $1";
+    let Some(pool) = pool("inbox_turn_without_end").await else { return };
+    let cases = [
+        ("interrupted", IDLE, INTERRUPTS, None),
+        ("failed", IDLE, FAILS, Some(LATER)),
+        ("died-idle", AWAY, CALLS_ANOTHER, Some(LATER)),
+        ("killed", ACTIVE, CALLS_ANOTHER, Some(MUCH_LATER)),
+        ("died-active", AWAY_ACTIVE, CALLS_ANOTHER, Some(MUCH_LATER)),
+    ];
+    for (name, state, last, later) in cases {
+        let (lane, sid) = lane_with_events(&pool, name, &[]).await;
+        queue_the_users_message_and_a_wake(&pool, lane, &sid).await;
+        exec(&pool, state, &sid).await;
+        exec(&pool, CALLS_A_TOOL, &sid).await;
+        assert!(!claimable(&pool, lane).await, "{name}: the turn runs");
+        exec(&pool, last, &sid).await;
+        if let Some(later) = later {
+            assert!(!claimable(&pool, lane).await, "{name}: it may still run");
+            exec(&pool, later, &sid).await;
+        }
+        assert!(claimable(&pool, lane).await, "{name}: the turn is over");
+        assert!(!claim_batch(&pool, lane).await.unwrap().is_empty(), "{name}");
+    }
+}
+
 #[tokio::test]
 async fn a_scheduled_message_waits_until_the_machine_of_its_session_is_back() {
     const BACK: &str = "UPDATE sessions SET status = 'active', ended_at = NULL, end_reason = NULL \
