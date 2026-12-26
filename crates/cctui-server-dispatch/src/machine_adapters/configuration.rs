@@ -258,24 +258,36 @@ mod tests {
     }
 
     #[test]
-    fn a_denied_grant_refuses_every_spawn_and_names_the_machine() {
+    fn a_denied_network_refuses_every_spawn_and_a_blocked_folder_its_own() {
         use cctui_proto::harness::MachineHealth;
         let healthy = HarnessReport { health: Some(MachineHealth::Ok), ..Default::default() };
-        assert_eq!(spawn_refusal(Some(&healthy), "m2pro", "claude-code"), None);
-        assert_eq!(spawn_refusal(None, "m2pro", "claude-code"), None, "no report: no refusal");
+        assert_eq!(spawn_refusal(Some(&healthy), "m2pro", "claude-code", "/x"), None);
+        assert_eq!(
+            spawn_refusal(None, "m2pro", "claude-code", "/x"),
+            None,
+            "no report: no refusal"
+        );
         let unprobed = HarnessReport::default();
-        assert_eq!(spawn_refusal(Some(&unprobed), "m2pro", "codex"), None);
+        assert_eq!(spawn_refusal(Some(&unprobed), "m2pro", "codex", "/x"), None);
 
         let denied = HarnessReport {
             health: Some(MachineHealth::NetworkDenied { detail: "connect: EHOSTUNREACH".into() }),
             binaries: Binaries::from([("codex".to_owned(), binary("codex", None))]),
             ..Default::default()
         };
-        let refusal = spawn_refusal(Some(&denied), "m2pro", "claude-code").unwrap();
+        let refusal = spawn_refusal(Some(&denied), "m2pro", "claude-code", "/x").unwrap();
         assert!(refusal.contains("on m2pro"), "{refusal}");
         assert!(refusal.contains("doctor --grant"), "{refusal}");
         assert!(refusal.contains("EHOSTUNREACH"), "{refusal}");
-        let missing = spawn_refusal(Some(&denied), "m2pro", "codex").unwrap();
+        let detail = "list /Users/me/Downloads: access blocked".to_owned();
+        let folder = HarnessReport {
+            health: Some(MachineHealth::FolderDenied { detail }),
+            ..Default::default()
+        };
+        let on = |dir: &str| spawn_refusal(Some(&folder), "m2pro", "claude-code", dir);
+        assert_eq!(on("/Users/me/code"), None);
+        assert!(on("/Users/me/Downloads/x").is_some());
+        let missing = spawn_refusal(Some(&denied), "m2pro", "codex", "/x").unwrap();
         assert!(missing.contains("codex is not installed"), "the missing binary is named first");
     }
 

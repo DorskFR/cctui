@@ -312,8 +312,9 @@ impl SessionsDispatch for AppState {
         &self,
         machine_uuid: Uuid,
         requested: Option<&str>,
+        working_dir: &str,
     ) -> Result<String, (StatusCode, Json<ApiError>)> {
-        machine_policy::spawn_adapter_on(self, machine_uuid, requested).await
+        machine_policy::spawn_adapter_on(self, machine_uuid, requested, working_dir).await
     }
     async fn persist_spawn_capability(
         &self,
