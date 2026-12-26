@@ -68,8 +68,14 @@ impl VoiceContext for AppState {
         })
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
     async fn dispatch_interrupt(&self, session_id: &str, user_id: Uuid) -> Result<Uuid, AppError> {
-        cctui_server_sessions::routes::sessions::dispatch_interrupt(self, session_id, user_id).await
+        cctui_server_sessions::routes::sessions::dispatch_interrupt(
+            self,
+            session_id,
+            cctui_server_kernel::events::Actor::User(user_id),
+        )
+        .await
     }
 
     async fn voice_roster(&self, ctx: &AuthContext) -> Result<Vec<Named>, AppError> {

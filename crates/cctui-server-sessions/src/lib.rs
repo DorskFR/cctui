@@ -12,6 +12,7 @@ pub mod bandwidth_watch;
 pub mod brief;
 pub mod cache_bust;
 pub mod child_answers;
+pub mod client_scope;
 pub mod cold_gate;
 pub mod cold_hold;
 pub mod context;

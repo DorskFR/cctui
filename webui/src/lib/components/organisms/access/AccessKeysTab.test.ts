@@ -9,13 +9,22 @@ type Outcome = { id: string; revoked: boolean; error: string | null };
 const state = vi.hoisted(() => ({
 	rows: [] as unknown[],
 	preview: '',
+	mintClientKey: null as unknown as (...args: unknown[]) => Promise<{ key: string }>,
 	revokeKeys: null as unknown as (userId: string, ids: string[]) => Promise<{ outcomes: Outcome[] }>
 }));
 
 vi.mock('#lib/queries/index.ts', () => ({
 	useUserKeys: () => ({ data: state.rows, isLoading: false }),
-	useMe: () => ({ data: { token_preview: state.preview } }),
-	useUserActions: () => ({ revokeKeys: state.revokeKeys, revokeKey: vi.fn(async () => {}) })
+	useMe: () => ({ data: { token_preview: state.preview, user_id: 'u1' } }),
+	useProfiles: () => ({ data: [{ id: 'p1', name: 'kestrel' }] }),
+	useMachines: () => ({
+		data: [
+			{ id: 'm1', name: 'desk', display_name: null, kind: 'persistent', revoked_at: null },
+			{ id: 'm2', name: 'old', display_name: null, kind: 'persistent', revoked_at: '2026-01-01T00:00:00Z' },
+			{ id: 'm3', name: 'pod', display_name: null, kind: 'ephemeral', revoked_at: null }
+		]
+	}),
+	useUserActions: () => ({ revokeKeys: state.revokeKeys, revokeKey: vi.fn(async () => {}), mintClientKey: state.mintClientKey })
 }));
 const toasts = vi.hoisted(() => ({ ok: vi.fn(), error: vi.fn() }));
 vi.mock('#lib/toast.svelte.ts', () => ({ toasts }));
@@ -48,7 +57,7 @@ const selectAll = () =>
 	document.querySelector<HTMLInputElement>('[data-part="selection-bar"] input[type="checkbox"]');
 
 let comp: ReturnType<typeof mount> | null = null;
-const render = (canManage = true, canRevoke = canManage) => {
+const render = (canManage = true, canRevoke = canManage, over: object = {}) => {
 	comp = mount(AccessKeysTab, {
 		target: document.body,
 		props: {
@@ -58,7 +67,8 @@ const render = (canManage = true, canRevoke = canManage) => {
 			canMint: false,
 			canManage,
 			canRevoke,
-			onsecret: () => {}
+			onsecret: () => {},
+			...over
 		}
 	});
 	flushSync();
@@ -82,6 +92,60 @@ afterEach(() => {
 	if (comp) unmount(comp);
 	comp = null;
 	document.body.innerHTML = '';
+});
+
+describe('a program key', () => {
+	const bound = { profile_id: 'p1', profile_name: 'kestrel', machine_id: 'm1', machine_name: 'desk', working_dir: '/home/me/kestrel', usable: true };
+
+	it('says what it is bound to, has no scopes to edit, and warns once it is dead', () => {
+		state.rows = [row('k1', 'Kestrel', { kind: 'client', scopes: [], client: bound })];
+		render();
+		const cell = document.querySelector('[data-part="client-key"]');
+		expect(cell?.textContent).toContain(m.client_key_bound({ profile: 'kestrel', machine: 'desk' }));
+		expect(cell?.textContent).toContain('/home/me/kestrel');
+		expect(cell?.textContent).not.toContain(m.client_key_unusable());
+		expect(document.querySelector(`[aria-label="${m.access_edit_scopes()}"]`)).toBeNull();
+		expect(document.querySelector(`[aria-label="${m.users_revoke_key()}"]`)).toBeTruthy();
+		if (comp) unmount(comp);
+		state.rows = [row('k1', 'Kestrel', { kind: 'client', scopes: [] })];
+		render();
+		expect(document.body.textContent).toContain(m.client_key_unusable());
+	});
+
+	it('is made from a profile, a machine, a folder and an end', async () => {
+		state.mintClientKey = vi.fn(async () => ({ key: 'secret' }));
+		const onsecret = vi.fn();
+		render(true, true, { canMint: true, onsecret });
+		button(m.client_key_new())?.click();
+		flushSync();
+		const make = () => button(m.client_key_make());
+		const fill = (el: HTMLInputElement | HTMLSelectElement, value: string) => {
+			el.value = value;
+			el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true }));
+			flushSync();
+		};
+		const [name, folder] = document.querySelectorAll<HTMLInputElement>('dialog input');
+		const [profile, machine] = document.querySelectorAll<HTMLSelectElement>('dialog select');
+		expect([...machine.options].map((o) => o.value)).toEqual(['', 'm1']);
+		fill(name, 'Kestrel');
+		fill(profile, 'p1');
+		fill(machine, 'm1');
+		fill(folder, 'kestrel');
+		expect(make()?.disabled).toBe(true);
+		fill(folder, '/home/me/kestrel/');
+		expect(make()?.disabled).toBe(false);
+		make()?.click();
+		await vi.waitFor(() => expect(onsecret).toHaveBeenCalledOnce());
+		const [user, label, client, ends] = vi.mocked(state.mintClientKey).mock.calls[0];
+		expect([user, label]).toEqual(['u1', 'Kestrel']);
+		expect(client).toEqual({ profile_id: 'p1', machine_id: 'm1', working_dir: '/home/me/kestrel' });
+		expect(Math.round(((ends as Date).getTime() - Date.now()) / 86_400_000)).toBe(90);
+	});
+
+	it('is offered only on your own account', () => {
+		render(true, true, { canMint: true, userId: 'u2' });
+		expect(button(m.client_key_new())).toBeUndefined();
+	});
 });
 
 describe('AccessKeysTab', () => {

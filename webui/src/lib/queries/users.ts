@@ -4,6 +4,7 @@ import { endpoints } from "./endpoints";
 import { qk } from "./keys";
 import { hasFeature } from "#lib/features.svelte.ts";
 import { path } from "@bindings/routes";
+import type { ClientKeySpec } from "@bindings/ClientKeySpec";
 import type { CreateUserResponse } from "@bindings/CreateUserResponse";
 import type { MintTokenResponse } from "@bindings/MintTokenResponse";
 import type { MintKeyResponse } from "@bindings/MintKeyResponse";
@@ -185,6 +186,22 @@ export function useUserActions() {
         label,
         scopes,
         expires_at: expires?.toISOString() ?? null,
+      });
+      invalUser(userId);
+      return r;
+    },
+    /** A program's key: its rights come with its kind, bound to `client`. */
+    mintClientKey: async (
+      userId: string,
+      label: string,
+      client: ClientKeySpec,
+      expires: Date,
+    ): Promise<MintKeyResponse> => {
+      const r = await api.post<MintKeyResponse>(`/users/${userId}/keys`, {
+        label,
+        scopes: [],
+        expires_at: expires.toISOString(),
+        client,
       });
       invalUser(userId);
       return r;

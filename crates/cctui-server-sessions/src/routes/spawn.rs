@@ -40,6 +40,7 @@ use crate::registry::MachineCommand;
 use crate::store::sessions::SessionRowStatus;
 use crate::uploads::parse_upload_multipart;
 
+pub mod client;
 pub mod sharing;
 
 /// `POST /api/v1/sessions/spawn` — `multipart/form-data`.
@@ -65,14 +66,19 @@ pub async fn spawn_session<S: SessionsContext>(
         .await
         .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
     let uploads = parsed.files;
-    let req: SpawnRequest = parsed
+    let raw_request = parsed
         .request_json
-        .ok_or_else(|| AppError::new(StatusCode::BAD_REQUEST, "missing `request` part"))
-        .and_then(|raw| {
-            serde_json::from_str(&raw).map_err(|e| {
-                AppError::new(StatusCode::BAD_REQUEST, format!("invalid SpawnRequest JSON: {e}"))
-            })
-        })?;
+        .ok_or_else(|| AppError::new(StatusCode::BAD_REQUEST, "missing `request` part"));
+    if let Some(grant) = kind.as_deref().and_then(crate::auth::KeyKind::client) {
+        let started =
+            client::spawn(&state, &ctx, grant, &raw_request?, uploads, parsed.raw).await?;
+        return Ok(started);
+    }
+    let req: SpawnRequest = raw_request.and_then(|raw| {
+        serde_json::from_str(&raw).map_err(|e| {
+            AppError::new(StatusCode::BAD_REQUEST, format!("invalid SpawnRequest JSON: {e}"))
+        })
+    })?;
 
     log_start("spawn", kind.as_deref(), &ctx, req.permission_mode);
     // Draft: stage the spawn payload as a `draft` session row and stop
@@ -119,6 +125,7 @@ pub(crate) fn log_start(
         KeyKind::Dispatcher => "dispatcher",
         KeyKind::Worker => "worker",
         KeyKind::Plugin(_) => "plugin",
+        KeyKind::Client(_) => "client",
     };
     tracing::info!(route, key_kind, ?mode, "session start asked for");
 }
@@ -258,8 +265,25 @@ pub async fn try_dispatch_spawn_as<S: SessionsContext>(
     raw_uploads: Vec<crate::uploads::RawUpload>,
     command_id: Uuid,
 ) -> Result<(StatusCode, Json<SpawnResponse>), SpawnFailure> {
+    Box::pin(dispatch_as(state, ctx, req, uploads, raw_uploads, command_id, None)).await
+}
+
+/// `client`: the client key the session is started with.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+async fn dispatch_as<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    req: SpawnRequest,
+    uploads: Vec<cctui_proto::adapter::BootstrapFile>,
+    raw_uploads: Vec<crate::uploads::RawUpload>,
+    command_id: Uuid,
+    client: Option<Uuid>,
+) -> Result<(StatusCode, Json<SpawnResponse>), SpawnFailure> {
     require_spawn(ctx)?;
     let target = validate_spawn(state, ctx, &req, command_id).await?;
+    if let Some(key_id) = client {
+        client::remember(state.pool(), key_id, &target.token_session_id).await?;
+    }
     let bound = resolve_spawn_account(state, &target, &req).await?;
     execute_spawn(state, target, bound, &req, uploads, raw_uploads).await
 }
@@ -336,6 +360,15 @@ pub async fn validate_spawn<S: SessionsContext>(
         .await?;
     let (pre_session_id, token_key) = spawn_ids(&adapter_id, command_id);
     let token_session_id = token_key.to_string();
+    if crate::followup::parent_of(req).is_some() {
+        cctui_server_kernel::store::client_keys::follow(
+            state.pool(),
+            &token_session_id,
+            command_id,
+            machine_uuid,
+        )
+        .await;
+    }
     // Every intent is written before this returns: a fast daemon's
     // `SessionStarted` consumes them as soon as the spawn is delivered.
     let key = token_session_id.as_str();

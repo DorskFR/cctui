@@ -65,6 +65,8 @@ export type * from './ChangelogResponse';
 export type * from './CheckSummary';
 export type * from './CheckUpsert';
 export type * from './ChildrenHandedOver';
+export type * from './ClientKeyInfo';
+export type * from './ClientKeySpec';
 export type * from './CodexDiagnose';
 export type * from './CodexModel';
 export type * from './CodexModelCatalog';

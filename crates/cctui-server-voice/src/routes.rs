@@ -15,7 +15,7 @@ use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::error::AppError;
 
 use crate::context::VoiceContext;
-use crate::speech::SpeechConfig;
+use crate::speech::{SPEECH_FORMATS, SpeechConfig};
 
 pub const MAX_AUDIO_BYTES: usize = 10 * 1024 * 1024;
 /// Body ceiling for `/voice/transcribe`: the audio cap plus multipart framing headroom.
@@ -137,6 +137,15 @@ pub async fn speak<S: VoiceContext>(
     if req.text.trim().is_empty() {
         return Err(AppError::new(StatusCode::BAD_REQUEST, "text is required"));
     }
+    let format = req.format.as_deref();
+    if let Some(format) = format
+        && !SPEECH_FORMATS.contains(&format)
+    {
+        return Err(AppError::bad_request(format!(
+            "\"format\" must be one of {}, not {format:?}",
+            SPEECH_FORMATS.join(", ")
+        )));
+    }
     let client = state.speech_client().await?;
     let plain = crate::text::strip_markdown(&req.text);
     let text = if plain.is_empty() { req.text.as_str() } else { plain.as_str() };
@@ -154,7 +163,7 @@ pub async fn speak<S: VoiceContext>(
     };
     let text = summary.as_deref().unwrap_or(text);
     let (format, stream) =
-        client.synthesize_all(text, req.voice).await.map_err(|e| speech_error(&e))?;
+        client.synthesize_all(text, req.voice, format).await.map_err(|e| speech_error(&e))?;
     Ok(([(http::header::CONTENT_TYPE, audio_mime(&format))], Body::from_stream(stream))
         .into_response())
 }

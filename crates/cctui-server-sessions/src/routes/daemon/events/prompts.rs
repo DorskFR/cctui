@@ -1,4 +1,4 @@
-use cctui_proto::adapter::{AdapterEvent, WORKSPACE_TRUST_TOOL};
+use cctui_proto::adapter::{AdapterCommand, AdapterEvent, WORKSPACE_TRUST_TOOL};
 use cctui_proto::features::Feature;
 use cctui_proto::ws::ServerEvent;
 
@@ -35,6 +35,42 @@ pub async fn auto_approve_on<S: SessionsContext>(state: &S, session_id: &str) ->
             false
         }
     }
+}
+
+/// Whether accepting the dialog covers the named folder and nothing beyond it:
+/// all a client key's owner agreed to. A repository counts when the daemon says
+/// that the folder is its root.
+///
+/// A daemon that does not say what it covers is of a time when it recognised
+/// only the question about a single folder.
+fn covers_no_more(input: &serde_json::Value) -> bool {
+    let Some(covers) = input.get("covers") else { return true };
+    match covers.as_str() {
+        Some("folder") => true,
+        Some("repository") => input.get("root").and_then(serde_json::Value::as_bool) == Some(true),
+        _ => false,
+    }
+}
+
+/// Whether the trust dialog of `session_id` asks for the very folder the client
+/// key that started it is bound to: its owner trusted that one by making the
+/// key. Not readable counts as no, so a person is asked.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn client_folder<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    input: &serde_json::Value,
+) -> bool {
+    let Some(folder) = input.get("cwd").and_then(serde_json::Value::as_str) else { return false };
+    if !covers_no_more(input) {
+        return false;
+    }
+    cctui_server_kernel::store::client_keys::trusts_folder(state.pool(), session_id, folder)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(%session_id, error = %e, "the client key's folder is not readable");
+            false
+        })
 }
 
 /// Permission, question and plan prompts: parked for clients and broadcast live.
@@ -136,6 +172,24 @@ pub async fn on_permission_request<S: SessionsContext>(
             "skipping auto-approve for plan/ask/trust decision prompt"
         );
     }
+    if tool == WORKSPACE_TRUST_TOOL && client_folder(state, &local_id, &input).await {
+        let answered = crate::bus::dispatch(
+            state,
+            &local_id,
+            AdapterCommand::PermissionResponse {
+                local_id: local_id.clone(),
+                request_id: request_id.clone(),
+                allow: true,
+                option_id: None,
+            },
+        )
+        .await;
+        if answered.is_ok() {
+            tracing::info!(session_id = %local_id, "the folder of a client key is trusted");
+            bumps.heartbeat(&local_id);
+            return;
+        }
+    }
     if should_auto_approve(&tool, auto_approve_enabled) {
         tracing::info!(
             session_id = %local_id,
@@ -146,7 +200,7 @@ pub async fn on_permission_request<S: SessionsContext>(
         let _ = crate::bus::dispatch(
             state,
             &local_id,
-            cctui_proto::adapter::AdapterCommand::PermissionResponse {
+            AdapterCommand::PermissionResponse {
                 local_id: local_id.clone(),
                 request_id: request_id.clone(),
                 allow: true,

@@ -89,11 +89,9 @@ pub async fn persist_spawn_capability(
     permission_mode: Option<cctui_proto::adapter::PermissionMode>,
     token_session_id: &str,
 ) {
-    let mut cap = if let Some(cap) = req.spawn_capability.clone().filter(|c| !c.is_empty()) {
-        cap
-    } else {
-        default_capability_for(state, machine_uuid).await
-    };
+    let asked = req.spawn_capability.clone().filter(|c| !c.is_empty() || c.is_none());
+    let mut cap =
+        if let Some(cap) = asked { cap } else { default_capability_for(state, machine_uuid).await };
     let launched = permission_mode.unwrap_or(cctui_proto::adapter::PermissionMode::Ask);
     cap.max_permission_mode = Some(
         cap.max_permission_mode

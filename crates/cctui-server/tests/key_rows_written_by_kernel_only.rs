@@ -8,10 +8,11 @@ const KERNEL: &str = "cctui-server-kernel";
 const KEY_AUTHORITY: &str = "cctui-server-kernel/src/key_authority.rs";
 
 /// Grants no caller's credential bounds: each is minted only where its policy lives.
-const SERVER_ISSUED: [(&str, &[&str]); 7] = [
+const SERVER_ISSUED: [(&str, &[&str]); 8] = [
     ("bootstrap_admin", &["cctui-server-kernel/src/auth.rs"]),
     ("primary", &["cctui-server-accounts/src/identity/admin.rs"]),
     ("browser_login", &["cctui-server-accounts/src/routes/auth.rs"]),
+    ("client", &["cctui-server-accounts/src/identity/client_key.rs"]),
     ("device_login", &["cctui-server-accounts/src/routes/device_auth.rs"]),
     ("machine_rotation", &["cctui-server-accounts/src/identity/admin.rs"]),
     ("plugin_host", &["cctui-server-extras/src/plugin_host_token.rs"]),

@@ -130,6 +130,19 @@ impl SpawnCapability {
         self.adapters.is_empty()
     }
 
+    /// No children at all, as a decision: unlike an empty capability it is never
+    /// replaced by the default.
+    #[must_use]
+    pub fn none() -> Self {
+        Self { max_children: Some(0), max_depth: Some(0), ..Self::default() }
+    }
+
+    /// Whether this is [`Self::none`], whatever else was filled in since.
+    #[must_use]
+    pub const fn is_none(&self) -> bool {
+        self.is_empty() && matches!(self.max_children, Some(0))
+    }
+
     /// Default for an interactive machine spawn that names no capability: no
     /// dollar ceiling and no child-count cap, only the depth limit. A ceiling
     /// exists only when an admin setting or the launcher sets one explicitly.

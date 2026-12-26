@@ -49,7 +49,7 @@ Two orthogonal, declarative axes are demanded per route:
   `None` is `/health` only; everything else proves a principal. `Bearer`
   resolves from the `Authorization` header or the `HttpOnly` auth cookie.
 - **Authz** — what the principal may do: [`Authz`] `{Public, Authenticated,
-    Write, Human, Scope, Resource, Custom}`.
+    Write, Human, HumanOrClient, HumanWrite, Scope, Resource, Custom}`.
 
 Scopes are checked before any object lookup, in one place
 ([`Authz::permits_scopes`]): `Authenticated` and `Resource` need `read`;
@@ -89,6 +89,35 @@ shared machine or administers it. Sessions are not shareable.
 Accounts and dispatchers have no `Resource` guard. Their handlers check the
 owner and the shares in SQL, and so does a start on a shared machine, which
 needs the `spawn` action. A shared dispatcher is only listed for the grantee.
+
+## Client keys
+
+A key of kind `client` is for a program, not a person. A person binds it to one
+profile, one machine and one folder of theirs when they make it (`client` in
+`POST /users/{id}/keys`), with an expiry of a year at most. Its rights come with
+the kind (`client_key_scopes`: `read` and `spawn` within the owner's ceiling), not
+from `key_acls`, where it has no rows. A key whose `client_keys` row is gone,
+because its profile or machine was deleted, authenticates nothing.
+
+- **Routes.** `confine`, ahead of every router, lets it reach only what
+  [`client_route`] names and answers `403` to the rest, so a new route is closed
+  to it until it is named there. A session route opens only for a session that
+  `client_sessions` records for this very key: one it started, or a follow-up the
+  server made of it. What a person starts from such a session is the person's.
+- **Starting.** The body holds `prompt` and `name`; any other field is a `400`
+  that names it. Account, model, effort and permission mode are the profile's, the
+  session gets no `CctuiAgent`, and a machine that is away is an error, not a queue.
+- **Socket.** `client_scope` checks each command and each event of `/api/v1/ws`:
+  subscribing, watching text and messaging its own sessions, and nothing of any
+  other session or of the user. The key is checked again on every command and
+  every five seconds.
+- **Answers.** It answers no question, plan or permission request. A message to a
+  session that waits for one is a `409`, since the text would count as the answer,
+  and one that opens on `/` or `!` is a `400`, since the harness would run it.
+- **Folder trust.** Claude Code's trust dialog for exactly that folder, in a
+  session such a key started, is accepted by the server. One about a repository is
+  accepted only when the daemon says that the folder is its root, one that covers
+  more goes to a person.
 
 ## Recent sign-in before a lasting credential or a passkey removal
 
