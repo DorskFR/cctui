@@ -2644,7 +2644,7 @@
 	"client_purge_why_not_over": "Not quiet for long enough, or still at work",
 	"client_purge_why_unread": "The machine holds more than the server has read",
 	"client_purge_why_person": "Somebody else than the key wrote in it",
-	"client_purge_why_before": "From before this was recorded, or before the key’s last change",
+	"client_purge_why_too_old": "From before this was recorded, or before the key’s last change",
 	"client_purge_why_pinned": "Pinned",
 	"client_purge_why_in_use": "Still used: a bookmark, a room, a timer, a schedule or an open item",
 	"client_purge_why_offspring": "A child, fork or follow-up of it stays",

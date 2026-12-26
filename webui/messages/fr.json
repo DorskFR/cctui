@@ -2644,7 +2644,7 @@
 	"client_purge_why_not_over": "Pas calme depuis assez longtemps, ou encore au travail",
 	"client_purge_why_unread": "La machine en contient plus que le serveur n’a lu",
 	"client_purge_why_person": "Quelqu’un d’autre que la clé y a écrit",
-	"client_purge_why_before": "D’avant l’enregistrement de ces données, ou d’avant la dernière modification de la clé",
+	"client_purge_why_too_old": "D’avant l’enregistrement de ces données, ou d’avant la dernière modification de la clé",
 	"client_purge_why_pinned": "Épinglée",
 	"client_purge_why_in_use": "Encore utilisée : un signet, un salon, une minuterie, une planification ou un élément ouvert",
 	"client_purge_why_offspring": "Un enfant, une bifurcation ou une suite reste",
