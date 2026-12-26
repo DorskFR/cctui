@@ -443,11 +443,23 @@ const GONE_ID: &str = "0b7e1c5e-1111-4222-8333-444455556666";
 /// Puts a day-old session on the machine, sends its deletion and gives back the
 /// answer. `claude rm` runs `script`.
 async fn purge_on(mode: &str, tmp: &Path, script: &str) -> cctui_proto::adapter::PurgeOutcome {
+    purges_on(mode, tmp, script, &[GONE_ID]).await[0]
+}
+
+/// [`purge_on`] for several sessions, their deletions sent in one go.
+async fn purges_on(
+    mode: &str,
+    tmp: &Path,
+    script: &str,
+    ids: &[&str],
+) -> Vec<cctui_proto::adapter::PurgeOutcome> {
     let bin = tmp.join("claude");
     let project = tmp.join("projects/-w");
-    std::fs::create_dir_all(project.join(GONE_ID)).unwrap();
-    let transcript = project.join(format!("{GONE_ID}.jsonl"));
-    std::fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
+    for id in ids {
+        std::fs::create_dir_all(project.join(id)).unwrap();
+        let transcript = project.join(format!("{id}.jsonl"));
+        std::fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
+    }
     // By a child process: a write handle copied into another test's fork would
     // make the run fail with ETXTBSY.
     let written = std::process::Command::new("/bin/sh")
@@ -461,23 +473,27 @@ async fn purge_on(mode: &str, tmp: &Path, script: &str) -> cctui_proto::adapter:
     fake_control_socket(&tmp.join("daemon"));
     let (ctx, mut harness) = ctx(config);
     let task = tokio::spawn(async move { super::claude_code::ClaudeCodeAdapter.start(ctx).await });
-    let order = AdapterCommand::Purge {
-        local_id: GONE_ID.into(),
-        command_id: PURGE,
-        working_dir: "/w".into(),
-        quiet_secs: 0,
-        seen_bytes: 16,
-        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
-    };
-    harness.commands.send(order).await.unwrap();
+    for id in ids {
+        let order = AdapterCommand::Purge {
+            local_id: (*id).into(),
+            command_id: PURGE,
+            working_dir: "/w".into(),
+            quiet_secs: 0,
+            seen_bytes: 16,
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        };
+        harness.commands.send(order).await.unwrap();
+    }
     let answer = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
+        let mut answers = std::collections::HashMap::new();
+        while answers.len() < ids.len() {
             let event = harness.events.recv().await.expect("the adapter runs");
             if let AdapterEvent::Purged { local_id, command_id, outcome } = event {
-                assert_eq!((local_id.as_str(), command_id), (GONE_ID, PURGE));
-                return outcome;
+                assert_eq!(command_id, PURGE);
+                answers.insert(local_id, outcome);
             }
         }
+        ids.iter().map(|id| answers[*id]).collect()
     })
     .await
     .expect("an answer");
@@ -510,6 +526,44 @@ async fn a_job_that_cannot_be_removed_keeps_every_file() {
     let why = cctui_proto::adapter::PurgeKept::Failed;
     assert_eq!(outcome, cctui_proto::adapter::PurgeOutcome::Kept { why });
     assert_eq!(std::fs::read_dir(tmp.path().join("projects/-w")).unwrap().count(), 2);
+}
+
+/// The first deletion's `claude rm` takes its time, and somebody writes to the
+/// second session, whose deletion waits behind it.
+#[tokio::test]
+async fn a_word_said_while_the_deletion_waits_keeps_every_file() {
+    const WAITS: &str = "1c8f2d6f-1111-4222-8333-444455556666";
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("projects/-w");
+    let (waits, asked) = (project.join(format!("{WAITS}.jsonl")), tmp.path().join("asked"));
+    let script = format!(
+        "#!/bin/sh\nsleep 1\necho \"$2\" >> {}\nprintf '%s\\n' '{{\"type\":\"user\"}}' >> {}\n",
+        asked.display(),
+        waits.display()
+    );
+    let outcomes = purges_on("bg", tmp.path(), &script, &[GONE_ID, WAITS]).await;
+    let why = cctui_proto::adapter::PurgeKept::Unread;
+    assert_eq!(outcomes[1], cctui_proto::adapter::PurgeOutcome::Kept { why });
+    assert_eq!(std::fs::read_to_string(waits).unwrap().lines().count(), 2);
+    assert!(project.join(WAITS).is_dir());
+    assert_eq!(
+        std::fs::read_to_string(asked).unwrap().trim(),
+        "0b7e1c5e",
+        "its job is not touched"
+    );
+}
+
+/// The worker still wrote a turn down on its way out.
+#[tokio::test]
+async fn a_word_written_while_the_worker_ends_keeps_every_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let transcript = tmp.path().join(format!("projects/-w/{GONE_ID}.jsonl"));
+    let script =
+        format!("#!/bin/sh\nprintf '%s\\n' '{{\"type\":\"user\"}}' >> {}\n", transcript.display());
+    let why = cctui_proto::adapter::PurgeKept::Unread;
+    let kept = cctui_proto::adapter::PurgeOutcome::Kept { why };
+    assert_eq!(purge_on("bg", tmp.path(), &script).await, kept);
+    assert_eq!(std::fs::read_to_string(transcript).unwrap().lines().count(), 2);
 }
 
 #[tokio::test]

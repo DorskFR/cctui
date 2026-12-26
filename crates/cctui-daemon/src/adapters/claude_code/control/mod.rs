@@ -1532,21 +1532,34 @@ impl Driver {
         let local_id = order.local_id.clone();
         self.run_in_lane(&local_id, None, async move {
             let _turn = removals.acquire().await;
+            let (id, command) = (order.local_id.clone(), order.command_id);
+            // The wait had no limit, and the session may have gone on meanwhile.
+            let settled = match purge::look_again(&roots, &order, SystemTime::now()) {
+                Ok(purge::Look::There) => None,
+                Ok(purge::Look::Gone(outcome)) => Some(outcome),
+                Err(why) => Some(PurgeOutcome::Kept { why }),
+            };
+            if let Some(outcome) = settled {
+                crate::adapter_runtime::report_purge(&events, id, command, outcome).await;
+                return Ok(()).into();
+            }
             let job = remover
                 .remove_job(&sock, &short, &order.local_id, RemoveInitiator::Automatic)
                 .await
                 .and_then(|()| removal::Remover::ensure_ended(&short));
             let outcome = match job {
                 Ok(()) => {
-                    crate::configsweep::remove_session_files(&short);
-                    purge::delete(&roots, &order)
+                    let outcome = purge::delete(&roots, &order);
+                    if matches!(outcome, PurgeOutcome::Done { .. }) {
+                        crate::configsweep::remove_session_files(&short);
+                    }
+                    outcome
                 }
                 Err(err) => {
                     tracing::warn!(%short, %err, "purge: the job could not be removed");
                     PurgeOutcome::Kept { why: PurgeKept::Failed }
                 }
             };
-            let (id, command) = (order.local_id, order.command_id);
             crate::adapter_runtime::report_purge(&events, id, command, outcome).await;
             Ok(()).into()
         });

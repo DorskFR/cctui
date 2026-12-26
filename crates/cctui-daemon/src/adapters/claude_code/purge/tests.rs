@@ -18,7 +18,13 @@ struct Machine {
 fn machine() -> Machine {
     let tmp = tempfile::tempdir().unwrap();
     let at = |name: &str| tmp.path().join(name);
-    let roots = Roots { projects: at("projects"), uploads: at("up"), ledger: at("state/purged") };
+    let roots = Roots {
+        claude: at("claude"),
+        outputs: at("out"),
+        projects: at("projects"),
+        uploads: at("up"),
+        ledger: at("state/purged"),
+    };
     let m = Machine { tmp, roots };
     for id in [ID, NEXT[0], NEXT[1]] {
         m.write(&format!("projects/-w/{id}.jsonl"), TURN);
@@ -278,4 +284,78 @@ fn a_job_of_another_conversation_is_left_alone() {
     assert_eq!(job(serde_json::json!({})), Err(PurgeKept::ForeignJob), "it does not say whose");
     m.write("jobs/0b7e1c5e/state.json", "{ half");
     assert_eq!(own_job(&jobs, "0b7e1c5e", ID), Err(PurgeKept::ForeignJob), "unreadable");
+}
+
+#[test]
+fn nothing_else_the_cli_kept_of_it_stays_and_nothing_of_another_goes() {
+    let m = machine();
+    for id in [ID, NEXT[0], NEXT[1]] {
+        for name in BY_ID {
+            m.write(&format!("claude/{name}/{id}/x"), "zebra");
+        }
+        m.write(&format!("out/-w/{id}/tasks/a.output"), "zebra");
+    }
+    let target = m.path(&format!("projects/-w/{}/subagents/agent-1.jsonl", NEXT[1]));
+    symlink(&target, m.path(&format!("out/-w/{ID}/tasks/b.output"))).unwrap();
+    assert!(matches!(m.purge(&order(ID)), PurgeOutcome::Done { files: 9, .. }));
+    let left: Vec<String> = m.files().keys().map(|p| p.display().to_string()).collect();
+    assert!(!left.iter().any(|p| p.contains(&format!("/{ID}/"))), "{left:?}");
+    for id in NEXT {
+        assert_eq!(left.iter().filter(|p| p.contains(&format!("/{id}/"))).count(), 7, "{id}");
+    }
+    assert!(target.is_file(), "the link goes, not what it names");
+}
+
+#[test]
+fn the_history_loses_its_words_and_nothing_else() {
+    let m = machine();
+    let entry = |id: &str, said: &str| {
+        let pasted = serde_json::json!({ "1": { "content": said } });
+        serde_json::json!({ "display": said, "pastedContents": pasted, "timestamp": 7,
+            "project": "/w", "sessionId": id })
+        .to_string()
+    };
+    let quotes_it = entry(NEXT[1], &format!("look at {ID}"));
+    let lines = [
+        entry(ID, "zebra \u{e9}\n one"),
+        "not json zebra".to_owned(),
+        entry(NEXT[0], "stays"),
+        quotes_it,
+        entry(ID, "zebra two"),
+    ];
+    // Another session is writing its line right now.
+    let body = format!("{}\n{}", lines.join("\n"), "{\"display\":\"hal");
+    m.write("claude/history.jsonl", &body);
+    assert!(matches!(m.purge(&order(ID)), PurgeOutcome::Done { files: 4, .. }));
+
+    let after = std::fs::read_to_string(m.path("claude/history.jsonl")).unwrap();
+    assert_eq!(after.len(), body.len());
+    let (was, is): (Vec<_>, Vec<_>) = (body.split('\n').collect(), after.split('\n').collect());
+    assert_eq!(
+        was.iter().map(|l| l.len()).collect::<Vec<_>>(),
+        is.iter().map(|l| l.len()).collect::<Vec<_>>()
+    );
+    for i in [1, 2, 3, 5] {
+        assert_eq!(is[i], was[i]);
+    }
+    for i in [0, 4] {
+        let entry: serde_json::Value = serde_json::from_str(is[i]).unwrap();
+        assert_eq!(entry["display"], "");
+        assert_eq!(entry["pastedContents"], serde_json::json!({}));
+        assert_eq!((&entry["timestamp"], &entry["sessionId"]), (&7.into(), &ID.into()));
+    }
+    let meta = |m: &Machine| std::fs::metadata(m.path("claude/history.jsonl")).unwrap();
+    let before = meta(&m).modified().unwrap();
+    assert_eq!(blank_history(&m.path("claude/history.jsonl"), ID).unwrap(), 0, "done once");
+    assert_eq!(meta(&m).modified().unwrap(), before);
+}
+
+#[test]
+fn a_deletion_whose_time_ran_out_while_it_waited_is_not_begun() {
+    let m = machine();
+    let (mut order, at) = (order(ID), later());
+    order.expires_at = at.into();
+    assert_eq!(look_again(&m.roots, &order, at), Ok(Look::There));
+    let after = at + Duration::from_secs(1);
+    assert_eq!(look_again(&m.roots, &order, after), Err(PurgeKept::Late));
 }

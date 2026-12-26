@@ -924,6 +924,42 @@ async fn a_server_that_dies_between_two_steps_is_carried_on() {
     .await;
 }
 
+/// A table nobody decided about, and a write that fails for one session only.
+#[tokio::test]
+async fn one_session_the_database_will_not_let_through_stops_no_other() {
+    isolated("purge_one_bad", |mut w| async move {
+        let key = w.purging(true).await;
+        let (bad, good) = (w.quiet(&key).await, w.quiet(&key).await);
+        run(&w.pool, "CREATE FUNCTION no_note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+            RAISE EXCEPTION 'broken' USING ERRCODE = 'XX000'; END $$").await;
+        run(&w.pool, &format!("CREATE TRIGGER no_note BEFORE INSERT ON session_purges FOR EACH ROW \
+            WHEN (NEW.session_id = '{bad}') EXECUTE FUNCTION no_note()")).await;
+        w.sweep().await;
+        assert_eq!(w.told().await.into_keys().collect::<Vec<_>>(), std::slice::from_ref(&good));
+
+        run(&w.pool, "DROP TRIGGER no_note ON session_purges").await;
+        run(&w.pool, "DELETE FROM session_purges").await;
+        run(&w.pool, "CREATE TABLE notes (session_id text REFERENCES sessions (id))").await;
+        run(&w.pool, &format!("INSERT INTO notes VALUES ('{bad}')")).await;
+        w.sweep().await;
+        let told = w.told().await;
+        for id in [&bad, &good] {
+            w.answers(id, told[id], DONE).await;
+        }
+        run(&w.pool, &format!("UPDATE session_purges SET next_try_at = next_try_at - interval '1 day' WHERE session_id = '{bad}'")).await;
+        w.sweep().await;
+        assert!(w.exists(&bad).await && !w.exists(&good).await);
+
+        run(&w.pool, "DROP TABLE notes").await;
+        w.sweep().await;
+        assert!(w.exists(&bad).await, "it waits before it is tried again");
+        w.hours_pass().await;
+        w.sweep().await;
+        assert!(!w.exists(&bad).await);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_session_that_is_wanted_again_meanwhile_stays_here() {
     isolated("purge_wanted_again", |mut w| async move {

@@ -2,10 +2,15 @@
 //!
 //! Every path is built here from a root of this daemon and exactly the
 //! session's id. Nothing is searched for, no link is followed and none is
-//! tolerated below a root: whatever is not as expected keeps the session.
+//! tolerated below a root: whatever is not as expected keeps the session. Only
+//! the task outputs hold links by design; there the link goes, not its target.
+//!
+//! The CLI's prompt history is one file of all sessions, written to at any
+//! time. Its lines of this session lose their words where they stand.
 
 use std::fs::Metadata;
-use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{BufRead as _, ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
+use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -38,7 +43,14 @@ const NO_TURN: [&str; 18] = [
     "pr-link",
 ];
 
+/// Folders of the CLI's own with one entry per session, named by its id.
+const BY_ID: [&str; 3] = ["file-history", "tasks", "session-env"];
+
 pub(super) struct Roots {
+    /// Holds [`BY_ID`] and the prompt history.
+    claude: PathBuf,
+    /// Task outputs: `<project>/<id>` below it.
+    outputs: PathBuf,
     projects: PathBuf,
     uploads: PathBuf,
     ledger: PathBuf,
@@ -46,12 +58,22 @@ pub(super) struct Roots {
 
 impl Roots {
     pub(super) fn of(cfg: &DriverConfig) -> Self {
+        let uid = rustix::process::getuid().as_raw();
+        let claude = cfg.projects_root.parent().unwrap_or(&cfg.projects_root);
         Self {
+            claude: claude.to_path_buf(),
+            outputs: outputs_root(uid),
             projects: cfg.projects_root.clone(),
             uploads: crate::adapters::uploads::staging_root().to_path_buf(),
             ledger: cfg.purge_ledger.clone(),
         }
     }
+}
+
+/// Where the CLI keeps the outputs of background tasks.
+fn outputs_root(uid: u32) -> PathBuf {
+    let base = if cfg!(test) { std::env::temp_dir().join("cctui-none") } else { "/tmp".into() };
+    base.join(format!("claude-{uid}"))
 }
 
 /// One line per deletion begun: `<id> <files> <bytes>`. Without it a repeat
@@ -70,16 +92,21 @@ pub(super) enum Look {
 
 struct Paths {
     transcript: PathBuf,
-    folder: PathBuf,
-    uploads: PathBuf,
+    dirs: Vec<Dir>,
+    history: PathBuf,
+}
+
+struct Dir {
+    path: PathBuf,
+    /// Whether links in it are its own content.
+    links: bool,
 }
 
 /// What is there of a session.
 #[derive(Default)]
 struct Found {
     transcript: bool,
-    folder: bool,
-    uploads: bool,
+    dirs: Vec<PathBuf>,
     files: u64,
     bytes: u64,
     touched: Option<SystemTime>,
@@ -120,36 +147,58 @@ fn paths(roots: &Roots, order: &PurgeOrder) -> Result<Paths, PurgeKept> {
     if !is_session_id(id) || !order.working_dir.starts_with('/') || !one_folder {
         return Err(PurgeKept::BadId);
     }
+    let outputs = roots.outputs.join(&project);
     let project = roots.projects.join(project);
     plain(&project)?;
+    let mut dirs = vec![
+        Dir { path: roots.uploads.join(id), links: false },
+        Dir { path: project.join(id), links: false },
+    ];
+    for name in BY_ID {
+        let root = roots.claude.join(name);
+        plain(&root)?;
+        dirs.push(Dir { path: root.join(id), links: false });
+    }
+    // Anybody may write to the folder above it.
+    if let Some(root) = plain(&roots.outputs)?
+        && root.uid() == rustix::process::getuid().as_raw()
+    {
+        plain(&outputs)?;
+        dirs.push(Dir { path: outputs.join(id), links: true });
+    }
     Ok(Paths {
         transcript: project.join(format!("{id}.jsonl")),
-        folder: project.join(id),
-        uploads: roots.uploads.join(id),
+        dirs,
+        history: roots.claude.join("history.jsonl"),
     })
 }
 
-/// Counts what is in the session's own folder.
-fn count(dir: &Path, found: &mut Found) -> Result<(), PurgeKept> {
+/// Counts what is in a folder of the session's own.
+fn count(dir: &Path, links: bool, found: &mut Found) -> Result<(), PurgeKept> {
     for entry in std::fs::read_dir(dir).map_err(|_| PurgeKept::Failed)? {
         let path = entry.map_err(|_| PurgeKept::Failed)?.path();
+        if links && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
+            found.files += 1;
+            continue;
+        }
         let Some(meta) = plain(&path)? else { continue };
         found.add(&meta)?;
         if meta.is_dir() {
-            count(&path, found)?;
+            count(&path, links, found)?;
         }
     }
     Ok(())
 }
 
-fn find_dir(dir: &Path, found: &mut Found) -> Result<bool, PurgeKept> {
-    let Some(meta) = plain(dir)? else { return Ok(false) };
+fn find_dir(dir: &Dir, found: &mut Found) -> Result<(), PurgeKept> {
+    let Some(meta) = plain(&dir.path)? else { return Ok(()) };
     if !meta.is_dir() {
         return Err(PurgeKept::Failed);
     }
     found.add(&meta)?;
-    count(dir, found)?;
-    Ok(true)
+    count(&dir.path, dir.links, found)?;
+    found.dirs.push(dir.path.clone());
+    Ok(())
 }
 
 fn find(paths: &Paths) -> Result<Found, PurgeKept> {
@@ -161,8 +210,9 @@ fn find(paths: &Paths) -> Result<Found, PurgeKept> {
         found.add(&meta)?;
         found.transcript = true;
     }
-    found.folder = find_dir(&paths.folder, &mut found)?;
-    found.uploads = find_dir(&paths.uploads, &mut found)?;
+    for dir in &paths.dirs {
+        find_dir(dir, &mut found)?;
+    }
     Ok(found)
 }
 
@@ -208,7 +258,7 @@ pub(super) fn look(roots: &Roots, order: &PurgeOrder, now: SystemTime) -> Result
     let paths = paths(roots, order)?;
     let found = find(&paths)?;
     let before = recorded(&roots.ledger, &order.local_id);
-    if !found.transcript && !found.folder && !found.uploads {
+    if !found.transcript && found.dirs.is_empty() {
         let (files, bytes) = before.ok_or(PurgeKept::NotFound)?;
         return Ok(Look::Gone(PurgeOutcome::Done { files, bytes }));
     }
@@ -228,6 +278,70 @@ pub(super) fn look(roots: &Roots, order: &PurgeOrder, now: SystemTime) -> Result
     Ok(Look::There)
 }
 
+/// [`look`] once more, after the deletion waited for its turn.
+pub(super) fn look_again(
+    roots: &Roots,
+    order: &PurgeOrder,
+    now: SystemTime,
+) -> Result<Look, PurgeKept> {
+    if chrono::DateTime::<chrono::Utc>::from(now) > order.expires_at {
+        return Err(PurgeKept::Late);
+    }
+    look(roots, order, now)
+}
+
+/// Takes the words out of the history's lines of session `id`. Each keeps its
+/// place and its length: the file belongs to every session, and another one may
+/// be adding to it right now.
+fn blank_history(path: &Path, id: &str) -> std::io::Result<u64> {
+    let mut options = std::fs::OpenOptions::new();
+    let file = match options.read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+    let mut lines = std::io::BufReader::with_capacity(1 << 20, &file);
+    let (mut at, mut blanked, mut line) = (0_u64, 0, Vec::new());
+    loop {
+        line.clear();
+        let read = lines.read_until(b'\n', &mut line)?;
+        // The last one may still be being written.
+        if read == 0 || line.last() != Some(&b'\n') {
+            return Ok(blanked);
+        }
+        if let Some(blank) = without_words(&line[..read - 1], id) {
+            file.write_all_at(&blank, at)?;
+            blanked += 1;
+        }
+        at += read as u64;
+    }
+}
+
+/// `line` with no words and just as long, when it is of session `id` and has some.
+fn without_words(line: &[u8], id: &str) -> Option<Vec<u8>> {
+    if !line.windows(id.len()).any(|w| w == id.as_bytes()) {
+        return None;
+    }
+    let mut entry: serde_json::Value = serde_json::from_slice(line).ok()?;
+    if entry.get("sessionId").and_then(serde_json::Value::as_str) != Some(id) {
+        return None;
+    }
+    let entry = entry.as_object_mut()?;
+    let said = entry.get("display").is_some_and(|d| d != "");
+    let pasted = entry.get("pastedContents").is_some_and(|p| *p != serde_json::json!({}));
+    if !said && !pasted {
+        return None;
+    }
+    entry.insert("display".to_owned(), "".into());
+    entry.insert("pastedContents".to_owned(), serde_json::json!({}));
+    let mut blank = serde_json::to_vec(entry).ok()?;
+    if blank.len() > line.len() {
+        blank = b"{}".to_vec();
+    }
+    blank.resize(line.len(), b' ');
+    Some(blank)
+}
+
 /// Whether the job at `short`, if there is one, is of exactly this conversation.
 pub(super) fn own_job(jobs_root: &Path, short: &str, id: &str) -> Result<(), PurgeKept> {
     if plain(&jobs_root.join(short))?.is_none() {
@@ -244,12 +358,18 @@ pub(super) fn own_job(jobs_root: &Path, short: &str, id: &str) -> Result<(), Pur
 }
 
 /// Deletes what [`look`] let go, the transcript last: while it is there, a
-/// deletion that was cut short is begun again.
+/// deletion that was cut short is begun again. The worker is over by now, so
+/// what it still wrote on its way out is seen here.
 pub(super) fn delete(roots: &Roots, order: &PurgeOrder) -> PurgeOutcome {
     let gone = || -> Result<(u64, u64), PurgeKept> {
         let paths = paths(roots, order)?;
         let found = find(&paths)?;
         let before = recorded(&roots.ledger, &order.local_id);
+        if found.transcript
+            && unread(&paths.transcript, order.seen_bytes).map_err(|_| PurgeKept::Failed)?
+        {
+            return Err(PurgeKept::Unread);
+        }
         if before.is_none() {
             record(&roots.ledger, &order.local_id, &found).map_err(|_| PurgeKept::Failed)?;
         }
@@ -257,17 +377,16 @@ pub(super) fn delete(roots: &Roots, order: &PurgeOrder) -> PurgeOutcome {
             tracing::warn!(local_id = %order.local_id, %err, "purge: a file could not be deleted");
             PurgeKept::Failed
         };
-        if found.uploads {
-            std::fs::remove_dir_all(&paths.uploads).map_err(failed)?;
-        }
-        if found.folder {
-            std::fs::remove_dir_all(&paths.folder).map_err(failed)?;
+        plain(&paths.history)?;
+        blank_history(&paths.history, &order.local_id).map_err(failed)?;
+        for dir in &found.dirs {
+            std::fs::remove_dir_all(dir).map_err(failed)?;
         }
         if found.transcript {
             std::fs::remove_file(&paths.transcript).map_err(failed)?;
         }
         let left = find(&paths)?;
-        if left.transcript || left.folder || left.uploads {
+        if left.transcript || !left.dirs.is_empty() {
             return Err(PurgeKept::Failed);
         }
         Ok(before.unwrap_or((found.files, found.bytes)))

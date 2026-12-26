@@ -78,12 +78,29 @@ async fn finish<S: SessionsContext>(state: &S) -> Result<(), sqlx::Error> {
     .fetch_all(state.pool())
     .await?;
     for id in ready {
-        match stays(state.pool(), &id).await? {
-            Some(why) => hold(state.pool(), &id, &why).await?,
-            None => delete(state, &id).await?,
+        if let Err(e) = finish_one(state, &id).await {
+            set_aside(state.pool(), &id, e).await?;
         }
     }
     Ok(())
+}
+
+async fn finish_one<S: SessionsContext>(state: &S, id: &str) -> Result<(), sqlx::Error> {
+    match stays(state.pool(), id).await? {
+        Some(why) => hold(state.pool(), id, &why).await,
+        None => delete(state, id).await,
+    }
+}
+
+/// One session the database will not let through must not stop the others: it
+/// waits, and says so. An error of the connection itself ends the pass.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %id))]
+async fn set_aside(pool: &PgPool, id: &str, error: sqlx::Error) -> Result<(), sqlx::Error> {
+    if error.as_database_error().is_none() {
+        return Err(error);
+    }
+    tracing::error!(session_id = %id, "session of a client key not deleted: {error}");
+    hold(pool, id, "failed").await
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %id))]
@@ -180,8 +197,9 @@ async fn ask<S: SessionsContext>(state: &S) -> Result<(), sqlx::Error> {
         if asked == BATCH {
             break;
         }
-        if ask_one(state, &id).await? {
-            asked += 1;
+        match ask_one(state, &id).await {
+            Ok(sent) => asked += usize::from(sent),
+            Err(e) => set_aside(state.pool(), &id, e).await?,
         }
     }
     Ok(())
