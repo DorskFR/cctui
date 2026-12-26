@@ -54,6 +54,7 @@ jobs:
       make_latest: ${{ steps.channel.outputs.make_latest }}
       floating_tag: ${{ steps.channel.outputs.floating_tag }}
       minor_tag: ${{ steps.channel.outputs.minor_tag }}
+      mac_group: ${{ steps.channel.outputs.mac_group }}
       prev_tag: ${{ steps.scope.outputs.prev_tag }}
       prev_version: ${{ steps.scope.outputs.prev_version }}
       rust: ${{ steps.scope.outputs.rust }}
@@ -308,6 +309,11 @@ jobs:
     needs: [meta]
     if: needs.meta.outputs.rust == 'true'
     runs-on: macos-15
+    # GitHub lends few Macs: a superseded beta gives its place to the next one.
+    # A repeat (release-mac.sh) waits instead of ending a newer build.
+    concurrency:
+      group: release-mac-${{ needs.meta.outputs.mac_group }}
+      cancel-in-progress: ${{ needs.meta.outputs.channel == 'beta' && github.run_attempt == 1 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -28,6 +28,8 @@ is_highest_stable() {
 }
 
 minor_tag=""
+# Betas of one version share it: a new one ends the Mac build of the one before.
+mac_group="$tag"
 if [[ "$tag" =~ ^v${num}\.${num}\.${num}$ && "$mode" == candidate ]]; then
   channel=stable prerelease=true make_latest=false floating_tag=candidate
 elif [[ -n "$mode" ]]; then
@@ -44,6 +46,7 @@ elif [[ "$tag" =~ ^v${num}\.${num}\.${num}$ ]]; then
   fi
 elif [[ "$tag" =~ ^v${num}\.${num}\.${num}-beta\.${num}$ ]]; then
   channel=beta prerelease=true make_latest=false floating_tag=beta
+  mac_group="${tag%.*}"
 else
   echo "release-channel: $tag is neither vX.Y.Z nor vX.Y.Z-beta.N" >&2
   exit 1
@@ -55,3 +58,4 @@ echo "prerelease=$prerelease"
 echo "make_latest=$make_latest"
 echo "floating_tag=$floating_tag"
 echo "minor_tag=$minor_tag"
+echo "mac_group=$mac_group"

@@ -48,7 +48,7 @@ pub async fn ws_owns_session<S: SessionsContext>(
 
 /// The socket counterpart of a `Resource(Session, Write)` route: answering or
 /// messaging a session drives its agent, which `read` alone must not allow.
-async fn ws_drives_session<S: SessionsContext>(
+pub async fn ws_drives_session<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
     session_id: &str,
