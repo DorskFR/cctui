@@ -780,3 +780,52 @@ async fn a_prompt_answered_elsewhere_takes_its_notice_along() {
     settle(&state, answered(&s, "r1")).await;
     assert_eq!(notice(&pool, &s).await.1, "resolved");
 }
+
+/// Started on another person's machine: its owner is asked, and the admin who started it; not
+/// another admin, not a starter who is no admin, and the starter hears of no other session there.
+#[tokio::test]
+async fn an_admin_is_asked_about_a_session_they_started_on_another_machine() {
+    let Some(pool) = test_pool("waiting-launched-elsewhere").await else { return };
+    let state = AppState::for_test(pool.clone());
+    let (owner, starter, other) = (user(&pool).await, user(&pool).await, user(&pool).await);
+    let (launched, foreign) = (session(&pool, owner).await, session(&pool, owner).await);
+    sqlx::query("UPDATE sessions SET spawned_by = $2 WHERE id = $1")
+        .bind(&launched)
+        .bind(starter)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for id in [&launched, &foreign] {
+        raise(&state, permission(id, &format!("{id}-1"))).await;
+        sqlx::query("INSERT INTO session_user_actions (session_id, title) VALUES ($1, 'Pick one')")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let seen = async |user: Uuid, admin: bool| {
+        let mut ctx = ctx(user);
+        if admin {
+            ctx.scopes.insert(Scope::Admin);
+        }
+        let Json(list) = cctui_server_sessions::waiting::list(State(state.clone()), Extension(ctx))
+            .await
+            .unwrap();
+        let mut ids: Vec<_> = list.items.into_iter().filter_map(|i| i.session_id).collect();
+        ids.sort();
+        ids
+    };
+    let twice = |id: &String| vec![id.clone(), id.clone()];
+    assert_eq!(seen(starter, true).await, twice(&launched));
+    assert!(seen(starter, false).await.is_empty());
+    assert!(seen(other, true).await.is_empty());
+    let mut both = [twice(&launched), twice(&foreign)].concat();
+    both.sort();
+    assert_eq!(seen(owner, false).await, both);
+
+    let mut admin = ctx(starter);
+    admin.scopes.insert(Scope::Admin);
+    let may_answer = cctui_server_sessions::ws::ws_drives_session::<AppState>;
+    assert!(may_answer(&state, &admin, &launched).await, "who is asked can answer");
+    assert!(!may_answer(&state, &ctx(starter), &launched).await);
+}

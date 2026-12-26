@@ -23,6 +23,9 @@ const PER_KIND: i64 = 1000;
 /// The session belongs to `$1` and can still take an answer.
 const MINE: &str = "COALESCE(m.user_id, s.user_id) = $1 \
                     AND s.status NOT IN ('archived', 'ended', 'failed')";
+/// The person `$1` is asked: about their own sessions, and as an admin (`$2`) about those they
+/// started on somebody else's machine.
+const ASKED: &str = "(COALESCE(m.user_id, s.user_id) = $1 OR ($2 AND s.spawned_by = $1))";
 const LABEL: &str = "COALESCE(NULLIF(s.session_name, ''), \
                      NULLIF(regexp_replace(rtrim(s.working_dir, '/'), '^.*/', ''), ''), \
                      left(s.id, 8))";
@@ -129,14 +132,16 @@ fn prompt(event: ServerEvent, label: String, at: DateTime<Utc>) -> Option<Waitin
 }
 
 #[tracing::instrument(target = "otel", skip_all)]
-async fn prompts(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
+async fn prompts(pool: &PgPool, ctx: &AuthContext) -> sqlx::Result<Vec<WaitingItem>> {
     let rows: Vec<(serde_json::Value, String, DateTime<Utc>)> =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT p.event, {LABEL}, p.raised_at FROM open_prompts p \
              JOIN sessions s ON s.id = p.session_id LEFT JOIN machines m ON m.id = s.machine_uuid \
-             WHERE {MINE} ORDER BY p.raised_at LIMIT {PER_KIND}"
+             WHERE {ASKED} AND s.status NOT IN ('archived', 'ended', 'failed') \
+             ORDER BY p.raised_at LIMIT {PER_KIND}"
         )))
-        .bind(user)
+        .bind(ctx.user_id)
+        .bind(ctx.is_admin())
         .fetch_all(pool)
         .await?;
     Ok(rows
@@ -153,16 +158,17 @@ const STILL_ASKED: &str = "(s.status <> 'archived' OR EXISTS (SELECT 1 FROM noti
          AND n.state IN ('pending', 'delivered', 'read')))";
 
 #[tracing::instrument(target = "otel", skip_all)]
-async fn user_actions(pool: &PgPool, user: Uuid) -> sqlx::Result<Vec<WaitingItem>> {
+async fn user_actions(pool: &PgPool, ctx: &AuthContext) -> sqlx::Result<Vec<WaitingItem>> {
     let rows: Vec<ActionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT a.id, a.title, a.detail, a.blocking, s.id, {LABEL}, a.created_at, \
                 s.status = 'archived' \
          FROM session_user_actions a JOIN sessions s ON s.id = a.session_id \
          LEFT JOIN machines m ON m.id = s.machine_uuid \
-         WHERE a.status = 'open' AND COALESCE(m.user_id, s.user_id) = $1 \
+         WHERE a.status = 'open' AND {ASKED} \
            AND {STILL_ASKED} ORDER BY a.created_at LIMIT {PER_KIND}"
     )))
-    .bind(user)
+    .bind(ctx.user_id)
+    .bind(ctx.is_admin())
     .fetch_all(pool)
     .await?;
     Ok(rows
@@ -318,8 +324,8 @@ pub async fn list<S: SessionsContext>(
     Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<WaitingList>, AppError> {
     let (pool, user, on) = (state.pool(), ctx.user_id, state.config().features);
-    let mut items = prompts(pool, user).await?;
-    items.extend(user_actions(pool, user).await?);
+    let mut items = prompts(pool, &ctx).await?;
+    items.extend(user_actions(pool, &ctx).await?);
     items.extend(approvals(pool, user).await?);
     items.extend(orphans(pool, user).await?);
     if on.contains(Feature::Context) {
