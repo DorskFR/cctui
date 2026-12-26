@@ -1,12 +1,13 @@
 <script lang="ts">
-	import PendingSpawnCard from '#lib/components/molecules/PendingSpawnCard.svelte';
+	import PendingSpawnRow from '#lib/components/molecules/PendingSpawnRow.svelte';
 	import { pendingSpawns } from '#lib/pendingSpawns.svelte.ts';
+	import RowFrame from './RowFrame.svelte';
 	import type { SessionsPage } from './sessionsPage.svelte';
 
 	let { sp }: { sp: Pick<SessionsPage, 'items'> } = $props();
 
 	const knownIds = $derived(sp.items.map((s) => s.id));
-	const rows = $derived(pendingSpawns.visible(knownIds));
+	const rows = $derived(pendingSpawns.starting(knownIds));
 	$effect(() => {
 		pendingSpawns.adopt(sp.items);
 		pendingSpawns.settle(knownIds);
@@ -14,17 +15,11 @@
 </script>
 
 {#if rows.length > 0}
-	<div class="rows" data-journey="section" data-journey-key="pending">
-		{#each rows as p (p.commandId)}
-			<PendingSpawnCard spawn={p} ondismiss={(id) => pendingSpawns.dismiss(id)} />
-		{/each}
+	<div data-journey="section" data-journey-key="pending">
+		<RowFrame>
+			{#each rows as p (p.commandId)}
+				<PendingSpawnRow spawn={p} ondismiss={(id) => pendingSpawns.dismiss(id)} />
+			{/each}
+		</RowFrame>
 	</div>
 {/if}
-
-<style>
-	.rows {
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-2);
-	}
-</style>

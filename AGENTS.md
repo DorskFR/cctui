@@ -13,7 +13,30 @@ wrong: say so and ask, don't build it.
 - **The Sessions page shows sessions only.** No failure lists, no cards, no
   notices above, between or below them; what a session needs stands on its own
   row, everything else goes into the bell. See DESIGN.md, "The Sessions page
-  shows sessions only".
+  shows sessions only". (CCT-1958, CCT-2379, CCT-2654)
+- **Look at what exists first.** No new tabs or segmented switchers, no labelled
+  buttons for rare things. (CCT-2380)
+- **Lists have low rows**: title on one line, text on one line, actions as text
+  links or small icons and only where they apply. (CCT-2380)
+- **A compact session row stays one row.** Short of room, the less important goes
+  first: context, tokens, model. (CCT-1951)
+- **No room badge** in the title line, the session list or the phone's second
+  line. (CCT-2441)
+- **The dotted underline of times stays as it is.** (CCT-2086)
+- **Message actions show on hover, not behind a menu.** (CCT-2086)
+- **The header keeps the theme and font pickers and the bell**; Settings are in
+  the user menu. (CCT-2086, CCT-2089, CCT-2375)
+- **Section controls of the session list are always visible**, not only on hover.
+  (CCT-2087)
+- **Sessions come as List or Cards.** Tiles stay removed. (CCT-2374)
+- **A new version is an arrow on the logo**, not a pill. (CCT-2392)
+- **The voice menu stays one plain block**, without headings or explanations, and
+  without an echo-cancelling row. (CCT-2421)
+- **During a call the message field stays one line, and typing and pasting always
+  work.** (CCT-2596, CCT-2626)
+
+A decision heard in a ticket or a conversation is added here in the same change
+that follows it.
 
 If a command fails with `Permission denied`, run `cctui-guard why` to see the
 reason, the current workflow step and the capabilities it grants. Do not retry
