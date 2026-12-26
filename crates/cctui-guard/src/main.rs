@@ -59,6 +59,11 @@ struct Cli {
     #[arg(long, default_value = "127.0.0.1:9999")]
     listen: SocketAddr,
 
+    /// Unix socket to answer on as well. In a directory the agent can't write, nobody else can
+    /// answer there once the guard is gone, unlike on a port.
+    #[arg(long = "listen-unix")]
+    listen_unix: Option<PathBuf>,
+
     /// Root-owned state file.
     #[arg(long, default_value = "/var/run/workflow-guard/state")]
     state: PathBuf,
@@ -639,11 +644,37 @@ async fn main() -> anyhow::Result<()> {
 
     let why = Arc::new(WhyRing::default());
     arm_exec(&cli, &engine, &why)?;
-    let app = router_with_why(engine, why);
+    serve(&cli, router_with_why(engine, why)).await
+}
+
+async fn serve(cli: &Cli, app: axum::Router) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
     tracing::info!("Listening on {}", cli.listen);
-    axum::serve(listener, app).await?;
+    let Some(path) = &cli.listen_unix else {
+        axum::serve(listener, app).await?;
+        return Ok(());
+    };
+    let socket = bind_unix(path)?;
+    tracing::info!("Listening on {}", path.display());
+    tokio::try_join!(
+        axum::serve(listener, app.clone()).into_future(),
+        axum::serve(socket, app).into_future()
+    )?;
     Ok(())
+}
+
+/// A socket every user may ask, in place of one a former guard left.
+fn bind_unix(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        anyhow::bail!("cannot replace {}: {e}", path.display());
+    }
+    let socket = tokio::net::UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    Ok(socket)
 }
 
 #[cfg(test)]

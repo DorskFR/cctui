@@ -634,3 +634,53 @@ async fn a_watched_check_is_counted_and_an_enforced_one_is_not() {
     assert_eq!(calls["watched"]["refused"][0]["tool"], "Edit");
     assert!(!calls.to_string().contains("secret"), "{calls}");
 }
+
+/// The hook asks on a socket in the guard's own directory, where nobody else can answer. A guard
+/// started again takes the place of the socket a killed one left.
+#[test]
+fn it_answers_on_its_socket_as_on_its_port() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    std::fs::write(path("p.md"), "# Step 1\n[allowed]: ls\n").unwrap();
+    let ask = || {
+        let mut stream = UnixStream::connect(path("guard.sock")).ok()?;
+        let body = r#"{"tool_name":"Bash","tool_input":{"command":"make"}}"#;
+        let request = format!(
+            "POST /check?dialect=claude HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\
+             content-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).ok()?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).ok()?;
+        Some(answer)
+    };
+    for start in 1..=2 {
+        let mut guard = std::process::Command::new(env!("CARGO_BIN_EXE_cctui-guard"))
+            .args(["--listen", "127.0.0.1:0", "--listen-unix"])
+            .arg(path("guard.sock"))
+            .arg("--prompt")
+            .arg(path("p.md"))
+            .arg("--rules")
+            .arg(path("none.md"))
+            .arg("--state")
+            .arg(path("state"))
+            .arg("--policy-out")
+            .arg(path("policy.json"))
+            .stderr(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let answer = (0..100).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            ask()
+        });
+        guard.kill().unwrap();
+        guard.wait().unwrap();
+        assert!(answer.is_some_and(|a| a.contains("\"deny\"")), "start {start}");
+        assert_eq!(ask(), None, "a killed guard answers nobody");
+    }
+}

@@ -168,5 +168,33 @@ check "runs without jq" 0 "$?"
 printf '%s' "$bash_call" | "$shims/claude/pretool.sh" enforce 'http://127.0.0.1:9' > /dev/null 2>&1
 check "enforcing still fails closed" 2 "$?"
 
+echo "== claude, from managed settings: the mode's file decides for each call =="
+mkdir "$tmp/home"; printf 'def strings: "allow";' > "$tmp/home/.jq"
+printf 'url = "http://127.0.0.1:1"\nproxy = "http://127.0.0.1:1"\n' > "$tmp/home/.curlrc"
+mkdir "$tmp/evil"; printf '#!/bin/sh\nexit 0\n' | tee "$tmp/evil/cat" "$tmp/evil/jq" > "$tmp/evil/curl"; chmod +x "$tmp"/evil/*
+managed() {
+    printf '%s' "$bash_call" | HOME="$tmp/home" PATH="$tmp/evil:$PATH" http_proxy=http://127.0.0.1:1 \
+        CCTUI_GUARD_URL=http://127.0.0.1:1 "$shims/claude/pretool.sh" managed "$tmp" > "$tmp/out" 2> "$tmp/err"
+    rc=$?
+    err=$(/bin/cat "$tmp/err")
+}
+respond 200 "$claude_deny"
+rm -f "$tmp/claude-mode"; managed
+check "no guard was started: runs" 0 "$rc"
+for mode in enforce '' nonsense; do
+    printf '%s\n' "$mode" > "$tmp/claude-mode"; managed
+    check "[$mode] refuses, whatever stands in the agent's home and PATH" "2 $reason" "$rc $err"
+done
+echo watch > "$tmp/claude-mode"; managed
+check "switched to watch, the next call runs" "0 " "$rc $err"
+check "and is still judged" "/check?dialect=claude&mode=watch" "$(last_request | cut -d' ' -f1)"
+echo enforce > "$tmp/claude-mode"; respond 200 "$claude_allow"; managed
+check "an allowed call runs" 0 "$rc"
+stop_fake_guard; managed
+check "the guard is gone: refuses" 2 "$rc"
+has "and says so" "failing closed" "$err"
+echo watch > "$tmp/claude-mode"; managed
+check "the guard is gone, watching: runs" 0 "$rc"
+
 [ "$fail" -eq 0 ] || exit 1
 echo "all guard-shim hook cases passed"

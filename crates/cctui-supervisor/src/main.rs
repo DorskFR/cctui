@@ -68,6 +68,7 @@ fn run() -> anyhow::Result<()> {
     let exec_guarded = arm_exec_guard(&cli)?;
     let exec_rw = if exec_guarded { exec_subtrees(&cli, &rw)? } else { Vec::new() };
     let landlock_outcome = apply_landlock(strict, &ro, &rw, &exec_rw, exec_guarded)?;
+    check_signals(landlock_outcome, cli.require_signal_scope)?;
 
     // 2. Privilege drop (BEFORE seccomp: the denylist blocks setuid/setgid).
     let caps_dropped = if cli.no_privdrop {
@@ -104,6 +105,7 @@ fn run() -> anyhow::Result<()> {
             rw_paths: rw,
             command: cli.command.clone(),
             exec_guarded,
+            signals_kept_inside: landlock_outcome.keeps_signals_inside(),
             exec_rw_paths: exec_rw,
         };
         report.write_to(path)?;
@@ -191,6 +193,21 @@ fn apply_landlock(
     Ok(outcome)
 }
 
+#[cfg(target_os = "linux")]
+fn check_signals(
+    outcome: cctui_supervisor::landlock_rules::Outcome,
+    required: bool,
+) -> anyhow::Result<()> {
+    if outcome.keeps_signals_inside() {
+        return Ok(());
+    }
+    let why = "this kernel does not keep the payload's signals inside (Landlock signal scope, \
+               Linux 6.12)";
+    anyhow::ensure!(!required, "{why}; refusing to run it beside a guard of the same uid");
+    eprintln!("cctui-supervisor: warning: {why}");
+    Ok(())
+}
+
 /// Self-test: install the seccomp denylist then exercise a denied syscall that
 /// would otherwise succeed for an unprivileged process. Exits 0 if the kernel
 /// returned EPERM (filter works), 2 otherwise.
@@ -251,4 +268,24 @@ fn print_dry_run(cli: &Cli, ro: &[String], rw: &[String]) {
         }
     }
     println!("Command: {:?}", cli.command);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use cctui_supervisor::landlock_rules::Outcome;
+
+    use super::check_signals;
+
+    #[test]
+    fn an_older_kernel_is_refused_only_where_signals_have_to_stay_inside() {
+        for (outcome, inside) in [
+            (Outcome::Fully { abi: 5 }, true),
+            (Outcome::Partial { abi: 5 }, false),
+            (Outcome::Unavailable, false),
+        ] {
+            assert_eq!(outcome.keeps_signals_inside(), inside);
+            assert!(check_signals(outcome, false).is_ok(), "{outcome:?}: a warning at most");
+            assert_eq!(check_signals(outcome, true).is_ok(), inside, "{outcome:?}");
+        }
+    }
 }
