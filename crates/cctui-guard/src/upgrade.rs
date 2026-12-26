@@ -23,7 +23,8 @@ pub fn changes(step: &WorkflowStep, sets: &HashMap<String, Vec<String>>) -> Vec<
     let allowed = step.allowed.expand_allowed(sets);
     let disallowed = step.disallowed.expand(sets);
     let mut found = Vec::new();
-    if names_only_tools(&allowed) && !disallowed.iter().any(|word| word == "*") {
+    let had_shell = !disallowed.iter().any(|word| word == "*" || word.eq_ignore_ascii_case("bash"));
+    if names_only_tools(&allowed) && had_shell {
         let shown =
             if shows_a_command(&step.body) { "its text shows one" } else { "if it runs any" };
         found.push(format!(
@@ -180,6 +181,8 @@ mod tests {
             "[allowed]: Read, Bash",
             "[allowed]: Read, git log",
             "[allowed]: Read\n[disallowed]: *",
+            "[allowed]: Read\n[disallowed]: git push, Bash",
+            "[allowed]: Read, Bash\n[disallowed]: Bash",
         ] {
             assert_eq!(shell(same), None, "{same}");
         }
