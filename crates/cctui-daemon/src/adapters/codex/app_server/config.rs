@@ -105,7 +105,8 @@ impl AppServerConfig {
     /// Keeps the thread within what it was launched with. `recorded` is the mode
     /// the server knows, `rebuilt` that this record knows nothing of the launch:
     /// where neither does, the thread asks, whatever this machine's default is.
-    pub fn restore_permissions(&mut self, recorded: Option<PermissionMode>, rebuilt: bool) {
+    /// True when it had to fall back to that.
+    pub fn restore_permissions(&mut self, recorded: Option<PermissionMode>, rebuilt: bool) -> bool {
         if rebuilt {
             self.set_permission_mode(recorded.unwrap_or(PermissionMode::Ask));
         } else if let (Some(recorded), Some(own)) = (recorded, self.permission_mode())
@@ -115,6 +116,7 @@ impl AppServerConfig {
             self.set_permission_mode(recorded);
             self.keep_network_of(&own);
         }
+        rebuilt && recorded.is_none()
     }
 
     /// Gives this thread no more network than `origin` has. In the same mode it

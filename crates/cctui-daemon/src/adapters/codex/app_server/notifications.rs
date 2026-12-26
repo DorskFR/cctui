@@ -233,6 +233,13 @@ pub(super) fn sandbox_failure_notice(local_id: &str, marker: &str) -> AdapterEve
     codex_notice(local_id, "warning", "sandbox/failed", &text, &json!({ "marker": marker }))
 }
 
+/// Said once a thread comes back whose permission mode nobody recorded.
+pub(in crate::adapters::codex) fn unknown_mode_notice(local_id: &str) -> AdapterEvent {
+    let text = "Nobody recorded which permission mode this session had, so it asks before it runs \
+                commands or writes files. Fork it to choose another mode.";
+    codex_notice(local_id, "warning", "permissions/unknown", text, &Value::Null)
+}
+
 /// Best-effort human summary of a notice: the schema's `message` or `summary`
 /// field where there is one, else a compact rendering of the params.
 fn notice_text(method: &str, params: Option<&Value>) -> String {
@@ -606,6 +613,18 @@ mod tests {
             }
             other => panic!("expected Message, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_unknown_mode_is_said_in_the_conversation() {
+        let AdapterEvent::Message { local_id, payload, .. } = unknown_mode_notice("t1") else {
+            panic!("expected Message");
+        };
+        assert_eq!((local_id.as_str(), &payload["type"]), ("t1", &json!("codexNotice")));
+        assert!(
+            payload["text"].as_str().is_some_and(|t| t.contains("permission mode")),
+            "{payload}"
+        );
     }
 
     #[test]
