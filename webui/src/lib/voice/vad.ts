@@ -4,6 +4,7 @@
  *  node_modules by `scripts/copy-vad-assets.mjs`. */
 
 import { echo } from './echo.svelte.ts';
+import { rms } from './pcm';
 import { WHISPER_DETECTION } from './whisper';
 
 export interface VadCallbacks {
@@ -88,10 +89,71 @@ export function oneAtATime(mic: Mic): VadHandle {
 	};
 }
 
+interface Score {
+	isSpeech: number;
+	notSpeech: number;
+}
+type Judge = (frame: Float32Array) => Promise<Score>;
+
+/** Below any voice, the softest word across a room included (-60 dBFS). */
+export const SILENT_RMS = 0.001;
+/** Frames of silence the detector still hears before it rests. */
+const REST_AFTER = 16;
+/** Frames from before a sound that it then hears first: it judges a frame beside what came before. */
+const CATCH_UP = 8;
+
+/** The detector is what an open microphone costs, so it rests while nothing sounds. */
+export function restInSilence(judge: Judge): Judge {
+	const missed: Float32Array[] = [];
+	let silent = 0;
+	let turn: Promise<unknown> = Promise.resolve();
+	const hear = async (frame: Float32Array): Promise<Score> => {
+		silent = rms(frame) < SILENT_RMS ? silent + 1 : 0;
+		if (silent > REST_AFTER) {
+			missed.push(frame);
+			if (missed.length > CATCH_UP) missed.shift();
+			return { isSpeech: 0, notSpeech: 1 };
+		}
+		for (const before of missed.splice(0)) await judge(before);
+		return judge(frame);
+	};
+	return (frame) => {
+		const score = turn.then(() => hear(frame));
+		turn = score.catch(() => {});
+		return score;
+	};
+}
+
+/** What the library keeps to itself. */
+interface Inside {
+	model: { reset_state(): void };
+	frameProcessor?: { modelProcessFunc: Judge };
+	_audioContext?: AudioContext | null;
+}
+
+/** The library leaves its sound engine running while paused. A phone may refuse to start one
+ *  again without a tap, so there it stays. */
+function restsWhenPaused(vad: Mic, inside: Inside): Mic {
+	const wake = () => void inside._audioContext?.resume().catch(() => {});
+	return {
+		start: async () => {
+			wake();
+			await vad.start();
+			wake();
+		},
+		pause: async () => {
+			await vad.pause();
+			const engine = inside._audioContext;
+			if (engine && !matchMedia('(pointer: coarse)').matches) await engine.suspend().catch(() => {});
+		},
+		destroy: () => vad.destroy()
+	};
+}
+
 /** Silero judges a frame beside what it heard before: after loud speech a soft
  *  answer scores as silence, for many seconds. The library forgets only when
  *  paused, and offers no other way. */
-const forget = (vad: object) => (vad as { model: { reset_state(): void } }).model.reset_state();
+const forget = (vad: object) => (vad as Inside).model.reset_state();
 
 export const createVad = async (
 	cb: VadCallbacks,
@@ -121,5 +183,9 @@ export const createVad = async (
 		onFrameProcessed: (probs: { isSpeech: number }, frame: Float32Array) =>
 			cb.onFrame(frame, probs.isSpeech)
 	});
-	return oneAtATime(vad);
+	const inside = vad as unknown as Inside;
+	// A whisper can be as quiet as the room.
+	if (!opts.whisper && inside.frameProcessor)
+		inside.frameProcessor.modelProcessFunc = restInSilence(inside.frameProcessor.modelProcessFunc);
+	return oneAtATime(restsWhenPaused(vad, inside));
 };

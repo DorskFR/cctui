@@ -36,6 +36,8 @@ class FakeAudioContext {
 	destination = new FakeNode();
 	createScriptProcessor = () => new FakeNode();
 	close = async () => {};
+	resume = async () => {};
+	suspend = async () => {};
 }
 
 class Stream {
