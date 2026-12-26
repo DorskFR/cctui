@@ -131,6 +131,8 @@ impl Launcher {
         if alive(&has) {
             return Ok(());
         }
+        // The roster still names the start of the worker that ended.
+        let _ = socket::take_known_empty(short, None);
 
         // Re-derive the gateway env + per-account settings from the server's
         // durable binding, falling back to the pushed `env` hint if the pull is
