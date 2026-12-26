@@ -195,6 +195,8 @@ export interface LiveVoiceDeps {
 	tones?: { unlock(): void; play(tone: VoiceTone, quiet?: boolean, pitch?: number): void; release(): void };
 	/** What the bubbles show. */
 	talk?: (event: TalkEvent) => void;
+	/** The speech model writes nothing for a noise, so one may be sent to it. */
+	silentOnNoise?: () => boolean;
 	/** The user wants no news at this hour. */
 	quietHours?: () => boolean;
 	/** What this device is called on the user's others. */
@@ -1668,9 +1670,10 @@ export class LiveVoice {
 	}
 
 	private endSpeech() {
-		if (this.unsure && !this.muted) this.address();
+		const drop = this.muted || (this.unsure && !this.deps.silentOnNoise?.());
+		if (this.unsure && !drop) this.address();
 		this.hearing = false;
-		if (this.muted) this.chunker.cancel();
+		if (drop) this.chunker.cancel();
 		else this.chunker.end();
 		this.endTrail();
 		this.gate.speechEnd();

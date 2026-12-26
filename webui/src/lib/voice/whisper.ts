@@ -1,6 +1,10 @@
 /** Whisper mode: a whisper has no voicing, which is what the detector scores,
  *  so it rarely reaches the detector's defaults even when it is loud. */
 
+/** Speech models that write nothing for a noise. Whisper writes "Thank you."
+ *  for most, so with any other only what is likely someone may be sent. */
+export const silentOnNoise = (model: string): boolean => /parakeet/i.test(model);
+
 /** Options `MicVAD` takes in place of its defaults (0.3, 0.25, 400 ms). */
 export const WHISPER_DETECTION = {
 	positiveSpeechThreshold: 0.15,

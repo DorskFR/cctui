@@ -3,6 +3,7 @@ import { DEFAULT_VOICE } from '#lib/settings.svelte.ts';
 import { LiveVoice, type SocketLike } from './liveVoice.svelte';
 import type { SpeechPlayer } from './player';
 import type { VadCallbacks } from './vad';
+import { silentOnNoise } from './whisper';
 
 vi.mock('#lib/config', () => ({ wsBase: () => 'ws://x/api/v1' }));
 
@@ -20,7 +21,7 @@ const noise = () => {
 	return (seed / 2147483647) * 2 - 1;
 };
 
-async function live(mode: 'whisper' | 'voice' = 'whisper') {
+async function live(mode: 'whisper' | 'voice' = 'whisper', model = 'parakeet') {
 	const sent: (string | ArrayBuffer)[] = [];
 	const writing: (string | null)[] = [];
 	const player = {
@@ -54,6 +55,7 @@ async function live(mode: 'whisper' | 'voice' = 'whisper') {
 			return { start: () => {}, pause: () => {}, destroy: () => {} };
 		},
 		player: player as unknown as SpeechPlayer,
+		silentOnNoise: () => silentOnNoise(model),
 		writing: (_, id) => void writing.push(id),
 		wakeLock: async () => () => {},
 		prefs: () => ({ ...DEFAULT_VOICE, mode })
@@ -178,6 +180,21 @@ describe('a whisper the detector never scores', () => {
 			expect(h.said('speech_start')).toBe(1);
 			expect(h.voice.hearing).toBe(false);
 			expect(h.writing.some(Boolean)).toBe(likely);
+		}
+	});
+
+	it('is sent only when it is likely someone, to a model that would make words of a noise', async () => {
+		for (const [prob, sent] of [
+			[0.01, 0],
+			[0.06, 1]
+		] as const) {
+			const h = await live('whisper', 'whisper');
+			h.hear(3000);
+			h.hear(3000, whisper(), prob);
+			h.hear(3000);
+			expect(h.heard()).toHaveLength(sent);
+			expect(h.said('speech_start')).toBe(sent);
+			expect(h.said('utterance_end')).toBe(0);
 		}
 	});
 

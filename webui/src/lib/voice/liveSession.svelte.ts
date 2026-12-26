@@ -20,6 +20,7 @@ import { inQuietHours } from './quietHours.ts';
 import { remember, remembered } from './voiceName.ts';
 import { VoiceTalk } from './voiceTalk.svelte.ts';
 import { acquireWakeLock } from './wakeLock.ts';
+import { silentOnNoise } from './whisper.ts';
 
 /** What a native shell needs to keep the microphone alive; `active` holds
  *  through a mute, a reconnect and a move to another session. */
@@ -67,6 +68,8 @@ export class LiveSession {
 	#opened = '';
 	readonly talk = new VoiceTalk();
 
+	/** The model that writes down what is said, as the server names it. */
+	model = '';
 	/** Counts the calls: each is told anew what is attached. */
 	calls = $state(0);
 	/** The sessions whose words are being written down, by call. */
@@ -92,6 +95,7 @@ export class LiveSession {
 				playingElsewhere: () => isPlayingAloud() || isDictating(),
 				prefs: () => settings.voice,
 				voiceOf: (id) => sessionVoices.own(id),
+				silentOnNoise: () => silentOnNoise(this.model),
 				quietHours: () => inQuietHours(settings.state.notifications.quiet_hours),
 				device: browserLabel,
 				left: (device) => {
