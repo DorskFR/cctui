@@ -470,6 +470,32 @@ fn child_spec(
     }
 }
 
+/// Reserve the start of a session of the person's own under the limits its
+/// starter has for children.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, user_id = %caller))]
+pub async fn reserve_start(
+    state: &impl ChildExecutionContext,
+    caller: Uuid,
+    session_id: &str,
+    req: &SpawnChildRequest,
+    key: Uuid,
+) -> Result<SpawnCapability, AppError> {
+    let parent = load_parent(state, session_id, caller).await?;
+    let cap = capability_for(state, session_id).await;
+    let usage = Usage { parent_mode: parent.permission_mode, ..Usage::default() };
+    let (_, limits) = crate::child_policy::reserve_child(
+        state,
+        state.child_state().pool(),
+        session_id,
+        cap.as_ref(),
+        req,
+        usage,
+        &key.to_string(),
+    )
+    .await?;
+    Ok(limits)
+}
+
 /// Prepare and deliver a child under its parent's existing capability.
 #[tracing::instrument(
     target = "otel",

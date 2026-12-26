@@ -1759,6 +1759,8 @@
 	"settings_agent_answers_help": "Off: only you answer. On: a session you allow it for, in its menu, may allow or deny a tool its own child asks for, and only if it has to ask for nothing itself. Questions and plans stay yours. The child's conversation says who answered.",
 	"settings_agent_answers_trust_label": "Agents may trust folders for their children",
 	"settings_agent_answers_trust_help": "The same for Claude Code's question whether to trust a folder.",
+	"settings_schedules_without_asking_label": "Agents may change schedules without asking",
+	"settings_schedules_without_asking_help": "Off: a session proposes a change to your schedules, and you approve it with a tap. On: it applies at once, except for schedules with secrets, files or a dispatcher. Either way a schedule never gets more permissions than the session.",
 	"session_answers_children": "Answers its children's prompts",
 	"session_answers_children_title": "Let this session allow or deny what its own children ask for, within your settings",
 	"settings_auto_resume_label": "Auto-resume after a connection loss",

@@ -702,6 +702,8 @@ export interface SettingsState {
   coldHoldMinTokens: number;
   // Server-read: the prompts of a child session its parent may answer.
   agentAnswers: AgentAnswers;
+  /** A session's change to a schedule applies without the user's approval. */
+  schedulesWithoutAsking: boolean;
   // Server-read: what every Claude Code session is denied beside its account's rules.
   denyRules: DenyRule[];
   // Server-read: archive a dispatched session once its run ends, after the
@@ -836,6 +838,7 @@ export function mergeDefaults(
     coldHold: p.coldHold === true,
     coldHoldMinTokens: clampColdHoldMinTokens(p.coldHoldMinTokens),
     agentAnswers: clampAgentAnswers(p.agentAnswers),
+    schedulesWithoutAsking: p.schedulesWithoutAsking === true,
     denyRules: clampDenyRules(p.denyRules),
     dispatchAutoArchive: p.dispatchAutoArchive !== false,
     dispatchAutoArchiveGraceSecs: clampDispatchArchiveGrace(
@@ -1449,6 +1452,13 @@ class Settings {
   }
   setColdHoldMinTokens(tokens: number) {
     this.put("coldHoldMinTokens", clampColdHoldMinTokens(tokens));
+  }
+
+  get schedulesWithoutAsking(): boolean {
+    return this.state.schedulesWithoutAsking;
+  }
+  setSchedulesWithoutAsking(on: boolean) {
+    this.put("schedulesWithoutAsking", on);
   }
 
   get agentAnswers(): AgentAnswers {

@@ -89,6 +89,14 @@
 						/>
 					</SettingRow>
 				{/if}
+				{#if hasFeature('automation')}
+					<SettingRow label={m.settings_schedules_without_asking_label()} help={m.settings_schedules_without_asking_help()} server>
+						<Switch
+							bind:checked={() => settings.schedulesWithoutAsking, (on) => settings.setSchedulesWithoutAsking(on)}
+							label={m.settings_schedules_without_asking_label()}
+						/>
+					</SettingRow>
+				{/if}
 			</SettingGroup>
 		</EditorRow>
 		{#if hasFeature('automation')}

@@ -18,6 +18,7 @@ use cctui_server_notify::routes::user_actions::{broadcast, list_of, person_only}
 use cctui_server_sessions::inbox::deliver::wake_lane;
 use cctui_server_sessions::inbox::store::{session_lane, session_lane_owner};
 use cctui_server_sessions::routes::scheduled_messages::{Later, enqueue};
+use cctui_server_sessions::schedule_tool::proposals;
 use cctui_server_sessions::scheduled_messages::{ANSWER, KIND, seal, undeliverable_reason};
 use chrono::{Duration, Utc};
 use sqlx::types::Json as Jsonb;
@@ -61,6 +62,20 @@ fn message(title: &str, chosen: &str, text: &str, id: Uuid) -> String {
         (true, _) => text.to_owned(),
     };
     format!("Answer to \u{201c}{title}\u{201d}: {answer}\n\n(needs-you item {id})")
+}
+
+/// Whether the answer approves a change to the schedules of `owned_by`. With
+/// words of its own it may ask for something else, so it approves nothing.
+fn approves(
+    ctx: &AuthContext,
+    owned_by: Option<Uuid>,
+    req: &AnswerUserActionRequest,
+    text: &str,
+) -> Result<bool, AppError> {
+    let plain_yes = text.is_empty() && req.picks.first() == Some(&proposals::APPROVE);
+    let Some(owner) = owned_by.filter(|_| plain_yes) else { return Ok(false) };
+    proposals::may_approve(ctx, owner)?;
+    Ok(true)
 }
 
 type Asked = (String, Option<Jsonb<Vec<UserActionOption>>>, bool, String);
@@ -117,7 +132,11 @@ pub async fn answer(
         .collect::<Vec<_>>()
         .join(" \u{b7} ");
 
-    let sent = undeliverable_reason(Some(&status)).is_none();
+    let owned_by = proposals::owner_of(&mut *tx, action_id).await?;
+    let approved = approves(&ctx, owned_by, &req, &text)?;
+    let note = if approved { proposals::NOT_YET.to_owned() } else { note };
+    // An approval counts for an ended session too, once it cannot be taken back.
+    let sent = approved || undeliverable_reason(Some(&status)).is_none();
     let event = if sent {
         let (body, sealed_body) = seal(
             &message(&title, &chosen, &text, action_id),
@@ -145,6 +164,9 @@ pub async fn answer(
     .bind(event)
     .execute(&mut *tx)
     .await?;
+    if owned_by.is_some() {
+        proposals::answered(&mut *tx, action_id, event, approved).await?;
+    }
     let closed = producers::user_action_ticked(
         &mut tx,
         action_id,
@@ -194,7 +216,9 @@ pub async fn take_back(
     let cancelled = sqlx::query(
         "UPDATE inbox_events e SET status = 'cancelled' FROM session_user_actions a \
           WHERE a.id = $1 AND a.session_id = $2 AND a.status = 'done' AND e.id = a.answer_event \
-            AND e.status = 'pending' AND e.payload->>'kind' = $3 AND e.payload->>'origin' = $4",
+            AND e.status = 'pending' AND e.payload->>'kind' = $3 AND e.payload->>'origin' = $4 \
+            AND NOT EXISTS (SELECT 1 FROM schedule_proposals p \
+                             WHERE p.answer_event = e.id AND p.settled_at IS NOT NULL)",
     )
     .bind(action_id)
     .bind(&session_id)
@@ -211,6 +235,7 @@ pub async fn take_back(
         .bind(action_id)
         .execute(&mut *tx)
         .await?;
+        proposals::answered(&mut *tx, action_id, None, false).await?;
     }
     tx.commit().await?;
     let list = list_of(&state, &session_id).await?;

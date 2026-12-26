@@ -130,7 +130,7 @@ impl From<Row> for LaunchPreset {
     }
 }
 
-const fn mode_name(mode: PermissionMode) -> &'static str {
+pub(crate) const fn mode_name(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Ask => "ask",
         PermissionMode::Auto => "auto",
@@ -254,7 +254,7 @@ async fn exists(pool: &PgPool, sql: &'static str, id: Uuid, owner: Uuid) -> sqlx
 /// The target and the chained preset must belong to the preset's owner, and
 /// the timezone must be one Postgres knows.
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
-async fn check_refs(
+pub(crate) async fn check_refs(
     pool: &PgPool,
     owner: Uuid,
     preset_id: Option<Uuid>,
@@ -456,10 +456,11 @@ pub async fn update(
     id: Uuid,
     preset: &ValidPreset,
 ) -> Result<Option<LaunchPreset>, WriteError> {
-    update_written(pool, owner, id, preset, None).await
+    update_written(pool, owner, id, preset, None, None).await
 }
 
-/// [`update`], recording `writer` as [`create_written`] does.
+/// [`update`], recording `writer` as [`create_written`] does. With `seen`, only
+/// while that is still the preset's `updated_at`.
 #[tracing::instrument(target = "otel", skip_all)]
 pub async fn update_written(
     pool: &PgPool,
@@ -467,6 +468,7 @@ pub async fn update_written(
     id: Uuid,
     preset: &ValidPreset,
     writer: Option<&crate::auth::AuthContext>,
+    seen: Option<DateTime<Utc>>,
 ) -> Result<Option<LaunchPreset>, WriteError> {
     let Some(stored): Option<Stored> = sqlx::query_as(
         "SELECT user_id, sealed_env, env_keys, prompt, sealed_prompt FROM presets \
@@ -509,7 +511,7 @@ pub async fn update_written(
            writer_scopes = ",
         writer_scopes_sql!("$31", "$32"),
         ", updated_at = now() \
-         WHERE id = $1 AND user_id = $2 \
+         WHERE id = $1 AND user_id = $2 AND ($33::timestamptz IS NULL OR updated_at = $33) \
          RETURNING ",
         columns!()
     ))
@@ -545,6 +547,7 @@ pub async fn update_written(
     .bind(template.as_ref())
     .bind(writer.map(|w| w.key_id))
     .bind(writer.map(writer_scopes))
+    .bind(seen)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(Into::into))
@@ -553,12 +556,26 @@ pub async fn update_written(
 /// Deleting a preset deletes its lanes, their events and its stored files.
 #[tracing::instrument(target = "otel", skip_all)]
 pub async fn delete(pool: &PgPool, owner: Option<Uuid>, id: Uuid) -> sqlx::Result<bool> {
-    let done =
-        sqlx::query("DELETE FROM presets WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2)")
-            .bind(id)
-            .bind(owner)
-            .execute(pool)
-            .await?;
+    delete_seen(pool, owner, id, None).await
+}
+
+/// [`delete`], with `seen` only while that is still the preset's `updated_at`.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn delete_seen(
+    pool: &PgPool,
+    owner: Option<Uuid>,
+    id: Uuid,
+    seen: Option<DateTime<Utc>>,
+) -> sqlx::Result<bool> {
+    let done = sqlx::query(
+        "DELETE FROM presets WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2) \
+            AND ($3::timestamptz IS NULL OR updated_at = $3)",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(seen)
+    .execute(pool)
+    .await?;
     if done.rows_affected() == 0 {
         return Ok(false);
     }

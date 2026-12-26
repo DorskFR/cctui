@@ -1343,6 +1343,26 @@ running subagents it takes over; one that a preset
 launched keeps the limits and has the preset's settings, whatever `on_stale`
 says about the preset's next run.
 
+## Schedules (`CctuiSchedule`)
+
+`POST /api/v1/daemon/sessions/{id}/schedule` with a `ScheduleToolRequest`,
+answered with `{ text, item? }`; a refusal is an HTTP error. The tool belongs to
+the `automation` feature. The parameters are in the tool reference of the site.
+
+- A dispatched worker, a child (detached or not), a session started with a client
+  key, and a fork or follow-up of one of these may `list` and `show`, without
+  prompts. Anything else is a `403`.
+- `create`, `update`, `pause`, `resume` and `delete` write a row of
+  `schedule_proposals` that hangs on a "needs you" item. The answer route marks it
+  approved, for a person's plain "Approve" only. The delivery of that answer
+  applies it, once, whatever became of the session, and adds the result to the
+  message and to the item's note.
+- The permission mode, the hook rules and the auto mode rules of the session are
+  checked for the proposal and again when it applies. A schedule without a
+  permission mode counts as `yolo`.
+- `run_now` and `once` reserve a slot and a budget as `CctuiAgent` does. The slot
+  is free again when the session they started has ended.
+
 ## Inbox events
 
 `POST /api/v1/inbox/events` (Bearer, `dispatch` scope, `automation` feature)

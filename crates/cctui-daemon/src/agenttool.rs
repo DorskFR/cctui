@@ -26,6 +26,7 @@ use cctui_proto::api::context::{
 use cctui_proto::api::outcome::{
     DeclareOutcomeRequest, DeclareOutcomeResult, OutcomeSource, OutcomeStatus,
 };
+use cctui_proto::api::presets::ScheduleToolRequest;
 use cctui_proto::api::{
     AnswerChildRequest, ArchiveChildRequest, ArchiveChildResponse, DetachChildRequest,
     MessageChildRequest, PeerMessageRequest, RoomToolRequest, SpawnChildRequest, UserActionResult,
@@ -122,6 +123,7 @@ enum CallKind {
     Outcome(DeclareOutcomeRequest),
     /// `CctuiTimer`: `{delay_secs, prompt, tool_use_id}`, the id minted once per call.
     Timer(Value),
+    Schedule(Box<ScheduleToolRequest>),
     Context(ContextToolRequest),
     /// `CctuiSpeak`: synthesize `text` into a voice note posted in the caller's
     /// own conversation.
@@ -167,7 +169,7 @@ const fn call_feature(kind: &CallKind) -> Option<Feature> {
         CallKind::Context(_) => Some(Feature::Context),
         CallKind::Speak(_) => Some(Feature::Voice),
         CallKind::PreviewOpen { .. } | CallKind::PreviewClose { .. } => Some(Feature::Previews),
-        CallKind::Timer(_) => Some(Feature::Automation),
+        CallKind::Timer(_) | CallKind::Schedule(_) => Some(Feature::Automation),
         CallKind::Usage { .. }
         | CallKind::UserActionAdd(_)
         | CallKind::UserActionTick(_)
@@ -239,6 +241,7 @@ fn parse_call(line: &str) -> Result<Call, String> {
         Some("user_action_tick") => parse_user_action_tick(&args)?,
         Some("outcome") => parse_outcome(&args)?,
         Some("timer") => parse_timer(&args)?,
+        Some("schedule") => parse_schedule(&args)?,
         Some("context") => parse_context(&args)?,
         Some("relay_ready") => CallKind::RelayReady,
         Some("relay_wait") => CallKind::RelayWait,
@@ -410,6 +413,24 @@ fn parse_timer(args: &Value) -> Result<CallKind, String> {
         "prompt": prompt,
         "tool_use_id": uuid::Uuid::new_v4().to_string(),
     })))
+}
+
+/// Nothing is left out in silence: a schedule with a field missing would run for
+/// weeks in the wrong place.
+fn parse_schedule(args: &Value) -> Result<CallKind, String> {
+    let blank = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
+    let given: serde_json::Map<String, Value> = args
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| !blank(v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut req: ScheduleToolRequest = serde_json::from_value(Value::Object(given))
+        .map_err(|e| format!("CctuiSchedule was not called: {e}"))?;
+    req.action = req.action.trim().to_ascii_lowercase();
+    req.adapter = req.adapter.as_deref().map(normalize_adapter);
+    Ok(CallKind::Schedule(Box::new(req)))
 }
 
 fn parse_spawn_agent(args: &Value) -> Result<CallKind, String> {
@@ -658,6 +679,7 @@ fn dispatch_note(kind: &CallKind, timeout: Duration) -> String {
         | CallKind::UserActionTick(_)
         | CallKind::Outcome(_)
         | CallKind::Timer(_)
+        | CallKind::Schedule(_)
         | CallKind::Context(_)
         | CallKind::Speak(_)
         | CallKind::RelayReady
@@ -1424,6 +1446,7 @@ async fn run_unfollowed_call(
         CallKind::Timer(body) => {
             render_timer_result(&server.timer_call(machine_key, me, body).await?)
         }
+        CallKind::Schedule(req) => ok_frame(server.schedule_call(machine_key, me, req).await?.text),
         CallKind::Context(req) => {
             let reply = server.context_call(machine_key, me, req).await?;
             ok_frame(render_context_result(&req.action, &reply))
@@ -1849,6 +1872,7 @@ async fn start_or_join(
         | CallKind::UserActionTick(_)
         | CallKind::Outcome(_)
         | CallKind::Timer(_)
+        | CallKind::Schedule(_)
         | CallKind::Context(_)
         | CallKind::Speak(_)
         | CallKind::RelayReady
@@ -2419,6 +2443,36 @@ mod tests {
         let negative = call(json!({ "delay_secs": -5, "prompt": "x" })).unwrap_err();
         assert!(negative.contains("delay_secs"));
         assert!(call(json!({ "delay_secs": 60, "prompt": " " })).unwrap_err().contains("prompt"));
+    }
+
+    #[test]
+    fn a_schedule_call_leaves_nothing_out_in_silence() {
+        let call = |args: Value| {
+            parse_call(&json!({ "kind": "schedule", "session_id": "s1", "args": args }).to_string())
+                .map(|call| call.kind)
+        };
+        let args = json!({ "action": " Create ", "name": "n", "times": "every day at 07:17",
+                           "adapter": "Claude", "permission_mode": "auto", "machine": " " });
+        let kind = call(args).unwrap();
+        assert_eq!(call_feature(&kind), Some(Feature::Automation));
+        let CallKind::Schedule(req) = kind else { panic!("expected a schedule call") };
+        let want = ScheduleToolRequest {
+            action: "create".into(),
+            name: Some("n".into()),
+            times: Some("every day at 07:17".into()),
+            adapter: Some("claude-code".into()),
+            permission_mode: Some(cctui_proto::adapter::PermissionMode::Auto),
+            ..ScheduleToolRequest::default()
+        };
+        assert_eq!(*req, want);
+        for (args, field) in [
+            (json!({ "action": "create", "cwd": "/w" }), "cwd"),
+            (json!({ "action": "create", "permission_mode": "root" }), "root"),
+            (json!({ "name": "n" }), "action"),
+        ] {
+            let why = call(args).unwrap_err();
+            assert!(why.contains(field), "{why}");
+        }
     }
 
     #[test]

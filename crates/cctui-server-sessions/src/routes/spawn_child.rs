@@ -157,10 +157,22 @@ pub async fn child_scope(
 /// killed, adapter error) has freed its slot, so the parent can respawn a replacement.
 /// A completed child that is not archived still counts: the parent can reattach
 /// to it by `session_id`.
+///
+/// So does a session it started for the person, at once or at a time: until it
+/// has ended, or for an hour when it never registers.
 #[tracing::instrument(target = "otel", skip_all)]
 pub async fn live_child_count(exec: impl sqlx::PgExecutor<'_>, parent_id: &str) -> u32 {
     let n: i64 = sqlx::query_scalar(concat!(
-        "SELECT count(*) FROM sessions s \
+        "SELECT (SELECT count(DISTINCT e.id) FROM spawn_tree_grants g JOIN inbox_events e \
+                   ON e.id = CASE WHEN g.child_id ~ '^[0-9a-f-]{36}$' THEN g.child_id::uuid END \
+                 LEFT JOIN machine_launches ml ON ml.session_id = e.delivered_session_id \
+                 LEFT JOIN sessions o \
+                   ON o.id = COALESCE(ml.registered_session_id, e.delivered_session_id) \
+                WHERE g.parent_id = $1 \
+                  AND (e.status IN ('pending', 'claimed') OR e.status = 'delivered' \
+                       AND CASE WHEN o.id IS NULL THEN e.delivered_at > now() - interval '1 hour' \
+                                ELSE o.status NOT IN ('ended', 'archived', 'failed') END)) \
+              + count(*) FROM sessions s \
          WHERE s.parent_id = $1 AND ",
         takes_child_slot!("s"),
         " AND s.status <> 'archived' \

@@ -314,6 +314,57 @@ mod tests {
         }
     }
 
+    /// What each harness is told to run, read back as the relay reads it.
+    fn relay_of(harness: &str, mcp: &AgentMcp) -> Vec<String> {
+        let words = |v: &serde_json::Value| -> Vec<String> {
+            v.as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect()
+        };
+        match harness {
+            "claude-code" => {
+                let tools = mcp.tools.as_deref();
+                let config = crate::mcp::mcp_config(&mcp.exe, mcp.session_key(), &mcp.sock, tools);
+                words(&config["mcpServers"][SERVER_NAME]["args"])
+            }
+            "codex" => {
+                let key = format!("mcp_servers.{SERVER_NAME}.args");
+                let overrides = mcp.codex_config_overrides();
+                let args = &overrides.iter().find(|(k, _)| *k == key).unwrap().1;
+                words(&serde_json::from_str(args).unwrap())
+            }
+            _ => words(&mcp.opencode_config()[SERVER_NAME]["command"]),
+        }
+    }
+
+    fn schedule_is_offered_to(harness: &str) {
+        use cctui_proto::features::{Feature, FeatureSet};
+        let offered = |features| {
+            let mcp = fixture().with_tools(crate::mcp::tools_arg(features));
+            let argv = relay_of(harness, &mcp);
+            let tools = argv.iter().position(|arg| arg == "--tools").map(|at| argv[at + 1].clone());
+            crate::mcp::Offered::parse(tools.as_deref()).contains("CctuiSchedule")
+        };
+        assert!(offered(FeatureSet::all()), "{harness}");
+        assert!(offered(FeatureSet::all().without(Feature::Rooms)), "{harness}");
+        assert!(!offered(FeatureSet::all().without(Feature::Automation)), "{harness}");
+        assert_eq!(crate::mcp::tool_kind("CctuiSchedule"), Some("schedule"));
+        assert!(crate::mcp::tool_schemas().iter().any(|tool| tool["name"] == "CctuiSchedule"));
+    }
+
+    #[test]
+    fn claude_code_is_offered_the_schedule_tool() {
+        schedule_is_offered_to("claude-code");
+    }
+
+    #[test]
+    fn codex_is_offered_the_schedule_tool() {
+        schedule_is_offered_to("codex");
+    }
+
+    #[test]
+    fn opencode_is_offered_the_schedule_tool() {
+        schedule_is_offered_to("opencode");
+    }
+
     #[test]
     fn a_restricted_relay_carries_its_tool_list_to_every_harness() {
         let mcp = fixture().with_tools(Some("CctuiUsage,CctuiUserActionAdd".to_owned()));

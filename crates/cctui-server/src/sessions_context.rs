@@ -249,6 +249,15 @@ impl SessionsDispatch for AppState {
     ) -> Result<SpawnChildResponse, AppError> {
         cctui_server_dispatch::child_exec::spawn_child(self, caller, session_id, req).await
     }
+    async fn reserve_start(
+        &self,
+        caller: Uuid,
+        session_id: &str,
+        req: &SpawnChildRequest,
+        key: Uuid,
+    ) -> Result<SpawnCapability, AppError> {
+        cctui_server_dispatch::child_exec::reserve_start(self, caller, session_id, req, key).await
+    }
     async fn message_child(
         &self,
         caller: Uuid,

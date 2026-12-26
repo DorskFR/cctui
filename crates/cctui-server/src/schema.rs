@@ -85,6 +85,7 @@ pub const COMPAT: &[(i64, Compat)] = &[
     (54, Compat::Breaking),
     (61, Compat::Additive),
     (65, Compat::Additive),
+    (76, Compat::Additive),
 ];
 
 /// Another released line numbered `drop_redteam_runs` 53. Migration 53 here
@@ -172,6 +173,7 @@ pub const MIGRATIONS: &[Migration] = &[
     migration!(version: 73, include_str!("../schema/0073_storage_lifecycle_originals.sql")),
     migration!(version: 74, include_str!("../schema/0074_client_keys.sql")),
     migration!(version: 75, include_str!("../schema/0075_user_action_options.sql")),
+    migration!(version: 76, include_str!("../schema/0076_schedule_proposals.sql")),
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -420,7 +422,8 @@ mod tests {
                     (72, "bootstrap".to_owned()),
                     (73, "bootstrap".to_owned()),
                     (74, "bootstrap".to_owned()),
-                    (75, "bootstrap".to_owned())
+                    (75, "bootstrap".to_owned()),
+                    (76, "bootstrap".to_owned())
                 ]
             );
 
@@ -534,7 +537,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&75));
+            assert_eq!(versions.last(), Some(&76));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1076,7 +1079,7 @@ mod tests {
                     23, 24, 25, 26
                 ]
             );
-            let every: Vec<_> = (1..=75).map(|v| (v, "bootstrap".to_owned())).collect();
+            let every: Vec<_> = (1..=76).map(|v| (v, "bootstrap".to_owned())).collect();
             assert_eq!(installations(&pool, "workspace").await, every);
             let rows: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM dispatch_identities WHERE dispatch_id=$1")

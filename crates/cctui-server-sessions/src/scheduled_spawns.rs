@@ -117,6 +117,19 @@ pub async fn schedule(
     user_id: Option<Uuid>,
     launch_at: DateTime<Utc>,
 ) -> sqlx::Result<()> {
+    schedule_as(pool, bus, draft_id, user_id, launch_at, Uuid::new_v4()).await
+}
+
+/// [`schedule`], whose event is `event` when the draft has none yet.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn schedule_as(
+    pool: &sqlx::PgPool,
+    bus: &Bus,
+    draft_id: &str,
+    user_id: Option<Uuid>,
+    launch_at: DateTime<Utc>,
+    event: Uuid,
+) -> sqlx::Result<()> {
     let owner = sqlx::query_scalar::<_, Option<Uuid>>(
         "SELECT COALESCE(m.user_id, s.user_id) FROM sessions s \
          LEFT JOIN machines m ON m.id = s.machine_uuid WHERE s.id = $1",
@@ -129,8 +142,8 @@ pub async fn schedule(
     let lane_id = lane(pool, owner, draft_id).await?;
     sqlx::query(
         "INSERT INTO inbox_events \
-           (lane_id, user_id, source, source_id, body, payload, not_before, next_attempt_at) \
-         VALUES ($1, $2, 'timer', $3, $4, '{\"kind\": \"draft_launch\"}', $5, $5) \
+           (lane_id, user_id, source, source_id, body, payload, not_before, next_attempt_at, id) \
+         VALUES ($1, $2, 'timer', $3, $4, '{\"kind\": \"draft_launch\"}', $5, $5, $6) \
          ON CONFLICT (lane_id, source, source_id) DO UPDATE \
          SET user_id = EXCLUDED.user_id, status = 'pending', not_before = $5, \
              next_attempt_at = $5, attempts = 0, last_error = NULL, batch_id = NULL, \
@@ -141,6 +154,7 @@ pub async fn schedule(
     .bind(draft_id)
     .bind(EVENT_BODY)
     .bind(launch_at)
+    .bind(event)
     .execute(pool)
     .await?;
     announce(bus, draft_id, user_id, ScheduledLaunchState::Scheduled, Some(launch_at), None);

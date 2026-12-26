@@ -18,6 +18,8 @@ pub const WRITER_GONE: &str =
     "the key that saved this preset no longer exists; save the preset again to run it";
 pub const NO_SPAWN: &str = "this preset's scopes do not include spawn";
 pub const RESAVED: &str = "the preset was saved again while its run started";
+/// In a run's payload: the limits of the session that asked for it.
+pub const LIMITS: &str = "limits";
 const RELOADS: u8 = 3;
 
 pub type RunAs = Result<crate::auth::AuthContext, &'static str>;
@@ -585,6 +587,25 @@ async fn take_over(
     Ok(())
 }
 
+/// What the run of a session may spend and start, when one asked for it. A
+/// payload may come from outside, the reservation of its event cannot.
+#[tracing::instrument(target = "otel", skip_all)]
+async fn limits_of_starter(
+    pool: &PgPool,
+    batch_id: Uuid,
+) -> sqlx::Result<Option<cctui_proto::api::SpawnCapability>> {
+    let limits: Option<sqlx::types::Json<_>> = sqlx::query_scalar(
+        "SELECT e.payload->$2 FROM inbox_events e \
+           JOIN spawn_tree_grants g ON g.child_id = e.id::text \
+          WHERE e.batch_id = $1 AND e.payload ? $2 ORDER BY e.seq LIMIT 1",
+    )
+    .bind(batch_id)
+    .bind(LIMITS)
+    .fetch_optional(pool)
+    .await?;
+    Ok(limits.map(|limits| limits.0))
+}
+
 /// A parent that no longer exists degrades to a plain spawn prompt.
 pub async fn spawn_prompt(
     pool: &PgPool,
@@ -745,6 +766,9 @@ async fn spawn<S: SessionsContext>(
         return Ok(Outcome::Dead(MACHINE_GONE.to_owned()));
     };
     take_over(state.pool(), preset, plan, events, &mut req).await?;
+    if let Some(limits) = limits_of_starter(state.pool(), batch_id).await? {
+        req.spawn_capability = Some(limits);
+    }
     req.env = match run_env(preset, crate::crypto::vault_key) {
         Ok(env) => env,
         Err(reason) => return Ok(Outcome::Dead(reason.to_owned())),
@@ -886,6 +910,11 @@ async fn dispatch<S: SessionsContext>(
     };
     let mut req = dispatch_request(preset, dispatcher, batch_id, &instruction(preset, &text), &env);
     req.label_ids = run_labels(state, preset, events).await;
+    match limits_of_starter(state.pool(), batch_id).await {
+        Ok(Some(limits)) => req.payload["spawn_capability"] = serde_json::json!(limits),
+        Ok(None) => {}
+        Err(e) => return Outcome::Retry(e.to_string()),
+    }
     crate::preset_runs::remember(state.pool(), batch_id, preset.id, &preset.name).await;
     match state.execute_preset_dispatch(&ctx, req).await {
         Ok((_, Json(done))) => {

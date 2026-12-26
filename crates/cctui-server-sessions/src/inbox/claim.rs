@@ -88,12 +88,15 @@ macro_rules! passes_a_question_sql {
 
 /// SQL: event `e` is a message the user scheduled, and session `s` only counts as
 /// ended because its machine is away. It is revived when the machine is back, so
-/// the message waits, but not for ever: after a week it fails like any other.
+/// the message waits, but not for ever: after a week it fails like any other. One
+/// that approves a change waits only once that is made.
 macro_rules! waits_for_the_machine_sql {
     () => {
         "COALESCE(e.source = 'human' AND e.payload->>'kind' = 'scheduled_message' \
             AND e.not_before > now() - interval '7 days' \
-            AND s.status = 'ended' AND s.end_reason IN ('daemon_lost', 'machine_offline'), false)"
+            AND s.status = 'ended' AND s.end_reason IN ('daemon_lost', 'machine_offline') \
+            AND NOT EXISTS (SELECT 1 FROM schedule_proposals p WHERE p.answer_event = e.id \
+                              AND p.approved AND p.settled_at IS NULL), false)"
     };
 }
 
