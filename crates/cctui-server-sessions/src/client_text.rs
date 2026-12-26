@@ -13,7 +13,7 @@ use cctui_crypto::redact::{
     split_streamed_secrets,
 };
 use cctui_proto::ws::ServerEvent;
-use cctui_server_kernel::bus::{ServerFrame, VOICE_WATCH_REFRESH, VoiceEvent};
+use cctui_server_kernel::bus::{ServerFrame, SoFar, VOICE_WATCH_REFRESH, VoiceEvent};
 use cctui_server_kernel::mainline::{Delta, MainThread, ends_turn, prompt_of};
 use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
@@ -67,6 +67,8 @@ impl Mask {
 struct Merge<S> {
     state: S,
     watcher: Uuid,
+    /// A person's page comes back; a program says itself what it reads.
+    person: bool,
     out: broadcast::Sender<ServerFrame>,
     watched: HashMap<String, Watched>,
     spans: Held,
@@ -77,6 +79,7 @@ struct Merge<S> {
 pub fn merged<S: SessionsContext>(
     state: S,
     credential: impl CredentialCheck,
+    person: bool,
 ) -> (broadcast::Receiver<ServerFrame>, Watches) {
     let (out, frames) = broadcast::channel(FRAMES);
     let (watches, changes) = mpsc::channel(32);
@@ -84,6 +87,7 @@ pub fn merged<S: SessionsContext>(
     let merge = Merge {
         state,
         watcher: Uuid::new_v4(),
+        person,
         out,
         watched: HashMap::new(),
         spans: Held::default(),
@@ -152,7 +156,8 @@ impl<S: SessionsContext> Merge<S> {
 
     fn beacon(&self, session: &str, on: bool) {
         let (session_id, watcher) = (session.to_owned(), self.watcher);
-        self.state.bus().publish_voice(VoiceEvent::Watch { session_id, watcher, on });
+        let lingers = !on && self.person;
+        self.state.bus().publish_voice(VoiceEvent::Watch { session_id, watcher, on, lingers });
     }
 
     fn send(&self, event: ServerEvent) {
@@ -189,20 +194,14 @@ impl<S: SessionsContext> Merge<S> {
 
     async fn on_voice(&mut self, event: VoiceEvent) {
         let (session, item, delta) = match event {
+            VoiceEvent::SoFar(missed) if self.person && missed.watcher == self.watcher => {
+                let SoFar { session_id, request_id, user_text, literals, open, .. } = *missed;
+                self.on_request(&session_id, request_id, &user_text, literals).await;
+                let Some((item, said)) = open else { return };
+                (session_id, item, said)
+            }
             VoiceEvent::Request { session_id, request_id, user_text, literals } => {
-                let Some(watched) = self.watched.get_mut(&session_id) else { return };
-                let mask = mask_for(&self.state, &session_id, watched.mask.take()).await;
-                for literal in literals {
-                    watched.literals.insert(&literal);
-                }
-                // The echo of the prompt is masked, and an unknown request's text is dropped.
-                if let Some(mask) = &mask {
-                    let text = mask_user_text(&user_text, &watched.literals).0.into_owned();
-                    watched.main.request(request_id, &mask.all(text));
-                } else {
-                    watched.main.forget_requests();
-                }
-                watched.mask = mask;
+                self.on_request(&session_id, request_id, &user_text, literals).await;
                 return;
             }
             VoiceEvent::Delta { session_id, item_id, delta } => (session_id, item_id, delta),
@@ -213,6 +212,29 @@ impl<S: SessionsContext> Merge<S> {
         let Some(watched) = self.watched.get_mut(&session) else { return };
         let deltas = watched.main.delta(item, delta);
         self.show(&session, deltas);
+    }
+
+    #[tracing::instrument(target = "otel", skip_all)]
+    async fn on_request(
+        &mut self,
+        session: &str,
+        request: String,
+        user_text: &str,
+        literals: Vec<String>,
+    ) {
+        let Some(watched) = self.watched.get_mut(session) else { return };
+        let mask = mask_for(&self.state, session, watched.mask.take()).await;
+        for literal in literals {
+            watched.literals.insert(&literal);
+        }
+        // The echo of the prompt is masked, and an unknown request's text is dropped.
+        if let Some(mask) = &mask {
+            let text = mask_user_text(user_text, &watched.literals).0.into_owned();
+            watched.main.request(request, &mask.all(text));
+        } else {
+            watched.main.forget_requests();
+        }
+        watched.mask = mask;
     }
 
     fn on_server(&mut self, frame: ServerFrame) {

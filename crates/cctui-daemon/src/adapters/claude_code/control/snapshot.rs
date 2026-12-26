@@ -533,7 +533,15 @@ impl Driver {
             started_at: job.started_at,
             asking: super::reply::asking(job),
         };
-        let resend = self.status_resend.remove(&job.short);
+        // Only the report says so: how a message goes in is decided by the roster.
+        let asks_trust = self.asks_for_trust(&job.short);
+        let turned = if asks_trust {
+            self.trust_told.insert(job.short.clone())
+        } else {
+            self.trust_told.remove(&job.short)
+        };
+        let tempo = if asks_trust { Some("blocked".to_owned()) } else { tempo };
+        let resend = self.status_resend.remove(&job.short) || turned;
         if !resend && self.last_status.get(&job.short) == Some(&snap) {
             return;
         }
@@ -950,6 +958,13 @@ impl Driver {
             Some(self.resolve_live_transcript(job.cwd.as_deref()?, sess))
         });
         path.and_then(|p| p.metadata().ok()).map_or(0, |m| m.len())
+    }
+
+    /// Whether the folder-trust card of `short` is open and unanswered.
+    pub(super) fn asks_for_trust(&self, short: &str) -> bool {
+        self.pending_perms.get(short).is_some_and(|p| {
+            p.answered.is_none() && p.needs.starts_with(trust_prompt::NEEDS_PREFIX)
+        })
     }
 
     /// The folder-trust dialog is still the startup one for `short`: nothing
@@ -1515,6 +1530,26 @@ mod tests {
             .collect();
         assert_eq!(resolved, [request_id]);
         assert!(d.pending_trust_short("abcd1234#perm1").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_session_at_the_trust_dialog_is_reported_blocked_until_it_is_gone() {
+        let (mut d, mut rx) = driver();
+        let mut tempos = Vec::new();
+        for shown in [false, true, true, false] {
+            d.attach.set_trust_prompt("abcd1234", shown);
+            d.apply_snapshot(vec![snap("abcd1234", "idle", None)]).await;
+            tempos.push(
+                std::iter::from_fn(|| rx.try_recv().ok())
+                    .filter_map(|e| match e {
+                        AdapterEvent::Status { tempo, .. } => tempo,
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            assert_ne!(d.last_status["abcd1234"].tempo.as_deref(), Some("blocked"));
+        }
+        assert_eq!(tempos, [vec!["active"], vec!["blocked"], vec![], vec!["active"]]);
     }
 
     #[tokio::test]

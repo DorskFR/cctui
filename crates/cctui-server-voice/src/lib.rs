@@ -467,7 +467,9 @@ impl<'a, S: VoiceContext> Watched<'a, S> {
 
     fn beacon(&self, on: bool) {
         let session_id = self.session_id.clone();
-        self.state.bus().publish_voice(VoiceEvent::Watch { session_id, watcher: self.watcher, on });
+        let watcher = self.watcher;
+        let watch = VoiceEvent::Watch { session_id, watcher, on, lingers: false };
+        self.state.bus().publish_voice(watch);
     }
 
     #[tracing::instrument(target = "otel", skip_all)]
@@ -826,7 +828,7 @@ mod tests {
             Some(Signal::Request { id: "r".into(), user_text: "go".into() })
         );
         let watcher = uuid::Uuid::nil();
-        let watch = VoiceEvent::Watch { session_id: "s".into(), watcher, on: true };
+        let watch = VoiceEvent::Watch { session_id: "s".into(), watcher, on: true, lingers: false };
         assert_eq!(voice_signal(watch, "s"), None);
     }
 }

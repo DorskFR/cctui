@@ -1716,6 +1716,8 @@
 	"sessions_token_out_hint": "↓ — output (generated) tokens, summed over the session.",
 	"sessions_token_sum_hint": "Σ — cumulative session usage (↑ + ↓ + ⚡), summed over every turn. This is lifetime billing-style throughput, NOT the current context size: ⚡ re-counts the cached context on each turn so Σ climbs well past what /context reports as loaded right now.",
 	"sessions_unarchive": "Unarchive",
+	"sessions_unheard": "First message not taken yet",
+	"sessions_unheard_short": "Not started",
 	"sessions_unpin_aria": "Unpin session",
 	"sessions_unpin_title": "Unpin",
 	"sessions_unread_title": "{count} unread message(s)",

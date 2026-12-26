@@ -1363,7 +1363,7 @@ pub(crate) fn relay<S: SessionsContext>(
     credential: SocketCredential,
     tx: FrameTx,
 ) -> Relay {
-    let (frames, watches) = crate::client_text::merged(state.clone(), credential);
+    let (frames, watches) = crate::client_text::merged(state.clone(), credential, key.is_none());
     let text_watches = TextWatches::default();
     let viewing = Viewing::default();
     let filter = HiddenScoped {

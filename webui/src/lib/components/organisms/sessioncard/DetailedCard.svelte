@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { statusBadgeTone } from '#lib/format.ts';
+	import { m } from '#lib/paraglide/messages.js';
 	import { sessionEndTitle } from '#lib/sessionEnd.ts';
 	import { Badge, Cluster, Stack, Timestamp } from '@dorsk/tsumikit';
 	import Badges from './Badges.svelte';
@@ -34,6 +35,8 @@
 
 	{#if s.match_snippet}
 		<div class="preview match">🔍 {#if view.snippetHtml}{@html view.snippetHtml}{:else}{s.match_snippet}{/if}</div>
+	{:else if view.unheard}
+		<div class="preview unheard" title={m.conversation_silent_start()}>{m.sessions_unheard()}</div>
 	{:else if view.lastMsg}
 		<div class="preview muted">{view.lastMsg}</div>
 	{:else}
@@ -92,6 +95,9 @@
 		-webkit-line-clamp: 3;
 		line-clamp: 3;
 		-webkit-box-orient: vertical;
+	}
+	.unheard {
+		color: var(--warn);
 	}
 	.match {
 		color: var(--text);
