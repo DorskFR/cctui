@@ -61,7 +61,6 @@
 	}
 	.wave.metered i {
 		animation: none;
-		transition: transform 60ms linear;
 	}
 	@keyframes level {
 		from {
