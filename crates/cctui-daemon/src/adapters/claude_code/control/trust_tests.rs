@@ -274,3 +274,72 @@ async fn unconfirmed_trust_cancel_keeps_job_files() {
         "the session is not ended as declined"
     );
 }
+
+/// The same in a folder inside a git repository, asking for all of it.
+const REPOSITORY_DIALOG: &[u8] = include_bytes!("../fixtures/trust_dialog_repository_2.1.358.bin");
+
+#[tokio::test]
+async fn a_yes_to_the_folder_presses_nothing_on_a_question_for_the_repository() {
+    use super::super::trust_prompt::Scope;
+    for (asked, typed_len) in [(Scope::Folder, 0), (Scope::Repository, 4)] {
+        let (mut d, mut rx) = driver();
+        let (_, typed) = fake_daemon(&d, REPOSITORY_DIALOG.to_vec());
+        d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+        d.attach.set_trust_scope(SHORT, asked);
+        let (local_id, request_id) = raise_trust_card(&mut d, &mut rx).await;
+        let short = d.pending_trust_short(&request_id).unwrap();
+        let sock = d.ensure_socket().await.unwrap();
+        let outcome = d.answer_trust(sock, &local_id, short, true).await;
+        assert_eq!(outcome.is_ok(), asked == Scope::Repository);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(typed.lock().unwrap().len(), typed_len, "{asked:?}");
+    }
+}
+
+fn start_notice(evt: AdapterEvent) -> Option<String> {
+    match evt {
+        AdapterEvent::Message { payload, .. } if payload["marker"] == "cctui/start-question" => {
+            Some(payload["text"].as_str().unwrap().to_owned())
+        }
+        _ => None,
+    }
+}
+
+const UNKNOWN_QUESTION: &str = "\x1b[2J\x1b[H\u{2500}\u{2500}\u{2500}\r\n May the ferret drive?\r\n\r\n \
+     \u{276f} No\r\n   Yes, let it\r\n\r\n Enter to confirm \u{b7} Esc to cancel\r\n";
+
+#[tokio::test]
+async fn an_unknown_question_at_the_start_is_told_once_with_its_text() {
+    let (mut d, mut rx) = driver();
+    let (_, typed) = fake_daemon(&d, UNKNOWN_QUESTION.as_bytes().to_vec());
+    let long_ago = std::time::SystemTime::now() - Duration::from_mins(1);
+    d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+    d.attach.set_quiet_since(SHORT, long_ago);
+    d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+    let text = next_event(&mut rx, start_notice).await;
+    assert!(text.contains("May the ferret drive?") && text.contains("Yes, let it"), "{text}");
+    assert!(!text.contains('\u{2500}'), "{text}");
+    assert!(!d.start_questions.due(SHORT, Instant::now() + Duration::from_mins(1)), "told once");
+    assert!(typed.lock().unwrap().is_empty(), "no key reaches the worker");
+}
+
+#[tokio::test]
+async fn no_start_question_is_told_when_nothing_waits_or_the_session_ran() {
+    for (screen, transcript, quiet) in [
+        ("\u{2500}\u{2500}\r\n> \r\n\u{2500}\u{2500}\r\n", false, true),
+        (UNKNOWN_QUESTION, true, true),
+        (UNKNOWN_QUESTION, false, false),
+    ] {
+        let (mut d, mut rx) = driver();
+        let _daemon = fake_daemon(&d, screen.as_bytes().to_vec());
+        if transcript {
+            std::fs::write(transcript_of(&d), "{\"type\":\"user\"}\n").unwrap();
+        }
+        d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+        let back = Duration::from_secs(if quiet { 60 } else { 0 });
+        d.attach.set_quiet_since(SHORT, std::time::SystemTime::now() - back);
+        d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).find_map(start_notice).is_none());
+    }
+}
