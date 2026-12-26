@@ -64,6 +64,19 @@ const fn sess_write() -> Authz {
     Authz::Resource(ResourceKind::Session, Action::Write, IdFrom::Path("id"))
 }
 
+const FOR_PEOPLE: &str = "only a person can change schedules and webhooks: the key of a machine, a \
+                          dispatcher or a program is refused. An agent proposes a schedule with \
+                          the CctuiSchedule tool, and the person approves it.";
+
+/// A write to what starts sessions by itself for as long as it stands.
+const SCHEDULE_WRITE: Authz = Authz::ByPerson(&Authz::Write, FOR_PEOPLE);
+
+/// [`SCHEDULE_WRITE`] made out of a session of the person's.
+const SCHEDULE_FROM_SESSION: Authz = {
+    const SESSION: Authz = sess_write();
+    Authz::ByPerson(&SESSION, FOR_PEOPLE)
+};
+
 pub fn register(r: Routes) -> Routes {
     let r = passkeys::register(r);
     let r = plugins::register(r);

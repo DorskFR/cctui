@@ -961,7 +961,7 @@ async fn a_worker_on_a_dispatchers_machine_and_unclear_calls_are_refused_in_word
     let auto = p.session("auto").await;
     refused(p.call(&auto, about.clone()).await, StatusCode::FORBIDDEN, "counts as yolo");
     assert!(p.call(&sid, about).await.is_ok());
-    sqlx::query("UPDATE machines SET kind = 'dispatch' WHERE id = $1")
+    sqlx::query("UPDATE machines SET kind = 'ephemeral' WHERE id = $1")
         .bind(p.machine)
         .execute(&p.pool)
         .await

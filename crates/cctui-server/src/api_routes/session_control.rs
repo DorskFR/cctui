@@ -1,6 +1,6 @@
 //! Per-session control routes: launch, model, account and bindings.
 
-use super::{GET, sess_read, sess_write};
+use super::{GET, SCHEDULE_FROM_SESSION, sess_read, sess_write};
 use crate::authz::Routes;
 use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
@@ -37,7 +37,7 @@ pub(super) fn register(r: Routes) -> Routes {
             "/sessions/{id}/schedule-repeat",
             post(cctui_server_sessions::routes::presets::repeat_draft::<crate::state::AppState>),
             Authn::Bearer,
-            sess_write(),
+            SCHEDULE_FROM_SESSION,
         )
         .add(
             &[Method::POST],
