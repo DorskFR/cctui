@@ -94,6 +94,12 @@ struct Cli {
     #[arg(long = "judge-cmd", env = "GUARD_JUDGE_CMD")]
     judge_cmd: Option<String>,
 
+    /// One word of the command that `[gate]`, per-transition gate and judge
+    /// commands run through, e.g. `--gate-wrapper=cctui-supervisor
+    /// --gate-wrapper=--` (repeatable, in order).
+    #[arg(long = "gate-wrapper", allow_hyphen_values = true)]
+    gate_wrapper: Vec<String>,
+
     /// Append every `/check` and `/transition` decision as a JSON line here. The
     /// guard-proxy points its own `--decision-log` at the same file so egress
     /// verdicts land in one timeline. Unset ⇒ no log.
@@ -573,6 +579,7 @@ async fn main() -> anyhow::Result<()> {
             Duration::from_secs(cli.gate_timeout_secs),
             Duration::from_secs(cli.judge_timeout_secs),
         )
+        .with_gate_wrapper(cli.gate_wrapper.clone())
         .with_proxy_handshake(
             Some(cli.proxy_ready.clone()),
             Duration::from_millis(cli.proxy_ready_timeout_ms),
@@ -605,6 +612,15 @@ mod tests {
         let cli = Cli::try_parse_from(["cctui-guard", "--prompt", "p.md"]).unwrap();
         assert!(cli.exec_socket.is_none());
         assert_eq!(cli.exec_timeout_ms, 5000);
+    }
+
+    #[test]
+    fn the_gate_wrapper_keeps_its_words_in_order() {
+        let words = ["cctui-supervisor", "--ro", "/usr", "--user", "1000", "--"];
+        let flags = words.map(|w| format!("--gate-wrapper={w}"));
+        let args = std::iter::once("cctui-guard".to_string()).chain(flags);
+        assert_eq!(Cli::try_parse_from(args).unwrap().gate_wrapper, words);
+        assert!(Cli::try_parse_from(["cctui-guard"]).unwrap().gate_wrapper.is_empty());
     }
 
     #[test]
