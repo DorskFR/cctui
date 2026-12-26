@@ -30,6 +30,7 @@
 		sessionId,
 		viewKey = sessionId,
 		lines,
+		drafts = [],
 		isLoading,
 		canFetchOlder = false,
 		fetchingOlder = false,
@@ -75,6 +76,8 @@
 		/** Changes only when the pane leaves its thread; resets the render window. */
 		viewKey?: string;
 		lines: Line[];
+		/** Answers still being written, below the last line. */
+		drafts?: Line[];
 		isLoading: boolean;
 		// Server-side paging: more history exists beyond the fetched window.
 		canFetchOlder?: boolean;
@@ -160,6 +163,19 @@
 		grow: () => scroll.holdForPrepend(() => (renderLimit += RENDER_CHUNK))
 	};
 	const visibleLines = $derived(hiddenOlder > 0 ? lines.slice(hiddenOlder) : lines);
+	const rows = $derived(drafts.length && !isLoading ? [...visibleLines, ...drafts] : visibleLines);
+	// Before the paint, so a new line of a draft is never drawn below the edge.
+	$effect(() => {
+		if (!drafts.length) return;
+		const el = scroll.scroller;
+		if (el && untrack(() => scroll.stuck)) el.scrollTop = el.scrollHeight;
+	});
+	/** A finished message keeps the element its draft was drawn in. */
+	function rowKey(ln: Line): string | undefined {
+		if (ln.role !== 'assistant' || ln.draft || ln.sessionId) return ln.key;
+		const was = stream.draftOf?.(ln.ts, ln.text ?? '');
+		return was ? `draft:${was}` : ln.key;
+	}
 	const atStart = $derived(atHeadOfTranscript(hiddenOlder, canFetchOlder));
 	const latestTodoKey = $derived(latestTodoLineKey(lines));
 	const asks = $derived(pairAskAnswers(lines));
@@ -229,7 +245,9 @@
 		readKey = sounding === null ? null : spokenLineKey(lines, sounding, readKey);
 		return readKey;
 	});
-	const latestAssistant = $derived(lines.findLast((l) => l.role === 'assistant'));
+	const latestAssistant = $derived(
+		drafts.at(-1) ?? lines.findLast((l) => l.role === 'assistant')
+	);
 
 	let scrolledToTs = $state<number | null>(null);
 	$effect(() => {
@@ -260,12 +278,12 @@
 		{onforkfrom}
 		{onforkafter}
 		{ontoggleselect}
-		{onbookmark}
+		onbookmark={ln.draft ? undefined : onbookmark}
 		bookmarked={isBookmarked?.(ln) ?? false}
 		pluginActions={pluginActionsFor?.(ln) ?? []}
 		{onpluginaction}
 		{onquote}
-		{onspeak}
+		onspeak={ln.draft ? undefined : onspeak}
 		speaking={speakingKey !== null && speakingKey === ln.key}
 		aloud={ln.key !== undefined && (ln.key === speakingKey || ln.key === soundingKey)}
 		latest={ln === latestAssistant}
@@ -285,7 +303,7 @@
 	>
 		{#if isLoading}
 			<EmptyState loading />
-		{:else if lines.length === 0 && !writing && stream.perms.length === 0 && !stream.ask && !stream.plan}
+		{:else if lines.length === 0 && !drafts.length && !writing && stream.perms.length === 0 && !stream.ask && !stream.plan}
 			<EmptyState size="inline" title={m.conversation_no_events()} />
 		{/if}
 
@@ -313,7 +331,7 @@
 				</Button>
 			</div>
 		{/if}
-		{#each visibleLines as ln, i (ln.key)}
+		{#each rows as ln, i (rowKey(ln))}
 			{@const lk = askLineKey(ln, hiddenOlder + i)}
 			{@const askOutcome = ln.ask ? asks.outcomes.get(lk) : undefined}
 			{#if ln.followup}

@@ -620,3 +620,36 @@ async fn a_persons_socket_is_as_it_was() {
     s.teed(&s.own, false).await;
     s.w.gone().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_reads_along_on_their_own_session_only() {
+    let Some(s) = stage("live_text_person").await else { return };
+    let nest = json!({ "name": "nest", "regex": r"NEST-\d{4}", "enabled": true });
+    s.settings(json!({ "secretScrubPatterns": [nest] })).await;
+    let (_, stranger) =
+        user_with_key(&s.w.pool, &[Scope::Read, Scope::Spawn, Scope::Dispatch]).await;
+    let mut ws = s.w.socket(&s.w.person).await.expect("admitted");
+    let mut other = s.w.socket(&stranger).await.expect("admitted");
+    for socket in [&mut ws, &mut other] {
+        socket.send(json!({ "type": "watch_text", "session_id": s.own, "watch": true })).await;
+    }
+    s.teed(&s.own, true).await;
+    s.echo(&s.own, PROMPT);
+    ws.until(|e| matches!(e, ServerEvent::Stream { .. })).await;
+    let mut answer = s.sings().await;
+    answer.text("It sits in NEST-4711 over ");
+    let first = text_of(&ws.until(is_text).await);
+    assert!(!answer.harness.is_finished(), "the upstream still writes");
+    answer.text("the hills");
+    answer.stop();
+    answer.ends().await;
+    let said = first + &text_of(&s.heard(&mut ws).await);
+    assert_eq!(said, "It sits in [REDACTED:nest] over the hills");
+    let next = tokio::time::timeout(Duration::from_secs(1), other.until(is_text)).await;
+    assert!(next.is_err(), "{next:?}");
+
+    // The last page that shows the session is closed.
+    drop(ws);
+    s.teed(&s.own, false).await;
+    s.w.gone().await;
+}
