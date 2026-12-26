@@ -35,6 +35,8 @@
 
 	{#if s.match_snippet}
 		<div class="preview match">🔍 {#if view.snippetHtml}{@html view.snippetHtml}{:else}{s.match_snippet}{/if}</div>
+	{:else if view.stuck}
+		<div class="preview stuck" data-journey="guard-stuck">{view.stuck}</div>
 	{:else if view.unheard}
 		<div class="preview unheard" title={m.conversation_silent_start()}>{m.sessions_unheard()}</div>
 	{:else if view.lastMsg}
@@ -96,6 +98,7 @@
 		line-clamp: 3;
 		-webkit-box-orient: vertical;
 	}
+	.stuck,
 	.unheard {
 		color: var(--warn);
 	}

@@ -10,6 +10,7 @@
 	import type { LabelHandlers } from './headerLabels';
 	import SessionGlyphs from '#lib/components/molecules/SessionGlyphs.svelte';
 	import { IconButton, Toolbar } from '@dorsk/tsumikit';
+	import { stuckText } from '#lib/guardRefusals.ts';
 	import HeaderSubtitle from './HeaderSubtitle.svelte';
 	import HeaderMeta from './HeaderMeta.svelte';
 	import DrawerTitle from './DrawerTitle.svelte';
@@ -201,6 +202,9 @@
 		/>
 	</Toolbar>
 	</div>
+	{#if collapsed && session.guard_stuck}
+		<div class="stuck" data-journey="guard-stuck">{stuckText(session.guard_stuck)}</div>
+	{/if}
 </div>
 
 <style>
@@ -220,6 +224,11 @@
 	}
 	.dbar {
 		min-width: 0;
+	}
+	.stuck {
+		font-size: var(--fs-xs);
+		color: var(--warn);
+		overflow-wrap: anywhere;
 	}
 	/* The back chevron and the trailing controls centre on both lines. */
 	.tblock {

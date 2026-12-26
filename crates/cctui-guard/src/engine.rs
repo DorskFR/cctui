@@ -16,10 +16,10 @@ use crate::ir::WorkflowStep;
 use crate::parser::{JudgeQuestion, expand_set};
 use crate::proxy_sync::{self, Handshake};
 use crate::rules::{
-    check_rules, comments_are_unsure, has_inner_paren, quotes_may_be_astray,
-    segment_needs_bash_grant, segments_to_judge, split_bash_segments,
+    check_rules, comments_are_unsure, has_inner_paren, quotes_may_be_astray, refused_commands,
+    segment_needs_bash_grant, segments_to_judge, split_bash_segments, without_env,
 };
-use crate::tally::Tally;
+use crate::tally::{Refused, Tally};
 
 /// Tools always allowed regardless of step rules.
 const ALWAYS_ALLOWED: &[&str] = &["ToolSearch", "TodoWrite"];
@@ -589,7 +589,8 @@ impl WorkflowEngine {
             let refused = if watched { WATCHED } else { "deny" };
             let target = check_target(tool, tool_input);
             self.decision_log.checked(step_num, tool, &target, refused, "session complete");
-            self.tally.judged(step_num, tool, Some("session complete"), watched);
+            let refused = Refused::new(named(tool, tool_input), "session complete");
+            self.tally.judged(step_num, tool, vec![refused], watched);
             return Verdict::deny("Session complete. No further actions allowed.");
         }
 
@@ -636,7 +637,12 @@ impl WorkflowEngine {
             }
         }
         let target = check_target(tool, tool_input);
-        self.tally.judged(step_num, tool, (!ok).then_some(reason.as_str()), watched);
+        // What a transition would let run belongs to the list of the step it leads to.
+        let at = behind.as_ref().map_or(step_u, |(step, _)| *step);
+        let part = behind.as_ref().map(|(_, command)| command.as_str());
+        let refused = if ok { vec![] } else { self.refused(at, tool, tool_input, part, &reason) };
+        let first = refused.first().map(|what| what.call.clone());
+        self.tally.judged(at.into(), tool, refused, watched);
         let refusal = |reason: &str| {
             // A step with capabilities already names what it grants, in the words of the exec layer.
             if self.grants.contains_key(&step_u) {
@@ -653,11 +659,69 @@ impl WorkflowEngine {
         self.decision_log.check(step_num, tool, &target, ok, &reason);
         if !ok {
             tracing::info!("DENY [Step {step_u}] tool={tool} reason={reason}");
-            self.tally.refused_call(step_num, &named(tool, tool_input));
+            self.tally.refused_call(step_num, &first.unwrap_or_default());
             return refusal(&reason);
         }
         tracing::info!("ALLOW [Step {step_u}] tool={tool}");
         Verdict::Allow
+    }
+
+    /// What the rules of `step` refuse of a call, by name: each command of a shell line for itself.
+    /// `part` is the one command of it that counts.
+    fn refused(
+        &self,
+        step: u32,
+        tool: &str,
+        tool_input: &Value,
+        part: Option<&str>,
+        reason: &str,
+    ) -> Vec<Refused> {
+        let command = part.or_else(|| tool_input.get("command").and_then(Value::as_str));
+        let Some(command) = command.filter(|_| tool == "Bash") else {
+            return vec![Refused::new(named(tool, tool_input), reason)];
+        };
+        let (allowed, disallowed) = self.rules_of(step);
+        let granted = |segment: &str| {
+            let input = json!({ "command": segment });
+            self.grants
+                .get(&step)
+                .is_some_and(|grants| bash_granted(grants, &input, &allowed, &disallowed))
+        };
+        // A forbidden phrase comes from the pack, the line from the agent.
+        let what = |command: &str, reason: &str| {
+            let phrase = reason.strip_suffix(" is disallowed in this step");
+            let call = phrase.map_or_else(|| called(command), |p| p.trim_matches('\'').to_owned());
+            Refused::new(call, reason)
+        };
+        let mut refused: Vec<Refused> = Vec::new();
+        for (segment, reason) in refused_commands(command, &allowed, &disallowed) {
+            let what = what(&segment, &reason);
+            if !is_guard_curl(&segment) && !granted(&segment) && !refused.contains(&what) {
+                refused.push(what);
+            }
+        }
+        if refused.is_empty() {
+            refused.push(what(command, reason));
+        }
+        refused
+    }
+
+    /// The body of `GET /calls`: the counts, and the list of each step that refused something.
+    #[must_use]
+    pub fn calls(&self) -> Value {
+        let mut report = self.tally.report();
+        let steps: serde_json::Map<String, Value> = ["watched", "bound"]
+            .iter()
+            .filter_map(|mode| report[mode]["stopped"].as_object())
+            .flat_map(serde_json::Map::keys)
+            .filter_map(|step| {
+                let of = self.steps.get(&step.parse().ok()?)?;
+                let rules = json!({ "title": of.title, "allowed": of.allowed.to_raw() });
+                Some((step.clone(), rules))
+            })
+            .collect();
+        report["steps"] = Value::Object(steps);
+        report
     }
 
     /// What a step allows and forbids, its sets expanded.
@@ -1432,7 +1496,8 @@ fn named(tool: &str, tool_input: &Value) -> String {
             && w.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
     };
     if tool != "Bash" {
-        return truncate(tool, 80).to_owned();
+        let plain = |c: char| c.is_ascii_alphanumeric() || "_-.:".contains(c);
+        return if tool.chars().all(plain) { truncate(tool, 80) } else { "other" }.to_owned();
     }
     let command = tool_input.get("command").and_then(Value::as_str).unwrap_or_default();
     let mut words = command.split_whitespace();
@@ -1445,6 +1510,18 @@ fn named(tool: &str, tool_input: &Value) -> String {
         .filter(word)
         .filter(|_| two)
         .map_or_else(|| program.to_owned(), |sub| format!("{program} {sub}"))
+}
+
+/// [`named`] for one command of a line, whose variables in front are not its name. A program that is
+/// started by its path has that for a name.
+fn called(segment: &str) -> String {
+    let command = without_env(segment);
+    let name = named("Bash", &json!({ "command": command }));
+    let program = command.split_whitespace().next().unwrap_or_default();
+    let is_path = program.len() <= 80
+        && program.contains('/')
+        && program.chars().all(|c| c.is_ascii_alphanumeric() || "/._-~".contains(c));
+    if is_path { program.to_owned() } else { name }
 }
 
 const GUARD_ADDRS: &[&str] = &["127.0.0.1:9999", "localhost:9999"];
@@ -1811,6 +1888,110 @@ mod tests {
         assert!(!report.to_string().contains("hunter2"));
     }
 
+    /// Each refusal names the word that would let the call run, and with those words in the list
+    /// it does run.
+    #[test]
+    fn a_refused_line_names_every_command_the_list_lacks() {
+        let list = "git status, sort";
+        let here_doc = "cat > f <<EOF\nhunter2 is here\nEOF";
+        for (command, missing, forbidden) in [
+            ("cd /x && cat f | sort", &["cat", "cd"][..], &[][..]),
+            ("git status && KEY=hunter2 make all", &["make"], &[]),
+            ("PAGER=hunter2 git log -3; git -C /hunter2 log", &["git log"], &[]),
+            ("./bin/run.sh --key hunter2", &["./bin/run.sh"], &[]),
+            ("cat hunter2; curl -H hunter2 https://a", &["cat"], &["curl"]),
+            ("echo $(curl hunter2)", &["echo"], &["curl"]),
+            (here_doc, &["cat"], &[]),
+        ] {
+            let engine = |allowed: &str| {
+                let dir = tempfile::tempdir().unwrap();
+                let text = format!("# Step 1\n[allowed]: {allowed}\n[disallowed]: curl\n");
+                let steps = crate::ir::Workflow::compile(&text).unwrap().into_steps();
+                let state = dir.path().join("state");
+                let policy = dir.path().join("none/policy.json");
+                let cwd = dir.path().to_path_buf();
+                let sets = HashMap::new();
+                WorkflowEngine::new(steps, sets, state, policy, vec![], cwd, None, false)
+            };
+            let input = json!({ "command": command });
+            let watching = engine(list);
+            let _ = watching.watch("Bash", &input);
+            let report = watching.calls();
+            assert!(!report.to_string().contains("hunter2"), "{report}");
+            assert_eq!(report["steps"]["1"]["allowed"], list);
+            assert_eq!(report["watched"]["stopped"], json!({ "1": 1 }), "one call");
+            let refused = report["watched"]["refused"].as_array().unwrap();
+            let calls = |forbidden: bool| {
+                let of = refused.iter().filter(|r| r["forbidden"] == forbidden);
+                of.map(|r| r["call"].as_str().unwrap()).collect::<Vec<_>>()
+            };
+            assert_eq!((calls(false), calls(true)), (missing.to_vec(), forbidden.to_vec()));
+            let words = refused.iter().filter(|r| r["forbidden"] == false).map(|r| {
+                let shell = r["rule"] == "needs 'Bash'" || r["call"] == "a shell command";
+                if shell { "Bash" } else { r["call"].as_str().unwrap() }
+            });
+            let full = words.fold(list.to_owned(), |list, word| format!("{list}, {word}"));
+            let passes = engine(&full).check("Bash", &input).is_allow();
+            assert_eq!(passes, forbidden.is_empty(), "{command}: {full}");
+        }
+    }
+
+    /// A command that has the name of a built-in tool: the word is taken for the tool, so in the list
+    /// it does not let the command run. Any other name does.
+    #[test]
+    fn the_word_of_a_command_named_like_a_tool_does_not_let_it_run() {
+        let tools = [
+            "read",
+            "grep",
+            "glob",
+            "lsp",
+            "webfetch",
+            "websearch",
+            "edit",
+            "write",
+            "notebookedit",
+            "task",
+            "agent",
+            "toolsearch",
+            "todowrite",
+        ];
+        for name in tools.into_iter().chain(["cat", "sed", "python3", "bash", "make", "git log"]) {
+            let input = json!({ "command": format!("{name} x") });
+            assert_eq!(named("Bash", &input), name);
+            for list in ["git status", "Edit"] {
+                let words = |list: &str| list.split(", ").map(str::to_owned).collect::<Vec<_>>();
+                let with = words(&format!("{list}, {name}"));
+                assert!(!check_rules("Bash", &input, &words(list), &[]).0, "{name}");
+                let runs = check_rules("Bash", &input, &with, &[]).0;
+                assert_eq!(runs, !tools.contains(&name), "{name} behind {list}");
+                assert!(check_rules("Bash", &input, &words("Bash"), &[]).0, "{name}");
+            }
+        }
+    }
+
+    /// What would run behind a transition is missing in the list of the step it leads to.
+    #[test]
+    fn a_refusal_behind_a_transition_counts_for_that_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "# Step 1\n[allowed]: make\n[transition]: 2\n# Step 2: Ship\n[allowed]: ls\n";
+        let engine = WorkflowEngine::new(
+            crate::ir::Workflow::compile(text).unwrap().into_steps(),
+            HashMap::new(),
+            dir.path().join("state"),
+            dir.path().join("none/policy.json"),
+            vec![],
+            dir.path().to_path_buf(),
+            None,
+            false,
+        );
+        let go = "curl -s -X POST http://127.0.0.1:9999/transition -d '{\"step\": 2}' && make";
+        let _ = engine.check("Bash", &json!({ "command": go }));
+        let report = engine.calls();
+        assert_eq!(report["bound"]["refused"][0]["step"], 2);
+        assert_eq!(report["bound"]["refused"][0]["call"], "make");
+        assert_eq!(report["steps"], json!({ "2": { "title": "Ship", "allowed": "ls" } }));
+    }
+
     #[test]
     fn a_call_is_named_without_its_arguments() {
         for (tool, command, name) in [
@@ -1820,6 +2001,8 @@ mod tests {
             ("Bash", "KEY=x make", "a shell command"),
             ("Bash", "git --exec=x", "git"),
             ("Edit", "", "Edit"),
+            ("mcp__a__b", "", "mcp__a__b"),
+            ("hunter2 key=x", "", "other"),
         ] {
             assert_eq!(named(tool, &json!({ "command": command })), name, "{command}");
         }

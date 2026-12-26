@@ -11,7 +11,11 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use cctui_proto::adapter::{AdapterCommand, AdapterEvent};
-use cctui_proto::guard_step::{GuardStepState, ToolRules, parse_state, transition_target};
+use cctui_proto::guard_step::{
+    GuardAgain, GuardCalls, GuardRefusal, GuardStepCalls, GuardStepState, ToolRules, parse_state,
+    transition_target,
+};
+use serde_json::Value;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -22,8 +26,14 @@ pub const OWNER_ENV: &str = "SESSION_ID";
 
 const POLL: Duration = Duration::from_secs(3);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
-/// How often the counts of watched calls are written down while a step goes on.
+/// How often the counts of judged calls are written down while a step goes on.
 const COUNTS_EVERY: Duration = Duration::from_mins(5);
+/// How often only grown counts go up. A new kind of refusal goes at once.
+const GROWN_EVERY: Duration = Duration::from_secs(30);
+/// The hidden message that keeps the counts in the transcript.
+const MARKER: &str = "cctui/guard-watched";
+/// The guard's word for a command it can't name.
+const UNNAMED: &str = "a shell command";
 /// A harness that asked before no longer does when so many calls and so much time went by.
 const QUIET_CALLS: u64 = 5;
 const QUIET_FOR: Duration = Duration::from_mins(2);
@@ -70,8 +80,12 @@ pub struct GuardWatch {
     owner: Option<String>,
     sessions: Mutex<HashMap<String, Governed>>,
     last: Mutex<Option<GuardStepState>>,
-    /// The counts of watched calls written down last, and when.
-    counted: Mutex<Option<(serde_json::Value, Instant)>>,
+    /// The guard's last answer about the calls it judged.
+    report: Mutex<Value>,
+    /// The counts relayed last, and when.
+    grown: Mutex<Option<(Option<GuardCalls>, Instant)>>,
+    /// The counts of judged calls written down last, and when.
+    counted: Mutex<Option<(GuardCalls, Instant)>>,
     nudge: Notify,
     /// The shutdown poll ran: the state the worker tears down on is queued.
     settled: AtomicBool,
@@ -86,10 +100,9 @@ impl GuardWatch {
     /// Whether the guard governs `local_id`: the dispatched session registers
     /// under the dispatch key, or names itself and carries the key as
     /// `spawn_key`.
-    fn governs(&self, local_id: &str, extra: &serde_json::Value) -> bool {
+    fn governs(&self, local_id: &str, extra: &Value) -> bool {
         self.owner.as_deref().is_none_or(|owner| {
-            local_id == owner
-                || extra.get("spawn_key").and_then(serde_json::Value::as_str) == Some(owner)
+            local_id == owner || extra.get("spawn_key").and_then(Value::as_str) == Some(owner)
         })
     }
 
@@ -136,6 +149,7 @@ impl GuardWatch {
             }
             *last = Some(state.clone());
         }
+        let report = self.report.lock().unwrap_or_else(PoisonError::into_inner).clone();
         self.sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -145,7 +159,11 @@ impl GuardWatch {
                     session.adapter.clone(),
                     AdapterEvent::GuardStepState {
                         local_id: local_id.clone(),
-                        state: GuardStepState { tools: session.tools, ..state.clone() },
+                        state: GuardStepState {
+                            tools: session.tools,
+                            calls: calls_of(&report, session.tools, state.step),
+                            ..state.clone()
+                        },
                     },
                 )
             })
@@ -162,7 +180,7 @@ impl GuardWatch {
 
     /// Notes on each session whether the guard is asked about its tools, going by the calls that
     /// reached the guard. Returns whether that changed.
-    fn settle_tools(&self, asking: &serde_json::Value, now: Instant) -> bool {
+    fn settle_tools(&self, asking: &Value, now: Instant) -> bool {
         let mut changed = false;
         for session in self.sessions.lock().unwrap_or_else(PoisonError::into_inner).values_mut() {
             let seen = asking.get(dialect(&session.adapter));
@@ -189,23 +207,42 @@ impl GuardWatch {
         changed
     }
 
-    /// The counts of watched calls as a marker in each session, which outlasts the pod. Only new
+    /// Keeps the guard's report for the states to come. Returns whether it is worth telling now:
+    /// something new was refused, or the counts grew and it is time.
+    fn note_report(&self, report: &Value, step: i64, now: Instant) -> bool {
+        *self.report.lock().unwrap_or_else(PoisonError::into_inner) = report.clone();
+        let calls = calls_of(report, self.tools(), step);
+        let mut grown = self.grown.lock().unwrap_or_else(PoisonError::into_inner);
+        let told = grown.as_ref().is_some_and(|(last, at)| {
+            *last == calls
+                || (now.duration_since(*at) < GROWN_EVERY
+                    && kinds(last.as_ref()) == kinds(calls.as_ref()))
+        });
+        if told {
+            return false;
+        }
+        let first = grown.is_none();
+        let refused = calls.as_ref().is_some_and(|calls| !calls.refused.is_empty());
+        *grown = Some((calls, now));
+        drop(grown);
+        !first || refused
+    }
+
+    /// What the guard does about the tools of the governed session that is known best.
+    fn tools(&self) -> Option<ToolRules> {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.values().find_map(|session| session.tools)
+    }
+
+    /// The counts of judged calls as a marker in each session, which outlasts the pod. Only new
     /// numbers, and once per [`COUNTS_EVERY`] unless `at_once`.
     fn write_counts(
         &self,
-        watched: &serde_json::Value,
+        report: &Value,
+        step: i64,
         now: Instant,
         at_once: bool,
     ) -> Vec<(String, AdapterEvent)> {
-        let calls = |list: &serde_json::Value| list.as_u64().unwrap_or_default();
-        let judged: u64 = watched["judged"]
-            .as_object()
-            .into_iter()
-            .flat_map(|steps| steps.values())
-            .map(calls)
-            .sum();
-        let refused: u64 =
-            watched["refused"].as_array().into_iter().flatten().map(|r| calls(&r["calls"])).sum();
         let sessions: Vec<(String, String)> = self
             .sessions
             .lock()
@@ -213,29 +250,38 @@ impl GuardWatch {
             .iter()
             .map(|(local_id, session)| (local_id.clone(), session.adapter.clone()))
             .collect();
-        if judged == 0 || sessions.is_empty() {
+        let Some(calls) = calls_of(report, self.tools(), step).filter(|_| !sessions.is_empty())
+        else {
             return Vec::new();
-        }
+        };
         {
             let mut counted = self.counted.lock().unwrap_or_else(PoisonError::into_inner);
             let known = counted.as_ref().is_some_and(|(last, at)| {
-                last == watched || (!at_once && now.duration_since(*at) < COUNTS_EVERY)
+                *last == calls || (!at_once && now.duration_since(*at) < COUNTS_EVERY)
             });
             if known {
                 return Vec::new();
             }
-            *counted = Some((watched.clone(), now));
+            *counted = Some((calls.clone(), now));
         }
+        let judged: u32 = calls.steps.iter().map(|step| step.judged).sum();
+        let refused: u32 = calls.steps.iter().map(|step| step.refused).sum();
+        let (mode, text) = if calls.binds {
+            ("bound", format!("guard judged {judged} tool calls: {refused} were refused"))
+        } else {
+            let text =
+                format!("guard watched {judged} tool calls: {refused} would have been refused");
+            ("watched", text)
+        };
         sessions
             .into_iter()
             .map(|(local_id, adapter)| {
                 let payload = serde_json::json!({
                     "role": "system_marker",
-                    "marker": "cctui/guard-watched",
-                    "text": format!(
-                        "guard watched {judged} tool calls: {refused} would have been refused"
-                    ),
-                    "watched": watched,
+                    "marker": MARKER,
+                    "text": text,
+                    mode: report[mode],
+                    "calls": calls,
                 });
                 (adapter, AdapterEvent::Message { local_id, payload, turn_id: None })
             })
@@ -247,6 +293,73 @@ impl GuardWatch {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner).clear();
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
+}
+
+/// The counts of a guard's `GET /calls` for a session, most frequent first. `None` when no call was
+/// judged. An older guard names no commands: its refusals count, without rows.
+fn calls_of(report: &Value, tools: Option<ToolRules>, step: i64) -> Option<GuardCalls> {
+    let judged = |mode: &str| report[mode]["judged"].as_object().is_some_and(|j| !j.is_empty());
+    let binds = match tools {
+        Some(ToolRules::Binds) if judged("bound") => true,
+        Some(ToolRules::Watches) if judged("watched") => false,
+        _ => judged("bound"),
+    };
+    let side = &report[if binds { "bound" } else { "watched" }];
+    let count = |n: &Value| n.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or_default();
+    let entries = || side["refused"].as_array().into_iter().flatten();
+    let mut steps: Vec<GuardStepCalls> = side["judged"]
+        .as_object()?
+        .iter()
+        .filter_map(|(step, calls)| {
+            let rules = &report["steps"][step];
+            let word = |key: &str| rules[key].as_str().unwrap_or_default().to_owned();
+            let number: i64 = step.parse().ok()?;
+            let refused = side.get("stopped").map_or_else(
+                || entries().filter(|e| e["step"] == number).map(|e| count(&e["calls"])).sum(),
+                |stopped| count(&stopped[step]),
+            );
+            let (title, allowed) = (word("title"), word("allowed"));
+            Some(GuardStepCalls { step: number, title, allowed, judged: count(calls), refused })
+        })
+        .collect();
+    steps.sort_by_key(|step| step.step);
+    let mut refused: Vec<GuardRefusal> = entries().filter_map(refusal).collect();
+    refused.sort_by(|a, b| (a.step, b.calls, &a.call).cmp(&(b.step, a.calls, &b.call)));
+    let again = serde_json::from_value::<GuardAgain>(report["again"].clone())
+        .ok()
+        .filter(|again| binds && again.step == step);
+    (!steps.is_empty()).then_some(GuardCalls { binds, steps, refused, again })
+}
+
+fn refusal(entry: &Value) -> Option<GuardRefusal> {
+    let call = entry["call"].as_str()?;
+    let forbidden = entry["forbidden"].as_bool().unwrap_or_default();
+    let needs = match entry["rule"].as_str() {
+        _ if forbidden => "",
+        Some("needs 'Bash'") => "Bash",
+        Some("not allowed") if call == UNNAMED => "Bash",
+        Some("not allowed") => call,
+        _ => "",
+    };
+    Some(GuardRefusal {
+        step: entry["step"].as_i64()?,
+        call: call.to_owned(),
+        needs: needs.to_owned(),
+        forbidden,
+        calls: entry["calls"].as_u64().and_then(|n| u32::try_from(n).ok())?,
+    })
+}
+
+/// What was refused, whatever the counts, and what a session is stuck on.
+fn kinds(calls: Option<&GuardCalls>) -> Vec<(i64, &str, bool)> {
+    let refused = calls.into_iter().flat_map(|calls| &calls.refused);
+    let again = calls.and_then(|calls| calls.again.as_ref());
+    refused
+        .map(|r| (r.step, r.call.as_str(), r.forbidden))
+        .chain(again.map(|again| (again.step, again.call.as_str(), true)))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// How the shim of a harness names itself to the guard.
@@ -261,8 +374,8 @@ fn dialect(adapter: &str) -> &'static str {
 
 /// A shell command or a change of a file: the calls every harness asks about. A web search or a
 /// result says nothing.
-fn is_checkable(payload: &serde_json::Value) -> bool {
-    let word = |key: &str| payload.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
+fn is_checkable(payload: &Value) -> bool {
+    let word = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or_default();
     matches!(word("type"), "commandExecution" | "fileChange")
         || matches!(
             word("tool").to_ascii_lowercase().as_str(),
@@ -275,6 +388,7 @@ fn is_checkable(payload: &serde_json::Value) -> bool {
 }
 
 fn client() -> Option<reqwest::Client> {
+    crate::install_crypto_provider();
     reqwest::Client::builder()
         .no_proxy()
         .timeout(HTTP_TIMEOUT)
@@ -316,13 +430,18 @@ async fn watch(
         let open = match fetch_state(client, url).await {
             Ok(state) => {
                 let calls = fetch(client, &format!("{url}/calls")).await.ok();
-                let settled = calls
-                    .as_ref()
-                    .is_some_and(|calls| w.settle_tools(&calls["asking"], Instant::now()));
-                let news = w.relay(&state, nudged || settled);
+                let now = Instant::now();
+                let settled =
+                    calls.as_ref().is_some_and(|calls| w.settle_tools(&calls["asking"], now));
+                let grown =
+                    calls.as_ref().is_some_and(|calls| w.note_report(calls, state.step, now));
+                let mut news = w.relay(&state, nudged || settled);
                 let at_once = last || !news.is_empty();
+                if news.is_empty() && grown {
+                    news = w.relay(&state, true);
+                }
                 let counts = calls.map_or_else(Vec::new, |calls| {
-                    w.write_counts(&calls["watched"], Instant::now(), at_once)
+                    w.write_counts(&calls, state.step, now, at_once)
                 });
                 send_all(event_tx, news).await && send_all(event_tx, counts).await
             }
@@ -351,7 +470,7 @@ async fn send_all(
     true
 }
 
-async fn fetch(client: &reqwest::Client, url: &str) -> Result<serde_json::Value, String> {
+async fn fetch(client: &reqwest::Client, url: &str) -> Result<Value, String> {
     let answer = client.get(url).send().await.and_then(reqwest::Response::error_for_status);
     answer.map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())
 }
@@ -364,7 +483,7 @@ pub async fn fetch_state(client: &reqwest::Client, url: &str) -> Result<GuardSte
 
 /// `POST /transition` with the guard's own verdict as the result.
 pub async fn transition(client: &reqwest::Client, url: &str, step: &str) -> Result<(), String> {
-    let body: serde_json::Value = client
+    let body: Value = client
         .post(format!("{url}/transition"))
         .json(&serde_json::json!({ "step": transition_target(step) }))
         .send()
@@ -377,13 +496,13 @@ pub async fn transition(client: &reqwest::Client, url: &str, step: &str) -> Resu
 }
 
 /// The guard answers `{"ok": bool, "error"?: string}`.
-pub fn transition_outcome(body: &serde_json::Value) -> Result<(), String> {
-    if body.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+pub fn transition_outcome(body: &Value) -> Result<(), String> {
+    if body.get("ok").and_then(Value::as_bool) == Some(true) {
         return Ok(());
     }
     Err(body
         .get("error")
-        .and_then(serde_json::Value::as_str)
+        .and_then(Value::as_str)
         .map_or_else(|| format!("guard refused the transition: {body}"), str::to_owned))
 }
 
@@ -485,7 +604,7 @@ mod tests {
         assert_eq!(w.relay(&state(3), false).len(), 1);
     }
 
-    fn started(local_id: &str, extra: serde_json::Value) -> AdapterEvent {
+    fn started(local_id: &str, extra: Value) -> AdapterEvent {
         AdapterEvent::SessionStarted {
             local_id: local_id.into(),
             meta: SessionMeta { extra, ..SessionMeta::default() },
@@ -508,7 +627,7 @@ mod tests {
     #[test]
     fn a_pod_guard_is_mirrored_only_onto_its_dispatched_session() {
         let w = GuardWatch::owned_by(Some("dispatch-1".into()));
-        w.observe("claude-code", &started("dispatch-1", serde_json::Value::Null));
+        w.observe("claude-code", &started("dispatch-1", Value::Null));
         w.observe("claude-code", &started("child-1", json!({ "spawn_key": "child-1" })));
         assert_eq!(relayed_to(&w, 1), vec!["dispatch-1"]);
         assert!(w.may_transition("dispatch-1"));
@@ -525,7 +644,7 @@ mod tests {
     #[test]
     fn without_an_owner_every_live_session_is_governed() {
         let w = GuardWatch::default();
-        w.observe("claude-code", &started("s1", serde_json::Value::Null));
+        w.observe("claude-code", &started("s1", Value::Null));
         w.observe("codex", &started("s2", json!({ "spawn_key": "k" })));
         assert_eq!(relayed_to(&w, 1), vec!["s1", "s2"]);
         assert!(w.may_transition("anything"));
@@ -680,24 +799,22 @@ mod tests {
     #[test]
     fn counts_are_written_only_when_they_changed() {
         let w = GuardWatch::default();
-        let counts = |judged: u64| {
-            json!({ "judged": { "1": judged, "2": 1 }, "refused": [
-                { "step": 1, "tool": "Bash", "rule": "not allowed", "calls": judged },
-            ] })
-        };
         let start = Instant::now();
         let at = |secs: u64| start + Duration::from_secs(secs);
-        assert!(w.write_counts(&counts(1), start, true).is_empty(), "no session");
+        assert!(w.write_counts(&watched(1), 1, start, true).is_empty(), "no session");
         w.observe("claude-code", &started("s", json!({})));
-        let none = json!({ "judged": {}, "refused": [] });
-        assert!(w.write_counts(&none, start, true).is_empty(), "nothing was watched");
-        let AdapterEvent::Message { payload, .. } = &w.write_counts(&counts(1), start, false)[0].1
+        let none = json!({ "watched": { "judged": {}, "refused": [] } });
+        assert!(w.write_counts(&none, 1, start, true).is_empty(), "nothing was watched");
+        let AdapterEvent::Message { payload, .. } =
+            &w.write_counts(&watched(1), 1, start, false)[0].1
         else {
             panic!("a marker");
         };
-        assert_eq!(payload["watched"], counts(1));
+        assert_eq!(payload["watched"], watched(1)["watched"]);
         assert_eq!(payload["text"], "guard watched 2 tool calls: 1 would have been refused");
         assert!(payload.get("notice").is_none(), "it stays in the background");
+        let calls: GuardCalls = serde_json::from_value(payload["calls"].clone()).unwrap();
+        assert_eq!(Some(calls), calls_of(&watched(1), None, 1), "the shape of the live state");
         for (judged, secs, at_once, written) in [
             (1, 500, true, false),
             (2, 299, false, false),
@@ -705,15 +822,117 @@ mod tests {
             (3, 598, false, false),
             (3, 599, false, true),
         ] {
-            let got = w.write_counts(&counts(judged), at(secs), at_once).len();
+            let got = w.write_counts(&watched(judged), 1, at(secs), at_once).len();
             assert_eq!(got, usize::from(written), "{judged} {secs} {at_once}");
         }
+    }
+
+    fn watched(calls: u64) -> Value {
+        json!({ "watched": {
+            "judged": { "1": calls, "2": 1 }, "stopped": { "1": calls }, "refused": [
+                { "step": 1, "tool": "Bash", "rule": "not allowed", "call": "cat", "calls": calls },
+            ],
+        } })
+    }
+
+    #[test]
+    fn refused_calls_are_written_down_when_the_guard_binds() {
+        let w = GuardWatch::default();
+        w.observe("codex", &started("s", json!({})));
+        let report = json!({ "bound": watched(3)["watched"] });
+        let AdapterEvent::Message { payload, .. } =
+            &w.write_counts(&report, 1, Instant::now(), true)[0].1
+        else {
+            panic!("a marker");
+        };
+        assert_eq!(payload["marker"], MARKER);
+        assert_eq!(payload["text"], "guard judged 4 tool calls: 3 were refused");
+        assert_eq!(payload["calls"]["binds"], true);
+        assert_eq!(payload["bound"], report["bound"]);
+    }
+
+    /// Each refusal comes with the word that its list lacks, and a forbidden one without.
+    #[test]
+    fn a_report_becomes_the_list_of_refusals() {
+        let entry = |call: &str, rule: &str, forbidden: bool, calls: u32| {
+            json!({
+                "step": 1, "tool": "Bash", "rule": rule, "call": call, "forbidden": forbidden,
+                "calls": calls,
+            })
+        };
+        let side = json!({ "judged": { "1": 31, "-1": 1 }, "stopped": { "1": 14 }, "refused": [
+            entry("curl", "'curl' is disallowed", true, 2),
+            entry("cat", "not allowed", false, 8),
+            entry("for", "needs 'Bash'", false, 4),
+            entry(UNNAMED, "not allowed", false, 1),
+            entry("", "other", false, 9),
+        ] });
+        let report = json!({
+            "watched": side, "bound": { "judged": {}, "refused": [] },
+            "steps": { "1": { "title": "Look", "allowed": "git log, sort" } },
+            "again": { "step": 1, "call": "cat", "times": 3 },
+        });
+        let calls = calls_of(&report, Some(ToolRules::Watches), 1).unwrap();
+        assert!(!calls.binds);
+        assert_eq!(calls.again, None, "what only was watched stopped nobody");
+        let step = &calls.steps[1];
+        assert_eq!((step.judged, step.refused), (31, 14));
+        assert_eq!((step.title.as_str(), step.allowed.as_str()), ("Look", "git log, sort"));
+        let rows: Vec<_> = calls
+            .refused
+            .iter()
+            .map(|r| (r.call.as_str(), r.needs.as_str(), r.forbidden))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("", "", false),
+                ("cat", "cat", false),
+                ("for", "Bash", false),
+                ("curl", "", true),
+                (UNNAMED, "Bash", false),
+            ]
+        );
+
+        let mut bound = report;
+        bound["bound"] = bound["watched"].take();
+        let calls = |step| calls_of(&bound, Some(ToolRules::Binds), step).unwrap();
+        assert_eq!(calls(1).again.unwrap().times, 3);
+        assert_eq!(calls(2).again, None, "gone with the step");
+        assert_eq!(calls_of(&json!({}), None, 1), None);
+        let old = json!({ "watched": { "judged": { "1": 5 }, "refused": [
+            { "step": 1, "tool": "Bash", "rule": "not allowed", "calls": 2 },
+        ] } });
+        let old = calls_of(&old, None, 1).unwrap();
+        assert_eq!((old.steps[0].refused, old.refused.len()), (2, 0), "an older guard");
+    }
+
+    /// A new kind of refusal goes up at once, a grown count twice a minute at most.
+    #[test]
+    fn grown_counts_do_not_go_up_at_every_poll() {
+        let w = GuardWatch::default();
+        w.observe("claude-code", &started("s", json!({})));
+        let start = Instant::now();
+        let note =
+            |report: &Value, secs| w.note_report(report, 1, start + Duration::from_secs(secs));
+        assert!(!note(&json!({ "watched": { "judged": { "1": 4 } } }), 0), "nothing refused");
+        assert!(note(&watched(1), 3));
+        assert!(!note(&watched(1), 90), "no news");
+        assert!(note(&watched(2), 90));
+        assert!(!note(&watched(3), 93));
+        let mut more = watched(3);
+        more["watched"]["refused"][0]["call"] = json!("sed");
+        assert!(note(&more, 94));
+        let AdapterEvent::GuardStepState { state, .. } = &w.relay(&state(1), true)[0].1 else {
+            panic!("a step");
+        };
+        assert_eq!(state.calls.as_ref().unwrap().refused[0].needs, "sed");
     }
 
     #[tokio::test]
     async fn shutdown_relays_the_guard_exit_before_settling() {
         let w = GuardWatch::owned_by(Some("dispatch-1".into()));
-        w.observe("claude-code", &started("dispatch-1", serde_json::Value::Null));
+        w.observe("claude-code", &started("dispatch-1", Value::Null));
         w.relay(&state(4), false);
         let (url, task) = fake_guard(r#"{"step":-1,"title":"Exit"}"#).await;
         let (tx, mut rx) = mpsc::channel(8);
