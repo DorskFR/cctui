@@ -4,6 +4,7 @@
 	import { useMachines, useProfiles } from '#lib/queries/index.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { badTool, toolList, toolWords } from './client-tools.ts';
+	import { PURGE_HOURS, purgeAfter } from './client-purge.ts';
 
 	let {
 		userId,
@@ -31,6 +32,7 @@
 	let folder = $state('');
 	let days = $state('90');
 	let toolText = $state('');
+	let purge = $state('');
 
 	const dir = $derived(folder.trim().replace(/(.)\/$/, '$1'));
 	const badFolder = $derived(dir !== '' && !/^\/[^/]/.test(dir));
@@ -42,7 +44,11 @@
 		if (!ready) return;
 		const ends = new Date(Date.now() + Number(days) * 86_400_000);
 		const spec: ClientKeySpec = { profile_id: profile, machine_id: machine, working_dir: dir };
-		onsave(label.trim(), tools.length ? { ...spec, allowed_tools: tools } : spec, ends);
+		const extras = {
+			...(tools.length ? { allowed_tools: tools } : {}),
+			...(purge ? { delete_after_hours: Number(purge) } : {})
+		};
+		onsave(label.trim(), { ...spec, ...extras }, ends);
 		onclose();
 	}
 </script>
@@ -88,6 +94,12 @@
 			<Field label={m.client_key_expiry()}>
 				<Select bind:value={days}>
 					{#each DAYS as d (d)}<option value={String(d)}>{m.client_key_days({ count: d })}</option>{/each}
+				</Select>
+			</Field>
+			<Field label={m.client_purge_field()} hint={m.client_purge_new_help()}>
+				<Select bind:value={purge}>
+					<option value="">{m.client_purge_never()}</option>
+					{#each PURGE_HOURS as h (h)}<option value={String(h)}>{purgeAfter(h)}</option>{/each}
 				</Select>
 			</Field>
 		</div>

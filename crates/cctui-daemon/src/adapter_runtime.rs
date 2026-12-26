@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cctui_proto::adapter::{
-    AdapterCommand, AdapterEvent, ForkExtract, RemoveInitiator, SessionSpec,
+    AdapterCommand, AdapterEvent, ForkExtract, PurgeKept, PurgeOutcome, RemoveInitiator,
+    SessionSpec,
 };
 use cctui_proto::ws::TraceCarrier;
 use tokio::sync::mpsc;
@@ -343,6 +344,12 @@ pub trait SessionDriver: Send {
         unsupported("remove")
     }
 
+    /// Delete what the session left on this machine. `None`: the driver sends
+    /// the answer itself. A harness that has no such deletion keeps it.
+    async fn purge(&mut self, _order: PurgeOrder) -> Option<PurgeOutcome> {
+        Some(PurgeOutcome::Kept { why: PurgeKept::NotSupported })
+    }
+
     async fn set_model(
         &mut self,
         _local_id: String,
@@ -577,6 +584,28 @@ async fn dispatch<D: SessionDriver + ?Sized>(
         AdapterCommand::Diagnose { local_id, request_id } => {
             driver.diagnose(local_id, request_id).await
         }
+        AdapterCommand::Purge {
+            local_id,
+            command_id,
+            working_dir,
+            quiet_secs,
+            seen_bytes,
+            expires_at,
+        } => {
+            let quiet = std::time::Duration::from_secs(quiet_secs);
+            let order =
+                PurgeOrder { local_id, command_id, working_dir, quiet, seen_bytes, expires_at };
+            let (local_id, late) = (order.local_id.clone(), chrono::Utc::now() > order.expires_at);
+            let outcome = if late {
+                Some(PurgeOutcome::Kept { why: PurgeKept::Late })
+            } else {
+                driver.purge(order).await
+            };
+            if let Some(outcome) = outcome {
+                report_purge(events, local_id, command_id, outcome).await;
+            }
+            Ok(Handled::Done)
+        }
         // Routed onto the adapter's `pty_watch` channel by the supervisor.
         AdapterCommand::WatchPty { local_id, watch } => {
             tracing::warn!(%local_id, watch, "watch_pty reached the command loop");
@@ -594,6 +623,28 @@ async fn dispatch<D: SessionDriver + ?Sized>(
         }
     };
     report_outcome(driver.adapter_id(), events, command_id, outcome).await;
+}
+
+/// [`AdapterCommand::Purge`] as a driver gets it.
+pub struct PurgeOrder {
+    pub local_id: String,
+    pub command_id: Uuid,
+    pub working_dir: String,
+    pub quiet: std::time::Duration,
+    pub seen_bytes: u64,
+    pub expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+pub async fn report_purge(
+    events: &mpsc::Sender<AdapterEvent>,
+    local_id: String,
+    command_id: Uuid,
+    outcome: PurgeOutcome,
+) {
+    tracing::info!(%local_id, ?outcome, "session purge");
+    if events.send(AdapterEvent::Purged { local_id, command_id, outcome }).await.is_err() {
+        tracing::warn!(%command_id, "purge answer dropped: event channel closed");
+    }
 }
 
 async fn report_outcome(

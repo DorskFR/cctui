@@ -64,6 +64,13 @@ export const useTokens = (userId: () => string, enabled: () => boolean) =>
     enabled: enabled(),
   }));
 
+/** What a program key's deletion would take now, and what stays and why. */
+export const useClientKeyPurge = (userId: () => string, keyId: () => string) =>
+  createQuery(() => ({
+    queryKey: qk.clientKeyPurge(userId(), keyId()),
+    queryFn: () => endpoints.clientKeyPurge(userId(), keyId()),
+  }));
+
 /** Another user's passkeys (admin only). */
 export const useUserPasskeys = (userId: () => string, enabled: () => boolean) =>
   createQuery(() => ({
@@ -205,6 +212,16 @@ export function useUserActions() {
       });
       invalUser(userId);
       return r;
+    },
+    /** `null` for never. A change takes the confirmation back. */
+    setClientKeyPurge: async (userId: string, keyId: string, hours: number | null) => {
+      await api.put<void>(`/users/${userId}/keys/${keyId}/purge`, { delete_after_hours: hours });
+      invalUser(userId);
+    },
+    /** Confirms exactly `hours`: refused once somebody has changed them. */
+    confirmClientKeyPurge: async (userId: string, keyId: string, hours: number) => {
+      await api.post<void>(`/users/${userId}/keys/${keyId}/purge/confirm`, { delete_after_hours: hours });
+      invalUser(userId);
     },
     // Edit a key's granted scopes IN PLACE — the secret is untouched, so the
     // token keeps working. Takes effect immediately (cache purge).

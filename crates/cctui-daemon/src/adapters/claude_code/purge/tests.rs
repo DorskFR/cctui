@@ -1,0 +1,278 @@
+use std::collections::BTreeMap;
+use std::os::unix::fs::symlink;
+
+use super::*;
+
+const ID: &str = "0b7e1c5e-1111-4222-8333-444455556666";
+/// The same id with more behind it, and one that differs in the last letter.
+const NEXT: [&str; 2] =
+    ["0b7e1c5e-1111-4222-8333-4444555566667", "0b7e1c5e-1111-4222-8333-444455556667"];
+const TURN: &str = "{\"type\":\"user\",\"message\":{\"content\":\"hello\"}}\n";
+const QUIET: Duration = Duration::from_hours(24);
+
+struct Machine {
+    tmp: tempfile::TempDir,
+    roots: Roots,
+}
+
+fn machine() -> Machine {
+    let tmp = tempfile::tempdir().unwrap();
+    let at = |name: &str| tmp.path().join(name);
+    let roots = Roots { projects: at("projects"), uploads: at("up"), ledger: at("state/purged") };
+    let m = Machine { tmp, roots };
+    for id in [ID, NEXT[0], NEXT[1]] {
+        m.write(&format!("projects/-w/{id}.jsonl"), TURN);
+        m.write(&format!("projects/-w/{id}/subagents/agent-1.jsonl"), "{}\n");
+        m.write(&format!("projects/-w/{id}/tool-results/a.txt"), "12345");
+        m.write(&format!("up/{id}/screen.png"), "png");
+    }
+    m.write(&format!("projects/-w/{ID}.jsonl.bak"), "not ours");
+    m.write(&format!("projects/-w-other/{ID}.jsonl"), "another folder");
+    m
+}
+
+fn order(id: &str) -> PurgeOrder {
+    PurgeOrder {
+        local_id: id.to_owned(),
+        command_id: uuid::Uuid::new_v4(),
+        working_dir: "/w/".to_owned(),
+        quiet: QUIET,
+        seen_bytes: TURN.len() as u64,
+        expires_at: chrono::Utc::now(),
+    }
+}
+
+/// Two days after everything was written.
+fn later() -> SystemTime {
+    SystemTime::now() + QUIET * 2
+}
+
+impl Machine {
+    fn write(&self, path: &str, body: &str) {
+        let path = self.tmp.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn path(&self, path: &str) -> PathBuf {
+        self.tmp.path().join(path)
+    }
+
+    /// Every file below the machine but the ledger, with its content.
+    fn files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                    walk(&path, out);
+                } else {
+                    let body = std::fs::read(&path).unwrap_or_default();
+                    out.insert(path, body);
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(self.tmp.path(), &mut out);
+        out.remove(&self.roots.ledger);
+        out
+    }
+
+    fn purge(&self, order: &PurgeOrder) -> PurgeOutcome {
+        match look(&self.roots, order, later()) {
+            Ok(Look::There) => delete(&self.roots, order),
+            Ok(Look::Gone(outcome)) => outcome,
+            Err(why) => PurgeOutcome::Kept { why },
+        }
+    }
+
+    /// Kept for `why`, and not a byte is different.
+    fn keeps(&self, order: &PurgeOrder, why: PurgeKept) {
+        let before = self.files();
+        assert_eq!(self.purge(order), PurgeOutcome::Kept { why });
+        assert_eq!(self.files(), before);
+    }
+}
+
+#[test]
+fn it_deletes_what_carries_exactly_this_id_and_says_the_same_again() {
+    let m = machine();
+    let mut left = m.files();
+    left.retain(|path, _| {
+        let path = path.strip_prefix(m.tmp.path()).unwrap().to_str().unwrap();
+        path != format!("projects/-w/{ID}.jsonl")
+            && !path.starts_with(&format!("projects/-w/{ID}/"))
+            && !path.starts_with(&format!("up/{ID}/"))
+    });
+    let bytes = TURN.len() as u64 + 3 + 5 + 3;
+    let done = PurgeOutcome::Done { files: 4, bytes };
+    assert_eq!(m.purge(&order(ID)), done);
+    assert_eq!(m.files(), left, "its neighbours, and those whose name begins with its id, stay");
+    assert!(
+        !m.path(&format!("projects/-w/{ID}")).exists() && !m.path(&format!("up/{ID}")).exists()
+    );
+    assert_eq!(m.purge(&order(ID)), done, "a repeat");
+    assert_eq!(m.files(), left);
+}
+
+#[test]
+fn a_deletion_that_was_cut_short_is_finished_with_the_first_counts() {
+    let m = machine();
+    let found = find(&paths(&m.roots, &order(ID)).unwrap()).unwrap();
+    record(&m.roots.ledger, ID, &found).unwrap();
+    std::fs::remove_dir_all(m.path(&format!("up/{ID}"))).unwrap();
+    let whole = PurgeOutcome::Done { files: found.files, bytes: found.bytes };
+    assert_eq!(m.purge(&order(ID)), whole);
+    assert!(!m.path(&format!("projects/-w/{ID}.jsonl")).exists());
+}
+
+#[test]
+fn an_id_or_a_folder_that_could_name_another_path_is_refused() {
+    let m = machine();
+    for id in [
+        "",
+        ".",
+        "..",
+        "*",
+        "../-w/0b7e1c5e-1111-4222-8333-444455556666",
+        "/etc/passwd",
+        "0b7e1c5e",
+        "0b7e1c5e111142228333444455556666",
+        "0B7E1C5E-1111-4222-8333-444455556666",
+        "{0b7e1c5e-1111-4222-8333-444455556666}",
+        "0b7e1c5e-1111-4222-8333-444455556666/..",
+        "0b7e1c5e-1111-4222-8333-444455556666\0",
+    ] {
+        m.keeps(&order(id), PurgeKept::BadId);
+    }
+    for dir in ["", "/", "w", "..", "../w", "/w\0", "~"] {
+        m.keeps(&PurgeOrder { working_dir: dir.to_owned(), ..order(ID) }, PurgeKept::BadId);
+    }
+    let up = PurgeOrder { working_dir: "/../w".to_owned(), ..order(ID) };
+    m.keeps(&up, PurgeKept::NotFound);
+}
+
+#[test]
+fn a_link_anywhere_below_a_root_keeps_the_session() {
+    let outside = |m: &Machine| {
+        m.write("outside/private.txt", "somebody's");
+        m.path("outside")
+    };
+    let transcript = format!("projects/-w/{ID}.jsonl");
+    let folder = format!("projects/-w/{ID}");
+    let uploads = format!("up/{ID}");
+
+    let m = machine();
+    let target = outside(&m).join("private.txt");
+    std::fs::remove_file(m.path(&transcript)).unwrap();
+    symlink(target, m.path(&transcript)).unwrap();
+    m.keeps(&order(ID), PurgeKept::Link);
+
+    for dir in [&folder, &uploads] {
+        let m = machine();
+        std::fs::remove_dir_all(m.path(dir)).unwrap();
+        symlink(outside(&m), m.path(dir)).unwrap();
+        m.keeps(&order(ID), PurgeKept::Link);
+
+        let m = machine();
+        symlink(outside(&m), m.path(dir).join("inside")).unwrap();
+        m.keeps(&order(ID), PurgeKept::Link);
+    }
+
+    let m = machine();
+    std::fs::rename(m.path("projects/-w"), m.path("moved")).unwrap();
+    symlink(m.path("moved"), m.path("projects/-w")).unwrap();
+    m.keeps(&order(ID), PurgeKept::Link);
+}
+
+/// The order comes from the look; what changed since is looked at again.
+#[test]
+fn a_link_put_there_after_the_look_is_not_followed() {
+    let m = machine();
+    assert_eq!(look(&m.roots, &order(ID), later()), Ok(Look::There));
+    m.write("outside/private.txt", "somebody's");
+    let folder = m.path(&format!("projects/-w/{ID}"));
+    std::fs::remove_dir_all(&folder).unwrap();
+    symlink(m.path("outside"), &folder).unwrap();
+    let before = m.files();
+    assert_eq!(delete(&m.roots, &order(ID)), PurgeOutcome::Kept { why: PurgeKept::Link });
+    assert_eq!(m.files(), before);
+}
+
+#[test]
+fn files_touched_lately_keep_the_session_whichever_they_are() {
+    for file in [
+        format!("projects/-w/{ID}.jsonl"),
+        format!("projects/-w/{ID}/subagents/agent-1.jsonl"),
+        format!("up/{ID}/screen.png"),
+    ] {
+        let m = machine();
+        let touched = later() - QUIET + Duration::from_mins(1);
+        std::fs::File::options()
+            .write(true)
+            .open(m.path(&file))
+            .unwrap()
+            .set_modified(touched)
+            .unwrap();
+        m.keeps(&order(ID), PurgeKept::Busy);
+    }
+    let m = machine();
+    assert_eq!(look(&m.roots, &order(ID), SystemTime::now()), Err(PurgeKept::Busy));
+    let back = SystemTime::now() - Duration::from_hours(9);
+    assert_eq!(look(&m.roots, &order(ID), back), Err(PurgeKept::Busy), "a clock put back");
+}
+
+#[test]
+fn a_conversation_the_server_has_not_read_keeps_the_session() {
+    let transcript = format!("projects/-w/{ID}.jsonl");
+    for more in [
+        "{\"type\":\"user\",\"message\":{\"content\":\"typed in the terminal\"}}\n",
+        "{\"type\":\"assistant\"}\n",
+        "{\"type\":\"attachment\"}\n",
+        "{\"type\":\"queue-operation\"}\n",
+        "{\"type\":\"something-new\"}\n",
+        "{\"no\":\"type\"}\n",
+        "{\"type\":\"us",
+    ] {
+        let m = machine();
+        m.write(&transcript, &format!("{TURN}{more}"));
+        m.keeps(&order(ID), PurgeKept::Unread);
+    }
+    let m = machine();
+    m.keeps(&PurgeOrder { seen_bytes: 0, ..order(ID) }, PurgeKept::Unread);
+    let more_than_there_is = PurgeOrder { seen_bytes: 9999, ..order(ID) };
+    m.keeps(&more_than_there_is, PurgeKept::Unread);
+
+    let m = machine();
+    m.write(
+        &transcript,
+        &format!("{TURN}{{\"type\":\"last-prompt\"}}\n{{\"type\":\"cost-state\"}}\n"),
+    );
+    assert!(matches!(m.purge(&order(ID)), PurgeOutcome::Done { .. }), "what the CLI adds itself");
+}
+
+#[test]
+fn a_transcript_that_is_not_where_it_should_be_keeps_the_session() {
+    let m = machine();
+    let elsewhere = PurgeOrder { working_dir: "/elsewhere".to_owned(), ..order(ID) };
+    m.keeps(&elsewhere, PurgeKept::NotFound);
+    std::fs::remove_dir_all(m.path(&format!("up/{ID}"))).unwrap();
+    m.keeps(&elsewhere, PurgeKept::NotFound);
+    std::fs::remove_file(m.path(&format!("projects/-w/{ID}.jsonl"))).unwrap();
+    m.keeps(&order(ID), PurgeKept::NotFound);
+}
+
+#[test]
+fn a_job_of_another_conversation_is_left_alone() {
+    let m = machine();
+    let jobs = m.path("jobs");
+    assert_eq!(own_job(&jobs, "0b7e1c5e", ID), Ok(()), "no job left");
+    let job = |state: serde_json::Value| {
+        m.write("jobs/0b7e1c5e/state.json", &state.to_string());
+        own_job(&jobs, "0b7e1c5e", ID)
+    };
+    assert_eq!(job(serde_json::json!({ "sessionId": ID, "resumeSessionId": ID })), Ok(()));
+    let other = NEXT[1];
+    assert_eq!(job(serde_json::json!({ "sessionId": other })), Err(PurgeKept::ForeignJob));
+    let moved = serde_json::json!({ "sessionId": ID, "resumeSessionId": other });
+    assert_eq!(job(moved), Err(PurgeKept::OtherId));
+}

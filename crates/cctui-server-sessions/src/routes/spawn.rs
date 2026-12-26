@@ -282,7 +282,8 @@ async fn dispatch_as<S: SessionsContext>(
     require_spawn(ctx)?;
     let target = validate_spawn(state, ctx, &req, command_id).await?;
     if let Some(key_id) = client {
-        client::remember(state.pool(), key_id, &target.token_session_id).await?;
+        let first = spawn_prompt(&req, &target.context).unwrap_or_default();
+        client::remember(state.pool(), key_id, &target.token_session_id, &first).await?;
     }
     let bound = resolve_spawn_account(state, &target, &req).await?;
     execute_spawn(state, target, bound, &req, uploads, raw_uploads).await

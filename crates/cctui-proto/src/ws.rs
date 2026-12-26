@@ -93,6 +93,9 @@ pub enum DaemonFrameUp {
         /// Answers [`DaemonFrameDown::TranscriptAudit`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transcript_audit: Option<bool>,
+        /// Answers [`AdapterCommand::Purge`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_purge: Option<bool>,
     },
     /// Reply to [`DaemonFrameDown::StageFiles`].
     StageFilesResult {
@@ -412,7 +415,8 @@ pub const fn command_features(command: &AdapterCommand) -> &'static [Feature] {
         | AdapterCommand::SetModel { .. }
         | AdapterCommand::Diagnose { .. }
         | AdapterCommand::WatchText { .. }
-        | AdapterCommand::GuardTransition { .. } => &[],
+        | AdapterCommand::GuardTransition { .. }
+        | AdapterCommand::Purge { .. } => &[],
     }
 }
 
@@ -1489,6 +1493,7 @@ mod tests {
             mark_acks: Some(true),
             auth_recovery: Some(true),
             transcript_audit: Some(true),
+            session_purge: Some(true),
         };
         let json = serde_json::to_string(&hb).unwrap();
         assert!(json.contains(r#""forward":900"#), "{json}");
@@ -1513,9 +1518,11 @@ mod tests {
                 mark_acks,
                 auth_recovery,
                 transcript_audit,
+                session_purge,
                 ..
             } => {
                 assert!(transcript_audit.is_none(), "a legacy daemon cannot audit transcripts");
+                assert!(session_purge.is_none(), "nor delete a session");
                 assert!(harness.is_none());
                 assert!(mark_acks.is_none(), "silence is not support");
                 assert!(auth_recovery.is_none(), "legacy daemons cannot recover authentication");

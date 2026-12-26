@@ -167,6 +167,75 @@ pub struct ClientKeyInfo {
     pub usable: bool,
     /// See [`ClientKeySpec::allowed_tools`].
     pub allowed_tools: Vec<String>,
+    /// Its sessions are deleted for good this many hours after their last
+    /// activity. Absent: never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub delete_after_hours: Option<u32>,
+    /// Whether a person has confirmed that deletion. Until then it only lists.
+    #[serde(default)]
+    pub delete_confirmed: bool,
+}
+
+/// `PUT /users/{id}/keys/{kid}/purge`, and `POST …/purge/confirm`, which
+/// confirms exactly this value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct ClientKeyPurgeRequest {
+    /// 1 to 8760; `null` for never.
+    pub delete_after_hours: Option<u32>,
+}
+
+/// What would be deleted of a key's sessions now, and what stays and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct ClientKeyPurge {
+    pub delete_after_hours: Option<u32>,
+    /// Sessions that were last active before this stay.
+    pub changed_at: Option<DateTime<Utc>>,
+    /// `null` until a person confirms: nothing is deleted before.
+    pub confirmed_at: Option<DateTime<Utc>>,
+    /// Every session of the key, by state.
+    pub due: u32,
+    pub deleting: u32,
+    pub silent: u32,
+    pub kept: u32,
+    /// The latest active first, 500 at most.
+    pub sessions: Vec<PurgeSession>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub enum PurgeState {
+    /// Goes with the next sweep, once the key is confirmed.
+    Due,
+    /// The machine was told, or has done its part.
+    Deleting,
+    /// The machine has not answered for a week.
+    Silent,
+    /// Stays, for `reason`.
+    Kept,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct PurgeSession {
+    pub session_id: String,
+    pub name: Option<String>,
+    pub state: PurgeState,
+    /// Why it stays, as a word: see `docs/authz.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub reason: Option<String>,
+    pub last_activity: DateTime<Utc>,
+    pub messages: u32,
+    pub pictures: u32,
+    /// Since when the machine has not answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub asked_at: Option<DateTime<Utc>>,
 }
 
 /// Binds a new key to one profile, one machine and one folder: a program's key,
@@ -184,6 +253,10 @@ pub struct ClientKeySpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub allowed_tools: Vec<String>,
+    /// See [`ClientKeyInfo::delete_after_hours`]. Has to be confirmed too.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub delete_after_hours: Option<u32>,
 }
 
 #[derive(Deserialize)]

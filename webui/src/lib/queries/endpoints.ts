@@ -73,6 +73,7 @@ import type { MachineResourcesRow } from "@bindings/MachineResourcesRow";
 import type { UserTokenRow } from "@bindings/UserTokenRow";
 import type { UserAclsResponse } from "@bindings/UserAclsResponse";
 import type { ApiKeyRow } from "@bindings/ApiKeyRow";
+import type { ClientKeyPurge } from "@bindings/ClientKeyPurge";
 import type { DeviceAuthDecision } from "@bindings/DeviceAuthDecision";
 import type { DeviceAuthRequestInfo } from "@bindings/DeviceAuthRequestInfo";
 import type { PasskeyAssertion } from "@bindings/PasskeyAssertion";
@@ -672,6 +673,8 @@ export const endpoints = {
     api.get<UserAclsResponse>(`/users/${userId}/acls`),
   /** A user's api_keys with their granted scopes. Self or admin. */
   userKeys: (userId: string) => api.get<ApiKeyRow[]>(`/users/${userId}/keys`),
+  clientKeyPurge: (userId: string, keyId: string) =>
+    api.get<ClientKeyPurge>(`/users/${userId}/keys/${keyId}/purge`),
   /** A user's dispatch policy, `null` when it dispatches unrestricted. Admin. */
   userDispatchPolicy: (userId: string) =>
     api.get<DispatchPolicy | null>(`/admin/users/${userId}/dispatch-policy`),

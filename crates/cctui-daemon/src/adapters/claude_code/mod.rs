@@ -33,6 +33,7 @@ mod launch;
 mod mode;
 mod oneshot;
 mod pty_view;
+mod purge;
 mod roster;
 mod session_registry;
 mod socket;

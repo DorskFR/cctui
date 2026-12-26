@@ -224,6 +224,24 @@ fn day_start_for_offset(now: DateTime<Utc>, tz_offset_minutes: i32) -> DateTime<
     DateTime::<Utc>::from_naive_utc_and_offset(local_midnight, Utc) + offset
 }
 
+/// Every metered use, `stu`: a row per request, and what sessions deleted since
+/// had used, by the quarter of an hour.
+macro_rules! used {
+    () => {
+        "(SELECT t.created_at, t.input_tokens, t.output_tokens, t.cache_read_tokens, \
+                t.cache_creation_tokens, 1::bigint AS requests, t.model, \
+                s.model AS session_model, t.session_id, NULL::uuid AS priced_by, m.user_id \
+           FROM session_token_usage t \
+           LEFT JOIN sessions s ON s.id = t.session_id \
+           LEFT JOIN machines m ON m.id = s.machine_uuid \
+         UNION ALL \
+         SELECT p.used_at, p.input_tokens, p.output_tokens, p.cache_read_tokens, \
+                p.cache_creation_tokens, p.requests, p.model, p.session_model, NULL, \
+                p.priced_by, p.user_id \
+           FROM purged_usage p) stu"
+    };
+}
+
 /// `GET /sessions/stats/tokens` — token totals across rolling time windows for
 /// the Overview.
 ///
@@ -251,7 +269,7 @@ pub async fn session_token_stats<S: SessionsContext>(
     // The columns read here are the INCLUDE list of
     // `idx_session_token_usage_created_covering`: reading one more drops the
     // scan off index-only and back onto ~92,000 buffers of heap.
-    let r: Row = sqlx::query_as(
+    let r: Row = sqlx::query_as(concat!(
         "SELECT \
             COALESCE(SUM(input_tokens)       FILTER (WHERE created_at >= $1), 0)::bigint, \
             COALESCE(SUM(output_tokens)      FILTER (WHERE created_at >= $1), 0)::bigint, \
@@ -268,11 +286,10 @@ pub async fn session_token_stats<S: SessionsContext>(
             COALESCE(SUM(input_tokens)       FILTER (WHERE created_at >= $5), 0)::bigint, \
             COALESCE(SUM(output_tokens)      FILTER (WHERE created_at >= $5), 0)::bigint, \
             COALESCE(SUM(cache_read_tokens)  FILTER (WHERE created_at >= $5), 0)::bigint \
-         FROM session_token_usage stu \
-         LEFT JOIN sessions s ON s.id = stu.session_id \
-         LEFT JOIN machines m ON m.id = s.machine_uuid \
-         WHERE stu.created_at >= $5 AND ($6::uuid IS NULL OR m.user_id = $6)",
-    )
+         FROM ",
+        used!(),
+        " WHERE stu.created_at >= $5 AND ($6::uuid IS NULL OR stu.user_id = $6)",
+    ))
     .bind(hour)
     .bind(today)
     .bind(day)
@@ -358,18 +375,19 @@ type HeatRow = (i32, i32, i64, i64);
 /// Tokens-over-time aggregate. `$1` granularity (`day`/`hour`), `$2` tz-offset
 /// minutes, `$3` window start, `$4` owner filter (NULL = all). Shared with the
 /// aggregation test so both exercise the exact same SQL.
-const USAGE_BUCKETS_SQL: &str = "SELECT \
+const USAGE_BUCKETS_SQL: &str = concat!(
+    "SELECT \
         date_trunc($1, stu.created_at - make_interval(mins => $2)) \
             + make_interval(mins => $2) AS bucket, \
         COALESCE(SUM(stu.input_tokens), 0)::bigint, \
         COALESCE(SUM(stu.output_tokens), 0)::bigint, \
         COALESCE(SUM(stu.cache_read_tokens), 0)::bigint, \
         COALESCE(SUM(stu.cache_creation_tokens), 0)::bigint \
-     FROM session_token_usage stu \
-     LEFT JOIN sessions s ON s.id = stu.session_id \
-     LEFT JOIN machines m ON m.id = s.machine_uuid \
-     WHERE stu.created_at >= $3 AND ($4::uuid IS NULL OR m.user_id = $4) \
-     GROUP BY bucket ORDER BY bucket";
+     FROM ",
+    used!(),
+    " WHERE stu.created_at >= $3 AND ($4::uuid IS NULL OR stu.user_id = $4) \
+     GROUP BY bucket ORDER BY bucket"
+);
 
 /// Dollars per bucket, with the binds of [`USAGE_BUCKETS_SQL`].
 ///
@@ -377,24 +395,25 @@ const USAGE_BUCKETS_SQL: &str = "SELECT \
 /// drew a gateway token from, so each row can be priced the way the session
 /// list prices it (`crate::cost`). A session with no token has no catalog and
 /// prices to nothing.
-const USAGE_COST_SQL: &str = "SELECT \
+const USAGE_COST_SQL: &str = concat!(
+    "SELECT \
         date_trunc($1, stu.created_at - make_interval(mins => $2)) \
             + make_interval(mins => $2) AS bucket, \
-        COALESCE(NULLIF(stu.model, ''), NULLIF(s.model, '')) AS model, \
+        COALESCE(NULLIF(stu.model, ''), NULLIF(stu.session_model, '')) AS model, \
         ap.models, \
         COALESCE(SUM(stu.input_tokens + stu.cache_creation_tokens), 0)::bigint, \
         COALESCE(SUM(stu.output_tokens), 0)::bigint, \
         COALESCE(SUM(stu.cache_read_tokens), 0)::bigint \
-     FROM session_token_usage stu \
-     LEFT JOIN sessions s ON s.id = stu.session_id \
-     LEFT JOIN machines m ON m.id = s.machine_uuid \
-     LEFT JOIN LATERAL ( \
+     FROM ",
+    used!(),
+    " LEFT JOIN LATERAL ( \
          SELECT st.account_id FROM session_tokens st \
          WHERE st.session_id = stu.session_id \
          ORDER BY st.created_at DESC LIMIT 1) tok ON TRUE \
-     LEFT JOIN account_providers ap ON ap.id = tok.account_id \
-     WHERE stu.created_at >= $3 AND ($4::uuid IS NULL OR m.user_id = $4) \
-     GROUP BY 1, 2, ap.id ORDER BY 1";
+     LEFT JOIN account_providers ap ON ap.id = COALESCE(stu.priced_by, tok.account_id) \
+     WHERE stu.created_at >= $3 AND ($4::uuid IS NULL OR stu.user_id = $4) \
+     GROUP BY 1, 2, ap.id ORDER BY 1"
+);
 
 /// Price every cost row and sum the dollars per bucket. A row whose model is
 /// unknown to its catalog adds nothing, as everywhere else cost is derived.
@@ -411,30 +430,32 @@ fn cost_by_bucket(rows: Vec<CostRow>) -> HashMap<DateTime<Utc>, f64> {
 }
 
 /// Per-model breakdown. `$1` window start, `$2` owner filter (NULL = all).
-const USAGE_MODELS_SQL: &str = "SELECT \
-        COALESCE(NULLIF(stu.model, ''), NULLIF(s.model, ''), 'unknown') AS model, \
+const USAGE_MODELS_SQL: &str = concat!(
+    "SELECT \
+        COALESCE(NULLIF(stu.model, ''), NULLIF(stu.session_model, ''), 'unknown') AS model, \
         COALESCE(SUM(stu.input_tokens), 0)::bigint, \
         COALESCE(SUM(stu.output_tokens), 0)::bigint, \
         COALESCE(SUM(stu.cache_read_tokens), 0)::bigint, \
-        COUNT(*)::bigint \
-     FROM session_token_usage stu \
-     LEFT JOIN sessions s ON s.id = stu.session_id \
-     LEFT JOIN machines m ON m.id = s.machine_uuid \
-     WHERE stu.created_at >= $1 AND ($2::uuid IS NULL OR m.user_id = $2) \
-     GROUP BY 1 ORDER BY SUM(stu.output_tokens) DESC NULLS LAST";
+        COALESCE(SUM(stu.requests), 0)::bigint \
+     FROM ",
+    used!(),
+    " WHERE stu.created_at >= $1 AND ($2::uuid IS NULL OR stu.user_id = $2) \
+     GROUP BY 1 ORDER BY SUM(stu.output_tokens) DESC NULLS LAST"
+);
 
 /// Hour-of-week heatmap. `$1` tz-offset minutes, `$2` window start, `$3` owner
 /// filter (NULL = all).
-const USAGE_HEATMAP_SQL: &str = "SELECT \
+const USAGE_HEATMAP_SQL: &str = concat!(
+    "SELECT \
         EXTRACT(dow  FROM stu.created_at - make_interval(mins => $1))::int, \
         EXTRACT(hour FROM stu.created_at - make_interval(mins => $1))::int, \
-        COUNT(*)::bigint, \
+        COALESCE(SUM(stu.requests), 0)::bigint, \
         COALESCE(SUM(stu.output_tokens), 0)::bigint \
-     FROM session_token_usage stu \
-     LEFT JOIN sessions s ON s.id = stu.session_id \
-     LEFT JOIN machines m ON m.id = s.machine_uuid \
-     WHERE stu.created_at >= $2 AND ($3::uuid IS NULL OR m.user_id = $3) \
-     GROUP BY 1, 2";
+     FROM ",
+    used!(),
+    " WHERE stu.created_at >= $2 AND ($3::uuid IS NULL OR stu.user_id = $3) \
+     GROUP BY 1, 2"
+);
 
 /// `GET /sessions/stats/usage?days=30` — Overview usage analytics:
 ///

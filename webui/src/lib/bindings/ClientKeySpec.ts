@@ -13,4 +13,8 @@ working_dir: string,
  * Tools of MCP servers that its Claude Code sessions use without asking,
  * `mcp__SERVER__TOOL` or `mcp__SERVER__*` for all of one server.
  */
-allowed_tools?: Array<string>, };
+allowed_tools?: Array<string>, 
+/**
+ * See [`ClientKeyInfo::delete_after_hours`]. Has to be confirmed too.
+ */
+delete_after_hours?: number, };
