@@ -510,14 +510,31 @@ pub async fn arm_timer(
     Ok(armed.is_some())
 }
 
+/// SQL: the latest turn activity in Claude's transcript closes the turn.
+macro_rules! claude_turn_ended_sql {
+    () => {
+        "COALESCE((SELECT r.payload->>'annotation' = 'turn_duration' \
+            FROM stream_events r WHERE r.session_id = s.id \
+              AND (r.event_type = 'tool_use' OR (r.event_type = 'message' \
+                   AND (r.payload->>'role' IN ('user', 'assistant', 'assistant_thinking') \
+                        OR r.payload->>'annotation' = 'turn_duration'))) \
+            ORDER BY r.id DESC LIMIT 1), false)"
+    };
+}
+
 /// SQL: session `s` runs no turn and has no prompt open.
 ///
 /// `working` and `blocked` can also be Claude's verdict on the task, read from
-/// how the last reply ends, with no turn running.
+/// how the last reply ends. An idle sample alone can also fall between tools.
 macro_rules! at_rest_sql {
     () => {
-        "(COALESCE(s.tempo, '') <> 'active' \
+        concat!(
+            "(COALESCE(s.tempo, '') <> 'active' \
           AND (s.tempo IS NOT NULL OR COALESCE(s.agent_state, '') NOT IN ('working', 'running')) \
+          AND (s.adapter_id IS DISTINCT FROM 'claude-code' OR s.tempo IS DISTINCT FROM 'idle' \
+               OR COALESCE(s.agent_state, '') NOT IN ('working', 'running') OR ",
+            $crate::keepalive::claude_turn_ended_sql!(),
+            ") \
           AND NOT EXISTS (SELECT 1 FROM open_prompts p WHERE p.session_id = s.id) \
           AND (COALESCE(s.tempo, '') <> 'blocked' \
                OR COALESCE((SELECT r.event_type = 'message' FROM stream_events r \
@@ -526,9 +543,11 @@ macro_rules! at_rest_sql {
                              AND (r.payload->>'role' = 'assistant' \
                                   OR r.payload->>'type' = 'agentMessage'))) \
                    ORDER BY r.id DESC LIMIT 1), false)))"
+        )
     };
 }
 pub(crate) use at_rest_sql;
+pub(crate) use claude_turn_ended_sql;
 
 /// Waits only for a turn or an open prompt.
 pub const TIMERS_DUE_SQL: &str = concat!(

@@ -117,6 +117,9 @@ const SAYS: &str = "INSERT INTO stream_events (session_id, event_type, turn_id, 
      VALUES ($1, 'message', gen_random_uuid(), '{\"role\": \"assistant\", \"text\": \"Shall I go on?\"}')";
 const CALLS_A_TOOL: &str = "INSERT INTO stream_events (session_id, event_type, payload) \
      VALUES ($1, 'tool_use', '{}'::jsonb)";
+const FINISHES_A_TURN: &str = "INSERT INTO stream_events (session_id, event_type, turn_id, payload) \
+     VALUES ($1, 'message', gen_random_uuid(), \
+             '{\"role\":\"turn_annotation\",\"annotation\":\"turn_duration\"}')";
 const OPENS_A_PROMPT: &str = "INSERT INTO open_prompts (session_id, kind, request_id, event) \
      VALUES ($1, 'question', '', '{}'::jsonb)";
 const CLOSES_IT: &str = "DELETE FROM open_prompts WHERE session_id = $1";
@@ -175,6 +178,38 @@ async fn a_question_holds_a_webhook_but_not_the_users_message_or_the_agents_wake
         .await;
     assert!(claimable(&pool, lane).await, "the question was answered");
     assert_eq!(claim_batch(&pool, lane).await.unwrap()[0].body, "ticket moved");
+}
+
+#[tokio::test]
+async fn a_wake_waits_if_a_turn_starts_after_the_lane_was_claimed() {
+    let Some(pool) = pool("inbox_turn_after_lane_claim").await else { return };
+    let (lane, sid) = lane_with_events(&pool, "turn-after-lane-claim", &[]).await;
+    queue_the_users_message_and_a_wake(&pool, lane, &sid).await;
+    exec(&pool, "UPDATE sessions SET tempo = 'idle', agent_state = 'working' WHERE id = $1", &sid)
+        .await;
+    exec(&pool, FINISHES_A_TURN, &sid).await;
+    let lanes = claim_lanes(&pool, 1, only(lane)).await.unwrap();
+    assert_eq!(lanes.len(), 1, "the previous turn is over");
+
+    exec(&pool, "UPDATE sessions SET tempo = 'active' WHERE id = $1", &sid).await;
+    assert!(claim_batch(&pool, lane).await.unwrap().is_empty(), "a new turn is running");
+    exec(&pool, "UPDATE sessions SET status = 'inactive' WHERE id = $1", &sid).await;
+    release_lane(&pool, lane, lanes[0].claim_token).await.unwrap();
+    assert!(!claimable(&pool, lane).await, "an inactive session can still be mid-turn");
+    assert!(claim_batch(&pool, lane).await.unwrap().is_empty());
+
+    exec(&pool, "UPDATE sessions SET status = 'active', tempo = 'idle' WHERE id = $1", &sid).await;
+    exec(&pool, CALLS_A_TOOL, &sid).await;
+    assert!(!claimable(&pool, lane).await, "idle between tools is not a turn end");
+    assert!(claim_batch(&pool, lane).await.unwrap().is_empty());
+    exec(&pool, FINISHES_A_TURN, &sid).await;
+    exec(&pool, OPENS_A_PROMPT, &sid).await;
+    assert!(claim_batch(&pool, lane).await.unwrap().is_empty(), "a prompt is open");
+    exec(&pool, CLOSES_IT, &sid).await;
+    assert!(event_rows(&pool, lane).await.iter().all(|(s, a, _)| s == "pending" && *a == 0));
+    assert_eq!(claim_batch(&pool, lane).await.unwrap()[0].source, "human");
+    assert_eq!(claim_batch(&pool, lane).await.unwrap()[0].source, "timer");
+    assert!(claim_batch(&pool, lane).await.unwrap().is_empty());
 }
 
 #[tokio::test]
