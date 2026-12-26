@@ -78,4 +78,9 @@
 		gap: var(--sp-2) var(--sp-3);
 		margin-top: var(--sp-1);
 	}
+	@media (pointer: coarse) {
+		.answers {
+			--control-height-compact: 2.75rem;
+		}
+	}
 </style>
