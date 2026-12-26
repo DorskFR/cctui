@@ -59,6 +59,50 @@ pub fn live_pid_for_job(dir: &Path, job_id: &str) -> Option<i32> {
     None
 }
 
+/// A process the CLI registered for a job.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Worker {
+    pid: i32,
+    start: Option<String>,
+}
+
+impl Worker {
+    /// Without `/proc` a recycled pid counts as the worker.
+    fn is_gone(&self) -> bool {
+        !is_alive(self.pid)
+            || proc_start_of(self.pid)
+                .is_some_and(|now| self.start.as_ref().is_some_and(|start| *start != now))
+    }
+}
+
+/// Every process registered for `job_id`. Ask before it is told to end: the
+/// CLI takes its entry away while it may still be writing.
+pub fn workers_of(dir: &Path, job_id: &str) -> Vec<Worker> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .filter_map(|entry| {
+            let path = entry.path();
+            let json = path.extension().is_some_and(|e| e == "json");
+            let parsed: Entry =
+                serde_json::from_str(&json.then(|| std::fs::read_to_string(&path).ok())??).ok()?;
+            (parsed.job_id.as_deref() == Some(job_id)).then_some(())?;
+            Some(Worker { pid: parsed.pid_of(&path)?, start: parsed.proc_start })
+        })
+        .collect()
+}
+
+/// Whether every one of `workers` has ended within `limit`.
+pub async fn all_gone(workers: &[Worker], limit: std::time::Duration) -> bool {
+    let end = tokio::time::Instant::now() + limit;
+    while !workers.iter().all(Worker::is_gone) {
+        if tokio::time::Instant::now() >= end {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    true
+}
+
 /// Field 22 of `/proc/<pid>/stat` (start time in clock ticks). The `comm` field
 /// can contain spaces and parentheses, so parsing resumes after its last `)`.
 pub fn proc_start_of(pid: i32) -> Option<String> {
@@ -89,7 +133,7 @@ fn is_alive(pid: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, live_pid_for_job, proc_start_of};
+    use super::{Entry, Worker, all_gone, live_pid_for_job, proc_start_of, workers_of};
 
     fn write(dir: &std::path::Path, name: &str, body: &str) {
         std::fs::write(dir.join(name), body).unwrap();
@@ -115,6 +159,39 @@ mod tests {
 
         // A different job never matches.
         assert_eq!(live_pid_for_job(tmp.path(), "cafebabe"), None);
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_left_the_registry_is_waited_for_until_it_has_ended() {
+        let (none, long) = (std::time::Duration::ZERO, std::time::Duration::from_secs(10));
+        let tmp = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let start = proc_start_of(pid);
+        let entry = serde_json::json!({ "pid": pid, "jobId": "deadbeef", "procStart": start });
+        write(tmp.path(), &format!("{pid}.json"), &entry.to_string());
+        write(tmp.path(), "x.json", "not json");
+        let workers = workers_of(tmp.path(), "deadbeef");
+        assert_eq!(workers, [Worker { pid, start: start.clone() }]);
+        assert!(workers_of(tmp.path(), "cafebabe").is_empty());
+
+        std::fs::remove_file(tmp.path().join(format!("{pid}.json"))).unwrap();
+        assert_eq!(live_pid_for_job(tmp.path(), "deadbeef"), None, "off the list");
+        assert!(!all_gone(&workers, none).await, "but still there");
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            child.kill().unwrap();
+            child.wait().unwrap();
+        });
+        assert!(all_gone(&workers, long).await);
+        ends.join().unwrap();
+
+        let me = i32::try_from(std::process::id()).unwrap();
+        assert!(!all_gone(&[Worker { pid: me, start: None }], none).await, "no start: it counts");
+        if start.is_some() {
+            let recycled = Worker { pid: me, start: Some("999999999999".to_owned()) };
+            assert!(all_gone(&[recycled], none).await);
+        }
     }
 
     #[test]

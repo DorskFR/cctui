@@ -5,6 +5,9 @@ use super::{
 };
 use tracing::Instrument as _;
 
+/// How long an ended worker may take to be gone before its files are deleted.
+const WORKER_EXIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// What a removal needs once it leaves the driver loop.
 pub(super) struct Remover {
     pub(super) claude_bin: String,
@@ -191,12 +194,27 @@ impl Remover {
         }
     }
 
-    /// Fails while a process of the job is still there: it would write the
-    /// transcript anew.
-    pub(super) fn ensure_ended(short: &str) -> anyhow::Result<()> {
-        let alive = session_registry::default_dir()
-            .and_then(|dir| session_registry::live_pid_for_job(&dir, short));
-        anyhow::ensure!(alive.is_none(), "the worker of {short} is still running");
+    /// The processes of the job, as the CLI lists them now.
+    pub(super) fn workers(short: &str) -> Vec<session_registry::Worker> {
+        session_registry::default_dir()
+            .map(|dir| session_registry::workers_of(&dir, short))
+            .unwrap_or_default()
+    }
+
+    /// Fails while a process of the job is still there, one of `before` or a
+    /// new one: it would write the transcript anew.
+    pub(super) async fn ensure_ended(
+        short: &str,
+        before: &[session_registry::Worker],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            session_registry::all_gone(before, WORKER_EXIT).await,
+            "the worker of {short} has not ended"
+        );
+        anyhow::ensure!(
+            session_registry::all_gone(&Self::workers(short), std::time::Duration::ZERO).await,
+            "the worker of {short} is still running"
+        );
         Ok(())
     }
 

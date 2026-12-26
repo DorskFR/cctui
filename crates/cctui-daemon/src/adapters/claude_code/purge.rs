@@ -115,12 +115,16 @@ struct Found {
 impl Found {
     fn add(&mut self, meta: &Metadata) -> Result<(), PurgeKept> {
         let modified = meta.modified().map_err(|_| PurgeKept::Failed)?;
-        self.touched = self.touched.max(Some(modified));
+        self.add_as_of(meta, modified);
+        Ok(())
+    }
+
+    fn add_as_of(&mut self, meta: &Metadata, touched: SystemTime) {
+        self.touched = self.touched.max(Some(touched));
         if !meta.is_dir() {
             self.files += 1;
             self.bytes += meta.len();
         }
-        Ok(())
     }
 }
 
@@ -207,13 +211,44 @@ fn find(paths: &Paths) -> Result<Found, PurgeKept> {
         if !meta.is_file() {
             return Err(PurgeKept::Failed);
         }
-        found.add(&meta)?;
+        let modified = meta.modified().map_err(|_| PurgeKept::Failed)?;
+        let written = last_written(&paths.transcript).map_err(|_| PurgeKept::Failed)?;
+        found.add_as_of(&meta, written.unwrap_or(modified));
         found.transcript = true;
     }
     for dir in &paths.dirs {
         find_dir(dir, &mut found)?;
     }
     Ok(found)
+}
+
+/// How much of a transcript's end is read for its last date.
+const TAIL: u64 = 4 << 20;
+
+/// When the transcript was last added to, by its own lines. The CLI sets the
+/// file's time anew every hour while the session is open, and writes nothing.
+/// `None`: the lines do not say, so the file's time counts.
+fn last_written(path: &Path) -> std::io::Result<Option<SystemTime>> {
+    let mut file = std::fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(TAIL);
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)?;
+    if tail.pop() != Some(b'\n') {
+        return Ok(None);
+    }
+    for line in tail.rsplit(|b| *b == b'\n') {
+        let Ok(line) = serde_json::from_slice::<serde_json::Value>(line) else { return Ok(None) };
+        let word = |key: &str| line.get(key).and_then(serde_json::Value::as_str);
+        if let Some(date) = word("timestamp") {
+            let date = chrono::DateTime::parse_from_rfc3339(date).ok();
+            return Ok(date.map(SystemTime::from));
+        }
+        if !word("type").is_some_and(|t| NO_TURN.contains(&t)) {
+            return Ok(None);
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the transcript goes on behind what the server has of it.
