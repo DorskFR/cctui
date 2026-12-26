@@ -180,8 +180,8 @@ mod tests {
         append(&new);
         let short = "s".to_owned();
         let mut watch = FileWatch::open();
-        watch.follow([(&short, old.as_path())].into_iter());
-        watch.follow([(&short, new.as_path())].into_iter());
+        watch.follow(std::iter::once((&short, old.as_path())));
+        watch.follow(std::iter::once((&short, new.as_path())));
         append(&old);
         assert!(grown(&mut watch).await.is_empty());
         append(&new);
