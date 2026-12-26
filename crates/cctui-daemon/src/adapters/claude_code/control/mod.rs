@@ -1933,7 +1933,8 @@ impl SessionDriver for Driver {
         command_id: Option<uuid::Uuid>,
         session_id: Option<uuid::Uuid>,
     ) -> CommandOutcome {
-        if let Some(refusal) = crate::machine_health::spawn_refusal() {
+        let working_dir = spec.working_dir.as_deref().unwrap_or_default();
+        if let Some(refusal) = crate::machine_health::spawn_refusal(working_dir) {
             tracing::error!(%refusal, "claude spawn: refusing on a machine with denied grants");
             anyhow::bail!("{refusal}");
         }

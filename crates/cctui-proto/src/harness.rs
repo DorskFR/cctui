@@ -209,12 +209,50 @@ impl MachineHealth {
         }
     }
 
-    /// Why a spawn on this machine must not start, naming the fix. `None`
-    /// lets it proceed.
+    /// Why a session in `working_dir` must not start on this machine, naming the
+    /// fix. `None` lets it proceed: a blocked folder stops only what works inside it.
     #[must_use]
-    pub fn refusal(&self, machine: &str) -> Option<String> {
-        let detail = self.detail()?;
-        Some(format!("{}\n{detail}", machine_health_fix(machine)))
+    pub fn refusal(&self, machine: &str, working_dir: &str) -> Option<String> {
+        match self {
+            Self::Ok => None,
+            Self::NetworkDenied { detail } => {
+                Some(format!("{}\n{detail}", machine_health_fix(machine)))
+            }
+            Self::FolderDenied { detail } => {
+                let folder = denied_folders(detail).find(|f| lies_in(working_dir, f))?;
+                Some(format!(
+                    "macOS blocks {folder} for cctui on {machine}: run `cctui-daemon service \
+                     install` there once and switch on Full Disk Access, which then outlasts \
+                     updates, or start the session in another folder\n{detail}"
+                ))
+            }
+        }
+    }
+}
+
+const DENIED_FOLDER: &str = "list ";
+
+/// What a probe says about its blocked folders, read back by [`denied_folders`].
+#[must_use]
+pub fn folders_detail<'a>(denied: impl Iterator<Item = (&'a str, String)>) -> String {
+    let each = denied.map(|(folder, why)| format!("{DENIED_FOLDER}{folder}: {why}"));
+    each.collect::<Vec<_>>().join("; ")
+}
+
+fn denied_folders(detail: &str) -> impl Iterator<Item = &str> {
+    detail
+        .split("; ")
+        .filter_map(|one| one.strip_prefix(DENIED_FOLDER)?.split_once(": ").map(|(f, _)| f))
+}
+
+/// Whether `dir` is `folder` or below it. A Mac's disk ignores case, and `~` is the
+/// home the probed folder stands in.
+fn lies_in(dir: &str, folder: &str) -> bool {
+    let (dir, folder) = (dir.trim().to_lowercase(), folder.to_lowercase());
+    let folder = std::path::Path::new(&folder);
+    match (dir.strip_prefix("~/"), folder.file_name()) {
+        (Some(below_home), Some(name)) => std::path::Path::new(below_home).starts_with(name),
+        _ => std::path::Path::new(&dir).starts_with(folder),
     }
 }
 
@@ -398,18 +436,50 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_folder_refuses_only_the_sessions_inside_it() {
+        let detail = folders_detail(
+            [
+                ("/Users/me/Documents", "EPERM".to_owned()),
+                ("/Users/me/Downloads", "access blocked: no answer within 5s".to_owned()),
+            ]
+            .into_iter(),
+        );
+        let denied = MachineHealth::FolderDenied { detail };
+        for inside in [
+            "/Users/me/Downloads",
+            "/Users/me/Downloads/a/b",
+            "/users/me/downloads/",
+            "~/Downloads/a",
+            "/Users/me/Documents/x",
+        ] {
+            let refusal = denied.refusal("mac", inside).unwrap_or_default();
+            assert!(refusal.contains("on mac:"), "{inside}: {refusal}");
+            assert!(refusal.contains("`cctui-daemon service install`"), "{refusal}");
+        }
+        for outside in
+            ["/Users/me", "~", "~/code", "/Users/me/Downloads2", "/Users/you/Downloads", "/tmp", ""]
+        {
+            assert_eq!(denied.refusal("mac", outside), None, "{outside}");
+        }
+        let reported = "list /Users/me/Downloads: access blocked: no answer within 5s";
+        let by_an_older_daemon = MachineHealth::FolderDenied { detail: reported.to_owned() };
+        assert!(by_an_older_daemon.refusal("mac", "/Users/me/code").is_none());
+        assert!(by_an_older_daemon.refusal("mac", "/Users/me/Downloads").is_some());
+    }
+
+    #[test]
     fn a_health_verdict_round_trips_and_only_a_denial_refuses() {
-        let denied = MachineHealth::FolderDenied { detail: "~/Documents: EPERM".to_owned() };
+        let denied = MachineHealth::NetworkDenied { detail: "connect: EHOSTUNREACH".to_owned() };
         let json = serde_json::to_string(&denied).unwrap();
-        assert!(json.contains(r#""state":"folder_denied""#), "{json}");
+        assert!(json.contains(r#""state":"network_denied""#), "{json}");
         assert_eq!(serde_json::from_str::<MachineHealth>(&json).unwrap(), denied);
         assert_eq!(serde_json::to_string(&MachineHealth::Ok).unwrap(), r#"{"state":"ok"}"#);
 
-        assert!(MachineHealth::Ok.refusal("m2pro").is_none());
-        let refusal = denied.refusal("m2pro").unwrap();
+        assert!(MachineHealth::Ok.refusal("m2pro", "/x").is_none());
+        let refusal = denied.refusal("m2pro", "/x").unwrap();
         assert!(refusal.contains("on m2pro"), "{refusal}");
         assert!(refusal.contains("`cctui-daemon doctor --grant`"), "{refusal}");
-        assert!(refusal.ends_with("~/Documents: EPERM"), "{refusal}");
+        assert!(refusal.ends_with("connect: EHOSTUNREACH"), "{refusal}");
 
         let old: HarnessReport = serde_json::from_str(r#"{"outcomes":[]}"#).unwrap();
         assert!(old.health.is_none(), "a daemon that does not probe is not unhealthy");

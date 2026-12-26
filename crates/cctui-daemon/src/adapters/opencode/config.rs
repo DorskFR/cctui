@@ -162,9 +162,8 @@ const QUIET_STDERR: [&str; 3] = ["2>/dev/null", "2> /dev/null", "2>&1"];
 /// program. `rg` is left to the `grep` tool, as its `--pre` runs one too. Each
 /// exception also sorts after the rule it narrows, for a map without an order.
 ///
-/// opencode 2 refuses a redirection anywhere in the line. opencode 1 shows a rule
-/// only the one that stands right behind a single command, not that of a
-/// pipeline, a list or a group.
+/// A rule sees only a redirection that stands right behind a single command, not
+/// that of a pipeline, a list or a group: [`READ_ONLY_SHELL`] refuses those.
 fn reviewer_bash() -> Value {
     let mut rules = serde_json::Map::new();
     let mut rule = |pattern: String, action: &str| {
@@ -220,6 +219,22 @@ fn reviewer_bash() -> Value {
     Value::Object(rules)
 }
 
+/// The shell of an agent that only reads: bash's restricted mode opens no file for
+/// writing, wherever the redirection stands. Dropping error output is let through
+/// on a descriptor that is open already.
+const READ_ONLY_SHELL: &str = r#"#!/bin/sh
+for command in "$@"; do :; done
+exec 3>/dev/null
+command=$(printf '%s' "$command" | sed 's#2>[[:space:]]*/dev/null#2>\&3#g')
+exec bash --noprofile --norc -r -c "$command"
+"#;
+
+/// Whether this config locks `agent` down to reading.
+#[must_use]
+pub fn only_reads(agent: Option<&str>) -> bool {
+    matches!(agent, Some(REVIEWER_AGENT | STOCK_AGENT))
+}
+
 fn reviewer_external_directory() -> Value {
     let mut rules = serde_json::Map::new();
     rules.insert("*".to_owned(), json!("deny"));
@@ -235,6 +250,8 @@ fn reviewer_permission() -> Value {
         "webfetch": "deny",
         "websearch": "deny",
         "task": "deny",
+        // Runs JavaScript with an HTTP client of its own.
+        "execute": "deny",
         "question": "deny",
         "doom_loop": "deny",
         "external_directory": reviewer_external_directory(),
@@ -356,6 +373,16 @@ impl SessionHome {
             ("XDG_CACHE_HOME".to_owned(), self.home.join(".cache").display().to_string()),
             ("XDG_STATE_HOME".to_owned(), self.home.join(".local/state").display().to_string()),
         ]
+    }
+
+    /// Writes the shell for an agent that only reads and returns its path.
+    pub fn read_only_shell(&self) -> Result<PathBuf> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = self.home.join("read-only-shell");
+        cctui_proto::util::write_private(&path, READ_ONLY_SHELL.as_bytes())
+            .and_then(|()| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)))
+            .with_context(|| format!("write {}", path.display()))?;
+        Ok(path)
     }
 
     pub fn write_config(&self, config: &Value) -> Result<()> {
@@ -663,6 +690,52 @@ mod tests {
         ] {
             assert!(!bash_allows(command), "{command}");
         }
+    }
+
+    #[test]
+    fn the_read_only_shell_reads_and_opens_no_file_for_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = SessionHome::open(&tmp.path().join("root"), "k").unwrap();
+        let shell = home.read_only_shell().unwrap();
+        assert_eq!(mode(&shell), 0o700);
+        let work = tmp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(work.join("a.txt"), "one\ntwo\n").unwrap();
+        let run = |command: &str| {
+            let mut shell = std::process::Command::new(&shell);
+            let out = shell.args(["-l", "-c", command]).current_dir(&work).output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        for (command, said) in [
+            ("cat a.txt | head -1", "one\n"),
+            ("cat a.txt | grep two 2>/dev/null", "two\n"),
+            ("cat missing 2> /dev/null; echo \"it's\" 'over'", "it's over\n"),
+            ("cat a.txt 2>&1 | tail -1", "two\n"),
+        ] {
+            assert_eq!(run(command), (true, said.to_owned()), "{command}");
+        }
+        for command in [
+            "cat a.txt | head -1 > f",
+            "cat a.txt | head -1 >> a.txt",
+            "{ cat a.txt; } > f",
+            "(cat a.txt) >| f",
+            "true && cat a.txt &> f",
+            "cat a.txt | cat 2>f",
+            "set +r; echo x > f",
+            "/bin/cp a.txt f",
+            "exec cp a.txt f",
+        ] {
+            assert!(!run(command).0, "{command}");
+        }
+        let left: Vec<_> = std::fs::read_dir(&work).unwrap().map(|f| f.unwrap().path()).collect();
+        assert_eq!(left, [work.join("a.txt")]);
+        assert_eq!(std::fs::read_to_string(work.join("a.txt")).unwrap(), "one\ntwo\n");
+    }
+
+    #[test]
+    fn only_the_locked_down_agents_get_the_read_only_shell() {
+        assert!(only_reads(Some(REVIEWER_AGENT)) && only_reads(Some(STOCK_AGENT)));
+        assert!(!only_reads(Some(BUILDER_AGENT)) && !only_reads(None));
     }
 
     #[test]

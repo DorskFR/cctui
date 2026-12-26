@@ -215,6 +215,7 @@ pub trait SessionsDispatch: Send + Sync + 'static {
         &self,
         machine_uuid: Uuid,
         requested: Option<&str>,
+        working_dir: &str,
     ) -> impl Future<Output = Result<String, (StatusCode, Json<ApiError>)>> + Send;
     fn persist_spawn_capability(
         &self,

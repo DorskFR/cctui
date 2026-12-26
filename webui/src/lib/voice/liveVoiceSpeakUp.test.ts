@@ -30,16 +30,15 @@ async function call() {
 		mime: () => 'audio/ogg',
 		envelope: async () => null,
 		createAudio: () => {
-			const a = {
+			const a: (typeof audios)[number] = {
 				src: '',
 				blob: '',
 				playbackRate: 1,
 				onended: null,
 				onerror: null,
-				play: async () => {},
+				play: async () => void audios.push(a),
 				pause: () => {}
 			};
-			audios.push(a);
 			return a;
 		},
 		createUrl: () => 'blob:x',

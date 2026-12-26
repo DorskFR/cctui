@@ -395,10 +395,17 @@ impl OpenCodeSession {
             .or(self.params.cfg.default_model.as_deref())
             .and_then(ModelRef::parse);
         let home = SessionHome::open(&self.params.cfg.state_root, &self.params.key)?;
-        home.write_config(&super::config::with_agent_mcp(
+        let mut config = super::config::with_agent_mcp(
             session_config(model.as_ref(), &self.params.env, &self.params.skill_roots),
             self.params.agent_mcp.as_ref(),
-        ))?;
+        );
+        let shell = super::config::only_reads(self.agent().as_deref())
+            .then(|| home.read_only_shell())
+            .transpose()?;
+        if let Some(shell) = &shell {
+            config["shell"] = serde_json::json!(shell);
+        }
+        home.write_config(&config)?;
 
         let port = free_port(&self.params.cfg.hostname)?;
         let password = Uuid::new_v4().to_string();
@@ -414,6 +421,9 @@ impl OpenCodeSession {
         }
         for (k, v) in home.env() {
             cmd.env(k, v);
+        }
+        if let Some(shell) = &shell {
+            cmd.env("SHELL", shell);
         }
         cmd.env("OPENCODE_SERVER_PASSWORD", &password);
         crate::childenv::ScrubChildEnv::scrub_child_env(&mut cmd);

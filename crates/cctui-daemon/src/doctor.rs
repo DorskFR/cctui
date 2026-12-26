@@ -53,15 +53,59 @@ async fn claude_versions() -> ClaudeVersions {
     }
 }
 
-fn print_health(verdict: &MachineHealth) {
+fn in_words(verdict: &MachineHealth) -> String {
     match verdict {
-        MachineHealth::Ok => println!("machine health: ok"),
-        MachineHealth::FolderDenied { detail } => {
-            println!("machine health: folder access denied ({detail})");
+        MachineHealth::Ok => "ok".to_owned(),
+        MachineHealth::FolderDenied { detail } => format!("folder access denied ({detail})"),
+        MachineHealth::NetworkDenied { detail } => format!("network denied ({detail})"),
+    }
+}
+
+fn print_health(verdict: &MachineHealth) {
+    println!("{FOLDER_VERDICT}{}", in_words(verdict));
+}
+
+/// What the running daemon finds when it probes again: that is what refuses a
+/// session. `None` when no daemon runs.
+async fn ask_the_daemon() -> Option<MachineHealth> {
+    crate::runtime::read().filter(|rt| crate::runtime::pid_alive(rt.pid))?;
+    let verdict = machine_health::ask_the_daemon().await;
+    match &verdict {
+        Some(verdict) => println!("the running daemon: {}", in_words(verdict)),
+        None => println!(
+            "the running daemon: no answer; it checks by itself every 10 minutes, or restart it"
+        ),
+    }
+    verdict
+}
+
+/// How to end what the running daemon reports, for good where that is possible.
+fn way_out(verdict: &MachineHealth, launcher: Option<(&Path, bool)>) -> Option<String> {
+    match (verdict, launcher) {
+        (MachineHealth::Ok, _) => None,
+        (MachineHealth::NetworkDenied { .. }, _) => Some(
+            "allow cctui-daemon and claude under System Settings → Privacy & Security → Local \
+             Network"
+                .to_owned(),
+        ),
+        (MachineHealth::FolderDenied { .. }, Some((bundle, installed))) => {
+            let install = "every update of the daemon drops this access until the launcher is \
+                           there: run `cctui-daemon service install` once, then\n";
+            let install = if installed { "" } else { install };
+            Some(format!("{install}{}", crate::launcher::full_disk_access_fix(bundle)))
         }
-        MachineHealth::NetworkDenied { detail } => {
-            println!("machine health: network denied ({detail})");
-        }
+        (MachineHealth::FolderDenied { .. }, None) => Some(
+            "allow cctui-daemon under System Settings → Privacy & Security → Files and Folders"
+                .to_owned(),
+        ),
+    }
+}
+
+fn print_way_out(verdict: &MachineHealth) {
+    let bundle = crate::launcher::bundle_path();
+    let launcher = bundle.as_deref().map(|b| (b, crate::launcher::is_current(b)));
+    if let Some(steps) = way_out(verdict, launcher) {
+        println!("\n{steps}");
     }
 }
 
@@ -231,14 +275,17 @@ pub async fn run_doctor(config_path: &Path, opts: Opts) -> anyhow::Result<()> {
         println!("probing folder {}", f.display());
     }
     let verdict = machine_health::probe(folders, server_url.as_deref()).await;
-    print_health(&verdict);
+    println!("from this terminal: {}", in_words(&verdict));
+    let by_the_daemon = ask_the_daemon().await;
     let left_to_do = check_launcher().await;
     let local_network = local_network::check(server_url.as_deref()).await;
     if let Some(check) = &local_network {
         local_network::print(check);
     }
-    if let Some(steps) = left_to_do {
-        println!("\n{steps}");
+    match (&by_the_daemon, left_to_do) {
+        (Some(verdict), _) if !verdict.is_ok() => print_way_out(verdict),
+        (_, Some(steps)) => println!("\n{steps}"),
+        _ => {}
     }
 
     if !opts.grant {
@@ -254,13 +301,11 @@ pub async fn run_doctor(config_path: &Path, opts: Opts) -> anyhow::Result<()> {
     relaunch_claude_daemon(&claude).await;
     relaunch_self(opts.yes);
     tokio::time::sleep(RELAUNCH_SETTLE).await;
-    let after = machine_health::probe(machine_health::probe_folders(), server_url.as_deref()).await;
-    print_health(&after);
-    if !after.is_ok() {
-        println!(
-            "still denied: open System Settings → Privacy & Security and allow cctui-daemon and \
-             claude under Local Network and the listed folders"
-        );
+    if let Some(after) = ask_the_daemon().await
+        && !after.is_ok()
+    {
+        println!("still denied");
+        print_way_out(&after);
     }
     if local_network.is_some()
         && let Some(check) = local_network::check(server_url.as_deref()).await
@@ -286,6 +331,21 @@ mod tests {
             folder_verdict("machine health: folder access denied (x)\nmore").as_deref(),
             Some("folder access denied (x)")
         );
+    }
+
+    #[test]
+    fn a_blocked_folder_names_the_way_that_outlasts_updates() {
+        let folder = MachineHealth::FolderDenied { detail: "list /d: EPERM".into() };
+        let bundle = Path::new("/Applications/L.app");
+        let missing = way_out(&folder, Some((bundle, false))).unwrap();
+        assert!(missing.contains("`cctui-daemon service install` once"), "{missing}");
+        assert!(missing.contains("Full Disk Access"), "{missing}");
+        let there = way_out(&folder, Some((bundle, true))).unwrap();
+        assert!(!there.contains("service install") && there.contains("/Applications/L.app"));
+        assert!(way_out(&folder, None).unwrap().contains("Files and Folders"));
+        let network = MachineHealth::NetworkDenied { detail: "x".into() };
+        assert!(way_out(&network, Some((bundle, true))).unwrap().contains("Local Network"));
+        assert_eq!(way_out(&MachineHealth::Ok, Some((bundle, false))), None);
     }
 
     #[test]
