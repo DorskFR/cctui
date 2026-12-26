@@ -576,22 +576,36 @@ impl Driver {
         }
     }
 
-    /// Whether a text watcher waits on any pinned session.
-    pub(super) fn has_text_watch(&self) -> bool {
-        self.transcript_locations.values().any(|l| crate::text_deltas::wanted(&l.local_id))
+    /// Somebody waits for what this session says next, and no file event will tell.
+    fn hurried(&self, short: &str, local_id: &str) -> bool {
+        !self.files.covers(short)
+            && (crate::text_deltas::wanted(local_id) || self.spoken_to.contains_key(local_id))
     }
 
-    /// Tails only the sessions a text watcher waits on, between polls, so a
-    /// finished block reaches it without waiting for the next `list`.
-    pub(super) async fn tail_watched(&mut self) {
+    pub(super) fn has_tail_to_hurry(&self) -> bool {
+        self.transcript_locations.iter().any(|(short, l)| self.hurried(short, &l.local_id))
+    }
+
+    /// Between polls, so a finished block does not wait for the next `list`.
+    pub(super) async fn tail_hurried(&mut self) {
+        let hurried: std::collections::HashSet<String> = self
+            .transcript_locations
+            .iter()
+            .filter(|(short, l)| self.hurried(short, &l.local_id))
+            .map(|(short, _)| short.clone())
+            .collect();
+        self.tail_only(|short| hurried.contains(short)).await;
+    }
+
+    pub(super) async fn tail_only(&mut self, wanted: impl Fn(&str) -> bool) {
         if self.awaits_marks() {
             return;
         }
         let locations: Vec<TranscriptLocation> = self
             .transcript_locations
-            .values()
-            .filter(|l| crate::text_deltas::wanted(&l.local_id))
-            .cloned()
+            .iter()
+            .filter(|(short, _)| wanted(short))
+            .map(|(_, location)| location.clone())
             .collect();
         let mut dirty_offsets = false;
         for loc in locations {
@@ -600,6 +614,12 @@ impl Driver {
         if dirty_offsets {
             self.offsets.flush();
         }
+    }
+
+    pub(super) fn follow_files(&mut self) {
+        self.spoken_to.retain(|_, at| at.elapsed() < super::ANSWER_AWAITED);
+        let files = self.transcript_locations.iter();
+        self.files.follow(files.map(|(short, location)| (short, location.path.as_path())));
     }
 
     /// Emits what `loc` gained since its offset; true when the offset moved.

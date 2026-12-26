@@ -16,10 +16,31 @@ const QUESTION_TEXT: &str = "Not taken yet: Claude Code asks something in its te
 const OUT_OF_SIGHT_TEXT: &str = "cctui cannot see whether the last message was taken. Look into \
      the terminal before you send it again.";
 
+const NOT_BACK_TEXT: &str = "Not delivered: the session was restarting and did not come back in \
+     time. Send the last message again.";
+
+const NOT_STARTED_TEXT: &str = "Not delivered: the session could not be started again. Send the \
+     last message again.";
+
+/// How long a message waits for a worker that Claude Code is starting again.
+const COMES_BACK: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 600 } else { 120_000 });
+
+/// The worker died and Claude Code starts it again. What it refuses until then never arrives, so
+/// sending it once more cannot deliver it twice.
+fn is_restarting(err: &anyhow::Error) -> bool {
+    err.to_string().starts_with("daemon op failed: ERESPAWNING")
+}
+
 /// The worker ended with the message still in its input line.
 #[derive(Debug, thiserror::Error)]
 #[error("message not sent: the session ended while it stood in the input line")]
 pub(super) struct NotTaken;
+
+/// The worker did not come back, and nothing was typed.
+#[derive(Debug, thiserror::Error)]
+#[error("message not sent: the session was restarting and did not come back in time")]
+pub(super) struct NotBack;
 
 /// Whether `job` sits on an open `AskUserQuestion` form. Without hooks such a
 /// form is invisible to cctui except through the roster.
@@ -411,6 +432,15 @@ impl ReplyJob {
         let _ = self.launcher.events.send(lost).await;
     }
 
+    /// A sender whose page is closed, or a program, never hears of the command's failure.
+    pub(super) async fn say_undelivered(&self, err: &anyhow::Error) {
+        if err.is::<NotBack>() {
+            self.say_in_timeline(NOT_BACK_TEXT).await;
+        } else if err.is::<WorkerDown>() {
+            self.say_in_timeline(NOT_STARTED_TEXT).await;
+        }
+    }
+
     async fn resolved(&self) {
         let local_id = self.local_id.clone();
         let events = &self.launcher.events;
@@ -540,14 +570,7 @@ impl ReplyJob {
         if self.blocked && !had_pending_ask && socket::menu_is_open(sock, short).await {
             self.wait_for_answer().await?;
         }
-        // Baseline before the reply op: a build that auto-submits multiline
-        // replies grows the transcript immediately, and a later baseline would
-        // hide that submit from the confirm loop.
-        let confirm = self.submit_confirm();
-        let sent_at = chrono::Utc::now().timestamp_millis();
-        let resp: serde_json::Value =
-            socket::call(sock, &json!({"proto":1,"op":"reply","short":short,"text":text})).await?;
-        tracing::debug!(?resp, %short, "reply ack");
+        let (confirm, sent_at) = self.reply_once_it_runs().await?;
         hop("reply op acked");
         let submitted = if text.contains('\n') {
             if spoken && self.prompt_taken(&confirm, sent_at).await {
@@ -569,6 +592,61 @@ impl ReplyJob {
             socket::note_composer_emptied(short, epoch, self.started);
         }
         Ok(())
+    }
+
+    /// The `reply` op, tried again while the worker is starting. Returns what a submit is
+    /// confirmed by and when the text went out.
+    async fn reply_once_it_runs(&self) -> anyhow::Result<(socket::SubmitConfirm, i64)> {
+        const AGAIN: std::time::Duration =
+            std::time::Duration::from_millis(if cfg!(test) { 20 } else { 500 });
+        let (sock, short) = (self.sock.as_path(), self.short.as_str());
+        let request = json!({"proto":1,"op":"reply","short":short,"text":self.text});
+        let since = tokio::time::Instant::now();
+        let mut waited = false;
+        loop {
+            // Baseline before the reply op: a build that auto-submits multiline
+            // replies grows the transcript immediately, and a later baseline would
+            // hide that submit from the confirm loop. A worker that came back wrote
+            // lines of its own, and is no longer in the middle of a turn.
+            let confirm = self.submit_confirm(self.busy && !waited);
+            let sent_at = chrono::Utc::now().timestamp_millis();
+            match socket::call::<serde_json::Value>(sock, &request).await {
+                Err(err) if is_restarting(&err) => {}
+                sent => {
+                    if waited {
+                        self.patience.iter().for_each(super::lanes::Patience::end);
+                        let ms = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        tracing::info!(%short, ms, ok = sent.is_ok(), "message waited for a restart");
+                    }
+                    let resp = sent?;
+                    tracing::debug!(?resp, %short, "reply ack");
+                    return Ok((confirm, sent_at));
+                }
+            }
+            if !waited && let Some(patience) = &self.patience {
+                self.begin_waiting(patience).await;
+            }
+            waited = true;
+            if since.elapsed() >= COMES_BACK {
+                self.patience.iter().for_each(super::lanes::Patience::end);
+                return Err(NotBack.into());
+            }
+            let stopped = async {
+                match &self.patience {
+                    Some(patience) => patience.stop.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = stopped => return Err(super::lanes::CalledOff.into()),
+                () = tokio::time::sleep(AGAIN) => {}
+            }
+            // Claude Code may give the restart up: then the worker is started from here.
+            self.launcher
+                .resume_if_hibernated(sock, short, &self.local_id, &self.env)
+                .await
+                .map_err(WorkerDown)?;
+        }
     }
 
     /// Wait for a message that `failed` to submit: no confirmation while it stands in the input
@@ -695,8 +773,8 @@ impl ReplyJob {
     /// emptying when mid-turn (a submit only queues the message, so the
     /// transcript won't grow and the spinner repaints either way), repaint when
     /// no transcript can be located.
-    fn submit_confirm(&self) -> socket::SubmitConfirm {
-        if self.busy {
+    fn submit_confirm(&self, busy: bool) -> socket::SubmitConfirm {
+        if busy {
             return socket::SubmitConfirm::Composer;
         }
         let path = self.pinned_transcript.clone().or_else(|| {
@@ -1684,6 +1762,95 @@ mod refused_tests {
             let more = std::time::Duration::from_millis(50);
             assert!(tokio::time::timeout(more, listener.accept()).await.is_err(), "{text:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
+
+    const RESTARTING: &str =
+        "{\"ok\":false,\"code\":\"ERESPAWNING\",\"error\":\"the session is still starting\"}\n";
+
+    /// Refuses the first `refused` replies as claude 2.1.358 does; returns every op it got.
+    fn restarting_daemon(
+        sock: &std::path::Path,
+        refused: usize,
+    ) -> (tokio::task::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::UnixListener::bind(sock).unwrap();
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&ops);
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                tokio::io::BufReader::new(read).read_line(&mut line).await.unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let op = request["op"].as_str().unwrap().to_owned();
+                let ack = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(op.clone());
+                    let replies = seen.iter().filter(|op| *op == "reply").count();
+                    if op == "reply" && replies <= refused {
+                        RESTARTING
+                    } else {
+                        "{\"ok\":true,\"alive\":true}\n"
+                    }
+                };
+                write.write_all(ack.as_bytes()).await.unwrap();
+            }
+        });
+        (server, ops)
+    }
+
+    async fn send(refused: usize) -> (anyhow::Result<()>, usize, Vec<String>) {
+        let (driver, mut events) = super::super::test_support::driver();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let (server, ops) = restarting_daemon(&sock, refused);
+        let short = format!("s-{}", uuid::Uuid::new_v4());
+        let mut job = driver.reply_job_for(
+            &sock,
+            &short,
+            "sess",
+            "hi",
+            None,
+            std::collections::BTreeMap::default(),
+        );
+        job.busy = true;
+        let sent = Box::pin(job.deliver()).await;
+        if let Err(err) = &sent {
+            job.say_undelivered(err).await;
+        }
+        server.abort();
+        let mut said = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let AdapterEvent::Message { payload, .. } = event {
+                said.push(payload["text"].as_str().unwrap().to_owned());
+            }
+        }
+        let replies = ops.lock().unwrap().iter().filter(|op| *op == "reply").count();
+        (sent, replies, said)
+    }
+
+    #[tokio::test]
+    async fn a_message_waits_for_the_restart_and_arrives_once() {
+        let (sent, replies, said) = send(3).await;
+        sent.unwrap();
+        assert_eq!((replies, said), (4, Vec::new()), "three refused, one taken");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_does_not_come_back_returns_the_message_visibly() {
+        let (sent, _, said) = send(usize::MAX).await;
+        let err = sent.unwrap_err();
+        assert!(err.is::<NotBack>(), "{err}");
+        assert_eq!(said, [NOT_BACK_TEXT]);
     }
 }
 
