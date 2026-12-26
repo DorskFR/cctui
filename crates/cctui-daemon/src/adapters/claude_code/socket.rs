@@ -661,6 +661,11 @@ async fn probe_composer(socket: &Path, short: &str) -> composer::ComposerState {
     composer::composer_state(&probe_screen(socket, short).await)
 }
 
+/// The text of the menu `short` shows, `None` for any other screen.
+pub(super) async fn menu_on_screen(socket: &Path, short: &str) -> Option<String> {
+    composer::menu_text(&probe_screen(socket, short).await)
+}
+
 /// A fresh full-screen repaint, empty when it cannot be had in time.
 async fn probe_screen(socket: &Path, short: &str) -> String {
     /// How long the probe collects bytes for its frame.
@@ -755,8 +760,12 @@ pub enum TrustScreen {
 /// Probe the screen for Claude Code's folder-trust dialog, and with `accept`
 /// press its accept option on the same attach, so nothing the worker draws
 /// can slip in between the check and the keys. Keys only ever go to a screen
-/// whose last drawn text is that dialog.
-pub async fn attach_trust_dialog(socket: &Path, short: &str, accept: bool) -> Result<TrustScreen> {
+/// whose last drawn text is that dialog, asking for what the user agreed to.
+pub(super) async fn attach_trust_dialog(
+    socket: &Path,
+    short: &str,
+    accept: Option<super::trust_prompt::Scope>,
+) -> Result<TrustScreen> {
     const WINDOW: Duration = wait_ms(1500);
     const QUIET: Duration = wait_ms(300);
     const BOUND: Duration = wait_ms(5000);
@@ -764,10 +773,13 @@ pub async fn attach_trust_dialog(socket: &Path, short: &str, accept: bool) -> Re
     tokio::time::timeout(BOUND, async {
         let (mut reader, mut write_half) = attach_handshake(socket, short).await?;
         let frame = read_frame(&mut reader, WINDOW, QUIET).await?;
-        let Some(keys) = super::trust_prompt::accept_keys_on_screen(&frame) else {
+        let Some((scope, keys)) = super::trust_prompt::dialog_on_screen(&frame) else {
             return Ok(TrustScreen::Other);
         };
-        if accept {
+        if let Some(agreed) = accept {
+            if scope != agreed {
+                return Ok(TrustScreen::Other);
+            }
             note_foreign_keys(short);
             let chunks: Vec<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
             write_paced(&mut write_half, &chunks).await?;

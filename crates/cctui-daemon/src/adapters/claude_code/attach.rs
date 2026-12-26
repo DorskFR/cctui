@@ -88,6 +88,8 @@ pub(super) struct AttachSnapshot {
     pub trust_prompt: bool,
     /// The keys that accept that dialog.
     pub trust_keys: super::trust_prompt::Keys,
+    /// What a Yes to that dialog covers.
+    pub trust_scope: super::trust_prompt::Scope,
     /// The session is past its startup, so the folder-trust dialog cannot
     /// appear any more and the PTY stream is no longer searched for it.
     pub trust_disarmed: bool,
@@ -156,6 +158,20 @@ impl AttachManager {
             tracing::debug!(%short, "folder-trust detection disarmed");
             s.trust_disarmed = true;
             s.trust_prompt = false;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_quiet_since(&self, short: &str, at: SystemTime) {
+        if let Ok(mut m) = self.status.lock() {
+            m.entry(short.to_owned()).or_default().last_output_at = Some(at);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_trust_scope(&self, short: &str, scope: super::trust_prompt::Scope) {
+        if let Ok(mut m) = self.status.lock() {
+            m.entry(short.to_owned()).or_default().trust_scope = scope;
         }
     }
 
@@ -280,10 +296,11 @@ impl AttachTask {
         }
         let Some(visible) = detector.feed(bytes) else { return };
         tracing::info!(short = %self.short, visible, "folder-trust dialog");
-        let keys = detector.accept_keys();
+        let (keys, scope) = (detector.accept_keys(), detector.scope());
         self.note(|s| {
             s.trust_prompt = visible;
             s.trust_keys = keys;
+            s.trust_scope = scope;
             s.trust_disarmed = !visible;
         });
     }

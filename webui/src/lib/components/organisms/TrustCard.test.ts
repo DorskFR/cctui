@@ -98,6 +98,14 @@ describe('TrustCard', () => {
 		expect(onrespond).toHaveBeenCalledWith('s1#perm1', false, 'cancel');
 	});
 
+	it('says that a Yes covers the whole repository, and only then', async () => {
+		await render();
+		expect(card().textContent).not.toContain(m.trust_covers_repository());
+		if (comp) unmount(comp);
+		await render({ input_preview: '{"cwd":"/home/alice/widgets","covers":"repository"}' });
+		expect(card().textContent).toContain(m.trust_covers_repository());
+	});
+
 	it('falls back to a generic question without a cwd', async () => {
 		await render({ input_preview: '' });
 		expect(card().textContent).toContain(m.trust_question_unknown());
