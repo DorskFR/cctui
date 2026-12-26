@@ -436,6 +436,7 @@ async fn every_other_route_refuses_a_client_key() {
         "GET /version",
         "POST /auth/logout",
         "GET /sessions/{id}",
+        "GET /sessions/{id}/text",
         "POST /sessions/spawn",
         "POST /sessions/{id}/archive",
         "POST /sessions/{id}/interrupt",
@@ -494,6 +495,7 @@ async fn every_other_route_refuses_a_client_key() {
 fn only_plain_paths_are_client_routes() {
     let (get, post) = (Method::GET, Method::POST);
     assert_eq!(client_route(&get, "/api/v1/sessions/s-1"), ClientRoute::Session("s-1"));
+    assert_eq!(client_route(&get, "/api/v1/sessions/s-1/text"), ClientRoute::Session("s-1"));
     assert_eq!(client_route(&post, "/api/v1/sessions/s-1/message"), ClientRoute::Session("s-1"));
     assert_eq!(client_route(&post, "/api/v1/sessions/spawn"), ClientRoute::Open);
     for (method, path) in [
@@ -511,6 +513,9 @@ fn only_plain_paths_are_client_routes() {
         (&get, "/api/v2/ws"),
         (&get, "/x/api/v1/ws"),
         (&post, "/api/v1/ws"),
+        (&post, "/api/v1/sessions/s-1/text"),
+        (&get, "/api/v1/sessions/s-1/text/x"),
+        (&get, "/api/v1/sessions//text"),
         (&post, "/api/v1/sessions/s-1"),
         (&post, "/api/v1/sessions/s-1/kill"),
         (&post, "/api/v1/sessions/s-1/message/x"),

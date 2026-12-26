@@ -60,8 +60,8 @@ pub async fn ws_drives_session<S: SessionsContext>(
 // --- TUI WebSocket ---
 
 /// A JSON-encoded [`ServerEvent`] queued on one socket's outbound channel.
-type Frame = Arc<str>;
-type FrameTx = mpsc::Sender<Frame>;
+pub(crate) type Frame = Arc<str>;
+pub(crate) type FrameTx = mpsc::Sender<Frame>;
 
 /// Encode and queue a socket-local event. `false` once the socket is gone.
 async fn send_event(tx: &FrameTx, event: &ServerEvent) -> bool {
@@ -110,7 +110,7 @@ pub use cctui_server_kernel::config::origin_permitted;
 const TUI_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// A program's key expires while its socket is open, so it is checked more often.
-const CLIENT_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const CLIENT_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Besides forwarding events, the outbound pump sends a periodic `Ping`: a
 /// browser that slept leaves a half-open socket that never errors on read, so
@@ -623,13 +623,8 @@ async fn run_tui_socket<S: SessionsContext>(
                     tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: watch-text denied (not owner)");
                     continue;
                 }
-                let changed = toggle(&mut held(&text_watches), &session_id, watch);
-                if changed {
-                    if let Some((.., watches)) = &client {
-                        let _ = watches.send((session_id.clone(), watch)).await;
-                    }
-                    count_watch(&state, Streamed::Text, &session_id, watch).await;
-                }
+                let watches = client.as_ref().map(|(.., watches)| watches);
+                watch_text(&state, &text_watches, watches, &session_id, watch).await;
             }
             message @ TuiCommand::Message { .. } => {
                 on_message(&state, &ctx, &event_tx, message).instrument(span).await;
@@ -780,7 +775,7 @@ async fn stop_viewing<S: SessionsContext>(state: &S, session_id: &str) {
 
 /// Sessions whose streamed assistant text THIS socket receives, shared with
 /// its relay task so only a watching socket is handed the deltas.
-type TextWatches = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+pub(crate) type TextWatches = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
 
 /// Sessions THIS socket has open, shared with its relay task.
 pub type Viewing = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
@@ -801,6 +796,24 @@ enum Streamed {
 /// Adds or removes one socket's watch; `false` when it already stood so.
 fn toggle(watches: &mut std::collections::HashSet<String>, session_id: &str, watch: bool) -> bool {
     if watch { watches.insert(session_id.to_owned()) } else { watches.remove(session_id) }
+}
+
+/// Turns one reader's watch of a session's text on or off, at the daemon and,
+/// for a client key (`watches`), at the gateway.
+pub(crate) async fn watch_text<S: SessionsContext>(
+    state: &S,
+    text_watches: &TextWatches,
+    watches: Option<&crate::client_text::Watches>,
+    session_id: &str,
+    watch: bool,
+) {
+    let changed = toggle(&mut held(text_watches), session_id, watch);
+    if changed {
+        if let Some(watches) = watches {
+            let _ = watches.send((session_id.to_owned(), watch)).await;
+        }
+        count_watch(state, Streamed::Text, session_id, watch).await;
+    }
 }
 
 /// Counts one socket's watch in or out. Ref-count per session is on the bus;
@@ -1277,26 +1290,32 @@ pub async fn relay_server_frames(
     }
 }
 
-async fn handle_tui_ws<S: SessionsContext>(
-    socket: WebSocket,
-    state: S,
-    ctx: AuthContext,
-    client: Option<uuid::Uuid>,
-    credential: SocketCredential,
-) {
-    let (sink, stream) = socket.split();
-    let (frames, sender) = client.map_or_else(
+/// The task that hands one reader the server's events, and what steers it.
+pub(crate) struct Relay {
+    /// `None` for a person's.
+    pub watches: Option<crate::client_text::Watches>,
+    pub text_watches: TextWatches,
+    pub viewing: Viewing,
+    pub replays: ReplayTx,
+    pub task: tokio::task::JoinHandle<()>,
+}
+
+/// Starts the relay of the events `ctx` may see into `tx`. Every reader's go
+/// through this one chain of filters, whatever carries them to it.
+pub(crate) fn relay<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    client: Option<(uuid::Uuid, SocketCredential)>,
+    tx: FrameTx,
+) -> Relay {
+    let key = client.as_ref().map(|(key, _)| *key);
+    let (frames, watches) = client.map_or_else(
         || (state.bus().subscribe_server(), None),
-        |key| {
-            let (frames, watches) = crate::client_text::merged(state.clone(), credential.clone());
-            (frames, Some((key, credential.clone(), watches)))
+        |(_, credential)| {
+            let (frames, watches) = crate::client_text::merged(state.clone(), credential);
+            (frames, Some(watches))
         },
     );
-    let period = if client.is_some() { CLIENT_KEEPALIVE } else { TUI_KEEPALIVE };
-    let (keepalive, lapse) = Keepalive::new(period, credential);
-    let stream = stream.take_until(Box::pin(lapse.wait()));
-    let (tx, rx) = mpsc::channel::<Frame>(256);
-
     let text_watches = TextWatches::default();
     let viewing = Viewing::default();
     let filter = HiddenScoped {
@@ -1315,13 +1334,32 @@ async fn handle_tui_ws<S: SessionsContext>(
         viewing: viewing.clone(),
         placements: std::collections::HashMap::new(),
     };
-    let filter = client_scope::ClientScoped::new(filter, client, state.pool());
-    let (replay_tx, requests) = mpsc::channel(32);
-    let replays = Replays { store: state.permission_store().clone(), requests };
-    tokio::spawn(sync_then_relay(frames, filter, replays, tx.clone()));
+    let filter = client_scope::ClientScoped::new(filter, key, state.pool());
+    let (replays, requests) = mpsc::channel(32);
+    let store = Replays { store: state.permission_store().clone(), requests };
+    let task = tokio::spawn(sync_then_relay(frames, filter, store, tx));
+    Relay { watches, text_watches, viewing, replays, task }
+}
 
+async fn handle_tui_ws<S: SessionsContext>(
+    socket: WebSocket,
+    state: S,
+    ctx: AuthContext,
+    client: Option<uuid::Uuid>,
+    credential: SocketCredential,
+) {
+    let (sink, stream) = socket.split();
+    let period = if client.is_some() { CLIENT_KEEPALIVE } else { TUI_KEEPALIVE };
+    let client = client.map(|key| (key, credential.clone()));
+    let (keepalive, lapse) = Keepalive::new(period, credential);
+    let stream = stream.take_until(Box::pin(lapse.wait()));
+    let (tx, rx) = mpsc::channel::<Frame>(256);
+
+    let Relay { watches, text_watches, viewing, replays, .. } =
+        relay(&state, &ctx, client.clone(), tx.clone());
+    let sender = client.zip(watches).map(|((key, credential), watches)| (key, credential, watches));
     spawn_send_task(sink, rx, keepalive);
-    run_tui_socket(stream, state, ctx, sender, tx, replay_tx, text_watches, viewing).await;
+    run_tui_socket(stream, state, ctx, sender, tx, replays, text_watches, viewing).await;
 
     tracing::debug!("TUI WebSocket disconnected");
 }

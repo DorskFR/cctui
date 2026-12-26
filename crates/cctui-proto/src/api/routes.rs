@@ -701,6 +701,8 @@ pub const ROUTES: &[Route] = routes! {
         "Rename a session.";
     "get_sessions_by_id_conversation": Get "/sessions/{id}/conversation",
         "Fetch a session's normalized conversation transcript.";
+    "get_sessions_by_id_text": Get "/sessions/{id}/text",
+        "Follow a session's reply text as newline-delimited JSON, with a client key only.";
     "get_sessions_by_id_result": Get "/sessions/{id}/result" gives "SessionResult",
         "Completion state and final assistant text of a session.";
     "get_sessions_by_id_search": Get "/sessions/{id}/search" in TranscriptSearch,

@@ -119,6 +119,27 @@ because its profile or machine was deleted, authenticates nothing.
   gateway. They hold the words of the reply alone, no thinking, tool input or
   subagent, with secrets masked as in the finished message. A delta can be missing:
   the finished message is the truth and replaces them.
+- **The same without a WebSocket.** `GET /sessions/{id}/text` answers a client key,
+  and nobody else, with one JSON object per line for as long as the session runs
+  (`curl -N`). The key goes in the `Authorization` header; a cookie or an address
+  with the key in it is a `401`. The lines come through the socket's own reader and
+  filters, and keep its JSON:
+  - `{"type":"open","from":"now"}` first. A reader that comes in the middle of an
+    answer gets no text of the model call under way, only its finished message, or,
+    if the harness itself streams, the text from then on.
+  - `text_delta`, a `stream` line whose `data` is a finished message (`text` without
+    `kind`, or `reply`), and a `stream` line whose `data` is `turn_end`. No thinking,
+    tool call, prompt or marker.
+  - `{"type":"ended","session_id":"…","reason":"completed"}` when the session is
+    over, then the answer closes. `reason` is the session's end reason or `archived`.
+    A session that had ended before can be woken by a message, so there the reader
+    waits; one that was archived is told so at once.
+  - An empty line every 15 seconds.
+
+  It also closes, without `ended`, when the key ends (within five seconds), when the
+  server stops, and when lines were lost or the reader took none for ten seconds:
+  connect again, and a `401` then says that the key is over. A key has four such
+  streams open per server pod at most, one more is a `429`.
 - **Answers.** It answers no question, plan or permission request. A message to a
   session that waits for one is a `409`, since the text would count as the answer,
   and one that opens on `/` or `!` is a `400`, since the harness would run it.

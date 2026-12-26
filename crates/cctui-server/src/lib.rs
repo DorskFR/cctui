@@ -1106,6 +1106,7 @@ async fn serve(config: &Config, app: Router, state: &AppState) -> anyhow::Result
     let signal = async {
         shutdown_signal().await;
         presence::withdraw(&state.pool, &state.presence).await;
+        state.bus.close_streams();
     };
     serve_until(listener, app, signal, SHUTDOWN_DRAIN).await
 }

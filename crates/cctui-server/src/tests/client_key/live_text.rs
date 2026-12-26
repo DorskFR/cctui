@@ -12,12 +12,22 @@ use tokio::task::JoinHandle;
 
 use super::*;
 
+mod text_stream;
+
 const PROMPT: &str = "sing the kestrel song";
 
 /// The server has one list for the whole process, so for the tests beside this one too.
 static ALLOWED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 type Pieces = UnboundedReceiver<Bytes>;
+
+fn allow(addr: Option<SocketAddr>) {
+    // Held until it is set, or an older list could replace a newer one.
+    let mut all = ALLOWED.lock().unwrap();
+    all.extend(addr.map(|addr| addr.to_string()));
+    cctui_server_kernel::outbound::set_upstream_allowlist(&all);
+    drop(all);
+}
 
 struct Upstream {
     addr: SocketAddr,
@@ -85,12 +95,7 @@ impl Upstream {
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let allowed = {
-            let mut all = ALLOWED.lock().unwrap();
-            all.push(addr.to_string());
-            all.clone()
-        };
-        cctui_server_kernel::outbound::set_upstream_allowlist(&allowed);
+        allow(Some(addr));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self { addr, answers }
     }
@@ -156,7 +161,15 @@ impl Stage {
             .json(&json!({ "model": "claude-opus-4-1", "max_tokens": 9, "stream": true,
                 "tools": [{ "name": "Bash" }], "messages": messages }));
         let from = Instant::now();
-        let mut response = request.send().await.unwrap();
+        let mut response = request.try_clone().unwrap().send().await.unwrap();
+        for _ in 0..5 {
+            if response.status() != StatusCode::BAD_GATEWAY {
+                break;
+            }
+            // The tests of the server settings replace the list for this process.
+            allow(None);
+            response = request.try_clone().unwrap().send().await.unwrap();
+        }
         assert_eq!(response.status(), StatusCode::OK);
         let harness = tokio::spawn(async move {
             let mut got = Vec::new();

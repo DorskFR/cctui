@@ -402,7 +402,7 @@ pub fn client_route<'a>(method: &http::Method, path: &'a str) -> ClientRoute<'a>
             "POST",
             ["sessions", "spawn"] | ["voice", "transcribe" | "speak"] | ["auth", "logout"],
         ) => ClientRoute::Open,
-        ("GET", ["sessions", id])
+        ("GET", ["sessions", id] | ["sessions", id, "text"])
         | ("POST", ["sessions", id, "message" | "interrupt" | "archive"]) => {
             ClientRoute::Session(id)
         }

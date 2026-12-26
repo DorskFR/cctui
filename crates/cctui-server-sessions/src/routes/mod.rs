@@ -35,3 +35,4 @@ pub mod spawn;
 pub mod spawn_child;
 pub mod spawn_memory;
 pub mod stats;
+pub mod text_stream;
