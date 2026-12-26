@@ -30,4 +30,5 @@ pub mod spawn_defaults;
 pub mod store;
 pub mod targets;
 pub mod webhook;
+pub mod worker_jobs;
 pub mod worker_retirement;

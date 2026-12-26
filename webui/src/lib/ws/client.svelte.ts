@@ -32,6 +32,7 @@ import {
 export type CommandResultEvent = { commandId: string; ok: boolean; error: string | null };
 import { CommandWaiters } from './commands';
 import { LivePrompts } from './prompts';
+import { LiveTexts } from './liveText';
 import { SessionStreams, type EchoChange, type StreamCb } from './stream';
 import { SpokenEchoes, type Handed } from './spoken';
 import { LiveSocket, type Status } from './socket.svelte';
@@ -103,6 +104,7 @@ export class WsClient {
 			// re-arm live-terminal watches so the daemon PTY stream resumes
 			for (const id of this.ptyWatched)
 				this.send({ type: 'watch_terminal', session_id: id, watch: true });
+			this.texts.rewatch();
 			this.delivery.redispatchParked();
 		},
 		onFrame: (raw) => this.onFrame(raw)
@@ -135,6 +137,12 @@ export class WsClient {
 		emitListPatch: (p) => this.listPatchCbs.emit(p),
 		markListDirty: () => this.markListDirty()
 	});
+	private texts = new LiveTexts((id, on) =>
+		this.send({ type: 'watch_text', session_id: id, watch: on })
+	);
+	/** The answers a session is writing. Watched only while a view follows them. */
+	onDrafts = this.texts.on.bind(this.texts);
+	draftOf = this.texts.was.bind(this.texts);
 	private commands = new CommandWaiters();
 	private delivery = new DeliveryTracker(this);
 	private spoken = new SpokenEchoes({
@@ -231,6 +239,10 @@ export class WsClient {
 				if (!this.catchUp.hold(sid, data)) this.ingestStream(sid, data);
 				break;
 			}
+			case 'text_delta': {
+				this.texts.delta(msg.session_id, msg.item_id, msg.delta);
+				break;
+			}
 			case 'pty_chunk': {
 				if (this.ptyCbs.has(msg.session_id)) this.ptyCbs.emit(msg.session_id, decodeBase64(msg.data));
 				break;
@@ -265,6 +277,7 @@ export class WsClient {
 				this.commands.settleSpawn(ev.session_id, spawnOutcomeFromEnd(ev.reason, ev.detail ?? null));
 				// An ended session no longer runs under its pod's guard; a resume re-reports the step.
 				this.guardSteps.clear(ev.session_id);
+				this.texts.end(ev.session_id);
 				this.sessionEndedCbs.emit(ev);
 				this.markListDirty();
 				break;
@@ -375,6 +388,7 @@ export class WsClient {
 
 	private ingestStream(sid: string, ev: AgentEvent) {
 		this.streams.appendEvent(sid, ev);
+		this.texts.settle(sid, ev);
 		const patch = streamListPatch(sid, ev);
 		if (patch) this.listPatchCbs.emit(patch);
 	}

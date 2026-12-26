@@ -98,6 +98,7 @@ export const ROUTES = [
   { id: "post_sessions_dispatch", method: "POST", path: "/sessions/dispatch", summary: "Dispatch a session to an enrolled executor (remote runner).", request: null, response: null, feature: null },
   { id: "get_sessions_dispatchers", method: "GET", path: "/sessions/dispatchers", summary: "List dispatch targets available for a spawn.", request: null, response: null, feature: null },
   { id: "get_dispatch_records_failed", method: "GET", path: "/dispatch-records/failed", summary: "Dispatches the dispatcher refused or whose worker never ran to a session.", request: null, response: "FailedDispatch[]", feature: null },
+  { id: "get_dispatch_records_worker_jobs", method: "GET", path: "/dispatch-records/worker-jobs", summary: "Worker jobs that were lost and need the user, and those waiting for room on a node.", request: null, response: "WorkerJobs", feature: null },
   { id: "post_dispatch_records_by_id_redispatch", method: "POST", path: "/dispatch-records/{id}/redispatch", summary: "Send a recorded dispatch again as a new dispatch.", request: null, response: "DispatchResponse", feature: null },
   { id: "post_dispatch_records_by_id_dismiss", method: "POST", path: "/dispatch-records/{id}/dismiss", summary: "Hide a failed dispatch from the caller's list.", request: null, response: null, feature: null },
   { id: "post_dispatch_records_dismiss_all", method: "POST", path: "/dispatch-records/dismiss-all", summary: "Hide every failed dispatch the caller's list shows.", request: null, response: "DismissedDispatches", feature: null },

@@ -3,11 +3,17 @@ import { highlightBlock, renderMarkdown } from '#lib/markdown.ts';
 import { highlightTerms } from '#lib/search.ts';
 import { headHiddenByFilter } from './headHidden';
 import { createLineBuilder, type DeliveryState, type LineBuildCtx } from './lines';
+import type { Draft } from '#lib/ws/liveText.ts';
 import { threadLines, type ThreadSegment } from './threadView';
 import type { Line, MsgCategory, ViewOpts } from './types';
 
 export const isMachineUuid = (v: string) =>
 	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+
+/** A code block still being written is drawn as one. */
+export function closeFence(text: string): string {
+	return (text.match(/```/g)?.length ?? 0) % 2 ? `${text}\n\`\`\`` : text;
+}
 
 export interface LineRendererOpts {
 	id: () => string;
@@ -73,6 +79,23 @@ export class LineRenderer {
 				machineId: isMachineUuid(machineId) ? machineId : undefined
 			})
 		);
+	};
+
+	/** The lines of answers still being written, drawn as their finished message will be. */
+	draftLines = (drafts: readonly Draft[]): Line[] => {
+		if (!drafts.length || !this.#ctx.visible('assistant')) return [];
+		const drawn = (d: Draft) =>
+			d.done && this.lines.some((l) => l.role === 'assistant' && l.ts === d.ts && l.text === d.text);
+		return drafts
+			.filter((d) => d.text.trim() && !drawn(d))
+			.map((d) => ({
+				key: `draft:${d.id}`,
+				role: 'assistant' as const,
+				ts: d.ts,
+				html: this.#markdown(closeFence(d.text)),
+				text: d.text,
+				draft: true
+			}));
 	};
 
 	/** One memoized builder per session, so a live head event never re-renders

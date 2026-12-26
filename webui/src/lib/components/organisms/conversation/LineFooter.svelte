@@ -3,6 +3,7 @@
 	// (no Σ; that's the conversation-wide aggregate), stop hook, file edits.
 	import TokenUsage from '#lib/components/molecules/TokenUsage.svelte';
 	import { Text } from '@dorsk/tsumikit';
+	import { m } from '#lib/paraglide/messages.js';
 	import type { Line } from './types';
 
 	let { ln }: { ln: Line } = $props();
@@ -22,6 +23,9 @@
 		{#if dur}<Text tone="faint" size="xs">⏱ {dur}</Text>{/if}
 		{#if ln.usage}<TokenUsage usage={ln.usage} showSum={false} />{/if}
 	</div>
+{:else if ln.draft}
+	<!-- Where the counts will stand, so the finished message is no taller. -->
+	<div class="line-foot row"><Text tone="faint" size="xs">{m.conversation_draft_writing()}</Text></div>
 {/if}
 {#if ln.stopHook}
 	<div class="line-foot row"><Text tone="faint" size="xs">⏹ {ln.stopHook}</Text></div>

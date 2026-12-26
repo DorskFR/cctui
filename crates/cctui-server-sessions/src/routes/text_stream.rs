@@ -113,15 +113,15 @@ async fn run<S: SessionsContext>(
 ) {
     let (tx, frames) = mpsc::channel(256);
     let Relay { watches, text_watches, task, .. } =
-        relay(&state, &ctx, Some((key, credential.clone())), tx);
-    watch_text(&state, &text_watches, watches.as_ref(), &session_id, true).await;
+        relay(&state, &ctx, Some(key), credential.clone(), tx);
+    watch_text(&state, &text_watches, &watches, &session_id, true).await;
     write_lines(&state, &credential, &session_id, frames, &out).await;
     // The reader sees the end now, not after the daemon was told.
     drop(out);
     drop(slot);
     // It would wait for an event of a session that has no more.
     task.abort();
-    watch_text(&state, &text_watches, watches.as_ref(), &session_id, false).await;
+    watch_text(&state, &text_watches, &watches, &session_id, false).await;
 }
 
 async fn write_lines<S: SessionsContext>(

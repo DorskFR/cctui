@@ -547,12 +547,14 @@ pub enum DispatcherFrameUp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
-    /// `state` is `running` / `complete` / `failed` / `gone`.
+    /// `state` is `running` / `queued` / `complete` / `failed` / `gone`.
     StatusResult {
         request_id: uuid::Uuid,
         handle: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         state: Option<String>,
+        /// Why it `failed`, or what a `queued` worker waits for
+        /// ([`crate::api::worker_jobs::RoomWait`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
         /// How the worker container ended, alongside a `failed` state.
