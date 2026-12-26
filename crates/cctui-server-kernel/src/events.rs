@@ -12,6 +12,7 @@
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::auth::{AuthContext, KeyKind};
 use crate::bus::Bus;
 
 /// Stable `<subject>.<verb>` kinds.
@@ -93,6 +94,13 @@ impl Severity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Actor {
     User(Uuid),
+    /// A program with a client key of `user_id`. Shown as that user; the key is
+    /// named in the event's detail.
+    Client {
+        user_id: Uuid,
+        key_id: Uuid,
+        label: Option<String>,
+    },
     Daemon,
     Reaper,
     System,
@@ -102,13 +110,40 @@ pub enum Actor {
 impl std::fmt::Display for Actor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::User(id) => write!(f, "user:{id}"),
+            Self::User(id) | Self::Client { user_id: id, .. } => write!(f, "user:{id}"),
             Self::Daemon => f.write_str("daemon"),
             Self::Reaper => f.write_str("reaper"),
             Self::System => f.write_str("system"),
             Self::Agent(session) => write!(f, "agent:{session}"),
         }
     }
+}
+
+impl Actor {
+    /// The caller of a route: the user, and the client key it used if any.
+    #[must_use]
+    pub fn of(ctx: &AuthContext, kind: Option<&KeyKind>) -> Self {
+        match kind {
+            Some(KeyKind::Client(grant)) => Self::Client {
+                user_id: ctx.user_id,
+                key_id: grant.key_id,
+                label: grant.label.clone(),
+            },
+            _ => Self::User(ctx.user_id),
+        }
+    }
+
+    /// Asked for on purpose, by a user or their program.
+    #[must_use]
+    pub const fn is_user(&self) -> bool {
+        matches!(self, Self::User(_) | Self::Client { .. })
+    }
+}
+
+/// The part of an event's detail that names a client key.
+#[must_use]
+pub fn client_key_detail(key_id: Uuid, label: Option<&str>) -> Value {
+    json!({ "client_key": { "id": key_id, "label": label } })
 }
 
 /// One lifecycle event to record.
@@ -409,6 +444,10 @@ pub async fn insert(
     mut event: Event,
 ) -> Result<EventRecord, sqlx::Error> {
     enrich(pool, &mut event).await;
+    if let Actor::Client { key_id, label, .. } = &event.actor {
+        let key = client_key_detail(*key_id, label.as_deref());
+        merge_into(&mut event.detail, key);
+    }
     let summary = render_summary(&event.kind, &event);
     let row: EventRecord = sqlx::query_as(
         "INSERT INTO events (kind, severity, session_id, machine_id, user_id, actor, summary, detail) \

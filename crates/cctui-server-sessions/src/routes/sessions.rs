@@ -3911,6 +3911,16 @@ pub async fn send_message<S: SessionsContext>(
     Path(session_id): Path<String>,
     Json(req): Json<MessageRequest>,
 ) -> Result<(StatusCode, Json<cctui_proto::api::SpawnResponse>), AppError> {
+    let kind = kind.map(|Extension(kind)| kind);
+    let client = kind.as_ref().and_then(crate::auth::KeyKind::client);
+    if let Some(key) = client {
+        // It would be sent after the key has ended.
+        if req.deliver_at.is_some() {
+            return Err(AppError::bad_request("a client key may not set \"deliver_at\""));
+        }
+        crate::client_scope::may_message(&state, &session_id, &req.content).await?;
+        tracing::info!(%session_id, key_id = %key.key_id, label = ?key.label, "message of a client key");
+    }
     if let Some(raw) = req.deliver_at.as_deref() {
         if !state.config().features.contains(Feature::Scheduling) {
             return Err(AppError::bad_request(SCHEDULING_OFF));
@@ -3945,8 +3955,9 @@ pub async fn send_message<S: SessionsContext>(
             Err(e) => tracing::warn!(%e, %session_id, "claiming the turn failed"),
         }
     }
-    let person = kind.is_none_or(|Extension(kind)| kind.is_human());
-    let sent = send_reply(&state, &ctx, &session_id, req, person, command_id).await;
+    // A program speaks for the person who made its key: nothing is held back.
+    let person = kind.as_ref().is_none_or(|kind| kind.is_human() || kind.client().is_some());
+    let sent = Box::pin(send_reply(&state, &ctx, &session_id, req, person, command_id)).await;
     if let Some((turn_id, token)) = reserved {
         let pool = state.pool();
         let settled = if matches!(sent, Ok(None)) {
@@ -4261,18 +4272,18 @@ async fn left_running(
 /// without terminating, so the DB row stays active and in the registry.
 /// Mints a `command_id` the adapter echoes back in its `CommandResult`, so
 /// the caller can learn whether the agent actually accepted the interrupt.
-#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn dispatch_interrupt<S: SessionsContext>(
     state: &S,
     session_id: &str,
-    user_id: uuid::Uuid,
+    actor: Actor,
 ) -> Result<uuid::Uuid, AppError> {
     let command_id = uuid::Uuid::new_v4();
     // Recorded before dispatch so the recovery reaper cannot revive the same
     // failed turn while the native worker is stopping.
     if let Err(err) = events::record_now(
         state,
-        Event::new(kind::SESSION_INTERRUPTED, Actor::User(user_id))
+        Event::new(kind::SESSION_INTERRUPTED, actor)
             .session(session_id)
             .detail(serde_json::json!({ "command_id": command_id })),
     )
@@ -4303,9 +4314,11 @@ pub async fn dispatch_interrupt<S: SessionsContext>(
 pub async fn interrupt_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(session_id): Path<String>,
 ) -> Result<(StatusCode, Json<cctui_proto::api::SpawnResponse>), AppError> {
-    let command_id = dispatch_interrupt(&state, &session_id, ctx.user_id).await?;
+    let actor = Actor::of(&ctx, kind.as_deref());
+    let command_id = dispatch_interrupt(&state, &session_id, actor).await?;
     Ok(crate::ws::dispatched(command_id))
 }
 
@@ -5010,12 +5023,15 @@ pub async fn set_auto_archive<S: SessionsContext>(
 pub async fn archive_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(session_id): Path<String>,
     Query(q): Query<ArchiveQuery>,
 ) -> Result<StatusCode, AppError> {
-    let outcome =
-        archive_one(&state, &session_id, q.force, RemoveInitiator::User, Actor::User(ctx.user_id))
-            .await?;
+    if q.force && kind.as_deref().is_some_and(|kind| kind.client().is_some()) {
+        return Err(AppError::bad_request("a client key may not set \"force\""));
+    }
+    let actor = Actor::of(&ctx, kind.as_deref());
+    let outcome = archive_one(&state, &session_id, q.force, RemoveInitiator::User, actor).await?;
     match outcome {
         ArchiveOutcome::Archived => Ok(StatusCode::NO_CONTENT),
         ArchiveOutcome::SkippedPinned => {
@@ -5244,7 +5260,7 @@ async fn archive_single<S: SessionsContext>(
         stops.push(session_id.to_owned());
         crate::owed_stops::note(state.pool(), &stops).await;
     }
-    if parent_archived && matches!(actor, Actor::User(_)) {
+    if parent_archived && actor.is_user() {
         let state = state.clone();
         crate::undo_window::PendingTeardowns::global().schedule(
             session_id,

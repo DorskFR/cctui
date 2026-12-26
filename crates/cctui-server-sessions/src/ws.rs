@@ -14,6 +14,7 @@ use tracing::Instrument;
 
 use crate::auth::{AuthContext, CredentialCheck, Keepalive, SocketCredential};
 use crate::authz::{Shareable, shareable_owner};
+use crate::client_scope;
 use crate::context::SessionsContext;
 use crate::error::AppError;
 use crate::routes::hidden_owners::{self, HiddenSet, SessionPlacement};
@@ -91,13 +92,15 @@ pub async fn tui_ws<S: SessionsContext>(
     let token = crate::auth::bearer_or_cookie(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let principal =
         state.auth_config().validate_principal(&token).await.ok_or(StatusCode::UNAUTHORIZED)?;
-    if !crate::auth::human_reader(&principal.ctx, &principal.kind) {
+    let crate::auth::Principal { ctx: auth_ctx, kind, .. } = principal;
+    let client = client_scope::key_of(&kind);
+    if !crate::auth::human_reader(&auth_ctx, &kind) && !crate::auth::client_reader(&auth_ctx, &kind)
+    {
         return Err(StatusCode::FORBIDDEN);
     }
-    let auth_ctx = principal.ctx;
     let credential = SocketCredential::new(state.auth_config().clone(), token, &auth_ctx);
 
-    Ok(ws.on_upgrade(move |socket| handle_tui_ws(socket, state, auth_ctx, credential)))
+    Ok(ws.on_upgrade(move |socket| handle_tui_ws(socket, state, auth_ctx, client, credential)))
 }
 
 pub use cctui_server_kernel::config::origin_permitted;
@@ -105,6 +108,9 @@ pub use cctui_server_kernel::config::origin_permitted;
 /// Mirrors the daemon socket's cadence (`routes/daemon.rs`) and stays well
 /// under the gateway's idle timeout.
 const TUI_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A program's key expires while its socket is open, so it is checked more often.
+const CLIENT_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Besides forwarding events, the outbound pump sends a periodic `Ping`: a
 /// browser that slept leaves a half-open socket that never errors on read, so
@@ -517,11 +523,12 @@ pub async fn sync_then_relay(
     }
 }
 
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_tui_socket<S: SessionsContext>(
     mut stream: impl futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
     state: S,
     ctx: AuthContext,
+    client: Option<(uuid::Uuid, SocketCredential)>,
     event_tx: FrameTx,
     replays: ReplayTx,
     text_watches: TextWatches,
@@ -547,11 +554,27 @@ async fn run_tui_socket<S: SessionsContext>(
             Ok(c) => c,
             Err(err) => {
                 tracing::warn!(%err, "failed to parse TuiCommand");
+                if client.is_some() {
+                    let error = client_scope::UNKNOWN_COMMAND.to_owned();
+                    send_event(&event_tx, &client_scope::refused(None, error)).await;
+                }
                 continue;
             }
         };
         let span = frame_span(&frame, cctui_telemetry::enabled());
         let cmd = frame.command;
+
+        if let Some((key, credential)) = &client {
+            // A program's key is checked on every command, not only at the next tick.
+            if credential.standing().await == crate::auth::Standing::Lapsed {
+                break;
+            }
+            if let Some(error) = client_scope::refusal(&state, *key, &cmd).await {
+                tracing::debug!(%key, %error, "tui_ws: command of a client key refused");
+                send_event(&event_tx, &client_scope::refused(Some(&cmd), error)).await;
+                continue;
+            }
+        }
 
         if let Some(feature) = command_feature(&cmd)
             && !state.config().features.contains(feature)
@@ -1255,10 +1278,13 @@ async fn handle_tui_ws<S: SessionsContext>(
     socket: WebSocket,
     state: S,
     ctx: AuthContext,
+    client: Option<uuid::Uuid>,
     credential: SocketCredential,
 ) {
     let (sink, stream) = socket.split();
-    let (keepalive, lapse) = Keepalive::new(TUI_KEEPALIVE, credential);
+    let sender = client.map(|key| (key, credential.clone()));
+    let period = if client.is_some() { CLIENT_KEEPALIVE } else { TUI_KEEPALIVE };
+    let (keepalive, lapse) = Keepalive::new(period, credential);
     let stream = stream.take_until(Box::pin(lapse.wait()));
     let (tx, rx) = mpsc::channel::<Frame>(256);
 
@@ -1280,12 +1306,13 @@ async fn handle_tui_ws<S: SessionsContext>(
         viewing: viewing.clone(),
         placements: std::collections::HashMap::new(),
     };
+    let filter = client_scope::ClientScoped::new(filter, client, state.pool());
     let (replay_tx, requests) = mpsc::channel(32);
     let replays = Replays { store: state.permission_store().clone(), requests };
     tokio::spawn(sync_then_relay(state.bus().subscribe_server(), filter, replays, tx.clone()));
 
     spawn_send_task(sink, rx, keepalive);
-    run_tui_socket(stream, state, ctx, tx, replay_tx, text_watches, viewing).await;
+    run_tui_socket(stream, state, ctx, sender, tx, replay_tx, text_watches, viewing).await;
 
     tracing::debug!("TUI WebSocket disconnected");
 }

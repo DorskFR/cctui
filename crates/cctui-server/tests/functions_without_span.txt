@@ -9,6 +9,7 @@ cctui-server-sessions/src/auto_archive.rs: arm_superseded claim_intent live_chil
 cctui-server-sessions/src/auto_followup.rs: claim_intent
 cctui-server-sessions/src/auto_resume.rs: claim_attempt exhaust fire
 cctui-server-sessions/src/brief.rs: last_reply load readable
+cctui-server-sessions/src/client_scope.rs: allows started
 cctui-server-sessions/src/cold_gate.rs: check
 cctui-server-sessions/src/cold_hold.rs: as_follow_up ask_again claim close decide finish lapse pass_on send_now settle_one tell
 cctui-server-sessions/src/daemon_checkpoints.rs: ack_transcript_mark update_transcript_mark

@@ -1,5 +1,6 @@
 //! Headless identity and administrative HTTP services.
 pub mod admin;
+mod client_key;
 pub mod me;
 
 use cctui_server_kernel::auth::AuthConfig;

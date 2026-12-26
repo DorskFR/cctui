@@ -143,9 +143,40 @@ pub struct ApiKeyRow {
     pub expires_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
     pub last_used_at: Option<DateTime<Utc>>,
-    /// The key's granted scopes (`key_acls`), filled by the handler.
+    /// The key's granted scopes (`key_acls`), filled by the handler. Empty for
+    /// a `client` key, whose rights are its kind's.
     #[cfg_attr(feature = "sqlx", sqlx(skip))]
     pub scopes: Vec<String>,
+    /// What a `client` key is bound to. Absent for any other kind, and once its
+    /// profile or machine is deleted: the key then authenticates nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "sqlx", sqlx(skip))]
+    #[cfg_attr(test, ts(optional))]
+    pub client: Option<ClientKeyInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct ClientKeyInfo {
+    pub profile_id: Uuid,
+    pub profile_name: String,
+    pub machine_id: Uuid,
+    pub machine_name: String,
+    pub working_dir: String,
+    /// `false` once the machine is revoked: the key authenticates nothing.
+    pub usable: bool,
+}
+
+/// Binds a new key to one profile, one machine and one folder: a program's key,
+/// which starts sessions there and sees and drives only those.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct ClientKeySpec {
+    pub profile_id: Uuid,
+    pub machine_id: Uuid,
+    /// An absolute path, without `.` or `..` in it.
+    pub working_dir: String,
 }
 
 #[derive(Deserialize)]
@@ -153,8 +184,14 @@ pub struct ApiKeyRow {
 pub struct MintKeyRequest {
     pub label: Option<String>,
     /// Scopes to grant — must be ⊆ the owner's ceiling (enforced server-side).
+    /// Empty for a `client` key.
     pub scopes: Vec<String>,
+    /// Required for a `client` key, at most a year ahead.
     pub expires_at: Option<DateTime<Utc>>,
+    /// Makes this a `client` key.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub client: Option<ClientKeySpec>,
 }
 
 #[derive(Deserialize)]

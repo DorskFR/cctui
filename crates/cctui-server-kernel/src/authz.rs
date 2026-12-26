@@ -101,6 +101,9 @@ pub enum Authz {
     /// A human principal: a user or admin token with `Read`, never a machine,
     /// dispatcher, worker or plugin key.
     Human,
+    /// [`Authz::Human`], or a program with a client key: speech, which holds
+    /// nothing of the user's.
+    HumanOrClient,
     /// [`Authz::Human`] plus a write-class scope ([`WRITE_SCOPES`]): a person's
     /// route that changes accounts, profiles, context or other settings.
     HumanWrite,
@@ -118,6 +121,7 @@ impl std::fmt::Debug for Authz {
             Self::Authenticated => write!(f, "Authenticated"),
             Self::Write => write!(f, "Write"),
             Self::Human => write!(f, "Human"),
+            Self::HumanOrClient => write!(f, "HumanOrClient"),
             Self::HumanWrite => write!(f, "HumanWrite"),
             Self::Scope(s) => write!(f, "Scope({s:?})"),
             Self::Resource(k, a, i) => write!(f, "Resource({k:?}, {a:?}, {i:?})"),
@@ -154,6 +158,9 @@ impl Authz {
             Self::Authenticated => can_read(ctx),
             Self::Write => can_read(ctx) && can_write(ctx),
             Self::Human => crate::auth::human_reader(ctx, kind),
+            Self::HumanOrClient => {
+                crate::auth::human_reader(ctx, kind) || crate::auth::client_reader(ctx, kind)
+            }
             Self::HumanWrite => crate::auth::human_reader(ctx, kind) && can_write(ctx),
             Self::Scope(s) => ctx.has(*s),
             Self::Resource(resource, action, _) => {
@@ -164,7 +171,9 @@ impl Authz {
 
     /// What a caller refused by [`Self::permits_scopes`] lacks.
     fn refusal(&self, ctx: &AuthContext, kind: &KeyKind) -> String {
-        if self.human_only() && !(kind.is_human() && ctx.machine_id.is_none()) {
+        let person = kind.is_human() && ctx.machine_id.is_none();
+        let client = matches!(self, Self::HumanOrClient) && kind.client().is_some();
+        if self.human_only() && !person && !client {
             return "a person's key is needed: machine, dispatcher, worker and plugin keys are \
                     refused here"
                 .to_owned();
@@ -194,6 +203,7 @@ impl Authz {
             | Self::Authenticated
             | Self::Write
             | Self::Human
+            | Self::HumanOrClient
             | Self::HumanWrite
             | Self::Scope(_) => Ok(()),
             Self::Resource(kind, action, _id_from) => {
@@ -215,7 +225,7 @@ impl Authz {
 
     #[must_use]
     pub const fn human_only(&self) -> bool {
-        matches!(self, Self::Human | Self::HumanWrite)
+        matches!(self, Self::Human | Self::HumanOrClient | Self::HumanWrite)
     }
 
     /// The minimum [`Scope`] advertised in `OpenAPI`/`llms.txt`: `s` for

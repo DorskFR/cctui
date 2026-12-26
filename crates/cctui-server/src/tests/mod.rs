@@ -1,3 +1,4 @@
+mod client_key;
 mod core_schema;
 #[path = "dispatch/mod.rs"]
 mod dispatch_tests;

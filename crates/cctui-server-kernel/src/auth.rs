@@ -11,6 +11,8 @@ use axum::response::{IntoResponse, Response};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::store::client_keys::{self, CLIENT_KIND};
+
 /// A resolved principal, its credential kind and, for a dispatched worker's
 /// key, its session.
 #[derive(Debug, Clone)]
@@ -32,6 +34,19 @@ pub enum KeyKind {
     Worker,
     /// A host-minted plugin token, confined to that plugin's backend proxy.
     Plugin(String),
+    /// A program's key, confined to [`client_route`]: it starts sessions with one
+    /// profile in one folder of one machine and reaches no others.
+    Client(ClientGrant),
+}
+
+/// What a [`KeyKind::Client`] key is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientGrant {
+    pub key_id: Uuid,
+    pub label: Option<String>,
+    pub profile_id: Uuid,
+    pub machine_id: Uuid,
+    pub working_dir: String,
 }
 
 impl KeyKind {
@@ -47,14 +62,26 @@ impl KeyKind {
         if ctx.machine_id.is_some() { Self::Machine } else { Self::Human }
     }
 
-    fn classify(kind: &str, label: Option<&str>, machine: bool, dispatcher: bool) -> Self {
-        match kind {
+    /// The grant of a client key, `None` for any other.
+    #[must_use]
+    pub const fn client(&self) -> Option<&ClientGrant> {
+        match self {
+            Self::Client(grant) => Some(grant),
+            _ => None,
+        }
+    }
+
+    /// `None` for a client key: its kind is what `client_keys` binds it to, and
+    /// without that it is no key at all.
+    fn classify(kind: &str, label: Option<&str>, machine: bool, dispatcher: bool) -> Option<Self> {
+        Some(match kind {
+            CLIENT_KIND => return None,
             "ephemeral" => Self::Worker,
             _ if dispatcher || kind == "dispatcher" => Self::Dispatcher,
             "plugin" => Self::Plugin(plugin_of_label(label).unwrap_or_default().to_owned()),
             _ if machine || kind == "machine" => Self::Machine,
             _ => plugin_of_label(label).map_or(Self::Human, |id| Self::Plugin(id.to_owned())),
-        }
+        })
     }
 }
 
@@ -63,6 +90,13 @@ impl KeyKind {
 #[must_use]
 pub fn human_reader(ctx: &AuthContext, kind: &KeyKind) -> bool {
     kind.is_human() && ctx.machine_id.is_none() && ctx.has(Scope::Read)
+}
+
+/// Whether a principal is a program with a client key that may read: admitted
+/// beside a [`human_reader`] where the route or socket narrows what it reaches.
+#[must_use]
+pub fn client_reader(ctx: &AuthContext, kind: &KeyKind) -> bool {
+    matches!(kind, KeyKind::Client(_)) && ctx.machine_id.is_none() && ctx.has(Scope::Read)
 }
 
 pub(crate) fn plugin_of_label(label: Option<&str>) -> Option<&str> {
@@ -344,6 +378,38 @@ pub fn worker_route<'a>(method: &http::Method, path: &'a str) -> WorkerRoute<'a>
     }
 }
 
+/// Where a client key may go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientRoute<'a> {
+    Denied,
+    Open,
+    /// Only for a session this very key started.
+    Session(&'a str),
+}
+
+/// The routes of a client key. Everything not named here is denied, routes
+/// added later included.
+#[must_use]
+pub fn client_route<'a>(method: &http::Method, path: &'a str) -> ClientRoute<'a> {
+    let segments: Vec<&str> = path.split('/').skip(1).collect();
+    if path.contains('%') || segments.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+        return ClientRoute::Denied;
+    }
+    let ["api", "v1", rest @ ..] = segments.as_slice() else { return ClientRoute::Denied };
+    match (method.as_str(), rest) {
+        ("GET", ["version" | "ws"])
+        | (
+            "POST",
+            ["sessions", "spawn"] | ["voice", "transcribe" | "speak"] | ["auth", "logout"],
+        ) => ClientRoute::Open,
+        ("GET", ["sessions", id])
+        | ("POST", ["sessions", id, "message" | "interrupt" | "archive"]) => {
+            ClientRoute::Session(id)
+        }
+        _ => ClientRoute::Denied,
+    }
+}
+
 /// The plugin whose backend proxy `path` addresses, if it is one.
 #[must_use]
 pub fn plugin_backend_route(path: &str) -> Option<&str> {
@@ -384,7 +450,8 @@ pub async fn session_descends_from(
 ///
 /// Throttles callers that keep presenting bad ones (including to `POST
 /// /auth/login`), and confines a dispatched worker's key to its own session's
-/// daemon routes and a plugin host token to its plugin's backend proxy.
+/// daemon routes, a plugin host token to its plugin's backend proxy and a client
+/// key to [`client_route`].
 pub async fn worker_key_gate(
     axum::extract::State(config): axum::extract::State<AuthConfig>,
     request: Request,
@@ -415,6 +482,11 @@ pub async fn worker_key_gate(
     Ok(response)
 }
 
+/// The answer to a client key outside its routes and sessions; the same for a
+/// session of somebody else and one that is not there.
+const CLIENT_REFUSED: &str =
+    "a client key reaches only the sessions it started, on the routes it is made for";
+
 async fn confine(
     config: &AuthConfig,
     caller: &str,
@@ -435,6 +507,23 @@ async fn confine(
             Ok(next.run(request).await)
         } else {
             Err(StatusCode::FORBIDDEN)
+        };
+    }
+    if let KeyKind::Client(grant) = &principal.kind {
+        let allowed = match client_route(request.method(), &path) {
+            ClientRoute::Denied => false,
+            ClientRoute::Open => true,
+            ClientRoute::Session(id) => {
+                client_keys::owns(&config.pool, grant.key_id, id).await.map_err(|e| {
+                    tracing::warn!("client session lookup failed: {e}");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                })?
+            }
+        };
+        return if allowed {
+            Ok(next.run(request).await)
+        } else {
+            Ok(crate::error::AppError::forbidden(CLIENT_REFUSED).into_response())
         };
     }
     let Some(bound) = principal.bound else {
@@ -1132,8 +1221,21 @@ impl AuthConfig {
         if let Ok(pause) = SLOW_GRANTS.try_with(|pause| *pause) {
             tokio::time::sleep(pause).await;
         }
-        let kind = KeyKind::classify(&kind, label.as_deref(), machine_id.is_some(), dispatcher);
-        let mut scopes = credential_ceiling(&kind, self.effective_scopes(key_id, user_id).await?);
+        let held = if kind == CLIENT_KIND {
+            client_key_scopes(crate::store::acls::user_ceiling(&self.pool, user_id).await?)
+        } else {
+            self.effective_scopes(key_id, user_id).await?
+        };
+        let kind =
+            match KeyKind::classify(&kind, label.as_deref(), machine_id.is_some(), dispatcher) {
+                Some(kind) => kind,
+                None => match client_keys::grant(&self.pool, key_id).await? {
+                    // A machine id would make it pass for that machine's key.
+                    Some(grant) if machine_id.is_none() => KeyKind::Client(grant),
+                    _ => return Ok(None),
+                },
+            };
+        let mut scopes = credential_ceiling(&kind, held);
         if let Some(issuer) = issuer_key_id {
             let issuer = crate::store::acls::key_grant(&self.pool, issuer).await?;
             scopes.retain(|scope| issuer.contains(scope));
@@ -1246,6 +1348,17 @@ impl AuthConfig {
     }
 }
 
+/// What a client key may do of its owner's `ceiling`.
+///
+/// It comes with the kind and is never read from `key_acls`, where such a key
+/// has no rows: a server that does not know the kind yet, as in a rollback,
+/// takes it for a person's key without any scope.
+#[must_use]
+pub fn client_key_scopes(mut ceiling: BTreeSet<Scope>) -> BTreeSet<Scope> {
+    ceiling.retain(|s| matches!(s, Scope::Read | Scope::Spawn));
+    ceiling
+}
+
 /// The scopes a credential of `kind` may hold.
 ///
 /// `admin` and `enroll` are for people only: a machine, dispatcher, worker or
@@ -1256,6 +1369,7 @@ pub fn credential_ceiling(kind: &KeyKind, mut scopes: BTreeSet<Scope>) -> BTreeS
     match kind {
         KeyKind::Human => scopes,
         KeyKind::Plugin(_) => worker_key_scopes(&scopes),
+        KeyKind::Client(_) => client_key_scopes(scopes),
         KeyKind::Machine | KeyKind::Dispatcher | KeyKind::Worker => {
             scopes.remove(&Scope::Admin);
             scopes.remove(&Scope::Enroll);
@@ -1290,7 +1404,9 @@ pub async fn granted_scopes(
     .fetch_optional(pool)
     .await?;
     let Some(Granted { kind, label, machine, dispatcher, issuer }) = row else { return Ok(None) };
-    let kind = KeyKind::classify(&kind, label.as_deref(), machine, dispatcher);
+    let Some(kind) = KeyKind::classify(&kind, label.as_deref(), machine, dispatcher) else {
+        return Ok(Some(BTreeSet::new()));
+    };
     let mut scopes = credential_ceiling(&kind, crate::store::acls::key_grant(pool, key_id).await?);
     if let Some(issuer) = issuer {
         let issuer = crate::store::acls::key_grant(pool, issuer).await?;
@@ -1395,7 +1511,7 @@ pub async fn is_human_credential(pool: &PgPool, ctx: &AuthContext) -> Result<boo
     let non_human: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM auth_keys WHERE id = $1 \
            AND (dispatcher_id IS NOT NULL OR machine_id IS NOT NULL \
-                OR kind IN ('dispatcher', 'machine', 'ephemeral', 'plugin')))",
+                OR kind IN ('dispatcher', 'machine', 'ephemeral', 'plugin', 'client')))",
     )
     .bind(ctx.key_id)
     .fetch_one(pool)
@@ -2537,22 +2653,33 @@ mod tests {
 
     #[test]
     fn a_key_kind_is_classified_from_its_row() {
-        assert_eq!(KeyKind::classify("ephemeral", None, true, false), KeyKind::Worker);
-        assert_eq!(KeyKind::classify("dispatcher", None, false, false), KeyKind::Dispatcher);
-        assert_eq!(KeyKind::classify("user", None, false, true), KeyKind::Dispatcher);
-        assert_eq!(KeyKind::classify("machine", None, false, false), KeyKind::Machine);
-        assert_eq!(KeyKind::classify("user", None, true, false), KeyKind::Machine);
+        let kind_of = |kind, label, machine, dispatcher| {
+            KeyKind::classify(kind, label, machine, dispatcher).expect("a kind")
+        };
+        assert_eq!(kind_of("ephemeral", None, true, false), KeyKind::Worker);
+        assert_eq!(kind_of("dispatcher", None, false, false), KeyKind::Dispatcher);
+        assert_eq!(kind_of("user", None, false, true), KeyKind::Dispatcher);
+        assert_eq!(kind_of("machine", None, false, false), KeyKind::Machine);
+        assert_eq!(kind_of("user", None, true, false), KeyKind::Machine);
         assert_eq!(
-            KeyKind::classify("plugin", Some("plugin:ghreview"), false, false),
+            kind_of("plugin", Some("plugin:ghreview"), false, false),
             KeyKind::Plugin("ghreview".to_owned())
         );
         assert_eq!(
-            KeyKind::classify("plugin", Some("renamed"), false, false),
+            kind_of("plugin", Some("renamed"), false, false),
             KeyKind::Plugin(String::new()),
             "a plugin key whose label names no plugin reaches no backend"
         );
         for human in ["user", "admin", "passkey", "session"] {
-            assert_eq!(KeyKind::classify(human, None, false, false), KeyKind::Human, "{human}");
+            assert_eq!(kind_of(human, None, false, false), KeyKind::Human, "{human}");
+        }
+        for (machine, dispatcher) in [(false, false), (true, false), (false, true)] {
+            let label = Some("plugin:ghreview");
+            assert_eq!(
+                KeyKind::classify("client", label, machine, dispatcher),
+                None,
+                "a client key is nothing without its binding"
+            );
         }
     }
 

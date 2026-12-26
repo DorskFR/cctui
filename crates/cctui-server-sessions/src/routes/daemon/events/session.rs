@@ -2,6 +2,7 @@ use crate::routes::context::ownership;
 use crate::store::tokens;
 use cctui_proto::adapter::{AdapterEvent, EndReason};
 use cctui_proto::features::Feature;
+use cctui_server_kernel::store::client_keys;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -237,6 +238,9 @@ async fn on_session_started<S: SessionsContext>(
     } else {
         None
     };
+    if let Some(spawn_key) = &spawn_key_hint {
+        client_keys::claim(state.pool(), &local_id, spawn_key, machine_id).await;
+    }
     let Some(first_registration) = upsert_session(
         state,
         machine_id,
@@ -272,7 +276,8 @@ async fn on_session_started<S: SessionsContext>(
                 "origin": origin,
                 "adapter_id": adapter_id,
                 "parent_session_id": meta.parent_local_id,
-            })),
+            }))
+            .detail(started_by_client(state.pool(), &local_id).await),
         );
     }
     state
@@ -305,6 +310,21 @@ async fn on_session_started<S: SessionsContext>(
         claim_fork(state, machine_id, user_id, &local_id, context_key).await?;
     }
     Ok(())
+}
+
+/// Names the client key a session was started with; null for any other.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn started_by_client(pool: &sqlx::PgPool, session_id: &str) -> serde_json::Value {
+    match client_keys::starter(pool, session_id).await {
+        Ok(Some((key_id, label))) => {
+            cctui_server_kernel::events::client_key_detail(key_id, label.as_deref())
+        }
+        Ok(None) => serde_json::Value::Null,
+        Err(e) => {
+            tracing::warn!(%session_id, error = %e, "the session's client key is not readable");
+            serde_json::Value::Null
+        }
+    }
 }
 
 async fn claim_fork<S: SessionsContext>(

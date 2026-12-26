@@ -2,6 +2,10 @@
 
 export type VoiceSpeakRequest = { text: string, 
 /**
+ * `opus`, `mp3`, `aac`, `flac`, `wav` or `pcm`; absent = the instance's.
+ */
+format?: string, 
+/**
  * Read a summary of long text instead of all of it.
  */
 summarize?: boolean, voice?: string, };

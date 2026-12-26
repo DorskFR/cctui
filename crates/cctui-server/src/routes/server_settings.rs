@@ -534,8 +534,6 @@ pub async fn read_speech(pool: &sqlx::PgPool) -> Result<(SpeechConfig, Option<St
 
 /// Under the browser's 28 s part cap.
 const STT_PART_MS: std::ops::RangeInclusive<u32> = 1_000..=28_000;
-const SPEECH_FORMATS: &[&str] = &["opus", "mp3", "aac", "flac", "wav", "pcm"];
-
 fn validate_speech(c: SpeechConfig) -> Result<SpeechConfig, AppError> {
     let bad = |msg: String| AppError::bad_request(msg);
     let trim = |s: &str| s.trim().to_owned();
@@ -588,8 +586,9 @@ fn validate_speech(c: SpeechConfig) -> Result<SpeechConfig, AppError> {
     if c.stt_part_ms.is_some_and(|ms| !STT_PART_MS.contains(&ms)) {
         return Err(bad("stt_part_ms must be 1000 to 28000 milliseconds".into()));
     }
-    if !SPEECH_FORMATS.contains(&c.tts_format.as_str()) {
-        return Err(bad(format!("tts_format must be one of {}", SPEECH_FORMATS.join(", "))));
+    let formats = cctui_server_voice::speech::SPEECH_FORMATS;
+    if !formats.contains(&c.tts_format.as_str()) {
+        return Err(bad(format!("tts_format must be one of {}", formats.join(", "))));
     }
     Ok(c)
 }
