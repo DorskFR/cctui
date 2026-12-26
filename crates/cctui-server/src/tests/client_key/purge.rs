@@ -114,6 +114,14 @@ impl World {
         self.event(id, event).await;
     }
 
+    /// The last line claude writes into a transcript, as the daemon passes it on.
+    async fn exit_line(&self, id: &str) {
+        let payload = json!({ "role": "system_marker", "marker": "cost-state",
+            "text": "cost: $0.11 (+0/-0)", "cost_usd": 0.11 });
+        let event = AdapterEvent::Message { local_id: id.to_owned(), payload, turn_id: None };
+        self.event(id, event).await;
+    }
+
     /// Everything known of the session is two days older than it was.
     async fn age(&self, id: &str) {
         for sql in [
@@ -275,7 +283,8 @@ async fn a_quiet_session_goes_once_a_person_confirmed_it_and_only_that_one() {
         // The person's try counts as their hand in it; without that it goes on.
         run(&w.pool, "UPDATE client_sessions SET person_at = NULL").await;
 
-        // Ending its worker is part of the deletion, no sign of life.
+        // Ending its worker is part of the deletion, no sign of life, nor is what claude writes then.
+        w.exit_line(&id).await;
         w.ended(&id).await;
         w.answers(&id, command_id, DONE).await;
         w.sweep().await;
@@ -292,7 +301,7 @@ async fn a_quiet_session_goes_once_a_person_confirmed_it_and_only_that_one() {
         assert_eq!(said.len(), 1);
         let (session, user, summary, detail) = &said[0];
         assert_eq!((session, user), (&None, &Some(w.user)));
-        assert_eq!(*detail, json!({ "deleted_session": id, "messages": 2, "pictures": 0, "files": 3,
+        assert_eq!(*detail, json!({ "deleted_session": id, "messages": 3, "pictures": 0, "files": 3,
             "client_key": { "id": key.id, "label": "Kestrel" } }));
         assert!(!summary.contains("hello") && !detail.to_string().contains("hello"));
 
@@ -987,6 +996,24 @@ async fn a_session_that_is_wanted_again_meanwhile_stays_here() {
         w.hours_pass().await;
         w.sweep().await;
         assert!(!w.exists(&gone).await && !w.exists(&asked).await);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn work_after_the_machine_was_asked_keeps_the_session_and_so_does_a_cost_line_before() {
+    isolated("purge_late_work", |mut w| async move {
+        let key = w.purging(true).await;
+        let (working, fresh) = (w.quiet(&key).await, w.quiet(&key).await);
+        w.exit_line(&fresh).await;
+        w.sweep().await;
+        let told = w.told().await;
+        assert!(!told.contains_key(&fresh), "its last line is of this very hour");
+        w.turn(&working, "assistant", "still at it").await;
+        w.answers(&working, told[&working], DONE).await;
+        w.sweep().await;
+        assert!(w.exists(&working).await && w.exists(&fresh).await);
+        assert_eq!(w.listed(&key, &working).await, ("kept".into(), "not_quiet".into()));
     })
     .await;
 }

@@ -178,6 +178,7 @@ pub const MIGRATIONS: &[Migration] = &[
     migration!(version: 76, include_str!("../schema/0076_schedule_proposals.sql")),
     migration!(version: 77, include_str!("../schema/0077_client_key_tools.sql")),
     migration!(version: 78, include_str!("../schema/0078_client_session_purge.sql")),
+    migration!(version: 79, include_str!("../schema/0079_client_session_purge_exit.sql")),
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -349,89 +350,10 @@ mod tests {
             let mut conn = cctui_server_kernel::schema::migration_connection(&pool).await.unwrap();
             super::provision(&mut conn, true).await.unwrap();
             drop(conn);
-            assert_eq!(
-                installations(&pool, "workspace").await,
-                [
-                    (1, "bootstrap".to_owned()),
-                    (2, "adopted".to_owned()),
-                    (3, "bootstrap".to_owned()),
-                    (4, "bootstrap".to_owned()),
-                    (5, "bootstrap".to_owned()),
-                    (6, "bootstrap".to_owned()),
-                    (7, "bootstrap".to_owned()),
-                    (8, "bootstrap".to_owned()),
-                    (9, "bootstrap".to_owned()),
-                    (10, "bootstrap".to_owned()),
-                    (11, "bootstrap".to_owned()),
-                    (12, "bootstrap".to_owned()),
-                    (13, "bootstrap".to_owned()),
-                    (14, "bootstrap".to_owned()),
-                    (15, "bootstrap".to_owned()),
-                    (16, "bootstrap".to_owned()),
-                    (17, "bootstrap".to_owned()),
-                    (18, "bootstrap".to_owned()),
-                    (19, "bootstrap".to_owned()),
-                    (20, "bootstrap".to_owned()),
-                    (21, "bootstrap".to_owned()),
-                    (22, "bootstrap".to_owned()),
-                    (23, "bootstrap".to_owned()),
-                    (24, "bootstrap".to_owned()),
-                    (25, "bootstrap".to_owned()),
-                    (26, "bootstrap".to_owned()),
-                    (27, "bootstrap".to_owned()),
-                    (28, "bootstrap".to_owned()),
-                    (29, "bootstrap".to_owned()),
-                    (30, "bootstrap".to_owned()),
-                    (31, "bootstrap".to_owned()),
-                    (32, "bootstrap".to_owned()),
-                    (33, "bootstrap".to_owned()),
-                    (34, "bootstrap".to_owned()),
-                    (35, "bootstrap".to_owned()),
-                    (36, "bootstrap".to_owned()),
-                    (37, "bootstrap".to_owned()),
-                    (38, "bootstrap".to_owned()),
-                    (39, "bootstrap".to_owned()),
-                    (40, "bootstrap".to_owned()),
-                    (41, "bootstrap".to_owned()),
-                    (42, "bootstrap".to_owned()),
-                    (43, "bootstrap".to_owned()),
-                    (44, "bootstrap".to_owned()),
-                    (45, "bootstrap".to_owned()),
-                    (46, "bootstrap".to_owned()),
-                    (47, "bootstrap".to_owned()),
-                    (48, "bootstrap".to_owned()),
-                    (49, "bootstrap".to_owned()),
-                    (50, "bootstrap".to_owned()),
-                    (51, "bootstrap".to_owned()),
-                    (52, "bootstrap".to_owned()),
-                    (53, "bootstrap".to_owned()),
-                    (54, "bootstrap".to_owned()),
-                    (55, "bootstrap".to_owned()),
-                    (56, "bootstrap".to_owned()),
-                    (57, "bootstrap".to_owned()),
-                    (58, "bootstrap".to_owned()),
-                    (59, "bootstrap".to_owned()),
-                    (60, "bootstrap".to_owned()),
-                    (61, "bootstrap".to_owned()),
-                    (62, "bootstrap".to_owned()),
-                    (63, "bootstrap".to_owned()),
-                    (64, "bootstrap".to_owned()),
-                    (65, "bootstrap".to_owned()),
-                    (66, "bootstrap".to_owned()),
-                    (67, "bootstrap".to_owned()),
-                    (68, "bootstrap".to_owned()),
-                    (69, "bootstrap".to_owned()),
-                    (70, "bootstrap".to_owned()),
-                    (71, "bootstrap".to_owned()),
-                    (72, "bootstrap".to_owned()),
-                    (73, "bootstrap".to_owned()),
-                    (74, "bootstrap".to_owned()),
-                    (75, "bootstrap".to_owned()),
-                    (76, "bootstrap".to_owned()),
-                    (77, "bootstrap".to_owned()),
-                    (78, "bootstrap".to_owned())
-                ]
-            );
+            let every: Vec<_> = (1..=79)
+                .map(|v| (v, if v == 2 { "adopted" } else { "bootstrap" }.to_owned()))
+                .collect();
+            assert_eq!(installations(&pool, "workspace").await, every);
 
             sqlx::raw_sql("DROP TABLE public.dispatch_identities").execute(&pool).await.unwrap();
             sqlx::raw_sql(super::MIGRATIONS[1].sql).execute(&pool).await.unwrap();
@@ -543,7 +465,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&78));
+            assert_eq!(versions.last(), Some(&79));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1085,7 +1007,7 @@ mod tests {
                     23, 24, 25, 26, 27
                 ]
             );
-            let every: Vec<_> = (1..=78).map(|v| (v, "bootstrap".to_owned())).collect();
+            let every: Vec<_> = (1..=79).map(|v| (v, "bootstrap".to_owned())).collect();
             assert_eq!(installations(&pool, "workspace").await, every);
             let rows: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM dispatch_identities WHERE dispatch_id=$1")
