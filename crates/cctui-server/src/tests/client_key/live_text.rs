@@ -603,20 +603,28 @@ async fn after_a_gap_the_next_answer_is_heard_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_persons_socket_is_as_it_was() {
-    let Some(s) = stage("live_text_person").await else { return };
+async fn a_persons_text_has_one_source_and_none_without_a_watch() {
+    let Some(s) = stage("live_text_person_source").await else { return };
     let mut ws = s.w.socket(&s.w.person).await.unwrap();
+    let mut idle = s.w.socket(&s.w.person).await.unwrap();
     ws.send(json!({ "type": "watch_text", "session_id": s.own, "watch": true })).await;
-    let program = s.listener().await;
-    ws.until(|e| matches!(e, ServerEvent::Stream { .. })).await;
+    s.teed(&s.own, true).await;
+    s.echo(&s.own, PROMPT);
+    for socket in [&mut ws, &mut idle] {
+        socket.until(|e| matches!(e, ServerEvent::Stream { .. })).await;
+    }
+    s.daemon_says("from the daemon ");
+    ws.until(is_text).await;
     let mut answer = s.sings().await;
     answer.text("from the gateway ");
-    s.daemon_says("from the daemon ");
     answer.stop();
     answer.ends().await;
+    s.daemon_says("again ");
     let heard = s.heard(&mut ws).await;
-    assert_eq!(text_of(&heard), "from the daemon ", "{heard:?}");
-    drop(program);
+    assert_eq!(text_of(&heard), "again ", "{heard:?}");
+    let unwatched = idle.until(|e| matches!(e, ServerEvent::Status { .. })).await;
+    assert_eq!(text_of(&unwatched), "", "{unwatched:?}");
+    drop(ws);
     s.teed(&s.own, false).await;
     s.w.gone().await;
 }
