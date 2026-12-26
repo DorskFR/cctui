@@ -125,7 +125,7 @@
 		display: flex;
 		align-items: center;
 		min-height: 2.75rem;
-		padding-left: 0.85rem;
+		padding-left: var(--sp-3);
 		border-bottom: 1px solid var(--border);
 		color: var(--text-muted);
 	}

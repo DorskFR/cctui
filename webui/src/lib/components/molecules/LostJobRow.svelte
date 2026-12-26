@@ -69,7 +69,7 @@
 		display: flex;
 		flex-direction: column;
 		justify-content: center;
-		gap: 2px;
+		gap: var(--sp-0-5);
 		flex: 1;
 		min-width: 0;
 		min-height: 2.75rem;
@@ -79,7 +79,7 @@
 	}
 	.title {
 		overflow: hidden;
-		font-weight: var(--fw-medium);
+		font-weight: var(--fw-semibold);
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
