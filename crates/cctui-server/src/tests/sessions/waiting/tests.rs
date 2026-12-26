@@ -226,6 +226,7 @@ async fn a_question_outlives_the_archive_of_its_session() {
             detail: None,
             kind: UserActionKind::Action,
             blocking: false,
+            ..Default::default()
         };
         questions::add(&state, &s, &ask).await.unwrap();
     }
@@ -246,7 +247,14 @@ async fn a_question_outlives_the_archive_of_its_session() {
 
     let done = questions::UiTick { status: UserActionStatus::Done, note: None };
     let id: Uuid = left[0].ref_id.parse().unwrap();
-    let ticked = questions::ui_tick(State(state.clone()), Path((s.clone(), id)), Json(done)).await;
+    let ticked = questions::ui_tick(
+        State(state.clone()),
+        Extension(ctx(me)),
+        Some(axum::Extension(cctui_server_kernel::auth::KeyKind::Human)),
+        Path((s.clone(), id)),
+        Json(done),
+    )
+    .await;
     assert!(ticked.unwrap().0.applied);
     assert_eq!(waiting(&state, me).await.len(), 1, "answered from the list");
 
@@ -295,7 +303,8 @@ async fn settling_a_question_of_an_archived_session_starts_nothing() {
         let s = session(&pool, me).await;
         for (title, blocking) in [("a", true), ("b", true), ("c", true), ("d", false)] {
             let kind = UserActionKind::Action;
-            let ask = AddUserActionRequest { title: title.into(), detail: None, kind, blocking };
+            let ask =
+                AddUserActionRequest { title: title.into(), kind, blocking, ..Default::default() };
             questions::add(&state, &s, &ask).await.unwrap();
         }
         if archived {
@@ -310,7 +319,15 @@ async fn settling_a_question_of_an_archived_session_starts_nothing() {
             let id: Uuid = item.ref_id.parse().unwrap();
             let tick = questions::UiTick { status, note: None };
             let path = Path((s.clone(), id));
-            let _ = questions::ui_tick(State(state.clone()), path, Json(tick)).await.unwrap();
+            let _ = questions::ui_tick(
+                State(state.clone()),
+                Extension(ctx(me)),
+                Some(axum::Extension(cctui_server_kernel::auth::KeyKind::Human)),
+                path,
+                Json(tick),
+            )
+            .await
+            .unwrap();
         }
         if archived {
             // The two answered ones are still listed.
@@ -325,7 +342,15 @@ async fn settling_a_question_of_an_archived_session_starts_nothing() {
                 let id: Uuid = item.ref_id.parse().unwrap();
                 let tick = questions::UiTick { status: UserActionStatus::Dropped, note: None };
                 let path = Path((s.clone(), id));
-                let _ = questions::ui_tick(State(state.clone()), path, Json(tick)).await.unwrap();
+                let _ = questions::ui_tick(
+                    State(state.clone()),
+                    Extension(ctx(me)),
+                    Some(axum::Extension(cctui_server_kernel::auth::KeyKind::Human)),
+                    path,
+                    Json(tick),
+                )
+                .await
+                .unwrap();
             }
             assert_eq!(clear(true).await, (1, 0), "the late answer to c has a notice of its own");
         }

@@ -25,15 +25,23 @@ const action = (over: Partial<UserAction>): UserAction => ({
 	note: over.note ?? null,
 	created_at: over.created_at ?? '2026-09-30T10:00:00Z',
 	resolved_at: over.resolved_at ?? null,
-	resolved_by: over.resolved_by ?? null
+	resolved_by: over.resolved_by ?? null,
+	options: over.options,
+	multi: over.multi,
+	undo_until: over.undo_until
 });
 
 async function render(actions: UserAction[], interactive = true, scope?: string) {
 	const ontick = vi.fn();
-	comp = mount(UserActionsCard, { target: document.body, props: { actions, interactive, ontick, scope } });
+	onanswer = vi.fn(async () => ({ session_id: 's', items: [], applied: true, sent: true }));
+	onundo = vi.fn(async () => ({ session_id: 's', items: [], applied: true, sent: false }));
+	comp = mount(UserActionsCard, { target: document.body, props: { actions, interactive, ontick, scope, onanswer, onundo } });
 	await flush();
 	return ontick;
 }
+
+let onanswer = vi.fn();
+let onundo = vi.fn();
 
 const rowTitles = () =>
 	[...document.querySelectorAll<HTMLElement>('[data-ua-row] [data-ua-title]')].map((t) => t.textContent?.trim());
@@ -47,6 +55,69 @@ const mustFind = (re: RegExp): HTMLButtonElement => {
 	if (!b) throw new Error(`no button matching ${re}`);
 	return b;
 };
+
+describe('an item with options', () => {
+	const asks = (over: Partial<UserAction> = {}) =>
+		action({
+			id: 'q',
+			title: 'Ship it?',
+			kind: 'decision',
+			detail: 'It goes to every machine.',
+			options: [{ label: 'Yes', description: 'Today', recommended: true }, { label: 'No' }, { label: 'Later' }],
+			...over
+		});
+	const tap = async (re: RegExp) => {
+		mustFind(re).click();
+		await flush();
+	};
+	const send = async () => tap(/^\s*Send/);
+
+	it('shows its text before the tap, one tap answers, and there is no tick', async () => {
+		const ontick = await render([asks()]);
+		expect(document.querySelector('[data-ua-row] input[type=checkbox]')).toBeNull();
+		expect(document.querySelector('.ua-detail')?.textContent).toContain('It goes to every machine.');
+		expect(text()).toContain('recommended');
+		await tap(/^\s*Yes/);
+		expect(onanswer).toHaveBeenCalledExactlyOnceWith('q', { picks: [0] });
+		expect(ontick).not.toHaveBeenCalled();
+	});
+
+	it('takes several, or own words with a choice as their note', async () => {
+		await render([asks({ multi: true })]);
+		expect(mustFind(/^\s*Send/).disabled).toBe(true);
+		await tap(/^\s*Later/);
+		await tap(/^\s*Yes/);
+		await send();
+		expect(onanswer).toHaveBeenLastCalledWith('q', { picks: [0, 2], text: undefined });
+		if (comp) unmount(comp);
+		await render([asks()]);
+		await tap(/^\s*Something else/);
+		const input = document.querySelector('[data-ua-options] input') as HTMLInputElement;
+		input.value = ' only after lunch ';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await flush();
+		await tap(/^\s*Yes/);
+		expect(onanswer, 'a tap with own words waits for Send').not.toHaveBeenCalled();
+		await send();
+		expect(onanswer).toHaveBeenLastCalledWith('q', { picks: [0], text: 'only after lunch' });
+	});
+
+	it('keeps the answer in its place with Undo until it has gone out', async () => {
+		const given = asks({ status: 'done', note: 'Yes', undo_until: '2026-12-26T00:00:06Z' });
+		await render([given]);
+		expect(text()).toContain('Your answer: Yes');
+		await tap(/^\s*Undo/);
+		expect(onundo).toHaveBeenCalledExactlyOnceWith('q');
+		if (comp) unmount(comp);
+		await render([asks({ status: 'done', note: 'Yes' }), action({ id: 'o' })]);
+		expect(buttonByName(/^\s*Undo/)).toBeUndefined();
+	});
+
+	it('offers nothing to tap where the list is only read', async () => {
+		await render([asks()], false);
+		expect(document.querySelector('[data-ua-options]')).toBeNull();
+	});
+});
 
 describe('UserActionsCard', () => {
 	it('groups blocking items first in their own tinted list, oldest first after', async () => {

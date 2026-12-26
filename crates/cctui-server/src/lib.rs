@@ -1999,6 +1999,8 @@ mod tests {
             r#"POST /sessions/{id}/unarchive Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/unpin Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/user-actions Bearer Resource(Session, Read, Path("id"))"#,
+            r#"DELETE /sessions/{id}/user-actions/{aid}/answer Bearer Resource(Session, Write, Path("id"))"#,
+            r#"POST /sessions/{id}/user-actions/{aid}/answer Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/user-actions/{aid}/tick Bearer Resource(Session, Write, Path("id"))"#,
             r#"PUT /sessions/{id}/voice Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/voice-notes/{note_id} Bearer Resource(Session, Read, Path("id"))"#,

@@ -577,7 +577,9 @@ pub fn user_action_add_schema() -> Value {
     a card in the conversation and a badge on the session card, so the request does not scroll away. \
     {USER_ACTION_SPLIT} Returns the item's id and the whole current list, including items the user \
     ticked in the UI — read it to learn what they have already done. Re-adding an identical open \
-    title returns the existing item instead of a duplicate."
+    title returns the existing item instead of a duplicate. Whenever the item is a choice, pass \
+    `options`: the user answers with one tap, and the answer reaches you as a message from them, \
+    \"Answer to <title>: <label>\", with a note if they wrote one."
         ),
         json!({
             "title": {
@@ -600,6 +602,38 @@ pub fn user_action_add_schema() -> Value {
                 "description": "True when you cannot continue your main line of work without \
         it. A blocking item notifies the user the way a permission prompt does, so reserve it for a \
         real stop.",
+            },
+            "options": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 4,
+                "description": "The answers to tap, for every decision that has them: never write \
+        \"(yes / no)\" into the title or ask for a letter to be typed. The user can always answer in \
+        their own words instead, so add no option for that.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "label": {
+                            "type": "string",
+                            "description": "The answer itself in a few words, e.g. \"Yes, delete \
+        it\" rather than \"A\". At most 60 characters.",
+                        },
+                        "description": {
+                            "type": "string",
+                            "description": "One line on what choosing it means.",
+                        },
+                        "recommended": {
+                            "type": "boolean",
+                            "description": "Your own pick; at most one, unless `multi`.",
+                        },
+                    },
+                    "required": ["label"],
+                    "additionalProperties": false,
+                },
+            },
+            "multi": {
+                "type": "boolean",
+                "description": "Several options may be chosen together. Default: false.",
             },
         }),
         &["title"],

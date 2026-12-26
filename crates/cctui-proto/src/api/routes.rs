@@ -753,6 +753,10 @@ pub const ROUTES: &[Route] = routes! {
         "What the agent is waiting on from the user.";
     "post_sessions_by_id_user_actions_by_aid_tick": Post "/sessions/{id}/user-actions/{aid}/tick",
         "Resolve one user action as the user (done or dropped).";
+    "post_sessions_by_id_user_actions_by_aid_answer": Post "/sessions/{id}/user-actions/{aid}/answer" takes "AnswerUserActionRequest" gives "UserActionAnswered",
+        "Answer one user action with its options or own words; the agent gets it as a message.";
+    "delete_sessions_by_id_user_actions_by_aid_answer": Delete "/sessions/{id}/user-actions/{aid}/answer" gives "UserActionAnswered",
+        "Take an answer back, as long as it has not gone to the agent.";
     "get_presets": Get "/presets" gives "LaunchPreset" in Automation,
         "List your launch presets, or save one.";
     "post_presets": Post "/presets" takes "LaunchPresetRequest" gives "LaunchPreset" in Automation,

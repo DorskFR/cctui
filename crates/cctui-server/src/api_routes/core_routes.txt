@@ -114,6 +114,8 @@ GET /sessions/{id}/tool-guard
 PUT /sessions/{id}/tool-guard
 POST /sessions/{id}/unarchive
 GET /sessions/{id}/user-actions
+POST /sessions/{id}/user-actions/{aid}/answer
+DELETE /sessions/{id}/user-actions/{aid}/answer
 POST /sessions/{id}/user-actions/{aid}/tick
 GET /sessions/search
 GET /sessions/stats

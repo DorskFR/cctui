@@ -784,6 +784,13 @@ pub struct SessionKeepaliveRequest {
 
 pub const USER_ACTION_LIMIT: usize = 50;
 pub const USER_ACTION_TITLE_MAX: usize = 120;
+/// Choices on one item: with one there is nothing to choose, more belong on a page.
+pub const USER_ACTION_OPTIONS: std::ops::RangeInclusive<usize> = 2..=4;
+pub const USER_ACTION_OPTION_LABEL_MAX: usize = 60;
+pub const USER_ACTION_OPTION_DESCRIPTION_MAX: usize = 160;
+pub const USER_ACTION_ANSWER_MAX: usize = 4000;
+/// How long an answer can be taken back before it goes to the agent.
+pub const USER_ACTION_UNDO_SECS: i64 = 6;
 
 /// What the agent needs from the user.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -882,6 +889,46 @@ impl UserActionResolver {
     }
 }
 
+/// One choice of an item: a tap on it is the answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct UserActionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The agent's own pick; one item has at most one, unless several may be chosen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
+    pub recommended: bool,
+}
+
+/// Body for `POST /api/v1/sessions/{id}/user-actions/{aid}/answer`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct AnswerUserActionRequest {
+    /// Positions of the chosen options. Empty for an answer in own words.
+    #[serde(default)]
+    pub picks: Vec<usize>,
+    /// Own words, or a note to the chosen options.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub text: Option<String>,
+}
+
+/// What became of an answer, or of taking one back.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct UserActionAnswered {
+    #[serde(flatten)]
+    pub list: UserActionList,
+    /// False when somebody settled the item first, or when the answer to take
+    /// back had already gone to the agent.
+    pub applied: bool,
+    /// Whether the agent gets it as a message. An ended session does not: the
+    /// answer stays on its list.
+    pub sent: bool,
+}
+
 /// One thing the agent is waiting on from the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
@@ -901,6 +948,17 @@ pub struct UserAction {
     pub resolved_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_by: Option<UserActionResolver>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<UserActionOption>>"))]
+    pub options: Vec<UserActionOption>,
+    /// Several options may be chosen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
+    pub multi: bool,
+    /// The answer goes to the agent then, and can be taken back until it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub undo_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// A session's whole list. Every mutation returns it, so the caller — model or
@@ -929,7 +987,7 @@ pub struct UserActionResult {
 }
 
 /// Body for `POST /api/v1/daemon/sessions/{id}/user-actions`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
 pub struct AddUserActionRequest {
     pub title: String,
@@ -939,6 +997,12 @@ pub struct AddUserActionRequest {
     pub kind: UserActionKind,
     #[serde(default)]
     pub blocking: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<UserActionOption>>"))]
+    pub options: Vec<UserActionOption>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
+    pub multi: bool,
 }
 
 /// Body for `POST /api/v1/daemon/sessions/{id}/user-actions/tick`.

@@ -58,6 +58,8 @@ pub struct AddedAction<'a> {
     pub title: &'a str,
     pub detail: Option<&'a str>,
     pub blocking: bool,
+    /// It has options: only an answer settles it, not "Done".
+    pub choice: bool,
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %added.session_id))]
@@ -90,7 +92,7 @@ async fn user_action_notice(
     n.collapse_key = Some(format!("{USER_ACTION}:{}", added.id));
     n.body = added.detail.map(str::to_owned);
     n.anchor_seq = latest_seq(conn, added.session_id).await?;
-    n.actions = user_action_buttons();
+    n.actions = if added.choice { json!([]) } else { user_action_buttons() };
     Ok(Some(n))
 }
 
@@ -116,6 +118,7 @@ async fn answered_late(
         title: &title,
         detail: detail.as_deref(),
         blocking: true,
+        choice: false,
     };
     let Some(n) = user_action_notice(&mut *conn, &added).await? else { return Ok(None) };
     let id = store::upsert(&mut *conn, &n, true).await?.id;

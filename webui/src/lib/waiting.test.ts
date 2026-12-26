@@ -29,6 +29,7 @@ function setup(items: WaitingItem[], over: Partial<WaitingApi> = {}) {
 		list: vi.fn(async () => ({ items })),
 		permission: vi.fn(() => true),
 		tick: vi.fn(async () => ({})),
+		pick: vi.fn(async () => ({})),
 		approve: vi.fn(async () => ({})),
 		...over
 	};
@@ -53,6 +54,34 @@ describe('what a row offers', () => {
 		expect(ids(item())).toEqual(['allow', 'deny']);
 		expect(ids(item({ kind: 'user_action' }))).toEqual(['done', 'dropped']);
 		expect(ids(item({ kind: 'approval' }))).toEqual(['approve', 'reject']);
+	});
+
+	const choice = (names: string[], kind = 'pick', over: Partial<WaitingItem> = {}) =>
+		item({
+			kind: 'user_action',
+			title: 'Ship it?',
+			detail: undefined,
+			options: names.map((name, at) => ({ option_id: String(at), name, kind })),
+			...over
+		});
+
+	it('answers a short question with two choices in place, any other on its card', () => {
+		expect(waitingActions(choice(['Yes', 'No']))).toEqual([
+			{ id: 'pick:0', label: 'Yes' },
+			{ id: 'pick:1', label: 'No' }
+		]);
+		expect(ids(choice(['A', 'B', 'C']))).toEqual([]);
+		expect(ids(choice(['A', 'B'], 'pick_many'))).toEqual([]);
+		expect(ids(choice(['Yes', 'No'], 'pick', { detail: 'It deletes the old files on every machine.' }))).toEqual([]);
+	});
+
+	it('sends the choice, not a tick', async () => {
+		const asked = choice(['Yes', 'No'], 'pick', { ref_id: 'a1' });
+		const { api, store } = setup([asked]);
+		store.items = [asked];
+		expect(await store.answer(waitingId(asked), 'pick:1')).toBe(true);
+		expect(api.pick).toHaveBeenCalledWith('s1', 'a1', 1);
+		expect(api.tick).not.toHaveBeenCalled();
 	});
 
 	it('never approves a text that is partly hidden', () => {

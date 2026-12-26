@@ -323,6 +323,19 @@ fn parse_peer_history(args: &Value) -> Result<CallKind, String> {
     Ok(CallKind::PeerHistory { query })
 }
 
+/// The options in the shape the server takes; a bare string is a label. What it
+/// refuses comes back to the model with the reason.
+fn options_of(all: &[Value]) -> Vec<Value> {
+    let option = |o: &Value| {
+        json!({
+            "label": o.as_str().or_else(|| o.get("label")?.as_str()).unwrap_or_default(),
+            "description": string_arg(o, "description"),
+            "recommended": o.get("recommended").and_then(Value::as_bool).unwrap_or(false),
+        })
+    };
+    all.iter().map(option).collect()
+}
+
 fn parse_user_action_add(args: &Value) -> CallKind {
     CallKind::UserActionAdd(json!({
         "title": args.get("title").and_then(Value::as_str).unwrap_or("").trim(),
@@ -333,6 +346,8 @@ fn parse_user_action_add(args: &Value) -> CallKind {
             _ => "action",
         },
         "blocking": args.get("blocking").and_then(Value::as_bool).unwrap_or(false),
+        "options": args.get("options").and_then(Value::as_array).map(|all| options_of(all)).unwrap_or_default(),
+        "multi": args.get("multi").and_then(Value::as_bool).unwrap_or(false),
     }))
 }
 
@@ -1170,7 +1185,14 @@ fn render_user_action(item: &Value) -> String {
         } else {
             ""
         };
-        format!("[ ]{blocking} {title} ({kind}, id {id})")
+        let options: Vec<&str> = item
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|all| all.iter().filter_map(|o| o.get("label")?.as_str()).collect())
+            .unwrap_or_default();
+        let choices =
+            if options.is_empty() { String::new() } else { format!(" [{}]", options.join(" | ")) };
+        format!("[ ]{blocking} {title}{choices} ({kind}, id {id})")
     } else {
         let by = item
             .get("resolved_by")
@@ -2488,6 +2510,34 @@ mod tests {
         assert_eq!(body["kind"], json!("decision"));
         assert_eq!(body["blocking"], json!(true));
         assert_eq!(body["detail"], json!("two options"));
+    }
+
+    #[test]
+    fn a_user_action_add_passes_its_options_on_and_the_list_shows_them() {
+        let line = json!({
+            "kind": "user_action_add",
+            "session_id": "s1",
+            "args": {
+                "title": "Ship it?",
+                "options": [{ "label": "Yes", "description": " today ", "recommended": true }, "No"],
+                "multi": true,
+            },
+        })
+        .to_string();
+        let CallKind::UserActionAdd(body) = parse_call(&line).unwrap().kind else {
+            panic!("expected an add")
+        };
+        assert_eq!(
+            body["options"],
+            json!([
+                { "label": "Yes", "description": "today", "recommended": true },
+                { "label": "No", "description": null, "recommended": false },
+            ])
+        );
+        assert_eq!(body["multi"], json!(true));
+        let mut item = body;
+        item["id"] = json!("a1");
+        assert_eq!(render_user_action(&item), "[ ] Ship it? [Yes | No] (action, id a1)");
     }
 
     #[test]

@@ -228,6 +228,7 @@ fn scheduled_row(
         session_status: Some("active".into()),
         session_tempo: None,
         claim_token: Uuid::nil(),
+        origin: None,
     }
 }
 

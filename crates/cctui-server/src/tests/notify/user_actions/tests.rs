@@ -1,4 +1,5 @@
 use super::*;
+use cctui_server_notify::routes::user_actions;
 
 async fn test_pool(name: &str) -> Option<sqlx::PgPool> {
     let url = crate::routes::gateway::test_db_url(name)?;
@@ -42,6 +43,17 @@ async fn seed(pool: &sqlx::PgPool, tag: &str) -> String {
     sid
 }
 
+fn a_person() -> axum::Extension<cctui_server_kernel::auth::AuthContext> {
+    use cctui_server_kernel::auth::{AuthContext, Scope};
+    axum::Extension(AuthContext {
+        user_id: Uuid::new_v4(),
+        key_id: Uuid::new_v4(),
+        machine_id: None,
+        scopes: [Scope::Read, Scope::Spawn].into(),
+        expires_at: None,
+    })
+}
+
 async fn open_item(pool: &sqlx::PgPool, sid: &str) -> Uuid {
     sqlx::query_scalar(
         "INSERT INTO session_user_actions (session_id, title) VALUES ($1, 'Plug the yubikey') \
@@ -66,6 +78,8 @@ async fn an_agent_tick_after_the_users_leaves_the_users_resolution() {
 
     let Json(first) = ui_tick(
         State(state.clone()),
+        a_person(),
+        Some(axum::Extension(cctui_server_kernel::auth::KeyKind::Human)),
         Path((sid.clone(), id)),
         Json(UiTick { status: UserActionStatus::Done, note: Some("plugged".to_owned()) }),
     )
@@ -105,6 +119,8 @@ async fn an_agent_tick_after_the_users_leaves_the_users_resolution() {
 
     let Json(again) = ui_tick(
         State(state),
+        a_person(),
+        Some(axum::Extension(cctui_server_kernel::auth::KeyKind::Human)),
         Path((sid, id)),
         Json(UiTick { status: UserActionStatus::Done, note: None }),
     )
@@ -164,6 +180,7 @@ async fn only_open_items_count_against_the_limit() {
             detail: None,
             kind: UserActionKind::Action,
             blocking: false,
+            ..Default::default()
         };
         add(&state, &sid, &req).await.unwrap()
     };
@@ -195,4 +212,176 @@ async fn a_tick_on_an_unknown_id_is_missing() {
             .await
             .unwrap();
     assert!(matches!(got, Ticked::Missing));
+}
+
+/// The answer to an item: stored with its message in one go, counted once, and
+/// taken back only until the message has gone out.
+#[tokio::test]
+async fn an_answer_is_a_message_that_can_be_taken_back_until_it_goes_out() {
+    use crate::routes::user_action_answer::{answer, take_back};
+    use axum::extract::{Path, State};
+    use cctui_proto::api::{AddUserActionRequest, AnswerUserActionRequest, UserActionOption};
+    use cctui_server_kernel::auth::Scope;
+
+    let Some(pool) = test_pool("an_answer_is_a_message_that_can_be_taken_back").await else {
+        return;
+    };
+    let state = crate::state::AppState::for_test(pool.clone());
+    let sid = seed(&pool, "ua-answer").await;
+    let owner: Uuid = sqlx::query_scalar("SELECT user_id FROM sessions WHERE id = $1")
+        .bind(&sid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let option = |label: &str| UserActionOption { label: label.into(), ..Default::default() };
+    let ask = async |title: &str| {
+        let req = AddUserActionRequest {
+            title: title.into(),
+            options: vec![option("Yes"), option("No")],
+            ..Default::default()
+        };
+        add(&state, &sid, &req).await.unwrap().added.unwrap()
+    };
+    let ctx = || {
+        axum::Extension(cctui_server_kernel::auth::AuthContext {
+            user_id: owner,
+            key_id: Uuid::new_v4(),
+            machine_id: None,
+            scopes: [Scope::Read, Scope::Spawn].into(),
+            expires_at: None,
+        })
+    };
+    let person = || Some(axum::Extension(cctui_server_kernel::auth::KeyKind::Human));
+    let say = async |id: Uuid, picks: Vec<usize>, text: Option<&str>| {
+        let req = AnswerUserActionRequest { picks, text: text.map(str::to_owned) };
+        answer(State(state.clone()), ctx(), person(), Path((sid.clone(), id)), axum::Json(req))
+            .await
+    };
+    let undo = async |id: Uuid| {
+        take_back(State(state.clone()), ctx(), person(), Path((sid.clone(), id))).await.unwrap().0
+    };
+    let messages = async || -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT e.status, e.body FROM inbox_events e JOIN inbox_lanes l ON l.id = e.lane_id \
+              WHERE l.key = 'session:' || $1 ORDER BY e.created_at",
+        )
+        .bind(&sid)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+
+    let id = ask("Ship it?").await;
+    assert!(say(id, vec![2], None).await.is_err(), "no such option");
+    assert!(say(id, Vec::new(), None).await.is_err(), "nothing said");
+    assert!(messages().await.is_empty());
+
+    let first = say(id, vec![0], Some("after lunch")).await.unwrap().0;
+    assert!(first.applied && first.sent);
+    let item = &first.list.items[0];
+    assert_eq!(item.note.as_deref(), Some("Yes \u{b7} after lunch"));
+    assert!(item.undo_until.is_some_and(|at| at > chrono::Utc::now()));
+    let second = say(id, vec![1], None).await.unwrap().0;
+    assert!(!second.applied, "the first answer counts");
+    assert_eq!(second.list.items[0].note.as_deref(), Some("Yes \u{b7} after lunch"));
+    let [(status, body)] = &messages().await[..] else { panic!("one message") };
+    assert_eq!(status, "pending");
+    assert!(body.starts_with("Answer to \u{201c}Ship it?\u{201d}: Yes\n\nafter lunch"), "{body}");
+
+    let back = undo(id).await;
+    assert!(back.applied && !back.sent);
+    assert!(back.list.items[0].status.is_open() && back.list.items[0].note.is_none());
+    assert_eq!(messages().await[0].0, "cancelled");
+    assert!(!undo(id).await.applied, "nothing to take back");
+
+    let _ = say(id, vec![1], None).await.unwrap();
+    sqlx::query(
+        "UPDATE inbox_events SET status = 'claimed' WHERE status = 'pending' AND user_id = $1",
+    )
+    .bind(owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let late = undo(id).await;
+    assert!(!late.applied && late.sent, "it has gone to the agent");
+    assert_eq!(late.list.items[0].note.as_deref(), Some("No"));
+    assert!(late.list.items[0].undo_until.is_none());
+
+    let count = messages().await.len();
+    let last = ask("And now?").await;
+    sqlx::query("UPDATE sessions SET status = 'archived' WHERE id = $1")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let kept = say(last, vec![0], None).await.unwrap().0;
+    assert!(kept.applied && !kept.sent, "an archived session gets no message, the list keeps it");
+    assert_eq!(messages().await.len(), count);
+}
+
+/// What is settled here counts as the person's own word, so only a person's
+/// credential may: an agent can read the key of the machine it runs on.
+#[tokio::test]
+async fn only_a_person_answers_takes_back_or_ticks_for_the_user() {
+    use crate::routes::user_action_answer::{answer, take_back};
+    use axum::Extension;
+    use axum::extract::{Path, State};
+    use axum::response::IntoResponse;
+    use cctui_proto::api::AnswerUserActionRequest;
+    use cctui_server_kernel::auth::{AuthContext, KeyKind, Scope};
+
+    let Some(pool) = test_pool("only_a_person_answers").await else { return };
+    let state = crate::state::AppState::for_test(pool.clone());
+    let sid = seed(&pool, "ua-person").await;
+    let id = open_item(&pool, &sid).await;
+    let owner: Uuid = sqlx::query_scalar("SELECT user_id FROM sessions WHERE id = $1")
+        .bind(&sid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let machine = Uuid::new_v4();
+    let kinds = [
+        (Some(KeyKind::Machine), Some(machine)),
+        (Some(KeyKind::Dispatcher), None),
+        (Some(KeyKind::Worker), Some(machine)),
+        (Some(KeyKind::Plugin("p".into())), None),
+        (Some(KeyKind::Human), Some(machine)),
+        (None, None),
+    ];
+    let status = async || -> String {
+        sqlx::query_scalar("SELECT status FROM session_user_actions WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    for (kind, machine_id) in kinds {
+        let named = format!("{kind:?}");
+        let ctx = || {
+            Extension(AuthContext {
+                user_id: owner,
+                key_id: Uuid::new_v4(),
+                machine_id,
+                scopes: [Scope::Read, Scope::Spawn].into(),
+                expires_at: None,
+            })
+        };
+        let kind = || kind.clone().map(Extension);
+        let at = || Path((sid.clone(), id));
+        let words = AnswerUserActionRequest { picks: Vec::new(), text: Some("yes".into()) };
+        let tick = user_actions::UiTick { status: UserActionStatus::Done, note: None };
+        let answers = [
+            answer(State(state.clone()), ctx(), kind(), at(), axum::Json(words))
+                .await
+                .into_response(),
+            take_back(State(state.clone()), ctx(), kind(), at()).await.into_response(),
+            user_actions::ui_tick(State(state.clone()), ctx(), kind(), at(), axum::Json(tick))
+                .await
+                .into_response(),
+        ];
+        for refused in answers {
+            assert_eq!(refused.status(), axum::http::StatusCode::FORBIDDEN, "{named}");
+        }
+        assert_eq!(status().await, "open", "{named}");
+    }
 }

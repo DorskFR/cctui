@@ -357,7 +357,7 @@ async fn file_approval_card<S: SessionsContext>(state: &S, session_id: &str, ite
             kind = item.kind
         )),
         kind: UserActionKind::Decision,
-        blocking: false,
+        ..Default::default()
     };
     match state.user_actions_add(session_id, &req).await {
         Ok(result) => {
