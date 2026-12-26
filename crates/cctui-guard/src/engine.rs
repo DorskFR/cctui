@@ -589,9 +589,7 @@ impl WorkflowEngine {
             let refused = if watched { WATCHED } else { "deny" };
             let target = check_target(tool, tool_input);
             self.decision_log.checked(step_num, tool, &target, refused, "session complete");
-            if watched {
-                self.tally.judged(step_num, tool, Some("session complete"));
-            }
+            self.tally.judged(step_num, tool, Some("session complete"), watched);
             return Verdict::deny("Session complete. No further actions allowed.");
         }
 
@@ -617,9 +615,14 @@ impl WorkflowEngine {
         let (allowed, disallowed) = self.rules_of(step_u);
         let command = tool_input.get("command").and_then(Value::as_str);
         let chain = command.filter(|_| tool == "Bash").and_then(Chain::of);
+        let mut behind = None;
         let (mut ok, mut reason) = chain.filter(|chain| self.can_judge(step_u, chain)).map_or_else(
             || check_rules(tool, tool_input, &allowed, &disallowed),
-            |chain| self.check_chain(step_u, &chain),
+            |chain| {
+                let verdict = self.check_chain(step_u, &chain);
+                behind = verdict.2;
+                (verdict.0, verdict.1)
+            },
         );
         if !ok
             && tool == "Bash"
@@ -633,18 +636,25 @@ impl WorkflowEngine {
             }
         }
         let target = check_target(tool, tool_input);
-        if watched {
-            self.tally.judged(step_num, tool, (!ok).then_some(reason.as_str()));
-        }
+        self.tally.judged(step_num, tool, (!ok).then_some(reason.as_str()), watched);
+        let refusal = |reason: &str| {
+            // A step with capabilities already names what it grants, in the words of the exec layer.
+            if self.grants.contains_key(&step_u) {
+                return Verdict::deny(format!("[Step {step_u}] {reason}"));
+            }
+            let way = self.way_on(step_u, tool, tool_input, behind.as_ref());
+            Verdict::deny(format!("[Step {step_u}] {reason}. {way}"))
+        };
         if !ok && watched {
             self.decision_log.checked(step_num, tool, &target, WATCHED, &reason);
             tracing::info!("WATCH [Step {step_u}] tool={tool} would be refused: {reason}");
-            return Verdict::deny(format!("[Step {step_u}] {reason}"));
+            return refusal(&reason);
         }
         self.decision_log.check(step_num, tool, &target, ok, &reason);
         if !ok {
             tracing::info!("DENY [Step {step_u}] tool={tool} reason={reason}");
-            return Verdict::deny(format!("[Step {step_u}] {reason}"));
+            self.tally.refused_call(step_num, &named(tool, tool_input));
+            return refusal(&reason);
         }
         tracing::info!("ALLOW [Step {step_u}] tool={tool}");
         Verdict::Allow
@@ -668,19 +678,61 @@ impl WorkflowEngine {
 
     /// Each command beside the calls to the guard has to pass the current step, as a transition may
     /// be refused, and the ones behind a transition also the step it leads to, where they would run.
-    fn check_chain(&self, step: u32, chain: &Chain) -> (bool, String) {
+    /// A refusal behind a transition comes with that step and the command.
+    fn check_chain(&self, step: u32, chain: &Chain) -> (bool, String, Option<(u32, String)>) {
         let parts = std::iter::once((step, &chain.own));
+        let here = step;
         for (step, commands) in parts.chain(chain.later.iter().map(|(n, c)| (*n, c))) {
             let (allowed, disallowed) = self.rules_of(step);
             for command in commands {
                 let input = json!({ "command": command });
                 let verdict = check_rules("Bash", &input, &allowed, &disallowed);
                 if !verdict.0 {
-                    return verdict;
+                    let behind = (step != here).then(|| (step, command.clone()));
+                    return (false, verdict.1, behind);
                 }
             }
         }
-        (true, String::new())
+        (true, String::new(), None)
+    }
+
+    /// What a refused agent can do instead, so that it goes on rather than trying the same thing
+    /// another way.
+    fn way_on(
+        &self,
+        step: u32,
+        tool: &str,
+        tool_input: &Value,
+        behind: Option<&(u32, String)>,
+    ) -> String {
+        if let Some((next, command)) = behind {
+            return format!(
+                "The step change itself is fine, but `{}` behind it would run in step {next}, \
+                 which does not allow it: send the step change alone",
+                truncate(command.trim(), 60)
+            );
+        }
+        let allowing: Vec<u32> = self
+            .steps
+            .keys()
+            .copied()
+            .filter(|other| *other != step && !self.grants.contains_key(other))
+            .filter(|other| {
+                let (allowed, disallowed) = self.rules_of(*other);
+                check_rules(tool, tool_input, &allowed, &disallowed).0
+            })
+            .collect();
+        let next = self.steps.get(&step).map_or(&[][..], |s| s.transition.to.as_slice());
+        match allowing.iter().find(|other| next.contains(other)).or_else(|| allowing.first()) {
+            Some(other) if next.contains(other) => format!(
+                "Step {other} allows it, and you can go there from here once this step is done"
+            ),
+            Some(other) => format!("Step {other} allows it, this one does not: go on without it"),
+            None if self.grants.is_empty() => {
+                "No step of this job allows it: go on without it and name it in your result".into()
+            }
+            None => "Go on without it and name it in your result".into(),
+        }
     }
 
     fn active_step(&self) -> Option<(u32, &WorkflowStep)> {
@@ -1371,6 +1423,30 @@ fn check_target(tool: &str, tool_input: &Value) -> String {
     }
 }
 
+/// A call in a few words for a person: the tool, or a command's name and subcommand. Arguments can
+/// hold secrets and stay out.
+fn named(tool: &str, tool_input: &Value) -> String {
+    let word = |w: &&str| {
+        w.len() <= 24
+            && w.starts_with(|c: char| c.is_ascii_alphabetic())
+            && w.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    };
+    if tool != "Bash" {
+        return truncate(tool, 80).to_owned();
+    }
+    let command = tool_input.get("command").and_then(Value::as_str).unwrap_or_default();
+    let mut words = command.split_whitespace();
+    let Some(program) = words.next().filter(word) else {
+        return "a shell command".to_owned();
+    };
+    let two = matches!(program, "git" | "gh" | "yt" | "cargo" | "npm" | "kubectl" | "docker");
+    words
+        .next()
+        .filter(word)
+        .filter(|_| two)
+        .map_or_else(|| program.to_owned(), |sub| format!("{program} {sub}"))
+}
+
 const GUARD_ADDRS: &[&str] = &["127.0.0.1:9999", "localhost:9999"];
 
 fn is_guard_url(arg: &str) -> bool {
@@ -1694,6 +1770,59 @@ mod tests {
             .map(|entry| entry["verdict"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(verdicts, ["allow", "allow", WATCHED, "deny", WATCHED]);
+    }
+
+    /// One sentence says what is refused, a second what to do instead.
+    #[test]
+    fn a_refusal_says_what_would_allow_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "# Step 1\n[allowed]: git log\n[transition]: 2\n\
+                    # Step 2\n[allowed]: make\n[transition]: 3\n\
+                    # Step 3\n[allowed]: git push\n[transition]: Exit\n";
+        let engine = WorkflowEngine::new(
+            crate::ir::Workflow::compile(text).unwrap().into_steps(),
+            HashMap::new(),
+            dir.path().join("state"),
+            dir.path().join("none/policy.json"),
+            vec![],
+            dir.path().to_path_buf(),
+            None,
+            false,
+        );
+        let go = "curl -s -X POST http://127.0.0.1:9999/transition -d '{\"step\": 2}'";
+        for (command, says) in [
+            ("make".to_owned(), "Step 2 allows it, and you can go there"),
+            ("git push".to_owned(), "Step 3 allows it, this one does not"),
+            ("rm x".to_owned(), "No step of this job allows it"),
+            (format!("{go} && git log"), "`git log` behind it would run in step 2"),
+        ] {
+            let Verdict::Deny { reason } = engine.check("Bash", &json!({ "command": command }))
+            else {
+                panic!("{command} passes");
+            };
+            let head = "[Step 1] Tool not in allowed list for this step. ";
+            assert!(reason.strip_prefix(head).is_some_and(|r| r.contains(says)), "{reason}");
+        }
+        for _ in 0..2 {
+            let _ = engine.check("Bash", &json!({ "command": "git push --token hunter2" }));
+        }
+        let report = engine.tally().report();
+        assert_eq!(report["again"], json!({ "step": 1, "call": "git push", "times": 3 }));
+        assert!(!report.to_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn a_call_is_named_without_its_arguments() {
+        for (tool, command, name) in [
+            ("Bash", "git push origin main", "git push"),
+            ("Bash", "curl -H token:x https://a", "curl"),
+            ("Bash", "make secret", "make"),
+            ("Bash", "KEY=x make", "a shell command"),
+            ("Bash", "git --exec=x", "git"),
+            ("Edit", "", "Edit"),
+        ] {
+            assert_eq!(named(tool, &json!({ "command": command })), name, "{command}");
+        }
     }
 
     #[test]

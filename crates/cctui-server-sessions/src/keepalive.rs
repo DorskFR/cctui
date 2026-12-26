@@ -511,14 +511,29 @@ pub async fn arm_timer(
 }
 
 /// SQL: the latest turn activity in Claude's transcript closes the turn.
+///
+/// Claude writes `turn_duration` neither after an interruption nor when it dies or fails in a turn.
+/// So the interruption counts too, and two minutes without any activity.
 macro_rules! claude_turn_ended_sql {
     () => {
-        "COALESCE((SELECT r.payload->>'annotation' = 'turn_duration' \
+        "COALESCE((SELECT COALESCE(r.payload->>'annotation' = 'turn_duration', false) \
+                OR COALESCE(r.payload->>'text' LIKE '[Request interrupted by user%', false) \
+                OR r.created_at < now() - interval '2 minutes' \
             FROM stream_events r WHERE r.session_id = s.id \
               AND (r.event_type = 'tool_use' OR (r.event_type = 'message' \
                    AND (r.payload->>'role' IN ('user', 'assistant', 'assistant_thinking') \
                         OR r.payload->>'annotation' = 'turn_duration'))) \
             ORDER BY r.id DESC LIMIT 1), false)"
+    };
+}
+
+/// SQL: nothing was heard of session `s` for longer than a tool of Claude may run. It died in its turn
+/// and nobody reported that.
+macro_rules! silent_sql {
+    () => {
+        "(COALESCE(s.last_heartbeat, s.registered_at) < now() - interval '10 minutes' \
+          AND NOT EXISTS (SELECT 1 FROM stream_events r WHERE r.session_id = s.id \
+                          AND r.created_at > now() - interval '10 minutes'))"
     };
 }
 
@@ -529,7 +544,9 @@ macro_rules! claude_turn_ended_sql {
 macro_rules! at_rest_sql {
     () => {
         concat!(
-            "(COALESCE(s.tempo, '') <> 'active' \
+            "((COALESCE(s.tempo, '') <> 'active' OR ",
+            $crate::keepalive::silent_sql!(),
+            ") \
           AND (s.tempo IS NOT NULL OR COALESCE(s.agent_state, '') NOT IN ('working', 'running')) \
           AND (s.adapter_id IS DISTINCT FROM 'claude-code' OR s.tempo IS DISTINCT FROM 'idle' \
                OR COALESCE(s.agent_state, '') NOT IN ('working', 'running') OR ",
@@ -548,6 +565,7 @@ macro_rules! at_rest_sql {
 }
 pub(crate) use at_rest_sql;
 pub(crate) use claude_turn_ended_sql;
+pub(crate) use silent_sql;
 
 /// Waits only for a turn or an open prompt.
 pub const TIMERS_DUE_SQL: &str = concat!(

@@ -1,5 +1,7 @@
-//! Counts of the calls that reach the guard: which harness asks, and what the rules made of the ones
-//! that were only watched. Nothing of a call is kept but its tool's name.
+//! Counts of the calls that reach the guard, and what the rules made of them.
+//!
+//! The ones that were only watched count apart. Of a call only its tool's name is kept, of a refused
+//! one also the command's.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
@@ -15,11 +17,36 @@ pub struct Tally(Mutex<Counts>);
 struct Counts {
     /// Per harness: its calls, and whether the last one was only watched.
     asking: BTreeMap<&'static str, (u64, bool)>,
-    /// Watched calls per step.
-    judged: BTreeMap<i64, u64>,
-    /// Watched calls a rule forbids, per step, tool and rule.
+    watched: Judged,
+    bound: Judged,
+    /// The refused calls of the step the last of them was in, by name.
+    again: (i64, BTreeMap<String, u64>),
+}
+
+#[derive(Debug, Default)]
+struct Judged {
+    /// Calls per step.
+    calls: BTreeMap<i64, u64>,
+    /// Calls a rule forbids, per step, tool and rule.
     refused: BTreeMap<(i64, &'static str, String), u64>,
 }
+
+impl Judged {
+    fn report(&self) -> Value {
+        let refused: Vec<_> = self
+            .refused
+            .iter()
+            .map(|((step, tool, rule), calls)| {
+                json!({ "step": step, "tool": tool, "rule": rule, "calls": calls })
+            })
+            .collect();
+        json!({ "judged": self.calls, "refused": refused })
+    }
+}
+
+/// So many refusals of the same thing in one step are worth a person's look.
+const AGAIN_AND_AGAIN: u64 = 3;
+const NAMES: usize = 64;
 
 impl Tally {
     pub fn asked(&self, dialect: Dialect, watched: bool) {
@@ -30,13 +57,27 @@ impl Tally {
         drop(counts);
     }
 
-    /// A watched call was judged; `reason` is why it would have been refused.
-    pub fn judged(&self, step: i64, tool: &str, reason: Option<&str>) {
+    /// A call was judged; `reason` is why the rules refuse it, or would if it were not only `watched`.
+    pub fn judged(&self, step: i64, tool: &str, reason: Option<&str>, watched: bool) {
         let mut counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        *counts.judged.entry(step).or_default() += 1;
+        let judged = if watched { &mut counts.watched } else { &mut counts.bound };
+        *judged.calls.entry(step).or_default() += 1;
         if let Some(reason) = reason {
-            *counts.refused.entry((step, tool_of(tool), rule_of(reason))).or_default() += 1;
+            *judged.refused.entry((step, tool_of(tool), rule_of(reason))).or_default() += 1;
         }
+    }
+
+    /// The call `named` was refused, and did not run.
+    pub fn refused_call(&self, step: i64, named: &str) {
+        let mut counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if counts.again.0 != step {
+            counts.again = (step, BTreeMap::new());
+        }
+        let refused = &mut counts.again.1;
+        if refused.len() < NAMES || refused.contains_key(named) {
+            *refused.entry(named.to_owned()).or_default() += 1;
+        }
+        drop(counts);
     }
 
     /// The body of `GET /calls`.
@@ -50,16 +91,15 @@ impl Tally {
                 (*harness, json!({ "calls": calls, "watched": watched }))
             })
             .collect();
-        let refused: Vec<_> = counts
-            .refused
+        let (step, names) = &counts.again;
+        let again = names
             .iter()
-            .map(|((step, tool, rule), calls)| {
-                json!({ "step": step, "tool": tool, "rule": rule, "calls": calls })
-            })
-            .collect();
-        let judged = counts.judged.clone();
+            .filter(|(_, times)| **times >= AGAIN_AND_AGAIN)
+            .max_by_key(|(_, times)| **times)
+            .map(|(call, times)| json!({ "step": step, "call": call, "times": times }));
+        let (watched, bound) = (counts.watched.report(), counts.bound.report());
         drop(counts);
-        json!({ "asking": asking, "watched": { "judged": judged, "refused": refused } })
+        json!({ "asking": asking, "watched": watched, "bound": bound, "again": again })
     }
 }
 
@@ -154,10 +194,11 @@ mod tests {
         tally.asked(Dialect::Claude, true);
         tally.asked(Dialect::Codex, false);
         tally.asked(Dialect::Codex, false);
-        tally.judged(1, "Bash", None);
-        tally.judged(1, "Bash", Some("'rm' is disallowed in this step"));
-        tally.judged(1, "Bash", Some("'rm' is disallowed in this step"));
-        tally.judged(2, "Edit", Some("Tool not in allowed list for this step"));
+        tally.judged(1, "Bash", None, true);
+        tally.judged(1, "Bash", Some("'rm' is disallowed in this step"), true);
+        tally.judged(1, "Bash", Some("'rm' is disallowed in this step"), true);
+        tally.judged(2, "Edit", Some("Tool not in allowed list for this step"), true);
+        tally.judged(1, "Codex", None, false);
         assert_eq!(
             tally.report(),
             json!({
@@ -172,7 +213,23 @@ mod tests {
                         { "step": 2, "tool": "Edit", "rule": "not allowed", "calls": 1 },
                     ],
                 },
+                "bound": { "judged": { "1": 1 }, "refused": [] },
+                "again": null,
             })
         );
+    }
+
+    #[test]
+    fn the_same_refusal_three_times_in_one_step_is_named() {
+        let tally = Tally::default();
+        let again = || tally.report()["again"].clone();
+        for call in ["git push", "git push", "make"] {
+            tally.refused_call(1, call);
+        }
+        assert_eq!(again(), Value::Null);
+        tally.refused_call(1, "git push");
+        assert_eq!(again(), json!({ "step": 1, "call": "git push", "times": 3 }));
+        tally.refused_call(2, "make");
+        assert_eq!(again(), Value::Null, "another step starts anew");
     }
 }
