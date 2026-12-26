@@ -40,6 +40,13 @@ pub async fn grant(
     }))
 }
 
+/// What a client key may have besides its binding.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Extras<'a> {
+    pub allowed_tools: &'a [String],
+    pub delete_after_hours: Option<i32>,
+}
+
 /// Bind the just registered key `key_id`. `false`, with nothing written, when
 /// the profile or the machine is not `owner`'s or not one to start sessions on.
 #[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id, user_id = %owner))]
@@ -50,11 +57,12 @@ pub async fn bind(
     profile_id: Uuid,
     machine_id: Uuid,
     working_dir: &str,
-    allowed_tools: &[String],
+    extras: Extras<'_>,
 ) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
-        "INSERT INTO client_keys (key_id, profile_id, machine_id, working_dir, allowed_tools) \
-         SELECT $1, p.id, m.id, $5, $6 FROM session_profiles p, machines m \
+        "INSERT INTO client_keys \
+           (key_id, profile_id, machine_id, working_dir, allowed_tools, delete_after_hours) \
+         SELECT $1, p.id, m.id, $5, $6, $7 FROM session_profiles p, machines m \
           WHERE p.id = $3 AND p.user_id = $2 AND m.id = $4 AND m.user_id = $2 \
             AND m.revoked_at IS NULL AND m.deleted_at IS NULL \
             AND m.kind NOT IN ('dispatch', 'ephemeral')",
@@ -64,10 +72,55 @@ pub async fn bind(
     .bind(profile_id)
     .bind(machine_id)
     .bind(working_dir)
-    .bind(allowed_tools)
+    .bind(extras.allowed_tools)
+    .bind(extras.delete_after_hours)
     .execute(exec)
     .await?;
     Ok(done.rows_affected() == 1)
+}
+
+/// Set the hours after which the sessions of a client key of `owner` are
+/// deleted. `false`: there is no such key. A trigger takes the confirmation
+/// back when the value changes.
+#[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id))]
+pub async fn set_delete_after(
+    exec: impl PgExecutor<'_>,
+    owner: Uuid,
+    key_id: Uuid,
+    hours: Option<i32>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE client_keys c SET delete_after_hours = $3 FROM auth_keys k \
+          WHERE c.key_id = $2 AND k.id = c.key_id AND k.user_id = $1 AND k.revoked_at IS NULL",
+    )
+    .bind(owner)
+    .bind(key_id)
+    .bind(hours)
+    .execute(exec)
+    .await
+    .map(|done| done.rows_affected() == 1)
+}
+
+/// Confirm that deletion for exactly `hours`; `false` when the key has others.
+#[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id))]
+pub async fn confirm_delete_after(
+    exec: impl PgExecutor<'_>,
+    owner: Uuid,
+    key_id: Uuid,
+    hours: i32,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE client_keys c SET purge_armed_at = COALESCE(c.purge_armed_at, now()) \
+           FROM auth_keys k \
+          WHERE c.key_id = $2 AND k.id = c.key_id AND k.user_id = $1 AND k.revoked_at IS NULL \
+            AND c.delete_after_hours = $3",
+    )
+    .bind(owner)
+    .bind(key_id)
+    .bind(hours)
+    .execute(exec)
+    .await
+    .map(|done| done.rows_affected() == 1)
 }
 
 /// What each client key of `owner` is bound to, by key id.
@@ -77,11 +130,22 @@ pub async fn infos(
     owner: Uuid,
 ) -> Result<HashMap<Uuid, ClientKeyInfo>, sqlx::Error> {
     #[allow(clippy::type_complexity)]
-    let rows: Vec<(Uuid, Uuid, String, Uuid, String, String, bool, Vec<String>)> = sqlx::query_as(
+    let rows: Vec<(
+        Uuid,
+        Uuid,
+        String,
+        Uuid,
+        String,
+        String,
+        bool,
+        Vec<String>,
+        Option<i32>,
+        bool,
+    )> = sqlx::query_as(
         "SELECT c.key_id, c.profile_id, p.name, c.machine_id, COALESCE(m.display_name, m.name), \
                 c.working_dir, m.revoked_at IS NULL AND m.deleted_at IS NULL \
                     AND m.user_id = k.user_id AND p.user_id = k.user_id, \
-                c.allowed_tools \
+                c.allowed_tools, c.delete_after_hours, c.purge_armed_at IS NOT NULL \
            FROM client_keys c \
            JOIN auth_keys k ON k.id = c.key_id \
            JOIN session_profiles p ON p.id = c.profile_id \
@@ -103,6 +167,8 @@ pub async fn infos(
                 working_dir,
                 usable,
                 tools,
+                hours,
+                armed,
             ) = row;
             let info = ClientKeyInfo {
                 profile_id,
@@ -112,6 +178,8 @@ pub async fn infos(
                 working_dir,
                 usable,
                 allowed_tools: tools,
+                delete_after_hours: hours.and_then(|h| u32::try_from(h).ok()),
+                delete_confirmed: armed,
             };
             (key, info)
         })
@@ -168,19 +236,22 @@ pub async fn starter(
     .await
 }
 
-/// Record that `key_id` starts the session launched as `spawn_key`.
+/// Record that `key_id` starts the session launched as `spawn_key`, all of
+/// whose messages are recorded from now on.
 #[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id))]
 pub async fn record(
     exec: impl PgExecutor<'_>,
     key_id: Uuid,
     spawn_key: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO client_sessions (session_id, key_id) VALUES ($1, $2)")
-        .bind(spawn_key)
-        .bind(key_id)
-        .execute(exec)
-        .await
-        .map(|_| ())
+    sqlx::query(
+        "INSERT INTO client_sessions (session_id, key_id, sends_recorded) VALUES ($1, $2, TRUE)",
+    )
+    .bind(spawn_key)
+    .bind(key_id)
+    .execute(exec)
+    .await
+    .map(|_| ())
 }
 
 /// Give the key of a session the follow-up launched as `spawn_key` under
@@ -206,6 +277,10 @@ pub async fn follow(pool: &PgPool, spawn_key: &str, command_id: Uuid, machine_id
     .await;
     if let Err(e) = done {
         tracing::warn!(%spawn_key, error = %e, "the client key does not get its follow-up");
+        return;
+    }
+    if let Err(e) = super::client_purge::carry_on(pool, spawn_key, command_id).await {
+        tracing::warn!(%spawn_key, error = %e, "the follow-up is never deleted with its key's others");
     }
 }
 
@@ -219,11 +294,13 @@ pub async fn claim(pool: &PgPool, session_id: &str, spawn_key: &str, machine_id:
         return;
     }
     let done = sqlx::query(
-        "INSERT INTO client_sessions (session_id, key_id) \
-         SELECT $1, s.key_id FROM client_sessions s \
+        "WITH mine AS (INSERT INTO client_sessions (session_id, key_id, sends_recorded, person_at) \
+         SELECT $1, s.key_id, s.sends_recorded, s.person_at FROM client_sessions s \
            JOIN client_keys c ON c.key_id = s.key_id AND c.machine_id = $3 \
           WHERE s.session_id = $2 AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = $1) \
-         ON CONFLICT (session_id) DO NOTHING",
+         ON CONFLICT (session_id) DO NOTHING RETURNING session_id) \
+         UPDATE client_messages SET session_id = $1 \
+          WHERE session_id = $2 AND EXISTS (SELECT 1 FROM mine)",
     )
     .bind(session_id)
     .bind(spawn_key)

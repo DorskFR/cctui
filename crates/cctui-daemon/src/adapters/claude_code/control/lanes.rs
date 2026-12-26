@@ -170,7 +170,8 @@ fn ordered_session(cmd: &AdapterCommand) -> Option<&str> {
         | AdapterCommand::Resume { local_id, .. }
         | AdapterCommand::PermissionResponse { local_id, .. }
         | AdapterCommand::Rename { local_id, .. }
-        | AdapterCommand::SetModel { local_id, .. } => Some(local_id),
+        | AdapterCommand::SetModel { local_id, .. }
+        | AdapterCommand::Purge { local_id, .. } => Some(local_id),
         _ => None,
     }
 }

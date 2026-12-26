@@ -1071,6 +1071,13 @@ fn spawn_sweeps(state: &AppState) {
             }
         });
     }
+    spawn_periodic("client_purge", cctui_server_sessions::client_purge::PERIOD, {
+        let state = state.clone();
+        move || {
+            let state = state.clone();
+            async move { cctui_server_sessions::client_purge::sweep(&state).await }
+        }
+    });
     spawn_periodic("turn_dedupe", REAPER_PERIOD, {
         let pool = state.pool.clone();
         move || {
@@ -2031,6 +2038,9 @@ mod tests {
             "POST /users/{id}/keys/revoke Bearer Authenticated",
             "DELETE /users/{id}/keys/{kid} Bearer Authenticated",
             "PATCH /users/{id}/keys/{kid}/acls Bearer Scope(Admin)",
+            "GET /users/{id}/keys/{kid}/purge Bearer Human",
+            "PUT /users/{id}/keys/{kid}/purge Bearer HumanWrite",
+            "POST /users/{id}/keys/{kid}/purge/confirm Bearer HumanWrite",
             "POST /users/{id}/tokens Bearer Authenticated",
             "GET /version None Public",
             "GET /version/changelog Bearer Authenticated",

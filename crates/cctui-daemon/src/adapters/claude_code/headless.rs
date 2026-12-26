@@ -652,6 +652,25 @@ impl SessionDriver for SdkDriver {
         Ok(Handled::Done)
     }
 
+    async fn purge(
+        &mut self,
+        order: crate::adapter_runtime::PurgeOrder,
+    ) -> Option<cctui_proto::adapter::PurgeOutcome> {
+        let roots = super::purge::Roots::of(&self.cfg);
+        let outcome = match super::purge::look(&roots, &order, std::time::SystemTime::now()) {
+            Err(why) => cctui_proto::adapter::PurgeOutcome::Kept { why },
+            Ok(super::purge::Look::Gone(outcome)) => outcome,
+            Ok(super::purge::Look::There) => {
+                let local_id = order.local_id.clone();
+                self.kill(&local_id).await;
+                self.postures.remove(&local_id);
+                self.forget(&local_id);
+                super::purge::delete(&roots, &order)
+            }
+        };
+        Some(outcome)
+    }
+
     async fn permission_response(
         &mut self,
         local_id: String,

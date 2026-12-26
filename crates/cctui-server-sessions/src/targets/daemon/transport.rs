@@ -257,7 +257,8 @@ pub fn session_scope(frame: &DaemonFrameUp) -> Option<&str> {
                 | AdapterEvent::ReplyHeld { local_id, .. }
                 | AdapterEvent::RateLimits { local_id, .. }
                 | AdapterEvent::Todos { local_id, .. }
-                | AdapterEvent::Title { local_id, .. },
+                | AdapterEvent::Title { local_id, .. }
+                | AdapterEvent::Purged { local_id, .. },
             ..
         } => Some(local_id),
         _ => None,
@@ -320,6 +321,7 @@ pub const fn event_kind(event: &AdapterEvent) -> &'static str {
         AdapterEvent::TurnEnd { .. } => "turn_end",
         AdapterEvent::Todos { .. } => "todos",
         AdapterEvent::Title { .. } => "title",
+        AdapterEvent::Purged { .. } => "purged",
         _ => "other",
     }
 }

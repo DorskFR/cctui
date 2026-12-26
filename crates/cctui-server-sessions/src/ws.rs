@@ -3,6 +3,7 @@ use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use cctui_server_kernel::store::client_purge;
 use std::sync::Arc;
 
 use cctui_proto::features::Feature;
@@ -189,12 +190,12 @@ async fn handle_message<S: SessionsContext>(
     client_msg_id: Option<String>,
     ask_picks: Option<Vec<Vec<usize>>>,
     turn_id: Option<uuid::Uuid>,
-) {
+) -> bool {
     match crate::followup_op::in_progress(state.pool(), &session_id).await {
         Ok(true) => {
             let reason = crate::followup_op::BUSY.to_owned();
             ack_message(event_tx, session_id, client_msg_id, Some(reason), None).await;
-            return;
+            return false;
         }
         Ok(false) => {}
         Err(e) => tracing::warn!(%e, %session_id, "follow-up check failed"),
@@ -214,13 +215,13 @@ async fn handle_message<S: SessionsContext>(
             Ok(crate::turn_dedupe::Claim::AlreadyDispatched { command_id }) => {
                 tracing::debug!(%session_id, %turn_id, "resend of an already dispatched turn");
                 ack_message(event_tx, session_id, client_msg_id, None, Some(command_id)).await;
-                return;
+                return true;
             }
             Ok(crate::turn_dedupe::Claim::InFlight) => {
                 tracing::debug!(%session_id, %turn_id, "turn is already being dispatched");
                 let reason = "that message is still being delivered".to_owned();
                 ack_message(event_tx, session_id, client_msg_id, Some(reason), None).await;
-                return;
+                return true;
             }
             // Dedupe is a guard against a second copy; losing it must not cost
             // the user the message itself.
@@ -254,7 +255,9 @@ async fn handle_message<S: SessionsContext>(
             let _ = crate::turn_dedupe::release(state.pool(), &session_id, turn_id, token).await;
         }
     }
+    let sent = err_reason.is_none();
     ack_message(event_tx, session_id, client_msg_id, err_reason, Some(command_id)).await;
+    sent
 }
 
 /// A dictated reply goes out behind the marker telling the agent so; a spoken
@@ -627,7 +630,8 @@ async fn run_tui_socket<S: SessionsContext>(
                 watch_text(&state, &text_watches, &watches, &session_id, watch).await;
             }
             message @ TuiCommand::Message { .. } => {
-                on_message(&state, &ctx, &event_tx, message).instrument(span).await;
+                let by_key = client.is_some();
+                on_message(&state, &ctx, &event_tx, message, by_key).instrument(span).await;
             }
             response @ TuiCommand::PermissionResponse { .. } => {
                 on_permission_response(&state, &ctx, response).instrument(span).await;
@@ -658,6 +662,7 @@ async fn on_message<S: SessionsContext>(
     ctx: &AuthContext,
     event_tx: &FrameTx,
     message: TuiCommand,
+    by_key: bool,
 ) {
     let TuiCommand::Message {
         session_id,
@@ -682,6 +687,21 @@ async fn on_message<S: SessionsContext>(
         ack_message(event_tx, session_id, client_msg_id, Some(e.to_string()), None).await;
         return;
     }
+    let sent_by_key = match note_sender(
+        state,
+        &session_id,
+        &message_key(turn_id, client_msg_id.as_deref()),
+        &content,
+        by_key,
+    )
+    .await
+    {
+        Ok(turn) => turn,
+        Err(e) => {
+            ack_message(event_tx, session_id, client_msg_id, Some(e.to_string()), None).await;
+            return;
+        }
+    };
     let content = reply_content(content, dictated);
     let key = turn_id.map(|t| t.to_string()).or_else(|| client_msg_id.clone());
     let msg = crate::auto_followup::cold::Message {
@@ -700,11 +720,47 @@ async fn on_message<S: SessionsContext>(
         }
         Err(e) => {
             let error = Some(e.to_string());
+            if let Some(turn) = sent_by_key {
+                client_purge::unsent(state.pool(), &session_id, turn).await;
+            }
             ack_message(event_tx, session_id, client_msg_id, error, None).await;
             return;
         }
     }
-    handle_message(state, event_tx, session_id, content, client_msg_id, ask_picks, turn_id).await;
+    let id = session_id.clone();
+    let sent =
+        handle_message(state, event_tx, session_id, content, client_msg_id, ask_picks, turn_id)
+            .await;
+    if let Some(turn) = sent_by_key.filter(|_| !sent) {
+        client_purge::unsent(state.pool(), &id, turn).await;
+    }
+}
+
+/// What a resend of the same message has in common with it.
+fn message_key(turn_id: Option<uuid::Uuid>, client_msg_id: Option<&str>) -> String {
+    turn_id
+        .map(|t| t.to_string())
+        .or_else(|| client_msg_id.map(str::to_owned))
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+}
+
+/// Notes who says `content`, before it is sent; the record of a client key's.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn note_sender<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    key: &str,
+    content: &str,
+    by_key: bool,
+) -> Result<Option<uuid::Uuid>, AppError> {
+    let turn = by_key.then(|| crate::turn_dedupe::repeatable_id(session_id, key));
+    if let Some(turn) = turn {
+        client_purge::record(state.pool(), session_id, turn, content).await?;
+    } else {
+        client_purge::touched(state.pool(), session_id).await;
+    }
+    crate::client_purge::refuse_while_deleting(state.pool(), session_id).await?;
+    Ok(turn)
 }
 
 pub async fn on_permission_response<S: SessionsContext>(
@@ -726,6 +782,7 @@ pub async fn on_permission_response<S: SessionsContext>(
         behavior = %behavior,
         "TUI permission response received"
     );
+    client_purge::touched(state.pool(), &session_id).await;
     let allow = {
         let b = behavior.to_ascii_lowercase();
         b.starts_with("allow") || b == "accept" || b == "approved"

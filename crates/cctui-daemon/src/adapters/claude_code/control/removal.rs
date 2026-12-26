@@ -191,6 +191,15 @@ impl Remover {
         }
     }
 
+    /// Fails while a process of the job is still there: it would write the
+    /// transcript anew.
+    pub(super) fn ensure_ended(short: &str) -> anyhow::Result<()> {
+        let alive = session_registry::default_dir()
+            .and_then(|dir| session_registry::live_pid_for_job(&dir, short));
+        anyhow::ensure!(alive.is_none(), "the worker of {short} is still running");
+        Ok(())
+    }
+
     /// Surface a `claude rm` occupancy on the session itself, so the UI can
     /// explain why an archived session still owns a job.
     pub(super) async fn report_occupied(&self, local_id: &str, detail: &str) {

@@ -15,6 +15,7 @@ pub(super) fn on_heartbeat<S: SessionsContext>(state: &S, machine_id: Uuid, fram
         mark_acks,
         auth_recovery,
         transcript_audit,
+        session_purge,
         ..
     } = frame
     else {
@@ -47,6 +48,7 @@ pub(super) fn on_heartbeat<S: SessionsContext>(state: &S, machine_id: Uuid, fram
             tracing::warn!(%err, %machine_id, "heartbeat last_seen_at bump failed");
         }
         record_transcript_audit(state.pool(), machine_id, transcript_audit == Some(true)).await;
+        record_session_purge(state.pool(), machine_id, session_purge == Some(true)).await;
         if let Some(bandwidth) = bandwidth {
             persist_bandwidth(&state, machine_id, &bandwidth).await;
         }
@@ -90,6 +92,22 @@ async fn record_transcript_audit(pool: &sqlx::PgPool, machine_id: Uuid, supporte
     .await
     {
         tracing::debug!(%err, %machine_id, "transcript audit flag not recorded");
+    }
+}
+
+/// Whether the daemon can delete a session's files; silence is a no.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
+pub async fn record_session_purge(pool: &sqlx::PgPool, machine_id: Uuid, supported: bool) {
+    if let Err(err) = sqlx::query(
+        "UPDATE machines SET session_purge = $2 \
+         WHERE id = $1 AND session_purge IS DISTINCT FROM $2",
+    )
+    .bind(machine_id)
+    .bind(supported)
+    .execute(pool)
+    .await
+    {
+        tracing::debug!(%err, %machine_id, "session purge flag not recorded");
     }
 }
 

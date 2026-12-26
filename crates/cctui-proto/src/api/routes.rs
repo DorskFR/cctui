@@ -855,6 +855,12 @@ pub const ROUTES: &[Route] = routes! {
         "Revoke a user's API key (admin).";
     "patch_users_by_id_keys_by_kid_acls": Patch "/users/{id}/keys/{kid}/acls",
         "Set a key's scope grant (admin).";
+    "get_users_by_id_keys_by_kid_purge": Get "/users/{id}/keys/{kid}/purge" gives "ClientKeyPurge" in MachineSpawn,
+        "Dry run: which sessions of a client key would be deleted now, and which stay and why (self or admin, a person).";
+    "put_users_by_id_keys_by_kid_purge": Put "/users/{id}/keys/{kid}/purge" takes "ClientKeyPurgeRequest" in MachineSpawn,
+        "Set after how many quiet hours the sessions of a client key are deleted for good; has to be confirmed (self or admin, a person).";
+    "post_users_by_id_keys_by_kid_purge_confirm": Post "/users/{id}/keys/{kid}/purge/confirm" takes "ClientKeyPurgeRequest" in MachineSpawn,
+        "Confirm that deletion for exactly these hours; nothing is deleted before (self or admin, a person).";
     "post_version_refresh": Post "/version/refresh" in SelfUpdate,
         "Probe upstream for a newer release now instead of waiting out the background interval.";
     "get_version_changelog": Get "/version/changelog" gives "ChangelogResponse" in SelfUpdate,

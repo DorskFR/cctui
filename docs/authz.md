@@ -146,8 +146,10 @@ because its profile or machine was deleted, authenticates nothing.
 - **Folder trust.** Claude Code's trust dialog for exactly that folder, in a
   session such a key started, is accepted by the server. One about a repository is
   accepted only when the daemon says that the folder is its root, one that covers
-  more goes to a person. A background session shows no such dialog: there the
-  `permissions.allow` of an untrusted folder does not count, its `deny` does.
+  more goes to a person. Accepted once, the folder is trusted for every session
+  there, also those of a person, and its own `permissions.allow` counts. Below a
+  folder that is trusted already, or in a session that shows no dialog, an untrusted
+  folder's `allow` does not count, its `deny` does.
 - **Tools without asking.** `allowed_tools` names up to the tools of MCP servers that
   the key's sessions run without a question: `mcp__server__tool`, or
   `mcp__server__*` for all of one named server. Nothing wider, no tool of Claude
@@ -155,6 +157,39 @@ because its profile or machine was deleted, authenticates nothing.
   settings at each start and resume, so they hold in an untrusted folder too, and a
   revoked or expired key gives none any more. A `deny` of the profile or the folder
   is stronger. A key made without the list has none: make it anew to add one.
+
+### Deleting its sessions for good
+
+`delete_after_hours` of a key (1 to 8760, absent for never) deletes its sessions whole
+that long after their last activity. A person sets it when the key is made or with
+`PUT /users/{id}/keys/{kid}/purge`, looks at `GET` of the same path, which lists every
+session of the key with what would become of it, and confirms with
+`POST …/purge/confirm`. Nothing is deleted before that, and any change of the hours, the
+profile, the machine or the folder takes the confirmation back.
+
+The machine goes first: its daemon ends the worker, removes the job and deletes the
+transcript, those of the subagents and the uploads. Only when it says done does the
+server delete the rows, in the database function `purge_session`, which refuses by itself
+for any other session. A machine that is away is asked again after 5 minutes, then twice
+as long each time up to 12 hours; after 7 days the session is listed as `silent`. What
+the session had used stays in the totals and limits of its accounts, without its id, and
+one `session.deleted` event stays in the log.
+
+A session stays when anything is unclear, with one of these as its `reason`:
+
+| `reason` | |
+|---|---|
+| `not_quiet`, `running`, `open_prompt` | it is not over yet |
+| `person_wrote`, `not_recorded` | a turn that the key did not send, or from before that was recorded |
+| `pinned`, `in_use` | a person or another part of cctui holds on to it: a bookmark, a room, a timer, a schedule, an open to-do, a dispatch |
+| `offspring` | a child, fork or follow-up of it stays |
+| `key_ended`, `key_changed`, `not_wanted` | the key is revoked or over, or was changed after the session's last activity |
+| `other_harness`, `other_machine`, `old_daemon`, `not_supported` | the deletion is not possible there |
+| `busy`, `unread` | its files were touched too lately, or hold more than the server has read |
+| `not_found`, `other_id`, `link`, `foreign_job`, `bad_id`, `failed`, `late`, `unknown` | the machine did not find it as expected |
+
+It does not reach database backups and disk snapshots, exported traces, what the model's
+provider keeps, or what the session wrote into files and saved as context.
 
 ## Recent sign-in before a lasting credential or a passkey removal
 

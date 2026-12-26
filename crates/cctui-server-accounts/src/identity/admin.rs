@@ -40,7 +40,7 @@ async fn human_admin(pool: &sqlx::PgPool, ctx: &AuthContext) -> Result<(), AppEr
     require_human(pool, ctx).await
 }
 
-async fn require_human(pool: &sqlx::PgPool, ctx: &AuthContext) -> Result<(), AppError> {
+pub(super) async fn require_human(pool: &sqlx::PgPool, ctx: &AuthContext) -> Result<(), AppError> {
     if cctui_server_kernel::auth::is_human_credential(pool, ctx).await? {
         Ok(())
     } else {

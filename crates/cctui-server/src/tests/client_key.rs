@@ -23,6 +23,7 @@ use uuid::Uuid;
 use crate::state::AppState;
 
 mod live_text;
+mod purge;
 
 const FOLDER: &str = "/home/alice/kestrel";
 /// Longer than the socket's own check of a program's key.
@@ -47,6 +48,10 @@ async fn world(name: &str) -> Option<World> {
         .connect(&url)
         .await
         .expect("connect test db");
+    Some(world_on(pool).await)
+}
+
+async fn world_on(pool: PgPool) -> World {
     let state = AppState::for_test(pool.clone());
     let (user, person) = user_with_key(&pool, &[Scope::Read, Scope::Spawn, Scope::Dispatch]).await;
     let machine = machine_of(&pool, user).await;
@@ -56,7 +61,7 @@ async fn world(name: &str) -> Option<World> {
     let served = app.into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move { axum::serve(listener, served).await.unwrap() });
     let commands = daemon(&state, machine);
-    Some(World { http: reqwest::Client::new(), state, pool, addr, user, machine, person, commands })
+    World { http: reqwest::Client::new(), state, pool, addr, user, machine, person, commands }
 }
 
 async fn user_with_key(pool: &PgPool, scopes: &[Scope]) -> (Uuid, String) {
@@ -130,6 +135,7 @@ fn daemon(state: &AppState, machine: Uuid) -> UnboundedReceiver<AdapterCommand> 
     commands
 }
 
+#[derive(Clone)]
 struct Minted {
     id: Uuid,
     token: String,
@@ -674,7 +680,7 @@ async fn a_client_row_without_its_binding_authenticates_nothing() {
         profile,
         w.machine,
         FOLDER,
-        &[],
+        cctui_server_kernel::store::client_keys::Extras::default(),
     )
     .await
     .unwrap();

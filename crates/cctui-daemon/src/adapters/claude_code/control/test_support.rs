@@ -119,6 +119,7 @@ pub(super) fn driver() -> (Driver, mpsc::Receiver<AdapterEvent>) {
         claude_bin: "claude".to_string(),
         hook_socket_path: tmp.join("hook.sock"),
         supervise_daemon: false,
+        purge_ledger: tmp.join("purged"),
     };
     let mut d = Driver::new(cfg, tx, cmd_rx, CancellationToken::new());
     d.boot_grace = super::boot_grace::BootGrace::new(Duration::ZERO, |_| false);

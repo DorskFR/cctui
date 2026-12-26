@@ -1,19 +1,22 @@
 //! Minting a program's key: bound to one profile, one machine and one folder.
 
-use axum::Json;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
-use cctui_proto::api::admin::{ClientKeySpec, MintKeyRequest, MintKeyResponse};
+use axum::{Extension, Json};
+use cctui_proto::api::admin::{
+    ClientKeyPurge, ClientKeyPurgeRequest, ClientKeySpec, MintKeyRequest, MintKeyResponse,
+};
 use cctui_server_kernel::auth::{
     AuthContext, NewKey, Scope, mint_secret, register_key, sha256_hex, token_preview, user_token,
 };
 use cctui_server_kernel::error::AppError;
 use cctui_server_kernel::key_authority::Grant;
-use cctui_server_kernel::store::client_keys;
+use cctui_server_kernel::store::{client_keys, client_purge};
 use chrono::{DateTime, Duration, Utc};
 use uuid::Uuid;
 
 use super::IdentityContext;
-use super::admin::{person_caller, self_or_admin};
+use super::admin::{person_caller, require_human, self_or_admin};
 
 const MAX_DAYS: i64 = 366;
 const MAX_DIR_BYTES: usize = 4096;
@@ -78,6 +81,18 @@ fn expiry(asked: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Result<DateTime<U
     Ok(ends)
 }
 
+/// The hours after which a key's sessions are deleted, a year at most.
+fn delete_after(hours: Option<u32>) -> Result<Option<i32>, AppError> {
+    const MAX_HOURS: u32 = 8760;
+    match hours {
+        None => Ok(None),
+        Some(h @ 1..=MAX_HOURS) => Ok(i32::try_from(h).ok()),
+        Some(_) => Err(AppError::bad_request(
+            "\"delete_after_hours\" is from 1 to 8760, or null for never",
+        )),
+    }
+}
+
 /// A person's credential mints one for its own account, an admin's for anybody.
 ///
 /// It must hold itself what the key will be able to do.
@@ -102,6 +117,7 @@ pub(super) async fn mint<S: IdentityContext>(
     let expires_at = expiry(req.expires_at, Utc::now())?;
     let dir = folder(&client.working_dir)?;
     let tools = tools(&client.allowed_tools)?;
+    let hours = delete_after(client.delete_after_hours)?;
     let label = req.label.as_deref().map(str::trim).filter(|l| !l.is_empty());
 
     let mut tx = state.pool().begin().await?;
@@ -133,7 +149,8 @@ pub(super) async fn mint<S: IdentityContext>(
     };
     let id = register_key(&mut *tx, key, Grant::client(expires_at)).await?;
     let (profile, machine) = (client.profile_id, client.machine_id);
-    if !client_keys::bind(&mut *tx, id, owner, profile, machine, dir, &tools).await? {
+    let extras = client_keys::Extras { allowed_tools: &tools, delete_after_hours: hours };
+    if !client_keys::bind(&mut *tx, id, owner, profile, machine, dir, extras).await? {
         return Err(AppError::bad_request(
             "\"profile_id\" and \"machine_id\" must name a profile and a machine of the key's owner",
         ));
@@ -143,9 +160,87 @@ pub(super) async fn mint<S: IdentityContext>(
     Ok(Json(MintKeyResponse { id, key: token, scopes: Vec::new(), expires_at: Some(expires_at) }))
 }
 
+const NO_CLIENT_KEY: &str = "this user has no client key with that id";
+
+/// What would be deleted of the key's sessions now, and what stays and why.
+///
+/// `GET /users/{id}/keys/{kid}/purge`, for a person: self or admin.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, key_id = %key_id))]
+pub async fn purge_survey<S: IdentityContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path((owner, key_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<ClientKeyPurge>, AppError> {
+    self_or_admin(&ctx, owner)?;
+    require_human(state.pool(), &ctx).await?;
+    client_purge::survey(state.pool(), owner, key_id)
+        .await?
+        .map(Json)
+        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, NO_CLIENT_KEY))
+}
+
+/// Set or take away the hours after which the key's sessions are deleted.
+///
+/// `PUT /users/{id}/keys/{kid}/purge`: a person, as for making the key. Any
+/// change has to be confirmed anew and spares what was last active before it.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, key_id = %key_id))]
+pub async fn set_purge<S: IdentityContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path((owner, key_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(req): Json<ClientKeyPurgeRequest>,
+) -> Result<StatusCode, AppError> {
+    let hours = delete_after(req.delete_after_hours)?;
+    let mut tx = state.pool().begin().await?;
+    let caller = person_caller(&mut tx, &ctx, &headers, owner).await?;
+    self_or_admin(&caller, owner)?;
+    if !client_keys::set_delete_after(&mut *tx, owner, key_id, hours).await? {
+        return Err(AppError::new(StatusCode::NOT_FOUND, NO_CLIENT_KEY));
+    }
+    tx.commit().await?;
+    tracing::info!(%owner, %key_id, ?hours, "deletion of a client key's sessions set");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Confirm the deletion, after a look at [`purge_survey`].
+///
+/// `POST /users/{id}/keys/{kid}/purge/confirm` names the hours it confirms: a
+/// `409` when they were changed meanwhile.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, key_id = %key_id))]
+pub async fn confirm_purge<S: IdentityContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path((owner, key_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(req): Json<ClientKeyPurgeRequest>,
+) -> Result<StatusCode, AppError> {
+    let Some(hours) = delete_after(req.delete_after_hours)? else {
+        return Err(AppError::bad_request("there is nothing to confirm without hours"));
+    };
+    let mut tx = state.pool().begin().await?;
+    let caller = person_caller(&mut tx, &ctx, &headers, owner).await?;
+    self_or_admin(&caller, owner)?;
+    if !client_keys::confirm_delete_after(&mut *tx, owner, key_id, hours).await? {
+        return Err(AppError::conflict("the key is gone, or its hours are not these"));
+    }
+    tx.commit().await?;
+    tracing::info!(%owner, %key_id, hours, "deletion of a client key's sessions confirmed");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sessions_go_after_an_hour_at_the_earliest() {
+        assert_eq!(delete_after(None).unwrap(), None);
+        assert_eq!(delete_after(Some(1)).unwrap(), Some(1));
+        assert_eq!(delete_after(Some(8760)).unwrap(), Some(8760));
+        assert!(delete_after(Some(0)).is_err());
+        assert!(delete_after(Some(8761)).is_err());
+    }
 
     #[test]
     fn a_folder_is_absolute_and_says_plainly_where_it_is() {

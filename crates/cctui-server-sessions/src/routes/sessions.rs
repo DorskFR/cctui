@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
+use cctui_server_kernel::store::client_purge;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
@@ -3921,6 +3922,9 @@ pub async fn send_message<S: SessionsContext>(
         crate::client_scope::may_message(&state, &session_id, &req.content).await?;
         tracing::info!(%session_id, key_id = %key.key_id, label = ?key.label, "message of a client key");
     }
+    if client.is_none() {
+        client_purge::touched(state.pool(), &session_id).await;
+    }
     if let Some(raw) = req.deliver_at.as_deref() {
         if !state.config().features.contains(Feature::Scheduling) {
             return Err(AppError::bad_request(SCHEDULING_OFF));
@@ -3957,7 +3961,17 @@ pub async fn send_message<S: SessionsContext>(
     }
     // A program speaks for the person who made its key: nothing is held back.
     let person = kind.as_ref().is_none_or(|kind| kind.is_human() || kind.client().is_some());
-    let sent = Box::pin(send_reply(&state, &ctx, &session_id, req, person, command_id)).await;
+    let sent = async {
+        if client.is_some() {
+            client_purge::record(state.pool(), &session_id, command_id, &req.content).await?;
+        }
+        crate::client_purge::refuse_while_deleting(state.pool(), &session_id).await?;
+        Box::pin(send_reply(&state, &ctx, &session_id, req, person, command_id)).await
+    }
+    .await;
+    if client.is_some() && sent.is_err() {
+        client_purge::unsent(state.pool(), &session_id, command_id).await;
+    }
     if let Some((turn_id, token)) = reserved {
         let pool = state.pool();
         let settled = if matches!(sent, Ok(None)) {

@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use cctui_proto::adapter::BootstrapFile;
 use cctui_proto::api::profiles::SessionProfile;
 use cctui_proto::api::{SpawnCapability, SpawnRequest, SpawnResponse};
-use cctui_server_kernel::store::{client_keys, spawn_capabilities};
+use cctui_server_kernel::store::{client_keys, client_purge, spawn_capabilities};
 use serde_json::{Map, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -148,9 +148,15 @@ pub(super) async fn spawn<S: SessionsContext>(
 /// the server and never best-effort: without the first row the key could not
 /// follow what it started, without the second it would get the default grant.
 #[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id))]
-pub(super) async fn remember(pool: &PgPool, key_id: Uuid, spawn_key: &str) -> Result<(), AppError> {
+pub(super) async fn remember(
+    pool: &PgPool,
+    key_id: Uuid,
+    spawn_key: &str,
+    first: &str,
+) -> Result<(), AppError> {
     let mut tx = pool.begin().await?;
     client_keys::record(&mut *tx, key_id, spawn_key).await?;
+    client_purge::record(&mut *tx, spawn_key, Uuid::new_v4(), first).await?;
     spawn_capabilities::upsert(&mut *tx, spawn_key, &SpawnCapability::none()).await?;
     Ok(tx.commit().await?)
 }

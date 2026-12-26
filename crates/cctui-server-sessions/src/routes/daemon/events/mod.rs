@@ -75,6 +75,14 @@ pub async fn handle_event<S: SessionsContext>(
             relay::on_relay_event(state, machine_id, user_id, e).await;
             Inserted::UNSTORED
         }
+        AdapterEvent::Purged { local_id, command_id, outcome } => {
+            let pool = state.pool();
+            retrying(|| {
+                crate::client_purge::answered(pool, machine_id, &local_id, command_id, outcome)
+            })
+            .await?;
+            Inserted::UNSTORED
+        }
         AdapterEvent::Todos { local_id, todos } => {
             record_todos(state.pool(), &local_id, &todos).await;
             Inserted::UNSTORED

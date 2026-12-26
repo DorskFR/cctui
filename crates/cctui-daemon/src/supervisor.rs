@@ -927,6 +927,7 @@ impl Supervisor {
             mark_acks: Some(true),
             auth_recovery: Some(true),
             transcript_audit: Some(true),
+            session_purge: Some(true),
         };
         let payload = serde_json::to_string(&hb)?;
         self.counters.add(Subsystem::Heartbeat, payload.len() as u64);
@@ -3511,6 +3512,8 @@ mod tests {
         let mut running: std::collections::HashMap<String, AdapterRunning> =
             std::collections::HashMap::new();
 
+        // Built once per process, which takes longer than the server below waits.
+        let _ = super::scrub_until_reconcile(None);
         event_tx.send(ended("batched-1")).await.unwrap();
         let reset = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
@@ -3924,6 +3927,7 @@ mod tests {
             mark_acks: None,
             auth_recovery: None,
             transcript_audit: None,
+            session_purge: None,
         };
         let super::Prepared::Frame(text) = super::prepare_send(&hb).unwrap() else {
             panic!("heartbeat must not chunk")

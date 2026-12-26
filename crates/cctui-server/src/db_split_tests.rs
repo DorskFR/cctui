@@ -109,6 +109,7 @@ fn with_workspace_columns(mut data: Value) -> Value {
     }
     for row in data["machines"].as_array_mut().into_iter().flatten() {
         row["transcript_audit"] = Value::Null;
+        row["session_purge"] = Value::Null;
     }
     data
 }
@@ -485,7 +486,7 @@ async fn an_adopted_legacy_schema_ends_without_the_search_text_column() {
             .fetch_all(&pool)
             .await
             .unwrap();
-            assert_eq!(versions.last(), Some(&77), "search={search}");
+            assert_eq!(versions.last(), Some(&78), "search={search}");
 
             let next: i64 = sqlx::query_scalar(
                 "INSERT INTO stream_events (session_id,event_type,payload) \

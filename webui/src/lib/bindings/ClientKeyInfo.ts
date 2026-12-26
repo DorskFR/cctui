@@ -8,4 +8,13 @@ usable: boolean,
 /**
  * See [`ClientKeySpec::allowed_tools`].
  */
-allowed_tools: Array<string>, };
+allowed_tools: Array<string>, 
+/**
+ * Its sessions are deleted for good this many hours after their last
+ * activity. Absent: never.
+ */
+delete_after_hours?: number, 
+/**
+ * Whether a person has confirmed that deletion. Until then it only lists.
+ */
+delete_confirmed: boolean, };

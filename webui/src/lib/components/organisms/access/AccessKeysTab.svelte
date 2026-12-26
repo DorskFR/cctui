@@ -21,6 +21,8 @@
 	import { getLocale } from '#lib/paraglide/runtime.js';
 	import ClientKeyModal from './ClientKeyModal.svelte';
 	import { toolWords } from './client-tools.ts';
+	import ClientKeyPurgeModal from './ClientKeyPurgeModal.svelte';
+	import { purgeAfter } from './client-purge.ts';
 	import KeyScopesModal from './KeyScopesModal.svelte';
 	import { keyIcon, lacking, scopeCells, splitRevoked, visibleRows } from './access.logic';
 
@@ -56,6 +58,7 @@
 	let mintOpen = $state(false);
 	let clientOpen = $state(false);
 	let editKey = $state<ApiKeyRow | null>(null);
+	let purgeKey = $state<ApiKeyRow | null>(null);
 	let revokeTarget = $state<ApiKeyRow | null>(null);
 	let selecting = $state(false);
 	let selected = $state<string[]>([]);
@@ -186,6 +189,16 @@
 			<Text size="xs" tone="warn">{m.client_key_unusable()}</Text>
 		{:else if k.expires_at}
 			<Text size="xs" tone="muted">{m.client_key_ends({ date: day(k.expires_at) })}</Text>
+		{/if}
+		{#if k.client && !k.revoked_at && !selecting}
+			{@const after = k.client.delete_after_hours}
+			<Button variant="link" size="sm" style="font-size: var(--fs-xs); align-self: flex-start" data-journey="client-key-purge" onclick={() => (purgeKey = k)}>
+				{after === undefined
+					? m.client_purge_line_never()
+					: k.client.delete_confirmed
+						? m.client_purge_line_on({ after: purgeAfter(after) })
+						: m.client_purge_line_waits({ after: purgeAfter(after) })}
+			</Button>
 		{/if}
 	</span>
 {/snippet}
@@ -329,6 +342,10 @@
 
 {#if clientOpen}
 	<ClientKeyModal {userId} onsave={mintClient} onclose={() => (clientOpen = false)} />
+{/if}
+
+{#if purgeKey}
+	<ClientKeyPurgeModal {userId} key={purgeKey} canManage={canRevoke} onclose={() => (purgeKey = null)} />
 {/if}
 
 {#if editKey}

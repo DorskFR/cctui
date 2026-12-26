@@ -712,6 +712,12 @@ pub enum AdapterEvent {
         local_id: String,
         todos: Vec<crate::api::TodoEntry>,
     },
+    /// What came of [`AdapterCommand::Purge`]. Sent only in answer to it.
+    Purged {
+        local_id: String,
+        command_id: Uuid,
+        outcome: PurgeOutcome,
+    },
 }
 
 fn codex_adapter_id() -> String {
@@ -876,6 +882,81 @@ pub enum AdapterCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command_id: Option<Uuid>,
     },
+    /// Delete everything `local_id` left on the machine, for good: its worker,
+    /// its job, its transcript, those of its subagents and its uploads.
+    ///
+    /// Answered by [`AdapterEvent::Purged`], never by a `CommandResult`, and a
+    /// repeat gets the same answer. Send only to a daemon that reports
+    /// `session_purge`.
+    Purge {
+        local_id: String,
+        command_id: Uuid,
+        /// Where the session was started; names the folder of its transcript.
+        working_dir: String,
+        /// Its files must have been left alone for this long.
+        quiet_secs: u64,
+        /// How much of its transcript the server has. More of a conversation
+        /// than that and the session is kept.
+        seen_bytes: u64,
+        /// Not to be begun later: the session may have gone on.
+        expires_at: chrono::DateTime<chrono::Utc>,
+    },
+}
+
+/// The answer to [`AdapterCommand::Purge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum PurgeOutcome {
+    /// Nothing of the session is left on the machine.
+    Done { files: u64, bytes: u64 },
+    /// Nothing was deleted, or not everything: the server keeps the session.
+    Kept { why: PurgeKept },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PurgeKept {
+    /// The harness has no such deletion.
+    NotSupported,
+    /// The command came too late to be begun.
+    Late,
+    /// The id or the folder is none that a path may be built from.
+    BadId,
+    /// No transcript where the session was started.
+    NotFound,
+    /// The harness goes on with the conversation under another id.
+    OtherId,
+    /// Its files were touched too recently.
+    Busy,
+    /// The transcript holds more than the server has.
+    Unread,
+    /// One of its paths is a link.
+    Link,
+    /// The job belongs to somebody else.
+    ForeignJob,
+    /// Its worker, its job or a file could not be removed.
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
+impl PurgeKept {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotSupported => "not_supported",
+            Self::Late => "late",
+            Self::BadId => "bad_id",
+            Self::NotFound => "not_found",
+            Self::OtherId => "other_id",
+            Self::Busy => "busy",
+            Self::Unread => "unread",
+            Self::Link => "link",
+            Self::ForeignJob => "foreign_job",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 impl AdapterCommand {
@@ -895,7 +976,8 @@ impl AdapterCommand {
             | Self::Diagnose { local_id, .. }
             | Self::WatchPty { local_id, .. }
             | Self::WatchText { local_id, .. }
-            | Self::GuardTransition { local_id, .. } => Some(local_id),
+            | Self::GuardTransition { local_id, .. }
+            | Self::Purge { local_id, .. } => Some(local_id),
             Self::Fork { parent_local_id, .. } => Some(parent_local_id),
             Self::Spawn { spec, .. } => spec.parent_local_id.as_deref(),
             Self::ResumeMarks { .. } | Self::AckMarks { .. } => None,
@@ -938,6 +1020,7 @@ impl AdapterCommand {
             Self::WatchPty { .. } => "watch_pty",
             Self::WatchText { .. } => "watch_text",
             Self::GuardTransition { .. } => "guard_transition",
+            Self::Purge { .. } => "purge",
         }
     }
 }

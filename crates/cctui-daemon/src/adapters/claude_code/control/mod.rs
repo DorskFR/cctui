@@ -15,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use cctui_proto::adapter::{
-    AdapterCommand, AdapterEvent, EndReason, JobShort, RemoveInitiator, SessionMeta,
+    AdapterCommand, AdapterEvent, EndReason, JobShort, PurgeKept, PurgeOutcome, RemoveInitiator,
+    SessionMeta,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -31,8 +32,8 @@ use super::launch::{self, JobIds, LaunchArgs};
 use super::spawn_watchdog::SpawnWatchdog;
 use super::state::{StateJson, default_jobs_root};
 use super::transcript::{self, OffsetStore, default_projects_root};
-use super::{SessionMap, socket};
-use crate::adapter_runtime::{CommandOutcome, Handled, Interrupter, SessionDriver};
+use super::{SessionMap, purge, socket};
+use crate::adapter_runtime::{CommandOutcome, Handled, Interrupter, PurgeOrder, SessionDriver};
 
 mod boot_grace;
 mod delivered;
@@ -116,6 +117,8 @@ pub struct DriverConfig {
     /// `claude daemon run` as a direct child. Tests set false so neither the
     /// real user service manager nor a real claude process is ever reached.
     pub supervise_daemon: bool,
+    /// What was deleted here for good, see [`super::purge`].
+    pub purge_ledger: PathBuf,
 }
 
 impl Default for DriverConfig {
@@ -132,6 +135,7 @@ impl Default for DriverConfig {
             claude_bin: "claude".to_string(),
             hook_socket_path: super::resolve_legacy_socket_path(&serde_json::Value::Null),
             supervise_daemon: true,
+            purge_ledger: super::purge::default_ledger(),
         }
     }
 }
@@ -183,6 +187,9 @@ impl DriverConfig {
         }
         if let Some(p) = v.get("backfill_cursor_path").and_then(serde_json::Value::as_str) {
             cfg.backfill_cursor_path = Some(PathBuf::from(p));
+        }
+        if let Some(p) = v.get("purge_ledger").and_then(serde_json::Value::as_str) {
+            cfg.purge_ledger = PathBuf::from(p);
         }
         if let Some(b) = v.get("skip_backfill").and_then(serde_json::Value::as_bool) {
             cfg.skip_backfill = b;
@@ -1501,6 +1508,64 @@ impl Driver {
         Ok(Handled::Deferred)
     }
 
+    /// Nothing is stopped or deleted before every look at the files and the job
+    /// says that the session may go.
+    async fn enqueue_purge(&mut self, order: PurgeOrder) -> Result<(), PurgeKept> {
+        let roots = purge::Roots::of(&self.cfg);
+        if let purge::Look::Gone(outcome) = purge::look(&roots, &order, SystemTime::now())? {
+            let (id, command) = (order.local_id, order.command_id);
+            crate::adapter_runtime::report_purge(&self.events, id, command, outcome).await;
+            return Ok(());
+        }
+        let short =
+            self.resolve_short_for_removal(&order.local_id).map_err(|_| PurgeKept::BadId)?;
+        if self.foreign_shorts.contains(&short) {
+            return Err(PurgeKept::ForeignJob);
+        }
+        purge::own_job(&self.cfg.jobs_root, &short, &order.local_id)?;
+        let sock = self.ensure_socket().await.map_err(|err| {
+            tracing::warn!(%err, "purge: no claude daemon to end the worker");
+            PurgeKept::Failed
+        })?;
+        let (remover, removals, events) =
+            (self.remover(), Arc::clone(&self.removals), self.events.clone());
+        let local_id = order.local_id.clone();
+        self.run_in_lane(&local_id, None, async move {
+            let _turn = removals.acquire().await;
+            let (id, command) = (order.local_id.clone(), order.command_id);
+            // The wait had no limit, and the session may have gone on meanwhile.
+            let settled = match purge::look_again(&roots, &order, SystemTime::now()) {
+                Ok(purge::Look::There) => None,
+                Ok(purge::Look::Gone(outcome)) => Some(outcome),
+                Err(why) => Some(PurgeOutcome::Kept { why }),
+            };
+            if let Some(outcome) = settled {
+                crate::adapter_runtime::report_purge(&events, id, command, outcome).await;
+                return Ok(()).into();
+            }
+            let job = remover
+                .remove_job(&sock, &short, &order.local_id, RemoveInitiator::Automatic)
+                .await
+                .and_then(|()| removal::Remover::ensure_ended(&short));
+            let outcome = match job {
+                Ok(()) => {
+                    let outcome = purge::delete(&roots, &order);
+                    if matches!(outcome, PurgeOutcome::Done { .. }) {
+                        crate::configsweep::remove_session_files(&short);
+                    }
+                    outcome
+                }
+                Err(err) => {
+                    tracing::warn!(%short, %err, "purge: the job could not be removed");
+                    PurgeOutcome::Kept { why: PurgeKept::Failed }
+                }
+            };
+            crate::adapter_runtime::report_purge(&events, id, command, outcome).await;
+            Ok(()).into()
+        });
+        Ok(())
+    }
+
     fn enqueue_reply(&mut self, mut job: reply::ReplyJob, command_id: Option<uuid::Uuid>) {
         let local_id = job.local_id().to_owned();
         self.spoken_to.insert(local_id.clone(), Instant::now());
@@ -1986,6 +2051,13 @@ impl SessionDriver for Driver {
     ) -> CommandOutcome {
         let sock = self.ensure_socket().await?;
         self.enqueue_remove(sock, &local_id, command_id, initiator)
+    }
+
+    async fn purge(&mut self, order: PurgeOrder) -> Option<PurgeOutcome> {
+        match self.enqueue_purge(order).await {
+            Ok(()) => None,
+            Err(why) => Some(PurgeOutcome::Kept { why }),
+        }
     }
 
     /// The control-socket reply can take as long as a cold worker bring-up

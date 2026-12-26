@@ -49,6 +49,7 @@ export const qk = {
   userPasskeys: (userId: string) => ["users", userId, "passkeys"] as const,
   userAcls: (userId: string) => ["users", userId, "acls"] as const,
   userKeys: (userId: string) => ["users", userId, "keys"] as const,
+  clientKeyPurge: (userId: string, keyId: string) => ["users", userId, "keys", keyId, "purge"] as const,
   userDispatchPolicy: (userId: string) =>
     ["users", userId, "dispatch-policy"] as const,
   labels: ["labels"] as const,
