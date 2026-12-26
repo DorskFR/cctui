@@ -329,6 +329,7 @@ impl Driver {
 fn undelivered(err: &anyhow::Error) -> bool {
     let menu = err.downcast_ref::<super::socket::QuestionOpen>();
     err.is::<super::reply::AskOpened>()
+        || err.is::<super::reply::NotBack>()
         || err.is::<super::reply::NotTaken>()
         || menu == Some(&super::socket::QuestionOpen::BeforeTyping)
 }

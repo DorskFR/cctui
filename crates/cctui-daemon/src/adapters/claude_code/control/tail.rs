@@ -249,20 +249,59 @@ mod tests {
         let roster = || vec![snap("watch001", "working", None), snap("other001", "working", None)];
         d.apply_snapshot(roster()).await;
         let _ = drain_messages(&mut rx);
-        assert!(!d.has_text_watch());
+        assert!(!d.has_tail_to_hurry());
 
         crate::text_deltas::set("watch001-uuid", true);
         write_main_transcript(&d, "watch001", &[&text_line("two")]);
         write_main_transcript(&d, "other001", &[&text_line("dos")]);
-        let watched = d.has_text_watch();
-        d.tail_watched().await;
+        let watched = d.has_tail_to_hurry();
+        d.tail_hurried().await;
         crate::text_deltas::set("watch001-uuid", false);
         assert!(watched);
         assert_eq!(drain_messages(&mut rx), vec!["two"]);
-        assert!(!d.has_text_watch());
+        assert!(!d.has_tail_to_hurry());
 
         d.apply_snapshot(roster()).await;
         assert_eq!(drain_messages(&mut rx), vec!["dos"], "the poll does not re-send it");
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_awaited_for_a_while_after_a_message() {
+        let (mut d, mut rx) = driver();
+        write_main_transcript(&d, "spoken01", &[&text_line("one")]);
+        d.apply_snapshot(vec![snap("spoken01", "idle", None)]).await;
+        let _ = drain_messages(&mut rx);
+        d.spoken_to.insert("spoken01-uuid".into(), std::time::Instant::now());
+        write_main_transcript(&d, "spoken01", &[&text_line("two")]);
+        assert!(d.has_tail_to_hurry());
+        d.tail_hurried().await;
+        assert_eq!(drain_messages(&mut rx), vec!["two"]);
+
+        let long_ago = std::time::Instant::now().checked_sub(super::super::ANSWER_AWAITED).unwrap();
+        d.spoken_to.insert("spoken01-uuid".into(), long_ago);
+        d.follow_files();
+        assert!(!d.has_tail_to_hurry());
+    }
+
+    /// The interval is an hour here: only the file's own event can bring the line.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_written_answer_is_read_at_once_and_once() {
+        let (mut d, mut rx) = driver();
+        write_main_transcript(&d, "event001", &[&text_line("one")]);
+        d.apply_snapshot(vec![snap("event001", "working", None)]).await;
+        let _ = drain_messages(&mut rx);
+        d.files = super::super::file_watch::FileWatch::open();
+        d.follow_files();
+        crate::text_deltas::set("event001-uuid", true);
+        assert!(!d.has_tail_to_hurry(), "no reading in circles beside the events");
+        crate::text_deltas::set("event001-uuid", false);
+        write_main_transcript(&d, "event001", &[&text_line("two")]);
+        let grown = d.files.grown().await;
+        d.tail_only(|short| grown.contains(short)).await;
+        assert_eq!(drain_messages(&mut rx), vec!["two"]);
+        d.apply_snapshot(vec![snap("event001", "working", None)]).await;
+        assert!(drain_messages(&mut rx).is_empty(), "the poll does not re-send it");
     }
 
     #[tokio::test]

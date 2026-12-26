@@ -38,15 +38,20 @@ mod boot_grace;
 mod delivered;
 mod deny_memory;
 mod diagnose;
+mod file_watch;
 mod hookless_turn;
 #[cfg(test)]
 mod lane_tests;
 mod lanes;
 mod liveness;
+mod open_calls;
 mod peer_queue;
 mod removal;
 mod reply;
 mod reseed;
+mod screen_ask;
+#[cfg(test)]
+mod screen_ask_tests;
 mod settings;
 mod snapshot;
 mod spawn;
@@ -73,6 +78,8 @@ pub use settings::{forget_session_file, stage_mid_chat_files};
 /// How often a session with a text watcher has its transcript tailed
 /// between polls.
 const WATCHED_TAIL_INTERVAL: Duration = Duration::from_millis(200);
+/// How long after a message the answer is looked for that often.
+const ANSWER_AWAITED: Duration = Duration::from_mins(5);
 
 /// Config knobs read from `adapters_enabled.config`.
 #[derive(Debug, Clone)]
@@ -478,6 +485,9 @@ pub struct Driver {
     /// Cache: short → (cwd, `session_id`) so we can locate the transcript
     /// without re-reading `state.json` on every tick.
     transcript_locations: HashMap<String, TranscriptLocation>,
+    files: file_watch::FileWatch,
+    /// When each session last got a message: its answer is waited for.
+    spoken_to: HashMap<String, Instant>,
     /// Task-tool subagents currently tracked, keyed by `agentId`.
     /// Observe-only nested sessions discovered by scanning each parent's
     /// `subagents/` transcript directory.
@@ -513,6 +523,7 @@ pub struct Driver {
     /// ran, so the session is past its startup.
     trust_baseline: HashMap<String, u64>,
     start_questions: start_question::Watch,
+    screen_asks: screen_ask::Watch,
     /// Monotonic counter minting synthesized permission `request_id`s. Claude's
     /// control socket exposes no id for an interactive prompt (the `needs`
     /// string is all we get), so we mint our own purely as a correlation token
@@ -983,6 +994,8 @@ impl Driver {
             session_to_local: Arc::new(Mutex::new(HashMap::new())),
             offsets,
             transcript_locations: HashMap::new(),
+            files: file_watch::FileWatch::default(),
+            spoken_to: HashMap::new(),
             short_by_session: super::roster::SessionRoster::default(),
             subagents: HashMap::new(),
             ended_subagents: HashSet::new(),
@@ -993,6 +1006,7 @@ impl Driver {
             pending_perms: HashMap::new(),
             trust_baseline: HashMap::new(),
             start_questions: start_question::Watch::default(),
+            screen_asks: screen_ask::Watch::default(),
             perm_seq: crate::adapters::now_ms(),
             pending_asks: super::PendingAsks::default(),
             pending_perm_hooks: super::PendingPermHooks::default(),
@@ -1114,6 +1128,7 @@ impl Driver {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut watched_tick = tokio::time::interval(WATCHED_TAIL_INTERVAL);
         watched_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        self.files = file_watch::FileWatch::open();
         let events = self.events.clone();
         let mut connected = self.connected.take();
         self.marks_awaited = connected.is_some().then(|| Instant::now() + MARKS_GRACE);
@@ -1130,7 +1145,7 @@ impl Driver {
                     self.run_backfill().await;
                 }
             }
-            let watched = self.has_text_watch();
+            let watched = self.has_tail_to_hurry();
             tokio::select! {
                 // Biased: the interval's first tick is ready immediately, so an
                 // unbiased select can poll before a queued `ResumeMarks` is
@@ -1152,11 +1167,12 @@ impl Driver {
                     }
                     self.reannounce_live().await;
                 }
-                _ = watched_tick.tick(), if watched => self.tail_watched().await,
+                _ = watched_tick.tick(), if watched => self.tail_hurried().await,
                 _ = tick.tick() => {
                     if let Err(err) = self.poll_once().await {
                         tracing::debug!(%err, "claude daemon poll failed (will retry)");
                     }
+                    self.follow_files();
                     // Periodic reconciliation re-tail: catch up any
                     // transcript gap the forward-only tail left behind. Driven
                     // off the poll tick (rather than a second timer) so it
@@ -1165,6 +1181,10 @@ impl Driver {
                         self.reconcile_tail(false).await;
                         self.maybe_cycle_stale_daemon().await;
                     }
+                }
+                // Last: files written without a pause must not keep the poll waiting.
+                grown = self.files.grown() => {
+                    self.tail_only(|short| grown.contains(short)).await;
                 }
             }
         }
@@ -1280,6 +1300,11 @@ impl Driver {
         if asked.is_some_and(|p| p.answered.is_some()) {
             anyhow::bail!("permission {request_id} is answered already; no key was sent");
         }
+        if let Some(needs) =
+            asked.map(|p| p.needs.clone()).filter(|n| n.starts_with(screen_ask::NEEDS_PREFIX))
+        {
+            return self.answer_screen(sock, &short, (local_id, request_id), &needs, allow).await;
+        }
         if asked.is_some_and(|p| p.repeated) && !socket::menu_is_open(sock, &short).await {
             self.note_answered(&short, false);
             self.close_card(local_id, request_id).await;
@@ -1301,6 +1326,32 @@ impl Driver {
         }
         self.note_answered(&short, true);
         tracing::info!(%short, %request_id, allow, "answered permission prompt via attach (fallback)");
+        Ok(())
+    }
+
+    /// Answers a question that was read off the screen, with a key only into that very question.
+    async fn answer_screen(
+        &mut self,
+        sock: &Path,
+        short: &str,
+        (local_id, request_id): (&str, &str),
+        needs: &str,
+        allow: bool,
+    ) -> anyhow::Result<()> {
+        let pressed = match self.screen_asks.still_open(short, needs) {
+            Some(ask) => screen_ask::answer(sock, short, &ask, allow).await,
+            None => Ok(false),
+        };
+        self.screen_asks.answered(short);
+        if !matches!(pressed, Ok(true)) {
+            self.forget_permission(short, local_id, request_id).await;
+            pressed?;
+            anyhow::bail!(
+                "permission {request_id} is not the prompt {short} shows now; no key was sent"
+            );
+        }
+        self.note_answered(short, true);
+        tracing::info!(%short, %request_id, allow, "answered a permission dialog on the screen");
         Ok(())
     }
 
@@ -1452,12 +1503,14 @@ impl Driver {
 
     fn enqueue_reply(&mut self, mut job: reply::ReplyJob, command_id: Option<uuid::Uuid>) {
         let local_id = job.local_id().to_owned();
+        self.spoken_to.insert(local_id.clone(), Instant::now());
         job.patience = Some(self.lanes.patience(&local_id, &self.shutdown, command_id));
         let (voice, hop_id) = (Arc::clone(&self.voice), local_id.clone());
         self.run_in_lane(&local_id, command_id, async move {
             let delivered = Box::pin(job.deliver()).await;
-            if delivered.is_ok() {
-                voice.hop(&hop_id, "delivered");
+            match &delivered {
+                Ok(()) => voice.hop(&hop_id, "delivered"),
+                Err(err) => job.say_undelivered(err).await,
             }
             delivered.into()
         });

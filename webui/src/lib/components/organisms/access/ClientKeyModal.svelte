@@ -1,8 +1,9 @@
 <script lang="ts">
 	import type { ClientKeySpec } from '@bindings/ClientKeySpec';
-	import { Button, Field, Input, Modal, Select, Text } from '@dorsk/tsumikit';
+	import { Button, Field, Input, Modal, Select, Text, Textarea } from '@dorsk/tsumikit';
 	import { useMachines, useProfiles } from '#lib/queries/index.ts';
 	import { m } from '#lib/paraglide/messages.js';
+	import { badTool, toolList, toolWords } from './client-tools.ts';
 
 	let {
 		userId,
@@ -29,15 +30,19 @@
 	let machine = $state('');
 	let folder = $state('');
 	let days = $state('90');
+	let toolText = $state('');
 
 	const dir = $derived(folder.trim().replace(/(.)\/$/, '$1'));
 	const badFolder = $derived(dir !== '' && !/^\/[^/]/.test(dir));
-	const ready = $derived(!!label.trim() && !!profile && !!machine && !!dir && !badFolder);
+	const tools = $derived(toolList(toolText));
+	const wrongTool = $derived(badTool(tools));
+	const ready = $derived(!!label.trim() && !!profile && !!machine && !!dir && !badFolder && !wrongTool);
 
 	function save() {
 		if (!ready) return;
 		const ends = new Date(Date.now() + Number(days) * 86_400_000);
-		onsave(label.trim(), { profile_id: profile, machine_id: machine, working_dir: dir }, ends);
+		const spec: ClientKeySpec = { profile_id: profile, machine_id: machine, working_dir: dir };
+		onsave(label.trim(), tools.length ? { ...spec, allowed_tools: tools } : spec, ends);
 		onclose();
 	}
 </script>
@@ -68,6 +73,18 @@
 			>
 				<Input mono placeholder="/home/me/project" bind:value={folder} />
 			</Field>
+			<Field
+				label={m.client_tools()}
+				hint={m.client_tools_help()}
+				error={wrongTool ? m.client_tools_bad({ tool: wrongTool }) : undefined}
+			>
+				<Textarea mono rows={2} placeholder="mcp__kestrel__turn" bind:value={toolText} />
+			</Field>
+			{#if tools.length && !wrongTool}
+				<Text as="p" size="sm" tone="warn" data-part="tools-in-words"
+					>{m.client_tools_says({ tools: tools.map(toolWords).join(', ') })}</Text
+				>
+			{/if}
 			<Field label={m.client_key_expiry()}>
 				<Select bind:value={days}>
 					{#each DAYS as d (d)}<option value={String(d)}>{m.client_key_days({ count: d })}</option>{/each}

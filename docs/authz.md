@@ -146,7 +146,15 @@ because its profile or machine was deleted, authenticates nothing.
 - **Folder trust.** Claude Code's trust dialog for exactly that folder, in a
   session such a key started, is accepted by the server. One about a repository is
   accepted only when the daemon says that the folder is its root, one that covers
-  more goes to a person.
+  more goes to a person. A background session shows no such dialog: there the
+  `permissions.allow` of an untrusted folder does not count, its `deny` does.
+- **Tools without asking.** `allowed_tools` names up to the tools of MCP servers that
+  the key's sessions run without a question: `mcp__server__tool`, or
+  `mcp__server__*` for all of one named server. Nothing wider, no tool of Claude
+  Code itself, and none of cctui's own. The server puts them into the session's
+  settings at each start and resume, so they hold in an untrusted folder too, and a
+  revoked or expired key gives none any more. A `deny` of the profile or the folder
+  is stronger. A key made without the list has none: make it anew to add one.
 
 ## Recent sign-in before a lasting credential or a passkey removal
 

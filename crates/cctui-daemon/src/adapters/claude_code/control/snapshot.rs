@@ -305,12 +305,13 @@ impl Driver {
         // Surface (or clear) a tool-permission prompt from the live
         // `tempo`/`needs` signal, before the Status emit below.
         let trust = self.trust_dialog(job, on_disk.as_ref());
+        let on_screen = trust.or_else(|| self.screen_question(job, &local_id));
         self.reconcile_permission(
             &job.short,
             &local_id,
             job.tempo.as_deref(),
             job.needs.as_deref(),
-            trust,
+            on_screen,
         )
         .await;
         self.watch_start_question(job, &local_id, on_disk.as_ref());
@@ -510,7 +511,12 @@ impl Driver {
         // question. The `AskUserQuestion` PreToolUse hook delivers the real
         // prompt over the daemon socket.
 
-        let (tempo, state) = if self.transcript_turn_ended(job, &local_id).await {
+        let turn_ended = self.transcript_turn_ended(job, &local_id).await;
+        let (tempo, state) = if self.asks_on_screen(&job.short) {
+            // The roster says `active` here, and the server drops the prompt of a worker that is
+            // not blocked.
+            (Some("blocked".to_owned()), job.state.clone())
+        } else if turn_ended {
             (Some("idle".to_owned()), Some("done".to_owned()))
         } else {
             (job.tempo.clone(), job.state.clone())
@@ -570,22 +576,36 @@ impl Driver {
         }
     }
 
-    /// Whether a text watcher waits on any pinned session.
-    pub(super) fn has_text_watch(&self) -> bool {
-        self.transcript_locations.values().any(|l| crate::text_deltas::wanted(&l.local_id))
+    /// Somebody waits for what this session says next, and no file event will tell.
+    fn hurried(&self, short: &str, local_id: &str) -> bool {
+        !self.files.covers(short)
+            && (crate::text_deltas::wanted(local_id) || self.spoken_to.contains_key(local_id))
     }
 
-    /// Tails only the sessions a text watcher waits on, between polls, so a
-    /// finished block reaches it without waiting for the next `list`.
-    pub(super) async fn tail_watched(&mut self) {
+    pub(super) fn has_tail_to_hurry(&self) -> bool {
+        self.transcript_locations.iter().any(|(short, l)| self.hurried(short, &l.local_id))
+    }
+
+    /// Between polls, so a finished block does not wait for the next `list`.
+    pub(super) async fn tail_hurried(&mut self) {
+        let hurried: std::collections::HashSet<String> = self
+            .transcript_locations
+            .iter()
+            .filter(|(short, l)| self.hurried(short, &l.local_id))
+            .map(|(short, _)| short.clone())
+            .collect();
+        self.tail_only(|short| hurried.contains(short)).await;
+    }
+
+    pub(super) async fn tail_only(&mut self, wanted: impl Fn(&str) -> bool) {
         if self.awaits_marks() {
             return;
         }
         let locations: Vec<TranscriptLocation> = self
             .transcript_locations
-            .values()
-            .filter(|l| crate::text_deltas::wanted(&l.local_id))
-            .cloned()
+            .iter()
+            .filter(|(short, _)| wanted(short))
+            .map(|(_, location)| location.clone())
             .collect();
         let mut dirty_offsets = false;
         for loc in locations {
@@ -594,6 +614,12 @@ impl Driver {
         if dirty_offsets {
             self.offsets.flush();
         }
+    }
+
+    pub(super) fn follow_files(&mut self) {
+        self.spoken_to.retain(|_, at| at.elapsed() < super::ANSWER_AWAITED);
+        let files = self.transcript_locations.iter();
+        self.files.follow(files.map(|(short, location)| (short, location.path.as_path())));
     }
 
     /// Emits what `loc` gained since its offset; true when the offset moved.
@@ -820,15 +846,16 @@ impl Driver {
         local_id: &str,
         tempo: Option<&str>,
         needs: Option<&str>,
-        trust: Option<String>,
+        on_screen: Option<String>,
     ) {
         // `tempo:"blocked"` + an `approve …` need is the interactive
         // tool-permission prompt. Other `needs`/blocked states (e.g. a
         // background "needs input") are not permission prompts. It wins over
-        // a trust card: answering that one would press keys on this prompt.
-        let pending_needs = match (trust, needs.map(str::trim)) {
+        // a card read off the screen: answering that one would press keys on
+        // this prompt.
+        let pending_needs = match (on_screen, needs.map(str::trim)) {
             (_, Some(n)) if is_tool_permission(tempo, n) => Some(n.to_owned()),
-            (Some(trust), _) => Some(trust),
+            (Some(on_screen), _) => Some(on_screen),
             _ => None,
         };
 
@@ -861,12 +888,18 @@ impl Driver {
                 );
                 let evt = trust_prompt::parse_needs(&n).map_or_else(
                     || {
-                        let (tool, description) = parse_permission_needs(&n);
+                        let (tool, input) = self.screen_asks.ask(short, &n).map_or_else(
+                            || {
+                                let (tool, description) = parse_permission_needs(&n);
+                                (tool, json!({ "description": description, "needs": n }))
+                            },
+                            |ask| (ask.tool.clone(), ask.input.clone()),
+                        );
                         AdapterEvent::PermissionRequest {
                             local_id: local_id.to_owned(),
                             request_id: request_id.clone(),
                             tool,
-                            input: json!({ "description": description, "needs": n }),
+                            input,
                             options: Vec::new(),
                         }
                     },
@@ -936,6 +969,7 @@ impl Driver {
     pub(super) async fn clear_permission(&mut self, short: &str) {
         self.trust_baseline.remove(short);
         self.start_questions.forget(short);
+        self.screen_asks.forget(short);
         self.resolve_pending_perm(short).await;
     }
 

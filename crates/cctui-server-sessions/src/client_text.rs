@@ -49,27 +49,12 @@ struct Watched {
 struct Mask {
     of: (bool, Vec<(String, String)>),
     patterns: CompiledPatterns,
-    /// A pattern of the owner can match over a space, where [`split_streamed_secrets`]
-    /// lets go: nothing is certain before the block's end.
-    whole_blocks: bool,
-}
-
-/// Rather too often than once too few: a wrong yes only makes the text come later.
-fn matches_over_words(regex: &str) -> bool {
-    let regex = regex.replace(r"\.", "").replace(r"[^\s", "[");
-    [" ", ".", "[^", "[:", r"\s", r"\W", r"\D", r"\n", r"\r", r"\t", r"\x", r"\p", r"\P"]
-        .iter()
-        .any(|part| regex.contains(part))
 }
 
 impl Mask {
     /// As the daemon masks the finished message, without the correlation suffix.
     fn new(of: (bool, Vec<(String, String)>)) -> Self {
-        Self {
-            patterns: redact::compile(of.0, &of.1, &[]).honouring_unredacted(),
-            whole_blocks: of.0 && of.1.iter().any(|(_, regex)| matches_over_words(regex)),
-            of,
-        }
+        Self { patterns: redact::compile(of.0, &of.1, &[]).honouring_unredacted(), of }
     }
 
     fn all(&self, text: String) -> String {
@@ -294,11 +279,7 @@ impl<S: SessionsContext> Merge<S> {
         if ends {
             return mask.all(raw);
         }
-        let (shown, hold) = if mask.whole_blocks {
-            (String::new(), raw)
-        } else {
-            split_streamed_secrets(&raw, &mask.patterns)
-        };
+        let (shown, hold) = split_streamed_secrets(&raw, &mask.patterns);
         if !hold.is_empty() {
             self.secrets.put(session, item, hold);
         }
@@ -329,19 +310,4 @@ async fn mask_for<S: SessionsContext>(
     })?;
     let of = (config.enabled, config.patterns.into_iter().map(|p| (p.name, p.regex)).collect());
     Some(last.filter(|mask| mask.of == of).unwrap_or_else(|| Arc::new(Mask::new(of))))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::matches_over_words;
-
-    #[test]
-    fn a_pattern_that_can_match_a_space_is_told_from_one_that_cannot() {
-        for regex in [r"NEST \d+", r"a.c", r"pass:\s*\S+", r"x[^,]+", r"\D{9}", r"[[:print:]]+"] {
-            assert!(matches_over_words(regex), "{regex}");
-        }
-        for regex in [r"NEST-\d{4}", r"acme\.com/\w+", r"tok_\S+", r"key-[^\s,]+"] {
-            assert!(!matches_over_words(regex), "{regex}");
-        }
-    }
 }

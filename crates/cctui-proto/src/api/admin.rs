@@ -165,6 +165,8 @@ pub struct ClientKeyInfo {
     pub working_dir: String,
     /// `false` once the machine is revoked: the key authenticates nothing.
     pub usable: bool,
+    /// See [`ClientKeySpec::allowed_tools`].
+    pub allowed_tools: Vec<String>,
 }
 
 /// Binds a new key to one profile, one machine and one folder: a program's key,
@@ -177,6 +179,11 @@ pub struct ClientKeySpec {
     pub machine_id: Uuid,
     /// An absolute path, without `.` or `..` in it.
     pub working_dir: String,
+    /// Tools of MCP servers that its Claude Code sessions use without asking,
+    /// `mcp__SERVER__TOOL` or `mcp__SERVER__*` for all of one server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub allowed_tools: Vec<String>,
 }
 
 #[derive(Deserialize)]

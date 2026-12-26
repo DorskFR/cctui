@@ -668,7 +668,13 @@ async fn a_client_row_without_its_binding_authenticates_nothing() {
 
     let profile = w.profile(json!({})).await;
     let bound = cctui_server_kernel::store::client_keys::bind(
-        &w.pool, id, w.user, profile, w.machine, FOLDER,
+        &w.pool,
+        id,
+        w.user,
+        profile,
+        w.machine,
+        FOLDER,
+        &[],
     )
     .await
     .unwrap();
@@ -1113,6 +1119,49 @@ async fn the_keys_folder_is_trusted_and_no_other() {
     on(&w.state, &bumps, asks(&own, FOLDER, trust)).await;
     assert!(w.commands.try_recv().is_err(), "a revoked key trusts nothing");
     w.gone().await;
+}
+
+#[tokio::test]
+async fn the_tools_a_key_names_are_allowed_in_its_sessions_and_nowhere_else() {
+    let Some(mut w) = world("client_key_tools").await else { return };
+    let named = json!(["mcp__kestrel__turn", "mcp__notes__*"]);
+    let binding = |profile: Uuid, machine: Uuid, tools: &Value| {
+        json!({ "client": { "profile_id": profile, "machine_id": machine, "working_dir": FOLDER,
+            "allowed_tools": tools } })
+    };
+    let profile = w.profile(json!({})).await;
+    for no in [json!(["*"]), json!(["Bash"]), json!(["mcp__cctui__*"])] {
+        let (code, res) = w.mint_as(&w.person, binding(profile, w.machine, &no)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{no}: {res}");
+    }
+    let (code, made) = w.mint_as(&w.person, binding(profile, w.machine, &named)).await;
+    assert_eq!(code, StatusCode::OK, "{made}");
+    let id: Uuid = made["id"].as_str().unwrap().parse().unwrap();
+    let key = Minted { id, token: made["key"].as_str().unwrap().to_owned(), profile };
+
+    let (_, listed) = w.call(&w.person, Method::GET, &w.keys(), None).await;
+    let row = listed.as_array().unwrap().iter().find(|k| k["id"] == json!(id)).expect("listed");
+    assert_eq!(row["client"]["allowed_tools"], named);
+
+    let settings = |id: String, state: AppState| async move {
+        cctui_server_accounts::routes::gateway::resolve_session_settings(&state, &id).await
+    };
+    let (session, _) = w.started(&key).await;
+    let got = settings(session.clone(), w.state.clone()).await.expect("the tools");
+    assert_eq!(got, json!({ "permissions": { "allow": named } }), "and nothing else");
+
+    let plain = w.client().await;
+    let (other, _) = w.started(&plain).await;
+    assert_eq!(settings(other, w.state.clone()).await, None, "a key that names none");
+    let mine = w.others().await;
+    assert_eq!(settings(mine, w.state.clone()).await, None, "a person's session");
+
+    sqlx::query("UPDATE auth_keys SET revoked_at = now() WHERE id = $1")
+        .bind(key.id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(settings(session, w.state.clone()).await, None, "a revoked key allows nothing");
 }
 
 #[tokio::test]

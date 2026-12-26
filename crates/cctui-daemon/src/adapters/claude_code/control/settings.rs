@@ -398,6 +398,10 @@ fn ensure_hook_settings_in(
     )
 }
 
+/// The built-in tools whose permission is asked for before they run.
+pub(super) const PERM_TOOLS: &str =
+    "Bash|Edit|MultiEdit|Write|NotebookEdit|WebFetch|Task|KillShell|BashOutput";
+
 #[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
 fn write_hook_settings_in(
     root: &std::path::Path,
@@ -439,9 +443,8 @@ fn write_hook_settings_in(
     // the hook with a `defer` well before this fires, on its own bounded wait);
     // a hook that overran *its* timeout would be treated by Claude Code as a
     // hard deny, which we must never do to a slow human.
-    let perm_matcher = "Bash|Edit|MultiEdit|Write|NotebookEdit|WebFetch|Task|KillShell|BashOutput";
     let perm_hook = json!({
-        "matcher": perm_matcher,
+        "matcher": PERM_TOOLS,
         "hooks": command_hook(&ask_hook_command(&exe, "perm", &sock, false), 600),
     });
     // EnterPlanMode guard. Registered UNCONDITIONALLY of the whip
@@ -488,6 +491,12 @@ fn write_hook_settings_in(
     let mut hooks = json!({
         "PreToolUse": pre_hooks,
         "PostToolUse": [hook("post")],
+        // Fires only when Claude Code shows its dialog. MCP tools alone: the others would get a
+        // second card besides their `PreToolUse` one.
+        "PermissionRequest": [{
+            "matcher": "mcp__.*",
+            "hooks": command_hook(&ask_hook_command(&exe, "perm-ask", &sock, false), 600),
+        }],
         "Stop": stop_hooks,
     });
     let mut session_start = vec![canary_hook(&exe, &sock)];
@@ -1418,6 +1427,24 @@ mod tests {
         let command = guard["hooks"][0]["command"].as_str().unwrap();
         assert!(command.contains("ask-hook --event pre"), "{command}");
         assert!(!command.contains("--deny"), "{command}");
+    }
+
+    #[test]
+    fn a_dialog_hook_asks_for_mcp_tools_and_the_built_in_ones_keep_theirs() {
+        let written = written_settings("kkkkkkk1", None);
+        let ask = &written["hooks"]["PermissionRequest"];
+        assert_eq!(ask.as_array().map(Vec::len), Some(1), "{ask}");
+        assert_eq!(ask[0]["matcher"], "mcp__.*");
+        let command = ask[0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(command.contains("ask-hook --event perm-ask --sock"), "{command}");
+        assert_eq!(ask[0]["hooks"][0]["timeout"], 600);
+        let perm = written["hooks"]["PreToolUse"].as_array().unwrap().iter().find(|h| {
+            h["hooks"][0]["command"].as_str().is_some_and(|c| c.contains("--event perm --sock"))
+        });
+        assert_eq!(
+            perm.unwrap()["matcher"],
+            "Bash|Edit|MultiEdit|Write|NotebookEdit|WebFetch|Task|KillShell|BashOutput"
+        );
     }
 
     #[test]

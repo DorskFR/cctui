@@ -17,6 +17,10 @@ use super::admin::{person_caller, self_or_admin};
 
 const MAX_DAYS: i64 = 366;
 const MAX_DIR_BYTES: usize = 4096;
+const MAX_TOOLS: usize = 32;
+const MAX_TOOL_BYTES: usize = 200;
+/// Its tools act for the session's owner in cctui, which a program's may not.
+const OWN_SERVER: &str = "cctui";
 
 /// The folder as the daemon will name it: absolute, no trailing slash.
 fn folder(raw: &str) -> Result<&str, AppError> {
@@ -29,6 +33,39 @@ fn folder(raw: &str) -> Result<&str, AppError> {
     Err(AppError::bad_request(
         "\"working_dir\" must be an absolute path to a folder, without \".\", \"..\" or empty parts",
     ))
+}
+
+/// Tools by their full name, or all of one named server. What Claude Code brings
+/// itself, a shell above all, is the profile's to allow.
+fn tools(asked: &[String]) -> Result<Vec<String>, AppError> {
+    if asked.len() > MAX_TOOLS {
+        return Err(AppError::bad_request(format!("at most {MAX_TOOLS} \"allowed_tools\"")));
+    }
+    let word = |s: &str| {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    let mut kept: Vec<String> = Vec::with_capacity(asked.len());
+    for raw in asked {
+        let name = raw.trim();
+        let parts = name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__"));
+        let named = name.len() <= MAX_TOOL_BYTES
+            && parts.is_some_and(|(server, tool)| word(server) && (tool == "*" || word(tool)));
+        if !named {
+            return Err(AppError::bad_request(format!(
+                "\"allowed_tools\": {name:?} is no tool of an MCP server; write mcp__SERVER__TOOL, or \
+                 mcp__SERVER__* for all of one server"
+            )));
+        }
+        if parts.is_some_and(|(server, _)| server.eq_ignore_ascii_case(OWN_SERVER)) {
+            return Err(AppError::bad_request(
+                "\"allowed_tools\": cctui's own tools can't be allowed for a program",
+            ));
+        }
+        if !kept.iter().any(|k| k == name) {
+            kept.push(name.to_owned());
+        }
+    }
+    Ok(kept)
 }
 
 fn expiry(asked: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Result<DateTime<Utc>, AppError> {
@@ -64,6 +101,7 @@ pub(super) async fn mint<S: IdentityContext>(
     }
     let expires_at = expiry(req.expires_at, Utc::now())?;
     let dir = folder(&client.working_dir)?;
+    let tools = tools(&client.allowed_tools)?;
     let label = req.label.as_deref().map(str::trim).filter(|l| !l.is_empty());
 
     let mut tx = state.pool().begin().await?;
@@ -95,7 +133,7 @@ pub(super) async fn mint<S: IdentityContext>(
     };
     let id = register_key(&mut *tx, key, Grant::client(expires_at)).await?;
     let (profile, machine) = (client.profile_id, client.machine_id);
-    if !client_keys::bind(&mut *tx, id, owner, profile, machine, dir).await? {
+    if !client_keys::bind(&mut *tx, id, owner, profile, machine, dir, &tools).await? {
         return Err(AppError::bad_request(
             "\"profile_id\" and \"machine_id\" must name a profile and a machine of the key's owner",
         ));
@@ -133,6 +171,41 @@ mod tests {
             assert!(folder(raw).is_err(), "{raw:?}");
         }
         assert!(folder(&format!("/{}", "a".repeat(MAX_DIR_BYTES))).is_err());
+    }
+
+    #[test]
+    fn only_named_tools_of_a_named_server_are_allowed() {
+        let ask =
+            |names: &[&str]| tools(&names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>());
+        assert_eq!(
+            ask(&["mcp__kestrel__turn", " mcp__my-app__* ", "mcp__kestrel__turn"]).unwrap(),
+            ["mcp__kestrel__turn", "mcp__my-app__*"]
+        );
+        assert!(ask(&[]).unwrap().is_empty());
+        for no in [
+            "*",
+            "",
+            "Bash",
+            "Bash(*)",
+            "mcp__*",
+            "mcp__*__*",
+            "mcp__*__turn",
+            "mcp____turn",
+            "mcp__a",
+            "mcp__a__",
+            "mcp__a__t*",
+            "mcp__a__**",
+            "mcp__a__t,Bash",
+            "mcp__a__t(x)",
+            "mcp__a b__t",
+            "mcp__cctui__CctuiSend",
+            "mcp__cctui__*",
+            "mcp__CCTUI__*",
+        ] {
+            assert!(ask(&[no]).is_err(), "{no:?}");
+        }
+        assert!(ask(&["mcp__a__t"; 33]).is_err());
+        assert!(ask(&[&format!("mcp__a__{}", "t".repeat(200))]).is_err());
     }
 
     #[test]

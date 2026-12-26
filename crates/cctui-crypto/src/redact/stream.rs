@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 
-use super::{CompiledPatterns, redact_string};
+use regex::Regex;
+
+use super::{CompiledPatterns, OverWords, redact_string};
 
 pub const STREAM_HOLD_MAX: usize = 4096;
 
@@ -53,6 +55,69 @@ fn is_variable_name(line: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// Beyond this a match is waited for until the text is over.
+const REACH_MAX: usize = 256;
+
+/// Rather too often than once too few: a wrong yes only makes the text come later.
+fn matches_over_words(regex: &str) -> bool {
+    let regex = regex.replace(r"\\", "_").replace(r"\.", "").replace(r"[^\s", "[");
+    let escapes = [r"\s", r"\W", r"\D", r"\n", r"\r", r"\t", r"\v", r"\f", r"\a"];
+    let codes = [r"\x", r"\u", r"\U", r"\p", r"\P", r"\0"];
+    regex.contains(char::is_whitespace)
+        || [".", "[^", "[:"].iter().chain(&escapes).chain(&codes).any(|part| regex.contains(part))
+}
+
+/// The most characters `regex` can match, or more. Every character it matches takes at least one
+/// of its own, times what a counted repeat says.
+fn reach(regex: &str) -> Option<usize> {
+    if regex.contains(['*', '+']) {
+        return None;
+    }
+    let mut most = regex.chars().count();
+    for (at, _) in regex.match_indices('{') {
+        let inside = regex[at + 1..].split('}').next()?;
+        let times = inside.rsplit(',').next()?.trim();
+        if let Ok(times) = times.parse::<usize>() {
+            most = most.checked_mul(times.max(1))?;
+        } else if ![r"\p", r"\P", r"\x", r"\u", r"\U"].iter().any(|c| regex[..at].ends_with(c)) {
+            return None;
+        }
+    }
+    (most <= REACH_MAX).then_some(most)
+}
+
+pub(super) fn over_words(user: &[(String, String)]) -> OverWords {
+    let wide = || user.iter().map(|(_, regex)| regex.as_str()).filter(|r| matches_over_words(r));
+    OverWords {
+        patterns: wide().filter_map(|regex| Regex::new(regex).ok()).collect(),
+        reach: wide().map(reach).try_fold(0, |most, one| Some(most.max(one?))),
+    }
+}
+
+/// Where the text is final for the patterns that match across words, too: no match can still
+/// begin before it, and none that begins there reaches it.
+fn hold_from(s: &str, patterns: &CompiledPatterns) -> usize {
+    let words = |s: &str| secret_hold_from(s, patterns.honours_unredacted());
+    let OverWords { patterns: wide, reach } = &patterns.over_words;
+    if wide.is_empty() {
+        return words(s);
+    }
+    let Some(reach) = reach else { return 0 };
+    // One more: `\b` and `$` look at the character behind.
+    let sure = s.char_indices().rev().nth(*reach).map_or(0, |(at, _)| at);
+    let mut cut = words(s).min(words(&s[..sure]));
+    while let Some(start) = wide
+        .iter()
+        .flat_map(|re| re.find_iter(s))
+        .filter(|m| m.start() < cut && cut <= m.end())
+        .map(|m| m.start())
+        .min()
+    {
+        cut = words(&s[..start]);
+    }
+    cut
+}
+
 /// Returns `(redacted text to show now, raw tail)`. The tail is unredacted:
 /// feed it back in front of the next chunk, never show it.
 #[must_use]
@@ -60,7 +125,7 @@ pub fn split_streamed_secrets(s: &str, patterns: &CompiledPatterns) -> (String, 
     if patterns.is_empty() {
         return (s.to_owned(), String::new());
     }
-    let cut = secret_hold_from(s, patterns.honours_unredacted());
+    let cut = hold_from(s, patterns);
     let (ready, hold) = s.split_at(cut);
     let emit =
         redact_string(ready, patterns, &mut BTreeMap::new()).unwrap_or_else(|| ready.to_owned());

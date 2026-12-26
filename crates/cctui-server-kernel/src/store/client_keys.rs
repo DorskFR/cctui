@@ -50,10 +50,11 @@ pub async fn bind(
     profile_id: Uuid,
     machine_id: Uuid,
     working_dir: &str,
+    allowed_tools: &[String],
 ) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
-        "INSERT INTO client_keys (key_id, profile_id, machine_id, working_dir) \
-         SELECT $1, p.id, m.id, $5 FROM session_profiles p, machines m \
+        "INSERT INTO client_keys (key_id, profile_id, machine_id, working_dir, allowed_tools) \
+         SELECT $1, p.id, m.id, $5, $6 FROM session_profiles p, machines m \
           WHERE p.id = $3 AND p.user_id = $2 AND m.id = $4 AND m.user_id = $2 \
             AND m.revoked_at IS NULL AND m.deleted_at IS NULL \
             AND m.kind NOT IN ('dispatch', 'ephemeral')",
@@ -63,6 +64,7 @@ pub async fn bind(
     .bind(profile_id)
     .bind(machine_id)
     .bind(working_dir)
+    .bind(allowed_tools)
     .execute(exec)
     .await?;
     Ok(done.rows_affected() == 1)
@@ -74,10 +76,12 @@ pub async fn infos(
     exec: impl PgExecutor<'_>,
     owner: Uuid,
 ) -> Result<HashMap<Uuid, ClientKeyInfo>, sqlx::Error> {
-    let rows: Vec<(Uuid, Uuid, String, Uuid, String, String, bool)> = sqlx::query_as(
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(Uuid, Uuid, String, Uuid, String, String, bool, Vec<String>)> = sqlx::query_as(
         "SELECT c.key_id, c.profile_id, p.name, c.machine_id, COALESCE(m.display_name, m.name), \
                 c.working_dir, m.revoked_at IS NULL AND m.deleted_at IS NULL \
-                    AND m.user_id = k.user_id AND p.user_id = k.user_id \
+                    AND m.user_id = k.user_id AND p.user_id = k.user_id, \
+                c.allowed_tools \
            FROM client_keys c \
            JOIN auth_keys k ON k.id = c.key_id \
            JOIN session_profiles p ON p.id = c.profile_id \
@@ -89,7 +93,17 @@ pub async fn infos(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(key, profile_id, profile_name, machine_id, machine_name, working_dir, usable)| {
+        .map(|row| {
+            let (
+                key,
+                profile_id,
+                profile_name,
+                machine_id,
+                machine_name,
+                working_dir,
+                usable,
+                tools,
+            ) = row;
             let info = ClientKeyInfo {
                 profile_id,
                 profile_name,
@@ -97,6 +111,7 @@ pub async fn infos(
                 machine_name,
                 working_dir,
                 usable,
+                allowed_tools: tools,
             };
             (key, info)
         })
@@ -117,6 +132,25 @@ pub async fn owns(
     .bind(key_id)
     .fetch_one(exec)
     .await
+}
+
+/// The tools `session_id` uses without asking, because a living client key
+/// started it and names them.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn allowed_tools(
+    exec: impl PgExecutor<'_>,
+    session_id: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    let tools: Option<Vec<String>> = sqlx::query_scalar(
+        "SELECT c.allowed_tools FROM client_sessions s \
+           JOIN client_keys c ON c.key_id = s.key_id \
+           JOIN auth_keys k ON k.id = c.key_id AND k.kind = 'client' \
+          WHERE s.session_id = $1 AND k.revoked_at IS NULL AND k.expires_at > now()",
+    )
+    .bind(session_id)
+    .fetch_optional(exec)
+    .await?;
+    Ok(tools.unwrap_or_default())
 }
 
 /// The client key that started `session_id`, with its label.

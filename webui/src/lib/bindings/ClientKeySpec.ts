@@ -8,4 +8,9 @@ export type ClientKeySpec = { profile_id: string, machine_id: string,
 /**
  * An absolute path, without `.` or `..` in it.
  */
-working_dir: string, };
+working_dir: string, 
+/**
+ * Tools of MCP servers that its Claude Code sessions use without asking,
+ * `mcp__SERVER__TOOL` or `mcp__SERVER__*` for all of one server.
+ */
+allowed_tools?: Array<string>, };

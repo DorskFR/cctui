@@ -66,6 +66,10 @@ const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 /// compresses far better. Heartbeats and control frames bypass it.
 const BATCH_WINDOW: Duration = Duration::from_millis(250);
 
+/// The same with words of the conversation in it, which somebody waits for: long enough for what
+/// was read together.
+const WORDS_WINDOW: Duration = Duration::from_millis(10);
+
 /// Flush the batch early once the buffered (uncompressed) bytes reach this, so a
 /// burst doesn't grow the pre-compression buffer unbounded.
 const BATCH_MAX_BYTES: usize = 1024 * 1024;
@@ -350,11 +354,16 @@ impl EventBatch {
 
     fn push_event(&mut self, adapter_id: String, event: AdapterEvent) -> serde_json::Result<()> {
         let content = is_content(&event);
+        let words = matches!(event, AdapterEvent::Message { .. });
         if let Some(frame) = encode_event(adapter_id, event, harness_models_supported())? {
             if content {
                 self.content.push(frame.clone());
             }
             self.push(frame);
+            if words {
+                let soon = tokio::time::Instant::now() + WORDS_WINDOW;
+                self.deadline = self.deadline.map(|due| due.min(soon));
+            }
         }
         Ok(())
     }
@@ -4127,6 +4136,25 @@ mod tests {
             LIVENESS_TIMEOUT >= PING_INTERVAL * 2,
             "LIVENESS_TIMEOUT must tolerate >=2 missed pings to avoid flapping"
         );
+    }
+
+    #[tokio::test]
+    async fn words_take_what_waits_before_them_along_at_once() {
+        let mut batch = super::EventBatch::default();
+        let left = |batch: &super::EventBatch| {
+            batch.deadline.unwrap().saturating_duration_since(tokio::time::Instant::now())
+        };
+        let tool = cctui_proto::adapter::AdapterEvent::ToolUse {
+            local_id: "s".into(),
+            payload: serde_json::json!({}),
+        };
+        batch.push_event("a".into(), tool.clone()).unwrap();
+        assert!(left(&batch) > super::BATCH_WINDOW / 2, "a tool call waits for company");
+        batch.push_event("a".into(), msg_event("s")).unwrap();
+        assert!(left(&batch) <= super::WORDS_WINDOW);
+        batch.push_event("a".into(), tool).unwrap();
+        assert!(left(&batch) <= super::WORDS_WINDOW, "nothing puts it off again");
+        assert_eq!(batch.take().len(), 3, "in one frame, in order");
     }
 
     fn msg_event(local_id: &str) -> cctui_proto::adapter::AdapterEvent {
