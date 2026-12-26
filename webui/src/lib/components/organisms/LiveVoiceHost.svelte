@@ -29,7 +29,9 @@
 	const config = useVoiceConfig(() => signedIn);
 
 	$effect(() => {
-		if (config.data) liveSession.format = config.data.tts_format ?? 'opus';
+		if (!config.data) return;
+		liveSession.format = config.data.tts_format ?? 'opus';
+		liveSession.model = config.data.stt_model;
 	});
 	// Only an answer that says so means there is no live voice: none yet, or a
 	// failed one, does not.

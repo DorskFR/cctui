@@ -18,7 +18,7 @@ import { ShortSpeech } from './shortSpeech';
 import { CUE_MS, SpeakUp, type Turn } from './speakUp';
 import { sessionPitch, TONE_HZ, type VoiceTone } from './tones';
 import type { VadFactory, VadHandle } from './vad';
-import { RoomLevel, TRAIL_MAX_MS, WHISPER_DETECTION, WHISPER_PRE_ROLL_MS } from './whisper';
+import { Hiss, RoomLevel, TRAIL_MAX_MS, WHISPER_DETECTION, WHISPER_PRE_ROLL_MS } from './whisper';
 
 /** How long a transcribed turn may sit between the server's `listening` and
  *  its first sentence before the loop gives up on a reply. */
@@ -142,9 +142,11 @@ interface Utterance {
 	over: boolean;
 	/** The user has the words back. */
 	returned?: boolean;
+	/** It may have been a noise: nothing is shown until words come of it. */
+	unsure?: boolean;
 }
 
-const inWriting = (said: readonly Utterance[]) => said.some((u) => u.over && !u.returned);
+const inWriting = (said: readonly Utterance[]) => said.some((u) => u.over && !u.returned && !u.unsure);
 
 interface Ping {
 	/** When the wait for a sign of life started. */
@@ -193,6 +195,8 @@ export interface LiveVoiceDeps {
 	tones?: { unlock(): void; play(tone: VoiceTone, quiet?: boolean, pitch?: number): void; release(): void };
 	/** What the bubbles show. */
 	talk?: (event: TalkEvent) => void;
+	/** The speech model writes nothing for a noise, so one may be sent to it. */
+	silentOnNoise?: () => boolean;
 	/** The user wants no news at this hour. */
 	quietHours?: () => boolean;
 	/** What this device is called on the user's others. */
@@ -415,6 +419,16 @@ export class LiveVoice {
 	private trail: number | null = null;
 	/** The detector started again within such an utterance. */
 	private resumed = false;
+	private hiss: Hiss | null = null;
+	/** Samples of an utterance that began by level, until the detector hears it
+	 *  too; without it, it also ends by level. */
+	private faint: number | null = null;
+	/** An utterance that began by level may be a noise of the room: it is recorded
+	 *  and sent, but nothing waits for it until it is likely someone. */
+	private unsure = false;
+	private unsureFor = 0;
+	/** The utterance is loud enough over the room to be one, whatever the detector says. */
+	private audible = false;
 	private readonly sampleRate: number;
 	private replyTimer: ReturnType<typeof setTimeout> | null = null;
 	private readonly deps: LiveVoiceDeps;
@@ -926,8 +940,8 @@ export class LiveVoice {
 			this.hushUp();
 			this.micSettled();
 			this.vad?.pause();
-			this.endTrail();
 			this.dropSpeech();
+			this.endTrail();
 			this.gate.speechEnd();
 			this.hearing = false;
 			this.level = 0;
@@ -942,8 +956,8 @@ export class LiveVoice {
 
 	private sleep() {
 		this.asleep = true;
-		this.endTrail();
 		this.dropSpeech();
+		this.endTrail();
 		this.clearEcho();
 		this.gate.speechEnd();
 		this.hearing = false;
@@ -1082,6 +1096,7 @@ export class LiveVoice {
 		this.clearEcho();
 		this.endTrail();
 		this.room = null;
+		this.hiss = null;
 		this.guard = null;
 		this.gate.speechEnd();
 		if (!this.opened) return;
@@ -1090,8 +1105,9 @@ export class LiveVoice {
 
 	/** What was being heard is not the user's, or not for sending. */
 	private dropSpeech() {
-		if (this.chunker.active && !this.suspect) this.send({ type: 'speech_drop' });
+		if (this.chunker.active && !this.suspect && !this.unsure) this.send({ type: 'speech_drop' });
 		this.suspect = false;
+		this.endFaint();
 		this.chunker.cancel();
 	}
 
@@ -1100,6 +1116,7 @@ export class LiveVoice {
 	sendNow() {
 		if (this.suspect) this.dropSpeech();
 		if (!this.chunker.active) return;
+		if (this.unsure) this.address();
 		this.chunker.end();
 		this.endTrail();
 		this.send({ type: 'send_now' });
@@ -1233,7 +1250,7 @@ export class LiveVoice {
 			!this.muted &&
 			this.mic === null &&
 			!this.hearing &&
-			!this.chunker.active &&
+			(!this.chunker.active || this.unsure) &&
 			this.trail === null &&
 			this.barging === null &&
 			this.gate.open &&
@@ -1350,7 +1367,7 @@ export class LiveVoice {
 						if (!current()) return;
 						this.inSpeech = this.rejoin = false;
 						if (this.asleep) return;
-						if (this.resumed) return this.onSpeechEnd();
+						if (this.resumed || this.audible) return this.onSpeechEnd();
 						this.clearEcho();
 						this.dropSpeech();
 						this.gate.speechEnd();
@@ -1384,6 +1401,10 @@ export class LiveVoice {
 		if (this.trail !== null) {
 			this.trail = null;
 			this.resumed = true;
+			return;
+		}
+		if (this.faint !== null) {
+			this.faint = null;
 			return;
 		}
 		if (this.overReply()) {
@@ -1483,12 +1504,16 @@ export class LiveVoice {
 	}
 
 	private announce() {
-		const to = this.up.answers(Date.now());
-		if (to || !inWriting(this.undelivered)) this.addressee = to ?? null;
 		this.hushUp();
-		this.send({ type: 'speech_start', ...(to && to !== this.sessionId && { to }) });
+		this.address();
 		this.gate.speechStart();
 		this.hearing = true;
+	}
+
+	private address() {
+		const to = this.up.answers(Date.now());
+		if (to || !inWriting(this.undelivered)) this.addressee = to ?? null;
+		this.send({ type: 'speech_start', ...(to && to !== this.sessionId && { to }) });
 	}
 
 	private onFrame(frame: Float32Array, speechProb: number) {
@@ -1507,7 +1532,9 @@ export class LiveVoice {
 			this.rejoin = false;
 			this.listen();
 		}
+		if (this.unsure && this.overReply()) this.endSpeech();
 		this.chunker.frame(frame, speechProb);
+		this.hearFaint(frame, speechProb);
 		if (this.trail !== null) {
 			this.trail += frame.length;
 			const over = this.trail * 1000 >= TRAIL_MAX_MS * this.sampleRate;
@@ -1571,6 +1598,43 @@ export class LiveVoice {
 	private endTrail() {
 		this.trail = null;
 		this.resumed = false;
+		this.endFaint();
+	}
+
+	private endFaint() {
+		this.faint = null;
+		this.unsure = this.audible = false;
+		this.unsureFor = 0;
+	}
+
+	/** In whisper mode what is audible over the room is heard, even if the
+	 *  detector never scores it. */
+	private hearFaint(frame: Float32Array, speechProb: number) {
+		if (!this.whisper || this.ringing()) return;
+		this.hiss ??= new Hiss((frame.length * 1000) / this.sampleRate, this.sampleRate);
+		this.hiss.frame(frame, speechProb);
+		if (this.unsure && this.hiss.likely) {
+			this.unsure = false;
+			this.announce();
+		}
+		// Well before a part of it would go out unannounced.
+		if (this.unsure) {
+			this.unsureFor += frame.length;
+			if (this.unsureFor * 1000 >= TRAIL_MAX_MS * this.sampleRate) return this.endSpeech();
+		}
+		if (this.faint !== null) {
+			this.faint += frame.length;
+			const over = this.faint * 1000 >= TRAIL_MAX_MS * this.sampleRate;
+			if (over || !this.hiss.heard(this.deps.prefs().endOfTurnMs)) this.endSpeech();
+			return;
+		}
+		if (!this.hiss.starts) return;
+		if (this.chunker.active) this.audible = true;
+		else if (!this.echo && this.barging === null && !this.overReply() && !this.toning) {
+			this.faint = 0;
+			this.unsure = this.audible = this.first = true;
+			this.chunker.start();
+		}
 	}
 
 	/** A reply's echo can hold speech open past its end, and an answer given
@@ -1606,17 +1670,19 @@ export class LiveVoice {
 		}
 		if (this.whisper && this.chunker.active && this.room?.talking) {
 			this.trail = 0;
-			this.hearing = true;
+			this.hearing = !this.unsure;
 			return;
 		}
 		this.endSpeech();
 	}
 
 	private endSpeech() {
-		this.endTrail();
+		const drop = this.muted || (this.unsure && !this.deps.silentOnNoise?.());
+		if (this.unsure && !drop) this.address();
 		this.hearing = false;
-		if (this.muted) this.chunker.cancel();
+		if (drop) this.chunker.cancel();
 		else this.chunker.end();
+		this.endTrail();
 		this.gate.speechEnd();
 	}
 
@@ -1656,7 +1722,7 @@ export class LiveVoice {
 				}
 				this.deps.talk?.({ type: 'said', session: this.sessionId, text: msg.text });
 				this.error = null;
-				if (!this.chunker.active) {
+				if (!this.chunker.active || this.unsure) {
 					this.awaitingReply = true;
 					if (this.gate.userMessage()) this.dropHeld();
 				}
@@ -1903,6 +1969,7 @@ export class LiveVoice {
 		}
 		u.messages.push(data);
 		u.over = last;
+		if (last && this.unsure) u.unsure = true;
 		if (typeof data !== 'string') u.bytes += data.byteLength;
 		let bytes = this.undelivered.reduce((n, { bytes }) => n + bytes, 0);
 		while (bytes > BACKLOG_BYTES && this.undelivered.length > 1) {
@@ -1950,6 +2017,7 @@ export class LiveVoice {
 		this.clearEcho();
 		this.endTrail();
 		this.room = null;
+		this.hiss = null;
 		this.guard = null;
 		this.chunker.setLivePartMs(null);
 		this.chunker.setMinPartMs(null);
