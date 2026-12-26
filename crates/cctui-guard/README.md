@@ -264,7 +264,10 @@ lint (separate ticket) validates the IR, covering both frontends for free.
   name. These built-in names are *stripped* from the allow/disallow lists when
   evaluating Bash, so the bare keyword `Write` can't substring-collide with shell
   text like "URL rewrite" (and `Edit` can't match "edited").
-- **MCP tools** (`mcp__*`) match against `mcp <tool-name> <json-input>`.
+- **MCP tools** (`mcp__*`) match against `mcp <tool-name> <json-input>`. A
+  `[disallowed]` keyword may stand anywhere in it. An `[allowed]` keyword must
+  begin in the tool's name (`mcp__yt`, `get_issue`); it may go on into the input
+  (`get_issue {"id":"DOC-`), but a word found only in the input allows nothing.
 - Matching is case-insensitive substring matching. Deny is checked first
   (deny-first); a specific `[allowed]` keyword overrides a `[disallowed]: *`.
 - `ToolSearch` and `TodoWrite` are always allowed; so is any Bash command
