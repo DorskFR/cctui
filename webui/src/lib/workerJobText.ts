@@ -39,13 +39,13 @@ export function endText(job: Pick<LostWorkerJob, 'end' | 'after_secs' | 'rooms'>
 	if (job.end === 'no_room')
 		return m.worker_job_end_no_room({ rooms: roomsText(job.rooms ?? []), span: span ?? '' });
 	return span
-		? m.worker_job_end_after({ what: what[job.end](), span })
+		? m.worker_job_end_timed({ what: what[job.end](), span })
 		: m.worker_job_end_plain({ what: what[job.end]() });
 }
 
 export function progressText({ end, progress }: Pick<LostWorkerJob, 'end' | 'progress'>): string {
 	if (progress.pushed && progress.posted) return m.worker_job_did_both();
-	if (progress.posted) return m.worker_job_did_post();
+	if (progress.posted) return m.worker_job_had_posted();
 	if (progress.pushed) return m.worker_job_did_push();
 	if (!progress.known) return m.worker_job_did_unknown();
 	return end === 'never_started' || end === 'no_room'

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button, Card, Link, Text } from '@dorsk/tsumikit';
+	import { Button, Card, Text } from '@dorsk/tsumikit';
 	import type { LostWorkerJob } from '@bindings/LostWorkerJob';
 	import { errMessage } from '#lib/api.ts';
 	import { sessionHref } from '#lib/sessionFailureToast.ts';
@@ -57,9 +57,7 @@
 				{m.dispatch_failed_dismiss()}
 			</Button>
 			{#if job.has_session}
-				<Link href={sessionHref(job.session_id)}>
-					<Text as="span" size="sm">{m.sessions_end_open()}</Text>
-				</Link>
+				<Button size="sm" variant="ghost" href={sessionHref(job.session_id)}>{m.sessions_end_open()}</Button>
 			{/if}
 		</div>
 	</div>
@@ -77,14 +75,7 @@
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
-		gap: 0 var(--sp-3);
+		gap: var(--sp-2) var(--sp-3);
 		margin-top: var(--sp-1);
-	}
-	@media (pointer: coarse) {
-		.answers :global(:is(button, a)) {
-			display: inline-flex;
-			align-items: center;
-			min-height: 2.75rem;
-		}
 	}
 </style>
