@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { AnswerUserActionRequest } from '@bindings/AnswerUserActionRequest';
 	import type { UserActionOption } from '@bindings/UserActionOption';
-	import { Button, Icon, Input, Text } from '@dorsk/tsumikit';
+	import { Button, Icon, Input, OptionButton, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 
 	let {
@@ -38,16 +38,17 @@
 
 <div class="opts" role="group" aria-label={title} data-ua-options>
 	{#each options as o, at (at)}
-		<button
-			type="button"
-			class="opt"
-			class:on={chosen.includes(at)}
+		<OptionButton
+			block
+			row
+			align="start"
+			style="min-height: var(--touch-target); align-items: center"
+			selected={chosen.includes(at)}
 			{disabled}
-			aria-pressed={multi || writing ? chosen.includes(at) : undefined}
 			onclick={() => tap(at)}
 		>
 			{#if multi || writing}
-				<span class="mark" class:round={!multi}>{#if chosen.includes(at)}<Icon name="check" />{/if}</span>
+				<span class="mark" class:round={!multi} class:on={chosen.includes(at)}>{#if chosen.includes(at)}<Icon name="check" />{/if}</span>
 			{/if}
 			<span class="words">
 				<span class="label">
@@ -56,7 +57,7 @@
 				</span>
 				{#if o.description}<Text size="xs" tone="muted">{o.description}</Text>{/if}
 			</span>
-		</button>
+		</OptionButton>
 	{/each}
 	{#if writing || multi}
 		<div class="own">
@@ -92,32 +93,6 @@
 		padding-block: var(--sp-1);
 		max-width: 40rem;
 	}
-	.opt {
-		display: flex;
-		align-items: center;
-		gap: var(--sp-2);
-		width: 100%;
-		min-height: var(--touch-target);
-		padding: var(--sp-1) var(--sp-3);
-		border: 1px solid var(--border);
-		border-radius: var(--r-sm);
-		background: var(--bg-elevated-2);
-		color: var(--text);
-		font: inherit;
-		text-align: start;
-		cursor: pointer;
-	}
-	.opt:hover,
-	.opt.on {
-		border-color: var(--accent);
-	}
-	.opt.on {
-		background: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated-2));
-	}
-	.opt:focus-visible {
-		outline: 2px solid var(--accent);
-		outline-offset: 1px;
-	}
 	.mark {
 		flex: none;
 		display: inline-flex;
@@ -132,7 +107,7 @@
 	.mark.round {
 		border-radius: 50%;
 	}
-	.on .mark {
+	.mark.on {
 		border-color: var(--accent);
 		color: var(--accent);
 	}
@@ -140,6 +115,8 @@
 		display: flex;
 		flex-direction: column;
 		min-width: 0;
+		color: var(--text);
+		font-weight: var(--fw-normal);
 		overflow-wrap: anywhere;
 	}
 	.label {

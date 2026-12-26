@@ -14,7 +14,7 @@
 	import { groupUserActions } from './conversation/userActions';
 
 	let {
-		actions,
+		actions = [],
 		interactive,
 		ontick,
 		onanswer,
@@ -22,7 +22,7 @@
 		scope,
 		undoMs = 6000
 	}: {
-		actions: UserAction[];
+		actions?: UserAction[];
 		/** False for an archived or ended session: the list stays readable, ticks stop. */
 		interactive: boolean;
 		ontick: (id: string, status: UserActionStatus) => void;
@@ -80,7 +80,7 @@
 		}
 	}
 	const give = (id: string, answer: AnswerUserActionRequest) =>
-		run(id, () => onanswer(id, answer), m.user_actions_answered_before());
+		run(id, () => onanswer(id, answer), m.user_actions_already_answered());
 	const undo = (id: string) => run(id, () => onundo(id), m.user_actions_already_sent());
 
 	const groups = $derived(groupUserActions(actions, settling));

@@ -2549,7 +2549,7 @@
 	"user_actions_send": "Send",
 	"user_actions_answered": "Your answer: {answer}",
 	"user_actions_undo": "Undo",
-	"user_actions_answered_before": "This was answered before.",
+	"user_actions_already_answered": "This was answered before.",
 	"user_actions_already_sent": "The answer has already gone to the session. Write to it to correct it.",
 	"user_actions_kept": "Kept on the list. The session has ended, so it gets no message.",
 	"user_actions_heading": "🙋 Needs you",
