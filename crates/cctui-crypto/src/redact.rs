@@ -72,6 +72,14 @@ pub struct CompiledPatterns {
     key: Vec<u8>,
     allow: BTreeSet<String>,
     honour_unredacted: bool,
+    over_words: OverWords,
+}
+
+/// The user's patterns that can match across a space, where a stream is cut otherwise.
+struct OverWords {
+    patterns: Vec<Regex>,
+    /// The most characters a match can have; `None`: no limit known.
+    reach: Option<usize>,
 }
 
 impl CompiledPatterns {
@@ -84,6 +92,7 @@ impl CompiledPatterns {
             key: Vec::new(),
             allow: BTreeSet::new(),
             honour_unredacted: false,
+            over_words: OverWords { patterns: Vec::new(), reach: Some(0) },
         }
     }
 
@@ -789,6 +798,7 @@ pub fn compile(enabled: bool, user: &[(String, String)], key: &[u8]) -> Compiled
         key: key.to_vec(),
         allow: BTreeSet::new(),
         honour_unredacted: false,
+        over_words: stream::over_words(user),
     }
 }
 

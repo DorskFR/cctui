@@ -79,3 +79,89 @@ fn an_open_unredacted_span_is_held_until_it_closes() {
 fn nothing_is_held_while_masking_is_off() {
     assert_eq!(stream(["ghp_AB"], &CompiledPatterns::disabled()), ("ghp_AB".into(), String::new()));
 }
+
+fn own(regexes: &[&str]) -> CompiledPatterns {
+    let user: Vec<_> = regexes.iter().map(|r| ("own".to_owned(), (*r).to_owned())).collect();
+    compile(true, &user, KEY)
+}
+
+/// The block's end masks what is still held.
+fn finished((shown, held): (String, String), p: &CompiledPatterns) -> String {
+    shown + &redact_string(&held, p, &mut BTreeMap::new()).unwrap_or(held)
+}
+
+#[test]
+fn a_pattern_over_words_is_masked_like_the_whole_however_it_was_cut() {
+    let texts = [
+        "it was Anna\nBerg and Anna Berg, not Anna or Berg alone; ask Anna Berg",
+        "nest 4711 nest 12 nest 471 nest 47110 and nest nest 4711.",
+        "FOO_TOKEN = Anna Berg zX9qLmNb2v8Kd4Rt\nexport A_KEY=zX9qLmNb2v8Kd4Rt Anna Berg end",
+        "Anna Berg Anna Berg Anna Berg, é漢 Anna Berg漢 x",
+        "say\nX_TOKEN = zX9qLmNb2v8Kd4Rt end of it all and nothing more",
+    ];
+    let sets: [&[&str]; 8] = [
+        &[r"Anna\sBerg"],
+        &[r"nest \d{4}", r"Anna\sBerg"],
+        &[r"nest \d{2,4}\b", r"\d nest"],
+        &[r"\bAnna Berg\b", r"Berg.{1,6}Anna"],
+        &[r"(?i)anna\s?berg", r"or Berg"],
+        &[r"Anna\s+Berg"],
+        &[r"Anna \b"],
+        &[r"4Rt end"],
+    ];
+    for set in sets {
+        let p = own(set);
+        for text in texts {
+            let whole =
+                redact_string(text, &p, &mut BTreeMap::new()).unwrap_or_else(|| text.into());
+            assert_eq!(finished(stream(chars(text), &p), &p), whole, "{set:?} one by one");
+            for cut in (1..text.len()).filter(|&i| text.is_char_boundary(i)) {
+                let (head, tail) = text.split_at(cut);
+                let shown = stream([head], &p).0;
+                assert!(whole.starts_with(&shown), "{set:?} shows {shown:?} after {head:?}");
+                assert_eq!(finished(stream([head, tail], &p), &p), whole, "{set:?} {head:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_short_pattern_over_words_holds_no_more_than_it_can_reach() {
+    let p = own(&[r"Anna\sBerg"]);
+    let text = "The tides follow the moon and the sun, and the shore decides how high they get.";
+    let mut held = String::new();
+    for c in chars(text) {
+        held = split_streamed_secrets(&(held + c), &p).1;
+        assert!(held.len() <= 10 + 1 + "decides ".len(), "{held:?}");
+    }
+    let endless = own(&[r"Anna\s+Berg"]);
+    assert_eq!(stream(chars(text), &endless), (String::new(), text.into()));
+}
+
+#[test]
+fn a_pattern_that_can_match_a_space_is_told_from_one_that_cannot() {
+    for regex in
+        [r"NEST \d+", r"a.c", r"pass:\s*\S+", r"x[^,]+", r"\D{9}", r"[[:print:]]+", r"a\u{20}b"]
+    {
+        assert!(matches_over_words(regex), "{regex}");
+    }
+    for regex in [r"NEST-\d{4}", r"acme\.com/\w+", r"tok_\S+", r"key-[^\s,]+"] {
+        assert!(!matches_over_words(regex), "{regex}");
+    }
+}
+
+#[test]
+fn the_reach_is_never_too_short() {
+    for (regex, most) in [
+        (r"a b", Some(3)),
+        (r"a b{4}", Some(24)),
+        (r"(a b{2,3}){4}", Some(13 * 12)),
+        (r"a\p{L}b", Some(7)),
+        (r"a b{4,}", None),
+        (r"a b{1000}", None),
+        (r"a b*", None),
+        (r"a b+", None),
+    ] {
+        assert_eq!(reach(regex), most, "{regex}");
+    }
+}
