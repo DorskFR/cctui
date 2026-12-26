@@ -3,7 +3,7 @@
 	import { Badge, Button, Card, ConfirmModal, Text } from '@dorsk/tsumikit';
 	import InlineCode, { SLOT } from '#lib/components/atoms/InlineCode.svelte';
 	import { m } from '#lib/paraglide/messages.js';
-	import { trustCwd } from './trustCard.ts';
+	import { trustCovers, trustCwd } from './trustCard.ts';
 
 	let {
 		req,
@@ -16,7 +16,14 @@
 		onopenterminal?: () => void;
 	} = $props();
 
+	const COVERS = {
+		repository: m.trust_covers_repository,
+		repository_and_home: m.trust_covers_repository_and_home,
+		worktrees: m.trust_covers_worktrees
+	};
+
 	const cwd = $derived(trustCwd(req));
+	const covers = $derived(trustCovers(req));
 	let confirmCancel = $state(false);
 	let answered = $state(false);
 
@@ -36,6 +43,9 @@
 			{m.trust_question_unknown()}
 		{/if}
 	</Text>
+	{#if covers}
+		<Text as="p">{COVERS[covers]()}</Text>
+	{/if}
 	<Text as="p" tone="muted" size="sm">{m.trust_help()}</Text>
 	<div class="row acts">
 		{#if onopenterminal}

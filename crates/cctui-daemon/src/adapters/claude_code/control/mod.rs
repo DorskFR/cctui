@@ -50,6 +50,7 @@ mod reseed;
 mod settings;
 mod snapshot;
 mod spawn;
+mod start_question;
 mod stuck_turn;
 mod subagents;
 mod tail;
@@ -511,6 +512,7 @@ pub struct Driver {
     /// folder-trust dialog could still appear. Growth past it means a prompt
     /// ran, so the session is past its startup.
     trust_baseline: HashMap<String, u64>,
+    start_questions: start_question::Watch,
     /// Monotonic counter minting synthesized permission `request_id`s. Claude's
     /// control socket exposes no id for an interactive prompt (the `needs`
     /// string is all we get), so we mint our own purely as a correlation token
@@ -990,6 +992,7 @@ impl Driver {
             attach,
             pending_perms: HashMap::new(),
             trust_baseline: HashMap::new(),
+            start_questions: start_question::Watch::default(),
             perm_seq: crate::adapters::now_ms(),
             pending_asks: super::PendingAsks::default(),
             pending_perm_hooks: super::PendingPermHooks::default(),
@@ -1339,6 +1342,12 @@ impl Driver {
             .map(|(short, _)| short.clone())
     }
 
+    /// What the open trust card of `short` asked for.
+    fn asked_trust_scope(&self, short: &str) -> Option<super::trust_prompt::Scope> {
+        let needs = &self.pending_perms.get(short)?.needs;
+        super::trust_prompt::parse_needs(needs).map(|(scope, _)| scope)
+    }
+
     /// Trust moves the dialog onto its accept option and confirms, so Claude
     /// Code records the trust itself. Cancel stops the worker and clears its
     /// job the way Remove does, so no later reply can revive it. Either acts
@@ -1361,7 +1370,8 @@ impl Driver {
                 at_startup,
                 "session {short} is past its startup; not answering a folder-trust dialog"
             );
-            let screen = socket::attach_trust_dialog(&sock, &short, true).await?;
+            let agreed = self.asked_trust_scope(&short).unwrap_or_default();
+            let screen = socket::attach_trust_dialog(&sock, &short, Some(agreed)).await?;
             if screen != socket::TrustScreen::Dialog {
                 self.attach.disarm_trust(&short);
                 anyhow::bail!(
@@ -1374,7 +1384,7 @@ impl Driver {
         let (remover, events, id) = (self.remover(), self.events.clone(), local_id.to_owned());
         self.run_in_lane(local_id, None, async move {
             let confirmed = at_startup
-                && socket::attach_trust_dialog(&sock, &short, false)
+                && socket::attach_trust_dialog(&sock, &short, None)
                     .await
                     .is_ok_and(|s| s == socket::TrustScreen::Dialog);
             if !confirmed {
