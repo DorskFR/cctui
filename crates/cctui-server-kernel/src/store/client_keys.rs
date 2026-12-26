@@ -76,6 +76,7 @@ pub async fn infos(
     exec: impl PgExecutor<'_>,
     owner: Uuid,
 ) -> Result<HashMap<Uuid, ClientKeyInfo>, sqlx::Error> {
+    #[allow(clippy::type_complexity)]
     let rows: Vec<(Uuid, Uuid, String, Uuid, String, String, bool, Vec<String>)> = sqlx::query_as(
         "SELECT c.key_id, c.profile_id, p.name, c.machine_id, COALESCE(m.display_name, m.name), \
                 c.working_dir, m.revoked_at IS NULL AND m.deleted_at IS NULL \

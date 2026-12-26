@@ -1781,7 +1781,7 @@ mod refused_tests {
 mod restart_tests {
     use std::sync::{Arc, Mutex};
 
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
 
@@ -1806,7 +1806,8 @@ mod restart_tests {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (read, mut write) = stream.into_split();
                 let mut line = String::new();
-                tokio::io::BufReader::new(read).read_line(&mut line).await.unwrap();
+                let mut reader = tokio::io::BufReader::new(read);
+                reader.read_line(&mut line).await.unwrap();
                 let request: serde_json::Value = serde_json::from_str(&line).unwrap();
                 let op = request["op"].as_str().unwrap().to_owned();
                 let ack = {
@@ -1820,9 +1821,11 @@ mod restart_tests {
                     }
                 };
                 write.write_all(ack.as_bytes()).await.unwrap();
-                if op == "attach" {
+                if op == "attach" && !screen.is_empty() {
                     let _ = write.write_all(screen.as_bytes()).await;
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    let mut keys = Vec::new();
+                    let _ = reader.read_to_end(&mut keys).await;
+                    seen.lock().unwrap().extend((!keys.is_empty()).then(|| "keys".to_owned()));
                 }
             }
         });
