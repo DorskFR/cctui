@@ -315,11 +315,14 @@ pub fn keys_epoch(short: &str) -> u64 {
 /// A reply submitted into the worker of `short` that `started` then left its
 /// composer empty, unless other keys reached it since `epoch` was read.
 pub fn note_composer_emptied(short: &str, epoch: u64, started: Option<i64>) {
-    let mut composers = composers();
-    let keys = composers.entry(short.to_owned()).or_default();
-    if keys.epoch == epoch {
-        keys.emptied = started;
-    }
+    composers()
+        .entry(short.to_owned())
+        .and_modify(|k| {
+            if k.epoch == epoch {
+                k.emptied = started;
+            }
+        })
+        .or_insert_with(|| ComposerKeys { epoch: 0, emptied: started.filter(|_| epoch == 0) });
 }
 
 /// Whether the last reply left the composer of this very worker empty and no
