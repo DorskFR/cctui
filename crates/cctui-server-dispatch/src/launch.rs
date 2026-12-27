@@ -5,6 +5,7 @@ use cctui_proto::adapter::AdapterCommand;
 use cctui_proto::models::MachineLiveness;
 use cctui_proto::ws::DaemonFrameDown;
 use cctui_server_kernel::accounts_types::PolicyError;
+use cctui_server_kernel::store::chosen_mode;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use uuid::Uuid;
@@ -95,6 +96,9 @@ pub async fn launch_durable(
     let carried = cctui_server_kernel::accounts_types::attach(&mut spawn.spec, rules)
         .map_err(LaunchError::Policy)?;
     crate::machine_launches::prepare(state.pool(), command, actor, &spawn.failed).await?;
+    if let Some(mode) = spawn.spec.permission_mode {
+        chosen_mode::keep(state.pool(), &spawn.failed.session_id, mode).await?;
+    }
     crate::hooks::DispatchAccountStore::record_hook_policy(state, command, &carried).await?;
     let result =
         launch_machine(state.bus(), state.pending_commands(), state.command_waiters(), spawn).await;

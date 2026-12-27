@@ -592,6 +592,7 @@ async fn a_reannounce_of_a_finished_turn_keeps_its_state_and_its_end() {
         model: None,
         effort: None,
         permission_mode: None,
+        chosen_mode: None,
         children: Vec::new(),
     };
     let reannounce = || AdapterEvent::SessionStarted {

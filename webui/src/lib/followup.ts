@@ -204,7 +204,7 @@ export function followupPrefill(
 		[codex ? 'model_codex' : 'model_claude']: modelOf(session),
 		[codex ? 'effort_codex' : 'effort_claude']: session.effort ?? '',
 		account: session.account_name ?? '',
-		permission_mode: HARNESS_MODES[session.permission_mode ?? ''] ?? session.permission_mode ?? '',
+		permission_mode: session.mode_to_give ?? HARNESS_MODES[session.permission_mode ?? ''] ?? session.permission_mode ?? '',
 		label_ids: session.labels.map((l) => l.id).join(','),
 		relation: FOLLOWUP_RELATION,
 		parent_session_id: session.id,

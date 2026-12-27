@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
-use cctui_server_kernel::store::client_purge;
+use cctui_server_kernel::store::{chosen_mode, client_purge};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
@@ -569,6 +569,7 @@ fn skeleton_list_item(
         model: None,
         effort: None,
         permission_mode: None,
+        mode_to_give: None,
         auto_approve: false,
         match_snippet: None,
         match_seq: None,
@@ -746,6 +747,7 @@ pub struct SignalRow {
     pub end_detail: Option<String>,
     pub ended_at: Option<DateTime<Utc>>,
     pub permission_mode: Option<String>,
+    pub chosen_mode: Option<String>,
     pub archived_by: Option<String>,
     pub archived_at: Option<DateTime<Utc>>,
     pub archive_when_done: bool,
@@ -767,6 +769,8 @@ const SIGNAL_SQL: &str = concat!(
             tool_guard_bypass_by IS NOT NULL AS tool_guard_bypass, ",
     crate::auto_archive::still_to_come_sql!(),
     " AS still_to_come, ",
+    cctui_server_kernel::chosen_mode_sql!("sessions"),
+    " AS chosen_mode, ",
     next_session_sql!(),
     " AS next_session_id, ",
     followup_count_sql!(),
@@ -1387,6 +1391,8 @@ fn apply_signals(
     s.name = row.session_name;
     s.model = row.model;
     s.effort = row.effort;
+    s.mode_to_give =
+        chosen_mode::to_give_elsewhere(row.chosen_mode.as_deref(), row.permission_mode.as_deref());
     s.permission_mode = row.permission_mode;
     s.pinned = row.pinned;
     s.archived_by = row.archived_by.as_deref().and_then(RemoveInitiator::parse);
@@ -2999,6 +3005,7 @@ pub type EndRow = (
     Option<DateTime<Utc>>,
     bool,
     bool,
+    Option<String>,
 );
 
 pub const END_ROW_SQL: &str = concat!(
@@ -3006,6 +3013,8 @@ pub const END_ROW_SQL: &str = concat!(
             pinned, archived_by, tool_guard_bypass_by IS NOT NULL, \
             archived_at, COALESCE(metadata->>'auto_archive' = 'true', false), ",
     crate::auto_archive::still_to_come_sql!(),
+    ", ",
+    cctui_server_kernel::chosen_mode_sql!("sessions"),
     " FROM sessions WHERE id = $1"
 );
 
@@ -3019,18 +3028,23 @@ pub async fn get_session<S: SessionsContext>(
     {
         let registry = state.registry().read().await;
         if let Some(handle) = registry.get(&session_id) {
-            let row: Option<(Option<String>, bool, bool)> = sqlx::query_as(
-                "SELECT permission_mode, tool_guard_bypass_by IS NOT NULL, \
-                        COALESCE(metadata->>'auto_archive' = 'true', false) \
-                 FROM sessions WHERE id = $1",
-            )
-            .bind(&session_id)
-            .fetch_optional(state.pool())
-            .await
-            .ok()
-            .flatten();
-            let (permission_mode, tool_guard_bypass, archive_when_done) = row.unwrap_or_default();
+            let row: Option<(Option<String>, bool, bool, Option<String>)> =
+                sqlx::query_as(concat!(
+                    "SELECT permission_mode, tool_guard_bypass_by IS NOT NULL, \
+                        COALESCE(metadata->>'auto_archive' = 'true', false), ",
+                    cctui_server_kernel::chosen_mode_sql!("sessions"),
+                    " FROM sessions WHERE id = $1",
+                ))
+                .bind(&session_id)
+                .fetch_optional(state.pool())
+                .await
+                .ok()
+                .flatten();
+            let (permission_mode, tool_guard_bypass, archive_when_done, chosen) =
+                row.unwrap_or_default();
             let mut item = live_list_item(handle);
+            item.mode_to_give =
+                chosen_mode::to_give_elsewhere(chosen.as_deref(), permission_mode.as_deref());
             item.permission_mode = permission_mode;
             item.auto_approve = auto_approve_shown(&state, &item.id).await;
             item.archive_when_done = archive_when_done;
@@ -3072,8 +3086,11 @@ pub async fn get_session<S: SessionsContext>(
         archived_at,
         archive_when_done,
         still_to_come,
+        chosen,
     )) = end
     {
+        item.mode_to_give =
+            chosen_mode::to_give_elsewhere(chosen.as_deref(), permission_mode.as_deref());
         item.end_reason = end_reason.as_deref().map(SessionEndReason::parse);
         item.end_detail = end_detail;
         item.ended_at = ended_at;
@@ -4777,8 +4794,14 @@ pub async fn set_model<S: SessionsContext>(
 
 /// `adapter_id, machine_uuid, working_dir, user_id, permission_mode` of the
 /// session a fork copies.
-type ForkParentRow =
-    (Option<String>, Option<uuid::Uuid>, String, Option<uuid::Uuid>, Option<String>);
+type ForkParentRow = (
+    Option<String>,
+    Option<uuid::Uuid>,
+    String,
+    Option<uuid::Uuid>,
+    Option<String>,
+    Option<String>,
+);
 
 fn fork_detail(
     parent: &str,
@@ -4870,14 +4893,15 @@ pub async fn fork_session<S: SessionsContext>(
     // Resolve the parent: adapter + machine + cwd. The fork inherits the
     // parent's working directory, adapter and permission mode; only model/effort/name/prompt can
     // be overridden by the caller.
-    let row: Option<ForkParentRow> = sqlx::query_as(
-        "SELECT adapter_id, machine_uuid, working_dir, user_id, permission_mode \
-         FROM sessions WHERE id = $1",
-    )
+    let row: Option<ForkParentRow> = sqlx::query_as(concat!(
+        "SELECT s.adapter_id, s.machine_uuid, s.working_dir, s.user_id, s.permission_mode, ",
+        cctui_server_kernel::chosen_mode_sql!("s"),
+        " FROM sessions s WHERE s.id = $1",
+    ))
     .bind(&session_id)
     .fetch_optional(state.pool())
     .await?;
-    let Some((adapter_id, machine_uuid, working_dir, owner, mode)) = row else {
+    let Some((adapter_id, machine_uuid, working_dir, owner, reported, chosen)) = row else {
         return Err(AppError::not_found("session not found"));
     };
     let Some(adapter_id) = adapter_id else {
@@ -4886,7 +4910,8 @@ pub async fn fork_session<S: SessionsContext>(
     let Some(machine_uuid) = machine_uuid else {
         return Err(AppError::conflict("session has no machine — cannot fork"));
     };
-    let mode = mode.as_deref().and_then(cctui_proto::adapter::PermissionMode::from_session_label);
+    let mode =
+        cctui_proto::adapter::PermissionMode::to_give(chosen.as_deref(), reported.as_deref());
     crate::routes::spawn::log_start("fork", kind.as_deref(), &ctx, mode);
     state.authorize_launch(&ctx, machine_uuid).await?;
     crate::routes::spawn::refuse_foreign_account(&state, &ctx, &session_id).await?;
@@ -4948,6 +4973,9 @@ pub async fn fork_session<S: SessionsContext>(
         req.extract,
     );
     inherit_fork_context(&state, &child_key, &session_id).await;
+    if let Some(mode) = mode {
+        chosen_mode::keep(state.pool(), &child_key, mode).await?;
+    }
     state.remember_spawner(&child_key, ctx.user_id, None).await;
     if let Err(err) = state.bus().command_daemon_for_session(machine_uuid, &session_id, frame).await
     {

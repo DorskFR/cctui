@@ -41,6 +41,7 @@ fn a_parent_answers_only_what_it_was_given_twice() {
                         settings: Some(json!({ SETTING_KEY: kinds })),
                         granted,
                         permission_mode: mode.map(str::to_owned),
+                        chosen_mode: None,
                     };
                     let kind_on = *value == Some(json!(true));
                     let got = refusal(&grants, &prompt, allow);
@@ -55,8 +56,21 @@ fn a_parent_answers_only_what_it_was_given_twice() {
     }
     let prompt = Prompt { tool: "Bash".to_owned(), about: String::new() };
     for settings in [None, Some(json!(null)), Some(json!({})), Some(json!({ SETTING_KEY: true }))] {
-        let grants = Grants { settings, granted: true, permission_mode: Some("yolo".to_owned()) };
+        let grants = Grants {
+            settings,
+            granted: true,
+            permission_mode: Some("yolo".to_owned()),
+            chosen_mode: None,
+        };
         assert!(refusal(&grants, &prompt, true).is_some());
     }
+    let settings = Some(json!({ SETTING_KEY: { "permission": true } }));
+    let turned = Grants {
+        settings,
+        granted: true,
+        permission_mode: Some("yolo".to_owned()),
+        chosen_mode: Some("ask".to_owned()),
+    };
+    assert!(refusal(&turned, &prompt, true).is_some(), "chosen as ask, it opens nothing");
     println!("akashi: {{\"cases\": {cases}, \"complete\": true}}");
 }

@@ -566,6 +566,7 @@ impl Driver {
             model,
             effort,
             permission_mode: None,
+            chosen_mode: None,
             children,
         })
         .await;

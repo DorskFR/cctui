@@ -428,6 +428,9 @@ pub struct GatewayEnvResponse {
     /// or from a server that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<crate::adapter::PermissionMode>,
+    /// The mode chosen for the session in cctui; `None` when nobody recorded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_mode: Option<crate::adapter::PermissionMode>,
     /// The model the session last reported, as its agent names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -642,6 +645,9 @@ pub struct SessionListItem {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// The mode cctui goes on in and starts others in, when it is not `permission_mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_to_give: Option<String>,
     #[serde(default)]
     pub auto_approve: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

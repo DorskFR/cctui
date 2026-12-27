@@ -13,6 +13,7 @@
 	import LivePrompts from './conversation/LivePrompts.svelte';
 	import DrawerBanners from './conversation/DrawerBanners.svelte';
 	import AutoArchiveNotice from './conversation/AutoArchiveNotice.svelte';
+	import ModeNotice from './conversation/ModeNotice.svelte';
 	import HeldMessages from './conversation/HeldMessages.svelte';
 	import TaskPanel from './conversation/TaskPanel.svelte';
 	import SessionEventsPanel from './conversation/SessionEventsPanel.svelte';
@@ -297,6 +298,7 @@
 				{/snippet}
 			</ActivityBanner>
 			<HeldMessages sessionId={id} />
+			{#if !archived}<ModeNotice given={session.mode_to_give} />{/if}
 			<AutoArchiveNotice {session} onpin={organising ? () => p.togglePin(session) : undefined} />
 
 			{#key p.viewKey}
