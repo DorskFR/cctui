@@ -130,7 +130,7 @@
 				value={resets}
 				mode="relative"
 				tone="inherit"
-			/>{/if}{#if paceKind === 'flame'}{' 🔥'}{/if}
+			/>{/if}{#if paceKind === 'flame'}<span class="flame">🔥</span>{/if}
 	</span>
 {/snippet}
 
@@ -197,6 +197,9 @@
 		display: inline-flex;
 		align-items: center;
 		white-space: nowrap;
+	}
+	.flame {
+		margin-inline-start: var(--sp-1);
 	}
 	/* The editor's fields ride one line under the bar, flush right. */
 	.controls {

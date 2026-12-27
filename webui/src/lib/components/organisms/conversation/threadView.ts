@@ -291,7 +291,9 @@ export function threadLines(
 				sessionId: seg.sessionId
 			});
 		}
-		out.push(...ownLines(build(seg), seg.sessionId, seg.generation));
+		const own = ownLines(build(seg), seg.sessionId, seg.generation);
+		// The first generation keeps its bare keys, but its files are its own too.
+		out.push(...own.map((ln) => (ln.sessionId ? ln : { ...ln, sessionId: seg.sessionId })));
 	}
 	return out;
 }

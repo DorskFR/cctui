@@ -33,7 +33,8 @@ import { redactUserSpans } from "#lib/redactTag.ts";
 
 export interface LineBuildCtx {
   visible: (c: MsgCategory) => boolean;
-  renderMarkdown: (s: string) => string;
+  /** `sessionId`: whose pictures and files the text names, when not this session's. */
+  renderMarkdown: (s: string, sessionId?: string) => string;
   renderCode: (text: string, lang: string) => string;
   prettyJson: boolean;
   prettyDiff: boolean;
@@ -153,7 +154,7 @@ function contextLine(
   return {
     role: "context",
     ts,
-    html: ctx.renderMarkdown(b.body),
+    html: ctx.renderMarkdown(b.body, b.attrs.id || undefined),
     text: b.body,
     context: {
       kind: b.kind,
@@ -984,7 +985,10 @@ export function createLineBuilder(): typeof buildLines {
     };
     const memoCtx: LineBuildCtx = Object.create(ctx, {
       renderMarkdown: {
-        value: (s: string) => memo(md, nextMd, s, () => ctx.renderMarkdown(s)),
+        value: (s: string, sessionId?: string) =>
+          memo(md, nextMd, sessionId ? `${sessionId}\u0000${s}` : s, () =>
+            ctx.renderMarkdown(s, sessionId),
+          ),
       },
       renderCode: {
         value: (text: string, lang: string) =>
