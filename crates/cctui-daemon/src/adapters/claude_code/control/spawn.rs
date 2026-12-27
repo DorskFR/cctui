@@ -41,7 +41,7 @@ impl Launcher {
         local_id: &str,
         env: &std::collections::BTreeMap<String, String>,
     ) -> anyhow::Result<()> {
-        self.resume_worker(sock, short, local_id, None, None, env).await
+        self.resume_worker(sock, short, local_id, Some(local_id), None, env).await
     }
 
     /// The single source of gateway-routing env for every worker (re)launch:
@@ -163,6 +163,15 @@ impl Launcher {
         // capability to, never a rotated `resumeSessionId`.
         let mcp_config = agent_relay_config(short, local_id, launch.spawn_capability.as_ref());
         let relay_session = mcp_config.is_some().then_some(local_id);
+        // The conversation brings its model back, but neither a variant of it nor the effort.
+        let model = st.as_ref().and_then(|s| s.model.clone()).or_else(|| {
+            super::settings::launched_variant(short, seal_key, launch.model.as_deref())
+        });
+        let effort = st
+            .as_ref()
+            .and_then(|s| s.effort.clone())
+            .or_else(|| launch.effort.clone())
+            .or_else(|| super::settings::launched_effort(short, seal_key));
         // Carry the gateway env + the session's model/effort (from `state.json`)
         // into the managed `--settings` file so a spare-claimed resume
         // keeps its routing env and model/effort — the settings file survives the
@@ -173,8 +182,8 @@ impl Launcher {
             short,
             launch.settings.as_ref(),
             &env,
-            st.as_ref().and_then(|s| s.model.as_deref()),
-            st.as_ref().and_then(|s| s.effort.as_deref()),
+            model.as_deref(),
+            effort.as_deref(),
             launch.whip_phrases.as_ref(),
             relay_session,
             LaunchPolicy { policy: posture.policy.as_ref(), seal_key, mode: mode.as_deref() },
@@ -197,6 +206,7 @@ impl Launcher {
             .as_ref()
             .and_then(|s| s.cwd.clone())
             .or_else(|| fallback_cwd.map(str::to_owned))
+            .or_else(|| super::super::transcript::launch_cwd(&self.projects_root, local_id))
             .ok_or_else(|| anyhow::anyhow!("no cwd on disk or from caller to resume {short}"))?;
 
         // NB: resume deliberately does NOT pass `--model`/`--effort`.

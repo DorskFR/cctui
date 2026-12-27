@@ -803,6 +803,9 @@ pub(super) struct LaunchEnv {
     pub hook_policy: Option<cctui_proto::hook_policy::SessionHookPolicy>,
     /// The permission mode the server has stored, `None` likewise.
     pub permission_mode: Option<cctui_proto::adapter::PermissionMode>,
+    /// The effort and the model the server has stored, `None` likewise.
+    pub effort: Option<String>,
+    pub model: Option<String>,
 }
 
 /// Resolve a launch env into a full [`LaunchEnv`] from the server pull, shared
@@ -863,6 +866,8 @@ pub(super) async fn resolve_launch_env_for(
                 pulled: true,
                 hook_policy: resp.hook_policy,
                 permission_mode: resp.permission_mode,
+                effort: resp.effort,
+                model: resp.model,
             })
         }
         Err(e) => {
@@ -1993,7 +1998,15 @@ impl SessionDriver for Driver {
         let sock = self.ensure_socket().await?;
         self.voice.hop(&local_id, "control socket located");
         self.recover_auth_for_reply(&sock, &local_id, &env, false).await?;
-        let job = self.reply_job(&sock, &local_id, &text, ask_picks, env, turn_id)?;
+        let job = match self.reply_job(&sock, &local_id, &text, ask_picks, env, turn_id) {
+            Ok(job) => job,
+            Err(err) => {
+                if err.is::<reply::NotHere>() {
+                    self.emit(reply::notice(&local_id, reply::NOT_HERE_TEXT)).await;
+                }
+                return Err(err);
+            }
+        };
         self.enqueue_reply(job, command_id);
         Ok(Handled::Deferred)
     }
