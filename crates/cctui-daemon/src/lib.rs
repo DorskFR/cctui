@@ -29,6 +29,7 @@ pub mod dangerous_rm;
 pub mod dispatch;
 pub mod dispatch_codex;
 pub mod doctor;
+pub mod early_prompts;
 pub mod enroll;
 pub mod fatal;
 pub mod first_prompt;

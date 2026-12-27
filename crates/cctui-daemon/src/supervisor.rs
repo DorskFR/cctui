@@ -1902,10 +1902,14 @@ fn spawn_observer(
 ) -> mpsc::Receiver<(String, AdapterEvent)> {
     let (tx, rx) = mpsc::channel(UPLOAD_QUEUE);
     tokio::spawn(async move {
+        let mut early = crate::early_prompts::EarlyPrompts::default();
         while let Some((adapter_id, event)) = events.recv().await {
             observe_event(&adapter_id, &event);
-            if tx.send((adapter_id, event)).await.is_err() {
-                break;
+            let again = early.observe(&event);
+            for event in std::iter::once(event).chain(again) {
+                if tx.send((adapter_id.clone(), event)).await.is_err() {
+                    return;
+                }
             }
         }
     });

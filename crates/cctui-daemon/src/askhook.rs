@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -354,21 +354,73 @@ fn answers_dialog(decision: &Value) -> bool {
         == Some("PermissionRequest")
 }
 
+/// How long a permission question waits for a daemon that is away: up to four seconds at an update,
+/// six after a crash.
+const DAEMON_AWAY: Duration = Duration::from_secs(20);
+/// How often it is asked again of a daemon that keeps going away.
+const ASK_AGAIN: usize = 3;
+/// Past this age a question is not asked again: the hook has to end before its own ten minutes do.
+const ASK_AGAIN_UNTIL: Duration = Duration::from_mins(4);
+
+/// Ask the daemon, and ask again under the same id when it went away without a word. The dialog
+/// that takes over from this hook is not reported by every worker, so nobody might see it.
+fn request_decision(sock: &Path, line: &str) -> std::io::Result<Option<Value>> {
+    ask_until_answered(sock, line, DAEMON_AWAY, ASK_AGAIN_UNTIL)
+}
+
+/// Says that a question waited for the daemon of `sock` in vain, so that the next one does not. The
+/// daemon removes it when it listens again.
+pub(crate) fn stopped_mark(sock: &Path) -> std::path::PathBuf {
+    let mut name = sock.as_os_str().to_owned();
+    name.push(".stopped");
+    name.into()
+}
+
+fn ask_until_answered(
+    sock: &Path,
+    line: &str,
+    away: Duration,
+    again: Duration,
+) -> std::io::Result<Option<Value>> {
+    let start = Instant::now();
+    let mut lost = start;
+    let mut asked = 0;
+    let stopped = stopped_mark(sock);
+    loop {
+        let result = ask_once(sock, line);
+        match &result {
+            Ok(answer) if !answer.trim().is_empty() => {
+                return Ok(serde_json::from_str(answer.trim()).ok());
+            }
+            Ok(_) if start.elapsed() < again && asked < ASK_AGAIN => {
+                asked += 1;
+                lost = Instant::now();
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::PermissionDenied && !stopped.exists() => {
+                if lost.elapsed() >= away {
+                    let _ = std::fs::write(&stopped, "");
+                    return result.map(|_| None);
+                }
+            }
+            _ => return result.map(|_| None),
+        }
+        std::thread::sleep(Duration::from_millis(500).min(away));
+    }
+}
+
 /// Send `line` to the daemon and block reading a single newline-delimited JSON
-/// decision back on the same connection. Returns `Ok(None)` if the
-/// daemon closes without a decision or the reply isn't JSON. The read has no
+/// decision back on the same connection. Empty when the daemon closes without one. The read has no
 /// explicit timeout: the daemon bounds its own wait and always writes a
 /// decision (`defer` on its timeout) before the hook's configured `timeout`
 /// ceiling, so this can't hang the turn indefinitely.
-fn request_decision(sock: &Path, line: &str) -> std::io::Result<Option<Value>> {
+fn ask_once(sock: &Path, line: &str) -> std::io::Result<String> {
     let mut stream = send(sock, line)?;
     let mut buf = String::new();
-    stream.read_to_string(&mut buf)?;
-    let buf = buf.trim();
-    if buf.is_empty() {
-        return Ok(None);
+    // A daemon that dies resets the connection: the same as closing it without a word.
+    match stream.read_to_string(&mut buf) {
+        Err(err) if err.kind() != std::io::ErrorKind::ConnectionReset => Err(err),
+        _ => Ok(buf),
     }
-    Ok(serde_json::from_str(buf).ok())
 }
 
 /// Fallback for a missing/truncated `tool_input.plan`: read the most
@@ -666,6 +718,72 @@ mod tests {
     fn scan_preamble_empty_or_garbage_is_none() {
         assert_eq!(scan_preamble(""), None);
         assert_eq!(scan_preamble("not json\n{also not\n"), None);
+    }
+
+    /// A daemon on `sock` that takes one question per answer; without one it hangs up.
+    fn daemon(
+        sock: std::path::PathBuf,
+        answers: Vec<Option<&'static str>>,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        std::thread::spawn(move || {
+            let mut heard = Vec::new();
+            for answer in answers {
+                let _ = std::fs::remove_file(&sock);
+                let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+                let (stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut line)
+                    .unwrap();
+                heard.push(line.trim().to_owned());
+                if let Some(answer) = answer {
+                    (&stream).write_all(answer.as_bytes()).unwrap();
+                }
+            }
+            heard
+        })
+    }
+
+    #[test]
+    fn a_question_outlives_a_daemon_that_goes_away() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("d.sock");
+        let secs = Duration::from_secs;
+        let ask = |away, again| ask_until_answered(&sock, "q", away, again);
+        let server = daemon(sock.clone(), vec![None, None, Some("{\"a\":1}\n")]);
+        assert_eq!(ask(secs(5), secs(60)).unwrap(), Some(json!({ "a": 1 })));
+        assert_eq!(server.join().unwrap(), ["q", "q", "q"], "the same question each time");
+
+        let server = daemon(sock.clone(), vec![None]);
+        assert_eq!(ask(secs(5), Duration::ZERO).unwrap(), None, "too old to be asked again");
+        server.join().unwrap();
+        std::fs::remove_file(&sock).unwrap();
+        assert!(ask(Duration::from_millis(50), secs(60)).is_err(), "nobody came back");
+    }
+
+    #[test]
+    fn only_the_first_question_waits_for_a_daemon_that_is_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("d.sock");
+        let took = || {
+            let start = Instant::now();
+            ask_until_answered(&sock, "q", Duration::from_secs(1), Duration::from_mins(1))
+                .unwrap_err();
+            start.elapsed()
+        };
+        assert!(took() >= Duration::from_secs(1));
+        assert!(took() + took() < Duration::from_millis(200));
+        std::fs::remove_file(stopped_mark(&sock)).unwrap();
+        assert!(took() >= Duration::from_secs(1), "it had been back in between");
+    }
+
+    #[test]
+    fn a_daemon_that_keeps_hanging_up_is_not_asked_for_ever() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("d.sock");
+        let server = daemon(sock.clone(), vec![None; ASK_AGAIN + 1]);
+        let answer = ask_until_answered(&sock, "q", Duration::from_secs(5), Duration::from_mins(1));
+        assert_eq!(answer.unwrap(), None);
+        assert_eq!(server.join().unwrap().len(), ASK_AGAIN + 1);
     }
 
     #[test]

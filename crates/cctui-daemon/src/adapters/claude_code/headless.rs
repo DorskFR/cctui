@@ -404,6 +404,11 @@ impl SdkDriver {
         if let Some(dead) = self.take_child(local_id) {
             dead.terminate().await;
         }
+        if !self.postures.contains_key(local_id)
+            && let Some(cwd) = super::transcript::launch_cwd(&self.cfg.projects_root, local_id)
+        {
+            self.postures.entry(local_id.to_owned()).or_default().cwd = cwd;
+        }
         let mut posture = self.postures.get(local_id).cloned().ok_or_else(|| {
             anyhow::anyhow!("cannot (re)launch {local_id}: no known working_dir/posture")
         })?;

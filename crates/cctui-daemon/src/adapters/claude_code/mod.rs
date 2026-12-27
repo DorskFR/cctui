@@ -251,6 +251,7 @@ async fn run_hook_listener(
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
     let path = listener.local_addr()?.as_pathname().map(Path::to_path_buf).unwrap_or_default();
+    let _ = std::fs::remove_file(crate::askhook::stopped_mark(&path));
     tracing::info!(socket = %path.display(), "claude-code ask-hook listener ready");
 
     loop {

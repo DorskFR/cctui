@@ -44,6 +44,24 @@ pub fn encode_cwd(cwd: &str) -> String {
         .collect()
 }
 
+/// The working dir a session was launched in, for a daemon that did not launch it: the one its
+/// transcript names and is filed under. The agent can write the file, so the two have to agree.
+#[must_use]
+pub fn launch_cwd(projects_root: &Path, session_id: &str) -> Option<String> {
+    use std::io::BufRead as _;
+    let plain = |path: &str| -> String {
+        path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+    };
+    let path = newest_transcript_for_session(projects_root, session_id)?;
+    let filed = plain(path.parent()?.file_name()?.to_str()?);
+    let lines = std::io::BufReader::new(std::fs::File::open(&path).ok()?).lines();
+    lines.map_while(Result::ok).take(200).find_map(|line| {
+        let value: serde_json::Value = serde_json::from_str(&line).ok()?;
+        let cwd = value["cwd"].as_str()?;
+        (cwd.starts_with('/') && plain(cwd.trim_end_matches('/')) == filed).then(|| cwd.to_owned())
+    })
+}
+
 /// Resolve the transcript path for a session.
 #[must_use]
 pub fn transcript_path(projects_root: &Path, cwd: &str, session_id: &str) -> PathBuf {
@@ -1249,6 +1267,25 @@ pub fn default_projects_root() -> PathBuf {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_session_is_found_again_in_the_folder_it_is_filed_under() {
+        let root = tempfile::tempdir().unwrap();
+        let file = |dir: &str, id: &str, lines: &str| {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+            std::fs::write(root.path().join(dir).join(format!("{id}.jsonl")), lines).unwrap();
+        };
+        let line = |cwd: &str| format!("{{\"type\":\"mode\"}}\n{{\"cwd\":\"{cwd}\"}}\n");
+        file("-home-me-my-app-v2", "a", &line("/home/me/my_app.v2"));
+        file("-home-me-x", "b", &line("/etc"));
+        file("-home-me-x", "c", &(line("/etc") + &line("/home/me/x")));
+        file("-home-me-x", "d", "no json\n");
+        let found = |id: &str| launch_cwd(root.path(), id);
+        assert_eq!(found("a").as_deref(), Some("/home/me/my_app.v2"));
+        assert_eq!(found("b"), None, "a folder that is not its own");
+        assert_eq!(found("c").as_deref(), Some("/home/me/x"));
+        assert_eq!((found("d"), found("e")), (None, None));
+    }
 
     #[test]
     fn encode_cwd_replaces_slash_and_dot() {
