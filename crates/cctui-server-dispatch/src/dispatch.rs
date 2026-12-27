@@ -8,7 +8,7 @@ use cctui_proto::api::{ApiError, DispatchRequest, DispatchResponse};
 use cctui_server_kernel::accounts_types::{AccountResolutionContext, MintContext, ProviderRow};
 use cctui_server_kernel::auth::{AuthContext, Scope, machine_token, mint_secret, sha256_hex};
 use cctui_server_kernel::key_authority::{DispatchIssuer, Grant, ServerIssuer};
-use cctui_server_kernel::store::spawn_capabilities;
+use cctui_server_kernel::store::{chosen_mode, spawn_capabilities};
 use tracing::Instrument;
 
 /// What a dispatch notice reports; the host routes each event its own way.
@@ -1189,6 +1189,11 @@ pub async fn persist_spawn_capability(
     if cap.max_permission_mode.is_none() {
         cap.max_permission_mode = Some(dispatch_ceiling(forwarded_payload));
     }
+    if let Some(mode) = named_mode(forwarded_payload)
+        && let Err(e) = chosen_mode::keep(state.dispatch_pool(), session_id, mode).await
+    {
+        tracing::error!(session = %session_id, error = %e, "the worker's chosen mode was not kept");
+    }
     if policy_bound {
         cap.max_children = Some(0);
     }
@@ -1220,11 +1225,14 @@ pub async fn persist_spawn_capability(
 /// that want a stricter tree set `spawn_capability.max_permission_mode`.
 #[must_use]
 pub fn dispatch_ceiling(payload: &serde_json::Value) -> cctui_proto::adapter::PermissionMode {
+    named_mode(payload).unwrap_or(cctui_proto::adapter::PermissionMode::Yolo)
+}
+
+fn named_mode(payload: &serde_json::Value) -> Option<cctui_proto::adapter::PermissionMode> {
     payload
         .get("permission_mode")
         .and_then(serde_json::Value::as_str)
         .and_then(cctui_proto::adapter::PermissionMode::from_session_label)
-        .unwrap_or(cctui_proto::adapter::PermissionMode::Yolo)
 }
 
 /// Forward the prepared dispatch, persist the returned handle and map a

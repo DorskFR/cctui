@@ -1,5 +1,6 @@
 use cctui_proto::adapter::{AdapterEvent, TitleSource};
 use cctui_proto::classifier::Bucket;
+use cctui_server_kernel::store::chosen_mode;
 
 use crate::context::SessionsContext;
 
@@ -360,8 +361,14 @@ pub async fn on_status_event<S: SessionsContext>(
             model,
             effort,
             permission_mode,
+            chosen_mode,
             children,
         } => {
+            if let Some(mode) = chosen_mode
+                && chosen_mode::raise(state.pool(), &local_id, mode).await?
+            {
+                tracing::info!(session_id = %local_id, ?mode, "a plan was approved in a freer mode");
+            }
             // Persist the classifier signals + display metadata so
             // `list_sessions` can derive the "needs input" attention flag and
             // show name/model/effort. Status events are otherwise not stored

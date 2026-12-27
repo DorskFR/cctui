@@ -803,6 +803,8 @@ pub(super) struct LaunchEnv {
     pub hook_policy: Option<cctui_proto::hook_policy::SessionHookPolicy>,
     /// The permission mode the server has stored, `None` likewise.
     pub permission_mode: Option<cctui_proto::adapter::PermissionMode>,
+    /// The mode chosen for the session in cctui as the server has it, `None` likewise.
+    pub chosen_mode: Option<cctui_proto::adapter::PermissionMode>,
     /// The effort and the model the server has stored, `None` likewise.
     pub effort: Option<String>,
     pub model: Option<String>,
@@ -866,6 +868,7 @@ pub(super) async fn resolve_launch_env_for(
                 pulled: true,
                 hook_policy: resp.hook_policy,
                 permission_mode: resp.permission_mode,
+                chosen_mode: resp.chosen_mode,
                 effort: resp.effort,
                 model: resp.model,
             })

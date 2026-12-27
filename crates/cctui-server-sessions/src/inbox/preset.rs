@@ -1,6 +1,7 @@
 use axum::Json;
 use cctui_proto::api::presets::OnStale;
 use cctui_proto::api::{DispatchRequest, SpawnRequest};
+use cctui_server_kernel::store::chosen_mode;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -203,6 +204,7 @@ struct SessionPreset {
     #[sqlx(flatten)]
     preset: Preset,
     launched_model: Option<String>,
+    chosen_mode: Option<String>,
 }
 
 const FROM_SESSION_SQL: &str = concat!(
@@ -228,7 +230,9 @@ const FROM_SESSION_SQL: &str = concat!(
                 NULL::text AS sealed_env, NULL::text AS sealed_prompt, '{}'::jsonb AS template, \
                 NULL::uuid AS writer_key_id, NULL::text[] AS writer_scopes, ",
     crate::followup::launched_model_sql!(),
-    " AS launched_model \
+    " AS launched_model, ",
+    cctui_server_kernel::chosen_mode_sql!("s"),
+    " AS chosen_mode \
      FROM sessions s \
      LEFT JOIN machines m ON m.id = s.machine_uuid \
           AND m.revoked_at IS NULL AND m.deleted_at IS NULL \
@@ -243,17 +247,16 @@ pub async fn from_session(
 ) -> sqlx::Result<Option<Preset>> {
     let found: Option<SessionPreset> =
         sqlx::query_as(FROM_SESSION_SQL).bind(session_id).bind(owner).fetch_optional(pool).await?;
-    Ok(found.map(|SessionPreset { preset: mut target, launched_model }| {
+    Ok(found.map(|SessionPreset { preset: mut target, launched_model, chosen_mode }| {
         target.model = cctui_proto::api::auto_followup::followup_model(
             target.model.as_deref(),
             launched_model.as_deref(),
         );
-        target.permission_mode = target
-            .permission_mode
-            .as_deref()
-            .and_then(cctui_proto::adapter::PermissionMode::from_session_label)
-            .and_then(|mode| serde_json::to_value(mode).ok())
-            .and_then(|v| v.as_str().map(ToOwned::to_owned));
+        target.permission_mode = cctui_proto::adapter::PermissionMode::to_give(
+            chosen_mode.as_deref(),
+            target.permission_mode.as_deref(),
+        )
+        .map(|mode| chosen_mode::label(mode).to_owned());
         // Bound to one member, it could not switch once that is used up.
         if target.pool_name.is_some() {
             target.account_name = None;

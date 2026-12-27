@@ -1,4 +1,6 @@
 use super::{AdapterEvent, Driver, json, socket, transcript};
+use crate::adapters::StatusFields;
+use cctui_proto::adapter::PermissionMode;
 
 mod past_line;
 
@@ -461,6 +463,11 @@ impl ReplyJob {
         let _ = events.send(AdapterEvent::PlanResolved { local_id }).await;
     }
 
+    async fn chose(&self, mode: PermissionMode) {
+        let fields = StatusFields { chosen_mode: Some(mode), ..StatusFields::default() };
+        let _ = self.launcher.events.send(fields.event(self.local_id.clone())).await;
+    }
+
     /// Deliver a user message to a worker, handling a pending `AskUserQuestion`
     /// form. With structured `ask_picks` and the hook-captured questions we
     /// answer the form *natively* — keystrokes on the real form, so claude
@@ -512,6 +519,10 @@ impl ReplyJob {
                         if let Some(mode) = plan_mode {
                             let key = self.launcher.machine_key.as_deref();
                             super::settings::choose_mode(short, mode, key);
+                            // Edits alone have no name of their own on the server.
+                            if mode == PermissionMode::Auto.claude_flag() {
+                                self.chose(PermissionMode::Auto).await;
+                            }
                         }
                         // PostToolUse emits `resolved` too; this one drops the
                         // live card at once (idempotent client-side).

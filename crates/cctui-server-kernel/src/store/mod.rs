@@ -1,4 +1,5 @@
 pub mod acls;
+pub mod chosen_mode;
 pub mod client_keys;
 pub mod client_purge;
 pub mod sessions;

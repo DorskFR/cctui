@@ -75,6 +75,7 @@ pub struct StatusFields {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permission_mode: Option<PermissionMode>,
+    pub chosen_mode: Option<PermissionMode>,
 }
 
 impl StatusFields {
@@ -91,6 +92,7 @@ impl StatusFields {
             model: self.model,
             effort: self.effort,
             permission_mode: self.permission_mode,
+            chosen_mode: self.chosen_mode,
             children: Vec::new(),
         }
     }

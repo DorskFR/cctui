@@ -1189,6 +1189,7 @@ mod tests {
             model: None,
             effort: None,
             permission_mode: None,
+            chosen_mode: None,
             children: Vec::new(),
         }
     }
@@ -1806,6 +1807,7 @@ mod tests {
             model: None,
             effort: None,
             permission_mode: None,
+            chosen_mode: None,
             children: Vec::new(),
         });
         let out = finished(&h).expect("a blocked child with an answer has finished its turn");

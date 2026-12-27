@@ -174,6 +174,7 @@ it('fills the form of the next one', () => {
 	same('codex', followupPrefill({ ...ran, adapter_id: 'codex', model: 'gpt', context_window: 1_000_000 } as unknown as SessionListItem, 'b').model_codex, 'gpt');
 	for (const [reported, mode] of [['bypassPermissions', 'yolo'], ['acceptEdits', 'auto'], ['default', 'ask'], ['plan', 'ask'], ['whip', 'whip'], [null, undefined]] as const)
 		same(reported, followupPrefill({ ...ran, permission_mode: reported } as unknown as SessionListItem, 'b').permission_mode, mode);
+	same('chosen stricter', followupPrefill({ ...ran, permission_mode: 'yolo', mode_to_give: 'ask' } as unknown as SessionListItem, 'b').permission_mode, 'ask');
 	const long = 'x'.repeat(INLINE_BRIEF_MAX_BYTES + 1);
 	const s = { id: 's', machine_id: 'm', working_dir: '/w', labels: [] } as unknown as SessionListItem;
 	same('file', followupPrefill(s, long).followup_file, followupPrompt(s, long).file);

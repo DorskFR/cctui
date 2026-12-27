@@ -546,6 +546,10 @@ pub enum AdapterEvent {
         /// Posture observed in the transcript.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_mode: Option<PermissionMode>,
+        /// The mode the person chose on a card of cctui since the launch, never one the agent
+        /// set itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chosen_mode: Option<PermissionMode>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         children: Vec<SessionChild>,
     },
@@ -1119,6 +1123,17 @@ impl PermissionMode {
     #[must_use]
     pub const fn stricter(a: Self, b: Self) -> Self {
         if b.rank() < a.rank() { b } else { a }
+    }
+
+    /// The mode a session gives on: the stricter of the one `chosen` for it and the one it
+    /// `reported` last, the chosen name on a tie. An agent can change only the reported one.
+    #[must_use]
+    pub fn to_give(chosen: Option<&str>, reported: Option<&str>) -> Option<Self> {
+        let of = |label: Option<&str>| label.and_then(Self::from_session_label);
+        match (of(chosen), of(reported)) {
+            (Some(chosen), Some(reported)) => Some(Self::stricter(chosen, reported)),
+            (chosen, reported) => chosen.or(reported),
+        }
     }
 
     /// Accepts serde names and claude `--permission-mode` values; `plan` is `ask`.
@@ -1754,6 +1769,7 @@ mod tests {
             model: Some("opus[1m]".into()),
             effort: Some("low".into()),
             permission_mode: None,
+            chosen_mode: None,
             children: vec![SessionChild {
                 id: "1972".into(),
                 href: "https://github.com/o/r/pull/1972".into(),
@@ -1779,6 +1795,7 @@ mod tests {
             model: None,
             effort: None,
             permission_mode: None,
+            chosen_mode: None,
             children: vec![],
         };
         let json = serde_json::to_string(&evt).unwrap();
