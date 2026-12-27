@@ -449,9 +449,9 @@ async fn a_future_timer_follows_an_automatically_archived_session_once() {
         .execute(&pool)
         .await
         .unwrap();
-    let stale = timer_event(&pool, lane_id, owner.user, Some(&sid)).await;
+    let expired_timer = timer_event(&pool, lane_id, owner.user, Some(&sid)).await;
     sqlx::query("UPDATE inbox_events SET not_before = now() - interval '2 days' WHERE id = $1")
-        .bind(stale)
+        .bind(expired_timer)
         .execute(&pool)
         .await
         .unwrap();
@@ -501,7 +501,7 @@ async fn a_future_timer_follows_an_automatically_archived_session_once() {
         .await
         .unwrap();
     assert_eq!(status, "archived");
-    let (status, attempts, batch, ..) = event_row(&pool, stale).await;
+    let (status, attempts, batch, ..) = event_row(&pool, expired_timer).await;
     assert_eq!((status.as_str(), attempts, batch), ("pending", 0, None));
     let (status, _, _, _, delivered_as, delivered_to) = event_row(&pool, event_id).await;
     assert_eq!((status.as_str(), delivered_as.as_deref()), ("delivered", Some("followup")));
@@ -527,7 +527,7 @@ async fn a_future_timer_follows_an_automatically_archived_session_once() {
     assert_eq!(lane_follow(&pool, lane_id).await, (Some(followup_id), None));
     deliver_due(&state, 1, only(lane_id)).await;
     assert!(rx.try_recv().is_err(), "the follow-up does not receive the stale timer");
-    let (status, attempts, batch, ..) = event_row(&pool, stale).await;
+    let (status, attempts, batch, ..) = event_row(&pool, expired_timer).await;
     assert_eq!((status.as_str(), attempts, batch), ("pending", 0, None));
 }
 
