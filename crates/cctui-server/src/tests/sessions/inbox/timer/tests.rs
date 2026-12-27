@@ -64,6 +64,9 @@ async fn a_timer_under_the_ttl_arms_a_tick_that_waits_for_its_session() {
     let close = "DELETE FROM open_prompts WHERE session_id = $1";
     let end = "INSERT INTO stream_events (session_id, event_type, payload) \
                 VALUES ($1, 'message', '{\"role\":\"turn_annotation\",\"annotation\":\"turn_duration\"}')";
+    let cut_off = "INSERT INTO stream_events (session_id, event_type, payload, created_at) \
+                   VALUES ($1, 'message', '{\"role\":\"system_marker\",\"text\":\"[Request interrupted by user]\"}', \
+                           now() - interval '1 minute')";
     for (tempo, state, change, fires) in [
         ("active", "working", reply, false),
         ("idle", "working", ask, false),
@@ -72,6 +75,8 @@ async fn a_timer_under_the_ttl_arms_a_tick_that_waits_for_its_session() {
         ("idle", "working", end, true),
         ("blocked", "blocked", tool, false),
         ("blocked", "blocked", reply, true),
+        ("active", "working", close, false),
+        ("active", "working", cut_off, true),
     ] {
         sqlx::query(change).bind(&sid).execute(pool).await.unwrap();
         sqlx::query("UPDATE sessions SET tempo = $2, agent_state = $3 WHERE id = $1")
