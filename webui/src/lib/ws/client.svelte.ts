@@ -42,6 +42,7 @@ import type { UnsentMessage } from './unsent';
 import { takeFromMessage } from '../drafts';
 import { StreamCatchUp } from './catchup';
 import { endpoints } from '../queries/endpoints';
+import { stuckOn } from '../guardRefusals';
 import { conversationCursor, rewindConversation } from '../queries/sessions';
 import { activeTraceparent } from '../telemetry';
 
@@ -252,7 +253,11 @@ export class WsClient {
 				break;
 			}
 			case 'guard_step_state': {
+				const was = stuckOn(this.guardSteps.get(msg.session_id));
+				const now = stuckOn(msg.state);
 				this.guardSteps.set(msg.session_id, msg.state);
+				// Its row says what it is stuck on.
+				if (was?.call !== now?.call || was?.times !== now?.times) this.markListDirty();
 				break;
 			}
 			case 'message_ack': {

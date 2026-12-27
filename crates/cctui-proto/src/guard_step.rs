@@ -49,12 +49,79 @@ pub struct GuardStepState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub tools: Option<ToolRules>,
+    /// Unset until the guard judged a call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub calls: Option<GuardCalls>,
+}
+
+/// What the rules made of the session's tool calls so far.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct GuardCalls {
+    /// The refused calls did not run. Otherwise they ran, and would be refused.
+    #[serde(default)]
+    pub binds: bool,
+    #[serde(default)]
+    pub steps: Vec<GuardStepCalls>,
+    #[serde(default)]
+    pub refused: Vec<GuardRefusal>,
+    /// One call refused time after time in the current step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub again: Option<GuardAgain>,
+}
+
+/// The calls of one step.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct GuardStepCalls {
+    pub step: i64,
+    #[serde(default)]
+    pub title: String,
+    /// Raw `[allowed]` rule text.
+    #[serde(default)]
+    pub allowed: String,
+    pub judged: u32,
+    pub refused: u32,
+}
+
+/// A command or tool that a step refused. One call of several commands can count in more than one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct GuardRefusal {
+    pub step: i64,
+    /// Its name without arguments; empty for a rest that is counted without names.
+    pub call: String,
+    /// The word that the step's `[allowed]` list lacks; empty when no word would help.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub needs: String,
+    /// The step forbids it by name.
+    #[serde(default)]
+    pub forbidden: bool,
+    pub calls: u32,
+}
+
+/// The same call refused again and again in one step.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct GuardAgain {
+    pub step: i64,
+    pub call: String,
+    pub times: u32,
 }
 
 impl GuardStepState {
     #[must_use]
     pub const fn exited(&self) -> bool {
         self.step < 0
+    }
+
+    /// What the session is stuck on: the call its current step refuses again and again.
+    #[must_use]
+    pub fn stuck_on(&self) -> Option<&GuardAgain> {
+        let again = self.calls.as_ref()?.again.as_ref()?;
+        (again.step == self.step && !self.exited()).then_some(again)
     }
 
     /// Every target a transition request may name: the listed steps, then
@@ -102,6 +169,7 @@ pub fn parse_state(body: &serde_json::Value) -> Option<GuardStepState> {
         transitions,
         exit: body.get("exit").and_then(serde_json::Value::as_bool).unwrap_or(false),
         tools: None,
+        calls: None,
     })
 }
 
@@ -152,10 +220,42 @@ mod tests {
             title: "Ship".into(),
             transitions: vec![5],
             tools: Some(ToolRules::Watches),
+            calls: Some(GuardCalls {
+                refused: vec![GuardRefusal {
+                    step: 4,
+                    call: "curl".into(),
+                    forbidden: true,
+                    calls: 2,
+                    ..GuardRefusal::default()
+                }],
+                again: Some(GuardAgain { step: 4, call: "curl".into(), times: 3 }),
+                ..GuardCalls::default()
+            }),
             ..Default::default()
         };
         let back: GuardStepState =
             serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
         assert_eq!(back, state);
+    }
+
+    /// A state without counts looks as it did before there were any, and reads the same.
+    #[test]
+    fn a_state_without_counts_is_the_old_shape() {
+        let state = GuardStepState { step: 1, ..Default::default() };
+        let sent = serde_json::to_value(&state).unwrap();
+        assert!(sent.get("calls").is_none());
+        assert_eq!(serde_json::from_value::<GuardStepState>(sent).unwrap(), state);
+        let bare: GuardCalls = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(bare, GuardCalls::default());
+    }
+
+    #[test]
+    fn a_session_is_stuck_only_in_the_step_that_refuses() {
+        let again = Some(GuardAgain { step: 1, call: "git push".into(), times: 3 });
+        let calls = Some(GuardCalls { again: again.clone(), ..GuardCalls::default() });
+        let at = |step: i64| GuardStepState { step, calls: calls.clone(), ..Default::default() };
+        assert_eq!(at(1).stuck_on(), again.as_ref());
+        assert_eq!(at(2).stuck_on(), None);
+        assert_eq!(at(STEP_EXITED).stuck_on(), None);
     }
 }

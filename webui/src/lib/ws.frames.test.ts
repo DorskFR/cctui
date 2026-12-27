@@ -562,6 +562,21 @@ describe('onFrame, one fixture per ServerEvent variant', () => {
 		expect(c.guardStep(SID)?.step).toBe(3);
 	});
 
+	it('a guard step refreshes the list only when what the session is stuck on changes', () => {
+		const { c, sock } = setup();
+		const send = (step: number, again?: { step: number; call: string; times: number }) => {
+			const before = c.changeTick;
+			const calls = { binds: true, steps: [], refused: [], again };
+			sock.deliver({ ...fixtures.guard_step_state, state: { ...fixtures.guard_step_state.state, step, calls } });
+			vi.advanceTimersByTime(2500);
+			return c.changeTick > before;
+		};
+		vi.useFakeTimers();
+		const again = { step: 1, call: 'git push', times: 3 };
+		expect([send(1), send(1, again), send(1, again), send(2, again), send(3)]).toEqual([false, true, false, true, false]);
+		vi.useRealTimers();
+	});
+
 	it('session_ended drops the guard step and tells its listeners', () => {
 		const { c, sock } = setup();
 		const seen: unknown[] = [];

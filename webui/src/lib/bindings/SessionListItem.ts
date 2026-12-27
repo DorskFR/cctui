@@ -5,6 +5,7 @@ import type { AutoFollowupOverride } from "./AutoFollowupOverride";
 import type { Bucket } from "./Bucket";
 import type { ContextCounts } from "./ContextCounts";
 import type { FollowupHold } from "./FollowupHold";
+import type { GuardAgain } from "./GuardAgain";
 import type { KeepaliveState } from "./KeepaliveState";
 import type { Label } from "./Label";
 import type { Liveness } from "./Liveness";
@@ -101,4 +102,8 @@ voice_override?: VoiceOverride | null,
 /**
  * A person allowed this session to answer its children's permission prompts.
  */
-answers_children?: boolean, };
+answers_children?: boolean, 
+/**
+ * The workflow guard refuses the same call of this session again and again.
+ */
+guard_stuck?: GuardAgain | null, };

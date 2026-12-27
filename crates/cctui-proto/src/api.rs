@@ -756,6 +756,9 @@ pub struct SessionListItem {
     /// A person allowed this session to answer its children's permission prompts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answers_children: bool,
+    /// The workflow guard refuses the same call of this session again and again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_stuck: Option<crate::guard_step::GuardAgain>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]

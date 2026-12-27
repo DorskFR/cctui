@@ -530,6 +530,7 @@ fn register_session(app: &mut App, session: cctui_proto::models::Session) {
         auto_followup_override: None,
         voice_override: None,
         answers_children: false,
+        guard_stuck: None,
     });
     app.update_aggregates();
 }
