@@ -580,7 +580,7 @@ pub(crate) use turn_cut_off_sql;
 
 /// Waits only for a turn or an open prompt.
 pub const TIMERS_DUE_SQL: &str = concat!(
-    "SELECT t.session_id AS id, s.status, s.tempo, s.soft_limit_reason, s.ended_at, \
+    "SELECT t.session_id AS id, s.status, s.soft_limit_reason, s.ended_at, \
             t.timer_prompt AS prompt, t.timer_at AS due_at, t.timer_ticks, \
             CASE WHEN t.put_off_to = t.timer_at THEN t.first_due_at END AS first_due_at \
        FROM session_timers t JOIN sessions s ON s.id = t.session_id \
@@ -607,7 +607,6 @@ pub const MAX_REFUSALS: i32 = 6;
 pub struct DueTimer {
     pub id: String,
     status: String,
-    tempo: Option<String>,
     soft_limit_reason: Option<String>,
     ended_at: Option<DateTime<Utc>>,
     pub prompt: String,
@@ -851,8 +850,8 @@ pub async fn send_timer<S: SessionsContext>(state: &S, timer: &DueTimer) {
     }
     let snap = Snapshot {
         status: &timer.status,
-        // Idle or blocked, the query found no turn and no prompt open.
-        tempo: timer.tempo.as_deref().filter(|tempo| *tempo == "active"),
+        // The query found no turn and no prompt open, whatever the state still says.
+        tempo: None,
         agent_state: None,
         soft_limit_reason: timer.soft_limit_reason.as_deref(),
         ended: timer.ended_at.is_some(),
