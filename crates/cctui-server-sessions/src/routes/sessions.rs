@@ -616,6 +616,7 @@ fn skeleton_list_item(
         auto_followup_override: None,
         voice_override: None,
         answers_children: false,
+        guard_stuck: None,
     }
 }
 
@@ -636,6 +637,7 @@ fn live_list_item(handle: &crate::registry::SessionHandle) -> SessionListItem {
         session.adapter_id.clone(),
     );
     item.token_usage = handle.token_usage.clone();
+    item.guard_stuck = crate::guard_step::stuck_on(&item.id);
     item
 }
 
@@ -5801,6 +5803,36 @@ mod tests {
             ).unwrap(),
         }))
         .unwrap()
+    }
+
+    /// The row says what the guard stops, as long as the session is in that step.
+    #[test]
+    fn a_live_row_says_what_the_guard_stops() {
+        let session = serde_json::from_value(serde_json::json!({
+            "id": "guard-row", "parent_id": null, "account_id": null, "machine_id": "m",
+            "working_dir": "/w", "status": "active", "metadata": {},
+            "registered_at": Utc::now(), "last_heartbeat": Utc::now(),
+        }))
+        .unwrap();
+        let mut registry = crate::registry::Registry::new();
+        registry.register(session);
+        let row = || super::live_list_item(registry.get("guard-row").unwrap()).guard_stuck;
+        let again =
+            cctui_proto::guard_step::GuardAgain { step: 1, call: "git push".into(), times: 3 };
+        let state = |step: i64| cctui_proto::guard_step::GuardStepState {
+            step,
+            calls: Some(cctui_proto::guard_step::GuardCalls {
+                again: Some(again.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(row(), None);
+        crate::guard_step::record("guard-row".into(), state(1));
+        assert_eq!(row(), Some(again.clone()));
+        crate::guard_step::record("guard-row".into(), state(2));
+        assert_eq!(row(), None);
+        crate::guard_step::forget_local("guard-row");
     }
 
     async fn seeded_session(test_name: &str) -> Option<(sqlx::PgPool, String)> {

@@ -173,7 +173,8 @@
 				<span class="cwd" title={s.working_dir}>{projectOf(s.working_dir)}</span>
 				{#if branch}<span class="branch" title={m.sessions_branch_title({ branch })}>⑂ {branch}</span>{/if}
 			{/if}
-			{#if view.unheard}<span class="unheard" title={m.conversation_silent_start()}
+			{#if view.stuck}<span class="preview stuck" title={view.stuck} data-journey="guard-stuck">{view.stuck}</span
+				>{:else if view.unheard}<span class="unheard" title={m.conversation_silent_start()}
 						><span class="u-full">{m.sessions_unheard()}</span><span class="u-short">{m.sessions_unheard_short()}</span></span
 				>{:else if preview}<span class="preview" class:hit={!!s.match_snippet}>{preview}</span>{/if}
 		</div>
@@ -378,6 +379,9 @@
 	.u-short {
 		display: none;
 	}
+	.preview.stuck {
+		color: var(--warn);
+	}
 	.preview.hit {
 		color: var(--text);
 	}
@@ -513,6 +517,9 @@
 		.preview {
 			width: 0;
 			min-width: 4em;
+		}
+		.l2:has(.stuck) .cwd {
+			display: none;
 		}
 		.u-full {
 			display: none;

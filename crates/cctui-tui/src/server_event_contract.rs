@@ -262,6 +262,7 @@ fn fleet_samples() -> Vec<ServerEvent> {
                 transitions: vec![3],
                 exit: true,
                 tools: Some(cctui_proto::guard_step::ToolRules::Watches),
+                calls: Some(cctui_proto::guard_step::GuardCalls::default()),
             },
         },
         ServerEvent::TextDelta {

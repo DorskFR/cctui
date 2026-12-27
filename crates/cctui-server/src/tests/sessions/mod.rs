@@ -56,7 +56,7 @@ mod followup_op {
 mod guard_step {
     pub use cctui_server_sessions::guard_step::*;
 
-    use cctui_proto::guard_step::GuardStepState;
+    use cctui_proto::guard_step::{GuardAgain, GuardCalls, GuardStepState};
 
     use chrono::Utc;
 

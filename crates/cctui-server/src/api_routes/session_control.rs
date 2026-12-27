@@ -74,7 +74,7 @@ pub(super) fn register_control(r: Routes) -> Routes {
     .add(
         &[GET],
         "/sessions/{id}/guard",
-        get(cctui_server_sessions::guard_step::guard_step),
+        get(cctui_server_sessions::guard_step::guard_step::<crate::state::AppState>),
         Authn::Bearer,
         sess_read(),
     )
