@@ -9,6 +9,11 @@ const { config, signOut } = vi.hoisted(() => ({
 	config: { data: undefined as { stt: boolean; tts: boolean; tts_voice?: string } | undefined, bump: () => {} },
 	signOut: { run: () => {} }
 }));
+vi.mock('@tanstack/svelte-query', async (real) => {
+	const kit = await real<typeof import('@tanstack/svelte-query')>();
+	const client = new kit.QueryClient();
+	return { ...kit, useQueryClient: () => client };
+});
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 vi.mock('#lib/auth.svelte.ts', () => ({
 	auth: {
@@ -54,7 +59,10 @@ beforeEach(() => {
 		]
 	});
 	Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 600 });
-	comp = mount(LiveVoiceHost, { target: document.body, props: { signedIn: true } });
+	comp = mount(LiveVoiceHost, {
+		target: document.body,
+		props: { signedIn: true }
+	});
 	flushSync();
 	liveSession.sessionId = 'a';
 	liveSession.sessionName = 'Alpha';

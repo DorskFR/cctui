@@ -1,3 +1,4 @@
+import type { VoiceOverride } from "@bindings/VoiceOverride";
 import { browser } from "$app/env";
 import { api, ApiError } from "./api";
 import { auth } from "./auth.svelte";
@@ -575,6 +576,8 @@ export interface VoiceSettings {
   voiceMute: boolean;
   /** The sessions the user talks with, each a bubble on every page. */
   sessions: VoiceCall[];
+  /** What was last picked in a folder, by machine and folder, newest last. */
+  folders: Record<string, VoiceOverride>;
   /** How long after the user stops talking a held live reply starts. */
   replyDelayMs: number;
   /** Silence that ends a live voice utterance; one of `END_OF_TURN_MS`. */
@@ -596,6 +599,7 @@ export const DEFAULT_VOICE: VoiceSettings = {
   sentSound: true,
   voiceMute: true,
   sessions: [],
+  folders: {},
   replyDelayMs: 1000,
   endOfTurnMs: 2000,
   spokenStyle: "brief",
@@ -612,6 +616,21 @@ function mergeSpeeds(raw: unknown): Record<string, number> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   return Object.fromEntries(
     Object.entries(raw).filter(([voice, speed]) => voice.trim() && playable(speed)),
+  );
+}
+
+const MAX_VOICE_FOLDERS = 50;
+
+function mergeFolders(raw: unknown): Record<string, VoiceOverride> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  return Object.fromEntries(
+    Object.entries(raw as Record<string, Partial<VoiceOverride> | null>)
+      .map(([folder, o]) => [folder, {
+        voice: typeof o?.voice === "string" && o.voice.trim() ? o.voice.trim() : null,
+        speed: playable(o?.speed) ? Number(o?.speed) : null,
+      }] as const)
+      .filter(([, o]) => o.voice || o.speed)
+      .slice(-MAX_VOICE_FOLDERS),
   );
 }
 
@@ -646,6 +665,7 @@ export function mergeVoice(
     sentSound: raw.sentSound !== false,
     voiceMute: raw.voiceMute !== false,
     sessions: mergeVoiceCalls(raw.sessions),
+    folders: mergeFolders(raw.folders),
     replyDelayMs:
       Number.isInteger(replyDelayMs) && replyDelayMs >= 0 && replyDelayMs <= MAX_REPLY_DELAY_MS
         ? replyDelayMs

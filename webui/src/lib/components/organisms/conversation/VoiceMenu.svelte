@@ -33,8 +33,8 @@
 
 	const qc = useQueryClient();
 	const config = useVoiceConfig();
-	const over = $derived(session ? sessionVoices.override(session.id, session.voice_override) : null);
-	const own = $derived(session ? sessionVoices.own(session.id, session.voice_override) : undefined);
+	const spoken = $derived(session ? sessionVoices.resolve(session.id, session.voice_override) : null);
+	const own = $derived(spoken?.voice ?? undefined);
 	const account = $derived(settings.voice.voice || config.data?.tts_voice || '');
 	const caps = $derived(voiceCaps(config.data));
 	const speaks = $derived(session && caps.tts);
@@ -95,13 +95,13 @@
 						value={own}
 						none={byDefault(account)}
 						label={m.settings_voice_voice_label()}
-						onpick={(voice) => void save({ voice: voice || null, speed: over?.speed ?? null })}
+						onpick={(voice) => void save({ voice: voice || null, speed: spoken?.speed ?? null })}
 					/>
 				</div>
 				<div class="line">
 					<Text size="sm">{m.voice_menu_speed()}</Text>
 					<SpeedSelect
-						value={over?.speed ?? null}
+						value={spoken?.speed ?? null}
 						none={byDefault(`${settings.voice.speed}×`)}
 						label={m.voice_menu_speed()}
 						onpick={(speed) => void save({ voice: own ?? null, speed })}
