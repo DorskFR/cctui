@@ -577,4 +577,13 @@ async fn a_preset_lane_bound_to_a_dead_working_session_is_claimed_for_a_fresh_sp
     };
     assert_eq!(plan(3600, OnStale::New, Some(&current), None), Plan::Spawn);
     release_lane(&pool, lane_id, held.claim_token).await.unwrap();
+
+    sqlx::query(
+        "UPDATE inbox_events SET not_before = now() - interval '2 days' WHERE lane_id = $1",
+    )
+    .bind(lane_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(claim_lanes(&pool, 10, only(lane_id)).await.unwrap().is_empty());
 }

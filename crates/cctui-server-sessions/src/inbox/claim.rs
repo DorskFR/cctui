@@ -148,10 +148,10 @@ macro_rules! can_take_event_sql {
             waits_for_the_machine_sql!(),
             " AND ",
             followup_lane_age_sql!(),
-            " AND (CASE WHEN s.status = 'archived' THEN \
+            " AND (CASE WHEN s.status = 'archived' AND l.preset_id IS NULL THEN \
                 (s.soft_limit_reason IS NULL AND NOT ",
             busy_or_asking_sql!(),
-            ") ELSE (s.id IS NULL OR s.status IN ('ended', 'failed') \
+            ") ELSE (s.id IS NULL OR s.status IN ('ended', 'archived', 'failed') \
                 OR (s.status = 'inactive' AND ",
             turn_cut_off_sql!(),
             ") \
