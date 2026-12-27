@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { nameForVoice, SESSIONS, stubDrawer } from './drawer.fixture';
+import { nameForVoice, SESSIONS, stubDrawer, visit } from './drawer.fixture';
 import { resize, watch } from './tiles.fixture';
 
 const SHOTS = process.env.VOICE_SHOTS_DIR;
@@ -78,7 +78,7 @@ async function setup(page: Page) {
 			if (typeof m === 'string' && m.includes('"type":"mode"')) server.modes.push(JSON.parse(m));
 		});
 	});
-	return { puts, server, saved: () => saved };
+	return { puts, server, sessions, saved: () => saved };
 }
 
 const menu = (page: Page) => page.locator('[data-journey="voice-menu"]');
@@ -96,6 +96,47 @@ for (const { name, use, small } of [
 ]) {
 	test.describe(name, () => {
 		test.use(use);
+
+		test('the start sheet, the menu and the bubble say the same, and the default picked is the default', async ({ page }) => {
+			test.setTimeout(60_000);
+			const { puts, server, sessions } = await setup(page);
+			sessions[1].voice_override = { voice: 'juno', speed: 1.5 };
+			const shot = async (id: string) => {
+				if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}-${id}.png` });
+			};
+			await openSession(page);
+			await openMenu(page);
+			await expect(menu(page).getByLabel('Voice', { exact: true })).toHaveValue('juno');
+			await expect(menu(page).getByLabel('Speed')).toHaveValue('1.5');
+			await shot('drawer-menu');
+			await menu(page).getByRole('radio', { name: 'Voice' }).click();
+			const sheet = page.locator('dialog[open]:has(#voice-name)');
+			await sheet.locator('input').first().fill('Work');
+			await page.waitForTimeout(500);
+			await shot('sheet');
+			await expect(sheet.getByLabel('Voice', { exact: true })).toHaveValue('juno');
+			await expect(sheet.getByLabel('Speed')).toHaveValue('1.5');
+			await expect(sheet).toContainText('Last used in this session');
+			await sheet.getByLabel('Voice', { exact: true }).selectOption('');
+			await sheet.getByLabel('Speed').selectOption('0.75');
+			await sheet.getByRole('button', { name: 'Start talking' }).click();
+			await expect(page.locator('[data-journey="voice-live"]')).toContainText('Listening', { timeout: 30_000 });
+			await expect.poll(() => puts).toEqual([{ voice: null, speed: 0.75 }]);
+			expect(server.modes[0], 'it speaks with the default').toMatchObject({ voice: null });
+			await openMenu(page);
+			await expect(menu(page).getByLabel('Voice', { exact: true })).toHaveValue('');
+			await expect(menu(page).getByLabel('Speed')).toHaveValue('0.75');
+			await page.keyboard.press('Escape');
+
+			await visit(page, '/sessions');
+			const bubble = page.locator(`[data-journey="voice-bubbles"] [data-session="${S.id}"]`);
+			await bubble.getByRole('button').first().click();
+			const panel = page.locator('[data-journey="voice-bubbles"]');
+			await expect(panel.getByLabel('Speed')).toHaveValue('0.75');
+			await expect(panel.getByLabel('Voice', { exact: true })).toHaveValue('');
+			await page.waitForTimeout(400);
+			await shot('bubble');
+		});
 
 		test('voice, speed and microphone are changed during live voice, which goes on', async ({ page }) => {
 			test.setTimeout(60_000);

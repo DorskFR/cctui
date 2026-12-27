@@ -35,7 +35,9 @@
 		readSpawnSlot,
 		LAST_DOCKED_SESSION
 	} from '#lib/drafts.ts';
+	import { attention } from '#lib/attention.svelte.ts';
 	import { notify } from '#lib/notify.svelte.ts';
+	import { markWhileRead } from '#lib/readMarks.svelte.ts';
 	import { displayNameOf } from '#lib/sessionName.ts';
 	import { parseViewMode } from '#lib/sessionsView.svelte.ts';
 	import { settings } from '#lib/settings.svelte.ts';
@@ -279,16 +281,18 @@
 
 	// Unread tracking: mark every on-screen session's messages seen server-side,
 	// then refetch so its badge drops to zero. `changeTick` re-runs it as new
-	// messages stream in while a pane stays open, keeping those sessions at zero
-	// instead of re-accumulating unread.
-	$effect(() => {
-		void ws.changeTick;
-		const ids = [...notify.openSessionIds];
-		if (ids.length === 0) return;
-		void Promise.allSettled(ids.map((id) => actions.markSeen(id))).then(() =>
-			invalidateSessions()
-		);
-	});
+	// messages stream in while a pane stays open.
+	markWhileRead(
+		attention,
+		() => {
+			void ws.changeTick;
+			return [...notify.openSessionIds];
+		},
+		(ids) =>
+			void Promise.allSettled(ids.map((id) => actions.markSeen(id))).then(() =>
+				invalidateSessions()
+			)
+	);
 
 	// A clicked notification asks us to open its session's drawer; `openById`
 	// falls back to fetching it when it's in no loaded list.
