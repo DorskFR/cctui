@@ -794,9 +794,7 @@ async fn spawn<S: SessionsContext>(
         Err(reason) => return Ok(Outcome::Dead(reason.to_owned())),
     };
     if matches!(plan, Plan::Followup { .. }) && !super::claim::batch_followup_is_fresh(events) {
-        return Ok(Outcome::Dead(
-            "the inbox event is more than 24 hours past its delivery time".into(),
-        ));
+        return Ok(Outcome::Dead(super::claim::OVERDUE.into()));
     }
     let op = match begin_followup(state.pool(), preset, plan, batch_id, &ask).await? {
         Ok(op) => op,

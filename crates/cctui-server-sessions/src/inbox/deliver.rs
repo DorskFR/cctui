@@ -346,6 +346,20 @@ pub async fn deliver_due_within<S: SessionsContext>(
     filter: LaneFilter,
     wait: std::time::Duration,
 ) {
+    match claim::drop_overdue(state.pool(), filter).await {
+        Ok(dropped) => {
+            for (lane, batch_id) in dropped {
+                tracing::warn!(%lane, %batch_id, "inbox events dead-lettered: overdue");
+                let notice = super::guards::dead_after_refusal;
+                match notice(state.pool(), batch_id, claim::OVERDUE).await {
+                    Ok(Some(notice)) => super::guards::alert(state, notice),
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!(%lane, "overdue inbox events not announced: {e}"),
+                }
+            }
+        }
+        Err(e) => tracing::warn!("dropping overdue inbox events failed: {e}"),
+    }
     let lanes = match claim::claim_lanes(state.pool(), limit, filter).await {
         Ok(lanes) => lanes,
         Err(e) => {

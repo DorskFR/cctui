@@ -294,9 +294,6 @@ async fn follow_up<S: SessionsContext>(
     ask_picks: Option<&[Vec<usize>]>,
     key: &str,
 ) -> Result<Option<crate::auto_followup::Followed>, AppError> {
-    if caller.is_none() && !claim::followup_is_fresh(row.deliver_at, Utc::now()) {
-        return Ok(None);
-    }
     let msg = crate::auto_followup::cold::Message { text, ask_picks, key: Some(key) };
     let cold = crate::auto_followup::cold::route(state, caller, row.user_id, &row.session_id, msg);
     if let Some(followed) = cold.await? {

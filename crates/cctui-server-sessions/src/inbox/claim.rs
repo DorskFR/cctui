@@ -8,7 +8,8 @@ use crate::outbox::{CLAIM_LEASE_SECS, MAX_ATTEMPTS, Retry, retry_after_failure};
 /// The most events of one turn on a lane without a preset, which sets its own.
 pub const MAX_BATCH: i64 = 20;
 
-/// A queued event can start a follow-up for 24 hours after its scheduled delivery.
+/// An event can start a follow-up for 24 hours after its scheduled delivery. What a person
+/// wrote has no such limit.
 pub(crate) const FOLLOWUP_MAX_AGE: chrono::TimeDelta = chrono::TimeDelta::hours(24);
 
 pub(crate) fn followup_is_fresh(deliver_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
@@ -17,8 +18,21 @@ pub(crate) fn followup_is_fresh(deliver_at: DateTime<Utc>, now: DateTime<Utc>) -
 
 pub(super) fn batch_followup_is_fresh(events: &[BatchEvent]) -> bool {
     let now = Utc::now();
-    events.iter().all(|event| followup_is_fresh(event.not_before, now))
+    events.iter().all(|event| {
+        event.source == super::Source::Human.as_str() || followup_is_fresh(event.not_before, now)
+    })
 }
+
+/// Why an event that was too old is `dead`.
+pub const OVERDUE: &str = "more than 24 hours past its delivery time, and delivering it would \
+     start a follow-up of an archived session. Retry it to send it anyway.";
+
+/// SQL: delivering event `e` would start a follow-up it is too old for: its session is
+/// archived or gone. In a live session it still counts, also in a live follow-up. A batch
+/// tried before is left to its delivery, which first looks whether that attempt landed.
+const OVERDUE_SQL: &str = "e.source <> 'human' AND e.batch_id IS NULL \
+    AND e.not_before < now() - $1::bigint * interval '1 second' \
+    AND (s.status = 'archived' OR (s.id IS NULL AND l.key LIKE 'session:%'))";
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct ClaimedLane {
@@ -113,30 +127,6 @@ macro_rules! waits_for_the_machine_sql {
     };
 }
 
-/// SQL: age is measured from the scheduled delivery time, including on retries.
-/// Keep a stranded batch together if any of its pending events has aged out.
-macro_rules! fresh_batch_sql {
-    () => {
-        "(e.not_before >= now() - $6::bigint * interval '1 second' \
-          AND NOT EXISTS (SELECT 1 FROM inbox_events o WHERE o.batch_id = e.batch_id \
-                    AND o.status IN ('pending', 'claimed') \
-                    AND o.not_before < now() - $6::bigint * interval '1 second'))"
-    };
-}
-
-/// The session lane keeps its original key while a follow-up is starting
-/// and after adopting it. A follow-up must never inherit an overdue backlog.
-macro_rules! followup_lane_age_sql {
-    () => {
-        concat!(
-            "((s.status IS DISTINCT FROM 'archived' \
-              AND (l.key NOT LIKE 'session:%' OR l.key IS NOT DISTINCT FROM ('session:' || l.session_id))) OR ",
-            fresh_batch_sql!(),
-            ")"
-        )
-    };
-}
-
 /// Apply the same gate when taking the lane and when taking its events. A turn
 /// can start after the lane was taken, including in an inactive session whose
 /// daemon has not sent a fresh heartbeat yet. A turn that was cut off holds nothing,
@@ -146,12 +136,7 @@ macro_rules! can_take_event_sql {
         concat!(
             "(NOT ",
             waits_for_the_machine_sql!(),
-            " AND ",
-            followup_lane_age_sql!(),
-            " AND (CASE WHEN s.status = 'archived' AND l.preset_id IS NULL THEN \
-                (s.soft_limit_reason IS NULL AND NOT ",
-            busy_or_asking_sql!(),
-            ") ELSE (s.id IS NULL OR s.status IN ('ended', 'archived', 'failed') \
+            " AND (s.id IS NULL OR s.status IN ('ended', 'archived', 'failed') \
                 OR (s.status = 'inactive' AND ",
             turn_cut_off_sql!(),
             ") \
@@ -163,12 +148,46 @@ macro_rules! can_take_event_sql {
             busy_or_asking_sql!(),
             " OR ",
             passes_a_question_sql!(),
-            "))) END))"
+            "))))"
         )
     };
 }
 
+/// Dead-letters what is too old to start a follow-up, before the lanes are taken, so that
+/// it neither waits unseen nor takes a fresh event of its lane down with it. The lanes, one
+/// batch for each.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn drop_overdue(pool: &PgPool, filter: LaneFilter) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "WITH overdue AS ( \
+            SELECT e.id, e.lane_id FROM inbox_events e \
+            JOIN inbox_lanes l ON l.id = e.lane_id \
+            LEFT JOIN sessions s ON s.id = l.session_id \
+            WHERE e.status = 'pending' AND NOT l.paused \
+              AND (l.claimed_until IS NULL OR l.claimed_until < now()) \
+              AND ($2::uuid IS NULL OR l.id = $2) \
+              AND ($3::uuid IS NULL OR s.machine_uuid = $3) \
+              AND {OVERDUE_SQL} \
+            FOR UPDATE OF e SKIP LOCKED), \
+         batches AS ( \
+            SELECT lane_id, gen_random_uuid() AS batch_id FROM overdue GROUP BY lane_id), \
+         dropped AS ( \
+            UPDATE inbox_events e SET status = 'dead', last_error = $4, batch_id = b.batch_id \
+            FROM overdue o JOIN batches b ON b.lane_id = o.lane_id WHERE e.id = o.id \
+            RETURNING e.lane_id, e.batch_id) \
+         SELECT DISTINCT lane_id, batch_id FROM dropped",
+    )))
+    .bind(FOLLOWUP_MAX_AGE.num_seconds())
+    .bind(filter.lane)
+    .bind(filter.machine)
+    .bind(OVERDUE)
+    .fetch_all(pool)
+    .await
+}
+
 /// The outer lease predicate is what keeps two replicas from both winning a lane.
+/// The mid-turn gates read only a live session: a dead one keeps whatever
+/// `agent_state` it last reported, and its lane resolves to a fresh run anyway.
 const CLAIM_LANES_SQL: &str = concat!(
     "WITH due AS ( \
         SELECT l.id FROM inbox_lanes l \
@@ -210,7 +229,6 @@ pub async fn claim_lanes(
         .bind(filter.machine)
         .bind(cctui_server_kernel::dispatch_types::ONLINE_SECS)
         .bind(CLAIM_LEASE_SECS)
-        .bind(FOLLOWUP_MAX_AGE.num_seconds())
         .fetch_all(pool)
         .await
 }
@@ -259,7 +277,6 @@ pub async fn claim_batch(pool: &PgPool, lane_id: Uuid) -> sqlx::Result<Vec<Batch
         .bind(Uuid::new_v4())
         .bind(CLAIM_LEASE_SECS)
         .bind(Uuid::new_v4())
-        .bind(FOLLOWUP_MAX_AGE.num_seconds())
         .fetch_all(pool)
         .await?;
     events.sort_by_key(|e| e.seq);
