@@ -81,6 +81,7 @@ pub async fn spawn_session<S: SessionsContext>(
     })?;
 
     log_start("spawn", kind.as_deref(), &ctx, req.permission_mode);
+    refuse_wider(kind.as_deref(), &ctx, req.permission_mode)?;
     // Draft: stage the spawn payload as a `draft` session row and stop
     // — no env minted, no daemon dispatch, no model turn. Launched later via
     // `POST /sessions/{id}/launch`, which re-reads the files from the blob store.
@@ -128,6 +129,41 @@ pub(crate) fn log_start(
         KeyKind::Client(_) => "client",
     };
     tracing::info!(route, key_kind, ?mode, "session start asked for");
+}
+
+/// An agent can read the key of the machine it runs on, and the key does not say
+/// in which session that agent runs. So it starts none that is freer than the
+/// strictest: else an agent that has to ask could start one that does not.
+/// A start that names no mode would get a default that may be freer.
+pub(crate) fn refuse_wider(
+    kind: Option<&crate::auth::KeyKind>,
+    ctx: &AuthContext,
+    mode: Option<cctui_proto::adapter::PermissionMode>,
+) -> Result<(), AppError> {
+    use crate::auth::KeyKind;
+    use cctui_proto::adapter::PermissionMode;
+    let inferred = KeyKind::inferred(ctx);
+    let machine = *kind.unwrap_or(&inferred) == KeyKind::Machine;
+    if !machine || mode.is_some_and(|mode| mode.within(PermissionMode::Ask)) {
+        return Ok(());
+    }
+    Err(AppError::forbidden(
+        "a machine's key starts sessions in ask mode only; name that mode, or use a key of your own",
+    ))
+}
+
+#[tracing::instrument(target = "otel", skip_all)]
+async fn draft_mode(
+    pool: &sqlx::PgPool,
+    draft: &str,
+) -> sqlx::Result<Option<cctui_proto::adapter::PermissionMode>> {
+    let mode: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT metadata->'draft'->>'permission_mode' FROM sessions WHERE id = $1",
+    )
+    .bind(draft)
+    .fetch_optional(pool)
+    .await?;
+    Ok(mode.flatten().as_deref().and_then(cctui_proto::adapter::PermissionMode::from_session_label))
 }
 
 pub fn copy_uploads(raw: &[crate::uploads::RawUpload]) -> Vec<crate::uploads::RawUpload> {
@@ -1126,10 +1162,12 @@ pub fn unseal_draft_prompt(
 pub async fn launch_draft<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(session_id): Path<String>,
     headers: axum::http::HeaderMap,
     Json(launch): Json<LaunchRequest>,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
+    refuse_wider(kind.as_deref(), &ctx, draft_mode(state.pool(), &session_id).await?)?;
     let confirmed_machine =
         headers.get(sharing::SHARING_CONFIRM_HEADER).and_then(|v| v.to_str().ok());
     launch_draft_confirmed(&state, &ctx, &session_id, launch.env, confirmed_machine).await
@@ -1395,9 +1433,11 @@ pub async fn replace_draft_attachments<B: SessionsBlobs>(
 pub async fn schedule_draft_launch<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(session_id): Path<String>,
     Json(body): Json<ScheduleLaunchRequest>,
 ) -> Result<StatusCode, AppError> {
+    refuse_wider(kind.as_deref(), &ctx, draft_mode(state.pool(), &session_id).await?)?;
     require_spawn(&ctx).map_err(|(code, Json(e))| AppError::new(code, e.error))?;
     let at = crate::scheduled_messages::parse_deliver_at(&body.launch_at, chrono::Utc::now())
         .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -1576,6 +1616,29 @@ pub async fn get_machine_commands<S: SessionsContext>(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_machines_key_starts_nothing_freer_than_ask() {
+        use crate::auth::KeyKind;
+        use cctui_proto::adapter::PermissionMode;
+        let ctx = |machine_id| AuthContext {
+            user_id: Uuid::nil(),
+            key_id: Uuid::nil(),
+            machine_id,
+            scopes: crate::auth::Scope::all().into_iter().collect(),
+            expires_at: None,
+        };
+        let modes = || PermissionMode::ALL.into_iter().map(Some).chain([None]);
+        let allowed = |kind: Option<KeyKind>, machine| -> Vec<Option<PermissionMode>> {
+            let ctx = ctx(machine);
+            modes().filter(|mode| refuse_wider(kind.as_ref(), &ctx, *mode).is_ok()).collect()
+        };
+        let machine = Some(Uuid::nil());
+        assert_eq!(allowed(Some(KeyKind::Machine), machine), [Some(PermissionMode::Ask)]);
+        assert_eq!(allowed(None, machine), [Some(PermissionMode::Ask)]);
+        assert_eq!(allowed(Some(KeyKind::Human), None), modes().collect::<Vec<_>>());
+    }
     use uuid::Uuid;
 
     use crate::auth::{AuthContext, Scope};

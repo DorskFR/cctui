@@ -194,10 +194,12 @@ impl Launcher {
         // `/clear`/`/compact` rotate the live conversation into the id recorded
         // in `resumeSessionId`; resuming the stale spawn id would fork the
         // conversation back at the pre-reset state. When state.json is
-        // gone, fall back to the id/cwd the server passed from its DB row.
+        // gone, fall back to the id kept while it ran, then to the id/cwd the
+        // server passed from its DB row.
         let session_id = st
             .as_ref()
             .and_then(|s| s.resume_session_id.clone().or_else(|| s.session_id.clone()))
+            .or_else(|| super::conversation::kept_for(short, local_id, seal_key))
             .or_else(|| fallback_session_id.map(str::to_owned))
             .ok_or_else(|| {
                 anyhow::anyhow!("no session id on disk or from caller to resume {short}")

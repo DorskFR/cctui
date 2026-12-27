@@ -793,7 +793,7 @@ fn policy_mac(key: &str, short: &str, policy: &serde_json::Value) -> [u8; 32] {
     hmac_sha256(key.as_bytes(), &[b"cctui-hook-policy\0", short.as_bytes(), b"\0", &body])
 }
 
-fn hmac_sha256(key: &[u8], message: &[&[u8]]) -> [u8; 32] {
+pub(super) fn hmac_sha256(key: &[u8], message: &[&[u8]]) -> [u8; 32] {
     use hmac::Mac as _;
     let mut mac =
         hmac::Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC takes any key length");
@@ -803,7 +803,7 @@ fn hmac_sha256(key: &[u8], message: &[&[u8]]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
-fn same_mac(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn same_mac(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -924,7 +924,16 @@ pub(super) fn launched_variant(
 ) -> Option<String> {
     let model = recover_launch_flags_in(&config_root()?, short, seal_key).ok()??.model?;
     let (base, _) = model.split_once('[')?;
-    (running == Some(base) || running == Some(&model)).then_some(model)
+    let running = running?;
+    (running == base || running == model || is_alias_of(base, running)).then_some(model)
+}
+
+/// Whether `alias` (`opus`) is the family of the full name `model` (`claude-opus-5-6`).
+fn is_alias_of(alias: &str, model: &str) -> bool {
+    model
+        .strip_prefix("claude-")
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(f, _)| f == alias)
 }
 
 /// The first answer of a plan card is a choice made in cctui, like the launch mode: `mode`, which
@@ -1583,6 +1592,14 @@ mod tests {
             ("vari0002", "opus[1m]", Some("sonnet"), None),
             ("vari0003", "opus[1m]", None, None),
             ("vari0004", "opus", Some("opus"), None),
+            ("vari0005", "opus[1m]", Some("claude-opus-5-6"), Some("opus[1m]")),
+            ("vari0006", "opus[1m]", Some("claude-sonnet-5-6"), None),
+            (
+                "vari0007",
+                "claude-opus-5-6[1m]",
+                Some("claude-opus-5-6"),
+                Some("claude-opus-5-6[1m]"),
+            ),
         ] {
             let flags = LaunchFlags { model: Some(launched.to_owned()), ..LaunchFlags::default() };
             keep_launch_flags(tmp.path(), short, &flags, Some(SEAL_KEY));

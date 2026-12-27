@@ -869,3 +869,100 @@ async fn a_dispatcher_registers_only_its_own_worker_keys() {
         cctui_server_dispatch::dispatch_identity::register(State(state), headers, Json(req)).await;
     assert!(registered.is_err(), "a user key is not this dispatcher's worker key");
 }
+
+/// An agent can read the key of its machine: whatever starts a session with it, or decides how
+/// one will start, stays in ask mode.
+#[tokio::test]
+async fn no_route_starts_a_freer_session_with_a_machines_key() {
+    use axum::extract::{Path, State};
+    use axum::{Extension, Json};
+    use cctui_proto::adapter::PermissionMode;
+    use cctui_proto::api::followup::{FollowupReason, FollowupRequest};
+    use cctui_server_kernel::auth::KeyKind;
+    use cctui_server_kernel::store::chosen_mode;
+    use cctui_server_sessions::routes::{sessions, spawn};
+
+    let Some(p) = PresetOwner::new("machine_key_starts_ask_only").await else { return };
+    let pool = p.state.pool.clone();
+    let scopes = [Scope::Read, Scope::Spawn];
+    let (state, ctx) = (|| State(p.state.clone()), || Extension(p.ctx(&scopes)));
+    let as_machine = || Some(Extension(KeyKind::Machine));
+    let refused = |e: Option<cctui_server_kernel::error::AppError>| {
+        e.is_some_and(|e| format!("{e:?}").contains("a machine's key starts sessions in ask"))
+    };
+    let row = async |status: &str, mode: &str| -> String {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO sessions (id, machine_id, machine_uuid, user_id, working_dir, status, \
+                 adapter_id, permission_mode, metadata) \
+             VALUES ($1, $2, $3, $4, '/w', $5, 'claude-code', $6, \
+                 jsonb_build_object('draft', jsonb_build_object('permission_mode', $6::text)))",
+        )
+        .bind(&id)
+        .bind(p.owner.machine.to_string())
+        .bind(p.owner.machine)
+        .bind(p.owner.user)
+        .bind(status)
+        .bind(mode)
+        .execute(&pool)
+        .await
+        .unwrap();
+        id
+    };
+    for (mode, free) in [("ask", false), ("auto", true), ("yolo", true), ("whip", true)] {
+        let session = row("active", mode).await;
+        let draft = row("draft", mode).await;
+        let request: cctui_proto::api::SpawnRequest = serde_json::from_value(serde_json::json!({
+            "machine_id": p.owner.machine, "working_dir": "/w", "permission_mode": mode,
+        }))
+        .unwrap();
+        let followup = FollowupRequest {
+            instruction: "go on".into(),
+            reason: FollowupReason::Manual,
+            archive_source: false,
+            idempotency_key: Uuid::new_v4().to_string(),
+        };
+        let at = cctui_proto::api::ScheduleLaunchRequest {
+            launch_at: (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339(),
+        };
+        let headers = axum::http::HeaderMap::new;
+        let id = || Path(draft.clone());
+        let source = Path(session.clone());
+        let create = cctui_server_sessions::followup_op::create;
+        let results = [
+            ("follow-up", create(state(), ctx(), as_machine(), source, Json(followup)).await.err()),
+            (
+                "edit draft",
+                sessions::update_draft(state(), ctx(), as_machine(), id(), Json(request))
+                    .await
+                    .err(),
+            ),
+            (
+                "schedule draft",
+                spawn::schedule_draft_launch(state(), ctx(), as_machine(), id(), Json(at))
+                    .await
+                    .err(),
+            ),
+            (
+                "launch draft",
+                spawn::launch_draft(
+                    state(),
+                    ctx(),
+                    as_machine(),
+                    id(),
+                    headers(),
+                    Json(cctui_proto::api::LaunchRequest::default()),
+                )
+                .await
+                .err(),
+            ),
+        ];
+        for (route, error) in results {
+            assert_eq!(refused(error), free, "{route} in {mode}");
+        }
+    }
+    // A session chosen as ask gives on ask, however it runs now.
+    let slipped = row("active", "yolo").await;
+    chosen_mode::keep(&pool, &slipped, PermissionMode::Ask).await.unwrap();
+    assert_eq!(chosen_mode::given(&pool, &slipped).await.unwrap(), Some(PermissionMode::Ask));
+}

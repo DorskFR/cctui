@@ -594,7 +594,7 @@ fn session_status(
 /// Claude's `--permission-mode` vocabulary. `plan` has no [`PermissionMode`]
 /// counterpart, so it falls through to the marker path rather than being
 /// misreported as one of the postures cctui can actually spawn.
-fn permission_mode_from_claude(raw: &str) -> Option<PermissionMode> {
+pub(super) fn permission_mode_from_claude(raw: &str) -> Option<PermissionMode> {
     match raw {
         "bypassPermissions" => Some(PermissionMode::Yolo),
         "auto" | "acceptEdits" => Some(PermissionMode::Auto),

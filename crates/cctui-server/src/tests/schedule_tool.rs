@@ -1054,6 +1054,7 @@ async fn what_an_agent_started_at_a_time_does_not_schedule_on() {
             let _ = cctui_server_sessions::routes::sessions::update_draft(
                 State(p.state.clone()),
                 ctx,
+                None,
                 Path(draft.clone()),
                 req,
             )

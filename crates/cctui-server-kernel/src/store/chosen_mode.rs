@@ -36,6 +36,20 @@ pub const fn label(mode: PermissionMode) -> &'static str {
     }
 }
 
+/// The mode `session_id` gives on.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn given(pool: &PgPool, session_id: &str) -> sqlx::Result<Option<PermissionMode>> {
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(concat!(
+        "SELECT ",
+        chosen_mode_sql!("s"),
+        ", s.permission_mode FROM sessions s WHERE s.id = $1",
+    ))
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|(chosen, ran)| PermissionMode::to_give(chosen.as_deref(), ran.as_deref())))
+}
+
 /// The person approved a plan with a freer mode on a card of cctui. Never a stricter one, and
 /// nothing where no mode was recorded.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]

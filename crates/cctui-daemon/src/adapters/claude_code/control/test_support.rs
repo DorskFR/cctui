@@ -82,6 +82,7 @@ pub(super) fn managed_ask_settings() -> serde_json::Value {
 
 pub(super) fn snap(short: &str, state: &str, name: Option<&str>) -> LiveSnapshot {
     LiveSnapshot {
+        pid: None,
         short: short.into(),
         session_id: Some(format!("{short}-uuid")),
         session_id_camel: None,
