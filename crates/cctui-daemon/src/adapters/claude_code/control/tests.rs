@@ -776,6 +776,8 @@ async fn a_resume_relaunches_with_the_agent_relay_keyed_by_the_cctui_session() {
     let _root = ConfigRootOverride::set(&tmp.path().join("cfg"));
     let body = serde_json::to_string(&cctui_proto::api::GatewayEnvResponse {
         account_bound: false,
+        model: Some("claude-opus-5-6".to_owned()),
+        effort: Some("low".to_owned()),
         spawn_capability: Some(cctui_proto::api::SpawnCapability {
             adapters: vec!["claude-code".to_owned()],
             ..Default::default()
@@ -825,6 +827,9 @@ async fn a_resume_relaunches_with_the_agent_relay_keyed_by_the_cctui_session() {
         settings.contains("mcp-wait") && settings.contains(local_id),
         "SessionStart waits for the relay: {settings}"
     );
+    let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(settings["effortLevel"], "low", "the effort comes back, there is no state.json");
+    assert_eq!(settings["model"], json!(null), "the server's name of it may lack its variant");
     std::fs::remove_dir_all(d.cfg.jobs_root.parent().unwrap()).unwrap();
 }
 

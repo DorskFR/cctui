@@ -909,6 +909,22 @@ pub(super) fn chosen_mode(
     Ok(recover_launch_flags_in(&root, short, seal_key)?.and_then(|f| f.permission_flag))
 }
 
+pub(super) fn launched_effort(short: &str, seal_key: Option<&str>) -> Option<String> {
+    recover_launch_flags_in(&config_root()?, short, seal_key).ok()??.effort
+}
+
+/// The launch model where it names a variant (`[1m]`), which neither the conversation nor the
+/// server records. Not once the session runs on another model.
+pub(super) fn launched_variant(
+    short: &str,
+    seal_key: Option<&str>,
+    running: Option<&str>,
+) -> Option<String> {
+    let model = recover_launch_flags_in(&config_root()?, short, seal_key).ok()??.model?;
+    let (base, _) = model.split_once('[')?;
+    (running == Some(base) || running == Some(&model)).then_some(model)
+}
+
 /// The first answer of a plan card is a choice made in cctui, like the launch mode: `mode`, which
 /// Claude Code goes on in, outlives a restart.
 pub(super) fn choose_mode(short: &str, mode: &str, seal_key: Option<&str>) {
@@ -1542,6 +1558,34 @@ mod tests {
             (None, "acceptEdits"),
         ] {
             assert_eq!(plan_mode_on_screen(screen.as_deref()), want, "{screen:?}");
+        }
+    }
+
+    #[test]
+    fn the_launch_effort_is_kept_for_a_server_that_names_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _root = ConfigRootOverride::set(tmp.path());
+        let flags = LaunchFlags { effort: Some("max".to_owned()), ..LaunchFlags::default() };
+        keep_launch_flags(tmp.path(), "effo0001", &flags, Some(SEAL_KEY));
+        assert_eq!(launched_effort("effo0001", Some(SEAL_KEY)).as_deref(), Some("max"));
+        assert_eq!(launched_effort("effo0001", Some("another key")), None);
+        assert_eq!(launched_effort("effo0002", Some(SEAL_KEY)), None);
+    }
+
+    #[test]
+    fn a_model_variant_comes_back_while_the_model_is_the_same() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _root = ConfigRootOverride::set(tmp.path());
+        for (short, launched, running, want) in [
+            ("vari0001", "opus[1m]", Some("opus"), Some("opus[1m]")),
+            ("vari0002", "opus[1m]", Some("sonnet"), None),
+            ("vari0003", "opus[1m]", None, None),
+            ("vari0004", "opus", Some("opus"), None),
+        ] {
+            let flags = LaunchFlags { model: Some(launched.to_owned()), ..LaunchFlags::default() };
+            keep_launch_flags(tmp.path(), short, &flags, Some(SEAL_KEY));
+            let got = launched_variant(short, Some(SEAL_KEY), running);
+            assert_eq!(got.as_deref(), want, "{launched} {running:?}");
         }
     }
 

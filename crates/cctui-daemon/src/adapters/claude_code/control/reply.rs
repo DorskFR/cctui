@@ -21,6 +21,9 @@ const OUT_OF_SIGHT_TEXT: &str = "cctui cannot see whether the last message was t
 const NOT_BACK_TEXT: &str = "Not delivered: the session was restarting and did not come back in \
      time. Send the last message again.";
 
+pub(super) const NOT_HERE_TEXT: &str = "Not delivered: this session cannot go on, because its \
+     conversation is no longer on the machine. Start a follow-up and send the last message there.";
+
 const NOT_STARTED_TEXT: &str = "Not delivered: the session could not be started again. Send the \
      last message again.";
 
@@ -265,17 +268,19 @@ impl Driver {
         self.note_turn(local_id, text, turn_id);
         self.note_delivered(local_id, text);
         // A hibernated session has left `short_by_session`, so derive the short
-        // from the session id. That resolves on any machine, so without the
-        // on-disk job check a misrouted reply would cold-resume a duplicate
-        // worker for another daemon's session.
+        // from the session id. That resolves on any machine, so without a trace
+        // of the session on disk a misrouted reply would cold-resume a duplicate
+        // worker for another daemon's session. Claude Code keeps no job folder
+        // for a session it served from a spare; the conversation is there.
         let short = if let Ok(short) = self.resolve_short(local_id) {
             short
         } else {
             let short = self.resolve_short_for_removal(local_id)?;
-            anyhow::ensure!(
-                self.cfg.jobs_root.join(&short).is_dir(),
-                "session {local_id} is not on this machine",
-            );
+            let here = self.cfg.jobs_root.join(&short).is_dir()
+                || transcript::launch_cwd(&self.cfg.projects_root, local_id).is_some();
+            if !here {
+                return Err(NotHere(local_id.to_owned()).into());
+            }
             short
         };
         Ok(self.reply_job_for(sock, &short, local_id, text, ask_picks, env))
@@ -776,15 +781,7 @@ impl ReplyJob {
     }
 
     async fn say_in_timeline(&self, text: &str) {
-        let payload = json!({
-            "role": "system_marker",
-            "marker": "cctui/message-stands",
-            "text": text,
-            "notice": true,
-            "at": chrono::Utc::now().timestamp_millis(),
-        });
-        let local_id = self.local_id.clone();
-        let said = AdapterEvent::Message { local_id, payload, turn_id: None };
+        let said = notice(&self.local_id, text);
         let _ = self.launcher.events.send(said).await;
     }
 
@@ -989,6 +986,23 @@ pub(super) fn ask_keystrokes(
 #[error("an ask form is open; the peer turn waits for it")]
 pub(super) struct AskOpened;
 
+/// What became of a message, for the conversation.
+pub(super) fn notice(local_id: &str, text: &str) -> AdapterEvent {
+    let payload = json!({
+        "role": "system_marker",
+        "marker": "cctui/message-stands",
+        "text": text,
+        "notice": true,
+        "at": chrono::Utc::now().timestamp_millis(),
+    });
+    AdapterEvent::Message { local_id: local_id.to_owned(), payload, turn_id: None }
+}
+
+/// Neither a job folder nor a conversation of the session is on this machine.
+#[derive(Debug, thiserror::Error)]
+#[error("session {0} is not on this machine")]
+pub(super) struct NotHere(String);
+
 /// The worker could not be started, so nothing was typed: trying again later
 /// cannot deliver the text twice.
 #[derive(Debug, thiserror::Error)]
@@ -998,6 +1012,20 @@ pub(super) struct WorkerDown(anyhow::Error);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_session_without_a_job_folder_is_known_by_its_conversation() {
+        let (d, _events) = super::super::test_support::driver();
+        let sock = std::path::Path::new("/run/none.sock");
+        let id = "deadbeef-0000-4000-8000-00000000000a";
+        let job = || d.reply_job(sock, id, "hello", None, std::collections::BTreeMap::new(), None);
+        let refused = job().err().expect("no trace of it here");
+        assert!(refused.is::<NotHere>(), "{refused}");
+        let filed = d.cfg.projects_root.join("-work-a");
+        std::fs::create_dir_all(&filed).unwrap();
+        std::fs::write(filed.join(format!("{id}.jsonl")), "{\"cwd\":\"/work/a\"}\n").unwrap();
+        assert!(job().is_ok(), "its conversation is here");
+    }
 
     #[test]
     fn ask_keystrokes_single_question_single_select() {
