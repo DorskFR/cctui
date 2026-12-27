@@ -603,6 +603,21 @@ fn permission_mode_from_claude(raw: &str) -> Option<PermissionMode> {
     }
 }
 
+/// The mode the transcript at `path` last reports after `from`, in Claude's words; `plan` is none. Looks at its last 8 MiB only.
+pub(super) fn last_mode(path: &std::path::Path, from: u64) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(8 << 20).max(from);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    tail.rsplit(|b| *b == b'\n').find_map(|line| {
+        let line: Value = serde_json::from_slice(line).ok()?;
+        let mode = line.get("permissionMode")?.as_str()?;
+        permission_mode_from_claude(mode).map(|_| mode.to_owned())
+    })
+}
+
 /// Last-value-wins session state, not a timeline event. A value that does not
 /// map stays a marker so the information is not simply lost. A `Title` goes
 /// only to a server that advertised `titles`; the `Status` name always does.
@@ -2711,6 +2726,23 @@ mod tests {
                 out[0]
             );
         }
+    }
+
+    #[test]
+    fn the_last_reported_mode_is_the_top_level_one() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let lines = [
+            json!({"type":"permission-mode","permissionMode":"bypassPermissions"}),
+            json!({"type":"user","permissionMode":"default"}),
+            json!({"type":"user","permissionMode":"plan"}),
+            json!({"type":"assistant","message":{"permissionMode":"bypassPermissions"}}),
+        ];
+        let text = lines.map(|l| l.to_string()).join("\n");
+        std::fs::write(tmp.path(), format!("{text}\n{{\"permissionMode\":\"auto")).unwrap();
+        assert_eq!(last_mode(tmp.path(), 0).as_deref(), Some("default"));
+        assert_eq!(last_mode(tmp.path(), 90), None, "nothing new names a mode");
+        std::fs::write(tmp.path(), "").unwrap();
+        assert_eq!(last_mode(tmp.path(), 0), None);
     }
 
     #[test]

@@ -493,9 +493,21 @@ impl ReplyJob {
                 .as_ref()
                 .and_then(|picks| questions.as_ref().and_then(|q| ask_keystrokes(q, picks)));
             if let Some(chunks) = native_picks {
+                let accepts_plan = questions.as_ref() == Some(&super::super::plan_form_questions())
+                    && self.ask_picks.as_deref() == Some(&[vec![0]]);
+                let plan_mode = if accepts_plan {
+                    let screen = socket::menu_on_screen(sock, short).await;
+                    Some(super::settings::plan_mode_on_screen(screen.as_deref()))
+                } else {
+                    None
+                };
                 match socket::attach_answer_keys(sock, short, &chunks).await {
                     Ok(()) => {
-                        tracing::info!(%short, "answered ask form natively via keystrokes");
+                        tracing::info!(%short, ?plan_mode, "answered ask form natively via keystrokes");
+                        if let Some(mode) = plan_mode {
+                            let key = self.launcher.machine_key.as_deref();
+                            super::settings::choose_mode(short, mode, key);
+                        }
                         // PostToolUse emits `resolved` too; this one drops the
                         // live card at once (idempotent client-side).
                         self.resolved().await;

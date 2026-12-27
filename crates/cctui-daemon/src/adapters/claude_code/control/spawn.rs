@@ -1,4 +1,6 @@
-use super::settings::{LaunchPolicy, ensure_hook_settings, with_daemon_path};
+use super::settings::{
+    LaunchPolicy, ensure_hook_settings, keep_spec_flags, resume_mode, with_daemon_path,
+};
 use super::{
     AdapterEvent, Arc, Context, DeferredDispatch, DispatchDoneTracker, Driver, Duration, EndReason,
     ForkParents, HookPosture, JobIds, LaunchArgs, LaunchEnv, Path, PathBuf, SpawnWatchdog,
@@ -148,6 +150,13 @@ impl Launcher {
         let seal_key = self.machine_key.as_deref();
         let posture = HookPosture::recover(short, seal_key, &launch)
             .with_context(|| format!("refusing to resume {short} without its hook policy"))?;
+        let mode = resume_mode(short, seal_key, posture.whip, &launch)
+            .with_context(|| format!("refusing to resume {short} without its permission mode"))?;
+        // The server has one name for `auto` and `acceptEdits`.
+        let reported = launch
+            .permission_mode
+            .map(cctui_proto::adapter::PermissionMode::claude_flag)
+            .filter(|before| (*before, mode.as_deref()) != ("auto", Some("acceptEdits")));
         let env = launch.env;
         let st = StateJson::read(&self.jobs_root, short);
         // The relay is keyed by the cctui session id the server bound the
@@ -168,7 +177,7 @@ impl Launcher {
             st.as_ref().and_then(|s| s.effort.as_deref()),
             launch.whip_phrases.as_ref(),
             relay_session,
-            LaunchPolicy { policy: posture.policy.as_ref(), seal_key },
+            LaunchPolicy { policy: posture.policy.as_ref(), seal_key, mode: mode.as_deref() },
         )?
         .to_string_lossy()
         .into_owned();
@@ -201,6 +210,7 @@ impl Launcher {
             settings_path: Some(settings_arg),
             plugin_dirs: launch.plugin_dirs,
             mcp_config,
+            permission_flag: mode.clone(),
             ..resume_launch(&session_id)
         };
         let ids = JobIds::existing(short, session_id);
@@ -215,6 +225,14 @@ impl Launcher {
             .await
             .with_context(|| format!("resume dispatch for hibernated session {short}"))?;
         tracing::info!(?resp, %short, %session_id, "resumed hibernated session via dispatch");
+        if let Some(text) = reported
+            .zip(mode.as_deref())
+            .and_then(|(before, now)| super::settings::stricter_again(before, now))
+            && super::settings::say_mode(short)
+        {
+            let payload = super::settings::mode_marker(&text);
+            let _ = self.events.send(crate::adapters::message(local_id, payload)).await;
+        }
         if served_by_spare(&resp) {
             super::super::canary::mark_spare(&session_id);
         }
@@ -726,8 +744,10 @@ impl Launcher {
             LaunchPolicy {
                 policy: spec.hook_policy.as_ref(),
                 seal_key: self.machine_key.as_deref(),
+                mode: spec.permission_mode.map(cctui_proto::adapter::PermissionMode::claude_flag),
             },
         )?;
+        keep_spec_flags(short, spec, self.machine_key.as_deref());
         launch.settings_path = Some(settings.to_string_lossy().into_owned());
         Ok(())
     }

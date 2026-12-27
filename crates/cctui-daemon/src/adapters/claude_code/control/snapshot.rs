@@ -287,9 +287,16 @@ impl Driver {
         if (!self.foreign_shorts.contains(&job.short) || job.source.as_deref() == Some("respawn"))
             && let Some(settings) =
                 super::settings::hook_settings_path(&format!("hook-settings-{}.json", job.short))
-            && super::settings::is_managed_gateway_settings(&settings, &local_id)
+            && super::settings::is_managed_settings(&settings, &local_id)
         {
-            match StateJson::repair_settings_flag(&self.cfg.jobs_root, &job.short, &settings) {
+            let chosen = super::settings::chosen_mode(&job.short, self.machine_key.as_deref())
+                .unwrap_or_else(|_| Some("default".to_owned()));
+            match StateJson::repair_settings_flag(
+                &self.cfg.jobs_root,
+                &job.short,
+                &settings,
+                chosen.as_deref(),
+            ) {
                 Ok(true) => {
                     tracing::info!(short = %job.short, "restored managed settings in native respawn flags");
                 }
@@ -300,6 +307,7 @@ impl Driver {
             }
         }
 
+        self.keep_restart_mode(job, &local_id).await;
         self.raise_sign_in_links(&job.short, &local_id).await;
 
         // Surface (or clear) a tool-permission prompt from the live
@@ -638,6 +646,12 @@ impl Driver {
         let mut dirty = off != prev;
         match transcript::tail_bounded(&loc.path, &loc.local_id, off, super::LIVE_TAIL_BUDGET) {
             Ok((events, new_off)) => {
+                if new_off > off
+                    && let Some(short) = self.short_by_session.get(&loc.offset_key)
+                    && let Some(mode) = transcript::last_mode(&loc.path, off)
+                {
+                    super::settings::follow_mode(&short, &mode, self.machine_key.as_deref());
+                }
                 if new_off != off {
                     self.offsets.set(loc.offset_key.clone(), new_off);
                     self.server_marks.insert(loc.offset_key.clone(), new_off);
@@ -686,6 +700,42 @@ impl Driver {
         dirty
     }
 
+    /// Once per start of the worker: a session of an older daemon gets a mode to restart in, and a
+    /// restart that took back a freer mode is explained.
+    async fn keep_restart_mode(&mut self, job: &LiveSnapshot, local_id: &str) {
+        let Some(transcript) = self.transcript_locations.get(&job.short).map(|l| l.path.clone())
+        else {
+            return;
+        };
+        let start = (job.started_at, job.attempt);
+        let before = self.mode_seen_at.insert(job.short.clone(), start);
+        if before == Some(start) {
+            return;
+        }
+        let Some(settings) =
+            super::settings::hook_settings_path(&format!("hook-settings-{}.json", job.short))
+                .filter(|p| super::settings::is_managed_settings(p, local_id))
+        else {
+            return;
+        };
+        let Some(running) = transcript::last_mode(&transcript, 0) else { return };
+        match super::settings::fill_mode(&settings, &running) {
+            Ok(true) => {
+                tracing::info!(short = %job.short, %running, "permission mode kept for a restart");
+            }
+            Ok(false) => {}
+            Err(err) => tracing::warn!(short = %job.short, %err, "permission mode not kept"),
+        }
+        if before.is_some()
+            && let Some(text) = super::settings::restart_mode(&settings)
+                .and_then(|now| super::settings::stricter_again(&running, &now))
+            && super::settings::say_mode(&job.short)
+        {
+            let payload = super::settings::mode_marker(&text);
+            self.emit(crate::adapters::message(local_id, payload)).await;
+        }
+    }
+
     /// Whip is ours: Claude's transcript knows it as `bypassPermissions`, and a
     /// follow-up launches in the mode the server was last told.
     fn name_whip(&self, short: &str, evt: &mut AdapterEvent) {
@@ -703,6 +753,7 @@ impl Driver {
 
     async fn reap_gone(&mut self, short: &str) {
         self.boot_grace.forget(short);
+        self.mode_seen_at.remove(short);
         self.last_status.remove(short);
         if let Ok(mut watch) = self.auto_mode_watch.lock() {
             watch.forget(short);
@@ -1962,6 +2013,31 @@ mod tests {
             },
         );
         d.cfg.jobs_root.join("abcd1234/dispatch_done")
+    }
+
+    #[tokio::test]
+    async fn a_restart_by_claude_that_takes_back_a_freer_mode_is_explained() {
+        let root = tempfile::tempdir().unwrap();
+        let _root = super::super::settings::ConfigRootOverride::set(root.path());
+        let (mut d, mut rx) = driver();
+        let sid = "abcd1234-5678-90ab-cdef-000000000000";
+        dispatch_with_transcript(&mut d, &[r#"{"type":"user","permissionMode":"acceptEdits"}"#]);
+        let settings = json!({
+            "env": {"CCTUI_SESSION_ID": sid}, "permissions": {"defaultMode": "default"},
+        });
+        std::fs::write(root.path().join("hook-settings-abcd1234.json"), settings.to_string())
+            .unwrap();
+        let mut job = snap("abcd1234", "working", None);
+        job.started_at = Some(5);
+        for (attempt, said) in [(1, false), (1, false), (2, true), (2, false)] {
+            job.attempt = Some(attempt);
+            d.keep_restart_mode(&job, sid).await;
+            let text = match rx.try_recv() {
+                Ok(AdapterEvent::Message { payload, .. }) => payload["text"].to_string(),
+                _ => String::new(),
+            };
+            assert_eq!(text.contains("asks for permission again"), said, "attempt {attempt}");
+        }
     }
 
     #[tokio::test]
