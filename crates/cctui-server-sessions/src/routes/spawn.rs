@@ -152,6 +152,7 @@ pub(crate) fn refuse_wider(
     ))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn draft_mode(
     pool: &sqlx::PgPool,
     draft: &str,
