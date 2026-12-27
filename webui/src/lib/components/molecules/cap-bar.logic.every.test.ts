@@ -88,16 +88,16 @@ it('counts down to a reset', () => {
 	settle();
 });
 
-// A row stacks when its measured width is less than readout plus ten rem; the readout counts 8.75 rem
+// A row stacks when its measured width is less than readout plus 8.5 rem; the readout counts 8.75 rem
 // until it is measured. Both sides of the limit.
 it('stacks a row that is too narrow', () => {
 	for (const rem of [16, 20])
 		for (const readout of [0, 1, 90, 400]) {
-			const need = (readout || 8.75 * rem) + 10 * rem;
+			const need = (readout || 8.75 * rem) + 8.5 * rem;
 			for (const width of [0, 1, need - 1, need, need + 1])
 				same([width, readout, rem], isDenseWidth(width, readout, rem), width !== 0 && width < need);
 		}
-	same('defaults', [isDenseWidth(299), isDenseWidth(300)], [true, false]);
+	same('defaults', [isDenseWidth(275), isDenseWidth(276)], [true, false]);
 	settle();
 });
 

@@ -93,6 +93,8 @@ for (const [width, viewport, hasTouch] of SIZES)
 			await shot(page, `watching-${width}`);
 			if (hasTouch)
 				for (const row of await rows.all()) expect((await row.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+			// `hover` waits for the sliding sheet to come to rest, a forced click does not.
+			await list.hover();
 			await list.locator('.step').first().getByRole('checkbox').check({ force: true });
 			await rows.nth(2).getByRole('checkbox').check({ force: true });
 			await expect(copy).toHaveText('Copy 2 lines');
@@ -136,6 +138,7 @@ for (const [width, viewport, hasTouch] of SIZES)
 			const rows = list.locator('[data-journey="guard-refusal"]');
 			await expect(rows.last()).toContainText('allows every command');
 			await expect(rows.first()).toContainText('can run anything');
+			await list.hover();
 			await list.locator('.step').getByRole('checkbox').check({ force: true });
 			await expect(list.locator('[data-journey="guard-refusal"] input:checked')).toHaveCount(1);
 			await expect(rows.nth(1).getByRole('checkbox')).toBeChecked();

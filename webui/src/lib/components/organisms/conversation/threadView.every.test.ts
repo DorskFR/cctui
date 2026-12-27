@@ -133,7 +133,7 @@ it('shows a thread once', () => {
 		const input = [second, third];
 		same(input, seenOf(lines), [...ROOT_SEEN, ...b.seen, ...c.seen]);
 		same([input, 'keys'], new Set(lines.map((l) => l.key)).size, lines.length);
-		const owner = [...ROOT_SEEN.map(() => null), ...b.seen.map((_, i) => (i ? 'B' : null)), ...c.seen.map((_, i) => (i ? 'C' : null))];
+		const owner = [...ROOT_SEEN.map(() => 'A'), ...b.seen.map((_, i) => (i ? 'B' : null)), ...c.seen.map((_, i) => (i ? 'C' : null))];
 		same([input, 'owner'], lines.map((l) => l.sessionId ?? null), owner);
 		for (const id of ['B', 'C']) same([input, id], lines.findIndex((l) => l.key === anchorFor(lines, id, 'A')), lines.findIndex((l) => l.followup?.to === id));
 		same([input, 'top'], [anchorFor(lines, 'A', 'A'), anchorFor(lines, 'D', 'A'), anchorFor([], 'A', 'A')], [THREAD_START_KEY, null, null]);
