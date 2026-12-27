@@ -307,7 +307,9 @@ impl OneshotDriver {
             .cwds
             .get(local_id)
             .cloned()
+            .or_else(|| super::transcript::launch_cwd(&self.cfg.projects_root, local_id))
             .ok_or_else(|| anyhow::anyhow!("reply: unknown session {local_id}"))?;
+        self.register(local_id, &cwd);
         let launch_env = self.resolve_launch_env(local_id, &env_hint).await?;
         let launch = self.turn_launch(local_id, &launch_env)?;
         Ok(self.start_turn(local_id, &cwd, &launch.to_argv(), text, &launch_env.env, command_id))

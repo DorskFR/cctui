@@ -878,8 +878,8 @@ fn recover_launch_flags_in(
 pub(in crate::adapters::claude_code) struct HookPosture {
     pub whip: bool,
     pub policy: Option<HookPolicy>,
-    /// Empty for a session of a daemon that kept none: it goes on under the
-    /// machine's defaults, as it did.
+    /// Without a kept record of the mode, all but whip go on asking: the machine's own default can
+    /// be freer than what the session was started with.
     pub flags: LaunchFlags,
 }
 
@@ -910,7 +910,12 @@ impl HookPosture {
             Some(root) => recover_launch_flags_in(&root, short, seal_key)?,
             None => None,
         };
-        Ok(Self { whip, policy, flags: flags.unwrap_or_default() })
+        let flags = flags.unwrap_or_else(|| LaunchFlags {
+            permission_flag: (!whip)
+                .then(|| cctui_proto::adapter::PermissionMode::Ask.claude_flag().to_owned()),
+            ..LaunchFlags::default()
+        });
+        Ok(Self { whip, policy, flags })
     }
 
     pub(in crate::adapters::claude_code) fn write(
@@ -2806,8 +2811,9 @@ mod tests {
         );
 
         std::fs::remove_file(&path).unwrap();
-        let unknown = recover("mode0001", Some(SEAL_KEY));
-        assert_eq!(unknown, Ok(LaunchFlags::default()), "a session of before runs as it did");
+        let asks =
+            LaunchFlags { permission_flag: Some("default".into()), ..LaunchFlags::default() };
+        assert_eq!(recover("mode0001", Some(SEAL_KEY)), Ok(asks), "nothing kept: it asks");
     }
 
     #[test]
