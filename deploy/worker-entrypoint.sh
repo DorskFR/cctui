@@ -1687,8 +1687,11 @@ worker_on_exit() {
     if [ -s "$RESULT_FILE" ] && jq -e . "$RESULT_FILE" >/dev/null 2>&1; then
         send_callback "$(cat "$RESULT_FILE")"
     elif dispatch_done_marker; then
-        send_callback "$(jq -nc --arg id "${TASK_ID:-}" \
-            '{task_id:$id, status:"failed", cause:"idle-without-result", error:"session ended its turn without writing a result"}')"
+        # Such a job used to end before its turn did, with only the second sentence: callers look for it.
+        _exited=""
+        ! guard_exited || _exited=": worker exited (code $_code) without a valid result"
+        send_callback "$(jq -nc --arg id "${TASK_ID:-}" --arg more "$_exited" \
+            '{task_id:$id, status:"failed", cause:"idle-without-result", error:("session ended its turn without writing a result"+$more)}')"
     else
         send_callback "$(jq -nc --arg id "${TASK_ID:-}" --arg code "$_code" \
             '{task_id:$id, status:"failed", error:("worker exited (code "+$code+") without a valid result")}')"
@@ -2346,6 +2349,9 @@ WORKER_BOOT_DEADLINE_SECS="${WORKER_BOOT_DEADLINE_SECS:-120}"
 # Exit the wait this long after a valid RESULT_FILE even without a guard exit.
 WORKER_RESULT_GRACE_SECS="${WORKER_RESULT_GRACE_SECS:-60}"
 
+# How long a session may take, after the guard's exit, to end its turn with its report.
+WORKER_EXIT_GRACE_SECS="${WORKER_EXIT_GRACE_SECS:-60}"
+
 # SIGTERM-to-SIGKILL grace for the daemon to flush the transcript tail.
 WORKER_TEARDOWN_GRACE_SECS="${WORKER_TEARDOWN_GRACE_SECS:-10}"
 
@@ -2356,6 +2362,14 @@ DISPATCH_DONE_MARKER="/home/${WORKER_USER}/.claude/jobs/${_SHORT}/dispatch_done"
 
 dispatch_done_marker() {
     [ -n "$_SHORT" ] && [ -e "$DISPATCH_DONE_MARKER" ]
+}
+
+# The daemon marks the end of a turn for Claude Code only.
+writes_done_marker() {
+    case "${TASK_ADAPTER:-claude-code}" in
+        claude|claude-code) return 0 ;;
+    esac
+    return 1
 }
 
 # Guard signalled completion: state file says {"step":-1}.
@@ -2473,6 +2487,7 @@ await_dispatch_done() {
     _next_probe=0
     _next_recheck=$PREFLIGHT_RECHECK_SECS
     _result_armed=-1
+    _exit_seen=-1
     while :; do
         # The daemon process going away is itself terminal — nothing left to
         # finish the task, so stop waiting and let the trap synthesize a verdict.
@@ -2482,8 +2497,18 @@ await_dispatch_done() {
         fi
         # PRIMARY done-signals — cheap local file reads, every loop.
         if guard_exited; then
-            log "wait: guard signalled completion (step=-1)"
-            return 0
+            if [ "$_exit_seen" -lt 0 ]; then
+                _exit_seen="$_waited"
+                log "wait: guard signalled completion (step=-1)"
+            fi
+            if dispatch_done_marker || ! writes_done_marker \
+                || [ "$((_waited - _exit_seen))" -ge "$WORKER_EXIT_GRACE_SECS" ]; then
+                return 0
+            fi
+            # The server may call the session ended by now: that is no reason to stop here.
+            sleep "$WAIT_POLL_SECS"
+            _waited=$((_waited + WAIT_POLL_SECS))
+            continue
         fi
         if guard_lost; then
             stop_daemon_gracefully

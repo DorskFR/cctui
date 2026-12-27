@@ -106,6 +106,13 @@ impl GuardWatch {
         })
     }
 
+    /// Whether the guard's last state was the end of the job.
+    #[must_use]
+    pub fn exited(&self) -> bool {
+        let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        last.as_ref().is_some_and(GuardStepState::exited)
+    }
+
     /// Whether a transition requested for `local_id` may move the guard.
     #[must_use]
     pub fn may_transition(&self, local_id: &str) -> bool {
