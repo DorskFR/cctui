@@ -396,6 +396,142 @@ async fn lane_follow(pool: &PgPool, lane_id: Uuid) -> (Option<String>, Option<Uu
 }
 
 #[tokio::test]
+async fn stale_archived_inbox_events_never_launch_a_followup() {
+    let Some(pool) = pool("inbox_stale_archived").await else { return };
+    let state = AppState::for_test(pool.clone());
+    for (name, source, tempo, agent_state, hours, names_parent) in [
+        ("old-timer", "timer", "idle", "working", 48, true),
+        ("old-approval", "approval", "active", "done", 400, true),
+        ("old-human", "human", "active", "done", 470, false),
+        ("old-idle", "timer", "idle", "done", 48, true),
+    ] {
+        let (owner, sid, lane_id) = archived_session_lane(&pool, name).await;
+        sqlx::query("UPDATE sessions SET tempo = $2, agent_state = $3 WHERE id = $1")
+            .bind(&sid)
+            .bind(tempo)
+            .bind(agent_state)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let event: Uuid = sqlx::query_scalar(
+            "INSERT INTO inbox_events
+                 (lane_id, user_id, source, body, parent_session_id, not_before)
+             VALUES ($1, $2, $3, 'stale instruction', $4, now() - make_interval(hours => $5))
+             RETURNING id",
+        )
+        .bind(lane_id)
+        .bind(owner.user)
+        .bind(source)
+        .bind(names_parent.then_some(sid.as_str()))
+        .bind(hours)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        deliver_due(&state, 1, only(lane_id)).await;
+
+        assert!(launches(&pool, owner.machine).await.is_empty(), "{name}");
+        let (status, attempts, batch, ..) = event_row(&pool, event).await;
+        assert_eq!((status.as_str(), attempts, batch), ("pending", 0, None), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_future_timer_follows_an_automatically_archived_session_once() {
+    use cctui_proto::adapter::AdapterCommand;
+    use cctui_proto::ws::DaemonFrameDown;
+    use cctui_server_sessions::inbox::timer::{Accepted, TimerRequest, archive, schedule};
+
+    let Some(pool) = pool("inbox_future_archived_timer").await else { return };
+    let (owner, sid, lane_id) = archived_session_lane(&pool, "future-timer").await;
+    sqlx::query("UPDATE sessions SET status = 'active' WHERE id = $1")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let stale = timer_event(&pool, lane_id, owner.user, Some(&sid)).await;
+    sqlx::query("UPDATE inbox_events SET not_before = now() - interval '2 days' WHERE id = $1")
+        .bind(stale)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let state = AppState::for_test(pool.clone());
+    let request = TimerRequest {
+        delay_secs: 7200,
+        prompt: "fresh timer marker".into(),
+        tool_use_id: "toolu_fresh_wake".into(),
+    };
+    let Accepted::Event { event_id, archives: true, .. } =
+        schedule(&state, &sid, &request, chrono::Utc::now()).await.unwrap().unwrap()
+    else {
+        panic!("this timer should archive its session");
+    };
+    assert!(archive(&state, &sid).await.unwrap());
+
+    deliver_due(&state, 1, only(lane_id)).await;
+    assert!(launches(&pool, owner.machine).await.is_empty());
+    assert_eq!(event_row(&pool, event_id).await.0, "pending");
+
+    sqlx::query(
+        "UPDATE inbox_events SET not_before = now() - interval '1 second',
+              next_attempt_at = now(), created_at = now() - interval '3 days' WHERE id = $1",
+    )
+    .bind(event_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let daemon =
+        cctui_server_sessions::routes::fs::answer_list_dirs(&state, owner.machine, Ok(Vec::new()));
+    deliver_due(&state, 1, only(lane_id)).await;
+    deliver_due(&state, 1, only(lane_id)).await;
+
+    let mut rx = tokio::time::timeout(std::time::Duration::from_secs(3), daemon)
+        .await
+        .expect("the daemon got the follow-up request")
+        .unwrap();
+    let Ok(DaemonFrameDown::Command { command, .. }) = rx.try_recv() else {
+        panic!("the fresh timer should launch a follow-up");
+    };
+    assert!(matches!(*command, AdapterCommand::Spawn { .. }));
+    assert!(rx.try_recv().is_err(), "only one spawn was sent");
+    assert_eq!(launches(&pool, owner.machine).await.len(), 1);
+    let status: String = sqlx::query_scalar("SELECT status FROM sessions WHERE id = $1")
+        .bind(&sid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "archived");
+    let (status, attempts, batch, ..) = event_row(&pool, stale).await;
+    assert_eq!((status.as_str(), attempts, batch), ("pending", 0, None));
+    let (status, _, _, _, delivered_as, delivered_to) = event_row(&pool, event_id).await;
+    assert_eq!((status.as_str(), delivered_as.as_deref()), ("delivered", Some("followup")));
+    let followup_id = delivered_to.expect("the timer names the new session");
+    let (_, spawn) = lane_follow(&pool, lane_id).await;
+    let spawn = spawn.expect("the lane waits for the follow-up to register");
+    sqlx::query(
+        "INSERT INTO sessions (id, machine_id, machine_uuid, user_id, working_dir, status,
+              adapter_id) VALUES ($1, $2, $2, $3, '/w', 'active', 'claude-code')",
+    )
+    .bind(&followup_id)
+    .bind(owner.machine)
+    .bind(owner.user)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let following = ClaimedLane {
+        key: format!("session:{sid}"),
+        preset_id: None,
+        ..spawning_lane(lane_id, owner.user, spawn)
+    };
+    assert_eq!(resolve(&pool, &following).await.unwrap(), Resolved::Wait);
+    assert_eq!(lane_follow(&pool, lane_id).await, (Some(followup_id), None));
+    deliver_due(&state, 1, only(lane_id)).await;
+    assert!(rx.try_recv().is_err(), "the follow-up does not receive the stale timer");
+    let (status, attempts, batch, ..) = event_row(&pool, stale).await;
+    assert_eq!((status.as_str(), attempts, batch), ("pending", 0, None));
+}
+
+#[tokio::test]
 async fn a_timer_for_an_archived_session_follows_it_up_under_the_batch_key() {
     let Some(pool) = pool("inbox_session_followup_spawn").await else { return };
     let (owner, sid, lane_id) = archived_session_lane(&pool, "timer-followup").await;
@@ -480,6 +616,7 @@ fn batch_event(user: Uuid, source: &str) -> BatchEvent {
         attempts: 0,
         batch_id: Uuid::new_v4(),
         created_at: chrono::Utc::now(),
+        not_before: chrono::Utc::now(),
         claim_token: Uuid::nil(),
     }
 }

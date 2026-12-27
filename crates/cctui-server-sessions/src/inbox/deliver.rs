@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 
+use cctui_proto::api::auto_followup::SendFollowup;
 use uuid::Uuid;
 
 use super::claim::{self, BatchEvent, ClaimedLane, Held, LaneFilter};
@@ -155,7 +156,11 @@ pub async fn reply<S: SessionsContext>(
         Err(reason) => return Outcome::Dead(reason.to_owned()),
     };
     let key = batch_id.to_string();
-    let auto = cctui_proto::api::auto_followup::SendFollowup::Auto;
+    let auto = if claim::batch_followup_is_fresh(events) {
+        SendFollowup::Auto
+    } else {
+        SendFollowup::Never
+    };
     match crate::auto_followup::route(state, caller, session_id, auto, &text, Some(&key)).await {
         Ok(None) => {}
         Ok(Some(followed)) => {
@@ -438,6 +443,7 @@ mod tests {
             attempts: 0,
             batch_id: Uuid::nil(),
             created_at: chrono::Utc.with_ymd_and_hms(2026, 11, 16, 9, 2, 30).unwrap(),
+            not_before: chrono::Utc.with_ymd_and_hms(2026, 11, 16, 9, 2, 30).unwrap(),
             claim_token: Uuid::nil(),
         }
     }

@@ -139,6 +139,49 @@ impl Fixture {
 const DUE_NOW: &str = "UPDATE inbox_events SET next_attempt_at = now() WHERE lane_id = $1";
 
 #[tokio::test]
+async fn an_idle_working_session_receives_its_due_timer_once() {
+    let Some(mut lane) = Fixture::seed("inbox_finished_turn_wake").await else { return };
+    lane.exec(
+        "UPDATE inbox_events e SET source = 'timer', parent_session_id = l.session_id
+         FROM inbox_lanes l WHERE e.lane_id = l.id AND l.id = $1",
+    )
+    .await;
+    let pool = &lane.state.pool;
+    sqlx::query("UPDATE sessions SET agent_state = 'working' WHERE id = $1")
+        .bind(&lane.session)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO stream_events (session_id, event_type, payload)
+         VALUES ($1, 'tool_use', '{\"type\":\"tool_result\"}')",
+    )
+    .bind(&lane.session)
+    .execute(pool)
+    .await
+    .unwrap();
+    lane.deliver().await;
+    assert!(lane.handed().is_none(), "an idle sample between tools is not a turn end");
+
+    sqlx::query(
+        "INSERT INTO stream_events (session_id, event_type, payload)
+         VALUES ($1, 'message', '{\"role\":\"turn_annotation\",\"annotation\":\"turn_duration\"}')",
+    )
+    .bind(&lane.session)
+    .execute(&lane.state.pool)
+    .await
+    .unwrap();
+    lane.deliver().await;
+    let (command, _) = lane.handed().expect("the wake reached the daemon");
+    lane.verdict_on(&lane.state, command, true).await;
+    lane.deliver().await;
+
+    assert!(lane.handed().is_none(), "the delivered wake is not sent again");
+    let row = lane.row().await;
+    assert_eq!((row.status.as_str(), row.attempts), ("delivered", 0));
+}
+
+#[tokio::test]
 async fn a_refused_reply_goes_back_to_retry_and_releases_its_turn() {
     let Some(mut lane) = Fixture::seed("inbox_verdict_refused").await else { return };
     lane.deliver().await;

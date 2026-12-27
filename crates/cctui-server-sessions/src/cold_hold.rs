@@ -706,6 +706,7 @@ mod tests {
             attempts: 0,
             batch_id: Uuid::nil(),
             created_at: Utc::now(),
+            not_before: Utc::now(),
             claim_token: Uuid::nil(),
         };
         let lost = event("approval", &format!("{UNDELIVERED}your message to session x"));

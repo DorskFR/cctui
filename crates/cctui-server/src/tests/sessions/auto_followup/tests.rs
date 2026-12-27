@@ -262,6 +262,7 @@ fn inbox_event(f: &Fixture, batch: Uuid) -> cctui_server_sessions::inbox::claim:
         attempts: 0,
         batch_id: batch,
         created_at: chrono::Utc::now(),
+        not_before: chrono::Utc::now(),
         claim_token: Uuid::nil(),
     }
 }
