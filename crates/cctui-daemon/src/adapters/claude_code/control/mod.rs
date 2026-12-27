@@ -73,7 +73,7 @@ use peer_queue::PeerTurn;
 use settings::{BG_ISOLATION_ENV, agent_relay_config, build_session_context, with_bg_isolation};
 #[cfg(test)]
 pub(super) use settings::{ConfigRootOverride, HookSettingsError};
-pub(super) use settings::{HookPosture, LaunchFlags, with_daemon_path};
+pub(super) use settings::{HookPosture, LaunchFlags, freedom, with_daemon_path};
 pub use settings::{forget_session_file, stage_mid_chat_files};
 
 /// How often a session with a text watcher has its transcript tailed
@@ -276,6 +276,9 @@ pub(super) struct LiveSnapshot {
     /// Epoch milliseconds at which the supervisor (re)started this worker.
     #[serde(default, alias = "startedAt")]
     pub started_at: Option<i64>,
+    /// Counts Claude Code's own restarts of the worker, which keep `started_at`.
+    #[serde(default)]
+    pub attempt: Option<i64>,
 }
 
 impl LiveSnapshot {
@@ -495,6 +498,8 @@ pub struct Driver {
     /// Cache: short → (cwd, `session_id`) so we can locate the transcript
     /// without re-reading `state.json` on every tick.
     transcript_locations: HashMap<String, TranscriptLocation>,
+    /// The worker start whose restart mode [`Self::keep_restart_mode`] last looked at.
+    mode_seen_at: HashMap<String, (Option<i64>, Option<i64>)>,
     files: file_watch::FileWatch,
     /// When each session last got a message: its answer is waited for.
     spoken_to: HashMap<String, Instant>,
@@ -1006,6 +1011,7 @@ impl Driver {
             session_to_local: Arc::new(Mutex::new(HashMap::new())),
             offsets,
             transcript_locations: HashMap::new(),
+            mode_seen_at: HashMap::new(),
             files: file_watch::FileWatch::default(),
             spoken_to: HashMap::new(),
             short_by_session: super::roster::SessionRoster::default(),

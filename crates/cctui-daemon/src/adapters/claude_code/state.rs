@@ -129,6 +129,7 @@ impl StateJson {
         jobs_root: &Path,
         short: &str,
         settings: &Path,
+        chosen: Option<&str>,
     ) -> std::io::Result<bool> {
         use std::io::Write;
         let path = jobs_root.join(short).join("state.json");
@@ -150,12 +151,16 @@ impl StateJson {
         else {
             return Ok(false);
         };
-        if flags.iter().any(|flag| {
+        let eased = chosen.is_some_and(|m| drop_freer_mode(flags, m));
+        let named = flags.iter().any(|flag| {
             flag.as_str().is_none_or(|f| f == "--settings" || f.starts_with("--settings="))
-        }) {
+        });
+        if !named {
+            flags.extend([serde_json::json!("--settings"), serde_json::json!(settings)]);
+        }
+        if named && !eased {
             return Ok(false);
         }
-        flags.extend([serde_json::json!("--settings"), serde_json::json!(settings)]);
         // A unique sibling avoids colliding with either Claude's temp file or
         // another cctui write. NamedTempFile also keeps the state private (0600).
         let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
@@ -171,6 +176,32 @@ impl StateJson {
     pub fn proto_children(&self) -> Vec<SessionChild> {
         self.children.clone()
     }
+}
+
+/// Claude Code notes a mode set in its terminal, or by approving a plan, as `--permission-mode` in
+/// these flags, which outranks the settings file. Take out one freer than chosen in cctui.
+fn drop_freer_mode(flags: &mut Vec<serde_json::Value>, chosen: &str) -> bool {
+    use super::control::freedom;
+    let freer = |v: &str| freedom(v) > freedom(chosen);
+    let before = flags.len();
+    let mut at = 0;
+    while at < flags.len() {
+        let flag = flags[at].as_str().unwrap_or_default();
+        let (value, width) = match flag.strip_prefix("--permission-mode") {
+            Some("") => (flags.get(at + 1).and_then(|v| v.as_str()).unwrap_or_default(), 2),
+            Some(rest) if rest.starts_with('=') => (&rest[1..], 1),
+            _ => {
+                at += 1;
+                continue;
+            }
+        };
+        if freer(value) {
+            flags.drain(at..(at + width).min(flags.len()));
+        } else {
+            at += width;
+        }
+    }
+    flags.len() != before
 }
 
 /// Default jobs root: `<HOME>/.claude/jobs`.
@@ -319,25 +350,58 @@ mod respawn_settings_tests {
         let state = job.join("state.json");
         let original = json!({"sessionId":"s", "cwd":"/project", "tokens":123, "respawnFlags":["--model","opus"],"unknown":{"preserve":true}});
         std::fs::write(&state, original.to_string()).unwrap();
-        assert!(StateJson::repair_settings_flag(tmp.path(), "aabbccdd", &settings).unwrap());
+        assert!(StateJson::repair_settings_flag(tmp.path(), "aabbccdd", &settings, None).unwrap());
         let got: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
         assert_eq!(got["tokens"], 123);
         assert_eq!(got["unknown"], original["unknown"]);
         assert_eq!(got["respawnFlags"], json!(["--model", "opus", "--settings", settings]));
-        assert!(!StateJson::repair_settings_flag(tmp.path(), "aabbccdd", &settings).unwrap());
+        assert!(!StateJson::repair_settings_flag(tmp.path(), "aabbccdd", &settings, None).unwrap());
         for value in [
             json!({}),
             json!({"sessionId":"s","cwd":"/p","respawnFlags":["--settings","/other"]}),
             json!({"sessionId":"s","cwd":"/p","respawnFlags":["--settings=/other"]}),
         ] {
             std::fs::write(&state, value.to_string()).unwrap();
-            assert!(!StateJson::repair_settings_flag(tmp.path(), "aabbccdd", &settings).unwrap());
+            assert!(
+                !StateJson::repair_settings_flag(tmp.path(), "aabbccdd", &settings, None).unwrap()
+            );
             assert_eq!(std::fs::read_to_string(&state).unwrap(), value.to_string());
         }
         std::fs::write(&state, "broken JSON").unwrap();
-        assert!(StateJson::repair_settings_flag(tmp.path(), "aabbccdd", &settings).is_err());
+        assert!(StateJson::repair_settings_flag(tmp.path(), "aabbccdd", &settings, None).is_err());
         assert_eq!(std::fs::read_to_string(&state).unwrap(), "broken JSON");
+    }
+
+    #[test]
+    fn a_freer_mode_than_the_launch_leaves_the_flags() {
+        const ASK: &str = "default";
+        let s = ["--settings", "/s", "--permission-mode"];
+        for (flags, chosen, want) in [
+            (
+                json!([s[0], s[1], s[2], "acceptEdits", "--model", "m"]),
+                ASK,
+                json!([s[0], s[1], "--model", "m"]),
+            ),
+            (
+                json!([s[0], s[1], "--permission-mode=bypassPermissions"]),
+                "auto",
+                json!([s[0], s[1]]),
+            ),
+            (json!([s[0], s[1], s[2], "never-heard-of"]), ASK, json!([s[0], s[1]])),
+            (json!([s[0], s[1], s[2], "auto"]), "acceptEdits", json!([s[0], s[1]])),
+            (json!([s[0], s[1], s[2]]), ASK, json!([s[0], s[1]])),
+            (json!([s[0], s[1], s[2], "plan"]), ASK, json!([s[0], s[1], s[2], "plan"])),
+            (
+                json!([s[0], s[1], s[2], "default"]),
+                "bypassPermissions",
+                json!([s[0], s[1], s[2], "default"]),
+            ),
+        ] {
+            let mut got = flags.as_array().unwrap().clone();
+            assert_eq!(drop_freer_mode(&mut got, chosen), flags != want, "{flags}");
+            assert_eq!(json!(got), want);
+        }
     }
 
     #[cfg(unix)]
@@ -349,6 +413,6 @@ mod respawn_settings_tests {
         let target = tmp.path().join("other.json");
         std::fs::write(&target, "{}").unwrap();
         std::os::unix::fs::symlink(&target, job.join("state.json")).unwrap();
-        assert!(!StateJson::repair_settings_flag(tmp.path(), "aabbccdd", &target).unwrap());
+        assert!(!StateJson::repair_settings_flag(tmp.path(), "aabbccdd", &target, None).unwrap());
     }
 }
