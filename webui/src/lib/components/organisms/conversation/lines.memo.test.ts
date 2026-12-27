@@ -44,7 +44,7 @@ describe('createLineBuilder', () => {
 		const next = [...events, text('fresh', 5000, 501)];
 		const lines = build(next, ctx);
 		expect(renderMarkdown).toHaveBeenCalledTimes(1);
-		expect(renderMarkdown).toHaveBeenCalledWith('fresh');
+		expect(renderMarkdown).toHaveBeenCalledWith('fresh', undefined);
 		expect(lines.at(-1)?.html).toBe('<p>fresh</p>');
 	});
 

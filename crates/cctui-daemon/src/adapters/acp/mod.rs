@@ -584,8 +584,8 @@ fn fill_from_server(
     record.model.clone_from(&launch.model);
     record.effort.clone_from(&launch.effort);
     let expressible = |mode: &PermissionMode| modes.entry(*mode).is_some();
-    record.permission_mode = launch.permission_mode.filter(expressible);
-    let silent = launch.permission_mode.is_none();
+    record.permission_mode = launch.mode().filter(expressible);
+    let silent = launch.mode().is_none();
     if silent {
         record.permission_mode = Some(PermissionMode::Ask).filter(expressible);
     }

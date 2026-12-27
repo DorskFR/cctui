@@ -653,13 +653,10 @@ impl CommandPump {
         )
         .await
         {
-            Ok(launch) => (
-                launch.env,
-                launch.settings,
-                launch.plugins,
-                launch.context,
-                launch.permission_mode,
-            ),
+            Ok(launch) => {
+                let recorded_mode = launch.mode();
+                (launch.env, launch.settings, launch.plugins, launch.context, recorded_mode)
+            }
             Err(err) => {
                 tracing::error!(%err, "codex fork: refusing env-less launch");
                 self.reject(command_id, err.to_string()).await;
@@ -1004,7 +1001,7 @@ async fn dispatch(
                         {
                             return refuse_resume(events, local_id, &command, err).await;
                         }
-                        if record.cfg.restore_permissions(launch.permission_mode, rebuilt) {
+                        if record.cfg.restore_permissions(launch.mode(), rebuilt) {
                             let _ = events.send(app_server::unknown_mode_notice(local_id)).await;
                         }
                         let settings = launch.settings;

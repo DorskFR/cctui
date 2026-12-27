@@ -71,14 +71,16 @@ pub async fn load_parent(
     session_id: &str,
     caller: Uuid,
 ) -> Result<Parent, AppError> {
-    type ParentRow = (Option<Uuid>, Option<String>, Option<Uuid>, Option<String>);
-    let row: Option<ParentRow> = sqlx::query_as(
-        "SELECT machine_uuid, working_dir, user_id, permission_mode FROM sessions WHERE id = $1",
-    )
+    type ParentRow = (Option<Uuid>, Option<String>, Option<Uuid>, Option<String>, Option<String>);
+    let row: Option<ParentRow> = sqlx::query_as(concat!(
+        "SELECT s.machine_uuid, s.working_dir, s.user_id, s.permission_mode, ",
+        cctui_server_kernel::chosen_mode_sql!("s"),
+        " FROM sessions s WHERE s.id = $1",
+    ))
     .bind(session_id)
     .fetch_optional(state.child_state().pool())
     .await?;
-    let Some((machine_uuid, working_dir, user_id, mode)) = row else {
+    let Some((machine_uuid, working_dir, user_id, reported, chosen)) = row else {
         return Err(deny(StatusCode::NOT_FOUND, "calling session not found"));
     };
     let (Some(machine_uuid), Some(user_id)) = (machine_uuid, user_id) else {
@@ -92,7 +94,7 @@ pub async fn load_parent(
         machine_uuid,
         working_dir,
         user_id,
-        permission_mode: mode.as_deref().and_then(PermissionMode::from_session_label),
+        permission_mode: PermissionMode::to_give(chosen.as_deref(), reported.as_deref()),
     })
 }
 

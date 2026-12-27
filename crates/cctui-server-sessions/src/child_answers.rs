@@ -48,6 +48,7 @@ pub struct Grants {
     pub settings: Option<Value>,
     pub granted: bool,
     pub permission_mode: Option<String>,
+    pub chosen_mode: Option<String>,
 }
 
 /// Why `parent` may not give this answer. A refusal to the child needs both
@@ -73,7 +74,8 @@ pub fn refusal(grants: &Grants, prompt: &Prompt, allow: bool) -> Option<String> 
                 .to_owned(),
         );
     }
-    let mode = grants.permission_mode.as_deref().and_then(PermissionMode::from_session_label);
+    let mode =
+        PermissionMode::to_give(grants.chosen_mode.as_deref(), grants.permission_mode.as_deref());
     if allow && mode.is_none_or(|m| m.rank() < PermissionMode::Yolo.rank()) {
         return Some(
             "this session has to ask for permission itself, so it cannot give it to a child. The \
@@ -157,7 +159,8 @@ pub async fn answer<S: SessionsContext>(
     let child = req.session_id.trim();
     let grants: Option<Grants> = sqlx::query_as(
         "SELECT us.data AS settings, \
-                COALESCE(o.answers_children, false) AS granted, p.permission_mode \
+                COALESCE(o.answers_children, false) AS granted, p.permission_mode, \
+                o.chosen_mode \
            FROM sessions p JOIN sessions c ON c.parent_id = p.id AND c.user_id = p.user_id \
            LEFT JOIN user_settings us ON us.user_id = p.user_id \
            LEFT JOIN session_overrides o ON o.session_key = p.id \

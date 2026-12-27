@@ -2,7 +2,7 @@ use crate::routes::context::ownership;
 use crate::store::tokens;
 use cctui_proto::adapter::{AdapterEvent, EndReason};
 use cctui_proto::features::Feature;
-use cctui_server_kernel::store::client_keys;
+use cctui_server_kernel::store::{chosen_mode, client_keys};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -304,6 +304,9 @@ async fn on_session_started<S: SessionsContext>(
     crate::detach::claim_intent(state.pool(), &local_id, spawn_key_hint.as_deref()).await;
     crate::preset_runs::claim(state.pool(), &local_id, spawn_key_hint.as_deref()).await;
     crate::session_overrides::claim(state.pool(), &local_id, spawn_key_hint.as_deref()).await;
+    if let Err(e) = chosen_mode::explain_stricter_followup(state.pool(), &local_id).await {
+        tracing::warn!(session_id = %local_id, error = %e, "the follow-up's mode is not explained");
+    }
     claim_context(state, &local_id, spawn_key_hint.as_deref()).await;
     state.claim_spawner(&local_id, spawn_key_hint.as_deref()).await;
     if let Some(context_key) = meta.extra.get("context_key").and_then(serde_json::Value::as_str) {

@@ -24,7 +24,7 @@
 {:else}
 	<div class="list" data-journey="account-usage">
 		{#each rows as a (a.id)}
-			<article class="card">
+			<article class="card" data-usage-group>
 				<header class="head">
 					<AccountAvatar emoji={a.emoji} name={a.name} id={a.id} size={20} decorative />
 					<Text size="sm" weight="semibold" truncate title={a.name}>{a.name}</Text>

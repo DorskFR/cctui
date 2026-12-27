@@ -876,8 +876,9 @@ pub(in crate::adapters::claude_code) fn freedom(flag: &str) -> u8 {
     }
 }
 
-/// The mode a cold resume relaunches in: the strictest of the sealed one, the one the server was
-/// last told and the one last followed into the settings file.
+/// The mode a cold resume relaunches in: the strictest of the chosen one, the one the server was
+/// last told and the one last followed into the settings file. The sealed choice counts before the
+/// server's, which has one name for `acceptEdits` and `auto`.
 pub(super) fn resume_mode(
     short: &str,
     seal_key: Option<&str>,
@@ -888,6 +889,7 @@ pub(super) fn resume_mode(
         Some(PermissionMode::Whip.claude_flag().to_owned())
     } else {
         chosen_mode(short, seal_key)?
+            .or_else(|| launch.chosen_mode.map(|m| m.claude_flag().to_owned()))
     };
     let reported = launch.permission_mode.map(|m| m.claude_flag().to_owned());
     let followed = hook_settings_path(&format!("hook-settings-{short}.json"))
@@ -1661,6 +1663,24 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(resume_mode(&short, key, false, &launch).unwrap().as_deref(), want, "{n}");
+        }
+        // The server's record of the choice: only where nothing is sealed.
+        for (n, sealed, want) in [(10, None, "default"), (11, Some("acceptEdits"), "acceptEdits")] {
+            let short = format!("wake00{n}");
+            if let Some(sealed) = sealed {
+                let flags = LaunchFlags {
+                    permission_flag: Some(sealed.to_owned()),
+                    ..LaunchFlags::default()
+                };
+                keep_launch_flags(tmp.path(), &short, &flags, key);
+            }
+            let launch = super::super::LaunchEnv {
+                permission_mode: Some(PermissionMode::Auto),
+                chosen_mode: Some(PermissionMode::Ask),
+                pulled: true,
+                ..Default::default()
+            };
+            assert_eq!(resume_mode(&short, key, false, &launch).unwrap().as_deref(), Some(want));
         }
         let unasked = super::super::LaunchEnv::default();
         assert_eq!(resume_mode("wake0009", key, false, &unasked).unwrap().as_deref(), Some(ask));

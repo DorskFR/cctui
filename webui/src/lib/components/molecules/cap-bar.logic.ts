@@ -27,7 +27,7 @@ export const USAGE_LABEL_W = 'var(--usage-label-w, 4rem)';
 export const USAGE_READOUT_W = 'var(--usage-readout-w, 8.75rem)';
 const READOUT_FALLBACK_REM = 8.75;
 /** Label column, both column gaps and the narrowest useful track. */
-export const USAGE_ROW_FIXED_REM = 10;
+export const USAGE_ROW_FIXED_REM = 8.5;
 
 /** Zero (unmeasured) width is never dense; an unmeasured readout counts as the fallback column. */
 export const isDenseWidth = (width: number, readoutPx = 0, remPx = 16): boolean =>
