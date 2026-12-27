@@ -1183,7 +1183,8 @@ Synthesized failure (no valid `RESULT_FILE`):
 When the daemon wrote the `dispatch_done` marker (the session ended its turn) but no
 valid `RESULT_FILE` exists, the synthesized failure carries
 `"cause": "idle-without-result"` and `"error": "session ended its turn without writing a
-result"`. The work may be done, so callers check for its artifacts (a PR) before
+result"`, followed by `: worker exited (code N) without a valid result` when the guard had
+reported its exit. The work may be done, so callers check for its artifacts (a PR) before
 reporting nothing happened.
 
 Flows add their own fields on top (e.g. `review-pr` adds `review_id`, `verdicts`,
@@ -1954,7 +1955,10 @@ steps, each with a log line:
   registered once (crashed). A boot deadline fails the pod when the session
   never registers (e.g. `claude daemon run` crash-looping behind a network
   deny), and a result grace ends the wait when `RESULT_FILE` is valid but the
-  guard exit never arrives. The EXIT trap then POSTs the callback.
+  guard exit never arrives. After the guard's exit the pod stays until Claude Code has ended
+  its turn, so that its closing report arrives, for `WORKER_EXIT_GRACE_SECS` (default 60) at
+  most; other harnesses mark no end of a turn and are not waited for. The EXIT trap then POSTs
+  the callback.
 - **Liveness probe.** It lists `GET /api/v1/sessions` (scoped to the key's
   owner; a session-bound worker key sees only its own session) rather than
   `GET /sessions/{id}`, whose owner check rejects a machine-key principal. Full

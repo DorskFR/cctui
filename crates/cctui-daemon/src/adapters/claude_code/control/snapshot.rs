@@ -788,6 +788,9 @@ impl Driver {
         if grew {
             self.version_gate.note_roster_busy();
         }
+        if crate::guardwatch::global().exited() {
+            tracker.settle_within(dispatch_done::EXITED_SETTLE);
+        }
         if tracker.observe(busy, Instant::now()) {
             let path = tracker.marker_path();
             if let Some(parent) = path.parent() {

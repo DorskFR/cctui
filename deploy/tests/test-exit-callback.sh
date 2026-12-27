@@ -9,7 +9,7 @@ ok()   { printf '  ok   %s\n' "$1"; }
 bad()  { printf '  FAIL %s\n' "$1"; fail=1; }
 check(){ if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: expected [$2] got [$3]"; fi; }
 
-FNS=$(awk '/^dispatch_done_marker\(\) \{/,/^\}/; /^worker_on_exit\(\) \{/,/^\}/' "$ENTRY")
+FNS=$(awk '/^dispatch_done_marker\(\) \{/,/^\}/; /^guard_exited\(\) \{/,/^\}/; /^worker_on_exit\(\) \{/,/^\}/' "$ENTRY")
 [ -n "$FNS" ] || { echo "functions not found in $ENTRY"; exit 1; }
 eval "$FNS"
 
@@ -20,6 +20,8 @@ TASK_ID=t1
 _SHORT=t1
 RESULT_FILE="$TMP/result.json"
 DISPATCH_DONE_MARKER="$TMP/dispatch_done"
+GUARD_ON=off
+GUARD_STATE_FILE="$TMP/guard-state.json"
 
 # $1 = exit code the trap observes.
 on_exit() { rm -f "$TMP/posted"; (exit "$1"); worker_on_exit; jq -c . "$TMP/posted"; }
@@ -32,6 +34,13 @@ check "valid result is posted as written" '{"task_id":"t1","status":"success"}' 
 check "idle turn without a result carries the cause" \
     '{"task_id":"t1","status":"failed","cause":"idle-without-result","error":"session ended its turn without writing a result"}' \
     "$(on_exit 0)"
+
+echo '{"step":-1}' > "$GUARD_STATE_FILE"
+GUARD_ON=on
+check "after the guard's exit it says both sentences" \
+    'idle-without-result|session ended its turn without writing a result: worker exited (code 0) without a valid result' \
+    "$(on_exit 0 | jq -r '.cause + "|" + .error')"
+GUARD_ON=off
 
 echo 'not json' > "$RESULT_FILE"
 check "invalid result after an idle turn carries the cause" idle-without-result "$(on_exit 0 | jq -r .cause)"
