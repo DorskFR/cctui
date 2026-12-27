@@ -16,6 +16,7 @@ pub struct Entry {
     pub pid: Option<i32>,
     pub job_id: Option<String>,
     pub proc_start: Option<String>,
+    pub session_id: Option<String>,
 }
 
 impl Entry {
@@ -57,6 +58,50 @@ pub fn live_pid_for_job(dir: &Path, job_id: &str) -> Option<i32> {
         }
     }
     None
+}
+
+/// The conversation each of `workers` (job id and process of its terminal) is in: `/clear`
+/// changes it, and here it is written for every worker.
+///
+/// Any process can claim a job here. Only the one the worker's terminal runs counts; where its
+/// parent cannot be read (no `/proc`), only a job claimed by one living process.
+pub fn conversations<'a>(
+    dir: &Path,
+    workers: impl Iterator<Item = (&'a str, i32)>,
+) -> std::collections::HashMap<String, String> {
+    let mut claims: std::collections::HashMap<String, Vec<(i32, String)>> =
+        std::collections::HashMap::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(&path) else { continue };
+        let Ok(parsed) = serde_json::from_slice::<Entry>(&raw) else { continue };
+        let Some(pid) = parsed.pid_of(&path) else { continue };
+        let (Some(job), Some(session)) = (parsed.job_id, parsed.session_id) else { continue };
+        if uuid::Uuid::parse_str(&session).is_ok()
+            && !(Worker { pid, start: parsed.proc_start }).is_gone()
+        {
+            claims.entry(job).or_default().push((pid, session));
+        }
+    }
+    workers
+        .filter_map(|(job, terminal)| {
+            let claims = claims.get(job)?;
+            let own = |pid: i32| [Some(pid), parent_of(pid)].contains(&Some(terminal));
+            let session = match claims.as_slice() {
+                [(pid, session)] if parent_of(*pid).is_none() || own(*pid) => session,
+                many => &many.iter().find(|(pid, _)| own(*pid))?.1,
+            };
+            Some((job.to_owned(), session.clone()))
+        })
+        .collect()
+}
+
+fn parent_of(pid: i32) -> Option<i32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat[stat.rfind(')')? + 1..].split_whitespace().nth(1)?.parse().ok()
 }
 
 /// A process the CLI registered for a job.
@@ -133,10 +178,39 @@ fn is_alive(pid: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Entry, Worker, all_gone, live_pid_for_job, proc_start_of, workers_of};
+    use super::{
+        Entry, Worker, all_gone, conversations, live_pid_for_job, proc_start_of, workers_of,
+    };
 
     fn write(dir: &std::path::Path, name: &str, body: &str) {
         std::fs::write(dir.join(name), body).unwrap();
+    }
+
+    #[test]
+    fn a_worker_is_in_the_conversation_its_own_process_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let me = i32::try_from(std::process::id()).unwrap();
+        let terminal = i32::try_from(std::os::unix::process::parent_id()).unwrap();
+        if super::parent_of(me).is_none() {
+            return;
+        }
+        let [mine, foreign] = [(); 2].map(|()| uuid::Uuid::new_v4().to_string());
+        let entry = |pid: i32, job: &str, session: &str, at: u64| {
+            format!(r#"{{"pid":{pid},"jobId":"{job}","sessionId":"{session}","startedAt":{at}}}"#)
+        };
+        let of = |job: &'static str, terminal: i32| {
+            conversations(tmp.path(), std::iter::once((job, terminal))).remove(job)
+        };
+        write(tmp.path(), "1.json", &entry(me, "aaaa0001", &mine, 1));
+        write(tmp.path(), "2.json", &entry(1, "aaaa0001", &foreign, 9));
+        write(tmp.path(), "3.json", &entry(1, "aaaa0002", &foreign, 9));
+        write(tmp.path(), "4.json", &entry(i32::MAX, "aaaa0003", &foreign, 9));
+        write(tmp.path(), "5.key", "x");
+        assert_eq!(of("aaaa0001", terminal), Some(mine), "a newer claim of another process");
+        assert_eq!(of("aaaa0002", terminal), None, "only a foreign process claims it");
+        assert_eq!(of("aaaa0003", terminal), None, "a process that is gone");
+        write(tmp.path(), "1.json", &entry(me, "aaaa0001", "../elsewhere", 1));
+        assert_eq!(of("aaaa0001", terminal), None);
     }
 
     #[test]

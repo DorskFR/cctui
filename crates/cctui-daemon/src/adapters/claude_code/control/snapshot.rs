@@ -70,6 +70,16 @@ impl Driver {
         // Status build below.
         let observed_efforts = super::super::envcheck::worker_efforts(&plan.now_shorts).await;
 
+        let workers = plan.visible.iter().filter_map(|j| Some((j.short.as_str(), j.pid?)));
+        self.registered = self
+            .cfg
+            .projects_root
+            .parent()
+            .map(|root| {
+                super::super::session_registry::conversations(&root.join("sessions"), workers)
+            })
+            .unwrap_or_default();
+
         let now = Instant::now();
         for job in plan.visible.iter().filter(|j| plan.started.contains(&j.short)) {
             self.boot_grace.note(&job.short, now);
@@ -137,7 +147,12 @@ impl Driver {
     }
 
     async fn adopt_started(&self, job: &LiveSnapshot) {
-        let session_id = job.session_id().map_or_else(|| job.short.clone(), str::to_owned);
+        let session_id = job.session_id().map_or_else(
+            || job.short.clone(),
+            |reported| {
+                super::conversation::session_of(&job.short, reported, self.machine_key.as_deref())
+            },
+        );
         self.short_by_session.insert(session_id.clone(), job.short.clone());
         // If this short was just forked or spawned as a subagent,
         // carry the parent link so the server resolves it into
@@ -249,7 +264,14 @@ impl Driver {
             .transcript_locations
             .get(&job.short)
             .map(|loc| loc.local_id.clone())
-            .or_else(|| job.session_id().map(str::to_owned))
+            .or_else(|| {
+                let reported = job.session_id()?;
+                Some(super::conversation::session_of(
+                    &job.short,
+                    reported,
+                    self.machine_key.as_deref(),
+                ))
+            })
             .unwrap_or_else(|| job.short.clone());
         let on_disk = StateJson::read(&self.cfg.jobs_root, &job.short);
 
@@ -413,14 +435,24 @@ impl Driver {
         // file but the control socket's `list` keeps reporting the stale
         // spawn `sessionId` (it's the immutable `--session-id` launch arg in
         // `roster.json`). The rotated id only surfaces in `state.json`'s
-        // `resumeSessionId`, so prefer that; fall back to the snapshot id
-        // when no reset has happened. Without this the rotation check below
-        // never fires for `/clear` and the message stream silently stops.
-        let live_session =
-            on_disk.and_then(|s| s.resume_session_id.as_deref()).or_else(|| job.session_id());
+        // `resumeSessionId`, so prefer that, then the CLI's registry, for a
+        // session served from a spare has no `state.json`; fall back to the
+        // snapshot id when no reset has happened. Without this the rotation
+        // check below never fires for `/clear` and the message stream silently
+        // stops.
+        let registered = self.registered.get(&job.short).cloned();
+        let live_session = on_disk
+            .and_then(|s| s.resume_session_id.as_deref())
+            .or(registered.as_deref())
+            .or_else(|| job.session_id());
         let (Some(cwd), Some(sess)) = (job.cwd.as_deref(), live_session) else {
             return;
         };
+        if registered.as_deref() == Some(local_id) {
+            super::conversation::forget(&job.short);
+        } else {
+            super::conversation::keep(&job.short, local_id, sess, self.machine_key.as_deref());
+        }
         let rotated =
             self.transcript_locations.get(&job.short).is_some_and(|loc| loc.offset_key != sess);
         let first_pin = !self.transcript_locations.contains_key(&job.short);
@@ -646,12 +678,26 @@ impl Driver {
         let off = self.resume_offset(&loc.offset_key, &loc.path);
         let mut dirty = off != prev;
         match transcript::tail_bounded(&loc.path, &loc.local_id, off, super::LIVE_TAIL_BUDGET) {
-            Ok((events, new_off)) => {
+            Ok((mut events, new_off)) => {
                 if new_off > off
                     && let Some(short) = self.short_by_session.get(&loc.offset_key)
                     && let Some(mode) = transcript::last_mode(&loc.path, off)
                 {
                     super::settings::follow_mode(&short, &mode, self.machine_key.as_deref());
+                    // Claude Code writes a line of its own for a change of mode only sometimes;
+                    // the user lines always name the mode.
+                    let told = events.iter().any(|evt| {
+                        matches!(evt, AdapterEvent::Status { permission_mode: Some(_), .. })
+                    });
+                    if let Some(mode) =
+                        transcript::permission_mode_from_claude(&mode).filter(|_| !told)
+                    {
+                        let fields = crate::adapters::StatusFields {
+                            permission_mode: Some(mode),
+                            ..Default::default()
+                        };
+                        events.push(fields.event(loc.local_id.clone()));
+                    }
                 }
                 if new_off != off {
                     self.offsets.set(loc.offset_key.clone(), new_off);
@@ -2044,15 +2090,24 @@ mod tests {
     #[tokio::test]
     async fn a_whip_session_is_reported_as_whip_and_leaves_it_with_its_mode() {
         use cctui_proto::adapter::PermissionMode;
-        let line =
-            |mode: &str| format!(r#"{{"type":"permission-mode","permissionMode":"{mode}"}}"#);
+        let own = |mode: &str| format!(r#"{{"type":"permission-mode","permissionMode":"{mode}"}}"#);
+        let on_a_turn = |mode: &str| {
+            format!(
+                r#"{{"type":"user","permissionMode":"{mode}","message":{{"role":"user","content":"x"}}}}"#
+            )
+        };
         for (launched, reported, want) in [
             ("whip", "bypassPermissions", PermissionMode::Whip),
             ("whip", "default", PermissionMode::Ask),
             ("yolo", "bypassPermissions", PermissionMode::Yolo),
-        ] {
+            ("ask", "auto", PermissionMode::Auto),
+        ]
+        .iter()
+        .flat_map(|&(launched, reported, want)| {
+            [(launched, own(reported), want), (launched, on_a_turn(reported), want)]
+        }) {
             let (mut d, mut rx) = driver();
-            dispatch_with_transcript(&mut d, &[&line(reported)]);
+            dispatch_with_transcript(&mut d, &[&reported]);
             let sid = "abcd1234-5678-90ab-cdef-000000000000";
             d.short_by_session.insert(sid.into(), "abcd1234".into());
             d.spawn_permission_mode.lock().unwrap().insert("abcd1234".into(), launched.into());

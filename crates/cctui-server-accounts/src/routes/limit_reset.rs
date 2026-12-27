@@ -472,6 +472,39 @@ pub fn plan_claim(prior: Option<(String, String)>, fresh_key: String) -> ClaimPl
     }
 }
 
+/// How long a settled claim stands for a repeat of itself, so a second click
+/// does not spend a second use of the grant.
+const GRANT_REPEAT_SECS: f64 = 60.0;
+
+/// Whether upstream gives the grant `id` more than one use.
+fn holds_several_uses(status: &serde_json::Value, id: &str) -> bool {
+    let grants = status.pointer("/cedar_ember/grants").and_then(serde_json::Value::as_array);
+    let named =
+        |g: &&serde_json::Value| g.get("id").and_then(serde_json::Value::as_str) == Some(id);
+    grants.and_then(|list| list.iter().find(named)).is_some_and(|grant| {
+        ["resets_total", "resets_left"]
+            .iter()
+            .any(|k| grant.get(*k).and_then(serde_json::Value::as_i64).unwrap_or_default() > 1)
+    })
+}
+
+/// [`plan_claim`] for a grant of several uses that upstream still offers: a
+/// settled claim spent one of them, not the grant. Only a claim settled
+/// `just_now` is a repeat.
+#[must_use]
+pub fn plan_grant_claim(
+    prior: Option<(String, String)>,
+    just_now: bool,
+    fresh_key: String,
+) -> ClaimPlan {
+    match plan_claim(prior, fresh_key.clone()) {
+        ClaimPlan::AlreadyRedeemed { .. } if !just_now => {
+            ClaimPlan::Send { idempotency_key: fresh_key, reused: false }
+        }
+        plan => plan,
+    }
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct LimitResetRequest {
     /// Which reset to spend: a Codex credit id or a `cedar_ember` grant id.
@@ -850,18 +883,35 @@ async fn claim_claude(
         tracing::warn!(account = %acct.id, "claude limit reset: organization uuid unknown");
         return Ok((out, None));
     };
+    // Held from the lookup on: a claim racing this one finds its open row.
+    let lock = state
+        .account_locks()
+        .entry(acct.id)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let _guard = lock.lock().await;
     let body = if let Some(grant_id) = &grant_id {
-        let prior: Option<(String, String)> = sqlx::query_as(
-            "SELECT idempotency_key, outcome FROM account_limit_resets \
+        let prior: Option<(String, String, bool)> = sqlx::query_as(
+            "SELECT idempotency_key, outcome, at > now() - make_interval(secs => $3) \
+             FROM account_limit_resets \
              WHERE provider_id = $1 AND credit_id IS NOT DISTINCT FROM $2 \
              ORDER BY at DESC LIMIT 1",
         )
         .bind(acct.id)
         .bind(grant_id)
+        .bind(GRANT_REPEAT_SECS)
         .fetch_optional(state.kernel_pool())
-        .await
-        .unwrap_or_default();
-        let (request_id, reused) = match plan_claim(prior, out.idempotency_key.clone()) {
+        .await?;
+        let just_now = prior.as_ref().is_some_and(|(_, _, recent)| *recent);
+        let prior = prior.map(|(key, outcome, _)| (key, outcome));
+        let several = status.as_ref().is_some_and(|s| holds_several_uses(s, grant_id));
+        let fresh_key = out.idempotency_key.clone();
+        let plan = if several {
+            plan_grant_claim(prior, just_now, fresh_key)
+        } else {
+            plan_claim(prior, fresh_key)
+        };
+        let (request_id, reused) = match plan {
             ClaimPlan::AlreadyRedeemed { idempotency_key } => {
                 let mut r = blank("already_used", idempotency_key);
                 r.credit_id = Some(grant_id.clone());
@@ -882,12 +932,6 @@ async fn claim_claude(
     } else {
         serde_json::json!({ "program": "juniper_tide" })
     };
-    let lock = state
-        .account_locks()
-        .entry(acct.id)
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone();
-    let _guard = lock.lock().await;
     let pending = Some(
         open_claim(state, acct.id, &out.idempotency_key, out.credit_id.as_deref(), requested_by)
             .await?,
@@ -1111,15 +1155,50 @@ mod tests {
     }
 
     #[test]
-    fn a_settled_grant_claim_never_re_sends_and_a_retry_reuses_its_request_id() {
+    fn only_a_grant_of_several_uses_is_claimed_again() {
+        let status = serde_json::json!({ "cedar_ember": { "grants": [
+            { "id": "one", "resets_total": 1, "resets_left": 1 },
+            { "id": "last-of-three", "resets_total": 3, "resets_left": 1 },
+            { "id": "two-left", "resets_left": 2 },
+            { "id": "unknown" },
+        ] } });
+        let several = |id: &str| holds_several_uses(&status, id);
+        let ids = ["one", "last-of-three", "two-left", "unknown", "absent"];
+        assert_eq!(ids.map(several), [false, true, true, false, false]);
+        assert!(!holds_several_uses(&serde_json::json!({ "cedar_ember": null }), "one"));
         assert_eq!(
             plan_claim(Some(("req-1".into(), "already_used".into())), "fresh".into()),
-            ClaimPlan::AlreadyRedeemed { idempotency_key: "req-1".into() }
+            ClaimPlan::AlreadyRedeemed { idempotency_key: "req-1".into() },
+            "one use: a settled claim never sends again"
         );
-        assert_eq!(
-            plan_claim(Some(("req-1".into(), "unavailable".into())), "fresh".into()),
-            ClaimPlan::Send { idempotency_key: "req-1".into(), reused: true }
-        );
+    }
+
+    #[test]
+    fn an_offered_grant_spends_its_next_use_and_a_retry_reuses_its_request_id() {
+        let plan = |outcome: &str, just_now: bool| {
+            plan_grant_claim(Some(("req-1".into(), outcome.into())), just_now, "fresh".into())
+        };
+        for settled in ["reset", "already_used"] {
+            assert_eq!(
+                plan(settled, false),
+                ClaimPlan::Send { idempotency_key: "fresh".into(), reused: false },
+                "{settled}: the grant still has a use left"
+            );
+            assert_eq!(
+                plan(settled, true),
+                ClaimPlan::AlreadyRedeemed { idempotency_key: "req-1".into() },
+                "{settled}: a second click spends nothing"
+            );
+        }
+        for unsettled in [OUTCOME_PENDING, "error", "unconfirmed", "unavailable"] {
+            for just_now in [false, true] {
+                assert_eq!(
+                    plan(unsettled, just_now),
+                    ClaimPlan::Send { idempotency_key: "req-1".into(), reused: true },
+                    "{unsettled}"
+                );
+            }
+        }
     }
 
     #[test]

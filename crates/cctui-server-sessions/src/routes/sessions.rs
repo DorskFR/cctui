@@ -7,7 +7,7 @@ use cctui_server_kernel::store::{chosen_mode, client_purge};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use cctui_proto::adapter::{RemoveInitiator, SessionChild};
+use cctui_proto::adapter::{PermissionMode, RemoveInitiator, SessionChild};
 use cctui_proto::api::{
     BatchArchiveResponse, Label, MessageRequest, RegisterRequest, RegisterResponse, RenameRequest,
     SessionListItem, SessionListResponse, SessionParentStub, SessionResult, SpawnRequest,
@@ -4910,9 +4910,9 @@ pub async fn fork_session<S: SessionsContext>(
     let Some(machine_uuid) = machine_uuid else {
         return Err(AppError::conflict("session has no machine — cannot fork"));
     };
-    let mode =
-        cctui_proto::adapter::PermissionMode::to_give(chosen.as_deref(), reported.as_deref());
+    let mode = PermissionMode::to_give(chosen.as_deref(), reported.as_deref());
     crate::routes::spawn::log_start("fork", kind.as_deref(), &ctx, mode);
+    crate::routes::spawn::refuse_wider(kind.as_deref(), &ctx, mode)?;
     state.authorize_launch(&ctx, machine_uuid).await?;
     crate::routes::spawn::refuse_foreign_account(&state, &ctx, &session_id).await?;
 
@@ -5713,9 +5713,11 @@ pub fn normalize_last_message(s: &str) -> String {
 pub async fn update_draft<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(session_id): Path<String>,
     Json(req): Json<SpawnRequest>,
 ) -> Result<Json<SpawnResponse>, AppError> {
+    crate::routes::spawn::refuse_wider(kind.as_deref(), &ctx, req.permission_mode)?;
     let draft_id = uuid::Uuid::parse_str(&session_id)
         .map_err(|_| AppError::bad_request("session id must be a uuid"))?;
     let (machine_uuid, _) = state.resolve_owned_machine(&ctx, &req.machine_id).await?;

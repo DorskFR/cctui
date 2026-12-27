@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 
 const PREFIXES: &[&str] = &[
+    "hook-conversation-",
     "hook-launch-",
     "hook-policy-",
     "hook-posture-",

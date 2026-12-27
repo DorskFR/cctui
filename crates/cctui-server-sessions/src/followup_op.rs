@@ -1,3 +1,4 @@
+use cctui_server_kernel::store::chosen_mode;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -1024,9 +1025,12 @@ pub async fn start<S: SessionsContext>(
 pub async fn create<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(source): Path<String>,
     Json(req): Json<FollowupRequest>,
 ) -> Result<Response, AppError> {
+    let mode = chosen_mode::given(state.pool(), &source).await?;
+    crate::routes::spawn::refuse_wider(kind.as_deref(), &ctx, mode)?;
     let (code, body) = start(&state, &ctx, &source, &req).await?;
     Ok((code, Json(body)).into_response())
 }

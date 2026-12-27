@@ -36,6 +36,7 @@ use super::{SessionMap, purge, socket};
 use crate::adapter_runtime::{CommandOutcome, Handled, Interrupter, PurgeOrder, SessionDriver};
 
 mod boot_grace;
+mod conversation;
 mod delivered;
 mod deny_memory;
 mod diagnose;
@@ -228,6 +229,8 @@ struct ListResponse {
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct LiveSnapshot {
     pub short: String,
+    #[serde(default)]
+    pub pid: Option<i32>,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default, alias = "sessionId")]
@@ -498,6 +501,9 @@ pub struct Driver {
     /// Cache: short → (cwd, `session_id`) so we can locate the transcript
     /// without re-reading `state.json` on every tick.
     transcript_locations: HashMap<String, TranscriptLocation>,
+    /// The conversation each running worker is in, by short, as the CLI registered it. Read
+    /// once per poll.
+    registered: HashMap<String, String>,
     /// The worker start whose restart mode [`Self::keep_restart_mode`] last looked at.
     mode_seen_at: HashMap<String, (Option<i64>, Option<i64>)>,
     files: file_watch::FileWatch,
@@ -1019,6 +1025,7 @@ impl Driver {
             session_to_local: Arc::new(Mutex::new(HashMap::new())),
             offsets,
             transcript_locations: HashMap::new(),
+            registered: HashMap::new(),
             mode_seen_at: HashMap::new(),
             files: file_watch::FileWatch::default(),
             spoken_to: HashMap::new(),

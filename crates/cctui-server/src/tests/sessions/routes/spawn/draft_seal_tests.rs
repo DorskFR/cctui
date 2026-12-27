@@ -81,6 +81,7 @@ async fn a_saved_and_edited_draft_row_holds_no_plaintext() {
         cctui_server_sessions::routes::sessions::update_draft(
             State(state.clone()),
             Extension(ctx.clone()),
+            None,
             Path(id.clone()),
             Json(request(&machine, prompt)),
         )
@@ -152,6 +153,7 @@ async fn a_draft_env_is_sealed_write_only_and_edited_per_key() {
         cctui_server_sessions::routes::sessions::update_draft(
             State(state.clone()),
             Extension(ctx.clone()),
+            None,
             Path(id.clone()),
             Json(req),
         )
