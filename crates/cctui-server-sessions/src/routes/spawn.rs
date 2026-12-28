@@ -122,11 +122,6 @@ pub(crate) fn log_start(
     tracing::info!(route, key_kind, ?mode, "session start asked for");
 }
 
-/// One line per call of a route a person's key is meant for, never what was sent.
-pub(crate) fn log_key(route: &'static str, kind: Option<&crate::auth::KeyKind>, ctx: &AuthContext) {
-    tracing::info!(route, key_kind = key_kind(kind, ctx), "a person's route was called");
-}
-
 fn key_kind(kind: Option<&crate::auth::KeyKind>, ctx: &AuthContext) -> &'static str {
     use crate::auth::KeyKind;
     let inferred = KeyKind::inferred(ctx);

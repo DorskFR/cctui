@@ -77,6 +77,25 @@ const SCHEDULE_FROM_SESSION: Authz = {
     Authz::ByPerson(&SESSION, FOR_PEOPLE)
 };
 
+const SPEAKS_FOR_PEOPLE: &str = "only a person can write to a session or change their settings: \
+                                 the key of a machine, a dispatcher or a plugin cannot speak for \
+                                 its owner. An agent reaches another session with the CctuiSend \
+                                 tool.";
+
+const SETTINGS_WRITE: Authz = Authz::ByPerson(&Authz::Write, SPEAKS_FOR_PEOPLE);
+
+/// A session route whose text a session reads as its owner's.
+const SPEAKS: Authz = {
+    const SESSION: Authz = sess_write();
+    Authz::ByPerson(&SESSION, SPEAKS_FOR_PEOPLE)
+};
+
+/// [`SPEAKS`], and a program writes to the sessions it started.
+const SPEAKS_OR_CLIENT: Authz = {
+    const SESSION: Authz = sess_write();
+    Authz::ByPersonOrClient(&SESSION, SPEAKS_FOR_PEOPLE)
+};
+
 pub fn register(r: Routes) -> Routes {
     let r = passkeys::register(r);
     let r = plugins::register(r);

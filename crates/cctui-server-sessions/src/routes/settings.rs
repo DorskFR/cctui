@@ -356,11 +356,25 @@ fn clamp_schedules_without_asking(data: &mut Value) {
     }
 }
 
+/// An agent can read the key of its machine, and these fields hold what a person typed as secret.
+fn without_secrets(data: &mut Value) {
+    crate::macro_seal::mask(data);
+    if let Some(data) = data.as_object_mut() {
+        data.remove("secretScrubPatterns");
+        if let Some(plugins) = data.get_mut("plugins").and_then(Value::as_object_mut) {
+            plugins.retain(|field, _| field == "enabled");
+        }
+    }
+}
+
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn get_settings<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
 ) -> Result<Json<SettingsPayload>, StatusCode> {
+    let kind = kind.map_or_else(|| crate::auth::KeyKind::inferred(&ctx), |Extension(kind)| kind);
+    let person = crate::auth::human_reader(&ctx, &kind);
     let row = sqlx::query_as::<_, (i32, Value, String)>(
         "SELECT version, data, updated_at::text FROM user_settings WHERE user_id = $1",
     )
@@ -376,7 +390,11 @@ pub async fn get_settings<S: SessionsContext>(
             let mut data = migrate(data, version);
             state.migrate_sound(&mut data);
             state.plugin_host_token_strip(&mut data);
-            crate::macro_seal::open(&mut data, crate::crypto::vault_key);
+            if person {
+                crate::macro_seal::open(&mut data, crate::crypto::vault_key);
+            } else {
+                without_secrets(&mut data);
+            }
             SettingsPayload { version: CURRENT_VERSION, data, revision: Some(revision) }
         }
         None => SettingsPayload { version: CURRENT_VERSION, data: json!({}), revision: None },
@@ -449,7 +467,6 @@ pub async fn put_settings<S: SessionsContext>(
     Extension(ctx): Extension<AuthContext>,
     Json(mut body): Json<SettingsPayload>,
 ) -> Result<Json<SettingsPayload>, AppError> {
-    super::spawn::log_key("settings", None, &ctx);
     if sent_by_0_35(&body.data) {
         keep_what_0_35_drops(state.pool(), ctx.user_id, &mut body.data).await?;
     }
