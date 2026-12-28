@@ -16,8 +16,6 @@ use super::tokens;
 use cctui_server_kernel::config::Config;
 use cctui_server_kernel::crypto::redact::{self, CompiledPatterns};
 
-/// ntfy writes "triggered" where a message is empty.
-const IN_BRIEF: &str = "Tap to open the session.";
 const CLAIM_LEASE_SECS: i64 = 300;
 const SWEEP_LIMIT: usize = 50;
 const CONCURRENCY: usize = 8;
@@ -53,9 +51,13 @@ const CLAIM_SQL: &str = "\
            c.provider_ref, c.next_attempt_at AS lease, c.claim_token, n.title, n.body, \
            n.kind, n.severity, n.tags, n.actions, n.session_id, n.repeat_count, n.subject_kind, \
            n.subject_id, n.anchor_seq, \
-           e.config AS endpoint_config, e.enabled AS endpoint_enabled \
+           e.config AS endpoint_config, e.enabled AS endpoint_enabled, \
+           COALESCE(NULLIF(s.session_name, ''), \
+                    NULLIF(regexp_replace(rtrim(s.working_dir, '/'), '^.*/', ''), ''), \
+                    left(s.id, 8)) AS session_label \
     FROM claimed c \
     JOIN notifications n ON n.id = c.notification_id \
+    LEFT JOIN sessions s ON s.id = n.session_id \
     LEFT JOIN notification_endpoints e ON e.id = c.endpoint_id";
 
 #[derive(Debug, sqlx::FromRow)]
@@ -83,6 +85,7 @@ struct Due {
     anchor_seq: Option<i64>,
     endpoint_config: Option<serde_json::Value>,
     endpoint_enabled: Option<bool>,
+    session_label: Option<String>,
 }
 
 impl Due {
@@ -100,7 +103,11 @@ impl Due {
         Rendered {
             delivery_id: self.id,
             title: if brief { without_secrets(&self.title) } else { self.title.clone() },
-            body: if brief { Some(IN_BRIEF.to_owned()) } else { self.body.clone() },
+            body: if brief {
+                Some(where_to(self.session_label.as_deref()))
+            } else {
+                self.body.clone()
+            },
             priority: priority_for_severity(&self.severity),
             tags: self.tags.clone(),
             link: None,
@@ -143,6 +150,15 @@ impl Due {
     fn provider_ref(&self) -> Option<ProviderRef> {
         self.provider_ref.clone().map(ProviderRef)
     }
+}
+
+/// The second line of a brief notice: a phone cuts the title after a few words. Never empty,
+/// ntfy would write "triggered".
+fn where_to(session: Option<&str>) -> String {
+    session.map_or_else(
+        || "Tap to open cctui.".to_owned(),
+        |name| format!("{}\nTap to open the session.", without_secrets(name)),
+    )
 }
 
 /// A title may hold what an agent wrote.

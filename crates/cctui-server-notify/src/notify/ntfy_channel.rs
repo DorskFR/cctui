@@ -700,10 +700,7 @@ mod tests {
             let (_, _, headers) = seen.lock().unwrap().pop().unwrap();
             let title = header(&headers, "title");
             assert!(title.starts_with("Rotate ") && !title.contains(&secret), "{title}");
-            assert_eq!(
-                header(&headers, "content-length"),
-                "Tap to open the session.".len().to_string()
-            );
+            assert_eq!(header(&headers, "content-length"), "Tap to open cctui.".len().to_string());
             let actions: Value = serde_json::from_str(header(&headers, "actions")).unwrap();
             assert_eq!(
                 actions,

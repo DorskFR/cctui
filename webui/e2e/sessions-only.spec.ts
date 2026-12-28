@@ -76,7 +76,8 @@ test('the Sessions page holds sessions only; stopped jobs wait in the bell', asy
 	for (const box of await rows.all()) expect((await box.boundingBox())!.height).toBeLessThan(60);
 	expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
-	await page.getByRole('checkbox', { name: 'All' }).check({ force: true });
+	const all = page.getByRole('checkbox', { name: 'All' });
+	await expect(() => all.check({ force: true, timeout: 1000 })).toPass();
 	for (const b of ['Run 5 again', 'Dismiss 5'])
 		expect((await page.getByRole('button', { name: b }).boundingBox())!.height).toBeGreaterThanOrEqual(44);
 	await shot('list');
