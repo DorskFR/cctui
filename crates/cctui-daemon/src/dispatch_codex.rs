@@ -778,7 +778,7 @@ mod tests {
         let argv = dispatch("go").with_agent_mcp(Some(relay)).build_argv();
         let server = crate::adapters::agent_mcp::SERVER_NAME;
         let overrides = relay_overrides(&argv);
-        assert_eq!(overrides.len(), 2, "{argv:?}");
+        assert_eq!(overrides.len(), 3, "{argv:?}");
         let command = overrides
             .iter()
             .find_map(|o| o.strip_prefix(&format!("mcp_servers.{server}.command=")))
