@@ -23,14 +23,14 @@ const WAITS: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 4000 }
 const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 5000 });
 const AGAIN_MAX: Duration = Duration::from_mins(1);
 
-/// Tools with a card of their own way: the `PreToolUse` hooks and the forms.
+/// Tools with a card of their own way.
 const OWN_WAY: [&str; 5] = ["Agent", "AskUserQuestion", "ExitPlanMode", "EnterPlanMode", "Task"];
 
 /// `PendingPerm::needs` prefix of a question read off the screen.
 pub(super) const NEEDS_PREFIX: &str = "screen ";
 
 fn has_own_way(tool: &str) -> bool {
-    OWN_WAY.contains(&tool) || super::settings::PERM_TOOLS.split('|').any(|own| own == tool)
+    OWN_WAY.contains(&tool)
 }
 
 /// The question a card stands for.
@@ -201,10 +201,10 @@ impl Watch {
 fn parked(hooks: &PendingPermHooks, ids: &[&str], decided: impl Fn(&Asked) -> bool) -> Vec<Asked> {
     let Ok(mut hooks) = hooks.lock() else { return Vec::new() };
     hooks.retain(|(id, _), hook| {
-        !(ids.contains(&id.as_str()) && hook.asked.as_ref().is_some_and(&decided))
+        !(ids.contains(&id.as_str()) && hook.dialog && decided(&hook.asked))
     });
     let ours = hooks.iter().filter(|((id, _), _)| ids.contains(&id.as_str()));
-    ours.filter_map(|(_, hook)| hook.asked.clone()).collect()
+    ours.map(|(_, hook)| hook.asked.clone()).collect()
 }
 
 impl Driver {

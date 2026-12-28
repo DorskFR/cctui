@@ -45,6 +45,8 @@ pub trait VoiceBackend: Send + Sync + 'static {
     /// Loads the speech-to-text model `language` routes to, so the next
     /// utterance does not pay for the load.
     fn warm_up(&self, language: Option<&str>) -> impl Future<Output = Result<(), String>> + Send;
+    /// How long the model `language` routes to may rest before it is warmed again.
+    fn keepalive(&self, language: Option<&str>) -> Duration;
     /// Whether the model `language` routes to transcribes live.
     fn streams(&self, language: Option<&str>) -> bool;
     /// Speech the browser gathers before sending a part to a batch model;
@@ -406,8 +408,6 @@ const UTTERANCE_QUEUE: usize = 8;
 const PEEK_BYTES: usize = 160_000;
 /// Further attempts at a chunk whose transcription failed.
 const STT_RETRIES: usize = 2;
-/// Under the speech router's 90 s idle unload.
-const STT_KEEPALIVE: Duration = Duration::from_mins(1);
 /// A stream quiet this long speaks what it has buffered.
 const PAUSE_FLUSH: Duration = Duration::from_millis(700);
 /// The default [`Prefs::merge_grace`] of a voice socket.
@@ -826,9 +826,10 @@ impl<B: VoiceBackend> Ear<B> {
     }
 
     /// Waits for the next job, relaying the live utterance meanwhile and
-    /// warming the model every [`STT_KEEPALIVE`] of silence.
+    /// warming the model every [`VoiceBackend::keepalive`] of silence.
     async fn next_job(&mut self, rx: &mut mpsc::UnboundedReceiver<Job>) -> Option<Job> {
         loop {
+            let rest = self.backend.keepalive(language(&self.prefs).as_deref());
             let extra = if self.resumed { RESUMED_MAX } else { Duration::ZERO };
             let hold = self.hold_until.map(|at| at + extra);
             // Someone who starts to talk may be about to take it back.
@@ -845,7 +846,7 @@ impl<B: VoiceBackend> Ear<B> {
                     return Some(Job::Flush);
                 }
                 event = live_event(&mut self.live) => self.live_event(event).await,
-                () = tokio::time::sleep(STT_KEEPALIVE) => {
+                () = tokio::time::sleep(rest) => {
                     let _ = warm_up(&*self.backend, &self.prefs).await;
                 }
             }
@@ -2769,6 +2770,8 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::Semaphore;
 
+    const STT_KEEPALIVE: Duration = Duration::from_mins(30);
+
     #[derive(Default)]
     #[allow(clippy::struct_excessive_bools)]
     struct Mock {
@@ -2904,6 +2907,9 @@ mod tests {
                 return Err("transcription failed: 500".into());
             }
             Ok(())
+        }
+        fn keepalive(&self, _language: Option<&str>) -> Duration {
+            STT_KEEPALIVE
         }
         fn streams(&self, _language: Option<&str>) -> bool {
             self.streaming

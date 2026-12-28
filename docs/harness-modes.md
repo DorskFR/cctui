@@ -38,6 +38,9 @@ reading `~/.claude/jobs/<short>/state.json`; message/tool/token events come from
 - Multi-turn is native: the worker idles awaiting input between turns; no
   respawn per reply.
 
+A permission question waits in cctui for up to a day, and meanwhile the session's
+own terminal does not show it: answer it in cctui, or press Esc there to stop the turn.
+
 ### `oneshot` — `claude -p … --resume` per turn
 
 Driver: `oneshot.rs` (`OneshotDriver`). Each **turn** is a fresh, transient

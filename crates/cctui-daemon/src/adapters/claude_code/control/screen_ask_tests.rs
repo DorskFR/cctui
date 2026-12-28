@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot::error::TryRecvError;
 
-use super::super::ask_dialog::tests::{ANSWERED, MCP, READ};
+use super::super::ask_dialog::tests::{ANSWERED, BASH, MCP, READ};
 use super::super::{Asked, ParkedHook};
 use super::test_support::*;
 use super::*;
@@ -132,9 +132,13 @@ impl Stage {
 
     fn park(&self, say: &str) -> tokio::sync::oneshot::Receiver<bool> {
         let (decision, rx) = tokio::sync::oneshot::channel();
-        let asked = Some(Asked::new(OTHER, &json!({ "say": say })));
+        let asked = Asked::new(OTHER, &json!({ "say": say }));
         let key = (LOCAL.to_owned(), format!("hook-{say}"));
-        self.d.pending_perm_hooks.lock().unwrap().insert(key, ParkedHook { decision, asked });
+        self.d
+            .pending_perm_hooks
+            .lock()
+            .unwrap()
+            .insert(key, ParkedHook { decision, asked, dialog: true });
         rx
     }
 }
@@ -328,8 +332,29 @@ async fn an_answer_in_the_terminal_lets_the_hook_go_and_an_earlier_call_does_not
 }
 
 #[tokio::test]
-async fn built_in_tools_keep_their_own_way() {
-    for tool in ["Bash", "Edit", "Agent", "AskUserQuestion", "ExitPlanMode"] {
+async fn a_command_whose_hook_is_gone_gets_a_card_of_its_own() {
+    let ls = |id: &str| call_of("Bash", id, &json!({ "command": "touch /workspace/a/w310" }));
+    let mut s = Stage::new(BASH, &[&ls("a")]);
+    let (decision, mut held) = tokio::sync::oneshot::channel();
+    let asked = Asked::new("Bash", &json!({ "command": "touch /workspace/a/w310" }));
+    let hook = ParkedHook { decision, asked, dialog: false };
+    s.d.pending_perm_hooks.lock().unwrap().insert((LOCAL.to_owned(), "h".to_owned()), hook);
+    assert!(s.poll().await.is_empty(), "its hook has the card");
+    assert_eq!(held.try_recv(), Err(TryRecvError::Empty));
+
+    s.d.pending_perm_hooks.lock().unwrap().clear();
+    let cards = s.poll().await;
+    let [Card::Asked(id, tool, input)] = &cards[..] else { panic!("{cards:?}") };
+    assert_eq!((tool.as_str(), &input["command"]), ("Bash", &json!("touch /workspace/a/w310")));
+
+    s.show(READ);
+    s.answer(id, true).await.unwrap_err();
+    assert!(s.typed().is_empty(), "another question stands there by now");
+}
+
+#[tokio::test]
+async fn questions_with_a_form_keep_their_own_way() {
+    for tool in ["Agent", "AskUserQuestion", "ExitPlanMode"] {
         let mut s = Stage::new(READ, &[&call_of(tool, "x", &json!({ "command": "ls" }))]);
         assert!(s.poll().await.is_empty(), "{tool}");
         assert_eq!(*s.looks.lock().unwrap(), 0, "{tool}");

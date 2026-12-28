@@ -90,9 +90,10 @@ pub(crate) type PendingPermHooks = Arc<Mutex<HashMap<PermHookKey, ParkedHook>>>;
 #[derive(Debug)]
 pub(crate) struct ParkedHook {
     decision: tokio::sync::oneshot::Sender<bool>,
-    /// What a `PermissionRequest` hook asks. Its dialog stands on the screen meanwhile and may be
-    /// answered there; `None` for a `PreToolUse` hook, which holds the dialog back.
-    asked: Option<Asked>,
+    asked: Asked,
+    /// A `PermissionRequest` hook: its dialog stands on the screen meanwhile and may be answered
+    /// there. A `PreToolUse` hook holds the dialog back.
+    dialog: bool,
 }
 
 impl ParkedHook {
@@ -274,14 +275,11 @@ async fn run_hook_listener(
 }
 
 /// How long the daemon parks a blocking `PreToolUse` permission hook waiting
-/// for a human's allow/deny before giving up and letting it fall through to the
-/// keystroke path. Bounded well under the hook's own configured
-/// `timeout` ceiling (which we set high — see `ensure_hook_settings`): a hook
-/// that exceeds *its* timeout is treated by Claude Code as a hard deny, so we
-/// must always resolve (with a `defer` decision) before that fires. A
-/// generous-but-finite human window; on expiry the hook returns `defer` and the
-/// existing `tempo:"blocked"`/`needs` keystroke path takes over.
-const PERM_HOOK_WAIT: std::time::Duration = std::time::Duration::from_mins(5);
+/// for a human's allow/deny. On expiry the hook returns `defer`, Claude Code shows
+/// its own dialog and `screen_ask` raises the next card. A hook that Claude Code
+/// ends first (`settings::PERM_HOOK_SECS`, ten minutes in a session started
+/// before 0.37.0-beta.30) gave no verdict either: the same dialog.
+const PERM_HOOK_WAIT: std::time::Duration = std::time::Duration::from_hours(24);
 
 async fn handle_hook_connection(
     stream: tokio::net::UnixStream,
@@ -490,7 +488,7 @@ struct PermRequest {
     /// The tool's input payload, surfaced to clients so they can show what
     /// would run before approving.
     input: serde_json::Value,
-    asked: Option<Asked>,
+    dialog: bool,
 }
 
 /// Parse a `kind:"perm-request"` hook line into a [`PermRequest`], resolving the
@@ -510,9 +508,8 @@ fn parse_perm_request(line: &str, session_map: &SessionMap) -> Option<PermReques
         .map_or_else(|| format!("hook-perm-{session_id}"), str::to_owned);
     let tool = v.get("tool").and_then(|s| s.as_str()).unwrap_or_default().to_owned();
     let input = v.get("input").cloned().unwrap_or(serde_json::Value::Null);
-    let asked = v.get("dialog").and_then(serde_json::Value::as_bool) == Some(true);
-    let asked = asked.then(|| Asked::new(&tool, &input));
-    Some(PermRequest { local_id, request_id, tool, input, asked })
+    let dialog = v.get("dialog").and_then(serde_json::Value::as_bool) == Some(true);
+    Some(PermRequest { local_id, request_id, tool, input, dialog })
 }
 
 /// Surface a `PermissionRequest`, register the pending hook decision, then park
@@ -531,7 +528,8 @@ async fn wait_for_perm_decision(
     let key: PermHookKey = (req.local_id.clone(), req.request_id.clone());
     // Register before emitting so a fast decision can't race past an empty map.
     if let Ok(mut map) = pending_perm_hooks.lock() {
-        map.insert(key.clone(), ParkedHook { decision: tx, asked: req.asked.clone() });
+        let asked = Asked::new(&req.tool, &req.input);
+        map.insert(key.clone(), ParkedHook { decision: tx, asked, dialog: req.dialog });
     }
     let _ = events
         .send(AdapterEvent::PermissionRequest {
@@ -561,7 +559,7 @@ async fn wait_for_perm_decision(
         })
         .await;
 
-    if req.asked.is_some() {
+    if req.dialog {
         tracing::info!(
             local_id = %req.local_id,
             request_id = %req.request_id,
@@ -820,7 +818,7 @@ mod tests {
             request_id: "r1".into(),
             tool: "Bash".into(),
             input: json!({"command": "ls"}),
-            asked: None,
+            dialog: false,
         };
         let hooks2 = hooks.clone();
         let join =
@@ -855,7 +853,7 @@ mod tests {
             request_id: id.into(),
             tool: "Bash".into(),
             input: json!({}),
-            asked: None,
+            dialog: false,
         };
         let (h1, tx1) = (hooks.clone(), tx.clone());
         let first =
@@ -985,7 +983,7 @@ mod tests {
     async fn a_pre_tool_use_hook_is_answered_as_ever() {
         let (mut process, hooks, _rx, _served) = hook(PERM).await;
         let hook = parked(&hooks);
-        assert!(hook.asked.is_none());
+        assert!(!hook.dialog);
         hook.send(true).unwrap();
         let said = printed(&mut process).await;
         assert_eq!(said["hookSpecificOutput"]["hookEventName"], "PreToolUse");

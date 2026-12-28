@@ -36,6 +36,11 @@ wrong: say so and ask, don't build it.
   without an echo-cancelling row. (CCT-2421)
 - **During a call the message field stays one line, and typing and pasting always
   work.** (CCT-2596, CCT-2626)
+- **What works keeps its look.** No part of a page is restyled unless the owner
+  asked for it or it is broken, not in a design pass, an audit or a kit update
+  either. A touch area may grow, the drawn size stays. A change that makes
+  something look different that nobody complained about needs a before and after
+  picture before the merge.
 
 A decision heard in a ticket or a conversation is added here in the same change
 that follows it.

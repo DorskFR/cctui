@@ -400,8 +400,11 @@ fn ensure_hook_settings_in(
     )
 }
 
+/// When Claude Code ends a permission hook by itself: later than the daemon lets go of it.
+const PERM_HOOK_SECS: u64 = 25 * 60 * 60;
+
 /// The built-in tools whose permission is asked for before they run.
-pub(super) const PERM_TOOLS: &str =
+const PERM_TOOLS: &str =
     "Bash|Edit|MultiEdit|Write|NotebookEdit|WebFetch|Task|KillShell|BashOutput";
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
@@ -441,13 +444,10 @@ fn write_hook_settings_in(
     // Distinct from the `AskUserQuestion` matcher above so both PreToolUse hooks
     // can coexist. The hook BLOCKS, long-polls the daemon for the human's
     // decision, and returns an allow/deny `permissionDecision` — no keystroke in
-    // the common case. The `timeout` is deliberately high (the daemon resolves
-    // the hook with a `defer` well before this fires, on its own bounded wait);
-    // a hook that overran *its* timeout would be treated by Claude Code as a
-    // hard deny, which we must never do to a slow human.
+    // the common case.
     let perm_hook = json!({
         "matcher": PERM_TOOLS,
-        "hooks": command_hook(&ask_hook_command(&exe, "perm", &sock, false), 600),
+        "hooks": command_hook(&ask_hook_command(&exe, "perm", &sock, false), PERM_HOOK_SECS),
     });
     // EnterPlanMode guard. Registered UNCONDITIONALLY of the whip
     // flag: the deny is decided at runtime from the payload's live
@@ -497,7 +497,7 @@ fn write_hook_settings_in(
         // second card besides their `PreToolUse` one.
         "PermissionRequest": [{
             "matcher": "mcp__.*",
-            "hooks": command_hook(&ask_hook_command(&exe, "perm-ask", &sock, false), 600),
+            "hooks": command_hook(&ask_hook_command(&exe, "perm-ask", &sock, false), PERM_HOOK_SECS),
         }],
         "Stop": stop_hooks,
     });
@@ -1868,10 +1868,11 @@ mod tests {
         assert_eq!(ask[0]["matcher"], "mcp__.*");
         let command = ask[0]["hooks"][0]["command"].as_str().unwrap();
         assert!(command.contains("ask-hook --event perm-ask --sock"), "{command}");
-        assert_eq!(ask[0]["hooks"][0]["timeout"], 600);
+        assert_eq!(ask[0]["hooks"][0]["timeout"], 90_000);
         let perm = written["hooks"]["PreToolUse"].as_array().unwrap().iter().find(|h| {
             h["hooks"][0]["command"].as_str().is_some_and(|c| c.contains("--event perm --sock"))
         });
+        assert_eq!(perm.unwrap()["hooks"][0]["timeout"], 90_000);
         assert_eq!(
             perm.unwrap()["matcher"],
             "Bash|Edit|MultiEdit|Write|NotebookEdit|WebFetch|Task|KillShell|BashOutput"

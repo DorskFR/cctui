@@ -160,6 +160,10 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
             .map_err(|e| e.to_string())
     }
 
+    fn keepalive(&self, language: Option<&str>) -> std::time::Duration {
+        self.client.stt_keepalive(language)
+    }
+
     fn streams(&self, language: Option<&str>) -> bool {
         self.client.stt_streams(language)
     }
