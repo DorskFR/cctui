@@ -80,7 +80,7 @@ const SESSION_ENDED_SQL: &str = "INSERT INTO stream_events (session_id, event_ty
                   COALESCE(turn_id, '00000000-0000-0000-0000-000000000000'::uuid)) \
      DO NOTHING";
 
-struct TranscriptJournal;
+pub(super) struct TranscriptJournal;
 
 impl crate::lifecycle::SessionEndJournal for TranscriptJournal {
     #[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, machine_id = %machine_id))]

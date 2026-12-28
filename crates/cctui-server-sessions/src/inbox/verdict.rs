@@ -310,6 +310,7 @@ pub async fn on_command_result<S: SessionsContext>(
 
 /// Look for the exact receipt text written by the adapter. A turn id alone
 /// can refer to a delayed echo from the preceding submission.
+#[tracing::instrument(target = "otel", skip_all)]
 async fn settle_receipts(pool: &PgPool) -> sqlx::Result<()> {
     sqlx::query(
         "WITH received AS ( \

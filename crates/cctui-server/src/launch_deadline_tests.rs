@@ -207,12 +207,14 @@ async fn registration_during_timeout(f: Fixture) {
     let pool = f.pool.clone();
     let row = f.row(&racing_session);
     let persist = tokio::spawn(async move {
-        let reason = cctui_proto::adapter::EndReason::SpawnFailed {
-            detail: launches::NEVER_ANSWERED.to_owned(),
-        };
-        cctui_server_sessions::lifecycle::persist_failed_spawn(&pool, &*journal_task, &row, &reason)
-            .await
-            .unwrap()
+        cctui_server_sessions::lifecycle::persist_timed_out_spawn(
+            &pool,
+            &*journal_task,
+            &row,
+            racing,
+        )
+        .await
+        .unwrap()
     });
     tokio::time::timeout(std::time::Duration::from_secs(3), journal.entered.notified())
         .await

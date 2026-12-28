@@ -647,6 +647,7 @@ pub async fn due_timers(pool: &sqlx::PgPool) -> sqlx::Result<Vec<DueTimer>> {
     due_timers_on(pool, None, None).await
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn due_timers_on(
     pool: &sqlx::PgPool,
     machines: Option<&[uuid::Uuid]>,
@@ -811,6 +812,7 @@ pub(crate) fn refused_before_harness(error: Option<&str>) -> bool {
     })
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 async fn reconcile_wake_receipts(pool: &sqlx::PgPool) -> sqlx::Result<()> {
     let receipts: Vec<(uuid::Uuid, uuid::Uuid)> = sqlx::query_as(
         "SELECT s.machine_uuid, t.sent_wake FROM session_timers t JOIN sessions s ON s.id=t.session_id \

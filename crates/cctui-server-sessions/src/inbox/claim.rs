@@ -266,6 +266,7 @@ pub async fn claim_lanes(
     claim_lanes_on(pool, limit, filter, None).await
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub(super) async fn claim_lanes_on(
     pool: &PgPool,
     limit: i64,

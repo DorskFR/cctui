@@ -1,18 +1,26 @@
 use cctui_proto::adapter::EndReason;
 use cctui_server_kernel::dispatch_types::Launch;
 
-use super::session::{persist_failed_spawn, publish_session_ended, record_session_ended};
+use super::session::{TranscriptJournal, publish_session_ended, record_session_ended};
 use crate::context::SessionsContext;
 
 /// Report a missed launch deadline to the requester. The durable launch and
 /// its follow-up can still be reconciled by an authenticated registration.
-pub async fn surface<S: SessionsContext>(state: &S, launch: &Launch, detail: &str) {
+pub async fn surface<S: SessionsContext>(state: &S, launch: &Launch) {
+    let detail = cctui_server_kernel::dispatch_types::LAUNCH_NEVER_ANSWERED;
     let command_id = launch.command_id;
     tracing::warn!(%command_id, machine_id = %launch.machine_id, detail, "machine launch lost");
     state.pending_commands().remove(&command_id);
     let row = launch.failed_row();
     let reason = EndReason::SpawnFailed { detail: detail.to_owned() };
-    let ended = match persist_failed_spawn(state.pool(), &row, &reason).await {
+    let ended = match crate::lifecycle::persist_timed_out_spawn(
+        state.pool(),
+        &TranscriptJournal,
+        &row,
+        command_id,
+    )
+    .await
+    {
         Ok(ended) => ended,
         Err(e) => {
             tracing::error!(%command_id, "db error (lost launch): {e}");

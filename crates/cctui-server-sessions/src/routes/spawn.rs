@@ -1207,6 +1207,7 @@ pub async fn launch_draft_confirmed<S: SessionsContext>(
 }
 
 /// The scheduled draft uses its inbox batch's durable launch identity.
+#[tracing::instrument(target = "otel", skip_all)]
 pub async fn launch_stored_draft_as<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
@@ -1258,6 +1259,7 @@ pub async fn launch_stored_draft_as<S: SessionsContext>(
     Ok(outcome)
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
 pub(crate) async fn clear_launched_draft<S: SessionsContext>(state: &S, session_id: &str) {
     let deleted = traced("DELETE FROM sessions WHERE id = $1 AND status = 'draft'", |sql| {
         sqlx::query(sql).bind(session_id).execute(state.pool())

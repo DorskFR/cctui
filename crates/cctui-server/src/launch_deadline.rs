@@ -19,7 +19,7 @@ pub async fn sweep(state: &AppState) {
         }
     };
     for launch in &lost {
-        lost_launch::surface(state, launch, NEVER_ANSWERED).await;
+        lost_launch::surface(state, launch).await;
     }
 }
 

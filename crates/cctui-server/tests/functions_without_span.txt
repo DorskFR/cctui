@@ -4,6 +4,7 @@
 # Runs per row of a loop, per frame, per streamed chunk or per part of speech, or
 # only on behalf of such a function. The pass around it carries the span.
 [repeated]
+cctui-server-kernel/src/bus.rs: command_session_daemon_here session_daemon_here wake_channel
 cctui-server-search/src/lib.rs: insert_chunks record_live_from
 cctui-server-sessions/src/auto_archive.rs: arm_superseded claim_intent live_children
 cctui-server-sessions/src/auto_followup.rs: claim_intent
@@ -19,15 +20,15 @@ cctui-server-sessions/src/followup.rs: claim_intent followup_for join_rooms_of r
 cctui-server-sessions/src/followup_op.rs: announce_room archive_source carry_settings claim dequeue fail fail_launch load op_by_key pending_op queued_dispatched settle stored_upload
 cctui-server-sessions/src/followup_thread.rs: collect_events first_turn_seq readable
 cctui-server-sessions/src/handover.rs: adopt_orphans archive_superseded hand_over move_questions pass_on pass_on_questions pass_on_what_is_to_come record reparent take_the_woken tell_owner
-cctui-server-sessions/src/inbox/claim.rs: claim_batch release_lane
+cctui-server-sessions/src/inbox/claim.rs: claim_batch_on release_lane
 cctui-server-sessions/src/inbox/deliver.rs: deliver_claimed deliver_lane orphaned reply usage_too_high
 cctui-server-sessions/src/inbox/guards.rs: dead_after_refusal message_lost trip_ceiling
-cctui-server-sessions/src/inbox/preset.rs: backfill begin_followup current deliver dispatch follow_up_orphan load load_run payload_files prior_launch resolve run_as run_labels set_spawn spawn spawn_prompt take_over template_files told_children track_followup undelivered
+cctui-server-sessions/src/inbox/preset.rs: backfill begin_followup current deliver dispatch follow_up_orphan load load_run payload_files prior_launch reconcile_launch resolve run_as run_labels set_spawn spawn spawn_prompt split_targets take_over template_files told_children track_followup undelivered
 cctui-server-sessions/src/inbox/queued.rs: launch
 cctui-server-sessions/src/inbox/schedule.rs: fire record_skip run_is_live
 cctui-server-sessions/src/inbox/store.rs: session_lane session_lane_owner
-cctui-server-sessions/src/inbox/verdict.rs: apply batch_of on_command_result refuse tell_owner
-cctui-server-sessions/src/keepalive.rs: being_replaced fire observe_message put_off send_taken send_timer settle take try_again usage_of
+cctui-server-sessions/src/inbox/verdict.rs: apply batch_of clear_stamp on_command_result refuse stamp tell_owner
+cctui-server-sessions/src/keepalive.rs: being_replaced fire mark_sending observe_message put_off send_taken send_timer settle_held take try_again usage_of wake_awaits_receipt wake_received
 cctui-server-sessions/src/lifecycle.rs: persist_failed_spawn persist_session_end session_owned upsert_session
 cctui-server-sessions/src/open_prompts.rs: publish raise settle
 cctui-server-sessions/src/owed_stops.rs: put_off send withdraw
@@ -181,7 +182,7 @@ cctui-server-notify/src/routes/notifications.rs: answer_prompt confirm_view deci
 cctui-server-notify/src/routes/user_actions.rs: daemon_session list_of republish writable
 cctui-server/src/accounts_context.rs: clear_failover_signals deliver_usage_notice outbound_scrub usage_updated
 cctui-server/src/api_routes/otlp.rs: forward
-cctui-server/src/bus/peer.rs: await_replacement forget forward_daemon forward_dispatcher listens peer_relay post post_auth_purge post_to_peers probe purge_peer relay_auth_purge relay_worker request_daemon request_dispatcher resolve route session_elsewhere via_owner
+cctui-server/src/bus/peer.rs: await_replacement forget forward_daemon forward_dispatcher peer_relay post post_auth_purge post_to_peers probe purge_peer relay_auth_purge relay_worker request_daemon request_dispatcher resolve route session_elsewhere via_owner
 cctui-server/src/core_state.rs: enabled_adapter_ids push_reconcile
 cctui-server/src/crypto.rs: has_vault_data
 cctui-server/src/db.rs: applied_versions connect_and_migrate is_empty migrate_guarded migrate_locked reconcile_migration_checksums
