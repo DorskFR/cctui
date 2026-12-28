@@ -12,6 +12,7 @@ const { postForm, toast } = vi.hoisted(() => ({
 	})),
 	toast: { error: vi.fn(), info: vi.fn() }
 }));
+vi.mock('#lib/voice/wakeSpeech.ts', () => ({ wakeSpeech: vi.fn() }));
 vi.mock('#lib/api.ts', () => ({ api: { postForm }, errMessage: (e: unknown) => String(e) }));
 vi.mock('#lib/toast.svelte.ts', () => ({ toasts: toast }));
 

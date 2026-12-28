@@ -118,17 +118,26 @@ pub(crate) fn log_start(
     ctx: &AuthContext,
     mode: Option<cctui_proto::adapter::PermissionMode>,
 ) {
+    let key_kind = key_kind(kind, ctx);
+    tracing::info!(route, key_kind, ?mode, "session start asked for");
+}
+
+/// One line per call of a route a person's key is meant for, never what was sent.
+pub(crate) fn log_key(route: &'static str, kind: Option<&crate::auth::KeyKind>, ctx: &AuthContext) {
+    tracing::info!(route, key_kind = key_kind(kind, ctx), "a person's route was called");
+}
+
+fn key_kind(kind: Option<&crate::auth::KeyKind>, ctx: &AuthContext) -> &'static str {
     use crate::auth::KeyKind;
     let inferred = KeyKind::inferred(ctx);
-    let key_kind = match kind.unwrap_or(&inferred) {
+    match kind.unwrap_or(&inferred) {
         KeyKind::Human => "human",
         KeyKind::Machine => "machine",
         KeyKind::Dispatcher => "dispatcher",
         KeyKind::Worker => "worker",
         KeyKind::Plugin(_) => "plugin",
         KeyKind::Client(_) => "client",
-    };
-    tracing::info!(route, key_kind, ?mode, "session start asked for");
+    }
 }
 
 /// An agent can read the key of the machine it runs on, and the key does not say

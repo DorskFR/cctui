@@ -9,6 +9,7 @@ const { postForm, query, voice } = vi.hoisted(() => ({
 	query: { data: undefined as { stt: boolean; tts: boolean } | undefined },
 	voice: { micId: null, language: 'auto', autoSend: false }
 }));
+vi.mock('#lib/voice/wakeSpeech.ts', () => ({ wakeSpeech: vi.fn() }));
 vi.mock('#lib/api.ts', () => ({ api: { postForm }, errMessage: (e: unknown) => String(e) }));
 vi.mock('#lib/toast.svelte.ts', () => ({ toasts: { error: vi.fn(), info: vi.fn() } }));
 vi.mock('#lib/queries/index.ts', () => ({ useVoiceConfig: () => query }));

@@ -419,7 +419,7 @@ async fn a_removal_drops_every_message_before_it() {
 /// behind the message.
 #[tokio::test]
 async fn an_answer_reaches_its_question_past_a_waiting_message() {
-    let asked = json!([{ "question": "Go on?", "options": [{"label":"Yes"},{"label":"No"}] }]);
+    let asked = json!([{ "question": "Do you want to proceed?", "options": [{"label":"Yes"},{"label":"No"}] }]);
     for picked in [true, false] {
         let (mut d, mut rx) = driver();
         let keys = worker_with_a_prompt(&d, 1);
@@ -447,6 +447,35 @@ async fn an_answer_reaches_its_question_past_a_waiting_message() {
         assert_eq!(first.await.expect("the form is answered"), want);
         let next = if picked { answer } else { message };
         assert!(command_result(&mut rx, next).await);
+    }
+}
+
+/// The question was answered in the terminal, and a permission prompt is up by now. The pick types
+/// no key into it: it goes through the lane again as a message, behind the one that waits.
+#[tokio::test]
+async fn a_late_pick_waits_behind_the_message_and_answers_no_other_prompt() {
+    let (mut d, mut rx) = driver();
+    let keys = worker_with_a_prompt(&d, 1);
+    let session = live(&mut d, PROMPTED.0);
+    let events = d.events.clone();
+    let (cmd, _) = reply(&session, "line one\nline two");
+    d.route_command(&events, cmd).await;
+    finish_next_lane(&mut d).await;
+    assert!(d.lanes.is_waiting(&session));
+    let asked = json!([{ "question": "Go on?", "options": [{"label":"Yes"},{"label":"No"}] }]);
+    d.pending_asks.lock().unwrap().insert(session.clone(), Some(asked));
+
+    let (mut cmd, _) = reply(&session, "Yes");
+    if let AdapterCommand::Reply { ask_picks, .. } = &mut cmd {
+        *ask_picks = Some(vec![vec![0]]);
+    }
+    d.route_command(&events, cmd).await;
+    assert_eq!(d.lanes.queued(&session), 0);
+    finish_next_lane(&mut d).await;
+    assert_eq!(d.lanes.queued(&session), 1, "the words are not lost");
+    assert!(keys.lock().unwrap().is_empty(), "no key into the prompt");
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(event, AdapterEvent::CommandResult { .. }), "not done yet: {event:?}");
     }
 }
 

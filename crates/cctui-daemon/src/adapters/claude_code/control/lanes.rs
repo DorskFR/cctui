@@ -14,6 +14,8 @@ use super::{AdapterEvent, Driver};
 pub(super) struct LaneDone {
     local_id: String,
     undelivered: Vec<PeerTurn>,
+    /// Runs once the lane is free, behind what waits there.
+    again: Option<AdapterCommand>,
     /// Not done: the op waits for the worker to take a message, or no longer does.
     waiting: Option<bool>,
 }
@@ -59,7 +61,7 @@ impl Patience {
     fn say(&self, waiting: bool) {
         let local_id = self.local_id.clone();
         let (undelivered, waiting) = (Vec::new(), Some(waiting));
-        let _ = self.lanes.send(LaneDone { local_id, undelivered, waiting });
+        let _ = self.lanes.send(LaneDone { local_id, undelivered, again: None, waiting });
     }
 
     /// What tells a server that its reply is held.
@@ -79,11 +81,13 @@ pub(super) struct CalledOff;
 pub(super) struct LaneOutcome {
     pub(super) result: anyhow::Result<()>,
     pub(super) undelivered: Vec<PeerTurn>,
+    /// Not carried out: it goes through the lane once more, and reports then.
+    again: Option<AdapterCommand>,
 }
 
 impl From<anyhow::Result<()>> for LaneOutcome {
     fn from(result: anyhow::Result<()>) -> Self {
-        Self { result, undelivered: Vec::new() }
+        Self { result, undelivered: Vec::new(), again: None }
     }
 }
 
@@ -180,6 +184,7 @@ fn ordered_session(cmd: &AdapterCommand) -> Option<&str> {
 struct LaneTicket {
     local_id: String,
     undelivered: Vec<PeerTurn>,
+    again: Option<AdapterCommand>,
     done: mpsc::UnboundedSender<LaneDone>,
 }
 
@@ -188,6 +193,7 @@ impl Drop for LaneTicket {
         let _ = self.done.send(LaneDone {
             local_id: std::mem::take(&mut self.local_id),
             undelivered: std::mem::take(&mut self.undelivered),
+            again: self.again.take(),
             waiting: None,
         });
     }
@@ -218,17 +224,20 @@ impl Driver {
         let mut ticket = LaneTicket {
             local_id: local_id.to_owned(),
             undelivered: Vec::new(),
+            again: None,
             done: self.lanes.done_tx.clone(),
         };
         let events = self.events.clone();
         tokio::spawn(
             async move {
-                let LaneOutcome { result, undelivered } = op.await;
+                let LaneOutcome { result, undelivered, again } = op.await;
                 if let Err(err) = &result {
                     tracing::warn!(local_id = %ticket.local_id, %err, "command dispatch failed");
                 }
                 ticket.undelivered = undelivered;
-                if !matches!(&result, Err(err) if err.is::<CalledOff>()) {
+                let final_word = again.is_none();
+                ticket.again = again;
+                if final_word && !matches!(&result, Err(err) if err.is::<CalledOff>()) {
                     Self::report_command(&events, command_id, result).await;
                 }
                 drop(ticket);
@@ -242,7 +251,7 @@ impl Driver {
         events: &mpsc::Sender<AdapterEvent>,
         done: LaneDone,
     ) {
-        let LaneDone { local_id, undelivered, waiting } = done;
+        let LaneDone { local_id, undelivered, again, waiting } = done;
         match waiting {
             Some(true) => return self.release_answers(events, &local_id).await,
             Some(false) => {
@@ -258,6 +267,7 @@ impl Driver {
             self.deferred_peer.put_back(&local_id, undelivered);
         }
         if let Some(lane) = self.lanes.busy.get_mut(&local_id) {
+            lane.queue.extend(again);
             lane.running = lane.running.saturating_sub(1);
             if lane.running > 0 {
                 return;
@@ -315,10 +325,14 @@ impl Driver {
         };
         let (local_id, command_id) = (local_id.clone(), *command_id);
         let picked = form.picked();
-        self.run_in_lane(&local_id, command_id.filter(|_| picked), async move {
-            form.answer().await.into()
-        });
-        if !picked {
+        if picked {
+            self.run_in_lane(&local_id, command_id, async move {
+                let answered = form.answer().await;
+                let again = matches!(answered, Ok(false)).then_some(cmd);
+                LaneOutcome { again, ..answered.map(drop).into() }
+            });
+        } else {
+            self.run_in_lane(&local_id, None, async move { form.answer().await.map(drop).into() });
             self.lanes.queue(&local_id, cmd);
         }
         None
@@ -343,11 +357,11 @@ pub(super) async fn deliver_in_order(jobs: Vec<(super::reply::ReplyJob, PeerTurn
         match Box::pin(job.deliver()).await {
             Ok(()) => {}
             Err(err) if err.is::<CalledOff>() => {
-                return LaneOutcome { result: Err(err), undelivered: Vec::new() };
+                return LaneOutcome { result: Err(err), undelivered: Vec::new(), again: None };
             }
             Err(err) if undelivered(&err) => {
                 let undelivered = std::iter::once(turn).chain(jobs.map(|(_, t)| t)).collect();
-                return LaneOutcome { result: Ok(()), undelivered };
+                return LaneOutcome { result: Ok(()), undelivered, again: None };
             }
             Err(err) => {
                 tracing::warn!(%err, "peer turn not delivered");
@@ -358,7 +372,7 @@ pub(super) async fn deliver_in_order(jobs: Vec<(super::reply::ReplyJob, PeerTurn
                 };
                 if let Some(turn) = retry {
                     let undelivered = std::iter::once(turn).chain(jobs.map(|(_, t)| t)).collect();
-                    return LaneOutcome { result: Ok(()), undelivered };
+                    return LaneOutcome { result: Ok(()), undelivered, again: None };
                 }
                 job.report_lost(&turn, &err).await;
             }

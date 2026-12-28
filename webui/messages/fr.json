@@ -3183,6 +3183,7 @@
 	"voice_name_voice": "Voix",
 	"voice_name_from_session": "Dernier choix dans cette session",
 	"voice_name_from_folder": "Dernier choix dans ce dossier",
+	"voice_name_told_apart": "Différente des autres voix de l’appel",
 	"voice_name_hear": "Écouter cette voix",
 	"voice_name_start": "Commencer à parler",
 	"voice_name_full": "Vous pouvez parler avec {n} sessions. Terminez d’abord la voix dans l’une d’elles.",
