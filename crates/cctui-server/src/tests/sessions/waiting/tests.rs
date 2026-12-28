@@ -609,12 +609,12 @@ async fn a_hook_permission_closes_once_the_hook_has_given_up() {
         raise(&state, permission(&claude, hook)).await;
     }
     raise(&state, permission(&codex, "call-1")).await;
-    age(&pool, &claude, "4 minutes").await;
-    age(&pool, &codex, "9 hours").await;
+    age(&pool, &claude, "23 hours").await;
+    age(&pool, &codex, "30 hours").await;
     sweep(&state).await;
     assert_eq!(held(&state, &claude).await, hooks, "both hooks still wait for an answer");
 
-    age(&pool, &claude, "7 minutes").await;
+    age(&pool, &claude, "26 hours").await;
     sweep(&state).await;
     assert!(held(&state, &claude).await.is_empty());
     assert_eq!(held(&state, &codex).await, ["call-1"]);

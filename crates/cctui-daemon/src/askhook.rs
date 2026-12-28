@@ -357,15 +357,15 @@ fn answers_dialog(decision: &Value) -> bool {
 /// How long a permission question waits for a daemon that is away: up to four seconds at an update,
 /// six after a crash.
 const DAEMON_AWAY: Duration = Duration::from_secs(20);
-/// How often it is asked again of a daemon that keeps going away.
+/// How often it is asked again of a daemon that hangs up at once.
 const ASK_AGAIN: usize = 3;
-/// Past this age a question is not asked again: the hook has to end before its own ten minutes do.
-const ASK_AGAIN_UNTIL: Duration = Duration::from_mins(4);
+/// A daemon that held the question this long was replaced meanwhile, it did not hang up at once.
+const HELD: Duration = Duration::from_secs(10);
 
 /// Ask the daemon, and ask again under the same id when it went away without a word. The dialog
 /// that takes over from this hook is not reported by every worker, so nobody might see it.
 fn request_decision(sock: &Path, line: &str) -> std::io::Result<Option<Value>> {
-    ask_until_answered(sock, line, DAEMON_AWAY, ASK_AGAIN_UNTIL)
+    ask_until_answered(sock, line, DAEMON_AWAY, HELD)
 }
 
 /// Says that a question waited for the daemon of `sock` in vain, so that the next one does not. The
@@ -380,19 +380,22 @@ fn ask_until_answered(
     sock: &Path,
     line: &str,
     away: Duration,
-    again: Duration,
+    held: Duration,
 ) -> std::io::Result<Option<Value>> {
-    let start = Instant::now();
-    let mut lost = start;
+    let mut lost = Instant::now();
     let mut asked = 0;
     let stopped = stopped_mark(sock);
     loop {
+        let sent = Instant::now();
         let result = ask_once(sock, line);
+        if sent.elapsed() >= held {
+            asked = 0;
+        }
         match &result {
             Ok(answer) if !answer.trim().is_empty() => {
                 return Ok(serde_json::from_str(answer.trim()).ok());
             }
-            Ok(_) if start.elapsed() < again && asked < ASK_AGAIN => {
+            Ok(_) if asked < ASK_AGAIN => {
                 asked += 1;
                 lost = Instant::now();
             }
@@ -411,8 +414,7 @@ fn ask_until_answered(
 /// Send `line` to the daemon and block reading a single newline-delimited JSON
 /// decision back on the same connection. Empty when the daemon closes without one. The read has no
 /// explicit timeout: the daemon bounds its own wait and always writes a
-/// decision (`defer` on its timeout) before the hook's configured `timeout`
-/// ceiling, so this can't hang the turn indefinitely.
+/// decision (`defer` on its timeout) before the hook's configured `timeout`.
 fn ask_once(sock: &Path, line: &str) -> std::io::Result<String> {
     let mut stream = send(sock, line)?;
     let mut buf = String::new();
@@ -748,13 +750,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let sock = tmp.path().join("d.sock");
         let secs = Duration::from_secs;
-        let ask = |away, again| ask_until_answered(&sock, "q", away, again);
+        let ask = |away, held| ask_until_answered(&sock, "q", away, held);
         let server = daemon(sock.clone(), vec![None, None, Some("{\"a\":1}\n")]);
         assert_eq!(ask(secs(5), secs(60)).unwrap(), Some(json!({ "a": 1 })));
         assert_eq!(server.join().unwrap(), ["q", "q", "q"], "the same question each time");
 
-        let server = daemon(sock.clone(), vec![None]);
-        assert_eq!(ask(secs(5), Duration::ZERO).unwrap(), None, "too old to be asked again");
+        let mut restarts = vec![None; ASK_AGAIN + 2];
+        restarts.push(Some("{\"a\":1}\n"));
+        let server = daemon(sock.clone(), restarts);
+        assert_eq!(ask(secs(5), Duration::ZERO).unwrap(), Some(json!({ "a": 1 })), "each held it");
         server.join().unwrap();
         std::fs::remove_file(&sock).unwrap();
         assert!(ask(Duration::from_millis(50), secs(60)).is_err(), "nobody came back");

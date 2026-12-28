@@ -17,6 +17,9 @@ pub(super) struct Dialog {
     /// The tool's line and its arguments, between the dialog's thin lines.
     subject: String,
     arguments: String,
+    question: String,
+    /// Taller than the screen: its title and the first rows are not on the picture.
+    cut: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,13 +33,20 @@ pub(super) enum Screen {
 impl Dialog {
     /// Equal for two looks at one question, however the terminal wrapped it.
     pub(super) fn asks_the_same(&self, other: &Self) -> bool {
-        let dense = |d: &Self| dense(&format!("{}\n{}", d.title, d.body), |c| !c.is_whitespace());
+        let dense = |d: &Self| solid(&format!("{}\n{}", d.title, d.body));
         dense(self) == dense(other)
     }
 
-    /// Whether this asks for `tool` with `input`, by all its letters in any order. A shortened or
-    /// unknown rendering is no match.
+    /// Whether this asks for `tool` with `input`: a command by all its characters, or by its end
+    /// where the dialog is cut, an edit by the file's name, an MCP call by all its letters in any
+    /// order. A shortened or unknown rendering is no match.
     pub(super) fn is_for(&self, tool: &str, input: &Value) -> bool {
+        let text = |key: &str| input.get(key).and_then(Value::as_str).unwrap_or_default();
+        match tool {
+            "Bash" => return self.runs(text("command")),
+            "Edit" | "MultiEdit" | "Write" => return self.changes(text("file_path")),
+            _ => {}
+        }
         let Some((server, name)) = tool.strip_prefix("mcp__").and_then(|t| t.split_once("__"))
         else {
             return false;
@@ -52,6 +62,27 @@ impl Dialog {
         sorted(&said) == sorted(&self.arguments)
     }
 
+    /// Compared by every character but the spaces, which the terminal sets by moving its cursor.
+    fn runs(&self, command: &str) -> bool {
+        let rows = self.arguments.lines().map(str::trim_start);
+        let shown: String = rows.map(|row| solid(row.strip_prefix('│').unwrap_or(row))).collect();
+        let command = solid(command);
+        !shown.is_empty()
+            && if self.cut {
+                command.ends_with(&shown)
+            } else {
+                self.title == "Bash command" && command == shown
+            }
+    }
+
+    fn changes(&self, path: &str) -> bool {
+        const ASKS: [&str; 3] =
+            ["Doyouwanttocreate", "Doyouwanttooverwrite", "Doyouwanttomakethiseditto"];
+        let file = solid(path.rsplit('/').next().unwrap_or_default());
+        let question = solid(&self.question);
+        !file.is_empty() && ASKS.iter().any(|ask| question == format!("{ask}{file}?"))
+    }
+
     pub(super) fn is_mcp(&self) -> bool {
         self.subject.trim_end().ends_with("(MCP)")
     }
@@ -59,6 +90,10 @@ impl Dialog {
 
 fn dense(text: &str, keep: impl Fn(char) -> bool) -> String {
     text.chars().filter(|c| keep(*c)).collect()
+}
+
+fn solid(text: &str) -> String {
+    dense(text, |c| !c.is_whitespace())
 }
 
 fn letters(text: &str) -> String {
@@ -117,15 +152,38 @@ fn dialog(screen: &str) -> Option<Dialog> {
     if !refused || !rows[hint + 1..].iter().all(|row| is_rest(row)) {
         return None;
     }
-    let top = (0..question).rfind(|&i| is_line(rows[i], '─'))?;
-    let asked = &rows[top + 1..question];
-    let (title, body) = asked.split_first()?;
-    let mut parts = body.split(|row| is_line(row, '╌'));
-    let subject = parts.next().unwrap_or_default().join("\n");
-    let arguments = parts.next().unwrap_or_default().join("\n");
+    let top = (0..question).rfind(|&i| is_line(rows[i], '─'));
+    let cut = top.is_none() && rows[question + 2..hint].iter().any(|row| is_more(row));
+    let (title, body) = match top {
+        Some(top) => rows[top + 1..question].split_first()?,
+        None if cut => (&rows[question], &rows[..question]),
+        None => return None,
+    };
+    let parts: Vec<String> =
+        body.split(|row| is_line(row, '╌')).map(|part| part.join("\n")).collect();
+    let part = |i: Option<usize>| i.and_then(|i| parts.get(i)).cloned().unwrap_or_default();
+    let (subject, arguments) = if cut {
+        (String::new(), part(parts.len().checked_sub(2)))
+    } else {
+        (part(Some(0)), part(Some(1)))
+    };
     let shown: Vec<&str> =
         body.iter().filter(|row| !is_line(row, '╌')).map(|row| row.trim()).collect();
-    Some(Dialog { title: title.trim().to_owned(), body: shown.join("\n"), subject, arguments })
+    Some(Dialog {
+        title: title.trim().to_owned(),
+        body: shown.join("\n"),
+        subject,
+        arguments,
+        question: rows[question].to_owned(),
+        cut,
+    })
+}
+
+/// `↑ 65 more lines`, below the options of a dialog that is taller than the screen.
+fn is_more(row: &str) -> bool {
+    let row = solid(row);
+    let number = row.strip_prefix('↑').and_then(|row| row.strip_suffix("morelines"));
+    number.is_some_and(|n| n.parse::<u32>().is_ok())
 }
 
 /// The label of a row like `❯ 1. Yes`.
@@ -165,6 +223,8 @@ pub(super) mod tests {
     /// The same session after the last answer; its first message quotes a dialog.
     pub(in crate::adapters::claude_code) const ANSWERED: &[u8] =
         include_bytes!("fixtures/ask_answered_2.1.358.bin");
+    pub(in crate::adapters::claude_code) const BASH: &[u8] =
+        include_bytes!("fixtures/ask_bash_2.1.358.bin");
     const OTHER: &str = "mcp__zz__other";
 
     fn shown(frame: &[u8]) -> Dialog {
@@ -198,6 +258,49 @@ pub(super) mod tests {
             ("Read file", "Read(/etc/hostname)")
         );
         assert!(!asked.is_mcp());
+    }
+
+    #[test]
+    fn a_recorded_command_is_matched_by_every_character_of_it() {
+        let asked = shown(BASH);
+        let is = |command: &str| asked.is_for("Bash", &json!({ "command": command }));
+        assert!(is("touch /workspace/a/w310"));
+        for other in
+            ["touch /workspace/aw/310", "touch /workspace/a/w31", "touch /workspace/a.w310", ""]
+        {
+            assert!(!is(other), "{other}");
+        }
+        assert!(!asked.is_mcp());
+
+        let rows = shown(include_bytes!("fixtures/ask_bash_rows_2.1.358.bin"));
+        let command = "cat > /workspace/a/m9126 <<X\nhello  there\n  indented | row\nX\nls";
+        assert!(rows.is_for("Bash", &json!({ "command": command })), "{rows:?}");
+        assert!(!rows.is_for("Bash", &json!({ "command": command.replace(" | ", " ") })));
+    }
+
+    #[test]
+    fn a_dialog_taller_than_the_screen_is_matched_by_the_end_it_shows() {
+        let asked = shown(include_bytes!("fixtures/ask_bash_cut_2.1.358.bin"));
+        let row = |i: u32| format!("echo line {i} of a long script >> /workspace/a/long8963\n");
+        let script: String = (0..90).map(row).collect();
+        assert!(asked.is_for("Bash", &json!({ "command": script.trim_end() })), "{asked:?}");
+        let longer = script.clone() + "ls";
+        for other in [&longer, "echo line 89 of a long script", &script.replace("89", "88")] {
+            assert!(!asked.is_for("Bash", &json!({ "command": other })), "{other}");
+        }
+
+        let asked = shown(include_bytes!("fixtures/ask_edit_cut_2.1.358.bin"));
+        assert!(asked.is_for("Edit", &json!({ "file_path": "/workspace/a/ed2" })), "{asked:?}");
+        assert!(!asked.is_for("Edit", &json!({ "file_path": "/workspace/a/ed1" })));
+        assert!(!asked.is_for("Bash", &json!({ "command": "ed2" })));
+    }
+
+    #[test]
+    fn an_edit_is_matched_by_its_file() {
+        let asked = shown(include_bytes!("fixtures/ask_edit_2.1.358.bin"));
+        assert!(asked.is_for("Edit", &json!({ "file_path": "/workspace/a/ed1" })), "{asked:?}");
+        assert!(!asked.is_for("Edit", &json!({ "file_path": "/workspace/a/red1" })));
+        assert!(!asked.is_for("Bash", &json!({ "command": "deux" })));
     }
 
     #[test]

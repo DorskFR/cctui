@@ -486,6 +486,14 @@ impl SpeechClient {
         stt_streams(self.stt_route(language, None).0)
     }
 
+    /// How long the model `language` routes to may rest and still be loaded:
+    /// parakeet unloads after an hour, whisper after 90 seconds.
+    #[must_use]
+    pub fn stt_keepalive(&self, language: Option<&str>) -> std::time::Duration {
+        let mins = if self.stt_route(language, None).0 == "parakeet" { 30 } else { 1 };
+        std::time::Duration::from_mins(mins)
+    }
+
     /// A live transcription session with the model `language` routes to.
     #[tracing::instrument(target = "otel", skip_all)]
     pub async fn stream_transcription(
@@ -955,6 +963,9 @@ mod tests {
         let gpt = c("gpt-4o-transcribe", None);
         assert_eq!(gpt.stt_route(Some("fr"), None), ("gpt-4o-transcribe", Some("fr")));
         let fr_default = c("parakeet", Some("fr"));
+        let mins = |client: &SpeechClient, l| client.stt_keepalive(l).as_secs() / 60;
+        assert_eq!([None, Some("en"), Some("fr")].map(|l| mins(&fr_default, l)), [30, 30, 1]);
+        assert_eq!(mins(&c("whisper", None), None), 1);
         assert_eq!(fr_default.stt_route(None, None), ("parakeet", Some("fr")));
         assert_eq!(fr_default.stt_route(Some("fr"), None), ("whisper", Some("fr")));
         assert_eq!(fr_default.stt_route(Some("fr"), Some("parakeet")), ("parakeet", Some("fr")));
