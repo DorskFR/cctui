@@ -97,7 +97,7 @@ describe('the sheet that starts voice', () => {
 		settings.setVoice({ sessions: [{ id: 'a', name: 'Boss', color: 0 }], folders });
 		await open('new');
 		expect(shown()).toEqual(['juno', '1.25']);
-		expect(source()).toBeNull();
+		expect(source()).toBe('Sounds different from the others you talk with');
 		await talk();
 		expect(put).toHaveBeenCalledWith('new', { voice: 'juno', speed: 1.25 });
 		expect(settings.voice.folders).toEqual(folders);

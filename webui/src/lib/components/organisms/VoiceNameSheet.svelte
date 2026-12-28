@@ -39,7 +39,8 @@
 		value ? m.voice_menu_default({ value }) : m.voice_menu_default_unnamed();
 	/** Where what the sheet opened with comes from. */
 	const source = $derived.by(() => {
-		if (picked || assigned) return null;
+		if (picked) return null;
+		if (assigned) return m.voice_name_told_apart();
 		if (saved.from === 'folder') return m.voice_name_from_folder();
 		return saved.from === 'session' || before?.voice ? m.voice_name_from_session() : null;
 	});

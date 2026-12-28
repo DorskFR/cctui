@@ -672,6 +672,16 @@ pub(super) async fn menu_on_screen(socket: &Path, short: &str) -> Option<String>
     composer::menu_text(&probe_screen(socket, short).await)
 }
 
+/// Like [`menu_on_screen`], but `None` where the screen shows neither a menu nor an input line.
+pub(super) async fn menu_seen(socket: &Path, short: &str) -> Option<Option<String>> {
+    let screen = probe_screen(socket, short).await;
+    match composer::composer_state(&screen) {
+        composer::ComposerState::Unknown => None,
+        composer::ComposerState::Menu => Some(composer::menu_text(&screen)),
+        composer::ComposerState::Empty | composer::ComposerState::Holding => Some(None),
+    }
+}
+
 /// A fresh full-screen repaint, empty when it cannot be had in time.
 async fn probe_screen(socket: &Path, short: &str) -> String {
     /// How long the probe collects bytes for its frame.

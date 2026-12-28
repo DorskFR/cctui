@@ -449,6 +449,7 @@ pub async fn put_settings<S: SessionsContext>(
     Extension(ctx): Extension<AuthContext>,
     Json(mut body): Json<SettingsPayload>,
 ) -> Result<Json<SettingsPayload>, AppError> {
+    super::spawn::log_key("settings", None, &ctx);
     if sent_by_0_35(&body.data) {
         keep_what_0_35_drops(state.pool(), ctx.user_id, &mut body.data).await?;
     }

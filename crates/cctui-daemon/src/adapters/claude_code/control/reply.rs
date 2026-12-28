@@ -70,6 +70,82 @@ async fn still_asking(sock: &std::path::Path, short: &str) -> bool {
     listed(sock, short, asking).await
 }
 
+/// Whether the dialog a card stands for is still in the terminal. The card can outlive it: one
+/// answered or closed there fires no hook every time, and a key meant for it would then approve
+/// the next prompt, or an ESC stop claude's work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialog {
+    Up,
+    Gone,
+    /// The screen shows neither it nor that claude went on.
+    Unseen,
+}
+
+/// Nothing was typed; the card stays.
+#[derive(Debug, thiserror::Error)]
+#[error("answer not sent: the terminal does not show this question right now, try again")]
+struct NotSeen;
+
+/// Looks for the dialog of `asked`, or of any question where its words are not known.
+async fn dialog(sock: &std::path::Path, short: &str, asked: Option<&serde_json::Value>) -> Dialog {
+    let plan = asked.is_some_and(is_plan);
+    let needs = waits_on(sock, short).await.unwrap_or_default();
+    let needs = needs.trim();
+    if if plan { needs == PLAN_NEEDS } else { is_question(needs) } {
+        return Dialog::Up;
+    }
+    if !needs.is_empty() {
+        return Dialog::Gone;
+    }
+    // The roster is behind the screen, or says nothing at all. A card can also be ahead of it: only
+    // the second look without a menu counts.
+    for last in [false, true] {
+        match socket::menu_seen(sock, short).await {
+            Some(None) if last => break,
+            Some(None) => tokio::time::sleep(SECOND_LOOK).await,
+            Some(Some(menu)) if asked.is_none_or(|asked| shows(&menu, asked)) => return Dialog::Up,
+            None | Some(Some(_)) => return Dialog::Unseen,
+        }
+    }
+    Dialog::Gone
+}
+
+const SECOND_LOOK: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 20 } else { 500 });
+
+/// Claude Code's `needs` for its plan dialog.
+const PLAN_NEEDS: &str = "approve plan";
+
+fn is_plan(questions: &serde_json::Value) -> bool {
+    *questions == super::super::plan_form_questions()
+}
+
+/// Whether `menu` is the dialog of `asked`. By its question, not its options: a permission prompt
+/// has a "1. Yes" too. The words are placed by cursor moves, so their spaces may be missing.
+fn shows(menu: &str, asked: &serde_json::Value) -> bool {
+    let tight = |text: &str| {
+        text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase()
+    };
+    let menu = tight(menu);
+    if is_plan(asked) {
+        return menu.contains("tellclaudewhattochange") || menu.contains("keepplanning");
+    }
+    // The beginning of a question longer than the screen has scrolled away.
+    let question: Vec<char> =
+        asked[0]["question"].as_str().map(tight).unwrap_or_default().chars().collect();
+    let begin: String = question.iter().take(24).collect();
+    let end: String = question.iter().skip(question.len().saturating_sub(24)).collect();
+    !begin.is_empty() && (menu.contains(&begin) || menu.contains(&end))
+}
+
+/// What `short` is blocked on, by its live roster entry.
+async fn waits_on(sock: &std::path::Path, short: &str) -> Option<String> {
+    let list = json!({"proto": 1, "op": "list"});
+    let resp = socket::call::<super::ListResponse>(sock, &list).await.ok()?;
+    let job = resp.jobs.into_iter().find(|j| j.short == short)?;
+    (!job.dying && job.tempo.as_deref() == Some("blocked")).then_some(job.needs).flatten()
+}
+
 /// Whether `short`'s live roster entry still waits on the tool prompt `needs`.
 /// The last poll may be two seconds old, and the next prompt already up.
 pub(super) async fn still_needs(sock: &std::path::Path, short: &str, needs: &str) -> bool {
@@ -354,17 +430,25 @@ pub(super) struct OpenForm {
     asked: Option<serde_json::Value>,
     /// The keys that pick the options; without them the form is closed.
     keys: Option<Vec<Vec<u8>>>,
+    /// Closing it is the whole answer.
+    keeps_planning: bool,
 }
 
 impl OpenForm {
     pub(super) const fn picked(&self) -> bool {
-        self.keys.is_some()
+        self.keys.is_some() || self.keeps_planning
     }
 
-    pub(super) async fn answer(self) -> anyhow::Result<()> {
-        let done = match &self.keys {
-            Some(keys) => socket::attach_answer_keys(&self.sock, &self.short, keys).await,
-            None => socket::attach_interrupt(&self.sock, &self.short).await,
+    /// `false`: a pick of a question that was gone, still to be said in words.
+    pub(super) async fn answer(self) -> anyhow::Result<bool> {
+        let up = dialog(&self.sock, &self.short, self.asked.as_ref()).await;
+        let done = match (up, &self.keys) {
+            (Dialog::Up, Some(keys)) => {
+                socket::attach_answer_keys(&self.sock, &self.short, keys).await
+            }
+            (Dialog::Up, None) => socket::attach_interrupt(&self.sock, &self.short).await,
+            (Dialog::Gone, _) => Ok(()),
+            (Dialog::Unseen, _) => Err(NotSeen.into()),
         };
         if let Err(err) = done {
             // Still open: the next try finds it again.
@@ -373,10 +457,15 @@ impl OpenForm {
             }
             return Err(err);
         }
+        let plan = self.asked.as_ref().is_some_and(is_plan);
+        if up == Dialog::Gone && plan && self.picked() {
+            let _ = self.events.send(answered_already(&self.local_id)).await;
+        }
+        let said = up == Dialog::Up || plan || !self.picked();
         let local_id = self.local_id;
         let _ = self.events.send(AdapterEvent::AskResolved { local_id: local_id.clone() }).await;
         let _ = self.events.send(AdapterEvent::PlanResolved { local_id }).await;
-        Ok(())
+        Ok(said)
     }
 }
 
@@ -394,8 +483,12 @@ impl Driver {
             return None;
         }
         let asked = asked.flatten();
-        let keys =
-            asked.as_ref().zip(picks).and_then(|(asked, picks)| ask_keystrokes(asked, picks));
+        let keeps_planning = keeps_planning(asked.as_ref(), picks);
+        let keys = asked
+            .as_ref()
+            .zip(picks)
+            .filter(|_| !keeps_planning)
+            .and_then(|(asked, picks)| ask_keystrokes(asked, picks));
         Some(OpenForm {
             sock: self.cfg.discovery.locate()?,
             short,
@@ -404,6 +497,7 @@ impl Driver {
             pending_asks: self.pending_asks.clone(),
             asked,
             keys,
+            keeps_planning,
         })
     }
 }
@@ -498,13 +592,37 @@ impl ReplyJob {
             return Err(AskOpened.into());
         }
         let pending_ask = pending_ask.or_else(|| hookless_form.then_some(None));
-        let had_pending_ask = pending_ask.is_some();
+        let mut had_pending_ask = pending_ask.is_some();
         if let Some(questions) = pending_ask {
+            let up = dialog(sock, short, questions.as_ref()).await;
+            let plan = questions.as_ref().is_some_and(is_plan);
+            let keep = keeps_planning(questions.as_ref(), self.ask_picks.as_deref());
+            if !hookless_form && up == Dialog::Unseen {
+                if let Ok(mut asks) = self.pending_asks.lock() {
+                    asks.entry(local_id.clone()).or_insert(questions);
+                }
+                return Err(NotSeen.into());
+            }
+            if plan && self.ask_picks.is_some() && (keep || up == Dialog::Gone) {
+                if up == Dialog::Gone {
+                    let _ = self.launcher.events.send(answered_already(local_id)).await;
+                } else if let Err(err) = socket::attach_interrupt(sock, short).await {
+                    if let Ok(mut asks) = self.pending_asks.lock() {
+                        asks.entry(local_id.clone()).or_insert(questions);
+                    }
+                    return Err(err);
+                }
+                self.resolved().await;
+                return Ok(());
+            }
             let native_picks = self
                 .ask_picks
                 .as_ref()
                 .and_then(|picks| questions.as_ref().and_then(|q| ask_keystrokes(q, picks)));
-            if let Some(chunks) = native_picks {
+            if up != Dialog::Up {
+                tracing::info!(%short, ?up, "the form was gone before its answer; delivering the text");
+                had_pending_ask = false;
+            } else if let Some(chunks) = native_picks {
                 let accepts_plan = questions.as_ref() == Some(&super::super::plan_form_questions())
                     && self.ask_picks.as_deref() == Some(&[vec![0]]);
                 let plan_mode = if accepts_plan {
@@ -932,6 +1050,12 @@ fn valid_recovery_env(env: &std::collections::BTreeMap<String, String>) -> bool 
         && env.get("ANTHROPIC_BASE_URL").is_some_and(|url| !url.trim().is_empty())
 }
 
+/// Whether the pick is "No, keep planning". That row of claude's dialog is a text field by now,
+/// where claude would wait and hold every later message, so the dialog is closed instead.
+fn keeps_planning(questions: Option<&serde_json::Value>, picks: Option<&[Vec<usize>]>) -> bool {
+    picks == Some(&[vec![super::super::PLAN_KEEP_PLANNING]]) && questions.is_some_and(is_plan)
+}
+
 /// Translate a structured ask answer into the keystroke chunks that drive the
 /// real `AskUserQuestion` form. `questions` is the raw
 /// `tool_input.questions` array captured by the ask-hook; `picks` is one list
@@ -1009,6 +1133,10 @@ pub(super) fn notice(local_id: &str, text: &str) -> AdapterEvent {
     AdapterEvent::Message { local_id: local_id.to_owned(), payload, turn_id: None }
 }
 
+fn answered_already(local_id: &str) -> AdapterEvent {
+    notice(local_id, "The plan was already answered in the terminal, so nothing was sent.")
+}
+
 /// Neither a job folder nor a conversation of the session is on this machine.
 #[derive(Debug, thiserror::Error)]
 #[error("session {0} is not on this machine")]
@@ -1044,6 +1172,17 @@ mod tests {
         let qs =
             json!([{ "question": "Red or blue?", "options": [{"label":"Red"},{"label":"Blue"}] }]);
         assert_eq!(ask_keystrokes(&qs, &[vec![1]]), Some(vec![b"2".to_vec()]));
+    }
+
+    #[test]
+    fn only_the_third_row_of_a_plan_keeps_planning() {
+        let plan = super::super::super::plan_form_questions();
+        assert!(keeps_planning(Some(&plan), Some(&[vec![2]])));
+        assert!(!keeps_planning(Some(&plan), Some(&[vec![1]])));
+        assert!(!keeps_planning(Some(&plan), None));
+        let ask =
+            json!([{ "question": "?", "options": [{"label":"A"},{"label":"B"},{"label":"C"}] }]);
+        assert!(!keeps_planning(Some(&ask), Some(&[vec![2]])));
     }
 
     #[test]
@@ -2238,8 +2377,133 @@ mod hookless_form_tests {
         let (result, ops, typed) =
             deliver("B2, ship it", Some("answer: Which runner? (B1 · B2)")).await;
         result.unwrap();
-        assert_eq!(ops, ["has", "list", "attach", "reply"]);
+        assert_eq!(ops, ["has", "list", "list", "attach", "reply"]);
         assert_eq!(typed, b"\x1b", "the form goes before the text lands");
+    }
+
+    const WORKING: &str =
+        "\x1b[2J\x1b[H\u{2500}\u{2500}\r\n\u{276f}\u{a0}\r\n\u{2500}\u{2500}\r\n esc to interrupt";
+    /// Recorded from claude 2.1.358.
+    const PLAN: &str = include_str!("../fixtures/menu_plan_2.1.358.bin");
+    const BASH: &str =
+        "\x1b[2J\x1b[HDo you want to proceed?\r\n\u{276f} 1. Yes\r\n  2. No\r\n Esc to cancel";
+    const RUNNER: &str =
+        "\x1b[2J\x1b[HWhich runner?\r\n\u{276f} 1. Yes\r\n  2. No\r\n Esc to cancel";
+
+    struct Answered {
+        result: anyhow::Result<()>,
+        said: bool,
+        typed: Vec<u8>,
+        /// The card is still answerable.
+        kept: bool,
+        notices: usize,
+    }
+
+    /// Answer the card of `asked` while the live roster shows `needs` and the terminal `screen`.
+    async fn answer_card(
+        asked: serde_json::Value,
+        pick: Option<usize>,
+        needs: Option<&'static str>,
+        screen: &'static str,
+    ) -> Answered {
+        let (driver, mut events) = super::super::test_support::driver();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let short = format!("s-{}", uuid::Uuid::new_v4());
+        driver.pending_asks.lock().unwrap().insert("sess".into(), Some(asked));
+        let (server, ops, typed) = fake_screen(&sock, short.clone(), needs, screen);
+        let picks = pick.map(|p| vec![vec![p]]);
+        let env = std::collections::BTreeMap::default();
+        let job = driver.reply_job_for(&sock, &short, "sess", "words", picks, env);
+        let delivered = Box::pin(job.deliver());
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(10), delivered).await.unwrap();
+        server.abort();
+        let mut notices = 0;
+        while let Ok(event) = events.try_recv() {
+            notices +=
+                usize::from(matches!(event, cctui_proto::adapter::AdapterEvent::Message { .. }));
+        }
+        let kept = driver.pending_asks.lock().unwrap().contains_key("sess");
+        let said = ops.lock().unwrap().contains(&"reply".to_owned());
+        let typed = typed.lock().unwrap().clone();
+        Answered { result, said, typed, kept, notices }
+    }
+
+    fn plan() -> serde_json::Value {
+        super::super::super::plan_form_questions()
+    }
+
+    fn runner() -> serde_json::Value {
+        serde_json::json!([{ "question": "Which runner?", "options": [{"label":"Yes"},{"label":"No"}] }])
+    }
+
+    #[tokio::test]
+    async fn a_pick_reaches_its_own_dialog() {
+        for (asked, pick, needs, screen, keys) in [
+            (plan(), 1, Some("approve plan"), "", b"2"),
+            (plan(), 1, None, PLAN, b"2"),
+            (plan(), 2, Some("approve plan"), "", b"\x1b"),
+            (plan(), 2, None, PLAN, b"\x1b"),
+            (runner(), 0, Some("answer: Which runner? (Yes \u{b7} No)"), "", b"1"),
+            (runner(), 0, None, RUNNER, b"1"),
+        ] {
+            let a = answer_card(asked, Some(pick), needs, screen).await;
+            a.result.unwrap();
+            assert_eq!(a.typed, keys, "{needs:?}");
+            assert!(!a.said && !a.kept && a.notices == 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_yes_to_a_plan_approves_no_other_prompt_and_types_nothing() {
+        for (needs, screen) in [(Some("approve Bash: rm -rf build"), BASH), (None, WORKING)] {
+            for pick in [0, 1, 2] {
+                let a = answer_card(plan(), Some(pick), needs, screen).await;
+                a.result.unwrap();
+                assert!(a.typed.is_empty(), "{pick} {needs:?}: {:?}", a.typed);
+                assert!(!a.said && !a.kept);
+                assert_eq!(a.notices, 1, "the timeline says so");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_pick_of_a_question_is_said_in_words() {
+        let a = answer_card(runner(), Some(0), None, WORKING).await;
+        a.result.unwrap();
+        assert!(a.said && !a.kept);
+        assert!(!a.typed.contains(&b'1') && !a.typed.contains(&0x1b), "{:?}", a.typed);
+    }
+
+    #[tokio::test]
+    async fn late_words_stop_no_work() {
+        for asked in [plan(), runner()] {
+            let a = answer_card(asked, None, None, WORKING).await;
+            a.result.unwrap();
+            assert!(a.said, "the words still arrive");
+            assert!(!a.typed.contains(&0x1b), "an ESC would abort the turn: {:?}", a.typed);
+        }
+    }
+
+    #[test]
+    fn a_question_is_known_by_its_beginning_or_its_end() {
+        let asked = serde_json::json!([{ "question": "Should the nightly build run there as well, although it is slower and shares its disk?" }]);
+        assert!(super::shows("Should the nightly build run there as well,\n1. Yes\n2. No", &asked));
+        assert!(super::shows("is slower andsharesits\ndisk?\n1. Yes\n2. No", &asked));
+        assert!(!super::shows("Do you want to proceed?\n1. Yes\n2. No", &asked));
+        assert!(!super::shows("1. Yes\n2. No", &serde_json::json!([{ "question": "" }])));
+    }
+
+    #[tokio::test]
+    async fn an_answer_whose_dialog_cannot_be_seen_types_nothing_and_keeps_the_card() {
+        for asked in [plan(), runner()] {
+            for (pick, screen) in [(Some(0), ""), (Some(0), BASH), (None, ""), (None, BASH)] {
+                let a = answer_card(asked.clone(), pick, None, screen).await;
+                assert!(a.result.unwrap_err().is::<super::NotSeen>());
+                assert!(a.typed.is_empty() && !a.said && a.kept);
+            }
+        }
     }
 
     #[tokio::test]

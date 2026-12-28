@@ -353,7 +353,7 @@ async fn handle_hook_connection(
                 // A plan-approval prompt is a single-select form too:
                 // store a synthetic single question whose options are the known
                 // ExitPlanMode continuations so the reply path answers picks
-                // 1-3 natively via `ask_keystrokes`. Option 4 ("Tell Claude what
+                // 1 and 2 via `ask_keystrokes`; 3 closes the dialog. Option 4 ("Tell Claude what
                 // to change") is free-text and takes the dismiss-then-reply
                 // fallback like any free-text ask answer.
                 AdapterEvent::PlanRequest { local_id, .. } => {
@@ -374,12 +374,14 @@ async fn handle_hook_connection(
     Ok(())
 }
 
+/// The row "No, keep planning" of [`plan_form_questions`].
+const PLAN_KEEP_PLANNING: usize = 2;
+
 /// The synthetic single-select `questions` payload for an `ExitPlanMode`
 /// plan-approval prompt. The option set/order mirrors the CLI's PTY
 /// prompt (verified against the claude 2.x plan-mode form); it is hardcoded
 /// because the labels are rendered by the CLI, not carried in `tool_input`.
-/// Stored in `pending_asks` so the reply path can answer picks 1-3 natively via
-/// `ask_keystrokes` (a lone single-select submits straight from its digit).
+/// Stored in `pending_asks` so the reply path can answer the dialog itself.
 fn plan_form_questions() -> serde_json::Value {
     serde_json::json!([{
         "question": "Ready to code?",

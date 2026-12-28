@@ -4,6 +4,7 @@ import { api } from '#lib/api.ts';
 import type { VoiceTranscript } from '@bindings/VoiceTranscript';
 import { echo } from './echo.svelte.ts';
 import { dictates } from './playback';
+import { wakeSpeech } from './wakeSpeech';
 import { WHISPER_RMS } from './whisper';
 
 const PREFERRED = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
@@ -14,7 +15,7 @@ export function pickMime(supported: (t: string) => boolean): string | undefined 
 
 export async function transcribeBlob(blob: Blob, language?: string, signal?: AbortSignal): Promise<string> {
 	const form = new FormData();
-	form.append('file', blob, 'clip.webm');
+	form.append('file', blob, blob.type === 'audio/wav' ? 'clip.wav' : 'clip.webm');
 	if (language) form.append('language', language);
 	const res = await api.postForm<VoiceTranscript>('/voice/transcribe', form, { signal });
 	return res.text.trim();
@@ -120,6 +121,7 @@ export class Dictation {
 			this.closeMeter();
 			return;
 		}
+		wakeSpeech((clip) => transcribeBlob(clip));
 		this.stream = stream;
 		const mimeType = pickMime((t) => MediaRecorder.isTypeSupported(t));
 		this.recorder = new MediaRecorder(this.stream, mimeType ? { mimeType } : undefined);

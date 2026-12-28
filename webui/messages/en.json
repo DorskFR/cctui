@@ -3183,6 +3183,7 @@
 	"voice_name_voice": "Voice",
 	"voice_name_from_session": "Last used in this session",
 	"voice_name_from_folder": "Last used in this folder",
+	"voice_name_told_apart": "Sounds different from the others you talk with",
 	"voice_name_hear": "Hear this voice",
 	"voice_name_start": "Start talking",
 	"voice_name_full": "You can talk with {n} sessions. End voice in one of them first.",

@@ -3,7 +3,9 @@ import { Dictation, METER_RESUME_MS, SPEECH_RMS } from './dictation';
 import { isDictating } from './playback';
 import { WHISPER_RMS } from './whisper';
 
+const { wake } = vi.hoisted(() => ({ wake: vi.fn() }));
 vi.mock('#lib/api.ts', () => ({ api: {} }));
+vi.mock('./wakeSpeech', () => ({ wakeSpeech: wake }));
 
 function stubMic() {
 	const track = { stop: vi.fn() };
@@ -34,7 +36,10 @@ function stubMic() {
 }
 
 describe('Dictation', () => {
-	afterEach(() => vi.unstubAllGlobals());
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		wake.mockClear();
+	});
 
 	it('never records when cancelled before the microphone opens', async () => {
 		const mic = stubMic();
@@ -46,6 +51,7 @@ describe('Dictation', () => {
 		expect(d.recording).toBe(false);
 		expect(mic.recorders).toHaveLength(0);
 		expect(mic.track.stop).toHaveBeenCalled();
+		expect(wake).not.toHaveBeenCalled();
 	});
 
 	it('records once the microphone opens, and has it to itself meanwhile', async () => {
@@ -57,6 +63,7 @@ describe('Dictation', () => {
 		mic.grant();
 		await started;
 		expect(d.recording).toBe(true);
+		expect(wake, 'the model loads while one speaks').toHaveBeenCalledTimes(1);
 		d.cancel();
 		expect(isDictating()).toBe(false);
 		expect(mic.track.stop).toHaveBeenCalled();
