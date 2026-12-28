@@ -95,6 +95,11 @@ impl AgentMcp {
         vec![
             (format!("mcp_servers.{SERVER_NAME}.command"), toml_string(&self.exe)),
             (format!("mcp_servers.{SERVER_NAME}.args"), format!("[{args}]")),
+            // Codex cuts a tool call after 300 s unless told otherwise.
+            (
+                format!("mcp_servers.{SERVER_NAME}.tool_timeout_sec"),
+                crate::mcp::HARNESS_TOOL_TIMEOUT_SECS.to_string(),
+            ),
         ]
     }
 
@@ -234,6 +239,15 @@ mod tests {
             args,
             "[\"mcp-agent\", \"--session\", \"spawn-key-1\", \"--sock\", \"/run/cctui-agent.sock\"]"
         );
+    }
+
+    #[test]
+    fn codex_waits_longer_than_the_longest_agent_call() {
+        let key = format!("mcp_servers.{SERVER_NAME}.tool_timeout_sec");
+        let overrides = fixture().codex_config_overrides();
+        let (_, value) = overrides.iter().find(|(k, _)| *k == key).expect("tool timeout override");
+        let secs: u64 = value.parse().expect("a bare TOML integer");
+        assert!(secs > crate::mcp::resolve_timeout(Some(u64::MAX)).as_secs(), "{secs}");
     }
 
     #[test]
