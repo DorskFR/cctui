@@ -68,7 +68,7 @@
     "@tanstack/svelte-query-persist-client": "^6.4.9",
     "@xterm/xterm": "^6.0.0",
     "highlight.js": "^11.12.0",
-    "html-to-image": "^1.11.13",
+    "html-to-image": "^2.0.1",
     "idb-keyval": "^6.3.0"
   },
   "imports": {
