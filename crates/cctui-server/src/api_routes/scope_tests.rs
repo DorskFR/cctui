@@ -184,7 +184,12 @@ async fn spawn_key_can_drive_its_sessions() {
     let app = |path: &str, method: &Method, ctx: AuthContext| {
         route_app(path, policy(method, path), ctx, KeyKind::Human, cfg.clone())
     };
-    for path in ["/sessions/{id}/message", "/sessions/{id}/kill", "/sessions/{id}/auto-approve"] {
+    for path in [
+        "/sessions/{id}/message",
+        "/sessions/{id}/kill",
+        "/sessions/{id}/auto-approve",
+        "/sessions/{id}/schedule-repeat",
+    ] {
         let uri = path.replace("{id}", &sid);
         for scopes in [&[Scope::Read, Scope::Spawn][..], &[Scope::Read, Scope::Dispatch]] {
             let mine = app(path, &Method::POST, principal(owner, scopes));
@@ -380,6 +385,73 @@ fn self_scoped_writes_declare_the_write_policy() {
         (Method::POST, "/sessions/unpin"),
     ] {
         let authz = policy(&method, path);
-        assert!(matches!(authz, Authz::Write), "{method} {path}: {authz:?}");
+        assert!(matches!(authz.object_policy(), Authz::Write), "{method} {path}: {authz:?}");
+    }
+}
+
+#[tokio::test]
+async fn only_a_person_speaks_to_a_session_or_changes_settings() {
+    let id = Uuid::new_v4();
+    let routes = [
+        ("POST", format!("/sessions/{id}/message")),
+        ("PUT", format!("/sessions/{id}/auto-followup")),
+        ("PATCH", format!("/sessions/{id}/messages/scheduled/{id}")),
+        ("DELETE", format!("/sessions/{id}/messages/scheduled/{id}")),
+        ("POST", format!("/sessions/{id}/messages/scheduled/{id}/send-now")),
+        ("PUT", format!("/sessions/{id}/draft")),
+        ("PUT", format!("/sessions/{id}/draft-attachments")),
+        ("PUT", "/settings".to_owned()),
+    ];
+    let person = principal(id, &[Scope::Read, Scope::Spawn]);
+    let machine = AuthContext { machine_id: Some(id), ..person.clone() };
+    let refused = [
+        (machine.clone(), KeyKind::Machine),
+        // A person's key that is bound to a machine is that machine's.
+        (machine, KeyKind::Human),
+        (person.clone(), KeyKind::Dispatcher),
+        (person.clone(), KeyKind::Worker),
+        (person.clone(), KeyKind::Plugin("notes".into())),
+    ];
+    for (ctx, kind) in refused {
+        let app = real_router(ctx, kind.clone());
+        for (method, uri) in &routes {
+            assert_eq!(status(&app, method, uri).await, StatusCode::FORBIDDEN, "{kind:?} {uri}");
+        }
+    }
+    let app = real_router(person.clone(), KeyKind::Human);
+    for (method, uri) in &routes {
+        assert_ne!(status(&app, method, uri).await, StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+    let program = KeyKind::Client(cctui_server_kernel::auth::ClientGrant {
+        key_id: id,
+        label: None,
+        profile_id: id,
+        machine_id: id,
+        working_dir: "/w".into(),
+    });
+    let app = real_router(person, program);
+    for (n, (method, uri)) in routes.iter().enumerate() {
+        let refused = status(&app, method, uri).await == StatusCode::FORBIDDEN;
+        assert_eq!(refused, n > 0, "a program writes to its session and changes nothing: {uri}");
+    }
+}
+
+/// A yes to a command or a folder is the person's. The handlers that refuse by themselves need a
+/// database: `tests/notify/user_actions` and `child_answers_tests` cover them.
+#[tokio::test]
+async fn only_a_person_answers_what_a_session_asks() {
+    let id = Uuid::new_v4();
+    let person = principal(id, &[Scope::Read, Scope::Spawn, Scope::Dispatch]);
+    let machine = AuthContext { machine_id: Some(id), ..person.clone() };
+    for (ctx, kind) in [
+        (machine, KeyKind::Machine),
+        (person.clone(), KeyKind::Worker),
+        (person.clone(), KeyKind::Dispatcher),
+        (person, KeyKind::Plugin("notes".into())),
+    ] {
+        assert!(!cctui_server_kernel::auth::human_reader(&ctx, &kind), "{kind:?}: page socket");
+        let app = real_router(ctx, kind.clone());
+        let act = status(&app, "POST", &format!("/notifications/{id}/act")).await;
+        assert_eq!(act, StatusCode::FORBIDDEN, "{kind:?}");
     }
 }

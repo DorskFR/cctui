@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use axum::extract::Path;
+use cctui_server_kernel::auth::KeyKind;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -112,7 +113,8 @@ async fn a_save_while_a_plugin_is_off_keeps_the_users_choice() {
     let plugin = cctui_server_extras::plugin_archive::load_archive(&archive, true).unwrap();
     state.plugins.upsert_installed(plugin);
     let put = async |data: serde_json::Value| {
-        let read = get_settings(State(state.clone()), Extension(ctx(user_id))).await.unwrap().0;
+        let read =
+            get_settings(State(state.clone()), Extension(ctx(user_id)), None).await.unwrap().0;
         let body = SettingsPayload { version: 1, data, revision: read.revision };
         put_settings(State(state.clone()), Extension(ctx(user_id)), Json(body)).await.unwrap().0
     };
@@ -416,7 +418,7 @@ fn ctx(user_id: Uuid) -> AuthContext {
         user_id,
         key_id: Uuid::new_v4(),
         machine_id: None,
-        scopes: BTreeSet::new(),
+        scopes: BTreeSet::from([cctui_server_kernel::auth::Scope::Read]),
         expires_at: None,
     }
 }
@@ -472,7 +474,7 @@ async fn put_settings_refuses_a_copy_read_before_another_write() {
     assert_eq!(refused.status(), StatusCode::CONFLICT);
 
     let first = put(json!({ "nav": "top" }), None).await.unwrap().0;
-    let read_by_stale_tab = get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+    let read_by_stale_tab = get_settings(state(), Extension(ctx(user_id)), None).await.unwrap().0;
     assert_eq!(read_by_stale_tab.revision, first.revision);
 
     let second = put(json!({ "nav": "side" }), first.revision.clone()).await.unwrap().0;
@@ -482,7 +484,7 @@ async fn put_settings_refuses_a_copy_read_before_another_write() {
         panic!("a copy read before the second write must not overwrite it");
     };
     assert_eq!(refused.status(), StatusCode::CONFLICT);
-    let kept = get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+    let kept = get_settings(state(), Extension(ctx(user_id)), None).await.unwrap().0;
     assert_eq!(kept.data["nav"], json!("side"));
     assert_eq!(kept.revision, second.revision);
 
@@ -491,7 +493,7 @@ async fn put_settings_refuses_a_copy_read_before_another_write() {
     };
     assert_eq!(refused.status(), StatusCode::PRECONDITION_REQUIRED);
     assert!(refused.message().contains("nothing was saved"), "{}", refused.message());
-    let kept = get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+    let kept = get_settings(state(), Extension(ctx(user_id)), None).await.unwrap().0;
     assert_eq!((kept.data, kept.revision), (second.data, second.revision));
 
     sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
@@ -559,7 +561,7 @@ async fn only_a_person_changes_what_keeps_sessions_safe() {
     let machine = AuthContext { machine_id: Some(Uuid::new_v4()), ..ctx(user_id) };
     let put = async |who: &AuthContext, data: serde_json::Value| {
         let state = || State(AppState::for_test(pool.clone()));
-        let read = get_settings(state(), Extension(who.clone())).await.unwrap().0;
+        let read = get_settings(state(), Extension(who.clone()), None).await.unwrap().0;
         let body = SettingsPayload { version: 1, data, revision: read.revision };
         put_settings(state(), Extension(who.clone()), Json(body)).await
     };
@@ -607,7 +609,7 @@ async fn a_user(pool: &sqlx::PgPool) -> Uuid {
 
 async fn save(pool: &sqlx::PgPool, who: Uuid, data: serde_json::Value) -> SettingsPayload {
     let state = || State(AppState::for_test(pool.clone()));
-    let read = get_settings(state(), Extension(ctx(who))).await.unwrap().0;
+    let read = get_settings(state(), Extension(ctx(who)), None).await.unwrap().0;
     let body = SettingsPayload { version: 1, data, revision: read.revision };
     put_settings(state(), Extension(ctx(who)), Json(body)).await.unwrap().0
 }
@@ -665,7 +667,7 @@ async fn a_replaced_copy_is_kept_and_can_be_put_back() {
 
     let back = restore(state(), Extension(ctx(user_id)), id()).await.unwrap().0;
     assert_eq!(back.data, full);
-    let read = get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+    let read = get_settings(state(), Extension(ctx(user_id)), None).await.unwrap().0;
     assert_eq!((read.data, read.revision), (full, back.revision));
     assert_eq!(versions(user_id).await.len(), 2, "what a restore replaces is kept too");
 
@@ -687,7 +689,8 @@ async fn a_macros_redacted_text_is_stored_sealed_and_served_real() {
             cctui_server_kernel::crypto::install_vault_key(vec![7u8; 32]);
             let state = || State(AppState::for_test(pool.clone()));
             let user_id = a_user(&pool).await;
-            let read = async || get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+            let read =
+                async || get_settings(state(), Extension(ctx(user_id)), None).await.unwrap().0;
             let sealed_on_disk = async || {
                 let stored: String = sqlx::query_scalar(
                     "SELECT string_agg(data::text, '') FROM (SELECT data FROM user_settings \
@@ -958,4 +961,41 @@ async fn earlier_settings_thin_out_to_what_each_hour_began_with() {
     assert_eq!(new, (0..20).collect::<Vec<_>>(), "the last twenty all stay");
 
     sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_machine_reads_the_settings_without_what_was_typed_as_secret() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("settings_for_a_machine") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let user_id = a_user(&pool).await;
+    let state = || State(AppState::for_test(pool.clone()));
+    let data = json!({
+        "macros": { "items": [{ "id": "m", "prompt": "use <redacted>…", "sealed_prompt": "v1:aa" }] },
+        "secretScrubPatterns": ["hunter2-[0-9]+"],
+        "plugins": { "enabled": { "demo": true }, "config": { "demo": { "token": "t0p" } } },
+        "locale": "fr"
+    });
+    sqlx::query("INSERT INTO user_settings (user_id, version, data) VALUES ($1, 1, $2)")
+        .bind(user_id)
+        .bind(&data)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let person = ctx(user_id);
+    let machine = AuthContext { machine_id: Some(Uuid::new_v4()), ..person.clone() };
+    for (who, kind) in [(machine, KeyKind::Machine), (person.clone(), KeyKind::Worker)] {
+        let read = get_settings(state(), Extension(who), Some(Extension(kind))).await.unwrap().0;
+        let said = read.data.to_string();
+        for secret in ["v1:aa", "hunter2", "t0p"] {
+            assert!(!said.contains(secret), "{secret} in {said}");
+        }
+        assert_eq!(
+            (&read.data["locale"], &read.data["plugins"]["enabled"]["demo"]),
+            (&json!("fr"), &json!(true))
+        );
+    }
+    let read = get_settings(state(), Extension(person), None).await.unwrap().0;
+    assert_eq!(read.data["plugins"]["config"]["demo"]["token"], "t0p");
 }

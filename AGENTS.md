@@ -41,6 +41,8 @@ wrong: say so and ask, don't build it.
   either. A touch area may grow, the drawn size stays. A change that makes
   something look different that nobody complained about needs a before and after
   picture before the merge.
+- **The worker guard watches by default, for every agent.** Strict stays opt-in,
+  switched on per profile. (CCT-2608)
 
 A decision heard in a ticket or a conversation is added here in the same change
 that follows it.

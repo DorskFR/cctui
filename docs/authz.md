@@ -31,6 +31,16 @@ mutating SQL's `WHERE` clause and return `404` (not `403`) for a cross-user
 id — moving them onto the guard would change that client-visible
 semantics, so they are intentionally left inline.
 
+## Speaking for a person
+
+An agent can read the key of the machine it runs on, so that key may not do what
+counts as the person's word: write to a session (`/message`, a scheduled message,
+`/auto-followup`, a draft's text) or change `/settings`. These routes declare
+[`Authz::ByPerson`]; `/message` declares [`Authz::ByPersonOrClient`], since a
+program writes to the sessions it started. An agent reaches another session with
+the `CctuiSend` tool, which names it as the sender. What a machine key may still
+start is a session in ask mode.
+
 ## cctuiverse
 
 The owner API under `/cctuiverse/*`, `/rooms/{id}/cctuiverse/*` and

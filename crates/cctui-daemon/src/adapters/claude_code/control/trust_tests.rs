@@ -280,14 +280,16 @@ const REPOSITORY_DIALOG: &[u8] = include_bytes!("../fixtures/trust_dialog_reposi
 
 #[tokio::test]
 async fn a_yes_to_the_folder_presses_nothing_on_a_question_for_the_repository() {
-    use super::super::trust_prompt::Scope;
+    use super::super::trust_prompt::{Scope, needs};
     for (asked, typed_len) in [(Scope::Folder, 0), (Scope::Repository, 4)] {
         let (mut d, mut rx) = driver();
         let (_, typed) = fake_daemon(&d, REPOSITORY_DIALOG.to_vec());
         d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
-        d.attach.set_trust_scope(SHORT, asked);
         let (local_id, request_id) = raise_trust_card(&mut d, &mut rx).await;
         let short = d.pending_trust_short(&request_id).unwrap();
+        // The attach reads the real scope off the screen whenever it gets to it.
+        d.attach.set_trust_scope(SHORT, Scope::Repository);
+        d.pending_perms.get_mut(SHORT).unwrap().needs = needs(asked, "/w");
         let sock = d.ensure_socket().await.unwrap();
         let outcome = d.answer_trust(sock, &local_id, short, true).await;
         assert_eq!(outcome.is_ok(), asked == Scope::Repository);
