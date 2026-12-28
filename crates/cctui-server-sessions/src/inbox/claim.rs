@@ -8,6 +8,32 @@ use crate::outbox::{CLAIM_LEASE_SECS, MAX_ATTEMPTS, Retry, retry_after_failure};
 /// The most events of one turn on a lane without a preset, which sets its own.
 pub const MAX_BATCH: i64 = 20;
 
+/// An event can start a follow-up for 24 hours after its scheduled delivery. What a person
+/// wrote has no such limit.
+pub(crate) const FOLLOWUP_MAX_AGE: chrono::TimeDelta = chrono::TimeDelta::hours(24);
+
+pub(crate) fn followup_is_fresh(deliver_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    deliver_at >= now - FOLLOWUP_MAX_AGE
+}
+
+pub(super) fn batch_followup_is_fresh(events: &[BatchEvent]) -> bool {
+    let now = Utc::now();
+    events.iter().all(|event| {
+        event.source == super::Source::Human.as_str() || followup_is_fresh(event.not_before, now)
+    })
+}
+
+/// Why an event that was too old is `dead`.
+pub const OVERDUE: &str = "more than 24 hours past its delivery time, and delivering it would \
+     start a follow-up of an archived session. Retry it to send it anyway.";
+
+/// SQL: delivering event `e` would start a follow-up it is too old for: its session is
+/// archived or gone. In a live session it still counts, also in a live follow-up. A batch
+/// tried before is left to its delivery, which first looks whether that attempt landed.
+const OVERDUE_SQL: &str = "e.source <> 'human' AND e.batch_id IS NULL \
+    AND e.not_before < now() - $1::bigint * interval '1 second' \
+    AND (s.status = 'archived' OR (s.id IS NULL AND l.key LIKE 'session:%'))";
+
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct ClaimedLane {
     pub id: Uuid,
@@ -31,6 +57,7 @@ pub struct BatchEvent {
     pub attempts: i32,
     pub batch_id: Uuid,
     pub created_at: DateTime<Utc>,
+    pub not_before: DateTime<Utc>,
     pub claim_token: Uuid,
 }
 
@@ -126,6 +153,38 @@ macro_rules! can_take_event_sql {
     };
 }
 
+/// Dead-letters what is too old to start a follow-up, before the lanes are taken, so that
+/// it neither waits unseen nor takes a fresh event of its lane down with it. The lanes, one
+/// batch for each.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn drop_overdue(pool: &PgPool, filter: LaneFilter) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "WITH overdue AS ( \
+            SELECT e.id, e.lane_id FROM inbox_events e \
+            JOIN inbox_lanes l ON l.id = e.lane_id \
+            LEFT JOIN sessions s ON s.id = l.session_id \
+            WHERE e.status = 'pending' AND NOT l.paused \
+              AND (l.claimed_until IS NULL OR l.claimed_until < now()) \
+              AND ($2::uuid IS NULL OR l.id = $2) \
+              AND ($3::uuid IS NULL OR s.machine_uuid = $3) \
+              AND {OVERDUE_SQL} \
+            FOR UPDATE OF e SKIP LOCKED), \
+         batches AS ( \
+            SELECT lane_id, gen_random_uuid() AS batch_id FROM overdue GROUP BY lane_id), \
+         dropped AS ( \
+            UPDATE inbox_events e SET status = 'dead', last_error = $4, batch_id = b.batch_id \
+            FROM overdue o JOIN batches b ON b.lane_id = o.lane_id WHERE e.id = o.id \
+            RETURNING e.lane_id, e.batch_id) \
+         SELECT DISTINCT lane_id, batch_id FROM dropped",
+    )))
+    .bind(FOLLOWUP_MAX_AGE.num_seconds())
+    .bind(filter.lane)
+    .bind(filter.machine)
+    .bind(OVERDUE)
+    .fetch_all(pool)
+    .await
+}
+
 /// The outer lease predicate is what keeps two replicas from both winning a lane.
 /// The mid-turn gates read only a live session: a dead one keeps whatever
 /// `agent_state` it last reported, and its lane resolves to a fresh run anyway.
@@ -208,7 +267,7 @@ const CLAIM_BATCH_SQL: &str = concat!(
         next_attempt_at = now() + $4::bigint * interval '1 second' \
     FROM pick WHERE e.id = pick.id \
     RETURNING e.seq, e.user_id, e.source, e.body, e.sealed_body, e.parent_session_id, \
-              e.attempts, e.batch_id, e.created_at, e.claim_token"
+              e.attempts, e.batch_id, e.created_at, e.not_before, e.claim_token"
 );
 
 pub async fn claim_batch(pool: &PgPool, lane_id: Uuid) -> sqlx::Result<Vec<BatchEvent>> {

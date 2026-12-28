@@ -796,6 +796,9 @@ async fn spawn<S: SessionsContext>(
         Ok(ctx) => ctx,
         Err(reason) => return Ok(Outcome::Dead(reason.to_owned())),
     };
+    if matches!(plan, Plan::Followup { .. }) && !super::claim::batch_followup_is_fresh(events) {
+        return Ok(Outcome::Dead(super::claim::OVERDUE.into()));
+    }
     let op = match begin_followup(state.pool(), preset, plan, batch_id, &ask).await? {
         Ok(op) => op,
         Err(outcome) => return Ok(outcome),
