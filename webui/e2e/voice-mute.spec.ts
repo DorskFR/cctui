@@ -96,3 +96,26 @@ for (const { width, touch } of [
 		});
 	});
 }
+
+test('who talks in a call is there without touching anything, in a muted one not', async ({ page }) => {
+	test.setTimeout(60_000);
+	await page.clock.install();
+	const said: boolean[] = [];
+	await page.routeWebSocket(/\/api\/v1\/ws(\?|$)/, (ws) => {
+		ws.onMessage((m) => {
+			const frame = JSON.parse(String(m));
+			if (frame.type === 'present') said.push(frame.present);
+		});
+	});
+	const c = await call(page);
+	const pass = () => page.clock.fastForward(5 * 60_000 + 10_000);
+
+	await pass();
+	await expect(c.bar).toContainText('Listening');
+	expect(said).toEqual([]);
+	await c.composer.getByRole('button', { name: 'Mute microphone' }).click();
+	await pass();
+	await expect.poll(() => said).toEqual([false]);
+	await c.composer.getByRole('button', { name: 'Unmute microphone' }).click();
+	await expect.poll(() => said).toEqual([false, true]);
+});

@@ -60,7 +60,7 @@ cctui-server-sessions/src/routes/text_stream.rs: write
 cctui-server-sessions/src/scheduled_messages.rs: authorize_author claimed deliver_due
 cctui-server-sessions/src/scheduled_spawns.rs: announce_settled draft_facts drop_batch launch launch_ctx
 cctui-server-sessions/src/session_overrides.rs: claim
-cctui-server-sessions/src/session_viewers.rs: closed opened
+cctui-server-sessions/src/session_viewers.rs: closed
 cctui-server-sessions/src/spawn_labels.rs: claim_intent
 cctui-server-sessions/src/targets/daemon/ownership.rs: admit adopt claim_announced in_tree reaches resolve try_admit
 cctui-server-sessions/src/targets/daemon/reconcile.rs: push_reconcile

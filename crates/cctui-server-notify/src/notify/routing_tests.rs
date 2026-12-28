@@ -195,7 +195,24 @@ async fn a_watched_session_keeps_the_approval_delay() {
 }
 
 #[tokio::test]
-async fn no_live_socket_drops_stage_one_to_zero_for_approval_and_session_stuck() {
+async fn a_session_open_only_in_a_hidden_tab_does_not_delay_the_approval() {
+    let Some(pool) = db("notify_routing_presence_hidden").await else { return };
+    let (u, sid) = cctui_server_kernel::test_support::seed_session(&pool, "routing-hidden").await;
+    view(&pool, &sid).await;
+    sqlx::query("UPDATE session_viewers SET attended = false WHERE session_id = $1")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let record = emit(&pool, on(u), on_session(u, &sid, kind::APPROVAL)).await.unwrap();
+    let (_, _, _, due_in) = deliveries(&pool, record.id).await.remove(0);
+    assert!(due_in <= 1.0, "nobody is there, push now ({due_in}s)");
+    unview(&pool, &sid).await;
+    drop_seeded(&pool, u, &sid).await;
+}
+
+#[tokio::test]
+async fn with_nobody_there_what_waits_for_the_user_is_pushed_at_once() {
     let Some(pool) = db("notify_routing_presence_absent").await else { return };
     let (u, sid) = cctui_server_kernel::test_support::seed_session(&pool, "routing-absent").await;
     set_settings(
@@ -205,15 +222,12 @@ async fn no_live_socket_drops_stage_one_to_zero_for_approval_and_session_stuck()
         "session_stuck": { "ntfy": { "mode": "after", "minutes": 10 } } } } }),
     )
     .await;
-    for notice_kind in [kind::APPROVAL, kind::SESSION_STUCK] {
+    for notice_kind in [kind::APPROVAL, kind::NEEDS_INPUT, kind::SESSION_STUCK] {
         let record = emit(&pool, on(u), on_session(u, &sid, notice_kind)).await.unwrap();
         let (_, _, stage, due_in) = deliveries(&pool, record.id).await.remove(0);
         assert_eq!(stage, 1, "{notice_kind}");
         assert!(due_in <= 1.0, "{notice_kind}: nobody is looking, push now ({due_in}s)");
     }
-    let record = emit(&pool, on(u), on_session(u, &sid, kind::NEEDS_INPUT)).await.unwrap();
-    let (_, _, _, due_in) = deliveries(&pool, record.id).await.remove(0);
-    assert!(due_in > 570.0, "needs_input keeps its wait ({due_in}s)");
     drop_seeded(&pool, u, &sid).await;
 }
 

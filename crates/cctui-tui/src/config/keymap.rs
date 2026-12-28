@@ -427,7 +427,7 @@ actions! {
     AskSubmit => "ask-submit", "Send the answer";
     PromptTextCommit => "prompt-text-commit", "Accept the text";
     PromptTextCancel => "prompt-text-cancel", "Discard the text";
-    PlanApproveAuto => "plan-approve-auto", "Approve, auto-accept edits";
+    PlanApproveAuto => "plan-approve-auto", "Approve, stop asking";
     PlanApproveManual => "plan-approve-manual", "Approve, manually approve edits";
     PlanKeepPlanning => "plan-keep-planning", "Keep planning";
     PlanRefine => "plan-refine", "Refine the plan";

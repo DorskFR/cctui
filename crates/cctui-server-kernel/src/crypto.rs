@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-pub use cctui_crypto::{decrypt, encrypt};
+pub use cctui_crypto::{decrypt, encrypt, redact};
 
 static KEY: OnceLock<Vec<u8>> = OnceLock::new();
 

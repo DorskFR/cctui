@@ -316,6 +316,7 @@ async fn an_approved_change_applies_to_the_schedule_as_it_was_shown() {
             .unwrap();
     let both = "every 2 hours, Asia/Tokyo (`0 */2 * * *`) (now: every day at 09:00";
     assert!(detail.contains(both), "{detail}");
+    assert!(detail.starts_with("**What changes:** when\n\nThis session asks"), "{detail}");
     let (new, stays) = detail.split_once("Everything else stays:").expect("both parts");
     assert!(new.contains("**When:**") && new.contains("**Next runs:**"), "{new}");
     assert!(!new.contains("**Model:**") && !new.contains("queue"), "{new}");

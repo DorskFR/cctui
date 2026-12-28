@@ -72,6 +72,9 @@
 				<Button variant={o.pick === 2 ? 'default' : 'primary'} onclick={() => choose(o)}>
 					{o.label}
 				</Button>
+				{#if o.pick === 0}
+					<Text as="div" tone="muted" size="xs">{m.plan_opt_auto_accept_hint()}</Text>
+				{/if}
 			{/each}
 			{#if refining}
 				<div class="refine">

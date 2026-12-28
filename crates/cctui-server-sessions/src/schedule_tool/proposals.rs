@@ -189,6 +189,7 @@ impl Change {
         };
         let old = facts(pool, before).await?;
         let (same, new): (Vec<_>, Vec<_>) = next.iter().partition(|fact| old.contains(fact));
+        let mut parts: Vec<&str> = new.iter().map(|(label, _)| *label).collect();
         for (label, value) in new {
             let was = old.iter().find(|(l, _)| l == label);
             let was = was.map_or_else(String::new, |(_, was)| format!(" (now: {was})"));
@@ -196,11 +197,13 @@ impl Change {
         }
         for (label, was) in &old {
             if !next.iter().any(|(l, _)| l == label) {
+                parts.push(label);
                 lines.push(format!("- **{label}:** nothing (now: {was})"));
             }
         }
         let same_prompt = before.prompt == after.prompt;
         if !same_prompt {
+            parts.push("Prompt");
             lines.push(changes_block(&before.prompt, &after.prompt));
             lines.push(prompt_block("The whole new prompt", &after.prompt));
         }
@@ -209,8 +212,23 @@ impl Change {
         if same_prompt {
             lines.push(prompt_block("The prompt", &after.prompt));
         }
+        if verb == "Resume schedule" {
+            parts.retain(|part| *part != "State");
+        }
+        if let Some(brief) = in_brief(&parts) {
+            lines.splice(0..0, [brief, String::new()]);
+        }
         Ok((title, lines.join("\n")))
     }
+}
+
+/// What changes, first on the card. Not in its title: that is what one open card per schedule is
+/// told by.
+fn in_brief(parts: &[&str]) -> Option<String> {
+    // The next runs follow from the rest.
+    let parts: Vec<String> =
+        parts.iter().filter(|p| **p != "Next runs").map(|p| p.to_lowercase()).collect();
+    (!parts.is_empty()).then(|| format!("**What changes:** {}", parts.join(", ")))
 }
 
 /// Whether a reader does not see `c`, or sees the text around it in another order.

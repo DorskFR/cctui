@@ -24,6 +24,7 @@
 	import { serverDrafts } from '#lib/serverDrafts.ts';
 	import { settings, sessionListWidthSize } from '#lib/settings.svelte.ts';
 	import { locale } from '#lib/locale.svelte.ts';
+	import { attention } from '#lib/attention.svelte.ts';
 	import { ws } from '#lib/ws.svelte.ts';
 	import { goto, beforeNavigate, refreshAll } from '$app/navigation';
 	import { sessionFailureToast } from '#lib/sessionFailureToast.ts';
@@ -205,6 +206,9 @@
 		return () => clearTimeout(timer);
 	});
 
+	// Who talks in a call is there without touching anything. The read marks keep the stricter rule.
+	const talking = $derived(liveSession.active && !liveSession.voice.muted && !liveSession.voice.asleep);
+	$effect(() => ws.present(attention.here || talking));
 	// Keep the websocket alive whenever we hold a valid cookie session.
 	$effect(() => {
 		if (workspaceAvailable === true && auth.isAuthed) {

@@ -546,6 +546,7 @@ async fn run_tui_socket<S: SessionsContext>(
     // per-socket so a disconnect decrements the shared watcher refcount and the
     // daemon stops streaming to a browser that vanished without unwatching.
     let mut pty_watches: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut away = false;
 
     while let Some(msg) = stream.next().await {
         let text = match msg {
@@ -597,15 +598,22 @@ async fn run_tui_socket<S: SessionsContext>(
                     continue;
                 }
                 let fresh = held(&viewing).insert(session_id.clone());
-                if fresh && state.bus().view_watch_inc(&session_id) {
-                    crate::session_viewers::opened(&state, &session_id).await;
+                if fresh {
+                    let first = state.bus().view_watch_inc(&session_id);
+                    if away {
+                        state.bus().view_away(&session_id, true);
+                    }
+                    if first || !away {
+                        crate::session_viewers::changed(&state, std::slice::from_ref(&session_id))
+                            .await;
+                    }
                 }
                 handle_subscribe(session_id, &state, &replays, &event_tx, &mut sub_handles).await;
             }
             TuiCommand::Unsubscribe { session_id } => {
                 let was_viewing = held(&viewing).remove(&session_id);
                 if was_viewing {
-                    stop_viewing(&state, &session_id).await;
+                    stop_viewing(&state, &session_id, away).await;
                 }
                 // Tear down this session's relay task so it stops delivering
                 // events to this socket.
@@ -633,6 +641,16 @@ async fn run_tui_socket<S: SessionsContext>(
                 let by_key = client.is_some();
                 on_message(&state, &ctx, &event_tx, message, by_key).instrument(span).await;
             }
+            TuiCommand::Present { present } => {
+                if away == present {
+                    away = !present;
+                    let viewed: Vec<String> = held(&viewing).iter().cloned().collect();
+                    for session_id in &viewed {
+                        state.bus().view_away(session_id, away);
+                    }
+                    crate::session_viewers::changed(&state, &viewed).await;
+                }
+            }
             response @ TuiCommand::PermissionResponse { .. } => {
                 on_permission_response(&state, &ctx, response).instrument(span).await;
             }
@@ -644,7 +662,7 @@ async fn run_tui_socket<S: SessionsContext>(
     }
     let viewed = std::mem::take(&mut *held(&viewing));
     for session_id in viewed {
-        stop_viewing(&state, &session_id).await;
+        stop_viewing(&state, &session_id, away).await;
     }
     // Decrement every terminal this socket still watched so a browser that
     // closed the tab (or dropped) releases the daemon PTY stream.
@@ -824,7 +842,10 @@ fn frame_span(frame: &TracedTuiCommand, traced: bool) -> tracing::Span {
     span
 }
 
-async fn stop_viewing<S: SessionsContext>(state: &S, session_id: &str) {
+async fn stop_viewing<S: SessionsContext>(state: &S, session_id: &str, away: bool) {
+    if away {
+        state.bus().view_away(session_id, false);
+    }
     if state.bus().view_watch_dec(session_id) {
         crate::session_viewers::closed(state, session_id).await;
     }

@@ -109,7 +109,7 @@ pub fn refused(command: Option<&TuiCommand>, error: String) -> ServerEvent {
             | TuiCommand::WatchText { session_id, .. }
             | TuiCommand::Message { session_id, .. },
         ) => (Some(session_id), None),
-        None => (None, None),
+        Some(TuiCommand::Present { .. }) | None => (None, None),
     };
     ServerEvent::CommandResult {
         command_id: request.unwrap_or_else(|| "refused".to_owned()),

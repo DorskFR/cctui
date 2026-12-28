@@ -14,7 +14,7 @@ An agent can stop and ask before it runs a command or changes a file. cctui show
 | ---------------- | ------------------------------------------------------------------------------------------------------------------- |
 | **permission**   | Read the tool and its input, then **Allow** or **Deny**. Some harnesses offer their own choices                     |
 | **❓ Question**  | Pick an option or write under **Other…**, then **Send answer**                                                      |
-| **📋 Plan**      | **Yes, and auto-accept edits**, **Yes, and manually approve edits**, **No, keep planning**, or write what to change |
+| **📋 Plan**      | **Yes, and stop asking**, **Yes, and manually approve edits**, **No, keep planning**, or write what to change       |
 | **folder trust** | Claude Code asks this once for a new folder. **Trust** lets it read, edit and run files there                       |
 | **🙋 Needs you** | Tasks the agent left for you. Tick them when they are done. **Blocking** means the agent cannot go on without it    |
 

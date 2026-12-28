@@ -97,6 +97,7 @@ export class WsClient {
 			this.opened = true;
 			this.prompts.beginSync();
 			if (reconnect) this.markListDirty();
+			if (!this.attended) this.send({ type: 'present', present: false });
 			for (const id of this.subscribed.keys()) {
 				this.prompts.beginReplay(id);
 				if (reconnect) this.catchUp.begin(id, false);
@@ -465,6 +466,15 @@ export class WsClient {
 	// changes and the 15s poll reconciles the rest.
 	private listPatchCbs = new Listeners<SessionListPatch>();
 	onListPatch = this.listPatchCbs.add;
+
+	/** A new socket counts as attended until it says otherwise. */
+	private attended = true;
+	/** Tells the server whether somebody is at this page. */
+	present(attended: boolean) {
+		if (attended === this.attended) return;
+		this.attended = attended;
+		this.send({ type: 'present', present: attended });
+	}
 
 	subscribe(id: string) {
 		const n = this.subscribed.get(id) ?? 0;
