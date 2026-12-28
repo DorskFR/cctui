@@ -340,7 +340,7 @@ async fn archive_when_done_waits_for_a_message_or_a_wake_still_to_come() {
 }
 
 /// The wake of `sid` is due and goes to its daemon.
-async fn wake_up(state: &AppState, sid: &str) {
+async fn wake_up(state: &AppState, sid: &str) -> uuid::Uuid {
     use cctui_server_sessions::keepalive::{DueTimer, send_timer};
     let timer: DueTimer = sqlx::query_as(
         "WITH due AS (UPDATE session_timers SET timer_at = now() - interval '1 second' \
@@ -354,6 +354,7 @@ async fn wake_up(state: &AppState, sid: &str) {
     .await
     .unwrap();
     send_timer(state, &timer).await;
+    timer.wake_id()
 }
 
 #[tokio::test]
@@ -378,12 +379,23 @@ async fn a_session_just_woken_is_not_archived_before_its_turn_starts() {
     .execute(&pool)
     .await
     .unwrap();
+    let mut commands = Vec::new();
     for sid in [&armed, &silent] {
         wake(&pool, sid).await;
-        wake_up(&state, sid).await;
+        commands.push(wake_up(&state, sid).await);
         assert!(rx.try_recv().is_ok(), "the wake went to the daemon");
     }
 
+    run(&state, Some(uid)).await;
+    for sid in [&armed, &silent] {
+        assert_eq!(status_of(&pool, sid).await, "active", "still awaiting the verdict");
+    }
+
+    for command in commands {
+        assert!(
+            cctui_server_sessions::keepalive::wake_received(&pool, machine, command).await.unwrap()
+        );
+    }
     run(&state, Some(uid)).await;
     assert_eq!(status_of(&pool, &armed).await, "active", "it still shows the turn before");
     let still_silent: bool = sqlx::query_scalar(

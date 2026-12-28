@@ -235,6 +235,8 @@ async fn a_machine_preset_recorded_by_a_key_without_spawn_never_spawns() {
     let preset = recorded_writer_preset(&pool, &owner, writer.id).await;
     let (lane_id, event) = queue_run(&pool, &owner, preset).await;
 
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    state.bus.register_daemon(owner.machine, Uuid::new_v4(), tx);
     deliver_due(&state, 1, LaneFilter { lane: Some(lane_id), machine: None }).await;
 
     let (status, error) = outcome(&pool, event).await;
@@ -246,6 +248,7 @@ async fn a_machine_preset_recorded_by_a_key_without_spawn_never_spawns() {
             .await
             .unwrap();
     assert_eq!(launches, 0, "nothing was sent to the machine");
+    assert!(rx.try_recv().is_err(), "the connected daemon got no frame");
     cleanup(&pool, &[owner.user]).await;
 }
 

@@ -37,7 +37,10 @@ struct Row {
 
 impl Fixture {
     async fn seed(name: &str) -> Option<Self> {
-        let state = replica(name).await?;
+        Some(Self::on(replica(name).await?).await)
+    }
+
+    async fn on(state: AppState) -> Self {
         let pool = state.pool.clone();
         let owner = Uuid::new_v4();
         sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
@@ -85,7 +88,7 @@ impl Fixture {
         .unwrap();
         let (tx, daemon) = tokio::sync::mpsc::channel(8);
         state.bus.register_daemon(machine, Uuid::new_v4(), tx);
-        Some(Self { state, owner, machine, session, lane, daemon })
+        Self { state, owner, machine, session, lane, daemon }
     }
 
     async fn deliver(&self) {
@@ -302,7 +305,17 @@ async fn an_inbox_reply_with_a_lost_harness_response_is_never_retried() {
 
 #[tokio::test]
 async fn a_refusal_survives_a_crash_before_the_batch_is_settled() {
-    let Some(mut lane) = Fixture::seed("inbox_reclaim_refused").await else { return };
+    cctui_server_kernel::test_support::with_isolated_database(
+        "inbox_reclaim_refused",
+        |pool| async {
+            crate::db::migrate(&pool, false).await.unwrap();
+            reclaim_refusal(Fixture::on(AppState::for_test(pool)).await).await;
+        },
+    )
+    .await;
+}
+
+async fn reclaim_refusal(mut lane: Fixture) {
     let events = super::claim::claim_batch(&lane.state.pool, lane.lane).await.unwrap();
     let batch = events[0].held();
     let reply = super::verdict::Reply { text: "hi".into(), ask_picks: None };

@@ -4,7 +4,7 @@ use cctui_proto::ws::DaemonFrameDown;
 use cctui_server_kernel::auth::AuthContext;
 use cctui_server_sessions::inbox::deliver::Outcome;
 use cctui_server_sessions::routes::permissions::PendingAsk;
-use cctui_server_sessions::scheduled_messages::{ClaimedRow, deliver};
+use cctui_server_sessions::scheduled_messages::{ClaimedRow, claim_one, deliver};
 use serde_json::json;
 use sqlx::PgPool;
 use tokio::sync::mpsc::Receiver;
@@ -87,29 +87,24 @@ async fn session_last_turn(f: &Fixture, minutes_ago: i64) -> String {
 const COLD: i64 = 90;
 const WARM: i64 = 10;
 
-fn scheduled(
-    f: &Fixture,
-    sid: &str,
-    turn: Uuid,
-    ask_picks: Option<serde_json::Value>,
-) -> ClaimedRow {
+async fn scheduled(f: &Fixture, sid: &str, ask_picks: Option<serde_json::Value>) -> ClaimedRow {
     let body =
         if ask_picks.is_some() { format!("{QUESTION}\n→ SQLite") } else { "nightly".into() };
-    ClaimedRow {
-        id: Uuid::new_v4(),
-        session_id: sid.to_owned(),
-        body,
-        sealed_body: None,
-        ask_picks,
-        attempts: 0,
-        turn_id: turn,
-        user_id: f.user,
-        deliver_at: chrono::Utc::now(),
-        session_status: Some("active".into()),
-        session_tempo: None,
-        claim_token: Uuid::nil(),
-        origin: None,
+    let at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let (_, axum::Json(response)) = cctui_server_sessions::routes::scheduled_messages::schedule(
+        &f.state, &f.ctx, sid, &body, &at,
+    )
+    .await
+    .unwrap();
+    if let Some(picks) = ask_picks {
+        sqlx::query("UPDATE inbox_events SET payload = payload || $2 WHERE id = $1")
+            .bind(response.command_id)
+            .bind(json!({ "ask_picks": picks }))
+            .execute(&f.pool)
+            .await
+            .unwrap();
     }
+    claim_one(&f.pool, sid, response.command_id).await.unwrap().expect("claimed")
 }
 
 async fn park_ask(f: &Fixture, sid: &str) {
@@ -197,11 +192,12 @@ async fn cleanup(f: &Fixture) {
 async fn a_scheduled_message_on_an_expired_cache_follows_up_and_archives_the_source() {
     let Some(f) = fixture("cold_followup_scheduled_cold", "auto").await else { return };
     let sid = session_last_turn(&f, COLD).await;
-    let turn = Uuid::new_v4();
+    let row = scheduled(&f, &sid, None).await;
+    let turn = row.turn_id;
     let daemon =
         cctui_server_sessions::routes::fs::answer_list_dirs(&f.state, f.machine, Ok(Vec::new()));
 
-    let sent = deliver(&f.state, scheduled(&f, &sid, turn, None), None).await;
+    let sent = deliver(&f.state, row, None).await;
 
     let Outcome::Delivered { session_id: to, delivered_as: "followup" } = sent else {
         panic!("expected a follow-up delivery, got {sent:?}")
@@ -238,7 +234,7 @@ async fn a_scheduled_message_on_a_warm_cache_is_sent_in_place() {
     let sid = session_last_turn(&f, WARM).await;
     let mut rx = plain_daemon(&f);
 
-    let sent = deliver(&f.state, scheduled(&f, &sid, Uuid::new_v4(), None), None).await;
+    let sent = deliver(&f.state, scheduled(&f, &sid, None).await, None).await;
 
     assert!(matches!(&sent, Outcome::Sent { session_id, .. } if *session_id == sid), "{sent:?}");
     assert_eq!(replied_in_place(&mut rx, &sid).await, None);
@@ -260,7 +256,7 @@ async fn a_message_sent_now_never_stops_a_turn_that_outlasts_the_cache() {
     .unwrap();
     let mut rx = plain_daemon(&f);
 
-    let sent = deliver(&f.state, scheduled(&f, &sid, Uuid::new_v4(), None), None).await;
+    let sent = deliver(&f.state, scheduled(&f, &sid, None).await, None).await;
 
     assert!(matches!(&sent, Outcome::Sent { session_id, .. } if *session_id == sid), "{sent:?}");
     replied_in_place(&mut rx, &sid).await;
@@ -278,8 +274,7 @@ async fn a_scheduled_ask_reply_on_an_expired_cache_follows_up_with_the_question_
     let daemon =
         cctui_server_sessions::routes::fs::answer_list_dirs(&f.state, f.machine, Ok(Vec::new()));
 
-    let sent =
-        deliver(&f.state, scheduled(&f, &sid, Uuid::new_v4(), Some(json!([[1]]))), None).await;
+    let sent = deliver(&f.state, scheduled(&f, &sid, Some(json!([[1]]))).await, None).await;
 
     assert!(matches!(sent, Outcome::Delivered { delivered_as: "followup", .. }), "{sent:?}");
     let ops = ops_of(&f.pool, &sid).await;
@@ -358,11 +353,11 @@ async fn with_the_preference_off_every_path_sends_in_place() {
         park_ask(&f, &live).await;
         let mut rx = plain_daemon(&f);
 
-        let sent = deliver(&f.state, scheduled(&f, &plain, Uuid::new_v4(), None), None).await;
+        let sent = deliver(&f.state, scheduled(&f, &plain, None).await, None).await;
         assert!(matches!(sent, Outcome::Sent { .. }), "{pref} scheduled: {sent:?}");
         assert_eq!(replied_in_place(&mut rx, &plain).await, None);
 
-        let row = scheduled(&f, &asked, Uuid::new_v4(), Some(json!([[1]])));
+        let row = scheduled(&f, &asked, Some(json!([[1]]))).await;
         let sent = deliver(&f.state, row, None).await;
         assert!(matches!(sent, Outcome::Sent { .. }), "{pref} scheduled ask: {sent:?}");
         assert_eq!(replied_in_place(&mut rx, &asked).await, Some(vec![vec![1]]));

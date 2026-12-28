@@ -19,6 +19,10 @@ impl Fixture {
             .connect(url)
             .await
             .expect("connect test db");
+        Self::on(pool).await
+    }
+
+    async fn on(pool: sqlx::PgPool) -> Self {
         let user = Uuid::new_v4();
         sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $3)")
             .bind(user)
@@ -185,11 +189,17 @@ async fn a_silent_daemon_fails_the_launch_and_tells_the_requester() {
 
 #[tokio::test]
 async fn an_authentic_registration_can_win_during_the_timeout_journal() {
-    let Some(url) = cctui_server_kernel::test_support::db_url("launch_deadline_journal_race")
-    else {
-        return;
-    };
-    let f = Fixture::new(&url).await;
+    cctui_server_kernel::test_support::with_isolated_database(
+        "launch_deadline_journal_race",
+        |pool| async {
+            crate::db::migrate(&pool, false).await.unwrap();
+            registration_during_timeout(Fixture::on(pool).await).await;
+        },
+    )
+    .await;
+}
+
+async fn registration_during_timeout(f: Fixture) {
     let (racing, racing_session) = f.delivered(DEADLINE_SECS + 30).await;
     launches::expire_delivered(&f.pool, DEADLINE_SECS, launches::NEVER_ANSWERED).await.unwrap();
     let journal = std::sync::Arc::new(HeldJournal::default());

@@ -187,13 +187,21 @@ pub async fn drop_overdue(pool: &PgPool, filter: LaneFilter) -> sqlx::Result<Vec
 
 /// Only an executable machine target needs a live daemon. Invalid presets and
 /// an archived lane without a parent still go through their terminal validation.
+/// Settling a person’s schedule approval or a prior launch is local work.
 macro_rules! connected_target_sql {
     ($param:literal, $reply:literal, $spawn:literal) => {
         concat!(
             "(p.id IS NOT NULL AND p.machine_id IS NULL \
+              OR (p.id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM users u \
+                      WHERE u.id = p.user_id AND u.disabled_at IS NULL)) \
+              OR (e.payload->>'kind' = 'scheduled_message' AND e.payload->>'origin' = 'user_action' \
+                  AND (s.status IN ('ended', 'archived', 'failed') \
+                       OR EXISTS (SELECT 1 FROM schedule_proposals approval \
+                           WHERE approval.answer_event = e.id AND approval.approved \
+                             AND approval.settled_at IS NULL))) \
               OR ((p.id IS NOT NULL OR d.id IS NOT NULL OR s.status = 'archived' OR l.session_id IS NULL) \
                   AND EXISTS (SELECT 1 FROM machine_launches ml WHERE ml.command_id = e.batch_id \
-                              AND ml.user_id = l.user_id AND ml.state IN ('delivered', 'accepted', 'registered'))) \
+                              AND ml.user_id = l.user_id AND ml.state IN ('delivered', 'accepted', 'registered', 'refused', 'delivery_failed'))) \
               OR NOT EXISTS ( \
                 SELECT 1 FROM machines target \
                 WHERE target.revoked_at IS NULL AND target.deleted_at IS NULL \

@@ -241,6 +241,22 @@ pub async fn deliver<S: SessionsContext>(
             Some(_) => Outcome::Delivered { session_id: row.session_id, delivered_as: "applied" },
         };
     }
+    // A schedule approval can take effect without the daemon. Its message
+    // stays queued until the destination can read it.
+    if settled.as_ref().is_some_and(|settled| settled.now) {
+        let connected = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND machine_uuid = ANY($2))",
+        )
+        .bind(&row.session_id)
+        .bind(state.bus().connected_daemons())
+        .fetch_one(state.pool())
+        .await;
+        match connected {
+            Ok(true) => {}
+            Ok(false) => return Outcome::Skip,
+            Err(e) => return Outcome::RetryKept(e.to_string()),
+        }
+    }
     match crate::followup_op::in_progress(state.pool(), &row.session_id).await {
         Ok(false) => {}
         Ok(true) => return Outcome::Skip,

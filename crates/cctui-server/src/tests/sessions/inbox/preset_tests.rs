@@ -160,7 +160,7 @@ const fn only(lane_id: Uuid) -> LaneFilter {
 }
 
 #[tokio::test]
-async fn a_delivery_error_retries_under_a_fresh_batch_and_the_launch_is_keyed_by_the_batch() {
+async fn a_machine_preset_keeps_its_batch_offline_and_launches_once_after_reconnect() {
     let Some(pool) = pool("inbox_preset_delivery_error").await else { return };
     let owner = seed_owner(&pool, "preset-undelivered").await;
     grant_dispatch(&pool, owner.user).await;
@@ -170,12 +170,24 @@ async fn a_delivery_error_retries_under_a_fresh_batch_and_the_launch_is_keyed_by
     let batch = Uuid::new_v4();
     strand(&pool, event, batch).await;
 
-    deliver_due(&AppState::for_test(pool.clone()), 1, only(lane_id)).await;
-
-    assert_eq!(launches(&pool, owner.machine).await, [(batch, "delivery_failed".to_owned())]);
+    let state = AppState::for_test(pool.clone());
+    deliver_due(&state, 1, only(lane_id)).await;
+    assert!(launches(&pool, owner.machine).await.is_empty());
     let (status, attempts, batch_after, error, ..) = event_row(&pool, event).await;
-    assert_eq!((status.as_str(), attempts, batch_after), ("pending", 1, None));
-    assert!(error.is_some(), "the delivery error is kept");
+    assert_eq!((status.as_str(), attempts, batch_after, error), ("pending", 0, Some(batch), None));
+
+    let daemon =
+        cctui_server_sessions::routes::fs::answer_list_dirs(&state, owner.machine, Ok(Vec::new()));
+    deliver_due(&state, 1, only(lane_id)).await;
+    deliver_due(&state, 1, only(lane_id)).await;
+    assert_eq!(launches(&pool, owner.machine).await, [(batch, "delivered".to_owned())]);
+    assert_eq!(event_row(&pool, event).await.0, "delivered");
+    let mut rx = tokio::time::timeout(std::time::Duration::from_secs(3), daemon)
+        .await
+        .expect("the daemon got the launch request")
+        .unwrap();
+    assert!(rx.try_recv().is_ok(), "one frame was sent");
+    assert!(rx.try_recv().is_err(), "the batch was not sent again");
 }
 
 #[tokio::test]
@@ -557,17 +569,22 @@ async fn a_timer_for_an_archived_session_follows_it_up_under_the_batch_key() {
     let batch = Uuid::new_v4();
     strand(&pool, event, batch).await;
 
-    deliver_due(&AppState::for_test(pool.clone()), 1, only(lane_id)).await;
-
-    assert_eq!(
-        launches(&pool, owner.machine).await,
-        [(batch, "delivery_failed".to_owned())],
-        "a follow-up spawn was attempted under the batch id"
-    );
+    let state = AppState::for_test(pool.clone());
+    deliver_due(&state, 1, only(lane_id)).await;
+    assert!(launches(&pool, owner.machine).await.is_empty());
     let (status, attempts, batch_after, error, ..) = event_row(&pool, event).await;
-    assert_eq!((status.as_str(), attempts, batch_after), ("pending", 1, None), "retried, not dead");
-    assert!(error.is_some());
+    assert_eq!((status.as_str(), attempts, batch_after, error), ("pending", 0, Some(batch), None));
     assert_eq!(lane_follow(&pool, lane_id).await, (Some(sid), None), "nothing launched yet");
+
+    let _daemon =
+        cctui_server_sessions::routes::fs::answer_list_dirs(&state, owner.machine, Ok(Vec::new()));
+    deliver_due(&state, 1, only(lane_id)).await;
+    assert_eq!(launches(&pool, owner.machine).await, [(batch, "delivered".to_owned())]);
+    let (status, attempts, _, _, delivered_as, _) = event_row(&pool, event).await;
+    assert_eq!(
+        (status.as_str(), attempts, delivered_as.as_deref()),
+        ("delivered", 0, Some("followup"))
+    );
 }
 
 #[tokio::test]
@@ -1261,9 +1278,14 @@ async fn an_overdue_event_takes_no_fresh_one_with_it_and_can_be_retried() {
     deliver_due(&state, 1, only(lane_id)).await;
     let (status, _, _, error, ..) = event_row(&pool, old).await;
     assert_eq!((status.as_str(), error.as_deref()), ("dead", Some(OVERDUE)));
-    let first = launches(&pool, owner.machine).await.len();
-    assert_eq!(first, 1, "the fresh one starts the follow-up");
-    assert_ne!(event_row(&pool, fresh).await.0, "dead");
+    assert!(launches(&pool, owner.machine).await.is_empty());
+    assert_eq!(event_row(&pool, fresh).await.0, "pending");
+
+    let _daemon =
+        cctui_server_sessions::routes::fs::answer_list_dirs(&state, owner.machine, Ok(Vec::new()));
+    deliver_due(&state, 1, only(lane_id)).await;
+    assert_eq!(launches(&pool, owner.machine).await.len(), 1, "the fresh one starts a follow-up");
+    assert_eq!(event_row(&pool, fresh).await.0, "delivered");
 
     super::store::retry(&pool, Some(owner.user), old).await.unwrap();
     assert!(drop_overdue(&pool, only(lane_id)).await.unwrap().is_empty());
