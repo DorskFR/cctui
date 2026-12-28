@@ -148,7 +148,7 @@ pub async fn reply<S: SessionsContext>(
     }
     match crate::followup_op::in_progress(state.pool(), session_id).await {
         Ok(false) => {}
-        Ok(true) => return Outcome::Retry(crate::followup_op::BUSY.to_owned()),
+        Ok(true) => return Outcome::Skip,
         Err(e) => return Outcome::Retry(e.to_string()),
     }
     let text = match batch_text(events, crate::crypto::vault_key) {
@@ -288,7 +288,8 @@ async fn deliver_claimed<S: SessionsContext>(state: &S, lane: &ClaimedLane) -> s
         return Ok(());
     }
     let route = route(lane);
-    let events = claim::claim_batch(state.pool(), lane.id).await?;
+    let machines = state.bus().connected_daemons();
+    let events = claim::claim_batch_on(state.pool(), lane.id, Some(&machines)).await?;
     let Some(held) = events.first().map(BatchEvent::held) else { return Ok(()) };
     let outcome = match &route {
         Route::Reply(session_id) => {
@@ -360,7 +361,8 @@ pub async fn deliver_due_within<S: SessionsContext>(
         }
         Err(e) => tracing::warn!("dropping overdue inbox events failed: {e}"),
     }
-    let lanes = match claim::claim_lanes(state.pool(), limit, filter).await {
+    let machines = state.bus().connected_daemons();
+    let lanes = match claim::claim_lanes_on(state.pool(), limit, filter, Some(&machines)).await {
         Ok(lanes) => lanes,
         Err(e) => {
             tracing::warn!("inbox lane claim failed: {e}");

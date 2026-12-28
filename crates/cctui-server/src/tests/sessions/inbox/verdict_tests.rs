@@ -115,9 +115,28 @@ impl Fixture {
     }
 
     async fn verdict_on(&self, replica: &AppState, command_id: Uuid, ok: bool) {
-        let error = (!ok).then(|| "session not running".to_owned());
+        let error = (!ok).then(|| "adapter claude-code is not running on this machine".to_owned());
         let event = AdapterEvent::CommandResult { command_id, ok, error };
         on_relay_event(replica, self.machine, self.owner, event).await;
+        if ok {
+            self.write_receipt(command_id).await;
+            mark_unconfirmed(&replica.pool).await.unwrap();
+        }
+    }
+
+    async fn write_receipt(&self, command: Uuid) {
+        sqlx::query(
+            "INSERT INTO stream_events (session_id, event_type, payload, turn_id) \
+             SELECT $1, 'message', jsonb_build_object('role', 'user', 'text', \
+                    '[cctui-inbox-receipt ' || command_id::text || ']'), batch_id \
+             FROM inbox_events WHERE lane_id = $2 AND command_id = $3",
+        )
+        .bind(&self.session)
+        .bind(self.lane)
+        .bind(command)
+        .execute(&self.state.pool)
+        .await
+        .unwrap();
     }
 
     async fn exec(&self, sql: &'static str) {
@@ -196,7 +215,10 @@ async fn a_refused_reply_goes_back_to_retry_and_releases_its_turn() {
         ("pending", None, 1),
         "a refused reply is a failed attempt, not a delivery"
     );
-    assert_eq!(row.last_error.as_deref(), Some("session not running"));
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some("adapter claude-code is not running on this machine")
+    );
     assert!(!lane.turn_claimed(turn).await, "the dedupe claim is released");
 
     lane.exec(DUE_NOW).await;
@@ -253,6 +275,109 @@ async fn a_reply_with_no_verdict_is_marked_unconfirmed_and_not_resent() {
     lane.verdict_on(&lane.state, command, true).await;
     let row = lane.row().await;
     assert_eq!((row.verdict.as_deref(), row.last_error), (Some("confirmed"), None));
+}
+
+#[tokio::test]
+async fn an_inbox_reply_with_a_lost_harness_response_is_never_retried() {
+    let Some(mut lane) = Fixture::seed("inbox_verdict_response_lost").await else { return };
+    lane.deliver().await;
+    let (command, turn) = lane.handed().expect("the reply reached the daemon");
+    let event = AdapterEvent::CommandResult {
+        command_id: command,
+        ok: false,
+        error: Some("unexpected EOF reading a submitted reply".to_owned()),
+    };
+    on_relay_event(&lane.state, lane.machine, lane.owner, event).await;
+
+    lane.exec(DUE_NOW).await;
+    lane.deliver().await;
+    assert!(lane.handed().is_none());
+    let row = lane.row().await;
+    assert_eq!(
+        (row.status.as_str(), row.verdict.as_deref(), row.attempts),
+        ("delivered", Some("awaiting"), 0)
+    );
+    assert!(lane.turn_claimed(turn).await);
+}
+
+#[tokio::test]
+async fn a_refusal_survives_a_crash_before_the_batch_is_settled() {
+    let Some(mut lane) = Fixture::seed("inbox_reclaim_refused").await else { return };
+    let events = super::claim::claim_batch(&lane.state.pool, lane.lane).await.unwrap();
+    let batch = events[0].held();
+    let reply = super::verdict::Reply { text: "hi".into(), ask_picks: None };
+    let (command, sent) = super::verdict::dispatch(&lane.state, &lane.session, batch, reply).await;
+    sent.unwrap();
+    let (_, turn) = lane.handed().expect("the reply was first sent");
+    sqlx::query("INSERT INTO dispatched_turns (session_id, turn_id, command_id, claim_token) VALUES ($1,$2,$3,$3)")
+        .bind(&lane.session).bind(turn).bind(command).execute(&lane.state.pool).await.unwrap();
+    lane.exec(
+        "UPDATE inbox_events SET next_attempt_at = now() - interval '1 minute' WHERE lane_id = $1",
+    )
+    .await;
+    let pool = lane.state.pool.clone();
+    let mut relay = pool.begin().await.unwrap();
+    sqlx::query("UPDATE inbox_events SET delivery_verdict = 'refused' WHERE command_id = $1")
+        .bind(command)
+        .execute(&mut *relay)
+        .await
+        .unwrap();
+    let sweeper_pool = pool.clone();
+    let sweep = tokio::spawn(async move { super::claim::reclaim_stranded(&sweeper_pool).await });
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%WITH expired AS MATERIALIZED%')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the sweep must wait for the in-flight verdict");
+    relay.commit().await.unwrap();
+    assert_eq!(sweep.await.unwrap().unwrap(), 1);
+    assert!(!lane.turn_claimed(turn).await);
+    lane.deliver().await;
+    let (again, retry_turn) = lane.handed().expect("the refused batch was retried");
+    assert_ne!(again, command);
+    assert_eq!(retry_turn, turn);
+}
+
+#[tokio::test]
+async fn a_dispatched_batch_survives_a_crash_before_settling() {
+    let Some(mut lane) = Fixture::seed("inbox_reclaim_sent").await else { return };
+    let pool = &lane.state.pool;
+    let events = super::claim::claim_batch(pool, lane.lane).await.unwrap();
+    let batch = events[0].held();
+    let reply = super::verdict::Reply { text: "hi".into(), ask_picks: None };
+    let (command, sent) = super::verdict::dispatch(&lane.state, &lane.session, batch, reply).await;
+    sent.unwrap();
+    assert_eq!(lane.handed().map(|(command, _)| command), Some(command));
+
+    let positive = AdapterEvent::CommandResult { command_id: command, ok: true, error: None };
+    on_relay_event(&lane.state, lane.machine, lane.owner, positive).await;
+    lane.exec(
+        "UPDATE inbox_events SET next_attempt_at = now() - interval '1 minute' WHERE lane_id = $1",
+    )
+    .await;
+    super::claim::reclaim_stranded(&lane.state.pool).await.unwrap();
+    lane.deliver().await;
+    assert!(lane.handed().is_none());
+    let row = lane.row().await;
+    assert_eq!(
+        (row.status.as_str(), row.verdict.as_deref(), row.attempts),
+        ("delivered", Some("unconfirmed"), 0)
+    );
+
+    lane.write_receipt(command).await;
+    mark_unconfirmed(&lane.state.pool).await.unwrap();
+    assert_eq!(lane.row().await.verdict.as_deref(), Some("confirmed"));
 }
 
 #[tokio::test]
@@ -352,5 +477,8 @@ async fn the_owner_hears_of_a_batch_the_daemon_refused_for_the_last_time() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(matches!(&bodies[..], [one] if one.contains("session not running")), "{bodies:?}");
+    assert!(
+        matches!(&bodies[..], [one] if one.contains("adapter claude-code is not running on this machine")),
+        "{bodies:?}"
+    );
 }

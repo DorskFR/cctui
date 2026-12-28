@@ -1203,6 +1203,18 @@ pub async fn launch_draft_confirmed<S: SessionsContext>(
     env: std::collections::BTreeMap<String, String>,
     confirmed_machine: Option<&str>,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
+    launch_stored_draft_as(state, ctx, session_id, env, confirmed_machine, Uuid::new_v4()).await
+}
+
+/// The scheduled draft uses its inbox batch's durable launch identity.
+pub async fn launch_stored_draft_as<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    session_id: &str,
+    env: std::collections::BTreeMap<String, String>,
+    confirmed_machine: Option<&str>,
+    command_id: Uuid,
+) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
     let (mut req, uploads, raw_uploads) =
         stored_spawn(state, session_id, SessionRowStatus::Draft).await?;
     sharing::confirm(state, ctx, &req, confirmed_machine)
@@ -1218,20 +1230,17 @@ pub async fn launch_draft_confirmed<S: SessionsContext>(
         }
     }
 
-    let outcome = dispatch_spawn(state, ctx, req, uploads, raw_uploads)
+    let outcome = try_dispatch_spawn_as(state, ctx, req, uploads, raw_uploads, command_id)
         .await
-        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+        .map_err(|failure| {
+            let (code, Json(error)) = failure.response;
+            AppError::new(code, error.error)
+        })?;
 
     // Drop the draft only after a successful dispatch; the live session is born
     // from the daemon's registration with its own id. The `sessions` delete
     // trigger drops the draft's attachment rows with it.
-    let deleted = traced("DELETE FROM sessions WHERE id = $1 AND status = 'draft'", |sql| {
-        sqlx::query(sql).bind(session_id).execute(state.pool())
-    })
-    .await;
-    if let Err(e) = deleted {
-        tracing::warn!(%session_id, "draft launched but row delete failed: {e}");
-    }
+    clear_launched_draft(state, session_id).await;
     tracing::info!(draft = %session_id, "draft launched");
     crate::events::record(
         state,
@@ -1247,6 +1256,16 @@ pub async fn launch_draft_confirmed<S: SessionsContext>(
         })),
     );
     Ok(outcome)
+}
+
+pub(crate) async fn clear_launched_draft<S: SessionsContext>(state: &S, session_id: &str) {
+    let deleted = traced("DELETE FROM sessions WHERE id = $1 AND status = 'draft'", |sql| {
+        sqlx::query(sql).bind(session_id).execute(state.pool())
+    })
+    .await;
+    if let Err(e) = deleted {
+        tracing::warn!(%session_id, "draft launched but row delete failed: {e}");
+    }
 }
 
 type StoredSpawn =

@@ -181,6 +181,7 @@ pub const MIGRATIONS: &[Migration] = &[
     migration!(version: 79, include_str!("../schema/0079_client_session_purge_exit.sql")),
     migration!(version: 80, include_str!("../schema/0080_chosen_mode.sql")),
     migration!(version: 81, include_str!("../schema/0081_viewer_attended.sql")),
+    migration!(version: 82, include_str!("../schema/0082_timer_refusal_deadline.sql")),
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.

@@ -87,6 +87,7 @@ impl Plan {
 pub enum Prior {
     None,
     Launched(String),
+    Awaiting,
     Undelivered,
     Refused(String),
 }
@@ -134,12 +135,18 @@ pub fn with_files(plan: Plan, on_stale: OnStale, has_files: bool) -> Plan {
 
 #[must_use]
 pub fn prior_from(state: &str, detail: Option<String>, session_id: String, alive: bool) -> Prior {
+    if state == "delivery_failed"
+        && detail.as_deref() == Some(cctui_server_kernel::dispatch_types::LAUNCH_NEVER_ANSWERED)
+    {
+        return Prior::Awaiting;
+    }
     if alive {
         return Prior::Launched(session_id);
     }
     match state {
         "refused" => Prior::Refused(detail.unwrap_or_else(|| "no detail".to_owned())),
         "delivery_failed" => Prior::Undelivered,
+        "prepared" => Prior::Awaiting,
         _ => Prior::Launched(session_id),
     }
 }
@@ -148,7 +155,8 @@ pub async fn prior_launch(pool: &PgPool, batch_id: Uuid) -> sqlx::Result<Prior> 
     let row: Option<(String, Option<String>, String, bool)> = sqlx::query_as(
         "SELECT ml.state, ml.detail, COALESCE(ml.registered_session_id, ml.session_id), \
                 EXISTS (SELECT 1 FROM sessions s \
-                        WHERE s.id = COALESCE(ml.registered_session_id, ml.session_id)) \
+                        WHERE s.id = COALESCE(ml.registered_session_id, ml.session_id) \
+                          AND s.status <> 'failed' AND s.end_reason IS DISTINCT FROM 'spawn_failed') \
          FROM machine_launches ml WHERE ml.command_id = $1",
     )
     .bind(batch_id)
@@ -272,6 +280,12 @@ pub async fn follow_up_orphan<S: SessionsContext>(
     lane: &ClaimedLane,
     events: &[BatchEvent],
 ) -> sqlx::Result<Option<Outcome>> {
+    let Some(event) = events.first() else { return Ok(None) };
+    if let Some(outcome) =
+        reconcile_launch(state.pool(), lane.id, event.batch_id, "followup").await?
+    {
+        return Ok(Some(outcome));
+    }
     let Some(parent) = parent_override(events) else { return Ok(None) };
     let Some(target) = from_session(state.pool(), lane.user_id, parent).await? else {
         return Ok(None);
@@ -371,6 +385,46 @@ async fn current(pool: &PgPool, session_id: &str) -> sqlx::Result<Option<Current
     .bind(session_id)
     .fetch_optional(pool)
     .await
+}
+
+/// A preset may have a reusable session on a different machine from the one
+/// configured for new runs. Consult the same reuse policy before reserving
+/// text-only batches. A batch that carries files needs the launch machine.
+pub(super) async fn split_targets(
+    pool: &PgPool,
+    lane: Option<Uuid>,
+) -> sqlx::Result<(Vec<Uuid>, Vec<Uuid>)> {
+    #[derive(sqlx::FromRow)]
+    struct SplitTarget {
+        lane: Uuid,
+        fresh_secs: i32,
+        has_files: bool,
+        #[sqlx(flatten)]
+        current: Current,
+    }
+    let split: Vec<SplitTarget> = sqlx::query_as(
+        "SELECT l.id AS lane, p.fresh_secs, s.id, s.status, s.adapter_id, s.model, \
+                EXTRACT(EPOCH FROM now() - s.last_heartbeat)::bigint AS idle_secs, \
+                EXISTS (SELECT 1 FROM inbox_events e WHERE e.lane_id=l.id AND e.status='pending' \
+                   AND e.not_before<=now() AND e.source='webhook' AND e.payload ? 'raw') AS has_files \
+         FROM inbox_lanes l JOIN presets p ON p.id=l.preset_id JOIN sessions s ON s.id=l.session_id \
+         WHERE ($1::uuid IS NULL OR l.id=$1) AND p.machine_id IS NOT NULL AND s.machine_uuid IS NOT NULL \
+           AND s.machine_uuid<>p.machine_id AND EXISTS (SELECT 1 FROM inbox_events e \
+             WHERE e.lane_id=l.id AND e.status='pending' AND e.not_before<=now())",
+    )
+    .bind(lane)
+    .fetch_all(pool)
+    .await?;
+    let (mut reply, mut spawn) = (Vec::new(), Vec::new());
+    for target in split {
+        let planned = plan(target.fresh_secs, OnStale::Followup, Some(&target.current), None);
+        if !target.has_files && matches!(planned, Plan::Reply(_)) {
+            reply.push(target.lane);
+        } else {
+            spawn.push(target.lane);
+        }
+    }
+    Ok((reply, spawn))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -744,17 +798,6 @@ async fn spawn<S: SessionsContext>(
         session_id,
         delivered_as: plan.delivered_as(),
     };
-    match prior_launch(state.pool(), batch_id).await? {
-        Prior::Launched(session_id) => {
-            set_spawn(state.pool(), lane.id, Some(batch_id)).await?;
-            return Ok(delivered(session_id, plan));
-        }
-        Prior::Refused(detail) => {
-            return Ok(Outcome::Dead(format!("the daemon refused the spawn: {detail}")));
-        }
-        Prior::Undelivered => return Ok(Outcome::Retry(UNDELIVERED.to_owned())),
-        Prior::None => {}
-    }
     if !preset.machine_live {
         return Ok(Outcome::Dead(MACHINE_GONE.to_owned()));
     }
@@ -796,7 +839,10 @@ async fn spawn<S: SessionsContext>(
         Ok(ctx) => ctx,
         Err(reason) => return Ok(Outcome::Dead(reason.to_owned())),
     };
-    if matches!(plan, Plan::Followup { .. }) && !super::claim::batch_followup_is_fresh(events) {
+    if (matches!(plan, Plan::Followup { .. })
+        || events.iter().any(|e| e.source == "timer" && e.parent_session_id.is_some()))
+        && !super::claim::batch_followup_is_fresh(events)
+    {
         return Ok(Outcome::Dead(super::claim::OVERDUE.into()));
     }
     let op = match begin_followup(state.pool(), preset, plan, batch_id, &ask).await? {
@@ -836,6 +882,7 @@ async fn undelivered(
         Prior::None => Outcome::Dead(message),
         Prior::Refused(detail) => Outcome::Dead(format!("the daemon refused the spawn: {detail}")),
         Prior::Launched(_) | Prior::Undelivered => Outcome::RetryKept(message),
+        Prior::Awaiting => Outcome::Skip,
     })
 }
 
@@ -862,9 +909,8 @@ async fn begin_followup(
     Ok(match crate::followup_op::begin(pool, &new).await? {
         Begun::Started(op) => Ok(Some(op.id)),
         Begun::NoSource => Ok(None),
-        Begun::Existing(op) | Begun::Busy(op) => {
-            Err(Outcome::Retry(op.error.unwrap_or_else(|| BUSY.to_owned())))
-        }
+        Begun::Busy(_) => Err(Outcome::Skip),
+        Begun::Existing(op) => Err(Outcome::Retry(op.error.unwrap_or_else(|| BUSY.to_owned()))),
     })
 }
 
@@ -877,14 +923,14 @@ async fn track_followup<S: SessionsContext>(
 ) -> sqlx::Result<()> {
     match (outcome, launched) {
         (_, Some(launched)) => crate::followup_op::launched(state, op, launched).await,
-        (Outcome::RetryKept(_), None) => {
+        (Outcome::RetryKept(_) | Outcome::Skip, None) => {
             crate::followup_op::watch(state, op);
             Ok(())
         }
         (Outcome::Retry(error) | Outcome::Dead(error), None) => {
             crate::followup_op::fail(state, op, error).await.map(|_| ())
         }
-        (Outcome::Delivered { .. } | Outcome::Sent { .. } | Outcome::Skip, None) => {
+        (Outcome::Delivered { .. } | Outcome::Sent { .. }, None) => {
             crate::followup_op::fail(state, op, UNDELIVERED).await.map(|_| ())
         }
     }
@@ -931,6 +977,36 @@ async fn dispatch<S: SessionsContext>(
     }
 }
 
+/// A previous launch takes precedence over a fresh reuse decision.
+async fn reconcile_launch(
+    pool: &PgPool,
+    lane_id: Uuid,
+    batch_id: Uuid,
+    fallback: &'static str,
+) -> sqlx::Result<Option<Outcome>> {
+    Ok(match prior_launch(pool, batch_id).await? {
+        Prior::Launched(session_id) => {
+            let followup: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM session_followup_ops WHERE command_id = $1 AND reason = 'inbox')",
+            )
+            .bind(batch_id)
+            .fetch_one(pool)
+            .await?;
+            set_spawn(pool, lane_id, Some(batch_id)).await?;
+            Some(Outcome::Delivered {
+                session_id,
+                delivered_as: if followup { "followup" } else { fallback },
+            })
+        }
+        Prior::Refused(detail) => {
+            Some(Outcome::Dead(format!("the daemon refused the spawn: {detail}")))
+        }
+        Prior::Undelivered => Some(Outcome::Retry(UNDELIVERED.to_owned())),
+        Prior::Awaiting => Some(Outcome::Skip),
+        Prior::None => None,
+    })
+}
+
 pub async fn deliver<S: SessionsContext>(
     state: &S,
     lane: &ClaimedLane,
@@ -938,6 +1014,9 @@ pub async fn deliver<S: SessionsContext>(
     events: &[BatchEvent],
 ) -> sqlx::Result<Outcome> {
     let Some(batch_id) = events.first().map(|e| e.batch_id) else { return Ok(Outcome::Skip) };
+    if let Some(outcome) = reconcile_launch(state.pool(), lane.id, batch_id, "spawn").await? {
+        return Ok(outcome);
+    }
     let Some((preset, ctx)) = load_run(state.pool(), preset_id).await? else {
         return Ok(Outcome::Dead(PRESET_GONE.to_owned()));
     };
@@ -949,6 +1028,11 @@ pub async fn deliver<S: SessionsContext>(
         Err(reason) => return Ok(Outcome::Dead(reason.to_owned())),
     };
     if preset.machine_id.is_none() {
+        if events.iter().any(|e| e.source == "timer" && e.parent_session_id.is_some())
+            && !super::claim::batch_followup_is_fresh(events)
+        {
+            return Ok(Outcome::Skip);
+        }
         return Ok(dispatch(state, &preset, ctx, events, batch_id).await);
     }
     let current = match resolve(state.pool(), lane).await? {

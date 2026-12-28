@@ -556,7 +556,14 @@ async fn a_new_event_keeps_its_own_retry_budget_beside_an_exhausted_one() {
     let settled = settle_sent(&pool, held, &session, command).await.unwrap();
     assert_eq!(settled, None, "the reply was queued for the daemon");
 
-    let refused = apply(&pool, machine, command, false, Some("session not running")).await;
+    let refused = apply(
+        &pool,
+        machine,
+        command,
+        false,
+        Some("adapter claude-code is not running on this machine"),
+    )
+    .await;
     assert!(matches!(refused, Ok(Applied::Retried(_))), "{refused:?}");
     assert_eq!(
         by_body(&pool, lane).await,

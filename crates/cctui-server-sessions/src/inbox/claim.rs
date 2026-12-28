@@ -185,6 +185,34 @@ pub async fn drop_overdue(pool: &PgPool, filter: LaneFilter) -> sqlx::Result<Vec
     .await
 }
 
+/// Only an executable machine target needs a live daemon. Invalid presets and
+/// an archived lane without a parent still go through their terminal validation.
+macro_rules! connected_target_sql {
+    ($param:literal, $reply:literal, $spawn:literal) => {
+        concat!(
+            "(p.id IS NOT NULL AND p.machine_id IS NULL \
+              OR ((p.id IS NOT NULL OR d.id IS NOT NULL OR s.status = 'archived' OR l.session_id IS NULL) \
+                  AND EXISTS (SELECT 1 FROM machine_launches ml WHERE ml.command_id = e.batch_id \
+                              AND ml.user_id = l.user_id AND ml.state IN ('delivered', 'accepted', 'registered'))) \
+              OR NOT EXISTS ( \
+                SELECT 1 FROM machines target \
+                WHERE target.revoked_at IS NULL AND target.deleted_at IS NULL \
+                  AND target.id IN (CASE WHEN NOT (l.id = ANY(",
+            $reply,
+            ")) THEN p.machine_id END, d.machine_uuid, \
+                      CASE WHEN NOT (l.id = ANY(",
+            $spawn,
+            ")) AND (p.id IS NOT NULL OR s.status IS DISTINCT FROM 'archived') \
+                           THEN s.machine_uuid END, \
+                      (SELECT machine_uuid FROM sessions WHERE id = e.parent_session_id \
+                         AND (l.session_id IS NULL OR (p.id IS NULL AND s.status = 'archived')))) \
+                  AND NOT (target.id = ANY(",
+            $param,
+            "))))"
+        )
+    };
+}
+
 /// The outer lease predicate is what keeps two replicas from both winning a lane.
 /// The mid-turn gates read only a live session: a dead one keeps whatever
 /// `agent_state` it last reported, and its lane resolves to a fresh run anyway.
@@ -193,6 +221,8 @@ const CLAIM_LANES_SQL: &str = concat!(
         SELECT l.id FROM inbox_lanes l \
         LEFT JOIN sessions s ON s.id = l.session_id \
         LEFT JOIN machines m ON m.id = s.machine_uuid \
+        LEFT JOIN presets p ON p.id = l.preset_id \
+        LEFT JOIN sessions d ON l.key LIKE 'draft:%' AND d.id = substring(l.key from 7) \
         WHERE NOT l.paused \
           AND ($2::uuid IS NULL OR l.id = $2) \
           AND ($3::uuid IS NULL OR s.machine_uuid = $3) \
@@ -202,8 +232,10 @@ const CLAIM_LANES_SQL: &str = concat!(
                         AND e.not_before <= now() AND e.next_attempt_at <= now() \
                         AND ",
     can_take_event_sql!(),
-    ") \
-          AND (s.status IS DISTINCT FROM 'queued' OR $3::uuid IS NOT NULL \
+    " AND ($6::uuid[] IS NULL OR ",
+    connected_target_sql!("$6", "$7", "$8"),
+    ")) \
+          AND (s.status IS DISTINCT FROM 'queued' OR $3::uuid IS NOT NULL OR $6::uuid[] IS NOT NULL \
                OR m.last_seen_at > now() - $4::bigint * interval '1 second') \
         ORDER BY l.claimed_until NULLS FIRST \
         LIMIT $1 \
@@ -223,12 +255,29 @@ pub async fn claim_lanes(
     limit: i64,
     filter: LaneFilter,
 ) -> sqlx::Result<Vec<ClaimedLane>> {
+    claim_lanes_on(pool, limit, filter, None).await
+}
+
+pub(super) async fn claim_lanes_on(
+    pool: &PgPool,
+    limit: i64,
+    filter: LaneFilter,
+    machines: Option<&[Uuid]>,
+) -> sqlx::Result<Vec<ClaimedLane>> {
+    let (reply, spawn) = if machines.is_some() {
+        super::preset::split_targets(pool, filter.lane).await?
+    } else {
+        (Vec::new(), Vec::new())
+    };
     sqlx::query_as(CLAIM_LANES_SQL)
         .bind(limit)
         .bind(filter.lane)
         .bind(filter.machine)
         .bind(cctui_server_kernel::dispatch_types::ONLINE_SECS)
         .bind(CLAIM_LEASE_SECS)
+        .bind(machines)
+        .bind(reply)
+        .bind(spawn)
         .fetch_all(pool)
         .await
 }
@@ -244,11 +293,15 @@ const CLAIM_BATCH_SQL: &str = concat!(
         SELECT e.id, e.seq, e.batch_id FROM inbox_events e \
         JOIN inbox_lanes l ON l.id = e.lane_id \
         LEFT JOIN sessions s ON s.id = l.session_id \
+        LEFT JOIN presets p ON p.id = l.preset_id \
+        LEFT JOIN sessions d ON l.key LIKE 'draft:%' AND d.id = substring(l.key from 7) \
         WHERE e.lane_id = $1 AND e.status = 'pending' \
           AND e.not_before <= now() AND e.next_attempt_at <= now() \
           AND ",
     can_take_event_sql!(),
-    "), \
+    " AND ($6::uuid[] IS NULL OR ",
+    connected_target_sql!("$6", "$7", "$8"),
+    ")), \
     stranded AS ( \
         SELECT batch_id FROM due WHERE batch_id IS NOT NULL ORDER BY seq LIMIT 1), \
     pick AS ( \
@@ -271,12 +324,28 @@ const CLAIM_BATCH_SQL: &str = concat!(
 );
 
 pub async fn claim_batch(pool: &PgPool, lane_id: Uuid) -> sqlx::Result<Vec<BatchEvent>> {
+    claim_batch_on(pool, lane_id, None).await
+}
+
+pub(super) async fn claim_batch_on(
+    pool: &PgPool,
+    lane_id: Uuid,
+    machines: Option<&[Uuid]>,
+) -> sqlx::Result<Vec<BatchEvent>> {
+    let (reply, spawn) = if machines.is_some() {
+        super::preset::split_targets(pool, Some(lane_id)).await?
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let mut events: Vec<BatchEvent> = sqlx::query_as(CLAIM_BATCH_SQL)
         .bind(lane_id)
         .bind(MAX_BATCH)
         .bind(Uuid::new_v4())
         .bind(CLAIM_LEASE_SECS)
         .bind(Uuid::new_v4())
+        .bind(machines)
+        .bind(reply)
+        .bind(spawn)
         .fetch_all(pool)
         .await?;
     events.sort_by_key(|e| e.seq);
@@ -321,7 +390,7 @@ pub async fn mark_delivered(
 pub async fn defer(pool: &PgPool, held: Held) -> sqlx::Result<u64> {
     sqlx::query(
         "UPDATE inbox_events SET status = 'pending', next_attempt_at = now(), claim_token = NULL \
-         WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $2",
+         WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $2 AND command_id IS NULL",
     )
     .bind(held.batch_id)
     .bind(held.token)
@@ -376,7 +445,7 @@ const RETRY_BATCH_SQL: &str = "\
     SET attempts = e.attempts + 1, last_error = $3, \
         status = CASE WHEN e.attempts + 1 >= $6 THEN 'dead' ELSE 'pending' END, \
         batch_id = CASE WHEN $4 OR e.attempts + 1 >= $6 THEN e.batch_id END, \
-        claim_token = NULL, \
+        claim_token = NULL, command_id = NULL, delivered_session_id = NULL, delivery_verdict = NULL, \
         next_attempt_at = CASE WHEN e.attempts + 1 >= $6 THEN e.next_attempt_at \
             ELSE now() + ($5::bigint[])[(SELECT attempts FROM live) + 1] \
                          * interval '1 second' END \
@@ -419,9 +488,31 @@ async fn retry_batch(
 #[tracing::instrument(target = "otel", skip_all)]
 pub async fn reclaim_stranded(pool: &PgPool) -> sqlx::Result<u64> {
     sqlx::query(
-        "UPDATE inbox_events SET status = 'pending', claim_token = NULL \
-         WHERE status = 'claimed' AND next_attempt_at < now()",
+        "WITH expired AS MATERIALIZED ( \
+           SELECT id, batch_id, command_id, delivered_session_id, delivery_verdict FROM inbox_events \
+           WHERE status = 'claimed' AND next_attempt_at < now() ORDER BY id \
+           FOR UPDATE), \
+         released AS ( \
+           DELETE FROM dispatched_turns d USING expired r \
+           WHERE r.delivery_verdict = 'refused' AND d.turn_id = r.batch_id AND d.session_id = r.delivered_session_id \
+             AND (d.command_id = r.command_id OR d.command_id IS NULL)) \
+         UPDATE inbox_events e SET status = CASE \
+              WHEN r.command_id IS NOT NULL AND r.delivery_verdict IS DISTINCT FROM 'refused' \
+              THEN 'delivered' ELSE 'pending' END, \
+             delivered_at = CASE WHEN r.command_id IS NOT NULL AND r.delivery_verdict IS DISTINCT FROM 'refused' \
+                                 THEN COALESCE(e.delivered_at, now()) END, \
+             delivered_as = CASE WHEN r.command_id IS NOT NULL AND r.delivery_verdict IS DISTINCT FROM 'refused' \
+                                 THEN 'reply' END, \
+             last_error = CASE WHEN r.command_id IS NOT NULL AND r.delivery_verdict IS NULL THEN $1 ELSE e.last_error END, \
+             delivered_session_id = CASE WHEN r.command_id IS NOT NULL AND r.delivery_verdict IS DISTINCT FROM 'refused' \
+                                         THEN r.delivered_session_id END, \
+             command_id = CASE WHEN r.delivery_verdict IS DISTINCT FROM 'refused' THEN r.command_id END, \
+             delivery_verdict = CASE WHEN r.command_id IS NOT NULL AND r.delivery_verdict IS DISTINCT FROM 'refused' \
+                                     THEN COALESCE(r.delivery_verdict, 'unconfirmed') END, \
+             claim_token = NULL \
+         FROM expired r WHERE r.id = e.id",
     )
+    .bind(super::verdict::UNCONFIRMED)
     .execute(pool)
     .await
     .map(|done| done.rows_affected())

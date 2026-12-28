@@ -350,8 +350,14 @@ pub async fn persist_failed_spawn(
     let inserted: Option<(String,)> = sqlx::query_as(
         r"INSERT INTO sessions
             (id, machine_id, machine_uuid, working_dir, status, registered_at, last_heartbeat,
-             metadata, user_id, adapter_id, session_name, model, effort)
-          VALUES ($1, $2, $3, $4, 'ended', now(), now(), '{}'::jsonb, $5, $6, $7, $8, $9)
+             metadata, user_id, adapter_id, session_name, model, effort,
+             ended_at, end_reason, end_detail, agent_state)
+          SELECT $1, $2, $3, $4, 'ended', now(), now(), '{}'::jsonb, $5, $6, $7, $8, $9,
+                 now(), $10, $11, 'stopped'
+          WHERE $10 IS DISTINCT FROM 'spawn_failed' OR $11 IS DISTINCT FROM $12 OR EXISTS (
+              SELECT 1 FROM machine_launches
+              WHERE session_id=$1 AND machine_id=$3 AND user_id=$5
+                AND state='delivery_failed' AND detail=$12 FOR UPDATE)
           ON CONFLICT (id) DO NOTHING
           RETURNING id",
     )
@@ -364,14 +370,28 @@ pub async fn persist_failed_spawn(
     .bind(&row.name)
     .bind(&row.model)
     .bind(&row.effort)
+    .bind(reason.kind().as_str())
+    .bind(reason.detail().map(truncate_end_detail))
+    .bind(cctui_server_kernel::dispatch_types::LAUNCH_NEVER_ANSWERED)
     .fetch_optional(pool)
     .await?;
     if inserted.is_none() {
         return Ok(false);
     }
-    persist_session_end(pool, journal, row.machine_id, row.user_id, &row.session_id, reason)
-        .await?;
-    Ok(true)
+    journal.before_end(pool, row.machine_id, row.user_id, &row.session_id, reason).await?;
+    // An authentic registration can replace the synthetic terminal row while
+    // journalling is in progress. In that case there is no end to publish.
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE id=$1 AND machine_uuid=$2 AND user_id=$3 \
+          AND status='ended' AND end_reason=$4 AND end_detail IS NOT DISTINCT FROM $5)",
+    )
+    .bind(&row.session_id)
+    .bind(row.machine_id)
+    .bind(row.user_id)
+    .bind(reason.kind().as_str())
+    .bind(reason.detail().map(truncate_end_detail))
+    .fetch_one(pool)
+    .await
 }
 
 /// Record an owned session's terminal state after its host journal accepts it.

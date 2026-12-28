@@ -1,5 +1,6 @@
 use cctui_server_dispatch::machine_launches as launches;
 use cctui_server_kernel::commands::FailedSpawnRow;
+use cctui_server_sessions::inbox::preset::{Prior, prior_launch};
 use uuid::Uuid;
 
 use super::{DEADLINE_SECS, sweep};
@@ -85,7 +86,6 @@ impl Fixture {
     }
 }
 
-/// One test, so no second sweep in this binary settles these rows first.
 #[tokio::test]
 async fn a_silent_daemon_fails_the_launch_and_tells_the_requester() {
     let Some(url) = cctui_server_kernel::test_support::db_url("launch_deadline") else {
@@ -109,6 +109,17 @@ async fn a_silent_daemon_fails_the_launch_and_tells_the_requester() {
     )
     .await
     .unwrap();
+    let followup_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO session_followup_ops (source_session_id, owner_id, idempotency_key, reason, command_id, created_at) \
+         VALUES ($1, $2, $3, 'inbox', $4, now() - interval '1 hour') RETURNING id",
+    )
+    .bind(&running_session)
+    .bind(f.user)
+    .bind(lost.to_string())
+    .bind(lost)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
     cctui_server_kernel::commands::track_command(
         &state.pending_commands,
         lost,
@@ -127,6 +138,15 @@ async fn a_silent_daemon_fails_the_launch_and_tells_the_requester() {
         Some(("ended".to_owned(), Some("spawn_failed".to_owned())))
     );
     assert!(!state.pending_commands.contains_key(&lost));
+    cctui_server_sessions::followup_op::sweep(&state).await;
+    let followup_state = |pool: sqlx::PgPool| async move {
+        sqlx::query_scalar::<_, String>("SELECT state FROM session_followup_ops WHERE id=$1")
+            .bind(followup_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(followup_state(f.pool.clone()).await, "pending");
     let mut told = false;
     while let Ok(frame) = frames.try_recv() {
         if frame.json.contains(r#""type":"command_result""#)
@@ -148,6 +168,75 @@ async fn a_silent_daemon_fails_the_launch_and_tells_the_requester() {
     assert_eq!(f.launch(joined).await.0, "registered");
     assert_eq!(f.launch(running).await, ("delivered".to_owned(), None));
 
+    assert_eq!(prior_launch(&f.pool, lost).await.unwrap(), Prior::Awaiting);
     let late = launches::verdict(&f.pool, lost, f.machine, f.user, true, None).await.unwrap();
-    assert!(late.is_none(), "a late verdict cannot revive a lost launch");
+    assert_eq!(late.map(|launch| launch.state), Some("accepted".to_owned()));
+    launches::registered(&f.pool, &lost_session, &lost_session, f.machine, f.user).await.unwrap();
+    assert_eq!(f.session(&lost_session).await, Some(("active".to_owned(), None)));
+    cctui_server_sessions::followup_op::claim(&f.pool, &lost_session, Some(&lost_session)).await;
+    assert_eq!(followup_state(f.pool.clone()).await, "registered");
+    assert_eq!(prior_launch(&f.pool, lost).await.unwrap(), Prior::Launched(lost_session));
+    let duplicate =
+        launches::verdict(&f.pool, lost, f.machine, f.user, false, Some("late refusal"))
+            .await
+            .unwrap();
+    assert!(duplicate.is_none(), "the authentic registration has already settled the launch");
+}
+
+#[tokio::test]
+async fn an_authentic_registration_can_win_during_the_timeout_journal() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("launch_deadline_journal_race")
+    else {
+        return;
+    };
+    let f = Fixture::new(&url).await;
+    let (racing, racing_session) = f.delivered(DEADLINE_SECS + 30).await;
+    launches::expire_delivered(&f.pool, DEADLINE_SECS, launches::NEVER_ANSWERED).await.unwrap();
+    let journal = std::sync::Arc::new(HeldJournal::default());
+    let journal_task = journal.clone();
+    let pool = f.pool.clone();
+    let row = f.row(&racing_session);
+    let persist = tokio::spawn(async move {
+        let reason = cctui_proto::adapter::EndReason::SpawnFailed {
+            detail: launches::NEVER_ANSWERED.to_owned(),
+        };
+        cctui_server_sessions::lifecycle::persist_failed_spawn(&pool, &*journal_task, &row, &reason)
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(3), journal.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(prior_launch(&f.pool, racing).await.unwrap(), Prior::Awaiting);
+    assert_eq!(
+        f.session(&racing_session).await,
+        Some(("ended".to_owned(), Some("spawn_failed".to_owned())))
+    );
+    launches::registered(&f.pool, &racing_session, &racing_session, f.machine, f.user)
+        .await
+        .unwrap();
+    journal.resume.notify_one();
+    assert!(!persist.await.unwrap(), "an authentic registration superseded the synthetic end");
+    assert_eq!(f.session(&racing_session).await, Some(("active".to_owned(), None)));
+}
+
+#[derive(Default)]
+struct HeldJournal {
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+impl cctui_server_sessions::lifecycle::SessionEndJournal for HeldJournal {
+    async fn before_end(
+        &self,
+        _pool: &sqlx::PgPool,
+        _machine_id: Uuid,
+        _user_id: Uuid,
+        _local_id: &str,
+        _reason: &cctui_proto::adapter::EndReason,
+    ) -> Result<(), sqlx::Error> {
+        self.entered.notify_one();
+        self.resume.notified().await;
+        Ok(())
+    }
 }

@@ -397,7 +397,7 @@ async fn pass_on_what_is_to_come(
     .await?;
     sqlx::query(
         "WITH timer AS (DELETE FROM session_timers \
-                         WHERE session_id = $1 AND timer_at IS NOT NULL \
+                         WHERE session_id = $1 AND timer_at IS NOT NULL AND sent_wake IS NULL \
                          RETURNING timer_at, timer_prompt, timer_ticks) \
          INSERT INTO session_timers (session_id, timer_at, timer_prompt, timer_ticks) \
          SELECT $2, timer_at, timer_prompt, timer_ticks FROM timer \

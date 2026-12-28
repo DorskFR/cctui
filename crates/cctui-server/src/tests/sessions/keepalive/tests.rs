@@ -103,7 +103,7 @@ async fn due(pool: &sqlx::PgPool, name: &str) -> (uuid::Uuid, super::DueTimer) {
 async fn read(pool: &sqlx::PgPool, id: &str) -> super::DueTimer {
     sqlx::query_as(
         "SELECT s.id, s.status, s.tempo, s.soft_limit_reason, s.ended_at, \
-                t.timer_prompt AS prompt, t.timer_at AS due_at, t.timer_ticks, \
+                t.timer_prompt AS prompt, t.timer_at AS due_at, t.timer_ticks, t.refusals, \
                 CASE WHEN t.put_off_to = t.timer_at THEN t.first_due_at END AS first_due_at \
          FROM sessions s JOIN session_timers t ON t.session_id = s.id WHERE s.id = $1",
     )
@@ -167,7 +167,7 @@ async fn a_timer_due_while_the_daemon_is_away_stays_set() {
     super::send_timer(&state, &timer).await;
 
     let (prompt, soon, ticks) = stored(&state.pool, &timer.id).await;
-    assert_eq!((prompt.as_deref(), soon, ticks), (Some("look again"), Some(true), 0));
+    assert_eq!((prompt.as_deref(), soon, ticks), (Some("look again"), Some(false), 0));
     cleanup(&state.pool, user, &timer.id).await;
 }
 
@@ -183,10 +183,19 @@ async fn a_wake_that_is_put_off_keeps_its_id_and_a_new_timer_gets_its_own() {
         super::send_timer(&state, &read(pool, &timer.id).await).await;
     }
     let put_off = read(pool, &timer.id).await;
-    assert_ne!(put_off.due_at, timer.due_at, "no daemon took it");
+    assert_eq!(put_off.due_at, timer.due_at, "no daemon took it");
     let mut rx = connect(&state, &timer.id).await;
     super::send_timer(&state, &put_off).await;
     assert_eq!(replies(&mut rx), [Some(wake)]);
+    assert!(
+        cctui_server_sessions::keepalive::wake_received(
+            pool,
+            machine_of(pool, &timer.id).await,
+            wake
+        )
+        .await
+        .unwrap()
+    );
 
     sqlx::query(
         "UPDATE session_timers SET timer_at = now(), timer_prompt = 'again' WHERE session_id = $1",
@@ -212,7 +221,7 @@ async fn a_wake_the_daemon_refuses_is_set_again() {
         .unwrap();
     super::send_timer(&state, &timer).await;
     assert_eq!(replies(&mut rx), [Some(timer.wake_id())]);
-    assert_eq!(stored(pool, &timer.id).await, (None, None, 1));
+    assert_eq!(stored(pool, &timer.id).await, (Some("look again".into()), Some(false), 0));
 
     let refused = async |machine| {
         cctui_server_sessions::keepalive::wake_refused(pool, machine, timer.wake_id())
@@ -222,7 +231,7 @@ async fn a_wake_the_daemon_refuses_is_set_again() {
     assert!(!refused(uuid::Uuid::new_v4()).await, "another machine has no say in it");
     assert!(refused(machine).await);
     let (prompt, soon, ticks) = stored(pool, &timer.id).await;
-    assert_eq!((prompt.as_deref(), soon, ticks), (Some("look again"), Some(true), 0));
+    assert_eq!((prompt.as_deref(), soon, ticks), (Some("look again"), Some(false), 0));
     assert!(!refused(machine).await, "once");
     cleanup(pool, user, &timer.id).await;
 }
@@ -236,38 +245,28 @@ async fn machine_of(pool: &sqlx::PgPool, id: &str) -> uuid::Uuid {
 }
 
 #[tokio::test]
-async fn a_wake_refused_again_and_again_ends_with_a_line_in_the_session() {
-    use cctui_server_sessions::keepalive::{MAX_REFUSALS, wake_refused};
-    let Some(state) = state("keepalive_timer_given_up").await else { return };
+async fn repeated_refusals_leave_the_same_deadline_and_tick_budget() {
+    use cctui_server_sessions::keepalive::wake_refused;
+    let Some(state) = state("keepalive_timer_repeated_refusal").await else { return };
     let pool = &state.pool;
-    let (user, timer) = due(pool, "keepalive-given-up").await;
+    let (user, timer) = due(pool, "keepalive-repeated-refusal").await;
     let machine = machine_of(pool, &timer.id).await;
     let mut rx = connect(&state, &timer.id).await;
-    let lines = async || -> Vec<String> {
-        sqlx::query_scalar(
-            "SELECT payload->>'text' FROM stream_events \
-             WHERE session_id = $1 AND payload->>'role' = 'system_marker'",
-        )
-        .bind(&timer.id)
-        .fetch_all(pool)
-        .await
-        .unwrap()
-    };
-    for _ in 0..MAX_REFUSALS {
-        assert!(lines().await.is_empty());
+    let mut sent = std::collections::HashSet::new();
+    for _ in 0..8 {
         let next = read(pool, &timer.id).await;
+        assert_eq!(next.due_at, timer.due_at);
+        assert!(sent.insert(next.wake_id()), "a new attempt follows a definitive refusal");
         super::send_timer(&state, &next).await;
         assert_eq!(replies(&mut rx), [Some(next.wake_id())]);
         assert!(wake_refused(pool, machine, next.wake_id()).await.unwrap());
     }
-    assert_eq!(stored(pool, &timer.id).await, (None, None, 0), "none of its own wakes is gone");
-    let lines = lines().await;
-    assert!(matches!(lines.as_slice(), [line] if line.contains("look again")), "{lines:?}");
+    assert_eq!(stored(pool, &timer.id).await, (Some("look again".into()), Some(false), 0));
     cleanup(pool, user, &timer.id).await;
 }
 
 #[tokio::test]
-async fn a_refused_wake_does_not_wait_in_an_archived_session() {
+async fn an_archived_session_does_not_retry_a_refused_wake() {
     use cctui_server_sessions::keepalive::wake_refused;
     let Some(state) = state("keepalive_timer_refused_archived").await else { return };
     let pool = &state.pool;
@@ -280,9 +279,17 @@ async fn a_refused_wake_does_not_wait_in_an_archived_session() {
         .execute(pool)
         .await
         .unwrap();
-    assert!(!wake_refused(pool, machine, timer.wake_id()).await.unwrap());
+    assert!(wake_refused(pool, machine, timer.wake_id()).await.unwrap());
     let (prompt, _, _) = stored(pool, &timer.id).await;
-    assert_eq!(prompt, None, "nothing fires when somebody opens it again");
+    assert_eq!(prompt.as_deref(), Some("look again"), "the 0-tick pending wake is retained");
+    assert!(
+        cctui_server_sessions::keepalive::due_timers(pool)
+            .await
+            .unwrap()
+            .iter()
+            .all(|due| due.id != timer.id),
+        "an archived session is never due"
+    );
     cleanup(pool, user, &timer.id).await;
 }
 
@@ -296,6 +303,18 @@ async fn a_wake_two_servers_look_at_is_sent_once() {
     super::send_timer(&state, &timer).await;
 
     assert_eq!(replies(&mut rx).len(), 1);
+    let machine = machine_of(&state.pool, &timer.id).await;
+    assert_eq!(stored(&state.pool, &timer.id).await, (Some("look again".into()), Some(false), 0));
+    assert!(
+        cctui_server_sessions::keepalive::wake_received(&state.pool, machine, timer.wake_id())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !cctui_server_sessions::keepalive::wake_received(&state.pool, machine, timer.wake_id())
+            .await
+            .unwrap()
+    );
     assert_eq!(stored(&state.pool, &timer.id).await, (None, None, 1), "one wake, counted once");
     cleanup(&state.pool, user, &timer.id).await;
 }
@@ -328,6 +347,15 @@ async fn a_wake_its_server_did_not_live_to_settle_goes_out_again_under_the_same_
     .unwrap();
     super::send_timer(&state, &timer).await;
     assert_eq!(replies(&mut rx), [Some(wake)]);
+    assert!(
+        cctui_server_sessions::keepalive::wake_received(
+            pool,
+            machine_of(pool, &timer.id).await,
+            wake
+        )
+        .await
+        .unwrap()
+    );
     assert_eq!(stored(pool, &timer.id).await, (None, None, 1));
     cleanup(pool, user, &timer.id).await;
 }

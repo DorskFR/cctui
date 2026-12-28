@@ -247,3 +247,6 @@ impl Launch {
 pub type DispatchResult<T> = Result<T, (StatusCode, Json<ApiError>)>;
 
 pub type Forwarded = (StatusCode, Json<DispatchResponse>);
+
+/// The daemon did not acknowledge a launch that may already have reached it.
+pub const LAUNCH_NEVER_ANSWERED: &str = "daemon never answered";

@@ -243,7 +243,7 @@ pub async fn deliver<S: SessionsContext>(
     }
     match crate::followup_op::in_progress(state.pool(), &row.session_id).await {
         Ok(false) => {}
-        Ok(true) => return Outcome::RetryKept(crate::followup_op::BUSY.to_owned()),
+        Ok(true) => return Outcome::Skip,
         Err(e) => return Outcome::RetryKept(e.to_string()),
     }
     let text = match delivery_text(&row, crate::crypto::vault_key) {

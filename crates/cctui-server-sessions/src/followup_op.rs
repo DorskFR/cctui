@@ -22,7 +22,7 @@ use crate::error::AppError;
 use crate::events::Actor;
 use crate::followup::FollowupPrompt;
 use crate::handover::Superseded;
-use crate::inbox::preset::{MACHINE_GONE, Plan, REGISTER_WAIT_SECS};
+use crate::inbox::preset::{MACHINE_GONE, Plan, Prior, REGISTER_WAIT_SECS, prior_launch};
 use crate::ports::SessionsBlobs;
 use crate::routes::spawn::SpawnFailure;
 
@@ -280,6 +280,17 @@ pub async fn claim(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
     }
 }
 
+/// A durable launch can still register after a timeout. Only a confirmed
+/// delivery failure makes its pending follow-up eligible for timeout cleanup.
+macro_rules! followup_launch_resolved_sql {
+    () => {
+        "NOT EXISTS (SELECT 1 FROM machine_launches ml \
+           WHERE ml.command_id = session_followup_ops.command_id \
+             AND (ml.state IN ('prepared', 'delivered', 'accepted', 'registered') OR \
+                  (ml.state = 'delivery_failed' AND ml.detail = $3)))"
+    };
+}
+
 pub async fn fail<S: SessionsContext>(
     state: &S,
     id: Uuid,
@@ -288,11 +299,16 @@ pub async fn fail<S: SessionsContext>(
     let failed: Option<Op> = sqlx::query_as(concat!(
         "UPDATE session_followup_ops SET state = 'failed', error = $2, settled_at = now(), \
              updated_at = now() \
-         WHERE id = $1 AND state IN ('pending', 'queued') RETURNING ",
+         WHERE id = $1 AND state IN ('pending', 'queued') \
+           AND ($2 <> $4 OR ",
+        followup_launch_resolved_sql!(),
+        ") RETURNING ",
         op_columns!()
     ))
     .bind(id)
     .bind(error)
+    .bind(cctui_server_kernel::dispatch_types::LAUNCH_NEVER_ANSWERED)
+    .bind(NOT_REGISTERED)
     .fetch_optional(state.pool())
     .await?;
     if let Some(op) = &failed {
@@ -527,11 +543,14 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
              updated_at = now() \
          WHERE state = 'pending' \
            AND COALESCE(dispatched_at, created_at) < now() - $1::bigint * interval '1 second' \
-         RETURNING ",
+           AND ",
+        followup_launch_resolved_sql!(),
+        " RETURNING ",
         op_columns!()
     ))
     .bind(REGISTER_WAIT_SECS + SWEEP_GRACE_SECS)
     .bind(NOT_REGISTERED)
+    .bind(cctui_server_kernel::dispatch_types::LAUNCH_NEVER_ANSWERED)
     .fetch_all(state.pool())
     .await;
     match timed_out {
@@ -896,6 +915,7 @@ const fn queues_offline(reason: FollowupReason) -> bool {
 
 enum Launch {
     Spawned(SpawnResponse),
+    Awaiting(Option<String>),
     Queued(Op),
 }
 
@@ -922,6 +942,17 @@ async fn launch<S: SessionsContext>(
         Ok((_, Json(launched))) => return Ok(Launch::Spawned(launched)),
         Err(failure) => failure,
     };
+    if failure.queue.is_none() {
+        match prior_launch(state.pool(), op.command_id).await {
+            Ok(Prior::Launched(session)) => return Ok(Launch::Awaiting(Some(session))),
+            Ok(Prior::Awaiting) => return Ok(Launch::Awaiting(None)),
+            Err(error) => {
+                tracing::warn!(followup = %op.id, %error, "follow-up launch result is uncertain");
+                return Ok(Launch::Awaiting(None));
+            }
+            Ok(Prior::None | Prior::Refused(_) | Prior::Undelivered) => {}
+        }
+    }
     let (Some(target), Some((req, raw))) = (failure.queue, queueable) else { return Err(failure) };
     match queue(state, ctx, op, target, &req, &raw).await {
         Ok(queued) => Ok(Launch::Queued(queued)),
@@ -1010,6 +1041,12 @@ pub async fn start<S: SessionsContext>(
             launched(state, op.id, &spawned).await?;
             let mut response = op.response();
             response.to = spawned.session_id.map(|s| s.to_string());
+            Ok((StatusCode::ACCEPTED, response))
+        }
+        Ok(Launch::Awaiting(session)) => {
+            watch(state, op.id);
+            let mut response = op.response();
+            response.to = session;
             Ok((StatusCode::ACCEPTED, response))
         }
         Ok(Launch::Queued(queued)) => Ok((StatusCode::ACCEPTED, queued.response())),

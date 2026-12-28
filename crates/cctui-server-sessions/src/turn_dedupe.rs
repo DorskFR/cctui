@@ -164,14 +164,14 @@ pub async fn release(
 /// Drops a confirmed claim whose command the daemon refused.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn release_refused(
-    pool: &PgPool,
+    pool: impl sqlx::PgExecutor<'_>,
     session_id: &str,
     turn_id: Uuid,
     command_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "DELETE FROM dispatched_turns \
-         WHERE session_id = $1 AND turn_id = $2 AND command_id = $3",
+         WHERE session_id = $1 AND turn_id = $2 AND (command_id = $3 OR command_id IS NULL)",
     )
     .bind(session_id)
     .bind(turn_id)
@@ -193,7 +193,8 @@ pub async fn release_command(
     sqlx::query(
         "DELETE FROM dispatched_turns t USING sessions s \
          WHERE s.id = t.session_id AND s.machine_uuid = $1 \
-           AND (t.command_id = $2 OR (t.command_id IS NULL AND t.claim_token = $2))",
+           AND (t.command_id = $2 OR (t.command_id IS NULL AND t.claim_token = $2)) \
+           AND NOT EXISTS (SELECT 1 FROM inbox_events e WHERE e.command_id = $2)",
     )
     .bind(machine_id)
     .bind(command_id)

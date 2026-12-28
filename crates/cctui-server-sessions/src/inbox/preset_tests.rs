@@ -111,13 +111,14 @@ fn the_reuse_window_is_the_shorter_of_the_preset_and_the_cache() {
 
 #[test]
 fn only_a_launch_that_never_reached_the_daemon_is_sent_again() {
-    for sent in ["prepared", "delivered", "accepted", "registered"] {
+    for sent in ["delivered", "accepted", "registered"] {
         assert_eq!(
             prior_from(sent, None, "pre".into(), false),
             Prior::Launched("pre".into()),
             "{sent}: a timeout after delivery is not retried"
         );
     }
+    assert_eq!(prior_from("prepared", None, "pre".into(), false), Prior::Awaiting);
     assert_eq!(prior_from("delivery_failed", None, "pre".into(), false), Prior::Undelivered);
     assert_eq!(
         prior_from("delivery_failed", None, "pre".into(), true),

@@ -62,6 +62,16 @@ async fn on_command_result<S: SessionsContext>(
     ok: bool,
     error: Option<String>,
 ) {
+    let timer = if !ok && crate::keepalive::refused_before_harness(error.as_deref()) {
+        crate::keepalive::wake_refused(state.pool(), machine_id, command_id).await
+    } else {
+        crate::keepalive::wake_awaits_receipt(state.pool(), machine_id, command_id).await
+    };
+    match timer {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => tracing::warn!(%command_id, "settling a wake failed: {e}"),
+    }
     if !ok {
         tracing::warn!(%command_id, ?error, "command failed on daemon");
         // Before the client hears of it: its retry carries the same turn.
@@ -69,11 +79,6 @@ async fn on_command_result<S: SessionsContext>(
             crate::turn_dedupe::release_command(state.pool(), machine_id, command_id).await
         {
             tracing::warn!(%command_id, "releasing a refused turn failed: {e}");
-        }
-        match crate::keepalive::wake_refused(state.pool(), machine_id, command_id).await {
-            Ok(true) => tracing::info!(%command_id, "the daemon refused a wake"),
-            Ok(false) => {}
-            Err(e) => tracing::warn!(%command_id, "handling a refused wake failed: {e}"),
         }
     }
     verdict::on_command_result(state, machine_id, command_id, ok, error.as_deref()).await;
@@ -101,6 +106,9 @@ async fn on_command_result<S: SessionsContext>(
             return;
         }
     };
+    if !ok && known.is_some() && durable.is_none() {
+        return;
+    }
     let pending = state.pending_commands().remove(&command_id).map(|(_, c)| c);
     let mut session_id = pending.as_ref().and_then(|c| {
         c.session_id.clone().or_else(|| c.spawn.as_ref().map(|row| row.session_id.clone()))

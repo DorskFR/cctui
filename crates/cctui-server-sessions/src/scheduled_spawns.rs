@@ -13,6 +13,7 @@ use crate::context::SessionsContext;
 use crate::error::AppError;
 use crate::inbox::claim::{BatchEvent, Held};
 use crate::inbox::deliver::Outcome;
+use crate::inbox::preset::{Prior, prior_launch};
 use crate::inbox::queued::{OWNER_GONE, acting_as};
 use crate::store::sessions::SessionRowStatus;
 
@@ -225,6 +226,20 @@ pub async fn launch<S: SessionsContext>(
     events: &[BatchEvent],
 ) -> Outcome {
     let Some(event) = events.first() else { return Outcome::Skip };
+    let batch_id = event.batch_id;
+    match prior_launch(state.pool(), batch_id).await {
+        Ok(Prior::Launched(session_id)) => {
+            crate::routes::spawn::clear_launched_draft(state, draft_id).await;
+            return Outcome::Delivered { session_id, delivered_as: "spawn" };
+        }
+        Ok(Prior::Refused(detail)) => return Outcome::Dead(detail),
+        Ok(Prior::Awaiting) => return Outcome::Skip,
+        Ok(Prior::Undelivered) => {
+            return Outcome::Retry("the scheduled launch was not delivered".into());
+        }
+        Ok(Prior::None) => {}
+        Err(error) => return Outcome::RetryKept(error.to_string()),
+    }
     let facts = match draft_facts(state.pool(), draft_id).await {
         Ok(facts) => facts,
         Err(e) => return Outcome::Retry(e.to_string()),
@@ -253,7 +268,15 @@ pub async fn launch<S: SessionsContext>(
             };
         }
     };
-    match spawn::launch_stored_draft(state, &ctx, draft_id, std::collections::BTreeMap::new()).await
+    match spawn::launch_stored_draft_as(
+        state,
+        &ctx,
+        draft_id,
+        std::collections::BTreeMap::new(),
+        None,
+        batch_id,
+    )
+    .await
     {
         Ok((_, axum::Json(launched))) => {
             tracing::info!(draft = %draft_id, "scheduled draft launched");
@@ -264,7 +287,7 @@ pub async fn launch<S: SessionsContext>(
                 delivered_as: "spawn",
             }
         }
-        Err(e) => Outcome::Retry(e.to_string()),
+        Err(e) => Outcome::RetryKept(e.to_string()),
     }
 }
 

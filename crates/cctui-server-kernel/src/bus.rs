@@ -144,9 +144,17 @@ pub enum BusError {
     Reconcile(String),
     /// A cross-replica transport failure that doesn't map onto one of the
     /// meaning-bearing variants above: the peer replied with an
-    /// unclassified error or an unreadable body. The frame was NOT delivered.
+    /// unclassified error or an unreadable body. Receipt can be uncertain.
     #[error("bus transport error: {0}")]
     Transport(String),
+}
+
+impl BusError {
+    /// A peer may have accepted the send before its HTTP response was lost.
+    #[must_use]
+    pub const fn may_have_delivered(&self) -> bool {
+        matches!(self, Self::Disconnected | Self::Transport(_) | Self::Unanswered)
+    }
 }
 
 /// A correlated daemon round-trip over the daemon WebSocket.
@@ -703,7 +711,72 @@ impl Bus {
     /// Whether THIS pod terminates `machine`'s daemon WS.
     #[must_use]
     pub fn daemon_connected(&self, machine: Uuid) -> bool {
-        self.inner.daemons.contains_key(&machine)
+        self.inner.daemons.get(&machine).is_some_and(|tx| !tx.is_closed())
+    }
+
+    /// Machines with a live daemon WebSocket on this replica.
+    #[must_use]
+    pub fn connected_daemons(&self) -> Vec<Uuid> {
+        self.inner
+            .daemons
+            .iter()
+            .filter(|entry| !entry.is_closed())
+            .map(|entry| *entry.key())
+            .collect()
+    }
+
+    /// Sessions explicitly announced by live local connections.
+    #[must_use]
+    pub fn connected_sessions(&self) -> Vec<String> {
+        self.inner
+            .session_conn
+            .iter()
+            .filter(|binding| {
+                self.inner.conns.get(binding.value()).is_some_and(|entry| !entry.1.is_closed())
+            })
+            .map(|binding| binding.key().clone())
+            .collect()
+    }
+
+    /// Checks the session route used by ordinary forwarding. A dispatched
+    /// worker must announce the session rather than use a machine-wide fallback.
+    pub async fn session_daemon_here(
+        &self,
+        machine: Uuid,
+        session_id: &str,
+        require_session_binding: bool,
+    ) -> bool {
+        self.wake_channel(machine, session_id, require_session_binding)
+            .await
+            .is_some_and(|tx| !tx.is_closed())
+    }
+
+    async fn wake_channel(
+        &self,
+        machine: Uuid,
+        session_id: &str,
+        require_session_binding: bool,
+    ) -> Option<mpsc::Sender<DaemonFrameDown>> {
+        if require_session_binding {
+            self.bound_channel(machine, session_id)
+        } else {
+            self.routable_session_channel(machine, session_id).await
+        }
+    }
+
+    /// Sends on the same local route as the readiness check.
+    pub async fn command_session_daemon_here(
+        &self,
+        machine: Uuid,
+        session_id: &str,
+        require_session_binding: bool,
+        frame: DaemonFrameDown,
+    ) -> Result<(), BusError> {
+        let Some(tx) = self.wake_channel(machine, session_id, require_session_binding).await else {
+            return Err(BusError::NoDaemon(machine));
+        };
+        let (frame, span) = traced(machine, frame);
+        self.deliver(tx, frame).instrument(span).await
     }
 
     /// The connection behind `machine`'s entry on THIS pod.

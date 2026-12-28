@@ -10,6 +10,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::claim::Held;
+use crate::bus::BusError;
 use crate::context::SessionsContext;
 use crate::outbox::Retry;
 
@@ -19,6 +20,8 @@ pub const UNCONFIRMED: &str =
     "the daemon never confirmed this delivery; it was not resent automatically";
 
 pub const REFUSED: &str = "the daemon refused the reply";
+
+pub(crate) const RECEIPT_MARKER: &str = "[cctui-inbox-receipt ";
 
 pub struct Reply {
     pub text: String,
@@ -34,10 +37,23 @@ pub async fn dispatch<S: SessionsContext>(
 ) -> (Uuid, Result<(), crate::bus::BusError>) {
     let Held { batch_id, .. } = held;
     let command_id = Uuid::new_v4();
-    if let Err(e) = stamp(state.pool(), held, command_id).await {
-        tracing::warn!(%batch_id, %command_id, "inbox: stamping the command failed: {e}");
-    }
+    // The v8 id distinguishes text with an echo marker from legacy replies
+    // and structured answers, which cannot carry a text receipt.
+    let (command_id, text) = if reply.ask_picks.is_none() {
+        let id = uuid::Builder::from_custom_bytes(*command_id.as_bytes()).into_uuid();
+        (id, format!("{} {RECEIPT_MARKER}{id}]", reply.text))
+    } else {
+        (command_id, reply.text)
+    };
     let env = state.resume_env_for_session(session_id).await;
+    match stamp(state.pool(), held, session_id, command_id).await {
+        Ok(true) => {}
+        Ok(false) => return (command_id, Err(BusError::Closed)),
+        Err(e) => {
+            tracing::warn!(%batch_id, %command_id, "inbox: stamping the command failed: {e}");
+            return (command_id, Err(BusError::Closed));
+        }
+    }
     let dispatch = crate::ws::send_tracked(
         state,
         session_id,
@@ -45,7 +61,7 @@ pub async fn dispatch<S: SessionsContext>(
         cctui_proto::adapter::AdapterCommand::Reply {
             local_id: session_id.to_owned(),
             recover_auth: false,
-            text: reply.text,
+            text,
             ask_picks: reply.ask_picks,
             env,
             command_id: Some(command_id),
@@ -53,14 +69,48 @@ pub async fn dispatch<S: SessionsContext>(
         },
     )
     .await;
+    let dispatch = match dispatch {
+        Err(error) if error.may_have_delivered() => {
+            tracing::warn!(%command_id, %error, "inbox: reply may already have reached its daemon");
+            Ok(())
+        }
+        Err(error) => {
+            if let Err(e) = clear_stamp(state.pool(), held, command_id).await {
+                tracing::warn!(%command_id, "inbox: clearing an unsent command failed: {e}");
+                // The lease recovery will retain the stamped command.
+                return (command_id, Ok(()));
+            }
+            Err(error)
+        }
+        Ok(()) => Ok(()),
+    };
     (command_id, dispatch)
 }
 
-#[tracing::instrument(target = "otel", skip_all)]
-async fn stamp(pool: &PgPool, held: Held, command_id: Uuid) -> sqlx::Result<()> {
+async fn stamp(
+    pool: &PgPool,
+    held: Held,
+    session_id: &str,
+    command_id: Uuid,
+) -> sqlx::Result<bool> {
     sqlx::query(
-        "UPDATE inbox_events SET command_id = $3, delivery_verdict = NULL \
-         WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $2",
+        "UPDATE inbox_events SET command_id = $3, delivered_session_id = $4, delivery_verdict = NULL \
+         WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $2 \
+           AND command_id IS NULL AND next_attempt_at >= now()",
+    )
+    .bind(held.batch_id)
+    .bind(held.token)
+    .bind(command_id)
+    .bind(session_id)
+    .execute(pool)
+    .await
+    .map(|done| done.rows_affected() > 0)
+}
+
+async fn clear_stamp(pool: &PgPool, held: Held, command_id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE inbox_events SET command_id = NULL, delivered_session_id = NULL, delivery_verdict = NULL \
+         WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $2 AND command_id = $3",
     )
     .bind(held.batch_id)
     .bind(held.token)
@@ -93,8 +143,8 @@ pub async fn settle_sent(
         verdicts.iter().any(|(cmd, v)| *cmd == Some(command_id) && v.as_deref() == Some("refused"));
     if refused {
         let retry = super::claim::record_ambiguous_failure(&mut *tx, held, REFUSED).await?;
+        crate::turn_dedupe::release_refused(&mut *tx, session_id, batch_id, command_id).await?;
         tx.commit().await?;
-        release_turn(pool, session_id, batch_id, command_id).await;
         return Ok(retry);
     }
     sqlx::query(
@@ -114,15 +164,6 @@ pub async fn settle_sent(
     .await?;
     tx.commit().await?;
     Ok(None)
-}
-
-#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
-async fn release_turn(pool: &PgPool, session_id: &str, batch_id: Uuid, command_id: Uuid) {
-    if let Err(e) =
-        crate::turn_dedupe::release_refused(pool, session_id, batch_id, command_id).await
-    {
-        tracing::warn!(%batch_id, %command_id, "inbox: releasing a refused turn failed: {e}");
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -145,11 +186,15 @@ pub async fn apply(
     error: Option<&str>,
 ) -> sqlx::Result<Applied> {
     if ok {
+        if command_id.get_version_num() == 8 {
+            // Some daemons report success even when the harness rejected the submit.
+            return Ok(Applied::Unknown);
+        }
         let done = sqlx::query(
             "UPDATE inbox_events e \
              SET delivery_verdict = 'confirmed', \
                  last_error = CASE WHEN e.status = 'delivered' THEN NULL ELSE e.last_error END \
-             FROM inbox_lanes l JOIN sessions s ON s.id = l.session_id \
+             FROM inbox_lanes l JOIN sessions s ON s.id = COALESCE(e.delivered_session_id, l.session_id) \
              WHERE l.id = e.lane_id AND e.command_id = $1 AND s.machine_uuid = $2 \
                AND e.status IN ('claimed', 'delivered')",
         )
@@ -158,6 +203,11 @@ pub async fn apply(
         .execute(pool)
         .await?;
         return Ok(if done.rows_affected() == 0 { Applied::Unknown } else { Applied::Confirmed });
+    }
+    if !crate::keepalive::refused_before_harness(error) {
+        // A harness can submit the reply and then lose its response. Keep
+        // the correlation so it can settle later, without sending it twice.
+        return Ok(Applied::Unknown);
     }
     refuse(pool, machine_id, command_id, error.unwrap_or(REFUSED)).await
 }
@@ -170,11 +220,12 @@ async fn refuse(
 ) -> sqlx::Result<Applied> {
     let mut tx = pool.begin().await?;
     let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT e.batch_id, e.status, l.session_id \
+        "SELECT e.batch_id, e.status, s.id \
          FROM inbox_events e JOIN inbox_lanes l ON l.id = e.lane_id \
-         JOIN sessions s ON s.id = l.session_id \
+         JOIN sessions s ON s.id = COALESCE(e.delivered_session_id, l.session_id) \
          WHERE e.command_id = $1 AND s.machine_uuid = $2 AND e.batch_id IS NOT NULL \
            AND e.status IN ('claimed', 'delivered') \
+           AND e.delivery_verdict IS DISTINCT FROM 'confirmed' \
          FOR UPDATE OF e",
     )
     .bind(command_id)
@@ -209,8 +260,8 @@ async fn refuse(
     let Some(retry) = super::claim::record_ambiguous_failure(&mut *tx, held, error).await? else {
         return Ok(Applied::Unknown);
     };
+    crate::turn_dedupe::release_refused(&mut *tx, &session_id, batch_id, command_id).await?;
     tx.commit().await?;
-    release_turn(pool, &session_id, batch_id, command_id).await;
     Ok(Applied::Retried(retry))
 }
 
@@ -257,9 +308,37 @@ pub async fn on_command_result<S: SessionsContext>(
     }
 }
 
+/// Look for the exact receipt text written by the adapter. A turn id alone
+/// can refer to a delayed echo from the preceding submission.
+async fn settle_receipts(pool: &PgPool) -> sqlx::Result<()> {
+    sqlx::query(
+        "WITH received AS ( \
+           SELECT e.id, e.command_id FROM inbox_events e \
+           WHERE e.status IN ('claimed', 'delivered') AND e.delivered_session_id IS NOT NULL \
+             AND (e.delivery_verdict IS NULL OR e.delivery_verdict IN ('awaiting', 'unconfirmed')) \
+             AND substring(e.command_id::text from 15 for 1) = '8' \
+             AND EXISTS (SELECT 1 FROM stream_events m WHERE m.session_id = e.delivered_session_id \
+               AND m.turn_id = e.batch_id AND m.event_type = 'message' \
+               AND ((m.payload->>'role' = 'user' AND strpos(m.payload->>'text', $1 || e.command_id::text || ']') > 0) OR \
+                    (m.payload->>'type' = 'userMessage' AND EXISTS ( \
+                      SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(m.payload->'content') = 'array' \
+                           THEN m.payload->'content' ELSE '[]'::jsonb END) part \
+                      WHERE part->>'type' = 'text' AND strpos(part->>'text', $1 || e.command_id::text || ']') > 0)))) \
+           LIMIT 200 \
+         ) UPDATE inbox_events e SET delivery_verdict = 'confirmed', last_error = NULL \
+         FROM received WHERE e.id = received.id AND e.command_id = received.command_id \
+           AND (e.delivery_verdict IS NULL OR e.delivery_verdict IN ('awaiting', 'unconfirmed'))",
+    )
+    .bind(RECEIPT_MARKER)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
 /// Batches still awaiting a verdict past [`UNCONFIRMED_AFTER`].
 #[tracing::instrument(target = "otel", skip_all)]
 pub async fn mark_unconfirmed(pool: &PgPool) -> sqlx::Result<u64> {
+    settle_receipts(pool).await?;
     sqlx::query(
         "UPDATE inbox_events SET delivery_verdict = 'unconfirmed', last_error = $2 \
          WHERE delivery_verdict = 'awaiting' AND status = 'delivered' \

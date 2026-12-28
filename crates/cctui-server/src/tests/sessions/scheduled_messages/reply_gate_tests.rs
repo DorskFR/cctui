@@ -361,7 +361,9 @@ async fn a_scheduled_redacted_span_is_stored_sealed_and_delivered_real() {
     assert_eq!(queue_state(&pool, id).await.0, "sent");
     match rx.try_recv() {
         Ok(DaemonFrameDown::Command { command, .. }) => match *command {
-            AdapterCommand::Reply { text, .. } => assert_eq!(text, content),
+            AdapterCommand::Reply { text, command_id: Some(command_id), .. } => {
+                assert_eq!(text, format!("{content} [cctui-inbox-receipt {command_id}]"));
+            }
             other => panic!("expected a reply, got {other:?}"),
         },
         other => panic!("nothing delivered: {other:?}"),
@@ -407,8 +409,10 @@ async fn a_message_put_off_keeps_the_text_its_mask_hides() {
     let Ok(DaemonFrameDown::Command { command, .. }) = rx.try_recv() else {
         panic!("nothing delivered")
     };
-    let AdapterCommand::Reply { text, .. } = *command else { panic!("expected a reply") };
-    assert_eq!(text, content);
+    let AdapterCommand::Reply { text, command_id: Some(command_id), .. } = *command else {
+        panic!("expected a reply")
+    };
+    assert_eq!(text, format!("{content} [cctui-inbox-receipt {command_id}]"));
 
     let again = "log in with <redacted>hunter3</redacted> please";
     let (_, Json(resp)) = cctui_server_sessions::routes::scheduled_messages::schedule(
@@ -429,8 +433,14 @@ async fn a_message_put_off_keeps_the_text_its_mask_hides() {
     let Ok(DaemonFrameDown::Command { command, .. }) = rx.try_recv() else {
         panic!("nothing delivered")
     };
-    let AdapterCommand::Reply { text, .. } = *command else { panic!("expected a reply") };
-    assert_eq!(text, again, "a part written anew replaces the old one");
+    let AdapterCommand::Reply { text, command_id: Some(command_id), .. } = *command else {
+        panic!("expected a reply")
+    };
+    assert_eq!(
+        text,
+        format!("{again} [cctui-inbox-receipt {command_id}]"),
+        "a part written anew replaces the old one"
+    );
 }
 
 #[tokio::test]

@@ -51,8 +51,8 @@ pub async fn verdict(
     ok: bool,
     detail: Option<&str>,
 ) -> Result<Option<Launch>, sqlx::Error> {
-    sqlx::query_as("UPDATE machine_launches SET state=CASE WHEN $4 THEN 'accepted' ELSE 'refused' END, detail=$5,updated_at=now() WHERE command_id=$1 AND machine_id=$2 AND user_id=$3 AND state IN ('prepared','delivered','accepted') RETURNING command_id,session_id,registered_session_id,machine_id,user_id,acting_user_id,adapter_id,working_dir,name,model,effort,state,detail")
-        .bind(command).bind(machine).bind(owner).bind(ok).bind(detail).fetch_optional(pool).await
+    sqlx::query_as("UPDATE machine_launches SET state=CASE WHEN $4 THEN 'accepted' ELSE 'refused' END, detail=$5,updated_at=now() WHERE command_id=$1 AND machine_id=$2 AND user_id=$3 AND (state IN ('prepared','delivered','accepted') OR (state='delivery_failed' AND detail=$6)) RETURNING command_id,session_id,registered_session_id,machine_id,user_id,acting_user_id,adapter_id,working_dir,name,model,effort,state,detail")
+        .bind(command).bind(machine).bind(owner).bind(ok).bind(detail).bind(NEVER_ANSWERED).fetch_optional(pool).await
 }
 
 /// Attach the canonical worker identity only after the host has authenticated
@@ -69,8 +69,18 @@ pub async fn registered(
     machine: Uuid,
     owner: Uuid,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE machine_launches SET state='registered',registered_session_id=$2,updated_at=now() WHERE session_id=$1 AND machine_id=$3 AND user_id=$4 AND (registered_session_id IS NULL OR registered_session_id=$2) AND state NOT IN ('refused','delivery_failed')")
-        .bind(key).bind(session).bind(machine).bind(owner).execute(pool).await?;
+    sqlx::query(
+        "WITH registered AS ( \
+           UPDATE machine_launches SET state='registered', registered_session_id=$2, detail=NULL, updated_at=now() \
+           WHERE session_id=$1 AND machine_id=$3 AND user_id=$4 \
+             AND (registered_session_id IS NULL OR registered_session_id=$2) \
+             AND (state NOT IN ('refused','delivery_failed') OR (state='delivery_failed' AND detail=$5)) \
+           RETURNING session_id, machine_id, user_id \
+         ) UPDATE sessions s SET status='active', ended_at=NULL, end_reason=NULL, end_detail=NULL \
+         FROM registered r WHERE s.id=r.session_id AND s.id=$2 AND s.machine_uuid=r.machine_id \
+           AND s.user_id=r.user_id AND s.status='ended' AND s.end_reason='spawn_failed' AND s.end_detail=$5",
+    )
+        .bind(key).bind(session).bind(machine).bind(owner).bind(NEVER_ANSWERED).execute(pool).await?;
     Ok(())
 }
 
@@ -85,7 +95,7 @@ pub async fn find(
 }
 
 /// What a launch says when its daemon took the frame and then went silent.
-pub const NEVER_ANSWERED: &str = "daemon never answered";
+pub use cctui_server_kernel::dispatch_types::LAUNCH_NEVER_ANSWERED as NEVER_ANSWERED;
 
 /// Fails the launches still unanswered `after_secs` past delivery.
 ///

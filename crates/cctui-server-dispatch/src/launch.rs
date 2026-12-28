@@ -104,11 +104,16 @@ pub async fn launch_durable(
         launch_machine(state.bus(), state.pending_commands(), state.command_waiters(), spawn).await;
     match &result {
         Ok(()) => crate::machine_launches::delivered(state.pool(), command).await?,
-        Err(LaunchError::Delivery(error)) => {
+        Err(LaunchError::Delivery(error)) if !error.may_have_delivered() => {
             crate::machine_launches::delivery_failed(state.pool(), command, &error.to_string())
                 .await?;
         }
-        Err(LaunchError::Refused(_) | LaunchError::Storage(_) | LaunchError::Policy(_)) => {}
+        Err(
+            LaunchError::Delivery(_)
+            | LaunchError::Refused(_)
+            | LaunchError::Storage(_)
+            | LaunchError::Policy(_),
+        ) => {}
     }
     result
 }
