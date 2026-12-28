@@ -29,7 +29,7 @@ export function markdownToSearchText(src: string): string {
 	const text = renderMarkdown(src, { sessionId: '-' })
 		.replace(/<button\b[\s\S]*?<\/button>/g, '')
 		.replace(/<\/t[dh]>/g, ' ')
-		.replace(/<br \/>|<\/?(?:table|tr|div|pre)\b[^>]*>/g, '\n')
+		.replace(/<br \/>|<\/?(?:table|tr|div|pre|blockquote)\b[^>]*>/g, '\n')
 		.replace(/<[^>]*>/g, '')
 		.replace(/&(?:amp|lt|gt|quot|#39|#x27);/g, (e) => ENTITIES[e] ?? e);
 	return foldSearchText(text);

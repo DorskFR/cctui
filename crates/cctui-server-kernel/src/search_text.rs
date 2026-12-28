@@ -16,6 +16,8 @@ pub const OVERLAP_BYTES: usize = 512;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 /// An unbroken run of base64/hex alphabet this long is a payload, not prose.
 const BLOB_RUN: usize = 200;
+/// `QUOTE_DEPTH_MAX` of the webui: deeper `>` are text.
+const QUOTE_DEPTH_MAX: usize = 8;
 /// How far back from a chunk's end a space is preferred as the cut.
 const CUT_SLACK: usize = 256;
 
@@ -52,7 +54,10 @@ static BOLD: LazyLock<Regex> = LazyLock::new(|| re(r"\*\*([^*]+)\*\*"));
 static ITALIC: LazyLock<Regex> = LazyLock::new(|| re(r"(^|[^*])\*([^*\n]+)\*"));
 static LINK: LazyLock<Regex> = LazyLock::new(|| re(r"\[([^\]]+)\]\(https?://[^\s)\x{E002}]+\)"));
 static HEADING: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^#{1,6}\s+(.+)$"));
-static QUOTE: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^>\s?(.*)$"));
+static QUOTE_MARK: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^>[ \t]?"));
+/// Text that is shown as written, whatever its lines start with.
+static LITERAL: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?is)```.*?```|`[^`\n]+`|<unredacted>.*?</unredacted>"));
 static LIST: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^\s*[-*]\s+(.+)$"));
 static BLOCK_REF: LazyLock<Regex> = LazyLock::new(|| re(r"\x{E000}(\d+)\x{E001}"));
 
@@ -115,13 +120,60 @@ fn inline_text(s: &str) -> String {
     LINK.replace_all(&s, format!("{EMPH_TAG}${{1}}{EMPH_TAG}")).into_owned()
 }
 
+/// `replaceQuotes`: each run of `>` lines outside literal text as what `render`
+/// makes of it.
+fn replace_quotes(src: &str, mut render: impl FnMut(&str) -> String) -> String {
+    let line_end = |at: usize| src[at..].find('\n').map_or(src.len(), |i| at + i);
+    let quoted = |at: usize| src.as_bytes().get(at) == Some(&b'>');
+    let mut next = LITERAL.find(src);
+    let mut out = String::with_capacity(src.len());
+    let mut pos = 0;
+    loop {
+        let mut end = line_end(pos);
+        if quoted(pos) {
+            while quoted(end + 1) {
+                end = line_end(end + 1);
+            }
+            out.push_str(&render(&QUOTE_MARK.replace_all(&src[pos..end], "")));
+        } else {
+            let mut from = pos;
+            loop {
+                if next.is_some_and(|m| m.start() < from) {
+                    next = LITERAL.find_at(src, from);
+                }
+                let Some(literal) = next.filter(|m| m.start() < end) else { break };
+                from = literal.end();
+                if from > end {
+                    end = line_end(from);
+                }
+            }
+            out.push_str(&src[pos..end]);
+        }
+        if end >= src.len() {
+            return out;
+        }
+        out.push('\n');
+        pos = end + 1;
+    }
+}
+
 /// The visible text of `renderMarkdown(src, { sessionId })`.
 #[must_use]
 pub fn markdown_text(src: &str) -> String {
     // A placeholder in the message itself would stand for a block, and tables of
     // them for ever larger ones.
-    let src = strip_ansi(src).replace([BLOCK_L, BLOCK_R], "");
+    level_text(&strip_ansi(src).replace([BLOCK_L, BLOCK_R], ""), 0)
+}
+
+fn level_text(src: &str, depth: usize) -> String {
     let mut blocks: Vec<String> = Vec::new();
+    let src = if depth < QUOTE_DEPTH_MAX {
+        replace_quotes(src, |inner| {
+            stash(&mut blocks, format!("\n{}\n", level_text(inner, depth + 1)))
+        })
+    } else {
+        src.to_owned()
+    };
     let s = FENCE
         .replace_all(&src, |c: &regex::Captures<'_>| {
             // On one line there is no language, only code.
@@ -139,7 +191,6 @@ pub fn markdown_text(src: &str) -> String {
         .into_owned();
     let s = inline_text(&s);
     let s = HEADING.replace_all(&s, "${1}");
-    let s = QUOTE.replace_all(&s, "${1}");
     let s = LIST.replace_all(&s, "• ${1}");
     let s = restore(&s, &blocks);
     s.chars().filter(|c| *c != CODE_TAG && *c != EMPH_TAG).collect()

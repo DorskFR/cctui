@@ -1,6 +1,22 @@
 {
   "markdownText": [
     {
+      "md": "> intro:\n>\n> | a | **b** |\n> |---|---|\n> | c | d |\n>\n> - one\n> 1. two\n\nafter",
+      "out": "intro: a b c d one 1. two after"
+    },
+    {
+      "md": "> a\n> > ## b\n> ```sh\n> > ls\n> ```",
+      "out": "a b > ls"
+    },
+    {
+      "md": "```\n> x\n```\n> y\nz",
+      "out": "> x y z"
+    },
+    {
+      "md": ">>>>>>>>>>x",
+      "out": ">>x"
+    },
+    {
       "md": "Change the gate to `master...HEAD` (three dots).",
       "out": "Change the gate to master...HEAD (three dots)."
     },
