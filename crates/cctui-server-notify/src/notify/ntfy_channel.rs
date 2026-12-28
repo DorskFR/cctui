@@ -680,6 +680,39 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn the_server_topic_gets_no_agent_text_no_secret_and_no_button_that_acts() {
+            let Some((pool, u)) = db_user("ntfy_in_brief").await else { return };
+            let (base, seen) = stub(200).await;
+            let mut config = cctui_server_kernel::config::Config::for_test(vec![]);
+            config.external_url = "https://cctui.example/".into();
+            let secret = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+            let n = NewNotification {
+                blocking: true,
+                body: Some("the agent's own words".into()),
+                actions: json!([{ "id": "done", "label": "Done" }]),
+                ..NewNotification::new(u, kind::USER_ACTION, format!("Rotate {secret}"))
+            };
+            emit_now(&pool, on(u), &ntfy(&base).with_config(&config), n).await;
+            let (id, _, _) = notice_id(&pool, u).await;
+            force_due(&pool, id).await;
+            dispatcher::run(&pool, &ntfy(&base).with_config(&config), Some(id)).await;
+
+            let (_, _, headers) = seen.lock().unwrap().pop().unwrap();
+            let title = header(&headers, "title");
+            assert!(title.starts_with("Rotate ") && !title.contains(&secret), "{title}");
+            assert_eq!(
+                header(&headers, "content-length"),
+                "Tap to open the session.".len().to_string()
+            );
+            let actions: Value = serde_json::from_str(header(&headers, "actions")).unwrap();
+            assert_eq!(
+                actions,
+                json!([{ "action": "view", "label": "Open", "url": "https://cctui.example/" }])
+            );
+            drop_user(&pool, u).await;
+        }
+
+        #[tokio::test]
         async fn requires_login_actions_get_an_open_button_and_no_token() {
             let Some((pool, u)) = db_user("ntfy_action_buttons").await else { return };
             let (base, seen) = stub(200).await;

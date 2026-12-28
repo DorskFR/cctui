@@ -98,6 +98,10 @@ const SOCKET_PROTO: u64 = 2;
 const DEFAULT_TIMEOUT_SECS: u64 = 1800;
 const MAX_TIMEOUT_SECS: u64 = 7200;
 
+/// For a harness that puts its own limit on a tool call: above
+/// `MAX_TIMEOUT_SECS`, so the relay's answer, which names the child, comes first.
+pub const HARNESS_TOOL_TIMEOUT_SECS: u64 = MAX_TIMEOUT_SECS + 600;
+
 /// How long a `CctuiAgent` call whose daemon dropped it keeps trying to reach
 /// the daemon again, and how often one call may reattach. A self-update
 /// re-exec is back within seconds.

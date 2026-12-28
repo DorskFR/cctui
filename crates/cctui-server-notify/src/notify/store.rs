@@ -184,7 +184,8 @@ impl Routing {
 
 /// With nobody at an open session anywhere the wait is pointless.
 fn presence_shortcut(notice_kind: &str) -> bool {
-    [super::kind::APPROVAL, super::kind::SESSION_STUCK].contains(&notice_kind)
+    [super::kind::APPROVAL, super::kind::NEEDS_INPUT, super::kind::SESSION_STUCK]
+        .contains(&notice_kind)
 }
 
 const WATCHED_SQL: &str = "\
