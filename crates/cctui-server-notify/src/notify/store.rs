@@ -182,16 +182,16 @@ impl Routing {
     }
 }
 
-/// Without a live socket anywhere the human cannot be looking, so the wait is pointless.
+/// With nobody at an open session anywhere the wait is pointless.
 fn presence_shortcut(notice_kind: &str) -> bool {
     [super::kind::APPROVAL, super::kind::SESSION_STUCK].contains(&notice_kind)
 }
 
 const WATCHED_SQL: &str = "\
     SELECT EXISTS (SELECT 1 FROM session_viewers \
-                   WHERE session_id = $2 AND seen_at > now() - make_interval(secs => $3)) \
+                   WHERE session_id = $2 AND attended AND seen_at > now() - make_interval(secs => $3)) \
         OR EXISTS (SELECT 1 FROM session_viewers v JOIN sessions s ON s.id = v.session_id \
-                   WHERE s.user_id = $1 AND v.seen_at > now() - make_interval(secs => $3))";
+                   WHERE s.user_id = $1 AND v.attended AND v.seen_at > now() - make_interval(secs => $3))";
 
 async fn watched(conn: &mut PgConnection, n: &NewNotification) -> sqlx::Result<bool> {
     sqlx::query_scalar(WATCHED_SQL)

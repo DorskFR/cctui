@@ -770,6 +770,10 @@ pub enum TuiCommand {
         session_id: String,
         watch: bool,
     },
+    /// Whether somebody is at this client. One that never says counts as attended.
+    Present {
+        present: bool,
+    },
     /// `client_msg_id` requests a [`ServerEvent::MessageAck`].
     Message {
         session_id: String,

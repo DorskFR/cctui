@@ -45,7 +45,9 @@ impl SubscriptionState {
                     self.texts.remove(session_id);
                 }
             }
-            TuiCommand::Message { .. } | TuiCommand::PermissionResponse { .. } => {}
+            TuiCommand::Message { .. }
+            | TuiCommand::PermissionResponse { .. }
+            | TuiCommand::Present { .. } => {}
         }
     }
 

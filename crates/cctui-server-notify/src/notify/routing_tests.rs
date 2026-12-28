@@ -195,6 +195,23 @@ async fn a_watched_session_keeps_the_approval_delay() {
 }
 
 #[tokio::test]
+async fn a_session_open_only_in_a_hidden_tab_does_not_delay_the_approval() {
+    let Some(pool) = db("notify_routing_presence_hidden").await else { return };
+    let (u, sid) = cctui_server_kernel::test_support::seed_session(&pool, "routing-hidden").await;
+    view(&pool, &sid).await;
+    sqlx::query("UPDATE session_viewers SET attended = false WHERE session_id = $1")
+        .bind(&sid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let record = emit(&pool, on(u), on_session(u, &sid, kind::APPROVAL)).await.unwrap();
+    let (_, _, _, due_in) = deliveries(&pool, record.id).await.remove(0);
+    assert!(due_in <= 1.0, "nobody is there, push now ({due_in}s)");
+    unview(&pool, &sid).await;
+    drop_seeded(&pool, u, &sid).await;
+}
+
+#[tokio::test]
 async fn no_live_socket_drops_stage_one_to_zero_for_approval_and_session_stuck() {
     let Some(pool) = db("notify_routing_presence_absent").await else { return };
     let (u, sid) = cctui_server_kernel::test_support::seed_session(&pool, "routing-absent").await;

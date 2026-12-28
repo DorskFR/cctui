@@ -477,6 +477,8 @@ struct Inner {
     text_watchers: DashMap<String, usize>,
     /// Sockets on this pod with each session open, by session id.
     view_watchers: DashMap<String, usize>,
+    /// Those of `view_watchers` nobody is at.
+    away_watchers: DashMap<String, usize>,
     voice_watches: DashMap<String, Vec<VoiceWatch>>,
     voice_tx: broadcast::Sender<VoiceEvent>,
     closing: tokio::sync::watch::Sender<bool>,
@@ -515,6 +517,7 @@ impl Bus {
                 pty_watchers: DashMap::new(),
                 text_watchers: DashMap::new(),
                 view_watchers: DashMap::new(),
+                away_watchers: DashMap::new(),
                 voice_watches: DashMap::new(),
                 voice_tx: broadcast::channel(CHANNEL_CAPACITY * 4).0,
                 closing: tokio::sync::watch::Sender::new(false),
@@ -780,6 +783,22 @@ impl Bus {
 
     pub fn view_watch_dec(&self, session: &str) -> bool {
         watch_dec(&self.inner.view_watchers, session)
+    }
+
+    /// Counts a socket that has the session open as one nobody is at, or no longer.
+    pub fn view_away(&self, session: &str, away: bool) {
+        if away {
+            watch_inc(&self.inner.away_watchers, session);
+        } else {
+            watch_dec(&self.inner.away_watchers, session);
+        }
+    }
+
+    /// Whether somebody is at one of this pod's sockets with the session open.
+    #[must_use]
+    pub fn attended(&self, session: &str) -> bool {
+        let count = |watchers: &DashMap<String, usize>| watchers.get(session).map_or(0, |n| *n);
+        count(&self.inner.view_watchers) > count(&self.inner.away_watchers)
     }
 
     /// The pod stops. An endless HTTP answer would hold the drain to its limit,

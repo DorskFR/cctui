@@ -79,6 +79,23 @@ describe('read marks', () => {
 		expect(seen.mock.calls).toEqual([[['s1']]]);
 	});
 
+	it('says at once that a tab was hidden, and after a while that nobody is there', () => {
+		const attention = new Attention();
+		expect(attention.here).toBe(true);
+		vi.advanceTimersByTime(PRESENT_MS - 1000);
+		window.dispatchEvent(new Event('keydown'));
+		vi.advanceTimersByTime(PRESENT_MS - 1);
+		expect(attention.here, 'counted from the last key').toBe(true);
+		vi.advanceTimersByTime(1);
+		expect(attention.here).toBe(false);
+		window.dispatchEvent(new Event('pointermove'));
+		expect(attention.here).toBe(true);
+		show('hidden');
+		expect(attention.here).toBe(false);
+		show('visible');
+		expect(attention.here).toBe(true);
+	});
+
 	it('the page scrolling by itself is nobody', () => {
 		vi.advanceTimersByTime(PRESENT_MS);
 		window.dispatchEvent(new Event('scroll'));
