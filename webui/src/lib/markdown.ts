@@ -288,10 +288,62 @@ function userRedactedPill(): string {
   return `<span class="md-redacted" data-redacted="user" title="${escapeHtml(m.redacted_tag_pill_tooltip())}">${escapeHtml(m.redacted_tag_pill())}</span>`;
 }
 
-export function renderMarkdown(
+// Each level is a render of its own: a line of a thousand `>` must not be a
+// thousand of them.
+const QUOTE_DEPTH_MAX = 8;
+
+// Text that is shown as written, whatever its lines start with.
+const LITERAL =
+  /```[\s\S]*?```|`[^`\n]+`|<unredacted>[\s\S]*?<\/unredacted>/gi;
+
+/** Replaces each run of `>` lines outside literal text with what `render`
+ * makes of it. */
+function replaceQuotes(
   src: string,
-  opts: { tables?: boolean; sessionId?: string; machineId?: string } = {},
+  render: (inner: string, raw: string) => string,
 ): string {
+  const lineEnd = (at: number) => {
+    const nl = src.indexOf("\n", at);
+    return nl === -1 ? src.length : nl;
+  };
+  const literal = new RegExp(LITERAL);
+  let next = literal.exec(src);
+  let out = "";
+  for (let pos = 0; ; ) {
+    let end = lineEnd(pos);
+    if (src[pos] === ">") {
+      while (src[end + 1] === ">") end = lineEnd(end + 1);
+      const raw = src.slice(pos, end);
+      out += render(raw.replace(/^>[ \t]?/gm, ""), raw);
+    } else {
+      for (let from = pos; ; ) {
+        if (next && next.index < from) {
+          literal.lastIndex = from;
+          next = literal.exec(src);
+        }
+        if (!next || next.index >= end) break;
+        from = next.index + next[0].length;
+        if (from > end) end = lineEnd(from);
+      }
+      out += src.slice(pos, end);
+    }
+    if (end >= src.length) return out;
+    out += "\n";
+    pos = end + 1;
+  }
+}
+
+export interface MarkdownOpts {
+  tables?: boolean;
+  sessionId?: string;
+  machineId?: string;
+}
+
+export function renderMarkdown(src: string, opts: MarkdownOpts = {}): string {
+  return renderLevel(src, opts, 0);
+}
+
+function renderLevel(src: string, opts: MarkdownOpts, depth: number): string {
   const links: LocalFileLinks | undefined =
     opts.machineId && opts.sessionId
     ? { machineId: opts.machineId, sessionId: opts.sessionId }
@@ -303,8 +355,18 @@ export function renderMarkdown(
   src = stripAnsi(src);
   // Protect fenced code blocks before escaping the rest.
   const blocks: string[] = [];
-  // The markers of the pictures, which are the first blocks.
+  // The source of the quotes and pictures, which are the first blocks.
   const markers: string[] = [];
+
+  // Quotes go first: their lines only parse as markdown without the `>`.
+  if (depth < QUOTE_DEPTH_MAX)
+    src = replaceQuotes(src, (inner, raw) => {
+      markers.push(raw);
+      const html = renderLevel(inner, opts, depth + 1);
+      const i = blocks.push(`<blockquote class="md-quote">${html}</blockquote>`) - 1;
+      return `${BLOCK_L}s${i}${BLOCK_R}`;
+    });
+  const quotes = blocks.length;
 
   // Protect image markers into the block table so the raw <img> survives the
   // escape + inline passes intact (same mechanism as code blocks). Only when a
@@ -411,10 +473,13 @@ export function renderMarkdown(
   s = inlineMd(s, links);
   // headings -> styled bold line
   s = s.replace(/^#{1,6}\s+(.+)$/gm, '<span class="md-h">$1</span>');
-  // blockquote
-  s = s.replace(/^&gt;\s?(.*)$/gm, '<span class="md-quote">$1</span>');
   // unordered list items
   s = s.replace(/^\s*[-*]\s+(.+)$/gm, '<span class="md-li">• $1</span>');
+  // A quote is a block, so the line end after it is not a break as well.
+  s = s.replace(
+    new RegExp(`(${BLOCK_L}s(\\d+)${BLOCK_R})\\n`, "g"),
+    (whole, block, i) => (Number(i) < quotes ? block : whole),
+  );
   // line breaks
   s = s.replace(/\n/g, "<br />");
 

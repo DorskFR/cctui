@@ -395,7 +395,7 @@ code{font-family:var(--font-mono)}
 .md-pre{margin:6px 0}
 .md-code{color:var(--md-code);background:var(--md-code-bg);padding:0 4px;border-radius:3px}
 .md-h{display:block;font-weight:700;color:var(--md-heading);margin-top:6px}
-.md-quote{display:block;border-left:2px solid var(--c-border);padding-left:8px;color:var(--c-text-faint)}
+.md-quote{margin:0;border-left:2px solid var(--c-border);padding-left:8px;color:var(--c-text-faint)}
 .md-li{display:block;padding-left:8px}
 .md-meta-tag{color:var(--c-text-faint);font-style:italic}
 strong{color:var(--md-strong)}

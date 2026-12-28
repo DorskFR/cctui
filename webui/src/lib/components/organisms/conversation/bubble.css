@@ -25,7 +25,7 @@
 	font-weight: var(--fw-bold);
 }
 .bubble .md-quote {
-	display: inline-block;
+	margin: 0;
 	border-left: 2px solid var(--border-strong);
 	padding-left: var(--sp-2);
 	color: var(--text-faint);
