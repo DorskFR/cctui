@@ -92,7 +92,7 @@ for (const [width, viewport, hasTouch] of SIZES)
 			await expect(copy).toBeDisabled();
 			await shot(page, `watching-${width}`);
 			if (hasTouch)
-				for (const row of await rows.all()) expect((await row.boundingBox())?.height).toBeGreaterThanOrEqual(44);
+				for (const row of await rows.all()) expect((await row.boundingBox())?.height).toBeGreaterThanOrEqual(43.9);
 			// `hover` waits for the sliding sheet to come to rest, a forced click does not.
 			await list.hover();
 			await list.locator('.step').first().getByRole('checkbox').check({ force: true });

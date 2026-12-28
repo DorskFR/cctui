@@ -291,3 +291,11 @@ async fn a_send_held_past_its_lease_settles_nothing_once_another_dispatcher_took
     assert_eq!(after, taken_over, "the first owner's settlement changed a row");
     drop_user(&pool, u).await;
 }
+
+#[test]
+fn a_brief_notice_names_its_session_and_no_secret() {
+    assert_eq!(super::where_to(Some("garden plan")), "garden plan\nTap to open the session.");
+    assert_eq!(super::where_to(None), "Tap to open cctui.");
+    let secret = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+    assert!(!super::where_to(Some(&secret)).contains(&secret));
+}
