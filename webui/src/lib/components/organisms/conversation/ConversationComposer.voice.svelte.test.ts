@@ -12,6 +12,7 @@ import { settings } from '#lib/settings.svelte.ts';
 
 const { postForm } = vi.hoisted(() => ({ postForm: vi.fn(async () => ({ text: 'dictated words' })) }));
 
+vi.mock('#lib/voice/wakeSpeech.ts', () => ({ wakeSpeech: vi.fn() }));
 vi.mock('#lib/api.ts', async (importOriginal) => {
 	const real = await importOriginal<typeof import('#lib/api.ts')>();
 	return { ...real, api: { ...real.api, postForm } };
