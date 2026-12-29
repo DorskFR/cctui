@@ -155,6 +155,9 @@ pub async fn sweep_unlocked(state: &impl DispatchLivenessContext) {
     if let Err(err) = dispatch_records::mark_registered(state.dispatch_pool()).await {
         tracing::warn!(%err, "dispatch record registration sweep failed");
     }
+    if let Err(err) = crate::dispatch_identity::forget_spent_keys(state.dispatch_pool()).await {
+        tracing::warn!(%err, "spent dispatch key sweep failed");
+    }
     crate::unanswered::sweep(state).await;
     match live_handles(state.dispatch_pool()).await {
         Ok(rows) => {
