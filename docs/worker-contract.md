@@ -1288,7 +1288,9 @@ use a key of a user account.
 The first declared outcome of a dispatch is the one delivered; later
 declarations still update the session row. A worker lost before declaring one
 still gets the failure body `{ task_id, status: "failed", error }` from the
-death detector.
+death detector. A dispatch with neither `notify_url` nor `reply_url` tells its
+caller nothing: a lost worker shows only on its session and in the failed
+dispatches.
 
 A dispatch with a `reply_url` and no `notify_url` arms the death detector on
 `reply_url`: a worker lost before its exit trap (OOM kill, eviction, a pod that
@@ -1299,7 +1301,9 @@ delivery, since the worker may already have consumed it. Like `notify_url`, it
 must pass the outbound URL guard (`https`, public address); a `reply_url` that
 fails the guard leaves the dispatch with the worker's trap only. An operator
 opens single internal targets with `CCTUI_WEBHOOK_ALLOWED_HOSTS`, a
-comma-separated list of exact `host:port` entries, empty by default. In the UI, only a session whose newest outcome is `result`
+comma-separated list of exact `host:port` entries, empty by default. A public
+name that resolves to a private address inside the network needs an entry too;
+without one the server logs `refusing completion webhook` for each dispatch. In the UI, only a session whose newest outcome is `result`
 sits in Completed, and the headline shows on its row and in its drawer.
 
 ## Session timer (`CctuiTimer`)
@@ -1633,6 +1637,14 @@ spec. A `504` means the dispatcher took the dispatch but did not answer within
 counted against the dispatch policy caps, and the dispatch record stays
 `pending`. Retry with the same `session_id`, which joins that run if it
 started (`deduplicated`) and starts it otherwise.
+
+A server that stops while it holds a dispatch for an absent dispatcher answers
+`502` at once: nothing was started. A dispatch still unanswered after 3 minutes,
+because the server or the dispatcher was replaced in between, is settled by
+asking the dispatcher: a worker it runs is followed like any other, one it does
+not run is recorded as failed, announced, and reported to the callback. Should its
+worker start after all, it is followed too: repeat a lost dispatch with the same
+`session_id`, and it joins that run.
 
 A dispatcher configured with `CCTUI_HTTP_DISPATCHERS` gets the key of the run in
 the `X-CCTUI-Dedup-Key` header: a hash, equal for every dispatch sent with the

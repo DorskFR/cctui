@@ -667,6 +667,8 @@ async fn an_enrolled_dispatchers_reported_exposure_lands_on_the_dispatch_record(
 enum Probe {
     /// A live worker holds the dedup key.
     Live,
+    /// The worker is the asked session's own.
+    Own,
     /// The worker that held the key is terminal: the dispatch redispatches.
     Terminal,
     /// The check is never answered.
@@ -703,11 +705,12 @@ async fn enrolled_dispatcher(f: &Fixture, probe: Probe) -> Arc<Mutex<Vec<&'stati
     tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             match frame {
-                DispatcherFrameDown::DedupCheck { request_id, .. } => {
+                DispatcherFrameDown::DedupCheck { request_id, spec } => {
                     log.lock().unwrap().push("dedup_check");
                     let handle = match probe {
                         Probe::Silent => continue,
                         Probe::Live => Some("jobs/worker/first-session".to_owned()),
+                        Probe::Own => Some(format!("jobs/worker/{}", spec.session_id)),
                         Probe::Terminal | Probe::Unannounced => None,
                     };
                     let reply = DispatcherFrameUp::DedupCheckResult {
@@ -1278,6 +1281,138 @@ async fn a_dispatch_whose_ack_is_lost_is_reconciled_once_on_dispatcher_reconnect
     assert!(notice.message.contains(&format!("handle: jobs/{sid}")), "{}", notice.message);
     let failed = dispatch_reply(request_id, &sid, Some("image pull failed"));
     assert!(reconciled_notice("scripted", &failed).is_none());
+}
+
+/// A rollout replaces server and dispatcher together: the server stops while it holds a dispatch
+/// for a dispatcher that is away, longer than it may take to drain.
+#[tokio::test]
+async fn a_server_that_stops_while_it_holds_a_dispatch_tells_the_caller_at_once() {
+    let Some(f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
+    sqlx::query(
+        "INSERT INTO dispatchers (id, user_id, name, kind) \
+         VALUES ($1, $2, 'enrolled', 'kubernetes')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(f.ctx.user_id)
+    .execute(&f.host.pool)
+    .await
+    .unwrap();
+    let bus = f.host.bus.clone();
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        bus.close_streams();
+    };
+    let dispatch = execute_dispatch(&f.host, &f.ctx, Credential::Server, logical_request());
+    let answered =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(dispatch, stop).0 });
+    let refused = answered.await.expect("answered within the drain").unwrap_err();
+    assert_eq!(refused.0, StatusCode::BAD_GATEWAY);
+    assert!(refused.1.0.error.contains("nothing was started"), "{}", refused.1.0.error);
+    let pool = &f.host.pool;
+    assert_eq!(count(pool, "SELECT count(*) FROM dispatch_pending").await, 0);
+    let left = "SELECT count(*) FROM dispatch_records WHERE outcome = 'refused'";
+    assert_eq!(count(pool, left).await, 1);
+}
+
+/// What a server that was killed leaves: accepted, sent to `enrolled`, never answered.
+async fn abandoned(f: &mut Fixture, name: &str, age: &str) -> String {
+    let sent = scripted(f, || None);
+    let _ = execute_dispatch(&f.host, &f.ctx, Credential::Server, scripted_request(name)).await;
+    let (request_id, sid) = sent.lock().unwrap()[0].clone();
+    let pool = &f.host.pool;
+    sqlx::query(
+        "UPDATE dispatch_pending SET created_at = now() - $2::text::interval, \
+                dispatcher_name = 'enrolled', dispatcher_id = (SELECT id FROM dispatchers) \
+         WHERE request_id = $1",
+    )
+    .bind(request_id)
+    .bind(age)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE dispatch_records SET detail = NULL WHERE session_id = $1")
+        .bind(&sid)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO session_webhooks (session_id, notify_url, task_id, death_only) \
+         VALUES ($1, 'https://example.invalid/cb', 'task-1', false)",
+    )
+    .bind(&sid)
+    .execute(pool)
+    .await
+    .unwrap();
+    f.host.callbacks.lock().unwrap().clear();
+    sid
+}
+
+#[tokio::test]
+async fn an_accepted_dispatch_nobody_answered_is_found_again_or_reported_lost() {
+    use cctui_server_dispatch::unanswered::{LOST, REPLACED, UNKNOWN, sweep};
+    for (probe, age, outcome, said) in [
+        (Probe::Terminal, "2 minutes", "pending", None),
+        (Probe::Terminal, "4 minutes", "failed", Some(LOST)),
+        (Probe::Live, "4 minutes", "failed", Some(REPLACED)),
+        (Probe::Own, "4 minutes", "forwarded", None),
+        (Probe::Unannounced, "4 minutes", "pending", None),
+        (Probe::Unannounced, "2 hours", "failed", Some(UNKNOWN)),
+    ] {
+        let Some(mut f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
+        let _ = enrolled_dispatcher(&f, probe).await;
+        let sid = abandoned(&mut f, "night-job", age).await;
+        sweep(&f.host).await;
+        sweep(&f.host).await;
+        let pool = &f.host.pool;
+        let case = format!("{outcome} after {age}");
+        let (got, detail): (String, Option<String>) =
+            sqlx::query_as("SELECT outcome, detail FROM dispatch_records WHERE session_id = $1")
+                .bind(&sid)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!((got.as_str(), detail.as_deref()), (outcome, said), "{case}");
+        let payload: Option<Value> =
+            sqlx::query_scalar("SELECT payload FROM session_webhooks WHERE session_id = $1")
+                .bind(&sid)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let told = said.map(|why| json!({ "task_id": "task-1", "status": "failed", "error": why }));
+        assert_eq!(payload, told, "{case}: the callback");
+        let notices = f.host.callbacks.lock().unwrap().len();
+        assert_eq!(notices, usize::from(said.is_some()), "{case}: one notice, once");
+        let waits = i64::from(outcome != "forwarded" && age != "2 hours");
+        assert_eq!(count(pool, "SELECT count(*) FROM dispatch_pending").await, waits, "{case}");
+        let handles = i64::from(outcome == "forwarded");
+        assert_eq!(count(pool, "SELECT count(*) FROM dispatch_handles").await, handles, "{case}");
+    }
+}
+
+/// A dispatcher slower than the sweep: the worker it starts after all has its death watched.
+#[tokio::test]
+async fn a_worker_placed_after_its_dispatch_was_reported_lost_is_followed() {
+    use cctui_server_dispatch::dispatch::{Reconciled, reconcile_unconfirmed};
+    let Some(mut f) = Fixture::new(StatusCode::OK, json!({})).await else { return };
+    let _ = enrolled_dispatcher(&f, Probe::Terminal).await;
+    let sid = abandoned(&mut f, "slow-job", "4 minutes").await;
+    cctui_server_dispatch::unanswered::sweep(&f.host).await;
+    let pool = &f.host.pool;
+    assert_eq!(record_outcome(pool, &sid).await.0, "failed");
+    let (request_id, dispatcher): (Uuid, Uuid) =
+        sqlx::query_as("SELECT request_id, dispatcher_id FROM dispatch_pending")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let late = dispatch_reply(request_id, &sid, None);
+    let settled = reconcile_unconfirmed(pool, dispatcher, &late).await.unwrap();
+    assert_eq!(settled, Reconciled::Forwarded { dispatcher: "enrolled".into() });
+    let watched =
+        cctui_server_dispatch::store::dispatch_records::unregistered_handles(pool, 48, 10)
+            .await
+            .unwrap();
+    assert_eq!(watched.len(), 1, "the liveness sweep asks after it");
+    assert_eq!(watched[0].session_id, sid);
 }
 
 /// The callback is armed before the forward: one that placed nothing takes it
