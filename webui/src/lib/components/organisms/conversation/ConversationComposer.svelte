@@ -729,7 +729,7 @@
 										variant="ghost"
 										label={m.voice_live_interrupt()}
 										title={m.voice_live_interrupt()}
-										onclick={() => live.interrupt()}
+										onclick={() => live.stopReading()}
 									/>
 								{:else}
 									<IconButton

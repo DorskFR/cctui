@@ -1321,7 +1321,24 @@ export class LiveVoice {
 		this.deps.talk?.({ type: 'queued', sessions: this.up.sessions });
 	}
 
-	/** The user interrupted by hand (the stop button while speaking). */
+	/** Something is read, or is about to be. */
+	get reading(): boolean {
+		return this.active && (this.sounding !== null || this.status === 'speaking');
+	}
+
+	/** Silences what is read and what waits behind it. The agent works on, and
+	 *  its next answer is read again. */
+	stopReading() {
+		const other = this.up.speaking;
+		this.up.drop();
+		if (other) this.silenceUp();
+		else {
+			this.tellQueued();
+			this.dropHeld();
+		}
+	}
+
+	/** The user talks over the reply: with `bargeIn` this stops the agent too. */
 	interrupt() {
 		this.hushUp();
 		this.endAwait();

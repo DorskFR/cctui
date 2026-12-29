@@ -1,13 +1,32 @@
+import { createSubscriber } from 'svelte/reactivity';
+
 /** What the page plays aloud besides live voice's own replies (voice notes,
  *  a message read aloud), so an open microphone does not take it for the user. */
-const playing = new Set<object>();
+const playing = new Map<object, () => void>();
+let changed = () => {};
+const follow = createSubscriber((update) => {
+	changed = update;
+	return () => (changed = () => {});
+});
 
-export function playsAloud(source: object, on: boolean) {
-	if (on) playing.add(source);
+/** `stop` silences it. */
+export function playsAloud(source: object, on: boolean, stop = () => {}) {
+	if (on) playing.set(source, stop);
 	else playing.delete(source);
+	changed();
 }
 
 export const isPlayingAloud = (): boolean => playing.size > 0;
+
+/** The same, for what is drawn from it. */
+export function soundsAloud(): boolean {
+	follow();
+	return isPlayingAloud();
+}
+
+export function stopAloud() {
+	for (const stop of [...playing.values()]) stop();
+}
 
 const dictating = new Set<object>();
 

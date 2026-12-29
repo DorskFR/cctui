@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { session, stubApi, transcript } from './tiles.fixture';
 
 const SHOTS = process.env.GUARD_SHOTS;
@@ -66,6 +66,9 @@ const shot = async (page: Page, name: string) => {
 	if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}.png`, animations: 'disabled' });
 };
 
+/** By its label: that covers the input, and an unforced click makes sure that it hits. */
+const tick = (row: Locator) => row.locator('[data-tsu="Checkbox"]').click();
+
 for (const [width, viewport, hasTouch] of SIZES)
 	test.describe(`${width} px`, () => {
 		test.use({ viewport, hasTouch, colorScheme: 'dark' });
@@ -93,10 +96,8 @@ for (const [width, viewport, hasTouch] of SIZES)
 			await shot(page, `watching-${width}`);
 			if (hasTouch)
 				for (const row of await rows.all()) expect((await row.boundingBox())?.height).toBeGreaterThanOrEqual(43.9);
-			// `hover` waits for the sliding sheet to come to rest, a forced click does not.
-			await list.hover();
-			await list.locator('.step').first().getByRole('checkbox').check({ force: true });
-			await rows.nth(2).getByRole('checkbox').check({ force: true });
+			await tick(list.locator('.step').first());
+			await tick(rows.nth(2));
 			await expect(copy).toHaveText('Copy 2 lines');
 			await shot(page, `watching-chosen-${width}`);
 			await copy.click();
@@ -138,8 +139,7 @@ for (const [width, viewport, hasTouch] of SIZES)
 			const rows = list.locator('[data-journey="guard-refusal"]');
 			await expect(rows.last()).toContainText('allows every command');
 			await expect(rows.first()).toContainText('can run anything');
-			await list.hover();
-			await list.locator('.step').getByRole('checkbox').check({ force: true });
+			await tick(list.locator('.step'));
 			await expect(list.locator('[data-journey="guard-refusal"] input:checked')).toHaveCount(1);
 			await expect(rows.nth(1).getByRole('checkbox')).toBeChecked();
 			await shot(page, `wide-${width}`);

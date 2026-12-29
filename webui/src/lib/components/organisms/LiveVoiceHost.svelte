@@ -17,10 +17,12 @@
 	import { voiceCaps } from '#lib/voice/capabilities.ts';
 	import { echo } from '#lib/voice/echo.svelte.ts';
 	import { LIVE_COMMAND_EVENT, liveSession } from '#lib/voice/liveSession.svelte.ts';
+	import { soundsAloud, stopAloud } from '#lib/voice/playback.ts';
 	import { sessionVoices } from '#lib/voice/sessionVoices.svelte.ts';
 	import LiveVoiceModalMute from './LiveVoiceModalMute.svelte';
 	import VoiceBubbles from './VoiceBubbles.svelte';
 	import VoiceNameSheet from './VoiceNameSheet.svelte';
+	import VoiceStop from './VoiceStop.svelte';
 	import VoiceSubtitles from './VoiceSubtitles.svelte';
 
 	let { signedIn }: { signedIn: boolean } = $props();
@@ -175,11 +177,21 @@
 			: undefined
 	);
 	const live = $derived(!!config.data && voiceCaps(config.data).live);
+	const reading = $derived(soundsAloud() || voice.reading);
+	function stopReading() {
+		if (voice.reading) voice.stopReading();
+		stopAloud();
+	}
 </script>
 
-{#if liveSession.active}
+{#if liveSession.active || reading}
 	{#key locale.current}
-		<LiveVoiceModalMute {voice} />
+		<LiveVoiceModalMute {voice} {reading} onstop={stopReading} />
+	{/key}
+{/if}
+{#if reading}
+	{#key locale.current}
+		<VoiceStop raised={live && !!words} onstop={stopReading} />
 	{/key}
 {/if}
 {#if live && words}
