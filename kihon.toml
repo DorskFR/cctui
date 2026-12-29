@@ -1,0 +1,68 @@
+web = "webui"
+commit = ["rust-format"]
+push = ["holes"]
+
+[args]
+rust-format = "+nightly"
+
+[[run]]
+name = "data and docs format"
+on = "pre-commit"
+when = ["*.json", "*.yaml", "*.yml", "*.md"]
+command = "git diff --cached --name-only --diff-filter=ACMR -- '*.json' '*.yaml' '*.yml' '*.md' | xargs -r biome check --no-errors-on-unmatched || { echo 'Repair: biome check --write FILES && git add FILES, with the files named above'; exit 1; }"
+
+[[run]]
+name = "web format"
+on = "pre-commit"
+when = ["webui/src/*.ts"]
+command = "cd webui && git diff --cached --name-only --diff-filter=ACMR --relative -- 'src/*.ts' | xargs -r npx --no-install biome check --no-errors-on-unmatched || { echo 'Repair, in webui: npx biome check --write FILES && git add FILES, with the files named above'; exit 1; }"
+
+[[run]]
+name = "design"
+on = "pre-commit"
+when = ["webui/src/*.svelte", "webui/src/*.css", "webui/package.json", "webui/package-lock.json", "webui/tsumikit-lint.baseline.json"]
+command = "cd webui && npm run --silent lint:design"
+
+[[run]]
+on = "pre-commit"
+when = ["webui/*.svelte"]
+command = "bash scripts/no-css-global.sh --staged"
+
+[[run]]
+on = "pre-commit"
+when = ["webui/*.svelte", "webui/*.ts"]
+command = "bash scripts/no-native-confirm.sh --staged"
+
+[[run]]
+on = "pre-commit"
+when = ["webui/messages/*.json"]
+command = "bash scripts/check-i18n.sh"
+
+[[run]]
+on = "pre-commit"
+command = "bash scripts/check-comment-refs.sh"
+
+[[run]]
+on = "pre-commit"
+when = ["migrations/*", "crates/*/schema/*.sql", "crates/*/src/schema.rs"]
+command = "bash scripts/check-migrations.sh"
+
+[[run]]
+on = "pre-commit"
+command = "bash scripts/check-forbidden-terms.sh --staged"
+
+[[run]]
+on = "commit-msg"
+command = 'bash scripts/check-forbidden-terms.sh --message "$(git rev-parse --git-path COMMIT_EDITMSG)"'
+
+[[run]]
+on = "pre-push"
+command = "bash scripts/check-forbidden-terms.sh --pre-push"
+
+[[run]]
+on = "pre-push"
+command = "bash scripts/ci-prepush.sh schema </dev/null"
+
+[[run]]
+on = "pre-push"
+command = "bash scripts/check-migration-history.sh"
