@@ -269,7 +269,9 @@ async fn probe(state: &impl DispatchLivenessContext, row: LiveHandle) {
         HandleStatus::Failed(reason) => {
             verdict(state, &row.session_id, failure_text(reason, exit.as_ref())).await
         }
-        HandleStatus::Complete if state.execution_finished(&row.session_id).await => {
+        HandleStatus::Complete
+            if state.execution_finished(&row.session_id).await || delivered(state, &row).await =>
+        {
             (SessionEndReason::Completed, EXITED_CLEANLY.to_owned())
         }
         HandleStatus::Complete => match oom_kill(exit.as_ref()) {
@@ -291,6 +293,24 @@ async fn probe(state: &impl DispatchLivenessContext, row: LiveHandle) {
         state.notify(notice.notification(end_reason, &detail, true));
     }
     record_end(state, row, end_reason, &detail);
+}
+
+/// Whether this run's worker handed over its result file. With a clean exit
+/// that is finished work, even if the agent never took the guard's exit step.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %row.session_id))]
+async fn delivered(state: &impl DispatchLivenessContext, row: &LiveHandle) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM session_outcomes \
+                        WHERE session_id = $1 AND source = 'result_file' AND created_at >= $2)",
+    )
+    .bind(&row.session_id)
+    .bind(row.created_at)
+    .fetch_one(state.dispatch_pool())
+    .await
+    .unwrap_or_else(|err| {
+        tracing::warn!(%err, session_id = %row.session_id, "delivered result read failed");
+        false
+    })
 }
 
 const fn is_failure(end_reason: SessionEndReason) -> bool {

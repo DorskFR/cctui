@@ -138,8 +138,7 @@ for (const [width, viewport, hasTouch] of SIZES)
 			const rows = list.locator('[data-journey="guard-refusal"]');
 			await expect(rows.last()).toContainText('allows every command');
 			await expect(rows.first()).toContainText('can run anything');
-			await list.hover();
-			await list.locator('.step').getByRole('checkbox').check({ force: true });
+			await list.locator('.step').getByRole('checkbox').dispatchEvent('click');
 			await expect(list.locator('[data-journey="guard-refusal"] input:checked')).toHaveCount(1);
 			await expect(rows.nth(1).getByRole('checkbox')).toBeChecked();
 			await shot(page, `wide-${width}`);
