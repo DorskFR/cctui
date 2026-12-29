@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import type { SessionOutcome } from '@bindings/SessionOutcome';
+vi.mock('./SessionEventsPanel.svelte', async () => await import('./SessionEventsPanel.stub.svelte'));
 import ActivityBanner from './ActivityBanner.svelte';
 import type { ConversationStream } from './stream.svelte';
 
@@ -36,6 +37,7 @@ const render = (
 		waitingSince?: number | null;
 		outcome?: SessionOutcome | null;
 		lines?: { role: string; text?: string; ts: number }[];
+		sessionId?: string;
 	} = {}
 ) => {
 	comp = mount(ActivityBanner, { target: document.body, props: { stream: s, archived, ...extra } });
@@ -53,6 +55,24 @@ describe('ActivityBanner', () => {
 		// The stale line must not leak into the idle banner.
 		expect(text()).not.toContain('Committing the bootstrap.');
 		expect(document.querySelector('.sub')).toBeNull();
+	});
+
+	it('opens the events of the session from the resting line, and closes them again', () => {
+		render(stream(), false, { sessionId: 's1' });
+		const b = document.querySelector<HTMLButtonElement>('[data-testid="events-toggle"]');
+		expect(b?.getAttribute('aria-expanded')).toBe('false');
+		expect(document.querySelector('[data-testid="events-stub"]')).toBeNull();
+		b?.click();
+		flushSync();
+		expect(document.querySelector('[data-testid="events-stub"]')?.textContent).toBe('s1');
+		b?.click();
+		flushSync();
+		expect(document.querySelector('[data-testid="events-stub"]')).toBeNull();
+	});
+
+	it('is no button while the agent works', () => {
+		render(stream({ working: true }), false, { sessionId: 's1' });
+		expect(document.querySelector('[data-testid="events-toggle"]')).toBeNull();
 	});
 
 	it('renders nothing at all for an archived session', () => {

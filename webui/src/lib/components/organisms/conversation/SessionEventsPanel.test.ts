@@ -36,7 +36,7 @@ const ev = (id: number): EventRecord =>
 	({ id, session_id: 's1', summary: `e${id}`, kind: 'session', at: 'now' }) as unknown as EventRecord;
 
 describe('SessionEventsPanel live events', () => {
-	it('leaves an empty cache alone so opening the panel still fetches history', () => {
+	it('leaves an empty cache alone while its history is still on the way', () => {
 		comp = mount(SessionEventsPanel, { target: document.body, props: { sessionId: 's1' } });
 		flushSync();
 		expect(handlers).toHaveLength(1);
