@@ -912,22 +912,26 @@ phase_network() {
     log "guard-proxy started (mode=$NET_MODE, pid $GUARD_PROXY_PID)"
 }
 
+# The checked-out ref may carry the hooks its repo is configured to use, and
+# nothing here runs in the agent's sandbox: git runs none of them.
+ws_git() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+
 # $1 = repo dir, $2 = fetch URL (may embed a token; falls back to origin)
 ensure_base_branch() {
     _bd="$1"
     _burl="${2:-origin}"
-    if [ "$(git -C "$_bd" rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
-        git -C "$_bd" fetch -q "$_burl" --unshallow 2>/dev/null \
-            || git -C "$_bd" fetch -q "$_burl" 2>/dev/null || true
+    if [ "$(ws_git -C "$_bd" rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
+        ws_git -C "$_bd" fetch -q "$_burl" --unshallow 2>/dev/null \
+            || ws_git -C "$_bd" fetch -q "$_burl" 2>/dev/null || true
     fi
-    _def=$(git -C "$_bd" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's,^origin/,,')
-    [ -n "$_def" ] || _def=$(git -C "$_bd" ls-remote --symref "$_burl" HEAD 2>/dev/null \
+    _def=$(ws_git -C "$_bd" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's,^origin/,,')
+    [ -n "$_def" ] || _def=$(ws_git -C "$_bd" ls-remote --symref "$_burl" HEAD 2>/dev/null \
         | awk '$1 == "ref:" { sub("refs/heads/", "", $2); print $2; exit }')
     [ -n "$_def" ] || return 0
-    git -C "$_bd" fetch -q "$_burl" "+refs/heads/${_def}:refs/remotes/origin/${_def}" 2>/dev/null || true
-    git -C "$_bd" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/${_def}" 2>/dev/null || true
-    git -C "$_bd" branch -f "$_def" "refs/remotes/origin/${_def}" 2>/dev/null \
-        && log "workspace: base branch ${_def} @ $(git -C "$_bd" rev-parse --short "refs/remotes/origin/${_def}" 2>/dev/null)" \
+    ws_git -C "$_bd" fetch -q "$_burl" "+refs/heads/${_def}:refs/remotes/origin/${_def}" 2>/dev/null || true
+    ws_git -C "$_bd" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/${_def}" 2>/dev/null || true
+    ws_git -C "$_bd" branch -f "$_def" "refs/remotes/origin/${_def}" 2>/dev/null \
+        && log "workspace: base branch ${_def} @ $(ws_git -C "$_bd" rev-parse --short "refs/remotes/origin/${_def}" 2>/dev/null)" \
         || true
 }
 
@@ -952,12 +956,12 @@ phase_workspace() {
                 _wid=${_wid%_}
                 eval "_wtok=\${GITHUB_TOKEN_${_wid}:-}"
             fi
-            _wurl=$(git -C "/workspace/${TASK_REPO}" remote get-url origin 2>/dev/null || echo "")
+            _wurl=$(ws_git -C "/workspace/${TASK_REPO}" remote get-url origin 2>/dev/null || echo "")
             [ -n "$_wtok" ] && [ -n "$_wurl" ] \
                 && _wurl=$(printf '%s' "$_wurl" | sed "s,^https://,https://${_wtok}@,")
             if git_retry "workspace: fetch $TASK_REPO_REF" \
-                    git -C "/workspace/${TASK_REPO}" fetch -q -- "${_wurl:-origin}" "$TASK_REPO_REF" 2>/dev/null \
-                    && git -C "/workspace/${TASK_REPO}" checkout -q FETCH_HEAD 2>/dev/null; then
+                    ws_git -C "/workspace/${TASK_REPO}" fetch -q -- "${_wurl:-origin}" "$TASK_REPO_REF" 2>/dev/null \
+                    && ws_git -C "/workspace/${TASK_REPO}" checkout -q FETCH_HEAD 2>/dev/null; then
                 log "workspace: checked out TASK_REPO_REF=$TASK_REPO_REF"
             else
                 log "WARNING: could not check out TASK_REPO_REF=$TASK_REPO_REF (baked HEAD left as-is)"
@@ -1005,17 +1009,17 @@ phase_workspace() {
                 */../*|*/./*|*//*) ;;
                 *) rm -rf "$_dest" ;;
             esac
-            mkdir -p "$_dest" && git clone --filter=blob:none "$_curl" "$_dest" 2>/dev/null
+            mkdir -p "$_dest" && ws_git clone --filter=blob:none "$_curl" "$_dest" 2>/dev/null
         }
         if git_retry "workspace: clone ${TASK_REPO:-repo}" ws_clone; then
             if [ -n "${TASK_REPO_REF:-}" ]; then
                 git_retry "workspace: fetch $TASK_REPO_REF" \
-                    git -C "$_dest" fetch -q -- "$_curl" "$TASK_REPO_REF" 2>/dev/null \
-                    && git -C "$_dest" checkout -q FETCH_HEAD 2>/dev/null \
+                    ws_git -C "$_dest" fetch -q -- "$_curl" "$TASK_REPO_REF" 2>/dev/null \
+                    && ws_git -C "$_dest" checkout -q FETCH_HEAD 2>/dev/null \
                     || log "WARNING: could not check out TASK_REPO_REF=$TASK_REPO_REF"
             fi
             ensure_base_branch "$_dest" "$_curl"
-            git -C "$_dest" remote set-url origin "$TASK_REPO_URL" 2>/dev/null || true
+            ws_git -C "$_dest" remote set-url origin "$TASK_REPO_URL" 2>/dev/null || true
             log "workspace: cloned ${TASK_REPO} into $_dest${TASK_REPO_REF:+ @ ${TASK_REPO_REF}}"
         else
             log "WARNING: TASK_REPO_URL clone failed; /workspace left empty"
