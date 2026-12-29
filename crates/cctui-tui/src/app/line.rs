@@ -189,8 +189,8 @@ fn text_line(event: &AgentEvent) -> Option<ConversationLine> {
         _ if content.starts_with(transcript::USER_PREFIX) => {
             user_line(content[transcript::USER_PREFIX.len()..].trim_start(), *ts, *meta)?
         }
-        None if content.starts_with(TOOL_BLOCK_PREFIX) => {
-            ConversationLine::new(LineKind::Marker, tool_block_notice(content), *ts)
+        None if tool_block(content).starts_with(TOOL_BLOCK_PREFIX) => {
+            ConversationLine::new(LineKind::Marker, tool_block_notice(tool_block(content)), *ts)
         }
         _ => {
             let mut line = ConversationLine::new(LineKind::Assistant, content.clone(), *ts);
@@ -211,6 +211,14 @@ fn text_line(event: &AgentEvent) -> Option<ConversationLine> {
 /// What the gateway's tool guard puts in place of a call it refused. The harness
 /// stores it as assistant prose; it is cctui speaking, not the model.
 const TOOL_BLOCK_PREFIX: &str = "⛔ cctui blocked a";
+
+/// The block without the line in front that tells the model where its call went.
+fn tool_block(content: &str) -> &str {
+    content
+        .strip_prefix("⛔ Your ")
+        .and_then(|rest| rest.split_once('\n'))
+        .map_or(content, |(_, block)| block)
+}
 
 /// The notice without the instruction addressed to the model.
 fn tool_block_notice(content: &str) -> String {
@@ -662,12 +670,15 @@ mod tests {
 
     #[test]
     fn a_gateway_tool_block_is_a_marker_not_assistant_prose() {
-        let ln = line(&text(
-            "⛔ cctui blocked a Bash call: it contains a forbidden term (\"a****e\"). Rewrite it without internal references.",
-            None,
-        ));
-        assert_eq!(ln.kind, LineKind::Marker);
-        assert_eq!(ln.text, "cctui blocked a Bash call: it contains a forbidden term (\"a****e\")");
+        let block = "⛔ cctui blocked a Bash call: it contains a forbidden term (\"a****e\"). Rewrite it without internal references.";
+        for front in ["", "⛔ Your Bash call was held back before it ran.\n"] {
+            let ln = line(&text(&format!("{front}{block}"), None));
+            assert_eq!(ln.kind, LineKind::Marker);
+            assert_eq!(
+                ln.text,
+                "cctui blocked a Bash call: it contains a forbidden term (\"a****e\")"
+            );
+        }
     }
 
     #[test]
