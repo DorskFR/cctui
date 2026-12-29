@@ -50,43 +50,64 @@ async fn a_dispatch_id_registers_once() {
 }
 
 #[tokio::test]
-async fn a_redeem_is_single_use() {
-    with_isolated_database("dispatch_identity_single_use", |pool| async move {
+async fn only_the_pod_that_redeemed_may_ask_again_and_not_for_long() {
+    with_isolated_database("dispatch_identity_ask_again", |pool| async move {
         provisioned(&pool).await;
         let req = request(Uuid::new_v4());
         register_row(&pool, &req).await;
-        let pod = pod("cctui-worker-0123456789ab-x7k2p");
+        let first = pod("cctui-worker-0123456789ab-x7k2p");
+        let other = jwt::PodIdentity {
+            pod_uid: "other-uid".to_owned(),
+            ..pod("cctui-worker-0123456789ab-q9z4m")
+        };
+        let ask = |pod| claim(&pool, req.dispatch_id, pod);
+        assert_eq!(ask(&first).await.unwrap().as_deref(), Some("sealed-key"));
+        assert_eq!(ask(&first).await.unwrap().as_deref(), Some("sealed-key"), "a lost answer");
+        assert_eq!(ask(&other).await.unwrap(), None, "another pod of the Job");
 
-        let first = claim(&pool, req.dispatch_id, &pod).await.unwrap();
-        assert_eq!(first.as_deref(), Some("sealed-key"));
-        let replay = claim(&pool, req.dispatch_id, &pod).await.unwrap();
-        assert_eq!(replay, None, "the same token cannot redeem twice");
-
-        let bound = binding(&pool, req.dispatch_id).await.unwrap().unwrap();
-        assert!(bound.redeemed);
-        let (key, pod_name): (Option<String>, Option<String>) = sqlx::query_as(
-            "SELECT encrypted_machine_key, pod_name FROM dispatch_identities \
-             WHERE dispatch_id = $1",
-        )
-        .bind(req.dispatch_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(key, None, "the key is not kept after redeem");
+        let run = async |sql: &'static str| {
+            sqlx::query(sql).bind(req.dispatch_id).execute(&pool).await.unwrap();
+        };
+        run("UPDATE dispatch_identities SET env_read_at = now() WHERE dispatch_id = $1").await;
+        assert_eq!(ask(&first).await.unwrap(), None, "the worker has started");
+        let kept = async || {
+            forget_spent_keys(&pool).await.unwrap();
+            sqlx::query_scalar::<_, bool>(
+                "SELECT encrypted_machine_key IS NOT NULL FROM dispatch_identities \
+                 WHERE dispatch_id = $1",
+            )
+            .bind(req.dispatch_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        assert!(kept().await, "within the two minutes");
+        run("UPDATE dispatch_identities SET env_read_at = NULL, \
+             redeemed_at = now() - interval '3 minutes' WHERE dispatch_id = $1")
+        .await;
+        assert_eq!(ask(&first).await.unwrap(), None, "too late");
+        assert!(!kept().await, "a worker that never read its env leaves no key");
+        let pod_name: Option<String> =
+            sqlx::query_scalar("SELECT pod_name FROM dispatch_identities WHERE dispatch_id = $1")
+                .bind(req.dispatch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(pod_name.as_deref(), Some("cctui-worker-0123456789ab-x7k2p"));
     })
     .await;
 }
 
 #[tokio::test]
-async fn concurrent_redeems_hand_out_the_key_once() {
+async fn concurrent_redeems_of_two_pods_hand_out_the_key_once() {
     with_isolated_database("dispatch_identity_concurrent", |pool| async move {
         provisioned(&pool).await;
         let req = request(Uuid::new_v4());
         register_row(&pool, &req).await;
-        let pod = pod("cctui-worker-0123456789ab-x7k2p");
+        let one = pod("cctui-worker-0123456789ab-x7k2p");
+        let two = jwt::PodIdentity { pod_uid: "other-uid".to_owned(), ..one.clone() };
         let (a, b) =
-            tokio::join!(claim(&pool, req.dispatch_id, &pod), claim(&pool, req.dispatch_id, &pod));
+            tokio::join!(claim(&pool, req.dispatch_id, &one), claim(&pool, req.dispatch_id, &two));
         let won = [a.unwrap(), b.unwrap()].into_iter().flatten().count();
         assert_eq!(won, 1);
     })
@@ -142,6 +163,14 @@ async fn the_env_is_read_once_by_the_redeemed_key_only() {
             Some("sealed-env")
         );
         assert_eq!(take_env(&pool, req.dispatch_id, &req.machine_key).await.unwrap(), None);
+        let sealed: Option<String> = sqlx::query_scalar(
+            "SELECT encrypted_machine_key FROM dispatch_identities WHERE dispatch_id = $1",
+        )
+        .bind(req.dispatch_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(sealed, None, "the key is not kept once the worker has its env");
     })
     .await;
 }

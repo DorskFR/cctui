@@ -233,8 +233,9 @@ the worker container.
    `POST /api/v1/dispatch/redeem`. The server verifies the JWT itself against
    the issuer's JWKS (RS256 or ES256), then the audience, expiry, a lifetime of
    at most an hour, the namespace, and that the pod is `<job>-<5 chars>`, a pod
-   of the registered Job. One redeem per dispatch: a replay, or a pod of another
-   Job, is refused. The proxy keeps the machine key in memory.
+   of the registered Job. One pod per dispatch: any other pod is refused. The
+   same pod may ask again for two minutes, in case the answer was lost, but not
+   once the env below was read. The proxy keeps the machine key in memory.
 3. **Inject.** On connections to the server host the proxy replaces
    `Authorization: Bearer cctui-dispatch-placeholder-key` with the real key
    (other credentials, such as gateway session tokens, pass untouched), swaps
