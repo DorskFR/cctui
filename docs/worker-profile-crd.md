@@ -213,8 +213,11 @@ branch protection, rulesets, commit statuses and check runs, a pull request
 Under `noPush`, pull requests can still be opened from branches that already
 exist.
 
-Protected branches are `main`, `master` and `trunk` (the guard cannot see a
-repository's real default branch); add more with
+Protected branches are `main`, `master`, `trunk` and the repository's real
+default branch, whatever its name: the guard asks the request's own host for it
+once per repository, with the credential it injects there. If it can't be found
+out, only a push that creates a new branch passes. A GraphQL mutation doesn't
+name its repository, so there the list alone counts. Add more branches with
 `GUARD_PROXY_PROTECTED_BRANCHES` (comma-separated) in `spec.guard.env`, or with
 `protectedBranches` in a rule set.
 
