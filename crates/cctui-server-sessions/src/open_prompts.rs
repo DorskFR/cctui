@@ -12,10 +12,11 @@ use crate::routes::permissions::PendingPermission;
 use crate::ws::raised;
 use cctui_server_kernel::notify_types::PromptAnswered;
 
-/// Claude Code's permission hook waits five minutes for an answer, then lets the
-/// agent's own prompt take over. Its worker does not report `blocked` meanwhile
-/// and may have several hooks waiting, so only their age says they are over.
-const HOOK_WAIT_MINS: i32 = 6;
+/// Longer than the daemon's permission hook waits for an answer (`PERM_HOOK_WAIT`),
+/// which then lets the agent's own prompt take over. Its worker does not report
+/// `blocked` meanwhile and may have several hooks waiting, so only their age says
+/// they are over where the daemon did not.
+const HOOK_WAIT_HOURS: i32 = 25;
 /// Longest a prompt is kept with neither an answer nor the end of its session.
 const KEEP_DAYS: i32 = 7;
 
@@ -261,7 +262,7 @@ async fn dead(pool: &PgPool) -> sqlx::Result<Vec<(String, String, String)>> {
             OR p.raised_at < now() - make_interval(days => $1) \
             OR (s.adapter_id = 'claude-code' AND p.kind = 'permission' \
                 AND p.request_id NOT LIKE '%#perm%' \
-                AND p.raised_at < now() - make_interval(mins => $3)) \
+                AND p.raised_at < now() - make_interval(hours => $3)) \
             OR (p.request_id LIKE '%#perm%' AND p.event ->> 'tool_name' <> $2 \
                 AND s.tempo IS DISTINCT FROM 'blocked' \
                 AND p.raised_at < now() - interval '1 minute') \
@@ -276,7 +277,7 @@ async fn dead(pool: &PgPool) -> sqlx::Result<Vec<(String, String, String)>> {
     )
     .bind(KEEP_DAYS)
     .bind(WORKSPACE_TRUST_TOOL)
-    .bind(HOOK_WAIT_MINS)
+    .bind(HOOK_WAIT_HOURS)
     .fetch_all(pool)
     .await
 }

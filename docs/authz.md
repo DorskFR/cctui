@@ -31,6 +31,16 @@ mutating SQL's `WHERE` clause and return `404` (not `403`) for a cross-user
 id — moving them onto the guard would change that client-visible
 semantics, so they are intentionally left inline.
 
+## Speaking for a person
+
+An agent can read the key of the machine it runs on, so that key may not do what
+counts as the person's word: write to a session (`/message`, a scheduled message,
+`/auto-followup`, a draft's text) or change `/settings`. These routes declare
+[`Authz::ByPerson`]; `/message` declares [`Authz::ByPersonOrClient`], since a
+program writes to the sessions it started. An agent reaches another session with
+the `CctuiSend` tool, which names it as the sender. What a machine key may still
+start is a session in ask mode.
+
 ## cctuiverse
 
 The owner API under `/cctuiverse/*`, `/rooms/{id}/cctuiverse/*` and
@@ -177,16 +187,16 @@ one `session.deleted` event stays in the log.
 
 A session stays when anything is unclear, with one of these as its `reason`:
 
-| `reason` | |
-|---|---|
-| `not_quiet`, `running`, `open_prompt` | it is not over yet |
-| `person_wrote`, `not_recorded` | a turn that the key did not send, or from before that was recorded |
-| `pinned`, `in_use` | a person or another part of cctui holds on to it: a bookmark, a room, a timer, a schedule, an open to-do, a dispatch |
-| `offspring` | a child, fork or follow-up of it stays |
-| `key_ended`, `key_changed`, `not_wanted` | the key is revoked or over, or was changed after the session's last activity |
-| `other_harness`, `other_machine`, `old_daemon`, `not_supported` | the deletion is not possible there |
-| `busy`, `unread` | it was written to too lately (its last line counts, not the hourly touch of an open session), or holds more than the server has read |
-| `not_found`, `other_id`, `link`, `foreign_job`, `bad_id`, `failed`, `late`, `unknown` | the machine did not find it as expected |
+| `reason`                                                                              |                                                                                                                                      |
+| ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `not_quiet`, `running`, `open_prompt`                                                 | it is not over yet                                                                                                                   |
+| `person_wrote`, `not_recorded`                                                        | a turn that the key did not send, or from before that was recorded                                                                   |
+| `pinned`, `in_use`                                                                    | a person or another part of cctui holds on to it: a bookmark, a room, a timer, a schedule, an open to-do, a dispatch                 |
+| `offspring`                                                                           | a child, fork or follow-up of it stays                                                                                               |
+| `key_ended`, `key_changed`, `not_wanted`                                              | the key is revoked or over, or was changed after the session's last activity                                                         |
+| `other_harness`, `other_machine`, `old_daemon`, `not_supported`                       | the deletion is not possible there                                                                                                   |
+| `busy`, `unread`                                                                      | it was written to too lately (its last line counts, not the hourly touch of an open session), or holds more than the server has read |
+| `not_found`, `other_id`, `link`, `foreign_job`, `bad_id`, `failed`, `late`, `unknown` | the machine did not find it as expected                                                                                              |
 
 A note that a background task of the session ended counts as nobody's message if Claude Code
 marks the turn so (`origin.kind`), the text is that note alone, and it names the task's

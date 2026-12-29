@@ -60,6 +60,19 @@ fn dispatch_notices_map_to_typed_kinds() {
     assert_eq!((lost.kind, lost.severity), ("dispatch_failed", "high"));
     assert_eq!(lost.collapse_key.as_deref(), Some("dispatch_callback:s1"), "beside the failure");
 
+    let refused =
+        [("s1", "Lost jobs are not reported to h"), ("s2", "Lost jobs are not reported to h")].map(
+            |(session, title)| {
+                let of = DispatchNotification {
+                    session_id: session.into(),
+                    title: title.into(),
+                    ..notice(DispatchEvent::CallbackRefused)
+                };
+                crate::dispatch_context::dispatch_notice(owner, of).collapse_key
+            },
+        );
+    assert_eq!(refused[0], refused[1], "one notice for every dispatch to one address");
+
     let crashed = crate::dispatch_context::dispatch_notice(
         owner,
         DispatchNotification { registered: true, ..notice(DispatchEvent::Failed) },

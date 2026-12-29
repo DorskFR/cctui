@@ -40,13 +40,19 @@ async function open(page: Page, width: number) {
 	await page.goto(`/sessions/${S.id}`);
 	const card = page.locator('[data-tsu="Card"]').filter({ hasText: 'Needs you' });
 	await card.waitFor();
-	await card.scrollIntoViewIfNeeded();
 	return card;
 }
 
 test('user-actions card, wide and narrow: left-aligned, compact, resolved items folded', async ({ page }) => {
 	const errors = watch(page);
 	const card = await open(page, 1400);
+	const head = card.getByRole('button', { name: /Needs you/ });
+	await expect(head, 'one line until somebody opens it').toHaveAttribute('aria-expanded', 'false');
+	await expect(card.locator('[data-ua-row]').first()).toBeHidden();
+	expect((await card.boundingBox())!.height).toBeLessThan(64);
+	await head.click();
+	await page.reload();
+	await expect(head, 'as it was left').toHaveAttribute('aria-expanded', 'true');
 	for (const [label, width] of [
 		['desktop', 1400],
 		['mobile', 390]

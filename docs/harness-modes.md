@@ -1,7 +1,7 @@
 # Claude-code harness modes: `bg`, `oneshot`, `sdk`
 
 The `claude-code` adapter can run `claude` in one of three **modes**. A mode is
-an internal driver choice *inside* the `claude-code` adapter — it does **not**
+an internal driver choice _inside_ the `claude-code` adapter — it does **not**
 change the `adapter_id`, so switching modes never re-keys or orphans existing
 sessions. The server sends the same mode-agnostic
 `AdapterCommand`/`AdapterEvent` verbs (Spawn / Reply / Kill / Fork / Interrupt /
@@ -38,6 +38,9 @@ reading `~/.claude/jobs/<short>/state.json`; message/tool/token events come from
 - Multi-turn is native: the worker idles awaiting input between turns; no
   respawn per reply.
 
+A permission question waits in cctui for up to a day, and meanwhile the session's
+own terminal does not show it: answer it in cctui, or press Esc there to stop the turn.
+
 ### `oneshot` — `claude -p … --resume` per turn
 
 Driver: `oneshot.rs` (`OneshotDriver`). Each **turn** is a fresh, transient
@@ -66,7 +69,7 @@ Driver: `headless.rs` (`SdkDriver`). The daemon owns **one long-lived** `claude
 - **Spawn:** launch the persistent child with the pre-minted `--session-id` and
   send the first user turn on stdin.
 - **Reply / SendMessage:** write a `{"type":"user",…}` envelope to the child's
-  stdin — **no respawn**. The `result` frame is a *turn boundary*, not process
+  stdin — **no respawn**. The `result` frame is a _turn boundary_, not process
   exit; the child stays alive awaiting the next stdin turn.
 - **Interrupt:** `control_request{subtype:"interrupt"}` on stdin (child stays
   alive).
@@ -92,19 +95,19 @@ cards.
 
 ## 2. Fidelity matrix
 
-| Capability | `bg` | `oneshot` | `sdk` |
-|---|---|---|---|
-| Multi-turn without respawn | Yes (idle PTY worker) | **No** — new `claude -p` child per turn (`--resume`) | Yes (persistent child; `result` = turn boundary) |
-| Native `TokenUsage` events | Yes (transcript tail → `transcript::parse_line`) | Yes (assistant frames → shared codec) | Yes (assistant frames → shared codec) |
-| Native `SessionModel` events | Yes (transcript) | Yes (`system`/init + per-assistant model) | Yes (`system`/init + per-assistant model) |
-| Permissions / Ask / Plan | `--settings` hook + PTY keystroke fallback | `--settings` hook only (no PTY fallback) | `--settings` hook only (no PTY fallback) |
-| Interrupt | control socket / worker | terminate the in-flight `-p` child (== Kill) | `control_request{interrupt}` (child stays alive) |
-| Fork | Yes | `--resume <parent> --fork-session --session-id <child>` | `--resume <parent> --fork-session --session-id <child>` |
-| Resume | Yes (from `state.json` / `--resume`) | Yes (`--resume`, no-op empty turn) | Yes (cold-launch `--resume`, no user turn) |
-| SetModel in place | No — fork to change model | No — fork to change model | **Yes** (model only; effort-only → fork) |
-| Crash recovery | daemon supervises worker | none needed (child is per-turn) | on-demand cold-resume w/ fresh gateway env |
-| `state.json` dependency | **Yes** (status + resume + cwd) | **No** | **No** |
-| Transcript-file dependency | **Yes** (event source) | No (events from stdout) | No (events from stdout) |
+| Capability                   | `bg`                                             | `oneshot`                                               | `sdk`                                                   |
+| ---------------------------- | ------------------------------------------------ | ------------------------------------------------------- | ------------------------------------------------------- |
+| Multi-turn without respawn   | Yes (idle PTY worker)                            | **No** — new `claude -p` child per turn (`--resume`)    | Yes (persistent child; `result` = turn boundary)        |
+| Native `TokenUsage` events   | Yes (transcript tail → `transcript::parse_line`) | Yes (assistant frames → shared codec)                   | Yes (assistant frames → shared codec)                   |
+| Native `SessionModel` events | Yes (transcript)                                 | Yes (`system`/init + per-assistant model)               | Yes (`system`/init + per-assistant model)               |
+| Permissions / Ask / Plan     | `--settings` hook + PTY keystroke fallback       | `--settings` hook only (no PTY fallback)                | `--settings` hook only (no PTY fallback)                |
+| Interrupt                    | control socket / worker                          | terminate the in-flight `-p` child (== Kill)            | `control_request{interrupt}` (child stays alive)        |
+| Fork                         | Yes                                              | `--resume <parent> --fork-session --session-id <child>` | `--resume <parent> --fork-session --session-id <child>` |
+| Resume                       | Yes (from `state.json` / `--resume`)             | Yes (`--resume`, no-op empty turn)                      | Yes (cold-launch `--resume`, no user turn)              |
+| SetModel in place            | No — fork to change model                        | No — fork to change model                               | **Yes** (model only; effort-only → fork)                |
+| Crash recovery               | daemon supervises worker                         | none needed (child is per-turn)                         | on-demand cold-resume w/ fresh gateway env              |
+| `state.json` dependency      | **Yes** (status + resume + cwd)                  | **No**                                                  | **No**                                                  |
+| Transcript-file dependency   | **Yes** (event source)                           | No (events from stdout)                                 | No (events from stdout)                                 |
 
 ---
 
@@ -125,6 +128,7 @@ property of the account/gateway, and must be confirmed first-hand.
 ### Historical context (why `bg` was chosen)
 
 The worker moved from `claude -p` to `claude --bg` for two reasons:
+
 1. **Observability** — `-p` never registered in `state.json`, so no transcript
    surfaced. Stream-json output now gives the daemon structured events directly,
    removing this reason for the headless modes.
@@ -155,11 +159,11 @@ numbers until it is. Method:
 
 ### Results (to be measured)
 
-| Mode | Metered pool observed | Usage-window delta | Notes |
-|---|---|---|---|
-| `bg` | _to be measured_ | _to be measured_ | baseline |
-| `oneshot` | _to be measured_ | _to be measured_ | |
-| `sdk` | _to be measured_ | _to be measured_ | |
+| Mode      | Metered pool observed | Usage-window delta | Notes    |
+| --------- | --------------------- | ------------------ | -------- |
+| `bg`      | _to be measured_      | _to be measured_   | baseline |
+| `oneshot` | _to be measured_      | _to be measured_   |          |
+| `sdk`     | _to be measured_      | _to be measured_   |          |
 
 ---
 
@@ -201,7 +205,7 @@ soft-limit and usage windows keep working across modes.
   `sdk` now consume it. Cosmetic — update the comment.
 - **`stream_event` deltas are intentionally dropped** (the coalesced
   `assistant` frame is the source of truth). No token impact, but note that any
-  usage that ever appeared *only* on a delta would be missed.
+  usage that ever appeared _only_ on a delta would be missed.
 - **`sdk` `can_use_tool` stdio channel** is not wired — permissions go through
   the shared `--settings` hook path instead. No token/model parity impact;
   noted for completeness.
@@ -233,14 +237,14 @@ measurement is done — and re-check if the billing split un-pauses.
 Claude Code 2.1.318, codex-cli 0.166.0. Codex cases run against a scripted mock Responses API, with hooks injected the way the daemon
 does it (`thread/start` `params.config.hooks` + `bypass_hook_trust = true`).
 
-| # | Question | Claude Code | Codex | Workaround |
-|---|---|---|---|---|
-| 1 | Spawned agents run the parent's hooks | **Yes**: an Agent-tool subagent's Bash fires the `--settings` PreToolUse (with `agent_id`) and is blocked | **Yes**: a `spawn_agent` child inherits `params.config.hooks` and `bypass_hook_trust`; its PreToolUse fires (parent `session_id`, child `agent_id`) and exit 2 blocks. A repo-defined agent role whose `config_file` sets `features.hooks = false` does not shed them | none needed |
-| 2 | Injected hooks add to, or replace, file hooks | Add: `--settings` hooks and project hooks both run | Add: user `hooks.json`, project `.codex/hooks.json` and injected hooks (source `sessionFlags`) all run. `bypass_hook_trust` also runs **untrusted** user/project hooks. **Not add-only**: `features.hooks = false` in a trusted project's `.codex/config.toml`, or in `$CODEX_HOME/config.toml`, drops every hook including the injected ones (an untrusted project's config is ignored) | send `features.hooks = true` in `params.config` (or launch with `--enable hooks`); both outrank project and user config |
-| 3 | A repo/user setting switches off `--settings` hooks | **Yes, hole**: `disableAllHooks: true` in project `settings.json`, `settings.local.json` or user `settings.json` silences them. `allowManagedHooksOnly` in a project file is ignored | n/a (see row 2) | put `"disableAllHooks": false` in the `--settings` file (outranks project/local/user); `--setting-sources` also excludes the offending layer |
-| 4 | Codex JSON decisions match Claude's | reference behaviour | PreToolUse `permissionDecision: "deny"` blocks and feeds the reason to the model. `additionalContext` reaches the model from SessionStart, UserPromptSubmit and PostToolUse. Stop `decision: "block"` continues the turn (second Stop has `stop_hook_active`). **`"ask"` is unsupported and fails open: the tool runs.** A hook that exits 1 or prints invalid JSON also fails open | map `ask` → `deny` in the Codex converter; shims must exit 2 on internal errors |
-| 5 | MCP tool calls reach PreToolUse | supported (not re-probed) | **Yes**: `tool_name: "mcp__<server>__<tool>"`; exit 2 and JSON deny both stop the call before the server sees it. **Hole**: `write_stdin` into an interactive `exec_command` session never fires PreToolUse, so a `Bash` content guard sees `bash -i` but not the commands typed into it | No launch switch removes `write_stdin` while a shell tool exists: `features.unified_exec = false` falls back to the model's catalog shell type, which is still `exec_command` + `write_stdin`, and only `features.shell_tool = false` (no shell at all) drops it. Codex rejects non-empty `write_stdin` into a session opened with `tty: false`, so next to every shell guard the converter adds `cctui-daemon hook-shim no-interactive-shell`, which refuses commands that open an interactive program (steering) |
-| 6 | The agent edits hook config mid-session | **Hole**: an agent-written `disableAllHooks: true` in `.claude/settings.json` takes effect on the **next turn of the same process** and on every `--resume`. The `--settings` file is not reloaded in-process but is re-read by every relaunch, and it sits agent-writable in `~/.config/cctui/hook-settings-<short>.json` | Hooks are snapshotted per thread at `thread/start`: mid-thread edits (adding or disabling) do nothing. Every **new thread** on the same app-server reads the edited project/`$CODEX_HOME` config, so an agent-written `features.hooks = false` persists to future sessions | Claude: `"disableAllHooks": false` in `--settings`, and regenerate the settings file on every launch/resume (or pass it as inline JSON). Codex: `features.hooks = true` in `params.config` |
+| #   | Question                                            | Claude Code                                                                                                                                                                                                                                                                                                                | Codex                                                                                                                                                                                                                                                                                                                                                                                    | Workaround                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| --- | --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1   | Spawned agents run the parent's hooks               | **Yes**: an Agent-tool subagent's Bash fires the `--settings` PreToolUse (with `agent_id`) and is blocked                                                                                                                                                                                                                  | **Yes**: a `spawn_agent` child inherits `params.config.hooks` and `bypass_hook_trust`; its PreToolUse fires (parent `session_id`, child `agent_id`) and exit 2 blocks. A repo-defined agent role whose `config_file` sets `features.hooks = false` does not shed them                                                                                                                    | none needed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| 2   | Injected hooks add to, or replace, file hooks       | Add: `--settings` hooks and project hooks both run                                                                                                                                                                                                                                                                         | Add: user `hooks.json`, project `.codex/hooks.json` and injected hooks (source `sessionFlags`) all run. `bypass_hook_trust` also runs **untrusted** user/project hooks. **Not add-only**: `features.hooks = false` in a trusted project's `.codex/config.toml`, or in `$CODEX_HOME/config.toml`, drops every hook including the injected ones (an untrusted project's config is ignored) | send `features.hooks = true` in `params.config` (or launch with `--enable hooks`); both outrank project and user config                                                                                                                                                                                                                                                                                                                                                                                            |
+| 3   | A repo/user setting switches off `--settings` hooks | **Yes, hole**: `disableAllHooks: true` in project `settings.json`, `settings.local.json` or user `settings.json` silences them. `allowManagedHooksOnly` in a project file is ignored                                                                                                                                       | n/a (see row 2)                                                                                                                                                                                                                                                                                                                                                                          | put `"disableAllHooks": false` in the `--settings` file (outranks project/local/user); `--setting-sources` also excludes the offending layer                                                                                                                                                                                                                                                                                                                                                                       |
+| 4   | Codex JSON decisions match Claude's                 | reference behaviour                                                                                                                                                                                                                                                                                                        | PreToolUse `permissionDecision: "deny"` blocks and feeds the reason to the model. `additionalContext` reaches the model from SessionStart, UserPromptSubmit and PostToolUse. Stop `decision: "block"` continues the turn (second Stop has `stop_hook_active`). **`"ask"` is unsupported and fails open: the tool runs.** A hook that exits 1 or prints invalid JSON also fails open      | map `ask` → `deny` in the Codex converter; shims must exit 2 on internal errors                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| 5   | MCP tool calls reach PreToolUse                     | supported (not re-probed)                                                                                                                                                                                                                                                                                                  | **Yes**: `tool_name: "mcp__<server>__<tool>"`; exit 2 and JSON deny both stop the call before the server sees it. **Hole**: `write_stdin` into an interactive `exec_command` session never fires PreToolUse, so a `Bash` content guard sees `bash -i` but not the commands typed into it                                                                                                 | No launch switch removes `write_stdin` while a shell tool exists: `features.unified_exec = false` falls back to the model's catalog shell type, which is still `exec_command` + `write_stdin`, and only `features.shell_tool = false` (no shell at all) drops it. Codex rejects non-empty `write_stdin` into a session opened with `tty: false`, so next to every shell guard the converter adds `cctui-daemon hook-shim no-interactive-shell`, which refuses commands that open an interactive program (steering) |
+| 6   | The agent edits hook config mid-session             | **Hole**: an agent-written `disableAllHooks: true` in `.claude/settings.json` takes effect on the **next turn of the same process** and on every `--resume`. The `--settings` file is not reloaded in-process but is re-read by every relaunch, and it sits agent-writable in `~/.config/cctui/hook-settings-<short>.json` | Hooks are snapshotted per thread at `thread/start`: mid-thread edits (adding or disabling) do nothing. Every **new thread** on the same app-server reads the edited project/`$CODEX_HOME` config, so an agent-written `features.hooks = false` persists to future sessions                                                                                                               | Claude: `"disableAllHooks": false` in `--settings`, and regenerate the settings file on every launch/resume (or pass it as inline JSON). Codex: `features.hooks = true` in `params.config`                                                                                                                                                                                                                                                                                                                         |
 
 **Verdict.** As shipped today, inherited hooks are **steering, not enforcement**, on both harnesses: a repo,
 user or agent-written setting turns them off (Claude rows 3 and 6, Codex rows 2 and 6). With the row workarounds applied,
@@ -259,11 +263,11 @@ the call run. A deny, an `ask`, an unset `CCTUI_GUARD_URL`, an unreachable or hu
 deny reason reaches the model verbatim, which is the steering channel. Only Claude's shim can also just
 watch: then it refuses nothing and stops nothing, whatever fails.
 
-| Shim | Seam | Covers | Blocks with |
-|---|---|---|---|
-| `opencode/plugins/cctui-guard.js` | `tool.execute.before` plugin, `dialect=opencode` | every OpenCode tool. Built-in names are sent as Claude's (`bash` → `Bash`, `edit` → `Edit`, …, `filePath` also as `file_path`) so guard rules match. MCP tools pass through unchanged | a thrown `Error` whose message is the reason |
-| `codex/pretool.sh` | `PreToolUse` in `$CODEX_HOME/hooks.json`, no matcher, `dialect=codex` | `Bash`, `apply_patch`, `mcp__<server>__<tool>`, verbatim | exit 2, reason on stderr. `ask` is never emitted (row 4) |
-| `claude/pretool.sh` | `PreToolUse` command hook, `dialect=claude` | every Claude tool | exit 2, reason on stderr. The worker registers it **watching** by default: what a step forbids is logged as `WATCH [Step n] … would be refused` and as verdict `watch` in the decision log, but runs. `CCTUI_GUARD_CLAUDE=enforce` in the pod's environment refuses it |
+| Shim                              | Seam                                                                  | Covers                                                                                                                                                                                | Blocks with                                                                                                                                                                                                                                                            |
+| --------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `opencode/plugins/cctui-guard.js` | `tool.execute.before` plugin, `dialect=opencode`                      | every OpenCode tool. Built-in names are sent as Claude's (`bash` → `Bash`, `edit` → `Edit`, …, `filePath` also as `file_path`) so guard rules match. MCP tools pass through unchanged | a thrown `Error` whose message is the reason                                                                                                                                                                                                                           |
+| `codex/pretool.sh`                | `PreToolUse` in `$CODEX_HOME/hooks.json`, no matcher, `dialect=codex` | `Bash`, `apply_patch`, `mcp__<server>__<tool>`, verbatim                                                                                                                              | exit 2, reason on stderr. `ask` is never emitted (row 4)                                                                                                                                                                                                               |
+| `claude/pretool.sh`               | `PreToolUse` command hook, `dialect=claude`                           | every Claude tool                                                                                                                                                                     | exit 2, reason on stderr. The worker registers it **watching** by default: what a step forbids is logged as `WATCH [Step n] … would be refused` and as verdict `watch` in the decision log, but runs. `CCTUI_GUARD_CLAUDE=enforce` in the pod's environment refuses it |
 
 The worker entrypoint installs the shims only when the guard is running, since they
 would block every tool without one. Claude's is part of the image's managed settings (`/etc/claude-code/managed-settings.json`), which outrank every other settings file and which the agent can't write; it asks the guard on the socket `/var/run/workflow-guard/guard.sock`. An image without that file gets the hook in `settings.json`, beside the hooks of the context pack. It copies the plugin into `OPENCODE_CONFIG_DIR`, because OpenCode sessions get an
@@ -281,7 +285,7 @@ Remaining Codex gaps:
   only: any program can read a tty, so commands typed into one stay unchecked.
 - A user `hooks.json` hook only runs once Codex trusts it. The daemon sends `bypass_hook_trust` with every
   session that carries hook rules, and the server puts at least its own "no direct harness" rule into every
-  launch, so the shim runs. The session's header would say *unchecked* if it did not.
+  launch, so the shim runs. The session's header would say _unchecked_ if it did not.
 - How Codex treats a hook it kills on its own timeout was not probed. The shim's 10 s curl timeout keeps
   it well under the hook timeout.
 

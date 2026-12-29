@@ -1,6 +1,6 @@
 //! Per-session messaging, scheduling, pins and read-state routes.
 
-use super::{GET, sess_read, sess_write};
+use super::{GET, SPEAKS, SPEAKS_OR_CLIENT, sess_read, sess_write};
 use crate::authz::Routes;
 use axum::http::Method;
 use cctui_server_kernel::authz::Authn;
@@ -12,7 +12,7 @@ pub(super) fn register(r: Routes) -> Routes {
         "/sessions/{id}/message",
         post(cctui_server_sessions::routes::sessions::send_message::<crate::state::AppState>),
         Authn::Bearer,
-        sess_write(),
+        SPEAKS_OR_CLIENT,
     )
     .add(
         &[Method::POST],
@@ -26,7 +26,7 @@ pub(super) fn register(r: Routes) -> Routes {
         "/sessions/{id}/auto-followup",
         put(cctui_server_sessions::auto_followup::put_override::<crate::state::AppState>),
         Authn::Bearer,
-        sess_write(),
+        SPEAKS,
     )
     .add(
         &[GET],
@@ -43,14 +43,14 @@ pub(super) fn register(r: Routes) -> Routes {
                 cctui_server_sessions::routes::scheduled_messages::cancel::<crate::state::AppState>,
             )),
         Authn::Bearer,
-        sess_write(),
+        SPEAKS,
     )
     .add(
         &[Method::POST],
         "/sessions/{id}/messages/scheduled/{queue_id}/send-now",
         post(cctui_server_sessions::routes::scheduled_messages::send_now::<crate::state::AppState>),
         Authn::Bearer,
-        sess_write(),
+        SPEAKS,
     )
     .add(
         &[Method::POST],

@@ -6,11 +6,11 @@
 	import type { UserActionStatus } from '@bindings/UserActionStatus';
 	import type { AnswerUserActionRequest } from '@bindings/AnswerUserActionRequest';
 	import type { UserActionAnswered } from '@bindings/UserActionAnswered';
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { errMessage } from '#lib/api.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import UserActionOptions from './UserActionOptions.svelte';
-	import { foldOf, rememberFold } from './conversation/needsYouFold';
+	import { leftOpen, rememberOpen } from './conversation/needsYouFold';
 	import { groupUserActions } from './conversation/userActions';
 
 	let {
@@ -30,7 +30,7 @@
 		onundo: (id: string) => Promise<UserActionAnswered>;
 		/** How long Undo is offered. */
 		undoMs?: number;
-		/** The session its fold is remembered for; without one it starts open. */
+		/** The session it starts closed for, or as it was left; without one it starts open. */
 		scope?: string;
 	} = $props();
 
@@ -86,14 +86,17 @@
 	const groups = $derived(groupUserActions(actions, settling));
 	let showAll = $state(false);
 
-	let folded = $derived(foldOf(scope));
-	const blockingIds = $derived(groups?.open.filter((a) => a.blocking).map((a) => a.id) ?? []);
-	/** A blocking item that came after the fold opens the card again. */
-	const open = $derived(!folded || blockingIds.some((id) => !folded?.includes(id)));
+	let open = $derived(!scope || leftOpen(scope));
 
-	function setOpen(next: boolean) {
-		folded = next ? null : blockingIds;
-		rememberFold(scope, folded);
+	let fold = $state<HTMLElement>();
+
+	async function setOpen(next: boolean) {
+		open = next;
+		if (scope) rememberOpen(scope, next);
+		if (!next) return;
+		await tick();
+		// The card is last in the transcript: its list opens below the visible end.
+		fold?.scrollIntoView({ block: 'nearest' });
 	}
 
 	const visible = $derived.by(() => {
@@ -165,7 +168,7 @@
 
 {#if groups}
 	<Card padding="sm" style="margin:var(--sp-2) 0">
-		<div class="ua-fold">
+		<div class="ua-fold" bind:this={fold}>
 			<Disclosure size="compact" chevron="start" flush {open} onchange={setOpen}>
 				{#snippet header()}
 					<div class="ua-head">
@@ -232,6 +235,9 @@
 {/if}
 
 <style>
+	.ua-fold {
+		scroll-margin-block: var(--sp-6);
+	}
 	.ua-head {
 		display: flex;
 		align-items: center;

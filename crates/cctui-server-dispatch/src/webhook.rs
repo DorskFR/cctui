@@ -116,6 +116,7 @@ pub async fn register(
 ) -> Option<DateTime<Utc>> {
     if let Err(reason) = validate_notify_url(notify_url).await {
         tracing::warn!(%session_id, "refusing completion webhook with unsafe notify_url: {reason}");
+        state.notify(refused_callback(session_id, ctx.user_id, notify_url, &reason));
         return None;
     }
     let res: Result<Option<(DateTime<Utc>, bool)>, sqlx::Error> = sqlx::query_as(
@@ -336,6 +337,28 @@ pub async fn queue_outcome(
     .execute(pool)
     .await?;
     Ok(res.rows_affected() == 1)
+}
+
+/// Freeze the death of a run that has neither a session nor a workload as its callback, due now.
+///
+/// # Errors
+/// The update failed.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub(crate) async fn queue_death(
+    exec: impl sqlx::PgExecutor<'_>,
+    session_id: &str,
+    reason: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE session_webhooks \
+         SET payload = jsonb_set($2::jsonb, '{task_id}', to_jsonb(task_id)), next_attempt_at = now() \
+         WHERE session_id = $1 AND payload IS NULL AND state = 'pending'",
+    )
+    .bind(session_id)
+    .bind(build_payload("", reason))
+    .execute(exec)
+    .await
+    .map(drop)
 }
 
 /// Hex HMAC-SHA256 of `body` under `secret`, for the `X-CCTUI-Signature` header.
@@ -626,12 +649,38 @@ fn refused_for_good(status: reqwest::StatusCode) -> bool {
         && status != reqwest::StatusCode::TOO_MANY_REQUESTS
 }
 
-/// Tells the dispatch's owner that whoever waits for this run heard nothing.
-fn lost_callback(row: &PendingRow, attempts: i32, err: &str) -> DispatchNotification {
-    let host = reqwest::Url::parse(&row.notify_url)
+/// The host alone: the rest of the URL may carry the secret of whoever waits there.
+fn host_of(url: &str) -> String {
+    reqwest::Url::parse(url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_owned))
-        .unwrap_or_else(|| "the caller".to_owned());
+        .unwrap_or_else(|| "the caller".to_owned())
+}
+
+/// Tells the dispatch's owner that no run reports to this host. The title is the same for each.
+fn refused_callback(
+    session_id: &str,
+    owner: uuid::Uuid,
+    url: &str,
+    reason: &NotifyUrlError,
+) -> DispatchNotification {
+    let host = host_of(url);
+    DispatchNotification {
+        event: DispatchEvent::CallbackRefused,
+        session_id: session_id.to_owned(),
+        title: format!("Lost jobs are not reported to {host}"),
+        message: format!(
+            "The address {reason}. If it is yours, add {host} and its port to \
+             CCTUI_WEBHOOK_ALLOWED_HOSTS on the server.\nsession: {session_id}"
+        ),
+        owner: Some(owner),
+        registered: false,
+    }
+}
+
+/// Tells the dispatch's owner that whoever waits for this run heard nothing.
+fn lost_callback(row: &PendingRow, attempts: i32, err: &str) -> DispatchNotification {
+    let host = host_of(&row.notify_url);
     DispatchNotification {
         event: DispatchEvent::CallbackLost,
         session_id: row.session_id.clone(),
@@ -693,6 +742,18 @@ async fn schedule_retry(state: &impl DispatchContext, row: &PendingRow, err: &st
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refused_callback_names_the_host_and_not_the_secret_in_its_path() {
+        let owner = uuid::Uuid::new_v4();
+        let url = "https://hooks.example.test/resume/s3cret?token=t";
+        let told =
+            |session: &str| super::refused_callback(session, owner, url, &NotifyUrlError::Internal);
+        let (one, two) = (told("s1"), told("s2"));
+        assert_eq!(one.title, two.title, "one notice for all of them");
+        let text = format!("{} {}", one.title, one.message);
+        assert!(text.contains("hooks.example.test") && !text.contains("s3cret"), "{text}");
+    }
+
     use super::{
         DELIVERY_CONCURRENCY, DELIVERY_TIMEOUT, MAX_ATTEMPTS, NotifyUrlError, SWEEP_LIMIT,
         build_payload, claim_due, for_each_bounded, queue_outcome, refused_for_good,

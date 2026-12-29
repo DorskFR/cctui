@@ -134,7 +134,7 @@ case, never a _no-`SESSION_ID`_ case.
 | `CONTEXT_PACK_TOKEN_FROM`      | —                                                                    | Name of an env var holding the pack-clone token, when it differs from the task identity's (e.g. the task identity can't read the pack repo). Resolved before the `GITHUB_TOKEN` fallbacks; keeps a specific identity name out of the image.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `GUARD_RULES_FILE`             | `/opt/context/guard-rules.md`                                        | Guard rules path; defaults into the fetched pack (the override/extend layer).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `GUARD_RULES_BASE`             | —                                                                    | Operator base guard-rules parsed **before** `GUARD_RULES_FILE`. When a pack ships `guard-rules.md`, the entrypoint moves any prior `GUARD_RULES_FILE` here so the pack reuses/extends/overrides it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `CCTUI_GUARD_CLAUDE` | off | Reserved like `CCTUI_GUARD_EXEC`: a dispatch env can't set it. `enforce` refuses Claude's tool calls that a step forbids; anything else only logs them (default) The entrypoint writes it to `/var/run/workflow-guard/claude-mode`, which the agent can only read and the hook reads for each call: `watch` or `enforce` written there from outside the sandbox (`kubectl exec`) changes a running job at once |
+| `CCTUI_GUARD_CLAUDE`           | off                                                                  | Reserved like `CCTUI_GUARD_EXEC`: a dispatch env can't set it. `enforce` refuses Claude's tool calls that a step forbids; anything else only logs them (default) The entrypoint writes it to `/var/run/workflow-guard/claude-mode`, which the agent can only read and the hook reads for each call: `watch` or `enforce` written there from outside the sandbox (`kubectl exec`) changes a running job at once                                                                                                                                                                                                                                                                                                                  |
 | `CCTUI_GUARD_EXEC`             | off                                                                  | `1` (exactly) makes `cctui-guard` authorise every `execve`/`execveat` of the agent tree (see "Exec interception" below). Any other value or unset: off, and the worker runs exactly as without it. Reserved: a dispatch env cannot set it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `CCTUI_LANDLOCK_STRICT`        | strict                                                               | `0` (exactly) lets the supervisor start when the kernel does not enforce Landlock, logging a `WARNING` from both the entrypoint and the supervisor; the agent then runs with seccomp + capability drop but **no filesystem confinement**. Any other value or unset: a kernel without Landlock refuses to start. Per profile or per docker dispatcher (`landlock_strict = false`). Reserved: a dispatch env cannot set it.                                                                                                                                                                                                                                                                                                       |
 | `CCTUI_PREFLIGHT_MODE`         | `enforce`, except `warn` under an explicit `WORKER_NET_MODE=forward` | Pre-flight isolation check mode: `enforce`, `warn` or `off` (see below). An unknown value enforces. Set by the kube dispatcher from `spec.preflight.mode`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -146,12 +146,12 @@ case, never a _no-`SESSION_ID`_ case.
 
 ### Tenant plane (from `TASK_PAYLOAD_JSON`)
 
-| Var                | Meaning                                                                                                                                                                                                                                                                                                                                 |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Var                | Meaning                                                                                                                                                                                                                                                                  |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `TASK_PROMPT_FILE` | Prompt file; searched under `/opt/context/prompts/`, then `/prompts/` (absolute path honored as-is). Drives guard activation. When unset, the entrypoint derives it from `payload.prompt_file`, with or without a pack, so the guard engages on every prompt with rules. |
-| `TASK_IDENTITY`    | Selects the credential env set (`GITHUB_TOKEN_<ID>`, …). Absent ⇒ image default.                                                                                                                                                                                                                                                        |
-| `REPLY_URL`        | Result-callback target (a bearer capability — never logged). Set ⇒ exit trap installed. Its host is always-allowed.                                                                                                                                                                                                                     |
-| `RESULT_FILE`      | Where the session writes its verdict. Default `/tmp/cctui-result.json`.                                                                                                                                                                                                                                                                 |
+| `TASK_IDENTITY`    | Selects the credential env set (`GITHUB_TOKEN_<ID>`, …). Absent ⇒ image default.                                                                                                                                                                                         |
+| `REPLY_URL`        | Result-callback target (a bearer capability — never logged). Set ⇒ exit trap installed. Its host is always-allowed.                                                                                                                                                      |
+| `RESULT_FILE`      | Where the session writes its verdict. Default `/tmp/cctui-result.json`.                                                                                                                                                                                                  |
 
 ### Credential env — placeholders only
 
@@ -233,8 +233,9 @@ the worker container.
    `POST /api/v1/dispatch/redeem`. The server verifies the JWT itself against
    the issuer's JWKS (RS256 or ES256), then the audience, expiry, a lifetime of
    at most an hour, the namespace, and that the pod is `<job>-<5 chars>`, a pod
-   of the registered Job. One redeem per dispatch: a replay, or a pod of another
-   Job, is refused. The proxy keeps the machine key in memory.
+   of the registered Job. One pod per dispatch: any other pod is refused. The
+   same pod may ask again for two minutes, in case the answer was lost, but not
+   once the env below was read. The proxy keeps the machine key in memory.
 3. **Inject.** On connections to the server host the proxy replaces
    `Authorization: Bearer cctui-dispatch-placeholder-key` with the real key
    (other credentials, such as gateway session tokens, pass untouched), swaps
@@ -317,8 +318,8 @@ mirrors the guard's `GET /state` (step, title, allowed/disallowed, valid
 transitions) up to the server on registration and on every change; the webui
 header shows it and can request a move, which the server relays back down as
 a `POST /transition`. Beside the step stands what the guard does about the session's tools, going by the
-calls that reach it (`GET /calls`): *enforced*, *watched*, or *unchecked* when the session ran commands or
-changed files and the guard was not asked, or is no longer asked. Until the first such call it is *not known*. The calls are counted per step, and what a step
+calls that reach it (`GET /calls`): _enforced_, _watched_, or _unchecked_ when the session ran commands or
+changed files and the guard was not asked, or is no longer asked. Until the first such call it is _not known_. The calls are counted per step, and what a step
 refuses, or would refuse while it is only watched, also by the command's or tool's name, with the word its
 `[allowed]` list lacks. These counts go up with the step (`calls`) and are written into the transcript as a
 hidden `cctui/guard-watched` marker, from which `GET /sessions/{id}/guard` answers once the session is over;
@@ -1288,7 +1289,9 @@ use a key of a user account.
 The first declared outcome of a dispatch is the one delivered; later
 declarations still update the session row. A worker lost before declaring one
 still gets the failure body `{ task_id, status: "failed", error }` from the
-death detector.
+death detector. A dispatch with neither `notify_url` nor `reply_url` tells its
+caller nothing: a lost worker shows only on its session and in the failed
+dispatches.
 
 A dispatch with a `reply_url` and no `notify_url` arms the death detector on
 `reply_url`: a worker lost before its exit trap (OOM kill, eviction, a pod that
@@ -1299,7 +1302,9 @@ delivery, since the worker may already have consumed it. Like `notify_url`, it
 must pass the outbound URL guard (`https`, public address); a `reply_url` that
 fails the guard leaves the dispatch with the worker's trap only. An operator
 opens single internal targets with `CCTUI_WEBHOOK_ALLOWED_HOSTS`, a
-comma-separated list of exact `host:port` entries, empty by default. In the UI, only a session whose newest outcome is `result`
+comma-separated list of exact `host:port` entries, empty by default. A public
+name that resolves to a private address inside the network needs an entry too;
+without one the server logs `refusing completion webhook` for each dispatch. In the UI, only a session whose newest outcome is `result`
 sits in Completed, and the headline shows on its row and in its drawer.
 
 ## Session timer (`CctuiTimer`)
@@ -1634,6 +1639,14 @@ counted against the dispatch policy caps, and the dispatch record stays
 `pending`. Retry with the same `session_id`, which joins that run if it
 started (`deduplicated`) and starts it otherwise.
 
+A server that stops while it holds a dispatch for an absent dispatcher answers
+`502` at once: nothing was started. A dispatch still unanswered after 3 minutes,
+because the server or the dispatcher was replaced in between, is settled by
+asking the dispatcher: a worker it runs is followed like any other, one it does
+not run is recorded as failed, announced, and reported to the callback. Should its
+worker start after all, it is followed too: repeat a lost dispatch with the same
+`session_id`, and it joins that run.
+
 A dispatcher configured with `CCTUI_HTTP_DISPATCHERS` gets the key of the run in
 the `X-CCTUI-Dedup-Key` header: a hash, equal for every dispatch sent with the
 same `session_id`, while the `session_id` in its body is new each time unless the
@@ -1936,7 +1949,7 @@ steps, each with a log line:
 | `WARM_REPO_DIR`                                    | overlayfs, else rsync                      | rsync                                                                                                                                                                                                       |
 | Context pack                                       | `/opt/context` re-created, `chown 0:0`     | emptied in place, stays worker-owned: only Landlock keeps it read-only                                                                                                                                      |
 | Pack home bind mounts (`/overlay`)                 | bind-mounted                               | skipped                                                                                                                                                                                                     |
-| `cctui-guard`                                      | runs as root                               | runs as uid 1000, the agent's uid; Landlock keeps the agent's signals and writes away from it                                                                                                                                                                           |
+| `cctui-guard`                                      | runs as root                               | runs as uid 1000, the agent's uid; Landlock keeps the agent's signals and writes away from it                                                                                                               |
 | Repo clone, pack clone, pre-flight probes          | dropped to uid 1000                        | run directly as uid 1000                                                                                                                                                                                    |
 
 ### Entrypoint internals

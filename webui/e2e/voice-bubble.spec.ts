@@ -246,6 +246,39 @@ for (const { name, use } of SIZES) {
 			await expect.poll(() => socks[0].open, { timeout: 25_000 }).toBe(false);
 		});
 
+		test('one button stops the reading on every page, and the agent works on', async ({ page }) => {
+			const socks = await setup(page, { voice: { bargeIn: true } }, [WORK, call(4, 'Home', 1)]);
+			const asked: string[] = [];
+			await goVoice(page, 1);
+			const { ws } = socks[0];
+			ws.onMessage((m) => {
+				if (typeof m === 'string') asked.push(JSON.parse(m).type);
+			});
+			const tell = (msg: object) => ws.send(JSON.stringify(msg));
+			const say = (line_id: string) => {
+				tell({ type: 'speak_start', line_id, text: 'Two things are left. '.repeat(4), session_id: WORK.id });
+				ws.send(REPLY);
+				tell({ type: 'speak_end', line_id });
+			};
+			const stop = page.locator('[data-journey="voice-stop"]').getByRole('button', { name: 'Stop reading' });
+			await expect(stop).toHaveCount(0);
+			for (const [turn, path] of [at(1), at(7), '/settings'].entries()) {
+				await visit(page, path);
+				for (const i of [1, 2, 3, 4]) say(`${2 * turn + 1}.${i}`);
+				await expect(bubble(page)).toHaveClass(/speaking/, { timeout: 15_000 });
+				await expect(stop).toBeInViewport({ ratio: 1 });
+				expect((await stop.boundingBox())!.height).toBeGreaterThanOrEqual(43.9);
+				if (path !== '/settings') await apart(stop, page.locator('[data-journey="composer"]'));
+				await shot(page, `stop-${turn}`);
+				await stop.click();
+				await expect(stop).toHaveCount(0, { timeout: 1000 });
+				await expect.poll(() => asked.filter((type) => type === 'skip').length).toBe(turn + 1);
+			}
+			expect(asked).not.toContain('interrupt');
+			expect(socks[0].open).toBe(true);
+			await expect(bubble(page)).toBeVisible();
+		});
+
 		test('three sessions: a tap, a spoken switch, an unclear call', async ({ page }) => {
 			const socks = await setup(page, {}, [WORK, call(4, 'Home', 1), call(7, 'Nova', 2)]);
 			const asked: { type: string; session_id?: string; sessions?: { name: string }[] }[] = [];

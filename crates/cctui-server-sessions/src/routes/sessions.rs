@@ -3932,7 +3932,6 @@ pub async fn send_message<S: SessionsContext>(
     Json(req): Json<MessageRequest>,
 ) -> Result<(StatusCode, Json<cctui_proto::api::SpawnResponse>), AppError> {
     let kind = kind.map(|Extension(kind)| kind);
-    crate::routes::spawn::log_key("message", kind.as_ref(), &ctx);
     let client = kind.as_ref().and_then(crate::auth::KeyKind::client);
     if let Some(key) = client {
         // It would be sent after the key has ended.

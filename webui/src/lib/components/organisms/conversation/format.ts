@@ -113,8 +113,10 @@ function isPeerPreamble(line: string): boolean {
 }
 
 // The text the gateway's tool guard puts in place of a call it refused
-// (`toolguard::explanation`). The harness stores it as assistant prose.
-const TOOL_BLOCK_RE = /^⛔ cctui blocked an? (.+?) call: it contains a forbidden term \("([^"]*)"\)/;
+// (`toolguard::explanation`). The harness stores it as assistant prose. A line
+// for the model may stand in front.
+const TOOL_BLOCK_RE =
+	/^(?:⛔ Your [^\n]*\n)?⛔ cctui blocked an? (.+?) call: it contains a forbidden term \("([^"]*)"\)/;
 
 export function parseToolBlock(text: string): { tool: string; term: string } | null {
 	const m = TOOL_BLOCK_RE.exec(text.trimStart());

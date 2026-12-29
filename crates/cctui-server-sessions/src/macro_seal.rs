@@ -41,6 +41,11 @@ pub fn open(data: &mut Value, key: impl Fn() -> Vec<u8>) {
     }
 }
 
+/// Stored settings as anybody but their owner reads them: the masked text alone.
+pub fn mask(data: &mut Value) {
+    items(data).for_each(|item| drop(item.remove(SEALED)));
+}
+
 fn fits(sealed: &str) -> bool {
     let key = vault_key();
     !key.is_empty() && cctui_crypto::opens(sealed, &key)
