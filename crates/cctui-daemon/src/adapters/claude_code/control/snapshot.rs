@@ -440,7 +440,7 @@ impl Driver {
         // snapshot id when no reset has happened. Without this the rotation
         // check below never fires for `/clear` and the message stream silently
         // stops.
-        let registered = self.registered.get(&job.short).cloned();
+        let registered = self.registered.get(&job.short).map(|r| r.session.clone());
         let live_session = on_disk
             .and_then(|s| s.resume_session_id.as_deref())
             .or(registered.as_deref())
@@ -556,7 +556,7 @@ impl Driver {
             // The roster says `active` here, and the server drops the prompt of a worker that is
             // not blocked.
             (Some("blocked".to_owned()), job.state.clone())
-        } else if turn_ended {
+        } else if turn_ended || self.rests(job, &local_id) {
             (Some("idle".to_owned()), Some("done".to_owned()))
         } else {
             (job.tempo.clone(), job.state.clone())

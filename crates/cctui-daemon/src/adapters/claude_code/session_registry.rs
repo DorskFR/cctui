@@ -17,6 +17,19 @@ pub struct Entry {
     pub job_id: Option<String>,
     pub proc_start: Option<String>,
     pub session_id: Option<String>,
+    /// `busy`, `waiting`, `idle`, or `shell` while a background command
+    /// outlives the turn.
+    pub status: Option<String>,
+    /// Milliseconds since the epoch.
+    pub status_updated_at: Option<i64>,
+}
+
+/// What a worker's own entry says of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registered {
+    pub session: String,
+    /// Since when it has nothing to do, in milliseconds since the epoch.
+    pub idle_since: Option<i64>,
 }
 
 impl Entry {
@@ -68,8 +81,8 @@ pub fn live_pid_for_job(dir: &Path, job_id: &str) -> Option<i32> {
 pub fn conversations<'a>(
     dir: &Path,
     workers: impl Iterator<Item = (&'a str, i32)>,
-) -> std::collections::HashMap<String, String> {
-    let mut claims: std::collections::HashMap<String, Vec<(i32, String)>> =
+) -> std::collections::HashMap<String, Registered> {
+    let mut claims: std::collections::HashMap<String, Vec<(i32, Registered)>> =
         std::collections::HashMap::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -79,11 +92,13 @@ pub fn conversations<'a>(
         let Ok(raw) = std::fs::read(&path) else { continue };
         let Ok(parsed) = serde_json::from_slice::<Entry>(&raw) else { continue };
         let Some(pid) = parsed.pid_of(&path) else { continue };
+        let idle_since =
+            parsed.status_updated_at.filter(|_| parsed.status.as_deref() == Some("idle"));
         let (Some(job), Some(session)) = (parsed.job_id, parsed.session_id) else { continue };
         if uuid::Uuid::parse_str(&session).is_ok()
             && !(Worker { pid, start: parsed.proc_start }).is_gone()
         {
-            claims.entry(job).or_default().push((pid, session));
+            claims.entry(job).or_default().push((pid, Registered { session, idle_since }));
         }
     }
     workers
@@ -213,7 +228,9 @@ mod tests {
             format!(r#"{{"pid":{pid},"jobId":"{job}","sessionId":"{session}","startedAt":{at}}}"#)
         };
         let of = |job: &'static str, terminal: i32| {
-            conversations(tmp.path(), std::iter::once((job, terminal))).remove(job)
+            conversations(tmp.path(), std::iter::once((job, terminal)))
+                .remove(job)
+                .map(|r| r.session)
         };
         write(tmp.path(), "1.json", &entry(me, "aaaa0001", &mine, 1));
         write(tmp.path(), "2.json", &entry(1, "aaaa0001", &foreign, 9));

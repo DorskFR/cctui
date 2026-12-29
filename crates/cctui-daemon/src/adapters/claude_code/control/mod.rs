@@ -506,7 +506,7 @@ pub struct Driver {
     transcript_locations: HashMap<String, TranscriptLocation>,
     /// The conversation each running worker is in, by short, as the CLI registered it. Read
     /// once per poll.
-    registered: HashMap<String, String>,
+    registered: HashMap<String, super::session_registry::Registered>,
     /// The worker start whose restart mode [`Self::keep_restart_mode`] last looked at.
     mode_seen_at: HashMap<String, (Option<i64>, Option<i64>)>,
     files: file_watch::FileWatch,
