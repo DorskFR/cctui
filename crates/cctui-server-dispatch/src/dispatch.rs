@@ -19,6 +19,8 @@ pub enum DispatchEvent {
     Failed,
     /// The caller's URL never took the result of a run.
     CallbackLost,
+    /// The caller's URL is one the server may not post to.
+    CallbackRefused,
 }
 
 /// Optional host notification; the full host retains its configured delivery.
@@ -1389,8 +1391,8 @@ pub struct Pending<'a> {
     pub dedup_key: Option<&'a str>,
 }
 
-/// Record a dispatch about to be sent, dropping pending rows no dispatcher
-/// answered within a day.
+/// Record a dispatch about to be sent. One never answered is settled by
+/// [`crate::unanswered::sweep`].
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -1401,9 +1403,7 @@ pub async fn track_pending(
     p: &Pending<'_>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "WITH stale AS ( \
-           DELETE FROM dispatch_pending WHERE created_at < now() - interval '1 day') \
-         INSERT INTO dispatch_pending \
+        "INSERT INTO dispatch_pending \
            (request_id, session_id, dispatcher_name, dispatcher_id, dedup_key) \
          VALUES ($1, $2, $3, $4, $5)",
     )
@@ -1508,8 +1508,9 @@ pub async fn reconcile_unconfirmed(
         records::delete(&mut *tx, sid).await?;
     } else {
         let advanced = sqlx::query(
-            "UPDATE dispatch_records SET outcome = $2, detail = $3 \
-             WHERE session_id = $1 AND outcome = 'pending'",
+            // `failed` beside a pending row: reported lost, and answered after all.
+            "UPDATE dispatch_records SET outcome = $2, detail = $3, end_reason = NULL \
+             WHERE session_id = $1 AND outcome IN ('pending', 'failed')",
         )
         .bind(sid)
         .bind(if refused.is_some() { "refused" } else { "forwarded" })

@@ -155,6 +155,7 @@ pub async fn sweep_unlocked(state: &impl DispatchLivenessContext) {
     if let Err(err) = dispatch_records::mark_registered(state.dispatch_pool()).await {
         tracing::warn!(%err, "dispatch record registration sweep failed");
     }
+    crate::unanswered::sweep(state).await;
     match live_handles(state.dispatch_pool()).await {
         Ok(rows) => {
             futures_util::stream::iter(rows)
@@ -301,7 +302,7 @@ const fn is_failure(end_reason: SessionEndReason) -> bool {
 
 /// The dispatch's name, else its session's, else the short session id.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
-async fn dispatch_label(pool: &sqlx::PgPool, session_id: &str) -> String {
+pub(crate) async fn dispatch_label(pool: &sqlx::PgPool, session_id: &str) -> String {
     let name: Option<String> = sqlx::query_scalar(
         "SELECT COALESCE((SELECT name FROM dispatch_records WHERE session_id = $1), \
                          (SELECT session_name FROM sessions WHERE id = $1))",
@@ -316,14 +317,14 @@ async fn dispatch_label(pool: &sqlx::PgPool, session_id: &str) -> String {
     name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| session_id.chars().take(8).collect())
 }
 
-struct Failure<'a> {
-    session_id: &'a str,
-    owner: Option<Uuid>,
-    label: &'a str,
+pub(crate) struct Failure<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) owner: Option<Uuid>,
+    pub(crate) label: &'a str,
 }
 
 impl Failure<'_> {
-    fn notification(
+    pub(crate) fn notification(
         &self,
         end_reason: SessionEndReason,
         detail: &str,
