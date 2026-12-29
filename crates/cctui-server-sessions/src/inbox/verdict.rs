@@ -194,8 +194,9 @@ pub async fn apply(
             "UPDATE inbox_events e \
              SET delivery_verdict = 'confirmed', \
                  last_error = CASE WHEN e.status = 'delivered' THEN NULL ELSE e.last_error END \
-             FROM inbox_lanes l JOIN sessions s ON s.id = COALESCE(e.delivered_session_id, l.session_id) \
-             WHERE l.id = e.lane_id AND e.command_id = $1 AND s.machine_uuid = $2 \
+             FROM inbox_lanes l, sessions s \
+             WHERE l.id = e.lane_id AND s.id = COALESCE(e.delivered_session_id, l.session_id) \
+               AND e.command_id = $1 AND s.machine_uuid = $2 \
                AND e.status IN ('claimed', 'delivered')",
         )
         .bind(command_id)

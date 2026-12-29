@@ -161,6 +161,20 @@ impl Fixture {
 const DUE_NOW: &str = "UPDATE inbox_events SET next_attempt_at = now() WHERE lane_id = $1";
 
 #[tokio::test]
+async fn successful_non_inbox_command_acknowledgement_is_ignored() {
+    use super::verdict::{Applied, apply};
+
+    let Some(lane) = Fixture::seed("inbox_verdict_unrelated_ack").await else { return };
+    let launch_command = Uuid::new_v4();
+    assert_eq!(
+        apply(&lane.state.pool, lane.machine, launch_command, true, None).await.unwrap(),
+        Applied::Unknown,
+    );
+    let row = lane.row().await;
+    assert_eq!((row.status.as_str(), row.verdict, row.attempts), ("pending", None, 0));
+}
+
+#[tokio::test]
 async fn an_idle_working_session_receives_its_due_timer_once() {
     let Some(mut lane) = Fixture::seed("inbox_finished_turn_wake").await else { return };
     lane.exec(
