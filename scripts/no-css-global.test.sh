@@ -25,7 +25,7 @@ git init -q -b main
 git config user.email t@example.com
 git config user.name t
 git config commit.gpgsign false
-# An inherited hooksPath (lefthook) would print on every scratch commit.
+# An inherited hooksPath would print on every scratch commit.
 git config core.hooksPath /dev/null
 mkdir -p webui/src
 write() {

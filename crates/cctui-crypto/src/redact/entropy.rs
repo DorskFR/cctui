@@ -100,6 +100,27 @@ const WORDY_PERCENT: usize = 40;
 /// of the host.
 const LINK_HOSTS: [&str; 2] = ["://docs.google.", "://drive.google."];
 
+/// Whether the run is all of `com/archives/CHANNEL/pDIGITS` in a link to a chat message,
+/// `https://TEAM.slack.com/...`: two ids that open nothing without a login.
+fn is_chat_link(before: &str, run: &str) -> bool {
+    let is_id = |id: &str, len: std::ops::RangeInclusive<usize>, of: fn(&u8) -> bool| {
+        len.contains(&id.len()) && id.as_bytes().iter().all(of)
+    };
+    let Some((channel, message)) =
+        run.strip_prefix("com/archives/").and_then(|r| r.split_once("/p"))
+    else {
+        return false;
+    };
+    let Some((_, team)) = before.strip_suffix(".slack.").and_then(|b| b.rsplit_once("https://"))
+    else {
+        return false;
+    };
+    channel.starts_with(['C', 'D', 'G'])
+        && is_id(channel, 9..=12, |b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && is_id(message, 16..=16, u8::is_ascii_digit)
+        && is_id(team, 1..=40, |b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
 /// `sha`, `sha256`, `shasum`, `shake256`, but not the start of `shared`.
 fn names_a_digest(label: &str) -> bool {
     DIGEST_LABELS.iter().any(|l| label.contains(l))
@@ -143,6 +164,7 @@ pub fn base64_secret(hay: &str, start: usize, end: usize) -> bool {
     if b.len() < MIN_BASE64_LEN
         || SRI_PREFIXES.iter().any(|p| run.starts_with(p))
         || (run.starts_with("com/") && LINK_HOSTS.iter().any(|host| hay[..start].ends_with(host)))
+        || is_chat_link(&hay[..start], run)
         || in_public_oauth_param(hay, start, end)
     {
         return false;

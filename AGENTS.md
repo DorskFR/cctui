@@ -232,7 +232,9 @@ bumps for a separate follow-up — they belong in the same change as the code.
 - Code changes go through a **branch → PR**, and the **version bump lives in the
   same PR** as the change — not a separate one.
 - Keep PRs focused; reference the relevant ticket in the title where applicable.
-- Let the pre-commit hooks (lefthook) run fmt / check / clippy / lint.
+- The git hooks are listed in `kihon.toml` and run by
+  [kihon](https://github.com/DorskFR/kihon): formats, lint, private names, migrations.
+  Clippy and tests run in CI. `kihon check` runs the push checks without a push.
 - Test fixtures use neutral names such as acme/widgets and /home/alice; a local
   pre-commit check rejects known private names.
 

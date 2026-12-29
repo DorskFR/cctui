@@ -47,6 +47,19 @@ struct Ledger {
     loaded: bool,
 }
 
+impl Ledger {
+    fn edit<R>(&mut self, f: impl FnOnce(&mut HashMap<String, Entry>) -> R) -> R {
+        let out = f(&mut self.entries);
+        prune(&mut self.entries, now());
+        if let Some(path) = &self.store
+            && let Err(err) = persist_to(path, &self.entries)
+        {
+            tracing::warn!(%err, path = %path.display(), "CctuiAgent follow ledger persist failed");
+        }
+        out
+    }
+}
+
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -86,20 +99,11 @@ fn prune(entries: &mut HashMap<String, Entry>, now: i64) {
     entries.retain(|_, e| now - e.touched_at() < RETENTION_SECS);
 }
 
-/// Mutate under the lock, then write the file outside it. Best-effort: a
-/// failed write never fails the call it records.
+/// Mutate and write under one lock: two writes at once would share the temporary
+/// file, and the older one could land last. Best-effort: a failed write never
+/// fails the call it records.
 fn edit<R>(f: impl FnOnce(&mut HashMap<String, Entry>) -> R) -> R {
-    let mut guard = ledger();
-    let out = f(&mut guard.entries);
-    prune(&mut guard.entries, now());
-    let snapshot = guard.store.clone().map(|path| (path, guard.entries.clone()));
-    drop(guard);
-    if let Some((path, entries)) = snapshot
-        && let Err(err) = persist_to(&path, &entries)
-    {
-        tracing::warn!(%err, path = %path.display(), "CctuiAgent follow ledger persist failed");
-    }
-    out
+    ledger().edit(f)
 }
 
 /// A call started following `child` on behalf of `parent`.
@@ -187,6 +191,27 @@ mod tests {
         );
         persist_to(&path, &entries).unwrap();
         assert_eq!(load_from(&path), entries);
+    }
+
+    #[test]
+    fn follows_that_begin_at_once_are_all_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-follows.json");
+        ledger().store = Some(path.clone());
+        let missing: Vec<String> = (0..20)
+            .flat_map(|round| {
+                let children: Vec<_> = (0..8).map(|n| format!("at-once-{round}-{n}")).collect();
+                std::thread::scope(|scope| {
+                    for child in &children {
+                        scope.spawn(|| begin(child, "parent-at-once"));
+                    }
+                });
+                let stored = load_from(&path);
+                children.into_iter().filter(move |child| !stored.contains_key(child))
+            })
+            .collect();
+        ledger().store = None;
+        assert_eq!(missing, Vec::<String>::new());
     }
 
     #[test]
