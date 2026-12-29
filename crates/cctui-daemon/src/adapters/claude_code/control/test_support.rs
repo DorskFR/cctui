@@ -108,7 +108,8 @@ pub(super) fn snap(short: &str, state: &str, name: Option<&str>) -> LiveSnapshot
 pub(super) fn driver() -> (Driver, mpsc::Receiver<AdapterEvent>) {
     let (tx, rx) = mpsc::channel(64);
     let (_cmd_tx, cmd_rx) = mpsc::channel(64);
-    let tmp = tempfile::tempdir().unwrap().keep();
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
     let cfg = DriverConfig {
         poll_interval: Duration::from_millis(50),
         jobs_root: tmp.join("jobs"),
@@ -126,6 +127,7 @@ pub(super) fn driver() -> (Driver, mpsc::Receiver<AdapterEvent>) {
     let mut d = Driver::new(cfg, tx, cmd_rx, CancellationToken::new());
     d.boot_grace = super::boot_grace::BootGrace::new(Duration::ZERO, |_| false);
     d.perm_seq = 0;
+    d.test_dir = Some(dir);
     (d, rx)
 }
 

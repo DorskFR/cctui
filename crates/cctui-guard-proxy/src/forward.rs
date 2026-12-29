@@ -502,8 +502,6 @@ pub mod tests {
         gate: GatePolicy,
     ) -> std::net::SocketAddr {
         let (dir, path) = write_policy(policy_json);
-        // Keep the tempdir alive for the process lifetime of the test.
-        std::mem::forget(dir);
         let policy = Arc::new(PolicyManager::new(&path));
         policy.load().unwrap();
         let listener = ForwardListener::bind("127.0.0.1:0", policy, None, Arc::new(private))
@@ -511,7 +509,10 @@ pub mod tests {
             .unwrap()
             .with_gate(Arc::new(gate));
         let addr = listener.listener.local_addr().unwrap();
-        tokio::spawn(async move { listener.serve().await });
+        tokio::spawn(async move {
+            let _dir = dir;
+            listener.serve().await
+        });
         addr
     }
 
@@ -544,7 +545,6 @@ pub mod tests {
 
     async fn start_forward_with_token(policy_json: &str) -> std::net::SocketAddr {
         let (dir, path) = write_policy(policy_json);
-        std::mem::forget(dir);
         let policy = Arc::new(PolicyManager::new(&path));
         policy.load().unwrap();
         let private = Arc::new(PrivateAllow::for_tests(true, ""));
@@ -553,7 +553,10 @@ pub mod tests {
             .unwrap()
             .with_auth(Arc::new(GuardAuth::with_tokens(Some(PROXY_TOKEN), None)));
         let addr = listener.listener.local_addr().unwrap();
-        tokio::spawn(async move { listener.serve().await });
+        tokio::spawn(async move {
+            let _dir = dir;
+            listener.serve().await
+        });
         addr
     }
 

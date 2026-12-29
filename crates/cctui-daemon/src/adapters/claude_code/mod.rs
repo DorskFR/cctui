@@ -35,7 +35,7 @@ mod oneshot;
 mod pty_view;
 mod purge;
 mod roster;
-mod session_registry;
+pub(crate) mod session_registry;
 mod socket;
 mod spawn_watchdog;
 pub(crate) mod state;

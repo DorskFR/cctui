@@ -136,6 +136,20 @@ pub fn workers_of(dir: &Path, job_id: &str) -> Vec<Worker> {
         .collect()
 }
 
+/// The job ids with a living process registered here.
+pub fn live_jobs(dir: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .filter_map(|path| {
+            let parsed: Entry = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+            let worker = Worker { pid: parsed.pid_of(&path)?, start: parsed.proc_start };
+            parsed.job_id.filter(|_| !worker.is_gone())
+        })
+        .collect()
+}
+
 /// Whether every one of `workers` has ended within `limit`.
 pub async fn all_gone(workers: &[Worker], limit: std::time::Duration) -> bool {
     let end = tokio::time::Instant::now() + limit;
