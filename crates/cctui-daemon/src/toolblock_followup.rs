@@ -72,10 +72,16 @@ fn is_masked(term: &str) -> bool {
     }
 }
 
+/// `in_a_row` counts this block.
 #[must_use]
-pub fn followup_text(block: &ToolBlock) -> String {
+pub fn followup_text(block: &ToolBlock, in_a_row: u32) -> String {
+    let hint = if in_a_row > 1 {
+        " That was the second block in a row. If the term has to be there, tell the user: a session started in a folder that is exempt from this rule can do it."
+    } else {
+        ""
+    };
     format!(
-        "{FOLLOWUP_PREFIX} Your last {} call was blocked by the cctui tool policy (forbidden term \"{}\"). Rewrite it without the internal reference and continue.",
+        "{FOLLOWUP_PREFIX} Your last {} call was blocked by the cctui tool policy (forbidden term \"{}\"). It did not run. Rewrite it without the internal reference and continue.{hint}",
         block.tool, block.term
     )
 }
@@ -182,7 +188,7 @@ impl Tracker {
                 actions.push(Action::FollowUp {
                     adapter_id: s.adapter_id.clone(),
                     local_id: local_id.clone(),
-                    text: followup_text(&block),
+                    text: followup_text(&block, s.streak),
                 });
             } else if !s.raised {
                 s.raised = true;
@@ -405,6 +411,28 @@ mod tests {
         assert!(!text.contains(RAW));
         assert!(!text.contains("acmecorp"));
         assert!(parse_block(text).is_none(), "the follow-up must not read as a block itself");
+    }
+
+    #[test]
+    fn a_block_with_the_place_named_in_front_parses() {
+        let text = format!(
+            "On it.⛔ Your Bash call was held back before it ran, and it is not shown to you: this text stands in its place. The term stood in line 2 of `command`, near: g*t a******p.\n{}",
+            explanation("Bash", RAW)
+        );
+        assert_eq!(parse_block(&text).unwrap(), ToolBlock { tool: "Bash".into(), term: mask(RAW) });
+    }
+
+    #[test]
+    fn only_the_second_block_in_a_row_names_the_exempt_folder() {
+        let mut t = Tracker::new(2);
+        let mut now = Instant::now();
+        for hinted in [false, true] {
+            let actions = blocked_turn(&mut t, now);
+            let [Action::FollowUp { text, .. }] = actions.as_slice() else { panic!("{actions:?}") };
+            assert_eq!(text.contains("exempt"), hinted, "{text}");
+            follow_up_back(&mut t, &actions, now);
+            now += TICK * 2;
+        }
     }
 
     #[test]

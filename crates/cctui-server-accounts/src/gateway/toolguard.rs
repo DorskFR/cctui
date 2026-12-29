@@ -150,6 +150,17 @@ impl CompiledPolicy {
         None
     }
 
+    /// Whether the rule that hit matches at `start` too: a pattern may let the
+    /// same letters pass inside a longer word.
+    fn hits_at(&self, rule: &str, s: &str, start: usize) -> bool {
+        let at = |re: &Regex| re.find_at(s, start).is_some_and(|m| m.start() == start);
+        match rule {
+            "pattern" => self.patterns.iter().any(at),
+            "cross_repo" => at(&CROSS_REF) || at(&GITHUB_URL),
+            _ => true,
+        }
+    }
+
     /// Every string value, recursively. Strings that hold JSON (function-call
     /// `arguments`) are also decoded and scanned.
     #[must_use]
@@ -252,10 +263,67 @@ pub fn mask(s: &str) -> String {
     }
 }
 
+/// The words around a match that are named, masked, on each side.
+const WORDS_AROUND: usize = 2;
+
+/// Where in a call's input the match stood: field, line, and the masked words
+/// around it.
+fn place(
+    v: &Value,
+    field: Option<&str>,
+    needle: &Regex,
+    real: &dyn Fn(&str, usize) -> bool,
+    depth: u8,
+) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let t = s.trim_start();
+            let decoded = (depth < MAX_DECODE_DEPTH && (t.starts_with('{') || t.starts_with('[')))
+                .then(|| serde_json::from_str::<Value>(s).ok())
+                .flatten()
+                .and_then(|d| place(&d, field, needle, real, depth + 1));
+            if decoded.is_some() {
+                return decoded;
+            }
+            let m = needle.find_iter(s).find(|m| real(s, m.start()))?;
+            let words = |s: &str| s.split_whitespace().map(mask).collect::<Vec<_>>();
+            let before = words(s[..m.start()].rsplit('\n').next().unwrap_or_default());
+            let after = words(s[m.end()..].split('\n').next().unwrap_or_default());
+            let near = [
+                &before[before.len().saturating_sub(WORDS_AROUND)..],
+                &[mask(m.as_str())],
+                &after[..after.len().min(WORDS_AROUND)],
+            ]
+            .concat()
+            .join(" ");
+            let line = s[..m.start()].matches('\n').count() + 1;
+            let field = field
+                .filter(|f| f.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .map_or_else(String::new, |f| format!(" of `{f}`"));
+            Some(format!("line {line}{field}, near: {near}"))
+        }
+        Value::Array(a) => a.iter().find_map(|x| place(x, field, needle, real, depth)),
+        Value::Object(o) => o.iter().find_map(|(k, x)| place(x, Some(k), needle, real, depth)),
+        _ => None,
+    }
+}
+
+/// Stands where the call stood: the model never sees the call itself. The last
+/// line is what the daemon, the page and the TUI recognise a block by.
 #[must_use]
-pub fn explanation(tool: &str, hit: &Hit) -> String {
+pub fn explanation(policy: &CompiledPolicy, tool: &str, hit: &Hit, input: &str) -> String {
+    let place = regex::RegexBuilder::new(&regex::escape(&hit.matched))
+        .case_insensitive(true)
+        .build()
+        .ok()
+        .and_then(|needle| {
+            let input = serde_json::from_str(input).unwrap_or_else(|_| json!(input));
+            place(&input, None, &needle, &|s, at| policy.hits_at(hit.rule, s, at), 0)
+        })
+        .map_or_else(String::new, |p| format!(" The term stood in {p}."));
     format!(
-        "⛔ cctui blocked a {tool} call: it contains a forbidden term (\"{}\"). Rewrite it without internal references.",
+        "⛔ Your {tool} call was held back before it ran, and it is not shown to you: this text stands in its place.{place}\n\
+         ⛔ cctui blocked a {tool} call: it contains a forbidden term (\"{}\"). Rewrite it without internal references.",
         mask(&hit.matched)
     )
 }
@@ -696,7 +764,7 @@ impl SseGuard {
             return;
         };
         self.blocks.push(Block::new(&call.name, &hit, &input));
-        let text = explanation(&call.name, &hit);
+        let text = explanation(&self.policy, &call.name, &hit, &input);
         let first = calls.first().map_or(0, |c| c.position);
         let named = held.first().is_some_and(|e| e.name.is_some());
         let end_json = end.as_ref().and_then(SseEvent::json);
@@ -958,7 +1026,10 @@ fn rewrite_gemini_chunks(policy: &CompiledPolicy, chunks: &[Value]) -> Option<(V
     for fields in replaced.iter().filter_map(Value::as_object) {
         last.extend(fields.clone());
     }
-    last.insert("candidates".into(), json!([gemini_blocked_candidate(&explanation(&name, &hit))]));
+    last.insert(
+        "candidates".into(),
+        json!([gemini_blocked_candidate(&explanation(policy, &name, &hit, &input))]),
+    );
     let mut out = kept.to_vec();
     out.push(Value::Object(last));
     Some((serde_json::to_vec(&out).ok()?, Block::new(&name, &hit, &input)))
@@ -975,7 +1046,8 @@ pub fn rewrite_json(policy: &CompiledPolicy, body: &[u8]) -> Option<(Vec<u8>, Bl
     if let Some(candidates) = v.get("candidates").and_then(Value::as_array) {
         let (name, hit, input) = gemini_json_hit(policy, candidates)?;
         block = Block::new(&name, &hit, &input);
-        v["candidates"] = json!([gemini_blocked_candidate(&explanation(&name, &hit))]);
+        v["candidates"] =
+            json!([gemini_blocked_candidate(&explanation(policy, &name, &hit, &input))]);
     } else if let Some(content) = v.get("content").and_then(Value::as_array) {
         let (first, name, hit, input) = content.iter().enumerate().find_map(|(i, b)| {
             let t = b.get("type").and_then(Value::as_str).unwrap_or("");
@@ -988,7 +1060,7 @@ pub fn rewrite_json(policy: &CompiledPolicy, body: &[u8]) -> Option<(Vec<u8>, Bl
                 return None;
             }
             let hit = policy.scan_value(&input)?;
-            Some((i, name.to_owned(), hit, input))
+            Some((i, name.to_owned(), hit, input.to_string()))
         })?;
         let first_tool = content
             .iter()
@@ -997,8 +1069,8 @@ pub fn rewrite_json(policy: &CompiledPolicy, body: &[u8]) -> Option<(Vec<u8>, Bl
             })
             .unwrap_or(first);
         let mut kept: Vec<Value> = content[..first_tool].to_vec();
-        kept.push(json!({"type": "text", "text": explanation(&name, &hit)}));
-        block = Block::new(&name, &hit, &input.to_string());
+        kept.push(json!({"type": "text", "text": explanation(policy, &name, &hit, &input)}));
+        block = Block::new(&name, &hit, &input);
         v["content"] = Value::Array(kept);
         v["stop_reason"] = json!("end_turn");
         v["stop_sequence"] = Value::Null;
@@ -1017,7 +1089,7 @@ pub fn rewrite_json(policy: &CompiledPolicy, body: &[u8]) -> Option<(Vec<u8>, Bl
             let hit = policy.scan_value(item)?;
             Some((name.to_owned(), hit, item.to_string()))
         })?;
-        let text = explanation(&name, &hit);
+        let text = explanation(policy, &name, &hit, &input);
         let mut kept: Vec<Value> = output
             .iter()
             .filter(|i| {
@@ -1041,7 +1113,7 @@ pub fn rewrite_json(policy: &CompiledPolicy, body: &[u8]) -> Option<(Vec<u8>, Bl
                 Some((name.to_owned(), hit, tc.to_string()))
             })
         })?;
-        let text = explanation(&name, &hit);
+        let text = explanation(policy, &name, &hit, &input);
         block = Block::new(&name, &hit, &input);
         if let Some(choices) = v.get_mut("choices").and_then(Value::as_array_mut) {
             for c in choices {
@@ -1658,8 +1730,42 @@ mod tests {
         assert_eq!(usage["output_tokens"], 42, "usage survives the rewrite");
         assert!(blocks.iter().all(|b| b["type"] == "text"), "no tool call survives: {blocks:?}");
         let last = blocks.last().unwrap()["text"].as_str().unwrap();
-        assert!(last.starts_with(&format!("⛔ cctui blocked a {tool} call")), "{last}");
+        assert!(last.contains(&format!("\n⛔ cctui blocked a {tool} call")), "{last}");
         assert!(!last.to_lowercase().contains(TERM), "the term itself is masked");
+    }
+
+    #[test]
+    fn the_explanation_says_the_call_was_held_back_and_where_the_term_stood() {
+        let policy = CompiledPolicy::compile(&ToolPolicy {
+            terms: vec!["acmecorp".into()],
+            patterns: vec![r"\bacme\b".into()],
+            ..ToolPolicy::default()
+        })
+        .unwrap();
+        let hit = Hit { rule: "denylist", matched: "acmecorp".into() };
+        let call = json!({"description": "look", "command": "cd /srv\ngit clone git@host:AcmeCorp/secret-repo now && make"});
+        let text = explanation(&policy, "Bash", &hit, &call.to_string());
+        assert_eq!(
+            text,
+            "⛔ Your Bash call was held back before it ran, and it is not shown to you: this text \
+             stands in its place. The term stood in line 2 of `command`, near: c***e g*******: \
+             A******p /**********o n*w.\n⛔ cctui blocked a Bash call: it contains a forbidden term \
+             (\"a******p\"). Rewrite it without internal references."
+                .replace("/**********o", "/********o")
+        );
+        let item = json!({"name": "shell", "arguments": call.to_string()}).to_string();
+        assert!(explanation(&policy, "shell", &hit, &item).contains("line 2 of `command`"));
+        assert!(
+            explanation(&policy, "x", &hit, "not json: acmecorp")
+                .contains("stood in line 1, near:")
+        );
+        assert!(!explanation(&policy, "x", &hit, "{}").contains("The term stood"));
+
+        let call = json!({"command": "ls acmeish\nls acme"});
+        let hit = policy.scan_value(&call).unwrap();
+        assert_eq!(hit.rule, "pattern");
+        let text = explanation(&policy, "Bash", &hit, &call.to_string());
+        assert!(text.contains("line 2 of `command`, near: ** a**e."), "{text}");
     }
 
     #[test]
@@ -1817,7 +1923,7 @@ mod tests {
         for list in [&items, completed["output"].as_array().unwrap()] {
             assert!(list.iter().all(|i| i["type"] == "message"), "no tool call survives: {list:?}");
             let text = list.last().unwrap()["content"][0]["text"].as_str().unwrap();
-            assert!(text.starts_with(&format!("⛔ cctui blocked a {tool} call")), "{text}");
+            assert!(text.contains(&format!("\n⛔ cctui blocked a {tool} call")), "{text}");
         }
     }
 
@@ -2135,7 +2241,7 @@ mod tests {
             parts[0]["text"]
                 .as_str()
                 .unwrap()
-                .starts_with("⛔ cctui blocked a run_shell_command call")
+                .contains("\n⛔ cctui blocked a run_shell_command call")
         );
         assert_eq!(v["candidates"][0]["finishReason"], "STOP");
         assert_eq!(block.tool_name, "run_shell_command");
@@ -2210,7 +2316,7 @@ mod tests {
         assert_eq!(v["usage"]["output_tokens"], 3);
         let content = v["content"].as_array().unwrap();
         assert!(content.iter().all(|b| b["type"] == "text"));
-        assert!(content[1]["text"].as_str().unwrap().starts_with("⛔ cctui blocked a Bash call"));
+        assert!(content[1]["text"].as_str().unwrap().contains("\n⛔ cctui blocked a Bash call"));
         assert_eq!(block.tool_name, "Bash");
     }
 
