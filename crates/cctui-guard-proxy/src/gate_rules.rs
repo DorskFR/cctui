@@ -297,6 +297,16 @@ impl HostRules {
         self.rest.iter().filter_map(move |r| r.matches(method, lower).map(|at| (r, at)))
     }
 
+    /// Whether a REST rule for this call hangs on the branch it writes to.
+    pub fn checks_branch(&self, method: &str, lower: &[String]) -> bool {
+        self.rest_rules(method, lower).any(|(rule, _)| {
+            matches!(
+                rule.check,
+                Some(Check::BranchInPath | Check::BranchField(_) | Check::RefField(_))
+            )
+        })
+    }
+
     pub fn mutation_rules<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a MutationRule> {
         self.mutations.iter().filter(move |m| m.name == name)
     }
@@ -389,7 +399,7 @@ impl PathPattern {
     }
 }
 
-fn repo_prefix(lower: &[String]) -> Option<usize> {
+pub fn repo_prefix(lower: &[String]) -> Option<usize> {
     match lower.first().map(String::as_str) {
         Some("repos") if lower.len() >= 3 => Some(3),
         Some("repositories") if lower.len() >= 2 => Some(2),
