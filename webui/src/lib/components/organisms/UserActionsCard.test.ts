@@ -285,28 +285,34 @@ describe('UserActionsCard', () => {
 		expect(clashes).toEqual([]);
 	});
 
-	it('folds to its heading per session, and only a new blocking item opens it again', async () => {
+	it('starts as one line and keeps what was chosen for each session', async () => {
 		const items = [action({ id: 'a' }), action({ id: 'b', blocking: true })];
 		const show = async (actions: UserAction[], scope?: string) => {
 			if (comp) unmount(comp);
 			await render(actions, true, scope);
 			return mustFind(/Needs you/);
 		};
+		const isOpen = (head: HTMLElement) => head.getAttribute('aria-expanded') === 'true';
 		const head = await show(items, 's1');
-		expect(head.getAttribute('aria-expanded')).toBe('true');
-		head.click();
-		await flush();
-		expect(head.getAttribute('aria-expanded')).toBe('false');
+		expect(isOpen(head)).toBe(false);
+		expect(head.textContent).toMatch(/2.*Blocking/s);
 		expect(document.querySelector('[data-ua-row]')?.closest('[hidden]')).not.toBeNull();
 
-		const plain = action({ id: 'c' });
-		const more = await show([...items, plain], 's1');
-		expect(more.getAttribute('aria-expanded')).toBe('false');
-		expect(more.textContent).toContain('3');
-		expect((await show(items, 's2')).getAttribute('aria-expanded'), 'another session').toBe('true');
-		expect((await show(items)).getAttribute('aria-expanded'), 'above the composer').toBe('true');
-		const urgent = [...items, plain, action({ id: 'd', blocking: true })];
-		expect((await show(urgent, 's1')).getAttribute('aria-expanded')).toBe('true');
+		const more = [...items, action({ id: 'c' }), action({ id: 'd', blocking: true })];
+		const grown = await show(more, 's1');
+		expect(isOpen(grown), 'a new item, blocking or not, opens nothing').toBe(false);
+		expect(grown.textContent).toContain('4');
+
+		grown.click();
+		await flush();
+		expect(isOpen(grown)).toBe(true);
+		expect(isOpen(await show(more, 's2')), 'another session').toBe(false);
+		const again = await show(items, 's1');
+		expect(isOpen(again), 'the next visit').toBe(true);
+		again.click();
+		await flush();
+		expect(isOpen(await show(items, 's1')), 'closed again').toBe(false);
+		expect(isOpen(await show(items)), 'above the composer, where a tap brought it').toBe(true);
 	});
 
 	it('renders nothing when no item is open', async () => {

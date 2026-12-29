@@ -26,6 +26,7 @@ async function open(page: Page) {
 	await page.route('**/user-actions', (r) => r.fulfill({ json: { session_id: s.id, items: ACTIONS } }));
 	await page.goto(`/sessions?session=${s.id}`);
 	await waitForDrawerOpen(page);
+	await page.getByRole('button', { name: /Needs you/ }).click();
 }
 
 /** `text` is Android's font size setting, which its WebView applies to text only. */
