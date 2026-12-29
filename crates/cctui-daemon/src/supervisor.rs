@@ -922,7 +922,7 @@ impl Supervisor {
             // Sampled per heartbeat; `None` until the second
             // ping (CPU needs an interval) or off-Linux.
             resources: self.resources.lock().map_or(None, |mut s| s.sample()),
-            claude_jobs: claude_jobs_root(running).map(|root| jobs_on_disk(&root)),
+            claude_jobs: claude_jobs_root(running).map(|root| known_jobs(&root)),
             harness: Some(crate::harness_update::report()),
             mark_acks: Some(true),
             auth_recovery: Some(true),
@@ -1676,6 +1676,25 @@ fn jobs_on_disk(jobs_root: &std::path::Path) -> Vec<String> {
     shorts
 }
 
+/// Shorts with a job directory or a living `claude`, sorted: the CLI keeps no
+/// directory for most of its background sessions.
+fn known_jobs(jobs_root: &std::path::Path) -> Vec<String> {
+    let mut shorts = jobs_on_disk(jobs_root);
+    shorts.extend(running_jobs(jobs_root));
+    shorts.sort();
+    shorts.dedup();
+    shorts
+}
+
+/// The CLI's session registry lies beside its jobs.
+fn running_jobs(jobs_root: &std::path::Path) -> Vec<String> {
+    let Some(claude_dir) = jobs_root.parent() else { return Vec::new() };
+    crate::adapters::claude_code::session_registry::live_jobs(&claude_dir.join("sessions"))
+        .into_iter()
+        .filter(|job| crate::configsweep::short_of(job).as_deref() == Some(job))
+        .collect()
+}
+
 /// Whether every adapter task has returned: the drivers ran their teardown
 /// flush and the pumps forwarded every event the adapters emitted.
 fn adapters_stopped(running: &HashMap<String, AdapterRunning>) -> bool {
@@ -2145,7 +2164,7 @@ async fn purge_leaked_jobs(
     let total = leaked.len();
     let mut sent = 0usize;
     for local_id in leaked {
-        if !still_there(&jobs_root, &local_id) {
+        if !still_there(&known_jobs(&jobs_root), &local_id) {
             continue;
         }
         let command = AdapterCommand::Remove {
@@ -2172,15 +2191,15 @@ async fn purge_leaked_jobs(
 
 /// Archived session ids that are [`still_there`].
 fn leaked_jobs(jobs_root: &std::path::Path, archived: &[String]) -> Vec<String> {
-    archived.iter().filter(|id| still_there(jobs_root, id)).cloned().collect()
+    let known = known_jobs(jobs_root);
+    archived.iter().filter(|id| still_there(&known, id)).cloned().collect()
 }
 
-/// Whether the job directory of a claude session is on disk, or its `claude`
-/// runs as a child of this daemon, which leaves none.
-fn still_there(jobs_root: &std::path::Path, local_id: &str) -> bool {
+/// Whether a claude session is among the [`known_jobs`], or its `claude` runs
+/// as a child of this daemon, which is not.
+fn still_there(known: &[String], local_id: &str) -> bool {
     crate::ownchild::runs(local_id)
-        || crate::configsweep::short_of(local_id)
-            .is_some_and(|short| jobs_root.join(short).is_dir())
+        || crate::configsweep::short_of(local_id).is_some_and(|short| known.contains(&short))
 }
 
 /// A frame this build has no variant for is skipped, never fatal: a newer
@@ -3282,6 +3301,33 @@ mod tests {
         std::fs::write(jobs.join("0badf00d"), "").unwrap();
         assert_eq!(super::jobs_on_disk(&jobs), vec!["cafebabe".to_owned(), "deadbeef".to_owned()]);
         assert!(super::jobs_on_disk(&tmp.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn a_living_claude_without_a_job_dir_counts_until_it_has_ended() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (jobs, sessions) = (tmp.path().join("jobs"), tmp.path().join("sessions"));
+        std::fs::create_dir_all(jobs.join("deadbeef")).unwrap();
+        std::fs::create_dir_all(&sessions).unwrap();
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let entry = |job: &str, pid: u32| {
+            std::fs::write(
+                sessions.join(format!("{job}.json")),
+                serde_json::json!({ "pid": pid, "jobId": job }).to_string(),
+            )
+            .unwrap();
+        };
+        entry("cafebabe", child.id());
+        entry("deadbeef", child.id());
+        entry("not-a-short", child.id());
+        let archived = ["cafebabe-0000-0000-0000-000000000000".to_owned()];
+        assert_eq!(super::known_jobs(&jobs), ["cafebabe", "deadbeef"]);
+        assert_eq!(super::leaked_jobs(&jobs, &archived), archived);
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(super::known_jobs(&jobs), ["deadbeef"]);
+        assert!(super::leaked_jobs(&jobs, &archived).is_empty());
     }
 
     /// A claude-code stand-in that never drains its command channel, the way

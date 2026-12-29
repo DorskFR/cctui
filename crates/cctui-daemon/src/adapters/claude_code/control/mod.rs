@@ -452,6 +452,9 @@ async fn drop_stale_ask(
 }
 
 pub struct Driver {
+    /// Every path of a test's driver lies in here.
+    #[cfg(test)]
+    test_dir: Option<tempfile::TempDir>,
     cfg: DriverConfig,
     events: mpsc::Sender<AdapterEvent>,
     /// Inbound: commands routed from server → daemon → adapter.
@@ -1007,6 +1010,8 @@ impl Driver {
             shutdown.clone(),
         );
         Self {
+            #[cfg(test)]
+            test_dir: None,
             cfg,
             events,
             commands,

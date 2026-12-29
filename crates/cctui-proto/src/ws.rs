@@ -79,7 +79,7 @@ pub enum DaemonFrameUp {
         update_hook: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resources: Option<crate::resources::MachineResources>,
-        /// Job shorts on disk, answered by [`DaemonFrameDown::ArchivedJobs`].
+        /// Shorts of the claude jobs on disk or running, answered by [`DaemonFrameDown::ArchivedJobs`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         claude_jobs: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
