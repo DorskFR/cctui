@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { transcriptFoot } from '#lib/composerClearance.ts';
 	import { spokenLineKey } from '#lib/voice/spokenLine.ts';
 	import AskQuestionCard from '#lib/components/organisms/AskQuestionCard.svelte';
 	import PlanCard from '#lib/components/organisms/PlanCard.svelte';
@@ -295,6 +296,7 @@
 	<div
 		class="conv"
 		bind:this={scroll.scroller}
+		{@attach transcriptFoot}
 		onscroll={scroll.onScroll}
 		onwheel={scroll.markScrollGesture}
 		ontouchmove={scroll.markScrollGesture}
@@ -441,7 +443,7 @@
 		   the top/bottom of a long log chains the swipe to the page behind. */
 		overscroll-behavior: contain;
 		-webkit-overflow-scrolling: touch;
-		padding: var(--sp-3);
+		padding: var(--sp-3) var(--sp-3) calc(var(--sp-3) + var(--voice-stop-room, 0px));
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-3);
