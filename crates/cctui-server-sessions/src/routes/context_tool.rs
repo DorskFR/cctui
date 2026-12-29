@@ -21,7 +21,7 @@ use crate::routes::context::targets::{self, Targets};
 use crate::routes::context::{
     ContextItem, ContextItemSpec, ContextMatch, KINDS, approval_title, attach_memories, cap,
     clean_name, clean_spec, count_for_user, db_err, insert, list_for_user, list_shared_rules,
-    ownership, propose, shown_title, spec_of, update,
+    on_machine, ownership, propose, shown_title, spec_of, update,
 };
 
 pub const SAVES_PER_HOUR: i64 = 20;
@@ -109,13 +109,24 @@ pub async fn context_tool<S: SessionsContext>(
     Json(req): Json<ContextToolRequest>,
 ) -> Result<Json<ContextToolResponse>, AppError> {
     let owner = calling_owner(&state, &headers, &session_id).await?;
+    let home = kept_home(state.pool(), &session_id).await?;
     let out = match req.action.as_str() {
-        "list" => list(&state, owner, &req).await?,
-        "show" => show(&state, owner, &req).await?,
-        "save" => save(&state, owner, &session_id, &req).await?,
+        "list" => list(&state, owner, home, &req).await?,
+        "show" => show(&state, owner, home, &req).await?,
+        "save" => save(&state, owner, &session_id, home, &req).await?,
         "attach" => {
             if req.names.iter().all(|n| n.trim().is_empty()) {
                 return Err(bad("names is required: the memories to attach"));
+            }
+            if home.is_some() {
+                let items = list_for_user(state.pool(), owner).await?;
+                let out_of_reach = |name: &String| {
+                    let name = name.trim().to_ascii_lowercase();
+                    items.iter().any(|i| i.kind == "memory" && i.name == name && !within(i, home))
+                };
+                if req.names.iter().any(out_of_reach) {
+                    return Err(AppError::forbidden(cctui_server_kernel::isolation::APART));
+                }
             }
             let (path, done) = attach_memories(&state, &session_id, owner, &req.names).await?;
             ContextToolResponse {
@@ -130,6 +141,37 @@ pub async fn context_tool<S: SessionsContext>(
     Ok(Json(out))
 }
 
+/// The calling session's machine, when that is kept to itself.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn kept_home(pool: &sqlx::PgPool, session_id: &str) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT m.id FROM sessions s JOIN machines m ON m.id = s.machine_uuid \
+          WHERE s.id = $1 AND m.isolated",
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Whether an item reaches the machine `home` is kept to; every one without it.
+fn within(item: &ContextItem, home: Option<Uuid>) -> bool {
+    home.is_none_or(|id| on_machine(&item.match_, Some(&id.to_string())))
+}
+
+/// What an isolated machine saves reaches that machine alone.
+fn only_at(home: Uuid, m: &ContextMatch) -> ContextMatch {
+    ContextMatch {
+        machines: vec![home.to_string()],
+        paths: m.paths.clone(),
+        labels: m.labels.clone(),
+        adapters: m.adapters.clone(),
+        ..ContextMatch::default()
+    }
+}
+
+const REACHES_OTHERS: &str = "this session's machine is kept to itself, and that item reaches \
+     other machines too: it can't be changed from here. Save under another name, for this machine.";
+
 fn known_kind(kind: &str) -> Result<(), AppError> {
     if KINDS.contains(&kind) { Ok(()) } else { Err(bad("kind must be memory, prompt or rule")) }
 }
@@ -138,6 +180,7 @@ fn known_kind(kind: &str) -> Result<(), AppError> {
 async fn list<S: SessionsContext>(
     state: &S,
     owner: Uuid,
+    home: Option<Uuid>,
     req: &ContextToolRequest,
 ) -> Result<ContextToolResponse, AppError> {
     let kind = req.kind.as_deref().map(str::trim).filter(|k| !k.is_empty());
@@ -149,7 +192,7 @@ async fn list<S: SessionsContext>(
     Ok(ContextToolResponse {
         items: items
             .iter()
-            .filter(|i| kind.is_none_or(|k| i.kind == k))
+            .filter(|i| kind.is_none_or(|k| i.kind == k) && within(i, home))
             .map(|i| entry(i, &targets))
             .collect(),
         ..ContextToolResponse::default()
@@ -160,6 +203,7 @@ async fn list<S: SessionsContext>(
 async fn show<S: SessionsContext>(
     state: &S,
     owner: Uuid,
+    home: Option<Uuid>,
     req: &ContextToolRequest,
 ) -> Result<ContextToolResponse, AppError> {
     let kind = req.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()).unwrap_or("memory");
@@ -171,7 +215,7 @@ async fn show<S: SessionsContext>(
     let item = items
         .iter()
         .chain(&shared)
-        .find(|i| i.kind == kind && i.name == name)
+        .find(|i| i.kind == kind && i.name == name && within(i, home))
         .ok_or_else(|| AppError::not_found(format!("no {kind} named `{name}`")))?;
     let targets = Targets::load(state.pool(), owner).await?;
     Ok(ContextToolResponse {
@@ -233,6 +277,7 @@ async fn save<S: SessionsContext>(
     state: &S,
     owner: Uuid,
     session_id: &str,
+    home: Option<Uuid>,
     req: &ContextToolRequest,
 ) -> Result<ContextToolResponse, AppError> {
     let kind = req.kind.as_deref().map(str::trim).unwrap_or_default();
@@ -275,6 +320,9 @@ async fn save<S: SessionsContext>(
             }
             let mut match_ = req.match_.clone().unwrap_or_default();
             hold_agent_reach(&ContextMatch::default(), &mut match_)?;
+            if let Some(home) = home {
+                match_ = only_at(home, &match_);
+            }
             let spec = clean_spec(ContextItemSpec {
                 kind: kind.to_owned(),
                 name: name.clone(),
@@ -301,6 +349,12 @@ async fn save<S: SessionsContext>(
         }
         (mode, Some(existing)) => {
             let mut next = edited_spec(existing, mode, req, &date, needs_approval);
+            if let Some(home) = home {
+                if existing.match_ != only_at(home, &existing.match_) {
+                    return Err(AppError::forbidden(REACHES_OTHERS));
+                }
+                next.match_ = only_at(home, &next.match_);
+            }
             hold_agent_reach(&existing.match_, &mut next.match_)?;
             let next = clean_spec(next)?;
             targets::refuse_foreign_machines(state.pool(), owner, &next.match_).await?;

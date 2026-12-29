@@ -450,8 +450,9 @@ pub async fn session_descends_from(
 ///
 /// Throttles callers that keep presenting bad ones (including to `POST
 /// /auth/login`), and confines a dispatched worker's key to its own session's
-/// daemon routes, a plugin host token to its plugin's backend proxy and a client
-/// key to [`client_route`].
+/// daemon routes, a plugin host token to its plugin's backend proxy, a client
+/// key to [`client_route`] and a machine's key to its side of an isolated
+/// machine's border.
 pub async fn worker_key_gate(
     axum::extract::State(config): axum::extract::State<AuthConfig>,
     request: Request,
@@ -525,6 +526,12 @@ async fn confine(
         } else {
             Ok(crate::error::AppError::forbidden(CLIENT_REFUSED).into_response())
         };
+    }
+    if let (KeyKind::Machine, Some(machine)) = (&principal.kind, principal.ctx.machine_id)
+        && let Err(refused) =
+            crate::isolation::admit(&config.pool, machine, request.method(), &path).await
+    {
+        return Ok(refused.into_response());
     }
     let Some(bound) = principal.bound else {
         return Ok(next.run(request).await);
@@ -2852,7 +2859,7 @@ mod tests {
         pool.close().await;
         let config = AuthConfig::new(Vec::new(), pool);
         config.seed_principal(&sha256_hex("worker-key"), worker_principal("s-own"));
-        config.seed_cache(&sha256_hex("user-key"), full_ctx());
+        config.seed_principal(&sha256_hex("user-key"), human(full_ctx()));
         let app = gated_app(config);
         let worker = ("Authorization", "Bearer worker-key");
 

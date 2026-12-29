@@ -145,8 +145,9 @@ async fn enroll_machine(
     let preview = cctui_server_kernel::auth::token_preview(&token);
 
     sqlx::query(
-        "INSERT INTO machines (id, user_id, name, key_hash, kind, key_preview) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO machines (id, user_id, name, key_hash, kind, key_preview, isolated) \
+         VALUES ($1, $2, $3, $4, $5, $6, EXISTS ( \
+             SELECT 1 FROM machines WHERE user_id = $2 AND name = $3 AND isolated))",
     )
     .bind(machine_id)
     .bind(user_id)

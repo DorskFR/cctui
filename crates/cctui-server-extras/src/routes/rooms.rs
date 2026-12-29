@@ -569,11 +569,17 @@ pub async fn room_tool<S: ExtrasContext>(
     Json(req): Json<cctui_proto::api::RoomToolRequest>,
 ) -> Result<Json<Value>, AppError> {
     let owner = state.machine_user(&headers).await?;
-    own_session(&state, &session_id, owner).await?;
+    let caller = own_session(&state, &session_id, owner).await?;
     if let Some(link) = joined_remote_room(&state, &session_id, req.room_id.as_deref()).await? {
+        cctui_server_kernel::isolation::refuse_apart(state.pool(), caller.machine_uuid, None)
+            .await?;
         return remote_room_tool(&state, &session_id, &link, &req).await;
     }
-    let room = resolve_room(&state, &session_id, owner, req.room_id.as_deref()).await?;
+    let mut room = resolve_room(&state, &session_id, owner, req.room_id.as_deref()).await?;
+    let apart = rooms::kept_apart(state.pool(), room.id).await?;
+    if apart.contains_key(&session_id) {
+        return Err(AppError::forbidden(rooms::ROOM_APART));
+    }
     let me: Option<Member> = room.members.iter().find(|m| m.session_id == session_id).cloned();
 
     match req.action.trim().to_ascii_lowercase().as_str() {
@@ -591,19 +597,23 @@ pub async fn room_tool<S: ExtrasContext>(
             })))
         }
         "peek" => {
-            let messages = rooms::timeline(state.pool(), room.id, None, TIMELINE_PAGE).await?;
+            let messages =
+                rooms::timeline_for(state.pool(), room.id, &session_id, TIMELINE_PAGE).await?;
             Ok(Json(json!({
                 "room": room.name,
                 "room_id": room.id,
                 "messages": messages,
             })))
         }
-        "members" => Ok(Json(json!({
-            "room": room.name,
-            "room_id": room.id,
-            "recipients": rooms::recipients(&room, &session_id),
-            "members": room.members,
-        }))),
+        "members" => {
+            room.members.retain(|m| !apart.contains_key(&m.session_id));
+            Ok(Json(json!({
+                "room": room.name,
+                "room_id": room.id,
+                "recipients": rooms::recipients(&room, &session_id),
+                "members": room.members,
+            })))
+        }
         other => Err(AppError::bad_request(format!(
             "unknown action {other:?}; use \"post\", \"peek\" or \"members\""
         ))),

@@ -217,7 +217,7 @@ pub async fn list_user_machines<S: IdentityContext>(
     human_admin(state.pool(), &ctx).await?;
     let mut rows: Vec<MachineRow> = sqlx::query_as(
         "SELECT id, user_id, name, display_name, first_seen_at, last_seen_at, revoked_at, kind, \
-                hue, key_preview \
+                hue, key_preview, COALESCE(isolated, false) AS isolated \
          FROM machines WHERE user_id = $1 AND deleted_at IS NULL ORDER BY first_seen_at",
     )
     .bind(user_id)
@@ -379,16 +379,20 @@ pub async fn rename_machine<S: IdentityContext>(
     {
         return Err(AppError::new(StatusCode::BAD_REQUEST, "hue must be in 0..360"));
     }
-    let outcome = sqlx::query("UPDATE machines SET display_name = $1, hue = $2 WHERE id = $3")
-        .bind(&trimmed)
-        .bind(req.hue)
-        .bind(id)
-        .execute(state.pool())
-        .await?;
+    let outcome = sqlx::query(
+        "UPDATE machines SET display_name = $1, hue = $2, isolated = COALESCE($4, isolated) \
+          WHERE id = $3",
+    )
+    .bind(&trimmed)
+    .bind(req.hue)
+    .bind(id)
+    .bind(req.isolated)
+    .execute(state.pool())
+    .await?;
     if outcome.rows_affected() == 0 {
         return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
     }
-    tracing::info!(machine_id = %id, display_name = ?trimmed, "machine renamed");
+    tracing::info!(machine_id = %id, display_name = ?trimmed, isolated = ?req.isolated, "machine changed");
     Ok(StatusCode::NO_CONTENT)
 }
 

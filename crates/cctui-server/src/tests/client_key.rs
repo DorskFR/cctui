@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
+mod isolated;
 mod live_text;
 mod purge;
 

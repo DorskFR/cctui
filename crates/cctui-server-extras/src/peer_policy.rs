@@ -71,6 +71,8 @@ pub enum Refusal {
     Unknown,
     /// Exists, same owner, but no relation holds.
     Unrelated,
+    /// Related, but one of the two machines is kept to itself.
+    Apart,
 }
 
 impl Refusal {
@@ -83,6 +85,7 @@ impl Refusal {
                  sibling, or in the same room. Call CctuiPeers to see what is reachable, and \
                  ask the human to put you both in a room if you need more."
             }
+            Self::Apart => cctui_server_kernel::isolation::APART,
         }
     }
 
@@ -92,7 +95,7 @@ impl Refusal {
     pub const fn status(self) -> axum::http::StatusCode {
         match self {
             Self::Unknown => axum::http::StatusCode::NOT_FOUND,
-            Self::Unrelated => axum::http::StatusCode::FORBIDDEN,
+            Self::Unrelated | Self::Apart => axum::http::StatusCode::FORBIDDEN,
         }
     }
 }
@@ -241,7 +244,7 @@ pub type RosterRow =
 pub const ROSTER_SQL: &str = concat!(
     line_cte!(),
     ", \
-me AS (SELECT id, user_id, parent_id FROM sessions WHERE id = $1), \
+me AS (SELECT id, user_id, parent_id, machine_uuid FROM sessions WHERE id = $1), \
 mates AS (SELECT b.session_id FROM session_rooms a \
             JOIN session_rooms b ON b.room_id = a.room_id WHERE a.session_id = $1) \
 SELECT s.id, s.session_name, s.adapter_id, m.name, s.status, \
@@ -255,12 +258,15 @@ SELECT s.id, s.session_name, s.adapter_id, m.name, s.status, \
   FROM me \
   JOIN sessions s ON s.user_id = me.user_id AND s.id <> me.id \
   LEFT JOIN machines m ON m.id = s.machine_uuid \
- WHERE s.id = me.parent_id \
+ WHERE (s.id = me.parent_id \
     OR s.parent_id = me.id \
     OR (me.parent_id IS NOT NULL AND s.parent_id = me.parent_id) \
     OR s.id IN (SELECT session_id FROM mates) \
     OR (s.parent_id IN (SELECT id FROM line) \
-        AND COALESCE(s.metadata->>'relation', '') NOT IN ('fork', 'followup')) \
+        AND COALESCE(s.metadata->>'relation', '') NOT IN ('fork', 'followup'))) \
+   AND NOT ",
+    cctui_server_kernel::machines_apart!("s.machine_uuid", "me.machine_uuid"),
+    " \
  ORDER BY (s.parent_id IN (SELECT id FROM line) AND s.status = 'archived'), 6, s.id \
  LIMIT 200"
 );
@@ -314,7 +320,13 @@ pub async fn authorize(
         .map_err(|_| Refusal::Unknown)?
         .is_some();
     let facts = PeerFacts { caller, target, same_room, earlier_child };
-    decide(&facts).map(|relation| (relation, facts))
+    let relation = decide(&facts)?;
+    let (mine, theirs) = (facts.caller.machine_uuid, facts.target.machine_uuid);
+    match cctui_server_kernel::isolation::machines_apart(pool, mine, theirs).await {
+        Ok(false) => Ok((relation, facts)),
+        Ok(true) => Err(Refusal::Apart),
+        Err(_) => Err(Refusal::Unknown),
+    }
 }
 
 #[cfg(test)]

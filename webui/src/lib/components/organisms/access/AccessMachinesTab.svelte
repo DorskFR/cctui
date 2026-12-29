@@ -7,6 +7,7 @@
 		ConfirmModal,
 		DataTable,
 		Dot,
+		Field,
 		IconButton,
 		Modal,
 		Switch,
@@ -52,6 +53,7 @@
 
 	let showRevoked = $state(false);
 	let editMachine = $state<MachineRow | null>(null);
+	let isolated = $state(false);
 	let dropTarget = $state<MachineRow | null>(null);
 	const sessions = useSessions(
 		() => false,
@@ -97,7 +99,7 @@
 				: 'active';
 
 	function save(mc: MachineRow, displayName: string | null, hue: number | null) {
-		guard(actions.updateMachine(userId, mc.id, displayName, hue));
+		guard(actions.updateMachine(userId, mc.id, displayName, hue, isolated));
 	}
 	function toggleHidden(mc: MachineRow) {
 		const name = mc.display_name || mc.name;
@@ -175,7 +177,10 @@
 					size={14}
 					label={m.users_edit_machine()}
 					title={m.users_edit_machine()}
-					onclick={() => (editMachine = mc)}
+					onclick={() => {
+						isolated = mc.isolated ?? false;
+						editMachine = mc;
+					}}
 				/>
 			{/if}
 			<IconButton
@@ -241,7 +246,18 @@
 		hues={HUES}
 		onsave={(name, hue) => save(mc, name, hue)}
 		onclose={() => (editMachine = null)}
-	/>
+	>
+		{#snippet more()}
+			<Field hint={m.users_machine_isolated_hint()}>
+				<Switch
+					bind:checked={isolated}
+					label={m.users_machine_isolated()}
+					labelVisible
+					data-journey="machine-isolated"
+				/>
+			</Field>
+		{/snippet}
+	</EditEntityModal>
 {/if}
 
 {#if historyTarget}

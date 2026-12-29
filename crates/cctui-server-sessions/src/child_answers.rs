@@ -12,6 +12,7 @@ use axum::{Extension, Json};
 use cctui_proto::adapter::{PermissionMode, WORKSPACE_TRUST_TOOL};
 use cctui_proto::api::{AgentAnswersRequest, AnswerChildRequest};
 use cctui_proto::ws::ServerEvent;
+use cctui_server_kernel::isolation::refuse_apart_sessions;
 use cctui_server_kernel::notify_types::PromptAnswered;
 use chrono::Utc;
 use serde_json::Value;
@@ -174,6 +175,7 @@ pub async fn answer<S: SessionsContext>(
     .fetch_optional(state.pool())
     .await?;
     let grants = grants.ok_or_else(|| AppError::not_found("no such child of this session"))?;
+    refuse_apart_sessions(state.pool(), parent, &[child.to_owned()]).await?;
     let gone = || AppError::conflict("this prompt is no longer open");
     let prompt = prompt_of(state, child, req.request_id.trim()).await?.ok_or_else(gone)?;
     if let Some(why) = refusal(&grants, &prompt, req.allow) {

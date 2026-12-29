@@ -20,6 +20,7 @@ use cctui_proto::api::presets::{
 use cctui_proto::api::{SpawnChildRequest, SpawnRequest};
 use cctui_proto::features::Feature;
 use cctui_proto::hook_policy::{HookRule, no_direct_harness_rule};
+use cctui_server_kernel::isolation;
 use cctui_server_kernel::store::spawn_capabilities;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use sqlx::PgPool;
@@ -66,11 +67,12 @@ pub async fn schedule_tool<S: SessionsContext>(
 ) -> ApiResult<Json<ScheduleToolResponse>> {
     let owner = calling_owner(&state, &headers, &session_id).await?;
     let says = |text| Ok(Json(ScheduleToolResponse { text, item: None }));
+    let home = machine_of(state.pool(), &session_id).await?;
     let own_work = is_the_persons(state.pool(), &session_id).await?;
     match req.action.as_str() {
-        "list" => return says(list(state.pool(), owner, own_work).await?),
+        "list" => return says(list(state.pool(), owner, home, own_work).await?),
         "show" => {
-            let preset = named(state.pool(), owner, &req).await?;
+            let preset = named(state.pool(), owner, home, &req).await?;
             return says(show(state.pool(), &preset, own_work).await?);
         }
         _ if !own_work => return Err(AppError::forbidden(READ_ONLY)),
@@ -83,16 +85,16 @@ pub async fn schedule_tool<S: SessionsContext>(
         "create" => Change::Create { preset: Box::new(created(&state, &caller, &req).await?) },
         "update" => updated(&state, &caller, &req).await?,
         "resume" => {
-            let now = named(state.pool(), owner, &req).await?;
+            let now = named(state.pool(), owner, home, &req).await?;
             let preset = LaunchPresetRequest { enabled: Some(true), ..request_of(&now) };
             Change::Update { id: now.id, seen: now.updated_at, preset: Box::new(preset) }
         }
         "pause" => {
-            let now = named(state.pool(), owner, &req).await?;
+            let now = named(state.pool(), owner, home, &req).await?;
             Change::Pause { id: now.id, seen: now.updated_at }
         }
         "delete" => {
-            let now = named(state.pool(), owner, &req).await?;
+            let now = named(state.pool(), owner, home, &req).await?;
             Change::Delete { id: now.id, seen: now.updated_at }
         }
         _ => {
@@ -332,7 +334,10 @@ impl Caller {
         .await?;
         let wanted = wanted.unwrap_or_default();
         match found[..] {
-            [id] => Ok(id),
+            [id] => {
+                isolation::refuse_apart(pool, self.session.machine_id, Some(id)).await?;
+                Ok(id)
+            }
             [] => Err(bad(format!("the person has no machine \"{wanted}\""))),
             _ => Err(bad(format!("several machines are called \"{wanted}\": pass the id"))),
         }
@@ -478,7 +483,7 @@ async fn updated<S: SessionsContext>(
     req: &ScheduleToolRequest,
 ) -> ApiResult<Change> {
     let pool = state.pool();
-    let now = named(pool, caller.owner, req).await?;
+    let now = named(pool, caller.owner, caller.session.machine_id, req).await?;
     let before = request_of(&now);
     let mut next = before.clone();
     if let Some(name) = given(req.name.as_ref()) {
@@ -518,13 +523,28 @@ async fn updated<S: SessionsContext>(
 
 /// The person's schedule a call names, by id or name.
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
-async fn named(pool: &PgPool, owner: Uuid, req: &ScheduleToolRequest) -> ApiResult<LaunchPreset> {
+async fn named(
+    pool: &PgPool,
+    owner: Uuid,
+    home: Option<Uuid>,
+    req: &ScheduleToolRequest,
+) -> ApiResult<LaunchPreset> {
     let wanted = given(req.schedule.as_ref())
         .ok_or_else(|| bad("schedule is required: the name or id of one that list shows"))?;
     let missing = || AppError::not_found(format!("the person has no schedule \"{wanted}\""));
     let found =
         crate::inbox::preset::find(pool, Some(owner), &wanted).await?.ok_or_else(missing)?;
-    store::get(pool, Some(owner), found.id).await?.ok_or_else(missing)
+    let preset = store::get(pool, Some(owner), found.id).await?.ok_or_else(missing)?;
+    isolation::refuse_apart(pool, home, preset.machine_id).await?;
+    Ok(preset)
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn machine_of(pool: &PgPool, session_id: &str) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar("SELECT machine_uuid FROM sessions WHERE id = $1")
+        .bind(session_id)
+        .fetch_one(pool)
+        .await
 }
 
 /// `at` on the clock of `zone`, one per instant.
@@ -600,8 +620,13 @@ async fn lines(pool: &PgPool, presets: &[LaunchPreset], results: bool) -> ApiRes
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner))]
-async fn list(pool: &PgPool, owner: Uuid, results: bool) -> ApiResult<String> {
-    let presets = store::list(pool, Some(owner)).await?;
+async fn list(pool: &PgPool, owner: Uuid, home: Option<Uuid>, results: bool) -> ApiResult<String> {
+    let mut presets = Vec::new();
+    for preset in store::list(pool, Some(owner)).await? {
+        if !isolation::machines_apart(pool, home, preset.machine_id).await? {
+            presets.push(preset);
+        }
+    }
     if presets.is_empty() {
         return Ok("The person has no schedules.".to_owned());
     }
@@ -664,7 +689,7 @@ async fn run_now<S: SessionsContext>(
     caller: &Caller,
     req: &ScheduleToolRequest,
 ) -> ApiResult<String> {
-    let preset = named(state.pool(), caller.owner, req).await?;
+    let preset = named(state.pool(), caller.owner, caller.session.machine_id, req).await?;
     let valid = caller.checked(state.pool(), &request_of(&preset)).await?;
     let start = SpawnChildRequest {
         // A dispatcher's profile picks its harness: only the other limits apply.
