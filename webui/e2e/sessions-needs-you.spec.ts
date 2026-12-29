@@ -82,6 +82,15 @@ for (const [name, size] of SIZES) {
 			await expect(page.getByTestId('needs-you-dock')).toBeHidden();
 		});
 
+		test('the card in the transcript shows its whole list when it is opened', async ({ page }) => {
+			await open(page, [...OPEN, action('a3', 'Read the plan', null), action('a4', 'Say when', null)]);
+			const head = page.getByRole('button', { name: /Needs you/ });
+			await expect(head).toHaveAttribute('aria-expanded', 'false');
+			await head.click();
+			await expect(page.locator('[data-ua-row]').first()).toBeInViewport({ ratio: 1 });
+			await expect(page.locator('[data-ua-row]').last()).toBeInViewport({ ratio: 1 });
+		});
+
 		test('a half-filled answer survives opening and closing', async ({ page }) => {
 			let push = (_: object) => {};
 			await page.routeWebSocket(/\/api\/v1\/ws(\?|$)/, (ws) => {
