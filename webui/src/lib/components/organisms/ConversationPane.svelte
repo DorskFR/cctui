@@ -16,7 +16,6 @@
 	import ModeNotice from './conversation/ModeNotice.svelte';
 	import HeldMessages from './conversation/HeldMessages.svelte';
 	import TaskPanel from './conversation/TaskPanel.svelte';
-	import SessionEventsPanel from './conversation/SessionEventsPanel.svelte';
 	import TerminalPane from './conversation/TerminalPane.svelte';
 	import SignInLinkCard from './conversation/SignInLinkCard.svelte';
 	import SilentStartNote from './conversation/SilentStartNote.svelte';
@@ -208,7 +207,6 @@
 			{/if}
 
 			<TaskPanel sessionId={id} progress={stream.todoProgress} />
-			<SessionEventsPanel sessionId={id} />
 
 			{#if signInUrl}
 				<SignInLinkCard url={signInUrl} ondismiss={() => (signInUrl = null)} />
@@ -276,6 +274,7 @@
 
 			<ActivityBanner
 				{stream}
+				sessionId={id}
 				{archived}
 				needsInput={p.needsInput}
 				{waitingSince}
