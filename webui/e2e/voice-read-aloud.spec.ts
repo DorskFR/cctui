@@ -125,3 +125,32 @@ test.describe('mobile', () => {
 		expect(errors).toEqual([]);
 	});
 });
+
+test('the reading is stopped from any page, and inside an open sheet', async ({ page }) => {
+	const { bodies, line } = await openLongAnswer(page);
+	const stop = page.getByRole('button', { name: 'Stop reading', exact: true });
+	const over = page.locator('[data-journey="voice-stop"]').getByRole('button');
+	await expect(over).toHaveCount(0);
+	await line.hover();
+	await line.locator('.speak-btn').click();
+	await expect(over).toBeInViewport({ ratio: 1 });
+	await page.keyboard.press('Escape');
+	await page.getByRole('link', { name: 'Usage' }).first().click();
+	await expect(page).toHaveURL(/\/$/);
+	await over.click();
+	await expect(stop).toHaveCount(0);
+
+	await page.goto('/sessions');
+	await page.locator('[data-journey="session"] [data-journey="title"]').first().click();
+	await line.hover();
+	await line.locator('.speak-btn').click();
+	await expect(over).toBeVisible();
+	await page.keyboard.press('Escape');
+	await page.getByRole('button', { name: 'New session' }).first().click();
+	const sheet = page.locator('dialog[open]');
+	await sheet.getByRole('button', { name: 'Stop reading' }).click();
+	await expect(sheet.getByRole('button', { name: 'Stop reading' })).toHaveCount(0);
+	await expect(over).toHaveCount(0);
+	await expect(sheet).toBeVisible();
+	expect(bodies).toHaveLength(2);
+});

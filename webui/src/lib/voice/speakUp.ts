@@ -144,6 +144,13 @@ export class SpeakUp {
 		return turn && !turn.outdated ? turn.session : null;
 	}
 
+	/** The user wants none of it read, nor what waits. */
+	drop() {
+		this.turn = null;
+		this.queue = [];
+		this.quietSince = null;
+	}
+
 	/** Whom words that begin now answer, if not the one the talk is with. */
 	answers(now: number): string | null {
 		return this.spoke && now < this.spoke.until ? this.spoke.session : null;

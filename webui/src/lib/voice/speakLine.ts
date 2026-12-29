@@ -175,7 +175,7 @@ export async function speakText(
 		};
 		audio.onended = done;
 		audio.onerror = done;
-		playsAloud(mine, true);
+		playsAloud(mine, true, stopCurrent);
 		await audio.play();
 	} catch (e) {
 		if (current === mine) {

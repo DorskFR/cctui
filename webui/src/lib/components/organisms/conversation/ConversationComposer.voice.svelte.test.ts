@@ -81,7 +81,7 @@ class FakeLive {
 	error = $state<string | null>(null);
 	hearing = $state(false);
 	whisper = $state(false);
-	interrupt = vi.fn();
+	stopReading = vi.fn();
 	sendNow = vi.fn();
 	get active() {
 		return this.status !== 'off';
@@ -404,7 +404,7 @@ describe('composer voice mode', () => {
 		expect(liveBar()).not.toBeNull();
 		expect(onvoicelive).not.toHaveBeenCalled();
 		expect([live.active, live.muted]).toEqual([true, false]);
-		for (const did of [live.interrupt, live.sendNow]) expect(did).not.toHaveBeenCalled();
+		for (const did of [live.stopReading, live.sendNow]) expect(did).not.toHaveBeenCalled();
 	});
 
 	it('text inserted during a call lands in the field', async () => {
@@ -463,7 +463,7 @@ describe('composer voice mode', () => {
 		flushSync();
 		expect(liveBar()?.textContent).toContain('Speaking');
 		fire(named('Stop reading')!, 'click');
-		expect(live.interrupt).toHaveBeenCalledTimes(1);
+		expect(live.stopReading).toHaveBeenCalledTimes(1);
 	});
 
 	it('draws the microphone level as a waveform and flattens it while muted', () => {

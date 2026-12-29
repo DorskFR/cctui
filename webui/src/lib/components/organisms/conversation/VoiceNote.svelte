@@ -31,7 +31,7 @@
 	const source = {};
 	function heard(on: boolean) {
 		playing = on;
-		playsAloud(source, on);
+		playsAloud(source, on, () => audio?.pause());
 	}
 	onDestroy(() => playsAloud(source, false));
 
