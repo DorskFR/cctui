@@ -2654,6 +2654,8 @@
 	"users_key_secret_title": "Key — {label}",
 	"users_label_optional_placeholder": "label (optional)",
 	"users_machine_hint": "Leave blank to use the machine's reported hostname.",
+	"users_machine_isolated": "Keep this machine to itself",
+	"users_machine_isolated_hint": "Its sessions and those of your other machines can't start, message or read each other. You and your schedules reach it as before.",
 	"users_machines_empty": "No machines enrolled.",
 	"users_machines_hidden": "{count} ephemeral machine(s) hidden.",
 	"client_key_new": "New program key",

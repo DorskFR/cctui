@@ -58,6 +58,10 @@ pub struct MachineRow {
     /// Non-secret machine-key fragment, e.g. `cctui_m_ab1234…ef34`.
     /// `None` for machines enrolled before the preview column existed.
     pub key_preview: Option<String>,
+    /// Kept to itself: nothing passes between its sessions and other machines.
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub isolated: bool,
     /// Derived online/stale/offline tier from `last_seen_at` age.
     /// Not a DB column — `#[sqlx(skip)]` makes `query_as` ignore it (filled via
     /// `Default`); the handler fills it in from `last_seen_at` after the fetch.
@@ -73,6 +77,10 @@ pub struct RenameMachineRequest {
     /// Badge hue override (0-359). `None` clears it (hash fallback).
     /// The PATCH replaces both fields, so callers send the full pair.
     pub hue: Option<i16>,
+    /// Keep the machine to itself, or stop doing so. `None` leaves it as it is.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub isolated: Option<bool>,
 }
 
 /// Partial update of a user. Any field left `None` is unchanged, so

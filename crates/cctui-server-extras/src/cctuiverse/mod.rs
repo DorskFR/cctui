@@ -366,6 +366,18 @@ pub async fn session_state(pool: &PgPool, session_id: &str) -> Option<&'static s
     Some(crate::peer_policy::state_of(status?.as_deref()))
 }
 
+/// Whether the session's machine is isolated: no link reaches it then.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn is_kept_apart(pool: &PgPool, session_id: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions s JOIN machines m ON m.id = s.machine_uuid \
+          WHERE s.id = $1 AND m.isolated)",
+    )
+    .bind(session_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// Place `text` as a turn in a local session.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn deliver_local(
@@ -377,6 +389,9 @@ pub async fn deliver_local(
     let Some(st) = session_state(state.pool(), session_id).await else {
         return Delivery::Archived;
     };
+    if !matches!(is_kept_apart(state.pool(), session_id).await, Ok(false)) {
+        return Delivery::Ended;
+    }
     let from = crate::routes::peer::Origin { sender: None, source: "link", ask };
     crate::routes::peer::deliver(state, session_id, st, text, from).await
 }

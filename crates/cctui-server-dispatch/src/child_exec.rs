@@ -7,6 +7,7 @@ use cctui_proto::adapter::{AdapterId, PermissionMode, SessionSpec};
 use cctui_proto::api::{SpawnCapability, SpawnChildRequest, SpawnChildResponse};
 use cctui_server_kernel::accounts_types::AccountRef;
 use cctui_server_kernel::error::AppError;
+use cctui_server_kernel::isolation;
 use uuid::Uuid;
 pub const AGENT_PROFILE_ENV: &str = "CCTUI_OPENCODE_AGENT";
 fn deny(code: StatusCode, msg: impl Into<String>) -> AppError {
@@ -872,6 +873,7 @@ pub async fn resolve_child_adapter(
     if child_machine.is_none() {
         return Err(deny(StatusCode::CONFLICT, "child session has no machine"));
     }
+    isolation::refuse_apart(pool, Some(parent.machine_uuid), child_machine).await?;
     adapter_id
         .filter(|a| !a.is_empty())
         .ok_or_else(|| deny(StatusCode::CONFLICT, "child session has no adapter"))
@@ -955,6 +957,7 @@ pub async fn deliver_completion(
             format!("parent session {} is {}", parent.id, parent.state()),
         ));
     }
+    isolation::refuse_apart(pool, child.machine_uuid, parent.machine_uuid).await?;
     let turn = envelope(&child, &cctui_server_kernel::envelope_guard::neutralize(body));
     match deliver(
         state.child_state().pool(),
@@ -1018,6 +1021,7 @@ pub async fn archive_descendant(
             .map(|c| c.id)
             .collect();
     swept.push(target.to_owned());
+    isolation::refuse_apart_sessions(state.child_state().pool(), session_id, &swept).await?;
     if !state.archive_child_tree(caller, session_id, target).await? {
         return Err(deny(
             StatusCode::CONFLICT,

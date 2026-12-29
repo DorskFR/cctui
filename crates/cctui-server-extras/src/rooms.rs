@@ -482,7 +482,7 @@ pub struct Receipt {
     pub session_id: String,
     pub label: String,
     /// `delivered` | `archived` | `ended` | `offline` | `followup_starting`
-    /// | `held_cold`.
+    /// | `held_cold` | `machine_kept_to_itself`, said once.
     pub outcome: &'static str,
 }
 
@@ -491,6 +491,95 @@ pub struct Receipt {
 pub struct Broadcast {
     pub message: RoomMessage,
     pub receipts: Vec<Receipt>,
+}
+
+/// What a session of an isolated machine is told in a room that others share.
+pub const ROOM_APART: &str = "this room has sessions of other machines in it, and this session's \
+     machine is kept to itself: it reads nothing here and posts nothing here. Only the person can \
+     change that, in the machine's settings. A room of this machine's sessions alone works.";
+
+/// The sender of what the room itself says.
+const ROOM_LABEL: &str = "cctui";
+
+/// Members on an isolated machine while the room reaches beyond that machine:
+/// nothing passes between them and the room.
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room_id))]
+pub async fn kept_apart(
+    pool: &sqlx::PgPool,
+    room_id: Uuid,
+) -> Result<std::collections::HashMap<String, String>, sqlx::Error> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT s.id, COALESCE(m.display_name, m.name) FROM session_rooms sr \
+           JOIN sessions s ON s.id = sr.session_id \
+           JOIN machines m ON m.id = s.machine_uuid AND m.isolated \
+          WHERE sr.room_id = $1 AND (EXISTS ( \
+                    SELECT 1 FROM session_rooms other JOIN sessions o ON o.id = other.session_id \
+                     WHERE other.room_id = $1 AND o.status IS DISTINCT FROM 'archived' \
+                       AND o.machine_uuid IS DISTINCT FROM s.machine_uuid) \
+                 OR EXISTS (SELECT 1 FROM cctuiverse_links l \
+                     WHERE l.room_id = $1 AND l.kind = 'room' AND l.role = 'inviter' \
+                       AND l.state = 'active'))",
+    )
+    .bind(room_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// The room says once per machine that it is kept apart. Whether it did now.
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room_id))]
+async fn say_kept_apart(
+    state: &impl ExtrasContext,
+    room_id: Uuid,
+    machine: &str,
+) -> Result<bool, AppError> {
+    let body = format!(
+        "The machine {} is kept to itself: its sessions get nothing from this room and post \
+         nothing to it.",
+        attr(machine)
+    );
+    let said: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM room_messages \
+          WHERE room_id = $1 AND sender_session_id IS NULL AND sender_label = $2 AND body = $3)",
+    )
+    .bind(room_id)
+    .bind(ROOM_LABEL)
+    .bind(&body)
+    .fetch_one(state.pool())
+    .await?;
+    if !said {
+        record(state, room_id, None, ROOM_LABEL, &body).await?;
+    }
+    Ok(!said)
+}
+
+/// [`timeline`] as `reader` may see it: without what crossed the border of an
+/// isolated machine before that was closed.
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room_id, session_id = %reader))]
+pub async fn timeline_for(
+    pool: &sqlx::PgPool,
+    room_id: Uuid,
+    reader: &str,
+    limit: i64,
+) -> Result<Vec<RoomMessage>, sqlx::Error> {
+    let hidden: std::collections::HashSet<i64> = sqlx::query_scalar(concat!(
+        "SELECT rm.seq FROM room_messages rm JOIN sessions me ON me.id = $2 \
+           LEFT JOIN sessions s ON s.id = rm.sender_session_id \
+          WHERE rm.room_id = $1 AND NOT (rm.sender_session_id IS NULL AND rm.sender_label IN ($3, $4)) \
+            AND ",
+        cctui_server_kernel::machines_apart!("me.machine_uuid", "s.machine_uuid"),
+    ))
+    .bind(room_id)
+    .bind(reader)
+    .bind(HUMAN_LABEL)
+    .bind(ROOM_LABEL)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+    let mut rows = timeline(pool, room_id, None, limit).await?;
+    rows.retain(|row| !hidden.contains(&row.seq));
+    Ok(rows)
 }
 
 /// Append a row to the room's timeline under the room's row lock, so concurrent
@@ -546,7 +635,7 @@ async fn deliver_all(
     body: &str,
     skip_session: Option<&str>,
     skip_link: Option<Uuid>,
-) -> Vec<Receipt> {
+) -> Result<Vec<Receipt>, AppError> {
     use crate::cctuiverse::{Payload, SendOutcome};
     let from = crate::routes::peer::Origin {
         sender: skip_session,
@@ -557,9 +646,31 @@ async fn deliver_all(
         },
         ask: true,
     };
+    // What the person writes themselves reaches everybody.
+    let apart = if matches!(wire_sender, WireSender::Human) {
+        std::collections::HashMap::new()
+    } else {
+        kept_apart(state.pool(), room.id).await?
+    };
+    let mut told = std::collections::HashSet::new();
+    for machine in apart.values() {
+        if say_kept_apart(state, room.id, machine).await? {
+            told.insert(machine);
+        }
+    }
     let mut receipts = Vec::with_capacity(room.members.len());
     for member in room.members.iter().filter(|m| !m.remote) {
         if Some(member.session_id.as_str()) == skip_session {
+            continue;
+        }
+        if let Some(machine) = apart.get(&member.session_id) {
+            if told.contains(machine) {
+                receipts.push(Receipt {
+                    session_id: member.session_id.clone(),
+                    label: member.label(),
+                    outcome: "machine_kept_to_itself",
+                });
+            }
             continue;
         }
         let outcome = crate::routes::peer::deliver(
@@ -602,7 +713,7 @@ async fn deliver_all(
             outcome,
         });
     }
-    receipts
+    Ok(receipts)
 }
 
 impl Broadcast {
@@ -627,6 +738,11 @@ pub async fn post(
 ) -> Result<Broadcast, AppError> {
     let body = check_body(body, room.members.iter().any(|m| m.remote))?;
     check_sender(room, sender.map(|m| m.session_id.as_str()))?;
+    if let Some(me) = sender
+        && kept_apart(state.pool(), room.id).await?.contains_key(&me.session_id)
+    {
+        return Err(AppError::forbidden(ROOM_APART));
+    }
     // One broadcast spends one send from the caller's window, on the same key a
     // direct CctuiSend uses, so the two cannot be played against each other.
     let key = sender
@@ -641,7 +757,7 @@ pub async fn post(
     let seq = message.seq;
     let wire = sender.map_or(WireSender::Human, |m| WireSender::Named(wire_name(m)));
     let text = envelope(&room.name, &label, body);
-    let receipts = deliver_all(state, room, text, wire, body, me, None).await;
+    let receipts = deliver_all(state, room, text, wire, body, me, None).await?;
     tracing::info!(
         room = %room.id,
         seq,
@@ -696,7 +812,7 @@ pub async fn fanout_remote_post(
     let message = record(state, room_id, None, sender_label, body).await?;
     let text = remote_envelope(&room.name, sender, host, &link.envelope_nonce, body);
     let wire = WireSender::Named(sender_label);
-    let receipts = deliver_all(state, &room, text, wire, body, None, Some(from_link)).await;
+    let receipts = deliver_all(state, &room, text, wire, body, None, Some(from_link)).await?;
     tracing::info!(
         room = %room_id,
         seq = message.seq,
@@ -783,8 +899,16 @@ pub async fn set_room(
     if !new {
         return Ok(joined);
     }
-    let others: Vec<Member> =
-        room.members.iter().filter(|m| m.session_id != session_id).cloned().collect();
+    let apart = kept_apart(state.pool(), room.id).await?;
+    if apart.contains_key(session_id) {
+        return Ok(joined);
+    }
+    let others: Vec<Member> = room
+        .members
+        .iter()
+        .filter(|m| m.session_id != session_id && !apart.contains_key(&m.session_id))
+        .cloned()
+        .collect();
     let text = join_preamble(&room.name, room.id, &others);
     let greeting = crate::routes::peer::Origin { sender: None, source: "room", ask: false };
     let outcome =

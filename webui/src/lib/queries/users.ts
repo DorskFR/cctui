@@ -153,10 +153,12 @@ export function useUserActions() {
       id: string,
       displayName: string | null,
       hue: number | null,
+      isolated: boolean,
     ) => {
       await api.patch<void>(`/admin/machines/${id}`, {
         display_name: displayName,
         hue,
+        isolated,
       });
       invalUser(userId);
     },

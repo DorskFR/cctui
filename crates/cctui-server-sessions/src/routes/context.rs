@@ -355,7 +355,7 @@ pub fn filter_matches(m: &ContextMatch, owner: Uuid, scope: &SpawnScope) -> bool
 
 /// An item naming no machine and no group runs on every machine in its reach;
 /// otherwise on the machines it names and the members of its groups.
-fn on_machine(m: &ContextMatch, machine: Option<&str>) -> bool {
+pub(crate) fn on_machine(m: &ContextMatch, machine: Option<&str>) -> bool {
     (m.machines.is_empty() && m.groups.is_empty())
         || machine.is_some_and(|id| m.machines.iter().chain(&m.group_machines).any(|v| v == id))
 }

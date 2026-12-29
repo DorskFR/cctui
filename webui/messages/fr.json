@@ -2654,6 +2654,8 @@
 	"users_key_secret_title": "Clé — {label}",
 	"users_label_optional_placeholder": "libellé (facultatif)",
 	"users_machine_hint": "Laisser vide pour utiliser le nom d'hôte rapporté par la machine.",
+	"users_machine_isolated": "Isoler cette machine",
+	"users_machine_isolated_hint": "Ses sessions et celles de vos autres machines ne peuvent ni se lancer, ni s'écrire, ni se lire entre elles. Vous et vos planifications y accédez comme avant.",
 	"users_machines_empty": "Aucune machine enrôlée.",
 	"users_machines_hidden": "{count} machine(s) éphémère(s) masquée(s).",
 	"client_key_new": "Nouvelle clé de programme",

@@ -76,7 +76,7 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
     (
         "cctui-server-dispatch/src/targets/enrollment.rs",
         "machines credential",
-        "insert into machines (id, user_id, name, key_hash, kind, key_preview) values ($1, $2, $3, $4, $5, $6)",
+        "insert into machines (id, user_id, name, key_hash, kind, key_preview, isolated) values ($1, $2, $3, $4, $5, $6, exists ( select 1 from machines where user_id = $2 and name = $3 and isolated))",
         "the machine row carries the hash its auth_keys row authenticates, inserted in the enroll transaction after enrollment_grant",
     ),
     (

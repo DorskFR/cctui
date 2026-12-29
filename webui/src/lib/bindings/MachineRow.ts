@@ -17,6 +17,10 @@ hue: number | null,
  */
 key_preview: string | null, 
 /**
+ * Kept to itself: nothing passes between its sessions and other machines.
+ */
+isolated?: boolean, 
+/**
  * Derived online/stale/offline tier from `last_seen_at` age.
  * Not a DB column — `#[sqlx(skip)]` makes `query_as` ignore it (filled via
  * `Default`); the handler fills it in from `last_seen_at` after the fetch.

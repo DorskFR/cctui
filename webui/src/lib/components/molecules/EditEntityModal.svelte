@@ -3,7 +3,7 @@
 	// the users page: user rename, machine rename+recolour, token
 	// (re)label. One molecule, adapted per call-site via props — set `color` to surface the hue palette
 	// (machines), leave it off for plain name/label edits.
-	import { untrack } from 'svelte';
+	import { type Snippet, untrack } from 'svelte';
 	import { Button, Field, Input, Modal } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import Swatch from '#lib/components/atoms/Swatch.svelte';
@@ -18,6 +18,7 @@
 		color = false,
 		hue: initialHue = null,
 		hues = [],
+		more,
 		onsave,
 		onclose
 	}: {
@@ -31,6 +32,8 @@
 		color?: boolean;
 		hue?: number | null;
 		hues?: number[];
+		/** Further settings of the entity, below the shared fields. */
+		more?: Snippet;
 		/** name is the trimmed value or null when empty (unlabeled). */
 		onsave: (name: string | null, hue: number | null) => void;
 		onclose: () => void;
@@ -87,6 +90,7 @@
 					</div>
 				</Field>
 			{/if}
+			{@render more?.()}
 		</form>
 	{/snippet}
 	{#snippet footer()}
