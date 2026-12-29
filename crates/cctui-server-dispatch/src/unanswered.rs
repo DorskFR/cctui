@@ -122,6 +122,7 @@ fn runs(handle: &str, session: &str) -> bool {
     parts.next().is_none_or(|owner| owner == session)
 }
 
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %row.session_id))]
 async fn adopt(
     pool: &sqlx::PgPool,
     dispatcher: Uuid,
