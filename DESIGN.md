@@ -124,10 +124,14 @@ reason in that test.
 - **Label left, control right**, on one line. On a narrow screen the control
   drops under the label, except a summary row's "Edit →" button, which stays
   beside its label.
-- **One muted help line.** Anything longer goes behind the row's ⓘ
-  (`SettingRow`'s `info`) or a "Learn more" link, not into the row.
+- **The muted help stands there whole**, at every width: it is never cut, and
+  no ⓘ repeats it. Write it short. What says more than the help goes behind the
+  row's ⓘ (`SettingRow`'s `info`) or a "Learn more" link.
 - **Booleans are a `Switch`.** Never a `Checkbox` or a `Toggle` for an on/off
   setting.
+- **A number is a slider** with steps and the chosen value beside it
+  (`SecondsSlider`, the kit's `Slider`), saved where it is let go. Not a few
+  picked numbers side by side.
 - **Four choices or fewer: `SegmentedControl`. More: `Select`.** A select sits
   in the control column; it never spans the row under the label on a wide
   screen.
@@ -136,8 +140,9 @@ reason in that test.
 - **A complex editor is a summary row**: the current state in the help line and
   an "Edit →" button opening a sheet or sub-page. No inline tables, no
   card-in-card.
-- **Pages stay short.** A settings page fits in three phone screens (390px
-  wide). One that does not is split, or its editors move behind summary rows.
+- **Pages stay short.** A settings page fits in four phone screens (390px
+  wide), its help texts whole. One that does not is split, or its editors move
+  behind summary rows.
 
 ## Z-scale and the top layer
 

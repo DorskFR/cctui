@@ -5,7 +5,7 @@ import type { VoiceState } from "./VoiceState";
 /**
  * Server → browser.
  */
-export type VoiceServerMsg = { "type": "transcript", text: string, } | { "type": "commands", } | { "type": "command", command: VoiceCommand, } | { "type": "state", state: VoiceState, } | { "type": "speak_start", line_id: string, text: string, 
+export type VoiceServerMsg = { "type": "transcript", text: string, } | { "type": "commands", } | { "type": "command", command: VoiceCommand, } | { "type": "stop_words", } | { "type": "stop", word: string, } | { "type": "state", state: VoiceState, } | { "type": "speak_start", line_id: string, text: string, 
 /**
  * Whose words these are, when there are several sessions.
  */

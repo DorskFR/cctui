@@ -17,9 +17,16 @@ export class ShortSpeech {
 	private talking = false;
 	private tooLong = false;
 	private readonly perMs: number;
+	private readonly pauseMs: number;
 
-	constructor(sampleRate: number) {
+	constructor(sampleRate: number, pauseMs = PIECE_PAUSE_MS) {
 		this.perMs = sampleRate / 1000;
+		this.pauseMs = pauseMs;
+	}
+
+	/** How much of it is kept, in samples. */
+	get kept(): number {
+		return this.length;
 	}
 
 	/** What is being said right now, from its start. */
@@ -43,7 +50,7 @@ export class ShortSpeech {
 			this.frames = [];
 			this.length = 0;
 		}
-		if (this.quiet < PIECE_PAUSE_MS * this.perMs) return null;
+		if (this.quiet < this.pauseMs * this.perMs) return null;
 		const click = this.speech < PIECE_MIN_MS * this.perMs;
 		const samples = this.tooLong || click ? null : this.joined();
 		this.reset();

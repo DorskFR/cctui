@@ -185,7 +185,7 @@ describe('reading aloud', () => {
 		const audio = { src: '', playbackRate: 1, currentTime: 0, play: async () => {}, pause: () => {} } as unknown as AudioLike;
 		const player = new SpeechPlayer({
 			mime: () => '', createAudio: () => audio, createUrl: () => 'x', revokeUrl: () => {},
-			envelope: async () => Array.from({ length: 100 }, (_, i) => (i === 50 ? 0.5 : 0.1))
+			envelope: async () => ({ levels: Array.from({ length: 100 }, (_, i) => (i === 50 ? 0.5 : 0.1)), bands: [] })
 		});
 		player.begin('1');
 		player.chunk(new Uint8Array(1));

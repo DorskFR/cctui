@@ -66,7 +66,7 @@
 		for (const id of [liveSession.sessionId, ...settings.voice.sessions.map((s) => s.id)]) if (id) sessionVoices.own(id);
 		untrack(() => voice.syncVoice());
 	});
-	const byVoice = $derived(settings.voice.voiceMute);
+	const byVoice = $derived(JSON.stringify([settings.voice.voiceMute, settings.voice.stopWords]));
 	$effect(() => {
 		void byVoice;
 		untrack(() => voice.syncCommands());

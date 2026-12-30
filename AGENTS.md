@@ -34,6 +34,10 @@ wrong: say so and ask, don't build it.
 - **A new version is an arrow on the logo**, not a pill. (CCT-2392)
 - **The voice menu stays one plain block**, without headings or explanations, and
   without an echo-cancelling row. (CCT-2421)
+- **The help of a setting is never cut.** All of it stands under the label, on every
+  settings page and at every width. (CCT-2698)
+- **A number is set on a slider with steps**, its value beside it, not on a few
+  buttons to choose from. (CCT-2698)
 - **During a call the message field stays one line, and typing and pasting always
   work.** (CCT-2596, CCT-2626)
 - **What works keeps its look.** No part of a page is restyled unless the owner

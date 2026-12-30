@@ -4,9 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_VOICE, type VoiceSettings } from '#lib/settings.svelte.ts';
 import type { ChunkerOptions } from './chunker';
 import {
-	BARGE_IN_MS,
-	CUT_HEARD_MS,
 	CUT_HEARD_MS_PER_CHAR,
+	cutHeardMs,
 	DELIVERY_WAIT_MS,
 	ECHO_TAIL_MS,
 	GIVE_UP_MS,
@@ -73,6 +72,8 @@ class FakeSocket implements SocketLike {
 	}
 }
 
+const CUT_HEARD_MS = cutHeardMs(DEFAULT_VOICE.bargeInMs);
+
 /** Each sent frame as its control type or its binary byte length. */
 function kinds(sent: (string | ArrayBuffer)[]): (string | number)[] {
 	return sent.map((s) => (typeof s === 'string' ? JSON.parse(s).type : s.byteLength));
@@ -98,7 +99,7 @@ function hears(cb: VadCallbacks | null, ms: number, level: number, prob: number,
 function barge(cb: VadCallbacks | null, sampleRate = 1000) {
 	hears(cb, 1200, 0.01, 0.9, sampleRate);
 	cb?.onSpeechStart();
-	hears(cb, BARGE_IN_MS + FRAME_MS, 0.2, 0.9, sampleRate);
+	hears(cb, DEFAULT_VOICE.bargeInMs + FRAME_MS, 0.2, 0.9, sampleRate);
 }
 
 const CALLS = [
@@ -110,6 +111,7 @@ function harness(
 	opts: {
 		vadFails?: boolean;
 		bargeIn?: boolean;
+		bargeInMs?: number;
 		language?: 'auto' | 'en' | 'fr';
 		whisper?: boolean;
 		chunker?: Partial<ChunkerOptions>;
@@ -179,6 +181,7 @@ function harness(
 			...DEFAULT_VOICE,
 			voice: 'af_sky',
 			bargeIn: opts.bargeIn ?? true,
+			bargeInMs: opts.bargeInMs ?? DEFAULT_VOICE.bargeInMs,
 			language: opts.language ?? 'auto',
 			mode: opts.whisper ? 'whisper' : 'voice',
 			sentSound: opts.sentSound ?? true,
@@ -301,7 +304,8 @@ describe('LiveVoice', () => {
 				spoken_style: 'brief',
 				voice: 'af_sky',
 				language: 'auto',
-				commands: true
+				commands: true,
+				stop_words: DEFAULT_VOICE.stopWords
 			}
 		]);
 		expect(h.vad.start).toHaveBeenCalled();
@@ -368,7 +372,7 @@ describe('LiveVoice', () => {
 	});
 
 	it('barges in once speech over a reply is sustained', async () => {
-		const h = harness();
+		const h = harness({ bargeInMs: 600 });
 		await h.voice.start('sess');
 		h.socket?.open();
 		await h.settle();

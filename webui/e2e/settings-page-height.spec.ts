@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { stubDrawer } from './drawer.fixture';
 
 const PHONE = { width: 390, height: 844 };
-const MAX_SCREENS = 3;
+const MAX_SCREENS = 4;
 const SHOTS = process.env.SETTINGS_SHOTS_DIR;
 
 /** Only `/me` is typed: every other admin read gets the generic `[]`, which each
@@ -44,7 +44,7 @@ async function measure(page: Page, slug: string) {
 	expect(bottom / PHONE.height, `${slug} is ${Math.round(bottom)}px tall`).toBeLessThanOrEqual(MAX_SCREENS);
 }
 
-test.describe('phone: every settings page fits in three screens', () => {
+test.describe('phone: every settings page fits in four screens', () => {
 	test.beforeEach(({ page }) => stubDrawer(page));
 
 	test('every page', async ({ page }) => {

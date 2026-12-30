@@ -121,11 +121,11 @@ async function heardIn(page: Page, pcm: Buffer, clip: Buffer, pieces: number) {
 	);
 }
 
-async function talk(page: Page, mode: 'voice' | 'whisper', echo: number, bargeIn = true) {
+async function talk(page: Page, mode: 'voice' | 'whisper', echo: number, bargeIn = true, more: Record<string, unknown> = {}) {
 	await page.addInitScript(room, echo);
 	await stubDrawer(page, { turns: 3 });
 	await page.route('**/api/v1/settings', (r) =>
-		r.fulfill({ json: { data: { voice: { mode, bargeIn, replyDelayMs: 0, endOfTurnMs: 1500 } } } })
+		r.fulfill({ json: { data: { voice: { mode, bargeIn, replyDelayMs: 0, endOfTurnMs: 1500, ...more } } } })
 	);
 	await page.route('**/api/v1/voice/config', (r) =>
 		r.fulfill({
@@ -288,3 +288,48 @@ test('talking over a reply still interrupts it, without sending what it had said
 	expect((await t.heard(REPLY)).every((s) => s >= 2)).toBe(true);
 	expect((await t.heard(USER)).length).toBeGreaterThanOrEqual(4);
 });
+
+test('the first reply of a call can be talked over from its first second', async ({ page }) => {
+	const t = await talk(page, 'voice', 0.05);
+	await t.reply();
+	await page.waitForTimeout(300);
+	await t.say();
+	await expect.poll(() => t.said, { timeout: 3200 }).toContain('interrupt');
+	await t.sentWhole();
+	t.save('first-second');
+	expect((await t.heard(USER)).length, 'from the first word on').toBeGreaterThanOrEqual(5);
+});
+
+for (const bargeInLevel of ['normal', 'louder'] as const) {
+	test(`a reply as loud in the microphone as in the room does not stop itself: ${bargeInLevel}, 0.2 s`, async ({ page }) => {
+		const t = await talk(page, 'voice', 1, true, { bargeInLevel, bargeInMs: 200 });
+		await t.reply();
+		await page.waitForTimeout((REPLY_S + 2) * 1000);
+		expect(t.said).not.toContain('interrupt');
+		expect(t.seconds()).toBe(0);
+	});
+}
+
+test('any voice is enough when nothing is compared with the reply', async ({ page }) => {
+	const t = await talk(page, 'voice', 0.6, true, { bargeInLevel: 'any' });
+	await t.reply();
+	await expect.poll(() => t.said, { timeout: REPLY_S * 1000 }).toContain('interrupt');
+});
+
+for (const bargeIn of [true, false]) {
+	test(`a stop word silences a reply ${bargeIn ? 'and the agent' : 'alone while interrupting is off'}`, async ({ page }) => {
+		const t = await talk(page, 'voice', 0.02, bargeIn);
+		t.tell({ type: 'stop_words' });
+		await t.reply();
+		await page.waitForTimeout(1500);
+		await t.say(1, 0.35);
+		await expect.poll(() => t.said, { timeout: 3000 }).toContain('stop_peek');
+		await expect(t.bar).toContainText('Speaking');
+		t.tell({ type: 'stop', word: 'stop' });
+		await expect.poll(() => t.said).toContain(bargeIn ? 'interrupt' : 'skip');
+		await expect(t.bar).not.toContainText('Speaking');
+		await page.waitForTimeout(2500);
+		expect(t.said).not.toContain('utterance_end');
+		expect(t.said).not.toContain(bargeIn ? 'skip' : 'interrupt');
+	});
+}

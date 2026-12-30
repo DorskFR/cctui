@@ -1,9 +1,9 @@
 <script lang="ts">
-	// One setting (webui/DESIGN.md › Settings rows): label and one muted help
-	// line on the left, the control in a fixed-width column on the right
-	// (stacked on narrow screens). Help longer than its line is clamped and the
-	// whole text moves behind the ⓘ, which also carries `info`. The tooltip text
-	// stays in the DOM, so the `data-setting-row` filter matches it.
+	// One setting (DESIGN.md › Settings rows): label and muted help on the left,
+	// the control in a fixed-width column on the right (stacked on narrow
+	// screens). The help is never cut: it stands there whole. The ⓘ is for
+	// `info`, which says more; its text stays in the DOM, so the
+	// `data-setting-row` filter matches it.
 	import { untrack, type Snippet } from 'svelte';
 	import { Badge, setFieldContext, Text, Tooltip } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
@@ -48,19 +48,6 @@
 	const uid = $props.id();
 	if (!untrack(() => selfLabelled)) setFieldContext({ id: uid, invalid: false });
 
-	let clamped = $state(false);
-	function watchClamp(el: HTMLElement) {
-		const measure = () => (clamped = el.scrollHeight > el.clientHeight + 1);
-		measure();
-		if (typeof ResizeObserver === 'undefined') return;
-		const ro = new ResizeObserver(measure);
-		ro.observe(el);
-		return () => ro.disconnect();
-	}
-
-	const tip = $derived(
-		[info, clamped && !helpSlot ? help : undefined].filter(Boolean).join('\n\n')
-	);
 </script>
 
 {#snippet lblLine()}
@@ -91,8 +78,8 @@
 			{:else}
 				<label for={uid}><Text weight="semibold" as="span">{@render lblLine()}</Text></label>
 			{/if}
-			{#if tip}
-				<Tooltip text={tip} inline maxWidth="22rem">
+			{#if info}
+				<Tooltip text={info} inline maxWidth="22rem">
 					{#snippet trigger()}
 						<button type="button" class="info" aria-label={m.settings_row_more_info()}>ⓘ</button>
 					{/snippet}
@@ -102,7 +89,7 @@
 		{#if helpSlot}
 			<Text size="sm" tone="faint" as="div">{@render helpSlot()}</Text>
 		{:else if help}
-			<div class="help" data-row-help {@attach watchClamp}>
+			<div class="help" data-row-help>
 				<Text size="sm" tone="faint" as="span">{help}</Text>
 			</div>
 		{/if}
@@ -151,12 +138,8 @@
 		gap: var(--sp-2);
 	}
 	.help {
-		display: -webkit-box;
-		-webkit-box-orient: vertical;
-		-webkit-line-clamp: 1;
-		line-clamp: 1;
-		overflow: hidden;
 		line-height: 1.4;
+		overflow-wrap: anywhere;
 	}
 	.info {
 		all: unset;
