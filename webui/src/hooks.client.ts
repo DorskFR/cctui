@@ -8,6 +8,7 @@ import type { ClientInit, HandleClientError } from '@sveltejs/kit/hooks';
 import { toasts } from '#lib/toast.svelte.ts';
 import { m } from '#lib/paraglide/messages.js';
 import { isStaleChunkError, recoverFromStaleChunk } from '#lib/staleChunk.ts';
+import { reportCrash } from '#lib/crash.ts';
 import { initTelemetry } from '#lib/telemetry.ts';
 
 function swallowedAsStaleChunk(text: string): boolean {
@@ -76,11 +77,14 @@ export const init: ClientInit = () => {
 	void initTelemetry();
 };
 
-export const handleError: HandleClientError = ({ error, kind }) => {
+export const handleError: HandleClientError = ({ error, kind, event }) => {
 	// The error page already shows these; a toast would repeat it.
 	if (kind === 'app' || (kind === 'framework' && error.status === 404)) return;
 	const text = message(error);
-	if (!ignored(error) && !swallowedAsStaleChunk(text)) toasts.error(text);
+	if (!ignored(error) && !swallowedAsStaleChunk(text)) {
+		reportCrash(error, event?.route?.id);
+		toasts.error(text);
+	}
 	// Returned shape is exposed to the app as `page.error`; keep it message-only.
 	return { message: text };
 };

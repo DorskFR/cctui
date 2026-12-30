@@ -158,7 +158,7 @@
 			{/each}
 		</Stack>
 	{/if}
-	{#each nameErrors as e (e)}<Error>{e}</Error>{/each}
+	{#each nameErrors as e, i (i)}<Error>{e}</Error>{/each}
 	<Button onclick={addEnvRow}>{m.providers_env_add()}</Button>
 </div>
 

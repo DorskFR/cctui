@@ -2103,6 +2103,12 @@ id = "post_otlp_v1_traces"
 tui = "waived"
 reason = "browser trace export relay for the webui; the TUI emits no browser traces"
 
+[[route]]
+id = "post_page_errors"
+# POST /page-errors — Write an error of the web page to the server's log, without what was on the page.
+tui = "waived"
+reason = "errors of the web page; the TUI writes its own log"
+
 # --- ServerEvent variants -----------------------------------------------------
 #
 # `tui` must agree with the per-variant arms in src/app/server_event.rs: an arm

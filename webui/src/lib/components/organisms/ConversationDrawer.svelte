@@ -2,6 +2,7 @@
 	import type { SessionListItem } from '@bindings/SessionListItem';
 	import { Button, ResizablePanel, Scrim, Text } from '@dorsk/tsumikit';
 	import ConversationPane from './ConversationPane.svelte';
+	import { crashText } from '#lib/crash.ts';
 	import { drafts, VIEW_OPTS } from '#lib/drafts.ts';
 	import { parseViewOpts } from './conversation/filters';
 	import { lockDocumentScroll } from './conversation/scrollLock';
@@ -77,7 +78,7 @@
 				{#snippet failed(error, reset)}
 					<div class="crashed" role="alert">
 						<Text weight="medium">{m.conversation_crashed()}</Text>
-						<pre class="crash-message">{error instanceof Error ? error.message : String(error)}</pre>
+						<pre class="crash-message">{crashText(error)}</pre>
 						<Button onclick={reset}>{m.common_retry()}</Button>
 					</div>
 				{/snippet}

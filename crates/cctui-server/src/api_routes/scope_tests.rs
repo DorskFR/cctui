@@ -90,6 +90,7 @@ const OPEN_TO_READERS: &[(&str, &str)] = &[
     ("POST /notifications/read-all", "the reader's own bell"),
     ("POST /notifications/{id}/read", "the reader's own bell"),
     ("POST /otlp/v1/traces", "the browser's own traces"),
+    ("POST /page-errors", "the browser's own errors, for the log"),
     ("POST /passkeys/register/finish", "handler: a key holding the whole ceiling"),
     ("POST /passkeys/register/start", "handler: a key holding the whole ceiling"),
     ("POST /passkeys/test/finish", "confirms the caller's own sign-in, with their passkey"),

@@ -255,7 +255,7 @@
 						{:else if field === 'tts_model'}
 							<option value="">{m.settings_speech_tts_off()}</option>
 						{/if}
-						{#each options as id (id)}
+						{#each options as id, i (i)}
 							<option value={id}>{id}</option>
 						{/each}
 					</Select>
@@ -274,7 +274,7 @@
 					onchange={(e: Event) => draft && (draft.summary_model = selectValue(e))}
 				>
 					<option value="">{m.settings_speech_summary_off()}</option>
-					{#each choices(catalog.text_models, draft.summary_model) as id (id)}
+					{#each choices(catalog.text_models, draft.summary_model) as id, i (i)}
 						<option value={id}>{id}</option>
 					{/each}
 				</Select>

@@ -31,7 +31,7 @@
 		{/if}
 		{#if view.prLinks.length > 0}
 			<span class="prs">
-				{#each shownPrs as pr (pr.href)}
+				{#each shownPrs as pr, i (i)}
 					<a
 						class="pr-link"
 						href={safeHref(pr.href)}

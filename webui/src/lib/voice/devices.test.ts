@@ -45,6 +45,20 @@ describe('audio devices', () => {
 		expect(await listDevices('audioinput', undefined)).toEqual([]);
 	});
 
+	it('keeps two devices of one name that have ids of their own', async () => {
+		const media = {
+			enumerateDevices: async () => [device('audiooutput', 'a', 'Screen'), device('audiooutput', 'b', 'Screen')]
+		};
+		expect((await listDevices('audiooutput', media)).map((d) => d.id)).toEqual(['a', 'b']);
+	});
+
+	it('lists devices that share an id once', async () => {
+		const media = {
+			enumerateDevices: async () => [device('audioinput', 'a', 'Webcam'), device('audioinput', 'a', 'Webcam')]
+		};
+		expect(await listDevices('audioinput', media)).toEqual([{ id: 'a', label: 'Webcam' }]);
+	});
+
 	it('routes playback only when a speaker is picked and the browser can', () => {
 		const setSinkId = vi.fn(async () => {});
 		routeToSpeaker({ setSinkId });
