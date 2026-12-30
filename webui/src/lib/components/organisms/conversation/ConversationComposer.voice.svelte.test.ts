@@ -550,6 +550,8 @@ describe('composer voice modes', () => {
 		await settle();
 		expect(liveBar()).toBeNull();
 		expect(voiceButton().dataset.mode).toBe(mode);
+		// Sooner it would be the second click of a double click.
+		vi.advanceTimersByTime(1500);
 		voiceButton().click();
 		await settle();
 		expect(liveBar()).not.toBeNull();
