@@ -544,9 +544,12 @@ async fn a_page_of_0_35_keeps_the_settings_it_does_not_know() {
 
     // A page of 0.37 from before talking over a reply had settings of its own.
     let mut chosen = json!({ "mode": "voice", "sentSound": false });
-    for (key, value) in
-        [("bargeInMs", json!(900)), ("bargeInLevel", json!("any")), ("stopWords", json!(["basta"]))]
-    {
+    for (key, value) in [
+        ("bargeInMs", json!(900)),
+        ("bargeInLevel", json!("any")),
+        ("stopWords", json!(["basta"])),
+        ("muteCue", json!("sound")),
+    ] {
         chosen[key] = value;
     }
     let new = put(json!({ "voice": chosen }), cleared.revision).await;
@@ -554,9 +557,12 @@ async fn a_page_of_0_35_keeps_the_settings_it_does_not_know() {
     let saved = put(old, new.revision).await;
     let kept = json!({
         "mode": "mic", "bargeInMs": 900, "bargeInLevel": "any", "stopWords": ["basta"],
+        "muteCue": "sound",
     });
     assert_eq!(saved.data["voice"], kept, "and what it did know, it cleared");
-    let none = json!({ "bargeInMs": 400, "bargeInLevel": "normal", "stopWords": [] });
+    let none = json!({
+        "bargeInMs": 400, "bargeInLevel": "normal", "stopWords": [], "muteCue": "none",
+    });
     let emptied = put(json!({ "voice": none }), saved.revision).await;
     assert_eq!(emptied.data["voice"], none, "today's page empties the list on purpose");
     sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();

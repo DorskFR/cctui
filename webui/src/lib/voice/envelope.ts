@@ -29,6 +29,15 @@ export async function envelope(blob: Blob): Promise<Envelope | null> {
 	}
 }
 
+/** How coarsely a browser may report the play position. */
+const POSITION_SLACK_S = 0.25;
+
+/** The level of a sound at a moment of it, as loud as it is thereabouts. */
+export function levelAround({ levels }: Envelope, at: number): number {
+	const from = Math.max(0, Math.floor((at - POSITION_SLACK_S) / ENVELOPE_HOP_S));
+	return Math.max(0, ...levels.slice(from, Math.ceil((at + ENVELOPE_HOP_S) / ENVELOPE_HOP_S) + 1));
+}
+
 /** What a sound was like between two moments of it, by band. */
 export function bandsBetween({ bands }: Envelope, from: number, to: number): number[] {
 	const part = bands.slice(Math.max(0, Math.floor(from / ENVELOPE_HOP_S)), Math.max(0, Math.floor(to / ENVELOPE_HOP_S) + 1));

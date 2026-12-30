@@ -154,7 +154,7 @@ describe('another session speaks up', () => {
 		h.queue('h', 'Done.');
 		const silent = async (why: string) => {
 			await h.tick(2 * QUIET_MS);
-			expect(h.tones.play, why).not.toHaveBeenCalled();
+			expect(h.tones.play, why).not.toHaveBeenCalledWith('aside', false, expect.any(Number));
 		};
 		h.hear({ type: 'state', state: 'thinking' });
 		await silent('an answer is on its way');

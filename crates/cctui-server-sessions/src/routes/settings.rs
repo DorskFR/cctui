@@ -428,7 +428,7 @@ const VOICE_NEWER_THAN_0_35: [&str; 8] = [
 
 /// Today's page always sends these, an empty list too: a save without them comes
 /// from an older page that is still open, which does not mean to clear them.
-const VOICE_ALWAYS_SENT: [&str; 3] = ["bargeInMs", "bargeInLevel", "stopWords"];
+const VOICE_ALWAYS_SENT: [&str; 4] = ["bargeInMs", "bargeInLevel", "stopWords", "muteCue"];
 
 fn sent_by_an_older_page(data: &Value) -> bool {
     data.get("voice").is_some_and(|v| VOICE_ALWAYS_SENT.iter().any(|key| v.get(key).is_none()))

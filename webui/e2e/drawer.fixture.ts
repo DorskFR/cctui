@@ -90,8 +90,8 @@ export const visit = (page: Page, href: string) =>
 	}, href);
 
 /** A session is asked for its short name the first time it is taken into voice. */
-export async function nameForVoice(page: Page, name?: string) {
-	const start = page.getByRole('button', { name: 'Start talking' });
+export async function nameForVoice(page: Page, name?: string, button = 'Start talking') {
+	const start = page.getByRole('button', { name: button });
 	await start.waitFor();
 	if (name) await page.locator('#voice-name input').first().fill(name);
 	await start.click();

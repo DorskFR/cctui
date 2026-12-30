@@ -43,7 +43,7 @@ function render(stt: boolean, tts: boolean) {
 
 const STT_ROWS = ['Microphone', 'Send dictation automatically'];
 const TTS_ROWS = ['Auto-play voice notes', 'Speaker', 'Playback speed'];
-const LIVE_ROWS = ['Interrupt by talking', 'Talk for at least', 'How loud', 'Stop words', 'Wait before replying', 'Spoken reply style'];
+const LIVE_ROWS = ['When you mute or unmute', 'Interrupt by talking', 'Talk for at least', 'How loud', 'Stop words', 'Wait before replying', 'Spoken reply style'];
 
 describe('VoiceSection follows the speech capabilities', () => {
 	it('renders nothing without a speech service', () => {
@@ -187,6 +187,18 @@ describe('VoiceSection follows the speech capabilities', () => {
 		flushSync();
 		expect(settings.voice.bargeInLevel).toBe('any');
 		settings.setVoice({ bargeIn: false, bargeInLevel: 'normal' });
+	});
+
+	it('says "muted" unless it is to sound or to be silent', () => {
+		render(true, true);
+		const cues = () => [...document.querySelectorAll<HTMLElement>('[role="radiogroup"][aria-label="When you mute or unmute"] [role="radio"]')];
+		expect(cues().map((o) => [o.textContent?.trim(), o.getAttribute('aria-checked')])).toEqual([['Say it', 'true'], ['Sound', 'false'], ['Nothing', 'false']]);
+		for (const [i, muteCue] of (['say', 'sound', 'none'] as const).entries()) {
+			cues()[i].click();
+			flushSync();
+			expect(settings.voice.muteCue).toBe(muteCue);
+		}
+		settings.setVoice({ muteCue: 'say' });
 	});
 
 	it('takes the stop words as a list with commas, an empty one for none', () => {

@@ -530,6 +530,9 @@ export type VoiceLanguage = "auto" | "en" | "fr";
 export type BargeInLevel = "any" | "normal" | "louder";
 export const BARGE_IN_LEVELS: readonly BargeInLevel[] = ["any", "normal", "louder"];
 
+export type MuteCue = "say" | "sound" | "none";
+export const MUTE_CUES: readonly MuteCue[] = ["say", "sound", "none"];
+
 /** A session the user talks with, under the name they call it. */
 export interface VoiceCall {
   id: string;
@@ -584,6 +587,8 @@ export interface VoiceSettings {
   sentSound: boolean;
   /** Saying "mute" in a call mutes it, "unmute" ends that. */
   voiceMute: boolean;
+  /** What the page does when the microphone goes off or on in a call. */
+  muteCue: MuteCue;
   /** The sessions the user talks with, each a bubble on every page. */
   sessions: VoiceCall[];
   /** What was last picked in a folder, by machine and folder, newest last. */
@@ -611,6 +616,7 @@ export const DEFAULT_VOICE: VoiceSettings = {
   stopWords: [...DEFAULT_STOP_WORDS],
   sentSound: true,
   voiceMute: true,
+  muteCue: "say",
   sessions: [],
   folders: {},
   replyDelayMs: 1000,
@@ -693,6 +699,7 @@ export function mergeVoice(
     stopWords: raw.stopWords === undefined ? [...DEFAULT_VOICE.stopWords] : stopWords(raw.stopWords),
     sentSound: raw.sentSound !== false,
     voiceMute: raw.voiceMute !== false,
+    muteCue: MUTE_CUES.includes(raw.muteCue as MuteCue) ? (raw.muteCue as MuteCue) : DEFAULT_VOICE.muteCue,
     sessions: mergeVoiceCalls(raw.sessions),
     folders: mergeFolders(raw.folders),
     replyDelayMs: within(replyDelayMs, REPLY_DELAY_RANGE) ? replyDelayMs : DEFAULT_VOICE.replyDelayMs,

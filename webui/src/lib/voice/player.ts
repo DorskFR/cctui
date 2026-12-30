@@ -1,6 +1,6 @@
 import { routeToSpeaker } from './devices';
 import type { Spot } from './echoGuard';
-import { ENVELOPE_HOP_S, type Envelope, envelope } from './envelope';
+import { type Envelope, envelope, levelAround } from './envelope';
 
 /** Plays synthesized sentences in arrival order. Each `speak_start` opens a
  *  line that collects binary chunks until its `speak_end`, then joins the
@@ -45,8 +45,6 @@ export interface PlayerOptions {
 	envelope?: (blob: Blob) => Promise<Envelope | null>;
 }
 
-/** How coarsely a browser may report the play position. */
-const POSITION_SLACK_S = 0.25;
 /** A position that stays the same for longer says little about what sounds. */
 const POSITION_STUCK_MS = 150;
 
@@ -91,11 +89,9 @@ export class SpeechPlayer {
 	 *  read counts as loud throughout. */
 	get level(): number {
 		if (!this.current || !this.currentLine) return 0;
-		const levels = this.envelopes.get(this.currentLine)?.levels;
+		const sound = this.envelopes.get(this.currentLine);
 		const at = this.current.currentTime;
-		if (!levels || at === undefined) return 1;
-		const from = Math.max(0, Math.floor((at - POSITION_SLACK_S) / ENVELOPE_HOP_S));
-		return Math.max(0, ...levels.slice(from, Math.ceil((at + ENVELOPE_HOP_S) / ENVELOPE_HOP_S) + 1));
+		return sound && at !== undefined ? levelAround(sound, at) : 1;
 	}
 
 	/** Where in the sounding line the player is; null if nothing plays, or the

@@ -75,6 +75,7 @@ describe("voice preferences", () => {
     expect(old).toMatchObject({ bargeIn: true, bargeInMs: 400, bargeInLevel: "normal" });
     expect(old.stopWords).toEqual(["stop", "wait", "hold on", "arrête", "attends"]);
     expect(mergeVoice({ bargeInLevel: "any" }).bargeInLevel).toBe("any");
+    expect([old.muteCue, mergeVoice({ muteCue: "none" }).muteCue, mergeVoice({ muteCue: "ring" as never }).muteCue]).toEqual(["say", "none", "say"]);
     expect(mergeVoice({ stopWords: [] }).stopWords, "none, on purpose").toEqual([]);
     expect(mergeVoice({ stopWords: [" Basta ", "", 7, "basta!", "x".repeat(41)] as never }).stopWords).toEqual(["Basta"]);
   });
