@@ -1886,6 +1886,7 @@ mod tests {
             "POST /notifications/{id}/dismiss Bearer HumanWrite",
             "POST /notifications/{id}/read Bearer Human",
             "POST /otlp/v1/traces Bearer Human",
+            "POST /page-errors Bearer Human",
             "GET /passkeys Bearer Authenticated",
             "POST /passkeys/register/finish Bearer Authenticated",
             "POST /passkeys/register/start Bearer Authenticated",

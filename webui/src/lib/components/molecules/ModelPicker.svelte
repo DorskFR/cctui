@@ -52,7 +52,7 @@
 </script>
 
 <Select {id} {compact} {variant} {width} chevron={compact ? false : undefined} bind:value={selected} aria-label={ariaLabel} onchange={() => pick(selected)}>
-	{#each listed as opt (opt.v)}{@const hint = modelHintText(opt.hint)}<option
+	{#each listed as opt, i (i)}{@const hint = modelHintText(opt.hint)}<option
 			value={opt.v}
 			disabled={opt.disabled}
 			title={hint}>{hint ? `${opt.label} — ${hint}` : opt.label}</option

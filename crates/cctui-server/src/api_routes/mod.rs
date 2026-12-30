@@ -20,6 +20,7 @@ mod machines;
 mod me;
 mod notifications;
 mod otlp;
+mod page_errors;
 mod passkeys;
 mod plugins;
 mod presets;
@@ -141,6 +142,7 @@ pub fn register(r: Routes) -> Routes {
     let r = drafts::register(r);
     let r = voice::register(r);
     let r = otlp::register(r);
+    let r = page_errors::register(r);
     users::register(r)
 }
 

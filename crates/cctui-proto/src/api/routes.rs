@@ -871,6 +871,8 @@ pub const ROUTES: &[Route] = routes! {
         "The most recent update-hook run and where it got to.";
     "post_otlp_v1_traces": Post "/otlp/v1/traces" in Observability,
         "Forward the webui's OTLP trace export to this server's collector.";
+    "post_page_errors": Post "/page-errors" in Observability,
+        "Write an error of the web page to the server's log, without what was on the page.";
     "post_users_by_id_keys_revoke": Post "/users/{id}/keys/revoke" takes "RevokeKeysRequest" gives "RevokeKeysResponse",
         "Revoke several of a user's API keys at once, with one outcome per key (self or admin).";
     "put_sessions_by_id_auto_archive": Put "/sessions/{id}/auto-archive" takes "AutoArchiveRequest",

@@ -9,6 +9,7 @@
 	import type { SessionListItem } from '@bindings/SessionListItem';
 	import { Button, Text } from '@dorsk/tsumikit';
 	import ConversationPane from './ConversationPane.svelte';
+	import { crashText } from '#lib/crash.ts';
 	import DockGrip from './DockGrip.svelte';
 	import type { DockSide } from '#lib/dock.ts';
 	import { settings } from '#lib/settings.svelte.ts';
@@ -64,7 +65,7 @@
 				{#snippet failed(error, reset)}
 					<div class="crashed" role="alert">
 						<Text weight="medium">{m.conversation_crashed()}</Text>
-						<pre class="crash-message">{error instanceof Error ? error.message : String(error)}</pre>
+						<pre class="crash-message">{crashText(error)}</pre>
 						<Button onclick={reset}>{m.common_retry()}</Button>
 					</div>
 				{/snippet}

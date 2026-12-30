@@ -64,7 +64,7 @@
 	onchange={(e: Event) => onpick((e.currentTarget as HTMLSelectElement).value)}
 >
 	<option value="">{none}</option>
-	{#each choices as v (v)}
+	{#each choices as v, i (i)}
 		<option value={v}>{text(v)}</option>
 	{/each}
 </Select>

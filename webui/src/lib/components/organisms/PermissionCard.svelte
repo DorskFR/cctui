@@ -45,7 +45,7 @@
 	{:else if req.input_preview}<pre class="prev mono">{req.input_preview}</pre>{/if}
 	<div class="row acts">
 		{#if options.length}
-			{#each options as o (o.option_id)}
+			{#each options as o, i (i)}
 				<Button
 					variant={variant(o)}
 					onclick={() => onrespond(req.request_id, allows(o.kind), o.option_id)}>{o.name || o.kind}</Button
