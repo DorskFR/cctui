@@ -25,7 +25,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM scratch AS bins
 COPY --from=builder /out/ /
 
-FROM ghcr.io/dorskfr/base-glibc:2.44@sha256:7357ed71c9218750dc2d90d34e17ef4ecc1b48a60f13d1703ead61f1349eb335 AS base
+FROM ghcr.io/dorskfr/base-glibc:2.44@sha256:d885cd8f34feb6eb1294da82b1b0e8d91e9199d4eb2e90a30dc82191ea8c4d38 AS base
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS rootfs
 ARG CA_CERTS_REFRESH=2026-10-22
