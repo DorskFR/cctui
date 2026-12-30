@@ -338,12 +338,14 @@ async fn read_socket(
     inbound: mpsc::Sender<Inbound>,
     out: mpsc::Sender<Outbound>,
 ) {
-    let (mut part_next, mut peek_next) = (false, false);
+    let (mut part_next, mut peek_next, mut stop_next) = (false, false, false);
     while let Some(Ok(msg)) = stream.next().await {
         let item = match msg {
             Message::Binary(bytes) if bytes.len() >= 2 => {
                 if std::mem::take(&mut peek_next) {
                     Inbound::Peek(bytes)
+                } else if std::mem::take(&mut stop_next) {
+                    Inbound::StopPeek(bytes)
                 } else if std::mem::take(&mut part_next) {
                     Inbound::Part(bytes)
                 } else {
@@ -353,6 +355,10 @@ async fn read_socket(
             Message::Text(text) => match serde_json::from_str::<VoiceClientMsg>(&text) {
                 Ok(VoiceClientMsg::Peek {}) => {
                     peek_next = true;
+                    continue;
+                }
+                Ok(VoiceClientMsg::StopPeek {}) => {
+                    stop_next = true;
                     continue;
                 }
                 Ok(VoiceClientMsg::Part {}) => {

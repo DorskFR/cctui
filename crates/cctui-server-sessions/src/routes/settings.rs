@@ -426,6 +426,14 @@ const VOICE_NEWER_THAN_0_35: [&str; 8] = [
     "voiceMute",
 ];
 
+/// Today's page always sends these, an empty list too: a save without them comes
+/// from an older page that is still open, which does not mean to clear them.
+const VOICE_ALWAYS_SENT: [&str; 3] = ["bargeInMs", "bargeInLevel", "stopWords"];
+
+fn sent_by_an_older_page(data: &Value) -> bool {
+    data.get("voice").is_some_and(|v| VOICE_ALWAYS_SENT.iter().any(|key| v.get(key).is_none()))
+}
+
 fn sent_by_0_35(data: &Value) -> bool {
     data.get("voice").is_some_and(|v| v.get("inputMode").is_some() && v.get("mode").is_none())
 }
@@ -440,10 +448,10 @@ fn carry(into: &mut Value, from: &Value, keys: &[&str]) {
     }
 }
 
-/// A page of 0.35 that is still open saves the whole blob under a current
+/// An older page that is still open saves the whole blob under a current
 /// revision, without what it never knew. It does not mean to clear that.
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
-async fn keep_what_0_35_drops(
+async fn keep_what_older_pages_drop(
     pool: &sqlx::PgPool,
     user_id: uuid::Uuid,
     data: &mut Value,
@@ -454,9 +462,15 @@ async fn keep_what_0_35_drops(
             .fetch_optional(pool)
             .await?;
     let Some(stored) = stored else { return Ok(()) };
-    carry(data, &stored, &NEWER_THAN_0_35);
+    let from_0_35 = sent_by_0_35(data);
+    if from_0_35 {
+        carry(data, &stored, &NEWER_THAN_0_35);
+    }
     if let (Some(voice), Some(stored)) = (data.get_mut("voice"), stored.get("voice")) {
-        carry(voice, stored, &VOICE_NEWER_THAN_0_35);
+        if from_0_35 {
+            carry(voice, stored, &VOICE_NEWER_THAN_0_35);
+        }
+        carry(voice, stored, &VOICE_ALWAYS_SENT);
     }
     Ok(())
 }
@@ -467,8 +481,8 @@ pub async fn put_settings<S: SessionsContext>(
     Extension(ctx): Extension<AuthContext>,
     Json(mut body): Json<SettingsPayload>,
 ) -> Result<Json<SettingsPayload>, AppError> {
-    if sent_by_0_35(&body.data) {
-        keep_what_0_35_drops(state.pool(), ctx.user_id, &mut body.data).await?;
+    if sent_by_an_older_page(&body.data) {
+        keep_what_older_pages_drop(state.pool(), ctx.user_id, &mut body.data).await?;
     }
     save(&state, &ctx, body).await.map(Json)
 }

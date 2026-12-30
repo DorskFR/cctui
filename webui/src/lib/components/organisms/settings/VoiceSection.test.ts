@@ -43,7 +43,7 @@ function render(stt: boolean, tts: boolean) {
 
 const STT_ROWS = ['Microphone', 'Send dictation automatically'];
 const TTS_ROWS = ['Auto-play voice notes', 'Speaker', 'Playback speed'];
-const LIVE_ROWS = ['Interrupt by talking', 'Wait before replying', 'Spoken reply style'];
+const LIVE_ROWS = ['Interrupt by talking', 'Talk for at least', 'How loud', 'Stop words', 'Wait before replying', 'Spoken reply style'];
 
 describe('VoiceSection follows the speech capabilities', () => {
 	it('renders nothing without a speech service', () => {
@@ -142,6 +142,71 @@ describe('VoiceSection follows the speech capabilities', () => {
 		const stale = [...(voice?.options ?? [])].find((o) => o.value === 'bf_emma');
 		expect(stale?.textContent?.trim()).toBe('bf_emma: not available on phonon-en, using harper');
 		settings.setVoice({ voice: '' });
+	});
+
+	const slider = (label: string) => document.querySelector<HTMLInputElement>(`input[type="range"][aria-label="${label}"]`)!;
+	const besides = (el: HTMLElement) => el.closest('[data-setting-row]')?.querySelector('output')?.textContent;
+
+	it('picks seconds on a slider, and saves where the finger lets go', () => {
+		render(true, true);
+		for (const [label, min, max, step, key] of [
+			['Talk for at least', '100', '2000', '100', 'bargeInMs'],
+			['Wait before replying', '0', '5000', '250', 'replyDelayMs'],
+			['End of turn after', '500', '6000', '250', 'endOfTurnMs']
+		] as const) {
+			const el = slider(label);
+			expect([el.min, el.max, el.step], label).toEqual([min, max, step]);
+			const before = settings.voice[key];
+			el.value = '1500';
+			el.dispatchEvent(new Event('input', { bubbles: true }));
+			flushSync();
+			expect(besides(el), 'the number follows').toBe('1.5 s');
+			expect(settings.voice[key], 'nothing is saved yet').toBe(before);
+			el.dispatchEvent(new Event('change', { bubbles: true }));
+			flushSync();
+			expect(settings.voice[key]).toBe(1500);
+			settings.setVoice({ [key]: before });
+			flushSync();
+			expect(besides(el)).toBe(`${before / 1000} s`);
+		}
+	});
+
+	it('shows how long and how loud to talk at any time, to be set while interrupting is on', () => {
+		settings.setVoice({ bargeIn: false });
+		render(true, true);
+		const levels = () => [...document.querySelectorAll<HTMLElement>('[role="radiogroup"][aria-label="How loud"] [role="radio"]')];
+		expect(levels().map((o) => o.textContent?.trim())).toEqual(['Any voice', 'Normal', 'Louder']);
+		expect(slider('Talk for at least').disabled).toBe(true);
+		levels()[0].click();
+		flushSync();
+		expect(settings.voice.bargeInLevel).toBe('normal');
+		settings.setVoice({ bargeIn: true });
+		flushSync();
+		expect(slider('Talk for at least').disabled).toBe(false);
+		levels()[0].click();
+		flushSync();
+		expect(settings.voice.bargeInLevel).toBe('any');
+		settings.setVoice({ bargeIn: false, bargeInLevel: 'normal' });
+	});
+
+	it('takes the stop words as a list with commas, an empty one for none', () => {
+		render(true, true);
+		const field = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Stop words"]')!;
+		expect(field.value).toBe('stop, wait, hold on, arrête, attends');
+		expect(field.disabled, 'they work with interrupting off').toBe(false);
+		const type = (text: string) => {
+			field.value = text;
+			field.dispatchEvent(new Event('change', { bubbles: true }));
+			flushSync();
+		};
+		type('basta,, Stop 、ストップ,');
+		expect(settings.voice.stopWords).toEqual(['basta', 'Stop', 'ストップ']);
+		expect(field.value).toBe('basta, Stop, ストップ');
+		type('  ');
+		expect(settings.voice.stopWords).toEqual([]);
+		settings.setVoice({ stopWords: undefined as never });
+		flushSync();
+		expect(settings.voice.stopWords).toHaveLength(5);
 	});
 
 	it('shows the voice-mode rows with both halves on', () => {

@@ -86,6 +86,18 @@ pub enum VoiceCommand {
     Unmute,
 }
 
+/// Why talking over a reply did not stop it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum NotStopped {
+    /// The user has it switched off.
+    Off,
+    TooShort,
+    /// Not louder than the reply's own echo.
+    TooQuiet,
+}
+
 /// Browser → server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
@@ -113,6 +125,25 @@ pub enum VoiceClientMsg {
     /// nothing of it is kept, sent on or told. Only to a server that said
     /// `commands`.
     Peek {},
+    /// The next binary frame is what was said over a reply, only to tell whether
+    /// it is one of the `stop_words`. Else as `peek`; only to a server that said
+    /// `stop_words`.
+    StopPeek {},
+    /// The user talked over a reply for a while and it went on: numbers for the
+    /// server's log. Levels are thousandths of full scale.
+    TalkedOver {
+        reason: NotStopped,
+        talked_ms: u32,
+        /// The most of it that counted at a time.
+        counted_ms: u32,
+        needed_ms: u32,
+        heard: u32,
+        reply: u32,
+        /// The echo's share of what is played, in thousandths, once known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        echo: Option<u32>,
+    },
     /// The streamed utterance ended with no more audio to send.
     UtteranceEnd {},
     /// The user started talking: a message held for more speech keeps waiting.
@@ -203,6 +234,10 @@ pub enum VoiceClientMsg {
         /// An utterance that is only a [`VoiceCommand`] to mute is one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         commands: Option<bool>,
+        /// Said alone over a reply, one of these stops it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        stop_words: Option<Vec<String>>,
     },
 }
 
@@ -220,6 +255,12 @@ pub enum VoiceServerMsg {
     /// What a `peek` or an utterance was, and nothing else.
     Command {
         command: VoiceCommand,
+    },
+    /// This server knows `stop_peek`. Answers a `mode` with `stop_words`.
+    StopWords {},
+    /// What a `stop_peek` was: this one of the `stop_words`, and nothing else.
+    Stop {
+        word: String,
     },
     State {
         state: VoiceState,
@@ -375,7 +416,8 @@ mod tests {
                 spoken_style: Some(SpokenStyle::Verbose),
                 voice: None,
                 language: None,
-                commands: None
+                commands: None,
+                stop_words: None,
             }
         );
         let legacy: VoiceClientMsg =
@@ -387,7 +429,8 @@ mod tests {
                 spoken_style: None,
                 voice: Some("harper".into()),
                 language: None,
-                commands: None
+                commands: None,
+                stop_words: None,
             }
         );
         let state =
@@ -434,6 +477,10 @@ mod tests {
         let command = VoiceServerMsg::Command { command: VoiceCommand::Unmute };
         let command = serde_json::to_string(&command).unwrap();
         assert_eq!(command, r#"{"type":"command","command":"unmute"}"#);
+        let stop: VoiceClientMsg = serde_json::from_str(r#"{"type":"stop_peek"}"#).unwrap();
+        assert_eq!(stop, VoiceClientMsg::StopPeek {});
+        let stop = serde_json::to_string(&VoiceServerMsg::Stop { word: "attends".into() }).unwrap();
+        assert_eq!(stop, r#"{"type":"stop","word":"attends"}"#);
         let end: VoiceClientMsg = serde_json::from_str(r#"{"type":"utterance_end"}"#).unwrap();
         assert_eq!(end, VoiceClientMsg::UtteranceEnd {});
         let now = serde_json::to_string(&VoiceClientMsg::SendNow {}).unwrap();

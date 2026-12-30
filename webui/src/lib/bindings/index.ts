@@ -236,6 +236,7 @@ export type * from './ModelUsage';
 export type * from './ModelsSource';
 export type * from './NodeRoom';
 export type * from './NotScannedReason';
+export type * from './NotStopped';
 export type * from './Notification';
 export type * from './NotificationActRequest';
 export type * from './NotificationChannelPref';

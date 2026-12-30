@@ -1,5 +1,6 @@
 import { routeToSpeaker } from './devices';
-import { ENVELOPE_HOP_S, envelope } from './envelope';
+import type { Spot } from './echoGuard';
+import { ENVELOPE_HOP_S, type Envelope, envelope } from './envelope';
 
 /** Plays synthesized sentences in arrival order. Each `speak_start` opens a
  *  line that collects binary chunks until its `speak_end`, then joins the
@@ -41,11 +42,13 @@ export interface PlayerOptions {
 	createAudio?: () => AudioLike;
 	createUrl?: (blob: Blob) => string;
 	revokeUrl?: (url: string) => void;
-	envelope?: (blob: Blob) => Promise<number[] | null>;
+	envelope?: (blob: Blob) => Promise<Envelope | null>;
 }
 
 /** How coarsely a browser may report the play position. */
 const POSITION_SLACK_S = 0.25;
+/** A position that stays the same for longer says little about what sounds. */
+const POSITION_STUCK_MS = 150;
 
 /** The next line, loaded while the one before still plays: on a busy computer loading
  *  it only then leaves a hole between two sentences. */
@@ -65,7 +68,8 @@ export class SpeechPlayer {
 	private queue: Blob[] = [];
 	private readonly ids = new WeakMap<Blob, string>();
 	private readonly lineListeners = new Set<(lineId: string) => void>();
-	private readonly envelopes = new WeakMap<Blob, number[] | null>();
+	private readonly envelopes = new WeakMap<Blob, Envelope | null>();
+	private position = { at: -1, since: 0 };
 	private currentLine: Blob | null = null;
 	private current: AudioLike | null = null;
 	private currentUrl: string | null = null;
@@ -87,11 +91,23 @@ export class SpeechPlayer {
 	 *  read counts as loud throughout. */
 	get level(): number {
 		if (!this.current || !this.currentLine) return 0;
-		const levels = this.envelopes.get(this.currentLine);
+		const levels = this.envelopes.get(this.currentLine)?.levels;
 		const at = this.current.currentTime;
 		if (!levels || at === undefined) return 1;
 		const from = Math.max(0, Math.floor((at - POSITION_SLACK_S) / ENVELOPE_HOP_S));
 		return Math.max(0, ...levels.slice(from, Math.ceil((at + ENVELOPE_HOP_S) / ENVELOPE_HOP_S) + 1));
+	}
+
+	/** Where in the sounding line the player is; null if nothing plays, or the
+	 *  browser cannot tell what sounds at this moment. */
+	get spot(): Spot | null {
+		const sound = this.currentLine && this.envelopes.get(this.currentLine);
+		const at = this.current?.currentTime;
+		if (!sound || at === undefined) return null;
+		const now = Date.now();
+		if (at !== this.position.at) this.position = { at, since: now };
+		if (now - this.position.since > POSITION_STUCK_MS) return null;
+		return { sound, at, rate: this.current?.playbackRate ?? 1 };
 	}
 
 	onIdleChange(fn: (idle: boolean) => void): () => void {

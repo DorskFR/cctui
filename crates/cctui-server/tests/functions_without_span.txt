@@ -94,7 +94,7 @@ cctui-server-voice/src/speech.rs: send
 
 # Hears what is said while a call is muted: it must leave no trace at all.
 [silent]
-cctui-server-voice/src/engine.rs: peek
+cctui-server-voice/src/engine.rs: peek stop_peek
 cctui-server-voice/src/lib.rs: peek
 cctui-server-voice/src/speech.rs: transcribe_unseen
 

@@ -24,6 +24,7 @@ import {
 import { clampDockWidth } from "./dock";
 import { saveErrorMessage } from "./saveError";
 import { mergeEdits } from "./settingsMerge";
+import { DEFAULT_STOP_WORDS, stopWords } from "./voice/stopWords";
 import {
   clampFollowupWhenCold,
   resolveFollowupWhenCold,
@@ -524,6 +525,10 @@ export type VoiceMode = "mic" | "voice" | "whisper";
 export const VOICE_MODES: readonly VoiceMode[] = ["mic", "voice", "whisper"];
 export type VoiceSpokenStyle = "brief" | "normal" | "verbose";
 export type VoiceLanguage = "auto" | "en" | "fr";
+/** How loud the user must be to interrupt a reply: any voice counts, or it must
+ *  not be the reply's echo, or be clearly louder than that. */
+export type BargeInLevel = "any" | "normal" | "louder";
+export const BARGE_IN_LEVELS: readonly BargeInLevel[] = ["any", "normal", "louder"];
 
 /** A session the user talks with, under the name they call it. */
 export interface VoiceCall {
@@ -570,6 +575,11 @@ export interface VoiceSettings {
   /** A headset, media or pen button starts dictation and sends it. */
   mediaButton: boolean;
   bargeIn: boolean;
+  /** How long the user talks before that interrupts; within `BARGE_IN_RANGE`. */
+  bargeInMs: number;
+  bargeInLevel: BargeInLevel;
+  /** Said alone over a reply, one of these stops it, whatever `bargeIn` says. */
+  stopWords: string[];
   /** Live voice plays a soft sound once a message is sent, another when not. */
   sentSound: boolean;
   /** Saying "mute" in a call mutes it, "unmute" ends that. */
@@ -580,7 +590,7 @@ export interface VoiceSettings {
   folders: Record<string, VoiceOverride>;
   /** How long after the user stops talking a held live reply starts. */
   replyDelayMs: number;
-  /** Silence that ends a live voice utterance; one of `END_OF_TURN_MS`. */
+  /** Silence that ends a live voice utterance; within `END_OF_TURN_RANGE`. */
   endOfTurnMs: number;
   spokenStyle: VoiceSpokenStyle;
   /** The first tap on a line's play control reads a summary instead of the full text. */
@@ -596,6 +606,9 @@ export const DEFAULT_VOICE: VoiceSettings = {
   autoSend: false,
   mediaButton: false,
   bargeIn: false,
+  bargeInMs: 400,
+  bargeInLevel: "normal",
+  stopWords: [...DEFAULT_STOP_WORDS],
   sentSound: true,
   voiceMute: true,
   sessions: [],
@@ -606,8 +619,18 @@ export const DEFAULT_VOICE: VoiceSettings = {
   summarizeLong: true,
 };
 
-export const MAX_REPLY_DELAY_MS = 5000;
-export const END_OF_TURN_MS: readonly number[] = [1500, 2000, 3000, 4000];
+/** What a slider offers, in ms. */
+export interface MsRange {
+  min: number;
+  max: number;
+  step: number;
+}
+export const REPLY_DELAY_RANGE: MsRange = { min: 0, max: 5000, step: 250 };
+export const END_OF_TURN_RANGE: MsRange = { min: 500, max: 6000, step: 250 };
+export const BARGE_IN_RANGE: MsRange = { min: 100, max: 2000, step: 100 };
+
+const within = (ms: number, { min, max }: MsRange) => Number.isInteger(ms) && ms >= min && ms <= max;
+const onStep = (ms: number, range: MsRange) => within(ms, range) && (ms - range.min) % range.step === 0;
 
 const playable = (speed: unknown): speed is number =>
   typeof speed === "number" && speed >= 0.25 && speed <= 4;
@@ -642,6 +665,7 @@ export function mergeVoice(
   const speed = Number(raw.speed);
   const replyDelayMs = Number(raw.replyDelayMs);
   const endOfTurnMs = Number(raw.endOfTurnMs);
+  const bargeInMs = Number(raw.bargeInMs);
   const id = (v: unknown) => typeof v === "string" ? v.trim() : "";
   const voice = id(raw.voice);
   const micId = id(raw.micId);
@@ -662,15 +686,17 @@ export function mergeVoice(
     autoSend: raw.autoSend === true,
     mediaButton: raw.mediaButton === true,
     bargeIn: raw.bargeIn === true,
+    bargeInMs: onStep(bargeInMs, BARGE_IN_RANGE) ? bargeInMs : DEFAULT_VOICE.bargeInMs,
+    bargeInLevel: BARGE_IN_LEVELS.includes(raw.bargeInLevel as BargeInLevel)
+      ? (raw.bargeInLevel as BargeInLevel)
+      : DEFAULT_VOICE.bargeInLevel,
+    stopWords: raw.stopWords === undefined ? [...DEFAULT_VOICE.stopWords] : stopWords(raw.stopWords),
     sentSound: raw.sentSound !== false,
     voiceMute: raw.voiceMute !== false,
     sessions: mergeVoiceCalls(raw.sessions),
     folders: mergeFolders(raw.folders),
-    replyDelayMs:
-      Number.isInteger(replyDelayMs) && replyDelayMs >= 0 && replyDelayMs <= MAX_REPLY_DELAY_MS
-        ? replyDelayMs
-        : DEFAULT_VOICE.replyDelayMs,
-    endOfTurnMs: END_OF_TURN_MS.includes(endOfTurnMs) ? endOfTurnMs : DEFAULT_VOICE.endOfTurnMs,
+    replyDelayMs: within(replyDelayMs, REPLY_DELAY_RANGE) ? replyDelayMs : DEFAULT_VOICE.replyDelayMs,
+    endOfTurnMs: onStep(endOfTurnMs, END_OF_TURN_RANGE) ? endOfTurnMs : DEFAULT_VOICE.endOfTurnMs,
     spokenStyle:
       raw.spokenStyle === "normal" || raw.spokenStyle === "verbose"
         ? raw.spokenStyle

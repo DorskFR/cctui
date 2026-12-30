@@ -16,6 +16,8 @@ import type { SpeechPlayer } from './player';
 import { ReplyGate } from './replyGate';
 import { ShortSpeech } from './shortSpeech';
 import { CUE_MS, SpeakUp, type Turn } from './speakUp';
+import { says } from './stopWords';
+import { TalkedOver } from './talkedOver';
 import { sessionPitch, TONE_HZ, type VoiceTone } from './tones';
 import type { VadFactory, VadHandle } from './vad';
 import { Hiss, RoomLevel, TRAIL_MAX_MS, WHISPER_DETECTION, WHISPER_PRE_ROLL_MS } from './whisper';
@@ -30,18 +32,21 @@ export const ECHO_TAIL_MS = 600;
 /** How long the end of a reply still rings in the microphone. */
 export const ECHO_DECAY_MS = 400;
 
-/** Over a reply, speech barges in only once this much of it is sustained at
- *  `BARGE_IN_PROB` and louder than the reply's own echo. */
-export const BARGE_IN_MS = 600;
 /** A line stopped after this long was heard well enough to be answered: the
- *  user began to talk `BARGE_IN_MS` before it stopped. */
-export const CUT_HEARD_MS = BARGE_IN_MS + 400;
+ *  user began to talk `bargeInMs` before it stopped. */
+export const cutHeardMs = (bargeInMs: number) => bargeInMs + 400;
 /** A longer one needs most of it: a character takes about 70 ms to say. */
 export const CUT_HEARD_MS_PER_CHAR = 50;
+/** Over a reply, speech barges in once `bargeInMs` of it are this sure, and not
+ *  the reply's own echo. */
 export const BARGE_IN_PROB = 0.8;
 /** The same over a session that only speaks up: it can do so again. */
 export const SPEAK_UP_STOP_MS = 300;
 const BARGE_IN_RESET_PROB = 0.3;
+/** A gap inside a sentence: what was said before it still counts. */
+const BARGE_IN_GAP_MS = 400;
+/** What a moment that may be either takes off that. */
+const UNCLEAR = 0.25;
 /** Kept from before a barge-in: its first syllable, no more of the reply. */
 const BARGE_IN_LEAD_MS = 200;
 
@@ -124,6 +129,10 @@ const COMMAND_ECHO_MS = 1000;
 const COMMAND_SPEECH_PROB = 0.5;
 /** The user went on after what may have been a command: it was none. */
 const WENT_ON_MS = 150;
+/** The pause that ends a stop word: it is to work at once. */
+const STOP_PAUSE_MS = 300;
+/** A sentence read this long ago may still be what was heard. */
+const STOP_ECHO_MS = 3000;
 
 /** How the server closes a socket whose sign-in was revoked. */
 const SIGNED_OUT_CODE = 1008;
@@ -371,6 +380,20 @@ export class LiveVoice {
 	private readonly short: ShortSpeech;
 	/** The server tells commands from speech. */
 	private commands = false;
+	/** It also knows stop words. */
+	private stops = false;
+	/** What is said over a reply, cut into pieces: one may be a stop word. */
+	private readonly overPiece: ShortSpeech;
+	/** Such a piece is being said: it is asked about though the reply has ended. */
+	private overPieceOpen = false;
+	/** Speech since the last one asked about, in samples. */
+	private overWentOn = 0;
+	/** The utterance being heard is that piece, and stopped the reply. */
+	private overPieceHeard = false;
+	/** The sentences read last, each with when it ended. */
+	private readLast: { text: string; until: number }[] = [];
+	/** What is said over the reply that sounds, while it goes on. */
+	private talked: TalkedOver | null = null;
 	/** Nothing of the utterance being heard came before the piece being spoken. */
 	private first = false;
 	/** Speech since the last piece that may be a command, in samples. */
@@ -406,6 +429,10 @@ export class LiveVoice {
 	private echo = false;
 	/** Speech over a reply, in samples, that may still turn out to be its echo. */
 	private barging: number | null = null;
+	/** Samples of a gap in that speech. */
+	private bargeGap = 0;
+	/** Samples since anything in it was not the echo. */
+	private echoRun = 0;
 	/** Samples since that speech last began, silence included. */
 	private bargeRun = 0;
 	private guard: EchoGuard | null = null;
@@ -447,6 +474,7 @@ export class LiveVoice {
 		this.deps = deps;
 		this.sampleRate = deps.chunker?.sampleRate ?? CHUNKER_DEFAULTS.sampleRate;
 		this.short = new ShortSpeech(this.sampleRate);
+		this.overPiece = new ShortSpeech(this.sampleRate, STOP_PAUSE_MS);
 		this.chunker = new UtteranceChunker((s, last) => this.sendPart(s, last), deps.chunker);
 		this.gate = new ReplyGate({
 			delayMs: () => deps.prefs().replyDelayMs,
@@ -465,6 +493,7 @@ export class LiveVoice {
 			this.playingFrom = (line && this.cameOver.get(line)) ?? null;
 			this.upHeard();
 			this.upSaid = line?.up ?? null;
+			this.wasRead();
 			this.sounding = line ?? null;
 			if (line) deps.talk?.({ type: 'speaks', session: line.session, text: line.text });
 		});
@@ -472,6 +501,8 @@ export class LiveVoice {
 			if (idle) {
 				this.lineOver();
 				this.upHeard();
+				this.wasRead();
+				this.reportTalk();
 				this.sounding = null;
 				deps.talk?.({ type: 'silent' });
 			}
@@ -548,6 +579,7 @@ export class LiveVoice {
 		this.ackedBytes = 0;
 		this.buffered = 0;
 		this.commands = false;
+		this.stops = false;
 		sock.onopen = () => {
 			if (this.socket !== sock) return;
 			this.heardAt = Date.now();
@@ -716,7 +748,8 @@ export class LiveVoice {
 		if (id) this.heardLine = id;
 		this.playingLine = null;
 		if (!id || !this.multi || !this.playingFrom || this.playingFrom !== this.socket) return;
-		const enough = Math.max(CUT_HEARD_MS, (this.playingChars * CUT_HEARD_MS_PER_CHAR) / (this.deps.speed?.() ?? 1));
+		const least = cutHeardMs(this.deps.prefs().bargeInMs);
+		const enough = Math.max(least, (this.playingChars * CUT_HEARD_MS_PER_CHAR) / (this.deps.speed?.() ?? 1));
 		const heard = !this.cutting || Date.now() - this.playingSince >= enough;
 		if (heard) this.send({ type: 'played', line_id: id });
 	}
@@ -951,11 +984,14 @@ export class LiveVoice {
 
 	private notHeard() {
 		this.short.reset();
+		this.dropPiece();
+		this.talked = null;
 		this.inSpeech = this.rejoin = this.first = false;
 	}
 
 	private sleep() {
 		this.asleep = true;
+		this.dropPiece();
 		this.dropSpeech();
 		this.endTrail();
 		this.clearEcho();
@@ -999,6 +1035,59 @@ export class LiveVoice {
 		this.push(this.socket, floatToPcm16(piece.samples));
 	}
 
+	/** The same over a reply, for a word that stops it. */
+	private hearStopWord(frame: Float32Array, speechProb: number, over: boolean | null) {
+		const { stopWords, bargeInLevel } = this.deps.prefs();
+		// The reply's echo is no speech of the user's: it would never pause.
+		const theirs = over !== false || bargeInLevel === 'any';
+		const speech = theirs && speechProb >= (this.whisper ? WHISPER_DETECTION.positiveSpeechThreshold : COMMAND_SPEECH_PROB);
+		if (speech) this.overWentOn += frame.length;
+		if (!this.stops || !stopWords.length || this.elsewhere || !(this.sounds || this.overPieceOpen)) return this.dropPiece();
+		if (speech) this.overPieceOpen = true;
+		const piece = this.overPiece.frame(frame, speech);
+		if (!piece) return;
+		this.overPieceOpen = false;
+		if (!piece.samples || this.socket?.readyState !== 1 || this.resuming) return;
+		this.overWentOn = 0;
+		this.send({ type: 'stop_peek' });
+		this.push(this.socket, floatToPcm16(piece.samples));
+	}
+
+	private dropPiece() {
+		this.overPiece.reset();
+		this.overPieceOpen = false;
+	}
+
+	/** A session is being read aloud, or about to be. */
+	private get sounds(): boolean {
+		return this.status === 'speaking' || this.deps.player.playing;
+	}
+
+	/** Said to the page: it stops the reply, and nothing of it is sent. */
+	private stopSaid(word: string) {
+		if (this.muted || this.asleep || this.overWentOn * 1000 >= WENT_ON_MS * this.sampleRate) return;
+		if (this.readLast.some((l) => Date.now() - l.until < STOP_ECHO_MS && says(l.text, word))) return;
+		if (says(this.sounding?.text ?? '', word)) return;
+		const heard = this.overPieceHeard;
+		this.overPieceHeard = false;
+		if (this.sounds) {
+			if (this.deps.prefs().bargeIn) this.talkOver();
+			else this.stopReading();
+		}
+		if (!heard || !this.chunker.active) return;
+		this.dropSpeech();
+		this.endTrail();
+		this.gate.speechEnd();
+		this.hearing = false;
+	}
+
+	private wasRead() {
+		if (!this.sounding) return;
+		const now = Date.now();
+		this.readLast = this.readLast.filter((l) => now - l.until < STOP_ECHO_MS);
+		this.readLast.push({ text: this.sounding.text, until: now });
+	}
+
 	private obey(command: VoiceCommand) {
 		if (this.muted) return;
 		if (command === 'unmute') {
@@ -1009,12 +1098,12 @@ export class LiveVoice {
 		if (!this.asleep && !goesOn) this.sleep();
 	}
 
-	/** The switch in the settings. */
+	/** The switch and the stop words in the settings. */
 	syncCommands() {
 		if (!this.socket || !this.opened) return;
-		const commands = this.deps.prefs().voiceMute;
+		const { voiceMute: commands, stopWords } = this.deps.prefs();
 		if (!commands && this.asleep) this.setMuted(true);
-		this.send({ type: 'mode', commands });
+		this.send({ type: 'mode', commands, stop_words: stopWords });
 	}
 
 	private async unmuteMic() {
@@ -1329,6 +1418,7 @@ export class LiveVoice {
 	/** Silences what is read and what waits behind it. The agent works on, and
 	 *  its next answer is read again. */
 	stopReading() {
+		this.talked = null;
 		const other = this.up.speaking;
 		this.up.drop();
 		if (other) this.silenceUp();
@@ -1340,6 +1430,7 @@ export class LiveVoice {
 
 	/** The user talks over the reply: with `bargeIn` this stops the agent too. */
 	interrupt() {
+		this.talked = null;
 		this.hushUp();
 		this.endAwait();
 		this.cutOff();
@@ -1355,7 +1446,8 @@ export class LiveVoice {
 			spoken_style: p.spokenStyle,
 			voice: this.wantedVoice || null,
 			language: this.language,
-			commands: p.voiceMute
+			commands: p.voiceMute,
+			stop_words: p.stopWords
 		};
 	}
 
@@ -1425,9 +1517,12 @@ export class LiveVoice {
 			return;
 		}
 		if (this.overReply()) {
+			this.talked = this.sounds && !this.elsewhere ? new TalkedOver() : null;
 			if ((this.deps.prefs().bargeIn || this.up.speaking) && !this.elsewhere) {
 				this.barging = 0;
 				this.bargeRun = 0;
+				this.bargeGap = 0;
+				this.echoRun = 0;
 			} else this.echo = true;
 			return;
 		}
@@ -1504,12 +1599,14 @@ export class LiveVoice {
 
 	private clearEcho() {
 		this.echo = false;
+		this.talked = null;
 		this.barging = null;
 		this.late = null;
 	}
 
 	private listen() {
 		const { active } = this.chunker;
+		this.overPieceHeard = false;
 		this.chunker.start();
 		if (active) {
 			this.gate.speechStart();
@@ -1542,7 +1639,8 @@ export class LiveVoice {
 		this.level = frameLevel(frame);
 		this.hearOwnSound(frame, speechProb);
 		this.hearElsewhere();
-		const overEcho = this.overEcho(frame);
+		const over = this.overEcho(frame, speechProb);
+		this.hearStopWord(frame, speechProb, over);
 		this.keepFromBefore(frame);
 		if (this.afterReply(frame, speechProb)) return;
 		if (this.rejoin && speechProb >= COMMAND_SPEECH_PROB && !this.overReply()) {
@@ -1557,17 +1655,57 @@ export class LiveVoice {
 			const over = this.trail * 1000 >= TRAIL_MAX_MS * this.sampleRate;
 			if (over || !this.room?.talking) this.endSpeech();
 		}
+		this.countTalk(frame, speechProb, over);
 		if (this.barging === null) return;
-		if (speechProb >= BARGE_IN_PROB) {
-			this.barging = Math.max(0, this.barging + (overEcho ? frame.length : -frame.length));
-		} else if (speechProb < BARGE_IN_RESET_PROB) this.barging = 0;
-		this.bargeRun = this.barging ? this.bargeRun + frame.length : 0;
-		const enough = this.up.speaking ? SPEAK_UP_STOP_MS : BARGE_IN_MS;
+		const { bargeInMs } = this.deps.prefs();
+		const enough = this.up.speaking ? Math.min(SPEAK_UP_STOP_MS, bargeInMs) : bargeInMs;
 		if (this.barging * 1000 < enough * this.sampleRate) return;
 		this.barging = null;
-		if (this.up.speaking) this.hushUp();
-		else if (this.status === 'speaking' || this.deps.player.playing) this.interrupt();
+		const alone = this.overPieceOpen && this.bargeRun <= this.overPiece.kept;
+		if (this.sounds || this.up.speaking) this.talkOver();
 		this.listen();
+		this.overPieceHeard = alone;
+	}
+
+	/** Adds up how long the user talks over a reply. */
+	private countTalk(frame: Float32Array, speechProb: number, over: boolean | null) {
+		const sure = speechProb >= BARGE_IN_PROB;
+		const counts = over || this.deps.prefs().bargeInLevel === 'any';
+		if (this.barging !== null) {
+			const gap = BARGE_IN_GAP_MS * this.sampleRate;
+			if (sure) this.barging = Math.max(0, this.barging + frame.length * (counts ? 1 : over === null ? -UNCLEAR : -1));
+			this.bargeGap = speechProb < BARGE_IN_RESET_PROB ? this.bargeGap + frame.length : 0;
+			if (this.bargeGap * 1000 > gap) this.barging = 0;
+			// Its first words are kept while it is too early to tell, and through a
+			// moment that passes for the echo.
+			const echo = over === false && this.guard?.certain;
+			this.echoRun = echo || speechProb < BARGE_IN_RESET_PROB ? this.echoRun + frame.length : 0;
+			const mayBe = this.barging > 0 || this.echoRun * 1000 <= gap;
+			this.bargeRun = mayBe ? this.bargeRun + frame.length : 0;
+		}
+		if (!this.talked || !sure || over === false || !this.deps.player.playing) return;
+		const ms = (n: number) => (n * 1000) / this.sampleRate;
+		this.talked.frame(ms(frame.length), {
+			heard: rms(frame),
+			reply: this.deps.player.level,
+			over: !!counts,
+			counted: ms(this.barging ?? 0)
+		});
+	}
+
+	/** Somebody talked over a reply that went on: the server's log says why. */
+	private reportTalk() {
+		const { bargeIn, bargeInMs } = this.deps.prefs();
+		const report = this.cutting ? null : this.talked?.report(bargeIn, bargeInMs, this.guard?.level ?? null);
+		this.talked = null;
+		if (report) this.send(report);
+	}
+
+	/** The user talks over whoever is read. */
+	private talkOver() {
+		this.talked = null;
+		if (this.up.speaking) this.hushUp();
+		else this.interrupt();
 	}
 
 	/** Something else starts playing: what was being said is over, and what
@@ -1582,14 +1720,17 @@ export class LiveVoice {
 		this.echo = true;
 	}
 
-	/** Whether the reply's echo cannot account for this frame. */
-	private overEcho(frame: Float32Array): boolean {
+	/** Whether the reply's echo cannot account for this frame; null when it is too
+	 *  early to tell. */
+	private overEcho(frame: Float32Array, speech: number): boolean | null {
 		if (!this.ringing()) {
 			this.guard?.settle();
 			return true;
 		}
 		this.guard ??= new EchoGuard((frame.length * 1000) / this.sampleRate);
-		return this.guard.frame(rms(frame), this.deps.player.level);
+		const { player } = this.deps;
+		const louder = this.deps.prefs().bargeInLevel === 'louder' ? 'louder' : 'normal';
+		return this.guard.frame(rms(frame), player.level, louder, { mic: frame, spot: player.spot, speech });
 	}
 
 	private ringing(): boolean {
@@ -1677,6 +1818,7 @@ export class LiveVoice {
 
 	private onSpeechEnd() {
 		this.inSpeech = this.rejoin = false;
+		this.reportTalk();
 		if (this.asleep) return;
 		this.hearing = false;
 		if (this.suspect) return this.dropSpeech();
@@ -1730,6 +1872,12 @@ export class LiveVoice {
 				break;
 			case 'command':
 				this.obey(msg.command);
+				break;
+			case 'stop_words':
+				this.stops = true;
+				break;
+			case 'stop':
+				this.stopSaid(msg.word);
 				break;
 			case 'transcript':
 				this.transcript = msg.text;

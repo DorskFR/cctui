@@ -75,27 +75,39 @@ Other sessions can speak up after a few seconds of silence. Turn this off with *
 
 Only one device has the voice. If you start it on your phone, the computer stops, with a button to take it back.
 
+## Stop a reply
+
+Say "stop", "wait" or "hold on" while a reply is read, and nothing else: the reading stops at once. In French, say "arrête" or "attends". The list is yours to change under **Stop words**. This works with **Interrupt by talking** off too: then the agent works on, and its next answer is read again. A word that the reply itself is saying does not stop it.
+
+cctui can only stop on what the speech-to-text model hears. Words of another language, such as ストップ, work with a model that knows it.
+
+With **Interrupt by talking** on, anything you say over a reply stops it, and the agent with it.
+
 ## Settings
 
 The voice menu, behind the arrow, sets the voice and speed of this conversation only. **Default** follows your own settings. It also has the microphone and, where the browser allows it, the speaker.
 
 Your own settings are in **Settings › Notifications & Voice › Voice**:
 
-| Setting                  | Default          | Effect                                                                                          |
-| ------------------------ | ---------------- | ----------------------------------------------------------------------------------------------- |
-| **Echo cancelling**      | On               | Keeps the microphone from hearing replies. Saved per device. Off can sound better on headphones |
-| **Spoken language**      | Auto             | Auto, English or French                                                                         |
-| **Voice**                | Instance default | Used where a conversation has none of its own                                                   |
-| **Playback speed**       | 1×               | 0.75× to 2×                                                                                     |
-| **Interrupt by talking** | Off              | Your voice stops the reply. Use headphones                                                      |
-| **Wait before replying** | 1 s              | How long a reply waits after you stop talking                                                   |
-| **End of turn after**    | 2 s              | The silence that ends your turn                                                                 |
-| **Spoken reply style**   | Brief            | How long spoken replies should be                                                               |
+| Setting                  | Default          | Effect                                                                                           |
+| ------------------------ | ---------------- | ------------------------------------------------------------------------------------------------ |
+| **Echo cancelling**      | On               | Keeps the microphone from hearing replies. Saved per device. Off can sound better on headphones  |
+| **Spoken language**      | Auto             | Auto, English or French                                                                          |
+| **Voice**                | Instance default | Used where a conversation has none of its own                                                    |
+| **Playback speed**       | 1×               | 0.75× to 2×                                                                                      |
+| **Interrupt by talking** | Off              | Speaking over a reply stops it. Works best with headphones                                       |
+| **Talk for at least**    | 0.4 s            | How long you talk over a reply before it stops, 0.1 to 2 s                                       |
+| **How loud**             | Normal           | **Any voice** compares nothing with the reply, **Louder** wants you clearly louder than its echo |
+| **Stop words**           | stop, wait, …    | Said alone over a reply, one of them silences it at once                                         |
+| **Wait before replying** | 1 s              | How long a reply waits after you stop talking                                                    |
+| **End of turn after**    | 2 s              | The silence that ends your turn                                                                  |
+| **Spoken reply style**   | Brief            | How long spoken replies should be                                                                |
 
 ## If something is missing
 
 - No microphone button: speech-to-text is off, or the service is not set up.
 - No arrow beside the microphone button: live voice needs both models.
 - The microphone does not start: allow it for this site in the browser, and check that the address starts with `https://`.
-- The reply interrupts itself: turn off **Interrupt by talking**, or use headphones.
+- The reply interrupts itself: set **How loud** to **Louder**, use headphones, or turn off **Interrupt by talking**.
+- Talking does not stop the reply: set **How loud** to **Any voice** if you wear headphones, and **Talk for at least** lower. The server's log has a line for each reply that was talked over for more than a second and went on, with the reason.
 - On Android, **Speaker** set to **Headphones** sends replies to Bluetooth headphones. Echo cancelling is then off.

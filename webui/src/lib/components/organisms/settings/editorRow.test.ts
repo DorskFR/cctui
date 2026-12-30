@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { readFileSync } from 'node:fs';
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, describe, expect, it } from 'vitest';
 import { m } from '#lib/paraglide/messages.js';
@@ -37,10 +38,13 @@ describe('SettingRow help', () => {
 		expect(plain.textContent).toContain('The longer story');
 	});
 
-	it('clamps the help to one line', () => {
+	it('never cuts the help, and has an ⓘ only where that says more', () => {
 		render();
-		const help = must(document.querySelector<HTMLElement>('[data-row-help]'));
-		expect(help.className).toContain('help');
+		const row = readFileSync('src/lib/components/molecules/SettingRow.svelte', 'utf8');
+		expect(row).not.toMatch(/line-clamp|text-overflow|overflow:\s*hidden/);
+		const tips = rowWith('Plain row').querySelectorAll('[role="tooltip"]');
+		for (const tip of tips) expect(tip.textContent).not.toContain('Short help');
+		expect(summaryRow().querySelector('[data-row-help]')?.textContent?.trim()).toBe('2 macros');
 	});
 });
 
