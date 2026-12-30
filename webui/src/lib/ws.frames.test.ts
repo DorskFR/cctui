@@ -188,6 +188,7 @@ const fixtures = {
 	prompts_replayed: { type: 'prompts_replayed', session_id: SID },
 	prompts_synced: { type: 'prompts_synced' },
 	cctuiverse_changed: { type: 'cctuiverse_changed', user_id: USER, session_id: SID, room_id: null },
+	voice_calls_changed: { type: 'voice_calls_changed', session_id: SID },
 	hidden_owners_changed: { type: 'hidden_owners_changed', user_id: USER },
 	session_outcome: {
 		type: 'session_outcome',

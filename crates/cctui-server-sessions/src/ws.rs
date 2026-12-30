@@ -1029,6 +1029,7 @@ pub fn audience(event: &ServerEvent) -> Audience {
         | ServerEvent::SoftLimitReached { session_id, .. }
         | ServerEvent::SoftLimitCleared { session_id }
         | ServerEvent::UserActions { session_id, .. }
+        | ServerEvent::VoiceCallsChanged { session_id }
         | ServerEvent::SessionOutcome { session_id, .. } => session(session_id),
         ServerEvent::SessionRegistered { session: s } => session(&s.id),
         ServerEvent::SessionSuperseded { from, .. } | ServerEvent::FollowupFailed { from, .. } => {

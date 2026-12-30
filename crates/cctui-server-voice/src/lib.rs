@@ -20,6 +20,7 @@ pub mod speech;
 pub mod text;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
@@ -59,6 +60,27 @@ const WARM_UP_SILENCE: [u8; 16_000] = [0; 16_000];
 const FOLLOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 /// Longest the start of a conversation waits for the list of voices.
 const VOICES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A call as an open connection holds it; its end resolves with the device it was
+/// ended from.
+#[cfg(feature = "test-support")]
+pub fn held_call(
+    bus: &cctui_server_kernel::bus::Bus,
+    user: uuid::Uuid,
+    conversation: &str,
+    device: &str,
+    session: &str,
+) -> impl Future<Output = Option<String>> + use<> {
+    let device = Some(device.to_owned());
+    let calls = Conversations::shared(bus);
+    let mut floor = calls.speak(&user.to_string(), conversation, None, device, session);
+    async move { floor.moved().await.device }
+}
+
+/// Learns of the calls the other pods hold, before the first page asks.
+pub fn watch_calls(bus: &cctui_server_kernel::bus::Bus) {
+    Conversations::shared(bus);
+}
 
 #[derive(Debug, Deserialize)]
 pub struct VoiceQuery {
@@ -130,6 +152,8 @@ pub struct ServerBackend<S> {
     ctx: AuthContext,
     client: SpeechClient,
     course: Course,
+    /// The call this connection belongs to.
+    call: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// Who the conversation is with, and which session the relay streams.
@@ -211,8 +235,20 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         device: Option<String>,
     ) -> Option<Floor> {
         let scope = self.ctx.user_id.to_string();
-        let device = device.map(|d| d.chars().take(MAX_DEVICE_CHARS).collect());
-        Some(Conversations::shared(self.state.bus()).speak(&scope, conversation, ticket, device))
+        let device: Option<String> =
+            device.map(|d| d.chars().take(MAX_DEVICE_CHARS).filter(|c| !c.is_control()).collect());
+        let session = self.course.follow.borrow().clone();
+        *self.call.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(conversation.to_owned());
+        tracing::info!(
+            user_id = %self.ctx.user_id,
+            session_id = %session,
+            device = device.as_deref().unwrap_or_default(),
+            again = ticket.is_some(),
+            "voice call: a device speaks"
+        );
+        let conversations = Conversations::shared(self.state.bus());
+        Some(conversations.speak(&scope, conversation, ticket, device, &session))
     }
 
     fn ends(&self, conversation: String) {
@@ -275,6 +311,11 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
             return;
         }
         self.course.follow.send_replace(session.clone());
+        let call = self.call.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(call) = call {
+            let scope = self.ctx.user_id.to_string();
+            Conversations::shared(self.state.bus()).follow(&scope, &call, &session);
+        }
         let mut followed = self.course.followed.clone();
         let _ = tokio::time::timeout(FOLLOW_TIMEOUT, followed.wait_for(|s| *s == session)).await;
     }
@@ -337,6 +378,7 @@ async fn read_socket(
     mut stream: impl futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
     inbound: mpsc::Sender<Inbound>,
     out: mpsc::Sender<Outbound>,
+    closed: Arc<AtomicBool>,
 ) {
     let (mut part_next, mut peek_next, mut stop_next) = (false, false, false);
     while let Some(Ok(msg)) = stream.next().await {
@@ -378,7 +420,10 @@ async fn read_socket(
                     continue;
                 }
             },
-            Message::Close(_) => break,
+            Message::Close(_) => {
+                closed.store(true, Ordering::Relaxed);
+                break;
+            }
             _ => continue,
         };
         if inbound.send(item).await.is_err() {
@@ -610,7 +655,7 @@ pub fn backend<S: VoiceContext>(
     desk: Desk,
 ) -> (ServerBackend<S>, Following) {
     let (course, following) = course(desk);
-    (ServerBackend { state, session_id, ctx, client, course }, following)
+    (ServerBackend { state, session_id, ctx, client, course, call: Arc::default() }, following)
 }
 
 async fn several<S: VoiceContext>(
@@ -676,10 +721,12 @@ async fn handle_voice_ws<S: VoiceContext>(
         Desk::alone(Named { id: session_id.clone(), name: String::new(), helper: false })
     };
     let user = ctx.user_id.to_string();
+    let (bus, scope) = (state.bus().clone(), user.clone());
+    let closed = Arc::new(AtomicBool::new(false));
     let (backend, following) = backend(state.clone(), session_id.clone(), ctx, client, desk);
     let (in_tx, in_rx) = mpsc::channel(16);
     let (sig_tx, sig_rx) = mpsc::channel(256);
-    let reader = tokio::spawn(read_socket(stream, in_tx, out_tx.clone()));
+    let reader = tokio::spawn(read_socket(stream, in_tx, out_tx.clone(), closed.clone()));
     let cancel = CancellationToken::new();
     let relay = tokio::spawn(relay_signals(
         state,
@@ -689,6 +736,7 @@ async fn handle_voice_ws<S: VoiceContext>(
         sig_tx,
         cancel.clone(),
     ));
+    let call = backend.call.clone();
     let backend = Arc::new(backend);
 
     tracing::info!(%session_id, "voice call: connection opened");
@@ -698,6 +746,10 @@ async fn handle_voice_ws<S: VoiceContext>(
         .await;
 
     reader.abort();
+    let call = call.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(call) = call.filter(|_| closed.load(Ordering::Relaxed)) {
+        Conversations::shared(&bus).closed(&scope, &call);
+    }
     cancel.cancel();
     let _ = relay.await;
     writer.abort();
@@ -747,7 +799,7 @@ mod tests {
         let (in_tx, _in_rx) = mpsc::channel(1);
         let (out_tx, mut out_rx) = mpsc::channel(4);
         let ping = Message::Text(r#"{"type":"ping"}"#.into());
-        read_socket(futures_util::stream::iter([Ok(ping)]), in_tx, out_tx).await;
+        read_socket(futures_util::stream::iter([Ok(ping)]), in_tx, out_tx, Arc::default()).await;
         assert_eq!(out_rx.recv().await, Some(Outbound::Control(VoiceServerMsg::Pong {})));
     }
 

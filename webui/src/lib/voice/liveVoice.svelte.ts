@@ -215,8 +215,8 @@ export interface LiveVoiceDeps {
 	quietHours?: () => boolean;
 	/** What this device is called on the user's others. */
 	device?: () => string;
-	/** Another device has the voice now, and this one is quiet. */
-	left?: (device: string | null) => void;
+	/** Another device has the voice now, or has `ended` this call; this one is quiet. */
+	left?: (device: string | null, ended: boolean) => void;
 	/** Voice is over, and its last words did not reach the session. */
 	notSent?: () => void;
 	/** A message that had left did not reach the session. */
@@ -535,6 +535,11 @@ export class LiveVoice {
 		return this.status !== 'off' && this.status !== 'error';
 	}
 
+	/** The call held here, or held last. */
+	get call(): string {
+		return this.conversation;
+	}
+
 	/** Must run from a user gesture: it unlocks audio for iOS. */
 	async start(sessionId: string) {
 		if (this.socket) return;
@@ -650,6 +655,7 @@ export class LiveVoice {
 	 *  for a network or page that came back. The browser throttles timers with
 	 *  the screen off, so the caller's own events drive it too. */
 	reconnect(now = false) {
+		if (this.sleptThrough()) return this.fail(m.voice_live_lost());
 		if (!this.retry) return this.check(now);
 		const sock = this.socket;
 		if (sock && (sock.readyState === 0 || this.resuming)) {
@@ -660,6 +666,12 @@ export class LiveVoice {
 			return;
 		}
 		if (now || Date.now() >= this.retry.at) this.open();
+	}
+
+	/** The page slept for so long that nobody expects its microphone, not muted,
+	 *  to go on. */
+	private sleptThrough(): boolean {
+		return !this.muted && !!this.socket && this.opened && this.answers && Date.now() - this.heardAt >= GIVE_UP_MS;
 	}
 
 	/** Any frame, or audio leaving the browser, is a sign of life. */
@@ -774,13 +786,13 @@ export class LiveVoice {
 
 	/** Another device of the user speaks from now on: it gets what was not
 	 *  heard here, and only what was said here is still delivered. */
-	private giveWay(device: string | null) {
+	private giveWay(device: string | null, ended = false) {
 		const last = this.heardLine;
 		const queued = this.up.leave().map(({ session, ...rest }) => ({ ...rest, session_id: session }));
 		this.send({ type: 'unheard', last, queued });
 		this.cutOff();
 		this.finish();
-		this.deps.left?.(device);
+		this.deps.left?.(device, ended);
 	}
 
 	/** The person signed out: what still waits for a connection is dropped. */
@@ -2070,7 +2082,7 @@ export class LiveVoice {
 				this.handedOver(msg.utterances);
 				break;
 			case 'moved':
-				this.giveWay(msg.device);
+				this.giveWay(msg.device, msg.ended);
 				break;
 			case 'attached':
 				this.attached(msg.id);

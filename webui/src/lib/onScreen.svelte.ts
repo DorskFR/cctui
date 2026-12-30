@@ -12,6 +12,9 @@ function count(id: string, by: number) {
 /** Whether a conversation of this session can be seen. */
 export const isOnScreen = (id: string): boolean => shown.has(id);
 
+/** The sessions whose conversation can be seen. */
+export const sessionsOnScreen = (): string[] => [...shown.keys()];
+
 /** Marks the element as the conversation of `id`, while it is in view. */
 export const showsSession = (id: string): Attachment<HTMLElement> => {
 	return (el) => {

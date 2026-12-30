@@ -104,6 +104,7 @@ const OPEN_TO_READERS: &[(&str, &str)] = &[
     ("POST /users/{id}/keys/revoke", "handler: itself, or a key holding its scopes"),
     ("POST /users/{id}/tokens", "handler: at most the caller's scopes"),
     ("POST /version/refresh", "asks for the newest release"),
+    ("POST /voice/calls/end", "handler: the caller's own call, or write access to its session"),
     ("POST /voice/speak", "stores nothing"),
     ("POST /voice/transcribe", "stores nothing"),
 ];

@@ -241,6 +241,10 @@ pub const ROUTES: &[Route] = routes! {
         "Whether speech is enabled and its effective models and voice.";
     "get_voice_voices": Get "/voice/voices" in Voice,
         "The voices of the instance text-to-speech model.";
+    "get_voice_calls": Get "/voice/calls" gives "VoiceCalls" in Voice,
+        "The caller's running call and, with `?session=`, those others hold with that session.";
+    "post_voice_calls_end": Post "/voice/calls/end" takes "VoiceCallEnd" in Voice,
+        "End a running call on whatever device it runs.";
     "post_voice_transcribe": Post "/voice/transcribe" in Voice,
         "Transcribe a multipart `file` audio part (size-capped) to text.";
     "post_voice_speak": Post "/voice/speak" in Voice,

@@ -77,6 +77,36 @@ pub struct VoiceQueued {
     pub urgent: bool,
 }
 
+/// A running call, wherever it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct VoiceCall {
+    /// As in the `resume` of its page: two devices may have one name.
+    pub conversation: String,
+    pub device: Option<String>,
+    pub session_id: String,
+    /// Unix milliseconds.
+    pub since: i64,
+    /// The caller's own; else another user's with a session the caller may
+    /// write to.
+    pub own: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct VoiceCalls {
+    pub calls: Vec<VoiceCall>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct VoiceCallEnd {
+    pub conversation: String,
+    /// What to call the device that ends it.
+    #[serde(default)]
+    pub device: Option<String>,
+}
+
 /// Said to the page itself, not to a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
@@ -385,6 +415,10 @@ pub enum VoiceServerMsg {
     /// Another device of the user speaks from now on; this one is to be quiet.
     Moved {
         device: Option<String>,
+        /// The user ended this call from there, and nobody speaks.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+        ended: bool,
     },
     /// How often to send parts of an utterance: every `part_ms` of speech
     /// when the server transcribes live, else at the first pause after

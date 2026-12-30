@@ -240,6 +240,12 @@ pub enum VoiceEvent {
     Speaks { from: Uuid, scope: String, conversation: String, ticket: i64, device: Option<String> },
     /// The user ended this call, on the device that spoke.
     Ended { from: Uuid, scope: String, conversation: String },
+    /// A call that goes on, told again and again by the pod that holds it. It
+    /// counts as gone after `for_ms` without another word of it.
+    Call(Box<RunningCall>),
+    /// The user ended this call from device `by`: for `for_ms` it is not let in
+    /// again.
+    HungUp { from: Uuid, scope: String, conversation: String, by: Option<String>, for_ms: u64 },
     /// What the device before had not said yet, for the one of `scope` that
     /// speaks now.
     HandOff {
@@ -281,6 +287,17 @@ pub const VOICE_WATCH_REFRESH: std::time::Duration = std::time::Duration::from_s
 const VOICE_WATCH_TTL: std::time::Duration = std::time::Duration::from_mins(1);
 /// How long after its last reader a session's answers are still kept.
 const VOICE_LINGER: std::time::Duration = std::time::Duration::from_mins(10);
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RunningCall {
+    pub from: Uuid,
+    pub scope: String,
+    pub conversation: String,
+    pub ticket: i64,
+    pub device: Option<String>,
+    pub session: String,
+    pub for_ms: u64,
+}
 
 /// What a reader that came in the middle of an answer missed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

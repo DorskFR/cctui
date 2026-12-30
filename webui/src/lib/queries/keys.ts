@@ -69,6 +69,7 @@ export const qk = {
   notificationSettings: ["notification-settings"] as const,
   notificationEndpoints: ["notification-endpoints"] as const,
   voiceConfig: ["voice-config"] as const,
+  voiceCalls: ["voice-calls"] as const,
   accounts: ["accounts"] as const,
   providerStatus: ["provider-status"] as const,
   redirects: ["redirects"] as const,

@@ -56,4 +56,8 @@ follows: boolean, } | { "type": "resumed", utterances: number,
 /**
  * Shown again by the next connection of this conversation.
  */
-ticket?: string, } | { "type": "moved", device: string | null, } | { "type": "listen", part_ms: number | null, min_part_ms: number | null, };
+ticket?: string, } | { "type": "moved", device: string | null, 
+/**
+ * The user ended this call from there, and nobody speaks.
+ */
+ended?: boolean, } | { "type": "listen", part_ms: number | null, min_part_ms: number | null, };

@@ -21,6 +21,7 @@
 	import { sessionVoices } from '#lib/voice/sessionVoices.svelte.ts';
 	import LiveVoiceModalMute from './LiveVoiceModalMute.svelte';
 	import VoiceBubbles from './VoiceBubbles.svelte';
+	import VoiceElsewhere from './VoiceElsewhere.svelte';
 	import VoiceNameSheet from './VoiceNameSheet.svelte';
 	import VoiceStop from './VoiceStop.svelte';
 	import VoiceSubtitles from './VoiceSubtitles.svelte';
@@ -122,6 +123,9 @@
 				run: back
 			});
 		};
+		liveSession.onEndedFrom = (device) => {
+			moved = toasts.info(device ? m.voice_ended_from({ device }) : m.voice_ended_from_unknown(), 0);
+		};
 		liveSession.onNotSent = () => toasts.error(m.voice_not_sent());
 		liveSession.onUndelivered = (id, text) => {
 			addToMessage(id, text);
@@ -133,6 +137,7 @@
 		};
 		return () => {
 			liveSession.onAway = null;
+			liveSession.onEndedFrom = null;
 			liveSession.onNotSent = null;
 			liveSession.onUndelivered = null;
 			liveSession.onUnheard = null;
@@ -192,6 +197,11 @@
 {#if reading}
 	{#key locale.current}
 		<VoiceStop raised={live && !!words} onstop={stopReading} />
+	{/key}
+{/if}
+{#if live}
+	{#key locale.current}
+		<VoiceElsewhere raised={reading || !!words} />
 	{/key}
 {/if}
 {#if live && words}

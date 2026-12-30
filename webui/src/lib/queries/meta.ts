@@ -1,4 +1,4 @@
-import { createQuery } from "@tanstack/svelte-query";
+import { createQuery, keepPreviousData } from "@tanstack/svelte-query";
 import { endpoints } from "./endpoints";
 import { qk } from "./keys";
 import { setUsageProbes } from "#lib/usageProbes.svelte.ts";
@@ -25,6 +25,24 @@ export const useVoiceConfig = (ready: () => boolean = () => true) =>
     enabled: ready() && hasFeature("voice"),
     staleTime: 5 * 60_000,
   }));
+
+/** The running calls the caller may see: their own, and any with `sessions`. */
+export const useVoiceCalls = (ready: () => boolean, sessions: () => string[]) =>
+  createQuery(() => {
+    const ids = sessions().toSorted();
+    return {
+      queryKey: [...qk.voiceCalls, ...ids],
+      queryFn: async () => {
+        const asked = ids.length ? ids.map((id) => endpoints.voiceCalls(id)) : [endpoints.voiceCalls()];
+        const calls = (await Promise.all(asked)).flatMap((r) => r.calls);
+        return calls.filter((c, i) => calls.findIndex((o) => o.conversation === c.conversation) === i);
+      },
+      enabled: ready() && hasFeature("voice"),
+      placeholderData: keepPreviousData,
+      refetchOnWindowFocus: "always" as const,
+      retry: false,
+    };
+  });
 
 /** Server capability flags. Long stale time — capabilities only
  * change on install/uninstall, which is rare and owner-driven. */
