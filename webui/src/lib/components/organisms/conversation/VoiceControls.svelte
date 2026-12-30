@@ -54,9 +54,16 @@
 	function press(e: PointerEvent) {
 		if (mode === 'mic') dictation.press(e);
 	}
+	/** The button that ends a call also starts one, and a double click is meant to end it. */
+	const AGAIN_MS = 1500;
+	let left = { id: '', at: 0 };
 	/** Live voice starts on the click: a touch's pointerdown does not unlock audio. */
 	function click() {
-		if (mode !== 'mic') onlive?.();
+		if (mode === 'mic') return;
+		const id = session?.id ?? '';
+		if (live) left = { id, at: Date.now() };
+		else if (left.id === id && Date.now() - left.at < AGAIN_MS) return;
+		onlive?.();
 	}
 	function key(e: KeyboardEvent) {
 		if (onlive && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
