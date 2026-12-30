@@ -31,7 +31,9 @@ vi.mock('#lib/queries/index.ts', async () => {
 	});
 	return {
 		endpoints: { voiceVoices: async () => ({ voices: [] }) },
+		qk: { voiceCalls: ['voice-calls'] },
 		useAccounts: () => ({ data: [] }),
+		useVoiceCalls: () => ({ data: [] }),
 		useVoiceConfig: () => ({
 			get data() {
 				read();

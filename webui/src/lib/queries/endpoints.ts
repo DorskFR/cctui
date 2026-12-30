@@ -84,6 +84,8 @@ import type { PasskeyRegisterFinish } from "@bindings/PasskeyRegisterFinish";
 import type { PasskeyRow } from "@bindings/PasskeyRow";
 import type { PasskeyTestResult } from "@bindings/PasskeyTestResult";
 import type { VersionInfo } from "@bindings/VersionInfo";
+import type { VoiceCallEnd } from "@bindings/VoiceCallEnd";
+import type { VoiceCalls } from "@bindings/VoiceCalls";
 import type { VoiceConfigInfo } from "@bindings/VoiceConfigInfo";
 import type { VoiceVoices } from "@bindings/VoiceVoices";
 import type { GitInfo } from "@bindings/GitInfo";
@@ -254,6 +256,10 @@ export const endpoints = {
    *  Drives capability-gated UI: the lazy `/github` route + nav. */
   capabilities: () => api.get<CapabilitiesResponse>(path("get_capabilities")),
   voiceConfig: () => api.get<VoiceConfigInfo>("/voice/config"),
+  /** The caller's running call, and those others hold with `session`. */
+  voiceCalls: (session?: string) =>
+    api.get<VoiceCalls>(`/voice/calls${session ? `?session=${encodeURIComponent(session)}` : ""}`),
+  endVoiceCall: (body: VoiceCallEnd) => api.post<void>("/voice/calls/end", body),
   voiceVoices: () => api.get<VoiceVoices>("/voice/voices"),
   /** Who the stored bearer token resolves to. */
   me: () => api.get<MeResponse>(path("get_me")),

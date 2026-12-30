@@ -25,6 +25,7 @@ use crate::state::AppState;
 mod isolated;
 mod live_text;
 mod purge;
+mod voice_calls;
 
 const FOLDER: &str = "/home/alice/kestrel";
 /// Longer than the socket's own check of a program's key.

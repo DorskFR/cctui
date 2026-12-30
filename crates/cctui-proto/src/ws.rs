@@ -1082,6 +1082,11 @@ pub enum ServerEvent {
         instruction: String,
         error: String,
     },
+    /// A call with this session began, ended or changed its device. Who may know
+    /// what asks for it.
+    VoiceCallsChanged {
+        session_id: String,
+    },
     /// Application-level liveness tick; browsers cannot observe WS pings.
     Heartbeat {},
     /// This socket lagged. Refetch the session, or everything when `None`.

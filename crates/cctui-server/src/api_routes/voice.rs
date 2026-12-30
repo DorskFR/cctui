@@ -24,6 +24,20 @@ pub(super) fn register(r: Routes) -> Routes {
         Human,
     )
     .add(
+        &[GET],
+        "/voice/calls",
+        get(cctui_server_voice::routes::calls::<crate::state::AppState>),
+        Authn::Bearer,
+        Human,
+    )
+    .add(
+        &[Method::POST],
+        "/voice/calls/end",
+        post(cctui_server_voice::routes::end_call::<crate::state::AppState>),
+        Authn::Bearer,
+        Human,
+    )
+    .add(
         &[Method::POST],
         "/voice/transcribe",
         post(cctui_server_voice::routes::transcribe::<crate::state::AppState>)

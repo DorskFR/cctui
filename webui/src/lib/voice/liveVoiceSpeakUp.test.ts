@@ -372,7 +372,7 @@ describe('the voice goes to another device', () => {
 		expect(h.asked('unheard')).toEqual([
 			{ type: 'unheard', last: '1-1', queued: [{ id: expect.any(String), session_id: 'h', text: 'Done.', urgent: true }] }
 		]);
-		expect(h.left).toHaveBeenCalledExactlyOnceWith('Chrome · Android');
+		expect(h.left).toHaveBeenCalledExactlyOnceWith('Chrome · Android', false);
 		expect(h.unheard, 'the other device says it').not.toHaveBeenCalled();
 		await h.tick(5 * 60_000);
 		expect(h.sockets).toHaveLength(1);

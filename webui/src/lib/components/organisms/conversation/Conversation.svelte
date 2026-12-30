@@ -443,7 +443,7 @@
 		   the top/bottom of a long log chains the swipe to the page behind. */
 		overscroll-behavior: contain;
 		-webkit-overflow-scrolling: touch;
-		padding: var(--sp-3) var(--sp-3) calc(var(--sp-3) + var(--voice-stop-room, 0px));
+		padding: var(--sp-3) var(--sp-3) calc(var(--sp-3) + var(--voice-stop-room, 0px) + var(--voice-elsewhere-room, 0px));
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-3);

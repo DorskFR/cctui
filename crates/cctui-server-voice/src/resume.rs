@@ -11,7 +11,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
-use cctui_server_kernel::bus::{Bus, VoiceEvent};
+use cctui_proto::ws::ServerEvent;
+use cctui_server_kernel::bus::{Bus, BusEvent, RunningCall, VoiceEvent};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, timeout};
@@ -28,8 +29,25 @@ const ANSWER: Duration = Duration::from_millis(1500);
 /// browser waits for a connection.
 const LAST_MESSAGE: Duration = Duration::from_secs(7);
 
+/// A page that lost its connection goes on trying, its microphone open, for
+/// this long.
+const RECONNECTS: Duration = Duration::from_mins(10);
+/// One that closed its connection itself is back within this, or gone.
+const CLOSED: Duration = Duration::from_secs(15);
+/// A call ended from elsewhere is refused for this long: a page may sleep for
+/// hours before it tries to come back.
+const REFUSED: Duration = Duration::from_hours(24);
+/// Of one user at a time.
+const MAX_REFUSED: usize = 64;
+const TICK: Duration = Duration::from_secs(5);
+/// Every so many ticks the pods tell each other what they hold: one that has
+/// just started knows nothing.
+const TELL_EVERY: u32 = 4;
+
 type Key = (String, String);
 type Publish = Box<dyn Fn(VoiceEvent) + Send + Sync>;
+/// Told of a session whose calls changed.
+type Notify = Box<dyn Fn(String) + Send + Sync>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -45,6 +63,10 @@ struct Speaker {
     here: Option<watch::Sender<Option<Place>>>,
     /// Its call has ended: no rival to a device that comes back.
     over: bool,
+    /// Whom it speaks with; empty until known.
+    session: String,
+    /// Unless it is heard of again, its call counts as gone then.
+    gone_at: Instant,
     /// Tickets of the conversations before it, the latest last.
     earlier: Vec<(String, i64)>,
 }
@@ -53,6 +75,10 @@ struct Speaker {
 const EARLIER: usize = 16;
 
 impl Speaker {
+    fn connected(&self) -> bool {
+        self.here.as_ref().is_some_and(|here| here.receiver_count() > 0)
+    }
+
     fn ticket_of(&self, conversation: &str) -> Option<i64> {
         let known = self.earlier.iter().rev().find(|(of, _)| of == conversation);
         if self.conversation == conversation { Some(self.ticket) } else { known.map(|(_, t)| *t) }
@@ -66,8 +92,37 @@ impl Speaker {
     }
 }
 
-/// Where the voice went: the device, if it has a name.
-pub type Place = Option<String>;
+/// Where the voice went.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Place {
+    /// The device, if it has a name.
+    pub device: Option<String>,
+    /// Nobody speaks there: the user ended the call from it.
+    pub ended: bool,
+}
+
+impl Place {
+    const fn to(device: Option<String>) -> Self {
+        Self { device, ended: false }
+    }
+}
+
+/// A call a user holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub scope: String,
+    pub conversation: String,
+    pub device: Option<String>,
+    pub session: String,
+    /// Unix milliseconds.
+    pub since: i64,
+}
+
+/// A call that was ended from another device.
+struct Refused {
+    by: Option<String>,
+    until: Instant,
+}
 
 /// A connection's turn to speak.
 pub struct Floor {
@@ -83,8 +138,12 @@ impl Floor {
         if self.moved.wait_for(Option::is_some).await.is_err() {
             std::future::pending::<()>().await;
         }
-        self.moved.borrow().clone().flatten()
+        self.moved.borrow().clone().unwrap_or_default()
     }
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn now_ms() -> i64 {
@@ -99,6 +158,10 @@ pub struct Conversations {
     held: Mutex<Held>,
     speakers: Mutex<HashMap<String, Speaker>>,
     asked: Mutex<HashMap<Uuid, mpsc::UnboundedSender<Option<u32>>>>,
+    refused: Mutex<HashMap<Key, Refused>>,
+    notify: Notify,
+    /// The calls as the pages of this pod know them, by user.
+    shown: Mutex<HashMap<String, Call>>,
 }
 
 #[derive(Default)]
@@ -146,13 +209,16 @@ impl Ledger {
 }
 
 impl Conversations {
-    fn new(publish: Publish) -> Self {
+    fn new(publish: Publish, notify: Notify) -> Self {
         Self {
             pod: Uuid::new_v4(),
             publish,
             held: Mutex::default(),
             speakers: Mutex::default(),
             asked: Mutex::default(),
+            refused: Mutex::default(),
+            notify,
+            shown: Mutex::default(),
         }
     }
 
@@ -162,8 +228,14 @@ impl Conversations {
         SHARED
             .get_or_init(|| {
                 let events = bus.subscribe_voice();
-                let bus = bus.clone();
-                let shared = Arc::new(Self::new(Box::new(move |event| bus.publish_voice(event))));
+                let (bus, pages) = (bus.clone(), bus.clone());
+                // Each pod tells its own pages once it knows.
+                let notify = Box::new(move |session_id| {
+                    let changed = ServerEvent::VoiceCallsChanged { session_id };
+                    pages.deliver_local(BusEvent::Server(changed));
+                });
+                let publish = Box::new(move |event| bus.publish_voice(event));
+                let shared = Arc::new(Self::new(publish, notify));
                 tokio::spawn(listen(Arc::downgrade(&shared), events));
                 shared
             })
@@ -196,20 +268,23 @@ impl Conversations {
         conversation: &str,
         ticket: Option<i64>,
         device: Option<String>,
+        session: &str,
     ) -> Floor {
         let conversation: String = conversation.chars().take(MAX_ID_LEN).collect();
+        if let Some(place) = self.refusal(scope, &conversation) {
+            let (_, moved) = watch::channel(Some(place));
+            let ticket = ticket.unwrap_or_else(now_ms);
+            return Floor { ticket, replaces: false, moved };
+        }
         let mut speakers = lock(&self.speakers);
-        speakers.retain(|_, s| {
-            let speaks = s.here.as_ref().is_some_and(|here| here.receiver_count() > 0);
-            speaks || s.since.elapsed() < KEEP
-        });
+        speakers.retain(|_, s| s.connected() || s.since.elapsed() < KEEP);
         let before = speakers.get(scope);
         let last = before.map_or(0, |s| s.ticket);
         let known = before.and_then(|s| s.ticket_of(&conversation));
         let ticket = ticket.max(known).unwrap_or_else(|| now_ms().max(last + 1));
         let other = before.filter(|s| s.conversation != conversation && !s.over);
         if let Some(other) = other.filter(|s| s.ticket > ticket) {
-            let (_, moved) = watch::channel(Some(other.device.clone()));
+            let (_, moved) = watch::channel(Some(Place::to(other.device.clone())));
             return Floor { ticket, replaces: false, moved };
         }
         let replaces = other.is_some();
@@ -222,18 +297,200 @@ impl Conversations {
             since: Instant::now(),
             here: Some(here),
             over: false,
+            session: session.to_owned(),
+            gone_at: Instant::now() + RECONNECTS,
             earlier,
         };
         if let Some(Speaker { here: Some(here), .. }) = speakers.insert(scope.to_owned(), speaker)
             && replaces
         {
-            here.send_replace(Some(device.clone()));
+            here.send_replace(Some(Place::to(device.clone())));
         }
         drop(speakers);
         let (from, scope) = (self.pod, scope.to_owned());
         let floor = Floor { ticket, replaces, moved };
-        (self.publish)(VoiceEvent::Speaks { from, scope, conversation, ticket, device });
+        (self.publish)(VoiceEvent::Speaks {
+            from,
+            scope: scope.clone(),
+            conversation,
+            ticket,
+            device,
+        });
+        self.tell_call(&scope);
+        self.show();
         floor
+    }
+
+    /// The call goes on with another session.
+    pub fn follow(&self, scope: &str, conversation: &str, session: &str) {
+        let conversation: String = conversation.chars().take(MAX_ID_LEN).collect();
+        match lock(&self.speakers).get_mut(scope) {
+            Some(s) if s.conversation == conversation => session.clone_into(&mut s.session),
+            _ => return,
+        }
+        self.tell_call(scope);
+        self.show();
+    }
+
+    /// The page closed the connection of this call itself, and did not say that
+    /// the call is over.
+    pub fn closed(&self, scope: &str, conversation: &str) {
+        let conversation: String = conversation.chars().take(MAX_ID_LEN).collect();
+        match lock(&self.speakers).get_mut(scope) {
+            Some(s) if s.conversation == conversation && !s.connected() => {
+                s.gone_at = Instant::now() + CLOSED;
+            }
+            _ => return,
+        }
+        self.tell_call(scope);
+    }
+
+    /// The calls that go on now, or may: a device without a network still has
+    /// its microphone open.
+    pub fn calls(&self) -> Vec<Call> {
+        let now = Instant::now();
+        let going =
+            |s: &Speaker| !s.over && !s.session.is_empty() && (s.connected() || s.gone_at > now);
+        lock(&self.speakers)
+            .iter()
+            .filter(|(_, s)| going(s))
+            .map(|(scope, s)| Call {
+                scope: scope.clone(),
+                conversation: s.conversation.clone(),
+                device: s.device.clone(),
+                session: s.session.clone(),
+                since: s.ticket,
+            })
+            .collect()
+    }
+
+    /// Ends this call on whatever device it runs, for good: only a new one,
+    /// started by hand, is let in again. `by` is the device that asks.
+    pub fn hang_up(&self, scope: &str, conversation: &str, by: Option<String>) {
+        let conversation: String = conversation.chars().take(MAX_ID_LEN).collect();
+        self.refuse(scope, &conversation, by, REFUSED);
+        self.tell_refused();
+        self.show();
+    }
+
+    fn refuse(&self, scope: &str, conversation: &str, by: Option<String>, lasts: Duration) {
+        let mut refused = lock(&self.refused);
+        refused.retain(|_, r| r.until > Instant::now());
+        let key = (scope.to_owned(), conversation.to_owned());
+        if !refused.contains_key(&key) {
+            if refused.keys().filter(|(of, _)| of == scope).count() >= MAX_REFUSED {
+                return;
+            }
+            let until = Instant::now() + lasts.min(REFUSED);
+            refused.insert(key, Refused { by: by.clone(), until });
+        }
+        drop(refused);
+        if let Some(speaker) = lock(&self.speakers).get_mut(scope)
+            && speaker.conversation == conversation
+        {
+            speaker.over = true;
+            if let Some(here) = speaker.here.take() {
+                here.send_replace(Some(Place { device: by, ended: true }));
+            }
+        }
+    }
+
+    fn refusal(&self, scope: &str, conversation: &str) -> Option<Place> {
+        let key = (scope.to_owned(), conversation.to_owned());
+        lock(&self.refused)
+            .get(&key)
+            .filter(|known| known.until > Instant::now())
+            .map(|known| Place { device: known.by.clone(), ended: true })
+    }
+
+    fn tell_refused(&self) {
+        let now = Instant::now();
+        let all: Vec<VoiceEvent> = lock(&self.refused)
+            .iter()
+            .filter(|(_, r)| r.until > now)
+            .map(|((scope, conversation), r)| VoiceEvent::HungUp {
+                from: self.pod,
+                scope: scope.clone(),
+                conversation: conversation.clone(),
+                by: r.by.clone(),
+                for_ms: millis(r.until - now),
+            })
+            .collect();
+        all.into_iter().for_each(&self.publish);
+    }
+
+    /// Tells the other pods of the call of this user.
+    fn tell_call(&self, scope: &str) {
+        let call = lock(&self.speakers).get(scope).filter(|s| !s.over).map(|s| RunningCall {
+            from: self.pod,
+            scope: scope.to_owned(),
+            conversation: s.conversation.clone(),
+            ticket: s.ticket,
+            device: s.device.clone(),
+            session: s.session.clone(),
+            for_ms: millis(s.gone_at.saturating_duration_since(Instant::now())),
+        });
+        if let Some(call) = call {
+            (self.publish)(VoiceEvent::Call(Box::new(call)));
+        }
+    }
+
+    /// Another pod holds this call, or did.
+    fn called(&self, call: Call, for_ms: u64) {
+        let Call { scope, conversation, device, session, since } = call;
+        let gone_at = Instant::now() + Duration::from_millis(for_ms).min(RECONNECTS);
+        let known =
+            lock(&self.speakers).get(&scope).is_some_and(|s| s.conversation == conversation);
+        if !known {
+            self.spoken_for(scope.clone(), conversation.clone(), since, device);
+        }
+        if let Some(s) = lock(&self.speakers).get_mut(&scope)
+            && s.conversation == conversation
+        {
+            s.gone_at = gone_at;
+            s.session = session;
+        }
+    }
+
+    /// Lets the pages of this pod know what changed since they were told last.
+    fn show(&self) {
+        let now: HashMap<String, Call> =
+            self.calls().into_iter().map(|call| (call.scope.clone(), call)).collect();
+        let mut shown = lock(&self.shown);
+        let mut sessions: Vec<String> = Vec::new();
+        for (scope, call) in &now {
+            if shown.get(scope) != Some(call) {
+                sessions.push(call.session.clone());
+            }
+        }
+        for (scope, call) in shown.iter() {
+            if now.get(scope).is_none_or(|n| n.session != call.session) {
+                sessions.push(call.session.clone());
+            }
+        }
+        *shown = now;
+        drop(shown);
+        sessions.sort_unstable();
+        sessions.dedup();
+        sessions.into_iter().for_each(&self.notify);
+    }
+
+    fn tick(&self, tells: bool) {
+        if tells {
+            let held: Vec<String> = lock(&self.speakers)
+                .iter_mut()
+                .filter(|(_, s)| s.connected())
+                .map(|(scope, s)| {
+                    s.gone_at = Instant::now() + RECONNECTS;
+                    scope.clone()
+                })
+                .collect();
+            for scope in &held {
+                self.tell_call(scope);
+            }
+            self.tell_refused();
+        }
+        self.show();
     }
 
     /// The user ended this call: another device that only lost its network may
@@ -243,6 +500,7 @@ impl Conversations {
         self.ended(scope, &conversation);
         let (from, scope) = (self.pod, scope.to_owned());
         (self.publish)(VoiceEvent::Ended { from, scope, conversation });
+        self.show();
     }
 
     fn ended(&self, scope: &str, conversation: &str) {
@@ -254,7 +512,10 @@ impl Conversations {
     }
 
     /// A device spoke up on another pod.
-    fn spoken_for(&self, scope: String, conversation: String, ticket: i64, device: Place) {
+    fn spoken_for(&self, scope: String, conversation: String, ticket: i64, device: Option<String>) {
+        if self.refusal(&scope, &conversation).is_some() {
+            return self.tell_refused();
+        }
         let mut speakers = lock(&self.speakers);
         if let Some(known) = speakers.get(&scope)
             && known.ticket > ticket
@@ -274,15 +535,26 @@ impl Conversations {
             return;
         }
         let since = Instant::now();
-        let earlier = speakers.get(&scope).map(Speaker::tickets).unwrap_or_default();
-        let next =
-            Speaker { ticket, conversation, device, since, here: None, over: false, earlier };
+        let before = speakers.get(&scope);
+        let earlier = before.map(Speaker::tickets).unwrap_or_default();
+        let session = before.filter(|s| s.conversation == conversation).map(|s| s.session.clone());
+        let next = Speaker {
+            ticket,
+            conversation,
+            device,
+            since,
+            here: None,
+            over: false,
+            session: session.unwrap_or_default(),
+            gone_at: since + RECONNECTS,
+            earlier,
+        };
         let (conversation, device) = (next.conversation.clone(), next.device.clone());
         if let Some(Speaker { conversation: before, here: Some(here), .. }) =
             speakers.insert(scope, next)
             && before != conversation
         {
-            here.send_replace(Some(device));
+            here.send_replace(Some(Place::to(device)));
         }
     }
 
@@ -356,6 +628,15 @@ impl Conversations {
             {
                 self.spoken_for(scope, conversation, ticket, device);
             }
+            VoiceEvent::Call(call) if call.from != self.pod => {
+                let RunningCall { scope, conversation, ticket, device, session, for_ms, .. } =
+                    *call;
+                let call = Call { scope, conversation, device, session, since: ticket };
+                self.called(call, for_ms);
+            }
+            VoiceEvent::HungUp { from, scope, conversation, by, for_ms } if from != self.pod => {
+                self.refuse(&scope, &conversation, by, Duration::from_millis(for_ms));
+            }
             VoiceEvent::Ended { from, scope, conversation } if from != self.pod => {
                 self.ended(&scope, &conversation);
             }
@@ -364,8 +645,9 @@ impl Conversations {
                     let _ = asked.send(utterances);
                 }
             }
-            _ => {}
+            _ => return,
         }
+        self.show();
     }
 }
 
@@ -373,8 +655,19 @@ async fn listen(
     conversations: Weak<Conversations>,
     mut events: tokio::sync::broadcast::Receiver<VoiceEvent>,
 ) {
+    let mut tick = tokio::time::interval(TICK);
+    let mut ticks = 0;
     loop {
-        match events.recv().await {
+        let event = tokio::select! {
+            event = events.recv() => event,
+            _ = tick.tick() => {
+                let Some(conversations) = conversations.upgrade() else { break };
+                conversations.tick(ticks % TELL_EVERY == 0);
+                ticks = ticks.wrapping_add(1);
+                continue;
+            }
+        };
+        match event {
             Ok(event) => match conversations.upgrade() {
                 Some(c) => c.heard(event),
                 None => break,
@@ -442,7 +735,7 @@ impl Claim {
 #[cfg(test)]
 impl Default for Conversations {
     fn default() -> Self {
-        Self::new(Box::new(|_| {}))
+        Self::new(Box::new(|_| {}), Box::new(|_| {}))
     }
 }
 
@@ -456,9 +749,12 @@ mod tests {
         (0..n)
             .map(|_| {
                 let bus = tx.clone();
-                let pod = Arc::new(Conversations::new(Box::new(move |event| {
-                    let _ = bus.send(event);
-                })));
+                let pod = Arc::new(Conversations::new(
+                    Box::new(move |event| {
+                        let _ = bus.send(event);
+                    }),
+                    Box::new(|_| {}),
+                ));
                 tokio::spawn(listen(Arc::downgrade(&pod), tx.subscribe()));
                 pod
             })
@@ -519,6 +815,10 @@ mod tests {
         assert_eq!(other.base(), 0, "ids are private to their user and session");
     }
 
+    fn to(device: &str) -> Place {
+        Place::to(Some(device.into()))
+    }
+
     async fn told(floor: &mut Floor) -> Option<Place> {
         timeout(Duration::from_millis(50), floor.moved()).await.ok()
     }
@@ -530,26 +830,26 @@ mod tests {
         let name = |n: &str| Some(n.to_owned());
         for (computer, phone) in [(0, 0), (0, 1)] {
             let pods = pods(3);
-            let mut old = pods[computer].speak("me", "a", None, name("computer"));
+            let mut old = pods[computer].speak("me", "a", None, name("computer"), "s");
             assert!(!old.replaces);
-            let mut other = pods[phone].speak("someone else", "x", None, None);
+            let mut other = pods[phone].speak("someone else", "x", None, None, "s");
             tokio::task::yield_now().await;
-            let mut new = pods[phone].speak("me", "b", None, name("phone"));
+            let mut new = pods[phone].speak("me", "b", None, name("phone"), "s");
             assert!(new.replaces);
-            assert_eq!(told(&mut old).await, Some(name("phone")));
+            assert_eq!(told(&mut old).await, Some(to("phone")));
             assert_eq!(told(&mut new).await, None);
             assert_eq!(told(&mut other).await, None);
 
             for pod in &pods {
-                let mut back = pod.speak("me", "a", Some(old.ticket), name("computer"));
-                assert_eq!(told(&mut back).await, Some(name("phone")), "it lost its network");
+                let mut back = pod.speak("me", "a", Some(old.ticket), name("computer"), "s");
+                assert_eq!(told(&mut back).await, Some(to("phone")), "it lost its network");
             }
-            let mut again = pods[2].speak("me", "b", Some(new.ticket), name("phone"));
+            let mut again = pods[2].speak("me", "b", Some(new.ticket), name("phone"), "s");
             assert_eq!(told(&mut again).await, None, "the one that speaks may reconnect");
             assert!(!again.replaces);
 
-            let mut taken_back = pods[computer].speak("me", "c", None, name("computer"));
-            assert_eq!(told(&mut again).await, Some(name("computer")));
+            let mut taken_back = pods[computer].speak("me", "c", None, name("computer"), "s");
+            assert_eq!(told(&mut again).await, Some(to("computer")));
             assert_eq!(told(&mut taken_back).await, None);
         }
     }
@@ -560,21 +860,24 @@ mod tests {
     async fn a_device_that_does_not_know_its_ticket_keeps_its_place() {
         for again in [0, 1] {
             let pods = pods(2);
-            let own_before = pods[0].speak("me", "yesterday's", None, None);
+            let own_before = pods[0].speak("me", "yesterday's", None, None, "s");
             tokio::task::yield_now().await;
-            let started = pods[0].speak("me", "now", None, None).ticket;
+            let started = pods[0].speak("me", "now", None, None, "s").ticket;
             tokio::task::yield_now().await;
-            let mut back = pods[again].speak("me", "now", None, None);
+            let mut back = pods[again].speak("me", "now", None, None, "s");
             assert_eq!(told(&mut back).await, None, "its own ended call is no rival");
             assert_eq!(back.ticket, started);
 
-            let mut unknown = pods[again].speak("me", "of an old pod", None, None);
+            let mut unknown = pods[again].speak("me", "of an old pod", None, None, "s");
             assert_eq!(told(&mut unknown).await, None);
             tokio::task::yield_now().await;
             for pod in &pods {
-                assert_eq!(told(&mut pod.speak("me", "now", None, None)).await, Some(None));
+                assert_eq!(
+                    told(&mut pod.speak("me", "now", None, None, "s")).await,
+                    Some(Place::default())
+                );
                 let lost = Some(own_before.ticket);
-                assert!(told(&mut pod.speak("me", "yesterday's", lost, None)).await.is_some());
+                assert!(told(&mut pod.speak("me", "yesterday's", lost, None, "s")).await.is_some());
             }
             assert_eq!(told(&mut unknown).await, None, "it still speaks");
         }
@@ -583,20 +886,20 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_call_that_has_ended_keeps_no_other_device_quiet() {
         let pods = pods(2);
-        let phone = pods[0].speak("me", "phone", None, None).ticket;
+        let phone = pods[0].speak("me", "phone", None, None, "s").ticket;
         tokio::task::yield_now().await;
-        let _computer = pods[1].speak("me", "computer", None, None);
+        let _computer = pods[1].speak("me", "computer", None, None, "s");
         tokio::task::yield_now().await;
         for pod in &pods {
             pod.end("me", "phone");
             tokio::task::yield_now().await;
-            let back = &mut pod.speak("me", "phone", Some(phone), None);
+            let back = &mut pod.speak("me", "phone", Some(phone), None, "s");
             assert!(told(back).await.is_some(), "only the call that speaks counts");
         }
         pods[1].end("me", "computer");
         tokio::task::yield_now().await;
         for pod in &pods {
-            let mut back = pod.speak("me", "phone", Some(phone), None);
+            let mut back = pod.speak("me", "phone", Some(phone), None, "s");
             assert_eq!(told(&mut back).await, None, "back from its tunnel");
             assert!(!back.replaces);
         }
@@ -608,18 +911,138 @@ mod tests {
         let (tx, _) = tokio::sync::broadcast::channel(64);
         let pod = || {
             let bus = tx.clone();
-            let pod = Arc::new(Conversations::new(Box::new(move |event| {
-                let _ = bus.send(event);
-            })));
+            let pod = Arc::new(Conversations::new(
+                Box::new(move |event| {
+                    let _ = bus.send(event);
+                }),
+                Box::new(|_| {}),
+            ));
             tokio::spawn(listen(Arc::downgrade(&pod), tx.subscribe()));
             pod
         };
         let first = pod();
-        let old = first.speak("me", "a", None, None);
-        let mut new = first.speak("me", "b", None, Some("phone".into()));
+        let old = first.speak("me", "a", None, None, "s");
+        let mut new = first.speak("me", "b", None, Some("phone".into()), "s");
         let restarted = pod();
-        let mut back = restarted.speak("me", "a", Some(old.ticket), None);
-        assert_eq!(told(&mut back).await, Some(Some("phone".into())));
+        let mut back = restarted.speak("me", "a", Some(old.ticket), None, "s");
+        assert_eq!(told(&mut back).await, Some(to("phone")));
         assert_eq!(told(&mut new).await, None);
+    }
+
+    fn conversations(calls: &[Call]) -> Vec<&str> {
+        calls.iter().map(|c| c.conversation.as_str()).collect()
+    }
+
+    /// Lets every pod hear what was said, without the time to tick.
+    async fn heard() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_pod_knows_a_running_call_and_its_end() {
+        let pods = pods(3);
+        let floor = pods[0].speak("me", "a", None, Some("computer".into()), "s");
+        heard().await;
+        for pod in &pods {
+            let calls = pod.calls();
+            assert_eq!(conversations(&calls), ["a"]);
+            assert_eq!(calls[0].device.as_deref(), Some("computer"));
+            assert_eq!((calls[0].session.as_str(), calls[0].since), ("s", floor.ticket));
+        }
+        pods[0].follow("me", "a", "next");
+        heard().await;
+        assert_eq!(pods[2].calls()[0].session, "next");
+        tokio::time::sleep(RECONNECTS * 3).await;
+        assert_eq!(conversations(&pods[1].calls()), ["a"], "it goes on for as long as it runs");
+        pods[0].end("me", "a");
+        heard().await;
+        assert!(pods.iter().all(|p| p.calls().is_empty()));
+    }
+
+    /// Two devices of one name, and of one user or two.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_ended_from_elsewhere_stays_ended() {
+        for (holder, asked) in [(0, 0), (0, 1)] {
+            let pods = pods(3);
+            let name = || Some("Firefox".to_owned());
+            let mut call = pods[holder].speak("me", "a", None, name(), "s");
+            let mut other = pods[holder].speak("you", "b", None, name(), "s");
+            heard().await;
+            pods[asked].hang_up("me", "a", Some("phone".into()));
+            let ended = Place { device: Some("phone".into()), ended: true };
+            assert_eq!(told(&mut call).await, Some(ended.clone()));
+            assert_eq!(told(&mut other).await, None);
+            for pod in &pods {
+                assert_eq!(conversations(&pod.calls()), ["b"]);
+                for ticket in [Some(call.ticket), None] {
+                    let mut back = pod.speak("me", "a", ticket, name(), "s");
+                    assert_eq!(told(&mut back).await, Some(ended.clone()), "by itself");
+                }
+            }
+            let mut by_hand = pods[holder].speak("me", "c", None, name(), "s");
+            assert_eq!(told(&mut by_hand).await, None);
+            heard().await;
+            assert_eq!(pods[asked].calls().len(), 2);
+        }
+    }
+
+    /// The servers restart one after the other while the page sleeps.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_pod_learns_of_running_and_of_ended_calls() {
+        let (tx, _) = tokio::sync::broadcast::channel(64);
+        let pod = || {
+            let bus = tx.clone();
+            let publish = Box::new(move |event| drop(bus.send(event)));
+            let pod = Arc::new(Conversations::new(publish, Box::new(|_| {})));
+            tokio::spawn(listen(Arc::downgrade(&pod), tx.subscribe()));
+            pod
+        };
+        let first = pod();
+        let _running = first.speak("you", "b", None, None, "s");
+        let ticket = first.speak("me", "a", None, None, "s").ticket;
+        first.hang_up("me", "a", None);
+        let second = pod();
+        tokio::time::sleep(TICK * (TELL_EVERY + 1)).await;
+        assert_eq!(conversations(&second.calls()), ["b"]);
+        drop(first);
+        let third = pod();
+        tokio::time::sleep(TICK * (TELL_EVERY + 1)).await;
+        let mut back = third.speak("me", "a", Some(ticket), None, "s");
+        assert!(told(&mut back).await.is_some_and(|p| p.ended));
+        tokio::time::sleep(REFUSED).await;
+        assert!(second.refusal("me", "a").is_none(), "nor do they keep it alive for ever");
+    }
+
+    /// A device without a network may still hear: its call shows until its page
+    /// has given up. One that closed its page is gone soon.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_lost_its_connection_shows_until_its_page_gives_up() {
+        for (closes, before, after) in [(false, 9 * 60, 11 * 60), (true, 10, 20)] {
+            let pods = pods(2);
+            drop(pods[0].speak("me", "a", None, None, "s"));
+            if closes {
+                pods[0].closed("me", "a");
+            }
+            tokio::time::sleep(Duration::from_secs(before)).await;
+            assert!(pods.iter().all(|p| p.calls().len() == 1), "closes: {closes}");
+            tokio::time::sleep(Duration::from_secs(after - before)).await;
+            assert!(pods.iter().all(|p| p.calls().is_empty()), "closes: {closes}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pages_hear_of_a_call_only_when_it_changes() {
+        let (tx, mut told) = mpsc::unbounded_channel();
+        let notify = Box::new(move |session| drop(tx.send(session)));
+        let pod = Arc::new(Conversations::new(Box::new(|_| {}), notify));
+        let (_bus, events) = tokio::sync::broadcast::channel(4);
+        tokio::spawn(listen(Arc::downgrade(&pod), events));
+        let _a = pod.speak("me", "a", None, None, "s");
+        tokio::time::sleep(Duration::from_mins(5)).await;
+        assert_eq!((told.try_recv().ok().as_deref(), told.try_recv().is_err()), (Some("s"), true));
+        pod.follow("me", "a", "t");
+        assert_eq!(told.try_recv().unwrap() + &told.try_recv().unwrap(), "st");
+        pod.end("me", "a");
+        assert_eq!(told.try_recv().unwrap(), "t");
     }
 }

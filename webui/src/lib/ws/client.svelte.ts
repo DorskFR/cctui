@@ -51,6 +51,8 @@ export interface CctuiverseChangedEvent {
 	room_id: string | null;
 }
 
+const CALLS_SETTLE_MS = 1500;
+
 const WAITING_FRAMES = new Set<ServerEvent['type']>([
 	'permission_request',
 	'permission_resolved',
@@ -342,6 +344,13 @@ export class WsClient {
 				void this.queryClient?.invalidateQueries({ queryKey: qk.sessionsAll });
 				this.markListDirty();
 				break;
+			case 'voice_calls_changed': {
+				const ask = () => void this.queryClient?.invalidateQueries({ queryKey: qk.voiceCalls });
+				ask();
+				// The server that answers may hear of it a moment later than ours.
+				setTimeout(ask, CALLS_SETTLE_MS);
+				break;
+			}
 			case 'cctuiverse_changed': {
 				const ev = { session_id: msg.session_id ?? null, room_id: msg.room_id ?? null };
 				this.cctuiverseCbs.emit(ev);

@@ -2270,6 +2270,11 @@ tui = "waived"
 reason = "the next session-list refresh applies the new hidden set"
 
 [[ws_event]]
+name = "voice_calls_changed"
+tui = "waived"
+reason = "voice input and playback need a browser audio stack; the TUI has none"
+
+[[ws_event]]
 name = "user_actions"
 tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
@@ -2362,6 +2367,18 @@ reason = "voice input and playback need a browser audio stack; the TUI has none"
 [[route]]
 id = "get_voice_voices"
 # GET /voice/voices
+tui = "waived"
+reason = "voice input and playback need a browser audio stack; the TUI has none"
+
+[[route]]
+id = "get_voice_calls"
+# GET /voice/calls
+tui = "waived"
+reason = "voice input and playback need a browser audio stack; the TUI has none"
+
+[[route]]
+id = "post_voice_calls_end"
+# POST /voice/calls/end
 tui = "waived"
 reason = "voice input and playback need a browser audio stack; the TUI has none"
 

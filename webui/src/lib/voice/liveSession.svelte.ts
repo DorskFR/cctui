@@ -63,6 +63,8 @@ export class LiveSession {
 	/** The voice is on another device, until it is started here again. */
 	away = $state(false);
 	onAway: ((device: string | null, back: () => void) => void) | null = null;
+	/** The call was ended from another device. */
+	onEndedFrom: ((device: string | null) => void) | null = null;
 	/** Voice is over and its last words could not be sent. */
 	onNotSent: (() => void) | null = null;
 	/** A message that had left did not reach its session. */
@@ -119,9 +121,10 @@ export class LiveSession {
 				silentOnNoise: () => silentOnNoise(this.model),
 				quietHours: () => inQuietHours(settings.state.notifications.quiet_hours),
 				device: browserLabel,
-				left: (device) => {
+				left: (device, ended) => {
 					const [id, name] = [this.sessionId, this.sessionName];
 					this.talk.clear();
+					if (ended) return this.onEndedFrom?.(device);
 					this.away = true;
 					if (id) this.onAway?.(device, () => this.start(id, name));
 				},

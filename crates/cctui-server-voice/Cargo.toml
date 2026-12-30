@@ -9,6 +9,9 @@ doctest = false
 [lints]
 workspace = true
 
+[features]
+test-support = ["cctui-server-kernel/test-support"]
+
 [dependencies]
 cctui-proto.workspace = true
 cctui-server-kernel.workspace = true

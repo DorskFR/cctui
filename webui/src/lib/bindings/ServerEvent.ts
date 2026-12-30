@@ -51,4 +51,4 @@ user_id: string, } | { "type": "hidden_owners_changed", user_id: string, } | { "
 /**
  * What became of the children of `from`.
  */
-children?: ChildrenHandedOver | null, at: string, } | { "type": "followup_failed", followup_id: string, from: string, reason: FollowupReason, instruction: string, error: string, } | { "type": "heartbeat", } | { "type": "resync", session_id?: string | null, };
+children?: ChildrenHandedOver | null, at: string, } | { "type": "followup_failed", followup_id: string, from: string, reason: FollowupReason, instruction: string, error: string, } | { "type": "voice_calls_changed", session_id: string, } | { "type": "heartbeat", } | { "type": "resync", session_id?: string | null, };

@@ -301,10 +301,11 @@
 <style>
 	/* The kit Toaster already adds --safe-bottom; the offset lifts it over the
 	   bottom nav or the composer, whichever reaches higher, and over the live
-	   voice bubble while it shows. */
+	   voice bubble and a call on another device while they show. */
 	.toaster-host {
 		--toaster-offset: calc(
-			max(var(--bottom-chrome), var(--composer-clear, 0px)) - var(--safe-bottom)
+			max(var(--bottom-chrome), var(--composer-clear, 0px)) - var(--safe-bottom) +
+				var(--voice-elsewhere-room, 0px)
 		);
 	}
 	.app {

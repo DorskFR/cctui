@@ -218,6 +218,9 @@ struct Leaving {
 
 /// How long a page may take to say what was heard.
 const PAGE_ANSWER: Duration = Duration::from_secs(1);
+/// How long a page may take to let go of its call before its connection is cut:
+/// nothing its microphone hears arrives after that.
+const CUT: Duration = Duration::from_secs(10);
 /// How long a device that starts leaves streamed text alone, for the one before
 /// to say how far it had got.
 const HAND_OFF: Duration = Duration::from_millis(1500);
@@ -1583,6 +1586,8 @@ struct Engine<B: VoiceBackend> {
     /// Another device speaks, or voice is over here: only delivers.
     mute: bool,
     leaving: Option<Leaving>,
+    /// The page is to be gone by then, or has said that its call is over.
+    cut_at: Option<Instant>,
     /// Streamed text belongs to a block another device has begun to read.
     behind: bool,
     behind_until: Option<Instant>,
@@ -1678,6 +1683,7 @@ impl<B: VoiceBackend> Engine<B> {
             conversation: None,
             mute: false,
             leaving: None,
+            cut_at: None,
             behind: false,
             behind_until: None,
             listener,
@@ -1997,6 +2003,7 @@ impl<B: VoiceBackend> Engine<B> {
 
     /// The user ended the call: only what they said last is still delivered.
     fn end(&mut self) {
+        self.cut_at = None;
         self.mute = true;
         self.silence();
         self.floor = None;
@@ -2016,7 +2023,7 @@ impl<B: VoiceBackend> Engine<B> {
 
     /// Another device speaks: this one stops at once, and still delivers.
     #[tracing::instrument(target = "otel", skip_all)]
-    async fn give_way(&mut self, device: Place) {
+    async fn give_way(&mut self, Place { device, ended }: Place) {
         self.floor = None;
         self.mute = true;
         let leaving = Leaving {
@@ -2027,7 +2034,8 @@ impl<B: VoiceBackend> Engine<B> {
         };
         self.silence();
         self.leaving = Some(leaving);
-        self.send(VoiceServerMsg::Moved { device }).await;
+        self.cut_at = Some(Instant::now() + CUT);
+        self.send(VoiceServerMsg::Moved { device, ended }).await;
         self.emit_state().await;
     }
 
@@ -2814,12 +2822,17 @@ pub async fn run_voice_loop<B: VoiceBackend>(
     loop {
         let pause = engine.pause_at;
         let leaves = engine.leaving.as_ref().map(|l| l.until);
+        let cut = engine.cut_at;
         let taken_over = claim_of(&engine.claim).taken_over();
         tokio::select! {
             () = taken_over.cancelled() => break,
             device = moved(&mut engine.floor) => engine.give_way(device).await,
             () = sleep_until(leaves.unwrap_or_else(Instant::now)), if leaves.is_some() => {
                 engine.leave(None);
+            }
+            () = sleep_until(cut.unwrap_or_else(Instant::now)), if cut.is_some() => {
+                tracing::warn!("voice call: the page did not let go, its connection is cut");
+                break;
             }
             msg = inbound.recv() => match msg {
                 Some(Inbound::Audio(audio)) => engine.utterance(audio, true).await,
@@ -3116,7 +3129,7 @@ mod tests {
             ticket: Option<i64>,
             device: Option<String>,
         ) -> Option<Floor> {
-            Some(self.conversations.speak("me", conversation, ticket, device))
+            Some(self.conversations.speak("me", conversation, ticket, device, "w"))
         }
         fn ends(&self, conversation: String) {
             self.conversations.end("me", &conversation);
@@ -6041,7 +6054,7 @@ mod tests {
         let mut phone = start(device(&conversations), Prefs::default()).await;
         phone.inbound.send(join("phone", None, false)).await.unwrap();
         phone.quiet().await;
-        let told = VoiceServerMsg::Moved { device: Some("PHONE".into()) };
+        let told = VoiceServerMsg::Moved { device: Some("PHONE".into()), ended: false };
         assert!(computer.quiet().await.contains(&Outbound::Control(told)));
         let queued = VoiceQueued {
             id: "n".into(),
@@ -6197,7 +6210,7 @@ mod tests {
         let mut computer = start(mock, Prefs::default()).await;
         computer.inbound.send(join("computer", None, false)).await.unwrap();
         computer.quiet().await;
-        conversations.speak("me", "phone", None, None);
+        conversations.speak("me", "phone", None, None, "w");
         computer.quiet().await;
         let queued = ["x", "w"].map(|id| VoiceQueued {
             id: id.into(),
@@ -6210,5 +6223,27 @@ mod tests {
         computer.quiet().await;
         let parted = Mock::log(&computer.mock.parted);
         assert!(matches!(&parted[..], [Parting::Queued(q)] if q.session_id == "w"), "{parted:?}");
+    }
+
+    /// A page that sleeps never answers: its connection is cut, and the same
+    /// call is not let in again.
+    #[tokio::test(start_paused = true)]
+    async fn a_page_that_does_not_let_go_is_cut_off() {
+        let conversations = Arc::new(Conversations::default());
+        let mut asleep = start(at_work(&conversations), Prefs::default()).await;
+        asleep.inbound.send(join("a", None, false)).await.unwrap();
+        let ticket = resumed(&asleep.quiet().await);
+        conversations.hang_up("me", "a", Some("PHONE".into()));
+        let told = VoiceServerMsg::Moved { device: Some("PHONE".into()), ended: true };
+        assert!(asleep.quiet().await.contains(&Outbound::Control(told)));
+        tokio::time::sleep(CUT * 2).await;
+        assert!(asleep.inbound.is_closed(), "what its microphone hears goes nowhere");
+
+        let mut back = start(at_work(&conversations), Prefs::default()).await;
+        back.inbound.send(join("a", Some(ticket), false)).await.unwrap();
+        assert!(back.quiet().await.iter().any(is_moved));
+        back.inbound.send(Inbound::Control(VoiceClientMsg::End {})).await.unwrap();
+        tokio::time::sleep(CUT * 2).await;
+        assert!(!back.inbound.is_closed(), "one that lets go delivers its last words");
     }
 }

@@ -1094,6 +1094,7 @@ fn spawn_sweeps(state: &AppState) {
             }
         });
     }
+    voice_live::watch_calls(&state.bus);
     spawn_reaper_sweeps(state);
 }
 
@@ -2048,6 +2049,8 @@ mod tests {
             "POST /version/refresh Bearer Authenticated",
             "GET /version/self-update Bearer Authenticated",
             "POST /version/self-update Bearer Scope(Admin)",
+            "GET /voice/calls Bearer Human",
+            "POST /voice/calls/end Bearer Human",
             "GET /voice/config Bearer Human",
             "POST /voice/speak Bearer HumanOrClient",
             "POST /voice/transcribe Bearer HumanOrClient",

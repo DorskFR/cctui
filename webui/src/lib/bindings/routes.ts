@@ -49,6 +49,8 @@ export const ROUTES = [
   { id: "post_admin_instance_speech_test", method: "POST", path: "/admin/instance/speech/test", summary: "Check the speech service and return a short synthesized sample (admin).", request: null, response: null, feature: "voice" },
   { id: "get_voice_config", method: "GET", path: "/voice/config", summary: "Whether speech is enabled and its effective models and voice.", request: null, response: null, feature: "voice" },
   { id: "get_voice_voices", method: "GET", path: "/voice/voices", summary: "The voices of the instance text-to-speech model.", request: null, response: null, feature: "voice" },
+  { id: "get_voice_calls", method: "GET", path: "/voice/calls", summary: "The caller's running call and, with `?session=`, those others hold with that session.", request: null, response: "VoiceCalls", feature: "voice" },
+  { id: "post_voice_calls_end", method: "POST", path: "/voice/calls/end", summary: "End a running call on whatever device it runs.", request: "VoiceCallEnd", response: null, feature: "voice" },
   { id: "post_voice_transcribe", method: "POST", path: "/voice/transcribe", summary: "Transcribe a multipart `file` audio part (size-capped) to text.", request: null, response: null, feature: "voice" },
   { id: "post_voice_speak", method: "POST", path: "/voice/speak", summary: "Synthesize text to audio with the instance speech service.", request: null, response: null, feature: "voice" },
   { id: "get_admin_instance_event_retention", method: "GET", path: "/admin/instance/event-retention", summary: "Read or set how many days of events are kept (admin).", request: null, response: "EventRetentionInfo", feature: null },

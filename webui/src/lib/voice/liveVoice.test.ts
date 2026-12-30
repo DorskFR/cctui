@@ -157,6 +157,7 @@ function harness(
 	const pace = { speed: 1 };
 	const release = vi.fn();
 	const tones = { unlock: vi.fn(), play: vi.fn(), release: vi.fn() };
+	const left = vi.fn();
 	const voice = new LiveVoice({
 		connect: (url) => (socket = new FakeSocket(url)),
 		vad: async (c, o) => {
@@ -169,6 +170,7 @@ function harness(
 		speed: () => pace.speed,
 		playingElsewhere: opts.playingElsewhere,
 		tones,
+		left,
 		moved: opts.moved,
 		voiceOf: opts.voiceOf,
 		talk: opts.talk,
@@ -205,6 +207,7 @@ function harness(
 		vad,
 		player,
 		tones,
+		left,
 		release,
 		opened,
 		settle,
@@ -1592,6 +1595,33 @@ describe('LiveVoice reconnect', () => {
 describe('LiveVoice on a connection that stays open and goes silent', () => {
 	beforeEach(() => vi.useFakeTimers());
 	afterEach(() => vi.useRealTimers());
+
+	it.each([
+		['longer than it would try to reconnect: it is over', GIVE_UP_MS + 1000, false, 'error'],
+		['less: it goes on', GIVE_UP_MS - 60_000, false, 'listening'],
+		['longer, but muted: it goes on', GIVE_UP_MS + 1000, true, 'listening']
+	])('a page that slept %s', async (_, ms, muted, status) => {
+		const h = await live();
+		if (muted) h.voice.setMuted(true);
+		// No timer runs in a page that sleeps.
+		vi.setSystemTime(Date.now() + ms);
+		h.voice.reconnect(true);
+		await h.settle();
+		expect(h.voice.status).toBe(status);
+		expect(h.voice.active && !h.voice.muted).toBe(status === 'listening' && !muted);
+	});
+
+	it('a call ended from another device is over, and does not come back', async () => {
+		const h = await live();
+		const { socket } = h;
+		h.socket?.frame({ type: 'moved', device: 'Chrome · Android', ended: true });
+		expect(h.voice.active).toBe(false);
+		expect(h.left).toHaveBeenCalledWith('Chrome · Android', true);
+		vi.advanceTimersByTime(TRANSCRIPT_WAIT_MS + GIVE_UP_MS);
+		h.voice.reconnect(true);
+		expect(h.voice.active).toBe(false);
+		expect(h.socket).toBe(socket);
+	});
 
 	const FOUND_MS = 10_500;
 
