@@ -52,6 +52,8 @@ What you said shows in the conversation as soon as it has left for the session. 
 
 To be unheard for a while, say "mute" or "mute yourself". No session gets what you say then, and nothing of it is shown or kept. Short sounds still go to your cctui server and on to the speech service, which listens for "unmute" or "I'm back". In French, say "coupe le micro" and "réactive le micro". Within a sentence, "mute" is part of your message. A tap on **Mute** turns the microphone off altogether, and only a tap turns it on again.
 
+Each time the page says "Muted" or "Unmuted", in the voice of the call. While a reply is read, or if the speech service does not answer, you hear two tones instead: falling for muted, rising for unmuted. **When you mute or unmute** in your voice settings changes this to the tones alone, or to nothing.
+
 Permission requests are not answered by voice. Answer them on screen.
 
 ![The voice menu open beside the microphone button](shot:voice-menu)

@@ -10,6 +10,7 @@
 	import {
 		BARGE_IN_RANGE,
 		type BargeInLevel,
+		type MuteCue,
 		END_OF_TURN_RANGE,
 		REPLY_DELAY_RANGE,
 		settings,
@@ -46,6 +47,11 @@
 			{ value: 'louder', label: m.settings_voice_bargein_level_louder() }
 		].map((level) => ({ ...level, disabled: !settings.voice.bargeIn }))
 	);
+	const CUES = [
+		{ value: 'say', label: m.settings_voice_mute_cue_say() },
+		{ value: 'sound', label: m.settings_voice_mute_cue_sound() },
+		{ value: 'none', label: m.settings_voice_mute_cue_none() }
+	];
 	const pick = (e: Event) => (e.currentTarget as HTMLSelectElement).value;
 	function onStopWords(e: Event) {
 		const el = e.currentTarget as HTMLTextAreaElement;
@@ -163,6 +169,13 @@
 					<Switch
 						bind:checked={() => settings.voice.voiceMute, (v) => settings.setVoice({ voiceMute: v })}
 						label={m.settings_voice_mute_label()}
+					/>
+				</SettingRow>
+				<SettingRow label={m.settings_voice_mute_cue_label()} help={m.settings_voice_mute_cue_help()} selfLabelled>
+					<SegmentedControl
+						options={CUES}
+						label={m.settings_voice_mute_cue_label()}
+						bind:value={() => settings.voice.muteCue, (v) => settings.setVoice({ muteCue: v as MuteCue })}
 					/>
 				</SettingRow>
 				<SettingRow label={m.settings_voice_bargein_label()} help={m.settings_voice_bargein_help()}>

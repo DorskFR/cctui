@@ -10,6 +10,7 @@ import type { VoiceSettings } from '#lib/settings.svelte.ts';
 import type { TalkEvent } from './voiceTalk.svelte.ts';
 import { CHUNKER_DEFAULTS, type ChunkerOptions, UtteranceChunker } from './chunker';
 import { EchoGuard } from './echoGuard';
+import type { MuteWords } from './muteWords';
 import { OwnSound } from './ownSound';
 import { floatToPcm16, frameLevel, rms } from './pcm';
 import type { SpeechPlayer } from './player';
@@ -62,6 +63,8 @@ const SOMEONE_FRAMES = 4;
 /** How long the microphone opened again waits for the old one to close: the
  *  phone keeps its audio mode while any is open. */
 const MIC_CLOSE_MS = 1000;
+/** A pause this long ends what is said by the page: speech after it is the user's. */
+const WORD_PAUSE_MS = 150;
 /** The room as it was in the last second nobody talked: louder than this share
  *  of its frames. */
 const ROOM_FRAMES = 31;
@@ -202,6 +205,8 @@ export interface LiveVoiceDeps {
 	 *  or dictates elsewhere: what the microphone hears is not for this. */
 	playingElsewhere?: () => boolean;
 	tones?: { unlock(): void; play(tone: VoiceTone, quiet?: boolean, pitch?: number): void; release(): void };
+	/** "Muted" and "Unmuted", said aloud. */
+	words?: Pick<MuteWords, 'prepare' | 'say' | 'stop' | 'playing' | 'level' | 'spot'>;
 	/** What the bubbles show. */
 	talk?: (event: TalkEvent) => void;
 	/** The speech model writes nothing for a noise, so one may be sent to it. */
@@ -375,6 +380,12 @@ export class LiveVoice {
 	private someone = 0;
 	/** Speech that started over it, and may be only that: recorded, unannounced. */
 	private suspect = false;
+	/** When the page last said that the microphone is off or on. */
+	private wordedAt = 0;
+	/** Speech that began meanwhile, and may be only that: kept until it is more. */
+	private held = false;
+	private heldFrames = 0;
+	private heldPause = 0;
 	/** Levels of the last frames before it, but for speech. */
 	private before: number[] = [];
 	private readonly short: ShortSpeech;
@@ -478,8 +489,8 @@ export class LiveVoice {
 		this.chunker = new UtteranceChunker((s, last) => this.sendPart(s, last), deps.chunker);
 		this.gate = new ReplyGate({
 			delayMs: () => deps.prefs().replyDelayMs,
-			onChange: (open) => {
-				deps.player.hold(!open);
+			onChange: () => {
+				this.holdReply();
 				if (this.socket) this.show();
 			}
 		});
@@ -556,6 +567,7 @@ export class LiveVoice {
 		this.owesUnsent = false;
 		const run = ++this.run;
 		this.open();
+		this.syncWords();
 		this.clock = setInterval(() => {
 			this.reconnect();
 			this.letSpeakUp();
@@ -966,6 +978,7 @@ export class LiveVoice {
 		if (!this.active) return;
 		if (this.asleep && !muted) return this.wake();
 		if (muted === this.muted) return;
+		const known = this.asleep;
 		this.asleep = false;
 		this.notHeard();
 		this.muted = muted;
@@ -980,6 +993,7 @@ export class LiveVoice {
 			this.level = 0;
 		} else if (this.staleMic) this.restartMic();
 		else void this.unmuteMic();
+		if (!known) this.tellMuted(muted);
 	}
 
 	private notHeard() {
@@ -999,7 +1013,64 @@ export class LiveVoice {
 		this.hearing = false;
 		this.level = 0;
 		this.short.reset();
-		this.play('mute', this.pitch);
+		this.tellMuted(true);
+	}
+
+	/** The page says that the microphone is off or on, or it sounds. A reply is
+	 *  neither cut nor covered by a word, nor is the user. */
+	private tellMuted(muted: boolean, talking = false) {
+		const { muteCue } = this.deps.prefs();
+		if (muteCue === 'none') return;
+		const { words } = this.deps;
+		if (muteCue === 'say' && !talking && !this.sounds && words?.say(muted ? 'muted' : 'unmuted', this.callVoice, this.whisper, () => {
+			this.wordedAt = Date.now();
+			this.holdReply();
+		})) return this.holdReply();
+		this.play(muted ? 'mute' : 'unmute', this.pitch);
+	}
+
+	/** A reply waits for the user, and for the word the page is saying. */
+	private holdReply() {
+		this.deps.player.hold(!this.gate.open || !!this.deps.words?.playing);
+	}
+
+	/** The page's own word sounds, or still rings. */
+	private get wording(): boolean {
+		return !!this.deps.words?.playing || Date.now() - this.wordedAt < ECHO_DECAY_MS;
+	}
+
+	private holdSpeech() {
+		this.held = true;
+		this.heldFrames = this.heldPause = 0;
+		this.chunker.hold();
+	}
+
+	private dropHeldSpeech() {
+		this.held = false;
+		this.chunker.cancel();
+		this.chunker.forget();
+	}
+
+	/** Speech that began while the page said its word is the user's once it is
+	 *  louder than that, or goes on after it. */
+	private hearOwnWord(frame: Float32Array, speechProb: number, over: boolean | null) {
+		if (!this.held) return;
+		if (this.overReply()) {
+			this.dropHeldSpeech();
+			this.echo = true;
+			return;
+		}
+		const speech = this.isSpeech(speechProb);
+		this.heldPause = speech ? 0 : this.heldPause + frame.length;
+		if (this.heldPause * 1000 >= WORD_PAUSE_MS * this.sampleRate) {
+			this.chunker.forget();
+			this.heldFrames = 0;
+		}
+		if (this.wording ? over && speechProb >= BARGE_IN_PROB : speech) this.heldFrames++;
+		if (this.heldFrames < SOMEONE_FRAMES) return;
+		this.held = false;
+		this.deps.words?.stop();
+		this.listen();
 	}
 
 	/** What the user goes on to say after "unmute" is theirs. */
@@ -1008,12 +1079,13 @@ export class LiveVoice {
 		this.chunker.forget();
 		const going = said && !this.overReply() ? [...this.short.current] : [];
 		if (!said) this.short.reset();
-		if (said) this.play('unmute', this.pitch);
+		this.tellMuted(false, going.length > 0);
 		if (going.length) {
 			this.chunker.hold();
 			for (const frame of going) this.chunker.frame(frame, 1);
 			this.listen();
-		} else this.rejoin = this.inSpeech;
+		} else if (this.inSpeech && this.wording) this.holdSpeech();
+		else this.rejoin = this.inSpeech;
 	}
 
 	/** A short piece of speech may be a command. Not one within a longer
@@ -1021,7 +1093,7 @@ export class LiveVoice {
 	private hearCommand(frame: Float32Array, speechProb: number) {
 		if (!this.commands || !this.deps.prefs().voiceMute) return;
 		if (NAMES_COMMAND.test(this.sounding?.text ?? '')) this.commandNamedAt = Date.now();
-		if (this.elsewhere || Date.now() - this.commandNamedAt < COMMAND_ECHO_MS) return this.short.reset();
+		if (this.elsewhere || this.wording || Date.now() - this.commandNamedAt < COMMAND_ECHO_MS) return this.short.reset();
 		const speech = speechProb >= (this.whisper ? WHISPER_DETECTION.positiveSpeechThreshold : COMMAND_SPEECH_PROB);
 		if (speech) this.wentOn += frame.length;
 		const piece = this.short.frame(frame, speech);
@@ -1271,8 +1343,21 @@ export class LiveVoice {
 		return (this.multi ? undefined : this.deps.voiceOf?.(this.sessionId)) ?? this.deps.prefs().voice ?? '';
 	}
 
+	/** What the session the talk is with speaks with. */
+	private get callVoice(): string {
+		const { voiceOf, prefs } = this.deps;
+		const own = voiceOf?.(this.sessionId) ?? prefs().sessions.find((s) => s.id === this.sessionId)?.voice;
+		return own ?? prefs().voice ?? '';
+	}
+
+	/** Has the page's words made in the voice of the call. */
+	syncWords() {
+		if (this.active && this.deps.prefs().muteCue === 'say') this.deps.words?.prepare(this.callVoice);
+	}
+
 	/** Another voice was picked: the next sentence has it. */
 	syncVoice() {
+		this.syncWords();
 		if (!this.socket || !this.opened) return;
 		if (this.multi && JSON.stringify(this.roster()) !== this.toldRoster) this.sendRoster();
 		const voice = this.wantedVoice;
@@ -1346,6 +1431,7 @@ export class LiveVoice {
 			!this.undelivered.length &&
 			this.question !== 'open' &&
 			!this.deps.player.playing &&
+			!this.wording &&
 			!this.elsewhere &&
 			!this.deps.quietHours?.()
 		);
@@ -1476,6 +1562,7 @@ export class LiveVoice {
 						if (!current()) return;
 						this.inSpeech = this.rejoin = false;
 						if (this.asleep) return;
+						if (this.held) return this.dropHeldSpeech();
 						if (this.resumed || this.audible) return this.onSpeechEnd();
 						this.clearEcho();
 						this.dropSpeech();
@@ -1526,6 +1613,7 @@ export class LiveVoice {
 			} else this.echo = true;
 			return;
 		}
+		if (this.wording) return this.holdSpeech();
 		if (this.toning && this.someone < SOMEONE_FRAMES) {
 			this.suspect = true;
 			this.first = true;
@@ -1642,6 +1730,7 @@ export class LiveVoice {
 		const over = this.overEcho(frame, speechProb);
 		this.hearStopWord(frame, speechProb, over);
 		this.keepFromBefore(frame);
+		this.hearOwnWord(frame, speechProb, over);
 		if (this.afterReply(frame, speechProb)) return;
 		if (this.rejoin && speechProb >= COMMAND_SPEECH_PROB && !this.overReply()) {
 			this.rejoin = false;
@@ -1728,13 +1817,14 @@ export class LiveVoice {
 			return true;
 		}
 		this.guard ??= new EchoGuard((frame.length * 1000) / this.sampleRate);
-		const { player } = this.deps;
+		const { player, words } = this.deps;
+		const { level, spot } = words?.playing ? words : player;
 		const louder = this.deps.prefs().bargeInLevel === 'louder' ? 'louder' : 'normal';
-		return this.guard.frame(rms(frame), player.level, louder, { mic: frame, spot: player.spot, speech });
+		return this.guard.frame(rms(frame), level, louder, { mic: frame, spot, speech });
 	}
 
 	private ringing(): boolean {
-		return this.deps.player.playing || this.elsewhere || Date.now() - this.quietAt < ECHO_DECAY_MS;
+		return this.deps.player.playing || this.elsewhere || this.wording || Date.now() - this.quietAt < ECHO_DECAY_MS;
 	}
 
 	/** Audio from before an utterance never reaches back into a reply: over one,
@@ -1747,9 +1837,9 @@ export class LiveVoice {
 		const rang = this.rang;
 		this.rang = this.ringing();
 		if (!this.rang) {
-			if (rang && !this.barging) this.chunker.forget();
+			if (rang && !this.barging && !this.held) this.chunker.forget();
 			this.chunker.setPreRollMs(this.whisper ? WHISPER_PRE_ROLL_MS : null);
-		} else if (this.barging === null) this.chunker.setPreRollMs(0);
+		} else if (this.barging === null) this.chunker.setPreRollMs(this.wording ? BARGE_IN_LEAD_MS : 0);
 		else this.chunker.setPreRollMs((this.bargeRun * 1000) / this.sampleRate + BARGE_IN_LEAD_MS);
 	}
 
@@ -1820,6 +1910,7 @@ export class LiveVoice {
 		this.inSpeech = this.rejoin = false;
 		this.reportTalk();
 		if (this.asleep) return;
+		if (this.held) return this.dropHeldSpeech();
 		this.hearing = false;
 		if (this.suspect) return this.dropSpeech();
 		if (this.echo || this.barging !== null) {
@@ -2006,6 +2097,7 @@ export class LiveVoice {
 					this.minGen = Math.max(this.minGen, this.lineGen + 1);
 				}
 				this.sessionId = msg.session_id;
+				this.syncWords();
 				if (!msg.follows) this.addressee = null;
 				this.tellWriting();
 				this.deps.moved?.(msg.session_id, msg.name);
@@ -2195,6 +2287,9 @@ export class LiveVoice {
 		this.endAwait();
 		this.server = 'off';
 		this.cutOff();
+		this.deps.words?.stop();
+		this.wordedAt = 0;
+		this.held = false;
 		this.gate.reset();
 		this.deps.tones?.release();
 		this.releaseWakeLock?.();

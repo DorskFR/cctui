@@ -1,6 +1,9 @@
 /** The app's one live voice conversation. It belongs to no pane: opening,
  *  switching or closing a session leaves it running, and only its own controls
  *  (or starting it in another session) end it. */
+import { apiFetch } from '#lib/api.ts';
+import { apiBase } from '#lib/config.ts';
+import { m } from '#lib/paraglide/messages.js';
 import { auth } from '../auth.svelte';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import { browserLabel } from '#lib/push.ts';
@@ -8,7 +11,9 @@ import { composerKey } from '#lib/drafts.ts';
 import { dropFromDraft } from '#lib/promptAttachments.svelte.ts';
 import { MAX_VOICE_CALLS, settings } from '#lib/settings.svelte.ts';
 import { LiveVoice, type LiveStatus } from './liveVoice.svelte.ts';
+import { routeToSpeaker } from './devices.ts';
 import { ttsMime } from './mime.ts';
+import { MuteWords } from './muteWords.ts';
 import { isDictating, isPlayingAloud } from './playback.ts';
 import { echo } from './echo.svelte.ts';
 import { SpokenFiles } from './spokenFiles.ts';
@@ -91,6 +96,22 @@ export class LiveSession {
 				player: this.#player,
 				speed: () => this.speed,
 				tones: new TonePlayer(() => settings.voice.speakerId),
+				words: new MuteWords({
+					text: (word) => (word === 'muted' ? m.voice_said_muted() : m.voice_said_unmuted()),
+					make: async (text, voice, signal) => {
+						const res = await apiFetch(`${apiBase()}/voice/speak`, {
+							method: 'POST',
+							headers: { 'content-type': 'application/json' },
+							body: JSON.stringify({ text, summarize: false, ...(voice && { voice }) }),
+							signal
+						});
+						if (!res.ok) throw new Error(`speech: ${res.status}`);
+						return res.blob();
+					},
+					speed: () => this.speed,
+					speaker: () => settings.voice.speakerId,
+					route: routeToSpeaker
+				}),
 				wakeLock: acquireWakeLock,
 				playingElsewhere: () => isPlayingAloud() || isDictating(),
 				prefs: () => settings.voice,

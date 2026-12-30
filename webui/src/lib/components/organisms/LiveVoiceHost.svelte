@@ -62,7 +62,7 @@
 		untrack(() => settings.settleSpeeds(voice));
 	});
 	$effect(() => {
-		void settings.voice.voice;
+		void [settings.voice.voice, settings.voice.muteCue];
 		for (const id of [liveSession.sessionId, ...settings.voice.sessions.map((s) => s.id)]) if (id) sessionVoices.own(id);
 		untrack(() => voice.syncVoice());
 	});
