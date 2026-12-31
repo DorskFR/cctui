@@ -2,12 +2,14 @@ import { expect, test, type Page } from '@playwright/test';
 import { resize, session, stubApi, watch } from './tiles.fixture';
 
 const SHOTS = process.env.USAGE_AXIS_SHOTS;
+/** The labels depend on the hour. */
+const NOW = new Date(2026, 11, 31, 1, 55);
 
 function usage(days: number) {
 	const hourly = days === 1;
 	const step = hourly ? 3_600_000 : 86_400_000;
 	const count = hourly ? 24 : days;
-	const now = Date.now();
+	const now = NOW.getTime();
 	return {
 		granularity: hourly ? 'hour' : 'day',
 		buckets: Array.from({ length: count }, (_, i) => ({
@@ -24,6 +26,7 @@ function usage(days: number) {
 }
 
 async function stub(page: Page, settings: Record<string, unknown> = {}) {
+	await page.clock.setFixedTime(NOW);
 	await stubApi(page, [session(0)], { settings });
 	await page.route('**/api/v1/sessions/stats/usage**', (route) => {
 		const days = Number(new URL(route.request().url()).searchParams.get('days') ?? 30);
@@ -32,7 +35,11 @@ async function stub(page: Page, settings: Record<string, unknown> = {}) {
 }
 
 const axisBoxes = (page: Page) =>
-	page.evaluate(() => {
+	page.evaluate(async () => {
+		// The page measures new labels just before it paints them; until then they stand where the old ones did.
+		const frame = () => new Promise((r) => requestAnimationFrame(r));
+		await frame();
+		await frame();
 		const chart = document.querySelector('.chart') as HTMLElement;
 		const axis = chart.querySelector('.axis') as HTMLElement;
 		const walker = document.createTreeWalker(axis, NodeFilter.SHOW_TEXT);

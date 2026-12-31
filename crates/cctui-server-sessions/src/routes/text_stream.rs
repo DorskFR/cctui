@@ -13,6 +13,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use cctui_proto::ws::{AgentEvent, ServerEvent};
 use cctui_server_kernel::mainline::prompt_of;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
@@ -134,7 +135,8 @@ async fn write_lines<S: SessionsContext>(
     if !write(out, &json!({ "type": "open", "from": "now" }).to_string()).await {
         return;
     }
-    if archived(state, session_id).await {
+    let (archived, ended_before) = standing(state, session_id).await.unwrap_or_default();
+    if archived {
         write(out, &ended(session_id, "archived")).await;
         return;
     }
@@ -161,7 +163,8 @@ async fn write_lines<S: SessionsContext>(
                 match line_of(&frame, session_id) {
                     Line::Other => continue,
                     Line::Shown => frame,
-                    Line::Ended(reason) => {
+                    Line::Recorded(_) if known(state, session_id, ended_before).await => continue,
+                    Line::Ended(reason) | Line::Recorded(reason) => {
                         write(out, &ended(session_id, &reason)).await;
                         return;
                     }
@@ -189,26 +192,44 @@ fn ended(session_id: &str, reason: &str) -> String {
     json!({ "type": "ended", "session_id": session_id, "reason": reason }).to_string()
 }
 
-/// An ended session wakes with the next message, an archived one does not.
+/// Whether the session is archived, and when it last ended if it has not woken since. An ended
+/// session wakes with the next message, an archived one does not.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
-async fn archived<S: SessionsContext>(state: &S, session_id: &str) -> bool {
-    let status = sqlx::query_scalar::<_, String>("SELECT status FROM sessions WHERE id = $1")
-        .bind(session_id)
-        .fetch_optional(state.pool())
-        .await;
-    match status {
-        Ok(status) => status.as_deref() == Some("archived"),
-        Err(e) => {
-            tracing::error!(%session_id, "db error (text stream): {e}");
-            false
-        }
-    }
+async fn standing<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+) -> Option<(bool, Option<DateTime<Utc>>)> {
+    let row = sqlx::query_as::<_, (bool, Option<DateTime<Utc>>)>(
+        "SELECT status = 'archived', ended_at FROM sessions WHERE id = $1",
+    )
+    .bind(session_id)
+    .fetch_optional(state.pool())
+    .await;
+    row.unwrap_or_else(|e| {
+        tracing::error!(%session_id, "db error (text stream): {e}");
+        None
+    })
+}
+
+/// An end is recorded behind the caller's back, so its record can reach a stream that was opened
+/// after that end. Only a later end is news to it.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn known<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    ended_before: Option<DateTime<Utc>>,
+) -> bool {
+    let Some(before) = ended_before else { return false };
+    let now = standing(state, session_id).await;
+    now.is_some_and(|(_, ended_at)| ended_at.is_none_or(|at| at == before))
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Line {
     Shown,
     Ended(String),
+    /// The record of an end, maybe of one before this stream.
+    Recorded(String),
     /// Frames are missing, maybe the end of the session among them.
     Lost,
     Other,
@@ -230,7 +251,7 @@ fn line_of(frame: &str, session_id: &str) -> Line {
         ServerEvent::Event { event } => match event.kind.as_str() {
             kind::SESSION_ENDED => {
                 let reason = event.detail.get("end_reason").and_then(Value::as_str);
-                Line::Ended(reason.unwrap_or("other").to_owned())
+                Line::Recorded(reason.unwrap_or("other").to_owned())
             }
             kind::SESSION_ARCHIVED => Line::Ended("archived".to_owned()),
             _ => Line::Other,
