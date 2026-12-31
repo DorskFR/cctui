@@ -38,7 +38,8 @@ async fn archived_jobs_matches_reported_shorts_on_this_machine_only() {
     for (id, machine, status, adapter) in &rows {
         sqlx::query(
             "INSERT INTO sessions (id, machine_id, machine_uuid, user_id, working_dir, \
-             status, adapter_id) VALUES ($1, $2, $2, $3, '/w', $4, $5)",
+             status, adapter_id, archived_at) \
+             VALUES ($1, $2, $2, $3, '/w', $4, $5, now() - interval '1 minute')",
         )
         .bind(id)
         .bind(machine)
@@ -55,6 +56,20 @@ async fn archived_jobs_matches_reported_shorts_on_this_machine_only() {
     let got = super::archived_jobs(&pool, mine, &reported).await.unwrap();
     assert_eq!(got, vec![sid("aaaaaaaa")]);
     assert!(super::archived_jobs(&pool, mine, &[]).await.unwrap().is_empty());
+
+    let archived_ago = async |secs: f64| {
+        sqlx::query(
+            "UPDATE sessions SET archived_at = now() - make_interval(secs => $2) WHERE id = $1",
+        )
+        .bind(sid("aaaaaaaa"))
+        .bind(secs)
+        .execute(&pool)
+        .await
+        .unwrap();
+        super::archived_jobs(&pool, mine, &reported).await.unwrap()
+    };
+    assert!(archived_ago(5.0).await.is_empty(), "an undo still finds its session running");
+    assert_eq!(archived_ago(11.0).await, vec![sid("aaaaaaaa")], "past the undo window");
 
     for sql in [
         "DELETE FROM sessions WHERE user_id = $1",
@@ -87,9 +102,10 @@ async fn archived_jobs_probes_the_prefix_index_on_a_large_dispatch_machine() {
             .unwrap();
             sqlx::query(
                 "INSERT INTO sessions (id, machine_id, machine_uuid, user_id, working_dir, \
-             status, adapter_id) \
+             status, adapter_id, archived_at) \
              SELECT lpad(g::text, 8, '0') || '-job', 'm', $1, $2, '/w', \
-                    CASE WHEN g % 10 = 0 THEN 'active' ELSE 'archived' END, 'claude-code' \
+                    CASE WHEN g % 10 = 0 THEN 'active' ELSE 'archived' END, 'claude-code', \
+                    now() - interval '1 hour' \
              FROM generate_series(1, 5000) g",
             )
             .bind(machine)
@@ -107,6 +123,7 @@ async fn archived_jobs_probes_the_prefix_index_on_a_large_dispatch_machine() {
             let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(explain))
                 .bind(machine)
                 .bind(&reported)
+                .bind(10.0_f64)
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();

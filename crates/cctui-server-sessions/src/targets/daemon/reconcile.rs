@@ -28,7 +28,8 @@ pub async fn load_resume_marks(
 /// Among the claude job `shorts` a daemon reports on disk, the sessions this
 ///
 /// machine has archived. The daemon removes their jobs so `claude agents`
-/// converges on the archive state.
+/// converges on the archive state. Not one still inside its undo window: that
+/// session goes on working if the archive is taken back.
 #[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
 pub async fn archived_jobs(
     pool: &sqlx::PgPool,
@@ -36,7 +37,11 @@ pub async fn archived_jobs(
     shorts: &[String],
 ) -> Result<Vec<String>, sqlx::Error> {
     cctui_telemetry::db::traced(ARCHIVED_JOBS, |sql| {
-        sqlx::query_scalar(sql).bind(machine_id).bind(shorts).fetch_all(pool)
+        sqlx::query_scalar(sql)
+            .bind(machine_id)
+            .bind(shorts)
+            .bind(crate::undo_window::UNDO_WINDOW.as_secs_f64())
+            .fetch_all(pool)
     })
     .await
 }
@@ -45,7 +50,8 @@ pub async fn archived_jobs(
 /// predicate, so each reported prefix is one index probe.
 pub const ARCHIVED_JOBS: &str = "SELECT id FROM sessions \
      WHERE machine_uuid = $1 AND status = 'archived' AND adapter_id = 'claude-code' \
-       AND left(id, 8) = ANY($2)";
+       AND left(id, 8) = ANY($2) \
+       AND COALESCE(archived_at, '-infinity') < now() - make_interval(secs => $3)";
 
 /// Rebuild and deliver current configuration to the machine's live daemon.
 pub async fn push_reconcile(state: &impl DaemonContext, machine_id: Uuid) -> Result<(), BusError> {
