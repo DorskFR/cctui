@@ -204,6 +204,11 @@ export class DeliveryTracker {
 		this.clearSend(sid, ts);
 	}
 
+	/** Send nothing more of a session by itself; its messages stay, red. */
+	stopSending(sid: string, reason: string) {
+		for (const send of this.sends.get(sid)?.values() ?? []) if (send.timer) this.giveUp(send, reason);
+	}
+
 	/** Forget all tracked sends for a session (e.g. on archive). */
 	clearDelivery(sid: string) {
 		const m = this.sends.get(sid);

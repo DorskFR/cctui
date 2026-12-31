@@ -516,7 +516,7 @@ const COMMON: &[&str] = &[
     "du", "et", "la", "le", "les", "moi", "non", "oui", "un", "une",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Named {
     pub id: String,
     pub name: String,
@@ -539,7 +539,7 @@ pub enum Route {
     Next,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Waiting {
     pub from: Named,
     pub text: String,
@@ -564,7 +564,7 @@ fn run_of(heard: &[&str], phrases: &[&[&str]]) -> usize {
 pub type SharedDesk = Arc<Mutex<Desk>>;
 
 /// What one connection of a call leaves to the next, see [`Desk::leave`].
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Left {
     known: Vec<Named>,
     waiting: VecDeque<Waiting>,
@@ -2287,6 +2287,13 @@ impl Desk {
         ids
     }
 
+    /// A desk with nothing but what a connection to another server left, for the next to inherit.
+    pub fn of(left: Left) -> Self {
+        let nobody = Named { id: String::new(), name: String::new(), helper: false };
+        let Left { known, waiting, unannounced, drafts, begun, hushed, hinted } = left;
+        Self { known, waiting, unannounced, drafts, begun, hushed, hinted, ..Self::alone(nobody) }
+    }
+
     /// Hands what waits to be heard, and what is known of the turns that still run,
     /// to the desk of the next connection.
     pub fn leave(&mut self) -> Left {
@@ -2328,6 +2335,8 @@ impl Desk {
                 continue;
             }
             match self.waiting.iter_mut().find(|w| w.from.id == from.id) {
+                // Both connections were open when it came.
+                Some(before) if before.text.ends_with(&text) => {}
                 Some(before) => {
                     before.text.push('\n');
                     before.text.push_str(&text);

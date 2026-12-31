@@ -19,7 +19,7 @@ use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::desk::SharedDesk;
+use crate::desk::{Desk, Left, SharedDesk};
 
 /// Longer than a browser goes on trying to reconnect.
 const KEEP: Duration = Duration::from_mins(15);
@@ -153,13 +153,27 @@ fn now_ms() -> i64 {
     now.ok().and_then(|d| i64::try_from(d.as_millis()).ok()).unwrap_or_default()
 }
 
+/// What the pod that held a conversation says about it.
+enum Told {
+    /// A last message is still on its way.
+    Sending,
+    Dealt(u32, Option<Unheard>),
+}
+
+/// What the user had not heard yet when a conversation moved to another pod.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Unheard {
+    rest: Option<(String, Vec<String>)>,
+    desk: Option<Left>,
+}
+
 /// The conversations this pod has held.
 pub struct Conversations {
     pod: Uuid,
     publish: Publish,
     held: Mutex<Held>,
     speakers: Mutex<HashMap<String, Speaker>>,
-    asked: Mutex<HashMap<Uuid, mpsc::UnboundedSender<Option<u32>>>>,
+    asked: Mutex<HashMap<Uuid, mpsc::UnboundedSender<Told>>>,
     refused: Mutex<HashMap<Key, Refused>>,
     notify: Notify,
     /// The calls as the pages of this pod know them, by user.
@@ -262,8 +276,12 @@ impl Conversations {
         let (ledger, owner, taken_over, known) = self.hold(scope, &id);
         let mut utterances = ledger.give(owner, utterances).await;
         if again && !known {
-            let elsewhere = self.ask(scope, id).await.unwrap_or_default();
-            utterances = ledger.give(owner, elsewhere.max(utterances)).await;
+            let (dealt, unheard) = self.ask(scope, id).await.unwrap_or_default();
+            if let Some(Unheard { rest, desk }) = unheard {
+                *lock(&ledger.rest) = rest;
+                *lock(&ledger.desk) = desk.map(|left| Arc::new(Mutex::new(Desk::of(left))));
+            }
+            utterances = ledger.give(owner, dealt.max(utterances)).await;
         }
         Claim { ledger, owner, base: utterances, taken_over }
     }
@@ -593,9 +611,9 @@ impl Conversations {
     }
 
     /// Asks the other pods to let go of a conversation; how many utterances the
-    /// one that held it had dealt with.
+    /// one that held it had dealt with, and what the user had not heard yet.
     #[tracing::instrument(target = "otel", skip_all)]
-    async fn ask(&self, scope: &str, conversation: String) -> Option<u32> {
+    async fn ask(&self, scope: &str, conversation: String) -> Option<(u32, Option<Unheard>)> {
         let claim = Uuid::new_v4();
         let (tx, mut answers) = mpsc::unbounded_channel();
         lock(&self.asked).insert(claim, tx);
@@ -604,8 +622,8 @@ impl Conversations {
         let mut wait = ANSWER;
         let answer = loop {
             match timeout(wait, answers.recv()).await {
-                Ok(Some(None)) => wait = LAST_MESSAGE,
-                Ok(Some(answer)) => break answer,
+                Ok(Some(Told::Sending)) => wait = LAST_MESSAGE,
+                Ok(Some(Told::Dealt(utterances, unheard))) => break Some((utterances, unheard)),
                 Ok(None) | Err(_) => break None,
             }
         };
@@ -624,11 +642,17 @@ impl Conversations {
         conversation.holder.cancel();
         let ledger = conversation.ledger.clone();
         drop(held);
-        (self.publish)(VoiceEvent::TakenOver { claim, utterances: None });
+        (self.publish)(VoiceEvent::TakenOver { claim, utterances: None, left: None });
         let this = self.clone();
         tokio::spawn(async move {
             let utterances = Some(ledger.give(owner, 0).await);
-            (this.publish)(VoiceEvent::TakenOver { claim, utterances });
+            let desk = lock(&ledger.desk).take();
+            let unheard = Unheard {
+                rest: lock(&ledger.rest).take(),
+                desk: desk.map(|desk| lock(&desk).leave()),
+            };
+            let left = serde_json::to_value(unheard).ok().filter(serde_json::Value::is_null);
+            (this.publish)(VoiceEvent::TakenOver { claim, utterances, left });
         });
     }
 
@@ -654,9 +678,11 @@ impl Conversations {
             VoiceEvent::Ended { from, scope, conversation } if from != self.pod => {
                 self.ended(&scope, &conversation);
             }
-            VoiceEvent::TakenOver { claim, utterances } => {
+            VoiceEvent::TakenOver { claim, utterances, left } => {
                 if let Some(asked) = lock(&self.asked).get(&claim) {
-                    let _ = asked.send(utterances);
+                    let unheard = left.and_then(|left| serde_json::from_value(left).ok());
+                    let _ =
+                        asked.send(utterances.map_or(Told::Sending, |n| Told::Dealt(n, unheard)));
                 }
             }
             _ => return,
@@ -831,6 +857,47 @@ mod tests {
         assert!(second.taken_over().is_cancelled());
         assert!(sends(&third, 1, Duration::ZERO).await);
         assert_eq!(pods[2].take_over("me", "c", 0, true).await.base(), 4);
+    }
+
+    /// An answer waits to be heard while the phone loses its network, and it comes back to another
+    /// pod: the answer waits there.
+    #[tokio::test(start_paused = true)]
+    async fn what_was_not_heard_moves_from_pod_to_pod() {
+        let pods = pods(3);
+        let desk = || -> SharedDesk {
+            let nobody = crate::desk::Named { id: "w".into(), name: String::new(), helper: false };
+            Arc::new(Mutex::new(Desk::alone(nobody)))
+        };
+        let from = serde_json::json!({ "id": "a", "name": "Alpha", "helper": false });
+        let left = serde_json::json!({
+            "known": [from], "waiting": [{ "from": from, "text": "It is done." }],
+            "unannounced": [], "drafts": { "b": "Half an" }, "begun": {}, "hushed": {},
+            "hinted": false,
+        });
+        let first = pods[0].take_over("me", "c", 0, false).await;
+        let waits = Desk::of(serde_json::from_value(left.clone()).unwrap());
+        assert!(first.desk(Arc::new(Mutex::new(waits))).is_none());
+        let rest = || ("w".to_owned(), vec!["And the last part.".to_owned()]);
+        first.leave(rest().0, rest().1);
+        // Its loop is over: the phone's connection was closed first.
+        drop(first);
+
+        for pod in [1, 2, 0] {
+            let next = pods[pod].take_over("me", "c", 0, true).await;
+            let older = next.desk(desk()).expect("what waited came along");
+            assert_eq!(lock(&older).heard_from(), ["a", "b"]);
+            let came = lock(&older).leave();
+            assert_eq!(serde_json::to_value(&came).unwrap(), left, "to pod {pod}");
+            assert!(next.desk(Arc::new(Mutex::new(Desk::of(came)))).is_some());
+            assert_eq!(next.rest(), Some(rest()));
+            next.leave(rest().0, rest().1);
+        }
+
+        // Both connections were open when it came: it waits once.
+        let again = || serde_json::from_value::<Left>(left.clone()).unwrap();
+        let mut both = Desk::of(again());
+        both.inherit(again());
+        assert_eq!(serde_json::to_value(both.leave()).unwrap(), left);
     }
 
     #[tokio::test(start_paused = true)]

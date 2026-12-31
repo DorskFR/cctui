@@ -2033,13 +2033,16 @@ impl<B: VoiceBackend> Engine<B> {
         self.heard = heard;
         self.conversation = Some(conversation.to_owned());
         self.mute = silent;
+        let mut hand_off = false;
         if !silent {
             let ticket = ticket.and_then(|t| t.parse().ok());
             self.floor = self.backend.speaks(conversation, ticket, device);
             let replaces = self.floor.as_ref().is_some_and(|floor| floor.replaces);
-            self.behind_until = (replaces || again).then(|| Instant::now() + HAND_OFF);
+            hand_off = replaces || again;
         }
         let claim = self.backend.take_over(conversation, utterances, again).await;
+        // Only now: a message on its way holds the other one up for longer than that.
+        self.behind_until = hand_off.then(|| Instant::now() + HAND_OFF);
         self.look_up_turn().await;
         // Of a reply under way, this connection saw no beginning: its next whole
         // block says what is missing.
