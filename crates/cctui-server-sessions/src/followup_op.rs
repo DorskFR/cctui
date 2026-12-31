@@ -245,7 +245,7 @@ pub async fn claim(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
     let claimed: sqlx::Result<Option<(Uuid, String, String)>> = sqlx::query_as(
         "UPDATE session_followup_ops SET state = 'registered', target_session_id = $1, \
              registered_at = now(), updated_at = now() \
-         WHERE state = 'pending' AND source_session_id <> $1 \
+         WHERE state IN ('pending', 'queued') AND source_session_id <> $1 \
            AND (spawn_key IN ($1, $2) OR command_id IN ( \
                 SELECT command_id FROM machine_launches \
                  WHERE session_id IN ($1, $2) OR registered_session_id = $1)) \
@@ -310,7 +310,8 @@ pub async fn fail_launch<S: SessionsContext>(
     error: &str,
 ) -> sqlx::Result<Option<Op>> {
     let id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM session_followup_ops WHERE command_id = $1 AND state = 'pending'",
+        "SELECT id FROM session_followup_ops \
+         WHERE command_id = $1 AND state IN ('pending', 'queued')",
     )
     .bind(command_id)
     .fetch_optional(state.pool())
@@ -350,14 +351,19 @@ pub async fn fail_queued<S: SessionsContext>(
 
 /// The queued follow-up `queued_session_id` holds, pending again under a fresh
 /// command id for the launch about to go out.
-pub async fn dequeue(pool: &PgPool, queued_session_id: &str) -> sqlx::Result<Option<Op>> {
+pub async fn dequeue(
+    pool: &PgPool,
+    queued_session_id: &str,
+    sent_as: Option<Uuid>,
+) -> sqlx::Result<Option<Op>> {
     sqlx::query_as(concat!(
-        "UPDATE session_followup_ops SET state = 'pending', command_id = gen_random_uuid(), \
+        "UPDATE session_followup_ops SET state = 'pending', command_id = COALESCE($2, gen_random_uuid()), \
              dispatched_at = now(), updated_at = now() \
          WHERE queued_session_id = $1 AND state = 'queued' RETURNING ",
         op_columns!()
     ))
     .bind(queued_session_id)
+    .bind(sent_as)
     .fetch_optional(pool)
     .await
 }
@@ -938,8 +944,11 @@ async fn launch<S: SessionsContext>(
         Ok((_, Json(launched))) => return Ok(Launch::Spawned(launched)),
         Err(failure) => failure,
     };
-    let (Some(target), Some((req, raw))) = (failure.queue, queueable) else { return Err(failure) };
-    match queue(state, ctx, op, target, &req, &raw).await {
+    let (Some(target), Some((req, raw))) = (failure.queue, queueable) else {
+        return crate::routes::spawn::or_sent(Err(failure))
+            .map(|(_, Json(sent))| Launch::Spawned(sent));
+    };
+    match queue(state, ctx, op, target, (&req, &raw), failure.sent.as_ref()).await {
         Ok(queued) => Ok(Launch::Queued(queued)),
         Err(e) => {
             tracing::warn!(followup = %op.id, error = %e, "queueing the undelivered follow-up");
@@ -957,8 +966,8 @@ async fn queue<S: SessionsContext>(
     ctx: &AuthContext,
     op: &Op,
     target: crate::routes::spawn::QueueTarget,
-    req: &cctui_proto::api::SpawnRequest,
-    raw: &[crate::uploads::RawUpload],
+    (req, raw): (&cctui_proto::api::SpawnRequest, &[crate::uploads::RawUpload]),
+    sent: Option<&SpawnResponse>,
 ) -> Result<Op, AppError> {
     let queued_id = crate::routes::spawn::store_spawn_row(
         state,
@@ -968,6 +977,9 @@ async fn queue<S: SessionsContext>(
         crate::store::sessions::SessionRowStatus::Queued,
     )
     .await?;
+    if let Some(sent) = sent {
+        crate::inbox::queued::note_sent(state.pool(), &queued_id.to_string(), sent).await?;
+    }
     let queued: Op = sqlx::query_as(concat!(
         "UPDATE session_followup_ops SET state = 'queued', queued_session_id = $2, \
              updated_at = now() \

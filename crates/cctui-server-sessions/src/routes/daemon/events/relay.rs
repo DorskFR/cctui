@@ -95,6 +95,7 @@ async fn on_command_result<S: SessionsContext>(
         tracing::warn!(%command_id, "refusing foreign machine launch verdict");
         return;
     }
+    let waits = known.as_ref().is_some_and(|launch| launch.state == "prepared");
     let durable = match state
         .machine_launches_verdict(command_id, machine_id, user_id, ok, error.as_deref())
         .await
@@ -146,6 +147,10 @@ async fn on_command_result<S: SessionsContext>(
         command_id,
         crate::commands::CommandVerdict { ok, error: error.clone() },
     );
+    if waits {
+        // Its queued row is settled by what the daemon said.
+        crate::inbox::deliver::wake_machine(state, machine_id);
+    }
     state.bus().publish_server(ServerEvent::CommandResult {
         command_id: command_id.to_string(),
         ok,

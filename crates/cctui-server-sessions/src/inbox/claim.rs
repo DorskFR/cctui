@@ -210,8 +210,9 @@ const CLAIM_LANES_SQL: &str = concat!(
           AND ($3::uuid IS NULL OR s.machine_uuid = $3) \
           AND (l.claimed_until IS NULL OR l.claimed_until < now()) \
           AND EXISTS (SELECT 1 FROM inbox_events e \
-                      WHERE e.lane_id = l.id AND e.status = 'pending' \
-                        AND e.not_before <= now() AND e.next_attempt_at <= now() \
+                      WHERE e.lane_id = l.id AND e.status = 'pending' AND e.not_before <= now() \
+                        AND (e.next_attempt_at <= now() \
+                             OR ($3::uuid IS NOT NULL AND s.status = 'queued')) \
                         AND ",
     can_take_event_sql!(),
     ") \
@@ -257,8 +258,8 @@ const CLAIM_BATCH_SQL: &str = concat!(
         SELECT e.id, e.seq, e.batch_id FROM inbox_events e \
         JOIN inbox_lanes l ON l.id = e.lane_id \
         LEFT JOIN sessions s ON s.id = l.session_id \
-        WHERE e.lane_id = $1 AND e.status = 'pending' \
-          AND e.not_before <= now() AND e.next_attempt_at <= now() \
+        WHERE e.lane_id = $1 AND e.status = 'pending' AND e.not_before <= now() \
+          AND (e.next_attempt_at <= now() OR s.status = 'queued') \
           AND ",
     can_take_event_sql!(),
     "), \
@@ -339,6 +340,27 @@ pub async fn defer(pool: &PgPool, held: Held) -> sqlx::Result<u64> {
     )
     .bind(held.batch_id)
     .bind(held.token)
+    .execute(pool)
+    .await
+    .map(|done| done.rows_affected())
+}
+
+/// How soon a start that waits for its machine is tried again when nothing says earlier that the
+/// machine is back.
+const WAIT_SECS: i64 = 30;
+
+/// Back to pending without spending an attempt.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn wait(pool: &PgPool, held: Held, why: &str) -> sqlx::Result<u64> {
+    sqlx::query(
+        "UPDATE inbox_events SET status = 'pending', claim_token = NULL, last_error = $3, \
+             next_attempt_at = now() + $4::bigint * interval '1 second' \
+         WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $2",
+    )
+    .bind(held.batch_id)
+    .bind(held.token)
+    .bind(why)
+    .bind(WAIT_SECS)
     .execute(pool)
     .await
     .map(|done| done.rows_affected())

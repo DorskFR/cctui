@@ -47,6 +47,8 @@ const LIST_DIRS_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from
 const DIAGNOSE_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// Outlasts the bus's 60 s `READ_FILE_TIMEOUT`.
 const READ_FILE_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(70);
+/// Outlasts the bus's `ANSWER_TIMEOUT`.
+const ANSWER_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const TRANSCRIPT_AUDIT_FORWARD_TIMEOUT: std::time::Duration =
     cctui_server_kernel::bus::TRANSCRIPT_AUDIT_TIMEOUT
         .saturating_add(std::time::Duration::from_secs(10));
@@ -152,6 +154,10 @@ pub enum RouteRequest {
         machine: Uuid,
         dry_run: bool,
     },
+    DaemonAnswer {
+        machine: Uuid,
+        session: Option<String>,
+    },
     DispatcherCommand {
         dispatcher: Uuid,
         frame: DispatcherFrameDown,
@@ -175,6 +181,7 @@ impl RouteRequest {
             | Self::DaemonGitInfo { machine, .. }
             | Self::DaemonReadFile { machine, .. }
             | Self::DaemonDiagnose { machine, .. }
+            | Self::DaemonAnswer { machine, .. }
             | Self::DaemonTranscriptAudit { machine, .. } => Some(*machine),
             Self::DispatcherCommand { .. } | Self::DispatcherRequest { .. } => None,
         }
@@ -187,6 +194,7 @@ impl RouteRequest {
             Self::DaemonStageFiles { local_id, .. } | Self::DaemonDiagnose { local_id, .. } => {
                 Some(local_id)
             }
+            Self::DaemonAnswer { session, .. } => session.as_deref(),
             _ => None,
         }
     }
@@ -219,6 +227,9 @@ pub enum RouteResponse {
     },
     DispatcherReply {
         frame: DispatcherFrameUp,
+    },
+    Answered {
+        answered: cctui_server_kernel::bus::Answered,
     },
     Err {
         code: WireErrorCode,
@@ -705,6 +716,7 @@ impl Transport for PeerHttpTransport {
         let session = match &request {
             DaemonRequest::StageFiles { local_id, .. }
             | DaemonRequest::Diagnose { local_id, .. } => Some(local_id.clone()),
+            DaemonRequest::Answer { session } => session.clone(),
             _ => None,
         };
         let target = Target::machine(machine, session.as_deref());
@@ -729,6 +741,9 @@ impl Transport for PeerHttpTransport {
                 RouteRequest::DaemonDiagnose { machine, adapter_id, local_id },
                 DIAGNOSE_FORWARD_TIMEOUT,
             ),
+            DaemonRequest::Answer { session } => {
+                (RouteRequest::DaemonAnswer { machine, session }, ANSWER_FORWARD_TIMEOUT)
+            }
             DaemonRequest::TranscriptAudit { dry_run } => (
                 RouteRequest::DaemonTranscriptAudit { machine, dry_run },
                 TRANSCRIPT_AUDIT_FORWARD_TIMEOUT,
@@ -743,6 +758,7 @@ impl Transport for PeerHttpTransport {
             RouteResponse::TranscriptAudit { report } => {
                 Ok(DaemonResponse::TranscriptAudit(report))
             }
+            RouteResponse::Answered { answered } => Ok(DaemonResponse::Answered(answered)),
             other => Err(BusError::Transport(format!("unexpected peer reply: {other:?}"))),
         }
     }
