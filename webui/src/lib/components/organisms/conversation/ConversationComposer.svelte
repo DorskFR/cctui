@@ -330,13 +330,15 @@
 	/** Whether what was begun in `from` still belongs to the session shown. */
 	const shows = (from: string) => from === session.id || carriesDraft(from, session.id);
 
-	/** `words` stood in the field of `from` when they were sent. What was typed
-	 *  since stays, and so does the field of another session. */
-	function clearSent(sent: string, from: string, words: string) {
+	/** `words` stood in the field of `from` when they were sent, or `bare` once a
+	 *  spoken message took the files. What was typed since stays, and so does the
+	 *  field of another session. */
+	function clearSent(sent: string, from: string, words: string, bare = words) {
 		if (sent) msgHistory.push(from, sent);
 		if (shows(from)) {
 			const now = input.trimStart();
-			if (now.startsWith(words)) input = now.slice(words.length).trimStart();
+			const there = [words, bare].find((w) => now.startsWith(w));
+			if (there !== undefined) input = now.slice(there.length).trimStart();
 			revealed = new Set();
 			resetHistoryNav();
 		}
@@ -561,10 +563,11 @@
 		if (att.files.length === 0) return sendBody(text, followup);
 		const from = session.id;
 		const dictated = dictatedDraft;
+		const bare = att.files.reduce((t, f) => removeFileToken(t, f.name), text).trim();
 		const body = await att.stage(text, stageFiles);
 		if (!body) return;
 		onsendfrom(from, body, dictated, followup);
-		clearSent(body, from, text);
+		clearSent(body, from, text, bare);
 	}
 
 	// Hand the final body off to the parent's send orchestration, then clear the
