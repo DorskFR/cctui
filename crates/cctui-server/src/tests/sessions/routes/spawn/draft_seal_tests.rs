@@ -38,8 +38,9 @@ async fn a_sealed_draft_launches_with_scheduling_off() {
     let meta = stored_metadata(&pool, &id).await;
     assert!(meta.get(DRAFT_SEALED_PROMPT).is_some(), "{meta}");
 
-    let launched =
-        super::launch_stored_draft(&state, &ctx, &id, std::collections::BTreeMap::new()).await;
+    let start = super::DraftStart::New(uuid::Uuid::new_v4());
+    let env = std::collections::BTreeMap::new();
+    let launched = super::launch_stored_draft(&state, &ctx, &id, env, start).await;
     if let Err(err) = launched {
         assert_ne!(err.message(), DRAFT_UNSEALABLE, "the sealed prompt must open");
     }

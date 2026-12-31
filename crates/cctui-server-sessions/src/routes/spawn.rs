@@ -1266,7 +1266,15 @@ pub async fn launch_draft<S: SessionsContext>(
     refuse_wider(kind.as_deref(), &ctx, draft_mode(state.pool(), &session_id).await?)?;
     let confirmed_machine =
         headers.get(sharing::SHARING_CONFIRM_HEADER).and_then(|v| v.to_str().ok());
-    launch_draft_confirmed(&state, &ctx, &session_id, launch.env, confirmed_machine).await
+    let start = DraftStart::New(Uuid::new_v4());
+    launch_draft_confirmed(&state, &ctx, &session_id, launch.env, confirmed_machine, start).await
+}
+
+/// What a draft goes out under.
+pub enum DraftStart {
+    New(Uuid),
+    /// It went out before, and nobody knows whether it arrived.
+    Sent(QueueTarget, SpawnResponse),
 }
 
 /// Shared with the scheduled-launch sweep: a due draft must go out through the
@@ -1276,8 +1284,9 @@ pub async fn launch_stored_draft<S: SessionsContext>(
     ctx: &AuthContext,
     session_id: &str,
     env: std::collections::BTreeMap<String, String>,
+    start: DraftStart,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
-    launch_draft_confirmed(state, ctx, session_id, env, None).await
+    launch_draft_confirmed(state, ctx, session_id, env, None, start).await
 }
 
 /// [`launch_stored_draft`], recording the sharing confirmation
@@ -1289,6 +1298,7 @@ pub async fn launch_draft_confirmed<S: SessionsContext>(
     session_id: &str,
     env: std::collections::BTreeMap<String, String>,
     confirmed_machine: Option<&str>,
+    start: DraftStart,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
     let (mut req, uploads, raw_uploads) =
         stored_spawn(state, session_id, SessionRowStatus::Draft).await?;
@@ -1305,8 +1315,16 @@ pub async fn launch_draft_confirmed<S: SessionsContext>(
         }
     }
 
+    let command_id = match start {
+        DraftStart::New(command_id) => command_id,
+        DraftStart::Sent(target, sent) => {
+            return queue_draft(state, ctx, session_id, target, req, Some(&sent)).await;
+        }
+    };
     let queueable = req.clone();
-    let outcome = match try_dispatch_spawn(state, ctx, req, uploads, raw_uploads).await {
+    crate::followup_op::keep_limits(state.pool(), &mut req).await?;
+    let sent = try_dispatch_spawn_as(state, ctx, req, uploads, raw_uploads, command_id).await;
+    let outcome = match sent {
         Ok(outcome) => outcome,
         Err(SpawnFailure { response: (code, Json(e)), queue, sent }) => {
             let Some(target) = queue else { return Err(AppError::new(code, e.error)) };

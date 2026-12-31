@@ -1,9 +1,11 @@
 //! Drafts queued to launch later: one `timer` event per draft, on a
 //! `draft:<id>` lane, keyed by the draft id so a reschedule replaces it.
 
-use crate::routes::spawn;
+use crate::routes::spawn::{self, DraftStart, QueueTarget};
 use axum::http::StatusCode;
+use cctui_proto::api::SpawnResponse;
 use cctui_proto::ws::{ScheduledLaunchState, ServerEvent};
+use cctui_server_kernel::dispatch_types::NEVER_CONFIRMED;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -269,8 +271,13 @@ pub async fn launch<S: SessionsContext>(
             };
         }
     };
-    match spawn::launch_stored_draft(state, &ctx, draft_id, std::collections::BTreeMap::new()).await
-    {
+    let start = match draft_start(state.pool(), event.batch_id).await {
+        Ok(Ok(start)) => start,
+        Ok(Err(ended)) => return ended,
+        Err(e) => return Outcome::RetryKept(e.to_string()),
+    };
+    let env = std::collections::BTreeMap::new();
+    match spawn::launch_stored_draft(state, &ctx, draft_id, env, start).await {
         Ok((_, axum::Json(launched))) => {
             tracing::info!(draft = %draft_id, "scheduled draft launched");
             Outcome::Delivered {
@@ -282,6 +289,39 @@ pub async fn launch<S: SessionsContext>(
         }
         Err(e) => Outcome::Retry(e.to_string()),
     }
+}
+
+/// A batch taken again may have been sent by a server that did not live to say so. The start
+/// goes out under the batch's id, so it is found here, and the queue finds out what became of it.
+#[tracing::instrument(target = "otel", skip_all, fields(command_id = %batch))]
+async fn draft_start(
+    pool: &sqlx::PgPool,
+    batch: Uuid,
+) -> sqlx::Result<Result<DraftStart, Outcome>> {
+    let before: Option<(String, Option<String>, String, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT state, detail, session_id, machine_id, user_id FROM machine_launches \
+         WHERE command_id = $1",
+    )
+    .bind(batch)
+    .fetch_optional(pool)
+    .await?;
+    let Some((state, detail, session, machine_uuid, owner)) = before else {
+        return Ok(Ok(DraftStart::New(batch)));
+    };
+    if matches!(state.as_str(), "refused" | "delivery_failed") {
+        let why = detail.unwrap_or(state);
+        // Under a new id it could start a second time.
+        let ended = if why == NEVER_CONFIRMED { Outcome::Dead(why) } else { Outcome::Retry(why) };
+        return Ok(Err(ended));
+    }
+    let sent = SpawnResponse {
+        command_id: batch,
+        status: "dispatched".into(),
+        account: None,
+        // Only a harness that takes an id of ours has one that is not the command's.
+        session_id: session.parse().ok().filter(|id| *id != batch),
+    };
+    Ok(Ok(DraftStart::Sent(QueueTarget { machine_uuid, owner }, sent)))
 }
 
 async fn drop_batch(pool: &sqlx::PgPool, held: Held) -> sqlx::Result<u64> {
