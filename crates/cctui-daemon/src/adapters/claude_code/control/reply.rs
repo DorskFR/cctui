@@ -814,7 +814,7 @@ impl ReplyJob {
                 }
             };
             tokio::select! {
-                () = stopped => return Err(super::lanes::CalledOff.into()),
+                () = stopped => return Err(super::lanes::CalledOff { untyped: true }.into()),
                 () = tokio::time::sleep(AGAIN) => {}
             }
             // Claude Code may give the restart up: then the worker is started from here.
@@ -867,7 +867,7 @@ impl ReplyJob {
                 Ok(false)
             }
             socket::Stood::Lost if patience.stop.is_cancelled() => {
-                Err(super::lanes::CalledOff.into())
+                Err(super::lanes::CalledOff { untyped: false }.into())
             }
             socket::Stood::Lost => {
                 // The page and the terminal app stopped listening for the result long ago.
@@ -903,7 +903,7 @@ impl ReplyJob {
                 self.say_in_timeline(QUESTION_TEXT).await;
             }
             tokio::select! {
-                () = patience.stop.cancelled() => return Err(super::lanes::CalledOff.into()),
+                () = patience.stop.cancelled() => return Err(super::lanes::CalledOff { untyped: true }.into()),
                 () = tokio::time::sleep(LOOK) => {}
             }
         }
