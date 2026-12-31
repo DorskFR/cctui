@@ -726,6 +726,8 @@ pub struct Found {
     pub name: String,
     pub bytes: Vec<u8>,
     pub content_type: Option<String>,
+    /// Set for a file too large to be read for this.
+    pub stored: Option<crate::uploads::StoredUpload>,
 }
 
 #[derive(Default)]
@@ -750,11 +752,20 @@ async fn stored_upload<B: SessionsBlobs>(
     name: &str,
 ) -> Option<Found> {
     let row = rows.iter().rev().find(|r| r.name == name)?;
+    if let Some(stored) = crate::routes::attachments::left_stored(row) {
+        return Some(Found {
+            name: name.to_owned(),
+            bytes: Vec::new(),
+            content_type: row.content_type.clone(),
+            stored: Some(stored),
+        });
+    }
     match B::fetch_session_blob(pool, source, &row.hash).await {
         Ok(found) => found.map(|(_, bytes)| Found {
             name: name.to_owned(),
             bytes,
             content_type: row.content_type.clone(),
+            stored: None,
         }),
         Err(e) => {
             tracing::warn!(%source, %name, error = %e, "follow-up attachment fetch failed");
@@ -810,21 +821,26 @@ pub fn fit_attachments(
     let mut bytes_left = caps.max_total_bytes.saturating_sub(brief_bytes.map_or(0, |b| b as u64));
     let mut carry = Carry::default();
     for file in found {
-        let size = file.bytes.len() as u64;
+        let size = file.stored.as_ref().map_or(file.bytes.len() as u64, |s| s.size);
         if files_left == 0 || size > caps.max_file_bytes || size > bytes_left {
             lost.push(file.name);
             continue;
         }
         files_left -= 1;
         bytes_left -= size;
-        carry.files.push(cctui_proto::adapter::BootstrapFile {
-            name: file.name.clone(),
-            content_b64: base64::engine::general_purpose::STANDARD.encode(&file.bytes),
+        carry.files.push(match &file.stored {
+            Some(stored) => crate::uploads::stored_file(&file.name, stored),
+            None => cctui_proto::adapter::BootstrapFile {
+                name: file.name.clone(),
+                content_b64: base64::engine::general_purpose::STANDARD.encode(&file.bytes),
+                blob: None,
+            },
         });
         carry.raw.push(crate::uploads::RawUpload {
             name: file.name,
             bytes: file.bytes.into(),
             content_type: file.content_type,
+            stored: file.stored,
         });
     }
     if !kept.is_empty() {

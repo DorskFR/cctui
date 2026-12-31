@@ -500,6 +500,7 @@ async fn an_auto_followup_carries_the_replys_attachments_into_the_child() {
         name: "shot.png".to_owned(),
         bytes: axum::body::Bytes::copy_from_slice(&png),
         content_type: Some("image/png".to_owned()),
+        stored: None,
     };
     cctui_server_sessions::routes::attachments::record_uploads::<AppState>(
         &f.pool,

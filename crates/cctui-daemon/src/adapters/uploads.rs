@@ -15,6 +15,8 @@ use anyhow::{Context, Result};
 
 use cctui_proto::adapter::{BootstrapFile, BootstrapUploads};
 
+pub mod fetch;
+
 /// The shared root, used when it is absent or already ours.
 const SHARED_ROOT: &str = "/tmp/cctui-uploads";
 
@@ -73,6 +75,14 @@ pub fn session_dir(session_id: &str) -> PathBuf {
     staging_root().join(session_id)
 }
 
+/// Every directory that may hold files staged for `session_id`.
+#[must_use]
+pub fn session_dirs(session_id: &str) -> Vec<PathBuf> {
+    let mut dirs = vec![session_dir(session_id), fetch::bulk_root().join(session_id)];
+    dirs.dedup();
+    dirs
+}
+
 /// Whether `root` can be staged into: absent, or a non-symlink directory owned
 /// by this uid.
 fn usable_root(root: &Path) -> bool {
@@ -112,11 +122,12 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 
 /// Drop everything staged for `session_id`. Best-effort.
 pub fn remove_session_dir(session_id: &str) {
-    let dir = session_dir(session_id);
-    match std::fs::remove_dir_all(&dir) {
-        Ok(()) => tracing::debug!(%session_id, "removed staged uploads"),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => tracing::warn!(%session_id, %err, "could not remove staged uploads"),
+    for dir in session_dirs(session_id) {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => tracing::debug!(%session_id, "removed staged uploads"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => tracing::warn!(%session_id, %err, "could not remove staged uploads"),
+        }
     }
 }
 
@@ -168,7 +179,13 @@ fn should_remove<S: std::hash::BuildHasher>(
 
 /// Sweep the staging root against the sessions this machine still knows about.
 pub fn sweep<S: std::hash::BuildHasher>(live: &HashSet<String, S>) {
-    let root = staging_root();
+    sweep_root(staging_root(), live);
+    if fetch::bulk_root() != staging_root() {
+        sweep_root(fetch::bulk_root(), live);
+    }
+}
+
+fn sweep_root<S: std::hash::BuildHasher>(root: &Path, live: &HashSet<String, S>) {
     if !root.is_dir() {
         return;
     }
@@ -198,17 +215,16 @@ pub fn stage_bootstrap(session_id: &str, bootstrap: &serde_json::Value) -> Resul
 /// against an existing staged file from an earlier upload in the same session —
 /// are resolved by inserting a numeric suffix before the extension
 /// (`report.pdf` → `report-1.pdf`) rather than overwriting, so a later
-/// attachment never clobbers one the agent may still reference.
+/// attachment never clobbers one the agent may still reference. A file with a
+/// `blob` has been fetched before ([`fetch::fetch`]) and only moves here.
 pub fn stage_files(session_id: &str, uploads: &[BootstrapFile]) -> Result<Vec<String>> {
     use base64::Engine;
 
     if uploads.is_empty() {
         return Ok(Vec::new());
     }
-    let dir = session_dir(session_id);
-    create_private_dir(&dir)?;
     let mut paths = Vec::with_capacity(uploads.len());
-    for file in uploads {
+    for (at, file) in uploads.iter().enumerate() {
         // Defensive re-sanitize: the server already strips path separators, but
         // never trust a wire-supplied name when it becomes a filesystem path.
         let name = std::path::Path::new(&file.name)
@@ -216,6 +232,16 @@ pub fn stage_files(session_id: &str, uploads: &[BootstrapFile]) -> Result<Vec<St
             .and_then(|s| s.to_str())
             .filter(|n| !n.is_empty() && *n != ".." && *n != ".")
             .ok_or_else(|| anyhow::anyhow!("unsafe upload filename: {:?}", file.name))?;
+        if let Some(blob) = &file.blob {
+            let again = uploads[at + 1..]
+                .iter()
+                .filter_map(|f| f.blob.as_ref())
+                .any(|b| b.hash == blob.hash);
+            paths.push(place_fetched(session_id, name, blob, again)?);
+            continue;
+        }
+        let dir = session_dir(session_id);
+        create_private_dir(&dir)?;
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(file.content_b64.as_bytes())
             .with_context(|| format!("base64-decoding upload {name}"))?;
@@ -226,6 +252,26 @@ pub fn stage_files(session_id: &str, uploads: &[BootstrapFile]) -> Result<Vec<St
     }
     tracing::info!(%session_id, count = paths.len(), "staged uploaded files");
     Ok(paths)
+}
+
+/// Moves fetched content to its place. It is copied when a later file of the
+/// same batch has the same content.
+fn place_fetched(
+    session_id: &str,
+    name: &str,
+    blob: &cctui_proto::adapter::BlobRef,
+    again: bool,
+) -> Result<String> {
+    let from = fetch::incoming(blob)?;
+    let dir = fetch::bulk_root().join(session_id);
+    create_private_dir(&dir)?;
+    let path = unique_staging_path(&dir, name);
+    if again { std::fs::copy(&from, &path).map(drop) } else { std::fs::rename(&from, &path) }
+        .with_context(|| format!("placing upload {}", path.display()))?;
+    if let Some(waited) = from.parent() {
+        let _ = std::fs::remove_dir(waited);
+    }
+    Ok(path.to_string_lossy().into_owned())
 }
 
 /// Write `body` into the session's staging dir under `name`, 0600, returning
@@ -296,6 +342,17 @@ pub fn is_image_path(path: &str) -> bool {
     )
 }
 
+/// What a model takes as a picture. A larger one would end its turn, so it is
+/// named by its path like any other file.
+const MAX_PICTURE_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Whether a staged file goes to the model as a picture.
+#[must_use]
+pub fn goes_as_picture(path: &str) -> bool {
+    is_image_path(path)
+        && std::fs::metadata(path).map_or(true, |meta| meta.len() <= MAX_PICTURE_BYTES)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,7 +406,7 @@ mod tests {
         // First upload stages report.pdf.
         let first = stage_files(
             &session_id,
-            &[BootstrapFile { name: "report.pdf".into(), content_b64: b64("one") }],
+            &[BootstrapFile { name: "report.pdf".into(), content_b64: b64("one"), blob: None }],
         )
         .expect("stage ok");
         assert_eq!(first, vec![dir.join("report.pdf").to_string_lossy().into_owned()]);
@@ -358,8 +415,8 @@ mod tests {
         let second = stage_files(
             &session_id,
             &[
-                BootstrapFile { name: "report.pdf".into(), content_b64: b64("two") },
-                BootstrapFile { name: "report.pdf".into(), content_b64: b64("three") },
+                BootstrapFile { name: "report.pdf".into(), content_b64: b64("two"), blob: None },
+                BootstrapFile { name: "report.pdf".into(), content_b64: b64("three"), blob: None },
             ],
         )
         .expect("stage ok");
@@ -465,6 +522,19 @@ mod tests {
         assert_eq!(sweep_dir(root, &live, SystemTime::now(), MAX_AGE).unwrap(), 0);
         assert!(root.join("stray.txt").exists(), "non-directories are left alone");
         assert!(young.exists(), "a just-created dir survives");
+    }
+
+    #[test]
+    fn a_picture_over_the_models_limit_is_an_ordinary_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let picture = |name: &str, len: u64| {
+            let path = tmp.path().join(name);
+            std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        assert!(goes_as_picture(&picture("fits.png", MAX_PICTURE_BYTES)));
+        assert!(!goes_as_picture(&picture("large.png", MAX_PICTURE_BYTES + 1)));
+        assert!(!goes_as_picture(&picture("notes.txt", 1)));
     }
 
     #[test]

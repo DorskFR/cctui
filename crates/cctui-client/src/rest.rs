@@ -2,6 +2,9 @@ use cctui_proto::api::machine_resources::MachineResourcesRow;
 use cctui_proto::api::me::MeResponse;
 use cctui_proto::api::routes::{Method, Route, by_id};
 use cctui_proto::api::settings::SettingsPayload;
+use cctui_proto::api::uploads::{
+    INLINE_FILE_BYTES, INLINE_TOTAL_BYTES, UPLOADED_PART, UploadRequest, UploadState, UploadedFile,
+};
 use cctui_proto::api::{
     AttachLabelRequest, AutoApproveRequest, CreateLabelRequest, ForkRequest, ForkResponse, Label,
     LabelListResponse, RenameRequest, SessionListItem, SessionListResponse, SessionStats,
@@ -295,7 +298,48 @@ impl Client {
         Ok(())
     }
 
-    /// Posts `files` after whatever `form` already carries.
+    /// One file ahead of the request that uses it, in parts. A failure cancels
+    /// it, so nothing of it stays on the server.
+    async fn upload_ahead(&self, file: UploadFile) -> Result<UploadedFile, ClientError> {
+        let asked =
+            UploadRequest { name: file.name, size: file.bytes.len() as u64, content_type: None };
+        let route = Self::route("post_uploads")?;
+        let body = to_value(route.id, &asked)?;
+        let begun: UploadState = self.json(route, &[], &[], Some(&body)).await?;
+        let id = begun.id.to_string();
+        let sent = self.upload_parts(&id, begun.part_bytes, &file.bytes).await;
+        if sent.is_err() {
+            let _ = self.unit(Self::route("delete_uploads_by_id")?, &[("id", &id)], None).await;
+        }
+        sent
+    }
+
+    async fn upload_parts(
+        &self,
+        id: &str,
+        part_bytes: u64,
+        bytes: &[u8],
+    ) -> Result<UploadedFile, ClientError> {
+        let route = Self::route("put_uploads_by_id_parts_by_part")?;
+        let part_bytes = usize::try_from(part_bytes).unwrap_or(usize::MAX).max(1);
+        for (part, bytes) in (1..).zip(bytes.chunks(part_bytes)) {
+            let part: u32 = part;
+            let resp = self
+                .http
+                .put(self.url_for(route, &[("id", id), ("part", &part.to_string())]))
+                .bearer_auth(&self.token)
+                .body(bytes.to_vec())
+                .timeout(UPLOAD_TIMEOUT)
+                .send()
+                .await
+                .map_err(|source| ClientError::Transport { route: route.id, source })?;
+            check_status(route.id, resp).await?;
+        }
+        self.json(Self::route("post_uploads_by_id_finish")?, &[("id", id)], &[], None).await
+    }
+
+    /// Posts `files` after whatever `form` already carries: small ones in it,
+    /// the others ahead of it.
     async fn upload<R: DeserializeOwned>(
         &self,
         route: &'static Route,
@@ -303,7 +347,17 @@ impl Client {
         mut form: reqwest::multipart::Form,
         files: Vec<UploadFile>,
     ) -> Result<R, ClientError> {
+        let mut inline = 0;
         for file in files {
+            let size = file.bytes.len() as u64;
+            if size > INLINE_FILE_BYTES || inline + size > INLINE_TOTAL_BYTES {
+                let uploaded = self.upload_ahead(file).await?;
+                let named = serde_json::to_string(&uploaded)
+                    .map_err(|source| ClientError::Decode { route: route.id, source })?;
+                form = form.text(UPLOADED_PART, named);
+                continue;
+            }
+            inline += size;
             let part = reqwest::multipart::Part::bytes(file.bytes).file_name(file.name);
             form = form.part("files", part);
         }

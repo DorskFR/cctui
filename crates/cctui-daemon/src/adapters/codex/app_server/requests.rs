@@ -368,7 +368,7 @@ fn turn_input_items(text: &str, attachments: &[String]) -> Vec<Value> {
     let non_images: Vec<&str> = attachments
         .iter()
         .map(String::as_str)
-        .filter(|p| !crate::adapters::uploads::is_image_path(p))
+        .filter(|p| !crate::adapters::uploads::goes_as_picture(p))
         .collect();
     if !non_images.is_empty() {
         if !body.is_empty() {
@@ -384,7 +384,7 @@ fn turn_input_items(text: &str, attachments: &[String]) -> Vec<Value> {
     if !body.is_empty() {
         items.push(json!({"type": "text", "text": body}));
     }
-    for p in attachments.iter().filter(|p| crate::adapters::uploads::is_image_path(p)) {
+    for p in attachments.iter().filter(|p| crate::adapters::uploads::goes_as_picture(p)) {
         items.push(json!({"type": "localImage", "path": p}));
     }
     if items.is_empty() {

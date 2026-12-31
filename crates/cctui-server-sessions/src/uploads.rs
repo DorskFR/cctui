@@ -2,11 +2,9 @@
 //!
 //! Both `POST /sessions/spawn` (spawn-time bootstrap uploads) and
 //! `POST /sessions/{id}/files` (mid-chat attachments) accept the same
-//! `multipart/form-data` shape and enforce the same caps. Keeping the parsing,
-//! base64 encoding, and cap validation here means there is a **single encoding
-//! point**: a future move off base64 (binary frames / presigned upload) changes
-//! this one helper + the `BootstrapFile` proto struct and fixes both routes at
-//! once.
+//! `multipart/form-data` shape and enforce the same caps. A small file rides in
+//! the body; a large one was sent ahead through `/uploads`, and an
+//! `uploaded` part names it. Only the user who sent it may name it.
 
 use axum::Json;
 use axum::body::Bytes;
@@ -15,6 +13,10 @@ use axum::http::StatusCode;
 use base64::Engine;
 use cctui_proto::adapter::BootstrapFile;
 use cctui_proto::api::ApiError;
+use cctui_proto::api::uploads::{UPLOADED_PART, UploadedFile};
+use uuid::Uuid;
+
+use crate::error::AppError;
 
 pub use cctui_proto::api::uploads::UploadCaps;
 
@@ -53,27 +55,130 @@ pub struct ParsedUploads {
     pub raw: Vec<RawUpload>,
 }
 
+#[derive(Clone)]
 pub struct RawUpload {
     pub name: String,
+    /// Empty when the content is `stored`.
     pub bytes: Bytes,
     pub content_type: Option<String>,
+    pub stored: Option<StoredUpload>,
+}
+
+/// Content that is in the blob store already and is never read for this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredUpload {
+    pub hash: String,
+    pub size: u64,
+}
+
+impl RawUpload {
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.stored.as_ref().map_or(self.bytes.len() as u64, |s| s.size)
+    }
+}
+
+/// The stand-in for content that is `stored`, until
+/// [`crate::upload_wire::for_machine`] decides how it travels.
+#[must_use]
+pub fn stored_file(name: &str, stored: &StoredUpload) -> BootstrapFile {
+    BootstrapFile {
+        name: name.to_owned(),
+        content_b64: String::new(),
+        blob: Some(cctui_proto::adapter::BlobRef {
+            session: String::new(),
+            hash: stored.hash.clone(),
+            size: stored.size,
+        }),
+    }
+}
+
+#[must_use]
+pub fn gone(name: &str) -> AppError {
+    AppError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        format!("{name:?} is no longer stored; attach it again"),
+    )
+}
+
+/// Whose uploads a request may name: only what `user` proved to hold by
+/// uploading it. A hash somebody else learned of opens nothing.
+#[derive(Clone, Copy)]
+pub struct Namer<'a> {
+    pub pool: &'a sqlx::PgPool,
+    /// `None` for a program's key, which uploads nothing ahead.
+    pub user: Option<Uuid>,
+}
+
+impl Namer<'_> {
+    #[tracing::instrument(target = "otel", skip_all)]
+    async fn find(self, file: &UploadedFile) -> Result<(StoredUpload, Option<String>), ApiErr> {
+        let row: Option<(i64, Option<String>)> = sqlx::query_as(
+            "SELECT b.byte_len, b.media_type FROM blob_uploaders u \
+             JOIN daemon_blobs b ON b.hash = u.hash WHERE u.hash = $1 AND u.user_id = $2",
+        )
+        .bind(&file.hash)
+        .bind(self.user)
+        .fetch_optional(self.pool)
+        .await
+        .map_err(|e| {
+            tracing::error!("looking up an upload: {e}");
+            let error = "could not look up the uploaded files".to_owned();
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error }))
+        })?;
+        let (size, media_type) = row.ok_or_else(|| gone(&file.name).into_parts())?;
+        let size = u64::try_from(size).unwrap_or(0);
+        Ok((StoredUpload { hash: file.hash.clone(), size }, media_type))
+    }
+}
+
+/// The running count of one request against its caps.
+struct Room {
+    caps: UploadCaps,
+    files: u64,
+    bytes: u64,
+}
+
+impl Room {
+    fn take(&mut self, name: &str, size: u64) -> Result<(), ApiErr> {
+        let caps = self.caps;
+        if size > caps.max_file_bytes {
+            return Err(too_large(format!(
+                "file {name:?} is {size} bytes; per-file cap is {}",
+                caps.max_file_bytes
+            )));
+        }
+        self.bytes += size;
+        if self.bytes > caps.max_total_bytes {
+            return Err(too_large(format!(
+                "uploads exceed the {}-byte total cap",
+                caps.max_total_bytes
+            )));
+        }
+        self.files += 1;
+        if self.files > u64::from(caps.max_files) {
+            return Err(too_large(format!("too many files; cap is {}", caps.max_files)));
+        }
+        Ok(())
+    }
 }
 
 /// Drain a `multipart/form-data` body into [`BootstrapFile`]s, enforcing the
 /// per-file / total / count caps.
 ///
-/// Any part with a `filename` is a file; a part
-/// named `request` is captured as `request_json`; other non-file parts are
-/// ignored.
+/// Any part with a `filename` is a file, a part named `uploaded` one that `who`
+/// sent ahead; a part named `request` is captured as `request_json`; other
+/// non-file parts are ignored.
 #[tracing::instrument(target = "otel", skip_all)]
 pub async fn parse_upload_multipart(
     mut multipart: Multipart,
     caps: UploadCaps,
+    who: Namer<'_>,
 ) -> Result<ParsedUploads, ApiErr> {
     let mut files: Vec<BootstrapFile> = Vec::new();
     let mut request_json: Option<String> = None;
     let mut raw: Vec<RawUpload> = Vec::new();
-    let mut total_bytes = 0u64;
+    let mut room = Room { caps, files: 0, bytes: 0 };
 
     while let Some(field) = multipart
         .next_field()
@@ -89,28 +194,25 @@ pub async fn parse_upload_multipart(
                 .bytes()
                 .await
                 .map_err(|e| bad_request(format!("reading upload {name:?}: {e}")))?;
-            if bytes.len() as u64 > caps.max_file_bytes {
-                return Err(too_large(format!(
-                    "file {name:?} is {} bytes; per-file cap is {}",
-                    bytes.len(),
-                    caps.max_file_bytes
-                )));
-            }
-            total_bytes += bytes.len() as u64;
-            if total_bytes > caps.max_total_bytes {
-                return Err(too_large(format!(
-                    "uploads exceed the {}-byte total cap",
-                    caps.max_total_bytes
-                )));
-            }
+            room.take(&name, bytes.len() as u64)?;
             files.push(BootstrapFile {
                 name: name.clone(),
                 content_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                blob: None,
             });
-            raw.push(RawUpload { name, bytes, content_type });
-            if files.len() as u64 > u64::from(caps.max_files) {
-                return Err(too_large(format!("too many files; cap is {}", caps.max_files)));
-            }
+            raw.push(RawUpload { name, bytes, content_type, stored: None });
+        } else if field_name.as_deref() == Some(UPLOADED_PART) {
+            let text = field
+                .text()
+                .await
+                .map_err(|e| bad_request(format!("reading an uploaded part: {e}")))?;
+            let named: UploadedFile = serde_json::from_str(&text)
+                .map_err(|e| bad_request(format!("invalid uploaded part: {e}")))?;
+            let name = sanitize_upload_name(&named.name)?;
+            let (stored, content_type) = who.find(&named).await?;
+            room.take(&name, stored.size)?;
+            files.push(stored_file(&name, &stored));
+            raw.push(RawUpload { name, bytes: Bytes::new(), content_type, stored: Some(stored) });
         } else if field_name.as_deref() == Some("request") {
             let raw = field
                 .text()
@@ -130,6 +232,13 @@ mod tests {
 
     fn err_status(raw: &str) -> StatusCode {
         sanitize_upload_name(raw).unwrap_err().0
+    }
+
+    /// No test here names an upload, so nothing connects.
+    fn nowhere() -> sqlx::PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .expect("lazy pool")
     }
 
     const BOUNDARY: &str = "capsboundary";
@@ -170,7 +279,9 @@ mod tests {
             .route(
                 "/u",
                 axum::routing::post(move |mp: Multipart| async move {
-                    match parse_upload_multipart(mp, caps).await {
+                    let pool = nowhere();
+                    let who = Namer { pool: &pool, user: None };
+                    match parse_upload_multipart(mp, caps, who).await {
                         Ok(p) => (StatusCode::OK, p.files.len().to_string()).into_response(),
                         Err((status, Json(e))) => (status, e.error).into_response(),
                     }

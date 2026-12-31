@@ -4,6 +4,7 @@
 # Runs per row of a loop, per frame, per streamed chunk or per part of speech, or
 # only on behalf of such a function. The pass around it carries the span.
 [repeated]
+cctui-server-blobs/src/blob_store.rs: chunk
 cctui-server-search/src/lib.rs: insert_chunks record_live_from
 cctui-server-sessions/src/auto_archive.rs: arm_superseded claim_intent live_children
 cctui-server-sessions/src/auto_followup.rs: claim_intent

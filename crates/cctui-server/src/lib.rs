@@ -826,6 +826,11 @@ fn daemon_routes(r: OuterRoutes) -> OuterRoutes {
             put(cctui_server_blobs::routes::put_blob::<AppState>)
                 .layer(DefaultBodyLimit::max(cctui_server_blobs::routes::MAX_BLOB_BYTES + 1024 * 1024)),
         )
+        // The other way: a file of a session, for the machine it runs on.
+        .route(
+            "/api/v1/daemon/sessions/{id}/blobs/{hash}",
+            get(cctui_server_blobs::files::get_machine_file::<AppState>),
+        )
         // Update-hook endpoints. Machine-key Bearer self-auth like the blob
         // upload above, so they live outside the user-token `api_router`: a
         // daemon has no user token, and the health probe below is what tells
@@ -2040,6 +2045,11 @@ mod tests {
             "PUT /skills/{name} Bearer Write",
             "GET /spawn-memory Bearer Authenticated",
             "PUT /spawn-memory Bearer Write",
+            "POST /uploads Bearer Write",
+            "DELETE /uploads/{id} Bearer Write",
+            "GET /uploads/{id} Bearer Write",
+            "POST /uploads/{id}/finish Bearer Write",
+            "PUT /uploads/{id}/parts/{part} Bearer Write",
             "GET /users/{id}/acls Bearer Authenticated",
             "PATCH /users/{id}/acls Bearer Scope(Admin)",
             "GET /users/{id}/keys Bearer Authenticated",
@@ -2112,6 +2122,7 @@ mod feature_gate_tests {
         "/api/v1/daemon/sessions/{id}/context",
         "/api/v1/daemon/sessions/{id}/images",
         "/api/v1/daemon/blobs/{hash}",
+        "/api/v1/daemon/sessions/{id}/blobs/{hash}",
         "/api/v1/dispatcher/auth",
         "/api/v1/dispatcher/ws",
         "/api/v1/dispatch/register",

@@ -140,6 +140,8 @@ import type { InboxEvent } from "./inbox";
 import type { LaunchPreset } from "@bindings/LaunchPreset";
 import type { LaunchPresetRequest } from "@bindings/LaunchPresetRequest";
 import type { PresetRun } from "@bindings/PresetRun";
+import { fileId } from "#lib/attachments.ts";
+import { stageGroups, uploads, withFiles } from "#lib/uploads.svelte.ts";
 import type { RepeatDraftRequest } from "@bindings/RepeatDraftRequest";
 import type { Webhook } from "@bindings/Webhook";
 import type { WebhookRequest } from "@bindings/WebhookRequest";
@@ -185,6 +187,32 @@ function withSearchTimeout(signal?: AbortSignal): AbortSignal | undefined {
 /** `users` of the stats routes; none selected is everyone the caller may see. */
 export const usersParam = (users: readonly string[]): string | undefined =>
   users.length ? users.join(",") : undefined;
+
+export function spawnForm(body: SpawnRequest): FormData {
+  const form = new FormData();
+  form.append("request", JSON.stringify(body));
+  return form;
+}
+
+/** What a send that broke off had put on the machine already, by session and file. */
+const onMachine = new Map<string, string>();
+
+async function stageInGroups(sessionId: string, files: File[]): Promise<StageFilesResponse> {
+  const key = (f: File) => `${sessionId} ${fileId(f)}`;
+  uploads.begin(files);
+  for (const group of stageGroups(files.filter((f) => !onMachine.has(key(f))))) {
+    const { paths } = await withFiles(group, (form) =>
+      api.postForm<StageFilesResponse>(`/sessions/${sessionId}/files`, form),
+    );
+    group.forEach((f, i) => {
+      onMachine.set(key(f), paths[i]);
+    });
+  }
+  const paths = files.map((f) => onMachine.get(key(f)) ?? "");
+  for (const f of files) onMachine.delete(key(f));
+  uploads.release(files);
+  return { paths };
+}
 
 export const endpoints = {
   version: () => api.get<VersionInfo>(path("get_version")),
@@ -343,9 +371,8 @@ export const endpoints = {
     api.del<void>(path("delete_presets_by_id", { id })),
   /** Replace the files every run of the preset gets; none clears them. */
   setPresetFiles: (id: string, files: File[]) => {
-    const form = new FormData();
-    for (const f of files) form.append("files", f, f.name);
-    return api.putForm<LaunchPreset>(path("put_presets_by_id_attachments", { id }), form);
+    const to = path("put_presets_by_id_attachments", { id });
+    return withFiles(files, (form) => api.putForm<LaunchPreset>(to, form));
   },
   /** Turn a draft into a repeating schedule; the draft row is removed. */
   scheduleDraftRepeat: (sessionId: string, body: RepeatDraftRequest) =>
@@ -697,13 +724,16 @@ export const endpoints = {
   userDispatchPolicy: (userId: string) =>
     api.get<DispatchPolicy | null>(`/admin/users/${userId}/dispatch-policy`),
   /** Spawn on a machine. Always `multipart/form-data`: the JSON
-   *  `SpawnRequest` rides in the `request` part and any attached files ride as
-   *  file parts the daemon stages under /tmp/cctui-uploads. */
-  spawn: (body: SpawnRequest, files: File[] = []) => {
-    const form = new FormData();
-    form.append("request", JSON.stringify(body));
-    for (const f of files) form.append("files", f, f.name);
-    return api.postForm<SpawnResponse>("/sessions/spawn", form);
+   *  `SpawnRequest` rides in the `request` part, small files as file parts;
+   *  large ones went up before and are named in it. */
+  spawn: async (body: SpawnRequest, files: File[] = []) => {
+    const started = await withFiles(
+      files,
+      (form) => api.postForm<SpawnResponse>("/sessions/spawn", form),
+      () => spawnForm(body),
+    );
+    if (!body.save_draft) uploads.release(files);
+    return started;
   },
   /** Stage mid-chat attachments for a running session. Same
    *  multipart shape + caps as spawn; resolves to the staged absolute paths
@@ -711,12 +741,7 @@ export const endpoints = {
   sessionAttachments: (sessionId: string) =>
     api.get<SessionAttachment[]>(`/sessions/${sessionId}/attachments`),
   stageFiles: (sessionId: string, files: File[]) => {
-    const form = new FormData();
-    for (const f of files) form.append("files", f, f.name);
-    return api.postForm<StageFilesResponse>(
-      `/sessions/${sessionId}/files`,
-      form,
-    );
+    return stageInGroups(sessionId, files);
   },
   /** Fork a conversation into a new session, optionally changing model/effort.
    *  Returns a `command_id` to await on the ws like spawn. */
@@ -766,11 +791,8 @@ export const endpoints = {
   /** Replace a draft's stored files with `files` (none clears them); the
    *  launch stages them like a direct spawn's uploads. */
   setDraftAttachments: (sessionId: string, files: File[]) => {
-    const form = new FormData();
-    for (const f of files) form.append("files", f, f.name);
-    return api.putForm<SessionAttachment[]>(
-      `/sessions/${sessionId}/draft-attachments`,
-      form,
+    return withFiles(files, (form) =>
+      api.putForm<SessionAttachment[]>(`/sessions/${sessionId}/draft-attachments`, form),
     );
   },
   dispatch: (body: DispatchRequest) =>

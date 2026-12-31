@@ -96,6 +96,9 @@ pub enum DaemonFrameUp {
         /// Answers [`AdapterCommand::Purge`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_purge: Option<bool>,
+        /// Fetches a [`crate::adapter::BootstrapFile`] that carries a `blob`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blob_fetch: Option<bool>,
     },
     /// Reply to [`DaemonFrameDown::StageFiles`].
     StageFilesResult {
@@ -1544,6 +1547,7 @@ mod tests {
             auth_recovery: Some(true),
             transcript_audit: Some(true),
             session_purge: Some(true),
+            blob_fetch: Some(true),
         };
         let json = serde_json::to_string(&hb).unwrap();
         assert!(json.contains(r#""forward":900"#), "{json}");
@@ -1569,10 +1573,12 @@ mod tests {
                 auth_recovery,
                 transcript_audit,
                 session_purge,
+                blob_fetch,
                 ..
             } => {
                 assert!(transcript_audit.is_none(), "a legacy daemon cannot audit transcripts");
                 assert!(session_purge.is_none(), "nor delete a session");
+                assert!(blob_fetch.is_none(), "nor fetch a file");
                 assert!(harness.is_none());
                 assert!(mark_acks.is_none(), "silence is not support");
                 assert!(auth_recovery.is_none(), "legacy daemons cannot recover authentication");

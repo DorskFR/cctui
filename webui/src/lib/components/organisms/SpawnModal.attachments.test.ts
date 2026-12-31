@@ -2,7 +2,7 @@
 import { mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SpawnModal from "./SpawnModal.svelte";
-import { attachmentStore } from "#lib/attachmentStore.ts";
+import { attachmentStore, MAX_KEPT_BYTES } from "#lib/attachmentStore.ts";
 
 const machineList = [
   {
@@ -138,7 +138,7 @@ describe("SpawnModal attachment persistence", () => {
     // An over-cap save records names only, so both files come back missing.
     await attachmentStore.set(DRAFT, [
       file("a.txt"),
-      new File(["x".repeat(21 * 1024 * 1024)], "lost.txt"),
+      Object.defineProperty(file("lost.txt"), "size", { value: MAX_KEPT_BYTES + 1 }),
     ]);
     await open();
     expect(chips()).toEqual([]);

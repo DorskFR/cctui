@@ -113,7 +113,12 @@ pub async fn put_attachments<S: SessionsContext>(
     ctx.requires(Scope::Spawn)
         .map_err(|code| AppError::new(code, "changing a preset needs the spawn scope"))?;
     let caps = state.cached_upload_caps();
-    let parsed = crate::uploads::parse_upload_multipart(multipart, caps).await?;
+    let parsed = crate::uploads::parse_upload_multipart(
+        multipart,
+        caps,
+        crate::uploads::Namer { pool: state.pool(), user: Some(ctx.user_id) },
+    )
+    .await?;
     store::set_files::<S>(state.pool(), ctx.owner_filter(), id, &parsed.raw)
         .await
         .map_err(write_error)?

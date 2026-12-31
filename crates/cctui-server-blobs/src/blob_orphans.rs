@@ -19,6 +19,9 @@ const TELLING_PAGE: usize = 20;
 const OVERRULED_SQL: &str =
     "SELECT EXISTS (SELECT 1 FROM blob_store_claims WHERE delete_unknown_until > now())";
 pub const TEMP_FILE_GRACE: Duration = Duration::from_hours(1);
+/// Parts of an upload go with its row; this is for those that lost theirs.
+const PARKED_GRACE: Duration =
+    crate::blob_store::UPLOAD_LIFE.saturating_add(Duration::from_hours(1));
 
 #[derive(Default)]
 pub struct OrphanCursor(Mutex<Option<String>>);
@@ -132,7 +135,9 @@ async fn candidates(
     match store {
         BlobStore::Postgres => Ok(Vec::new()),
         BlobStore::File(root) => file_candidates(root, grace, cursor, removed).await,
-        BlobStore::S3 { client, prefix } => object_candidates(client, prefix, grace, cursor).await,
+        BlobStore::S3 { client, prefix } => {
+            object_candidates(client, prefix, grace, cursor, removed).await
+        }
     }
 }
 
@@ -149,8 +154,10 @@ async fn file_candidates(
     for name in names {
         let path = root.join(&name);
         let Some(age) = file_age(&path).await else { continue };
-        if name.starts_with('.') {
-            if age >= TEMP_FILE_GRACE && remove(&path).await {
+        if let Some(hidden) = name.strip_prefix('.') {
+            let parked = hidden.starts_with(crate::blob_store::PARKED);
+            let grace = if parked { PARKED_GRACE } else { TEMP_FILE_GRACE };
+            if age >= grace && remove(&path).await {
                 removed.temp_files += 1;
             }
         } else if is_sha256_hex(&name) && age >= grace {
@@ -165,6 +172,7 @@ async fn object_candidates(
     prefix: &str,
     grace: Duration,
     cursor: &OrphanCursor,
+    removed: &mut Removed,
 ) -> sqlx::Result<Vec<String>> {
     let page = client
         .list_objects(prefix, cursor.get().as_deref(), ORPHAN_BATCH)
@@ -175,6 +183,15 @@ async fn object_candidates(
     } else {
         None
     });
+    let parked = format!("{prefix}{}", crate::blob_store::PARKED);
+    for stale in page.iter().filter(|o| {
+        o.key.starts_with(&parked) && o.last_modified.elapsed().is_ok_and(|age| age >= PARKED_GRACE)
+    }) {
+        match client.delete_object(&stale.key).await {
+            Ok(()) => removed.temp_files += 1,
+            Err(e) => tracing::warn!("interrupted upload not removed: {e:#}"),
+        }
+    }
     Ok(page
         .into_iter()
         .filter(|o| o.last_modified.elapsed().is_ok_and(|age| age >= grace))

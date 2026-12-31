@@ -782,6 +782,7 @@ async fn a_schedule_fires_a_spawn_with_its_effort_labels_and_files() {
         name: "brief.md".into(),
         bytes: b"# the brief".to_vec().into(),
         content_type: Some("text/markdown".into()),
+        stored: None,
     };
     let stored = cctui_server_sessions::presets::store::set_files::<crate::state::AppState>(
         &pool,

@@ -7,6 +7,7 @@ pub mod metrics;
 pub mod self_update;
 pub mod server_settings;
 pub mod update_hook;
+pub mod uploads;
 pub mod user_action_answer;
 pub mod voice_notes;
 pub mod web;

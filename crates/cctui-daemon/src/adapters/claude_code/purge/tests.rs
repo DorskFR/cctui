@@ -23,6 +23,7 @@ fn machine() -> Machine {
         outputs: at("out"),
         projects: at("projects"),
         uploads: at("up"),
+        fetched: at("fetched"),
         ledger: at("state/purged"),
     };
     let m = Machine { tmp, roots };

@@ -6,13 +6,15 @@
 
 use futures_util::FutureExt;
 
-const BLOB_TABLES: [&str; 6] = [
+const BLOB_TABLES: [&str; 8] = [
     "daemon_blobs",
     "blob_uploaders",
     "session_blob_links",
     "session_attachments",
     "plugins",
     "blob_store_claims",
+    "file_uploads",
+    "file_upload_parts",
 ];
 
 pub async fn with_isolated_blobs<F, Fut>(name: &str, test: F)
@@ -36,6 +38,10 @@ where
     setup.push(format!(
         "ALTER TABLE {schema}.blob_uploaders ADD FOREIGN KEY (hash) \
          REFERENCES {schema}.daemon_blobs(hash) ON DELETE CASCADE"
+    ));
+    setup.push(format!(
+        "ALTER TABLE {schema}.file_upload_parts ADD FOREIGN KEY (upload_id) \
+         REFERENCES {schema}.file_uploads(id) ON DELETE CASCADE"
     ));
     for sql in setup {
         sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();

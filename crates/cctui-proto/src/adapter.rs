@@ -1281,10 +1281,26 @@ pub struct BootstrapUploads {
 }
 
 /// `name` is a bare filename; `content_b64` is standard base64.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct BootstrapFile {
     pub name: String,
+    #[serde(default)]
     pub content_b64: String,
+    /// Where to fetch the content instead. Only for a daemon that reports
+    /// `blob_fetch`: an older one would write an empty file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<BlobRef>,
+}
+
+/// A stored file the daemon fetches with its machine key from
+/// `/api/v1/daemon/sessions/{session}/blobs/{hash}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobRef {
+    /// The session the file is stored under, which a launch may not know yet
+    /// as its own.
+    pub session: String,
+    pub hash: String,
+    pub size: u64,
 }
 
 impl std::fmt::Debug for BootstrapFile {
@@ -1292,6 +1308,7 @@ impl std::fmt::Debug for BootstrapFile {
         f.debug_struct("BootstrapFile")
             .field("name", &self.name)
             .field("content_b64", &format_args!("<{} b64 bytes>", self.content_b64.len()))
+            .field("blob", &self.blob)
             .finish()
     }
 }

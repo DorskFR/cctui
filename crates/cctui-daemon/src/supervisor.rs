@@ -139,6 +139,31 @@ fn reject_command(
     answer_command(adapter_id, command_id, Some(error), event_tx, frame_up_tx);
 }
 
+fn not_fetched(
+    frame: DaemonFrameDown,
+    error: String,
+    event_tx: &mpsc::Sender<(String, AdapterEvent)>,
+    frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
+) {
+    match frame {
+        DaemonFrameDown::StageFiles { request_id, .. } => send_reply(
+            frame_up_tx,
+            DaemonFrameUp::StageFilesResult {
+                request_id,
+                ok: false,
+                paths: Vec::new(),
+                error: Some(error),
+            },
+        ),
+        DaemonFrameDown::Command { adapter_id, command, .. } => {
+            if let Some(command_id) = command.command_id() {
+                reject_command(adapter_id, command_id, error, event_tx, frame_up_tx);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The answer to a reply that was here before; its result may have been lost
 /// with the link.
 fn answer_repeat(
@@ -404,6 +429,10 @@ pub struct Supervisor {
     /// Per-content-hash give-up tracker: size/attempts caps + tombstones so a
     /// poison transfer can't wedge the pipeline.
     guard: std::sync::Mutex<SendGuard>,
+    /// Frames whose files have been fetched, back on their way. They outlive the
+    /// connection that brought them.
+    fetched_tx: mpsc::UnboundedSender<DaemonFrameDown>,
+    fetched_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<DaemonFrameDown>>,
     /// Per-subsystem byte counters, shared with the HTTP client.
     counters: BandwidthCounters,
     /// Host CPU / memory / disk sampler for the heartbeat's `resources` block.
@@ -485,7 +514,10 @@ impl Supervisor {
         factories: Vec<Box<dyn AdapterFactory>>,
     ) -> Self {
         let counters = client.counters();
+        let (fetched_tx, fetched_rx) = mpsc::unbounded_channel();
         Self {
+            fetched_tx,
+            fetched_rx: tokio::sync::Mutex::new(fetched_rx),
             client,
             machine_key,
             factories,
@@ -525,6 +557,7 @@ impl Supervisor {
                 }
             });
         }
+        crate::adapters::uploads::fetch::clear_incoming();
         crate::configsweep::spawn_loop(shutdown.clone());
         crate::toolblock_followup::start(
             self.client.clone(),
@@ -649,6 +682,9 @@ impl Supervisor {
                             }
                         }
                     }
+                    Some(frame) = self.next_fetched() => {
+                        self.handle_frames(vec![frame], running, event_tx, &frame_up_tx, &mut scrub, &shutdown).await;
+                    }
                     () = wait_deadline(hold.deadline()) => {
                         self.handle_frames(hold.release(), running, event_tx, &frame_up_tx, &mut scrub, &shutdown).await;
                     }
@@ -719,6 +755,51 @@ impl Supervisor {
         batch.restore(unconfirmed);
         self.park_connection(active, batch);
         outcome
+    }
+
+    async fn next_fetched(&self) -> Option<DaemonFrameDown> {
+        self.fetched_rx.lock().await.recv().await
+    }
+
+    /// `frame`, unless it names files this machine has to fetch first. Then it
+    /// comes back through [`Self::next_fetched`], or its sender is told why not.
+    fn unless_fetching(
+        &self,
+        frame: DaemonFrameDown,
+        running: &HashMap<String, AdapterRunning>,
+        event_tx: &mpsc::Sender<(String, AdapterEvent)>,
+        frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
+    ) -> Option<DaemonFrameDown> {
+        use crate::adapters::uploads::fetch;
+        let missing = fetch::missing(&frame);
+        // What nobody here will take is refused at once, without its files.
+        let taken = match &frame {
+            DaemonFrameDown::Command { adapter_id, .. } => {
+                running.contains_key(adapter_id)
+                    && crate::adapter_probe::spawn_refusal(adapter_id).is_none()
+            }
+            _ => true,
+        };
+        if missing.is_empty() || !taken {
+            return Some(frame);
+        }
+        let (client, machine_key) = (self.client.clone(), self.machine_key.clone());
+        let (fetched_tx, event_tx, frame_up_tx) =
+            (self.fetched_tx.clone(), event_tx.clone(), frame_up_tx.clone());
+        tokio::spawn(async move {
+            tracing::info!(files = missing.len(), "fetching attached files");
+            match fetch::fetch(&client, &machine_key, &missing).await {
+                Ok(()) => {
+                    let _ = fetched_tx.send(frame);
+                }
+                Err(err) => {
+                    let error = format!("{err:#}");
+                    tracing::warn!(%error, "attached files not fetched");
+                    not_fetched(frame, error, &event_tx, &frame_up_tx);
+                }
+            }
+        });
+        None
     }
 
     /// Each connection signals its adapters once, on its first `Reconcile`.
@@ -928,6 +1009,7 @@ impl Supervisor {
             auth_recovery: Some(true),
             transcript_audit: Some(true),
             session_purge: Some(true),
+            blob_fetch: Some(true),
         };
         let payload = serde_json::to_string(&hb)?;
         self.counters.add(Subsystem::Heartbeat, payload.len() as u64);
@@ -1004,6 +1086,9 @@ impl Supervisor {
             send_refusal(refusal, event_tx, frame_up_tx);
             return;
         }
+        let Some(frame) = self.unless_fetching(frame, running, event_tx, frame_up_tx) else {
+            return;
+        };
         match frame {
             DaemonFrameDown::Features { off } => crate::serverfeatures::announce(&off),
             DaemonFrameDown::Lent { app, loan } => crate::lent_tool::announce(&app, loan),
@@ -4071,6 +4156,7 @@ mod tests {
             auth_recovery: None,
             transcript_audit: None,
             session_purge: None,
+            blob_fetch: None,
         };
         let super::Prepared::Frame(text) = super::prepare_send(&hb).unwrap() else {
             panic!("heartbeat must not chunk")
@@ -4731,6 +4817,7 @@ mod tests {
         let file = cctui_proto::adapter::BootstrapFile {
             name: "note.txt".into(),
             content_b64: base64::engine::general_purpose::STANDARD.encode(b"hi"),
+            blob: None,
         };
         for adapter in cctui_proto::adapter::KNOWN_ADAPTERS {
             let local_id = format!("test-{}", uuid::Uuid::new_v4());

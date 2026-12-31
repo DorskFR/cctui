@@ -53,6 +53,7 @@ pub(super) struct Roots {
     outputs: PathBuf,
     projects: PathBuf,
     uploads: PathBuf,
+    fetched: PathBuf,
     ledger: PathBuf,
 }
 
@@ -65,6 +66,7 @@ impl Roots {
             outputs: outputs_root(uid),
             projects: cfg.projects_root.clone(),
             uploads: crate::adapters::uploads::staging_root().to_path_buf(),
+            fetched: crate::adapters::uploads::fetch::bulk_root().to_path_buf(),
             ledger: cfg.purge_ledger.clone(),
         }
     }
@@ -156,6 +158,7 @@ fn paths(roots: &Roots, order: &PurgeOrder) -> Result<Paths, PurgeKept> {
     plain(&project)?;
     let mut dirs = vec![
         Dir { path: roots.uploads.join(id), links: false },
+        Dir { path: roots.fetched.join(id), links: false },
         Dir { path: project.join(id), links: false },
     ];
     for name in BY_ID {

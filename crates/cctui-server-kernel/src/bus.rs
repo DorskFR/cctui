@@ -61,6 +61,16 @@ type TranscriptAuditOutcome = Result<TranscriptAuditReport, String>;
 /// before giving up. Staging is local filesystem work after a small base64
 /// decode, so this is generous-but-bounded.
 const STAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Slowest link a file is still fetched over in time.
+const FETCH_BYTES_PER_SEC: u64 = 512 * 1024;
+
+/// [`STAGE_TIMEOUT`] plus the time the daemon may take to fetch what `uploads`
+/// only names.
+#[must_use]
+pub fn stage_timeout(uploads: &[BootstrapFile]) -> std::time::Duration {
+    let fetched: u64 = uploads.iter().filter_map(|u| u.blob.as_ref()).map(|b| b.size).sum();
+    STAGE_TIMEOUT + std::time::Duration::from_secs(fetched / FETCH_BYTES_PER_SEC)
+}
 
 /// How long [`Bus::request_daemon`] waits for the daemon's `ListDirsResult`.
 /// Autocomplete is interactive — better to fail fast than to hold the
@@ -1094,9 +1104,10 @@ impl Bus {
         let inner = &self.inner;
         match request {
             DaemonRequest::StageFiles { adapter_id, local_id, uploads } => {
+                let budget = stage_timeout(&uploads);
                 let frame =
                     DaemonFrameDown::StageFiles { request_id, adapter_id, local_id, uploads };
-                round_trip(&tx, &inner.pending_stage, request_id, frame, STAGE_TIMEOUT)
+                round_trip(&tx, &inner.pending_stage, request_id, frame, budget)
                     .await?
                     .map(DaemonResponse::StagedFiles)
                     .map_err(BusError::Staging)

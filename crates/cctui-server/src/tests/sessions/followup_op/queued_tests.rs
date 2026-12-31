@@ -29,6 +29,7 @@ async fn attach_to_source(f: &Fixture, name: &str, bytes: &'static [u8]) -> Stri
             name: name.to_owned(),
             bytes: bytes.into(),
             content_type: Some("text/plain".into()),
+            stored: None,
         }],
         &[],
     )

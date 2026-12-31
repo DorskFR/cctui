@@ -3004,7 +3004,7 @@ mod tests {
         // First upload stages report.pdf.
         let first = stage_mid_chat_files(
             &session_id,
-            &[BootstrapFile { name: "report.pdf".into(), content_b64: b64("one") }],
+            &[BootstrapFile { name: "report.pdf".into(), content_b64: b64("one"), blob: None }],
         )
         .expect("stage ok");
         assert_eq!(first, vec![dir.join("report.pdf").to_string_lossy().into_owned()]);
@@ -3013,8 +3013,8 @@ mod tests {
         let second = stage_mid_chat_files(
             &session_id,
             &[
-                BootstrapFile { name: "report.pdf".into(), content_b64: b64("two") },
-                BootstrapFile { name: "report.pdf".into(), content_b64: b64("three") },
+                BootstrapFile { name: "report.pdf".into(), content_b64: b64("two"), blob: None },
+                BootstrapFile { name: "report.pdf".into(), content_b64: b64("three"), blob: None },
             ],
         )
         .expect("stage ok");

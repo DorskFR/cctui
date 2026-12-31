@@ -38,9 +38,9 @@ use cctui_server_kernel::bus::{
 /// Timeout for a forwarded fire-and-forget command (the peer only has to drop
 /// the frame on a local channel).
 const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-/// Timeout for a forwarded stage-files round-trip: the peer's own in-bus wait
-/// is `STAGE_TIMEOUT` (30s), plus headroom for the upload body transfer.
-const STAGE_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
+/// What a forwarded stage-files round-trip gets on top of the peer's own in-bus
+/// wait, for the transfer of the upload body.
+const STAGE_FORWARD_HEADROOM: std::time::Duration = std::time::Duration::from_secs(10);
 /// Timeout for a forwarded list-dirs round-trip (peer waits 3s).
 const LIST_DIRS_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 /// Timeout for a forwarded session-diagnose round-trip (peer waits 10s).
@@ -709,10 +709,11 @@ impl Transport for PeerHttpTransport {
         };
         let target = Target::machine(machine, session.as_deref());
         let (request, timeout) = match request {
-            DaemonRequest::StageFiles { adapter_id, local_id, uploads } => (
-                RouteRequest::DaemonStageFiles { machine, adapter_id, local_id, uploads },
-                STAGE_FORWARD_TIMEOUT,
-            ),
+            DaemonRequest::StageFiles { adapter_id, local_id, uploads } => {
+                let budget =
+                    cctui_server_kernel::bus::stage_timeout(&uploads) + STAGE_FORWARD_HEADROOM;
+                (RouteRequest::DaemonStageFiles { machine, adapter_id, local_id, uploads }, budget)
+            }
             DaemonRequest::ListDirs { path } => {
                 (RouteRequest::DaemonListDirs { machine, path }, LIST_DIRS_FORWARD_TIMEOUT)
             }

@@ -2386,6 +2386,7 @@ mod tests {
             .route("/api/v1/sessions/{id}/messages", axum::routing::get(bound))
             .route("/api/v1/sessions", axum::routing::get(bound))
             .route("/api/v1/daemon/sessions/{id}/limits", axum::routing::get(bound))
+            .route("/api/v1/daemon/sessions/{id}/blobs/{hash}", axum::routing::get(bound))
             .route("/api/v1/plugins/{id}/backend/{*path}", axum::routing::get(bound))
             .route("/api/v1/ws", axum::routing::get(bound))
             .route("/metrics", axum::routing::get(bound))
@@ -2954,6 +2955,10 @@ mod tests {
         assert_eq!(gated_status(&app, "GET", &limits(&own), worker).await, 200);
         assert_eq!(gated_status(&app, "GET", &limits(&grandchild), worker).await, 200);
         assert_eq!(gated_status(&app, "GET", &limits(&format!("other-{uid}")), worker).await, 403);
+        // Workers share machines, so the machine alone must not open a file.
+        let file = |id: &str| format!("/api/v1/daemon/sessions/{id}/blobs/{}", "a".repeat(64));
+        assert_eq!(gated_status(&app, "GET", &file(&own), worker).await, 200);
+        assert_eq!(gated_status(&app, "GET", &file(&format!("other-{uid}")), worker).await, 403);
         assert_eq!(gated_status(&app, "POST", "/api/v1/sessions/dispatch", worker).await, 403);
         assert_eq!(gated_status(&app, "POST", "/api/v1/sessions/spawn", worker).await, 403);
     }
