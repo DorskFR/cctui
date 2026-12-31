@@ -14,7 +14,10 @@ use uuid::Uuid;
 
 use super::config::launch_overrides;
 use super::diagnose::{DiagnoseRings, stderr_tail};
-use super::notifications::{retry_notice, transient_turn_failure, turn_failed};
+use super::notifications::{
+    ends_outage, retried_error, retry_notice, transient_turn_failure, trying_again_notice,
+    turn_failed,
+};
 use super::registry::{
     CodexLiveSnapshot, SessionCommand, SessionRecord, claim_for_resume, forget_interrupts,
     register_interrupts, release_live,
@@ -230,6 +233,19 @@ struct EventLoop<'a> {
     thread: ThreadState,
     sandbox_notice_sent: bool,
     turn_retry: TurnRetry,
+    outage: Outage,
+}
+
+/// The row's `activity` while Codex repeats a request that failed.
+const TRYING_AGAIN: &str = "trying again";
+
+/// Requests Codex repeats by itself, for as long as they fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outage {
+    None,
+    /// A thread taken up again: its row may still say [`TRYING_AGAIN`].
+    MaybeOnRow,
+    Told,
 }
 
 /// Backoff between automatic re-prompts after transient turn failures; its
@@ -302,6 +318,11 @@ impl<'a> EventLoop<'a> {
             thread: ThreadState::default(),
             sandbox_notice_sent: false,
             turn_retry: TurnRetry::default(),
+            outage: if matches!(session.launch, SessionLaunch::Resume { .. }) {
+                Outage::MaybeOnRow
+            } else {
+                Outage::None
+            },
         }
     }
 
@@ -670,6 +691,8 @@ impl<'a> EventLoop<'a> {
         if self.is_subagent_notification(&value) {
             return Ok(Flow::Continue);
         }
+        // Before the turn's own end is reported, whose verdict must stand.
+        self.note_outage(&value).await;
         if let Some(ev) = turn_lifecycle(&value) {
             self.on_turn_lifecycle(&ev, turn_failed(&value)).await;
             if matches!(ev, TurnLifecycle::Completed { .. }) {
@@ -688,6 +711,28 @@ impl<'a> EventLoop<'a> {
                 Ok(Flow::Continue)
             }
         }
+    }
+
+    /// One notice for each outage: Codex reports every try.
+    async fn note_outage(&mut self, value: &Value) {
+        let activity = if let Some(error) = retried_error(value) {
+            if self.outage == Outage::Told {
+                return;
+            }
+            self.outage = Outage::Told;
+            self.events().send(trying_again_notice(&self.thread.local_id, &error)).await.ok();
+            TRYING_AGAIN
+        } else if self.outage != Outage::None && ends_outage(value) {
+            self.outage = Outage::None;
+            ""
+        } else {
+            return;
+        };
+        self.send_status(StatusFields {
+            activity: Some(activity.to_owned()),
+            ..StatusFields::default()
+        })
+        .await;
     }
 
     async fn ask_resolved(&self) {
@@ -1917,6 +1962,58 @@ done
             state,
             ("working".to_owned(), Some(crate::childwatch::TURN_RETRYING.to_owned())),
             "neither done nor failed while the retry is due"
+        );
+    }
+
+    /// The `error` frame is as codex 0.180.0 sends it for each try while its
+    /// model server is out of reach.
+    #[tokio::test]
+    async fn an_outage_is_told_once_and_leaves_the_row_when_it_is_over() {
+        let failed_try = concat!(
+            r#"echo '{"method":"error","params":{"error":{"message":"Reconnecting... waiting "#,
+            r#"for network","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":"#,
+            r#"null}},"additionalDetails":"Connection failed: error sending request"},"#,
+            r#""willRetry":true,"threadId":"t-1","turnId":"u"}}'; "#,
+        );
+        let item = |kind: &str| {
+            format!(
+                r#"echo '{{"method":"item/started","params":{{"threadId":"t-1","turnId":"u","item":{{"id":"i","type":"{kind}"}}}}}}'; "#
+            )
+        };
+        let turn = [
+            r#"echo '{"method":"turn/started","params":{"threadId":"t-1","turn":{"id":"u"}}}'; "#,
+            failed_try,
+            &item("userMessage"),
+            failed_try,
+            &item("agentMessage"),
+            failed_try,
+            r#"echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"id":"u","#,
+            r#""items":[],"status":"failed","error":{"message":"over"}}}}'"#,
+        ]
+        .concat();
+        let (_dir, bin) = fake_codex(&turn_server_script(&turn));
+        let (mut rx, shutdown) = send_to_live_session(bin, message("hi", None)).await;
+        let mut notices = Vec::new();
+        let mut row = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while row.last().is_none_or(|last| last != "failure") {
+                match rx.recv().await.expect("the session lives") {
+                    AdapterEvent::Message { payload, .. } if payload["type"] == "codexNotice" => {
+                        notices.push(payload["text"].as_str().unwrap_or_default().to_owned());
+                    }
+                    AdapterEvent::Status { activity: Some(activity), .. } => row.push(activity),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the turn's end within 10s, after {row:?} and {notices:?}"));
+        shutdown.cancel();
+        assert_eq!(row, ["trying again", "", "trying again", "", "failure"]);
+        assert_eq!(notices.len(), 2, "one for each outage: {notices:?}");
+        assert!(
+            notices[0].contains("waiting for network (Connection failed: error sending request)"),
+            "{notices:?}"
         );
     }
 
