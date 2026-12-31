@@ -90,6 +90,7 @@ fn daemon_response(response: DaemonResponse) -> RouteResponse {
         DaemonResponse::File(file) => RouteResponse::File { file },
         DaemonResponse::Diagnose(report) => RouteResponse::Diagnose { report },
         DaemonResponse::TranscriptAudit(report) => RouteResponse::TranscriptAudit { report },
+        DaemonResponse::Answered(answered) => RouteResponse::Answered { answered },
     }
 }
 
@@ -155,6 +156,7 @@ const fn route_op(request: &RouteRequest) -> &'static str {
         RouteRequest::DaemonReadFile { .. } => "daemon_read_file",
         RouteRequest::DaemonDiagnose { .. } => "daemon_diagnose",
         RouteRequest::DaemonTranscriptAudit { .. } => "daemon_transcript_audit",
+        RouteRequest::DaemonAnswer { .. } => "daemon_answer",
         RouteRequest::DispatcherCommand { .. } => "dispatcher_command",
         RouteRequest::DispatcherRequest { .. } => "dispatcher_request",
     }
@@ -213,6 +215,16 @@ async fn deliver_local(state: &AppState, request: RouteRequest) -> Result<RouteR
             .request_daemon_local(machine, DaemonRequest::TranscriptAudit { dry_run })
             .await
             .map(daemon_response),
+        RouteRequest::DaemonAnswer { machine, session, within } => {
+            let request = DaemonRequest::Answer { session: session.clone(), within };
+            match session {
+                Some(session) => {
+                    state.bus.request_daemon_local_for_session(machine, &session, request).await
+                }
+                None => state.bus.request_daemon_local(machine, request).await,
+            }
+            .map(daemon_response)
+        }
         RouteRequest::DispatcherCommand { dispatcher, frame } => {
             state.bus.command_dispatcher_local(dispatcher, frame).await.map(|()| RouteResponse::Ok)
         }

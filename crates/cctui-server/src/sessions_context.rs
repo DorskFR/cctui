@@ -710,7 +710,6 @@ impl ChildExecutionContext for AppState {
         child: Uuid,
         mut spec: cctui_proto::adapter::SessionSpec,
     ) -> Result<(), AppError> {
-        use cctui_server_dispatch::launch::launch_durable;
         cctui_server_sessions::routes::spawn_child::apply_template(
             &self.pool,
             &child.to_string(),
@@ -735,9 +734,10 @@ impl ChildExecutionContext for AppState {
             spec,
             failed,
             route_session: Some(parent.session_id.clone()),
+            answer_within: cctui_server_kernel::bus::PATIENT_ANSWER_TIMEOUT,
         };
         let machine = parent.machine_uuid;
-        match launch_durable(&self.core, actor, spawn).await {
+        match launch_child(&self.core, actor, spawn).await {
             Ok(()) => Ok(()),
             Err(LaunchError::Storage(error)) => Err(AppError::Db(error)),
             Err(LaunchError::Policy(detail)) => {
@@ -754,6 +754,37 @@ impl ChildExecutionContext for AppState {
             )),
         }
     }
+}
+
+/// How long a child's start waits for its machine: longer than a daemon takes to notice that its
+/// connection is dead and to make a new one.
+const CHILD_LINE_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+
+/// The agent that asks runs on the same machine, so its connection comes back: the start waits for
+/// it inside the call.
+async fn launch_child(
+    core: &crate::core_state::CoreState,
+    actor: Uuid,
+    spawn: MachineSpawn,
+) -> Result<(), LaunchError> {
+    use cctui_server_dispatch::launch::{launch_durable, wait_for_line};
+    let (machine, route) = (spawn.machine_id, spawn.route_session.clone());
+    let until = tokio::time::Instant::now() + CHILD_LINE_WAIT;
+    wait_for_line(&core.bus, machine, route.as_deref(), until, |_| true).await;
+    match launch_durable(core, actor, spawn.clone()).await {
+        Err(LaunchError::Unconfirmed) => {}
+        settled => return settled,
+    }
+    let again = |line: &cctui_server_kernel::bus::Answered| line.knows_repeats;
+    if wait_for_line(&core.bus, machine, route.as_deref(), until, again).await {
+        match launch_durable(core, actor, spawn).await {
+            Err(LaunchError::Unconfirmed) => {}
+            settled => return settled,
+        }
+    }
+    // The daemon may have it: the launch deadline says so if it never answers.
+    Ok(())
 }
 
 impl cctui_server_dispatch::child_exec::ChildArchiveContext for AppState {

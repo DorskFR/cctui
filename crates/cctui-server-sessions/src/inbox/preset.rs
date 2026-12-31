@@ -808,10 +808,16 @@ async fn spawn<S: SessionsContext>(
         Err(outcome) => return Ok(outcome),
     };
     crate::preset_runs::remember(state.pool(), batch_id, preset.id, &preset.name).await;
-    let sent =
-        crate::routes::spawn::try_dispatch_spawn_as(state, &ctx, req, files, raw_files, batch_id)
-            .await;
-    let (outcome, launched) = match sent {
+    let sent = crate::routes::spawn::try_dispatch_spawn_as(
+        state,
+        &ctx,
+        req,
+        files,
+        raw_files,
+        crate::routes::spawn::Ids::patient(batch_id),
+    )
+    .await;
+    let (outcome, launched) = match crate::routes::spawn::or_sent(sent) {
         Ok((_, Json(launched))) => {
             set_spawn(state.pool(), lane.id, Some(batch_id)).await?;
             let session_id =
@@ -885,7 +891,7 @@ async fn track_followup<S: SessionsContext>(
             crate::followup_op::watch(state, op);
             Ok(())
         }
-        (Outcome::Retry(error) | Outcome::Dead(error), None) => {
+        (Outcome::Retry(error) | Outcome::Wait(error) | Outcome::Dead(error), None) => {
             crate::followup_op::fail(state, op, error).await.map(|_| ())
         }
         (Outcome::Delivered { .. } | Outcome::Sent { .. } | Outcome::Skip, None) => {

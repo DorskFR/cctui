@@ -64,6 +64,8 @@ pub enum Outcome {
     /// Not attempted: the events go back to pending with no attempt counted.
     Skip,
     Retry(String),
+    /// The machine is not there: tried again soon, with no attempt counted.
+    Wait(String),
     /// The attempt may have landed: retried under the same `batch_id`.
     RetryKept(String),
     Dead(String),
@@ -248,6 +250,10 @@ async fn settle<S: SessionsContext>(
         }
         Outcome::Skip => {
             claim::defer(pool, held).await?;
+            None
+        }
+        Outcome::Wait(why) => {
+            claim::wait(pool, held, &why).await?;
             None
         }
         Outcome::Dead(reason) => {

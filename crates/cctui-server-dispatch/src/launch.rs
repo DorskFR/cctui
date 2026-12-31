@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use uuid::Uuid;
 
-use cctui_server_kernel::bus::{Bus, BusError};
+use cctui_server_kernel::bus::{Answered, Bus, BusError, PATIENT_ANSWER_TIMEOUT};
 use cctui_server_kernel::commands::{
     CommandWaiters, EARLY_VERDICT_WAIT, PendingCommand, await_early_verdict, track_command,
     wait_for_verdict,
@@ -31,7 +31,51 @@ impl Drop for LaunchWaiter<'_> {
     }
 }
 
+/// Whether the machine is there to take a start. A connection that died counts as open for
+/// another minute, and what is sent into it is lost.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine))]
+async fn line(
+    bus: &Bus,
+    machine: Uuid,
+    session: Option<&str>,
+    within: std::time::Duration,
+) -> Result<Answered, LaunchError> {
+    bus.daemon_answers(machine, session, within).await.map_err(|error| match error {
+        BusError::NoDaemon(_) => LaunchError::Delivery(error),
+        error => {
+            tracing::info!(machine_id = %machine, %error, "the machine does not answer");
+            LaunchError::NoAnswer
+        }
+    })
+}
+
+/// Waits until `until` for a connection that answers and is `fit`.
+#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine))]
+pub async fn wait_for_line(
+    bus: &Bus,
+    machine: Uuid,
+    session: Option<&str>,
+    until: tokio::time::Instant,
+    fit: impl Fn(&Answered) -> bool,
+) -> bool {
+    loop {
+        if line(bus, machine, session, PATIENT_ANSWER_TIMEOUT)
+            .await
+            .is_ok_and(|answered| fit(&answered))
+        {
+            return true;
+        }
+        if tokio::time::Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+}
+
 /// Track, deliver and await an immediate refusal using the shared deadline.
+///
+/// Delivered means that the daemon answered on the same connection before and after the
+/// start: see [`cctui_server_kernel::bus::DaemonRequest::Answer`].
 ///
 /// The host authorizes and prepares inputs before calling this service. A send
 /// failure removes pending metadata; after delivery it remains for daemon event
@@ -48,7 +92,15 @@ pub async fn launch_machine(
     waiters: &CommandWaiters,
     spawn: MachineSpawn,
 ) -> Result<(), LaunchError> {
-    let MachineSpawn { machine_id, command_id, token_key, spec, failed, route_session } = spawn;
+    let MachineSpawn {
+        machine_id,
+        command_id,
+        token_key,
+        spec,
+        failed,
+        route_session,
+        answer_within,
+    } = spawn;
     let frame = DaemonFrameDown::Command {
         adapter_id: spec.adapter_id.as_str().to_owned(),
         command: Box::new(AdapterCommand::Spawn {
@@ -58,10 +110,12 @@ pub async fn launch_machine(
         }),
         trace: None,
     };
+    let route = route_session.as_deref();
+    let before = line(bus, machine_id, route, answer_within).await?;
     let verdict = wait_for_verdict(waiters, command_id);
     let registration = LaunchWaiter { waiters, command_id };
     track_command(pending, command_id, None, Some(failed));
-    let delivered = match route_session.as_deref() {
+    let delivered = match route {
         Some(session) => bus.command_daemon_for_session(machine_id, session, frame).await,
         None => bus.command_daemon(machine_id, frame).await,
     };
@@ -69,13 +123,23 @@ pub async fn launch_machine(
         pending.remove(&command_id);
         return Err(LaunchError::Delivery(error));
     }
-    let refusal = await_early_verdict(waiters, command_id, verdict, EARLY_VERDICT_WAIT).await;
+    let (refusal, after) = tokio::join!(
+        await_early_verdict(waiters, command_id, verdict, EARLY_VERDICT_WAIT),
+        line(bus, machine_id, route, answer_within),
+    );
     drop(registration);
-    refusal.map_or(Ok(()), |detail| Err(LaunchError::Refused(detail)))
+    match refusal {
+        Some(detail) => Err(LaunchError::Refused(detail)),
+        None if after.is_ok_and(|after| after.conn == before.conn || !after.conn.is_nil()) => Ok(()),
+        None => Err(LaunchError::Unconfirmed),
+    }
 }
 
 /// Persist a safe launch identity before delivering work. A lost HTTP waiter
 /// does not remove the durable record or authorize an automatic resubmission.
+///
+/// A start may come again under its `command_id` as long as its daemon was not heard on it:
+/// only for a daemon that [knows repeats](Answered::knows_repeats).
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -95,7 +159,9 @@ pub async fn launch_durable(
         })?;
     let carried = cctui_server_kernel::accounts_types::attach(&mut spawn.spec, rules)
         .map_err(LaunchError::Policy)?;
-    crate::machine_launches::prepare(state.pool(), command, actor, &spawn.failed).await?;
+    if !crate::machine_launches::prepare(state.pool(), command, actor, &spawn.failed).await? {
+        return Ok(());
+    }
     if let Some(mode) = spawn.spec.permission_mode {
         chosen_mode::keep(state.pool(), &spawn.failed.session_id, mode).await?;
     }
@@ -103,8 +169,10 @@ pub async fn launch_durable(
     let result =
         launch_machine(state.bus(), state.pending_commands(), state.command_waiters(), spawn).await;
     match &result {
-        Ok(()) => crate::machine_launches::delivered(state.pool(), command).await?,
-        Err(LaunchError::Delivery(error)) => {
+        Ok(()) | Err(LaunchError::Unconfirmed) => {
+            crate::machine_launches::delivered(state.pool(), command).await?;
+        }
+        Err(error @ (LaunchError::Delivery(_) | LaunchError::NoAnswer)) => {
             crate::machine_launches::delivery_failed(state.pool(), command, &error.to_string())
                 .await?;
         }
