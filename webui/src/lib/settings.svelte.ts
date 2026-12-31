@@ -1000,6 +1000,8 @@ class Settings {
   /** The server's copy was read here. Until then `base` is the cached copy this
    *  page started with, and nothing is saved over a row nobody has seen. */
   private read = false;
+  /** What was sent when the server refused a value in it. */
+  private refused: Record<string, unknown> | null = null;
   private retryIn = RELOAD_FIRST_MS;
   private reload: ReturnType<typeof setTimeout> | null = null;
   // Save indicator for the Settings screen: `pending` while a debounced PUT is
@@ -1071,6 +1073,7 @@ class Settings {
     this.state = mergeDefaults(null);
     this.base = snapshot(this.state);
     this.read = false;
+    this.refused = null;
     this.revision = undefined;
     this.retryIn = RELOAD_FIRST_MS;
     this.saveStatus = "idle";
@@ -1169,7 +1172,26 @@ class Settings {
     this.read = true;
     this.revision = revision;
     this.base = snapshot(this.state);
+    this.refused = null;
     this.keepOpen(false);
+  }
+
+  /** The changes made since the refused save, without what was refused. */
+  private sinceRefusal(now: Record<string, unknown>): Record<string, unknown> | null {
+    if (!this.refused || !this.base) return null;
+    const newer = mergeEdits(this.refused, now, this.base) as Record<string, unknown>;
+    const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+    return same(newer, this.base) || same(newer, now) ? null : newer;
+  }
+
+  /** `sent` was saved without the refused value: the page lets go of it, unless
+   *  something was changed meanwhile. */
+  private letGoOfRefused(whole: Record<string, unknown>, sent: Record<string, unknown>) {
+    if (JSON.stringify(snapshot(this.state)) !== JSON.stringify(whole)) return;
+    this.refused = null;
+    this.state = mergeDefaults(sent as Partial<SettingsState>);
+    this.writeCache();
+    this.applyDisplay();
   }
 
   /** Another tab saved since this one read, or this one never read: put this
@@ -1207,13 +1229,16 @@ class Settings {
       });
   }
 
-  private sendSave(keepalive = false, rebased = false) {
+  /** The server refuses a save whole. `newer`: once more, without the value it
+   *  refused before. */
+  private sendSave(keepalive = false, rebased = false, newer: Record<string, unknown> | null = null) {
     if (!this.read) {
       this.saveOnServerCopy(keepalive);
       return;
     }
     const person = this.person;
-    const sent = snapshot(this.state);
+    const whole = snapshot(this.state);
+    const sent = newer ?? whole;
     const body: SettingsPayload = {
       version: CURRENT_VERSION,
       data: sent as SettingsPayload["data"],
@@ -1226,6 +1251,8 @@ class Settings {
         if (person !== this.person) return;
         this.revision = saved?.revision;
         this.base = sent;
+        if (newer) this.letGoOfRefused(whole, sent);
+        else this.refused = null;
         this.keepOpen(false);
         // A later mutation re-armed the timer: stay pending for that one.
         if (this.saveTimer) return;
@@ -1240,8 +1267,17 @@ class Settings {
           return;
         }
         if (this.saveTimer) return;
+        const why = saveErrorMessage(e);
+        if (why !== null) {
+          const only = newer ? null : this.sinceRefusal(whole);
+          this.refused = whole;
+          if (only) {
+            this.sendSave(keepalive, rebased, only);
+            return;
+          }
+        }
         this.saveStatus = "error";
-        this.saveError = saveErrorMessage(e);
+        this.saveError = why;
         if (this.saveError !== null) this.keepOpen(false);
       });
   }
