@@ -19,6 +19,8 @@ use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::desk::SharedDesk;
+
 /// Longer than a browser goes on trying to reconnect.
 const KEEP: Duration = Duration::from_mins(15);
 const MAX_ID_LEN: usize = 64;
@@ -189,6 +191,8 @@ struct Ledger {
     left: Mutex<Instant>,
     /// What the last connection had not read out of a session's answer.
     rest: Mutex<Option<(String, Vec<String>)>>,
+    /// Whom the last connection talked with, and what of theirs waits.
+    desk: Mutex<Option<SharedDesk>>,
 }
 
 impl Ledger {
@@ -197,6 +201,7 @@ impl Ledger {
             dealt: tokio::sync::Mutex::default(),
             left: Mutex::new(Instant::now()),
             rest: Mutex::default(),
+            desk: Mutex::default(),
         })
     }
 
@@ -719,6 +724,11 @@ impl Claim {
 
     pub fn rest(&self) -> Option<(String, Vec<String>)> {
         lock(&self.ledger.rest).take()
+    }
+
+    /// Makes `desk` the one of this conversation; the one of the connection before.
+    pub fn desk(&self, desk: SharedDesk) -> Option<SharedDesk> {
+        lock(&self.ledger.desk).replace(desk)
     }
 
     pub fn taken_over(&self) -> CancellationToken {

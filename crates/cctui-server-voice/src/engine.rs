@@ -1584,6 +1584,8 @@ struct Engine<B: VoiceBackend> {
     dealt: u32,
     /// Whose waiting answers the browser knows of.
     waiting: Vec<String>,
+    /// It still shows what waited on the connection before.
+    waiting_stale: bool,
     /// The user has heard that a follow-up is starting.
     starting: bool,
     backend: Arc<B>,
@@ -1697,6 +1699,7 @@ impl<B: VoiceBackend> Engine<B> {
             dealt: 0,
             starting: false,
             waiting: Vec::new(),
+            waiting_stale: false,
             backend,
             prefs,
             claim,
@@ -2041,6 +2044,11 @@ impl<B: VoiceBackend> Engine<B> {
         // Of a reply under way, this connection saw no beginning: its next whole
         // block says what is missing.
         self.behind = again && self.under_way;
+        if !silent && let Some(desk) = self.desk.clone() {
+            if let Some(older) = claim.desk(desk.clone()) {
+                let _ = older;
+            }
+        }
         let rest = claim.rest();
         let utterances = claim.base();
         *self.claim.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(claim);
@@ -2055,6 +2063,21 @@ impl<B: VoiceBackend> Engine<B> {
         if let Some((session, lines)) = rest {
             self.handed_off(&session, String::new(), lines).await;
         }
+    }
+
+    /// What waited on the connection before waits on, for whoever goes on for its
+    /// session by now.
+    #[tracing::instrument(target = "otel", skip_all)]
+    #[allow(dead_code)]
+    async fn inherit(&self, desk: &SharedDesk, older: &SharedDesk) {
+        for id in at_desk(older, |d| d.heard_from()) {
+            if !at_desk(desk, |d| d.knows(&id))
+                && let Some(heir) = self.backend.heir(&id).await
+            {
+                at_desk(older, |d| d.supersede(&id, &heir.to));
+            }
+        }
+        at_desk(older, |older| at_desk(desk, |d| d.inherit(older)));
     }
 
     /// The connection is over and the call may not be: the next one reads the rest
@@ -2335,7 +2358,7 @@ impl<B: VoiceBackend> Engine<B> {
             return;
         };
         let sessions = at_desk(desk, |d| d.waiting());
-        if sessions != self.waiting {
+        if std::mem::take(&mut self.waiting_stale) || sessions != self.waiting {
             self.waiting.clone_from(&sessions);
             self.send(VoiceServerMsg::Waiting { sessions }).await;
         }
@@ -6369,6 +6392,63 @@ mod tests {
             next.quiet().await;
             assert_eq!(Mock::log(&next.mock.synthesized), rest, "the block comes late");
         }
+    }
+
+    /// A connection of the call "phone" with two sessions, "w" in focus.
+    async fn connection(conversations: &Arc<Conversations>, again: bool) -> (Harness, bool) {
+        let mut h = start(at_work(conversations), Prefs::default()).await;
+        let session =
+            |id: &str, name: &str| VoiceSession { id: id.into(), name: name.into(), voice: None };
+        let sessions = vec![session("w", "Work"), session("h", "Home")];
+        h.inbound.send(Inbound::Control(VoiceClientMsg::Roster { sessions })).await.unwrap();
+        let ticket = again.then(|| "1".to_owned());
+        h.inbound.send(join("phone", ticket, false)).await.unwrap();
+        let resumed = |f: &Outbound| matches!(f, Outbound::Control(VoiceServerMsg::Resumed { .. }));
+        h.collect_until(resumed).await;
+        let marks = h.quiet().await.into_iter().filter_map(|f| match f {
+            Outbound::Control(VoiceServerMsg::Waiting { sessions }) => Some(sessions),
+            _ => None,
+        });
+        let marks: Vec<_> = marks.collect();
+        assert_eq!(marks.len(), usize::from(again), "the page is told once: {marks:?}");
+        (h, marks.last().is_some_and(|ids| ids == &["h"]))
+    }
+
+    async fn cut(h: Harness) {
+        let Harness { inbound, _task: task, .. } = h;
+        drop(inbound);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_waits_is_heard_after_a_lost_connection() {
+        for over in [true, false] {
+            let conversations = Arc::new(Conversations::default());
+            let (mut before, _) = connection(&conversations, false).await;
+            before.signals.send(of("h", Signal::Text("It is done.".into()))).await.unwrap();
+            if over {
+                before.signals.send(of("h", Signal::TurnEnd)).await.unwrap();
+            }
+            before.quiet().await;
+            cut(before).await;
+            let (mut next, marked) = connection(&conversations, true).await;
+            assert_eq!(marked, over);
+            if !over {
+                next.signals.send(of("h", Signal::TurnEnd)).await.unwrap();
+                next.quiet().await;
+            }
+            let focus = VoiceClientMsg::Focus { session_id: "h".into() };
+            next.inbound.send(Inbound::Control(focus)).await.unwrap();
+            next.collect_until(|f| *f == Outbound::Audio(Bytes::from_static(b"It is done."))).await;
+            cut(next).await;
+            assert!(!connection(&conversations, true).await.1, "heard once");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mark_goes_when_a_server_has_lost_the_answer() {
+        let (_, marked) = connection(&Arc::default(), true).await;
+        assert!(!marked, "told all the same, with none");
     }
 
     #[tokio::test]

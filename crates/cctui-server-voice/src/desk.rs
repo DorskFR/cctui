@@ -2265,6 +2265,54 @@ impl Desk {
         }
     }
 
+    /// Whose answers wait here, or are being written.
+    #[must_use]
+    pub fn heard_from(&self) -> Vec<String> {
+        let waiting = self.waiting.iter().map(|w| &w.from.id);
+        let mut ids: Vec<String> = waiting.chain(self.drafts.keys()).cloned().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// Takes over from the desk of the connection before what waits to be heard,
+    /// and what is known of the turns that still run.
+    pub fn inherit(&mut self, older: &mut Self) {
+        if !self.fixed {
+            for session in std::mem::take(&mut older.known) {
+                if !self.known.iter().any(|s| s.id == session.id) {
+                    self.known.push(session);
+                }
+            }
+        }
+        for (id, text) in older.hushed.drain() {
+            self.hushed.entry(id).or_insert(text);
+        }
+        for (id, prompt) in older.begun.drain() {
+            self.begun.entry(id).or_insert(prompt);
+        }
+        for (id, text) in older.drafts.drain() {
+            if self.knows(&id) {
+                self.drafts.entry(id).or_insert(text);
+            }
+        }
+        let newer = std::mem::take(&mut self.waiting);
+        for Waiting { from, text } in older.waiting.drain(..).chain(newer) {
+            if from.id == self.focus.id || !self.knows(&from.id) {
+                continue;
+            }
+            match self.waiting.iter_mut().find(|w| w.from.id == from.id) {
+                Some(before) => {
+                    before.text.push('\n');
+                    before.text.push_str(&text);
+                }
+                None => self.waiting.push_back(Waiting { from, text }),
+            }
+        }
+        self.unannounced.extend(older.unannounced.drain(..));
+        self.hinted |= older.hinted;
+    }
+
     /// Its turn is over: the answer waits, after an older one.
     pub fn done(&mut self, id: &str) {
         let draft = self.drafts.remove(id);
