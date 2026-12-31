@@ -2,6 +2,8 @@
 	import { renderMarkdown } from '#lib/markdown.ts';
 	import { Button, Card, Heading, Text, Textarea } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
+	import { toasts } from '#lib/toast.svelte.ts';
+	import { answerGuard } from './conversation/answerGuard';
 
 	let {
 		plan,
@@ -18,6 +20,16 @@
 		 * picks and falls back to dismiss-then-reply for free text. */
 		onsubmit: (text: string, picks: number[][] | null) => void;
 	} = $props();
+
+	let text = $state<HTMLElement>();
+	let whole = $state(false);
+	const unread = {
+		text: () => text,
+		open: () => {
+			whole = true;
+			toasts.info(m.permission_read_first());
+		}
+	};
 
 	// The continuation options, mirroring the ExitPlanMode PTY prompt order.
 	// 1-3 are digit-answerable picks; "refine" opens the free-text field.
@@ -57,6 +69,7 @@
 	}
 </script>
 
+<div class="guard" use:answerGuard={unread}>
 <Card
 	tone={live ? 'attention' : 'neutral'}
 	surface={live ? 'base' : 'raised'}
@@ -65,11 +78,15 @@
 	style="margin:var(--sp-2) 0{live ? '' : ';opacity:0.7'}"
 >
 	<Heading level={3} size="sm">{m.plan_heading()}</Heading>
-	<div class="plan-body">{@html renderMarkdown(plan)}</div>
+	<div class="plan-body" class:whole bind:this={text}>{@html renderMarkdown(plan)}</div>
 	{#if live}
 		<div class="opts">
 			{#each OPTIONS as o (o.pick)}
-				<Button variant={o.pick === 2 ? 'default' : 'primary'} onclick={() => choose(o)}>
+				<Button
+					variant={o.pick === 2 ? 'default' : 'primary'}
+					data-approves={o.pick === 2 ? undefined : true}
+					onclick={() => choose(o)}
+				>
 					{o.label}
 				</Button>
 				{#if o.pick === 0}
@@ -97,8 +114,12 @@
 		<Text as="div" tone="muted" size="xs" italic>{m.plan_answered()}</Text>
 	{/if}
 </Card>
+</div>
 
 <style>
+	.guard {
+		display: contents;
+	}
 	.plan-body {
 		border: 1px solid var(--border);
 		border-radius: var(--r-sm);
@@ -107,6 +128,9 @@
 		max-height: 480px;
 		overflow-y: auto;
 		overflow-x: hidden;
+	}
+	.whole {
+		max-height: none;
 	}
 	.opts {
 		display: flex;

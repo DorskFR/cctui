@@ -1299,6 +1299,7 @@
 	"permission_allow": "Autoriser",
 	"permission_badge": "permission",
 	"permission_deny": "Refuser",
+	"permission_read_first": "Lisez d'abord : tout le texte est maintenant ouvert.",
 	"trust_badge": "confiance du dossier",
 	"trust_question": "Claude demande s'il faut faire confiance à {cwd}",
 	"trust_question_unknown": "Claude demande s'il faut faire confiance au dossier de cette session",
