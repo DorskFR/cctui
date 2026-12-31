@@ -600,6 +600,11 @@ pub enum AdapterEvent {
         local_id: String,
         request_id: String,
     },
+    /// The addressed request was already gone when the decision reached the daemon.
+    PermissionNotPending {
+        local_id: String,
+        request_id: String,
+    },
     /// The permission requests of this machine that hooks still wait on, said once after a connect
     /// and after the start of a session. A hook's card of the session that is not among them has
     /// nobody left to answer.
@@ -746,6 +751,9 @@ fn codex_adapter_id() -> String {
 /// folder-trust dialog, with `input` `{"cwd": …}`. Allowing accepts the
 /// dialog; denying stops the session.
 pub const WORKSPACE_TRUST_TOOL: &str = "WorkspaceTrust";
+
+/// A permission card whose dialog can only be answered in the harness.
+pub const TERMINAL_PERMISSION_TOOL: &str = "Answer in the terminal";
 
 /// Why a daemon refuses the picks of a prompt that is no longer open. The webui compares
 /// this text: `ANSWERED_ALREADY` in `webui/src/lib/ws/delivery.ts`.

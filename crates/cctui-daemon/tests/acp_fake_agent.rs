@@ -1247,6 +1247,10 @@ mod scenarios {
             .await?;
         let local_id =
             started(&events).ok_or_else(|| anyhow::anyhow!("no SessionStarted"))?.to_owned();
+        let Some(AdapterEvent::PermissionRequest { request_id: live_request, .. }) = events.last()
+        else {
+            unreachable!()
+        };
         h.send(AdapterCommand::Interrupt {
             local_id: local_id.clone(),
             command_id: Some(INTERRUPT),
@@ -1258,7 +1262,7 @@ mod scenarios {
             "interrupt acked: {rest:#?}"
         );
         anyhow::ensure!(
-            rest.iter().any(|e| matches!(e, AdapterEvent::PermissionResolved { request_id, .. } if request_id == "call-1")),
+            rest.iter().any(|e| matches!(e, AdapterEvent::PermissionResolved { request_id, .. } if request_id == live_request)),
             "the permission card drops: {rest:#?}"
         );
         let answer = answered(&rest).ok_or_else(|| anyhow::anyhow!("no echo: {rest:#?}"))?;
@@ -1456,7 +1460,7 @@ mod scenarios {
         else {
             unreachable!()
         };
-        anyhow::ensure!(request_id == "call-1", "request id is the tool call id: {request_id}");
+
         anyhow::ensure!(tool == "read", "tool from kind: {tool}");
         anyhow::ensure!(input["path"] == ".", "raw input: {input}");
         h.send(AdapterCommand::PermissionResponse {

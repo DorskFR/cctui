@@ -146,16 +146,6 @@ async fn waits_on(sock: &std::path::Path, short: &str) -> Option<String> {
     (!job.dying && job.tempo.as_deref() == Some("blocked")).then_some(job.needs).flatten()
 }
 
-/// Whether `short`'s live roster entry still waits on the tool prompt `needs`.
-/// The last poll may be two seconds old, and the next prompt already up.
-pub(super) async fn still_needs(sock: &std::path::Path, short: &str, needs: &str) -> bool {
-    listed(sock, short, |job| {
-        job.tempo.as_deref() == Some("blocked")
-            && job.needs.as_deref().is_some_and(|n| n.trim() == needs)
-    })
-    .await
-}
-
 async fn listed(
     sock: &std::path::Path,
     short: &str,
@@ -2284,38 +2274,36 @@ mod hookless_form_tests {
 
     /// Answer `request` while the last poll saw the prompt for `rm` and the
     /// screen now shows `live_needs`.
-    async fn approve(request: &str, live_needs: &'static str) -> (anyhow::Result<()>, Vec<u8>) {
+    async fn answer(
+        request: &str,
+        allow: bool,
+        live_needs: &'static str,
+    ) -> (anyhow::Result<()>, Vec<u8>) {
         let (mut driver, _events) = super::super::test_support::driver();
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("control.sock");
         let short = format!("s-{}", uuid::Uuid::new_v4());
         driver.short_by_session.insert("sess".into(), short.clone());
-        let seen = Some("approve Bash: rm -rf build");
+        let seen = Some("approve Bash: cargo test");
         driver.reconcile_permission(&short, "sess", Some("blocked"), seen, None).await;
         let request = request.replace("SHORT", &short);
         let (server, _ops, typed) = fake_daemon(&sock, short, Some(live_needs));
-        let answered = driver.answer_permission(&sock, "sess", &request, true).await;
+        let answered = driver.answer_permission(&sock, "sess", &request, allow).await;
         server.abort();
         let typed = typed.lock().unwrap().clone();
         (answered, typed)
     }
 
     #[tokio::test]
-    async fn an_approval_only_reaches_the_prompt_it_was_given_for() {
-        let (rm, test) = ("approve Bash: rm -rf build", "approve Bash: cargo test");
-        let (answered, typed) = approve("SHORT#perm1", rm).await;
-        answered.unwrap();
-        assert_eq!(typed, b"1\r");
-
-        // The card of a hook that died with the daemon before this one.
-        let (answered, typed) = approve("sess-4242", rm).await;
-        assert!(answered.unwrap_err().to_string().contains("no key was sent"));
-        assert!(typed.is_empty(), "the click on one card approved another command: {typed:?}");
-
-        // Its own prompt was answered in the terminal a moment ago.
-        let (answered, typed) = approve("SHORT#perm1", test).await;
-        assert!(answered.is_err());
-        assert!(typed.is_empty(), "the next prompt was approved unseen: {typed:?}");
+    async fn roster_text_does_not_authorize_terminal_input() {
+        let prompt = "approve Bash: cargo test";
+        for allow in [true, false] {
+            for request in ["SHORT#perm1", "SHORT#perm0", "unknown"] {
+                let (answered, typed) = answer(request, allow, prompt).await;
+                assert!(answered.unwrap_err().to_string().contains("no key was sent"));
+                assert!(typed.is_empty());
+            }
+        }
     }
 
     #[tokio::test]
@@ -2336,7 +2324,7 @@ mod hookless_form_tests {
     }
 
     #[tokio::test]
-    async fn a_prompt_whose_answer_did_not_get_through_is_raised_again() {
+    async fn a_terminal_only_card_stays_pending_after_a_remote_answer() {
         let (mut driver, mut events) = super::super::test_support::driver();
         let needs = Some("approve Bash: rm -rf build");
         driver.short_by_session.insert("sess".into(), "s".to_owned());
@@ -2355,56 +2343,7 @@ mod hookless_form_tests {
                 _ => None,
             })
             .collect();
-        let id = |n: u8| format!("s#perm{n}");
-        assert_eq!(seen, [("asked", id(1)), ("closed", id(1)), ("asked", id(2))]);
-    }
-
-    #[tokio::test]
-    async fn an_answered_prompt_takes_no_second_answer() {
-        let (mut driver, _events) = super::super::test_support::driver();
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("control.sock");
-        let short = format!("s-{}", uuid::Uuid::new_v4());
-        driver.short_by_session.insert("sess".into(), short.clone());
-        let needs = Some("approve Write: notes.md");
-        let (server, _ops, typed) = fake_daemon(&sock, short.clone(), needs);
-        let id = format!("{short}#perm1");
-        driver.reconcile_permission(&short, "sess", Some("blocked"), needs, None).await;
-        driver.answer_permission(&sock, "sess", &id, true).await.unwrap();
-        let again = driver.answer_permission(&sock, "sess", &id, true).await;
-        server.abort();
-        assert!(again.unwrap_err().to_string().contains("answered already"));
-        assert_eq!(*typed.lock().unwrap(), b"1\r", "a second device approved the next prompt");
-    }
-
-    #[tokio::test]
-    async fn the_next_prompt_with_the_same_text_gets_a_card_and_keys_only_on_a_menu() {
-        let menu = " Do you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. No\r\n";
-        let input = "\x1b[2J\x1b[1;1H\u{256d}\x1b[2;1H\u{2502} > a draft \u{2502}\x1b[3;1H\u{2570}";
-        for (screen, open) in [(menu, true), (input, false), ("  Read(foo.rs)\r\n", false)] {
-            let (mut driver, _events) = super::super::test_support::driver();
-            let dir = tempfile::tempdir().unwrap();
-            let sock = dir.path().join("control.sock");
-            let short = format!("s-{}", uuid::Uuid::new_v4());
-            driver.short_by_session.insert("sess".into(), short.clone());
-            let needs = Some("approve Write: notes.md");
-            let (server, _ops, typed) = fake_screen(&sock, short.clone(), needs, screen);
-            let id = |n: u8| format!("{short}#perm{n}");
-
-            driver.reconcile_permission(&short, "sess", Some("blocked"), needs, None).await;
-            driver.answer_permission(&sock, "sess", &id(1), true).await.unwrap();
-            tokio::time::sleep(super::super::ANSWER_SETTLES * 2).await;
-            driver.reconcile_permission(&short, "sess", Some("blocked"), needs, None).await;
-            let answered = driver.answer_permission(&sock, "sess", &id(2), true).await;
-            assert_eq!(answered.is_ok(), open, "{screen:?}: {answered:?}");
-            let keys: &[u8] = if open { b"1\r1\r" } else { b"1\r" };
-            assert_eq!(*typed.lock().unwrap(), keys, "{screen:?}");
-
-            tokio::time::sleep(super::super::ANSWER_SETTLES * 3).await;
-            driver.reconcile_permission(&short, "sess", Some("blocked"), needs, None).await;
-            assert_eq!(driver.pending_perms[&short].request_id, id(3), "{screen:?}");
-            server.abort();
-        }
+        assert_eq!(seen, [("asked", "s#perm1".to_owned())]);
     }
 
     #[tokio::test]
