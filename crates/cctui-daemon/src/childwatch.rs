@@ -160,6 +160,12 @@ struct WatchState {
     stopped_at: Option<Instant>,
 }
 
+impl WatchState {
+    const fn at_prompt(&self) -> bool {
+        matches!(self.blocked_kind, Some(BlockKind::Ask | BlockKind::Plan | BlockKind::Permission))
+    }
+}
+
 struct Watch {
     state: WatchState,
     registered_at: Instant,
@@ -386,11 +392,7 @@ fn humanize_tokens(n: u64) -> String {
 
 fn queued_behind(state: &WatchState) -> Option<&'static str> {
     state.awaiting_prompt.as_ref()?;
-    let asks = state.prompt_open
-        || matches!(
-            state.blocked_kind,
-            Some(BlockKind::Ask | BlockKind::Plan | BlockKind::Permission)
-        );
+    let asks = state.prompt_open || state.at_prompt();
     Some(if asks {
         "a prompt the child has open: it goes on once that is answered, a question only by the user"
     } else {
@@ -931,8 +933,12 @@ const fn clear_text_tail(w: &mut Watch) {
 }
 
 fn set_blocked(w: &mut Watch, kind: BlockKind, reason: String) {
-    w.state.blocked = Some(reason);
-    w.state.blocked_kind = Some(kind);
+    // Claude Code's own "blocked" follows the prompt it stands at in the same
+    // poll; taking it over would hide from the parent that a prompt is open.
+    if kind != BlockKind::Status || !w.state.at_prompt() {
+        w.state.blocked = Some(reason);
+        w.state.blocked_kind = Some(kind);
+    }
     w.state.done_since = None;
     // A pending prompt makes the text before it a preamble, not an answer; a
     // self-reported block leaves the answer standing.
@@ -1945,6 +1951,35 @@ mod tests {
             request_id: "req-1".into(),
         });
         assert!(h.snapshot().unwrap().blocked.is_none());
+    }
+
+    #[test]
+    fn a_blocked_status_behind_an_open_prompt_leaves_the_prompt_standing() {
+        let watch = Arc::new(ChildWatch::default());
+        let h = watch.register("child-1");
+        watch.observe(&started("child-1", None));
+        watch.observe(&AdapterEvent::PermissionRequest {
+            local_id: "child-1".into(),
+            request_id: "req-1".into(),
+            tool: "Folder to trust".into(),
+            input: json!(null),
+            options: Vec::new(),
+        });
+        watch.observe(&status("child-1", Some("blocked"), Some("blocked"), None));
+        assert_eq!(
+            h.snapshot().unwrap().pending_prompt(),
+            Some("permission: Folder to trust"),
+            "the parent still sees which prompt is open"
+        );
+        watch.observe(&AdapterEvent::PermissionResolved {
+            local_id: "child-1".into(),
+            request_id: "req-1".into(),
+        });
+        assert!(h.snapshot().unwrap().blocked.is_none());
+
+        watch.observe(&status("child-1", Some("blocked"), Some("blocked"), None));
+        let snap = h.snapshot().unwrap();
+        assert!(snap.blocked.is_some() && snap.pending_prompt().is_none());
     }
 
     #[test]
