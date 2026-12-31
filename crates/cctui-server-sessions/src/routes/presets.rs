@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use cctui_proto::api::presets::{LaunchPreset, LaunchPresetRequest, PresetRun, RepeatDraftRequest};
 
-use crate::auth::{AuthContext, Scope};
+use crate::auth::{AuthContext, KeyKind, Scope};
 use crate::context::SessionsContext;
 use crate::error::AppError;
 use crate::presets::store::{self, WriteError};
@@ -139,11 +139,14 @@ pub async fn repeat_draft<S: SessionsContext>(
 pub async fn run<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<KeyKind>>,
     Path(id): Path<Uuid>,
     headers: axum::http::HeaderMap,
 ) -> ApiResult<(StatusCode, Json<PresetRun>)> {
     ctx.requires(Scope::Spawn)
         .map_err(|code| AppError::new(code, "running a preset needs the spawn scope"))?;
+    let preset = store::get(state.pool(), ctx.owner_filter(), id).await?.ok_or_else(not_found)?;
+    crate::routes::spawn::refuse_wider(kind.as_deref(), &ctx, preset.permission_mode)?;
     let confirmed_machine = headers.get(SHARING_CONFIRM_HEADER).and_then(|v| v.to_str().ok());
     run_confirmed(&state, &ctx, id, confirmed_machine).await
 }

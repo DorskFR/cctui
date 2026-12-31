@@ -15,7 +15,7 @@ use cctui_server_dispatch::dispatchers::{
 use cctui_server_dispatch::routes::dispatch::redispatch;
 use cctui_server_dispatch::store::dispatch_records as records;
 use cctui_server_dispatch::worker_jobs;
-use cctui_server_kernel::auth::AuthContext;
+use cctui_server_kernel::auth::{AuthContext, KeyKind};
 use cctui_server_kernel::events::{Actor, Event, insert, kind};
 use sqlx::PgPool;
 use tokio::sync::mpsc;
@@ -316,11 +316,21 @@ fn server_with(pool: &PgPool, stub: &Arc<Stub>) -> AppState {
 
 async fn click(
     state: &AppState,
+    who: &(AuthContext, axum::http::HeaderMap),
+    sid: &str,
+) -> StatusCode {
+    click_as(None, state, who, sid).await
+}
+
+async fn click_as(
+    kind: Option<KeyKind>,
+    state: &AppState,
     (ctx, headers): &(AuthContext, axum::http::HeaderMap),
     sid: &str,
 ) -> StatusCode {
     let (ctx, headers) = (Extension(ctx.clone()), headers.clone());
-    match redispatch(State(state.clone()), ctx, headers, Path(sid.to_owned())).await {
+    let kind = kind.map(Extension);
+    match redispatch(State(state.clone()), ctx, kind, headers, Path(sid.to_owned())).await {
         Ok((code, _)) | Err((code, _)) => code,
     }
 }
@@ -359,6 +369,22 @@ async fn run_it_again_starts_exactly_one_job_and_closes_the_item() {
     assert_eq!(stub.started.lock().unwrap().len(), 1);
     assert_eq!(*stub.removed.lock().unwrap(), [format!("jobs/w/{sid}")]);
     assert_eq!(f.lost().await, Vec::<String>::new());
+    f.forget().await;
+}
+
+#[tokio::test]
+async fn a_machines_key_starts_no_freer_job_again_and_leaves_the_first_run() {
+    let Some(f) = Fixture::new("worker_jobs_again_machine").await else { return };
+    let user = super::dispatching_key(&f.pool, f.uid).await;
+    let sid = failed_job(&f, "a").await;
+    let stub = Arc::new(Stub::default());
+    let state = server_with(&f.pool, &stub);
+    let refused = click_as(Some(KeyKind::Machine), &state, &user, &sid).await;
+    assert_eq!(refused, StatusCode::FORBIDDEN);
+    assert!(stub.started.lock().unwrap().is_empty());
+    assert!(stub.removed.lock().unwrap().is_empty(), "the first run is left as it was");
+    assert_eq!(f.lost().await, std::slice::from_ref(&sid), "the item stays");
+    assert_eq!(click(&state, &user, &sid).await, StatusCode::ACCEPTED, "for the person to tap");
     f.forget().await;
 }
 

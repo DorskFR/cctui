@@ -46,7 +46,8 @@ async fn machine_key(w: &World, machine: Uuid) -> String {
         session_id: None,
         passkey_id: None,
     };
-    register_key(&w.pool, key, Grant::fixture([Scope::Read, Scope::Spawn], None)).await.unwrap();
+    let scopes = [Scope::Read, Scope::Spawn, Scope::Dispatch];
+    register_key(&w.pool, key, Grant::fixture(scopes, None)).await.unwrap();
     token
 }
 
@@ -175,7 +176,6 @@ impl Pair {
     fn crossings(&self) -> Vec<Step> {
         let say = |to: &str| json!({ "session_id": to, "message": "hello over there" });
         let ask = |to: &str| json!({ "session_id": to, "prompt": "go on" });
-        let child = json!({ "adapter": "claude-code", "prompt": "do it", "model": "opus" });
         let once = |machine: Uuid| {
             json!({ "action": "once", "machine": machine, "prompt": "do it", "at": "in 2 hours",
                     "timezone": "Asia/Tokyo" })
@@ -184,13 +184,7 @@ impl Pair {
             json!({ "action": "create", "name": name, "machine": machine, "prompt": "do it",
                     "times": "every day at 07:17", "timezone": "Asia/Tokyo" })
         };
-        let posing = |name, key: &String, session: &str| Step {
-            key: key.clone(),
-            ..self.tool(name, session, "spawn-child", child.clone())
-        };
         vec![
-            posing("start a session there, posing as one", &self.home_key, &self.d),
-            posing("the same from the other side", &self.other_key, &self.m),
             self.tool("write", &self.m, "message-peer", say(&self.d)),
             self.tool("write, other side", &self.d, "message-peer", say(&self.m)),
             self.reads("read", &self.m, &self.d, ""),
@@ -315,11 +309,8 @@ async fn a_parent_neither_answers_nor_archives_across_the_border() {
     p.w.gone().await;
 }
 
-/// The whole table and the routes outside it. One added later is closed until
-/// [`machine_route`] names it.
-#[tokio::test]
-async fn every_other_route_refuses_the_key_of_an_isolated_machine() {
-    let Some(p) = Pair::new("isolated_every_route").await else { return };
+/// The whole table and the routes outside it.
+fn all_routes() -> Vec<(Method, String)> {
     let tabled = crate::build_api_routes().into_parts().2;
     let mut routes: Vec<(Method, String)> =
         tabled.into_iter().map(|d| (d.method, format!("/api/v1{}", d.path))).collect();
@@ -330,15 +321,20 @@ async fn every_other_route_refuses_the_key_of_an_isolated_machine() {
         }
     }
     assert!(routes.len() > 300, "{} routes", routes.len());
-    let filled = |path: &str, id: &str| {
-        path.split('/')
-            .map(|s| if s.starts_with('{') { id } else { s })
-            .collect::<Vec<_>>()
-            .join("/")
-    };
+    routes
+}
+
+fn filled(path: &str, id: &str) -> String {
+    path.split('/').map(|s| if s.starts_with('{') { id } else { s }).collect::<Vec<_>>().join("/")
+}
+
+/// One added later is closed until [`machine_route`] names it.
+#[tokio::test]
+async fn every_other_route_refuses_the_key_of_an_isolated_machine() {
+    let Some(p) = Pair::new("isolated_every_route").await else { return };
     p.switch(true).await;
     let (mut closed, mut sessions) = (0, std::collections::BTreeSet::new());
-    for (method, path) in routes {
+    for (method, path) in all_routes() {
         let target = filled(&path, &p.d);
         let named = machine_route(&method, &target);
         if named == MachineRoute::Open {
@@ -372,6 +368,223 @@ async fn every_other_route_refuses_the_key_of_an_isolated_machine() {
     let text = format!("/api/v1/sessions/{}/conversation", p.d);
     let (code, read) = p.w.call(&p.home_key, Method::GET, &text, None).await;
     assert!(code.is_success() && read.to_string().contains("said by"), "today's hole: {read}");
+    p.w.gone().await;
+}
+
+fn kept_out(what: &str, (code, res): &(StatusCode, Value)) {
+    let why = res["error"].as_str().unwrap_or_default();
+    assert!(
+        *code == StatusCode::FORBIDDEN && why.contains("kept to itself"),
+        "{what}: {code} {res}"
+    );
+}
+
+/// The other side of the border. Its key is left what a daemon needs, and the
+/// skills; a route added later is closed to it as well.
+#[tokio::test]
+async fn every_other_route_refuses_the_key_of_a_machine_beside_an_isolated_one() {
+    let Some(p) = Pair::new("isolated_beside_every_route").await else { return };
+    p.switch(true).await;
+    let mut closed = 0;
+    for (method, path) in all_routes() {
+        let target = filled(&path, &p.m);
+        let skills = path.starts_with("/api/v1/skills/");
+        if skills || machine_route(&method, &target) == MachineRoute::Open {
+            continue;
+        }
+        let answer = p.w.call(&p.other_key, method.clone(), &target, None).await;
+        kept_out(&format!("{method} {path}"), &answer);
+        closed += 1;
+    }
+    assert!(closed > 300, "{closed}");
+    assert!(matches!(p.w.socket(&p.other_key).await, Err(StatusCode::FORBIDDEN)));
+    p.w.gone().await;
+}
+
+/// Each works with the switch off, and nothing behind the gate asks for it.
+#[tokio::test]
+async fn the_key_of_another_machine_neither_reads_nor_lists_what_is_isolated() {
+    let Some(p) = Pair::new("isolated_read_from_beside").await else { return };
+    let reads = [
+        (format!("/api/v1/sessions/{}/conversation", p.m), "said by"),
+        ("/api/v1/sessions".to_owned(), p.m.as_str()),
+        (format!("/api/v1/sessions/search?q={}", p.m), ""),
+        ("/api/v1/events".to_owned(), ""),
+        (format!("/api/v1/machines/{}/fs/dirs?path=/w", p.w.machine), ""),
+    ];
+    p.switch(true).await;
+    for (path, _) in &reads {
+        kept_out(path, &p.w.call(&p.other_key, Method::GET, path, None).await);
+        let (code, res) = p.w.call(&p.w.person, Method::GET, path, None).await;
+        assert!(code.is_success(), "the person still does: {path} {code} {res}");
+    }
+    p.switch(false).await;
+    for (path, holds) in &reads {
+        let (code, res) = p.w.call(&p.other_key, Method::GET, path, None).await;
+        assert!(code.is_success() && res.to_string().contains(holds), "{path}: {code} {res}");
+    }
+    p.w.gone().await;
+}
+
+#[tokio::test]
+async fn the_key_of_another_machine_starts_and_says_nothing_on_an_isolated_one() {
+    let Some(mut p) = Pair::new("isolated_start_from_beside").await else { return };
+    sqlx::query("UPDATE sessions SET permission_mode = 'ask' WHERE id = $1")
+        .bind(&p.m)
+        .execute(&p.w.pool)
+        .await
+        .unwrap();
+    let start = json!({ "machine_id": p.w.machine, "working_dir": "/w", "prompt": "hi",
+        "adapter_id": "claude-code", "model": "opus", "no_account": true,
+        "permission_mode": "ask" });
+    let calls = [
+        (format!("/api/v1/sessions/{}/fork", p.m), json!({ "prompt": "go on" })),
+        (
+            format!("/api/v1/sessions/{}/followup", p.m),
+            json!({ "instruction": "go on", "reason": "manual", "archive_source": false,
+                "idempotency_key": Uuid::new_v4() }),
+        ),
+        (
+            "/api/v1/inbox/events".to_owned(),
+            json!({ "session_id": p.m, "source": "webhook", "source_id": "w-1", "body": "hello" }),
+        ),
+    ];
+    p.switch(true).await;
+    kept_out("spawn", &p.w.spawn(&p.other_key, start.clone()).await);
+    for (path, body) in &calls {
+        let answer = p.w.call(&p.other_key, Method::POST, path, Some(body.clone())).await;
+        kept_out(path, &answer);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(drain(&mut p.w.commands), 0, "nothing reached the machine");
+
+    p.switch(false).await;
+    let (code, res) = p.w.spawn(&p.other_key, start).await;
+    assert_eq!(code, StatusCode::ACCEPTED, "{res}");
+    for (path, body) in &calls {
+        let (code, res) = p.w.call(&p.other_key, Method::POST, path, Some(body.clone())).await;
+        assert_ne!(code, StatusCode::FORBIDDEN, "{path}: {res}");
+    }
+    assert!(drain(&mut p.w.commands) > 0);
+    p.w.gone().await;
+}
+
+/// Whether the switch is on or off: a session elsewhere can run in yolo, and what
+/// it starts gets that too.
+#[tokio::test]
+async fn a_machines_key_acts_as_no_session_of_another_machine() {
+    let Some(mut p) = Pair::new("machine_key_elsewhere").await else { return };
+    let child = json!({ "adapter": "claude-code", "prompt": "do it", "model": "opus" });
+    let once = json!({ "action": "once", "prompt": "do it", "at": "in 2 hours",
+        "timezone": "Asia/Tokyo" });
+    let posing = |key: &str, session: &str, call: &str, body: &Value| Step {
+        key: key.to_owned(),
+        ..p.tool("", session, call, body.clone())
+    };
+    let steps = [
+        posing(&p.home_key, &p.d, "spawn-child", &child),
+        posing(&p.other_key, &p.m, "spawn-child", &child),
+        posing(&p.home_key, &p.d, "schedule", &once),
+        posing(&p.other_key, &p.m, "schedule", &once),
+        posing(&p.other_key, &p.m, "message-child", &json!({ "session_id": p.mc, "prompt": "go" })),
+    ];
+    for (on, said) in [(false, "doesn't run on this machine"), (true, "kept to itself")] {
+        p.switch(on).await;
+        for step in &steps {
+            let (code, res) = p.run(step).await;
+            let why = res["error"].as_str().unwrap_or_default();
+            assert!(code == StatusCode::FORBIDDEN && why.contains(said), "{}: {res}", step.path);
+        }
+    }
+    p.switch(false).await;
+    assert_eq!(drain(&mut p.w.commands) + drain(&mut p.other_daemon), 0, "nothing was started");
+    let own = p.run(&p.tool("", &p.d, "spawn-child", child)).await;
+    assert!(own.0.is_success(), "as a session of its own: {own:?}");
+    p.w.gone().await;
+}
+
+/// The router decodes the id after the gate read the path.
+#[tokio::test]
+async fn an_encoded_id_does_not_pass_the_border() {
+    let Some(p) = Pair::new("isolated_encoded_id").await else { return };
+    let encoded = format!("%{:02X}{}", p.m.as_bytes()[0], &p.m[1..]);
+    let calls = [format!("peer-conversation?session_id={}", p.mc), "peers".to_owned()];
+    let path = |call: &str| format!("/api/v1/daemon/sessions/{encoded}/{call}");
+    p.switch(true).await;
+    for call in &calls {
+        kept_out(call, &p.w.call(&p.other_key, Method::GET, &path(call), None).await);
+    }
+    p.switch(false).await;
+    for call in &calls {
+        let (code, res) = p.w.call(&p.other_key, Method::GET, &path(call), None).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{call}: {res}");
+        let (code, res) = p.w.call(&p.home_key, Method::GET, &path(call), None).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "no daemon encodes an id: {call} {res}");
+    }
+    p.w.gone().await;
+}
+
+#[tokio::test]
+async fn beside_an_isolated_machine_a_daemon_and_the_skills_go_on() {
+    let Some(p) = Pair::new("isolated_beside_goes_on").await else { return };
+    p.switch(true).await;
+    for path in [
+        "/api/v1/version".to_owned(),
+        format!("/api/v1/machines/{}/status", p.other),
+        format!("/api/v1/daemon/sessions/{}/gateway-env", p.d),
+        format!("/api/v1/daemon/sessions/{}/peers", p.d),
+    ] {
+        let (code, res) = p.w.call(&p.other_key, Method::GET, &path, None).await;
+        assert!(code.is_success(), "{path}: {code} {res}");
+    }
+    let (code, res) = p.w.call(&p.other_key, Method::GET, "/api/v1/skills/index", None).await;
+    assert_ne!(code, StatusCode::FORBIDDEN, "{res}");
+    let child = json!({ "adapter": "claude-code", "prompt": "do it", "model": "opus" });
+    let (code, res) = p.run(&p.tool("", &p.d, "spawn-child", child)).await;
+    assert!(code.is_success(), "a child on its own machine: {code} {res}");
+    p.w.gone().await;
+}
+
+/// Whoever was given the machine has sessions of their own on it; a stranger's
+/// keys have nothing to do with it.
+#[tokio::test]
+async fn the_border_holds_for_a_grantee_and_leaves_a_stranger_alone() {
+    let Some(p) = Pair::new("isolated_grantee").await else { return };
+    let mut keys = Vec::new();
+    for _ in 0..2 {
+        let (user, _) = user_with_key(&p.w.pool, &[Scope::Read, Scope::Spawn]).await;
+        let machine = machine_of(&p.w.pool, user).await;
+        let token = machine_token(&mint_secret());
+        let key = NewKey {
+            user_id: user,
+            key_hash: &sha256_hex(&token),
+            key_preview: None,
+            label: Some("daemon"),
+            kind: "machine",
+            machine_id: Some(machine),
+            dispatcher_id: None,
+            session_id: None,
+            passkey_id: None,
+        };
+        let grant = Grant::fixture([Scope::Read, Scope::Spawn], None);
+        register_key(&p.w.pool, key, grant).await.unwrap();
+        keys.push((user, token));
+    }
+    let [(grantee, given), (_, stranger)] = keys.as_slice() else { panic!("two keys") };
+    sqlx::query(
+        "INSERT INTO resource_shares (resource_type, resource_id, grantee_id, action) \
+         VALUES ('machine', $1, $2, 'spawn')",
+    )
+    .bind(p.w.machine)
+    .bind(grantee)
+    .execute(&p.w.pool)
+    .await
+    .unwrap();
+    let list = async |key: &str| p.w.call(key, Method::GET, "/api/v1/sessions", None).await;
+    assert_eq!(list(given).await.0, StatusCode::OK);
+    p.switch(true).await;
+    kept_out("the grantee's machine", &list(given).await);
+    assert_eq!(list(stranger).await.0, StatusCode::OK);
     p.w.gone().await;
 }
 

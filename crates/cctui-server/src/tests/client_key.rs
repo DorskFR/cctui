@@ -869,6 +869,54 @@ async fn a_clients_socket_hears_and_drives_only_its_own_sessions() {
     w.gone().await;
 }
 
+/// Counted as open, so nothing sweeps it away, but not as the owner at the
+/// screen, which would hold back their notices. Leaving counts back down.
+#[tokio::test]
+async fn a_client_that_watches_a_session_is_nobody_at_the_screen() {
+    let Some(mut w) = world("client_key_not_present").await else { return };
+    let key = w.client().await;
+    let (own, _) = w.started(&key).await;
+    let _stream = w.state.bus.register_session_stream(&own);
+    let becomes = async |wanted: Option<bool>, when: &str| {
+        let seen = async || -> Option<bool> {
+            sqlx::query_scalar("SELECT attended FROM session_viewers WHERE session_id = $1")
+                .bind(&own)
+                .fetch_optional(&w.pool)
+                .await
+                .unwrap()
+        };
+        for _ in 0..100 {
+            if seen().await == wanted {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{when}: {:?}, not {wanted:?}", seen().await);
+    };
+    let subscribe = json!({ "type": "subscribe", "session_id": own });
+    let leave = json!({ "type": "unsubscribe", "session_id": own });
+    let mut program = w.socket(&key.token).await.expect("admitted");
+    let mut person = w.socket(&w.person).await.expect("admitted");
+
+    program.send(subscribe.clone()).await;
+    becomes(Some(false), "the program alone").await;
+    person.send(subscribe.clone()).await;
+    becomes(Some(true), "the person beside it").await;
+    program.send(leave.clone()).await;
+    program.send(subscribe.clone()).await;
+    program.until(|e| matches!(e, ServerEvent::PromptsReplayed { .. })).await;
+    assert!(w.state.bus.attended(&own), "the program's coming and going takes nobody away");
+    drop(person);
+    program.send(leave.clone()).await;
+    becomes(None, "both gone").await;
+    program.send(subscribe).await;
+    becomes(Some(false), "the program again").await;
+    drop(program);
+    becomes(None, "its socket closed").await;
+    assert!(!w.state.bus.attended(&own));
+    w.gone().await;
+}
+
 /// A message would close the form and count as the answer.
 #[tokio::test]
 async fn a_client_cannot_answer_its_own_sessions_prompts() {

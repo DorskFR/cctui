@@ -369,6 +369,7 @@ async fn dispatch_as(
     cctui_server_dispatch::routes::dispatch::dispatch(
         State(state.clone()),
         Extension(ctx),
+        None,
         headers,
         Json(req),
     )
