@@ -1007,6 +1007,7 @@ pub(crate) async fn take_permission(
         return Err("permission_requires_terminal");
     }
     store.claim(session_id, request_id);
+    drop(store);
     Ok(pending)
 }
 

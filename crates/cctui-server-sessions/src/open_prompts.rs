@@ -171,12 +171,10 @@ pub async fn deliver<S: SessionsContext>(
     };
     if let Err(err) = delivery {
         tracing::warn!(%session_id, %err, "permission answer not delivered");
-        if !matches!(err, BusError::NotFound | BusError::NoAdapter) {
-            if state.permission_store().write().await.restore(parked.clone()) {
-                state.bus().publish_server(raised(parked));
-            }
-        } else {
+        if matches!(err, BusError::NotFound | BusError::NoAdapter) {
             settle(state, ServerEvent::PermissionResolved { session_id, request_id }).await;
+        } else if state.permission_store().write().await.restore(parked.clone()) {
+            state.bus().publish_server(raised(parked));
         }
         return Err(err);
     }

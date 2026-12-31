@@ -890,7 +890,7 @@ async fn a_permission_can_require_capability_on_the_receiving_daemon() {
     let frame =
         tokio::time::timeout(Duration::from_secs(10), received.recv()).await.unwrap().unwrap();
     assert!(matches!(frame, DaemonFrameDown::Command { command, .. }
-        if matches!(*command, AdapterCommand::PermissionResponse { request_id, allow: true, .. }
+        if matches!(command.as_ref(), AdapterCommand::PermissionResponse { request_id, allow: true, .. }
             if request_id == "card")));
     assert!(w.commands.try_recv().is_err());
     w.gone().await;
