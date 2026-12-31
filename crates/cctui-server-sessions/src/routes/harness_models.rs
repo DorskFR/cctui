@@ -37,11 +37,20 @@ pub async fn get_harness_models<S: SessionsContext>(
         ),
         None => None,
     };
+    Ok(Json(listed(&state, &harness, machine, query.model.as_deref().unwrap_or_default())))
+}
+
+/// What a picker for `harness` offers, as `machine` knows it.
+pub fn listed<S: SessionsContext>(
+    state: &S,
+    harness: &str,
+    machine: Option<Uuid>,
+    model: &str,
+) -> HarnessModels {
     let catalog = if harness == "codex" {
-        Some(effective_catalog(&state, machine))
+        Some(effective_catalog(state, machine))
     } else {
-        crate::routes::harness_catalogs::effective(&harness, machine)
+        crate::routes::harness_catalogs::effective(harness, machine)
     };
-    let model = query.model.as_deref().unwrap_or_default();
-    Ok(Json(harness_models(&harness, catalog.as_ref(), model)))
+    harness_models(harness, catalog.as_ref(), model)
 }

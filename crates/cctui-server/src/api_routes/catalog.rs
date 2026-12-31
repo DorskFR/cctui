@@ -4,7 +4,7 @@
 use super::GET;
 use crate::authz::Routes;
 use cctui_server_kernel::authz::Authn;
-use cctui_server_kernel::authz::Authz::Authenticated;
+use cctui_server_kernel::authz::Authz::{Authenticated, HumanOrClient};
 use cctui_server_kernel::routing::get;
 
 pub(super) fn register(r: Routes) -> Routes {
@@ -30,5 +30,12 @@ pub(super) fn register(r: Routes) -> Routes {
         >),
         Authn::Bearer,
         Authenticated,
+    )
+    .add(
+        &[GET],
+        "/client/models",
+        get(cctui_server_sessions::routes::spawn::client::models::<crate::state::AppState>),
+        Authn::Bearer,
+        HumanOrClient,
     )
 }

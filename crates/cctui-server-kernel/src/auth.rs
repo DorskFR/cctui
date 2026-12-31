@@ -397,7 +397,7 @@ pub fn client_route<'a>(method: &http::Method, path: &'a str) -> ClientRoute<'a>
     }
     let ["api", "v1", rest @ ..] = segments.as_slice() else { return ClientRoute::Denied };
     match (method.as_str(), rest) {
-        ("GET", ["version" | "ws"] | ["lending", "orders"])
+        ("GET", ["version" | "ws"] | ["lending", "orders"] | ["client", "models"])
         | (
             "POST",
             ["sessions", "spawn"] | ["voice", "transcribe" | "speak"] | ["auth", "logout"],
