@@ -524,8 +524,9 @@ async fn an_answer_waits_for_the_machine_and_for_any_other_question_that_is_open
         let given = f.answer(id, 0).await;
         assert!(given.applied && given.sent, "it is not lost");
         f.exec(
-            "UPDATE inbox_events SET not_before = now() - interval '1 second' WHERE lane_id = \
-              (SELECT id FROM inbox_lanes WHERE key = 'session:' || $1)",
+            "UPDATE inbox_events SET not_before = now() - interval '1 second', \
+                    next_attempt_at = now() - interval '1 second' \
+              WHERE lane_id = (SELECT id FROM inbox_lanes WHERE key = 'session:' || $1)",
         )
         .await;
         assert!(f.handed().await.is_empty(), "nobody is there to take it");
