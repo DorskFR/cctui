@@ -6,6 +6,7 @@ import {
   defaultFilter,
 } from "#lib/components/organisms/conversation/filters.ts";
 import type { MsgCategory } from "#lib/components/organisms/conversation/types.ts";
+import spokenTurns from "#lib/components/organisms/conversation/spokenTurns.fixture.json";
 import { parityFixture } from "#lib/parity/fixtures.ts";
 import {
   buildConversationHtml,
@@ -209,6 +210,49 @@ describe("exportMarkdown parity fixture", () => {
       opts(),
     );
     expect(md).toBe(fx.expected);
+  });
+});
+
+describe("a prompt that waited in the queue", () => {
+  const queued = (content: string, ts: number, operation = "queued") =>
+    ({ ...text(content, ts, "queue_op"), operation, seq: ts }) as AgentEvent;
+  const asked = /Tell me in four or five sentences why the sky is blue\./g;
+  const spoken = spokenTurns as unknown as AgentEvent[];
+
+  it("is copied once for each time it was spoken, without the mic's note", () => {
+    const md = conversationToMarkdown(session, spoken, opts());
+    expect(md.match(asked)).toHaveLength(5);
+    expect(md).not.toContain("The user spoke this message aloud");
+    expect(md).not.toContain("cctui-session-context");
+    expect(md).toContain("session: ttfa target");
+  });
+
+  it("stands once in the saved page too", () => {
+    const html = buildConversationHtml(session, spoken, opts());
+    expect(html.match(asked)).toHaveLength(5);
+    expect(html).not.toContain("The user spoke this message aloud");
+  });
+
+  it("is copied while it still waits", () => {
+    const md = conversationToMarkdown(session, [queued("and the tests", 1)], opts());
+    expect(md.match(/and the tests/g)).toHaveLength(1);
+  });
+
+  it("keeps the same words sent twice", () => {
+    const md = conversationToMarkdown(
+      session,
+      [
+        queued("go on", 1),
+        queued("", 2, "dequeued"),
+        { ...text("▷ User: go on", 3), seq: 3 } as AgentEvent,
+        text("done", 4),
+        queued("go on", 5),
+        queued("", 6, "dequeued"),
+        { ...text("▷ User: go on", 7), seq: 7 } as AgentEvent,
+      ],
+      opts(),
+    );
+    expect(md.match(/go on/g)).toHaveLength(2);
   });
 });
 
