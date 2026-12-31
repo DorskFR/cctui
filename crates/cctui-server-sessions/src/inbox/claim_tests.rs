@@ -70,6 +70,43 @@ async fn event_rows(pool: &PgPool, lane: Uuid) -> Vec<(String, i32, Option<Uuid>
     .unwrap()
 }
 
+/// The page shows a tapped answer as sent, so it goes in as a typed message does.
+#[tokio::test]
+async fn a_tapped_answer_waits_for_no_turn_but_for_an_open_prompt() {
+    let Some(pool) = pool("inbox_answer_in_a_turn").await else { return };
+    let (lane, sid) = lane_with_events(&pool, "answer-in-a-turn", &["a webhook"]).await;
+    exec(
+        &pool,
+        "UPDATE sessions SET tempo = 'active', agent_state = 'working' WHERE id = $1",
+        &sid,
+    )
+    .await;
+    assert!(!claimable(&pool, lane).await, "a webhook waits for the turn");
+    sqlx::query(
+        "INSERT INTO inbox_events (lane_id, user_id, source, body, payload, batch_id) \
+         SELECT id, user_id, 'human', 'yes', \
+                '{\"kind\": \"scheduled_message\", \"origin\": \"user_action\"}'::jsonb, \
+                gen_random_uuid() \
+         FROM inbox_lanes WHERE id = $1",
+    )
+    .bind(lane)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    exec(&pool, OPENS_A_PROMPT, &sid).await;
+    assert!(!claimable(&pool, lane).await, "typed into a prompt, it would answer that one");
+    exec(&pool, CLOSES_IT, &sid).await;
+    exec(&pool, "UPDATE sessions SET soft_limit_reason = 'usage' WHERE id = $1", &sid).await;
+    assert!(!claimable(&pool, lane).await, "the account takes nothing now");
+    exec(&pool, "UPDATE sessions SET soft_limit_reason = NULL WHERE id = $1", &sid).await;
+
+    assert!(claimable(&pool, lane).await, "the answer goes into the running turn");
+    let taken = claim_batch(&pool, lane).await.unwrap();
+    let bodies: Vec<&str> = taken.iter().map(|e| e.body.as_str()).collect();
+    assert_eq!(bodies, ["yes"], "and takes nothing along that has to wait");
+}
+
 #[tokio::test]
 async fn two_concurrent_lane_claims_have_one_winner() {
     let Some(pool) = pool("inbox_claim_race").await else { return };
