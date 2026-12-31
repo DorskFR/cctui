@@ -139,7 +139,8 @@ macro_rules! answers_an_item_sql {
 /// Apply the same gate when taking the lane and when taking its events. A turn
 /// can start after the lane was taken, including in an inactive session whose
 /// daemon has not sent a fresh heartbeat yet. A turn that was cut off holds nothing,
-/// whatever state the session reported last.
+/// whatever state the session reported last. An open prompt is as quiet as one, and
+/// everything waits for its answer: typed into it, an event would dismiss it.
 macro_rules! can_take_event_sql {
     () => {
         concat!(
@@ -148,7 +149,7 @@ macro_rules! can_take_event_sql {
             " AND (s.id IS NULL OR s.status IN ('ended', 'archived', 'failed') \
                 OR (s.status = 'inactive' AND ",
             turn_cut_off_sql!(),
-            ") \
+            " AND NOT EXISTS (SELECT 1 FROM open_prompts q WHERE q.session_id = s.id)) \
                 OR (s.soft_limit_reason IS NULL AND (",
             answers_an_item_sql!(),
             " OR ",
