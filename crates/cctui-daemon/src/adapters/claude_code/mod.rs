@@ -428,7 +428,13 @@ fn hook_line_to_event(line: &str, session_map: &SessionMap) -> Option<AdapterEve
                 .and_then(|p| p.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
-            Some(AdapterEvent::AskQuestion { local_id, question, questions, preamble })
+            Some(AdapterEvent::AskQuestion {
+                local_id,
+                question,
+                questions,
+                preamble,
+                prompt_id: None,
+            })
         }
         Some("resolved") => Some(AdapterEvent::AskResolved { local_id }),
         Some("plan") => {
@@ -441,7 +447,7 @@ fn hook_line_to_event(line: &str, session_map: &SessionMap) -> Option<AdapterEve
                 .and_then(|p| p.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
-            Some(AdapterEvent::PlanRequest { local_id, plan, preamble })
+            Some(AdapterEvent::PlanRequest { local_id, plan, preamble, prompt_id: None })
         }
         Some("plan_resolved") => Some(AdapterEvent::PlanResolved { local_id }),
         other => {
@@ -669,7 +675,7 @@ mod tests {
         let map: SessionMap = Arc::default();
         let line = r##"{"kind":"plan","session_id":"s1","plan":"# Plan\n- step one","preamble":"Here is my plan."}"##;
         match hook_line_to_event(line, &map) {
-            Some(AdapterEvent::PlanRequest { local_id, plan, preamble }) => {
+            Some(AdapterEvent::PlanRequest { local_id, plan, preamble, .. }) => {
                 assert_eq!(local_id, "s1");
                 assert_eq!(plan, "# Plan\n- step one");
                 assert_eq!(preamble.as_deref(), Some("Here is my plan."));

@@ -9,17 +9,18 @@ async function page(open: boolean, result: Promise<{ ok: boolean; error?: string
 	vi.resetModules();
 	const { DeliveryTracker } = await import('./delivery');
 	const { unsent } = await import('./unsent');
-	const frames: { cid?: string; text: string; turnId?: string }[] = [];
+	const frames: { cid?: string; text: string; turnId?: string; promptId?: string }[] = [];
+	const link = { open };
 	const tracker = new DeliveryTracker({
-		sendMessage: (_id, text, cid, _picks, turnId) => {
-			if (open) frames.push({ cid, text, turnId });
-			return open;
+		sendMessage: (_id, text, cid, _picks, turnId, _dictated, _followup, promptId) => {
+			if (link.open) frames.push({ cid, text, turnId, promptId });
+			return link.open;
 		},
 		connect: () => {},
 		forceReconnect: () => {},
 		awaitCommand: () => result as never
 	});
-	return { tracker, unsent, frames };
+	return { tracker, unsent, frames, link };
 }
 
 beforeEach(() => {
@@ -29,6 +30,46 @@ beforeEach(() => {
 afterEach(() => {
 	vi.useRealTimers();
 	vi.unstubAllGlobals();
+});
+
+describe('an option picked without a connection', () => {
+	it('goes out later with the id of its question, for the daemon to compare', async () => {
+		const { tracker, frames, link } = await page(false);
+		tracker.trackedSend(SID, 'Yes', 1, [[0]], 'turn-1', undefined, undefined, 'question-1');
+		expect(tracker.deliverySnapshot(SID).failed.size).toBe(0);
+		link.open = true;
+		tracker.redispatchParked();
+		expect(frames).toMatchObject([{ text: 'Yes', promptId: 'question-1' }]);
+	});
+
+	it('is dropped, and says so, when its question has no id', async () => {
+		const { tracker, frames, link } = await page(false);
+		expect(tracker.trackedSend(SID, 'Yes', 1, [[0]], 'turn-1')).toBe(false);
+		link.open = true;
+		tracker.redispatchParked();
+		tracker.retryNow(SID, 1);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(frames, 'another question may be open by now').toEqual([]);
+		expect(tracker.deliverySnapshot(SID).failed.get(1)).toContain('answer it again');
+	});
+
+	it('is not sent a second time when nobody answered the first', async () => {
+		const { tracker, frames } = await page(true);
+		tracker.trackedSend(SID, 'Yes', 1, [[0]], 'turn-1');
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(frames).toHaveLength(1);
+		expect(tracker.deliverySnapshot(SID).failed.has(1)).toBe(true);
+	});
+
+	it('is red at once when the daemon says the question was answered', async () => {
+		const why = 'this question was answered already';
+		const { tracker, frames } = await page(true, Promise.resolve({ ok: false, error: why }));
+		tracker.trackedSend(SID, 'Yes', 1, [[0]], 'turn-1', undefined, undefined, 'question-1');
+		tracker.resolveAck({ client_msg_id: frames[0].cid as string, ok: true, command_id: 'c' } as never);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(frames).toHaveLength(1);
+		expect(tracker.deliverySnapshot(SID).failed.get(1)).toBe(why);
+	});
 });
 
 describe('a message the connection never took', () => {

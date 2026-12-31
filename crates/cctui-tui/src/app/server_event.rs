@@ -114,7 +114,7 @@ pub fn to_actions(event: ServerEvent) -> Vec<Action> {
         ServerEvent::MessageAck { client_msg_id, ok, error, command_id, .. } => {
             vec![Action::Send(SendAction::Acked { client_msg_id, ok, error, command_id })]
         }
-        ServerEvent::AskQuestion { session_id, question, questions, preamble } => {
+        ServerEvent::AskQuestion { session_id, question, questions, preamble, .. } => {
             vec![Action::Prompt(PromptAction::AskRequested {
                 session_id,
                 question,
@@ -125,7 +125,7 @@ pub fn to_actions(event: ServerEvent) -> Vec<Action> {
         ServerEvent::AskResolved { session_id } => {
             vec![Action::Prompt(PromptAction::AskResolved { session_id })]
         }
-        ServerEvent::PlanRequest { session_id, plan, preamble } => {
+        ServerEvent::PlanRequest { session_id, plan, preamble, .. } => {
             vec![Action::Prompt(PromptAction::PlanRequested { session_id, plan, preamble })]
         }
         ServerEvent::PlanResolved { session_id } => {

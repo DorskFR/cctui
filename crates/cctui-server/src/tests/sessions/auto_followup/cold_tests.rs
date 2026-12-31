@@ -123,6 +123,7 @@ async fn park_ask(f: &Fixture, sid: &str) {
         }])),
         preamble: None,
         received_at: chrono::Utc::now(),
+        prompt_id: None,
     });
 }
 

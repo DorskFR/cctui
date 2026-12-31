@@ -886,6 +886,7 @@ impl<'a> EventLoop<'a> {
                         question,
                         questions: Some(questions),
                         preamble: None,
+                        prompt_id: None,
                     })
                     .await
                     .ok();

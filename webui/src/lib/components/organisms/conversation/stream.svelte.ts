@@ -530,10 +530,26 @@ export class ConversationStream {
 		}
 	}
 
-	#sendAnswer(span: string, text: string, ts: number, picks: number[][] | null, turnId: string): boolean {
+	#sendAnswer(
+		span: string,
+		text: string,
+		ts: number,
+		picks: number[][] | null,
+		turnId: string,
+		promptId?: string | null
+	): boolean {
 		const id = this.#opts.id();
 		return traceSend(span, { 'cctui.session_id': id, 'cctui.picked': picks !== null }, () =>
-			ws.trackedSend(id, text, ts, picks ?? undefined, turnId)
+			ws.trackedSend(
+				id,
+				text,
+				ts,
+				picks ?? undefined,
+				turnId,
+				undefined,
+				undefined,
+				picks ? (promptId ?? undefined) : undefined
+			)
 		);
 	}
 
@@ -582,9 +598,12 @@ export class ConversationStream {
 		if (this.#opts.archived()) return;
 		const turnId = newTurnId();
 		const ts = this.#pushOptimisticReply(text, turnId);
+		// A card in the transcript can be answered too: its question is the live
+		// one only if the words agree.
+		const promptId = !qs || qs[0]?.question === this.liveAskQuestions?.[0]?.question ? this.ask?.prompt_id : null;
 		// A false send is parked and goes out on reconnect, so the form locks
 		// either way.
-		const ok = this.#sendAnswer('ui.ask.answer', text, ts, picks, turnId);
+		const ok = this.#sendAnswer('ui.ask.answer', text, ts, picks, turnId, promptId);
 		// Remember the answered questions so the late transcript line never
 		// resurfaces as a fresh form.
 		this.markAsksResolved(qs ?? this.liveAskQuestions, this.ask?.question);
@@ -608,7 +627,7 @@ export class ConversationStream {
 		if (this.#opts.archived()) return;
 		const turnId = newTurnId();
 		const ts = this.#pushOptimisticReply(text, turnId);
-		const ok = this.#sendAnswer('ui.plan.answer', text, ts, picks, turnId);
+		const ok = this.#sendAnswer('ui.plan.answer', text, ts, picks, turnId, this.plan?.prompt_id);
 		const answered = this.plan?.plan ?? null;
 		this.plan = null;
 		ws.clearPlan(this.#opts.id());

@@ -783,6 +783,9 @@ pub enum TuiCommand {
         /// 0-based option picks per question; `content` stays the text fallback.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ask_picks: Option<Vec<Vec<usize>>>,
+        /// The prompt the picks are for, as it was sent with it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
         /// Client-minted `UUIDv7`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<uuid::Uuid>,
@@ -866,6 +869,8 @@ pub enum ServerEvent {
         /// Assistant text preceding the question in the same turn.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preamble: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
     },
     AskResolved {
         session_id: String,
@@ -875,6 +880,8 @@ pub enum ServerEvent {
         plan: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preamble: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
     },
     PlanResolved {
         session_id: String,
@@ -1793,6 +1800,7 @@ mod tests {
             turn_id: None,
             dictated: false,
             followup: crate::api::auto_followup::SendFollowup::Auto,
+            prompt_id: None,
         };
         let json = serde_json::to_string(&cmd).unwrap();
         assert!(json.contains(r#""type":"message""#));
@@ -1816,6 +1824,7 @@ mod tests {
             turn_id: None,
             dictated: false,
             followup: crate::api::auto_followup::SendFollowup::Auto,
+            prompt_id: None,
         };
         let json = serde_json::to_string(&cmd).unwrap();
         assert!(!json.contains("client_msg_id"), "None must be skipped: {json}");
@@ -1842,6 +1851,7 @@ mod tests {
             turn_id: None,
             dictated: false,
             followup: crate::api::auto_followup::SendFollowup::Auto,
+            prompt_id: None,
         };
         let json = serde_json::to_string(&cmd).unwrap();
         assert!(json.contains(r#""client_msg_id":"abc-123""#));

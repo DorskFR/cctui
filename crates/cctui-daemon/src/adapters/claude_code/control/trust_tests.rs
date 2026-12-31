@@ -145,6 +145,7 @@ async fn cancelled_trust_session_stays_ended_after_a_reply() {
         env: BTreeMap::new(),
         command_id: Some(reply_id),
         turn_id: None,
+        prompt_id: None,
     };
     d.route_command(&events, reply).await;
     let mut seen = Vec::new();

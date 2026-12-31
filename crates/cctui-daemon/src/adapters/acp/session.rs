@@ -937,6 +937,7 @@ impl AcpSession {
             question: form.message.clone(),
             questions: Some(form.questions(params)),
             preamble: (!form.message.is_empty()).then(|| form.message.clone()),
+            prompt_id: None,
         };
         self.form = Some(PendingForm { form, reply });
         self.send(event).await;

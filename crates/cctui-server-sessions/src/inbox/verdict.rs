@@ -55,6 +55,7 @@ pub async fn dispatch<S: SessionsContext>(
             env,
             command_id: Some(command_id),
             turn_id: Some(batch_id),
+            prompt_id: None,
         },
     )
     .await;

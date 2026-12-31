@@ -81,6 +81,7 @@ fn reply(local_id: &str, text: &str) -> (AdapterCommand, uuid::Uuid) {
         env: BTreeMap::new(),
         command_id: Some(id),
         turn_id: None,
+        prompt_id: None,
     };
     (cmd, id)
 }

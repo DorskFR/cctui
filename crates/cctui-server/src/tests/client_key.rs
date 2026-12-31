@@ -939,8 +939,14 @@ async fn a_client_cannot_answer_its_own_sessions_prompts() {
             question: "Which?".into(),
             questions: None,
             preamble: None,
+            prompt_id: None,
         },
-        ServerEvent::PlanRequest { session_id: own.clone(), plan: "p".into(), preamble: None },
+        ServerEvent::PlanRequest {
+            session_id: own.clone(),
+            plan: "p".into(),
+            preamble: None,
+            prompt_id: None,
+        },
     ];
     let settled = [
         ServerEvent::PermissionResolved { session_id: own.clone(), request_id: "r1".into() },

@@ -104,7 +104,8 @@ export class LivePrompts {
 				this.asks.set(msg.session_id, {
 					question: msg.question,
 					questions: msg.questions ?? null,
-					preamble: msg.preamble ?? null
+					preamble: msg.preamble ?? null,
+					prompt_id: msg.prompt_id
 				});
 				return true;
 			}
@@ -112,7 +113,7 @@ export class LivePrompts {
 				this.asks.set(msg.session_id, null);
 				return true;
 			case 'plan_request': {
-				this.plans.set(msg.session_id, { plan: msg.plan, preamble: msg.preamble ?? null });
+				this.plans.set(msg.session_id, { plan: msg.plan, preamble: msg.preamble ?? null, prompt_id: msg.prompt_id });
 				return true;
 			}
 			case 'plan_resolved':
@@ -245,6 +246,7 @@ export class LivePrompts {
 					question: msg.question,
 					questions: msg.questions ?? null,
 					preamble: msg.preamble ?? null,
+					prompt_id: msg.prompt_id,
 					replayed: true
 				};
 				return true;
@@ -253,7 +255,7 @@ export class LivePrompts {
 				this.clearAsk(msg.session_id);
 				return true;
 			case 'plan_request':
-				replay.plan = { plan: msg.plan, preamble: msg.preamble ?? null };
+				replay.plan = { plan: msg.plan, preamble: msg.preamble ?? null, prompt_id: msg.prompt_id };
 				return true;
 			case 'plan_resolved':
 				replay.plan = null;

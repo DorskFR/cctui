@@ -6,6 +6,14 @@ import { KeyedListeners, type CommandOutcome, type MessageAck } from './frames';
  *  the dispatch. Adapters that never report one leave the send unconfirmed
  *  rather than failed, so a slow agent never invites a duplicate send. */
 const DELIVERY_ACK_TIMEOUT_MS = 20_000;
+
+/** The daemon's words for picks whose prompt is no longer the open one
+ *  (`ANSWERED_ALREADY` in cctui-proto). Sent again, they get the same answer. */
+export const ANSWERED_ALREADY = 'this question was answered already';
+/** Picks of a prompt without an id, from a daemon that cannot tell a late one. */
+const PICKED_OFFLINE =
+	'not sent: there was no connection, and another question may be open by now. If yours still is, answer it again.';
+
 /**
  * Per-session delivery state. A snapshot the drawer mirrors into
  * component-local `$state` (via `onDelivery`) so the red/Retry affordance and
@@ -37,6 +45,10 @@ interface TrackedSend {
 	 * Carried on every retry so the daemon can drive the real form
 	 * natively instead of dismissing it (which claude records as declined). */
 	askPicks?: number[][];
+	/** The prompt the picks are for; the daemon refuses them for any other. */
+	promptId?: string;
+	/** It was given to the socket once, whether that took it or not. */
+	tried?: boolean;
 	/** the turn's identity, re-sent on every retry so a retried frame the
 	 * server did receive produces the same turn id as the first attempt */
 	turnId?: string;
@@ -80,7 +92,8 @@ export interface DeliveryHost {
 		askPicks?: number[][],
 		turnId?: string,
 		dictated?: boolean,
-		followup?: SendFollowup
+		followup?: SendFollowup,
+		promptId?: string
 	): boolean;
 	connect(): void;
 	forceReconnect(): void;
@@ -119,13 +132,15 @@ export class DeliveryTracker {
 		askPicks?: number[][],
 		turnId?: string,
 		dictated?: boolean,
-		followup?: SendFollowup
+		followup?: SendFollowup,
+		promptId?: string
 	): boolean {
 		const send: TrackedSend = {
 			sid,
 			ts,
 			text,
 			askPicks,
+			promptId,
 			turnId,
 			dictated,
 			followup,
@@ -305,6 +320,9 @@ export class DeliveryTracker {
 	 * ack timeout. A dropped frame (socket down) schedules a backoff retry. */
 	private dispatch(send: TrackedSend): boolean {
 		this.clearTimer(send);
+		const unnamed = false;
+		if (unnamed && send.tried) return this.giveUp(send, PICKED_OFFLINE);
+		send.tried = true;
 		if (this.held) {
 			this.wait(send);
 			this.notifyDelivery(send.sid);
@@ -326,7 +344,8 @@ export class DeliveryTracker {
 			send.askPicks,
 			send.turnId,
 			send.dictated,
-			send.followup
+			send.followup,
+			send.promptId
 		);
 		if (!ok) {
 			// A frame that never left the client is not a delivery attempt: the
@@ -335,6 +354,7 @@ export class DeliveryTracker {
 			// into a permanently red message.
 			send.attempt -= 1;
 			this.host.connect();
+			if (unnamed) return this.giveUp(send, PICKED_OFFLINE);
 			this.parkForReconnect(send);
 			return false;
 		}
@@ -365,14 +385,20 @@ export class DeliveryTracker {
 		this.notifyDelivery(send.sid);
 	}
 
+	private giveUp(send: TrackedSend, reason: string): false {
+		this.clearTimer(send);
+		send.phase = 'failed';
+		send.reason = reason;
+		this.notifyDelivery(send.sid);
+		return false;
+	}
+
 	/** An attempt failed (bad ack, ack timeout, or dropped frame): schedule a
 	 * backoff retry, or give up (red + manual Retry) once attempts are spent. */
 	private onAttemptFailed(send: TrackedSend, reason: string) {
 		this.clearTimer(send);
 		if (send.attempt >= MAX_ATTEMPTS) {
-			send.phase = 'failed';
-			send.reason = reason;
-			this.notifyDelivery(send.sid);
+			this.giveUp(send, reason);
 			return;
 		}
 		send.phase = 'backoff';

@@ -4055,6 +4055,7 @@ async fn send_reply<S: SessionsContext>(
             env,
             command_id: Some(command_id),
             turn_id: req.turn_id,
+            prompt_id: None,
         },
     )
     .await;

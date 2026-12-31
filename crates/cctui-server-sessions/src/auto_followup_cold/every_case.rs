@@ -102,6 +102,7 @@ fn ask(question: &str, questions: Option<Value>) -> PendingAsk {
         question: question.to_owned(),
         questions,
         preamble: None,
+        prompt_id: None,
         received_at: Utc::now(),
     }
 }

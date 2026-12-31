@@ -475,6 +475,7 @@ async fn fire<S: SessionsContext>(
             env,
             command_id,
             turn_id: None,
+            prompt_id: None,
         },
     )
     .await;
