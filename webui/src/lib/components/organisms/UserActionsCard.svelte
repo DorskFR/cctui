@@ -13,7 +13,7 @@
 	import { leftOpen, rememberOpen } from './conversation/needsYouFold';
 	import { UNDO_MS, UndoClock } from './conversation/undoClock.svelte';
 	import { dropAnswerDrafts } from './conversation/answerDraft';
-	import { groupUserActions, noteOf } from './conversation/userActions';
+	import { groupUserActions, noteOf, SeenOpen } from './conversation/userActions';
 
 	let {
 		actions = [],
@@ -67,10 +67,13 @@
 		run(id, () => onanswer(id, answer), m.user_actions_already_answered());
 	const undo = (id: string) => run(id, () => onundo(id), m.user_actions_already_sent());
 
-	const groups = $derived(groupUserActions(actions, settling));
-	let showAll = $state(false);
-
 	let open = $derived(!scope || leftOpen(scope));
+	/** Anew each time the list is opened. */
+	const seen = $derived(open ? new SeenOpen() : undefined);
+	$effect(() => seen?.note(actions));
+
+	const groups = $derived(groupUserActions(actions, settling, seen?.ids));
+	let showAll = $state(false);
 
 	let fold = $state<HTMLElement>();
 
@@ -83,10 +86,11 @@
 		fold?.scrollIntoView({ block: 'nearest' });
 	}
 
+	const leading = $derived(groups ? groups.open.filter((a) => a.blocking).length : 0);
 	const visible = $derived.by(() => {
 		if (!groups) return [];
 		if (showAll) return groups.open;
-		return groups.open.slice(0, Math.max(VISIBLE_OPEN, groups.blocking));
+		return groups.open.slice(0, Math.max(VISIBLE_OPEN, leading));
 	});
 	const hidden = $derived(groups ? groups.open.length - visible.length : 0);
 	const done = $derived(groups ? groups.resolved.filter((a) => a.status === 'done').length : 0);
@@ -117,7 +121,13 @@
 	<li class="ua-item" class:ua-blocking={a.blocking} data-ua-row data-blocking={a.blocking || undefined}>
 		{#if interactive && !a.options?.length && !settling.has(a.id)}
 			<span class="ua-check">
-				<Checkbox label={a.title} labelHidden checked={false} onchange={() => ontick(a.id, 'done')} />
+				<Checkbox
+					label={a.title}
+					labelHidden
+					checked={a.status === 'done'}
+					disabled={a.status !== 'open'}
+					onchange={() => ontick(a.id, 'done')}
+				/>
 			</span>
 		{/if}
 		<div class="ua-body">
@@ -131,11 +141,18 @@
 			{:else}
 				{@render title(a)}
 			{/if}
-			{#if settling.has(a.id)}
+			{#if settling.has(a.id) || (a.status === 'done' && a.options?.length)}
 				<div class="ua-given" role="status">
 					<Icon name="check-circle" tone="ok" />
 					<Text size="sm">{m.user_actions_answered({ answer: noteOf(a) })}</Text>
-					<Button variant="link" size="sm" disabled={busy[a.id]} onclick={() => undo(a.id)}>{m.user_actions_undo()}</Button>
+					{#if settling.has(a.id)}
+						<Button variant="link" size="sm" disabled={busy[a.id]} onclick={() => undo(a.id)}>{m.user_actions_undo()}</Button>
+					{/if}
+				</div>
+			{:else if a.status === 'dropped' && a.options?.length}
+				<div class="ua-given" role="status">
+					<Icon name="x-circle" />
+					<Text size="sm" tone="faint">{m.user_actions_status_dropped()}</Text>
 				</div>
 			{:else if interactive && a.options?.length}
 				<UserActionOptions
@@ -158,14 +175,14 @@
 				{#snippet header()}
 					<div class="ua-head">
 						<Text size="sm" weight="semibold">{m.user_actions_heading()}</Text>
-						<Badge tone="neutral" size="xs">{groups.open.length}</Badge>
+						<Badge tone="neutral" size="xs">{groups.waiting}</Badge>
 						{#if groups.blocking > 0}
 							<Badge tone="warn" size="xs">{m.user_actions_blocking_badge()}</Badge>
 						{/if}
 					</div>
 				{/snippet}
 				<div class="ua-panel">
-					{#if groups.blocking > 0}
+					{#if leading > 0}
 						<ul class="ua-list ua-blocking-group" aria-label={m.user_actions_blocking_badge()}>
 							{#each visible.filter((a) => a.blocking) as a (a.id)}
 								{@render item(a)}
@@ -179,7 +196,7 @@
 							{/each}
 						</ul>
 					{/if}
-					{#if groups.open.length > Math.max(VISIBLE_OPEN, groups.blocking)}
+					{#if groups.open.length > Math.max(VISIBLE_OPEN, leading)}
 						<div class="ua-more">
 							<Button variant="link" size="sm" onclick={() => (showAll = !showAll)}>
 								{showAll ? m.user_actions_show_less() : m.user_actions_show_more({ count: hidden })}
