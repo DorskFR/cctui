@@ -85,7 +85,7 @@ The daemon updates itself to the version of your server. See [Updates](/updates/
 
 ## Full Disk Access on a Mac
 
-macOS protects the folders Desktop, Documents and Downloads. If it refuses the daemon access to one of them, cctui starts no Claude Code session on this Mac, in any folder. Do this step once, at the Mac:
+macOS protects the folders Desktop, Documents and Downloads. If it refuses the daemon access to one of them, cctui starts no Claude Code session inside that folder. Do this step once, at the Mac:
 
 1. Open System Settings, Privacy & Security, Full Disk Access, and press **+**.
 2. In the file window, press Cmd+Shift+G and paste `~/Applications/cctui-launcher.app`.

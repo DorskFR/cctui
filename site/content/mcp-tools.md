@@ -193,6 +193,8 @@ Puts one thing that the agent needs from the user on a list. The list is shown a
 | `detail`   | string  | none     | Markdown: why, the command to run, links                                       |
 | `kind`     | string  | `action` | `action` (do something), `input` (tell something) or `decision` (choose)       |
 | `blocking` | boolean | `false`  | The agent cannot go on without it. Notifies the user like a permission prompt. |
+| `options`  | list    | none     | Two to four answers to tap, each with `label`, `description` and `recommended` |
+| `multi`    | boolean | `false`  | Several of the `options` can be chosen                                         |
 
 **Result:** the id of the item and the whole list, with what the user already ticked. The same open title is not added twice. A session holds at most 50 items.
 
