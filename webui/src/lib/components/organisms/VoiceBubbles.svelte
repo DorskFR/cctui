@@ -25,7 +25,7 @@
 	const TILE = 'min-height: 44px; background: var(--bg-elevated-2); border-color: transparent';
 
 	const voice = $derived(session.voice);
-	const calls = $derived(settings.voice.sessions.filter((c) => session.isOpen(c.id)));
+	const calls = $derived(session.bubbles.filter((c) => session.isOpen(c.id)));
 	const current = $derived(session.active ? session.sessionId : null);
 	const talk = $derived(session.talk);
 

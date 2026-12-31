@@ -5,7 +5,9 @@ import { settings } from '#lib/settings.svelte.ts';
 import { liveSession } from '#lib/voice/liveSession.svelte.ts';
 import LiveVoiceHost from './LiveVoiceHost.svelte';
 
-const { config, signOut } = vi.hoisted(() => ({
+const { config, signOut, calls, endVoiceCall } = vi.hoisted(() => ({
+	calls: { on: [] as { own: boolean; session_id: string; conversation: string }[] },
+	endVoiceCall: vi.fn(async (_: { conversation: string }) => {}),
 	config: { data: undefined as { stt: boolean; tts: boolean; tts_voice?: string } | undefined, bump: () => {} },
 	signOut: { run: () => {} }
 }));
@@ -30,7 +32,7 @@ vi.mock('#lib/queries/index.ts', async () => {
 		config.bump = update;
 	});
 	return {
-		endpoints: { voiceVoices: async () => ({ voices: [] }) },
+		endpoints: { voiceVoices: async () => ({ voices: [] }), voiceCalls: async () => ({ calls: calls.on }), endVoiceCall },
 		qk: { voiceCalls: ['voice-calls'] },
 		useAccounts: () => ({ data: [] }),
 		useVoiceCalls: () => ({ data: [] }),
@@ -79,6 +81,8 @@ afterEach(() => {
 
 describe('LiveVoiceHost', () => {
 	it('shows a bubble for each session one talks with, on every page, with voice on or off', () => {
+		liveSession.end();
+		flushSync();
 		expect(bubbles()).toEqual([]);
 		answer({ stt: true, tts: true });
 		expect(bubbles()).toEqual(['a', 'b']);
@@ -156,4 +160,33 @@ describe('LiveVoiceHost', () => {
 		signOut.run();
 		expect(liveSession.active).toBe(false);
 	});
+});
+
+it('shows the call that runs here though another device took it out of voice', () => {
+	answer({ stt: true, tts: true });
+	settings.setVoice({ sessions: [{ id: 'b', name: 'Home', color: 1 }] });
+	flushSync();
+	expect(bubbles()).toEqual(['b', 'a']);
+	settings.setVoice({ sessions: [] });
+	flushSync();
+	expect(bubbles()).toEqual(['a']);
+	expect(document.querySelector('[data-session="a"] button')?.getAttribute('aria-label')).toContain('Work');
+	liveSession.leave('a');
+	flushSync();
+	expect(bubbles()).toEqual([]);
+	expect(liveSession.active).toBe(false);
+});
+
+it('ends the call of a session taken out of voice on whichever device it runs, and no other', async () => {
+	endVoiceCall.mockClear();
+	const other = { own: false, session_id: 'b', conversation: 'of-another-user' };
+	calls.on = [other, { own: true, session_id: 'c', conversation: 'with-another' }];
+	liveSession.leave('b');
+	await new Promise((r) => setTimeout(r));
+	expect(endVoiceCall).not.toHaveBeenCalled();
+	liveSession.end();
+	calls.on = [other, { own: true, session_id: 'a', conversation: 'phone' }];
+	liveSession.leave('a');
+	await vi.waitFor(() => expect(endVoiceCall).toHaveBeenCalledTimes(1));
+	expect(endVoiceCall.mock.calls[0][0]).toMatchObject({ conversation: 'phone' });
 });
