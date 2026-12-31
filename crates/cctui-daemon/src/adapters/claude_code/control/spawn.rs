@@ -1050,9 +1050,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_detached_dispatch_reports_ok_once_the_daemon_answers() {
-        let dir = std::env::temp_dir().join(format!("cctui-dd-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock = dir.join("d.sock");
+        let sock = crate::scratch::scratch("cctui-dd").join("d.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -1076,9 +1074,7 @@ mod tests {
     /// A claude daemon that accepts every `dispatch` and answers `list` with
     /// `listed` — so the worker either shows up in the roster or never does.
     fn fake_daemon(listed: Vec<String>) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cctui-wd-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock = dir.join("d.sock");
+        let sock = crate::scratch::scratch("cctui-wd").join("d.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         tokio::spawn(async move {
             loop {
@@ -1127,7 +1123,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_accepted_dispatch_whose_worker_never_starts_fails_with_the_log_tail() {
-        let log = std::env::temp_dir().join(format!("cctui-wd-{}.log", uuid::Uuid::new_v4()));
+        let log = crate::scratch::scratch("cctui-wd").join("daemon.log");
         std::fs::write(&log, "supervisor up\nError: spawn claude ENOENT\n").unwrap();
         let (tx, mut rx) = mpsc::channel(4);
         watched(fake_daemon(Vec::new()), &log).run_detached(tx, Some(uuid::Uuid::new_v4()));
@@ -1141,7 +1137,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_accepted_dispatch_is_launched_once_the_worker_is_in_the_roster() {
-        let log = std::env::temp_dir().join(format!("cctui-wd-{}.log", uuid::Uuid::new_v4()));
+        let log = crate::scratch::scratch("cctui-wd").join("daemon.log");
         let (tx, mut rx) = mpsc::channel(4);
         let short = "abcd1234".to_owned();
         let mut dispatch = watched(fake_daemon(vec![short.clone()]), &log);

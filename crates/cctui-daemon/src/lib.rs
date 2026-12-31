@@ -61,6 +61,8 @@ pub mod replyledger;
 pub mod resources;
 pub mod runlock;
 pub mod runtime;
+#[cfg(test)]
+mod scratch;
 pub mod selfupdate;
 pub mod sendguard;
 pub mod servercaps;
