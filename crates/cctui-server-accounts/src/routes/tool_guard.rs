@@ -11,7 +11,7 @@ use cctui_proto::api::tool_guard::{ToolGuardRequest, ToolGuardState};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use cctui_server_kernel::auth::{AuthContext, Scope};
+use cctui_server_kernel::auth::{AuthContext, KeyKind, human_reader};
 use cctui_server_kernel::context::KernelContext;
 use cctui_server_kernel::error::AppError;
 
@@ -58,18 +58,15 @@ async fn session_accounts(
     .await?)
 }
 
-fn is_human(ctx: &AuthContext) -> bool {
-    ctx.machine_id.is_none() && ctx.has(Scope::Read)
-}
-
-fn may_toggle(ctx: &AuthContext, accounts: &[SessionAccount]) -> bool {
-    is_human(ctx) && (ctx.is_admin() || accounts.iter().all(|a| a.owner == ctx.user_id))
+fn may_toggle(ctx: &AuthContext, kind: &KeyKind, accounts: &[SessionAccount]) -> bool {
+    human_reader(ctx, kind) && (ctx.is_admin() || accounts.iter().all(|a| a.owner == ctx.user_id))
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %id))]
 async fn load_state(
     state: &impl KernelContext,
     ctx: &AuthContext,
+    kind: &KeyKind,
     id: &str,
 ) -> Result<ToolGuardState, AppError> {
     let row: Option<BypassRow> = sqlx::query_as(
@@ -90,7 +87,7 @@ async fn load_state(
         by: if bypass { by.or_else(|| by_id.map(|u| u.to_string())) } else { None },
         at: if bypass { at } else { None },
         policy_active: accounts.iter().any(|a| a.scans(&cwd)),
-        can_toggle: may_toggle(ctx, &accounts),
+        can_toggle: may_toggle(ctx, kind, &accounts),
     })
 }
 
@@ -98,23 +95,25 @@ async fn load_state(
 pub async fn get_tool_guard<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    Extension(kind): Extension<KeyKind>,
     Path(id): Path<String>,
 ) -> Result<Json<ToolGuardState>, AppError> {
-    Ok(Json(load_state(&state, &ctx, &id).await?))
+    Ok(Json(load_state(&state, &ctx, &kind, &id).await?))
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %id))]
 pub async fn put_tool_guard<S: KernelContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    Extension(kind): Extension<KeyKind>,
     Path(id): Path<String>,
     Json(req): Json<ToolGuardRequest>,
 ) -> Result<Json<ToolGuardState>, AppError> {
-    if !is_human(&ctx) {
+    if !human_reader(&ctx, &kind) {
         return Err(AppError::forbidden("only a person can toggle the tool guard"));
     }
     let accounts = session_accounts(&state, &id).await?;
-    if !may_toggle(&ctx, &accounts) {
+    if !may_toggle(&ctx, &kind, &accounts) {
         return Err(AppError::forbidden("the account's tool policy belongs to its owner"));
     }
     let updated = sqlx::query(
@@ -138,7 +137,7 @@ pub async fn put_tool_guard<S: KernelContext>(
         bypass = req.bypass,
         "session tool guard toggled"
     );
-    Ok(Json(load_state(&state, &ctx, &id).await?))
+    Ok(Json(load_state(&state, &ctx, &kind, &id).await?))
 }
 
 #[cfg(test)]
@@ -154,7 +153,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{get_tool_guard, put_tool_guard};
-    use cctui_server_kernel::auth::{AuthContext, Scope, WorkerRoute, worker_route};
+    use cctui_server_kernel::auth::{AuthContext, KeyKind, Scope, WorkerRoute, worker_route};
     use cctui_server_kernel::test_support::TestHost;
 
     const TERM: &str = "acme";
@@ -298,9 +297,20 @@ mod tests {
         id: &str,
         bypass: bool,
     ) -> Result<super::ToolGuardState, StatusCode> {
+        put_as(pool, ctx, KeyKind::Human, id, bypass).await
+    }
+
+    async fn put_as(
+        pool: &PgPool,
+        ctx: AuthContext,
+        kind: KeyKind,
+        id: &str,
+        bypass: bool,
+    ) -> Result<super::ToolGuardState, StatusCode> {
         put_tool_guard(
             State(TestHost::new(pool.clone())),
             Extension(ctx),
+            Extension(kind),
             Path(id.to_owned()),
             Json(ToolGuardRequest { bypass }),
         )
@@ -310,7 +320,8 @@ mod tests {
     }
 
     async fn get(pool: &PgPool, ctx: AuthContext, id: &str) -> super::ToolGuardState {
-        get_tool_guard(State(TestHost::new(pool.clone())), Extension(ctx), Path(id.to_owned()))
+        let (host, kind) = (TestHost::new(pool.clone()), KeyKind::Human);
+        get_tool_guard(State(host), Extension(ctx), Extension(kind), Path(id.to_owned()))
             .await
             .unwrap()
             .0
@@ -353,6 +364,14 @@ mod tests {
             StatusCode::FORBIDDEN,
             "a machine key is not a person"
         );
+
+        for kind in [KeyKind::Dispatcher, KeyKind::Plugin("p".into()), KeyKind::Machine] {
+            assert_eq!(
+                put_as(&pool, admin(fx.owner), kind.clone(), mine, false).await.unwrap_err(),
+                StatusCode::FORBIDDEN,
+                "{kind:?} is no person, whatever its rights"
+            );
+        }
 
         let state = TestHost::new(pool.clone());
         assert!(
