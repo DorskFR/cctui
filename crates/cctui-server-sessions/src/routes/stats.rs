@@ -148,10 +148,19 @@ pub(super) fn user_list<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Uu
     Ok((!ids.is_empty()).then_some(ids))
 }
 
-/// Whose usage the stats cover; `None` is everyone. Only an admin's selection
-/// counts: anyone else always gets their own.
-pub(super) fn stats_owners(ctx: &AuthContext, selected: Option<Vec<Uuid>>) -> Option<Vec<Uuid>> {
-    ctx.owner_filter().map_or(selected, |own| Some(vec![own]))
+/// Whose usage the stats cover; `None` is everyone. Only an admin may select:
+/// anyone else is refused, and without a selection gets their own.
+pub(super) fn stats_owners(
+    ctx: &AuthContext,
+    selected: Option<Vec<Uuid>>,
+) -> Result<Option<Vec<Uuid>>, AppError> {
+    match (ctx.owner_filter(), selected) {
+        (None, selected) => Ok(selected),
+        (Some(own), None) => Ok(Some(vec![own])),
+        (Some(_), Some(_)) => {
+            Err(AppError::forbidden("only an admin can choose whose stats to see"))
+        }
+    }
 }
 
 // Calendar arithmetic happens before conversion to UTC, preserving DST boundaries.
@@ -190,7 +199,7 @@ pub async fn session_stats<S: SessionsContext>(
     Extension(ctx): Extension<AuthContext>,
     Query(params): Query<SessionStatsParams>,
 ) -> Result<Json<SessionStats>, AppError> {
-    let owners = stats_owners(&ctx, params.users);
+    let owners = stats_owners(&ctx, params.users)?;
 
     // All counts scoped to the caller (NULL = admin sees all) via the
     // machine_uuid -> machines.user_id join.
@@ -279,7 +288,7 @@ pub async fn session_token_stats<S: SessionsContext>(
 ) -> Result<Json<TokenUsageWindows>, AppError> {
     type Row = (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
 
-    let owners = stats_owners(&ctx, params.users);
+    let owners = stats_owners(&ctx, params.users)?;
     let now = Utc::now();
     let hour = now - Duration::hours(1);
     let today = day_start_for_offset(now, params.tz_offset);
@@ -504,7 +513,7 @@ pub async fn session_usage_analytics<S: SessionsContext>(
     Extension(ctx): Extension<AuthContext>,
     Query(params): Query<UsageAnalyticsParams>,
 ) -> Result<Json<UsageAnalytics>, AppError> {
-    let owners = stats_owners(&ctx, params.users);
+    let owners = stats_owners(&ctx, params.users)?;
     let days = params.days.clamp(1, 365);
     let tz = params.tz_offset;
     let granularity = granularity_for_days(days);
@@ -893,11 +902,15 @@ mod tests {
             scopes: [scope].into(),
             expires_at: None,
         };
-        let owners = |scope, users| super::stats_owners(&ctx(scope), users);
-        assert_eq!(owners(Scope::Read, Some(vec![other])), Some(vec![me]));
-        assert_eq!(owners(Scope::Read, None), Some(vec![me]));
-        assert_eq!(owners(Scope::Admin, Some(vec![other])), Some(vec![other]));
-        assert_eq!(owners(Scope::Admin, None), None);
+        let owners = |scope, users| {
+            super::stats_owners(&ctx(scope), users).map_err(|refused| refused.status())
+        };
+        let forbidden = Err(axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(owners(Scope::Read, Some(vec![other])), forbidden);
+        assert_eq!(owners(Scope::Read, Some(vec![me, other])), forbidden);
+        assert_eq!(owners(Scope::Read, None), Ok(Some(vec![me])));
+        assert_eq!(owners(Scope::Admin, Some(vec![other])), Ok(Some(vec![other])));
+        assert_eq!(owners(Scope::Admin, None), Ok(None));
     }
 
     #[test]

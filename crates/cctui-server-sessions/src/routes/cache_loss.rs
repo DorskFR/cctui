@@ -78,6 +78,7 @@ pub async fn cache_loss<S: SessionsContext>(
     Extension(ctx): Extension<AuthContext>,
     Query(params): Query<CacheLossParams>,
 ) -> Result<Json<Vec<DailyCacheLoss>>, AppError> {
+    let owners = stats_owners(&ctx, params.users)?;
     let since = Utc::now() - Duration::days(params.days.clamp(1, MAX_DAYS));
     // Turns just before the range are the predecessors its first turns are
     // judged against.
@@ -92,7 +93,7 @@ pub async fn cache_loss<S: SessionsContext>(
          WHERE stu.created_at >= $1 AND ($2::uuid[] IS NULL OR m.user_id = ANY($2))",
     )
     .bind(since - ttl_window() - Duration::minutes(5))
-    .bind(stats_owners(&ctx, params.users))
+    .bind(&owners)
     .fetch_all(state.pool())
     .await?;
 
