@@ -1361,8 +1361,8 @@
 				"nPlural"
 			],
 			"match": {
-				"nPlural=one": "pool · {n} compte · déplace les sessions en cours",
-				"nPlural=other": "pool · {n} comptes · déplace les sessions en cours"
+				"nPlural=one": "pool · {n} compte · relais actif",
+				"nPlural=other": "pool · {n} comptes · relais actif"
 			}
 		}
 	],
@@ -2257,7 +2257,7 @@
 	"settings_upstreams_empty": "Aucun. Seules les adresses https publiques sont autorisées.",
 	"settings_upstreams_managed": "Fait partie de ce serveur, toujours autorisé",
 	"settings_upstreams_reset_help": "Vider la liste enregistrée",
-	"settings_spawn_limits_label": "Sessions qui en lancent d’autres",
+	"settings_spawn_limits_label": "Sous-sessions",
 	"settings_spawn_limits_help": "Combien de sessions une session peut avoir à la fois (une session finie compte jusqu’à son archivage), sur combien de niveaux, et combien d’argent elle peut leur attribuer. Une session peut être lancée avec ses propres limites. Vide : les réglages du serveur.",
 	"settings_spawn_max_children": "Sessions à la fois",
 	"settings_spawn_max_depth": "Niveaux",
@@ -2284,7 +2284,7 @@
 	"settings_harness_skew": "{harness} : {daemon} tourne encore, {cli} est installé. Redémarrer une fois inactif.",
 	"settings_harness_restart_when_idle": "Redémarrer quand inactif",
 	"settings_harness_restart_requested": "{harness} sur {name} redémarre dès qu’aucune session ne l’utilise",
-	"settings_machine_adapters_label": "Agents sur chaque machine",
+	"settings_machine_adapters_label": "Agents par machine",
 	"settings_machine_adapters_help": "Quels agents peuvent tourner sur quelle machine. Les sessions en cours ne sont pas touchées.",
 	"settings_machine_adapters_no_machines": "Aucune machine enrôlée.",
 	"settings_machine_adapters_toggle_aria": "{harness} sur {name}",

@@ -1361,8 +1361,8 @@
 				"nPlural"
 			],
 			"match": {
-				"nPlural=one": "pool · {n} account · moves running sessions",
-				"nPlural=other": "pool · {n} accounts · moves running sessions"
+				"nPlural=one": "pool · {n} account · can move",
+				"nPlural=other": "pool · {n} accounts · can move"
 			}
 		}
 	],
