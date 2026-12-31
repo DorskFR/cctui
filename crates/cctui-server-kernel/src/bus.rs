@@ -259,7 +259,13 @@ pub enum VoiceEvent {
     },
     /// Utterances dealt with; `None` while a last message is on its way, and
     /// then the count follows.
-    TakenOver { claim: Uuid, utterances: Option<u32> },
+    TakenOver {
+        claim: Uuid,
+        utterances: Option<u32>,
+        /// With the count: what was not heard yet. Only the voice connections read it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left: Option<serde_json::Value>,
+    },
     /// The daemon has the message kept under `id` and waits for its agent to take it.
     Held { id: Uuid },
     /// What became of a message `scope` said, which was kept under `id`.
