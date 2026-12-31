@@ -192,6 +192,9 @@ async fn loses_hidden_text(
 /// whoever wrote them. A changed time alone leaves the author.
 ///
 /// So do the words as [`list`] shows them: what they hide stays sealed.
+///
+/// New words are a new command: the daemon answers one it has had with
+/// "delivered" and gives it to nobody.
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn update<S: SessionsContext>(
     State(state): State<S>,
@@ -220,6 +223,8 @@ pub async fn update<S: SessionsContext>(
                               THEN e.sealed_body ELSE $5 END, \
            user_id = CASE WHEN $3::text IS NULL OR ($3 = e.body AND $5::text IS NULL) \
                           THEN e.user_id ELSE $6 END, \
+           command_id = CASE WHEN $3::text IS NULL OR ($3 = e.body AND $5::text IS NULL) \
+                             THEN e.command_id END, \
            not_before = COALESCE($4, e.not_before), \
            next_attempt_at = COALESCE($4, e.next_attempt_at), \
            attempts = CASE WHEN $4 IS NULL THEN e.attempts ELSE 0 END \
