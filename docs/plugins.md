@@ -265,6 +265,9 @@ global CORS layer ahead of the router.
 - **No redirects.** The upstream client's redirect policy is `none`: a `3xx` is
   relayed to the caller verbatim rather than followed, so a compromised backend
   cannot walk the proxy to an address the admin never configured.
+- An answer sets no cookie, and carries `Content-Security-Policy: sandbox;
+  default-src 'none'` and `nosniff`: opened as a page it runs no script. `fetch`
+  and `EventSource` read it as before.
 - The upstream is validated as an absolute `http`/`https` URL with a host, but
   it is **not** put through the SSRF guard — cluster-internal hosts like
   `http://ghreview.cctui.svc.cluster.local:8790` are exactly the point, and only

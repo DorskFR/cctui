@@ -245,15 +245,28 @@ pub async fn backend<S: ExtrasContext>(
         }
     };
 
-    let mut response = Response::builder().status(upstream.status());
-    for (name, value) in upstream.headers() {
-        if !response_strip(name.as_str()) {
-            response = response.header(name, value);
+    let (status, headers) = (upstream.status(), returned_headers(upstream.headers()));
+    let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    response
+}
+
+/// What the browser gets of an upstream's headers. The answer comes from cctui's own address: opened
+/// as a page it would run with the caller's sign-in, and its cookies would be cctui's.
+fn returned_headers(upstream: &HeaderMap) -> HeaderMap {
+    use axum::http::header::{CONTENT_SECURITY_POLICY, X_CONTENT_TYPE_OPTIONS};
+    let cctuis_own = |name: &str| matches!(name, "set-cookie" | "clear-site-data");
+    let mut headers = HeaderMap::new();
+    for (name, value) in upstream {
+        if !response_strip(name.as_str()) && !cctuis_own(name.as_str()) {
+            headers.append(name, value.clone());
         }
     }
-    response
-        .body(Body::from_stream(upstream.bytes_stream()))
-        .unwrap_or_else(|_| text(StatusCode::BAD_GATEWAY, "malformed response from the backend"))
+    headers
+        .insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, plugin_id = %id))]
@@ -283,7 +296,8 @@ async fn user_name(state: &impl ExtrasContext, ctx: &AuthContext) -> String {
 mod tests {
     use super::{
         PLUGIN_HEADER, SIG_HEADER, TS_HEADER, USER_ID_HEADER, USER_NAME_HEADER, canonical,
-        forwarded_headers, response_strip, sign, signed_path, strip, transport_error, upstream_url,
+        forwarded_headers, response_strip, returned_headers, sign, signed_path, strip,
+        transport_error, upstream_url,
     };
     use axum::http::header::{HeaderMap, HeaderValue};
 
@@ -415,6 +429,35 @@ mod tests {
         );
         let out = forwarded_headers(&src, "p", "u", "n", 1, "s");
         assert!(out.get(axum::http::header::COOKIE).is_none());
+    }
+
+    #[test]
+    fn an_answer_opened_as_a_page_runs_nothing_and_sets_no_cookie() {
+        let mut upstream = HeaderMap::new();
+        for (name, value) in [
+            ("content-type", "text/html"),
+            ("set-cookie", "cctui_auth=theirs; Path=/"),
+            ("set-cookie", "other=1"),
+            ("clear-site-data", "\"cookies\""),
+            ("content-security-policy", "script-src *"),
+            ("x-content-type-options", "off"),
+            ("vary", "accept"),
+            ("vary", "origin"),
+            ("connection", "keep-alive"),
+        ] {
+            upstream.append(name, HeaderValue::from_static(value));
+        }
+        let headers = returned_headers(&upstream);
+        let all = |name: &str| {
+            headers.get_all(name).iter().map(|v| v.to_str().unwrap()).collect::<Vec<_>>()
+        };
+        assert!(all("set-cookie").is_empty());
+        assert!(all("clear-site-data").is_empty(), "it would sign the person out");
+        assert_eq!(all("content-security-policy"), ["sandbox; default-src 'none'"]);
+        assert_eq!(all("x-content-type-options"), ["nosniff"]);
+        assert_eq!(all("content-type"), ["text/html"]);
+        assert_eq!(all("vary"), ["accept", "origin"]);
+        assert!(all("connection").is_empty());
     }
 
     #[test]
