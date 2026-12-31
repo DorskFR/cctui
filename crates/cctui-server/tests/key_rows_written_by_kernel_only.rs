@@ -190,7 +190,7 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
     (
         "cctui-server-accounts/src/relying_party.rs",
         "webauthn_credentials write",
-        "insert into webauthn_credentials (user_id, credential_id, passkey, label) values ($1, $2, $3, $4) returning id",
+        "insert into webauthn_credentials (user_id, credential_id, passkey, label, counts_from) values ($1, $2, $3, $4, now() + case when $5 then 0 else $6::int end * interval '1 day') returning id",
         "registering a passkey stores its credential",
     ),
     (
@@ -262,7 +262,7 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
     (
         "cctui-server-accounts/src/routes/passkeys.rs",
         "webauthn_credentials write",
-        "update webauthn_credentials set discoverable = $2 where id = $1 returning created_at",
+        "update webauthn_credentials set discoverable = $2 where id = $1 returning created_at, counts_from > now()",
         "a registered passkey records whether it is discoverable",
     ),
     (

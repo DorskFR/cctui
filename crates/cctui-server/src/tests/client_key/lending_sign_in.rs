@@ -38,6 +38,10 @@ impl Program<'_> {
     async fn makes_itself_a_browser(&self, passkey: &Authenticator) -> String {
         let (code, ..) = self.posts("/auth/login", &json!({ "token": self.cookie })).await;
         assert_eq!(code, StatusCode::NO_CONTENT);
+        self.registers(passkey).await
+    }
+
+    async fn registers(&self, passkey: &Authenticator) -> String {
         let (code, asked, _) = self.posts("/passkeys/register/start", &json!({})).await;
         assert_eq!(code, StatusCode::OK, "{asked}");
         let made = json!({ "ceremony": asked["ceremony"], "label": "mine",
@@ -85,7 +89,8 @@ async fn a_key_from_a_file_does_not_lend_with_a_passkey_it_made_itself() {
     let mine = Authenticator::enrolled(&w.pool, w.user).await;
     let age = async |passkey: &Authenticator, days: i32| {
         sqlx::query(
-            "UPDATE webauthn_credentials SET created_at = now() - make_interval(days => $2) \
+            "UPDATE webauthn_credentials SET created_at = now() - make_interval(days => $2), \
+                    counts_from = now() - make_interval(days => $2 - 7) \
               WHERE credential_id = $1",
         )
         .bind(passkey.raw_id())
@@ -98,6 +103,36 @@ async fn a_key_from_a_file_does_not_lend_with_a_passkey_it_made_itself() {
     let signed_in = Program { w: &w, cookie: String::new() }.signs_in(&mine).await;
     assert_eq!(w.lend(&signed_in, &session).await, StatusCode::NO_CONTENT);
     assert_eq!(w.lend(&w.person, &session).await, StatusCode::FORBIDDEN, "one passkey is new");
+    let told = async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM notifications WHERE user_id = $1 AND title LIKE 'A passkey was added%'",
+        )
+        .bind(w.user)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+    };
+    for _ in 0..40 {
+        if told().await > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(told().await, 1, "the person hears of it");
+    let body: String = sqlx::query_scalar(
+        "SELECT body FROM notifications WHERE user_id = $1 AND title LIKE 'A passkey%'",
+    )
+    .bind(w.user)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert!(body.contains("\u{201c}mine\u{201d} signs in from now on and can lend"), "{body}");
+    // Added by the person themselves, it counts at once and is no news.
+    let second = Authenticator::made_up(w.user);
+    let program = Program { w: &w, cookie: signed_in };
+    let browser_two = program.registers(&second).await;
+    assert_eq!(w.lend(&browser_two, &session).await, StatusCode::NO_CONTENT);
+    assert_eq!(told().await, 1);
     for (days, code) in [(6, StatusCode::FORBIDDEN), (7, StatusCode::NO_CONTENT)] {
         age(&passkey, days).await;
         assert_eq!(w.lend(&browser, &session).await, code, "after {days} days");

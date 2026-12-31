@@ -1,7 +1,8 @@
 use cctui_proto::adapter::{AdapterCommand, AdapterEvent};
 use cctui_proto::ws::DaemonFrameDown;
-use cctui_server_kernel::bus::BusError;
+use cctui_server_kernel::bus::{BusError, VoiceEvent};
 use cctui_server_kernel::context::KernelContext;
+use cctui_server_kernel::lending::{At, Loan, News, Ticket};
 use cctui_server_sessions::routes::daemon::events::relay::on_relay_event;
 use tokio::sync::mpsc::Receiver;
 use uuid::Uuid;
@@ -431,7 +432,12 @@ async fn a_reply_lost_with_its_connection_goes_out_again_as_the_same_one() {
     connected("1 hour").await;
     purge(Some(true)).await;
     let mut daemon = std::mem::replace(&mut lane.daemon, tokio::sync::mpsc::channel(1).1);
-    let mut handed = || daemon.try_recv().ok().map(reply_in);
+    let mut handed = || loop {
+        match daemon.try_recv().ok()? {
+            DaemonFrameDown::Lent { .. } => {}
+            frame => return Some(reply_in(frame)),
+        }
+    };
     sweep().await;
     assert_eq!(handed(), None, "the connection it went into is the newest");
 
@@ -441,8 +447,27 @@ async fn a_reply_lost_with_its_connection_goes_out_again_as_the_same_one() {
     sweep().await;
     assert_eq!(handed(), None, "this daemon would give it to the agent twice");
     purge(Some(true)).await;
+    // The person has allowed something since.
+    let at = At { machine: lane.machine, app: "osprey".into() };
+    let user_id = Uuid::new_v4();
+    let (id, name, text) = (Uuid::new_v4(), "S".to_owned(), "Yes, send it.".to_owned());
+    let session_id = lane.session.clone();
+    let loan = Loan { id, ticket: Ticket::new(), user_id, session_id, name, call: false };
+    for news in [
+        News::Here { at: at.clone(), user_id },
+        News::Lent { at: at.clone(), loan },
+        News::Words { at: at.clone(), loan: id, n: 1, key: "m".into(), text, there: true },
+    ] {
+        state.bus.publish_voice(VoiceEvent::Lending(Box::new(news)));
+    }
+    let heard = || {
+        let words = state.bus.lending().orders(&at, 0).1;
+        words.into_iter().map(|w| w.text).collect::<Vec<_>>()
+    };
+    assert_eq!(heard(), ["Yes, send it."]);
     sweep().await;
     assert_eq!(handed(), Some(sent), "the machine is back");
+    assert_eq!(heard(), ["Yes, send it.", ""], "it isn't said to what comes again");
     sweep().await;
     assert_eq!(handed(), None, "once for each connection");
 
