@@ -8,7 +8,7 @@ import { errMessage } from '#lib/api.ts';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import type { AgentEvent } from '@bindings/AgentEvent';
 import type { ViewOpts } from './types';
-import { toasts } from '#lib/toast.svelte.ts';
+import { onceGone, toasts } from '#lib/toast.svelte.ts';
 import { copyText } from '#lib/clipboard.ts';
 import { ws } from '#lib/ws.svelte.ts';
 import { clearSessionStorage } from '#lib/drafts.ts';
@@ -67,19 +67,25 @@ export class SessionActions {
 		const s = this.#opts.session();
 		try {
 			await this.#opts.actions.archive(this.#opts.id());
-			// Wipe this session's local composer state (gone once archived) and
-			// stop tracking any in-flight/failed sends so auto-retry doesn't run.
-			clearSessionStorage(s.id);
-			ws.clearDelivery(s.id);
+			// Nothing is sent to it any more, and what was being written stays until
+			// the Undo is gone.
+			ws.stopSending(s.id, m.conversation_archived_toast());
+			let undone = false;
 			// Offer an Undo for as long as the toast is on screen: un-archives the
 			// session so it pops back into the live list (the drawer stays closed).
 			const said = s.user_actions?.open ? m.archived_questions_stay() : m.conversation_archived_toast();
-			toasts.ok(said, undefined, {
+			const toast = toasts.ok(said, undefined, {
 				label: m.toast_undo(),
 				run: async () => {
+					undone = true;
 					await this.#opts.actions.unarchive(s.id);
 					toasts.ok(m.sessions_toast_unarchived());
 				}
+			});
+			onceGone(toast, () => {
+				if (undone) return;
+				clearSessionStorage(s.id);
+				ws.clearDelivery(s.id);
 			});
 			this.#opts.onclose();
 		} catch (e) {
