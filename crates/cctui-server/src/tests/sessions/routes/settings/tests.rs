@@ -549,22 +549,28 @@ async fn a_page_of_0_35_keeps_the_settings_it_does_not_know() {
         ("bargeInLevel", json!("any")),
         ("stopWords", json!(["basta"])),
         ("muteCue", json!("sound")),
+        ("folders", json!({ "m/home": { "voice": "am_onyx", "speed": null } })),
     ] {
         chosen[key] = value;
     }
-    let new = put(json!({ "voice": chosen }), cleared.revision).await;
+    let asks_no_more = json!({ "schedulesWithoutAsking": true, "voice": chosen });
+    let new = put(asks_no_more, cleared.revision).await;
     let old = json!({ "voice": { "mode": "mic" } });
     let saved = put(old, new.revision).await;
     let kept = json!({
         "mode": "mic", "bargeInMs": 900, "bargeInLevel": "any", "stopWords": ["basta"],
-        "muteCue": "sound",
+        "muteCue": "sound", "folders": { "m/home": { "voice": "am_onyx", "speed": null } },
     });
     assert_eq!(saved.data["voice"], kept, "and what it did know, it cleared");
+    assert_eq!(saved.data["schedulesWithoutAsking"], true);
     let none = json!({
         "bargeInMs": 400, "bargeInLevel": "normal", "stopWords": [], "muteCue": "none",
+        "folders": {},
     });
-    let emptied = put(json!({ "voice": none }), saved.revision).await;
+    let today = json!({ "schedulesWithoutAsking": false, "voice": none });
+    let emptied = put(today, saved.revision).await;
     assert_eq!(emptied.data["voice"], none, "today's page empties the list on purpose");
+    assert_eq!(emptied.data["schedulesWithoutAsking"], false);
     sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
 }
 

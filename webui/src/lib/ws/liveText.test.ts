@@ -142,4 +142,39 @@ describe('LiveTexts', () => {
 		live.rewatch();
 		expect(watch.mock.calls).toEqual([['s', true], ['s', true]]);
 	});
+
+	it('says a text once that a new connection is told again from its start', () => {
+		view();
+		live.delta('s', 'gw:a:1', 'The answer is for');
+		vi.advanceTimersByTime(60);
+		live.rewatch();
+		live.delta('s', 'gw:a:1', 'The answer is forty-');
+		live.delta('s', 'gw:a:1', 'two.');
+		vi.advanceTimersByTime(60);
+		expect(texts()).toEqual(['The answer is forty-two.']);
+	});
+
+	it('goes on where it was when the new connection is told only what is new', () => {
+		view();
+		live.delta('s', 'm:1', 'The answer is for');
+		live.rewatch();
+		live.delta('s', 'm:1', 'ty-two.');
+		vi.advanceTimersByTime(60);
+		expect(texts()).toEqual(['The answer is forty-two.']);
+	});
+
+	it('shows an answer again that goes on after a long silence or absence', () => {
+		view();
+		live.delta('s', 'gw:a:1', 'Long');
+		vi.advanceTimersByTime(30_000);
+		expect(texts()).toEqual([]);
+		live.delta('s', 'gw:a:1', ' answer');
+		vi.advanceTimersByTime(60);
+		expect(texts()).toEqual(['Long answer']);
+		vi.advanceTimersByTime(30_000);
+		live.rewatch();
+		live.delta('s', 'gw:a:1', 'Long answer, and more');
+		vi.advanceTimersByTime(60);
+		expect(texts()).toEqual(['Long answer, and more']);
+	});
 });
