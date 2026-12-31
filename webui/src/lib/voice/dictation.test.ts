@@ -69,6 +69,31 @@ describe('Dictation', () => {
 		expect(mic.track.stop).toHaveBeenCalled();
 	});
 
+	it('keeps one microphone open when cancelled and begun again before the first opened', async () => {
+		stubMic();
+		const grants: (() => { stop: ReturnType<typeof vi.fn> })[] = [];
+		const getUserMedia = () =>
+			new Promise((resolve) =>
+				grants.push(() => {
+					const track = { stop: vi.fn() };
+					resolve({ getTracks: () => [track] });
+					return track;
+				})
+			);
+		vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+		const d = new Dictation();
+		const first = d.start();
+		d.cancel();
+		const second = d.start();
+		const [one, two] = grants.map((grant) => grant());
+		await Promise.all([first, second]);
+		expect([one.stop.mock.calls.length, two.stop.mock.calls.length, d.recording]).toEqual([1, 0, true]);
+		expect(isDictating()).toBe(true);
+		d.cancel();
+		expect(two.stop).toHaveBeenCalledOnce();
+		expect(isDictating()).toBe(false);
+	});
+
 	it('opens the microphone picked in settings', async () => {
 		const mic = stubMic();
 		const d = new Dictation(() => ({ micId: 'headset' }));

@@ -77,6 +77,8 @@ async function call(prefs: Partial<VoiceSettings> = {}, { made = true } = {}) {
 		prefs: () => ({ ...DEFAULT_VOICE, mode: 'voice', voice: 'juno', ...prefs }),
 		chunker: { sampleRate: 1000 }
 	});
+	/** Until the microphone is open. */
+	const opened = () => vi.advanceTimersByTimeAsync(0);
 	const says = (msg: object) => socket.onmessage?.({ data: JSON.stringify(msg) } as MessageEvent);
 	void voice.start('s');
 	socket.onopen?.(new Event('open'));
@@ -92,7 +94,7 @@ async function call(prefs: Partial<VoiceSettings> = {}, { made = true } = {}) {
 		}
 	};
 	return {
-		voice, player, words, play, vad, sent, says, mic,
+		voice, player, words, play, vad, sent, says, mic, opened,
 		start: () => cb?.onSpeechStart(),
 		end: () => cb?.onSpeechEnd(),
 		/** The word sounds to its end, and the microphone hears it. */
@@ -126,9 +128,12 @@ describe('the page says that it is muted or not', () => {
 		expect([h.voice.muted, h.words.playing]).toEqual([true, true]);
 		h.voice.setMuted(true);
 		h.voice.setMuted(false);
+		expect(said(), 'not before it hears').toEqual(['muted ryan']);
+		await h.opened();
 		h.says({ type: 'command', command: 'mute' });
 		h.voice.setMuted(true);
 		h.voice.setMuted(false);
+		await h.opened();
 		expect(said()).toEqual(['muted ryan', 'unmuted ryan', 'muted ryan', 'unmuted ryan']);
 		expect(h.play).not.toHaveBeenCalled();
 	});
@@ -142,6 +147,7 @@ describe('the page says that it is muted or not', () => {
 			const h = await call(prefs, { made });
 			h.voice.toggleMute();
 			h.voice.toggleMute();
+			await h.opened();
 			expect(h.play.mock.calls.map(([tone]) => tone)).toEqual(tones);
 			expect(h.words.playing).toBe(false);
 		}
@@ -166,6 +172,7 @@ describe('the page says that it is muted or not', () => {
 		h.voice.toggleMute();
 		h.word();
 		h.voice.toggleMute();
+		await h.opened();
 		h.word();
 		h.mic(2000, 0);
 		h.end();
@@ -187,6 +194,7 @@ describe('the page says that it is muted or not', () => {
 		h.voice.toggleMute();
 		h.words.stop();
 		h.voice.toggleMute();
+		await h.opened();
 		h.word();
 		h.mic(400, 0);
 		h.mic(640, USER);
@@ -204,6 +212,7 @@ describe('the page says that it is muted or not', () => {
 		h.words.stop();
 		h.mic(500, 0);
 		h.voice.toggleMute();
+		await h.opened();
 		h.start();
 		h.mic(WORD_MS, USER);
 		h.words.stop();

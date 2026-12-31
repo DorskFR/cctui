@@ -70,4 +70,19 @@ describe('MuteWords', () => {
 		expect(words.say('muted', 'ryan', false, () => {}), 'another voice').toBe(false);
 		expect(make.mock.calls.length).toBeGreaterThan(4);
 	});
+
+	it('is over a moment after it should be, though a phone paused it for good', async () => {
+		const { words, settle } = setup();
+		words.prepare('');
+		await settle();
+		vi.useFakeTimers();
+		const ended = vi.fn();
+		words.say('muted', '', false, ended);
+		vi.advanceTimersByTime(900);
+		expect(words.playing).toBe(true);
+		vi.advanceTimersByTime(200);
+		expect(words.playing).toBe(false);
+		expect(ended).toHaveBeenCalledTimes(1);
+		vi.useRealTimers();
+	});
 });
