@@ -4,6 +4,7 @@
 	import ConversationPane from './ConversationPane.svelte';
 	import { crashText } from '#lib/crash.ts';
 	import { drafts, VIEW_OPTS } from '#lib/drafts.ts';
+	import { keepForMenu } from './conversation/escapeGuard';
 	import { parseViewOpts } from './conversation/filters';
 	import { lockDocumentScroll } from './conversation/scrollLock';
 	import { m } from '#lib/paraglide/messages.js';
@@ -40,7 +41,8 @@
 	const paneWidth = parseViewOpts(drafts.get(VIEW_OPTS)).paneWidth;
 </script>
 
-<div class="drawer-host">
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="drawer-host" onkeydown={keepForMenu}>
 	<Scrim
 		{onclose}
 		hideBelow="959px"
