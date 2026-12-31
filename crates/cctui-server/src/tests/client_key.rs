@@ -831,6 +831,21 @@ async fn a_socket_refuses_an_answer_to_a_settled_permission() {
         assert!(w.commands.try_recv().is_err());
         assert!(w.state.permission_store.read().await.find(&own, "second").is_some());
     }
+    let mut terminal = prompt("terminal");
+    if let ServerEvent::PermissionRequest { tool_name, .. } = &mut terminal {
+        *tool_name = cctui_proto::adapter::TERMINAL_PERMISSION_TOOL.into();
+    }
+    raise(&w.state, terminal).await;
+    ws.until(|event| matches!(event, ServerEvent::PermissionRequest { request_id, .. } if request_id == "terminal")).await;
+    let refusal = ws
+        .refusal(json!({
+            "type": "permission_response", "session_id": own,
+            "request_id": "terminal", "behavior": "allow"
+        }))
+        .await;
+    assert_eq!(refusal, "permission_requires_terminal");
+    ws.until(|event| matches!(event, ServerEvent::PermissionRequest { request_id, .. } if request_id == "terminal")).await;
+    assert!(w.commands.try_recv().is_err());
     w.gone().await;
 }
 

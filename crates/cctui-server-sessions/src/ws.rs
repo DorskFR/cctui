@@ -693,6 +693,16 @@ async fn run_tui_socket<S: SessionsContext>(
                 {
                     send_event(&event_tx, &client_scope::refused(Some(&response), error.into()))
                         .await;
+                    if error == "permission_requires_terminal"
+                        && let TuiCommand::PermissionResponse { session_id, request_id, .. } =
+                            response
+                    {
+                        let pending =
+                            state.permission_store().read().await.find(&session_id, &request_id);
+                        if let Some(pending) = pending {
+                            send_event(&event_tx, &raised(pending)).await;
+                        }
+                    }
                 }
             }
         }
