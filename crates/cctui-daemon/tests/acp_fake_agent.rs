@@ -64,7 +64,7 @@ fn main() {
         }
         return;
     }
-    isolate_runtime_dir();
+    let runtime_dir = isolate_runtime_dir();
     let ignored = args.iter().any(|a| a == "--ignored" || a == "--include-ignored");
     let filters: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
@@ -94,6 +94,7 @@ fn main() {
         }
         failures
     });
+    drop(runtime_dir);
     if failures > 0 {
         eprintln!("\n{failures} scenario(s) failed");
         std::process::exit(1);
@@ -104,11 +105,11 @@ fn main() {
 /// The `CctuiAgent` socket lives in the runtime dir; a scenario serving it
 /// must never bind over the socket of a daemon running on this machine.
 #[allow(unsafe_code)]
-fn isolate_runtime_dir() {
-    let dir = std::env::temp_dir().join(format!("cctui-acp-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+fn isolate_runtime_dir() -> tempfile::TempDir {
+    let dir = tempfile::Builder::new().prefix("cctui-acp-test-").tempdir().unwrap();
     // SAFETY: called from `main` before the runtime or any other thread exists.
-    unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
+    unsafe { std::env::set_var("XDG_RUNTIME_DIR", dir.path()) };
+    dir
 }
 
 fn report(name: &str, outcome: anyhow::Result<()>, failures: &mut u32) {

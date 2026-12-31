@@ -1148,9 +1148,7 @@ mod tests {
     use super::*;
 
     fn scratch_socket(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cctui-sock-{tag}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("d.sock")
+        crate::scratch::scratch(&format!("cctui-sock-{tag}")).join("d.sock")
     }
 
     #[tokio::test]
