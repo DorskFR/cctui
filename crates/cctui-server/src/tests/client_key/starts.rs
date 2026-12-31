@@ -485,3 +485,101 @@ async fn a_childs_start_waits_for_its_machine_inside_the_call() {
     busy.nothing_for(Duration::from_millis(500)).await;
     w.gone().await;
 }
+
+/// Its server sends a scheduled draft and dies before it can write down that it did.
+#[tokio::test]
+async fn a_scheduled_draft_whose_server_died_sending_it_starts_once() {
+    use cctui_server_sessions::inbox::{claim, deliver};
+    let Some(w) = world("start_scheduled_server_died").await else { return };
+    let key = machine_key(&w).await;
+    let mut taken = line(&w, &key, true, true, true).await;
+    let id = draft(&w).await;
+    let bus = &w.state.bus;
+    cctui_server_sessions::scheduled_spawns::schedule(
+        &w.pool,
+        bus,
+        &id,
+        Some(w.user),
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+    let lane: Uuid = sqlx::query_scalar("SELECT id FROM inbox_lanes WHERE key = $1")
+        .bind(cctui_server_sessions::scheduled_spawns::lane_key(&id))
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    let only = claim::LaneFilter { lane: Some(lane), machine: None };
+    let held = claim::claim_lanes(&w.pool, 1, only).await.unwrap().remove(0);
+    let server = tokio::spawn({
+        let state = w.state.clone();
+        async move { deliver::deliver_lane(&state, &held).await }
+    });
+    let first = taken.next().await;
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled(), "it died before it was through");
+    assert_eq!(status(&w, &id).await.as_deref(), Some("draft"));
+    for sql in [
+        "UPDATE inbox_lanes SET claimed_until = NULL, claim_token = NULL WHERE id = $1",
+        "UPDATE inbox_events SET status = 'pending', claim_token = NULL, next_attempt_at = now() \
+         WHERE lane_id = $1",
+    ] {
+        sqlx::query(sql).bind(lane).execute(&w.pool).await.unwrap();
+    }
+
+    let mut back = line(&w, &key, true, false, true).await;
+    deliver::deliver_due(&w.state, 1, only).await;
+    deliver::deliver_due(&w.state, 10, due(&w)).await;
+    assert_eq!(back.next().await, first, "the daemon knows it by its ids");
+    back.confirm(first);
+    until_gone(&w, &id).await;
+    back.nothing_for(Duration::from_secs(1)).await;
+    w.gone().await;
+}
+
+#[tokio::test]
+async fn a_timer_is_not_spent_on_a_connection_that_died() {
+    let Some(mut w) = world("start_timer_dead_line").await else { return };
+    let key = machine_key(&w).await;
+    let _dead = line(&w, &key, false, false, true).await;
+    let id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO sessions (id, machine_id, machine_uuid, user_id, working_dir, status, \
+             adapter_id, tempo, agent_state) \
+         VALUES ($1, $2, $2, $3, $4, 'active', 'opencode', 'idle', 'done')",
+    )
+    .bind(&id)
+    .bind(w.machine)
+    .bind(w.user)
+    .bind(FOLDER)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let at = chrono::Utc::now() - chrono::Duration::seconds(1);
+    cctui_server_sessions::keepalive::arm_timer(&w.pool, &id, at, "look again").await.unwrap();
+
+    cctui_server_sessions::keepalive::sweep(&w.state).await;
+    let (set, ticks): (bool, i32) = sqlx::query_as(
+        "SELECT timer_at > now() AND timer_prompt = 'look again', timer_ticks \
+         FROM session_timers WHERE session_id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!((set, ticks), (true, 0), "it waits for the machine and costs none of its wakes");
+
+    w.commands = daemon(&w.state, w.machine);
+    sqlx::query(
+        "UPDATE session_timers SET timer_at = now(), put_off_to = now() WHERE session_id = $1",
+    )
+    .bind(&id)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    cctui_server_sessions::keepalive::sweep(&w.state).await;
+    let woken = tokio::time::timeout(Duration::from_secs(5), w.commands.recv()).await;
+    let woken = woken.expect("the machine is back").unwrap();
+    assert!(matches!(woken, AdapterCommand::Reply { local_id, .. } if local_id == id));
+    w.gone().await;
+}

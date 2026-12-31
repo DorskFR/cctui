@@ -875,7 +875,8 @@ impl Bus {
             .map_err(|_| BusError::Closed)
     }
 
-    /// Whether THIS pod terminates `machine`'s daemon WS.
+    /// Whether THIS pod terminates `machine`'s daemon WS. One that closed stays in the map
+    /// until its task has cleaned up.
     #[must_use]
     pub fn daemon_connected(&self, machine: Uuid) -> bool {
         self.inner.daemons.contains_key(&machine)
@@ -2264,7 +2265,9 @@ mod tests {
         let machine = Uuid::new_v4();
         let (tx, rx) = mpsc::channel(1);
         bus.register_daemon(machine, Uuid::new_v4(), tx);
+        assert!(bus.daemon_connected(machine));
         drop(rx);
+        assert!(!bus.daemon_connected(machine), "nobody takes anything from it any more");
         let err = bus
             .command_daemon(
                 machine,
