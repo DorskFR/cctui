@@ -33,9 +33,10 @@ export const qk = {
     if (startedBy !== "all") key.startedBy = startedBy;
     return ["sessions", "search", key] as const;
   },
-  sessionStats: ["session-stats"] as const,
-  tokenStats: ["token-stats"] as const,
-  usageAnalytics: (days: number) => ["usage-analytics", { days }] as const,
+  sessionStats: (users: readonly string[]) => ["session-stats", { users }] as const,
+  tokenStats: (users: readonly string[]) => ["token-stats", { users }] as const,
+  usageAnalytics: (days: number, users: readonly string[]) =>
+    ["usage-analytics", { days, users }] as const,
   // NOT under ['sessions'] on purpose: list invalidations (`['sessions']`,
   // bumped ~every 2s while streaming) must NOT refetch the conversation —
   // a refetched history that overlaps the live ws events produced duplicate
@@ -88,7 +89,8 @@ export const qk = {
   adminPlugins: ["admin", "plugins"] as const,
   adminPluginCatalog: ["admin", "plugins", "catalog"] as const,
   adminPluginSettings: (id: string) => ["admin", "plugins", id, "settings"] as const,
-  cacheLoss: (days: number) => ["cache-loss", { days }] as const,
+  cacheLoss: (days: number, users: readonly string[]) =>
+    ["cache-loss", { days, users }] as const,
   sessionDiagnose: (id: string) => ["session-diagnose", id] as const,
   sessionLangfuse: (id: string) => ["session-langfuse", id] as const,
   sessionThreadAll: (id: string) => ["session-thread", id] as const,

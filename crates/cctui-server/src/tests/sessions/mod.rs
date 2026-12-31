@@ -428,6 +428,10 @@ mod routes {
 
         mod tests;
     }
+
+    mod stats {
+        mod tests;
+    }
 }
 
 mod scheduled_messages {

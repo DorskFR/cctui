@@ -168,8 +168,7 @@
 	// Before the paint, so a new line of a draft is never drawn below the edge.
 	$effect(() => {
 		if (!drafts.length) return;
-		const el = scroll.scroller;
-		if (el && untrack(() => scroll.stuck)) el.scrollTop = el.scrollHeight;
+		untrack(scroll.followGrowth);
 	});
 	/** A finished message keeps the element its draft was drawn in. */
 	function rowKey(ln: Line): string | undefined {

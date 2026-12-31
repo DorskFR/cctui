@@ -14,16 +14,18 @@
 	// here, right above the charts it changes.
 	let {
 		rangeKey = $bindable('30d'),
-		size = 'full'
+		size = 'full',
+		users = []
 	}: {
 		rangeKey?: string;
 		/** `light` stacks the charts bare, for a narrow panel. */
 		size?: 'full' | 'light';
+		users?: readonly string[];
 	} = $props();
 
 	const rangeOptions = RANGES.map((r) => ({ value: r.key, label: r.key }));
 	const range = $derived(RANGES.find((r) => r.key === rangeKey) ?? RANGES[2]);
-	const q = useUsageAnalytics(() => range.days);
+	const q = useUsageAnalytics(() => range.days, () => users);
 	const data = $derived(q.data);
 	const show = $derived(hasUsage(data));
 </script>
@@ -92,7 +94,7 @@
 			</div>
 		</div>
 		<Card>{@render heatmap(data)}</Card>
-		<CacheLossCard days={range.days} />
+		<CacheLossCard days={range.days} {users} />
 	{/if}
 </Stack>
 

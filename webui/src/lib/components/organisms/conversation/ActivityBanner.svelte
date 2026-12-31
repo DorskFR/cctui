@@ -10,6 +10,7 @@
 	import type { ConversationStream } from './stream.svelte';
 	import { formatElapsed } from './activity';
 	import { openPromptCount } from './openPrompts';
+	import { UndoClock } from './undoClock.svelte';
 	import type { Line } from './types';
 	import { m } from '#lib/paraglide/messages.js';
 
@@ -56,7 +57,10 @@
 	const asked = $derived(
 		waiting && openCount === 0 && outcome?.status === 'needs_input' ? outcome : null
 	);
-	const openable = $derived(openCount > 0 || !!asked);
+	/** The last item was answered here: its Undo stays in sight. */
+	const undo = new UndoClock(() => stream.userActions);
+	const undoing = $derived(!!prompts && needsYouOpen && undo.ids.size > 0);
+	const openable = $derived(openCount > 0 || !!asked || undoing);
 	$effect(() => {
 		if (!openable) needsYouOpen = false;
 	});
@@ -192,7 +196,7 @@
 		<SessionEventsPanel {sessionId} id={eventsId} />
 	{/if}
 	{#if openable && needsYouOpen}
-		{#if openCount > 0}
+		{#if openCount > 0 || undoing}
 			<div class="needs-you" id={needsYouId} data-testid="needs-you-dock">{@render prompts?.()}</div>
 		{:else if asked}
 			<OutcomeDetails outcome={asked} {lines} id={needsYouId} />

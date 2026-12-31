@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use axum::extract::{Query, State};
 use axum::{Extension, Json};
 use chrono::{DateTime, Duration, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+use uuid::Uuid;
 
 use cctui_proto::api::{
     HeatmapCell, ModelUsage, SessionStats, TokenUsageWindows, UsageAnalytics, UsageBucket,
@@ -131,6 +132,35 @@ pub async fn recent_dirs<S: SessionsContext>(
 #[derive(Debug, Default, Deserialize)]
 pub struct SessionStatsParams {
     pub timezone: Option<String>,
+    #[serde(default, deserialize_with = "user_list")]
+    pub users: Option<Vec<Uuid>>,
+}
+
+/// Comma-separated user ids; absent or empty means no selection.
+pub(super) fn user_list<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Uuid>>, D::Error> {
+    let raw = Option::<String>::deserialize(d)?.unwrap_or_default();
+    let ids = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| id.parse().map_err(serde::de::Error::custom))
+        .collect::<Result<Vec<Uuid>, _>>()?;
+    Ok((!ids.is_empty()).then_some(ids))
+}
+
+/// Whose usage the stats cover; `None` is everyone. Only an admin may select:
+/// anyone else is refused, and without a selection gets their own.
+pub(super) fn stats_owners(
+    ctx: &AuthContext,
+    selected: Option<Vec<Uuid>>,
+) -> Result<Option<Vec<Uuid>>, AppError> {
+    match (ctx.owner_filter(), selected) {
+        (None, selected) => Ok(selected),
+        (Some(own), None) => Ok(Some(vec![own])),
+        (Some(_), Some(_)) => {
+            Err(AppError::forbidden("only an admin can choose whose stats to see"))
+        }
+    }
 }
 
 // Calendar arithmetic happens before conversion to UTC, preserving DST boundaries.
@@ -154,7 +184,7 @@ const SESSION_COUNTS_SQL: &str = "
         COUNT(*) FILTER (WHERE s.registered_at >= b.month AND s.registered_at <= $3)
     FROM sessions s LEFT JOIN machines m ON m.id = s.machine_uuid
     CROSS JOIN boundaries b
-    WHERE ($1::uuid IS NULL OR m.user_id = $1)
+    WHERE ($1::uuid[] IS NULL OR m.user_id = ANY($1))
 ";
 
 /// `GET /sessions/stats` — aggregate session counts for the Overview page.
@@ -169,13 +199,13 @@ pub async fn session_stats<S: SessionsContext>(
     Extension(ctx): Extension<AuthContext>,
     Query(params): Query<SessionStatsParams>,
 ) -> Result<Json<SessionStats>, AppError> {
-    let uid = ctx.owner_filter();
+    let owners = stats_owners(&ctx, params.users)?;
 
     // All counts scoped to the caller (NULL = admin sees all) via the
     // machine_uuid -> machines.user_id join.
     let (total, archived, today, yesterday, week, month): (i64, i64, i64, i64, i64, i64) =
         sqlx::query_as(SESSION_COUNTS_SQL)
-            .bind(uid)
+            .bind(&owners)
             .bind(params.timezone.as_deref().unwrap_or("UTC"))
             .bind(Utc::now())
             .fetch_one(state.pool())
@@ -190,9 +220,9 @@ pub async fn session_stats<S: SessionsContext>(
          FROM sessions s LEFT JOIN machines m ON m.id = s.machine_uuid \
          WHERE ",
         live_sessions_predicate!("s"),
-        " AND ($1::uuid IS NULL OR m.user_id = $1)"
+        " AND ($1::uuid[] IS NULL OR m.user_id = ANY($1))"
     ))
-    .bind(uid)
+    .bind(&owners)
     .fetch_all(state.pool())
     .await?;
     let (live, needs_input) = bucket_counts(&signal_rows);
@@ -210,6 +240,8 @@ pub async fn session_stats<S: SessionsContext>(
 pub struct TokenStatsParams {
     #[serde(default)]
     pub tz_offset: i32,
+    #[serde(default, deserialize_with = "user_list")]
+    pub users: Option<Vec<Uuid>>,
 }
 
 /// UTC instant of the most recent local midnight, given the caller's
@@ -256,7 +288,7 @@ pub async fn session_token_stats<S: SessionsContext>(
 ) -> Result<Json<TokenUsageWindows>, AppError> {
     type Row = (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
 
-    let uid = ctx.owner_filter();
+    let owners = stats_owners(&ctx, params.users)?;
     let now = Utc::now();
     let hour = now - Duration::hours(1);
     let today = day_start_for_offset(now, params.tz_offset);
@@ -288,14 +320,14 @@ pub async fn session_token_stats<S: SessionsContext>(
             COALESCE(SUM(cache_read_tokens)  FILTER (WHERE created_at >= $5), 0)::bigint \
          FROM ",
         used!(),
-        " WHERE stu.created_at >= $5 AND ($6::uuid IS NULL OR stu.user_id = $6)",
+        " WHERE stu.created_at >= $5 AND ($6::uuid[] IS NULL OR stu.user_id = ANY($6))",
     ))
     .bind(hour)
     .bind(today)
     .bind(day)
     .bind(week)
     .bind(month)
-    .bind(uid)
+    .bind(&owners)
     .fetch_one(state.pool())
     .await?;
 
@@ -353,6 +385,8 @@ pub struct UsageAnalyticsParams {
     pub days: i64,
     #[serde(default)]
     pub tz_offset: i32,
+    #[serde(default, deserialize_with = "user_list")]
+    pub users: Option<Vec<Uuid>>,
 }
 
 const fn default_days() -> i64 {
@@ -385,7 +419,7 @@ const USAGE_BUCKETS_SQL: &str = concat!(
         COALESCE(SUM(stu.cache_creation_tokens), 0)::bigint \
      FROM ",
     used!(),
-    " WHERE stu.created_at >= $3 AND ($4::uuid IS NULL OR stu.user_id = $4) \
+    " WHERE stu.created_at >= $3 AND ($4::uuid[] IS NULL OR stu.user_id = ANY($4)) \
      GROUP BY bucket ORDER BY bucket"
 );
 
@@ -411,7 +445,7 @@ const USAGE_COST_SQL: &str = concat!(
          WHERE st.session_id = stu.session_id \
          ORDER BY st.created_at DESC LIMIT 1) tok ON TRUE \
      LEFT JOIN account_providers ap ON ap.id = COALESCE(stu.priced_by, tok.account_id) \
-     WHERE stu.created_at >= $3 AND ($4::uuid IS NULL OR stu.user_id = $4) \
+     WHERE stu.created_at >= $3 AND ($4::uuid[] IS NULL OR stu.user_id = ANY($4)) \
      GROUP BY 1, 2, ap.id ORDER BY 1"
 );
 
@@ -439,7 +473,7 @@ const USAGE_MODELS_SQL: &str = concat!(
         COALESCE(SUM(stu.requests), 0)::bigint \
      FROM ",
     used!(),
-    " WHERE stu.created_at >= $1 AND ($2::uuid IS NULL OR stu.user_id = $2) \
+    " WHERE stu.created_at >= $1 AND ($2::uuid[] IS NULL OR stu.user_id = ANY($2)) \
      GROUP BY 1 ORDER BY SUM(stu.output_tokens) DESC NULLS LAST"
 );
 
@@ -453,7 +487,7 @@ const USAGE_HEATMAP_SQL: &str = concat!(
         COALESCE(SUM(stu.output_tokens), 0)::bigint \
      FROM ",
     used!(),
-    " WHERE stu.created_at >= $2 AND ($3::uuid IS NULL OR stu.user_id = $3) \
+    " WHERE stu.created_at >= $2 AND ($3::uuid[] IS NULL OR stu.user_id = ANY($3)) \
      GROUP BY 1, 2"
 );
 
@@ -479,7 +513,7 @@ pub async fn session_usage_analytics<S: SessionsContext>(
     Extension(ctx): Extension<AuthContext>,
     Query(params): Query<UsageAnalyticsParams>,
 ) -> Result<Json<UsageAnalytics>, AppError> {
-    let uid = ctx.owner_filter();
+    let owners = stats_owners(&ctx, params.users)?;
     let days = params.days.clamp(1, 365);
     let tz = params.tz_offset;
     let granularity = granularity_for_days(days);
@@ -489,23 +523,23 @@ pub async fn session_usage_analytics<S: SessionsContext>(
         .bind(granularity)
         .bind(tz)
         .bind(since)
-        .bind(uid)
+        .bind(&owners)
         .fetch_all(state.pool())
         .await?;
     let cost_rows: Vec<CostRow> = sqlx::query_as(USAGE_COST_SQL)
         .bind(granularity)
         .bind(tz)
         .bind(since)
-        .bind(uid)
+        .bind(&owners)
         .fetch_all(state.pool())
         .await?;
     let mut usd_by_bucket = cost_by_bucket(cost_rows);
     let model_rows: Vec<ModelRow> =
-        sqlx::query_as(USAGE_MODELS_SQL).bind(since).bind(uid).fetch_all(state.pool()).await?;
+        sqlx::query_as(USAGE_MODELS_SQL).bind(since).bind(&owners).fetch_all(state.pool()).await?;
     let heat_rows: Vec<HeatRow> = sqlx::query_as(USAGE_HEATMAP_SQL)
         .bind(tz)
         .bind(since)
-        .bind(uid)
+        .bind(&owners)
         .fetch_all(state.pool())
         .await?;
 
@@ -752,7 +786,7 @@ mod tests {
             .bind("day")
             .bind(0_i32)
             .bind(Utc::now() - Duration::days(30))
-            .bind(Some(uid))
+            .bind(vec![uid])
             .fetch_all(&pool)
             .await
             .expect("cost query");
@@ -816,13 +850,24 @@ mod tests {
             (Some(uuid::Uuid::from_u128(99)), "Europe/Paris", (0, 0, 0, 0, 0, 0)),
         ] {
             let counts: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(super::SESSION_COUNTS_SQL)
-                .bind(uid)
+                .bind(uid.map(|id| vec![id]))
                 .bind(timezone)
                 .bind(now)
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();
             assert_eq!(counts, expected, "timezone={timezone}, owner={uid:?}");
+        }
+        for (users, total) in [(vec![17, 34], 35), (vec![34], 1), (vec![34, 99], 1)] {
+            let users: Vec<_> = users.into_iter().map(uuid::Uuid::from_u128).collect();
+            let counts: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(super::SESSION_COUNTS_SQL)
+                .bind(&users)
+                .bind("UTC")
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            assert_eq!(counts.0, total, "{users:?}");
         }
         // New year, month and week boundaries are independent calendar periods.
         sqlx::raw_sql(
@@ -836,7 +881,7 @@ mod tests {
         .await
         .unwrap();
         let counts: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(super::SESSION_COUNTS_SQL)
-            .bind(None::<uuid::Uuid>)
+            .bind(None::<Vec<uuid::Uuid>>)
             .bind("Europe/Paris")
             .bind(Utc.with_ymd_and_hms(2027, 1, 1, 12, 0, 0).unwrap())
             .fetch_one(&mut *tx)
@@ -844,6 +889,40 @@ mod tests {
             .unwrap();
         assert_eq!(counts, (4, 1, 1, 1, 3, 1));
         tx.rollback().await.unwrap();
+    }
+
+    #[test]
+    fn only_an_admin_chooses_whose_stats_are_shown() {
+        use crate::auth::{AuthContext, Scope};
+        let (me, other) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let ctx = |scope| AuthContext {
+            user_id: me,
+            key_id: me,
+            machine_id: None,
+            scopes: [scope].into(),
+            expires_at: None,
+        };
+        let owners = |scope, users| {
+            super::stats_owners(&ctx(scope), users).map_err(|refused| refused.status())
+        };
+        let forbidden = Err(axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(owners(Scope::Read, Some(vec![other])), forbidden);
+        assert_eq!(owners(Scope::Read, Some(vec![me, other])), forbidden);
+        assert_eq!(owners(Scope::Read, None), Ok(Some(vec![me])));
+        assert_eq!(owners(Scope::Admin, Some(vec![other])), Ok(Some(vec![other])));
+        assert_eq!(owners(Scope::Admin, None), Ok(None));
+    }
+
+    #[test]
+    fn users_are_a_comma_separated_list_of_ids() {
+        let parse = |users: &str| {
+            serde_json::from_value::<super::TokenStatsParams>(json!({ "users": users }))
+                .map(|p| p.users)
+        };
+        let id = uuid::Uuid::from_u128(1);
+        assert_eq!(parse("").unwrap(), None);
+        assert_eq!(parse(&format!("{id}, {id}")).unwrap(), Some(vec![id, id]));
+        assert!(parse("alice").is_err());
     }
 
     #[test]
@@ -938,7 +1017,7 @@ mod tests {
         seed(3, Some("claude-x"), day_b, 50, 5, 2, 0).await;
 
         let since = now - Duration::days(30);
-        let no_uid = Option::<uuid::Uuid>::None;
+        let no_uid = Option::<Vec<uuid::Uuid>>::None;
 
         // Buckets: day_a merges its two rows (100+200), day_b holds 50. Other
         // rows in a shared DB are ignored by matching our known dates + totals.
@@ -946,7 +1025,7 @@ mod tests {
             .bind("day")
             .bind(0_i32)
             .bind(since)
-            .bind(no_uid)
+            .bind(&no_uid)
             .fetch_all(&pool)
             .await
             .expect("buckets query");
@@ -966,7 +1045,7 @@ mod tests {
         // Models: claude-x present with >=2 messages, NULL grouped under 'unknown'.
         let rows = sqlx::query(USAGE_MODELS_SQL)
             .bind(since)
-            .bind(no_uid)
+            .bind(&no_uid)
             .fetch_all(&pool)
             .await
             .expect("models query");
@@ -987,7 +1066,7 @@ mod tests {
         let rows = sqlx::query(USAGE_HEATMAP_SQL)
             .bind(0_i32)
             .bind(since)
-            .bind(no_uid)
+            .bind(&no_uid)
             .fetch_all(&pool)
             .await
             .expect("heatmap query");
