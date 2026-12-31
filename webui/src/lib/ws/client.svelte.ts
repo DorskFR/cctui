@@ -717,6 +717,10 @@ export class WsClient {
 		this.delivery.cancelSend(sid, ts);
 	}
 
+	stopSending(sid: string, reason: string) {
+		this.delivery.stopSending(sid, reason);
+	}
+
 	clearDelivery(sid: string) {
 		this.delivery.clearDelivery(sid);
 	}

@@ -39,3 +39,12 @@ export const toasts = {
 		return id;
 	}) as typeof kit.error
 };
+
+/** Runs `then` once a toast has left the screen, by itself or by hand. */
+export function onceGone(id: number, then: () => void) {
+	const look = setInterval(() => {
+		if (toasts.items.some((t) => t.id === id)) return;
+		clearInterval(look);
+		then();
+	}, 250);
+}
