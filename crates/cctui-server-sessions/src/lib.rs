@@ -36,6 +36,7 @@ pub mod open_prompts;
 pub mod outbox;
 pub mod outcome;
 pub mod owed_stops;
+mod own_secrets;
 pub mod ports;
 pub mod preset_runs;
 pub mod presets;

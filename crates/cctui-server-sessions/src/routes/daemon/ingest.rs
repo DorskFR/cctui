@@ -33,6 +33,7 @@ impl Ingest {
         let DaemonFrameUp::Event { adapter_id, mut event } = frame else {
             return Err(Box::new(frame));
         };
+        crate::own_secrets::mask(&mut event);
         cap_assistant_text(&mut event);
         let row = match &event {
             AdapterEvent::Message { local_id, payload, turn_id } => NewEvent {
