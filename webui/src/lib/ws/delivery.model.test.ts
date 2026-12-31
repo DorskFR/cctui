@@ -2,6 +2,9 @@
  * Every order in which one message can be sent, answered, lost and retried, searched until no new
  * state appears. Real tracker, model of the socket and the server.
  *
+ * No result within 20 seconds means handed over, not delivered: the message stays until its result,
+ * the transcript, or a day has passed.
+ *
  * Assumes: an ack comes back on the socket its frame left on, so it dies with that socket; a
  * command's result reaches the client over any socket; Retry is offered on a failed message only.
  */
@@ -40,6 +43,9 @@ class World {
 	budget = 0;
 	end: 'delivered' | 'cancelled' | null = null;
 	turnIds = new Set<string | undefined>();
+	/** The wait for a result that took longer than 20 seconds. */
+	handed = false;
+	unheard = false;
 	tracker = new DeliveryTracker({
 		sendMessage: (_id, _text, cid = '', _picks, turnId) => {
 			if (!this.open) return false;
@@ -52,7 +58,8 @@ class World {
 		connect: () => {},
 		forceReconnect: () => this.drop(),
 		awaitCommand: (_id, ms) => {
-			expect(ms).toBe(20_000);
+			expect([20_000, 24 * 3600_000]).toContain(ms);
+			this.handed = ms !== 20_000;
 			const then = (settle: (res: CommandOutcome) => void) => {
 				this.command = settle;
 			};
@@ -107,8 +114,12 @@ class World {
 				this.settle({ ok: true });
 			};
 			out.unconfirmed = () => {
-				if (!this.end) this.end = 'delivered';
+				if (this.handed) this.unheard = true;
 				this.settle({ ok: false, timedOut: true });
+			};
+			out.seen = () => {
+				if (!this.end) this.end = 'delivered';
+				this.tracker.arrived(SID, [null, 'turn']);
 			};
 			out.rejected = () => this.settle({ ok: false, error: 'no' });
 		}
@@ -120,6 +131,7 @@ class World {
 		if (this.shown === 'failed')
 			out.retry = () => {
 				this.budget = 0;
+				this.unheard = false;
 				this.tracker.retryNow(SID, TS);
 			};
 		if (!this.end)
@@ -138,6 +150,8 @@ class World {
 			this.budget,
 			this.unanswered !== null,
 			this.command !== null,
+			this.command !== null && this.handed,
+			this.unheard,
 			timers.size,
 			this.end
 		]);
@@ -177,7 +191,9 @@ function check(world: World, before: { frames: number; end: World['end'] }) {
 		expect(timer.ms).toBeGreaterThanOrEqual(750);
 		expect(timer.ms).toBeLessThanOrEqual(10_000);
 	}
-	if (world.shown === 'failed') expect(world.budget).toBe(MAX_FRAMES);
+	if (world.shown === 'failed' && !world.unheard) expect(world.budget).toBe(MAX_FRAMES);
+	const { handed } = world.tracker.deliverySnapshot(SID);
+	expect(handed?.has(TS) ?? false).toBe(world.command !== null && world.handed);
 	// The server can tell a repeat from a new message, the client an old ack from a new one.
 	expect(new Set(world.frames).size).toBe(world.frames.length);
 	if (world.frames.length) expect([...world.turnIds]).toEqual(['turn']);
