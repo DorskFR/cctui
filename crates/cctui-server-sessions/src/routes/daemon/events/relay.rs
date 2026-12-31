@@ -75,6 +75,10 @@ async fn on_command_result<S: SessionsContext>(
             Ok(false) => {}
             Err(e) => tracing::warn!(%command_id, "handling a refused wake failed: {e}"),
         }
+    } else if let Err(e) =
+        crate::keepalive::wake_arrived(state.pool(), machine_id, command_id).await
+    {
+        tracing::warn!(%command_id, "noting an arrived wake failed: {e}");
     }
     verdict::on_command_result(state, machine_id, command_id, ok, error.as_deref()).await;
     let known = match state.machine_launches_find(&command_id.to_string(), None).await {
