@@ -3072,21 +3072,20 @@
 	"conversation_crashed": "Le panneau de conversation a planté.",
 	"conversation_export_loading": "Chargement de toute la conversation… {count} messages pour l’instant",
 	"auto_limit_reset_enabled": "Utiliser les réinitialisations automatiquement",
-	"auto_limit_reset_used_before": "Quand",
-	"auto_limit_reset_used_after": "% de la semaine sont utilisés",
-	"auto_limit_reset_left_before": "et qu’il reste au moins",
-	"auto_limit_reset_left_after": [
+	"auto_limit_reset_used": "Quand {percent} % de la semaine sont utilisés",
+	"auto_limit_reset_left": [
 		{
 			"declarations": [
 				"input days",
+				"input field",
 				"local daysPlural = days: plural"
 			],
 			"selectors": [
 				"daysPlural"
 			],
 			"match": {
-				"daysPlural=one": "jour",
-				"daysPlural=other": "jours"
+				"daysPlural=one": "et qu’il en reste au moins {field} jour",
+				"daysPlural=other": "et qu’il en reste au moins {field} jours"
 			}
 		}
 	],

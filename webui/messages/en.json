@@ -3072,21 +3072,20 @@
 	"conversation_crashed": "The conversation panel crashed.",
 	"conversation_export_loading": "Loading the whole conversation… {count} messages so far",
 	"auto_limit_reset_enabled": "Use limit resets automatically",
-	"auto_limit_reset_used_before": "When",
-	"auto_limit_reset_used_after": "% of the week is used",
-	"auto_limit_reset_left_before": "and at least",
-	"auto_limit_reset_left_after": [
+	"auto_limit_reset_used": "When {percent} % of the week is used",
+	"auto_limit_reset_left": [
 		{
 			"declarations": [
 				"input days",
+				"input field",
 				"local daysPlural = days: plural"
 			],
 			"selectors": [
 				"daysPlural"
 			],
 			"match": {
-				"daysPlural=one": "day is left",
-				"daysPlural=other": "days are left"
+				"daysPlural=one": "and at least {field} day of it is left",
+				"daysPlural=other": "and at least {field} days of it are left"
 			}
 		}
 	],
