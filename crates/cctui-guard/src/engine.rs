@@ -17,7 +17,7 @@ use crate::parser::{JudgeQuestion, expand_set};
 use crate::proxy_sync::{self, Handshake};
 use crate::rules::{
     check_rules, comments_are_unsure, has_inner_paren, quotes_may_be_astray, refused_commands,
-    segment_needs_bash_grant, segments_to_judge, split_bash_segments, without_env,
+    segment_needs_bash_grant, segments_to_judge, split_bash_segments, target_path, without_env,
 };
 use crate::tally::{Refused, Tally};
 
@@ -1480,7 +1480,7 @@ fn truncate(s: &str, n: usize) -> &str {
 fn check_target(tool: &str, tool_input: &Value) -> String {
     if tool == "Bash" {
         tool_input.get("command").and_then(Value::as_str).unwrap_or("").trim().to_string()
-    } else if let Some(path) = tool_input.get("file_path").and_then(Value::as_str) {
+    } else if let Some(path) = target_path(tool_input) {
         path.to_string()
     } else {
         serde_json::to_string(tool_input).unwrap_or_default()
