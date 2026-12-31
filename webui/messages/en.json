@@ -2674,7 +2674,7 @@
 	"users_machines_hidden": "{count} ephemeral machine(s) hidden.",
 	"client_key_new": "New program key",
 	"client_key_title": "New program key",
-	"client_key_help": "For a program instead of a person. It starts sessions with one profile in one folder, sees and drives only those, and answers no question or permission.",
+	"client_key_help": "For a program instead of a person. It starts sessions with one profile in one folder, sees and drives only those, and answers no question or permission. Its agents can save a memory for you and add to what needs you.",
 	"client_key_name": "Name",
 	"client_key_name_placeholder": "voice control",
 	"client_key_profile": "Profile",

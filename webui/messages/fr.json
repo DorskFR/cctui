@@ -2674,7 +2674,7 @@
 	"users_machines_hidden": "{count} machine(s) éphémère(s) masquée(s).",
 	"client_key_new": "Nouvelle clé de programme",
 	"client_key_title": "Nouvelle clé de programme",
-	"client_key_help": "Pour un programme au lieu d’une personne. Elle démarre des sessions avec un profil dans un dossier, ne voit et ne pilote que celles-ci, et ne répond à aucune question ni autorisation.",
+	"client_key_help": "Pour un programme au lieu d’une personne. Elle démarre des sessions avec un profil dans un dossier, ne voit et ne pilote que celles-ci, et ne répond à aucune question ni autorisation. Ses agents peuvent enregistrer une note pour vous et ajouter à ce qui vous attend.",
 	"client_key_name": "Nom",
 	"client_key_name_placeholder": "commande vocale",
 	"client_key_profile": "Profil",

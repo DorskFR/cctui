@@ -134,8 +134,10 @@ export class SessionsListController {
 		this.selected = new Set();
 		this.anchorId = null;
 	};
+	/** Of the rows on screen: what a filter hides must not be archived unseen. */
 	selectAll = () => {
-		this.selected = new Set(this.#in.items().map((s) => s.id));
+		const selectable = new Set(this.#in.items().map((s) => s.id));
+		this.selected = new Set(this.#in.renderedOrder().filter((id) => selectable.has(id)));
 	};
 
 	bucketInSection = (key: GroupKey): boolean => bucketInSection(key, this.#in.sections());
