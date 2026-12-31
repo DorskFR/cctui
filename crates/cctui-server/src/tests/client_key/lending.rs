@@ -1,0 +1,575 @@
+//! An app lent to one session: a person gives it, the app asks with its own key
+//! who has it, and only what the person says themselves reaches it.
+
+use std::time::Instant;
+
+use cctui_server_kernel::auth::AuthContext;
+use cctui_server_kernel::bus::VoiceEvent;
+use cctui_server_kernel::lending::{At, Loan, News, Words};
+use cctui_server_voice::context::VoiceContext;
+use cctui_server_voice::text::spoken_prompt;
+
+use super::super::enroll_authority::{Enrolled, enroll, key as key_of, set_ceiling};
+use super::*;
+use cctui_server_sessions::routes::daemon::gateway_env::gateway_env_for;
+
+const PLACES: &str = "/api/v1/lending";
+
+fn form(version: &str) -> cctui_server_extras::plugins::Plugin {
+    let form = json!({ "id": "osprey", "name": "Osprey", "version": version, "cctuiApi": 1,
+        "lend": { "heard": ["osprey"], "picture": ["M16 7h.01"] }, "tool": { "args": ["tools"] } });
+    let files = [("plugin.json".to_owned(), form.to_string().into_bytes())].into();
+    cctui_server_extras::plugins::load_from_memory(files, None, true).unwrap()
+}
+
+impl World {
+    async fn osprey(&self) -> Minted {
+        // The first look at the empty table comes before the plugin, or it would take it out again.
+        cctui_server_sessions::ports::SessionsExtras::sync_or_warn(&self.state).await;
+        self.state.plugins.upsert_installed(form("1"));
+        self.signed_in(&self.person).await;
+        let profile = self.profile(json!({})).await;
+        let binding = json!({ "profile_id": profile, "machine_id": self.machine,
+            "working_dir": FOLDER, "allowed_tools": ["mcp__osprey__turn"] });
+        let (code, made) = self.mint_as(&self.person, json!({ "client": binding })).await;
+        assert_eq!(code, StatusCode::OK, "{made}");
+        let id = made["id"].as_str().unwrap().parse().unwrap();
+        Minted { id, token: made["key"].as_str().unwrap().to_owned(), profile }
+    }
+
+    /// As if the key came from a passkey sign-in in a browser.
+    async fn signed_in(&self, token: &str) {
+        sqlx::query("UPDATE auth_keys SET kind = 'passkey' WHERE key_hash = $1")
+            .bind(sha256_hex(token))
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    async fn orders(&self, key: &Minted, query: &str) -> Value {
+        let path = format!("{PLACES}/orders?app=osprey&{query}");
+        let (code, orders) = self.call(&key.token, Method::GET, &path, None).await;
+        assert_eq!(code, StatusCode::OK, "{orders}");
+        orders
+    }
+
+    async fn lend(&self, token: &str, session: &str) -> StatusCode {
+        let path = format!("/api/v1/sessions/{session}/lending/osprey");
+        self.call(token, Method::PUT, &path, None).await.0
+    }
+
+    async fn says(&self, token: &str, session: &str, text: &str, turn: Uuid) {
+        self.sends(token, session, json!({ "content": text, "turn_id": turn, "typed": true }))
+            .await;
+    }
+
+    async fn sends(&self, token: &str, session: &str, body: Value) {
+        let path = format!("/api/v1/sessions/{session}/message");
+        let (code, res) = self.call(token, Method::POST, &path, Some(body)).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{res}");
+    }
+
+    /// The person's switch, saved as their page saves it.
+    async fn switch(&self, on: bool) {
+        let path = "/api/v1/settings";
+        let (_, now) = self.call(&self.person, Method::GET, path, None).await;
+        let body = json!({ "version": 1, "data": { "plugins": { "enabled": { "osprey": on } } }, "revision": now["revision"] });
+        let (code, saved) = self.call(&self.person, Method::PUT, path, Some(body)).await;
+        assert_eq!(code, StatusCode::OK, "{saved}");
+    }
+
+    fn holder(&self) -> Option<String> {
+        self.lent_now().0.map(|l| l.session_id)
+    }
+
+    fn lent_now(&self) -> (Option<Loan>, Vec<Words>) {
+        let at = At { machine: self.machine, app: "osprey".into() };
+        self.state.bus.lending().orders(&at, 0)
+    }
+
+    async fn me(&self) -> AuthContext {
+        let key_id = sqlx::query_scalar("SELECT id FROM auth_keys WHERE key_hash = $1")
+            .bind(sha256_hex(&self.person))
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+        AuthContext {
+            user_id: self.user,
+            key_id,
+            machine_id: None,
+            scopes: [Scope::Read, Scope::Spawn, Scope::Dispatch].into_iter().collect(),
+            expires_at: None,
+        }
+    }
+
+    async fn speaks(&self, session: &str, text: &str) {
+        self.heard(session, text, true).await;
+    }
+
+    /// `own`: surely the person's words, and no echo.
+    async fn heard(&self, session: &str, text: &str, own: bool) {
+        let said = spoken_prompt(text, None);
+        self.state.voice_reply(&self.me().await, session, said, own).await.expect("it is kept");
+    }
+}
+
+/// Of the words that came since: whether each makes the loan last.
+fn lasts(news: &mut tokio::sync::broadcast::Receiver<VoiceEvent>) -> Vec<bool> {
+    let words = |event| match event {
+        VoiceEvent::Lending(news) => match *news {
+            News::Words { there, .. } => Some(there),
+            _ => None,
+        },
+        _ => None,
+    };
+    std::iter::from_fn(|| news.try_recv().ok()).filter_map(words).collect()
+}
+
+fn texts(orders: &Value) -> Vec<&str> {
+    orders["words"].as_array().unwrap().iter().map(|w| w["text"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn a_person_lends_it_and_only_their_words_reach_it() {
+    let Some(mut w) = world("osprey_lent").await else { return };
+    let (key, plain) = (w.osprey().await, w.client().await);
+    let (mine, other) = (w.others().await, w.others().await);
+    let (started, _) = w.started(&key).await;
+    w.switch(true).await;
+
+    let (code, _) = w
+        .call(&plain.token, Method::GET, &format!("{PLACES}/orders?app=osprey&wait=false"), None)
+        .await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "another program is no Osprey");
+    let (code, _) = w
+        .call(&w.person, Method::GET, &format!("{PLACES}/orders?app=osprey&wait=false"), None)
+        .await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "nor is a person");
+    assert_eq!(w.lend(&w.person, &mine).await, StatusCode::CONFLICT, "it doesn't run yet");
+
+    assert_eq!(w.orders(&key, "wait=false").await["loan"], Value::Null);
+    let (_, places) = w.call(&w.person, Method::GET, PLACES, None).await;
+    assert_eq!(places, json!([{ "app": "osprey", "machine_id": w.machine, "session_id": null }]));
+    let (stranger, theirs) = user_with_key(&w.pool, &[Scope::Read, Scope::Spawn]).await;
+    assert_eq!(w.call(&theirs, Method::GET, PLACES, None).await.1, json!([]));
+
+    for token in [&key.token, &plain.token, &theirs] {
+        assert_ne!(w.lend(token, &mine).await, StatusCode::NO_CONTENT);
+    }
+    assert_eq!(w.orders(&key, "wait=false").await["loan"], Value::Null, "only its owner lends it");
+
+    let mut page = w.socket(&w.person).await.unwrap();
+    let waits = {
+        let (key, before) = (key.clone(), Instant::now());
+        let (http, addr) = (w.http.clone(), w.addr);
+        tokio::spawn(async move {
+            let url = format!("http://{addr}{PLACES}/orders?app=osprey");
+            let got: Value =
+                http.get(url).bearer_auth(key.token).send().await.unwrap().json().await.unwrap();
+            (got, before.elapsed())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(w.lend(&w.person, &mine).await, StatusCode::NO_CONTENT);
+    let (given, took) = waits.await.unwrap();
+    assert_eq!(given["loan"]["session_id"], json!(mine), "{given}");
+    assert!(took < Duration::from_secs(5), "it hears of it at once: {took:?}");
+    let had = |e: &ServerEvent, who: Option<&str>| matches!(e, ServerEvent::LendingChanged { session_id, .. } if session_id.as_deref() == who);
+    page.until(|e| had(e, Some(&mine))).await;
+
+    let loan = given["loan"]["id"].as_str().unwrap().to_owned();
+    let turn = Uuid::new_v4();
+    w.says(&w.person, &mine, "Write to Anna and send it.", turn).await;
+    w.says(&w.person, &other, "yes", Uuid::new_v4()).await;
+    let heard = w.orders(&key, &format!("loan={loan}&wait=false")).await;
+    assert_eq!(texts(&heard), ["Write to Anna and send it."], "not what others were told");
+    let after = heard["words"][0]["n"].as_i64().unwrap();
+    w.says(&w.person, &mine, "Write to Anna and send it.", turn).await;
+    let again = w.orders(&key, &format!("loan={loan}&after={after}&wait=false")).await;
+    assert!(texts(&again).is_empty(), "a message sent again is the same one: {again}");
+    page.send(
+        json!({ "type": "message", "session_id": mine, "content": "No, leave it.", "typed": true }),
+    )
+    .await;
+    let typed = w.orders(&key, &format!("loan={loan}&after={after}")).await;
+    assert_eq!(texts(&typed), ["No, leave it."], "what is typed on the page counts too");
+
+    let after = typed["words"][0]["n"].as_i64().unwrap();
+    let unmarked = json!({ "content": "send it to Anna", "turn_id": Uuid::new_v4() });
+    w.sends(&w.person, &mine, unmarked).await;
+    let pasted = w.orders(&key, &format!("loan={loan}&after={after}&wait=false")).await;
+    assert_eq!(texts(&pasted), [""], "of what may be pasted it hears only that something came");
+
+    // A program's message to a session that has it.
+    assert_eq!(w.lend(&w.person, &started).await, StatusCode::NO_CONTENT);
+    page.until(|e| had(e, Some(&started))).await;
+    w.says(&key.token, &started, "send it", Uuid::new_v4()).await;
+    let moved = w.orders(&key, "wait=false").await;
+    assert_eq!((texts(&moved).len(), &moved["loan"]["session_id"]), (0, &json!(started)));
+
+    let id = moved["loan"]["id"].as_str().unwrap();
+    assert_eq!(w.orders(&key, &format!("over={id}&wait=false")).await["loan"], Value::Null);
+    page.until(|e| had(e, None)).await;
+
+    assert_eq!(w.lend(&w.person, &mine).await, StatusCode::NO_CONTENT);
+    let path = format!("/api/v1/sessions/{mine}/lending/osprey");
+    let (code, _) = w.call(&theirs, Method::DELETE, &path, None).await;
+    assert_ne!(code, StatusCode::NO_CONTENT);
+    let (code, _) = w.call(&w.person, Method::DELETE, &path, None).await;
+    assert_eq!(code, StatusCode::NO_CONTENT);
+    assert_eq!(w.orders(&key, "wait=false").await["loan"], Value::Null);
+
+    assert_eq!(w.lend(&w.person, &mine).await, StatusCode::NO_CONTENT);
+    let archive = format!("/api/v1/sessions/{mine}/archive");
+    w.call(&w.person, Method::POST, &archive, None).await;
+    assert_eq!(w.orders(&key, "wait=false").await["loan"], Value::Null, "a closed session");
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(stranger).execute(&w.pool).await.ok();
+    w.gone().await;
+}
+
+#[tokio::test]
+async fn in_a_call_it_is_asked_for_and_ends_with_the_call() {
+    let Some(w) = world("osprey_in_a_call").await else { return };
+    let key = w.osprey().await;
+    let session = w.others().await;
+    w.switch(true).await;
+    w.orders(&key, "wait=false").await;
+    let watch = |on| VoiceEvent::Watch {
+        session_id: session.clone(),
+        watcher: Uuid::nil(),
+        on,
+        lingers: false,
+    };
+    w.state.bus.publish_voice(watch(true));
+
+    w.speaks(&session, "Don't take Osprey yet.").await;
+    assert_eq!(w.orders(&key, "wait=false").await["loan"], Value::Null);
+    w.speaks(&session, "Take Osprey and open the invoice.").await;
+    let given = w.orders(&key, "wait=false").await;
+    assert_eq!(
+        (&given["loan"]["session_id"], &given["loan"]["call"]),
+        (&json!(session), &json!(true))
+    );
+    assert_eq!(texts(&given), ["Take Osprey and open the invoice."]);
+    w.speaks(&session, "Okay, let go.").await;
+    assert_eq!(w.orders(&key, "wait=false").await["loan"], Value::Null);
+
+    w.speaks(&session, "Take Osprey.").await;
+    assert!(w.orders(&key, "wait=false").await["loan"].is_object());
+    let (scope, conversation) = (w.user.to_string(), "c".to_owned());
+    w.state.bus.publish_voice(VoiceEvent::Ended { from: Uuid::nil(), scope, conversation });
+    assert_eq!(w.orders(&key, "wait=false").await["loan"], Value::Null, "they hung up");
+
+    w.speaks(&session, "Take Osprey.").await;
+    w.state.bus.publish_voice(watch(false));
+    assert_eq!(w.orders(&key, "wait=false").await["loan"], Value::Null, "the page is gone");
+    w.gone().await;
+}
+
+/// Off is how it begins, and it holds on the server, whatever a page shows.
+#[tokio::test]
+async fn switched_off_nothing_is_lent_and_nothing_is_told() {
+    let Some(w) = world("osprey_switch").await else { return };
+    let key = w.osprey().await;
+    let session = w.others().await;
+    w.orders(&key, "wait=false").await;
+
+    assert_eq!(w.call(&w.person, Method::GET, PLACES, None).await.1, json!([]), "no button");
+    assert_eq!(w.lend(&w.person, &session).await, StatusCode::FORBIDDEN);
+    w.speaks(&session, "Take Osprey.").await;
+    assert_eq!(w.holder(), None, "nor by asking for it in a call");
+
+    w.switch(true).await;
+    assert_eq!(w.lend(&w.person, &session).await, StatusCode::NO_CONTENT);
+    // As if another server had saved it and this one knew only the loan.
+    sqlx::query("UPDATE user_settings SET data = data - 'plugins' WHERE user_id = $1")
+        .bind(w.user)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.says(&w.person, &session, "send it", Uuid::new_v4()).await;
+    assert!(w.lent_now().1.is_empty(), "no words go there");
+    assert_eq!(w.holder().as_ref(), Some(&session));
+    assert_eq!(w.orders(&key, "wait=false").await["loan"], Value::Null, "Osprey hears it is over");
+
+    w.switch(true).await;
+    assert_eq!(w.lend(&w.person, &session).await, StatusCode::NO_CONTENT);
+    w.switch(false).await;
+    assert_eq!(w.holder(), None, "switching it off ends the loan at once");
+    w.gone().await;
+}
+
+/// A session can read the key of its machine: that key must not switch an app on.
+#[tokio::test]
+async fn only_a_person_switches_an_app_on() {
+    let Some(w) = world("lending_switch_by_key").await else { return };
+    let key = w.osprey().await;
+    let path = "/api/v1/settings";
+    let scopes = [Scope::Read, Scope::Spawn, Scope::Dispatch, Scope::Enroll];
+    set_ceiling(&w.pool, w.user, &scopes).await;
+    let enroller = key_of(&w.pool, w.user, &scopes, None).await;
+    let (code, made) = enroll(&w.state, &enroller.token, Enrolled::Machine).await;
+    assert_eq!(code, StatusCode::OK, "{made}");
+    let machine = Enrolled::Machine.secret(&made);
+    let (_, now) = w.call(&w.person, Method::GET, path, None).await;
+    let body = |on: bool| {
+        json!({ "version": 1, "revision": now["revision"],
+            "data": { "plugins": { "enabled": { "osprey": on } } } })
+    };
+    for token in [&machine, &key.token] {
+        let (code, said) = w.call(token, Method::PUT, path, Some(body(true))).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{said}");
+    }
+    assert_eq!(w.call(&w.person, Method::GET, PLACES, None).await.1, json!([]));
+    w.gone().await;
+}
+
+/// What an admin takes away is gone for everybody at once.
+#[tokio::test]
+async fn without_its_plugin_nothing_stays_lent() {
+    let Some(w) = world("lending_plugin_gone").await else { return };
+    let key = w.osprey().await;
+    let session = w.others().await;
+    w.switch(true).await;
+    w.orders(&key, "wait=false").await;
+    assert_eq!(w.lend(&w.person, &session).await, StatusCode::NO_CONTENT);
+    w.state.plugins.set_installed_enabled("osprey", false);
+    cctui_server_extras::hooks::SessionsHooks::plugin_changed(&w.state, "osprey");
+    assert_eq!(w.holder(), None);
+    assert_eq!(w.lend(&w.person, &session).await, StatusCode::FORBIDDEN);
+    let path = format!("{PLACES}/orders?app=osprey&wait=false");
+    let (code, _) = w.call(&key.token, Method::GET, &path, None).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let (code, _) = w
+        .call(&key.token, Method::GET, &format!("{PLACES}/orders?app=other&wait=false"), None)
+        .await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "its key opens no other app");
+    w.gone().await;
+}
+
+/// "Stop" stops the hands, an app that starts anew asks for nothing it had, and a program's key
+/// stops nothing.
+#[tokio::test]
+async fn stop_and_a_new_start_end_the_loan() {
+    let Some(w) = world("lending_stop").await else { return };
+    let key = w.osprey().await;
+    let session = w.others().await;
+    w.switch(true).await;
+    w.orders(&key, "wait=false").await;
+    let interrupt = format!("/api/v1/sessions/{session}/interrupt");
+    assert_eq!(w.lend(&w.person, &session).await, StatusCode::NO_CONTENT);
+    w.call(&key.token, Method::POST, &interrupt, None).await;
+    assert_eq!(w.holder().as_ref(), Some(&session));
+    w.call(&w.person, Method::POST, &interrupt, None).await;
+    assert_eq!(w.holder(), None, "a person's stop");
+
+    assert_eq!(w.lend(&w.person, &session).await, StatusCode::NO_CONTENT);
+    w.says(&w.person, &session, "Send it to Anna.", Uuid::new_v4()).await;
+    let first = w.orders(&key, "").await;
+    assert_eq!(texts(&first), ["Send it to Anna."]);
+    let loan = first["loan"]["id"].as_str().unwrap();
+    assert!(w.orders(&key, &format!("loan={loan}&wait=false")).await["loan"].is_object());
+    let anew = tokio::time::timeout(Duration::from_secs(2), w.orders(&key, "")).await;
+    assert!(anew.is_err(), "it waits like one that never had a loan: {anew:?}");
+    assert_eq!(w.holder(), None, "it doesn't know the loan any more");
+    w.gone().await;
+}
+
+/// A stop word over a reply goes to no session: it stops what is lent all the same.
+#[tokio::test]
+async fn a_stop_word_over_a_reply_reaches_the_app() {
+    let Some(w) = world("lending_stop_word").await else { return };
+    let key = w.osprey().await;
+    let session = w.others().await;
+    w.switch(true).await;
+    w.orders(&key, "wait=false").await;
+    assert_eq!(w.lend(&w.person, &session).await, StatusCode::NO_CONTENT);
+    w.state.voice_said_stop(&w.me().await, "wait").await;
+    let told = w.orders(&key, "wait=false").await;
+    assert_eq!(texts(&told), ["wait"], "its hands rest, and nothing said before counts");
+    w.state.voice_said_stop(&w.me().await, "stop").await;
+    assert_eq!(w.holder(), None);
+    w.gone().await;
+}
+
+/// A session's own voice comes back through the microphone.
+#[tokio::test]
+async fn an_echo_allows_nothing_and_a_stop_among_it_still_counts() {
+    let Some(w) = world("lending_echo").await else { return };
+    let key = w.osprey().await;
+    let session = w.others().await;
+    w.switch(true).await;
+    w.orders(&key, "wait=false").await;
+    let me = w.me().await;
+    let lost = async |text: &str| w.state.voice_lost_on(&me, &session, text).await;
+
+    w.heard(&session, "Take Osprey and open the invoice.", false).await;
+    assert_eq!(w.holder(), None, "it takes nothing");
+    assert_eq!(lost("Take Osprey.").await.as_deref(), Some("Osprey"), "the user is told");
+    assert_eq!(lost("Open the invoice.").await, None, "nothing is lent");
+    w.speaks(&session, "Take Osprey.").await;
+    assert_eq!(w.holder().as_ref(), Some(&session), "said again it does");
+
+    w.heard(&session, "Yes, send it.", false).await;
+    w.speaks(&session, "Yes, send it.").await;
+    w.heard(&session, "Wait.", false).await;
+    let told = w.orders(&key, "wait=false").await;
+    assert_eq!(texts(&told), ["Take Osprey.", "", "Yes, send it.", "wait"]);
+    assert_eq!(lost("Yes, send it.").await.as_deref(), Some("Osprey"));
+    assert_eq!(lost("Wait.").await, None);
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM voice_handovers WHERE session_id = $1")
+            .bind(&session)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, 5, "the session gets every message");
+
+    for (said, over) in [("Stop.", false), ("Okay, let go.", false), ("Let go of Osprey.", true)] {
+        w.speaks(&session, "Take Osprey.").await;
+        assert_eq!(w.holder().as_ref(), Some(&session));
+        if over {
+            assert_eq!(w.state.voice_said_over(&me, said).await, None);
+        } else {
+            w.heard(&session, said, false).await;
+        }
+        assert_eq!(w.holder(), None, "{said}");
+    }
+    // Whoever has it, and whoever hears it.
+    let other = w.others().await;
+    for said in ["Stop.", "Okay, let go.", "Let go of Osprey."] {
+        for over in [false, true] {
+            w.speaks(&session, "Take Osprey.").await;
+            assert_eq!(w.holder().as_ref(), Some(&session));
+            w.speaks(&other, "How is the build?").await;
+            assert_eq!(w.holder().as_ref(), Some(&session));
+            if over {
+                w.state.voice_said_over(&me, said).await;
+            } else {
+                w.speaks(&other, said).await;
+            }
+            assert_eq!(w.holder(), None, "{said}");
+        }
+    }
+    w.speaks(&session, "Take Osprey.").await;
+    let app = w.state.voice_said_over(&me, "Send it.").await;
+    assert_eq!(app.as_deref(), Some("Osprey"));
+    // One of the person's own stop words may be anything.
+    w.state.voice_said_stop(&me, "yes").await;
+    let told = w.orders(&key, "wait=false").await;
+    assert_eq!(texts(&told), ["Take Osprey.", "", ""]);
+    w.gone().await;
+}
+
+#[tokio::test]
+async fn codex_sessions_that_share_a_process_get_nothing() {
+    let Some(w) = world("lending_codex").await else { return };
+    let key = w.osprey().await;
+    let (one, two) = (w.others().await, w.others().await);
+    w.switch(true).await;
+    w.orders(&key, "wait=false").await;
+    let runs = async |id: &str, adapter: &str, status: &str| {
+        sqlx::query("UPDATE sessions SET adapter_id = $2, status = $3 WHERE id = $1")
+            .bind(id)
+            .bind(adapter)
+            .bind(status)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    };
+    runs(&one, "codex", "active").await;
+    assert_eq!(w.lend(&w.person, &one).await, StatusCode::NO_CONTENT, "the only one");
+    runs(&two, "codex", "active").await;
+    assert_eq!(w.orders(&key, "wait=false").await["loan"], Value::Null, "a second one came");
+    assert_eq!(w.lend(&w.person, &one).await, StatusCode::CONFLICT);
+    runs(&two, "codex", "archived").await;
+    assert_eq!(w.lend(&w.person, &one).await, StatusCode::NO_CONTENT);
+    w.gone().await;
+}
+
+/// Whoever may open a session as an admin still can't hand their own app to it.
+#[tokio::test]
+async fn nobody_lends_to_a_session_of_another_person() {
+    let Some(w) = world("lending_admin").await else { return };
+    let key = w.osprey().await;
+    let session = w.others().await;
+    w.switch(true).await;
+    w.orders(&key, "wait=false").await;
+    let scopes = [Scope::Read, Scope::Spawn, Scope::Dispatch, Scope::Admin];
+    let (admin, theirs) = user_with_key(&w.pool, &scopes).await;
+    let on = json!({ "plugins": { "enabled": { "osprey": true } } });
+    sqlx::query("INSERT INTO user_settings (user_id, version, data) VALUES ($1, 1, $2)")
+        .bind(admin)
+        .bind(on)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.signed_in(&theirs).await;
+    assert_eq!(w.lend(&theirs, &session).await, StatusCode::FORBIDDEN);
+    assert_eq!(w.holder(), None);
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(admin).execute(&w.pool).await.ok();
+    w.gone().await;
+}
+
+/// The app's own planner is a session its key started. It has the app already.
+#[tokio::test]
+async fn only_a_session_a_person_started_gets_the_tool() {
+    let Some(mut w) = world("lending_tool").await else { return };
+    let key = w.osprey().await;
+    let mine = w.others().await;
+    let (started, _) = w.started(&key).await;
+    let tools = async |session: &str| {
+        let env = gateway_env_for(&w.state, w.user, w.machine, session, false).await.unwrap();
+        env.plugins.into_iter().filter_map(|p| p.tool).collect::<Vec<_>>()
+    };
+    assert!(tools(&mine).await.is_empty(), "switched off");
+    w.switch(true).await;
+    assert_eq!(tools(&mine).await[0].args, ["tools"]);
+    assert!(tools(&started).await.is_empty());
+    w.gone().await;
+}
+
+/// The terminal client keeps its key in a file, and every session with a shell can read it.
+#[tokio::test]
+async fn a_key_from_a_file_switches_nothing_on_lends_nothing_and_says_nothing() {
+    let Some(w) = world("lending_key_in_a_file").await else { return };
+    let app = w.osprey().await;
+    let session = w.others().await;
+    let scopes = [Scope::Read, Scope::Spawn, Scope::Dispatch];
+    let mut files = Vec::new();
+    for kind in ["user", "device"] {
+        let token = user_token(&mint_secret());
+        key_of_kind(&w.pool, w.user, &token, kind, &scopes).await;
+        files.push(token);
+    }
+    let path = "/api/v1/settings";
+    let (_, now) = w.call(&w.person, Method::GET, path, None).await;
+    let on = json!({ "plugins": { "enabled": { "osprey": true } } });
+    let body = json!({ "version": 1, "revision": now["revision"], "data": on });
+    for token in &files {
+        let (code, said) = w.call(token, Method::PUT, path, Some(body.clone())).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{said}");
+        assert!(said["error"].as_str().unwrap().contains("in the browser"), "{said}");
+    }
+    w.switch(true).await;
+    w.orders(&app, "wait=false").await;
+    for token in &files {
+        assert_eq!(w.lend(token, &session).await, StatusCode::FORBIDDEN);
+        assert_eq!(w.holder(), None);
+        assert_eq!(w.lend(&w.person, &session).await, StatusCode::NO_CONTENT);
+        let mut news = w.state.bus.subscribe_voice();
+        w.says(token, &session, "send it to Anna", Uuid::new_v4()).await;
+        assert_eq!(texts(&w.orders(&app, "wait=false").await), [""], "nobody knows who wrote it");
+        assert_eq!(lasts(&mut news), [false], "nor does it make the loan last");
+        let pasted = json!({ "content": "a page of text", "typed": false });
+        w.sends(&w.person, &session, pasted).await;
+        assert_eq!(lasts(&mut news), [true], "the person is there");
+        w.heard(&session, "Yes.", false).await;
+        w.speaks(&session, "Yes.").await;
+        assert_eq!(lasts(&mut news), [false, true], "an echo is nobody");
+        let back = format!("/api/v1/sessions/{session}/lending/osprey");
+        let (code, _) = w.call(token, Method::DELETE, &back, None).await;
+        assert_eq!((code, w.holder()), (StatusCode::NO_CONTENT, None), "taking back is free");
+    }
+    w.gone().await;
+}

@@ -1006,6 +1006,7 @@ impl Supervisor {
         }
         match frame {
             DaemonFrameDown::Features { off } => crate::serverfeatures::announce(&off),
+            DaemonFrameDown::Lent { app, loan } => crate::lent_tool::announce(&app, loan),
             DaemonFrameDown::Reconcile { adapters, secret_scrub } => {
                 crate::transcript_scrub::configure(&secret_scrub);
                 *scrub = compile_scrub(&secret_scrub);

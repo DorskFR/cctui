@@ -45,6 +45,9 @@ agent-client-protocol = { version = "=5.9.0", features = ["unstable_end_turn_tok
 
 tempfile = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 opentelemetry.workspace = true

@@ -7,6 +7,10 @@ export type MessageRequest = { content: string,
  */
 turn_id?: string | null, 
 /**
+ * The person typed or dictated all of it: nothing was pasted or put in.
+ */
+typed?: boolean, 
+/**
  * RFC3339, at most 30 days ahead; the request is queued and returns 202.
  */
 deliver_at?: string | null, followup?: SendFollowup, };

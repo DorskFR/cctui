@@ -14,7 +14,7 @@ import { LiveVoice, type LiveStatus } from './liveVoice.svelte.ts';
 import { routeToSpeaker } from './devices.ts';
 import { ttsMime } from './mime.ts';
 import { MuteWords } from './muteWords.ts';
-import { isDictating, isPlayingAloud } from './playback.ts';
+import { aloudUntil, isDictating, isPlayingAloud } from './playback.ts';
 import { echo } from './echo.svelte.ts';
 import { SpokenFiles } from './spokenFiles.ts';
 import { SpeechPlayer } from './player.ts';
@@ -120,6 +120,7 @@ export class LiveSession {
 				}),
 				wakeLock: acquireWakeLock,
 				playingElsewhere: () => isPlayingAloud() || isDictating(),
+				elsewhereUntil: aloudUntil,
 				prefs: () => settings.voice,
 				voiceOf: (id) => sessionVoices.own(id),
 				silentOnNoise: () => silentOnNoise(this.model),

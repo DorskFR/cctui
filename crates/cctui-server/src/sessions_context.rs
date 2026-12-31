@@ -528,6 +528,19 @@ impl SessionsExtras for AppState {
     fn session_plugins(&self, settings: Option<&Value>) -> Vec<SessionPlugin> {
         cctui_server_extras::plugins::session_plugins(&self.plugins, settings)
     }
+    fn lendable(&self) -> Vec<cctui_server_sessions::lending::Lendable> {
+        if !self.config.features.contains(cctui_proto::features::Feature::Plugins) {
+            return Vec::new();
+        }
+        let of = |p: cctui_server_extras::plugins::Plugin| {
+            Some(cctui_server_sessions::lending::Lendable {
+                heard: p.manifest.lend?.heard,
+                app: p.manifest.id,
+                name: p.manifest.name,
+            })
+        };
+        self.plugins.all().into_iter().filter_map(of).collect()
+    }
     async fn sync_or_warn(&self) {
         cctui_server_extras::plugin_store::sync_or_warn(&self.pool, &self.plugins, self).await;
     }

@@ -47,7 +47,11 @@ user_id: string, } | { "type": "cctuiverse_changed", session_id?: string | null,
 /**
  * The link's owner; scopes delivery.
  */
-user_id: string, } | { "type": "hidden_owners_changed", user_id: string, } | { "type": "user_actions", session_id: string, actions: Array<UserAction>, } | { "type": "session_outcome", session_id: string, outcome: SessionOutcome, } | { "type": "notification", notification: Notification, } | { "type": "notifications_unread", user_id: string, count: number, } | { "type": "event", event: EventRecord, } | { "type": "session_superseded", followup_id: string, from: string, to: string, reason: FollowupReason, instruction: string, archived: boolean, archive_error: string | null, 
+user_id: string, } | { "type": "hidden_owners_changed", user_id: string, } | { "type": "lending_changed", user_id: string, 
+/**
+ * The id of its plugin.
+ */
+app: string, machine_id: string, session_id: string | null, } | { "type": "user_actions", session_id: string, actions: Array<UserAction>, } | { "type": "session_outcome", session_id: string, outcome: SessionOutcome, } | { "type": "notification", notification: Notification, } | { "type": "notifications_unread", user_id: string, count: number, } | { "type": "event", event: EventRecord, } | { "type": "session_superseded", followup_id: string, from: string, to: string, reason: FollowupReason, instruction: string, archived: boolean, archive_error: string | null, 
 /**
  * What became of the children of `from`.
  */

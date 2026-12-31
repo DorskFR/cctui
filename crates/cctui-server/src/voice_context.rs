@@ -42,7 +42,10 @@ impl VoiceContext for AppState {
         ctx: &AuthContext,
         session_id: &str,
         content: String,
+        own: bool,
     ) -> Result<Delivery, AppError> {
+        // First, whatever becomes of the message.
+        let_go(self, ctx, &content).await;
         let auto = SendFollowup::Auto;
         let routed = auto_followup::route(self, Some(ctx), session_id, auto, &content, None).await;
         let (op, starting) = match routed {
@@ -52,6 +55,9 @@ impl VoiceContext for AppState {
             Err(e) => return Err(e),
         };
         let kept = store(&self.pool, session_id, &content, op).await?;
+        if !starting {
+            lending(self, ctx, session_id, &content, own, kept).await;
+        }
         // Not in the voice socket: it may close before the message has arrived.
         tokio::spawn(hand_over(self.clone(), kept, ctx.user_id));
         Ok(if starting {
@@ -66,6 +72,39 @@ impl VoiceContext for AppState {
             tracing::warn!(%err, "voice: could not list the kept messages");
             Vec::new()
         })
+    }
+
+    #[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+    async fn voice_said_stop(&self, ctx: &AuthContext, word: &str) {
+        let_go(self, ctx, word).await;
+        for session in cctui_server_sessions::lending::lent_by(&self.bus, ctx.user_id) {
+            lending(self, ctx, &session, word, false, Uuid::new_v4()).await;
+        }
+    }
+
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+    async fn voice_lost_on(
+        &self,
+        ctx: &AuthContext,
+        session_id: &str,
+        content: &str,
+    ) -> Option<String> {
+        lost_on(self, ctx, session_id, content).await
+    }
+
+    async fn voice_said_over(&self, ctx: &AuthContext, content: &str) -> Option<String> {
+        // Nobody else's words leave a trace here: they were only peeked at.
+        if cctui_server_sessions::lending::lent_by(&self.bus, ctx.user_id).is_empty() {
+            return None;
+        }
+        let_go(self, ctx, content).await;
+        let mut lost = None;
+        for session in cctui_server_sessions::lending::lent_by(&self.bus, ctx.user_id) {
+            let here = lost_on(self, ctx, &session, content).await;
+            lending(self, ctx, &session, content, false, Uuid::new_v4()).await;
+            lost = lost.or(here);
+        }
+        lost
     }
 
     #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
@@ -116,6 +155,81 @@ impl VoiceContext for AppState {
     async fn speech_client(&self) -> Result<SpeechClient, AppError> {
         crate::routes::server_settings::speech_client(self).await
     }
+}
+
+/// "Let go" and "stop" end what the person has lent, whichever session hears them
+/// and whichever has it.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+async fn let_go(state: &AppState, ctx: &AuthContext, content: &str) {
+    use cctui_server_sessions::lending;
+    use cctui_server_voice::{Lend, lend};
+    let apps = lending::on_for(state, ctx.user_id).await;
+    let names: Vec<(&str, &[String])> =
+        apps.iter().map(|a| (a.app.as_str(), a.heard.as_slice())).collect();
+    if let Some(Lend::LetGo(app)) = lend(cctui_proto::injected::split_injected(content).1, &names) {
+        lending::end_everywhere(&state.bus, ctx, app);
+    }
+}
+
+/// "Take ..." said in the call, and everything else said there
+/// for an app that the session has. What may be the echo of a reply, and not
+/// surely the person's `own`, takes back and gives nothing.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session))]
+async fn lending(
+    state: &AppState,
+    ctx: &AuthContext,
+    session: &str,
+    content: &str,
+    own: bool,
+    id: Uuid,
+) {
+    use cctui_server_sessions::lending;
+    use cctui_server_voice::{Lend, lend, waits};
+    let apps = lending::on_for(state, ctx.user_id).await;
+    let names: Vec<(&str, &[String])> =
+        apps.iter().map(|a| (a.app.as_str(), a.heard.as_slice())).collect();
+    let said = cctui_proto::injected::split_injected(content).1;
+    match lend(said, &names) {
+        Some(Lend::Take(_)) if !own => {}
+        Some(Lend::Take(app)) => {
+            if let Err(e) = lending::give(state, ctx, session, app).await {
+                tracing::info!(session_id = %session, app, %e, "voice: an app is not lent");
+            }
+        }
+        Some(Lend::LetGo(_)) | None => {}
+    }
+    // Theirs or not, "wait" does no harm, in words that are none of the reply's.
+    let (words, counts) = match waits(said) {
+        Some(wait) if !own => (wait, true),
+        _ => (content, own),
+    };
+    lending::heard(state, ctx, session, words, counts, own, &id.to_string()).await;
+}
+
+/// The app that would have acted on `content`, had it surely been the person's.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session))]
+async fn lost_on(
+    state: &AppState,
+    ctx: &AuthContext,
+    session: &str,
+    content: &str,
+) -> Option<String> {
+    use cctui_server_voice::{Lend, lend, waits};
+    let apps = cctui_server_sessions::lending::on_for(state, ctx.user_id).await;
+    let names: Vec<(&str, &[String])> =
+        apps.iter().map(|a| (a.app.as_str(), a.heard.as_slice())).collect();
+    let said = cctui_proto::injected::split_injected(content).1;
+    let has = |app: &str| {
+        let loans = state.bus.lending().loans_of(session);
+        loans.iter().any(|(at, loan)| at.app == app && loan.user_id == ctx.user_id)
+    };
+    let app = match lend(said, &names) {
+        Some(Lend::Take(app)) => apps.iter().find(|a| a.app == app),
+        Some(Lend::LetGo(_)) => None,
+        None if waits(said).is_some() => None,
+        None => apps.iter().find(|a| has(&a.app)),
+    };
+    app.map(|a| a.name.clone())
 }
 
 /// Where a kept message goes.
@@ -752,7 +866,7 @@ mod tests {
         assert!(!backend.permits(&theirs).await);
         let _ = backend.interrupt(Some(mine.clone())).await;
         assert!(backend.interrupt(Some(theirs.clone())).await.unwrap_err().contains("403"));
-        assert!(backend.send_message(Some(theirs.clone()), "Hi".into()).await.is_err());
+        assert!(backend.send_message(Some(theirs.clone()), "Hi".into(), true).await.is_err());
         let interrupted: Vec<String> = sqlx::query_scalar(
             "SELECT session_id FROM events WHERE kind = 'session.interrupted' \
                 AND session_id = ANY($1)",
@@ -816,7 +930,7 @@ mod tests {
         async fn say(&self, words: &str) {
             let said = cctui_server_voice::text::spoken_prompt(words, None);
             self.state
-                .voice_reply(&self.ctx, &self.session, said)
+                .voice_reply(&self.ctx, &self.session, said, true)
                 .await
                 .expect("it is heard, link or no link");
         }

@@ -54,6 +54,8 @@ interface TrackedSend {
 	turnId?: string;
 	dictated?: boolean;
 	followup?: SendFollowup;
+	/** All of it is the person's own, typed or dictated. */
+	typed?: boolean;
 	/** correlation id of the CURRENT attempt (rotates each retry) */
 	clientMsgId: string;
 	/** attempts dispatched so far (0 before the first dispatch) */
@@ -93,7 +95,8 @@ export interface DeliveryHost {
 		turnId?: string,
 		dictated?: boolean,
 		followup?: SendFollowup,
-		promptId?: string
+		promptId?: string,
+		typed?: boolean
 	): boolean;
 	connect(): void;
 	forceReconnect(): void;
@@ -133,7 +136,8 @@ export class DeliveryTracker {
 		turnId?: string,
 		dictated?: boolean,
 		followup?: SendFollowup,
-		promptId?: string
+		promptId?: string,
+		typed?: boolean
 	): boolean {
 		const send: TrackedSend = {
 			sid,
@@ -144,6 +148,7 @@ export class DeliveryTracker {
 			turnId,
 			dictated,
 			followup,
+			typed,
 			clientMsgId: '',
 			attempt: 0,
 			phase: 'pending'
@@ -155,7 +160,7 @@ export class DeliveryTracker {
 
 	/** A message an earlier page could not deliver: red, for the user to send
 	 * again under its old turn id. */
-	restoreSend(sid: string, ts: number, { text, turnId, dictated, followup }: UnsentMessage) {
+	restoreSend(sid: string, ts: number, { text, turnId, dictated, followup, typed }: UnsentMessage) {
 		const send: TrackedSend = {
 			sid,
 			ts,
@@ -163,6 +168,7 @@ export class DeliveryTracker {
 			turnId,
 			dictated,
 			followup,
+			typed,
 			clientMsgId: '',
 			attempt: 0,
 			phase: 'failed',
@@ -184,8 +190,8 @@ export class DeliveryTracker {
 
 	/** Survives this page until the server has it. A picked option does not: its
 	 * question comes back by itself, and might be another one by then. */
-	private keep({ sid, ts, text, turnId, dictated, followup, askPicks }: TrackedSend) {
-		if (!askPicks) unsent.keep(sid, { ts, text, turnId, dictated, followup });
+	private keep({ sid, ts, text, turnId, dictated, followup, typed, askPicks }: TrackedSend) {
+		if (!askPicks) unsent.keep(sid, { ts, text, turnId, dictated, followup, typed });
 	}
 
 	/** Manually retry a failed send — resets the attempt counter. */
@@ -345,7 +351,8 @@ export class DeliveryTracker {
 			send.turnId,
 			send.dictated,
 			send.followup,
-			send.promptId
+			send.promptId,
+			send.typed
 		);
 		if (!ok) {
 			// A frame that never left the client is not a delivery attempt: the

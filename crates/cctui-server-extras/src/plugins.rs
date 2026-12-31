@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use cctui_proto::api::plugins::{
-    PluginBackend, PluginHostToken, PluginInstanceSetting, PluginPage, PluginSetting, PluginSource,
+    PluginBackend, PluginHostToken, PluginInstanceSetting, PluginLend, PluginPage, PluginSetting,
+    PluginSource, PluginTool,
 };
 
 /// The major of the host/plugin contract this server speaks.
@@ -58,6 +59,12 @@ pub struct PluginManifest {
     /// making them paste one in; see `crate::plugin_host_token`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_token: Option<PluginHostToken>,
+    /// The plugin stands for an app that a person can lend to one session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lend: Option<PluginLend>,
+    /// The tool a session uses the lent app with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<PluginTool>,
 }
 
 impl From<&Plugin> for cctui_proto::api::plugins::AdminPluginInfo {
@@ -173,6 +180,8 @@ pub enum ManifestError {
     BadHostToken(String, &'static str),
     #[error("plugin `{0}` declares a `page` but no `web` module to export it from")]
     PageWithoutWeb(String),
+    #[error("plugin `{0}` can't be lent to a session: {1}")]
+    BadLend(String, &'static str),
 }
 
 #[must_use]
@@ -286,7 +295,94 @@ pub fn validate_manifest(
         }
     }
     validate_instance_settings(manifest, &id)?;
+    validate_lend(manifest).map_err(|why| ManifestError::BadLend(id, why))
+}
+
+const MAX_HEARD: usize = 12;
+const MAX_PICTURE_LINES: usize = 12;
+const MAX_TOOL_ARGS: usize = 8;
+
+/// An app that is lent acts on a person's computer by that person's word alone. So its plugin may
+/// hold nothing that could speak or lend for them, and names no program or path.
+fn validate_lend(manifest: &PluginManifest) -> Result<(), &'static str> {
+    let (lend, tool) = match (&manifest.lend, &manifest.tool) {
+        (None, None) => return Ok(()),
+        (Some(lend), Some(tool)) => (lend, tool),
+        _ => return Err("`lend` and `tool` belong together"),
+    };
+    if manifest.id == "cctui" {
+        return Err("this id is cctui's own");
+    }
+    if manifest.web.is_some() || manifest.page.is_some() || !manifest.styles.is_empty() {
+        return Err("it may have no `web`, `page` or `styles`, which run as the person");
+    }
+    if manifest.backend.is_some() || manifest.host_token.is_some() {
+        return Err("it may have no `backend` and no `hostToken`");
+    }
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == ' ' || c == '-';
+    if manifest.name.trim() != manifest.name || !manifest.name.chars().all(plain) {
+        return Err("`name` must be plain letters, digits, spaces and dashes");
+    }
+    if lend.heard.is_empty() || lend.heard.len() > MAX_HEARD {
+        return Err("`heard` needs 1 to 12 names");
+    }
+    if !lend.heard.iter().all(|heard| may_be_heard_as(&manifest.name, heard)) {
+        return Err(
+            "each name in `heard` must be one lowercase word, at least 5 letters long and \
+                    at most 2 letters off the plugin's name, or at least 4 characters long in \
+                    another script",
+        );
+    }
+    let line = |l: &String| {
+        !l.is_empty()
+            && l.len() <= 400
+            && l.chars().all(|c| "MmLlHhVvCcSsQqTtAaZz0123456789 .,-".contains(c))
+    };
+    if lend.picture.is_empty() || lend.picture.len() > MAX_PICTURE_LINES {
+        return Err("`picture` needs 1 to 12 lines");
+    }
+    if !lend.picture.iter().all(line) {
+        return Err("`picture` may hold SVG path data only");
+    }
+    if tool.args.len() > MAX_TOOL_ARGS || !tool.args.iter().all(|a| plain_word(a)) {
+        return Err("`tool.args` may hold at most 8 plain words");
+    }
     Ok(())
+}
+
+fn plain_word(word: &str) -> bool {
+    word.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && word.len() <= 40
+        && word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// "Take" and one of these names lends the app, so no everyday word may be one.
+fn may_be_heard_as(name: &str, heard: &str) -> bool {
+    let long = heard.chars().count();
+    if long > 24 || !heard.chars().all(char::is_alphabetic) {
+        return false;
+    }
+    if !heard.is_ascii() {
+        return long >= 4 && !heard.chars().any(|c| c.is_ascii());
+    }
+    let name = name.replace([' ', '-'], "").to_ascii_lowercase();
+    long >= 5 && heard.bytes().all(|b| b.is_ascii_lowercase()) && letters_off(&name, heard) <= 2
+}
+
+/// How many letters must be put in, taken out or changed to make one word of the other.
+fn letters_off(a: &str, b: &str) -> usize {
+    let b = b.as_bytes();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.bytes().enumerate() {
+        let mut corner = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let changed = corner + usize::from(x != *y);
+            corner = row[j + 1];
+            row[j + 1] = changed.min(corner + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
 }
 
 fn validate_instance_settings(manifest: &PluginManifest, id: &str) -> Result<(), ManifestError> {
@@ -696,7 +792,7 @@ pub fn mime_for(path: &str) -> &'static str {
 }
 
 /// The skill bundles and setting env of every installed plugin the user
-/// enabled; plugins that contribute neither are skipped.
+/// enabled, and the tool of an app that can be lent; plugins with none of them are skipped.
 pub fn session_plugins(
     registry: &PluginRegistry,
     settings: Option<&serde_json::Value>,
@@ -708,8 +804,14 @@ pub fn session_plugins(
             let host_token = crate::plugin_host_token::unsealed(settings, &p.manifest.id);
             (plugin_env(&p.manifest, settings, host_token.as_deref()), p)
         })
-        .filter(|(env, p)| !p.skill_files.is_empty() || !env.is_empty())
+        .filter(|(env, p)| {
+            !p.skill_files.is_empty() || !env.is_empty() || p.manifest.tool.is_some()
+        })
         .map(|(env, p)| cctui_proto::api::SessionPlugin {
+            tool: p
+                .manifest
+                .tool
+                .map(|t| cctui_proto::api::SessionTool { name: p.manifest.name, args: t.args }),
             id: p.manifest.id,
             version: p.manifest.version,
             skills_hash: p.skills_hash,
@@ -748,10 +850,10 @@ pub mod test_support {
 mod tests {
     use super::test_support::write_plugin;
     use super::{
-        ManifestError, PluginBackend, PluginHostToken, PluginInstanceSetting, PluginManifest,
-        PluginPage, PluginRegistry, PluginSetting, PluginSource, enabled_ids, load_plugin,
-        mime_for, plugin_config, plugin_env, resolve_static, safe_relative, scan_dir, valid_id,
-        validate_manifest,
+        ManifestError, PluginBackend, PluginHostToken, PluginInstanceSetting, PluginLend,
+        PluginManifest, PluginPage, PluginRegistry, PluginSetting, PluginSource, PluginTool,
+        enabled_ids, load_plugin, mime_for, plugin_config, plugin_env, resolve_static,
+        safe_relative, scan_dir, valid_id, validate_manifest,
     };
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -772,6 +874,8 @@ mod tests {
             instance_settings: vec![],
             backend: None,
             host_token: None,
+            lend: None,
+            tool: None,
         }
     }
 
@@ -972,6 +1076,82 @@ mod tests {
         let back = serde_json::to_value(&m).unwrap();
         assert_eq!(back["instanceSettings"][0]["type"], "url");
         assert_eq!(back["backend"]["upstreamSetting"], "upstream");
+    }
+
+    fn lent() -> PluginManifest {
+        PluginManifest {
+            name: "Osprey".into(),
+            web: None,
+            page: None,
+            styles: vec![],
+            skills: vec![],
+            settings: vec![],
+            lend: Some(PluginLend {
+                heard: ["osprey", "aspray", "オスプレイ"].map(String::from).into(),
+                picture: vec!["M16 7h.01".into()],
+            }),
+            tool: Some(PluginTool { args: vec!["tools".into(), "lent".into()] }),
+            ..manifest("k")
+        }
+    }
+
+    /// Each of these would let a plugin do more than stand for an app that a person lends.
+    #[test]
+    fn a_plugin_that_is_lent_may_not_ask_for_more() {
+        type Change = fn(&mut PluginManifest);
+        let ok = |m: &PluginManifest| validate_manifest(m, &m.id, &|_| true);
+        assert_eq!(ok(&lent()), Ok(()));
+        let refused: [(&str, Change); 14] = [
+            ("web code", |m| m.web = Some("web/index.js".into())),
+            ("styles", |m| m.styles = vec!["web/a.css".into()]),
+            ("a backend", |m| {
+                m.instance_settings = vec![PluginInstanceSetting {
+                    key: "up".into(),
+                    label: "Up".into(),
+                    kind: "url".into(),
+                    secret: false,
+                }];
+                m.backend = Some(PluginBackend { upstream_setting: "up".into() });
+            }),
+            ("a token", |m| m.host_token = Some(PluginHostToken { env: "K_TOKEN".into() })),
+            ("no tool", |m| m.tool = None),
+            ("a tool alone", |m| m.lend = None),
+            ("cctui's own name", |m| m.id = "cctui".into()),
+            ("a folder in its name", |m| m.name = "../Osprey".into()),
+            ("an everyday word", |m| m.lend.as_mut().unwrap().heard.push("notes".into())),
+            ("a short word", |m| {
+                m.name = "Care".into();
+                m.lend.as_mut().unwrap().heard = vec!["care".into()];
+            }),
+            ("two words", |m| m.lend.as_mut().unwrap().heard.push("an osprey".into())),
+            ("markup", |m| m.lend.as_mut().unwrap().picture.push("M0 0\"/><script>".into())),
+            ("a path for the program", |m| m.tool.as_mut().unwrap().args.push("../x".into())),
+            ("a shell line", |m| m.tool.as_mut().unwrap().args.push("a; b".into())),
+        ];
+        for (what, change) in refused {
+            let mut m = lent();
+            change(&mut m);
+            assert!(matches!(ok(&m), Err(ManifestError::BadLend(..))), "{what}: {:?}", ok(&m));
+        }
+        for unknown in [
+            r#""lend":{"heard":["osprey"],"picture":["M0 0"],"always":true},"tool":{"args":[]}"#,
+            r#""lend":{"heard":["osprey"],"picture":["M0 0"]},"tool":{"args":[],"program":"/bin/sh"}"#,
+        ] {
+            let raw =
+                format!(r#"{{"id":"k","name":"Osprey","version":"1","cctuiApi":1,{unknown}}}"#);
+            assert!(serde_json::from_str::<PluginManifest>(&raw).is_err(), "{unknown}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_heard_with_two_letters_off_at_most() {
+        for heard in ["osprey", "ospreys", "ospray", "ospryy", "aspray", "osprai", "オスプレイ"]
+        {
+            assert!(super::may_be_heard_as("Osprey", heard), "{heard}");
+        }
+        for heard in ["petrol", "barrel", "Osprey", "osprey!", "ケス", "オスプレイa", ""] {
+            assert!(!super::may_be_heard_as("Osprey", heard), "{heard}");
+        }
     }
 
     #[test]

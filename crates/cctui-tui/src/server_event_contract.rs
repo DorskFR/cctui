@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::app::Action;
 use crate::app::server_event::to_actions;
 
-const VARIANT_COUNT: usize = 44;
+const VARIANT_COUNT: usize = 45;
 
 fn uuid() -> Uuid {
     Uuid::nil()
@@ -286,6 +286,12 @@ fn fleet_samples() -> Vec<ServerEvent> {
             user_id: uuid(),
         },
         ServerEvent::HiddenOwnersChanged { user_id: uuid() },
+        ServerEvent::LendingChanged {
+            user_id: uuid(),
+            app: "demo".into(),
+            machine_id: uuid(),
+            session_id: Some("s-1".into()),
+        },
         ServerEvent::VoiceCallsChanged { session_id: "s".into() },
         ServerEvent::UserActions { session_id: "s-1".to_owned(), actions: vec![user_action()] },
         ServerEvent::Event {
@@ -343,6 +349,7 @@ fn variant_name(event: &ServerEvent) -> &'static str {
         ServerEvent::RoomMembers { .. } => "room_members",
         ServerEvent::CctuiverseChanged { .. } => "cctuiverse_changed",
         ServerEvent::HiddenOwnersChanged { .. } => "hidden_owners_changed",
+        ServerEvent::LendingChanged { .. } => "lending_changed",
         ServerEvent::VoiceCallsChanged { .. } => "voice_calls_changed",
         ServerEvent::UserActions { .. } => "user_actions",
         ServerEvent::SessionOutcome { .. } => "session_outcome",

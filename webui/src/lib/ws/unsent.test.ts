@@ -9,11 +9,11 @@ async function page(open: boolean, result: Promise<{ ok: boolean; error?: string
 	vi.resetModules();
 	const { DeliveryTracker } = await import('./delivery');
 	const { unsent } = await import('./unsent');
-	const frames: { cid?: string; text: string; turnId?: string; promptId?: string }[] = [];
+	const frames: { cid?: string; text: string; turnId?: string; promptId?: string; typed?: boolean }[] = [];
 	const link = { open };
 	const tracker = new DeliveryTracker({
-		sendMessage: (_id, text, cid, _picks, turnId, _dictated, _followup, promptId) => {
-			if (link.open) frames.push({ cid, text, turnId, promptId });
+		sendMessage: (_id, text, cid, _picks, turnId, _dictated, _followup, promptId, typed) => {
+			if (link.open) frames.push({ cid, text, turnId, promptId, typed });
 			return link.open;
 		},
 		connect: () => {},
@@ -75,7 +75,7 @@ describe('an option picked without a connection', () => {
 describe('a message the connection never took', () => {
 	it('is there on the next page, red, and goes out once under its old turn id', async () => {
 		const before = await page(false);
-		before.tracker.trackedSend(SID, 'ship it', 5, undefined, 'turn-1');
+		before.tracker.trackedSend(SID, 'ship it', 5, undefined, 'turn-1', undefined, undefined, undefined, true);
 
 		const after = await page(true);
 		const [left] = await after.unsent.orphans(SID);
@@ -87,7 +87,7 @@ describe('a message the connection never took', () => {
 		expect(after.frames).toEqual([]);
 
 		after.tracker.retryNow(SID, 9);
-		expect(after.frames).toMatchObject([{ text: 'ship it', turnId: 'turn-1' }]);
+		expect(after.frames).toMatchObject([{ text: 'ship it', turnId: 'turn-1', typed: true }]);
 		expect(stored()).toHaveLength(1);
 		after.tracker.resolveAck({ client_msg_id: after.frames[0].cid as string, ok: true, command_id: 'c' } as never);
 		expect(stored(), 'the server has it').toEqual([]);

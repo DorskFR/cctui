@@ -15,7 +15,12 @@ counted_ms: number, needed_ms: number, heard: number, reply: number,
 /**
  * The echo's share of what is played, in thousandths, once known.
  */
-echo?: number, } | { "type": "utterance_end", } | { "type": "speech_start", 
+echo?: number, } | { "type": "quiet", 
+/**
+ * What was read out in the seconds before: some speakers sound later
+ * than the page knows.
+ */
+after: Array<string>, } | { "type": "utterance_end", } | { "type": "speech_start", 
 /**
  * This session has just spoken up: what follows answers it.
  */

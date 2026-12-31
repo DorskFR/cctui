@@ -875,6 +875,14 @@ pub const ROUTES: &[Route] = routes! {
         "The most recent update-hook run and where it got to.";
     "post_otlp_v1_traces": Post "/otlp/v1/traces" in Observability,
         "Forward the webui's OTLP trace export to this server's collector.";
+    "get_lending": Get "/lending" gives "LentApp[]" in Plugins,
+        "The caller's running apps that can be lent, and the session that has each.";
+    "get_lending_orders": Get "/lending/orders" in Plugins,
+        "For such an app itself: who has it, and what its owner said to that session.";
+    "put_sessions_by_id_lending_by_app": Put "/sessions/{id}/lending/{app}" in Plugins,
+        "Lend an app to this session.";
+    "delete_sessions_by_id_lending_by_app": Delete "/sessions/{id}/lending/{app}" in Plugins,
+        "Take a lent app back from this session.";
     "post_page_errors": Post "/page-errors" in Observability,
         "Write an error of the web page to the server's log, without what was on the page.";
     "post_users_by_id_keys_revoke": Post "/users/{id}/keys/revoke" takes "RevokeKeysRequest" gives "RevokeKeysResponse",

@@ -161,7 +161,8 @@ impl Launcher {
         let st = StateJson::read(&self.jobs_root, short);
         // The relay is keyed by the cctui session id the server bound the
         // capability to, never a rotated `resumeSessionId`.
-        let mcp_config = agent_relay_config(short, local_id, launch.spawn_capability.as_ref());
+        let mcp_config =
+            agent_relay_config(short, local_id, launch.spawn_capability.as_ref(), &launch.lent);
         let relay_session = mcp_config.is_some().then_some(local_id);
         // The conversation brings its model back, but neither a variant of it nor the effort.
         let model = st.as_ref().and_then(|s| s.model.clone()).or_else(|| {
@@ -741,8 +742,12 @@ impl Launcher {
     ) -> anyhow::Result<()> {
         let (short, session_id) = (ids.short.as_str(), ids.session_id.as_str());
         launch.plugin_dirs.clone_from(&launch_env.plugin_dirs);
-        launch.mcp_config =
-            agent_relay_config(short, session_id, launch_env.spawn_capability.as_ref());
+        launch.mcp_config = agent_relay_config(
+            short,
+            session_id,
+            launch_env.spawn_capability.as_ref(),
+            &launch_env.lent,
+        );
         let settings = ensure_hook_settings(
             &self.hook_socket_path,
             spec.permission_mode.is_some_and(cctui_proto::adapter::PermissionMode::is_whip),

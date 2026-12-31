@@ -116,9 +116,10 @@ fn install_error(e: InstallError) -> ApiErr {
         InstallError::Archive(ArchiveError::TooLarge | ArchiveError::ExtractedTooLarge) => {
             err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string())
         }
-        InstallError::Archive(_) | InstallError::Url(_) | InstallError::Fetch(_) => {
-            err(StatusCode::BAD_REQUEST, e.to_string())
-        }
+        InstallError::Archive(_)
+        | InstallError::Url(_)
+        | InstallError::Fetch(_)
+        | InstallError::BecomesLent(_) => err(StatusCode::BAD_REQUEST, e.to_string()),
         InstallError::Db(e) => db_err(&e),
     }
 }
@@ -172,6 +173,7 @@ pub async fn install<S: ExtrasContext>(
             .await
             .map_err(install_error)?;
     tracing::info!(id = %plugin.manifest.id, version = %plugin.manifest.version, "plugin installed");
+    state.plugin_changed(&plugin.manifest.id);
     crate::plugin_host_token::reconcile_plugin(
         state.pool(),
         state.auth_config(),
@@ -202,6 +204,7 @@ pub async fn set_enabled<S: ExtrasContext>(
     let known = plugin_store::set_enabled(state.pool(), state.plugins(), &id, body.enabled)
         .await
         .map_err(|e| db_err(&e))?;
+    state.plugin_changed(&id);
     if known && !body.enabled {
         crate::plugin_host_token::revoke_for_all(state.pool(), state.auth_config(), &id)
             .await
@@ -235,6 +238,7 @@ pub async fn uninstall<S: ExtrasContext>(
         .await
         .map_err(|e| db_err(&e))?
     {
+        state.plugin_changed(&id);
         crate::plugin_host_token::revoke_for_all(state.pool(), state.auth_config(), &id)
             .await
             .map_err(|e| db_err(&e))?;

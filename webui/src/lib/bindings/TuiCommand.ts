@@ -17,4 +17,8 @@ turn_id?: string | null,
 /**
  * The words came, at least partly, from speech-to-text.
  */
-dictated?: boolean, followup?: SendFollowup, } | { "type": "permission_response", session_id: string, request_id: string, behavior: string, option_id?: string | null, };
+dictated?: boolean, 
+/**
+ * The person typed or dictated all of it: nothing was pasted or put in.
+ */
+typed?: boolean, followup?: SendFollowup, } | { "type": "permission_response", session_id: string, request_id: string, behavior: string, option_id?: string | null, };

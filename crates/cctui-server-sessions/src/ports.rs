@@ -370,6 +370,8 @@ pub trait SessionsExtras: Send + Sync + 'static {
     fn plugin_host_token_strip(&self, data: &mut Value);
     fn session_plugins(&self, settings: Option<&Value>) -> Vec<SessionPlugin>;
     fn sync_or_warn(&self) -> impl Future<Output = ()> + Send;
+    /// The apps that can be lent: their plugins are installed and on for everybody.
+    fn lendable(&self) -> Vec<crate::lending::Lendable>;
 }
 
 /// Host-owned instance settings.

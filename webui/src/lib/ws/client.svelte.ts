@@ -344,6 +344,9 @@ export class WsClient {
 				void this.queryClient?.invalidateQueries({ queryKey: qk.sessionsAll });
 				this.markListDirty();
 				break;
+			case 'lending_changed':
+				void this.queryClient?.invalidateQueries({ queryKey: qk.lending });
+				break;
 			case 'voice_calls_changed': {
 				const ask = () => void this.queryClient?.invalidateQueries({ queryKey: qk.voiceCalls });
 				ask();
@@ -673,7 +676,8 @@ export class WsClient {
 		turnId?: string,
 		dictated?: boolean,
 		followup: SendFollowup = 'auto',
-		promptId?: string
+		promptId?: string,
+		typed?: boolean
 	): boolean {
 		// Another tab may have signed somebody else in, on the cookie all tabs share.
 		if (!owner.holds()) return false;
@@ -687,6 +691,7 @@ export class WsClient {
 			...(promptId ? { prompt_id: promptId } : {}),
 			...(turnId ? { turn_id: turnId } : {}),
 			...(dictated ? { dictated } : {}),
+			...(typed ? { typed } : {}),
 			...traced()
 		});
 	}
@@ -700,9 +705,10 @@ export class WsClient {
 		turnId?: string,
 		dictated?: boolean,
 		followup?: SendFollowup,
-		promptId?: string
+		promptId?: string,
+		typed?: boolean
 	): boolean {
-		return this.delivery.trackedSend(sid, text, ts, askPicks, turnId, dictated, followup, promptId);
+		return this.delivery.trackedSend(sid, text, ts, askPicks, turnId, dictated, followup, promptId, typed);
 	}
 
 	restoreSend(sid: string, ts: number, message: UnsentMessage) {

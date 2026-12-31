@@ -12,9 +12,13 @@ const follow = createSubscriber((update) => {
 /** `stop` silences it. */
 export function playsAloud(source: object, on: boolean, stop = () => {}) {
 	if (on) playing.set(source, stop);
-	else playing.delete(source);
+	else if (playing.delete(source)) lastAloud = Date.now();
 	changed();
 }
+
+let lastAloud = 0;
+/** When something of it sounded last. */
+export const aloudUntil = (): number => (playing.size ? Date.now() : lastAloud);
 
 export const isPlayingAloud = (): boolean => playing.size > 0;
 

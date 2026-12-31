@@ -1237,8 +1237,9 @@ pub(in crate::adapters::claude_code) fn ensure_agent_mcp_config(
     short: &str,
     session_id: &str,
     capability: Option<&cctui_proto::api::SpawnCapability>,
+    lent: &[crate::lent_tool::LentTool],
 ) -> Option<PathBuf> {
-    ensure_agent_mcp_config_in(&config_root()?, short, session_id, capability)
+    ensure_agent_mcp_config_in(&config_root()?, short, session_id, capability, lent)
 }
 
 fn ensure_agent_mcp_config_in(
@@ -1246,6 +1247,7 @@ fn ensure_agent_mcp_config_in(
     short: &str,
     session_id: &str,
     capability: Option<&cctui_proto::api::SpawnCapability>,
+    lent: &[crate::lent_tool::LentTool],
 ) -> Option<PathBuf> {
     if capability.is_none_or(cctui_proto::api::SpawnCapability::is_empty) {
         return None;
@@ -1255,12 +1257,16 @@ fn ensure_agent_mcp_config_in(
         tracing::warn!("CctuiAgent: cannot resolve the daemon executable");
         return None;
     };
-    let config = crate::mcp::mcp_config(
+    let sock = crate::agenttool::socket_for_launch();
+    let mut config = crate::mcp::mcp_config(
         &exe,
         session_id,
-        crate::agenttool::socket_for_launch(),
+        sock,
         crate::mcp::tools_arg(crate::serverfeatures::current()).as_deref(),
     );
+    for tool in lent {
+        tool.add_to_claude(&mut config["mcpServers"], session_id, sock);
+    }
     if let Some(Err(err)) = path.parent().map(std::fs::create_dir_all) {
         tracing::warn!(%err, "CctuiAgent: cannot create mcp config dir");
         return None;
@@ -1282,8 +1288,9 @@ pub(super) fn agent_relay_config(
     short: &str,
     session_id: &str,
     capability: Option<&cctui_proto::api::SpawnCapability>,
+    lent: &[crate::lent_tool::LentTool],
 ) -> Option<String> {
-    let mcp = ensure_agent_mcp_config(short, session_id, capability)?;
+    let mcp = ensure_agent_mcp_config(short, session_id, capability, lent)?;
     crate::mcpready::note_launch(session_id);
     Some(mcp.to_string_lossy().into_owned())
 }
@@ -1716,10 +1723,10 @@ mod tests {
 
     #[test]
     fn no_capability_means_no_mcp_config_and_so_no_tool() {
-        assert!(ensure_agent_mcp_config("aaaaaaa1", "sess-1", None).is_none());
+        assert!(ensure_agent_mcp_config("aaaaaaa1", "sess-1", None, &[]).is_none());
         let empty = cctui_proto::api::SpawnCapability::default();
         assert!(
-            ensure_agent_mcp_config("aaaaaaa1", "sess-1", Some(&empty)).is_none(),
+            ensure_agent_mcp_config("aaaaaaa1", "sess-1", Some(&empty), &[]).is_none(),
             "an empty adapter list grants nothing, so the tool must not be registered"
         );
     }
@@ -1733,7 +1740,8 @@ mod tests {
             ..Default::default()
         };
         let short = format!("{:08x}", std::process::id());
-        let Some(path) = ensure_agent_mcp_config(&short, "sess-42", Some(&cap)) else {
+        let lent = [crate::lent_tool::LentTool::sample()];
+        let Some(path) = ensure_agent_mcp_config(&short, "sess-42", Some(&cap), &lent) else {
             return; // no writable config dir in this environment
         };
         let written: serde_json::Value =
@@ -1741,6 +1749,9 @@ mod tests {
         let args = written["mcpServers"]["cctui"]["args"].as_array().unwrap().clone();
         assert!(args.contains(&json!("mcp-agent")));
         assert!(args.contains(&json!("sess-42")), "the session id is fixed in argv");
+        let tool = &written["mcpServers"]["lent-demo"];
+        assert_eq!(tool["args"], json!(["tools", "lent"]));
+        assert_eq!(tool["env"]["CCTUI_SESSION_ID"], "sess-42");
         assert!(path.to_string_lossy().contains(&short), "config must be per-session");
         std::fs::remove_file(path).ok();
     }
@@ -1754,8 +1765,8 @@ mod tests {
             ..Default::default()
         };
         let short = format!("{:08x}", std::process::id() ^ 0x5eed);
-        assert!(agent_relay_config(&short, "sess-1", None).is_none());
-        let Some(path) = agent_relay_config(&short, "sess-1", Some(&cap)) else {
+        assert!(agent_relay_config(&short, "sess-1", None, &[]).is_none());
+        let Some(path) = agent_relay_config(&short, "sess-1", Some(&cap), &[]) else {
             return; // no writable config dir in this environment
         };
         assert!(path.contains(&short));
@@ -1961,10 +1972,10 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            ensure_agent_mcp_config_in(&root, "ccccccc3", "sess-3", None).is_none(),
+            ensure_agent_mcp_config_in(&root, "ccccccc3", "sess-3", None, &[]).is_none(),
             "no capability writes no file"
         );
-        let path = ensure_agent_mcp_config_in(&root, "ccccccc3", "sess-3", Some(&cap))
+        let path = ensure_agent_mcp_config_in(&root, "ccccccc3", "sess-3", Some(&cap), &[])
             .expect("the injected root is writable");
         assert_eq!(path, root.join("mcp-agent-ccccccc3.json"));
         assert_eq!(mode_of(&path), 0o600, "the relay session key must never be readable");
@@ -1973,7 +1984,8 @@ mod tests {
         assert_eq!(written["mcpServers"]["cctui"]["args"][2], json!("sess-3"));
 
         chmod(&path, 0o666);
-        ensure_agent_mcp_config_in(&root, "ccccccc3", "sess-3", Some(&cap)).expect("rewritten");
+        ensure_agent_mcp_config_in(&root, "ccccccc3", "sess-3", Some(&cap), &[])
+            .expect("rewritten");
         assert_eq!(mode_of(&path), 0o600, "a rewrite must restore 0600");
     }
 

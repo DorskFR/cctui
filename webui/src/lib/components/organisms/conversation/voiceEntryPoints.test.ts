@@ -25,15 +25,15 @@ describe('conversation voice entry points follow the speech capabilities', () =>
 		const body = composer.slice(composer.indexOf('async function dictated('));
 		const fn = body.slice(0, body.indexOf('\n\t}\n'));
 		expect(fn).toContain('const out = send || settings.voice.autoSend;');
-		expect(fn).toContain("if (out && route === 'send' && !attached) return sendText(text, true);");
+		expect(fn).toContain("if (out && route === 'send' && !attached) return sendOwn(text);");
 		expect(fn).toContain("if (out && route !== 'send') submit();");
 	});
 
 	it('sends a draft that went through the mic as dictated', () => {
 		expect(composer).toContain('dictatedDraft = true;');
-		expect(composer).toContain('onsend(text, dictatedDraft, followup);');
+		expect(composer).toContain('onsend(text, dictatedDraft, followup, typed);');
 		expect(pane).toContain(
-			'onsend={(body, dictated, followup) => stream.sendBody(body, dictated, followup)}'
+			'onsend={(body, dictated, followup, typed) => stream.sendBody(body, dictated, followup, typed)}'
 		);
 	});
 });

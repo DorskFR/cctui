@@ -397,6 +397,8 @@ async fn only_a_person_speaks_to_a_session_or_changes_settings() {
     let routes = [
         ("POST", format!("/sessions/{id}/message")),
         ("PUT", format!("/sessions/{id}/auto-followup")),
+        ("PUT", format!("/sessions/{id}/lending/demo")),
+        ("DELETE", format!("/sessions/{id}/lending/demo")),
         ("PATCH", format!("/sessions/{id}/messages/scheduled/{id}")),
         ("DELETE", format!("/sessions/{id}/messages/scheduled/{id}")),
         ("POST", format!("/sessions/{id}/messages/scheduled/{id}/send-now")),

@@ -43,6 +43,7 @@ use crate::speech::{SpeechClient, SpeechError, SttStream};
 use cctui_server_kernel::auth::{AuthContext, Keepalive, KeyKind, SocketCredential};
 use cctui_server_kernel::bus::{VOICE_WATCH_REFRESH, VoiceEvent};
 use cctui_server_kernel::mainline;
+pub use command::{Lend, lend, waits};
 pub use engine::{
     AudioStream, Block, Delivery, Heir, Inbound, MERGE_GRACE, OnItsWay, Outbound, Parting, Prefs,
     Queued, Signal, VoiceBackend, picked_language, run_voice_loop,
@@ -207,12 +208,17 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
     }
 
     #[tracing::instrument(target = "otel", skip_all, fields(session_id = %self.session_id))]
-    async fn send_message(&self, to: Option<String>, text: String) -> Result<Delivery, String> {
+    async fn send_message(
+        &self,
+        to: Option<String>,
+        text: String,
+        own: bool,
+    ) -> Result<Delivery, String> {
         let to = to.as_deref().unwrap_or(&self.session_id);
         if to != self.session_id {
             self.authorize(to).await?;
         }
-        self.state.voice_reply(&self.ctx, to, text).await.map_err(|e| e.to_string())
+        self.state.voice_reply(&self.ctx, to, text, own).await.map_err(|e| e.to_string())
     }
 
     #[tracing::instrument(target = "otel", skip_all, fields(session_id = %self.session_id))]
@@ -226,6 +232,20 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %self.session_id))]
+    async fn said_stop(&self, word: &str) {
+        self.state.voice_said_stop(&self.ctx, word).await;
+    }
+
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %self.session_id))]
+    async fn lost_on(&self, to: Option<&str>, text: &str) -> Option<String> {
+        self.state.voice_lost_on(&self.ctx, to.unwrap_or(&self.session_id), text).await
+    }
+
+    async fn said_over(&self, text: &str) -> Option<String> {
+        self.state.voice_said_over(&self.ctx, text).await
     }
 
     fn speaks(

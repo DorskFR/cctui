@@ -707,6 +707,7 @@ async fn on_message<S: SessionsContext>(
         prompt_id,
         turn_id,
         dictated,
+        typed,
         followup,
     } = message
     else {
@@ -762,6 +763,10 @@ async fn on_message<S: SessionsContext>(
             ack_message(event_tx, session_id, client_msg_id, error, None).await;
             return;
         }
+    }
+    if !by_key {
+        let key = key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        crate::lending::heard(state, ctx, &session_id, &content, typed, true, &key).await;
     }
     let id = session_id.clone();
     let picked = ask_picks.map(|options| Picked { options, prompt_id });
@@ -1072,6 +1077,7 @@ pub fn audience(event: &ServerEvent) -> Audience {
         ServerEvent::RoomMembers { user_id, .. }
         | ServerEvent::CctuiverseChanged { user_id, .. }
         | ServerEvent::HiddenOwnersChanged { user_id }
+        | ServerEvent::LendingChanged { user_id, .. }
         | ServerEvent::NotificationsUnread { user_id, .. } => OwnerOf(Owned::User(*user_id)),
         ServerEvent::Notification { notification } => OwnerOf(Owned::User(notification.user_id)),
         ServerEvent::GithubEvent { .. } => AdminsOnly,

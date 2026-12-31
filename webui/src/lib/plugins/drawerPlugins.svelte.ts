@@ -30,6 +30,12 @@ export class DrawerPlugins {
 		return enabledWebPlugins(this.deps.installed(), this.deps.enabled());
 	}
 
+	/** Those that stand for an app that can be lent to a session. */
+	get lendable(): PluginInfo[] {
+		const on = this.deps.enabled();
+		return this.deps.installed().filter((p) => p.lend && on[p.id] === true);
+	}
+
 	/** Start importing every enabled bundle; call from an effect. */
 	ensureLoaded() {
 		for (const p of this.enabledList) this.loader.ensure(p);

@@ -45,6 +45,25 @@ pub async fn is_stale(pool: &PgPool, key_id: Uuid) -> Result<bool, sqlx::Error> 
     Ok(stale.unwrap_or(false))
 }
 
+/// Whether `key_id` came from a person's sign-in in a browser, with a passkey or
+/// Cloudflare Access.
+///
+/// A person's other keys, the one of a device sign-in among them, lie in files,
+/// and every program of that computer can read them: such a key says whose it is,
+/// not that the person is there.
+#[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id))]
+pub async fn is_browser_sign_in(pool: &PgPool, key_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM auth_keys WHERE id = $1 AND kind IN ($2, $3) \
+            AND revoked_at IS NULL)",
+    )
+    .bind(key_id)
+    .bind(PASSKEY_SESSION_KIND)
+    .bind(CF_ACCESS_SESSION_KIND)
+    .fetch_one(pool)
+    .await
+}
+
 /// The person behind session `key_id` just answered with their passkey. Leaves
 /// every other kind of key alone.
 #[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id))]

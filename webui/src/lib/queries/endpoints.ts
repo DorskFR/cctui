@@ -12,6 +12,7 @@ import type { PluginProxySecret } from "@bindings/PluginProxySecret";
 import type { SessionListResponse } from "@bindings/SessionListResponse";
 import type { HiddenOwnerKind } from "@bindings/HiddenOwnerKind";
 import type { HiddenOwners } from "@bindings/HiddenOwners";
+import type { LentApp } from "@bindings/LentApp";
 import type { ToolPolicy } from "@bindings/ToolPolicy";
 import type { DispatchPolicy } from "@bindings/DispatchPolicy";
 import type { MintServiceTokenRequest } from "@bindings/MintServiceTokenRequest";
@@ -299,6 +300,11 @@ export const endpoints = {
       show_hidden: showHidden || undefined,
     }),
   hiddenOwners: () => api.get<HiddenOwners>(path("get_me_hidden_owners")),
+  lending: () => api.get<LentApp[]>(path("get_lending")),
+  lend: (id: string, app: string) =>
+    api.put<void>(path("put_sessions_by_id_lending_by_app", { id, app })),
+  takeBack: (id: string, app: string) =>
+    api.del<void>(path("delete_sessions_by_id_lending_by_app", { id, app })),
   hideOwner: (kind: HiddenOwnerKind, targetId: string) =>
     api.put<void>(
       path("put_me_hidden_owners_by_kind_by_target", { kind, target_id: targetId }),

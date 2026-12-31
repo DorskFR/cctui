@@ -601,7 +601,8 @@ impl CommandPump {
         let agent_mcp = crate::adapters::agent_mcp::AgentMcp::for_capability(
             &launch_key,
             launch.spawn_capability.as_ref(),
-        );
+        )
+        .map(|m| m.with_lent(crate::lent_tool::find(&launch.plugins)));
         let preflight = self.preflight(cfg.model.clone(), agent_mcp.as_ref());
         let session = CodexSession::new_fresh(
             cfg,

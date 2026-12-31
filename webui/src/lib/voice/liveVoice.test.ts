@@ -654,7 +654,7 @@ describe('LiveVoice', () => {
 		frame(30, 0.3, 0.9);
 		h.cb?.onSpeechEnd();
 		const sent = h.socket!.sent.slice(before);
-		expect(kinds(sent)).toEqual(['part', 2 * 310, 2 * 50]);
+		expect(kinds(sent)).toEqual(['part', 2 * 310, 'quiet', 2 * 50]);
 		const first = new Int16Array(sent[1] as ArrayBuffer);
 		expect(first[0]).toBe(Math.floor(0.1 * 0x7fff));
 		expect(first[10]).toBe(Math.floor(0.2 * 0x7fff));
@@ -674,16 +674,16 @@ describe('LiveVoice', () => {
 		h.socket?.open();
 		await h.settle();
 		h.socket?.frame({ type: 'listen', part_ms: 100 });
-		expect(utterance()).toEqual(['part', 200, 'part', 200, 'part', 200, 'utterance_end']);
+		expect(utterance()).toEqual(['part', 200, 'part', 200, 'part', 200, 'quiet', 'utterance_end']);
 		h.socket?.frame({ type: 'listen', part_ms: null });
-		expect(utterance()).toEqual(['part', 600, 'utterance_end']);
+		expect(utterance()).toEqual(['part', 600, 'quiet', 'utterance_end']);
 
 		h.socket?.frame({ type: 'listen', part_ms: 100 });
 		h.voice.stop();
 		await h.voice.start('sess');
 		h.socket?.open();
 		await h.settle();
-		expect(utterance()).toEqual(['part', 600, 'utterance_end']);
+		expect(utterance()).toEqual(['part', 600, 'quiet', 'utterance_end']);
 	});
 
 	it('waits for as much speech as the server asks before sending a part at a pause', async () => {
@@ -700,18 +700,18 @@ describe('LiveVoice', () => {
 		await h.voice.start('sess');
 		h.socket?.open();
 		await h.settle();
-		expect(utterance()).toEqual(['part', 400, 'utterance_end']);
+		expect(utterance()).toEqual(['part', 400, 'quiet', 'utterance_end']);
 		h.socket?.frame({ type: 'listen', part_ms: null, min_part_ms: 250 });
-		expect(utterance()).toEqual([400]);
+		expect(utterance()).toEqual(['quiet', 400]);
 		h.socket?.frame({ type: 'listen', part_ms: null, min_part_ms: null });
-		expect(utterance()).toEqual(['part', 400, 'utterance_end']);
+		expect(utterance()).toEqual(['part', 400, 'quiet', 'utterance_end']);
 
 		h.socket?.frame({ type: 'listen', part_ms: null, min_part_ms: 250 });
 		h.voice.stop();
 		await h.voice.start('sess');
 		h.socket?.open();
 		await h.settle();
-		expect(utterance()).toEqual(['part', 400, 'utterance_end']);
+		expect(utterance()).toEqual(['part', 400, 'quiet', 'utterance_end']);
 	});
 
 	it('closes a streamed utterance with utterance_end when speech ends on a flush', async () => {
@@ -724,7 +724,7 @@ describe('LiveVoice', () => {
 		for (let i = 0; i < 6; i++) h.cb?.onFrame(new Float32Array(50).fill(0.2), 0.9);
 		h.cb?.onSpeechEnd();
 		const sent = h.socket!.sent.slice(before);
-		expect(kinds(sent)).toEqual(['part', 600, 'utterance_end']);
+		expect(kinds(sent)).toEqual(['part', 600, 'quiet', 'utterance_end']);
 	});
 
 	it('a misfire sends nothing and leaves nothing for the next utterance', async () => {
@@ -814,19 +814,19 @@ describe('LiveVoice', () => {
 		h.cb?.onFrame(new Float32Array(30).fill(0.2), 0.9);
 		h.cb?.onFrame(new Float32Array(30).fill(0.2), 0.9);
 		h.voice.sendNow();
-		expect(kinds(sock.sent.slice(before))).toEqual([120, 'send_now']);
+		expect(kinds(sock.sent.slice(before))).toEqual(['quiet', 120, 'send_now']);
 		expect(h.voice.hearing).toBe(false);
 
 		h.cb?.onFrame(new Float32Array(30).fill(0.2), 0.9);
 		h.cb?.onSpeechEnd();
-		expect(sock.sent.length).toBe(before + 2);
+		expect(sock.sent.length).toBe(before + 3);
 		sock.frame({ type: 'transcript', text: 'hello there' });
 		expect(h.voice.status).toBe('thinking');
 
 		speak(h, [0.1, 0.1]);
-		const next = sock.sent.slice(before + 2);
-		expect(next).toHaveLength(1);
-		expect(next[0]).toBeInstanceOf(ArrayBuffer);
+		const next = sock.sent.slice(before + 3);
+		expect(kinds(next)).toEqual(['quiet', 64]);
+		expect(next[1]).toBeInstanceOf(ArrayBuffer);
 	});
 
 	it('plays replies at the speed setting without asking the server for it', async () => {
@@ -1531,12 +1531,12 @@ describe('LiveVoice reconnect', () => {
 		h.socket?.frame({ type: 'delivered', utterances: 1, sent: true });
 		h.socket?.drop();
 		const second = back(h);
-		expect(kinds(second.sent)).toEqual(['mode', 1280]);
+		expect(kinds(second.sent)).toEqual(['mode', 'quiet', 1280]);
 		speech(h, 960);
 		second.frame({ type: 'delivered', utterances: 1, sent: true });
 		second.drop();
 		const third = back(h);
-		expect(kinds(third.sent)).toEqual(['mode', 1920]);
+		expect(kinds(third.sent)).toEqual(['mode', 'quiet', 1920]);
 		third.frame({ type: 'delivered', utterances: 1, sent: true });
 		third.drop();
 		expect(kinds(back(h).sent)).toEqual(['mode']);
@@ -1574,7 +1574,7 @@ describe('LiveVoice reconnect', () => {
 		h.cb?.onSpeechEnd();
 		const sent = kinds(back(h).sent).slice(1);
 		expect(sent.slice(0, 2)).toEqual(part);
-		expect(sent).toHaveLength(3);
+		expect(sent).toHaveLength(4);
 	});
 
 	it('retries on microphone frames alone, as timers barely run with the screen off', async () => {

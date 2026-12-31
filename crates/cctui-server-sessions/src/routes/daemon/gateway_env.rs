@@ -122,8 +122,13 @@ pub async fn gateway_env_for<S: SessionsContext>(
     // the connectionless `whip-stop-hook`, bound or not.
     let whip_phrases =
         user_settings.as_ref().and_then(crate::routes::settings::whip_stop_phrases_of);
-    let plugins =
+    let mut plugins =
         if with_plugins { state.session_plugins(user_settings.as_ref()) } else { Vec::new() };
+    if plugins.iter().any(|p| p.tool.is_some()) && of_a_program(state, session_id).await {
+        for plugin in &mut plugins {
+            plugin.tool = None;
+        }
+    }
     let (account_bound, env, settings) = bound.map_or_else(
         || (false, std::collections::BTreeMap::default(), None),
         |BoundLaunch { env, settings }| (true, env, settings),
@@ -192,6 +197,14 @@ async fn last_reported<S: SessionsContext>(
         model,
         effort,
     }))
+}
+
+/// A program started the session, as a lent app does for a planner of its own. Unknown counts as yes.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn of_a_program<S: SessionsContext>(state: &S, session_id: &str) -> bool {
+    cctui_server_kernel::store::client_keys::starter(state.pool(), session_id)
+        .await
+        .map_or(true, |starter| starter.is_some())
 }
 
 #[tracing::instrument(target = "otel", skip_all)]

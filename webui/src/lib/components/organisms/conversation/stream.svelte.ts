@@ -504,12 +504,12 @@ export class ConversationStream {
 	// Create the optimistic echo and hand the send off to the ws singleton (which
 	// owns dispatch + ack timeout + auto-retry). Returns true if the first frame
 	// left the socket.
-	#sendTracked(text: string, dictated: boolean, followup: SendFollowup): boolean {
+	#sendTracked(text: string, dictated: boolean, followup: SendFollowup, typed: boolean): boolean {
 		const turnId = newTurnId();
 		const ts = this.#pushOptimisticReply(dictated ? dictatedPrompt(text) : text, turnId);
 		const id = this.#opts.id();
 		return traceSend('ui.message.send', { 'cctui.session_id': id, 'cctui.dictated': dictated }, () =>
-			ws.trackedSend(id, text, ts, undefined, turnId, dictated || undefined, followup)
+			ws.trackedSend(id, text, ts, undefined, turnId, dictated || undefined, followup, undefined, typed || undefined)
 		);
 	}
 
@@ -560,11 +560,11 @@ export class ConversationStream {
 
 	// Send a final message body (text + any appended staged-attachment paths).
 	// NB: a free-typed send does NOT dismiss a pending AskUserQuestion.
-	sendBody(text: string, dictated = false, followup: SendFollowup = 'auto') {
+	sendBody(text: string, dictated = false, followup: SendFollowup = 'auto', typed = false) {
 		if (!text || this.#opts.archived()) return;
 		// Sending always jumps to the latest message (classic chat UX).
 		this.#opts.pin();
-		const ok = this.#sendTracked(text, dictated, followup);
+		const ok = this.#sendTracked(text, dictated, followup, typed);
 		if (ok) this.#began();
 		this.#opts.invalidateSessions();
 	}
