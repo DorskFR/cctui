@@ -55,8 +55,7 @@ pub struct PendingPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionDecision {
     Recorded,
-    /// No pending entry: already resolved, or lost to a server restart while the
-    /// adapter still waits. Safe to forward to the caller's own session.
+    /// No permission with this ID is pending in the named session.
     Unknown,
     /// The request belongs to a different session; nothing was recorded.
     Foreign,

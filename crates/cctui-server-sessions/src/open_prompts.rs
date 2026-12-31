@@ -144,7 +144,7 @@ pub async fn deliver<S: SessionsContext>(
     request_id: String,
     allow: bool,
     option_id: Option<String>,
-    parked: Option<PendingPermission>,
+    parked: PendingPermission,
 ) -> bool {
     let command = AdapterCommand::PermissionResponse {
         local_id: session_id.clone(),
@@ -156,10 +156,8 @@ pub async fn deliver<S: SessionsContext>(
         use crate::bus::BusError;
         tracing::warn!(%session_id, %err, "permission answer not delivered");
         if !matches!(err, BusError::NotFound | BusError::NoAdapter) {
-            if let Some(request) = parked {
-                state.permission_store().write().await.restore(request.clone());
-                state.bus().publish_server(raised(request));
-            }
+            state.permission_store().write().await.restore(parked.clone());
+            state.bus().publish_server(raised(parked));
             return false;
         }
     }
@@ -199,10 +197,9 @@ pub async fn answer<S: SessionsContext>(
     }
     let (session, request) = (session_id.to_owned(), request_id.to_owned());
     let store = state.permission_store();
-    let parked = store.read().await.find(session_id, request_id);
-    if crate::ws::permission_target(store, session.clone(), request_id).await.is_none() {
+    let Some(parked) = crate::ws::take_permission(store, session_id, request_id).await else {
         return Ok(PromptAnswered::Gone);
-    }
+    };
     let sent = deliver(state, session, request, allow, option, parked).await;
     Ok(if sent { PromptAnswered::Sent } else { PromptAnswered::Undelivered })
 }
@@ -217,10 +214,9 @@ pub async fn answer_trust<S: SessionsContext>(
     allow: bool,
 ) -> sqlx::Result<PromptAnswered> {
     let store = state.permission_store();
-    let parked = store.read().await.find(session_id, request_id);
-    if parked.is_none() {
+    let Some(parked) = crate::ws::take_permission(store, session_id, request_id).await else {
         return Ok(PromptAnswered::Gone);
-    }
+    };
     let (session, request) = (session_id.to_owned(), request_id.to_owned());
     let sent = deliver(state, session, request, allow, None, parked).await;
     Ok(if sent { PromptAnswered::Sent } else { PromptAnswered::Undelivered })
