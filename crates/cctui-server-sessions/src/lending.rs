@@ -224,7 +224,14 @@ async fn over<S: SessionsContext>(state: &S, at: At, loan: Uuid) {
 
 /// Somebody else than the person speaks to the session now: what the person
 /// allowed before doesn't count for what it is told. Before the message goes out.
-pub fn others_speak(bus: &Bus, session_id: &str) {
+///
+/// It may wait at the daemon, behind an open prompt say, and the person may allow
+/// something meanwhile. So with `command`, the one that brings it, this is said
+/// once more when the daemon has given it to the agent.
+pub fn others_speak(bus: &Bus, session_id: &str, command: Option<Uuid>) {
+    if let Some(command) = command {
+        tell(bus, News::Waits { session_id: session_id.to_owned(), command });
+    }
     let n = chrono::Utc::now().timestamp_micros();
     for (at, loan) in bus.lending().loans_of(session_id) {
         let (key, text) = (Uuid::new_v4().to_string(), String::new());

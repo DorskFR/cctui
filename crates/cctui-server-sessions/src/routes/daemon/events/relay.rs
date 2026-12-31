@@ -106,6 +106,9 @@ async fn on_command_result<S: SessionsContext>(
         }
     };
     let pending = state.pending_commands().remove(&command_id).map(|(_, c)| c);
+    if let Some(session) = state.bus().lending().waited(command_id) {
+        crate::lending::others_speak(state.bus(), &session, None);
+    }
     let mut session_id = pending.as_ref().and_then(|c| {
         c.session_id.clone().or_else(|| c.spawn.as_ref().map(|row| row.session_id.clone()))
     });

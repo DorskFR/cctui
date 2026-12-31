@@ -106,6 +106,12 @@ pub enum News {
         #[serde(default)]
         there: bool,
     },
+    /// This command brings somebody else's message to the session, and may wait at
+    /// the daemon until long after it was sent.
+    Waits {
+        session_id: String,
+        command: Uuid,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -159,11 +165,17 @@ impl Change {
 pub struct Lending {
     places: DashMap<At, Place>,
     changed: watch::Sender<u64>,
+    /// As in [`News::Waits`], of every session: a loan may begin meanwhile.
+    waits: DashMap<Uuid, (String, Instant)>,
 }
+
+/// More than ever wait at once, and longer than any does.
+const MOST_WAITS: usize = 2000;
+const LONGEST_WAIT: Duration = Duration::from_hours(48);
 
 impl Default for Lending {
     fn default() -> Self {
-        Self { places: DashMap::new(), changed: watch::Sender::new(0) }
+        Self { places: DashMap::new(), changed: watch::Sender::new(0), waits: DashMap::new() }
     }
 }
 
@@ -218,6 +230,13 @@ impl Lending {
                 drop(place);
                 Some(change)
             }
+            News::Waits { session_id, command } => {
+                if self.waits.len() >= MOST_WAITS {
+                    self.waits.retain(|_, (_, since)| now.duration_since(*since) < LONGEST_WAIT);
+                }
+                self.waits.insert(*command, (session_id.clone(), now));
+                None
+            }
             News::Told { at, loan } => {
                 self.places.get_mut(at)?.told = Some(*loan);
                 None
@@ -245,6 +264,12 @@ impl Lending {
                 None
             }
         }
+    }
+
+    /// The session that somebody else's message has just reached by `command`.
+    #[must_use]
+    pub fn waited(&self, command: Uuid) -> Option<String> {
+        self.waits.remove(&command).map(|(_, (session_id, _))| session_id)
     }
 
     fn holder(at: &At, place: &Place) -> Change {

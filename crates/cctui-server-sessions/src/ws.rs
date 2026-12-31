@@ -238,7 +238,8 @@ async fn handle_message<S: SessionsContext>(
         (content, crate::cold_hold::Taken::default())
     };
     if taken.brings_others() {
-        crate::lending::others_speak(state.bus(), &session_id);
+        // The command is the person's own: their words stay theirs when it arrives.
+        crate::lending::others_speak(state.bus(), &session_id, None);
     }
     let dispatch =
         dispatch_reply_as(state, &session_id, content, picked, turn_id, command_id).await;
