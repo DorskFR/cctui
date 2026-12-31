@@ -68,7 +68,7 @@ async fn a_delivery_error_queues_while_a_refusal_returns_the_error() {
     let undelivered =
         super::try_dispatch_spawn(&state, &ctx, request(machine, "/w"), Vec::new(), Vec::new())
             .await;
-    let Err(SpawnFailure { response: (code, _), queue }) = undelivered else {
+    let Err(SpawnFailure { response: (code, _), queue, .. }) = undelivered else {
         panic!("no daemon is connected");
     };
     assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
@@ -76,7 +76,7 @@ async fn a_delivery_error_queues_while_a_refusal_returns_the_error() {
     assert_eq!(target, QueueTarget { machine_uuid: machine, owner });
 
     let (code, Json(queued)) =
-        super::queue_spawn(&state, &ctx, target, &request(machine, "/w"), &[]).await.unwrap();
+        super::queue_spawn(&state, &ctx, target, &request(machine, "/w"), &[], None).await.unwrap();
     assert_eq!((code, queued.status.as_str()), (StatusCode::ACCEPTED, "queued"));
     let id = queued.command_id.to_string();
     assert_eq!(status_of(&pool, &id).await.as_deref(), Some("queued"));
@@ -111,7 +111,7 @@ async fn discarding_a_queued_spawn_cancels_its_events() {
     let ctx = caller(owner, SPAWNER);
     let target = QueueTarget { machine_uuid: machine, owner };
     let (_, Json(queued)) =
-        super::queue_spawn(&state, &ctx, target, &request(machine, "/w"), &[]).await.unwrap();
+        super::queue_spawn(&state, &ctx, target, &request(machine, "/w"), &[], None).await.unwrap();
     let id = queued.command_id.to_string();
 
     let code = super::discard_draft(State(state.clone()), Path(id.clone())).await.unwrap();
