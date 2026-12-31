@@ -262,6 +262,7 @@
 				shrink={false}
 				disabled={!answeredAll}
 				aria-keyshortcuts="Control+Enter Meta+Enter"
+				data-answers="send"
 				onclick={submit}>{m.ask_send_answer()}</Button
 			>
 			<Kbd keys="mod+enter" />

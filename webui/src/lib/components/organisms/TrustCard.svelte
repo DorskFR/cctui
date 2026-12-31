@@ -54,7 +54,9 @@
 			<Button variant="ghost" onclick={onopenterminal}>{m.trust_open_terminal()}</Button>
 		{/if}
 		<Button disabled={answered} onclick={() => (confirmCancel = true)}>{m.common_cancel()}</Button>
-		<Button variant="primary" disabled={answered} onclick={() => answer(true)}>{m.trust_accept()}</Button>
+		<Button variant="primary" disabled={answered} data-answers="approve" onclick={() => answer(true)}
+			>{m.trust_accept()}</Button
+		>
 	</div>
 </Card>
 </div>
