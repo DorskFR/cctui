@@ -827,7 +827,7 @@ async fn a_socket_refuses_an_answer_to_a_settled_permission() {
                 "request_id": request, "behavior": behavior
             }))
             .await;
-        assert_eq!(refusal, "Permission request is no longer pending");
+        assert_eq!(refusal, "permission_not_pending");
         assert!(w.commands.try_recv().is_err());
         assert!(w.state.permission_store.read().await.find(&own, "second").is_some());
     }

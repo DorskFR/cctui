@@ -493,6 +493,7 @@ struct Inner {
     pending_pongs: DashMap<Uuid, oneshot::Sender<()>>,
     /// Connections whose daemon recognises a repeated start.
     knows_repeats: DashMap<Uuid, ()>,
+    bound_permission_requests: DashMap<Uuid, ()>,
     /// Connection ids per machine, so a shared identity can be recognised as
     /// ambiguous instead of silently resolving to whichever pod connected last.
     machine_conns: DashMap<Uuid, std::collections::HashSet<Uuid>>,
@@ -567,6 +568,7 @@ impl Bus {
                 pings: DashMap::new(),
                 pending_pongs: DashMap::new(),
                 knows_repeats: DashMap::new(),
+                bound_permission_requests: DashMap::new(),
                 machine_conns: DashMap::new(),
                 exclusive: DashMap::new(),
                 session_conn: DashMap::new(),
@@ -629,6 +631,21 @@ impl Bus {
     /// Whether this is news.
     pub fn note_knows_repeats(&self, conn_id: Uuid) -> bool {
         self.inner.knows_repeats.insert(conn_id, ()).is_none()
+    }
+
+    pub fn note_bound_permission_requests(&self, conn_id: Uuid) {
+        self.inner.bound_permission_requests.insert(conn_id, ());
+    }
+
+    /// A shared machine must not advertise another connection's capability.
+    #[must_use]
+    pub fn has_bound_permission_requests(&self, machine: Uuid) -> bool {
+        self.inner.exclusive.contains_key(&machine)
+            && self.daemon_connected(machine)
+            && self.inner.machine_conns.get(&machine).is_some_and(|conns| {
+                conns.len() == 1
+                    && conns.iter().all(|id| self.inner.bound_permission_requests.contains_key(id))
+            })
     }
 
     /// `false` when nobody waits for this pong any more: the daemon was only slow, and what was
@@ -745,6 +762,7 @@ impl Bus {
         self.inner.priority.remove(&conn_id);
         self.inner.pings.remove(&conn_id);
         self.inner.knows_repeats.remove(&conn_id);
+        self.inner.bound_permission_requests.remove(&conn_id);
         let shared = !self.inner.exclusive.contains_key(&machine);
         let last = self.inner.machine_conns.remove_if_mut(&machine, |_, conns| {
             conns.remove(&conn_id);

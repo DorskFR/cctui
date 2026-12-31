@@ -2085,6 +2085,15 @@ impl SessionDriver for Driver {
         if self.answer_hook(&local_id, &request_id, allow) {
             return Ok(Handled::Done);
         }
+        let short = self.resolve_short(&local_id)?;
+        if !self
+            .pending_perms
+            .get(&short)
+            .is_some_and(|pending| pending.request_id == request_id && pending.answered.is_none())
+        {
+            self.emit(AdapterEvent::PermissionNotPending { local_id, request_id }).await;
+            anyhow::bail!("permission request is no longer pending");
+        }
         let sock = self.ensure_socket().await?;
         if let Some(short) = self.pending_trust_short(&request_id) {
             anyhow::ensure!(

@@ -600,6 +600,11 @@ pub enum AdapterEvent {
         local_id: String,
         request_id: String,
     },
+    /// The addressed request was already gone when the decision reached the daemon.
+    PermissionNotPending {
+        local_id: String,
+        request_id: String,
+    },
     /// The permission requests of this machine that hooks still wait on, said once after a connect
     /// and after the start of a session. A hook's card of the session that is not among them has
     /// nobody left to answer.

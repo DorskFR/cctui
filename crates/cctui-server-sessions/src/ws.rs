@@ -855,7 +855,7 @@ pub async fn on_permission_response<S: SessionsContext>(
     };
     let parked = take_permission(state.permission_store(), &session_id, &request_id)
         .await
-        .ok_or("Permission request is no longer pending")?;
+        .ok_or("permission_not_pending")?;
     if !crate::open_prompts::deliver(state, session_id, request_id, allow, option_id, parked).await
     {
         return Err("Permission response could not be delivered");
