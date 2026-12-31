@@ -6,11 +6,12 @@
 	import type { UserActionStatus } from '@bindings/UserActionStatus';
 	import type { AnswerUserActionRequest } from '@bindings/AnswerUserActionRequest';
 	import type { UserActionAnswered } from '@bindings/UserActionAnswered';
-	import { tick, untrack } from 'svelte';
+	import { tick } from 'svelte';
 	import { errMessage } from '#lib/api.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import UserActionOptions from './UserActionOptions.svelte';
 	import { leftOpen, rememberOpen } from './conversation/needsYouFold';
+	import { UNDO_MS, UndoClock } from './conversation/undoClock.svelte';
 	import { groupUserActions } from './conversation/userActions';
 
 	let {
@@ -20,7 +21,7 @@
 		onanswer,
 		onundo,
 		scope,
-		undoMs = 6000
+		undoMs = UNDO_MS
 	}: {
 		actions?: UserAction[];
 		/** False for an archived or ended session: the list stays readable, ticks stop. */
@@ -41,29 +42,9 @@
 	 *  read before the tap. */
 	const LONG_DETAIL = 700;
 
-	/** When Undo ends, by item, on this device's own clock. */
-	let undoEnds = $state<Record<string, number>>({});
-	let now = $state(Date.now());
-
-	$effect(() => {
-		const waiting = actions.filter((a) => a.undo_until);
-		untrack(() => {
-			for (const a of waiting) undoEnds[a.id] ??= Date.now() + undoMs;
-			for (const id of Object.keys(undoEnds)) {
-				if (!waiting.some((a) => a.id === id)) delete undoEnds[id];
-			}
-			now = Date.now();
-		});
-	});
-	const settling = $derived(
-		new Set(actions.filter((a) => a.undo_until && (undoEnds[a.id] ?? Infinity) > now).map((a) => a.id))
-	);
-	$effect(() => {
-		const next = Math.min(...[...settling].map((id) => undoEnds[id] ?? Infinity));
-		if (!Number.isFinite(next)) return;
-		const timer = setTimeout(() => (now = Date.now()), Math.max(0, next - Date.now()) + 20);
-		return () => clearTimeout(timer);
-	});
+	// svelte-ignore state_referenced_locally
+	const undoing = new UndoClock(() => actions, undoMs);
+	const settling = $derived(undoing.ids);
 
 	let busy = $state<Record<string, boolean>>({});
 	async function run(id: string, act: () => Promise<UserActionAnswered>, refused: string) {
