@@ -46,6 +46,8 @@ mod hookless_turn;
 mod lane_tests;
 mod lanes;
 mod liveness;
+#[cfg(test)]
+mod open_asks;
 mod open_calls;
 mod peer_queue;
 mod removal;

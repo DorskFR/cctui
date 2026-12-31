@@ -508,6 +508,34 @@ async fn a_prompt_comes_back_with_a_daemon_that_was_away() {
 }
 
 #[tokio::test]
+async fn a_machine_that_is_back_without_the_session_takes_its_hooks_cards_along() {
+    let _alone = SWEEPS.lock().await;
+    let Some(pool) = test_pool("a_machine_that_is_back_without_the_session").await else { return };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let s = session(&pool, me).await;
+    set(
+        &pool,
+        &s,
+        "adapter_id = 'claude-code', status = 'ended', end_reason = 'machine_offline', \
+                    ended_at = now() - interval '1 hour'",
+    )
+    .await;
+    raise(&state, permission(&s, "s-4711")).await;
+    let seen = |ago: &'static str| {
+        let sql = "UPDATE machines SET last_seen_at = now() - $2::text::interval \
+                   WHERE id = (SELECT machine_uuid FROM sessions WHERE id = $1)";
+        sqlx::query(sql).bind(&s).bind(ago).execute(&pool)
+    };
+    seen("1 hour").await.unwrap();
+    sweep(&state).await;
+    assert_eq!(held(&state, &s).await, ["s-4711"], "the machine is still away");
+    seen("50 minutes").await.unwrap();
+    sweep(&state).await;
+    assert!(held(&state, &s).await.is_empty());
+}
+
+#[tokio::test]
 async fn a_question_the_agent_went_past_is_closed() {
     let _alone = SWEEPS.lock().await;
     let Some(pool) = test_pool("a_question_the_agent_went_past_is_closed").await else { return };

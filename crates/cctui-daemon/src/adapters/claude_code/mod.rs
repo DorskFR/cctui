@@ -971,6 +971,24 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_question_asked_before_its_session_was_known_closes_the_sessions_card() {
+        use tokio::io::AsyncWriteExt as _;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let bus = HookBus::new(tx);
+        let map = bus.session_map.clone();
+        let (mut process, daemon) = tokio::net::UnixStream::pair().unwrap();
+        process.write_all(format!("{PERM}\n").as_bytes()).await.unwrap();
+        let _served = tokio::spawn(handle_hook_connection(daemon, bus));
+        assert!(matches!(rx.recv().await, Some(AdapterEvent::PermissionRequest { .. })));
+        map.lock().unwrap().insert("s1".into(), "L1".into());
+        drop(process);
+        match rx.recv().await {
+            Some(AdapterEvent::PermissionResolved { local_id, .. }) => assert_eq!(local_id, "L1"),
+            other => panic!("expected PermissionResolved, got {other:?}"),
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_dialog_hook_that_nobody_answers_ends_without_an_answer() {
         let (mut process, hooks, mut rx, _served) = hook(PERM_ASK).await;
