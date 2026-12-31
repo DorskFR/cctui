@@ -369,6 +369,96 @@ async fn a_peer_message_that_waits_in_its_lane_outlives_the_daemon() {
     assert!(!kept(&session), "called off with its session");
 }
 
+/// The daemon stops while messages wait, and nobody else has them any more: its server restarts
+/// first at every release. What it has not begun to type is delivered by the next one, in order. What
+/// stands in the input line may still be sent from there.
+#[tokio::test]
+async fn messages_not_typed_yet_are_delivered_by_the_next_daemon() {
+    use crate::replyledger::{Repeat, repeated};
+    for (short, typed) in [("fafafafa", false), ("fbfbfbfb", true)] {
+        let (mut d, _rx) = driver();
+        let _keys = worker_with_a_prompt(&d, 9);
+        let session = live(&mut d, short);
+        if !typed {
+            d.last_status.get_mut(short).unwrap().tempo = Some("blocked".into());
+        }
+        let events = d.events.clone();
+        let mut ids = Vec::new();
+        // Of one line, the worker sends it off by itself.
+        let first = if typed { "line one\nline two" } else { "line one" };
+        for text in [first, "line three", "line four"] {
+            let (mut cmd, id) = reply(&session, text);
+            if let AdapterCommand::Reply { env, .. } = &mut cmd {
+                env.insert("ANTHROPIC_AUTH_TOKEN".into(), "cctui_s_secret".into());
+            }
+            assert_eq!(repeated(id), None);
+            d.route_command(&events, cmd).await;
+            ids.push(id);
+        }
+        finish_next_lane(&mut d).await;
+        assert!(d.lanes.is_waiting(&session));
+        d.shutdown.cancel();
+        d.leave_waiting().await;
+        let store = d.cfg.jobs_root.with_file_name("waiting-replies.json");
+        let kept = std::fs::read_to_string(&store).unwrap();
+        assert!(!kept.contains("secret"), "no token on disk");
+
+        let (mut next, mut rx) = driver();
+        next.waiting_replies =
+            Arc::new(super::waiting_replies::WaitingReplies::open(Some(store.clone())));
+        assert_eq!(repeated(ids[1]), Some(Repeat::Working), "a repeat is not refused");
+        let ops = fake_daemon(&next, "nobody", Arc::default());
+        assert_eq!(live(&mut next, short), session);
+        let events = next.events.clone();
+        next.deliver_left(&events).await;
+        assert!(!store.exists(), "once");
+        let left = &ids[usize::from(typed)..];
+        for id in left {
+            assert_eq!(next_result(&mut next, &mut rx).await, *id);
+        }
+        let texts: Vec<String> = ops_for(&ops, short)
+            .into_iter()
+            .filter(|(op, _)| op == "reply")
+            .map(|(_, text)| text)
+            .collect();
+        let all = ["line one", "line three", "line four"];
+        assert_eq!(texts, all[usize::from(typed)..], "{short}");
+        assert!(next.waiting_replies.take().is_empty());
+    }
+}
+
+/// An option picked in a card is a bare number: after a restart it could land on another question.
+#[tokio::test]
+async fn a_picked_option_does_not_wait_for_the_next_daemon() {
+    let (mut d, mut rx) = driver();
+    let _keys = worker_with_a_prompt(&d, 9);
+    let session = live(&mut d, "fcfcfcfc");
+    d.last_status.get_mut("fcfcfcfc").unwrap().tempo = Some("blocked".into());
+    let events = d.events.clone();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let (mut cmd, id) = reply(&session, "Yes");
+        if let AdapterCommand::Reply { ask_picks, .. } = &mut cmd {
+            *ask_picks = Some(vec![vec![0]]);
+        }
+        d.route_command(&events, cmd).await;
+        ids.push(id);
+    }
+    finish_next_lane(&mut d).await;
+    d.shutdown.cancel();
+    d.leave_waiting().await;
+    assert!(!d.cfg.jobs_root.with_file_name("waiting-replies.json").exists());
+    let mut told = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let AdapterEvent::CommandResult { command_id, ok: false, .. } = event {
+            told.push(command_id);
+        }
+    }
+    ids.sort_unstable();
+    told.sort_unstable();
+    assert_eq!(told, ids, "the page shows both red");
+}
+
 /// The next command that reports, with the lanes served meanwhile.
 async fn next_result(d: &mut Driver, rx: &mut mpsc::Receiver<AdapterEvent>) -> uuid::Uuid {
     let events = d.events.clone();
