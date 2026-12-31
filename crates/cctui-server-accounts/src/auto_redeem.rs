@@ -38,6 +38,12 @@ const EXPIRING_WEEK_USED_PCT: f64 = 50.0;
 /// the cached usage may still describe the pre-claim windows.
 const COOLDOWN_SECS: i64 = 15 * 60;
 
+/// Figures older than this spend nothing. A usage endpoint that fails leaves the
+/// last ones in the cache, and another server's claim leaves them there as well.
+/// Shorter than [`COOLDOWN_SECS`], so what counts was read after every claim
+/// that no longer parks the credential.
+const FIGURES_MAX_AGE: std::time::Duration = std::time::Duration::from_mins(5);
+
 /// Separates these advisory-lock keys from any other user of the same space.
 const LOCK_NAMESPACE: i64 = 0x6c69_6d72_7365_7400;
 
@@ -316,7 +322,7 @@ pub async fn sweep(state: &impl AccountsHost) {
         if !policy.enabled {
             continue;
         }
-        let Some(usage) = crate::routes::gateway::usage_for_soft_limit(state, row.id).await else {
+        let Some(usage) = recent_usage(state, row.id).await else {
             continue;
         };
         let Decision::Redeem { credit_id, reason } =
@@ -327,6 +333,18 @@ pub async fn sweep(state: &impl AccountsHost) {
         let several = limit_reset::holds_several_uses(&usage, &credit_id);
         redeem_once(state, &row, credit_id, several, &reason).await;
     }
+}
+
+/// The cached usage, unless it is too old to spend a reset on.
+#[tracing::instrument(target = "otel", skip_all, fields(provider_id = %provider_id))]
+async fn recent_usage(state: &impl AccountsHost, provider_id: Uuid) -> Option<Value> {
+    let usage = crate::routes::gateway::usage_for_soft_limit(state, provider_id).await?;
+    let age = state.usage_cache().get(&provider_id)?.fetched_at.elapsed();
+    if age > FIGURES_MAX_AGE * 1000 {
+        tracing::info!(account = %provider_id, age_secs = age.as_secs(), "auto-redeem: usage too old");
+        return None;
+    }
+    Some(usage)
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(provider_id = %row.id))]
@@ -685,6 +703,45 @@ mod tests {
         assert!(!already_claimed(&pool, provider, "credit-2").await);
         again.release().await;
 
+        sqlx::query("DELETE FROM account_providers WHERE id = $1")
+            .bind(provider)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    /// The usage endpoint fails, and another server spent a reset meanwhile: the figures from
+    /// before it would spend the next one.
+    #[tokio::test]
+    async fn old_figures_spend_nothing() {
+        let Some(url) = cctui_server_kernel::test_support::db_url("old_figures_spend_nothing")
+        else {
+            return;
+        };
+        let pool = PgPool::connect(&url).await.expect("connect test db");
+        // Without a login every read of its usage fails.
+        let provider = fixture(&pool).await;
+        sqlx::query("UPDATE account_providers SET provider = 'anthropic' WHERE id = $1")
+            .bind(provider)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let host = crate::test_host::Host::new(pool.clone());
+        let read = |mins| crate::gateway::usage::CachedUsage {
+            fetched_at: std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_mins(mins))
+                .unwrap(),
+            usage: Some(json!({ "week": mins })),
+        };
+        let cache = crate::gateway::usage::UsageContext::usage_cache(&host);
+        for (mins, counts) in [(0, true), (4, true), (6, false), (16, false)] {
+            cache.insert(provider, read(mins));
+            let usage = recent_usage(&host, provider).await;
+            assert_eq!(usage, counts.then(|| json!({ "week": mins })), "{mins} minutes old");
+        }
+        cache.remove(&provider);
+        assert_eq!(recent_usage(&host, provider).await, None);
+        assert!(FIGURES_MAX_AGE.as_secs() < COOLDOWN_SECS.unsigned_abs());
         sqlx::query("DELETE FROM account_providers WHERE id = $1")
             .bind(provider)
             .execute(&pool)

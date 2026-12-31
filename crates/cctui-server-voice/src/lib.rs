@@ -348,12 +348,25 @@ struct Admitted {
     heir: Option<Named>,
 }
 
-fn spawn_writer(
-    mut sink: futures_util::stream::SplitSink<WebSocket, Message>,
+/// A device that vanished takes nothing more, and says nothing: a write that
+/// lasts longer ends the call there. As long as a daemon's socket gets.
+///
+/// The end of the writer is told by `gone`: the reader holds the other half of the
+/// socket and would wait on.
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn spawn_writer<K, C>(
+    mut sink: K,
     mut rx: mpsc::Receiver<Outbound>,
-    mut keepalive: Keepalive<SocketCredential>,
-) -> tokio::task::JoinHandle<()> {
+    mut keepalive: Keepalive<C>,
+    gone: tokio_util::sync::DropGuard,
+) -> tokio::task::JoinHandle<()>
+where
+    K: futures_util::Sink<Message> + Unpin + Send + 'static,
+    C: cctui_server_kernel::auth::CredentialCheck,
+{
     tokio::spawn(async move {
+        let _gone = gone;
         loop {
             let msg = tokio::select! {
                 frame = rx.recv() => match frame {
@@ -365,13 +378,17 @@ fn spawn_writer(
                     None => break,
                 },
                 () = keepalive.tick() => {
-                    if keepalive.close_if_lapsed(&mut sink).await {
+                    let checked = keepalive.close_if_lapsed(&mut sink);
+                    if tokio::time::timeout(WRITE_TIMEOUT, checked).await != Ok(false) {
                         break;
                     }
                     Message::Ping(Vec::new().into())
                 }
             };
-            if sink.send(msg).await.is_err() {
+            if !matches!(
+                tokio::time::timeout(WRITE_TIMEOUT * 100, sink.send(msg)).await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
         }
@@ -699,9 +716,16 @@ async fn handle_voice_ws<S: VoiceContext>(
     let Admitted { ctx, credential, multi, heir } = admitted;
     let (sink, stream) = socket.split();
     let (keepalive, lapse) = Keepalive::new(KEEPALIVE, credential);
-    let stream = stream.take_until(Box::pin(lapse.wait()));
+    let gone = CancellationToken::new();
+    let writer_gone = gone.clone();
+    let stream = stream.take_until(Box::pin(async move {
+        tokio::select! {
+            () = lapse.wait() => {}
+            () = writer_gone.cancelled() => {}
+        }
+    }));
     let (out_tx, out_rx) = mpsc::channel::<Outbound>(256);
-    let writer = spawn_writer(sink, out_rx, keepalive);
+    let writer = spawn_writer(sink, out_rx, keepalive, gone.drop_guard());
 
     let client = match state.speech_client().await {
         Ok(c) => c,
@@ -774,6 +798,33 @@ mod tests {
             scopes: scopes.iter().copied().collect::<BTreeSet<_>>(),
             expires_at: None,
         }
+    }
+
+    /// A phone that vanished: its socket never finishes a write, and nothing comes from it.
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_that_takes_nothing_ends_the_call() {
+        let stuck = futures_util::sink::unfold((), |(), _: Message| {
+            std::future::pending::<Result<(), std::convert::Infallible>>()
+        });
+        let credential = cctui_server_kernel::auth::AlwaysHolds;
+        let (keepalive, _lapse) = Keepalive::new(KEEPALIVE, credential);
+        let (out, rx) = mpsc::channel(4);
+        let gone = CancellationToken::new();
+        let silent = futures_util::stream::pending::<Result<Message, axum::Error>>()
+            .take_until(Box::pin(gone.clone().cancelled_owned()));
+        let _writer = spawn_writer(stuck, rx, keepalive, gone.drop_guard());
+        let (inbound, mut heard) = mpsc::channel(4);
+        let closed = Arc::new(AtomicBool::new(false));
+        tokio::spawn(read_socket(silent, inbound, out.clone(), closed));
+        for _ in 0..3 {
+            out.send(Outbound::Audio(Bytes::from_static(b"speech"))).await.unwrap();
+        }
+        // The loop of a call ends when nothing more can come from the device.
+        let end = tokio::time::timeout(WRITE_TIMEOUT * 3, async {
+            while heard.recv().await.is_some() {}
+        });
+        end.await.expect("the reader stops with the writer");
+        assert!(out.is_closed());
     }
 
     #[test]
