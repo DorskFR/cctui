@@ -209,7 +209,12 @@
 
 	$effect(() => {
 		waiting.onundelivered = () => toasts.error(m.waiting_not_delivered());
-		return () => (waiting.onundelivered = null);
+		waiting.onunsent = (id, why) => {
+			if (why === 'over') return void toasts.info(m.user_actions_kept());
+			answers.set(id, m.waiting_settled());
+			toasts.info(m.user_actions_already_answered());
+		};
+		return () => (waiting.onundelivered = waiting.onunsent = null);
 	});
 
 	async function onaction(id: string, action: string) {

@@ -1,4 +1,5 @@
 import type { IconName, NotificationAction, NotificationData } from '@dorsk/tsumikit';
+import type { UserActionAnswered } from '@bindings/UserActionAnswered';
 import type { UserActionStatus } from '@bindings/UserActionStatus';
 import type { WaitingItem } from '@bindings/WaitingItem';
 import type { WaitingKind } from '@bindings/WaitingKind';
@@ -21,7 +22,7 @@ export interface WaitingApi {
 	/** False when the answer could not be sent. */
 	permission(session: string, request: string, allow: boolean, option?: string): boolean;
 	tick(session: string, action: string, status: UserActionStatus): Promise<unknown>;
-	pick(session: string, action: string, option: number): Promise<unknown>;
+	pick(session: string, action: string, option: number): Promise<Pick<UserActionAnswered, 'applied' | 'sent'>>;
 	approve(notification: string, action: string): Promise<unknown>;
 }
 
@@ -178,6 +179,8 @@ export class WaitingStore {
 	#sent = new Map<string, number>();
 	/** An answer did not reach the agent, and its item is back. */
 	onundelivered: (() => void) | null = null;
+	/** An item was answered before, elsewhere, or its session is over and gets no message. */
+	onunsent: ((id: string, why: 'elsewhere' | 'over') => void) | null = null;
 
 	constructor(api: WaitingApi) {
 		this.#api = api;
@@ -263,8 +266,10 @@ export class WaitingStore {
 		}
 		if (i.kind === 'user_action' && i.session_id) {
 			const picked = i.options?.find((o) => `pick:${o.option_id}` === action);
-			if (picked) await this.#api.pick(i.session_id, i.ref_id, Number(picked.option_id));
-			else await this.#api.tick(i.session_id, i.ref_id, action as UserActionStatus);
+			if (picked) {
+				const { applied, sent } = await this.#api.pick(i.session_id, i.ref_id, Number(picked.option_id));
+				if (!applied || !sent) this.onunsent?.(waitingId(i), applied ? 'over' : 'elsewhere');
+			} else await this.#api.tick(i.session_id, i.ref_id, action as UserActionStatus);
 			return true;
 		}
 		if (i.kind === 'approval' || i.kind === 'held_message') {

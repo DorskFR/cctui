@@ -549,7 +549,7 @@ pub async fn transition(
     Ok(Some(Transitioned { notification, applied: true }))
 }
 
-async fn transition_in(
+pub(super) async fn transition_in(
     conn: &mut PgConnection,
     id: Uuid,
     edge: Edge<'_>,

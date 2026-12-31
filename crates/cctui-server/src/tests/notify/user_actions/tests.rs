@@ -385,3 +385,184 @@ async fn only_a_person_answers_takes_back_or_ticks_for_the_user() {
         assert_eq!(status().await, "open", "{named}");
     }
 }
+
+type Person = (
+    axum::extract::State<crate::state::AppState>,
+    axum::Extension<cctui_server_kernel::auth::AuthContext>,
+    Option<axum::Extension<cctui_server_kernel::auth::KeyKind>>,
+    axum::extract::Path<(String, Uuid)>,
+);
+
+struct Answering {
+    pool: sqlx::PgPool,
+    state: crate::state::AppState,
+    sid: String,
+    owner: Uuid,
+}
+
+impl Answering {
+    async fn new(name: &str) -> Option<Self> {
+        let pool = test_pool(name).await?;
+        let state = crate::state::AppState::for_test(pool.clone());
+        let sid = seed(&pool, name).await;
+        let owner = sqlx::query_scalar("SELECT user_id FROM sessions WHERE id = $1")
+            .bind(&sid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        Some(Self { pool, state, sid, owner })
+    }
+
+    async fn ask(&self, title: &str, blocking: bool) -> Uuid {
+        use cctui_proto::api::{AddUserActionRequest, UserActionOption};
+        let option = |label: &str| UserActionOption { label: label.into(), ..Default::default() };
+        let req = AddUserActionRequest {
+            title: title.into(),
+            blocking,
+            options: vec![option("Yes"), option("No")],
+            ..Default::default()
+        };
+        user_actions::add(&self.state, &self.sid, &req).await.unwrap().added.unwrap()
+    }
+
+    fn person(&self, id: Uuid) -> Person {
+        let axum::Extension(mut ctx) = a_person();
+        ctx.user_id = self.owner;
+        (
+            axum::extract::State(self.state.clone()),
+            axum::Extension(ctx),
+            Some(axum::Extension(cctui_server_kernel::auth::KeyKind::Human)),
+            axum::extract::Path((self.sid.clone(), id)),
+        )
+    }
+
+    async fn answer(&self, id: Uuid, pick: usize) -> cctui_proto::api::UserActionAnswered {
+        let (state, ctx, kind, at) = self.person(id);
+        let req = cctui_proto::api::AnswerUserActionRequest { picks: vec![pick], text: None };
+        crate::routes::user_action_answer::answer(state, ctx, kind, at, axum::Json(req))
+            .await
+            .unwrap()
+            .0
+    }
+
+    async fn take_back(&self, id: Uuid) -> cctui_proto::api::UserActionAnswered {
+        let (state, ctx, kind, at) = self.person(id);
+        crate::routes::user_action_answer::take_back(state, ctx, kind, at).await.unwrap().0
+    }
+
+    /// Everything that is still to reach the agent.
+    async fn on_its_way(&self) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT e.body FROM inbox_events e JOIN inbox_lanes l ON l.id = e.lane_id \
+              WHERE l.key = 'session:' || $1 AND e.status = 'pending' ORDER BY e.seq",
+        )
+        .bind(&self.sid)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn exec(&self, sql: &'static str) {
+        sqlx::query(sql).bind(&self.sid).execute(&self.pool).await.unwrap();
+    }
+
+    /// What an inbox sweep would hand to the session now.
+    async fn handed(&self) -> Vec<String> {
+        use cctui_server_sessions::inbox::claim::{LaneFilter, claim_batch, claim_lanes};
+        let lane: Uuid =
+            sqlx::query_scalar("SELECT id FROM inbox_lanes WHERE key = 'session:' || $1")
+                .bind(&self.sid)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+        let only = LaneFilter { lane: Some(lane), machine: None };
+        if claim_lanes(&self.pool, 10, only).await.unwrap().is_empty() {
+            return Vec::new();
+        }
+        let batch = claim_batch(&self.pool, lane).await.unwrap();
+        batch.into_iter().map(|e| e.body).collect()
+    }
+}
+
+#[tokio::test]
+async fn an_answer_to_a_blocking_question_is_told_once_and_can_be_taken_back() {
+    let Some(f) = Answering::new("ua_blocking_answer").await else { return };
+    let id = f.ask("Ship it?", true).await;
+    assert!(f.answer(id, 0).await.applied);
+    let told = f.on_its_way().await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].starts_with("Answer to \u{201c}Ship it?\u{201d}: Yes"), "{told:?}");
+
+    assert!(f.take_back(id).await.applied);
+    assert!(f.on_its_way().await.is_empty(), "the agent hears nothing of it");
+
+    assert!(f.answer(id, 1).await.applied);
+    let told = f.on_its_way().await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].starts_with("Answer to \u{201c}Ship it?\u{201d}: No"), "{told:?}");
+}
+
+/// The machine is out of reach for a while and the session goes on afterwards. An
+/// answer given meanwhile waits for it, and is never typed into another question.
+#[tokio::test]
+async fn an_answer_waits_for_the_machine_and_for_any_other_question_that_is_open() {
+    for (name, away) in [
+        (
+            "ua_daemon_lost",
+            "UPDATE sessions SET status = 'ended', ended_at = now(), end_reason = 'daemon_lost' \
+              WHERE id = $1",
+        ),
+        (
+            "ua_machine_offline",
+            "UPDATE sessions SET status = 'ended', ended_at = now(), \
+                    end_reason = 'machine_offline' WHERE id = $1",
+        ),
+    ] {
+        let Some(f) = Answering::new(name).await else { return };
+        let id = f.ask("Ship it?", false).await;
+        f.exec(away).await;
+        let given = f.answer(id, 0).await;
+        assert!(given.applied && given.sent, "it is not lost");
+        f.exec(
+            "UPDATE inbox_events SET not_before = now() - interval '1 second' WHERE lane_id = \
+              (SELECT id FROM inbox_lanes WHERE key = 'session:' || $1)",
+        )
+        .await;
+        assert!(f.handed().await.is_empty(), "nobody is there to take it");
+
+        f.exec(
+            "UPDATE sessions SET status = 'active', ended_at = NULL, end_reason = NULL, \
+                    tempo = 'idle' WHERE id = $1",
+        )
+        .await;
+        f.exec(
+            "INSERT INTO open_prompts (session_id, kind, request_id, event) \
+             VALUES ($1, 'question', '', '{}')",
+        )
+        .await;
+        assert!(f.handed().await.is_empty(), "the session asks something else by now");
+        assert_eq!(f.on_its_way().await.len(), 1, "it still waits");
+
+        f.exec("DELETE FROM open_prompts WHERE session_id = $1").await;
+        let handed = f.handed().await;
+        assert_eq!(handed.len(), 1);
+        assert!(
+            handed[0].starts_with("Answer to \u{201c}Ship it?\u{201d}: Yes"),
+            "it says which question it answers: {handed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_answer_to_a_session_that_is_over_is_kept_and_sent_to_nobody() {
+    let Some(f) = Answering::new("ua_session_over").await else { return };
+    let id = f.ask("Ship it?", true).await;
+    f.exec(
+        "UPDATE sessions SET status = 'ended', ended_at = now(), end_reason = 'completed' \
+          WHERE id = $1",
+    )
+    .await;
+    let given = f.answer(id, 0).await;
+    assert!(given.applied && !given.sent);
+    assert!(f.on_its_way().await.is_empty());
+}

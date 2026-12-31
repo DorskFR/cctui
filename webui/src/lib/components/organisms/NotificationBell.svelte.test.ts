@@ -86,7 +86,7 @@ function waitingFor(items: WaitingItem[], api: Partial<WaitingApi> = {}) {
 		list: async () => ({ items }),
 		permission: vi.fn(() => true),
 		tick: vi.fn(async () => ({})),
-		pick: vi.fn(async () => ({})),
+		pick: vi.fn(async () => ({ applied: true, sent: true })),
 		approve: vi.fn(async () => ({})),
 		...api
 	});
@@ -209,6 +209,24 @@ describe('NotificationBell', () => {
 		waiting.items = [due('perm-1', { kind: 'permission' })];
 		flushSync();
 		expect(order(), 'it is back with its machine').toEqual(['perm-1']);
+	});
+
+	it.each([
+		['answered elsewhere before', { applied: false, sent: false }, m.user_actions_already_answered(), m.waiting_settled()],
+		['of a session that is over', { applied: true, sent: false }, m.user_actions_kept(), 'Yes'],
+		['that goes to the agent', { applied: true, sent: true }, null, 'Yes']
+	])('says what became of the choice for an item %s', async (_, given, said, row) => {
+		const options = ['Yes', 'No'].map((name, n) => ({ option_id: String(n), name, kind: 'pick' }));
+		const item = due('x', { title: 'Ship it?', detail: undefined, options });
+		const waiting = waitingFor([item], { pick: vi.fn(async () => given) });
+		setup({}, [], undefined, waiting);
+		await openPanel();
+		(document.querySelector('[data-action="pick:0"]') as HTMLElement).click();
+		await vi.waitFor(() => expect(waiting.count).toBe(0));
+		flushSync();
+		if (said) expect(toasts.info).toHaveBeenCalledExactlyOnceWith(said);
+		else expect(toasts.info).not.toHaveBeenCalled();
+		expect(document.body.textContent).toContain(row);
 	});
 
 	it('answers a waiting item in place', async () => {

@@ -29,7 +29,7 @@ function setup(items: WaitingItem[], over: Partial<WaitingApi> = {}) {
 		list: vi.fn(async () => ({ items })),
 		permission: vi.fn(() => true),
 		tick: vi.fn(async () => ({})),
-		pick: vi.fn(async () => ({})),
+		pick: vi.fn(async () => ({ applied: true, sent: true })),
 		approve: vi.fn(async () => ({})),
 		...over
 	};
