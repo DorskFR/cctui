@@ -201,6 +201,11 @@ ships a new UUID: the daemon re-runs the check when it sees a new claude CLI
 version and logs a warning naming the fix, and the spawn watchdog's Local
 Network hint points at `doctor --grant`.
 
+`doctor` also prints the rule of `com.openai.codex.cli`, the identity macOS gives
+`codex`. An undecided rule blocks it as well, because codex has no window and
+macOS never asks. When the server is on the local network it names the switch:
+System Settings → Privacy & Security → Local Network, Codex on.
+
 #### Capturing the real plists for the test fixtures
 
 The fixtures in `crates/cctui-daemon/tests/fixtures/local_network/` are

@@ -240,10 +240,14 @@ async fn check_launcher() -> Option<String> {
     }
 }
 
-/// Re-run the Local Network check for `claude` after its binary changed.
+/// Re-run the Local Network check for a harness whose binary changed.
 /// Logs only; does nothing off macOS.
-pub async fn recheck_local_network() {
-    local_network::recheck(machine_health::server_url()).await;
+pub async fn recheck_local_network(codex: bool) {
+    if codex {
+        local_network::recheck_codex(machine_health::server_url()).await;
+    } else {
+        local_network::recheck(machine_health::server_url()).await;
+    }
 }
 
 pub async fn run_doctor(config_path: &Path, opts: Opts) -> anyhow::Result<()> {
@@ -282,6 +286,7 @@ pub async fn run_doctor(config_path: &Path, opts: Opts) -> anyhow::Result<()> {
     if let Some(check) = &local_network {
         local_network::print(check);
     }
+    local_network::print_codex(server_url.as_deref()).await;
     match (&by_the_daemon, left_to_do) {
         (Some(verdict), _) if !verdict.is_ok() => print_way_out(verdict),
         (_, Some(steps)) => println!("\n{steps}"),
