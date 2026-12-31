@@ -995,6 +995,7 @@ pub async fn set_daemon_text_watch<S: SessionsContext>(state: &S, session_id: &s
 }
 
 /// Claim a pending request and retain it for recovery if dispatch fails.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub(crate) async fn take_permission(
     store: &crate::routes::permissions::SharedPermissionStore,
     session_id: &str,

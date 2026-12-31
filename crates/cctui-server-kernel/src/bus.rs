@@ -1146,6 +1146,7 @@ impl Bus {
 
     /// Deliver only on a connection that advertised bound permissions. A peer
     /// channel cannot be verified here, so an unverified route is refused.
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
     pub async fn command_bound_permission(
         &self,
         machine: Uuid,
