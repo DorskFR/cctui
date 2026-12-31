@@ -5,7 +5,6 @@
 	import { copyText } from '#lib/clipboard.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { rangeMarkdown, selectedRange } from '#lib/selectionMarkdown.ts';
-	import ReplyGlyph from './ReplyGlyph.svelte';
 	import { dockRect, inSight, touchFirst } from './selectionRect';
 
 	let {
@@ -91,8 +90,6 @@
 <SelectionBar bind:this={bar} label={m.format_selection_message()} {rect}>
 	<IconButton icon="copy" box={touch ? 'md' : 'sm'} size={touch ? 18 : 16} label={m.format_copy()} onclick={copy} />
 	{#if onreply}
-		<IconButton box={touch ? 'md' : 'sm'} size={touch ? 18 : 16} label={m.format_reply()} onclick={reply}>
-			<ReplyGlyph />
-		</IconButton>
+		<IconButton icon="reply" box={touch ? 'md' : 'sm'} size={touch ? 18 : 16} label={m.format_reply()} onclick={reply} />
 	{/if}
 </SelectionBar>
