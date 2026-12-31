@@ -25,6 +25,8 @@ struct Reads(u8, Instant);
 pub(super) struct Watch {
     reads: HashMap<String, Reads>,
     told: Arc<Mutex<HashSet<String>>>,
+    #[cfg(test)]
+    unseen: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Watch {
@@ -92,5 +94,25 @@ impl Driver {
             let payload = marker(&menu);
             let _ = events.send(AdapterEvent::Message { local_id, payload, turn_id: None }).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_that_got_no_picture_uses_no_try_up() {
+        let mut watch = Watch::default();
+        let start = Instant::now();
+        let mut later = (0..).map(|n| start + RETRY * n);
+        for _ in 0..20 {
+            assert!(watch.due("s", later.next().unwrap()), "nothing was seen yet");
+            watch.unseen.lock().unwrap().insert("s".into());
+        }
+        for _ in 0..READS {
+            assert!(watch.due("s", later.next().unwrap()));
+        }
+        assert!(!watch.due("s", later.next().unwrap()), "the question would have been there");
     }
 }

@@ -317,6 +317,8 @@ async fn an_unknown_question_at_the_start_is_told_once_with_its_text() {
     let long_ago = std::time::SystemTime::now() - Duration::from_mins(1);
     d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
     d.attach.set_quiet_since(SHORT, long_ago);
+    // The picture for the held attach comes now.
+    tokio::time::sleep(Duration::from_millis(400)).await;
     d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
     let text = next_event(&mut rx, start_notice).await;
     assert!(text.contains("May the ferret drive?") && text.contains("Yes, let it"), "{text}");
