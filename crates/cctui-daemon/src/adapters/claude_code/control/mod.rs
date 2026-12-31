@@ -1197,6 +1197,7 @@ impl Driver {
                 // byte 0 and replays the whole transcript.
                 biased;
                 () = self.shutdown.cancelled() => {
+                    self.give_back_queued();
                     self.flush_before_teardown().await;
                     return Ok(());
                 }

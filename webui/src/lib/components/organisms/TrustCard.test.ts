@@ -2,11 +2,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mount, unmount } from 'svelte';
 import TrustCard from './TrustCard.svelte';
+import { settle } from './conversation/answerGuard';
 import { isTrustRequest, trustCwd, WORKSPACE_TRUST_TOOL } from './trustCard.ts';
 import { m } from '#lib/paraglide/messages.js';
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
+settle.ms = 0;
 let comp: ReturnType<typeof mount> | null = null;
 afterEach(() => {
 	if (comp) unmount(comp);

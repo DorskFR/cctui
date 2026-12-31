@@ -3,6 +3,7 @@
 	import { Badge, Button, Card, ConfirmModal, Text } from '@dorsk/tsumikit';
 	import InlineCode, { SLOT } from '#lib/components/atoms/InlineCode.svelte';
 	import { m } from '#lib/paraglide/messages.js';
+	import { answerGuard } from './conversation/answerGuard';
 	import { trustCovers, trustCwd } from './trustCard.ts';
 
 	let {
@@ -32,6 +33,7 @@
 	}
 </script>
 
+<div class="guard" use:answerGuard>
 <Card tone="attention" padding="sm" gap="var(--sp-2)" data-testid="trust-card">
 	<div class="row">
 		<Badge tone="warn">{m.trust_badge()}</Badge>
@@ -55,6 +57,7 @@
 		<Button variant="primary" disabled={answered} onclick={() => answer(true)}>{m.trust_accept()}</Button>
 	</div>
 </Card>
+</div>
 
 <ConfirmModal
 	bind:open={confirmCancel}
@@ -67,6 +70,9 @@
 />
 
 <style>
+	.guard {
+		display: contents;
+	}
 	.row {
 		display: flex;
 		align-items: center;

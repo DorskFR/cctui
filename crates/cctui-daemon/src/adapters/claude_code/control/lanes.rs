@@ -72,11 +72,14 @@ impl Patience {
     }
 }
 
-/// The session was removed while a message stood in its input line. Reported as nothing: a sender
-/// told of a failure sends again, and would wake the session.
+/// The session was removed while a message waited for it, or the daemon stops. Reported as nothing:
+/// a sender told of a failure sends again, and would wake the session.
 #[derive(Debug, thiserror::Error)]
 #[error("the session was ended before it took the message")]
-pub(super) struct CalledOff;
+pub(super) struct CalledOff {
+    /// Nothing of the message is in the worker's input line.
+    pub(super) untyped: bool,
+}
 
 pub(super) struct LaneOutcome {
     pub(super) result: anyhow::Result<()>,
@@ -228,6 +231,7 @@ impl Driver {
             done: self.lanes.done_tx.clone(),
         };
         let events = self.events.clone();
+        let shutdown = self.shutdown.clone();
         tokio::spawn(
             async move {
                 let LaneOutcome { result, undelivered, again } = op.await;
@@ -235,6 +239,13 @@ impl Driver {
                     tracing::warn!(local_id = %ticket.local_id, %err, "command dispatch failed");
                 }
                 ticket.undelivered = undelivered;
+                if let Err(err) = &result
+                    && err.downcast_ref::<CalledOff>().is_some_and(|off| off.untyped && off.to_string().is_empty())
+                    && shutdown.is_cancelled()
+                    && let Some(id) = command_id
+                {
+                    crate::replyledger::settle(id, false);
+                }
                 let final_word = again.is_none();
                 ticket.again = again;
                 if final_word && !matches!(&result, Err(err) if err.is::<CalledOff>()) {
@@ -244,6 +255,18 @@ impl Driver {
             }
             .instrument(tracing::Span::current()),
         );
+    }
+
+    /// This daemon stops before it began on these. Their server sends them again once the next one is
+    /// connected, and that one takes them as new.
+    pub(super) fn give_back_queued(&mut self) {
+        let queued = self.lanes.busy.values_mut().flat_map(|lane| lane.queue.drain(..));
+        let unread = std::iter::from_fn(|| self.commands.try_recv().ok());
+        for cmd in queued.chain(unread) {
+            if let AdapterCommand::Reply { command_id: Some(id), .. } = cmd {
+                crate::replyledger::settle(id, false);
+            }
+        }
     }
 
     pub(super) async fn finish_lane(

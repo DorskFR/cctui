@@ -369,6 +369,41 @@ async fn a_peer_message_that_waits_in_its_lane_outlives_the_daemon() {
     assert!(!kept(&session), "called off with its session");
 }
 
+/// The daemon stops while messages wait. One it has not begun to type is new to the next daemon, one
+/// that stands in the input line may still be sent from there.
+#[tokio::test]
+async fn a_message_not_typed_yet_is_taken_again_after_a_restart() {
+    use crate::replyledger::{Repeat, repeated};
+    for (short, typed) in [("fafafafa", false), ("fbfbfbfb", true)] {
+        let (mut d, _rx) = driver();
+        let _keys = worker_with_a_prompt(&d, 9);
+        let session = live(&mut d, short);
+        if !typed {
+            d.last_status.get_mut(short).unwrap().tempo = Some("blocked".into());
+        }
+        let events = d.events.clone();
+        let mut ids = Vec::new();
+        for text in ["line one\nline two", "line three\nline four"] {
+            let (cmd, id) = reply(&session, text);
+            assert_eq!(repeated(id), None);
+            d.route_command(&events, cmd).await;
+            ids.push(id);
+        }
+        finish_next_lane(&mut d).await;
+        assert!(d.lanes.is_waiting(&session));
+        assert_eq!(repeated(ids[0]), Some(Repeat::Working));
+
+        d.shutdown.cancel();
+        d.give_back_queued();
+        assert_eq!(repeated(ids[1]), None, "it only stood behind the first");
+        // The end of the wait, then the end of the lane.
+        for _ in 0..=usize::from(typed) {
+            tokio::time::timeout(BOUND, d.lanes.done_rx.recv()).await.unwrap().unwrap();
+        }
+        assert_eq!(repeated(ids[0]), typed.then_some(Repeat::Working), "{short}");
+    }
+}
+
 /// The next command that reports, with the lanes served meanwhile.
 async fn next_result(d: &mut Driver, rx: &mut mpsc::Receiver<AdapterEvent>) -> uuid::Uuid {
     let events = d.events.clone();
