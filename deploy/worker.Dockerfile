@@ -13,7 +13,7 @@
 #
 # This repo is PUBLIC: neutral placeholders only, no private registries or hosts.
 
-ARG WORKER_BASE=ghcr.io/dorskfr/base-alpine:3.24@sha256:362703c19ee8e3004e86b0d787dd333e590a4ec8bdf4301b8423a714a56e33a1
+ARG WORKER_BASE=ghcr.io/dorskfr/base-alpine:3.24@sha256:a99f58d200e6c84e59cf8eb7cf7ccc4c7ac50f06b0c784e19104cfb781a6c4c8
 
 # ── Builder: compile the worker binaries ────────────────────────────────────
 # musl, like the release's static binaries, to run on the Alpine runtime.
