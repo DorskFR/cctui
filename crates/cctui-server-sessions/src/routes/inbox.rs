@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::auth::{AuthContext, Scope};
+use crate::auth::{AuthContext, KeyKind, Scope};
 use crate::context::SessionsContext;
 use crate::error::AppError;
 use crate::inbox::guards::{self, Lane};
@@ -210,17 +210,36 @@ pub fn validate(req: CreateEvent, now: DateTime<Utc>) -> Result<ValidEvent, Stri
     })
 }
 
+/// The agent reads the source as who speaks to it, so a person's word takes a
+/// person's key.
+fn refuse_a_persons_word(
+    kind: Option<&KeyKind>,
+    ctx: &AuthContext,
+    source: Source,
+) -> ApiResult<()> {
+    let inferred = KeyKind::inferred(ctx);
+    if !matches!(source, Source::Human | Source::Approval) || kind.unwrap_or(&inferred).is_human() {
+        return Ok(());
+    }
+    Err(AppError::forbidden(format!(
+        "source '{}' stands for a person and needs a person's key; name what sends the event",
+        source.as_str()
+    )))
+}
+
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn create<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<KeyKind>>,
     Json(req): Json<CreateEvent>,
 ) -> ApiResult<(StatusCode, Json<CreateEventResponse>)> {
     let event = validate(req, Utc::now()).map_err(bad_request)?;
+    refuse_a_persons_word(kind.as_deref(), &ctx, event.source)?;
     let lane_id = match &event.target {
         Target::Session(session_id) => session_target(&state, &ctx, session_id).await?,
         Target::Preset { preset, topic } => {
-            preset_target(&state, &ctx, preset, topic, event.source).await?
+            preset_target(&state, &ctx, kind.as_deref(), preset, topic, event.source).await?
         }
     };
     let inserted = store::insert_event(
@@ -264,6 +283,7 @@ async fn session_target<S: SessionsContext>(
 async fn preset_target<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
+    kind: Option<&KeyKind>,
     preset: &str,
     topic: &str,
     source: Source,
@@ -277,6 +297,10 @@ async fn preset_target<S: SessionsContext>(
             "this preset does not accept external sources: set external_sources on it",
         ));
     }
+    let runs = crate::presets::store::get(state.pool(), Some(found.user_id), found.id)
+        .await?
+        .ok_or_else(missing)?;
+    crate::routes::spawn::refuse_wider(kind, ctx, runs.permission_mode)?;
     Ok(crate::inbox::preset::lane(state.pool(), found.user_id, found.id, topic).await?)
 }
 

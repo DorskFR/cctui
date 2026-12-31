@@ -546,7 +546,9 @@ async fn run_tui_socket<S: SessionsContext>(
     // per-socket so a disconnect decrements the shared watcher refcount and the
     // daemon stops streaming to a browser that vanished without unwatching.
     let mut pty_watches: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut away = false;
+    // A program holds a session open, nobody looks at it. Only `Present` changes
+    // this, and a client key may not send it.
+    let mut away = client.is_some();
 
     while let Some(msg) = stream.next().await {
         let text = match msg {

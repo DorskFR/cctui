@@ -39,7 +39,21 @@ counts as the person's word: write to a session (`/message`, a scheduled message
 [`Authz::ByPerson`]; `/message` declares [`Authz::ByPersonOrClient`], since a
 program writes to the sessions it started. An agent reaches another session with
 the `CctuiSend` tool, which names it as the sender. What a machine key may still
-start is a session in ask mode.
+start is a session in ask mode, a run of a preset included. An inbox event says it is
+from a person (`human`, `approval`) only with a person's key. Under
+`/daemon/sessions/{id}/` a machine key acts only as the sessions of its own machine,
+since one elsewhere may run with more rights.
+
+## A machine kept to itself
+
+While a machine has `isolated` set, a machine's key of the same owner reaches only
+what [`machine_route`] names (`crates/cctui-server-kernel/src/isolation.rs`),
+whichever of the two sides it is on, and there only sessions on its own side. So no
+list, search or start on an ordinary route needs a check of its own, and a route
+added later is closed until it is named. The same holds for whoever the machine was
+shared with. The key of another machine also keeps `/skills/{name}`, for
+`cctui-admin skills`. The keys of people, dispatchers, dispatched workers and
+programs are not held to it.
 
 ## cctuiverse
 

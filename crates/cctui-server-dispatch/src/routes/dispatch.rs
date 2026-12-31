@@ -2,8 +2,9 @@
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
+use cctui_proto::adapter::PermissionMode;
 use cctui_proto::api::{ApiError, DispatchRequest, DispatchResponse};
-use cctui_server_kernel::auth::AuthContext;
+use cctui_server_kernel::auth::{AuthContext, KeyKind};
 
 use crate::context::DispatchCore;
 pub use crate::dispatch::payload_adapter;
@@ -24,11 +25,30 @@ use crate::hooks::DispatchNotify;
 pub async fn dispatch<S: DispatchCore + DispatchContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<KeyKind>>,
     headers: HeaderMap,
     Json(req): Json<DispatchRequest>,
 ) -> Result<(StatusCode, Json<DispatchResponse>), (StatusCode, Json<ApiError>)> {
+    refuse_freer(kind.as_deref(), &ctx, &req)?;
     let credential = presented(&headers)?;
     crate::dispatch::execute_dispatch(&state, &ctx, Credential::Presented(&credential), req).await
+}
+
+/// An agent can read the key of its machine, so that key starts no worker freer
+/// than ask mode. A payload that names no mode counts as yolo.
+fn refuse_freer(
+    kind: Option<&KeyKind>,
+    ctx: &AuthContext,
+    req: &DispatchRequest,
+) -> Result<(), (StatusCode, Json<ApiError>)> {
+    let inferred = KeyKind::inferred(ctx);
+    let machine = *kind.unwrap_or(&inferred) == KeyKind::Machine;
+    if !machine || crate::dispatch::dispatch_ceiling(&req.payload).within(PermissionMode::Ask) {
+        return Ok(());
+    }
+    let error = "a machine's key dispatches workers in ask mode only; name that mode in \
+                 payload.permission_mode, or use a key of your own";
+    Err((StatusCode::FORBIDDEN, Json(ApiError { error: error.into() })))
 }
 
 fn presented(headers: &HeaderMap) -> Result<String, (StatusCode, Json<ApiError>)> {
@@ -198,6 +218,7 @@ fn rerun_refusal(
 pub async fn redispatch<S: DispatchCore + DispatchContext + DispatchNotify>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<KeyKind>>,
     headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> DispatchResult<Forwarded> {
@@ -226,6 +247,8 @@ pub async fn redispatch<S: DispatchCore + DispatchContext + DispatchNotify>(
     let req = record
         .replay_request()
         .ok_or_else(|| conflict("the stored dispatch could not be read back".into()))?;
+    // Before the first run is removed: a refusal leaves it as it is.
+    refuse_freer(kind.as_deref(), &ctx, &req)?;
     if !records::claim_redispatch(DispatchCore::pool(&state), &session_id).await.map_err(db_err)? {
         return Err(already());
     }
@@ -237,7 +260,7 @@ pub async fn redispatch<S: DispatchCore + DispatchContext + DispatchNotify>(
         let error = format!("the first run could not be removed, so nothing was started: {e}");
         return Err((StatusCode::BAD_GATEWAY, Json(ApiError { error })));
     }
-    let out = dispatch(State(state.clone()), Extension(ctx), headers, Json(req)).await;
+    let out = dispatch(State(state.clone()), Extension(ctx), kind, headers, Json(req)).await;
     let new_id = out.as_ref().ok().map(|(_, r)| r.session_id.as_str());
     if let Err(e) =
         records::finish_redispatch(DispatchCore::pool(&state), &session_id, new_id).await

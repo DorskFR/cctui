@@ -49,7 +49,7 @@ async fn post(
     user_id: Uuid,
     body: CreateEvent,
 ) -> Result<(StatusCode, Json<CreateEventResponse>), cctui_server_kernel::error::AppError> {
-    create(State(state.clone()), Extension(caller(user_id)), Json(body)).await
+    create(State(state.clone()), Extension(caller(user_id)), None, Json(body)).await
 }
 
 #[tokio::test]

@@ -350,8 +350,11 @@ async fn a_legacy_machine_credential_issues_no_worker() {
     .unwrap();
     let principal = AuthConfig::new(vec![], pool.clone()).validate(&legacy).await.unwrap();
     assert!(principal.scopes.contains(&Scope::Dispatch), "the legacy machine holds dispatch");
-    let body =
-        json!({ "dispatcher": "worker-key-caps", "timeout": 600, "payload": {"prompt": "go"} });
+    let body = json!({
+        "dispatcher": "worker-key-caps",
+        "timeout": 600,
+        "payload": {"prompt": "go", "permission_mode": "ask"},
+    });
     let (code, body) = call(&state, &legacy, Method::POST, "/sessions/dispatch", Some(body)).await;
     assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
     let workers: i64 = sqlx::query_scalar(
@@ -367,8 +370,11 @@ async fn a_legacy_machine_credential_issues_no_worker() {
 }
 
 async fn machine_dispatches(state: &AppState, machine: &str) {
-    let body =
-        json!({ "dispatcher": "worker-key-caps", "timeout": 600, "payload": {"prompt": "go"} });
+    let body = json!({
+        "dispatcher": "worker-key-caps",
+        "timeout": 600,
+        "payload": {"prompt": "go", "permission_mode": "ask"},
+    });
     let (code, body): (StatusCode, Value) =
         call(state, machine, Method::POST, "/sessions/dispatch", Some(body)).await;
     assert_eq!(code, StatusCode::ACCEPTED, "{body}");

@@ -1410,6 +1410,9 @@ and queues nothing. Other sources may omit it. The server mints its own for
 the events it writes: `<session>:<tool_use_id>` for timers, `<session>:outcome`
 for chains, the notification id for approvals.
 
+**Whose key.** `human` and `approval` stand for a person, so only a person's key
+may send them (`403`). A machine's key reaches only presets that run in `ask`.
+
 **`payload`.** Stored with the event and returned by `GET`, not shown to the
 agent: the agent reads `body`. A key named `env`, `secret(s)`, `token`,
 `password`, `api_key`, `authorization`, `cookie`, `reply_url`,

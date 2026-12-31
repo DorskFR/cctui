@@ -527,9 +527,9 @@ async fn confine(
             Ok(crate::error::AppError::forbidden(CLIENT_REFUSED).into_response())
         };
     }
-    if let (KeyKind::Machine, Some(machine)) = (&principal.kind, principal.ctx.machine_id)
+    if principal.kind == KeyKind::Machine
         && let Err(refused) =
-            crate::isolation::admit(&config.pool, machine, request.method(), &path).await
+            crate::isolation::admit(&config.pool, &principal.ctx, request.method(), &path).await
     {
         return Ok(refused.into_response());
     }

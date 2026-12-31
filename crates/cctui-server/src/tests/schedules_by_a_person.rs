@@ -5,7 +5,7 @@ use axum::http::{Method, StatusCode};
 use cctui_server_kernel::auth::{NewKey, Scope, mint_secret, register_key, sha256_hex, user_token};
 use cctui_server_kernel::key_authority::Grant;
 use cctui_server_sessions::presets::test_support::seed_owner;
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -128,6 +128,21 @@ impl World {
         let (code, said) = call(&self.state, &token, Method::POST, &uri, None).await;
         assert_eq!(code, StatusCode::ACCEPTED, "{kind}: {said}");
     }
+
+    async fn runs_in(&self, mode: Option<&str>) {
+        sqlx::query("UPDATE presets SET permission_mode = $2 WHERE id = $1")
+            .bind(self.preset)
+            .bind(mode)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    async fn event(&self, token: &str, event: Value) -> (StatusCode, String) {
+        let body = Some(event);
+        let (code, said) = call(&self.state, token, Method::POST, "/inbox/events", body).await;
+        (code, said.to_string())
+    }
 }
 
 #[tokio::test]
@@ -147,7 +162,61 @@ async fn a_person_writes_schedules_and_webhooks() {
 async fn a_machine_key_reads_and_runs_schedules_but_writes_none() {
     let Some(w) = World::new("schedules_machine").await else { return };
     w.refuses("machine").await;
+    w.runs_in(Some("ask")).await;
     w.runs("machine").await;
+    cleanup(&w.pool, &[w.user]).await;
+}
+
+/// A preset without a mode takes a default that may be freer.
+#[tokio::test]
+async fn a_machine_key_runs_no_schedule_that_is_freer_than_ask() {
+    let Some(w) = World::new("schedules_machine_freer").await else { return };
+    let token = w.token("machine").await;
+    let run = format!("/presets/{}/run", w.preset);
+    let event = json!({ "preset": w.preset, "source": "timer", "body": "now do this" });
+    for mode in [None, Some("auto"), Some("yolo")] {
+        w.runs_in(mode).await;
+        let (code, said) = call(&w.state, &token, Method::POST, &run, None).await;
+        let by_event = w.event(&token, event.clone()).await;
+        for (code, said) in [(code, said.to_string()), by_event] {
+            assert!(code == StatusCode::FORBIDDEN && said.contains("ask mode"), "{mode:?}: {said}");
+        }
+    }
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM inbox_events WHERE user_id = $1")
+        .bind(w.user)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 0);
+    w.runs_in(Some("ask")).await;
+    let (code, said) = w.event(&token, event.clone()).await;
+    assert_eq!(code, StatusCode::ACCEPTED, "{said}");
+    w.runs_in(Some("yolo")).await;
+    let (code, said) = w.event(&w.token("dispatcher").await, event).await;
+    assert_eq!(code, StatusCode::ACCEPTED, "a dispatcher's key as before: {said}");
+    cleanup(&w.pool, &[w.user]).await;
+}
+
+#[tokio::test]
+async fn only_a_persons_key_sends_an_event_as_a_person() {
+    let Some(w) = World::new("events_as_a_person").await else { return };
+    let from = |source: &str| -> Value {
+        json!({ "session_id": w.draft, "source": source, "source_id": "e-1", "body": "go on" })
+    };
+    for kind in ["person", "machine", "dispatcher"] {
+        let token = w.token(kind).await;
+        for source in ["human", "approval"] {
+            let (code, said) = w.event(&token, from(source)).await;
+            if kind == "person" {
+                assert_eq!(code, StatusCode::ACCEPTED, "{source}: {said}");
+            } else {
+                assert_eq!(code, StatusCode::FORBIDDEN, "{kind} {source}: {said}");
+                assert!(said.contains("a person's key"), "{kind} {source}: {said}");
+            }
+        }
+        let (code, said) = w.event(&token, from("webhook")).await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{kind} under its own name: {said}");
+    }
     cleanup(&w.pool, &[w.user]).await;
 }
 

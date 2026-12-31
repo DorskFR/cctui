@@ -192,6 +192,14 @@ impl Dispatching {
     }
 
     async fn dispatch(&self) -> (axum::http::StatusCode, serde_json::Value) {
+        self.dispatch_with(&self.token, serde_json::json!({"prompt": "go"})).await
+    }
+
+    async fn dispatch_with(
+        &self,
+        token: &str,
+        payload: serde_json::Value,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
         use tower::ServiceExt;
         let (api, _, _) = crate::build_api_routes().into_parts();
         let app = api
@@ -201,12 +209,12 @@ impl Dispatching {
         let body = serde_json::json!({
             "dispatcher": "worker-key-caps",
             "timeout": 600,
-            "payload": {"prompt": "go"},
+            "payload": payload,
         });
         let request = axum::http::Request::builder()
             .method(axum::http::Method::POST)
             .uri("/sessions/dispatch")
-            .header(axum::http::header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(body.to_string()))
             .unwrap();
@@ -253,6 +261,39 @@ async fn a_worker_key_takes_the_callers_live_expiry_not_the_one_it_authenticated
         second <= shortened + chrono::Duration::seconds(1),
         "the worker key ({second}) outlives the caller's current expiry ({shortened})"
     );
+}
+
+#[tokio::test]
+async fn a_machines_key_dispatches_only_in_ask_mode() {
+    let Some(d) = Dispatching::new("machines_key_dispatches_in_ask").await else { return };
+    let (user, machine): (Uuid, Uuid) = sqlx::query_as(
+        "INSERT INTO machines (id, user_id, name, key_hash) \
+         SELECT gen_random_uuid(), user_id, 'm', id::text FROM auth_keys WHERE id = $1 \
+         RETURNING user_id, id",
+    )
+    .bind(d.key_id)
+    .fetch_one(&d.pool)
+    .await
+    .unwrap();
+    let token = cctui_server_kernel::auth::machine_token(&mint_secret());
+    let hash = sha256_hex(&token);
+    let mut key = new_key(user, &hash);
+    key.kind = "machine";
+    key.machine_id = Some(machine);
+    let grant = Grant::fixture([Scope::Read, Scope::Dispatch], None);
+    register_key(&d.pool, key, grant).await.unwrap();
+    for payload in [
+        serde_json::json!({"prompt": "go"}),
+        serde_json::json!({"prompt": "go", "permission_mode": "yolo"}),
+    ] {
+        let (code, said) = d.dispatch_with(&token, payload).await;
+        assert_eq!(code, axum::http::StatusCode::FORBIDDEN, "{said}");
+    }
+    assert!(d.worker_keys().await.is_empty());
+    let ask = serde_json::json!({"prompt": "go", "permission_mode": "ask"});
+    let (code, said) = d.dispatch_with(&token, ask).await;
+    assert_eq!(code, axum::http::StatusCode::ACCEPTED, "{said}");
+    assert_eq!(d.dispatch().await.0, axum::http::StatusCode::ACCEPTED, "a person's as before");
 }
 
 #[tokio::test]
@@ -684,6 +725,7 @@ async fn a_spawn_only_key_cannot_run_a_dispatcher_preset() {
     let ran = cctui_server_sessions::routes::presets::run(
         State(p.state.clone()),
         Extension(p.ctx(&[Scope::Spawn])),
+        None,
         Path(id),
         axum::http::HeaderMap::new(),
     )

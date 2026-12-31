@@ -1,13 +1,14 @@
 //! Machines kept to themselves (`machines.isolated`).
 //!
 //! Nothing passes between such a machine and any other through an agent: its key
-//! reaches only [`machine_route`], and no session tool crosses its border in
-//! either direction. The person's own page, their schedules and the programs that
-//! start work there are untouched.
+//! and those of the other machines beside it reach only [`machine_route`], and no
+//! session tool crosses its border in either direction. The person's own page,
+//! their schedules and the programs that start work there are untouched.
 
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::auth::AuthContext;
 use crate::error::AppError;
 
 /// What a tool answers at the border, from either side of it.
@@ -18,6 +19,15 @@ pub const APART: &str = "one of the two machines is kept to itself: its sessions
 /// What the key of an isolated machine is told outside its routes.
 const CLOSED: &str = "this machine is kept to itself: its key reaches only its own sessions, on \
      the routes its daemon needs";
+
+/// What the key of another machine is told there while one is isolated.
+const BESIDE: &str = "another machine of this person is kept to itself, so a machine's key reaches \
+     only the sessions of its own, on the routes its daemon needs. Only the person can change \
+     that, in the other machine's settings. Don't look for another way; tell them if you need it.";
+
+/// What a machine's key is told about a session of another machine.
+const ELSEWHERE: &str = "that session doesn't run on this machine: a machine's key acts only as \
+     the sessions of its own";
 
 /// SQL: the machines `$a` and `$b` are two, or one is unknown, and an isolated
 /// one is among them.
@@ -48,12 +58,23 @@ macro_rules! place_of {
     };
 }
 
-#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine))]
-pub async fn is_isolated(pool: &PgPool, machine: Uuid) -> sqlx::Result<bool> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM machines WHERE id = $1 AND isolated)")
-        .bind(machine)
-        .fetch_one(pool)
-        .await
+/// Whether the machine of this key is isolated, and whether another is that its
+/// user owns or was ever given: sessions there outlive a grant.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+async fn isolated_here_or_beside(pool: &PgPool, ctx: &AuthContext) -> sqlx::Result<(bool, bool)> {
+    sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM machines WHERE id = $1 AND isolated), \
+                EXISTS (SELECT 1 FROM machines iso \
+                         WHERE iso.isolated AND iso.id IS DISTINCT FROM $1 \
+                           AND (iso.user_id = $2 \
+                                OR EXISTS (SELECT 1 FROM resource_shares g \
+                                            WHERE g.resource_type = 'machine' \
+                                              AND g.resource_id = iso.id AND g.grantee_id = $2)))",
+    )
+    .bind(ctx.machine_id)
+    .bind(ctx.user_id)
+    .fetch_one(pool)
+    .await
 }
 
 #[tracing::instrument(target = "otel", skip_all)]
@@ -93,7 +114,7 @@ pub async fn refuse_apart_sessions(
     if apart { Err(AppError::forbidden(APART)) } else { Ok(()) }
 }
 
-/// Where the key of an isolated machine may go.
+/// Where the key of a machine may go once it or one beside it is isolated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MachineRoute<'a> {
     Denied,
@@ -128,7 +149,7 @@ const SESSION_CALLS: &[&str] = &[
 ];
 
 /// The routes a daemon needs. Everything not named here is denied to an isolated
-/// machine, routes added later included.
+/// machine and to those beside it, routes added later included.
 #[must_use]
 pub fn machine_route<'a>(method: &http::Method, path: &'a str) -> MachineRoute<'a> {
     let segments: Vec<&str> = path.split('/').skip(1).collect();
@@ -158,33 +179,60 @@ pub fn machine_route<'a>(method: &http::Method, path: &'a str) -> MachineRoute<'
     }
 }
 
+/// What `cctui-admin skills` calls with the key of its machine. None of it tells
+/// of a session or reaches one.
+fn skill_route(method: &http::Method, path: &str) -> bool {
+    matches!(*method, http::Method::GET | http::Method::PUT)
+        && path
+            .strip_prefix("/api/v1/skills/")
+            .is_some_and(|name| !name.is_empty() && !name.contains(['/', '%']))
+}
+
 /// The session a daemon route acts as, whatever the call.
 fn acts_as(path: &str) -> Option<&str> {
     path.strip_prefix("/api/v1/daemon/sessions/")?.split('/').next().filter(|id| !id.is_empty())
 }
 
-/// Holds the key of `machine` to its side of the border: an isolated machine to
-/// [`machine_route`], and every other one away from an isolated one's sessions.
-#[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine))]
+/// Holds a machine's key to the sessions it may act as, its own machine's: they
+/// can hold more rights than any session there.
+///
+/// And to its side of the border: an isolated machine keeps to [`machine_route`],
+/// and so does every other one beside it, which leaves no session to look up. An
+/// ordinary route may name one in its path, its query or its body, or list all.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub(crate) async fn admit(
     pool: &PgPool,
-    machine: Uuid,
+    ctx: &AuthContext,
     method: &http::Method,
     path: &str,
 ) -> Result<(), AppError> {
+    let machine = ctx.machine_id;
     let session = match machine_route(method, path) {
         MachineRoute::Open => return Ok(()),
         MachineRoute::Session(id) => id,
-        MachineRoute::Own(id) if Uuid::parse_str(id).is_ok_and(|id| id == machine) => return Ok(()),
+        MachineRoute::Own(id) if Uuid::parse_str(id).is_ok_and(|id| machine == Some(id)) => {
+            return Ok(());
+        }
         MachineRoute::Own(_) | MachineRoute::Denied => {
-            if is_isolated(pool, machine).await? {
-                tracing::warn!(%machine, %method, path, "refused at the border of an isolated machine");
-                return Err(AppError::forbidden(CLOSED));
-            }
-            let Some(id) = acts_as(path) else { return Ok(()) };
-            id
+            let why = match isolated_here_or_beside(pool, ctx).await? {
+                (true, _) => CLOSED,
+                (false, true) if !skill_route(method, path) => BESIDE,
+                (false, _) => match acts_as(path) {
+                    // The router decodes the id, the lookup below would not.
+                    Some(id) if id.contains('%') => ELSEWHERE,
+                    Some(id) => return own_session(pool, machine, id).await,
+                    None => return Ok(()),
+                },
+            };
+            tracing::warn!(?machine, %method, path, "a machine's key was refused");
+            return Err(AppError::forbidden(why));
         }
     };
+    own_session(pool, machine, session).await
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session))]
+async fn own_session(pool: &PgPool, machine: Option<Uuid>, session: &str) -> Result<(), AppError> {
     let (isolated, place, known): (bool, Option<Uuid>, bool) = sqlx::query_as(concat!(
         "SELECT EXISTS (SELECT 1 FROM machines WHERE id = $1 AND isolated), ",
         place_of!(),
@@ -197,24 +245,22 @@ pub(crate) async fn admit(
     .bind(session)
     .fetch_one(pool)
     .await?;
-    let refused = if isolated {
-        // An id no table knows has nothing bound to it that could leak.
-        known && place != Some(machine)
-    } else {
-        place.is_some() && machines_apart(pool, Some(machine), place).await?
-    };
-    if refused {
-        tracing::warn!(%machine, %session, "refused at the border of an isolated machine");
-        return Err(AppError::forbidden(APART));
+    // An id no table knows has nothing bound to it that could leak. One without a
+    // machine is from before that was recorded.
+    let foreign = if isolated { known } else { place.is_some() };
+    if !foreign || place == machine {
+        return Ok(());
     }
-    Ok(())
+    let why = if machines_apart(pool, machine, place).await? { APART } else { ELSEWHERE };
+    tracing::warn!(?machine, %session, "a machine's key named a session of another machine");
+    Err(AppError::forbidden(why))
 }
 
 #[cfg(test)]
 mod tests {
     use http::Method;
 
-    use super::{MachineRoute, acts_as, machine_route};
+    use super::{MachineRoute, acts_as, machine_route, skill_route};
 
     #[test]
     fn only_plain_daemon_paths_are_open() {
@@ -251,5 +297,27 @@ mod tests {
         assert_eq!(acts_as("/api/v1/daemon/sessions/s-1/new-thing"), Some("s-1"));
         assert_eq!(acts_as("/api/v1/daemon/ws"), None);
         assert_eq!(acts_as("/api/v1/sessions/s-1"), None);
+    }
+
+    #[test]
+    fn only_the_calls_about_skills_stay_open_beside_an_isolated_machine() {
+        let (get, put) = (Method::GET, Method::PUT);
+        for (method, path) in [
+            (&get, "/api/v1/skills/index"),
+            (&get, "/api/v1/skills/deploy"),
+            (&put, "/api/v1/skills/deploy"),
+        ] {
+            assert!(skill_route(method, path), "{method} {path}");
+        }
+        for (method, path) in [
+            (&Method::POST, "/api/v1/skills/deploy"),
+            (&get, "/api/v1/skills"),
+            (&get, "/api/v1/skills/a/b"),
+            (&get, "/api/v1/skills/"),
+            (&get, "/api/v1/skills/a%2Fb"),
+            (&get, "/api/v1/sessions"),
+        ] {
+            assert!(!skill_route(method, path), "{method} {path}");
+        }
     }
 }
