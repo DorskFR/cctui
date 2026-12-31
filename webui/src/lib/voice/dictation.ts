@@ -52,6 +52,8 @@ export class Dictation {
 	private chunks: Blob[] = [];
 	private stream: MediaStream | null = null;
 	private wanted = false;
+	/** The latest start: a microphone that opens for an earlier one is closed. */
+	private run = 0;
 	private lastLevel = 0;
 	private readonly device: () => { micId?: string; language?: string };
 	private readonly onlevel?: (level: number) => void;
@@ -99,6 +101,7 @@ export class Dictation {
 	async start() {
 		if (this.recorder || this.wanted) return;
 		this.wanted = true;
+		const run = ++this.run;
 		dictates(this, true);
 		this.voicedTicks = 0;
 		this.whisperedTicks = 0;
@@ -110,13 +113,15 @@ export class Dictation {
 		try {
 			stream = await echo.open(this.device().micId);
 		} catch (e) {
+			if (run !== this.run) return;
 			this.wanted = false;
 			dictates(this, false);
 			this.closeMeter();
 			throw e;
 		}
-		if (!this.wanted) {
+		if (!this.wanted || run !== this.run) {
 			for (const t of stream.getTracks()) t.stop();
+			if (run !== this.run) return;
 			dictates(this, false);
 			this.closeMeter();
 			return;

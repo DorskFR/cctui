@@ -74,13 +74,17 @@ function wav(samples: Float32Array, rate: number): Blob {
 const MAKE_MS = 20_000;
 /** In whisper mode the room is quiet. */
 const QUIET = 0.5;
+/** A word of unknown length is over by then. */
+const WORD_S = 3;
+/** A phone may pause it for good: it counts as over this long after it should be. */
+const LATE_MS = 1000;
 
 /** "Muted" and "Unmuted", said by the page: made once for each voice and then
  *  kept, so that saying one waits for nothing. */
 export class MuteWords {
 	private readonly making = new Set<string>();
 	private readonly made = new Map<string, Made>();
-	private current: { audio: AudioLike; made: Made; end: () => void } | null = null;
+	private current: { audio: AudioLike; made: Made; late: ReturnType<typeof setTimeout>; end: () => void } | null = null;
 	private readonly opts: MuteWordsOptions;
 
 	constructor(opts: MuteWordsOptions) {
@@ -141,7 +145,9 @@ export class MuteWords {
 		const over = () => {
 			if (this.current?.audio === audio) this.stop();
 		};
-		this.current = { audio, made, end: ended };
+		const long = made.sound ? made.sound.levels.length * ENVELOPE_HOP_S : WORD_S;
+		const late = setTimeout(over, (long / audio.playbackRate) * 1000 + LATE_MS);
+		this.current = { audio, made, late, end: ended };
 		audio.onended = over;
 		audio.onerror = over;
 		void audio.play().catch(over);
@@ -152,6 +158,7 @@ export class MuteWords {
 		const { current } = this;
 		if (!current) return;
 		this.current = null;
+		clearTimeout(current.late);
 		releaseAudio(current.audio);
 		current.end();
 	}

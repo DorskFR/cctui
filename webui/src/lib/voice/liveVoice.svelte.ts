@@ -63,6 +63,8 @@ const SOMEONE_FRAMES = 4;
 /** How long the microphone opened again waits for the old one to close: the
  *  phone keeps its audio mode while any is open. */
 const MIC_CLOSE_MS = 1000;
+/** Between two attempts to open a microphone that was open before in the call. */
+export const MIC_RETRY_MS = 5000;
 /** A pause this long ends what is said by the page: speech after it is the user's. */
 const WORD_PAUSE_MS = 150;
 /** The room as it was in the last second nobody talked: louder than this share
@@ -309,6 +311,10 @@ export class LiveVoice {
 	private ticket: string | null = null;
 	/** The session moved to by hand, which then says at once what it has. */
 	private picked: string | null = null;
+	/** Utterances said before that and not dealt with yet: they are not for it. */
+	private pickedAfter = 0;
+	/** The reply was cut while no connection could tell the server. */
+	private owedCut: 'interrupt' | 'skip' | null = null;
 	/** The server asked whom a message is for, and lets go of it once it has
 	 *  dealt with an answer. */
 	private question: 'open' | 'answered' | null = null;
@@ -423,6 +429,13 @@ export class LiveVoice {
 	/** Since when the detector has been opening the microphone; 0 if it was
 	 *  refused, after which the detector never opens it again. */
 	private micAskedAt: number | null = null;
+	/** The microphone was open in this call: that it cannot be now ends nothing. */
+	private hadMic = false;
+	/** It could not be opened again, and is tried from then on; null while it can. */
+	private micRetryAt: number | null = null;
+	/** The user was not told yet that the microphone is on, or cannot be. */
+	private owesOn = false;
+	private owesOff = false;
 	/** Bumped by each start and end. */
 	private run = 0;
 	private socket: SocketLike | null = null;
@@ -560,8 +573,7 @@ export class LiveVoice {
 		this.transcript = '';
 		this.server = 'connecting';
 		this.status = 'connecting';
-		this.minGen = 1;
-		this.lineGen = 0;
+		this.owedCut = null;
 		this.language = this.deps.prefs().language;
 		this.whisper = this.deps.prefs().mode === 'whisper';
 		this.chunker.setWhole(this.whisper);
@@ -576,6 +588,7 @@ export class LiveVoice {
 		this.clock = setInterval(() => {
 			this.reconnect();
 			this.letSpeakUp();
+			if (!this.muted && this.micRetryAt !== null && Date.now() >= this.micRetryAt) this.renewMic();
 		}, CHECK_MS);
 		const release = await this.deps.wakeLock();
 		if (this.run === run) this.releaseWakeLock = release;
@@ -587,6 +600,8 @@ export class LiveVoice {
 		sock.binaryType = 'arraybuffer';
 		this.line = null;
 		this.heardLine = null;
+		this.minGen = 1;
+		this.lineGen = 0;
 		this.socket = sock;
 		this.attemptAt = Date.now();
 		this.resuming = false;
@@ -709,7 +724,7 @@ export class LiveVoice {
 		if (news > 0) {
 			if (this.question !== 'open') this.tell('sent');
 			if (this.question === 'answered') this.closeQuestion();
-			this.undelivered.splice(0, news);
+			this.dealtOff(news);
 			this.dealt = utterances;
 			this.tellWriting();
 		}
@@ -720,11 +735,21 @@ export class LiveVoice {
 		if (this.retry) clearTimeout(this.retry.timer);
 		this.retry = null;
 		this.resuming = false;
-		this.minGen = 1;
-		this.lineGen = 0;
 		this.delivered = 0;
+		if (this.micRetryAt !== null) this.micRetryAt = 0;
 		this.loseQuestion();
-		for (const u of this.undelivered) for (const data of u.messages) this.push(sock, data);
+		if (this.owedCut) {
+			this.send({ type: this.owedCut });
+			this.owedCut = null;
+			this.minGen = 2;
+		}
+		const { picked, pickedAfter } = this;
+		const pick = () => picked && picked !== this.sessionId && this.send({ type: 'focus', session_id: picked });
+		this.undelivered.forEach((u, i) => {
+			if (i === pickedAfter) pick();
+			for (const data of u.messages) this.push(sock, data);
+		});
+		if (pickedAfter >= this.undelivered.length) pick();
 		if (this.opening) this.push(sock, this.opening);
 		if (this.undelivered.length) this.lastSentAt = Date.now();
 		// A server from before commands cannot hear "unmute".
@@ -885,7 +910,7 @@ export class LiveVoice {
 						deal(msg.utterances - counted);
 						counted = msg.utterances;
 						this.dealtWith(msg);
-						if (!msg.sent) this.deps.notSent?.();
+						if (!msg.sent && !msg.quiet) this.deps.notSent?.();
 						break;
 					case 'undelivered':
 						if (!msg.turn_id) write(false);
@@ -1003,9 +1028,13 @@ export class LiveVoice {
 			this.gate.speechEnd();
 			this.hearing = false;
 			this.level = 0;
-		} else if (this.staleMic) this.restartMic();
+			this.owesOn = false;
+			if (!known) this.tellMuted(true);
+			return;
+		}
+		this.owesOn = this.owesOff = true;
+		if (this.staleMic) this.restartMic();
 		else void this.unmuteMic();
-		if (!known) this.tellMuted(muted);
 	}
 
 	private notHeard() {
@@ -1191,14 +1220,15 @@ export class LiveVoice {
 	}
 
 	private async unmuteMic() {
-		if (this.micAskedAt !== null && Date.now() - this.micAskedAt >= MIC_WAIT_MS) return this.renewMic();
+		const stuck = this.micAskedAt !== null && Date.now() - this.micAskedAt >= MIC_WAIT_MS;
+		if (stuck || this.micRetryAt !== null) return this.renewMic();
 		this.awaitMic();
 		const { vad } = this;
 		if (!vad) return;
 		try {
 			await this.openMic(vad);
 		} catch {
-			if (this.vad === vad && !this.muted) this.mic = 'unavailable';
+			if (this.vad === vad && !this.muted) this.micGone();
 		}
 	}
 
@@ -1212,13 +1242,24 @@ export class LiveVoice {
 		}
 		if (this.vad !== vad) return;
 		this.micAskedAt = null;
+		this.hadMic = true;
 		this.micSettled();
+		if (!this.owesOn || this.muted) return;
+		this.owesOn = false;
+		this.tellMuted(false);
+	}
+
+	/** Whoever unmutes without looking hears that nobody hears them. */
+	private micGone() {
+		this.mic = 'unavailable';
+		if (this.owesOn && this.owesOff && this.deps.prefs().muteCue !== 'none') this.play('unsent', this.pitch);
+		this.owesOff = false;
 	}
 
 	private awaitMic() {
 		this.micSettled();
 		this.mic = 'opening';
-		const timer = setTimeout(() => (this.mic = 'unavailable'), MIC_WAIT_MS);
+		const timer = setTimeout(() => this.micGone(), MIC_WAIT_MS);
 		const page = globalThis.document;
 		const seen = () => {
 			if (page.visibilityState === 'visible') this.renewMic();
@@ -1241,6 +1282,7 @@ export class LiveVoice {
 		const closed = this.vad?.destroy();
 		this.vad = null;
 		this.micAskedAt = null;
+		this.micRetryAt = null;
 		if (!this.muted) this.awaitMic();
 		const wait = closed && closeMs ? Promise.race([closed, new Promise<void>((r) => setTimeout(r, closeMs))]) : null;
 		void this.startMic(wait);
@@ -1413,6 +1455,7 @@ export class LiveVoice {
 	focus(sessionId: string) {
 		if (!this.several || sessionId === this.sessionId) return;
 		this.picked = sessionId;
+		this.pickedAfter = this.undelivered.filter((u) => u.over).length;
 		this.send({ type: 'focus', session_id: sessionId });
 	}
 
@@ -1533,7 +1576,7 @@ export class LiveVoice {
 		this.endAwait();
 		this.cutOff();
 		this.minGen = Math.max(this.minGen, this.lineGen) + 1;
-		this.send({ type: 'interrupt' });
+		this.cutReply('interrupt');
 	}
 
 	private mode(): VoiceClientMsg {
@@ -1583,6 +1626,9 @@ export class LiveVoice {
 					},
 					onFrame: (frame, prob) => {
 						if (current()) this.onFrame(frame, prob);
+					},
+					onLost: () => {
+						if (current()) this.micChanged();
 					}
 				},
 				{ endOfTurnMs: this.deps.prefs().endOfTurnMs, whisper: this.whisper }
@@ -1596,7 +1642,15 @@ export class LiveVoice {
 			else await this.openMic(vad);
 			if (current() && this.status === 'connecting') this.setServer('listening');
 		} catch (e) {
-			if (current()) this.fail(e instanceof Error ? e.message : 'microphone unavailable');
+			if (!current()) return;
+			if (!this.hadMic) return this.fail(e instanceof Error ? e.message : 'microphone unavailable');
+			void this.vad?.destroy();
+			this.vad = null;
+			this.micSettled();
+			// Asking again after a refusal could open the browser's question each time.
+			const refused = (e as Error | null)?.name === 'NotAllowedError';
+			this.micRetryAt = refused ? Number.POSITIVE_INFINITY : Date.now() + MIC_RETRY_MS;
+			if (!this.muted) this.micGone();
 		}
 	}
 
@@ -2026,7 +2080,7 @@ export class LiveVoice {
 				this.deps.player.end(msg.line_id);
 				break;
 			case 'delivered':
-				this.undelivered.splice(0, msg.utterances - this.delivered);
+				this.dealtOff(msg.utterances - this.delivered);
 				this.dealt += msg.utterances - this.delivered;
 				this.delivered = msg.utterances;
 				if (msg.sent) this.heard = [];
@@ -2173,7 +2227,17 @@ export class LiveVoice {
 	private dropHeld() {
 		this.cutOff();
 		this.minGen = Math.max(this.minGen, this.lineGen) + 1;
-		this.send({ type: 'skip' });
+		this.cutReply('skip');
+	}
+
+	private cutReply(how: 'interrupt' | 'skip') {
+		if (this.socket?.readyState === 1) this.send({ type: how });
+		else if (this.owedCut !== 'interrupt') this.owedCut = how;
+	}
+
+	private dealtOff(utterances: number) {
+		this.undelivered.splice(0, utterances);
+		this.pickedAfter = Math.max(0, this.pickedAfter - utterances);
 	}
 
 	private setServer(state: LiveStatus) {
@@ -2242,7 +2306,8 @@ export class LiveVoice {
 		if (typeof data !== 'string') u.bytes += data.byteLength;
 		let bytes = this.undelivered.reduce((n, { bytes }) => n + bytes, 0);
 		while (bytes > BACKLOG_BYTES && this.undelivered.length > 1) {
-			bytes -= this.undelivered.shift()?.bytes ?? 0;
+			bytes -= this.undelivered[0].bytes;
+			this.dealtOff(1);
 			this.dealt++;
 			if (!this.retry) this.delivered++;
 		}
@@ -2277,7 +2342,9 @@ export class LiveVoice {
 		if (this.clock) clearInterval(this.clock);
 		this.clock = null;
 		this.micSettled();
-		this.micAskedAt = null;
+		this.micAskedAt = this.micRetryAt = null;
+		this.hadMic = this.owesOn = false;
+		this.owedCut = null;
 		this.vad?.destroy();
 		this.vad = null;
 		this.staleMic = false;

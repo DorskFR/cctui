@@ -6,7 +6,7 @@ import {
 import { Message } from '@ricky0123/vad-web/dist/messages.js';
 import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_VOICE } from '#lib/settings.svelte.ts';
-import { configureOrt, createVad, oneAtATime, type OrtEnvLike, restInSilence, SILENT_RMS, vadTiming } from './vad';
+import { closes, configureOrt, createVad, oneAtATime, type OrtEnvLike, restInSilence, SILENT_RMS, vadTiming } from './vad';
 
 describe('configureOrt', () => {
 	it('pins a single wasm thread when the page is not cross-origin isolated', () => {
@@ -279,4 +279,21 @@ describe('opening and closing the microphone', () => {
 		const denied = oneAtATime({ ...mic, start: () => Promise.reject(new Error('denied')) });
 		await expect(denied.start()).rejects.toThrow('denied');
 	});
+});
+
+it('closes the microphone though the library broke off its start and can close nothing', async () => {
+	const track = { stop: vi.fn() };
+	const close = vi.fn(async () => {});
+	const broken = {
+		start: async () => {},
+		pause: async () => {},
+		destroy: async () => {
+			throw new Error('MicVAD has null stream, audio context, or processor adapter');
+		}
+	};
+	const inside = { _audioContext: { state: 'running', close } as unknown as AudioContext };
+	const vad = oneAtATime(closes(broken, inside, () => ({ getTracks: () => [track] }) as unknown as MediaStream));
+	await vad.destroy();
+	expect(track.stop).toHaveBeenCalledOnce();
+	expect(close).toHaveBeenCalledOnce();
 });

@@ -12,6 +12,8 @@ export interface AudioLike {
 	currentTime?: number;
 	onended: ((ev: Event) => void) | null;
 	onerror: ((ev: Event | string) => void) | null;
+	onpause?: ((ev: Event) => void) | null;
+	readonly ended?: boolean;
 	play(): Promise<void>;
 	pause(): void;
 	preload?: string;
@@ -24,6 +26,7 @@ export interface AudioLike {
 export function releaseAudio(a: AudioLike) {
 	a.onended = null;
 	a.onerror = null;
+	a.onpause = null;
 	a.pause();
 	if (a.removeAttribute) {
 		a.removeAttribute('src');
@@ -47,6 +50,11 @@ export interface PlayerOptions {
 
 /** A position that stays the same for longer says little about what sounds. */
 const POSITION_STUCK_MS = 150;
+
+/** A line paused by the system for a moment, as while a timer rings, goes on by
+ *  itself. After a pause button, or begun during a phone call, it never does: then
+ *  it is tried again this often. Sooner, it would talk over the timer. */
+export const RESUME_MS = 10_000;
 
 /** The next line, loaded while the one before still plays: on a busy computer loading
  *  it only then leaves a hole between two sentences. */
@@ -74,6 +82,7 @@ export class SpeechPlayer {
 	private ready: Ready | null = null;
 	private unlocked = false;
 	private held = false;
+	private again: ReturnType<typeof setTimeout> | undefined;
 	private readonly idleListeners = new Set<(idle: boolean) => void>();
 	private readonly opts: PlayerOptions;
 
@@ -207,8 +216,23 @@ export class SpeechPlayer {
 		a.playbackRate = this.opts.speed?.() ?? 1;
 		a.onended = () => this.finished(a);
 		a.onerror = () => this.finished(a);
-		void a.play().catch(() => this.finished(a));
+		a.onpause = () => this.goOn(a);
+		void a.play().catch((e) => this.refused(a, e));
 		this.prepare();
+	}
+
+	private refused(a: AudioLike, e: unknown) {
+		if ((e as Error | null)?.name === 'AbortError') this.goOn(a);
+		else this.finished(a);
+	}
+
+	/** Not for a pause of ours, nor the one that comes with the end. */
+	private goOn(a: AudioLike) {
+		if (this.current !== a || a.ended) return;
+		clearTimeout(this.again);
+		this.again = setTimeout(() => {
+			if (this.current === a) void a.play().catch((e) => this.refused(a, e));
+		}, RESUME_MS);
 	}
 
 	private load(blob: Blob): Ready {

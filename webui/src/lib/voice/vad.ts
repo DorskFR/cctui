@@ -14,6 +14,8 @@ export interface VadCallbacks {
 	onMisfire(): void;
 	/** Every 16 kHz mono frame, speaking or not, with its speech probability. */
 	onFrame(frame: Float32Array, speechProb: number): void;
+	/** The microphone went away by itself: unplugged, or taken. */
+	onLost?(): void;
 }
 
 export interface VadHandle {
@@ -150,6 +152,21 @@ function restsWhenPaused(vad: Mic, inside: Inside): Mic {
 	};
 }
 
+/** Once the library failed halfway through a start, it closes nothing any more. */
+export const closes = (vad: Mic, inside: Pick<Inside, '_audioContext'>, stream: () => MediaStream | undefined): Mic => ({
+	start: () => vad.start(),
+	pause: () => vad.pause(),
+	destroy: async () => {
+		try {
+			await vad.destroy();
+		} finally {
+			for (const track of stream()?.getTracks() ?? []) track.stop();
+			const engine = inside._audioContext;
+			if (engine && engine.state !== 'closed') await engine.close().catch(() => {});
+		}
+	}
+});
+
 /** Silero judges a frame beside what it heard before: after loud speech a soft
  *  answer scores as silence, for many seconds. The library forgets only when
  *  paused, and offers no other way. */
@@ -161,7 +178,12 @@ export const createVad = async (
 	micId?: string
 ): Promise<VadHandle> => {
 	const { MicVAD } = await import('@ricky0123/vad-web');
-	const open = () => echo.open(micId, opts.whisper);
+	let stream: MediaStream | undefined;
+	const open = async () => {
+		stream = await echo.open(micId, opts.whisper);
+		for (const track of stream.getTracks()) track.addEventListener('ended', () => cb.onLost?.());
+		return stream;
+	};
 	const vad = await MicVAD.new({
 		getStream: open,
 		resumeStream: open,
@@ -187,5 +209,5 @@ export const createVad = async (
 	// A whisper can be as quiet as the room.
 	if (!opts.whisper && inside.frameProcessor)
 		inside.frameProcessor.modelProcessFunc = restInSilence(inside.frameProcessor.modelProcessFunc);
-	return oneAtATime(restsWhenPaused(vad, inside));
+	return oneAtATime(restsWhenPaused(closes(vad, inside, () => stream), inside));
 };

@@ -1497,6 +1497,10 @@ describe('LiveVoice reconnect', () => {
 		expect(sock.texts()).toEqual([expect.objectContaining({ type: 'mode' })]);
 		expect(h.voice.status).toBe('listening');
 		expect(h.voice.muted).toBe(true);
+		h.voice.setMuted(false);
+		sock.drop();
+		back(h);
+		vi.advanceTimersByTime(3000);
 		expect(h.opened).toHaveLength(1);
 		expect(h.vad.destroy).not.toHaveBeenCalled();
 	});
@@ -1536,6 +1540,23 @@ describe('LiveVoice reconnect', () => {
 		third.frame({ type: 'delivered', utterances: 1, sent: true });
 		third.drop();
 		expect(kinds(back(h).sent)).toEqual(['mode']);
+	});
+
+	it('tells the next connection that a reply was cut while there was none', async () => {
+		const h = await live();
+		h.socket?.drop();
+		h.voice.stopReading();
+		h.voice.interrupt();
+		h.voice.stopReading();
+		const sock = back(h);
+		const cuts = () => types(sock).filter((t) => t === 'interrupt' || t === 'skip');
+		expect(cuts()).toEqual(['interrupt']);
+		sock.frame({ type: 'speak_start', line_id: '1-1', text: 'Of the reply that was cut.' });
+		expect(h.player.begin).not.toHaveBeenCalled();
+		sock.frame({ type: 'speak_start', line_id: '2-1', text: 'The next.' });
+		expect(h.player.begin).toHaveBeenCalledWith('2-1');
+		sock.drop();
+		expect(types(back(h))).not.toContain('interrupt');
 	});
 
 	it('finishes on the new connection an utterance that began on the old one', async () => {
@@ -2386,6 +2407,31 @@ describe('LiveVoice with several sessions', () => {
 			expect(h.socket?.asked('focus')).toEqual(multi ? [{ type: 'focus', session_id: 'b' }] : []);
 			h.voice.stop();
 		}
+	});
+
+	it('picks the session tapped while there was no connection, after what was said before the tap', async () => {
+		vi.useFakeTimers();
+		const h = harness({ multi: true });
+		await h.voice.start('a');
+		h.socket?.open();
+		await h.settle();
+		h.socket?.drop();
+		const say = (ms: number) => {
+			h.cb?.onSpeechStart();
+			hears(h.cb, ms, 0.2, 0.9);
+			h.cb?.onSpeechEnd();
+		};
+		say(320);
+		h.voice.focus('b');
+		say(640);
+		vi.advanceTimersByTime(RETRY_MS[0]);
+		h.socket?.open();
+		const order = (h.socket?.log ?? []).map((d) => (typeof d === 'string' ? JSON.parse(d).type : d.byteLength));
+		const said = order.filter((o) => o === 'focus' || typeof o === 'number');
+		expect(said.slice(0, 2)).toEqual([640, 'focus']);
+		expect(said.slice(2).reduce((sum, bytes) => sum + bytes, 0)).toBe(1280);
+		h.voice.stop();
+		vi.useRealTimers();
 	});
 
 	it('goes on with the session the server moved to, there after a reconnect too', async () => {
