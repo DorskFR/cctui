@@ -281,7 +281,10 @@ function entryHtml({ role, text }: Entry, opts: ExportOpts): string {
     case "summary":
       return escapeHtml(text);
     default:
-      return renderMarkdown(text, { tables: opts.prettyTables });
+      return renderMarkdown(text, {
+        tables: opts.prettyTables,
+        own: role === "user",
+      });
   }
 }
 
@@ -396,7 +399,15 @@ code{font-family:var(--font-mono)}
 .md-code{color:var(--md-code);background:var(--md-code-bg);padding:0 4px;border-radius:3px}
 .md-h{display:block;font-weight:700;color:var(--md-heading);margin-top:6px}
 .md-quote{margin:0;border-left:2px solid var(--c-border);padding-left:8px;color:var(--c-text-faint)}
-.md-li{display:block;padding-left:8px}
+.md-list{margin:0;padding:0;list-style:none}
+.md-li{position:relative;padding-left:1.4em}
+ol>.md-li{padding-left:1.8em}
+ol>.md-wide{padding-left:2.6em}
+.md-gap{margin-top:.8em}
+.md-mark{position:absolute;left:0;color:var(--c-text-muted)}
+.md-hr{border:0;border-top:1px solid var(--c-border);margin:12px 0}
+.md-table{display:block;max-width:100%;overflow-x:auto;border-collapse:collapse;margin:6px 0}
+.md-table th,.md-table td{border:1px solid var(--c-border);padding:3px 8px;text-align:left;vertical-align:top}
 .md-meta-tag{color:var(--c-text-faint);font-style:italic}
 strong{color:var(--md-strong)}
 a{color:var(--c-blue)}

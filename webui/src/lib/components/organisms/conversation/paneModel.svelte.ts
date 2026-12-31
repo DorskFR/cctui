@@ -397,4 +397,7 @@ export class PaneModel extends PaneInputsHolder {
 		if (this.archived) return;
 		void this.composer?.insertQuote(selection ?? lineMarkdown(ln));
 	};
+	quoteText = (markdown: string) => {
+		void this.composer?.insertQuote(markdown);
+	};
 }

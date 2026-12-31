@@ -253,6 +253,7 @@
 				pluginActionsFor={(ln) => plugins.actionsFor(ln)}
 				onpluginaction={(a) => plugins.openWith(a.pluginId, a.params)}
 				onquote={p.quoteLine}
+				onreply={archived ? undefined : p.quoteText}
 				onspeak={voice.caps.tts ? voice.speak : undefined}
 				speakingKey={voice.speakingKey}
 				sounding={voice.sounding}

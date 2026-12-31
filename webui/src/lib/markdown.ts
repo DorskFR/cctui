@@ -6,6 +6,13 @@
  */
 
 import { escapeHtml, highlightCode, stripAnsi } from "#lib/highlight.ts";
+import {
+  emphasis,
+  emphasisByBlock,
+  layout,
+  replaceTables,
+  type SingleStar,
+} from "#lib/markdownInline.ts";
 import { m } from "#lib/paraglide/messages.js";
 
 export { escapeHtml, stripAnsi };
@@ -60,17 +67,13 @@ function codeBlockHtml(body: string, langAttr: string): string {
 
 // ── Markdown ────────────────────────────────────────────────────────────────
 
-// Sentinels for the autolink protect/restore pass — control chars that never
-// survive into source text (stripAnsi runs once up front in renderMarkdown) and
-// are fully balanced within `autolinkUrls`, so they never leak into the output.
-const AUTO_L = "\x0E";
-const AUTO_R = "\x0F";
-
 // A URL stops at a placeholder: swallowing one would restore a whole tag
 // inside an href and let the text inject attributes.
-const SENTINELS = `${BLOCK_L}${BLOCK_R}${AUTO_L}${AUTO_R}`;
+const SENTINELS = `${BLOCK_L}${BLOCK_R}`;
+const HELD = new RegExp(`${BLOCK_L}s(\\d+)${BLOCK_R}`, "g");
+const HELD_ALONE = new RegExp(`^${BLOCK_L}s(\\d+)${BLOCK_R}$`);
 const BARE_URL = new RegExp(
-  `\\bhttps?:\\/\\/(?:&amp;|[^\\s&<>"${SENTINELS}])+`,
+  `(?<![A-Za-z0-9])https?:\\/\\/(?:&amp;|[^\\s&<>"${SENTINELS}])+`,
   "g",
 );
 const MD_LINK = new RegExp(
@@ -78,47 +81,43 @@ const MD_LINK = new RegExp(
   "g",
 );
 
-// Turn bare http(s) URLs into clickable links. Runs LAST in inlineMd, after the
-// `[text](url)` and inline-code passes, so it can protect already-linked URLs
-// and code spans from being re-linked. Operates on already-escaped text, where a
-// URL's `&` shows as `&amp;`: that entity is allowed mid-URL (query strings),
-// while the other entities (`&lt;`/`&gt;`/`&quot;`) terminate the match so a
-// trailing escaped delimiter isn't swallowed into the href.
-function autolinkUrls(s: string): string {
-  const saved: string[] = [];
-  const stash = (html: string) => `${AUTO_L}${saved.push(html) - 1}${AUTO_R}`;
-  // Keep existing anchors and inline-code spans out of the autolinker.
-  s = s.replace(
-    /<a\b[^>]*>[\s\S]*?<\/a>|<code\b[^>]*>[\s\S]*?<\/code>/g,
-    stash,
-  );
-  s = s.replace(BARE_URL, (raw) => {
-    let url = raw;
-    let trail = "";
-    // Trailing sentence punctuation usually isn't part of the URL.
-    const punct = url.match(/[.,;:!?]+$/);
-    if (punct) {
-      trail = punct[0];
-      url = url.slice(0, -trail.length);
-    }
-    // A closing bracket with no matching opener inside the URL is sentence
-    // punctuation too (e.g. "(see https://x.com)"); keep balanced ones
-    // (e.g. Wikipedia "..._(disambiguation)").
-    const close = url.slice(-1);
+const CLOSING = /[.,;:!?*~]+$/;
+const CLOSING_ITALIC = /[.,;:!?*~_]+$/;
+const ITALIC_OPEN = /(?:^|[^\p{L}\p{N}_])_+(?:\S[^\n]*)?$/u;
+
+// Where a bare URL ends: sentence punctuation and closing markers after it
+// aren't part of it, nor is a closing bracket with no opener inside (keeps
+// "..._(disambiguation)", drops the ")" of "(see https://x.com)"). `before` is
+// the line up to it: `_` ends a URL only where one was opened.
+function urlEnd(raw: string, before: string): number {
+  const closing = ITALIC_OPEN.test(before) ? CLOSING_ITALIC : CLOSING;
+  let url = raw;
+  for (;;) {
+    let next = url.replace(closing, "");
+    const close = next.slice(-1);
     if (
       (close === ")" || close === "]") &&
-      !url.includes(close === ")" ? "(" : "[")
-    ) {
-      trail = close + trail;
-      url = url.slice(0, -1);
-    }
-    if (!url) return raw;
-    return `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>${trail}`;
+      !next.includes(close === ")" ? "(" : "[")
+    )
+      next = next.slice(0, -1);
+    if (next === url) return url.length;
+    url = next;
+  }
+}
+
+// Turn bare http(s) URLs into clickable links, after the `[text](url)` and
+// inline-code passes. Operates on already-escaped text, where a URL's `&` shows
+// as `&amp;`: that entity is allowed mid-URL (query strings), while the other
+// entities (`&lt;`/`&gt;`/`&quot;`) terminate the match so a trailing escaped
+// delimiter isn't swallowed into the href.
+function autolinkUrls(s: string, hold: (html: string) => string): string {
+  return s.replace(BARE_URL, (raw: string, at: number) => {
+    const line = s.slice(Math.max(0, at - 200), at);
+    const end = urlEnd(raw, line.slice(line.lastIndexOf("\n") + 1));
+    const url = raw.slice(0, end);
+    const link = `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`;
+    return hold(link) + raw.slice(end);
   });
-  return s.replace(
-    new RegExp(`${AUTO_L}(\\d+)${AUTO_R}`, "g"),
-    (_m, i) => saved[Number(i)],
-  );
 }
 
 // Where agent-linked local paths resolve. Both ids are required: the route
@@ -150,62 +149,38 @@ const LOCAL_PATH =
   /(^|[\s([;>])(~?\/(?:[A-Za-z0-9_.@+%-]+\/)*(?:[A-Za-z0-9_.@+%-]+\.[A-Za-z0-9]{1,8}|[A-Za-z0-9_.@+%-]+(?: (?!\/)[A-Za-z0-9_.@+%-]+?){1,5}?\.[A-Za-z]{1,8}))(?=[\s)\],;:!?<]|\.(?:\s|$)|$)/g;
 
 // Turn local file paths into links to the machine-scoped read-file route.
-// Runs after autolinkUrls so anchors (and the paths inside their URLs) are
-// stashed out of reach first.
-function linkifyLocalPaths(s: string, links: LocalFileLinks): string {
-  const saved: string[] = [];
-  const stash = (html: string) => `${AUTO_L}${saved.push(html) - 1}${AUTO_R}`;
-  s = s.replace(/<a\b[^>]*>[\s\S]*?<\/a>/g, stash);
-  s = s.replace(LOCAL_PATH, (_m, lead: string, path: string) => {
+// Links are placeholders by now, so no path inside a URL is seen.
+function linkifyLocalPaths(s: string, links?: LocalFileLinks): string {
+  if (!links) return s;
+  return s.replace(LOCAL_PATH, (_m, lead: string, path: string) => {
     const href = localFileHref(path, links);
     const name = escapeHtml(path.slice(path.lastIndexOf("/") + 1));
     return `${lead}<a class="md-file" href="${href}" data-file-name="${name}" rel="noopener noreferrer">${path}</a>`;
   });
-  return s.replace(
-    new RegExp(`${AUTO_L}(\\d+)${AUTO_R}`, "g"),
-    (_m, i) => saved[Number(i)],
-  );
 }
 
-// Inline markdown passes (code, bold, italic, links) shared between the main
-// body render and table-cell rendering. Operates on already-escaped text.
-function inlineMd(s: string, links?: LocalFileLinks): string {
-  // inline code
-  s = s.replace(/`([^`]+)`/g, '<code class="md-code">$1</code>');
-  // bold
-  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  // italic (avoid touching ** already consumed)
-  s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
-  // links [text](url)
-  s = s.replace(
-    MD_LINK,
-    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
-  );
-  // bare URLs -> links (after the markdown-link pass so they aren't double-linked)
-  s = autolinkUrls(s);
-  if (links) s = linkifyLocalPaths(s, links);
-  return s;
+// Inline code, up to the end of its paragraph.
+const CODE_SPAN = /`((?:[^`\n]|\n[ \t]*[^`\s])+\n?)`/g;
+
+interface Inline {
+  hold: (html: string) => string;
+  star: SingleStar;
+  links?: LocalFileLinks;
 }
 
-// Split a GFM table row into cells. Drops the leading/trailing pipe and honors
-// backslash-escaped pipes (`\|`) inside cell content.
-function splitRow(row: string): string[] {
-  const cells: string[] = [];
-  let cur = "";
-  const t = row.trim().replace(/^\|/, "").replace(/\|$/, "");
-  for (let i = 0; i < t.length; i++) {
-    if (t[i] === "\\" && t[i + 1] === "|") {
-      cur += "|";
-      i++;
-    } else if (t[i] === "|") {
-      cells.push(cur);
-      cur = "";
-    } else {
-      cur += t[i];
-    }
-  }
-  cells.push(cur);
-  return cells;
+// Code and links as placeholders, so that no marker inside them counts.
+// Operates on already-escaped text.
+function holdAtoms(s: string, { hold, star, links }: Inline): string {
+  s = s.replace(CODE_SPAN, (_m, code: string) => {
+    const body = linkifyLocalPaths(code, links).replace(/\n/g, "<br />");
+    return hold(`<code class="md-code">${body}</code>`);
+  });
+  s = s.replace(MD_LINK, (_m, text: string, url: string) =>
+    hold(
+      `<a href="${url}" target="_blank" rel="noopener noreferrer">${emphasis(text, star)}</a>`,
+    ),
+  );
+  return autolinkUrls(s, hold);
 }
 
 // Agent-posted image markers. The daemon rewrites a message's
@@ -337,6 +312,8 @@ export interface MarkdownOpts {
   tables?: boolean;
   sessionId?: string;
   machineId?: string;
+  /** Written by the person, who means bold by `*x*`. */
+  own?: boolean;
 }
 
 export function renderMarkdown(src: string, opts: MarkdownOpts = {}): string {
@@ -381,11 +358,13 @@ function renderLevel(src: string, opts: MarkdownOpts, depth: number): string {
     });
   }
   const putBack = (text: string, from: string[]) =>
-    text.replace(
-      new RegExp(`${BLOCK_L}s(\\d+)${BLOCK_R}`, "g"),
-      (_m, i) => from[Number(i)] ?? "",
-    );
-  const restore = (text: string) => putBack(text, blocks);
+    text.replace(HELD, (_m, i) => from[Number(i)] ?? "");
+  const restore = (text: string) =>
+    text.includes(BLOCK_L) ? putBack(text, blocks) : text;
+  // The last pass goes over the text once: what a block holds goes in now.
+  const hold = (html: string) =>
+    `${BLOCK_L}s${blocks.push(restore(html)) - 1}${BLOCK_R}`;
+  const inline: Inline = { hold, star: opts.own ? "strong" : "em", links };
   let s = src.replace(
     /```([^\n`]*)(\n?)([\s\S]*?)```/g,
     (_m, first: string, newline: string, rest: string) => {
@@ -418,70 +397,46 @@ function renderLevel(src: string, opts: MarkdownOpts, depth: number): string {
   });
   s = escapeHtml(s);
 
-  // GFM tables: a header row, a delimiter row (---|:--:|--- with
-  // optional alignment colons), then ≥1 body rows. Detected on the escaped text
-  // (so cell content stays safe) and rendered to a real <table>. Cells are run
-  // through the inline passes below via a placeholder so bold/code/links inside
-  // cells still render; we stash the whole table to keep it clear of the
-  // list/blockquote/line-break passes.
+  // Detected on the escaped text, so cell content stays safe.
+  const tableBlocks = new Set<string>();
   if (tables)
-    s = s.replace(
-      /(?:^|\n)([ \t]*\|.+\|[ \t]*)\n([ \t]*\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*)\n((?:[ \t]*\|.*\|[ \t]*(?:\n|$))+)/g,
-      (_m, header: string, delim: string, body: string) => {
-        const aligns = splitRow(delim).map((c) => {
-          const l = c.startsWith(":");
-          const r = c.endsWith(":");
-          return r && l ? "center" : r ? "right" : l ? "left" : "";
-        });
-        const cell = (txt: string, i: number, tag: "th" | "td") => {
-          const a = aligns[i] ? ` style="text-align:${aligns[i]}"` : "";
-          return `<${tag}${a}>${inlineMd(txt.trim(), links)}</${tag}>`;
-        };
-        const head = `<tr>${splitRow(header)
-          .map((c, i) => cell(c, i, "th"))
-          .join("")}</tr>`;
-        const rows = body
-          .split("\n")
-          .filter((r) => r.trim())
-          .map(
-            (r) =>
-              `<tr>${splitRow(r)
-                .map((c, i) => cell(c, i, "td"))
-                .join("")}</tr>`,
-          )
-          .join("");
-        const i =
-          blocks.push(
-            // The last pass goes over the text once: what a cell holds goes in now.
-            restore(
-              `<table class="md-table"><thead>${head}</thead><tbody>${rows}</tbody></table>`,
-            ),
-          ) - 1;
-        return `${BLOCK_L}s${i}${BLOCK_R}`;
-      },
-    );
+    s = replaceTables(s, (header, delim, rows) => {
+      const aligns = delim.map((cell) => {
+        const c = cell.trim();
+        const l = c.startsWith(":");
+        const r = c.endsWith(":");
+        return r && l ? "center" : r ? "right" : l ? "left" : "";
+      });
+      const cell = (txt: string, i: number, tag: "th" | "td") => {
+        const a = aligns[i] ? ` style="text-align:${aligns[i]}"` : "";
+        const text = emphasis(holdAtoms(txt.trim(), inline), inline.star);
+        return `<${tag}${a}>${linkifyLocalPaths(text, links)}</${tag}>`;
+      };
+      const row = (cells: string[], tag: "th" | "td") =>
+        `<tr>${cells.map((c, i) => cell(c, i, tag)).join("")}</tr>`;
+      const head = row(header, "th");
+      const body = rows.map((r) => row(r, "td")).join("");
+      const block = hold(
+        `<table class="md-table"><thead>${head}</thead><tbody>${body}</tbody></table>`,
+      );
+      tableBlocks.add(block);
+      return block;
+    });
 
-  s = s.replace(/\[REDACTED:user\]/g, () => {
-    const i = blocks.push(userRedactedPill()) - 1;
-    return `${BLOCK_L}s${i}${BLOCK_R}`;
-  });
+  s = s.replace(/\[REDACTED:user\]/g, () => hold(userRedactedPill()));
 
   // Leaked harness pseudo-tags -> muted chip (don't show as broken text).
-  s = s.replace(PSEUDO_TAG, '<span class="md-meta-tag">&lt;$1&gt;</span>');
-
-  // inline emphasis/code/links
-  s = inlineMd(s, links);
-  // headings -> styled bold line
-  s = s.replace(/^#{1,6}\s+(.+)$/gm, '<span class="md-h">$1</span>');
-  // unordered list items
-  s = s.replace(/^\s*[-*]\s+(.+)$/gm, '<span class="md-li">• $1</span>');
-  // A quote is a block, so the line end after it is not a break as well.
-  s = s.replace(
-    new RegExp(`(${BLOCK_L}s(\\d+)${BLOCK_R})\\n`, "g"),
-    (whole, block, i) => (Number(i) < quotes ? block : whole),
+  s = s.replace(PSEUDO_TAG, (_m, tag: string) =>
+    hold(`<span class="md-meta-tag">&lt;${tag}&gt;</span>`),
   );
-  // line breaks
-  s = s.replace(/\n/g, "<br />");
+
+  s = holdAtoms(s, inline);
+  s = linkifyLocalPaths(emphasisByBlock(s, inline.star), links);
+  s = layout(s, (line) => {
+    if (tableBlocks.has(line)) return "table";
+    const i = HELD_ALONE.exec(line)?.[1];
+    return i !== undefined && Number(i) < quotes ? "quote" : null;
+  });
 
   // restore code blocks
   return restore(s);

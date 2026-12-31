@@ -3,6 +3,7 @@
 import { errMessage } from '#lib/api.ts';
 import { toasts } from '#lib/toast.svelte.ts';
 import { copyText } from '#lib/clipboard.ts';
+import { bubbleMarkdown } from '#lib/selectionMarkdown.ts';
 import { lineMarkdown } from './format';
 import type { Line } from './types';
 import { m } from '#lib/paraglide/messages.js';
@@ -11,15 +12,9 @@ export async function copyLineMarkdown(ln: Line) {
 	await copyText(lineMarkdown(ln), m.conversation_copied_markdown());
 }
 
+/** What is selected in `bubble`, as Markdown. */
 export function bubbleSelection(bubble: Element | null): string | null {
-	if (!bubble) return null;
-	const sel = window.getSelection?.();
-	if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
-	const text = sel.toString().trim();
-	if (!text) return null;
-	if (!sel.anchorNode || !sel.focusNode) return null;
-	if (!bubble.contains(sel.anchorNode) || !bubble.contains(sel.focusNode)) return null;
-	return text;
+	return bubbleMarkdown(bubble);
 }
 
 const UNCLAMP: [string, string][] = [
