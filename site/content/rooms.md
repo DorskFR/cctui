@@ -70,7 +70,7 @@ The admin setting is **Sessions per room** in **Settings › Instance › Limits
 
 A message to an archived or ended session, or to a machine that is offline, is not kept. The sender gets an error, or for a room a list of the sessions that were not reached. It must send again later. An idle session wakes up when a message arrives.
 
-A session that was idle for long must send its whole context to the model again, which costs more. To decide about such messages yourself, switch on **Hold messages of agents and automations to sessions with an expired cache** in **Settings › Sessions › Conversation › Messages and prompts of agents**. It is off by default. A message you do not decide about within a day is dropped.
+A session that was idle for long must send its whole context to the model again, which costs more. To decide about such messages yourself, switch on **Ask me before waking a session** in **Settings › Sessions › Conversation › Messages and prompts of agents**. It is off by default. A message you do not decide about within a day is dropped.
 
 ## Rename, archive or delete a room
 

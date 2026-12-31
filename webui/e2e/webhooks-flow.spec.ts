@@ -133,7 +133,7 @@ test('a webhook is created, its secret shown once, and its deliveries listed', a
 	await expect(editor.getByTestId('webhook-external-off')).toHaveCount(0);
 	await expect(editor.getByTestId('template-recognised')).toContainText('{{payload.issue.title}}');
 	await editor.getByLabel('Calls per minute').fill('60');
-	await editor.getByLabel('Spend cap (USD)').fill('5');
+	await editor.getByLabel('Spend at most (USD)').fill('5');
 	await page.locator('dialog[open]').getByRole('button', { name: 'Save' }).click();
 
 	await expect.poll(() => calls.length).toBe(1);
@@ -160,7 +160,7 @@ test('a webhook is created, its secret shown once, and its deliveries listed', a
 	await expect(row).toContainText('Issue tracker');
 	await expect(row).toContainText('Issue triage');
 	await expect(row.getByTestId('webhook-url')).toHaveText('https://hooks.example/hooks/h1');
-	await expect(row.getByTestId('webhook-budget')).toContainText('cap $5.00 per 24 h');
+	await expect(row.getByTestId('webhook-budget')).toContainText('at most $5.00 in 24 h');
 	await expect(page.getByText('whsec_stubbed0123456789')).toHaveCount(0);
 
 	await row.getByText('Recent deliveries').click();

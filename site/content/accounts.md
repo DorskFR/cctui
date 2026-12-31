@@ -66,7 +66,7 @@ If no tab opens, your browser blocked it. Allow pop-ups for cctui and use **Open
 
 For an API key from Anthropic, use **Anthropic-compatible endpoint** with the base URL `https://api.anthropic.com` and the scheme **API key**.
 
-The server refuses a base URL that is not `https` or that points into a private network. For a model server on your own network, an admin first adds its host in **Settings › Instance › Gateway & network › Allowed upstream hosts**. An entry is a host or `host:port`, for example `192.168.1.50:11434`. The server must be able to reach that address. Inside the Docker setup, `localhost` means the container.
+The server refuses a base URL that is not `https` or that points into a private network. For a model server on your own network, an admin first adds its host in **Settings › Instance › Gateway & network › Allowed private servers**. An entry is a host or `host:port`, for example `192.168.1.50:11434`. The server must be able to reach that address. Inside the Docker setup, `localhost` means the container.
 
 After you save, cctui opens the page of the account. There you set its models, model aliases, limits and environment variables. An endpoint usually needs its models listed under **Models**, so that you can choose them at launch. Use the exact model names of the endpoint.
 
@@ -98,7 +98,7 @@ A pool is a named group of accounts. cctui chooses one of them for each launch, 
 
 Press the pencil of the pool (**Edit pool**) to set how it chooses:
 
-- **Most allocation left** takes the account with the most room.
+- **The one with the most left** takes the account with the most room.
 - **In order, first with room** uses the first account until it is used up, then the next.
 
 **Move running sessions** is off by default. When it is on, a running session continues on another account of the pool after its account is refused.

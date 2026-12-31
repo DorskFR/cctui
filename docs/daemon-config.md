@@ -34,7 +34,7 @@ PUT    /api/v1/machines/{machine_id}/adapters/{adapter}   {"enabled": bool, "con
 DELETE /api/v1/machines/{machine_id}/adapters/{adapter}
 ```
 
-or from Settings › Instance › Machines & harnesses › Machine adapters. A `PUT` with only one field
+or from Settings › Instance › Machines & harnesses › Agents on each machine. A `PUT` with only one field
 keeps the other as stored; `DELETE` drops the row and the table default applies
 again. Every write pushes a fresh `Reconcile` to the machine's daemon; running
 sessions are left alone.

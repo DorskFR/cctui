@@ -47,9 +47,9 @@ Model providers keep the context of a conversation for a limited time, the promp
 > [!WARNING]
 > By default, **Send** then starts a new session with your message and archives this one. This happens only where the cache lasts 30 minutes or more. Elsewhere **Send** stays in the session, and a banner offers the new one. The new session gets the text of the conversation, without tool calls. To stay in the session, choose **Send here instead**.
 
-Change the default in **Settings › Sessions › Follow-up on a cold cache**. **Off** always sends to the open session.
+Change the default in **Settings › Sessions › When a session has been idle**. **Off** always sends to the open session.
 
-**More actions**, **Keep cache warm…** sends a tiny message at intervals while the session is idle. Each one is a turn that uses some of your quota.
+**More actions**, **Keep the session ready…** sends a tiny message at intervals while the session is idle. Each one is a turn that uses some of your quota.
 
 ## Change model or effort
 

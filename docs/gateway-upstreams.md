@@ -26,7 +26,7 @@ has a matching `gateway refused account base_url` warning.
 
 ## Allowing a trusted internal upstream
 
-An admin edits the allowlist in **Settings > Instance > Allowed upstream hosts**;
+An admin edits the allowlist in **Settings > Instance > Allowed private servers**;
 changes apply immediately (other replicas pick them up within 30 seconds). Hosts
 in the env var below are always allowed on top of the saved list and show in
 Settings as fixed entries; resetting clears only the saved list. On upgrade to
@@ -50,7 +50,7 @@ no extra configuration, but such a credential is **measurement-blind**: no usage
 windows, so no pace, no soft limit, and `account_pick` ranks it
 `usage_known: false` — it can neither be trusted nor excluded.
 
-Setting **Usage probe** in the provider drawer (Advanced) names an entry in the
+Setting **Read the limits from** in the provider drawer (Advanced) names an entry in the
 server's probe registry (`crates/cctui-server-accounts/src/usage_probe.rs`). The probe
 reads that upstream's own quota endpoint and reports it under the existing
 canonical window keys, so pace, soft limits and pool election pick it up with no

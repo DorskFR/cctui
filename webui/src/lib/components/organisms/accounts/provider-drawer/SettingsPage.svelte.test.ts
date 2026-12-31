@@ -38,7 +38,7 @@ describe('SettingsPage isolation scope', () => {
 	it('says where the bg isolation knob applies', () => {
 		const el = render([{ title: 'sessions', page: 'advanced', knobs: [knob('CLAUDE_BG_ISOLATION')] }]);
 		const scope = el.querySelector('.scope')?.textContent ?? '';
-		expect(scope).toContain('cctui daemon');
+		expect(scope).toContain('sessions on your machines');
 		expect(scope).toContain('worker profile');
 		expect(scope).toContain('default none');
 	});

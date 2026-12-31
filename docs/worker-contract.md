@@ -2562,7 +2562,7 @@ writable by the session:
   ceiling, 16 children, 3 generations below the root and a $400 budget across
   the whole tree. A session launched on the user's own machine is trusted to
   spawn there; send an explicit capability to narrow it. An admin tunes the
-  last three in Settings > Instance > CctuiAgent limits, seeded by
+  last three in Settings > Instance > Sessions that start others, seeded by
   `CCTUI_SPAWN_MAX_CHILDREN`, `CCTUI_SPAWN_MAX_DEPTH` and
   `CCTUI_SPAWN_MAX_TREE_BUDGET_USD` (a saved value wins over env, env over the
   built-in default).

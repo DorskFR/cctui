@@ -49,9 +49,9 @@ The daemon looks for secrets in messages and tool output before it sends them to
 
 | Setting                             | Default | Effect                                                                               |
 | ----------------------------------- | ------- | ------------------------------------------------------------------------------------ |
-| **Enable live redaction**           | on      | Masks secrets before they are stored and shown                                       |
-| **Scrub outbound API requests**     | off     | Also masks them in requests to the model provider, for sessions that use the gateway |
-| **Scrub local harness transcripts** | off     | Also rewrites the files that the agent keeps on your machine                         |
+| **Hide secrets in sessions**           | on      | Masks secrets before they are stored and shown                                       |
+| **Hide them from the model too**     | off     | Also masks them in requests to the model provider, for sessions that use the gateway |
+| **Clean the agents' own files too** | off     | Also rewrites the files that the agent keeps on your machine                         |
 | **Extra patterns**                  | empty   | More regular expressions, one per line                                               |
 
 These settings belong to each user. **Scan stored transcripts** applies the current rules to old messages. It shows a preview first. A rewritten message cannot be restored.

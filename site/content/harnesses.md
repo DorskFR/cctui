@@ -25,7 +25,7 @@ The last four speak the Agent Client Protocol (ACP), a common protocol between c
 An admin does this once for each machine.
 
 1. Install the program on the machine. The daemon must find it on its `PATH`.
-2. Open **Settings › Instance › Machines & harnesses › Machine adapters**.
+2. Open **Settings › Instance › Machines & harnesses › Agents on each machine**.
 3. Find the machine and switch the harness on. The badge **installed** shows that the daemon found the program.
 4. Give the session an account of the right provider, see [Accounts](/accounts/). ACP agents can also use their own login: run the program once on the machine and sign in.
 
@@ -65,21 +65,21 @@ The same permission mode does not mean the same thing everywhere. **Auto** in pa
 > [!WARNING]
 > OpenCode in **Ask** or **Auto** runs as a read-only code reviewer: it cannot edit files. For work that changes files, start it in **Yolo**, where it asks for nothing.
 
-## Execution mode of Claude Code
+## How Claude Code runs
 
-cctui can run Claude Code in three ways. The setting is in **Settings › Sessions › Launch & profiles › Execution mode**. It is your own setting, needs no admin rights, and applies to all your machines. Other harnesses ignore it.
+cctui can run Claude Code in three ways. The setting is in **Settings › Sessions › Launch & profiles › How Claude runs**. It is your own setting, needs no admin rights, and applies to all your machines. Other harnesses ignore it.
 
 | Mode                     | How it runs                                            | What differs                                                                                               |
 | ------------------------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
 | **Background (default)** | Claude Code's own background service keeps the session | Live terminal view. Finds background jobs that you started outside cctui. Text appears in finished blocks. |
-| **SDK**                  | One long-running process for each session              | No terminal view. Text appears while it is written.                                                        |
-| **One-shot**             | One new process for each turn                          | No terminal view. Text appears while it is written. An interrupt ends the process of that turn.            |
+| **Without a terminal**                  | One long-running process for each session              | No terminal view. Text appears while it is written.                                                        |
+| **One run per message**             | One new process for each turn                          | No terminal view. Text appears while it is written. An interrupt ends the process of that turn.            |
 
 Keep **Background** unless you have a reason to change. An admin can fix the mode for one machine with the key `mode` in the config of Claude Code. The values are `bg`, `sdk` and `oneshot`. This wins over the personal setting.
 
 ## Updates
 
-cctui expects current releases. Update the programs yourself. For Claude Code and Codex the daemon can do it: an admin switches on **Harness auto-update** in **Settings › Instance › Machines & harnesses**. It is off by default. To forbid it on one machine, set `CCTUI_HARNESS_AUTOUPDATE=0` in the environment of its daemon. See [Updates](/updates/).
+cctui expects current releases. Update the programs yourself. For Claude Code and Codex the daemon can do it: an admin switches on **Automatic agent updates** in **Settings › Instance › Machines & harnesses**. It is off by default. To forbid it on one machine, set `CCTUI_HARNESS_AUTOUPDATE=0` in the environment of its daemon. See [Updates](/updates/).
 
 ## When a session does not start
 
