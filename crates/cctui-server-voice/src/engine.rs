@@ -421,6 +421,11 @@ const UTTERANCE_QUEUE: usize = 8;
 const PEEK_BYTES: usize = 160_000;
 /// Further attempts at a chunk whose transcription failed.
 const STT_RETRIES: usize = 2;
+/// Before each of them: a service that restarts refuses at once.
+const STT_PAUSES: [Duration; STT_RETRIES] = [Duration::from_millis(500), Duration::from_secs(2)];
+/// Stands in a message for speech the service could not hear.
+const GAP: &str = "[inaudible]";
+const PART_MISSED: &str = "I missed a part of what you said.";
 /// A stream quiet this long speaks what it has buffered.
 const PAUSE_FLUSH: Duration = Duration::from_millis(700);
 /// The default [`Prefs::merge_grace`] of a voice socket.
@@ -621,7 +626,8 @@ enum Heard {
     Handed(u32),
     /// As `Sent`, but nobody has confirmed it yet.
     Kept(u32, Uuid),
-    Failed,
+    /// It went nowhere, and the user was told: it counts as `Sent` all the same.
+    Failed(Option<u32>),
     /// As `Sent`, but there was nothing to send: it was a command.
     Done(u32),
     /// Nothing to send: no speech, or transcription failed. Counts as `Sent`.
@@ -899,7 +905,10 @@ impl<B: VoiceBackend> Ear<B> {
                 self.show(self.pending.clone()).await;
             }
             Ok(_) => {}
-            Err(message) => self.error(message).await,
+            Err(message) => {
+                self.pending = joined(&self.pending, GAP);
+                self.error(message).await;
+            }
         }
     }
 
@@ -1050,7 +1059,14 @@ impl<B: VoiceBackend> Ear<B> {
             }
         }
         self.shown.clear();
-        let text = std::mem::take(&mut self.pending);
+        let mut text = std::mem::take(&mut self.pending);
+        if text.contains(GAP) {
+            if text.replace(GAP, "").trim().is_empty() {
+                text.clear();
+            } else {
+                let _ = self.heard.send(Heard::Say(PART_MISSED.to_owned())).await;
+            }
+        }
         let mutes = self.mutes(&text);
         let stops = self.stops(&text);
         self.stopped = None;
@@ -1163,6 +1179,7 @@ impl<B: VoiceBackend> Ear<B> {
                 Ok(text) => return Ok(text.trim().to_owned()),
                 Err(message) if attempt >= STT_RETRIES => return Err(message),
                 Err(err) => {
+                    tokio::time::sleep(STT_PAUSES[attempt]).await;
                     attempt += 1;
                     tracing::debug!(%err, attempt, "voice: transcription retried");
                 }
@@ -1294,7 +1311,7 @@ impl<B: VoiceBackend> Ear<B> {
             let _ = told.set(backend.send_message(to, message).await?);
             Ok(())
         };
-        let dealt = claim.deal(utterances, send).await;
+        let dealt = claim.clone().deal(utterances, send).await;
         if let (Some(Ok(())), Some(taken)) = (&dealt, taken) {
             self.attachments.gone(&taken.id);
             let attached = VoiceServerMsg::Attached { id: taken.id };
@@ -1318,9 +1335,12 @@ impl<B: VoiceBackend> Ear<B> {
                 let lost = VoiceServerMsg::Undelivered { session_id, text: words, turn_id: None };
                 let _ = self.out.send(Outbound::Control(lost)).await;
                 let _ = self.heard.send(Heard::Say(NOT_DELIVERED.to_owned())).await;
-                Heard::Failed
+                // The user has the words back: said again, they would go out twice.
+                let nothing = async { Ok::<(), String>(()) };
+                let dealt = claim.deal(utterances, nothing).await;
+                Heard::Failed(dealt.map(|_| utterances))
             }
-            None => Heard::Failed,
+            None => Heard::Failed(None),
         }
     }
 
@@ -1768,8 +1788,9 @@ impl<B: VoiceBackend> Engine<B> {
     }
 
     async fn utterance_end(&mut self) {
+        // One without audio stands for words the page had to give up: it counts.
         if !self.hearing.open {
-            return;
+            self.hearing.count += 1;
         }
         self.hearing.open = false;
         let _ = self.listener.tx.send(Job::End);
@@ -1852,11 +1873,14 @@ impl<B: VoiceBackend> Engine<B> {
             Heard::Held => self.hearing.done(),
             Heard::Partial => {}
             Heard::Warm => self.warming = false,
-            Heard::Failed => {
+            Heard::Failed(utterances) => {
                 self.unanswered = None;
                 self.hearing.done();
                 self.turns.unsent();
                 self.turn_active = false;
+                if let Some(utterances) = utterances {
+                    self.delivered(utterances, false, true).await;
+                }
             }
         }
         self.emit_state().await;
@@ -4713,8 +4737,6 @@ mod tests {
     async fn a_streamed_utterance_may_end_without_a_last_part() {
         let mock = Mock { echo: true, ..Mock::default() };
         let mut h = start(mock, Prefs::default()).await;
-        h.inbound.send(Inbound::UtteranceEnd).await.unwrap();
-        assert!(h.quiet().await.is_empty());
         h.inbound.send(Inbound::Part(Bytes::from_static(b"one"))).await.unwrap();
         h.inbound.send(Inbound::UtteranceEnd).await.unwrap();
         let frames = heard_whole(&mut h, "one").await;
@@ -4736,17 +4758,58 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_utterance_the_page_gave_up_counts_as_one() {
+        let mut h = start(Mock { echo: true, ..Mock::default() }, Prefs::default()).await;
+        h.inbound.send(Inbound::UtteranceEnd).await.unwrap();
+        let frames = h.collect_until(is_delivered).await;
+        let none = VoiceServerMsg::Delivered { utterances: 1, sent: false, quiet: false };
+        assert_eq!(frames.last(), Some(&Outbound::Control(none)));
+        assert!(Mock::log(&h.mock.sent).is_empty());
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b"one"))).await.unwrap();
+        let frames = h.collect_until(is_delivered).await;
+        let one = VoiceServerMsg::Delivered { utterances: 2, sent: true, quiet: false };
+        assert_eq!(frames.last(), Some(&Outbound::Control(one)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn speech_is_heard_although_the_service_is_away_for_two_seconds() {
+        let mock = Mock { echo: true, stt_failures: Mutex::new(2), ..Mock::default() };
+        let mut h = start(mock, Prefs::default()).await;
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b"one"))).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(Mock::log(&h.mock.sent).is_empty(), "it is asked again only now");
+        h.collect_until(is_delivered).await;
+        assert!(Mock::log(&h.mock.sent)[0].ends_with("one"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_chunk_that_keeps_failing_is_reported_and_the_rest_is_still_sent() {
         let mock = Mock { echo: true, stt_failures: Mutex::new(3), ..Mock::default() };
         let mut h = start(mock, Prefs::default()).await;
         h.inbound.send(Inbound::Part(Bytes::from_static(b"one"))).await.unwrap();
         h.inbound.send(Inbound::Part(Bytes::from_static(b"two"))).await.unwrap();
         h.inbound.send(Inbound::Audio(Bytes::from_static(b"three"))).await.unwrap();
-        let frames = heard_whole(&mut h, "two three").await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let frames = heard_whole(&mut h, "[inaudible] two three").await;
         assert_eq!(frames.iter().filter(|f| is_error(f)).count(), 1, "{frames:?}");
         let sent = Mock::log(&h.mock.sent);
         assert_eq!(sent.len(), 1);
-        assert!(sent[0].ends_with("two three"), "{sent:?}");
+        assert!(sent[0].ends_with("[inaudible] two three"), "{sent:?}");
+        h.quiet().await;
+        assert_eq!(Mock::log(&h.mock.synthesized), [PART_MISSED]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_sent_of_an_utterance_that_was_not_heard_at_all() {
+        let mock = Mock { echo: true, stt_failures: Mutex::new(6), ..Mock::default() };
+        let mut h = start(mock, Prefs::default()).await;
+        h.inbound.send(Inbound::Part(Bytes::from_static(b"one"))).await.unwrap();
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b"two"))).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        let frames = h.collect_until(is_delivered).await;
+        let none = VoiceServerMsg::Delivered { utterances: 1, sent: false, quiet: false };
+        assert_eq!(frames.last(), Some(&Outbound::Control(none)));
+        assert!(Mock::log(&h.mock.sent).is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -5597,6 +5660,8 @@ mod tests {
         };
         assert!(frames.contains(&Outbound::Control(lost)), "{frames:?}");
         assert!(!frames.iter().any(is_handed), "it never left: {frames:?}");
+        let counted = VoiceServerMsg::Delivered { utterances: 1, sent: false, quiet: true };
+        assert!(frames.contains(&Outbound::Control(counted)), "not to be said again: {frames:?}");
         assert!(Mock::log(&h.mock.synthesized).join(" ").ends_with(NOT_DELIVERED));
     }
 
