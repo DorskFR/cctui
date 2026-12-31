@@ -167,7 +167,7 @@ async fn let_go(state: &AppState, ctx: &AuthContext, content: &str) {
     let names: Vec<(&str, &[String])> =
         apps.iter().map(|a| (a.app.as_str(), a.heard.as_slice())).collect();
     if let Some(Lend::LetGo(app)) = lend(cctui_proto::injected::split_injected(content).1, &names) {
-        lending::end_everywhere(&state.bus, ctx, app);
+        lending::end_everywhere(state, ctx, app).await;
     }
 }
 

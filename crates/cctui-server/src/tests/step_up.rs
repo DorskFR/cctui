@@ -71,7 +71,19 @@ fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-fn enclosing_fn(before: &str) -> &str {
+/// Of all server crates.
+pub(super) fn production_sources() -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("..")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().unwrap().to_string_lossy().starts_with("cctui-server") {
+            sources(&path.join("src"), &mut files);
+        }
+    }
+    files
+}
+
+pub(super) fn enclosing_fn(before: &str) -> &str {
     let name = &before[before.rfind("fn ").unwrap() + 3..];
     &name[..name.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(name.len())]
 }
@@ -100,13 +112,7 @@ fn every_function_that_writes_a_credential_is_accounted_for() {
         // The tokens of the server's own environment, at startup.
         "seed_admin",
     ];
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("..")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.file_name().unwrap().to_string_lossy().starts_with("cctui-server") {
-            sources(&path.join("src"), &mut files);
-        }
-    }
+    let files = production_sources();
     let mut found = BTreeSet::new();
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();

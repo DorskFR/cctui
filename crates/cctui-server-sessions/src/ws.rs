@@ -237,6 +237,9 @@ async fn handle_message<S: SessionsContext>(
     } else {
         (content, crate::cold_hold::Taken::default())
     };
+    if taken.brings_others() {
+        crate::lending::others_speak(state.bus(), &session_id);
+    }
     let dispatch =
         dispatch_reply_as(state, &session_id, content, picked, turn_id, command_id).await;
     crate::cold_hold::folded(state, taken, dispatch.is_ok()).await;

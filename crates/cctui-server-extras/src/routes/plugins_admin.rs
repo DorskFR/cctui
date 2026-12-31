@@ -341,6 +341,10 @@ pub async fn put_settings<S: ExtrasContext>(
 ) -> Result<Json<PluginInstanceSettings>, ApiErr> {
     ctx.requires(Scope::Admin).map_err(|s| err(s, "admin only"))?;
     let plugin = plugin_by_id(&state, &id).await?;
+    // Another server behind it is as good as other code.
+    if state.plugins().page_code().contains(&id) && plugin.manifest.backend.is_some() {
+        only_in_a_browser(&state, &ctx, PAGE_CODE).await?;
+    }
     plugin_settings::write(state.pool(), &plugin.manifest, &body.values).await.map_err(
         |e| match e {
             plugin_settings::SettingsError::Db(e) => db_err(&e),

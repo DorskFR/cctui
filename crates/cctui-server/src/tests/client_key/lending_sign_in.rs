@@ -152,6 +152,15 @@ async fn page_code(w: World) {
 
     assert_eq!(w.installs(&browser, &demo("1.0.1")).await, ok);
     assert_eq!(w.turns(&browser, "demo", true).await, ok);
+    let proxied = r#","instanceSettings":[{"key":"upstream","label":"URL","type":"url"}],
+        "backend":{"upstreamSetting":"upstream"}"#;
+    assert_eq!(w.installs(&browser, &plugin("proxied", proxied)).await, ok);
+    for (token, code) in [(&file, no), (&browser, ok)] {
+        let to = json!({ "values": { "upstream": "https://example.com" } });
+        let path = "/api/v1/admin/plugins/proxied/settings";
+        let (got, said) = w.call(token, Method::PUT, path, Some(to)).await;
+        assert_eq!(got, code, "where its answers come from: {said}");
+    }
     assert_eq!(w.switches(&browser, "demo", true).await, ok);
     let gone = w.call(&browser, Method::DELETE, "/api/v1/admin/plugins/osprey", None).await.0;
     assert_eq!(gone, StatusCode::NO_CONTENT);
