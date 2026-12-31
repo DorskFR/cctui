@@ -69,7 +69,9 @@ pub struct Loan {
     pub session_id: String,
     /// What the person calls the session: the app shows it on the screen.
     pub name: String,
-    /// Given during a voice call, with which it ends.
+    /// Never set. A server before 0.37.0-beta.61 can't read a loan without it, and ends one that
+    /// has it set together with the call.
+    #[serde(default)]
     pub call: bool,
 }
 
@@ -311,13 +313,6 @@ impl Lending {
         self.places.iter().filter_map(|p| Some((p.key().clone(), of(&p)?))).collect()
     }
 
-    /// The loans of `user` that end with their call.
-    #[must_use]
-    pub fn in_call(&self, user: &str) -> Vec<(At, Uuid)> {
-        let given = self.loans(|l| l.call && l.user_id.to_string() == user);
-        given.into_iter().map(|(at, l)| (at, l.id)).collect()
-    }
-
     /// Every loan of the app, on whatever machine and by whomever.
     #[must_use]
     pub fn of_app(&self, app: &str) -> Vec<(At, Loan)> {
@@ -388,10 +383,10 @@ mod tests {
             self.lending.note(news, self.now)
         }
 
-        fn lend(&self, session: &str, call: bool) -> Uuid {
+        fn lend(&self, session: &str) -> Uuid {
             let (id, user_id) = (Uuid::new_v4(), self.user_id);
             let (session_id, name) = (session.to_owned(), session.to_uppercase());
-            let loan = Loan { id, ticket: Ticket::new(), user_id, session_id, name, call };
+            let loan = Loan { id, ticket: Ticket::new(), user_id, session_id, name, call: false };
             self.note(&News::Lent { at: self.at.clone(), loan });
             id
         }
@@ -414,13 +409,13 @@ mod tests {
     #[test]
     fn one_session_has_it_and_only_its_words_count() {
         let d = Desk::new();
-        let first = d.lend("a", false);
+        let first = d.lend("a");
         d.say(first, 1, "open the mail");
         assert_eq!(d.heard(0), ["open the mail"]);
         assert!(d.heard(1).is_empty(), "nothing is told twice");
         d.say(first, 2, "open the mail");
         assert!(d.heard(1).is_empty(), "a message that is sent again counts once");
-        let second = d.lend("b", false);
+        let second = d.lend("b");
         assert!(d.heard(0).is_empty(), "what was said to one doesn't count for the next");
         d.say(first, 2, "yes");
         assert!(d.heard(0).is_empty(), "nor do words to the one before");
@@ -452,19 +447,9 @@ mod tests {
     }
 
     #[test]
-    fn the_end_of_a_call_ends_what_was_given_in_it() {
-        let d = Desk::new();
-        d.lend("a", false);
-        assert!(d.lending.in_call(&d.user_id.to_string()).is_empty());
-        let id = d.lend("a", true);
-        assert_eq!(d.lending.in_call(&d.user_id.to_string()), [(d.at.clone(), id)]);
-        assert!(d.lending.in_call(&Uuid::new_v4().to_string()).is_empty());
-    }
-
-    #[test]
     fn what_comes_out_of_order_is_heard_and_allows_nothing() {
         let d = Desk::new();
-        let loan = d.lend("a", false);
+        let loan = d.lend("a");
         d.say(loan, 100, "send it to Anna");
         let empty = || (String::new(), "a pasted message");
         let (text, key) = empty();
@@ -477,7 +462,7 @@ mod tests {
     #[test]
     fn no_log_line_shows_the_ticket() {
         let d = Desk::new();
-        d.lend("a", false);
+        d.lend("a");
         let loan = d.lending.orders(&d.at, 0).0.unwrap();
         let ticket = loan.ticket.0.to_string();
         assert_ne!(loan.ticket.0, loan.id);
@@ -494,7 +479,7 @@ mod tests {
     #[test]
     fn silence_ends_a_loan_only_after_a_day() {
         let mut d = Desk::new();
-        let (began, loan) = (d.now, d.lend("a", true));
+        let (began, loan) = (d.now, d.lend("a"));
         let after = |hours| began + Duration::from_hours(hours);
         assert!(!d.lending.silent_at(&d.at, after(24)));
         d.now = after(9);
@@ -512,7 +497,7 @@ mod tests {
         let d = Desk::new();
         let other = At { app: "other".into(), ..d.at };
         d.note(&News::Here { at: other.clone(), user_id: d.user_id });
-        let loan = d.lend("a", false);
+        let loan = d.lend("a");
         assert_eq!(d.lending.orders(&other, 0).0, None);
         assert!(d.note(&News::Over { at: other, loan }).is_none());
         assert_eq!(d.lending.loans_of("a").len(), 1);

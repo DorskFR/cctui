@@ -245,7 +245,7 @@ async fn a_person_lends_it_and_only_their_words_reach_it() {
 }
 
 #[tokio::test]
-async fn in_a_call_it_is_asked_for_and_ends_with_the_call() {
+async fn in_a_call_it_is_asked_for_and_stays_when_they_hang_up() {
     let Some(w) = world("osprey_in_a_call").await else { return };
     let key = w.osprey().await;
     let session = w.others().await;
@@ -263,23 +263,29 @@ async fn in_a_call_it_is_asked_for_and_ends_with_the_call() {
     assert_eq!(w.orders(&key, "wait=false").await["loan"], Value::Null);
     w.speaks(&session, "Take Osprey and open the invoice.").await;
     let given = w.orders(&key, "wait=false").await;
-    assert_eq!(
-        (&given["loan"]["session_id"], &given["loan"]["call"]),
-        (&json!(session), &json!(true))
-    );
+    assert_eq!(given["loan"]["session_id"], json!(session));
     assert_eq!(texts(&given), ["Take Osprey and open the invoice."]);
     w.speaks(&session, "Okay, let go.").await;
     assert_eq!(w.orders(&key, "wait=false").await["loan"], Value::Null);
 
     w.speaks(&session, "Take Osprey.").await;
-    assert!(w.orders(&key, "wait=false").await["loan"].is_object());
+    let taken = w.lent_now().0.expect("asked for again").id;
+    let still = async |why: &str| {
+        let loan = w.orders(&key, &format!("loan={taken}&wait=false")).await["loan"]["id"].clone();
+        assert_eq!(loan, json!(taken), "{why}");
+    };
     let (scope, conversation) = (w.user.to_string(), "c".to_owned());
     w.state.bus.publish_voice(VoiceEvent::Ended { from: Uuid::nil(), scope, conversation });
-    assert_eq!(w.orders(&key, "wait=false").await["loan"], Value::Null, "they hung up");
-
-    w.speaks(&session, "Take Osprey.").await;
+    still("they hung up").await;
     w.state.bus.publish_voice(watch(false));
-    assert_eq!(w.orders(&key, "wait=false").await["loan"], Value::Null, "the page is gone");
+    still("the page is gone").await;
+    assert_eq!(w.lend(&w.person, &session).await, StatusCode::NO_CONTENT);
+    still("lent once more without a call").await;
+    w.state.bus.publish_voice(watch(true));
+    w.speaks(&session, "Take Osprey.").await;
+    still("and in the next one").await;
+    w.speaks(&session, "Okay, let go.").await;
+    assert_eq!(w.holder(), None, "at once");
     w.gone().await;
 }
 

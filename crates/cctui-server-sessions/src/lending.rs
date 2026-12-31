@@ -169,8 +169,7 @@ pub async fn give<S: SessionsContext>(
         .map(|machine| At { machine, app: app.to_owned() })
         .filter(|at| runs.iter().any(|c| c.at == *at))
         .ok_or_else(|| AppError::conflict("the app doesn't run on this session's computer"))?;
-    let call = !bus.voice_watchers(session_id).is_empty();
-    if bus.lending().loans_of(session_id).iter().any(|(a, l)| *a == at && l.call == call) {
+    if bus.lending().loans_of(session_id).iter().any(|(a, _)| *a == at) {
         return Ok(());
     }
     let loan = Loan {
@@ -179,9 +178,9 @@ pub async fn give<S: SessionsContext>(
         user_id: ctx.user_id,
         session_id: session_id.to_owned(),
         name: name.unwrap_or_else(|| "A session".to_owned()),
-        call,
+        call: false,
     };
-    tracing::info!(machine = %at.machine, app, call, loan = %loan.id, "an app is lent to a session");
+    tracing::info!(machine = %at.machine, app, loan = %loan.id, "an app is lent to a session");
     tell(bus, News::Lent { at, loan });
     Ok(())
 }
@@ -365,16 +364,14 @@ async fn is_key_of(pool: &PgPool, key_id: Uuid, app: &str) -> sqlx::Result<bool>
     .await
 }
 
-/// Whether a loan is over by itself: its call has been gone for a while, its
-/// session is closed, its person has been silent, or the app is switched off.
+/// Whether a loan is over by itself: its session is closed, its person has been
+/// silent, or the app is switched off.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %loan.session_id))]
 async fn is_over<S: SessionsContext>(state: &S, at: &At, loan: &Loan) -> bool {
     if !is_on(state, loan.user_id, &at.app).await {
         return true;
     }
-    if loan.call && !state.bus().voice_watched(&loan.session_id)
-        || state.bus().lending().silent(at)
-        || shares_its_process(state.pool(), &loan.session_id).await
+    if state.bus().lending().silent(at) || shares_its_process(state.pool(), &loan.session_id).await
     {
         return true;
     }
