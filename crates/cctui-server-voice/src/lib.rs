@@ -296,6 +296,10 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         self.state.voice_open_prompt(session).await
     }
 
+    async fn in_turn(&self, session: &str) -> bool {
+        self.state.voice_in_turn(session).await
+    }
+
     async fn permits(&self, session: &str) -> bool {
         let pool = self.state.pool();
         cctui_server_kernel::authz::authorize_session_write(&self.ctx, session, pool).await.is_ok()

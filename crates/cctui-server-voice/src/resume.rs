@@ -187,11 +187,17 @@ struct Ledger {
     /// Held while a message is on its way to the session.
     dealt: tokio::sync::Mutex<Dealt>,
     left: Mutex<Instant>,
+    /// What the last connection had not read out of a session's answer.
+    rest: Mutex<Option<(String, Vec<String>)>>,
 }
 
 impl Ledger {
     fn new() -> Arc<Self> {
-        Arc::new(Self { dealt: tokio::sync::Mutex::default(), left: Mutex::new(Instant::now()) })
+        Arc::new(Self {
+            dealt: tokio::sync::Mutex::default(),
+            left: Mutex::new(Instant::now()),
+            rest: Mutex::default(),
+        })
     }
 
     fn stale(self: &Arc<Self>) -> bool {
@@ -378,8 +384,11 @@ impl Conversations {
         refused.retain(|_, r| r.until > Instant::now());
         let key = (scope.to_owned(), conversation.to_owned());
         if !refused.contains_key(&key) {
-            if refused.keys().filter(|(of, _)| of == scope).count() >= MAX_REFUSED {
-                return;
+            let theirs = refused.iter().filter(|((of, _), _)| of == scope);
+            let known = theirs.clone().count();
+            let first = theirs.min_by_key(|(_, r)| r.until).map(|(key, _)| key.clone());
+            if let Some(first) = first.filter(|_| known >= MAX_REFUSED) {
+                refused.remove(&first);
             }
             let until = Instant::now() + lasts.min(REFUSED);
             refused.insert(key, Refused { by: by.clone(), until });
@@ -703,6 +712,15 @@ impl Claim {
         self.base
     }
 
+    /// Leaves to the next connection what this one had not read out of `session`.
+    pub fn leave(&self, session: String, lines: Vec<String>) {
+        *lock(&self.ledger.rest) = Some((session, lines));
+    }
+
+    pub fn rest(&self) -> Option<(String, Vec<String>)> {
+        lock(&self.ledger.rest).take()
+    }
+
     pub fn taken_over(&self) -> CancellationToken {
         self.taken_over.clone()
     }
@@ -767,6 +785,23 @@ mod tests {
             Ok::<(), String>(())
         };
         claim.clone().deal(utterances, message).await.is_some()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_call_of_a_day_can_be_ended_from_elsewhere() {
+        let calls = Conversations::default();
+        for n in 0..=MAX_REFUSED {
+            let id = format!("call {n}");
+            let mut floor = calls.speak("me", &id, None, None, "w");
+            calls.hang_up("me", &id, Some("Phone".into()));
+            let told = timeout(Duration::from_secs(1), floor.moved()).await;
+            assert!(told.is_ok_and(|place| place.ended), "{id}");
+            assert!(calls.calls().is_empty(), "{id}");
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert!(calls.refusal("me", &format!("call {MAX_REFUSED}")).is_some());
+        assert!(calls.refusal("me", "call 0").is_none(), "the oldest makes room");
+        assert!(calls.refusal("me", "call 1").is_some());
     }
 
     #[tokio::test(start_paused = true)]

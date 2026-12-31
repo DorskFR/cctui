@@ -39,6 +39,8 @@ pub trait VoiceContext: KernelContext {
     /// The plan (`true`) or question a session waits with, which a message
     /// closes.
     fn voice_open_prompt(&self, session_id: &str) -> impl Future<Output = Option<bool>> + Send;
+    /// Whether the agent of this session is at work.
+    fn voice_in_turn(&self, session_id: &str) -> impl Future<Output = bool> + Send;
     /// The newest session that continues this one after a follow-up.
     fn voice_heir(&self, session_id: &str) -> impl Future<Output = Option<Heir>> + Send;
     fn set_daemon_text_watch(

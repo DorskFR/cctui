@@ -90,6 +90,14 @@ impl VoiceContext for AppState {
         store.pending_ask(session_id).map(|_| false)
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+    async fn voice_in_turn(&self, session_id: &str) -> bool {
+        in_turn(&self.pool, session_id).await.unwrap_or_else(|err| {
+            tracing::warn!(%session_id, %err, "voice: could not tell whether the session works");
+            false
+        })
+    }
+
     async fn voice_heir(&self, session_id: &str) -> Option<Heir> {
         heir(&self.pool, session_id).await.unwrap_or_else(|err| {
             tracing::warn!(%session_id, %err, "voice: could not look for a follow-up");
@@ -575,6 +583,17 @@ async fn heir(pool: &sqlx::PgPool, session_id: &str) -> Result<Option<Heir>, sql
     Ok(row.map(|(id, name, archived)| Heir { to: Named { id, name, helper: false }, archived }))
 }
 
+#[tracing::instrument(target = "otel", skip_all)]
+async fn in_turn(pool: &sqlx::PgPool, session_id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND tempo = 'active' \
+            AND status NOT IN ('archived', 'ended', 'failed', 'draft', 'queued'))",
+    )
+    .bind(session_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// The named sessions of a user a message can still reach.
 async fn roster(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Vec<Named>, sqlx::Error> {
     let rows: Vec<(String, String, bool)> = sqlx::query_as(
@@ -599,6 +618,35 @@ mod tests {
     /// A sweep sends the messages of the whole database through its own bus, other
     /// tests' included: tests that keep one run one at a time.
     static SWEEPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn a_session_is_in_a_turn_while_it_works_and_is_open() {
+        let Some(url) = crate::routes::gateway::test_db_url("voice_in_turn") else { return };
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+        let (_, id) = cctui_server_sessions::routes::daemon::test_support::seed_session(
+            &pool,
+            "claude-code",
+            "anthropic",
+        )
+        .await;
+        for (status, tempo, works) in [
+            ("active", Some("active"), true),
+            ("active", Some("idle"), false),
+            ("active", Some("blocked"), false),
+            ("active", None, false),
+            ("archived", Some("active"), false),
+        ] {
+            sqlx::query("UPDATE sessions SET status = $2, tempo = $3 WHERE id = $1")
+                .bind(&id)
+                .bind(status)
+                .bind(tempo)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(in_turn(&pool, &id).await.unwrap(), works, "{status} {tempo:?}");
+        }
+        assert!(!in_turn(&pool, "nobody").await.unwrap());
+    }
 
     #[tokio::test]
     async fn only_the_users_own_open_sessions_can_be_named() {

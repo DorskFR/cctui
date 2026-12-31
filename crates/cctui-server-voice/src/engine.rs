@@ -91,6 +91,11 @@ pub trait VoiceBackend: Send + Sync + 'static {
     fn open_prompt(&self, _session: &str) -> impl Future<Output = Option<bool>> + Send {
         async { None }
     }
+    /// Whether a turn runs in this session: nothing tells of one that began before
+    /// it was listened to.
+    fn in_turn(&self, _session: &str) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
     /// Streams the text of this session from now on.
     fn follow(&self, _session: String) -> impl Future<Output = ()> + Send {
         async {}
@@ -416,6 +421,11 @@ const UTTERANCE_QUEUE: usize = 8;
 const PEEK_BYTES: usize = 160_000;
 /// Further attempts at a chunk whose transcription failed.
 const STT_RETRIES: usize = 2;
+/// Before each of them: a service that restarts refuses at once.
+const STT_PAUSES: [Duration; STT_RETRIES] = [Duration::from_millis(500), Duration::from_secs(2)];
+/// Stands in a message for speech the service could not hear.
+const GAP: &str = "[inaudible]";
+const PART_MISSED: &str = "I missed a part of what you said.";
 /// A stream quiet this long speaks what it has buffered.
 const PAUSE_FLUSH: Duration = Duration::from_millis(700);
 /// The default [`Prefs::merge_grace`] of a voice socket.
@@ -616,7 +626,8 @@ enum Heard {
     Handed(u32),
     /// As `Sent`, but nobody has confirmed it yet.
     Kept(u32, Uuid),
-    Failed,
+    /// It went nowhere, and the user was told: it counts as `Sent` all the same.
+    Failed(Option<u32>),
     /// As `Sent`, but there was nothing to send: it was a command.
     Done(u32),
     /// Nothing to send: no speech, or transcription failed. Counts as `Sent`.
@@ -894,7 +905,10 @@ impl<B: VoiceBackend> Ear<B> {
                 self.show(self.pending.clone()).await;
             }
             Ok(_) => {}
-            Err(message) => self.error(message).await,
+            Err(message) => {
+                self.pending = joined(&self.pending, GAP);
+                self.error(message).await;
+            }
         }
     }
 
@@ -1045,7 +1059,14 @@ impl<B: VoiceBackend> Ear<B> {
             }
         }
         self.shown.clear();
-        let text = std::mem::take(&mut self.pending);
+        let mut text = std::mem::take(&mut self.pending);
+        if text.contains(GAP) {
+            if text.replace(GAP, "").trim().is_empty() {
+                text.clear();
+            } else {
+                let _ = self.heard.send(Heard::Say(PART_MISSED.to_owned())).await;
+            }
+        }
         let mutes = self.mutes(&text);
         let stops = self.stops(&text);
         self.stopped = None;
@@ -1158,6 +1179,7 @@ impl<B: VoiceBackend> Ear<B> {
                 Ok(text) => return Ok(text.trim().to_owned()),
                 Err(message) if attempt >= STT_RETRIES => return Err(message),
                 Err(err) => {
+                    tokio::time::sleep(STT_PAUSES[attempt]).await;
                     attempt += 1;
                     tracing::debug!(%err, attempt, "voice: transcription retried");
                 }
@@ -1289,7 +1311,7 @@ impl<B: VoiceBackend> Ear<B> {
             let _ = told.set(backend.send_message(to, message).await?);
             Ok(())
         };
-        let dealt = claim.deal(utterances, send).await;
+        let dealt = claim.clone().deal(utterances, send).await;
         if let (Some(Ok(())), Some(taken)) = (&dealt, taken) {
             self.attachments.gone(&taken.id);
             let attached = VoiceServerMsg::Attached { id: taken.id };
@@ -1313,9 +1335,12 @@ impl<B: VoiceBackend> Ear<B> {
                 let lost = VoiceServerMsg::Undelivered { session_id, text: words, turn_id: None };
                 let _ = self.out.send(Outbound::Control(lost)).await;
                 let _ = self.heard.send(Heard::Say(NOT_DELIVERED.to_owned())).await;
-                Heard::Failed
+                // The user has the words back: said again, they would go out twice.
+                let nothing = async { Ok::<(), String>(()) };
+                let dealt = claim.deal(utterances, nothing).await;
+                Heard::Failed(dealt.map(|_| utterances))
             }
-            None => Heard::Failed,
+            None => Heard::Failed(None),
         }
     }
 
@@ -1574,6 +1599,8 @@ struct Engine<B: VoiceBackend> {
     done: u64,
     /// The same sentences, `None` for those of nobody or another session.
     lines: Vec<Option<String>>,
+    /// How many of them were there when the user's last message left.
+    answered_before: usize,
     /// Those from here on come after the desk's open question, at this time of
     /// asking.
     asked: Option<(u64, u64)>,
@@ -1619,6 +1646,8 @@ struct Engine<B: VoiceBackend> {
     /// When a quiet stream speaks its buffered tail.
     pause_at: Option<Instant>,
     turn_active: bool,
+    /// So is one that nobody here saw begin.
+    under_way: bool,
     speaking: bool,
     /// A warm-up is in flight.
     warming: bool,
@@ -1677,6 +1706,7 @@ impl<B: VoiceBackend> Engine<B> {
             queued: 0,
             done: 0,
             lines: Vec::new(),
+            answered_before: 0,
             asked: None,
             plays: false,
             floor: None,
@@ -1702,6 +1732,7 @@ impl<B: VoiceBackend> Engine<B> {
             heard: String::new(),
             pause_at: None,
             turn_active: false,
+            under_way: false,
             speaking: false,
             warming: true,
             turns: Turns::default(),
@@ -1757,8 +1788,9 @@ impl<B: VoiceBackend> Engine<B> {
     }
 
     async fn utterance_end(&mut self) {
+        // One without audio stands for words the page had to give up: it counts.
         if !self.hearing.open {
-            return;
+            self.hearing.count += 1;
         }
         self.hearing.open = false;
         let _ = self.listener.tx.send(Job::End);
@@ -1794,6 +1826,7 @@ impl<B: VoiceBackend> Engine<B> {
                 self.turn_active = true;
                 self.blocks.clear();
                 self.heard.clear();
+                self.answered_before = self.lines.len();
                 self.caught_up();
                 self.main.new_turn();
                 let ready = self.main.prompt(&message);
@@ -1840,11 +1873,14 @@ impl<B: VoiceBackend> Engine<B> {
             Heard::Held => self.hearing.done(),
             Heard::Partial => {}
             Heard::Warm => self.warming = false,
-            Heard::Failed => {
+            Heard::Failed(utterances) => {
                 self.unanswered = None;
                 self.hearing.done();
                 self.turns.unsent();
                 self.turn_active = false;
+                if let Some(utterances) = utterances {
+                    self.delivered(utterances, false, true).await;
+                }
             }
         }
         self.emit_state().await;
@@ -1946,6 +1982,7 @@ impl<B: VoiceBackend> Engine<B> {
         self.queued = 0;
         self.done = 0;
         self.lines.clear();
+        self.answered_before = 0;
         self.asked = self.asked.map(|(_, asking)| (0, asking));
         self.reset_stream();
         self.speaking = false;
@@ -1954,17 +1991,28 @@ impl<B: VoiceBackend> Engine<B> {
     async fn barge_in(&mut self) {
         self.silence();
         *self.probe() = None;
-        if self.turn_active {
+        let running = self.turn_active || self.under_way;
+        if running {
             self.turns.cut();
         }
         let cut = self.prefs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).barge_in;
-        if self.turn_active
+        if running
             && cut
             && let Err(message) = self.backend.interrupt(self.focus.clone()).await
         {
             self.send(VoiceServerMsg::Error { message }).await;
         }
         self.emit_state().await;
+    }
+
+    /// Learns whether the session read from now on is in the middle of a turn.
+    #[tracing::instrument(target = "otel", skip_all)]
+    async fn look_up_turn(&mut self) {
+        let Some(focus) = self.focus.clone() else { return };
+        self.under_way = self.backend.in_turn(&focus).await;
+        if self.under_way {
+            let _ = self.turns.text();
+        }
     }
 
     #[tracing::instrument(target = "otel", skip_all)]
@@ -1986,9 +2034,14 @@ impl<B: VoiceBackend> Engine<B> {
             let ticket = ticket.and_then(|t| t.parse().ok());
             self.floor = self.backend.speaks(conversation, ticket, device);
             let replaces = self.floor.as_ref().is_some_and(|floor| floor.replaces);
-            self.behind_until = replaces.then(|| Instant::now() + HAND_OFF);
+            self.behind_until = (replaces || again).then(|| Instant::now() + HAND_OFF);
         }
         let claim = self.backend.take_over(conversation, utterances, again).await;
+        self.look_up_turn().await;
+        // Of a reply under way, this connection saw no beginning: its next whole
+        // block says what is missing.
+        self.behind = again && self.under_way;
+        let rest = claim.rest();
         let utterances = claim.base();
         *self.claim.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(claim);
         let ticket = self.floor.as_ref().map(|floor| floor.ticket.to_string());
@@ -1999,6 +2052,24 @@ impl<B: VoiceBackend> Engine<B> {
             }
         }
         self.send(VoiceServerMsg::Resumed { utterances, ticket }).await;
+        if let Some((session, lines)) = rest {
+            self.handed_off(&session, String::new(), lines).await;
+        }
+    }
+
+    /// The connection is over and the call may not be: the next one reads the rest
+    /// of the answer. `taken_over`: it is there already.
+    fn hand_on(&mut self, taken_over: bool) {
+        let rest: Vec<String> = self.lines.drain(..).skip(self.answered_before).flatten().collect();
+        let Some(session) = self.focus.clone().filter(|_| !self.mute && !rest.is_empty()) else {
+            return;
+        };
+        if taken_over {
+            let lines = Parting::Lines { session, heard: String::new(), lines: rest };
+            self.backend.publish(lines);
+        } else {
+            claim_of(&self.claim).leave(session, rest);
+        }
     }
 
     /// The user ended the call: only what they said last is still delivered.
@@ -2071,13 +2142,20 @@ impl<B: VoiceBackend> Engine<B> {
     }
 
     /// Reads on where the device before has stopped.
-    async fn handed_off(&mut self, session: &str, heard: String, lines: Vec<String>) {
+    async fn handed_off(&mut self, session: &str, heard: String, mut lines: Vec<String>) {
         let expected = self.behind_until.take().is_some_and(|until| Instant::now() < until);
         if self.mute || !expected || self.focus.as_deref() != Some(session) {
             return;
         }
+        // The page has those it had received to the end, and plays them.
+        let has = |line: &String| {
+            let mut theirs = self.heard.split('\n');
+            theirs.any(|l| l == line) || (line.contains('\n') && self.heard.contains(line.as_str()))
+        };
+        let lines = lines.split_off(lines.iter().rposition(has).map_or(0, |at| at + 1));
         self.behind = true;
-        self.heard = joined_lines(heard, &lines);
+        let before = [std::mem::take(&mut self.heard), heard].join("\n");
+        self.heard = joined_lines(before.trim().to_owned(), &lines);
         self.enqueue_as(lines, Some(session)).await;
     }
 
@@ -2191,6 +2269,7 @@ impl<B: VoiceBackend> Engine<B> {
         self.blocks.clear();
         self.turn_active = false;
         self.focus = Some(to.id.clone());
+        self.look_up_turn().await;
         let waiting = self.desk.as_ref().and_then(|desk| at_desk(desk, |d| d.take(&to.id)));
         let hello = format!("{}.", spoken_name(&to.name));
         self.say(&hello, Some(&to.id)).await;
@@ -2296,6 +2375,7 @@ impl<B: VoiceBackend> Engine<B> {
         let Some(Heir { to, archived }) = self.heir.take() else { return };
         self.backend.follow(to.id.clone()).await;
         self.reset_stream();
+        self.under_way = false;
         self.turns = Turns::default();
         self.main = MainThread::default();
         self.blocks.clear();
@@ -2577,6 +2657,7 @@ impl<B: VoiceBackend> Engine<B> {
 
     async fn turn_end(&mut self) {
         self.main.new_turn();
+        self.under_way = false;
         if !self.blocks.is_empty() {
             self.heard.clear();
         }
@@ -2861,6 +2942,8 @@ pub async fn run_voice_loop<B: VoiceBackend>(
         engine.announce().await;
         engine.tell_waiting().await;
     }
+    let taken_over = claim_of(&engine.claim).taken_over().is_cancelled();
+    engine.hand_on(taken_over);
 }
 
 #[cfg(test)]
@@ -2894,6 +2977,8 @@ mod tests {
         open: Mutex<Option<bool>>,
         synthesized: Mutex<Vec<String>>,
         interrupts: Mutex<u32>,
+        /// Sessions at work.
+        at_work: Mutex<Vec<String>>,
         /// Each synthesis streams forever, so a cancel is observable.
         stall: bool,
         /// Each transcription waits for a permit.
@@ -3118,6 +3203,9 @@ mod tests {
         }
         async fn open_prompt(&self, _session: &str) -> Option<bool> {
             *self.open.lock().unwrap()
+        }
+        async fn in_turn(&self, session: &str) -> bool {
+            self.at_work.lock().unwrap().iter().any(|id| id == session)
         }
         async fn interrupt(&self, _to: Option<String>) -> Result<(), String> {
             *self.interrupts.lock().unwrap() += 1;
@@ -4649,8 +4737,6 @@ mod tests {
     async fn a_streamed_utterance_may_end_without_a_last_part() {
         let mock = Mock { echo: true, ..Mock::default() };
         let mut h = start(mock, Prefs::default()).await;
-        h.inbound.send(Inbound::UtteranceEnd).await.unwrap();
-        assert!(h.quiet().await.is_empty());
         h.inbound.send(Inbound::Part(Bytes::from_static(b"one"))).await.unwrap();
         h.inbound.send(Inbound::UtteranceEnd).await.unwrap();
         let frames = heard_whole(&mut h, "one").await;
@@ -4672,17 +4758,58 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_utterance_the_page_gave_up_counts_as_one() {
+        let mut h = start(Mock { echo: true, ..Mock::default() }, Prefs::default()).await;
+        h.inbound.send(Inbound::UtteranceEnd).await.unwrap();
+        let frames = h.collect_until(is_delivered).await;
+        let none = VoiceServerMsg::Delivered { utterances: 1, sent: false, quiet: false };
+        assert_eq!(frames.last(), Some(&Outbound::Control(none)));
+        assert!(Mock::log(&h.mock.sent).is_empty());
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b"one"))).await.unwrap();
+        let frames = h.collect_until(is_delivered).await;
+        let one = VoiceServerMsg::Delivered { utterances: 2, sent: true, quiet: false };
+        assert_eq!(frames.last(), Some(&Outbound::Control(one)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn speech_is_heard_although_the_service_is_away_for_two_seconds() {
+        let mock = Mock { echo: true, stt_failures: Mutex::new(2), ..Mock::default() };
+        let mut h = start(mock, Prefs::default()).await;
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b"one"))).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(Mock::log(&h.mock.sent).is_empty(), "it is asked again only now");
+        h.collect_until(is_delivered).await;
+        assert!(Mock::log(&h.mock.sent)[0].ends_with("one"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_chunk_that_keeps_failing_is_reported_and_the_rest_is_still_sent() {
         let mock = Mock { echo: true, stt_failures: Mutex::new(3), ..Mock::default() };
         let mut h = start(mock, Prefs::default()).await;
         h.inbound.send(Inbound::Part(Bytes::from_static(b"one"))).await.unwrap();
         h.inbound.send(Inbound::Part(Bytes::from_static(b"two"))).await.unwrap();
         h.inbound.send(Inbound::Audio(Bytes::from_static(b"three"))).await.unwrap();
-        let frames = heard_whole(&mut h, "two three").await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let frames = heard_whole(&mut h, "[inaudible] two three").await;
         assert_eq!(frames.iter().filter(|f| is_error(f)).count(), 1, "{frames:?}");
         let sent = Mock::log(&h.mock.sent);
         assert_eq!(sent.len(), 1);
-        assert!(sent[0].ends_with("two three"), "{sent:?}");
+        assert!(sent[0].ends_with("[inaudible] two three"), "{sent:?}");
+        h.quiet().await;
+        assert_eq!(Mock::log(&h.mock.synthesized), [PART_MISSED]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_sent_of_an_utterance_that_was_not_heard_at_all() {
+        let mock = Mock { echo: true, stt_failures: Mutex::new(6), ..Mock::default() };
+        let mut h = start(mock, Prefs::default()).await;
+        h.inbound.send(Inbound::Part(Bytes::from_static(b"one"))).await.unwrap();
+        h.inbound.send(Inbound::Audio(Bytes::from_static(b"two"))).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        let frames = h.collect_until(is_delivered).await;
+        let none = VoiceServerMsg::Delivered { utterances: 1, sent: false, quiet: false };
+        assert_eq!(frames.last(), Some(&Outbound::Control(none)));
+        assert!(Mock::log(&h.mock.sent).is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -5533,6 +5660,8 @@ mod tests {
         };
         assert!(frames.contains(&Outbound::Control(lost)), "{frames:?}");
         assert!(!frames.iter().any(is_handed), "it never left: {frames:?}");
+        let counted = VoiceServerMsg::Delivered { utterances: 1, sent: false, quiet: true };
+        assert!(frames.contains(&Outbound::Control(counted)), "not to be said again: {frames:?}");
         assert!(Mock::log(&h.mock.synthesized).join(" ").ends_with(NOT_DELIVERED));
     }
 
@@ -5600,6 +5729,57 @@ mod tests {
         supersede(&h, heir("a2", true)).await;
         h.quiet().await;
         assert_eq!(ids(&h), ["a", "a2"]);
+    }
+
+    /// The user talks over what `session`, whose turn nobody here saw begin, says.
+    async fn talk_over_the_turn_of(h: &mut Harness, session: &str) {
+        let text = |t: &str| of(session, Signal::Text(t.into()));
+        h.signals.send(text("The first part.")).await.unwrap();
+        h.collect_until(|f| *f == Outbound::Audio(Bytes::from_static(b"The first part."))).await;
+        h.inbound.send(Inbound::Control(VoiceClientMsg::Interrupt {})).await.unwrap();
+        h.quiet().await;
+        h.signals.send(text("The second part.")).await.unwrap();
+        h.signals.send(of(session, Signal::TurnEnd)).await.unwrap();
+        let frames = h.quiet().await;
+        assert!(!frames.iter().any(|f| matches!(f, Outbound::Audio(_))), "{frames:?}");
+        h.signals.send(of(session, Signal::TurnStart("Go on.".into()))).await.unwrap();
+        h.signals.send(text("The next answer.")).await.unwrap();
+        h.collect_until(|f| *f == Outbound::Audio(Bytes::from_static(b"The next answer."))).await;
+    }
+
+    #[tokio::test]
+    async fn talking_over_a_turn_that_began_before_the_connection_stops_it() {
+        for at_work in [true, false] {
+            let named = Named { id: "w".into(), name: String::new(), helper: false };
+            let mock = Arc::new(Mock {
+                desk: Some(Arc::new(Mutex::new(Desk::alone(named)))),
+                at_work: Mutex::new(if at_work { vec!["w".into()] } else { Vec::new() }),
+                ..Mock::default()
+            });
+            let (mut h, _) = resume(&mock, "c", 0).await;
+            let mode = r#"{"type":"mode","barge_in":true}"#;
+            h.inbound.send(Inbound::Control(serde_json::from_str(mode).unwrap())).await.unwrap();
+            if at_work {
+                talk_over_the_turn_of(&mut h, "w").await;
+            } else {
+                h.inbound.send(Inbound::Control(VoiceClientMsg::Interrupt {})).await.unwrap();
+                h.quiet().await;
+            }
+            assert_eq!(Mock::log(&h.mock.interrupts), u32::from(at_work));
+        }
+    }
+
+    #[tokio::test]
+    async fn talking_over_a_session_that_was_at_work_when_it_was_picked_stops_it() {
+        let mut h = bubbles().await;
+        h.mock.at_work.lock().unwrap().push("h".into());
+        let mode = r#"{"type":"mode","barge_in":true}"#;
+        h.inbound.send(Inbound::Control(serde_json::from_str(mode).unwrap())).await.unwrap();
+        let focus = VoiceClientMsg::Focus { session_id: "h".into() };
+        h.inbound.send(Inbound::Control(focus)).await.unwrap();
+        h.collect_until(|f| *f == Outbound::Audio(Bytes::from_static(b"Home."))).await;
+        talk_over_the_turn_of(&mut h, "h").await;
+        assert_eq!(Mock::log(&h.mock.interrupts), 1);
     }
 
     async fn bubbles() -> Harness {
@@ -6129,6 +6309,99 @@ mod tests {
             conversations: conversations.clone(),
             ..Mock::default()
         }
+    }
+
+    fn again(heard: &str) -> Inbound {
+        Inbound::Control(VoiceClientMsg::Resume {
+            conversation: "phone".into(),
+            utterances: 0,
+            again: true,
+            heard: heard.into(),
+            ticket: None,
+            device: None,
+            silent: false,
+            plays: false,
+        })
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_read_to_its_end_over_a_lost_connection() {
+        let reply = "One is done. Two is done. Three is done.";
+        for (closed, heard, rest) in [
+            (true, "One is done.", vec!["Two is done.", "Three is done."]),
+            (true, "One is done.\nTwo is done.\nThree is done.", vec![]),
+            (true, "", vec!["One is done.", "Two is done.", "Three is done."]),
+            (false, "One is done.", vec!["Two is done.", "Three is done."]),
+        ] {
+            let conversations = Arc::new(Conversations::default());
+            let mut before = start(at_work(&conversations), Prefs::default()).await;
+            before.inbound.send(join("phone", None, false)).await.unwrap();
+            before.signals.send(of("w", Signal::Text("Of an older answer.".into()))).await.unwrap();
+            before.quiet().await;
+            say_to(&before, "And now?").await;
+            before.collect_until(is_delivered).await;
+            before.signals.send(of("w", Signal::Text(reply.into()))).await.unwrap();
+            before.quiet().await;
+            let parted = before.mock.clone();
+            if closed {
+                let Harness { inbound, signals, _task: task, .. } = before;
+                if heard.is_empty() {
+                    drop(signals);
+                } else {
+                    drop(inbound);
+                }
+                task.await.unwrap();
+            }
+            let mut next = start(at_work(&conversations), Prefs::default()).await;
+            next.inbound.send(again(heard)).await.unwrap();
+            next.quiet().await;
+            if !closed {
+                let left = Mock::log(&parted.parted);
+                let [Parting::Lines { session, heard, lines }] = &left[..] else {
+                    panic!("{left:?}")
+                };
+                let (session, heard, lines) = (session.clone(), heard.clone(), lines.clone());
+                next.signals.send(Signal::HandedOff { session, heard, lines }).await.unwrap();
+                next.quiet().await;
+            }
+            assert_eq!(Mock::log(&next.mock.synthesized), rest, "{closed} {heard:?}");
+            next.signals.send(of("w", Signal::Text(reply.into()))).await.unwrap();
+            next.quiet().await;
+            assert_eq!(Mock::log(&next.mock.synthesized), rest, "the block comes late");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_talked_over_is_not_read_on_the_next_connection() {
+        let conversations = Arc::new(Conversations::default());
+        let mut before = start(at_work(&conversations), Prefs::default()).await;
+        before.inbound.send(join("phone", None, false)).await.unwrap();
+        before.signals.send(of("w", Signal::Text("One is done.".into()))).await.unwrap();
+        before.quiet().await;
+        before.inbound.send(Inbound::Control(VoiceClientMsg::Interrupt {})).await.unwrap();
+        before.quiet().await;
+        let Harness { inbound, _task: task, .. } = before;
+        drop(inbound);
+        task.await.unwrap();
+        let mut next = start(at_work(&conversations), Prefs::default()).await;
+        next.inbound.send(again("")).await.unwrap();
+        next.quiet().await;
+        assert!(Mock::log(&next.mock.synthesized).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stream_under_way_at_a_reconnect_loses_nothing_of_its_middle() {
+        let mut h = start(at_work(&Arc::default()), Prefs::default()).await;
+        h.mock.at_work.lock().unwrap().push("w".into());
+        h.inbound.send(again("One is done.")).await.unwrap();
+        let resumed = |f: &Outbound| matches!(f, Outbound::Control(VoiceServerMsg::Resumed { .. }));
+        h.collect_until(resumed).await;
+        h.signals.send(of("w", delta("i", "Three is done. "))).await.unwrap();
+        h.quiet().await;
+        let whole = "One is done. Two is done. Three is done.";
+        h.signals.send(of("w", Signal::Text(whole.into()))).await.unwrap();
+        h.quiet().await;
+        assert_eq!(Mock::log(&h.mock.synthesized), ["Two is done.", "Three is done."]);
     }
 
     /// The one before has begun to read a reply that is still being written.
