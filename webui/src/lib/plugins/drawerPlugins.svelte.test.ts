@@ -20,7 +20,8 @@ const info = (id: string, web: string | null = `/plugins/${id}/web/index.js`): P
 	config: {},
 	instanceSettings: [],
 	instanceSettingValues: {},
-	backend: false
+	backend: false,
+	lend: null
 });
 const pane = (() => {}) as unknown as CctuiPluginModule['sessionPane'];
 const modules: Record<string, CctuiPluginModule> = {
@@ -52,6 +53,17 @@ async function setup(enabled: Record<string, boolean> = { review: true, broken: 
 }
 
 describe('DrawerPlugins', () => {
+	it('gives an app that can be lent no pane, and names it only while it is switched on', () => {
+		const app = (id: string): PluginInfo => ({ ...info(id, null), lend: { heard: [id], picture: ['M2 2h4'] } });
+		const dp = new DrawerPlugins({
+			sessionId: () => 's1',
+			installed: () => [info('review'), app('demo'), app('off')],
+			enabled: () => ({ review: true, demo: true })
+		});
+		expect(dp.lendable.map((p) => p.id)).toEqual(['demo']);
+		expect(dp.enabledList.map((p) => p.id)).toEqual(['review']);
+	});
+
 	it('loads enabled web plugins and lists a button per ready pane', async () => {
 		const dp = await setup();
 		expect(dp.enabledList.map((p) => p.id)).toEqual(['review', 'broken']);

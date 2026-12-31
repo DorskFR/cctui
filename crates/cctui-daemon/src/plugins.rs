@@ -33,7 +33,8 @@ pub fn cache_root() -> Option<PathBuf> {
 }
 
 /// A hash or id is safe to use as a folder name: plain `[a-z0-9-]` only.
-fn safe_segment(s: &str) -> bool {
+#[must_use]
+pub fn safe_segment(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -362,6 +363,7 @@ mod tests {
             skills_hash: "abcdef0123456789".into(),
             files: files.iter().map(|f| (*f).to_owned()).collect(),
             env: std::collections::BTreeMap::new(),
+            tool: None,
         }
     }
 

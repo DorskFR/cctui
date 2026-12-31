@@ -144,6 +144,7 @@ const SIGNED_OUT_CODE = 1008;
 /** What carries speech, so what a lost connection must not lose. */
 const SPEECH_MSGS: ReadonlySet<string> = new Set([
 	'part',
+	'quiet',
 	'utterance_end',
 	'speech_start',
 	'speech_drop',
@@ -206,6 +207,8 @@ export interface LiveVoiceDeps {
 	/** The page plays something else aloud (a voice note, a message read out),
 	 *  or dictates elsewhere: what the microphone hears is not for this. */
 	playingElsewhere?: () => boolean;
+	/** When the page last played something else aloud, also while muted. */
+	elsewhereUntil?: () => number;
 	tones?: { unlock(): void; play(tone: VoiceTone, quiet?: boolean, pitch?: number): void; release(): void };
 	/** "Muted" and "Unmuted", said aloud. */
 	words?: Pick<MuteWords, 'prepare' | 'say' | 'stop' | 'playing' | 'level' | 'spot'>;
@@ -413,6 +416,9 @@ export class LiveVoice {
 	private talked: TalkedOver | null = null;
 	/** Nothing of the utterance being heard came before the piece being spoken. */
 	private first = false;
+	/** What was read just before the utterance; null once it may hold the echo of
+	 *  something read aloud: an app that is lent must not take that for the user. */
+	private readBefore: string[] | null = null;
 	/** Speech since the last piece that may be a command, in samples. */
 	private wentOn = 0;
 	private commandNamedAt = 0;
@@ -1197,7 +1203,7 @@ export class LiveVoice {
 	private wasRead() {
 		if (!this.sounding) return;
 		const now = Date.now();
-		this.readLast = this.readLast.filter((l) => now - l.until < STOP_ECHO_MS);
+		this.readLast = this.readLast.filter((l) => now - l.until < 2 * STOP_ECHO_MS);
 		this.readLast.push({ text: this.sounding.text, until: now });
 	}
 
@@ -1683,7 +1689,7 @@ export class LiveVoice {
 		if (this.toning && this.someone < SOMEONE_FRAMES) {
 			this.suspect = true;
 			this.first = true;
-			this.chunker.start();
+			this.begin();
 			return;
 		}
 		this.listen();
@@ -1758,10 +1764,10 @@ export class LiveVoice {
 		this.late = null;
 	}
 
-	private listen() {
+	private listen(overVoice = false) {
 		const { active } = this.chunker;
 		this.overPieceHeard = false;
-		this.chunker.start();
+		this.begin(overVoice);
 		if (active) {
 			this.gate.speechStart();
 			this.hearing = true;
@@ -1776,6 +1782,18 @@ export class LiveVoice {
 		this.address();
 		this.gate.speechStart();
 		this.hearing = true;
+	}
+
+	/** An utterance begins with what is kept from before it. */
+	private begin(overVoice = false) {
+		if (this.chunker.active) return;
+		const from = Date.now() - this.chunker.keptMs;
+		// Of what the page plays elsewhere nobody knows the words to compare with.
+		const elsewhere = (this.deps.elsewhereUntil?.() ?? 0) + STOP_ECHO_MS;
+		const clean = !overVoice && from >= this.quietAt + ECHO_DECAY_MS / 2 && from >= elsewhere;
+		const read = this.readLast.filter((l) => from - l.until < STOP_ECHO_MS).map((l) => l.text);
+		this.readBefore = clean ? read : null;
+		this.chunker.start();
 	}
 
 	private address() {
@@ -1803,6 +1821,7 @@ export class LiveVoice {
 			this.listen();
 		}
 		if (this.unsure && this.overReply()) this.endSpeech();
+		if (this.deps.player.playing || this.elsewhere) this.readBefore = null;
 		this.chunker.frame(frame, speechProb);
 		this.hearFaint(frame, speechProb);
 		if (this.trail !== null) {
@@ -1818,7 +1837,7 @@ export class LiveVoice {
 		this.barging = null;
 		const alone = this.overPieceOpen && this.bargeRun <= this.overPiece.kept;
 		if (this.sounds || this.up.speaking) this.talkOver();
-		this.listen();
+		this.listen(true);
 		this.overPieceHeard = alone;
 	}
 
@@ -1947,7 +1966,7 @@ export class LiveVoice {
 		else if (!this.echo && this.barging === null && !this.overReply() && !this.toning) {
 			this.faint = 0;
 			this.unsure = this.audible = this.first = true;
-			this.chunker.start();
+			this.begin();
 		}
 	}
 
@@ -1967,7 +1986,7 @@ export class LiveVoice {
 		if (speechProb >= speech.positiveSpeechThreshold) this.late += frame.length;
 		if (this.late * 1000 >= speech.minSpeechMs * this.sampleRate) {
 			this.clearEcho();
-			this.listen();
+			this.listen(true);
 		}
 		return true;
 	}
@@ -2005,6 +2024,7 @@ export class LiveVoice {
 	private sendPart(samples: Float32Array, last: boolean) {
 		if (last) this.toldUnsent = false;
 		this.lastSentAt = Date.now();
+		if (last && this.readBefore) this.send({ type: 'quiet', after: this.readBefore });
 		if (!last) {
 			if (!samples.length) return;
 			this.send({ type: 'part' });
@@ -2291,7 +2311,7 @@ export class LiveVoice {
 		let u = this.undelivered.at(-1);
 		if (!u || u.over) {
 			// Alone, these say nothing worth repeating, but for whom an answer is.
-			if (typeof data === 'string' && !last && !data.includes('"part"')) {
+			if (typeof data === 'string' && !last && !/^{"type":"(part|quiet)"/.test(data)) {
 				if (data.includes('"speech_start"')) this.opening = data.includes('"to"') ? data : null;
 				else if (data.includes('"speech_drop"')) this.opening = null;
 				return;

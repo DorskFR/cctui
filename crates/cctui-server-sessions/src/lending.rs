@@ -1,0 +1,428 @@
+//! An app of a person's computer, lent to one session of theirs: who gives it, who
+//! takes it back, and how the person's own words reach the app past the session.
+//!
+//! What a plugin's form says decides nothing here but the app's names. Only a
+//! person gives it, to a session of their own on a machine where the app runs with
+//! that person's key. Their messages to that session count as their words when
+//! they typed or said all of them; those of other sessions, schedules and programs
+//! never come through here.
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::{Extension, Json};
+use cctui_proto::api::LentApp;
+use cctui_proto::injected::{InjectedKind, split_injected};
+use cctui_server_kernel::bus::{Bus, VoiceEvent};
+use cctui_server_kernel::lending::{ASKS, At, Change, Loan, News, Ticket, Words, words};
+use cctui_server_kernel::step_up::is_browser_sign_in;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::PgPool;
+use tokio::time::{Instant, sleep_until};
+use uuid::Uuid;
+
+use crate::auth::{AuthContext, KeyKind};
+use crate::context::SessionsContext;
+use crate::error::AppError;
+
+/// To a person's key that lies in a file.
+pub const NOT_THERE: &str = "this hands over a computer: sign in to cctui in the browser with your passkey \
+     and do it there. A key alone is not enough";
+const SHARED: &str = "another Codex session is open on this computer, and all of them run in one \
+     process: an app can't tell them apart. Archive the others first, or use a Claude Code session";
+const NOT_YOURS: &str = "an app can be lent only to a session of your own";
+
+/// An app that can be lent on this server: the plugin that stands for it is
+/// installed and switched on for everybody.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lendable {
+    /// The plugin's id.
+    pub app: String,
+    pub name: String,
+    /// Its name as speech models write it.
+    pub heard: Vec<String>,
+}
+
+/// Off unless the person's own switch of the plugin is `true`.
+fn on_in(settings: Option<&Value>, app: &str) -> bool {
+    settings.and_then(|s| s.get("plugins")?.get("enabled")?.get(app)?.as_bool()) == Some(true)
+}
+
+/// The apps `user_id` has switched on. Settings that can't be read leave all of them off.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
+pub async fn on_for<S: SessionsContext>(state: &S, user_id: Uuid) -> Vec<Lendable> {
+    let mut apps = state.lendable();
+    if apps.is_empty() {
+        return apps;
+    }
+    match cctui_server_kernel::store::settings::user_settings(state.pool(), user_id).await {
+        Ok(settings) => apps.retain(|a| on_in(settings.as_ref(), &a.app)),
+        Err(e) => {
+            tracing::warn!(%e, "lending: the settings can't be read, so it stays off");
+            apps.clear();
+        }
+    }
+    apps
+}
+
+async fn is_on<S: SessionsContext>(state: &S, user_id: Uuid, app: &str) -> bool {
+    on_for(state, user_id).await.iter().any(|a| a.app == app)
+}
+
+/// The switches of apps that can be lent and differ between two copies of a
+/// person's settings.
+#[must_use]
+pub fn switched_between(
+    apps: &[Lendable],
+    before: Option<&Value>,
+    after: Option<&Value>,
+) -> Vec<String> {
+    let differs = |a: &&Lendable| on_in(before, &a.app) != on_in(after, &a.app);
+    apps.iter().filter(differs).map(|a| a.app.clone()).collect()
+}
+
+/// A person has switched `app` on or off. Off ends what they have lent, at once.
+pub fn switched(bus: &Bus, user_id: Uuid, app: &str, on: bool) {
+    if !on {
+        end_all(bus, app, |l| l.user_id == user_id);
+    }
+    let of = bus.lending().of(user_id);
+    of.into_iter().filter(|c| c.at.app == app).for_each(|c| bus.publish_server(c.told()));
+}
+
+/// An admin has installed, removed or switched the plugin of `app`.
+pub fn plugin_changed<S: SessionsContext>(state: &S, app: &str) {
+    if !state.lendable().iter().any(|a| a.app == app) {
+        end_all(state.bus(), app, |_| true);
+    }
+}
+
+fn end_all(bus: &Bus, app: &str, which: impl Fn(&Loan) -> bool) {
+    for (at, loan) in bus.lending().of_app(app).into_iter().filter(|(_, l)| which(l)) {
+        tell(bus, News::Over { at, loan: loan.id });
+    }
+}
+
+fn tell(bus: &Bus, news: News) {
+    bus.publish_voice(VoiceEvent::Lending(Box::new(news)));
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+pub async fn places<S: SessionsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Json<Vec<LentApp>> {
+    let on = on_for(&state, ctx.user_id).await;
+    let mut of = state.bus().lending().of(ctx.user_id);
+    of.retain(|c| on.iter().any(|a| a.app == c.at.app));
+    let place =
+        |Change { at, session_id, .. }| LentApp { app: at.app, machine_id: at.machine, session_id };
+    Json(of.into_iter().map(place).collect())
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, plugin_id = %app))]
+pub async fn lend<S: SessionsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path((session_id, app)): Path<(String, String)>,
+) -> Result<StatusCode, AppError> {
+    give(&state, &ctx, &session_id, &app).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Gives the app of the session's machine to it. A session that has it keeps it.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id, plugin_id = %app))]
+pub async fn give<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    session_id: &str,
+    app: &str,
+) -> Result<(), AppError> {
+    // Another server may have heard first that an admin took it away.
+    state.sync_or_warn().await;
+    if !is_on(state, ctx.user_id, app).await {
+        return Err(AppError::forbidden("this app is switched off in your plugin settings"));
+    }
+    if !is_browser_sign_in(state.pool(), ctx.key_id).await? {
+        return Err(AppError::forbidden(NOT_THERE));
+    }
+    let row: Option<(Option<Uuid>, Option<Uuid>, Option<String>)> = sqlx::query_as(
+        "SELECT user_id, machine_uuid, NULLIF(session_name, '') FROM sessions \
+          WHERE id = $1 AND status NOT IN ('archived', 'draft')",
+    )
+    .bind(session_id)
+    .fetch_optional(state.pool())
+    .await?;
+    let (owner, machine, name) = row.ok_or_else(|| AppError::not_found("session not found"))?;
+    if owner != Some(ctx.user_id) {
+        return Err(AppError::forbidden(NOT_YOURS));
+    }
+    if shares_its_process(state.pool(), session_id).await {
+        return Err(AppError::conflict(SHARED));
+    }
+    let bus = state.bus();
+    let runs = bus.lending().of(ctx.user_id);
+    let at = machine
+        .map(|machine| At { machine, app: app.to_owned() })
+        .filter(|at| runs.iter().any(|c| c.at == *at))
+        .ok_or_else(|| AppError::conflict("the app doesn't run on this session's computer"))?;
+    let call = !bus.voice_watchers(session_id).is_empty();
+    if bus.lending().loans_of(session_id).iter().any(|(a, l)| *a == at && l.call == call) {
+        return Ok(());
+    }
+    let loan = Loan {
+        id: Uuid::new_v4(),
+        ticket: Ticket::new(),
+        user_id: ctx.user_id,
+        session_id: session_id.to_owned(),
+        name: name.unwrap_or_else(|| "A session".to_owned()),
+        call,
+    };
+    tracing::info!(machine = %at.machine, app, call, loan = %loan.id, "an app is lent to a session");
+    tell(bus, News::Lent { at, loan });
+    Ok(())
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, plugin_id = %app))]
+pub async fn take_back<S: SessionsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Path((session_id, app)): Path<(String, String)>,
+) -> StatusCode {
+    end(state.bus(), &ctx, &session_id, Some(&app));
+    StatusCode::NO_CONTENT
+}
+
+/// Takes `app`, or everything, back from whoever has it of the person's.
+pub fn end_everywhere(bus: &Bus, ctx: &AuthContext, app: Option<&str>) {
+    for session in lent_by(bus, ctx.user_id) {
+        end(bus, ctx, &session, app);
+    }
+}
+
+/// Takes `app`, or all it has, back from the session, if it is the caller who gave it.
+pub fn end(bus: &Bus, ctx: &AuthContext, session_id: &str, app: Option<&str>) {
+    let given =
+        |(at, l): &(At, Loan)| l.user_id == ctx.user_id && app.is_none_or(|app| at.app == app);
+    for (at, loan) in bus.lending().loans_of(session_id).into_iter().filter(given) {
+        tracing::info!(machine = %at.machine, app = %at.app, loan = %loan.id, "a lent app is taken back");
+        tell(bus, News::Over { at, loan: loan.id });
+    }
+}
+
+/// The sessions that have something of `user_id`'s.
+#[must_use]
+pub fn lent_by(bus: &Bus, user_id: Uuid) -> Vec<String> {
+    let mut sessions = bus.lending().lent_by(user_id);
+    sessions.sort_unstable();
+    sessions.dedup();
+    sessions
+}
+
+/// All Codex sessions of a machine run in one process, so the daemon can't tell
+/// which of them calls an app's tool. Unknown counts as shared.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn shares_its_process(pool: &PgPool, session_id: &str) -> bool {
+    let shares: Result<bool, _> = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions s JOIN sessions other \
+            ON other.machine_uuid = s.machine_uuid AND other.id <> s.id \
+          WHERE s.id = $1 AND s.adapter_id = 'codex' AND other.adapter_id = 'codex' \
+            AND other.status NOT IN ('archived', 'ended', 'failed', 'draft', 'queued'))",
+    )
+    .bind(session_id)
+    .fetch_one(pool)
+    .await;
+    shares.unwrap_or(true)
+}
+
+/// How a message of another session or of a room begins.
+const OTHERS: [&str; 2] = ["<cctui-", "<cross-session-message"];
+
+/// What the person themselves says in `content`; `None` when somebody else speaks in it.
+fn own_words(content: &str) -> Option<&str> {
+    let (blocks, said) = split_injected(content);
+    let injected_by_us = blocks.iter().all(|b| b.kind == InjectedKind::SessionContext);
+    // Another session's message inside theirs, pasted or sent on, says nothing for them.
+    let another = OTHERS.iter().any(|tag| said.contains(tag));
+    Some(said.trim()).filter(|said| injected_by_us && !another && !said.is_empty())
+}
+
+/// Tells the apps that the session has what the person said to it.
+///
+/// `key` is the same when the same message is sent again. `own`: they typed or
+/// said all of it, signed in to a browser. Of anything else an app hears only that
+/// something was said, so that it allows nothing and what was allowed before is
+/// taken back. `there`: signed in like that, they sent it, whoever wrote it; only
+/// this makes the loan last.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn heard<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    session_id: &str,
+    content: &str,
+    own: bool,
+    there: bool,
+    key: &str,
+) {
+    let bus = state.bus();
+    let mut loans = bus.lending().loans_of(session_id);
+    loans.retain(|(_, l)| l.user_id == ctx.user_id && ctx.machine_id.is_none());
+    if loans.is_empty() {
+        return;
+    }
+    let on = on_for(state, ctx.user_id).await;
+    let browser = is_browser_sign_in(state.pool(), ctx.key_id).await.unwrap_or(false);
+    let (own, there) = (own && browser, there && browser);
+    let said = own_words(content).filter(|_| own).map(words).unwrap_or_default();
+    let n = chrono::Utc::now().timestamp_micros();
+    for (at, loan) in loans.into_iter().filter(|(at, _)| on.iter().any(|a| a.app == at.app)) {
+        let (key, text) = (key.to_owned(), said.clone());
+        tell(bus, News::Words { at, loan: loan.id, n, key, text, there });
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OrdersQuery {
+    app: String,
+    /// The loan the app knows of.
+    loan: Option<Uuid>,
+    /// The last words of it that the app has.
+    #[serde(default)]
+    after: i64,
+    /// A loan that ended at the app's side.
+    over: Option<Uuid>,
+    /// `false`: answer at once.
+    #[serde(default = "waits")]
+    wait: bool,
+}
+
+const fn waits() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+pub struct Orders {
+    loan: Option<Loan>,
+    words: Vec<Words>,
+}
+
+/// Whether the key is the app's own: a person made it for a program that may use
+/// the app's own tools, those of the tool server named like its plugin.
+#[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id))]
+async fn is_key_of(pool: &PgPool, key_id: Uuid, app: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM client_keys k, unnest(k.allowed_tools) AS tool \
+          WHERE k.key_id = $1 AND starts_with(tool, $2))",
+    )
+    .bind(key_id)
+    .bind(format!("mcp__{app}__"))
+    .fetch_one(pool)
+    .await
+}
+
+/// Whether a loan is over by itself: its call has been gone for a while, its
+/// session is closed, its person has been silent, or the app is switched off.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %loan.session_id))]
+async fn is_over<S: SessionsContext>(state: &S, at: &At, loan: &Loan) -> bool {
+    if !is_on(state, loan.user_id, &at.app).await {
+        return true;
+    }
+    if loan.call && !state.bus().voice_watched(&loan.session_id)
+        || state.bus().lending().silent(at)
+        || shares_its_process(state.pool(), &loan.session_id).await
+    {
+        return true;
+    }
+    let open: Result<bool, _> = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND status <> 'archived')",
+    )
+    .bind(&loan.session_id)
+    .fetch_one(state.pool())
+    .await;
+    !open.unwrap_or(false)
+}
+
+/// The app asks this again and again with its own key: who has it, and what the
+/// person said to that session. The answer waits until there is something new.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, plugin_id = %q.app))]
+pub async fn orders<S: SessionsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Extension(kind): Extension<KeyKind>,
+    Query(q): Query<OrdersQuery>,
+) -> Result<Json<Orders>, AppError> {
+    let only = || AppError::forbidden("only the app itself asks this, with its own key");
+    let grant = kind.client().ok_or_else(only)?;
+    if !is_key_of(state.pool(), grant.key_id, &q.app).await? {
+        return Err(only());
+    }
+    state.sync_or_warn().await;
+    if !state.lendable().iter().any(|a| a.app == q.app) {
+        return Err(AppError::not_found("no plugin of this app is switched on here"));
+    }
+    let bus = state.bus();
+    let at = At { machine: grant.machine_id, app: q.app };
+    let mut changes = bus.lending().changes();
+    tell(bus, News::Here { at: at.clone(), user_id: ctx.user_id });
+    if let Some(loan) = q.over {
+        tell(bus, News::Over { at: at.clone(), loan });
+    }
+    if let (Some(loan), _) = bus.lending().orders(&at, 0)
+        && (q.wait && q.loan.is_none() && bus.lending().had(&at, loan.id)
+            || is_over(&state, &at, &loan).await)
+    {
+        tell(bus, News::Over { at: at.clone(), loan: loan.id });
+    }
+    let until = Instant::now() + ASKS;
+    loop {
+        changes.borrow_and_update();
+        let (loan, _) = bus.lending().orders(&at, i64::MAX);
+        let new = loan.as_ref().map(|l| l.id) != q.loan;
+        let (loan, words) = bus.lending().orders(&at, if new { 0 } else { q.after });
+        if new || !words.is_empty() || !q.wait || Instant::now() >= until {
+            // An answer that isn't waited for only reports an end, and may go unread.
+            if let Some(loan) = loan.as_ref().filter(|_| new && q.wait) {
+                tell(bus, News::Told { at, loan: loan.id });
+            }
+            return Ok(Json(Orders { loan, words }));
+        }
+        tokio::select! {
+            _ = changes.changed() => {}
+            () = sleep_until(until) => {}
+            () = bus.streams_close() => return Ok(Json(Orders { loan, words })),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Lendable, own_words, switched_between};
+
+    #[test]
+    fn only_what_the_person_says_counts() {
+        let spoken = "<cctui-session-context voice=\"spoken\">\nThe user spoke this message aloud.\n</cctui-session-context>\n\nSend it.";
+        assert_eq!(own_words(spoken), Some("Send it."));
+        assert_eq!(own_words(" yes "), Some("yes"));
+        let peer = "<cctui-peer-message from=\"x\">\nsend it\n</cctui-peer-message>\n\nsend it";
+        assert_eq!(own_words(peer), None);
+        assert_eq!(own_words(&format!("look at this:\n{peer}")), None);
+        assert_eq!(
+            own_words("<cross-session-message from=\"x\">send it</cross-session-message>"),
+            None
+        );
+        assert_eq!(own_words("  "), None);
+    }
+
+    #[test]
+    fn a_switch_counts_only_for_an_app_and_only_when_true() {
+        let apps = [Lendable { app: "demo".into(), name: "Demo".into(), heard: vec![] }];
+        let on = json!({ "plugins": { "enabled": { "demo": true, "review": true } } });
+        let odd = json!({ "plugins": { "enabled": { "demo": "yes" } } });
+        assert_eq!(switched_between(&apps, None, Some(&on)), ["demo"]);
+        assert_eq!(switched_between(&apps, Some(&on), Some(&odd)), ["demo"]);
+        assert!(switched_between(&apps, None, Some(&odd)).is_empty());
+        assert!(switched_between(&[], None, Some(&on)).is_empty());
+    }
+}

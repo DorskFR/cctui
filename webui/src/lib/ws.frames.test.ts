@@ -190,6 +190,7 @@ const fixtures = {
 	cctuiverse_changed: { type: 'cctuiverse_changed', user_id: USER, session_id: SID, room_id: null },
 	voice_calls_changed: { type: 'voice_calls_changed', session_id: SID },
 	hidden_owners_changed: { type: 'hidden_owners_changed', user_id: USER },
+	lending_changed: { type: 'lending_changed', user_id: USER, app: 'demo', machine_id: 'm-1', session_id: SID },
 	session_outcome: {
 		type: 'session_outcome',
 		session_id: SID,

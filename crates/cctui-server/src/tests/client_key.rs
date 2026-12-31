@@ -23,6 +23,7 @@ use uuid::Uuid;
 use crate::state::AppState;
 
 mod isolated;
+mod lending;
 mod live_text;
 mod purge;
 mod voice_calls;
@@ -442,6 +443,7 @@ async fn every_other_route_refuses_a_client_key() {
     cctui_server_kernel::store::client_keys::record(&w.pool, key.id, &own).await.unwrap();
     let allowed = [
         "GET /version",
+        "GET /lending/orders",
         "POST /auth/logout",
         "GET /sessions/{id}",
         "GET /sessions/{id}/text",

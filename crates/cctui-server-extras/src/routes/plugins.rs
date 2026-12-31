@@ -60,6 +60,7 @@ pub fn plugin_info(
             BTreeMap::new()
         },
         backend: m.backend.is_some(),
+        lend: m.lend.clone(),
     }
 }
 

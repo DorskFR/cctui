@@ -312,7 +312,8 @@
 					onvoicelive={voice.caps.live ? voice.toggleLive : undefined}
 					supportsAttachments={p.supportsAttachments}
 					scroll={p.scroll}
-					onsend={(body, dictated, followup) => stream.sendBody(body, dictated, followup)}
+					lendable={plugins.lendable}
+					onsend={(body, dictated, followup, typed) => stream.sendBody(body, dictated, followup, typed)}
 					onsendfrom={p.sendFrom}
 					stageFiles={(files) => actions.stageFiles(id, files)}
 					onNewFromScript={() => onNewFromScript?.(session)}

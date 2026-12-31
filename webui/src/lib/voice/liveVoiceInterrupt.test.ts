@@ -15,6 +15,7 @@ type Msg = { type: string; [field: string]: unknown };
 
 /** A call in which a reply can be read. Nobody listens for "mute" unless asked to. */
 async function call(prefs: Partial<VoiceSettings> = {}, { knows = true, sampleRate = 1000 } = {}) {
+	const elsewhere = { until: 0 };
 	const voicePrefs = { ...DEFAULT_VOICE, mode: 'voice' as const, bargeIn: true, voiceMute: false, ...prefs };
 	const sent: Msg[] = [];
 	let cb: VadCallbacks | null = null;
@@ -63,6 +64,7 @@ async function call(prefs: Partial<VoiceSettings> = {}, { knows = true, sampleRa
 		player: player as unknown as SpeechPlayer,
 		wakeLock: async () => () => {},
 		prefs: () => voicePrefs,
+		elsewhereUntil: () => elsewhere.until,
 		chunker: { sampleRate }
 	});
 	const says = (msg: Msg) => socket.onmessage?.({ data: JSON.stringify(msg) } as MessageEvent);
@@ -81,6 +83,7 @@ async function call(prefs: Partial<VoiceSettings> = {}, { knows = true, sampleRa
 	return {
 		voice,
 		prefs: voicePrefs,
+		elsewhere,
 		player,
 		says,
 		frame,
@@ -433,5 +436,104 @@ describe('a reply talked over in vain', () => {
 		echo.mic(5000, 0.06);
 		echo.readOut();
 		for (const h of [quick, done, echo]) expect(report(h)).toBeUndefined();
+	});
+});
+
+describe('what is surely the user and no echo', () => {
+	const marks = (h: Call) => h.sent.filter((m) => m.type === 'quiet');
+	const heard = (h: Call) => h.sent.filter((m, i) => m.type === 'audio' && h.sent[i - 1]?.type !== 'stop_peek').length;
+
+	/** The user talks for half a second, `after` ms from now. */
+	function talks(h: Call, after: number) {
+		h.mic(after, 0);
+		h.start();
+		h.mic(512, USER);
+		h.mic(320, 0);
+		h.end();
+	}
+
+	it('is what is said while nothing is read', async () => {
+		const h = await call();
+		h.sent.length = 0;
+		talks(h, 500);
+		expect(h.types()).toEqual(['speech_start', 'quiet', 'audio']);
+		expect(marks(h)).toEqual([{ type: 'quiet', after: [] }]);
+	});
+
+	it('is not what is said over a reply that stops for it', async () => {
+		const h = await call();
+		h.reads();
+		talks(h, 1000);
+		expect(stopped(h)).toBe(true);
+		expect([heard(h), marks(h)]).toEqual([1, []]);
+		h.says({ type: 'state', state: 'listening' });
+		talks(h, 1000);
+		expect([heard(h), marks(h).length], 'said again').toEqual([2, 1]);
+	});
+
+	it('nor what began over it and went on after its end', async () => {
+		for (const bargeIn of [true, false]) {
+			const h = await call({ bargeIn });
+			h.reads();
+			h.mic(1000, 0);
+			h.start();
+			h.mic(96, USER);
+			h.readOut();
+			h.mic(1600, USER);
+			h.mic(320, 0);
+			h.end();
+			expect([heard(h), marks(h)], `${bargeIn}`).toEqual([1, []]);
+		}
+	});
+
+	it('nor what is said in the time of its echo', async () => {
+		const h = await call();
+		h.reads();
+		h.mic(1000, 0);
+		h.readOut();
+		h.mic(300, 0);
+		h.start();
+		h.mic(1200, USER);
+		h.mic(320, 0);
+		h.end();
+		expect([heard(h), marks(h)]).toEqual([1, []]);
+	});
+
+	it('comes with what was read in the three seconds before', async () => {
+		const h = await call();
+		for (const [after, read] of [
+			[700, ['The build is green.']],
+			[4000, []]
+		] as const) {
+			h.reads();
+			h.mic(500, 0);
+			h.readOut();
+			talks(h, after);
+			expect(marks(h)).toEqual([{ type: 'quiet', after: read }]);
+		}
+	});
+
+	it('is nothing for three seconds after another sound of the page, whose words nobody knows', async () => {
+		for (const [after, clean] of [
+			[2000, 0],
+			[4000, 1]
+		] as const) {
+			const h = await call();
+			h.elsewhere.until = Date.now();
+			talks(h, after);
+			expect([heard(h), marks(h).length], `${after} ms`).toEqual([1, clean]);
+		}
+	});
+
+	it('is not what goes on while a reply begins', async () => {
+		const h = await call();
+		h.start();
+		h.mic(512, USER);
+		h.reads();
+		h.mic(320, USER);
+		h.readOut();
+		h.mic(320, 0);
+		h.end();
+		expect([heard(h), marks(h)]).toEqual([1, []]);
 	});
 });

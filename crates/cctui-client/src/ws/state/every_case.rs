@@ -21,6 +21,7 @@ fn command(kind: usize, session: &str) -> TuiCommand {
             ask_picks: None,
             turn_id: None,
             dictated: false,
+            typed: false,
             followup: cctui_proto::api::auto_followup::SendFollowup::Auto,
             prompt_id: None,
         },

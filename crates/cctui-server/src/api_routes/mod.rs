@@ -16,6 +16,7 @@ mod hooks;
 mod inbox;
 mod keys;
 mod labels;
+mod lending;
 mod machines;
 mod me;
 mod notifications;
@@ -143,6 +144,7 @@ pub fn register(r: Routes) -> Routes {
     let r = voice::register(r);
     let r = otlp::register(r);
     let r = page_errors::register(r);
+    let r = lending::register(r);
     users::register(r)
 }
 

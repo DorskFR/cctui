@@ -39,6 +39,8 @@ pub trait BlobsHooks: Send + Sync + 'static {
 
 /// Sessions: transcripts, follow-ups, archiving and machine-key auth.
 pub trait SessionsHooks: Send + Sync + 'static {
+    /// The plugin was installed, removed or switched for everybody: what stands on it ends.
+    fn plugin_changed(&self, id: &str);
     fn renderable_rows(
         &self,
         pool: &PgPool,

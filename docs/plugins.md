@@ -144,6 +144,9 @@ instances. `CCTUI_PLUGIN_CATALOG_URL=off` uses only that embedded copy.
   and the daemon's own contract vars).
 - `instanceSettings` (optional): see below.
 - `backend` (optional): see [Plugin backends](#plugin-backends).
+- `lend` and `tool` (optional, only together): the plugin stands for an app on a
+  person's computer that they can lend to one session. See
+  [Lending an app](#lending-an-app-to-a-session).
 - `hostToken` (optional): `{ "env": "GHREVIEW_CCTUI_TOKEN" }` — have the host
   mint this user a `read`-scoped cctui token on enable rather than asking them
   to paste one in. `env` follows the `settings` `env` rules and may not collide
@@ -397,6 +400,9 @@ sandbox, and there is no attempt at one:
   it on for the instance, and **each user** switches it on for themselves. Install
   a plugin you would let commit to this repo, from a pinned catalog entry whose
   sha256 is checked, and nothing else.
+- That holds for [lent apps](#lending-an-app-to-a-session) too: the web code of
+  another installed plugin could lend an app or send a message in the person's
+  name. Who has an app shows on the page the whole time.
 - `pluginFetch` exists so a plugin's backend needs no browser-held token: the
   server signs the caller's identity upstream. That protects the _upstream
   secret_, not the browser — a plugin can still call its own backend as the user.
@@ -420,6 +426,9 @@ sandbox, and there is no attempt at one:
 | `PUT /api/v1/admin/plugins/{id}/settings`                                  | admin                  | patch `{values}`; `""` clears a key                                                                                                                                                     |
 | `POST /api/v1/admin/plugins/{id}/proxy-secret`                             | admin                  | rotate the backend-proxy secret, returned once                                                                                                                                          |
 | `DELETE /api/v1/admin/plugins/{id}`                                        | admin                  | uninstall (directory plugins cannot be removed)                                                                                                                                         |
+| `GET /api/v1/lending`                                                      | bearer, a person       | the caller's running apps that can be lent, and who has each                                                                                                                            |
+| `PUT`/`DELETE /api/v1/sessions/{id}/lending/{app}`                         | bearer, owner, person  | lend an app to the session, take it back                                                                                                                                                |
+| `GET /api/v1/lending/orders`                                               | the app's own key      | who has the app, and what its person said to that session                                                                                                                               |
 | `GET /plugins/{id}/{path}`                                                 | none                   | static files from the plugin: traversal-safe, typed by extension, `X-Content-Type-Options: nosniff`, `Cache-Control: no-cache` + `ETag`                                                 |
 
 The static route is public like the SPA assets because the webui `import()`s
@@ -506,6 +515,82 @@ plugin bundle, and because uninstalling a bundle must not make a slot the UI
 still renders unwritable.
 
 The webui does not render slots; session labels are its only tagging UI.
+
+## Lending an app to a session
+
+Some apps see or control a person's computer. Such an app is lent: to one session
+at a time, by a person, until they take it back. The rules are cctui's and the
+same for every app; the plugin only says what the app is called and looks like.
+
+```json
+{
+  "id": "osprey",
+  "name": "Osprey",
+  "version": "1.0.0",
+  "cctuiApi": 1,
+  "lend": { "heard": ["osprey", "ospray"], "picture": ["M16 7h.01"] },
+  "tool": { "args": ["tools", "lent"] }
+}
+```
+
+- `lend.heard`: 1 to 12 names a person may be heard to say. Each is one lowercase
+  word of 5 letters or more that is at most 2 letters off the plugin's `name`, or
+  a word of 4 characters or more in another script. "Take" and an everyday word
+  must not lend anything.
+- `lend.picture`: 1 to 12 lines of a 24 by 24 icon, as SVG path data.
+- `tool.args`: at most 8 plain words. The form names no program: on the person's
+  computer the program is `<id>`, in `~/Library/Application Support/<name>/` or
+  `~/.local/bin/`, and nobody else may be able to write to it.
+- Such a plugin may have no `web`, `page`, `styles`, `backend` or `hostToken`,
+  and an installed plugin can't become one in an update. An unknown field in
+  `lend` or `tool` is refused.
+
+### Who may do what
+
+- **Lend and take back**: a person, for a session of their own, on a machine where
+  the app runs with a key of theirs. With the button beside the voice button, or
+  in a call: "take Osprey", "let go", "stop". No machine, program, plugin or
+  worker key can. Lending needs a sign-in in a browser, with a passkey or
+  Cloudflare Access: a key that lies in a file, like the terminal client's, says
+  whose it is and not that the person is there. Taking back is open to all of the
+  person's keys.
+- **The switch** is the plugin's: installed and on for everybody (admin), and on
+  for the person. Off ends what is lent at once. Switching on needs a sign-in in a browser too.
+- **The app** asks `GET /api/v1/lending/orders?app=<id>` with its own key, a client
+  key that allows a tool `mcp__<id>__…`. It learns who has it and what the person
+  said to that session, for 2 minutes and never written down.
+- **What counts as said**: messages the person spoke in a call, and those the page
+  marks `typed` because no part of them was pasted or put in, both only from a
+  browser they signed in to. Of every other
+  message of theirs (the terminal client, the API) the app gets an empty text: it
+  allows nothing, and what was allowed before is taken back. `typed` tells apart
+  what a person wrote and what they passed on. It is no proof that a person sat
+  there: an app that types for a session types real keys, so it must keep its
+  hands off cctui's own page.
+- **An echo is not said**: in a call the microphone may hear a session's own voice.
+  What was heard while anything was read aloud, or 0.6 s after it, counts as an
+  empty text too, and so do words read out in the 3 to 4 s before, also with a few
+  of the person's own around them. After a voice note or a message read aloud
+  nothing counts for as long. "Take Osprey" lends nothing then. "Stop", "wait" and
+  "let go" always work. The session gets the message in any case, and the person
+  hears that they have to say it again. Letters can't tell every echo from an
+  answer: after "Just say yes." a late "Well, yes." passes. So let the person name
+  the act, and don't take a bare yes for one.
+- **Codex**: all Codex sessions of a machine run in one process. While more than one
+  is open there, none of them can be lent an app.
+- **It ends** when the person says or clicks so, stops the session or hangs up,
+  10 minutes after the last word they surely sent (a key in a file doesn't count),
+  when the session is archived, when the app or
+  the server starts anew, and with the switch.
+
+The session gets the app's tool as an MCP server `lent-<id>` when it starts, not
+later: a session that ran before the plugin was switched on has to be started
+anew once. Sessions a program started don't get it. The tool finds its session in
+`CCTUI_SESSION_ID`; Codex, opencode and ACP agents start under another id, so it
+asks the daemon at `CCTUI_AGENT_SOCK` with
+`{"kind":"whoami","session_id":"…","args":{"app":"<id>"}}`. The answer holds the real
+id as `result` and, for the session that has the app, a `ticket`. The app got the
+same one as `loan.ticket`, and refuses a call without it. Keep it out of logs.
 
 ## Skills and env in agent sessions
 

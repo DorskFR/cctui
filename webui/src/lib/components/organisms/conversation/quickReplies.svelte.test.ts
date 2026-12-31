@@ -126,7 +126,7 @@ describe('quick replies under a confirmation question', () => {
 		flushSync();
 		expect(row()).toBeNull();
 		await settle();
-		expect(onsend.mock.calls).toEqual([['Yes', false, 'auto']]);
+		expect(onsend.mock.calls).toEqual([['Yes', false, 'auto', false]]);
 		expect(box().value).toBe('');
 		expect(row()).toBeNull();
 	});
@@ -135,7 +135,7 @@ describe('quick replies under a confirmation question', () => {
 		await render();
 		button('No').click();
 		await settle();
-		expect(onsend.mock.calls).toEqual([['No', false, 'auto']]);
+		expect(onsend.mock.calls).toEqual([['No', false, 'auto', false]]);
 	});
 
 	it('a double click sends once', async () => {

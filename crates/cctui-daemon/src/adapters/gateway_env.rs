@@ -568,6 +568,7 @@ mod tests {
                     skills_hash: "abcdef".into(),
                     files: vec!["yubisashi/SKILL.md".into()],
                     env: BTreeMap::new(),
+                    tool: None,
                 }],
                 ..Default::default()
             })

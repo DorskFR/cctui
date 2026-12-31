@@ -2109,6 +2109,30 @@ id = "post_page_errors"
 tui = "waived"
 reason = "errors of the web page; the TUI writes its own log"
 
+[[route]]
+id = "get_lending"
+# GET /lending — The caller's running apps that can be lent, and the session that has each.
+tui = "waived"
+reason = "an app is lent from the webui or in a voice call"
+
+[[route]]
+id = "get_lending_orders"
+# GET /lending/orders — For such an app itself: who has it, and what its owner said to that session.
+tui = "waived"
+reason = "asked by the lent app with its own key"
+
+[[route]]
+id = "put_sessions_by_id_lending_by_app"
+# PUT /sessions/{id}/lending/{app} — Lend an app to this session.
+tui = "waived"
+reason = "an app is lent from the webui or in a voice call"
+
+[[route]]
+id = "delete_sessions_by_id_lending_by_app"
+# DELETE /sessions/{id}/lending/{app} — Take a lent app back from this session.
+tui = "waived"
+reason = "an app is lent from the webui or in a voice call"
+
 # --- ServerEvent variants -----------------------------------------------------
 #
 # `tui` must agree with the per-variant arms in src/app/server_event.rs: an arm
@@ -2268,6 +2292,11 @@ reason = "cctuiverse links are managed from the webui"
 name = "hidden_owners_changed"
 tui = "waived"
 reason = "the next session-list refresh applies the new hidden set"
+
+[[ws_event]]
+name = "lending_changed"
+tui = "waived"
+reason = "an app is lent from the webui or in a voice call"
 
 [[ws_event]]
 name = "voice_calls_changed"

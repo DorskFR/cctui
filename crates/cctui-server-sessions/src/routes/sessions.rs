@@ -3980,6 +3980,10 @@ pub async fn send_message<S: SessionsContext>(
     }
     // A program speaks for the person who made its key: nothing is held back.
     let person = kind.as_ref().is_none_or(|kind| kind.is_human() || kind.client().is_some());
+    if kind.as_ref().is_some_and(crate::auth::KeyKind::is_human) {
+        let key = req.turn_id.unwrap_or(command_id).to_string();
+        crate::lending::heard(&state, &ctx, &session_id, &req.content, req.typed, true, &key).await;
+    }
     let sent = async {
         if client.is_some() {
             client_purge::record(state.pool(), &session_id, command_id, &req.content).await?;
@@ -4351,6 +4355,10 @@ pub async fn interrupt_session<S: SessionsContext>(
     kind: Option<Extension<crate::auth::KeyKind>>,
     Path(session_id): Path<String>,
 ) -> Result<(StatusCode, Json<cctui_proto::api::SpawnResponse>), AppError> {
+    if kind.as_ref().is_some_and(|kind| kind.is_human()) {
+        // Before anything that can fail: "stop" must reach a lent app's hands.
+        crate::lending::end(state.bus(), &ctx, &session_id, None);
+    }
     let actor = Actor::of(&ctx, kind.as_deref());
     let command_id = dispatch_interrupt(&state, &session_id, actor).await?;
     Ok(crate::ws::dispatched(command_id))

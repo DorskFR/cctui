@@ -29,6 +29,7 @@ pub mod handover;
 pub mod hooks;
 pub mod inbox;
 pub mod keepalive;
+pub mod lending;
 pub mod lifecycle;
 pub mod live_sessions;
 pub mod macro_seal;

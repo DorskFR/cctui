@@ -23,6 +23,10 @@ pub enum InstallError {
     Url(cctui_server_kernel::outbound::OutboundUrlError),
     #[error("download failed: {0}")]
     Fetch(String),
+    #[error(
+        "the installed plugin `{0}` can't be lent to a session, and people have switched it on as it is: remove it first"
+    )]
+    BecomesLent(String),
     #[error(transparent)]
     Db(#[from] sqlx::Error),
 }
@@ -125,11 +129,16 @@ pub async fn install(
         if !hold_blob(&mut tx, &blob.hash).await? {
             continue;
         }
-        let previous: Option<String> =
-            sqlx::query_scalar("SELECT archive_hash FROM plugins WHERE id = $1 FOR UPDATE")
-                .bind(&plugin.manifest.id)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let previous: Option<(String, bool)> = sqlx::query_as(
+            "SELECT archive_hash, manifest ? 'lend' FROM plugins WHERE id = $1 FOR UPDATE",
+        )
+        .bind(&plugin.manifest.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if plugin.manifest.lend.is_some() && previous.as_ref().is_some_and(|(_, lent)| !lent) {
+            return Err(InstallError::BecomesLent(plugin.manifest.id));
+        }
+        let previous = previous.map(|(hash, _)| hash);
         let (enabled,): (bool,) = sqlx::query_as(
             "INSERT INTO plugins (id, version, manifest, archive_hash, enabled, installed_by) \
              VALUES ($1, $2, $3, $4, false, $5) \

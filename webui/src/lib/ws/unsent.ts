@@ -9,6 +9,7 @@ export interface UnsentMessage {
 	turnId?: string;
 	dictated?: boolean;
 	followup?: SendFollowup;
+	typed?: boolean;
 	/** The page that is sending it. */
 	page: string;
 }

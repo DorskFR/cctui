@@ -381,6 +381,9 @@ impl Conversations {
         let conversation: String = conversation.chars().take(MAX_ID_LEN).collect();
         self.refuse(scope, &conversation, by, REFUSED);
         self.tell_refused();
+        // Once: a refusal is told again for as long as it holds, and a later call must not hear it.
+        let (from, scope) = (self.pod, scope.to_owned());
+        (self.publish)(VoiceEvent::Ended { from, scope, conversation });
         self.show();
     }
 

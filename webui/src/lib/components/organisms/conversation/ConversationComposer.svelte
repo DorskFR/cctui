@@ -7,6 +7,7 @@
 	import { splitDictated } from '#lib/voice/dictatedMark.ts';
 	import { insertAtCaret, quoteMarkdown } from './format';
 	import { errMessage } from '#lib/api.ts';
+	import type { PluginInfo } from '@bindings/PluginInfo';
 	import type { SessionListItem } from '@bindings/SessionListItem';
 	import AttachmentList from '#lib/components/molecules/AttachmentList.svelte';
 	import PromptField from '#lib/components/organisms/PromptField.svelte';
@@ -32,11 +33,13 @@
 	import RedactedChips from './RedactedChips.svelte';
 	import SpeechCapsHint from './SpeechCapsHint.svelte';
 	import { wrapRedacted } from '#lib/redactTag.ts';
+	import { OwnWords } from '#lib/ownWords.ts';
 	import { toggleQuote } from '#lib/quoteToggle.ts';
 	import { applyFormat, formatChord, writeAsTyped, type Format } from '#lib/formatText.ts';
 	import ComposerFormat from './ComposerFormat.svelte';
 	import SendButton from './SendButton.svelte';
 	import VoiceControls from './VoiceControls.svelte';
+	import LendButtons from './LendButtons.svelte';
 	import ComposerVoiceOverlay from './ComposerVoiceOverlay.svelte';
 	import LiveVoiceBar from './LiveVoiceBar.svelte';
 	import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
@@ -81,6 +84,7 @@
 		live,
 		onvoicelive,
 		carriesDraft = () => false,
+		lendable = [],
 		onsendfrom = (_, ...message) => onsend(...message)
 	}: {
 		session: SessionListItem;
@@ -90,7 +94,8 @@
 		supportsAttachments: boolean;
 		scroll: ScrollController;
 		// Send a final message body (text + any appended staged-attachment paths).
-		onsend: (body: string, dictated?: boolean, followup?: SendFollowup) => void;
+		// `typed`: the person typed or dictated all of it.
+		onsend: (body: string, dictated?: boolean, followup?: SendFollowup, typed?: boolean) => void;
 		/** The same for the session `from`, which an upload or a dictation began in:
 		 *  the view may show another one by the time it is done. */
 		onsendfrom?: (from: string, body: string, dictated?: boolean, followup?: SendFollowup) => void;
@@ -110,6 +115,8 @@
 		/** Moving from one session to the other keeps the typed draft, unless
 		 *  the other already has one. */
 		carriesDraft?: (from: string, to: string) => boolean;
+		/** The user's plug-ins whose app can be lent to a session. */
+		lendable?: readonly PluginInfo[];
 	} = $props();
 
 	let focused = $state(false);
@@ -145,6 +152,8 @@
 		window.addEventListener(DRAFT_ADDED, added);
 		return () => window.removeEventListener(DRAFT_ADDED, added);
 	});
+	const own = new OwnWords();
+	$effect(() => own.holds(input));
 	let dictatedDraft = $state(false);
 	$effect(() => {
 		if (!input.trim()) dictatedDraft = false;
@@ -442,11 +451,17 @@
 	const narrow = $derived(fieldW > 0 && fieldW < 560);
 
 	/** Drop a block at the caret (a plugin pane's context), keeping the draft. */
-	export async function insertText(text: string) {
+	export function insertText(text: string) {
+		return insert(text);
+	}
+
+	async function insert(text: string, said = false) {
 		const el = scroll.textarea;
 		const caret = el && document.activeElement === el ? el.selectionStart : undefined;
 		const next = insertBlock(input, text, caret);
+		own.holds(input);
 		input = next.value;
+		if (said) own.said(input);
 		resetHistoryNav();
 		await tick();
 		if (!el) return;
@@ -460,10 +475,10 @@
 	async function dictated(text: string, send: boolean) {
 		const out = send || settings.voice.autoSend;
 		const attached = att.files.length > 0 || att.images.pending.length > 0;
-		if (out && route === 'send' && !attached) return sendText(text, true);
+		if (out && route === 'send' && !attached) return sendOwn(text);
 		if (out && route === 'send' && (await sendDictatedFiles(text))) return;
 		dictatedDraft = true;
-		await insertText(text);
+		await insert(text, true);
 		if (out && route !== 'send') submit();
 	}
 
@@ -517,6 +532,14 @@
 		el.scrollIntoView({ block: 'nearest' });
 	}
 
+	/** What was dictated, nothing beside it. */
+	function sendOwn(text: string) {
+		const body = text.trim();
+		if (!body || archived) return;
+		onsend(body, true, 'auto', true);
+		msgHistory.push(session.id, body);
+	}
+
 	/** A plugin pane's message: goes out through the same path as a typed one,
 	 *  the draft stays. */
 	export function sendText(text: string, dictated = false) {
@@ -562,7 +585,8 @@
 			toasts.error(att.error);
 			return;
 		}
-		if (att.files.length === 0) return sendBody(text, followup);
+		const typed = own.are(input) && att.files.length === 0;
+		if (att.files.length === 0) return sendBody(text, followup, typed);
 		const from = session.id;
 		const dictated = dictatedDraft;
 		const bare = att.files.reduce((t, f) => removeFileToken(t, f.name), text).trim();
@@ -574,9 +598,9 @@
 
 	// Hand the final body off to the parent's send orchestration, then clear the
 	// composer + record the sent message in history.
-	function sendBody(text: string, followup: SendFollowup) {
+	function sendBody(text: string, followup: SendFollowup, typed: boolean) {
 		if (!text || archived) return;
-		onsend(text, dictatedDraft, followup);
+		onsend(text, dictatedDraft, followup, typed);
 		clearSent(text, session.id, text);
 	}
 
@@ -719,6 +743,9 @@
 				{#if voiceEnabled}
 					<VoiceControls {dictation} {session} live={voiceLive ? live : undefined} onlive={onvoicelive} />
 				{/if}
+				{#if lendable.length}
+					<LendButtons {session} apps={lendable} />
+				{/if}
 			</span>
 		{/snippet}
 		<!-- The `#` session-mention panel opens as a dropup above the field
@@ -726,6 +753,14 @@
 		<div
 			class="field"
 			bind:clientWidth={fieldW}
+			oninputcapture={(e) => {
+				// Ahead of the field's own listeners, so nothing takes its text for somebody else's.
+				const { target } = e;
+				if (!(target instanceof HTMLTextAreaElement)) return;
+				// `execCommand` makes a script's change look like a key.
+				if (target.dataset.scripted) own.holds(target.value);
+				else own.typed(e as unknown as InputEvent, target.value);
+			}}
 		>
 			<InputGroup leading={supportsAttachments || voiceEnabled ? leadingTools : undefined}>
 				<PromptField

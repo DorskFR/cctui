@@ -162,6 +162,7 @@ pub fn to_actions(event: ServerEvent) -> Vec<Action> {
         ServerEvent::HiddenOwnersChanged { .. } => {
             waived("the next session-list refresh applies the new hidden set")
         }
+        ServerEvent::LendingChanged { .. } => waived("an app is lent from the webui or in a call"),
         ServerEvent::VoiceCallsChanged { .. } => waived("the TUI has no voice"),
         ServerEvent::UserActions { .. } => waived("no needs-you list; the counts ride on the rows"),
         ServerEvent::SessionOutcome { .. } => {

@@ -491,6 +491,18 @@ pub struct SessionPlugin {
     /// agent's environment. Names are validated on both ends.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub env: std::collections::BTreeMap<String, String>,
+    /// The tool of an app that can be lent to the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<SessionTool>,
+}
+
+/// A tool server the machine starts for a session. The program is the one of the plugin's own
+/// app: it is looked for only in the app's folders, never by a path from here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTool {
+    /// The app's name, which its folder has.
+    pub name: String,
+    pub args: Vec<String>,
 }
 
 /// Response for `GET /api/v1/daemon/sessions/{id}/token-valid?hash=<sha256hex>`.
@@ -1297,6 +1309,9 @@ pub struct MessageRequest {
     /// Client-minted `UUIDv7` echoed on every event of the turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<uuid::Uuid>,
+    /// The person typed or dictated all of it: nothing was pasted or put in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub typed: bool,
     /// RFC3339, at most 30 days ahead; the request is queued and returns 202.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliver_at: Option<String>,
@@ -1552,6 +1567,16 @@ pub struct BatchArchiveResponse {
 #[cfg_attr(test, derive(TS), ts(export))]
 pub struct SessionThreadResponse {
     pub sessions: Vec<ThreadSession>,
+}
+
+/// An app of the caller's that runs on a machine and can be lent, and the session that has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct LentApp {
+    /// The id of its plugin.
+    pub app: String,
+    pub machine_id: uuid::Uuid,
+    pub session_id: Option<String>,
 }
 
 /// User/assistant transcript as markdown, oldest turns elided past the caps.

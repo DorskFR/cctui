@@ -156,8 +156,8 @@ pub enum VoiceClientMsg {
     /// `commands`.
     Peek {},
     /// The next binary frame is what was said over a reply, only to tell whether
-    /// it is one of the `stop_words`. Else as `peek`; only to a server that said
-    /// `stop_words`.
+    /// it is one of the `stop_words`, or takes back what is lent. Else as `peek`;
+    /// only to a server that said `stop_words`.
     StopPeek {},
     /// The user talked over a reply for a while and it went on: numbers for the
     /// server's log. Levels are thousandths of full scale.
@@ -173,6 +173,16 @@ pub enum VoiceClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(test, ts(optional))]
         echo: Option<u32>,
+    },
+    /// Nothing was read aloud from the first sound of the utterance that ends
+    /// with the next audio to its last: the user said it themselves. Without
+    /// this it may be the echo of a reply. An app that is lent acts only on what
+    /// is surely theirs.
+    Quiet {
+        /// What was read out in the seconds before: some speakers sound later
+        /// than the page knows.
+        #[serde(default)]
+        after: Vec<String>,
     },
     /// The streamed utterance ended with no more audio to send.
     UtteranceEnd {},

@@ -44,6 +44,7 @@ pub mod imagepost;
 mod jsonfile;
 pub mod launcher;
 pub mod launchgate;
+pub mod lent_tool;
 pub mod listdirs;
 pub mod loopwatch;
 pub mod machine_health;

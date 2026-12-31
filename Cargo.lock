@@ -814,6 +814,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac 0.12.1",
+ "libc",
  "opentelemetry",
  "opentelemetry_sdk",
  "reqwest",

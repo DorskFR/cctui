@@ -542,12 +542,21 @@ pub(super) async fn save<S: SessionsContext>(
     }
     let prev = stored.map(|(data, _)| data);
     clamp_plugins(&mut data, prev.as_ref(), |id| state.plugin_setting_keys(id));
+    let apps = state.lendable();
+    let switched = crate::lending::switched_between(&apps, prev.as_ref(), Some(&data));
     if touches_safety(&mut data, prev.as_ref())?
         && !cctui_server_kernel::auth::is_human_credential(state.pool(), ctx).await?
     {
         return Err(AppError::forbidden(
             "only a person can change the settings that keep sessions safe",
         ));
+    }
+    // An app that can be lent hands over a whole computer. Switching it off is free.
+    let on = crate::lending::switched_between(&apps, None, Some(&data));
+    if switched.iter().any(|app| on.contains(app))
+        && !cctui_server_kernel::step_up::is_browser_sign_in(state.pool(), ctx.key_id).await?
+    {
+        return Err(AppError::forbidden(crate::lending::NOT_THERE));
     }
     let prev_mode = prev.as_ref().map_or(DEFAULT_HARNESS_MODE, |d| harness_mode_of(d));
     let prev_scrub = prev
@@ -561,6 +570,10 @@ pub(super) async fn save<S: SessionsContext>(
     let (version, mut data, revision) =
         store(state.pool(), ctx.user_id, &data, body.revision.as_deref()).await?;
     cctui_server_kernel::execution_settings::note_scrub_settings_written(ctx.user_id);
+
+    for app in &switched {
+        crate::lending::switched(state.bus(), ctx.user_id, app, on.contains(app));
+    }
 
     // Live-push a fresh Reconcile to every machine the user owns the instant the
     // harness mode changes, so connected daemons pick up the new mode without a

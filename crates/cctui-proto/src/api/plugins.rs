@@ -60,6 +60,25 @@ pub struct PluginBackend {
     pub upstream_setting: String,
 }
 
+/// An app on a person's computer that they can lend to one session at a time.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginLend {
+    /// The app's name as speech models write it.
+    pub heard: Vec<String>,
+    /// The picture of its button: the lines of a 24 by 24 icon, as SVG path data.
+    pub picture: Vec<String>,
+}
+
+/// The tool a session uses a lent app with: the app's own program, started with these words.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginTool {
+    pub args: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "lowercase")]
@@ -99,6 +118,8 @@ pub struct PluginInfo {
     pub instance_setting_values: BTreeMap<String, String>,
     /// The plugin's backend is reachable at `/api/v1/plugins/<id>/backend/`.
     pub backend: bool,
+    /// Present when the plugin stands for an app that can be lent to a session.
+    pub lend: Option<PluginLend>,
 }
 
 #[derive(Debug, Clone, Serialize)]

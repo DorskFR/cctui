@@ -433,7 +433,8 @@ impl Pump {
                 return;
             }
         };
-        let agent_mcp = AgentMcp::for_capability(&key, launch.spawn_capability.as_ref());
+        let agent_mcp = AgentMcp::for_capability(&key, launch.spawn_capability.as_ref())
+            .map(|m| m.with_lent(crate::lent_tool::find(&launch.plugins)));
         let preflight = crate::preflight::Preflight::new(self.events.clone(), spec.model.clone())
             .with_limits(self.server.as_ref(), self.machine_key.as_deref())
             .with_relay(agent_mcp.as_ref().map(|relay| relay.session_key().to_owned()));
@@ -547,7 +548,8 @@ impl Pump {
             && fill_from_server(&mut record, &self.row.modes, &launch);
         let agent_mcp = crate::adapters::agent_mcp::recall(&local_id)
             .or_else(|| record.spawn_relay.then(|| AgentMcp::for_session(&local_id)).flatten())
-            .or_else(|| AgentMcp::for_capability(&local_id, launch.spawn_capability.as_ref()));
+            .or_else(|| AgentMcp::for_capability(&local_id, launch.spawn_capability.as_ref()))
+            .map(|m| m.with_lent(crate::lent_tool::find(&launch.plugins)));
         tracing::info!(%local_id, agent = self.row.id, "acp: re-attaching session");
         self.run_session(SpawnParams {
             row: self.row,

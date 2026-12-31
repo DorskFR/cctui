@@ -19,6 +19,7 @@ const info = (over: Partial<PluginInfo> = {}): PluginInfo => ({
 	instanceSettings: [],
 	instanceSettingValues: {},
 	backend: false,
+	lend: null,
 	...over
 });
 

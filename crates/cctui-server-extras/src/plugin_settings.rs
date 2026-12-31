@@ -244,6 +244,8 @@ mod tests {
             instance_settings: vec![decl("upstream", "url", false), decl("token", "string", true)],
             backend: None,
             host_token: None,
+            lend: None,
+            tool: None,
         }
     }
 

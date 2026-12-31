@@ -808,6 +808,8 @@ pub(super) struct LaunchEnv {
     /// Local mirrors of the owner's enabled plugin skills, passed as
     /// `--plugin-dir` so the worker loads them without touching the repo.
     pub plugin_dirs: Vec<String>,
+    /// The tools of apps the person can lend to the session.
+    pub lent: Vec<crate::lent_tool::LentTool>,
     /// Server-resolved memory notes, staged and announced through the preamble.
     pub context: Vec<cctui_proto::api::SessionContextItem>,
     /// Whether the server answered, which re-mints the session token.
@@ -878,6 +880,7 @@ pub(super) async fn resolve_launch_env_for(
                 whip_phrases: resp.whip_phrases,
                 spawn_capability: resp.spawn_capability,
                 plugin_dirs,
+                lent: crate::lent_tool::find(&resp.plugins),
                 context: resp.context,
                 pulled: true,
                 hook_policy: resp.hook_policy,

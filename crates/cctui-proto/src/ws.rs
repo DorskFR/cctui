@@ -356,6 +356,26 @@ pub enum DaemonFrameDown {
         #[serde(default)]
         off: Vec<String>,
     },
+    /// The session that has an app of this machine from now on, or none.
+    Lent {
+        app: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loan: Option<LentTicket>,
+    },
+}
+
+/// What proves to a lent app that a call comes from the session it is lent to. The daemon hands it
+/// only to a program that this session started.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LentTicket {
+    pub session_id: String,
+    pub ticket: uuid::Uuid,
+}
+
+impl std::fmt::Debug for LentTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LentTicket").field("session_id", &self.session_id).finish_non_exhaustive()
+    }
 }
 
 impl DaemonFrameDown {
@@ -387,6 +407,7 @@ impl DaemonFrameDown {
             | Self::ArchivedJobs { .. }
             | Self::RefreshCodexModels {}
             | Self::TranscriptAudit { .. }
+            | Self::Lent { .. }
             | Self::Features { .. } => &[],
         }
     }
@@ -792,6 +813,9 @@ pub enum TuiCommand {
         /// The words came, at least partly, from speech-to-text.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         dictated: bool,
+        /// The person typed or dictated all of it: nothing was pasted or put in.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        typed: bool,
         #[serde(default, skip_serializing_if = "crate::api::auto_followup::SendFollowup::is_auto")]
         followup: crate::api::auto_followup::SendFollowup,
     },
@@ -1043,6 +1067,14 @@ pub enum ServerEvent {
     /// This user's hidden users/machines list changed; refetch the session list.
     HiddenOwnersChanged {
         user_id: uuid::Uuid,
+    },
+    /// An app that can be lent runs on this machine, and this session has it, or none.
+    LendingChanged {
+        user_id: uuid::Uuid,
+        /// The id of its plugin.
+        app: String,
+        machine_id: uuid::Uuid,
+        session_id: Option<String>,
     },
     /// The session's "needs you" list changed. Carries the whole list: a tab
     /// that missed an earlier frame must not have to reconstruct it.
@@ -1799,6 +1831,7 @@ mod tests {
             ask_picks: None,
             turn_id: None,
             dictated: false,
+            typed: false,
             followup: crate::api::auto_followup::SendFollowup::Auto,
             prompt_id: None,
         };
@@ -1823,6 +1856,7 @@ mod tests {
             ask_picks: None,
             turn_id: None,
             dictated: false,
+            typed: false,
             followup: crate::api::auto_followup::SendFollowup::Auto,
             prompt_id: None,
         };
@@ -1850,6 +1884,7 @@ mod tests {
             ask_picks: None,
             turn_id: None,
             dictated: false,
+            typed: false,
             followup: crate::api::auto_followup::SendFollowup::Auto,
             prompt_id: None,
         };

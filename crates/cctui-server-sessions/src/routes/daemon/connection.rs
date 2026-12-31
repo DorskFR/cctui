@@ -540,6 +540,12 @@ pub async fn send_initial_frames<S: SessionsContext>(
         tracing::warn!("daemon tx closed before reconcile");
     }
 
+    for app in state.bus().lending().at_machine(machine_id) {
+        if tx.send(app.ticket()).await.is_err() {
+            tracing::warn!("daemon tx closed before a loan");
+        }
+    }
+
     // Resume marks must follow Reconcile: the daemon needs its adapters live to
     // route the marks to before it can clamp their tail cursors.
     match retrying(|| load_resume_marks(state, machine_id)).await {

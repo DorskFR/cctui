@@ -246,6 +246,8 @@ pub enum VoiceEvent {
     /// The user ended this call from device `by`: for `for_ms` it is not let in
     /// again.
     HungUp { from: Uuid, scope: String, conversation: String, by: Option<String>, for_ms: u64 },
+    /// News of an app that can be lent.
+    Lending(Box<crate::lending::News>),
     /// What the device before had not said yet, for the one of `scope` that
     /// speaks now.
     HandOff {
@@ -498,6 +500,7 @@ struct Inner {
     away_watchers: DashMap<String, usize>,
     voice_watches: DashMap<String, Vec<VoiceWatch>>,
     voice_tx: broadcast::Sender<VoiceEvent>,
+    lending: crate::lending::Lending,
     closing: tokio::sync::watch::Sender<bool>,
     transport: Box<dyn Transport>,
 }
@@ -537,6 +540,7 @@ impl Bus {
                 away_watchers: DashMap::new(),
                 voice_watches: DashMap::new(),
                 voice_tx: broadcast::channel(CHANNEL_CAPACITY * 4).0,
+                lending: crate::lending::Lending::default(),
                 closing: tokio::sync::watch::Sender::new(false),
                 transport,
             }),
@@ -878,6 +882,39 @@ impl Bus {
             self.inner.voice_watches.remove_if(session, |_, w| w.is_empty());
         }
         watched
+    }
+
+    #[must_use]
+    pub fn lending(&self) -> &crate::lending::Lending {
+        &self.inner.lending
+    }
+
+    /// Every pod hears the same news and tells its own sockets.
+    fn note_lending(&self, event: &VoiceEvent) {
+        use crate::lending::News;
+        let ended = match event {
+            VoiceEvent::Lending(news) => {
+                self.tell_lending(news);
+                return;
+            }
+            VoiceEvent::Ended { scope, .. } => self.inner.lending.in_call(scope),
+            _ => return,
+        };
+        for (at, loan) in ended {
+            self.tell_lending(&News::Over { at, loan });
+        }
+    }
+
+    fn tell_lending(&self, news: &crate::lending::News) {
+        if let Some(c) = self.inner.lending.note(news, std::time::Instant::now()) {
+            // The pod that holds the machine's connection passes it on; the others have none.
+            if let Some(daemon) = self.inner.daemons.get(&c.at.machine)
+                && daemon.try_send(c.ticket()).is_err()
+            {
+                tracing::warn!(machine = %c.at.machine, "a loan was not told to its machine");
+            }
+            self.deliver_local(BusEvent::Server(c.told()));
+        }
     }
 
     fn note_voice_watch(
@@ -1243,6 +1280,7 @@ impl Bus {
                     let how = (*on, *lingers);
                     self.note_voice_watch(session_id, *watcher, how, std::time::Instant::now());
                 }
+                self.note_lending(&voice_event);
                 let _ = self.inner.voice_tx.send(voice_event);
             }
         }

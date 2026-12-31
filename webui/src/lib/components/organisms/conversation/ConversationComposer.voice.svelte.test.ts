@@ -261,7 +261,7 @@ describe('composer inline dictation', () => {
 		await settle();
 		expect(postForm).toHaveBeenCalledTimes(1);
 		expect(bar()).toBeNull();
-		expect(props.onsend).toHaveBeenCalledWith('dictated words', true);
+		expect(props.onsend).toHaveBeenCalledWith('dictated words', true, 'auto', true);
 		expect(box().value).toBe('');
 		expect(sendButton()?.disabled).toBe(true);
 	});
@@ -273,7 +273,7 @@ describe('composer inline dictation', () => {
 		vi.advanceTimersByTime(4_000);
 		fire(trailing()[0], 'click');
 		await settle();
-		expect(props.onsend).toHaveBeenCalledWith('dictated words', true);
+		expect(props.onsend).toHaveBeenCalledWith('dictated words', true, 'auto', true);
 		expect(box().value).toBe('half a thought');
 	});
 
@@ -327,7 +327,7 @@ describe('composer inline dictation', () => {
 		expect(trailing()[0].disabled).toBe(true);
 		reply({ text: 'late words' });
 		await settle();
-		expect(props.onsend).toHaveBeenCalledWith('late words', true);
+		expect(props.onsend).toHaveBeenCalledWith('late words', true, 'auto', true);
 	});
 
 	it('a hold released without auto-send still lands in the draft', async () => {
@@ -399,7 +399,7 @@ describe('composer voice mode', () => {
 		expect(document.activeElement).toBe(box());
 		go();
 		await settle();
-		expect(props.onsend).toHaveBeenCalledExactlyOnceWith('https://acme.test/widgets', false, 'auto');
+		expect(props.onsend).toHaveBeenCalledExactlyOnceWith('https://acme.test/widgets', false, 'auto', false);
 		expect(box().value).toBe('');
 		expect(liveBar()).not.toBeNull();
 		expect(onvoicelive).not.toHaveBeenCalled();
