@@ -27,6 +27,7 @@ mod isolated;
 mod lending;
 mod lending_sign_in;
 mod live_text;
+mod models;
 mod purge;
 mod voice_calls;
 
@@ -449,6 +450,7 @@ async fn every_other_route_refuses_a_client_key() {
     let allowed = [
         "GET /version",
         "GET /lending/orders",
+        "GET /client/models",
         "POST /auth/logout",
         "GET /sessions/{id}",
         "GET /sessions/{id}/text",
@@ -513,7 +515,12 @@ fn only_plain_paths_are_client_routes() {
     assert_eq!(client_route(&get, "/api/v1/sessions/s-1/text"), ClientRoute::Session("s-1"));
     assert_eq!(client_route(&post, "/api/v1/sessions/s-1/message"), ClientRoute::Session("s-1"));
     assert_eq!(client_route(&post, "/api/v1/sessions/spawn"), ClientRoute::Open);
+    assert_eq!(client_route(&get, "/api/v1/client/models"), ClientRoute::Open);
     for (method, path) in [
+        (&get, "/api/v1/client"),
+        (&post, "/api/v1/client/models"),
+        (&get, "/api/v1/client/models/x"),
+        (&get, "/api/v1/models/claude-code"),
         (&get, "/api/v1/sessions"),
         (&get, "/api/v1/sessions/"),
         (&get, "/api/v1/sessions//"),
@@ -551,7 +558,6 @@ async fn a_client_key_sets_nothing_its_profile_decides() {
     let Some(mut w) = world("client_key_sets_nothing").await else { return };
     let key = w.client().await;
     for (field, value) in [
-        ("model", json!("opus")),
         ("account", json!("work")),
         ("pool", json!("p")),
         ("permission_mode", json!("yolo")),

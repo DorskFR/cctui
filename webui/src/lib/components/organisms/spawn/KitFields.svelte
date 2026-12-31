@@ -35,7 +35,8 @@
 		usage,
 		machineId,
 		/** Distinguishes the effort slider's ids when several kits are mounted. */
-		idSuffix = 'new'
+		idSuffix = 'new',
+		modelHint
 	}: {
 		draft: ProfileSpecForm;
 		accounts: OAuthAccount[];
@@ -43,6 +44,7 @@
 		usage: AccountUsageEntry[];
 		machineId: string;
 		idSuffix?: string;
+		modelHint?: string;
 	} = $props();
 
 	useHarnesses();
@@ -166,7 +168,7 @@
 				bind:value={() => accountPick, setAccountPick}
 			/>
 		</Field>
-		<Field label={m.spawn_field_model()} for="sp-kit-model-{idSuffix}">
+		<Field label={m.spawn_field_model()} for="sp-kit-model-{idSuffix}" hint={modelHint}>
 			<div class="model">
 				<div class="grow">
 					<Select

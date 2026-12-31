@@ -1,18 +1,21 @@
-//! A start asked for with a client key: a prompt and a name, the rest is what
-//! the key is bound to.
+//! A start asked for with a client key: a prompt, a name and one of the models
+//! its profile's account offers. The rest is what the key is bound to.
 
-use axum::Json;
+use axum::extract::State;
 use axum::http::StatusCode;
+use axum::{Extension, Json};
 use cctui_proto::adapter::BootstrapFile;
 use cctui_proto::api::profiles::SessionProfile;
 use cctui_proto::api::{SpawnCapability, SpawnRequest, SpawnResponse};
+use cctui_proto::harness_models::{ClientModels, ModelOption};
+use cctui_server_kernel::accounts_types::Family;
 use cctui_server_kernel::store::{client_keys, client_purge, spawn_capabilities};
 use serde_json::{Map, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::SpawnFailure;
-use crate::auth::{AuthContext, ClientGrant};
+use crate::auth::{AuthContext, ClientGrant, KeyKind};
 use crate::context::SessionsContext;
 use crate::error::AppError;
 use crate::uploads::RawUpload;
@@ -21,14 +24,18 @@ const GONE: &str = "this key's profile or machine is gone; it starts nothing any
 const ACCOUNT_GONE: &str = "the account or pool of this key's profile is gone; its owner has to \
                             choose another";
 
+const FIXED: &str = "this key's profile fixes the model";
+const NOT_OFFERED: &str = "the account of this key's profile doesn't offer that model";
+
 /// What a client may say of its session.
 #[derive(Debug, PartialEq, Eq)]
 struct Asked {
     prompt: Option<String>,
     name: Option<String>,
+    model: Option<String>,
 }
 
-/// Refuses every field but these two, named or not in [`SpawnRequest`]. The
+/// Refuses every field but these three, named or not in [`SpawnRequest`]. The
 /// key's own binding may be repeated.
 fn asked(raw: &str, grant: &ClientGrant) -> Result<Asked, AppError> {
     let mut fields: Map<String, Value> = serde_json::from_str(raw)
@@ -38,7 +45,7 @@ fn asked(raw: &str, grant: &ClientGrant) -> Result<Asked, AppError> {
         Some(Value::String(text)) => Ok(Some(text)),
         Some(_) => Err(AppError::bad_request(format!("\"{field}\" must be a string"))),
     };
-    let asked = Asked { prompt: text("prompt")?, name: text("name")? };
+    let asked = Asked { prompt: text("prompt")?, name: text("name")?, model: text("model")? };
     let bound = [
         ("machine_id", grant.machine_id.to_string()),
         ("working_dir", grant.working_dir.clone()),
@@ -75,6 +82,139 @@ async fn picked(
     name.map(Some).ok_or_else(|| AppError::conflict(ACCOUNT_GONE))
 }
 
+/// The model lists of the accounts that may serve `profile`: the one it names,
+/// the members of its pool, or those an election may take.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
+async fn account_models(
+    pool: &PgPool,
+    user_id: Uuid,
+    profile: &SessionProfile,
+    family: Family,
+) -> Result<Vec<Option<Value>>, sqlx::Error> {
+    if profile.no_account {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT ap.models FROM account_providers ap JOIN accounts a ON a.id = ap.account_id \
+          WHERE ap.family = $2 \
+            AND (a.user_id = $1 OR EXISTS ( \
+                SELECT 1 FROM resource_shares s \
+                 WHERE s.resource_type = 'account' AND s.resource_id = a.id \
+                   AND s.grantee_id = $1 AND s.revoked_at IS NULL)) \
+            AND CASE \
+                WHEN $3::uuid IS NOT NULL THEN a.id = $3 \
+                WHEN $4::uuid IS NOT NULL THEN a.pool_eligible AND a.id IN ( \
+                    SELECT account_id FROM account_pool_members WHERE pool_id = $4) \
+                ELSE a.pool_eligible END \
+          ORDER BY lower(a.name)",
+    )
+    .bind(user_id)
+    .bind(family.label())
+    .bind(profile.account_id)
+    .bind(profile.pool_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// The harness's own `list` and what the accounts name themselves. An account
+/// with models of its own serves no others, so where all have some, the
+/// harness's list is left out.
+fn offered(
+    list: Vec<ModelOption>,
+    accounts: &[Option<Value>],
+    family: Option<Family>,
+) -> Vec<ModelOption> {
+    let named = |models: &Option<Value>| -> Vec<ModelOption> {
+        let text = |e: &Value, key: &str| {
+            e.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+        };
+        let entries = models.as_ref().and_then(Value::as_array).into_iter().flatten();
+        entries
+            .filter_map(|e| {
+                let v = text(e, "model")?;
+                let label = text(e, "label").unwrap_or_else(|| v.clone());
+                Some(ModelOption { v, label, hint: None, disabled: false })
+            })
+            .collect()
+    };
+    let own: Vec<Vec<ModelOption>> = accounts.iter().map(named).collect();
+    let closed = !family.is_some_and(Family::is_metered)
+        && !own.is_empty()
+        && own.iter().all(|models| !models.is_empty());
+    let mut all: Vec<ModelOption> = Vec::new();
+    let list = if closed { Vec::new() } else { list };
+    for option in list.into_iter().chain(own.into_iter().flatten()) {
+        if !option.v.is_empty() && !option.disabled && all.iter().all(|o| o.v != option.v) {
+            all.push(option);
+        }
+    }
+    all
+}
+
+/// The models a session of this key may run with: the profile's, or where it
+/// names none, those its accounts serve.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
+async fn choices<S: SessionsContext>(
+    state: &S,
+    user_id: Uuid,
+    grant: &ClientGrant,
+    profile: &SessionProfile,
+) -> Result<ClientModels, AppError> {
+    let family = Family::try_from_adapter(&profile.harness);
+    let accounts = match family {
+        Some(family) => account_models(state.pool(), user_id, profile, family).await?,
+        None => Vec::new(),
+    };
+    let list =
+        crate::routes::harness_models::listed(state, &profile.harness, Some(grant.machine_id), "");
+    let mut models = offered(list.models, &accounts, family);
+    let fixed = profile.model_alias.as_deref().map(str::trim).filter(|m| !m.is_empty());
+    if let Some(model) = fixed {
+        models.retain(|m| m.v == model);
+        if models.is_empty() {
+            models.push(ModelOption {
+                v: model.to_owned(),
+                label: model.to_owned(),
+                hint: None,
+                disabled: false,
+            });
+        }
+    }
+    Ok(ClientModels { models, fixed: fixed.is_some() })
+}
+
+/// `GET /api/v1/client/models`: the models a program may name at a start.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+pub async fn models<S: SessionsContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Extension(kind): Extension<KeyKind>,
+) -> Result<Json<ClientModels>, AppError> {
+    let key = kind
+        .client()
+        .ok_or_else(|| AppError::forbidden("only a program asks this, with its own key"))?;
+    let (grant, profile) = bound(state.pool(), ctx.user_id, key.key_id).await?;
+    Ok(Json(choices(&state, ctx.user_id, &grant, &profile).await?))
+}
+
+/// What the key is bound to, read again: the principal may be seconds old.
+#[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id))]
+async fn bound(
+    pool: &PgPool,
+    user_id: Uuid,
+    key_id: Uuid,
+) -> Result<(ClientGrant, SessionProfile), AppError> {
+    let gone = || AppError::forbidden(GONE);
+    let grant = client_keys::grant(pool, key_id).await?.ok_or_else(gone)?;
+    let profile =
+        crate::routes::profiles::get(pool, user_id, grant.profile_id).await?.ok_or_else(gone)?;
+    Ok((grant, profile))
+}
+
 /// The launch of `profile` in the key's folder, made like a schedule's: what
 /// the profile leaves open is the harness's or the account's default, and
 /// without an account one is elected.
@@ -97,7 +237,7 @@ async fn request(
         "name": asked.name,
         "adapter_id": profile.harness,
         "permission_mode": profile.permission_mode,
-        "model": profile.model_alias,
+        "model": asked.model.as_ref().or(profile.model_alias.as_ref()),
         "effort": profile.effort,
         "service_tier": profile.service_tier,
         "account": account,
@@ -122,16 +262,18 @@ pub(super) async fn spawn<S: SessionsContext>(
     raw_uploads: Vec<RawUpload>,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
     let pool = state.pool();
-    // The principal may be seconds old; what it is bound to is read again.
-    let grant =
-        client_keys::grant(pool, grant.key_id).await?.ok_or_else(|| AppError::forbidden(GONE))?;
+    let (grant, profile) = bound(pool, ctx.user_id, grant.key_id).await?;
     let asked = asked(raw_request, &grant)?;
     if let Some(prompt) = &asked.prompt {
         crate::client_scope::plain_text(prompt)?;
     }
-    let profile = crate::routes::profiles::get(pool, ctx.user_id, grant.profile_id)
-        .await?
-        .ok_or_else(|| AppError::forbidden(GONE))?;
+    if let Some(model) = &asked.model {
+        let choices = choices(state, ctx.user_id, &grant, &profile).await?;
+        if !choices.models.iter().any(|m| m.v == *model) {
+            let why = if choices.fixed { FIXED } else { NOT_OFFERED };
+            return Err(AppError::new(StatusCode::UNPROCESSABLE_ENTITY, why));
+        }
+    }
     let req = request(pool, &grant, &profile, asked).await?;
     super::log_start(
         "spawn",
@@ -181,22 +323,31 @@ mod tests {
 
     /// Every field of [`SpawnRequest`] the wire knows, and one it does not.
     #[test]
-    fn a_client_sets_its_prompt_and_name_and_nothing_else() {
+    fn a_client_sets_its_prompt_name_and_model_and_nothing_else() {
         let fine = serde_json::json!({
-            "prompt": "hello", "name": "k",
+            "prompt": "hello", "name": "k", "model": "opus",
             "machine_id": grant().machine_id, "profile_id": grant().profile_id,
             "working_dir": grant().working_dir,
         });
         let got = asked(&fine.to_string(), &grant()).expect("allowed");
-        assert_eq!(got, Asked { prompt: Some("hello".into()), name: Some("k".into()) });
-        assert_eq!(asked("{}", &grant()).expect("empty"), Asked { prompt: None, name: None });
+        assert_eq!(
+            got,
+            Asked {
+                prompt: Some("hello".into()),
+                name: Some("k".into()),
+                model: Some("opus".into()),
+            }
+        );
+        assert_eq!(
+            asked("{}", &grant()).expect("empty"),
+            Asked { prompt: None, name: None, model: None }
+        );
 
         for field in [
             "prompt_name",
             "adapter_id",
             "permission_mode",
             "effort",
-            "model",
             "service_tier",
             "env",
             "account",
@@ -229,6 +380,25 @@ mod tests {
             }
         }
         assert!(error(&serde_json::json!({ "prompt": ["a"] })).contains("\"prompt\""));
+        assert!(error(&serde_json::json!({ "model": null })).contains("\"model\""));
         assert!(asked("[]", &grant()).is_err());
+    }
+
+    /// An account with models of its own serves no others; a price list closes nothing.
+    #[test]
+    fn a_client_is_offered_what_its_accounts_serve() {
+        let list = || cctui_proto::harness_models::claude_models();
+        let names = |accounts: &[Option<Value>], family| -> Vec<String> {
+            offered(list(), accounts, Some(family)).into_iter().map(|m| m.v).collect()
+        };
+        let local =
+            Some(serde_json::json!([{ "model": "qwen-3", "label": "Qwen" }, { "label": 7 }]));
+        let harness = ["haiku", "sonnet", "opus", "fable"];
+        let both = ["haiku", "sonnet", "opus", "fable", "qwen-3"];
+        assert_eq!(names(&[], Family::Anthropic), harness);
+        assert_eq!(names(&[None, Some(serde_json::json!([]))], Family::Anthropic), harness);
+        assert_eq!(names(std::slice::from_ref(&local), Family::Anthropic), ["qwen-3"]);
+        assert_eq!(names(&[None, local.clone(), local.clone()], Family::Anthropic), both);
+        assert_eq!(names(&[local], Family::Fireworks), both);
     }
 }
