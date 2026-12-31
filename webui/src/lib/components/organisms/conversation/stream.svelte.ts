@@ -548,7 +548,7 @@ export class ConversationStream {
 				turnId,
 				undefined,
 				undefined,
-				picks ? (promptId ?? undefined) : undefined
+				promptId ?? undefined
 			)
 		);
 	}

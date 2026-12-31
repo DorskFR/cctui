@@ -40,6 +40,7 @@ fn tracking_a_command_prunes_expired_metadata_and_keeps_live_commands() {
             session_id: Some("expired".into()),
             spawn: None,
             at: Instant::now().checked_sub(PENDING_COMMAND_TTL + Duration::from_secs(1)).unwrap(),
+            reply: None,
         },
     );
     track_command(&commands, live, Some("running".into()), None);

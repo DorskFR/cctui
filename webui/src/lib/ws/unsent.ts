@@ -9,6 +9,8 @@ export interface UnsentMessage {
 	turnId?: string;
 	dictated?: boolean;
 	followup?: SendFollowup;
+	/** The prompt it was typed as an answer to. */
+	promptId?: string;
 	typed?: boolean;
 	/** The page that is sending it. */
 	page: string;

@@ -11,6 +11,7 @@ use cctui_server_kernel::auth::{
     AuthConfig, ClientRoute, KeyKind, NewKey, Scope, client_route, mint_secret, register_key,
     sha256_hex, user_token,
 };
+use cctui_server_kernel::bus::BusError;
 use cctui_server_kernel::key_authority::Grant;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -55,7 +56,10 @@ async fn world(name: &str) -> Option<World> {
 }
 
 async fn world_on(pool: PgPool) -> World {
-    let state = AppState::for_test(pool.clone());
+    world_of(AppState::for_test(pool.clone()), pool).await
+}
+
+async fn world_of(state: AppState, pool: PgPool) -> World {
     let (user, person) = user_with_key(&pool, &[Scope::Read, Scope::Spawn, Scope::Dispatch]).await;
     let machine = machine_of(&pool, user).await;
     let app = crate::build_app(&state, &state.config, &state.auth_config);
@@ -1072,6 +1076,91 @@ async fn a_harness_that_picks_its_own_id_stays_the_keys() {
     w.registers(&theirs, Some(launch)).await;
     let (code, _) = w.call(&key.token, Method::GET, &get(theirs), None).await;
     assert_eq!(code, StatusCode::FORBIDDEN, "a session that was there is not handed over");
+    w.gone().await;
+}
+
+/// Another server that holds the connection: it passes the frame on and answers too late.
+struct Late(tokio::sync::mpsc::UnboundedSender<DaemonFrameDown>);
+
+#[async_trait::async_trait]
+impl cctui_server_kernel::bus::Transport for Late {
+    async fn forward_daemon(&self, _: Uuid, frame: DaemonFrameDown) -> Result<(), BusError> {
+        self.0.send(frame).unwrap();
+        Err(BusError::Unanswered)
+    }
+    async fn forward_dispatcher(
+        &self,
+        d: Uuid,
+        _: cctui_proto::ws::DispatcherFrameDown,
+    ) -> Result<(), BusError> {
+        Err(BusError::NoDispatcher(d))
+    }
+    async fn request_daemon(
+        &self,
+        m: Uuid,
+        _: cctui_server_kernel::bus::DaemonRequest,
+    ) -> Result<cctui_server_kernel::bus::DaemonResponse, BusError> {
+        Err(BusError::NoDaemon(m))
+    }
+    async fn request_dispatcher(
+        &self,
+        d: Uuid,
+        _: Uuid,
+        _: cctui_proto::ws::DispatcherFrameDown,
+    ) -> Result<cctui_proto::ws::DispatcherFrameUp, BusError> {
+        Err(BusError::NoDispatcher(d))
+    }
+    fn relay(&self, _: &cctui_server_kernel::bus::BusEvent) {}
+    async fn session_elsewhere(&self, _: &str) -> bool {
+        false
+    }
+}
+
+/// The daemon knows a repeat by its command: under another one the agent reads it twice.
+#[tokio::test]
+async fn a_page_message_another_server_was_slow_with_is_sent_again_as_the_same_one() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("page_message_unanswered") else {
+        return;
+    };
+    let pool = PgPool::connect(&url).await.expect("connect test db");
+    let mut state = AppState::for_test(pool.clone());
+    let (tx, mut elsewhere) = unbounded_channel();
+    state.bus = cctui_server_kernel::bus::Bus::new(Box::new(Late(tx)));
+    let w = world_of(state, pool).await;
+    // Its daemon is connected to the other server.
+    let machine = machine_of(&w.pool, w.user).await;
+    let session = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO sessions (id, machine_id, machine_uuid, user_id, working_dir, status, \
+         adapter_id, tempo) VALUES ($1, $2, $3, $4, '/w', 'active', 'claude-code', 'idle')",
+    )
+    .bind(&session)
+    .bind(machine.to_string())
+    .bind(machine)
+    .bind(w.user)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let mut socket = w.socket(&w.person).await.unwrap();
+    let turn = Uuid::new_v4();
+    let mut sent = Vec::new();
+    for attempt in ["first", "second"] {
+        let frame = json!({
+            "type": "message", "session_id": session, "content": "water the plants",
+            "client_msg_id": attempt, "turn_id": turn, "followup": "never",
+        });
+        socket.refusal(frame).await;
+        while let Ok(frame) = elsewhere.try_recv() {
+            if let DaemonFrameDown::Command { command, .. } = frame
+                && let AdapterCommand::Reply { command_id, turn_id, .. } = *command
+            {
+                assert_eq!(turn_id, Some(turn));
+                sent.push(command_id.expect("a command id"));
+            }
+        }
+    }
+    assert_eq!(sent.len(), 2, "the page tries again");
+    assert_eq!(sent[0], sent[1]);
     w.gone().await;
 }
 

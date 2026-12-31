@@ -400,6 +400,60 @@ async fn a_reply_with_no_verdict_is_marked_unconfirmed_and_not_resent() {
     assert_eq!((row.verdict.as_deref(), row.last_error), (Some("confirmed"), None));
 }
 
+/// Whatever a server sent into a connection that was dead goes out again on the next one, once and
+/// under its id.
+#[tokio::test]
+async fn a_reply_lost_with_its_connection_goes_out_again_as_the_same_one() {
+    let Some(mut lane) = Fixture::seed("inbox_verdict_dead_link").await else { return };
+    let state = lane.state.clone();
+    let pool = state.pool.clone();
+    let sweep = async || cctui_server_sessions::unanswered::sweep(&state).await;
+    lane.deliver().await;
+    let sent = lane.handed().expect("written into the dead connection");
+    let connected = async |ago: &str| {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO events (kind, machine_id, actor, summary, occurred_at) \
+             VALUES ('machine.daemon_connected', $1, 'daemon', 'x', now() - interval '{ago}')"
+        )))
+        .bind(lane.machine)
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    let purge = async |on: Option<bool>| {
+        sqlx::query("UPDATE machines SET session_purge = $2 WHERE id = $1")
+            .bind(lane.machine)
+            .bind(on)
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+    connected("1 hour").await;
+    purge(Some(true)).await;
+    let mut daemon = std::mem::replace(&mut lane.daemon, tokio::sync::mpsc::channel(1).1);
+    let mut handed = || daemon.try_recv().ok().map(reply_in);
+    sweep().await;
+    assert_eq!(handed(), None, "the connection it went into is the newest");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    connected("0 seconds").await;
+    purge(None).await;
+    sweep().await;
+    assert_eq!(handed(), None, "this daemon would give it to the agent twice");
+    purge(Some(true)).await;
+    sweep().await;
+    assert_eq!(handed(), Some(sent), "the machine is back");
+    sweep().await;
+    assert_eq!(handed(), None, "once for each connection");
+
+    lane.verdict_on(&lane.state, sent.0, true).await;
+    assert_eq!(lane.row().await.verdict.as_deref(), Some("confirmed"));
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    connected("0 seconds").await;
+    sweep().await;
+    assert_eq!(handed(), None, "it was answered");
+}
+
 #[tokio::test]
 async fn an_accepted_reply_is_confirmed_delivered() {
     let Some(mut lane) = Fixture::seed("inbox_verdict_accepted").await else { return };
