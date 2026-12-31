@@ -3984,7 +3984,7 @@ pub async fn send_message<S: SessionsContext>(
         let key = req.turn_id.unwrap_or(command_id).to_string();
         crate::lending::heard(&state, &ctx, &session_id, &req.content, req.typed, true, &key).await;
     } else if person {
-        crate::lending::others_speak(state.bus(), &session_id);
+        crate::lending::others_speak(state.bus(), &session_id, Some(command_id));
     }
     let sent = async {
         if client.is_some() {
@@ -4048,7 +4048,8 @@ async fn send_reply<S: SessionsContext>(
     };
     // A program with a key of its own has said so above.
     if !person || taken.brings_others() {
-        crate::lending::others_speak(state.bus(), session_id);
+        let theirs = (!person).then_some(command_id);
+        crate::lending::others_speak(state.bus(), session_id, theirs);
     }
     // Carry re-minted gateway env so a reply-driven cold-resume revives the
     // worker with a fresh valid token rather than empty env.

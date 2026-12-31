@@ -46,7 +46,7 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
             }
         }
         // Whose words they are isn't kept: to take back what was allowed is the safe side.
-        crate::lending::others_speak(state.bus(), &reply.session_id);
+        crate::lending::others_speak(state.bus(), &reply.session_id, None);
         let sent = std::time::Instant::now();
         match crate::bus::dispatch(state, &reply.session_id, reply.command).await {
             Ok(()) => {

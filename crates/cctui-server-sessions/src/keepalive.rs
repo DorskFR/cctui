@@ -982,7 +982,7 @@ async fn send_taken<S: SessionsContext>(
     if crate::cold_hold::hold_or_deliver(state, &wake).await.is_some() {
         return settle(state.pool(), timer, taken, false).await;
     }
-    crate::lending::others_speak(state.bus(), &timer.id);
+    crate::lending::others_speak(state.bus(), &timer.id, Some(timer.wake_id()));
     match fire(state, &timer.id, text, Some(timer.wake_id())).await {
         Ok(()) => settle(state.pool(), timer, taken, true).await,
         // The daemon may have it: the next try goes out under the same id.

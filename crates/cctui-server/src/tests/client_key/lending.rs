@@ -81,6 +81,24 @@ impl World {
         self.lent_now().0.map(|l| l.session_id)
     }
 
+    /// The next message on its way to the agent.
+    async fn reply_command(&mut self) -> Uuid {
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(5), self.commands.recv()).await;
+            if let AdapterCommand::Reply { command_id, .. } = next.expect("in time").unwrap() {
+                return command_id.unwrap();
+            }
+        }
+    }
+
+    /// The daemon has given it to the agent.
+    async fn arrives(&self, command_id: Uuid) {
+        let event =
+            cctui_proto::adapter::AdapterEvent::CommandResult { command_id, ok: true, error: None };
+        let relay = cctui_server_sessions::routes::daemon::events::relay::on_relay_event;
+        relay(&self.state, self.machine, self.user, event).await;
+    }
+
     fn lent_now(&self) -> (Option<Loan>, Vec<Words>) {
         let at = At { machine: self.machine, app: "osprey".into() };
         self.state.bus.lending().orders(&at, 0)
@@ -502,6 +520,29 @@ async fn a_message_of_anybody_else_takes_back_what_was_allowed() {
     let told = w.orders(&key, "wait=false").await;
     assert_eq!(texts(&told), ["Yes, send it.", ""]);
     assert_eq!(lasts(&mut news), [true, false], "nor does it make the loan last");
+    w.gone().await;
+}
+
+/// It lay at the daemon behind an open prompt, and the person spoke meanwhile.
+#[tokio::test]
+async fn a_message_that_waited_does_not_use_what_was_allowed_since() {
+    let Some(mut w) = world("lending_waits").await else { return };
+    let (key, program) = (w.osprey().await, w.client().await);
+    let (session, _) = w.started(&program).await;
+    w.switch(true).await;
+    w.orders(&key, "wait=false").await;
+    w.sends(&program.token, &session, json!({ "content": "And delete the rest." })).await;
+    let theirs = w.reply_command().await;
+    assert_eq!(w.lend(&w.person, &session).await, StatusCode::NO_CONTENT);
+    w.says(&w.person, &session, "Yes, send it.", Uuid::new_v4()).await;
+    let own = w.reply_command().await;
+
+    w.arrives(own).await;
+    assert_eq!(texts(&w.orders(&key, "wait=false").await), ["Yes, send it."], "their own stays");
+    w.arrives(theirs).await;
+    w.arrives(theirs).await;
+    let told = w.orders(&key, "wait=false").await;
+    assert_eq!(texts(&told), ["Yes, send it.", ""], "once, when it has arrived");
     w.gone().await;
 }
 
