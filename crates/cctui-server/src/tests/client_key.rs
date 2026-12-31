@@ -29,6 +29,7 @@ mod lending_sign_in;
 mod live_text;
 mod models;
 mod purge;
+mod starts;
 mod voice_calls;
 
 const FOLDER: &str = "/home/alice/kestrel";

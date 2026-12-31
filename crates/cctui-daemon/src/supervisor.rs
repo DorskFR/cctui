@@ -164,7 +164,7 @@ fn not_fetched(
     }
 }
 
-/// The answer to a reply that was here before; its result may have been lost
+/// The answer to a reply or a start that was here before; its result may have been lost
 /// with the link.
 fn answer_repeat(
     adapter_id: String,
@@ -174,7 +174,7 @@ fn answer_repeat(
     frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
 ) {
     use crate::replyledger::Repeat;
-    tracing::info!(%adapter_id, %command_id, ?repeat, "reply was here before; not given again");
+    tracing::info!(%adapter_id, %command_id, ?repeat, "command was here before; not given again");
     let error = match repeat {
         Repeat::Working => {
             if let Some(held) = crate::replyledger::still_held(command_id) {
@@ -683,7 +683,8 @@ impl Supervisor {
                         }
                     }
                     Some(frame) = self.next_fetched() => {
-                        self.handle_frames(vec![frame], running, event_tx, &frame_up_tx, &mut scrub, &shutdown).await;
+                        // Not through `handle_frames`: it would be its own repeat there.
+                        self.handle_frame(frame, running, event_tx, &frame_up_tx, &mut scrub, &shutdown).await;
                     }
                     () = wait_deadline(hold.deadline()) => {
                         self.handle_frames(hold.release(), running, event_tx, &frame_up_tx, &mut scrub, &shutdown).await;
@@ -1010,6 +1011,7 @@ impl Supervisor {
             transcript_audit: Some(true),
             session_purge: Some(true),
             blob_fetch: Some(true),
+            start_repeats: Some(true),
         };
         let payload = serde_json::to_string(&hb)?;
         self.counters.add(Subsystem::Heartbeat, payload.len() as u64);
@@ -1058,6 +1060,14 @@ impl Supervisor {
         shutdown: &CancellationToken,
     ) {
         for frame in frames {
+            // Before its files are fetched, or a second copy fetches them again.
+            if let DaemonFrameDown::Command { adapter_id, command, .. } = &frame
+                && let AdapterCommand::Spawn { command_id: Some(id), .. } = command.as_ref()
+                && let Some(repeat) = crate::replyledger::start_repeated(*id)
+            {
+                answer_repeat(adapter_id.clone(), *id, repeat, event_tx, frame_up_tx);
+                continue;
+            }
             let reconciled = matches!(frame, DaemonFrameDown::Reconcile { .. });
             self.handle_frame(frame, running, event_tx, frame_up_tx, scrub, shutdown).await;
             // Announce the edge once the connection's first reconcile has built
@@ -2930,6 +2940,80 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn a_start_that_arrives_twice_starts_one_session() {
+        let supervisor = Supervisor::new(
+            ServerClient::new("http://localhost"),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let shutdown = CancellationToken::new();
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let (frame_up_tx, _frame_up_rx) = mpsc::channel(8);
+        let (commands_tx, mut commands_rx) = mpsc::channel(8);
+        let mut running: std::collections::HashMap<String, AdapterRunning> =
+            std::collections::HashMap::new();
+        running.insert(
+            "claude-code".to_owned(),
+            AdapterRunning {
+                shutdown: CancellationToken::new(),
+                config: serde_json::json!({}),
+                commands_tx,
+                maintenance: None,
+                pty_watch_tx: None,
+                interrupts: None,
+                tasks: Vec::new(),
+            },
+        );
+        let mut scrub = cctui_crypto::redact::CompiledPatterns::disabled();
+        let command_id = uuid::Uuid::new_v4();
+        let start = || cctui_proto::ws::DaemonFrameDown::Command {
+            adapter_id: "claude-code".to_owned(),
+            command: Box::new(AdapterCommand::Spawn {
+                spec: serde_json::from_value(serde_json::json!({ "adapter_id": "claude-code" }))
+                    .unwrap(),
+                command_id: Some(command_id),
+                session_id: Some(uuid::Uuid::new_v4()),
+            }),
+            trace: None,
+        };
+        for _ in 0..2 {
+            supervisor
+                .handle_frames(
+                    vec![start()],
+                    &mut running,
+                    &event_tx,
+                    &frame_up_tx,
+                    &mut scrub,
+                    &shutdown,
+                )
+                .await;
+        }
+        assert!(matches!(commands_rx.try_recv(), Ok(AdapterCommand::Spawn { .. })));
+        assert!(commands_rx.try_recv().is_err(), "once");
+        assert!(event_rx.try_recv().is_err(), "its own result is still to come");
+
+        super::observe_event(
+            "claude-code",
+            &AdapterEvent::CommandResult { command_id, ok: true, error: None },
+        );
+        supervisor
+            .handle_frames(
+                vec![start()],
+                &mut running,
+                &event_tx,
+                &frame_up_tx,
+                &mut scrub,
+                &shutdown,
+            )
+            .await;
+        assert!(commands_rx.try_recv().is_err(), "still once");
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok((_, AdapterEvent::CommandResult { command_id: got, ok: true, .. })) if got == command_id
+        ));
+    }
+
     /// Tapped on a page that had no connection, while the question was answered elsewhere.
     #[tokio::test]
     async fn picks_of_a_question_that_is_gone_reach_no_other_one() {
@@ -4157,6 +4241,7 @@ mod tests {
             transcript_audit: None,
             session_purge: None,
             blob_fetch: None,
+            start_repeats: None,
         };
         let super::Prepared::Frame(text) = super::prepare_send(&hb).unwrap() else {
             panic!("heartbeat must not chunk")

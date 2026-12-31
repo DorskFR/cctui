@@ -77,6 +77,14 @@ pub fn stage_timeout(uploads: &[BootstrapFile]) -> std::time::Duration {
 /// typeahead open.
 const LIST_DIRS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// How long a daemon has to answer a ping while a person waits, for a start that can be queued: an
+/// answer that comes later gets it out of the queue, see [`Bus::resolve_pong`].
+pub const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The same for any other start. A link that steadily needs longer than [`ANSWER_TIMEOUT`] would
+/// never get one otherwise.
+pub const PATIENT_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How long [`Bus::request_daemon`] waits for the daemon's `ReadFileResult`.
 /// A large file is PUT to the blob store before the reply, so this is sized
 /// for a 32 MiB upload over a slow link.
@@ -181,6 +189,9 @@ pub enum DaemonRequest {
     Diagnose { adapter_id: String, local_id: String },
     /// Local transcript audit, rewriting unless `dry_run` → `TranscriptAuditResult`.
     TranscriptAudit { dry_run: bool },
+    /// A WebSocket ping behind every frame queued so far. The daemon handles a frame before it
+    /// reads the next, so the pong says that it took them all. `session` picks the connection.
+    Answer { session: Option<String>, within: std::time::Duration },
 }
 
 /// Reply to a [`DaemonRequest`], variant-matched to the request.
@@ -192,6 +203,15 @@ pub enum DaemonResponse {
     File(ReadFileOk),
     Diagnose(Box<SessionDiagnose>),
     TranscriptAudit(Box<TranscriptAuditReport>),
+    Answered(Answered),
+}
+
+/// The connection a pong came over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Answered {
+    pub conn: Uuid,
+    /// Its daemon recognises a start it was sent before.
+    pub knows_repeats: bool,
 }
 
 /// Everything the bus publishes cluster-wide: an envelope over the per-session
@@ -468,6 +488,11 @@ struct Inner {
     /// Each connection's priority lane, keyed by connection id: frames its
     /// outbound pump sends before anything queued on the ordinary channel.
     priority: DashMap<Uuid, mpsc::Sender<DaemonFrameDown>>,
+    /// Each connection's pings, sent once its ordinary channel is empty.
+    pings: DashMap<Uuid, mpsc::Sender<Uuid>>,
+    pending_pongs: DashMap<Uuid, oneshot::Sender<()>>,
+    /// Connections whose daemon recognises a repeated start.
+    knows_repeats: DashMap<Uuid, ()>,
     /// Connection ids per machine, so a shared identity can be recognised as
     /// ambiguous instead of silently resolving to whichever pod connected last.
     machine_conns: DashMap<Uuid, std::collections::HashSet<Uuid>>,
@@ -518,6 +543,8 @@ struct Inner {
     voice_tx: broadcast::Sender<VoiceEvent>,
     lending: crate::lending::Lending,
     closing: tokio::sync::watch::Sender<bool>,
+    /// Counts the connections daemons made.
+    registered: tokio::sync::watch::Sender<u64>,
     transport: Box<dyn Transport>,
 }
 
@@ -537,6 +564,9 @@ impl Bus {
                 daemons: DashMap::new(),
                 conns: DashMap::new(),
                 priority: DashMap::new(),
+                pings: DashMap::new(),
+                pending_pongs: DashMap::new(),
+                knows_repeats: DashMap::new(),
                 machine_conns: DashMap::new(),
                 exclusive: DashMap::new(),
                 session_conn: DashMap::new(),
@@ -558,6 +588,7 @@ impl Bus {
                 voice_tx: broadcast::channel(CHANNEL_CAPACITY * 4).0,
                 lending: crate::lending::Lending::default(),
                 closing: tokio::sync::watch::Sender::new(false),
+                registered: tokio::sync::watch::Sender::new(0),
                 transport,
             }),
         }
@@ -573,6 +604,7 @@ impl Bus {
         self.inner.conns.insert(conn_id, (machine, tx.clone()));
         self.inner.machine_conns.entry(machine).or_default().insert(conn_id);
         self.inner.daemons.insert(machine, tx);
+        self.inner.registered.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// [`Self::register_daemon`] for a machine identity no other daemon shares.
@@ -588,6 +620,110 @@ impl Bus {
 
     pub fn register_daemon_priority(&self, conn_id: Uuid, tx: mpsc::Sender<DaemonFrameDown>) {
         self.inner.priority.insert(conn_id, tx);
+    }
+
+    pub fn register_daemon_pings(&self, conn_id: Uuid, tx: mpsc::Sender<Uuid>) {
+        self.inner.pings.insert(conn_id, tx);
+    }
+
+    /// Whether this is news.
+    pub fn note_knows_repeats(&self, conn_id: Uuid) -> bool {
+        self.inner.knows_repeats.insert(conn_id, ()).is_none()
+    }
+
+    /// `false` when nobody waits for this pong any more: the daemon was only slow, and what was
+    /// held back from it can go out.
+    pub fn resolve_pong(&self, ping: Uuid) -> bool {
+        answer(&self.inner.pending_pongs, ping, ())
+    }
+
+    /// Pings `tx`'s connection, or the one that replaces it meanwhile: a daemon that reconnects
+    /// leaves the old one open until it times out.
+    #[tracing::instrument(target = "otel", skip_all)]
+    async fn ping(
+        &self,
+        tx: &mpsc::Sender<DaemonFrameDown>,
+        within: std::time::Duration,
+    ) -> Result<Answered, BusError> {
+        let answered = async {
+            let mut registered = self.inner.registered.subscribe();
+            let mut tx = tx.clone();
+            loop {
+                let (conn, machine) = self.conn_of(&tx).ok_or(BusError::Closed)?;
+                tokio::select! {
+                    biased;
+                    pong = self.pong(conn, &tx) => {
+                        pong?;
+                        let knows_repeats = self.inner.knows_repeats.contains_key(&conn);
+                        return Ok(Answered { conn, knows_repeats });
+                    }
+                    newer = self.replaced(machine, &tx, &mut registered) => tx = newer,
+                }
+            }
+        };
+        tokio::time::timeout(within, answered).await.map_err(|_| BusError::Timeout)?
+    }
+
+    fn conn_of(&self, tx: &mpsc::Sender<DaemonFrameDown>) -> Option<(Uuid, Uuid)> {
+        self.inner
+            .conns
+            .iter()
+            .find(|e| e.value().1.same_channel(tx))
+            .map(|e| (*e.key(), e.value().0))
+    }
+
+    #[tracing::instrument(target = "otel", skip_all)]
+    async fn pong(&self, conn: Uuid, tx: &mpsc::Sender<DaemonFrameDown>) -> Result<(), BusError> {
+        // Cloned out: a guard of the map must not be held while waiting.
+        let lane = self.inner.pings.get(&conn).map(|r| r.clone());
+        let Some(lane) = lane else { return Ok(()) };
+        let ping = Uuid::new_v4();
+        let (pong_tx, pong_rx) = oneshot::channel();
+        self.inner.pending_pongs.insert(ping, pong_tx);
+        let _pending = PendingReply { map: &self.inner.pending_pongs, request_id: ping };
+        lane.send(ping).await.map_err(|_| BusError::Closed)?;
+        unless_closed(tx, pong_rx).await.map_err(|_| BusError::Closed)
+    }
+
+    /// Waits for a newer connection than `tx` of a machine that has one at a time.
+    #[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine))]
+    async fn replaced(
+        &self,
+        machine: Uuid,
+        tx: &mpsc::Sender<DaemonFrameDown>,
+        registered: &mut tokio::sync::watch::Receiver<u64>,
+    ) -> mpsc::Sender<DaemonFrameDown> {
+        loop {
+            registered.borrow_and_update();
+            let newest = self.inner.daemons.get(&machine).map(|r| r.clone());
+            if self.inner.exclusive.contains_key(&machine)
+                && let Some(newest) = newest.filter(|newest| !newest.same_channel(tx))
+            {
+                return newest;
+            }
+            if registered.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// Asks the daemon that a frame for `session`, or else for `machine`, would go to.
+    #[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine))]
+    pub async fn daemon_answers(
+        &self,
+        machine: Uuid,
+        session: Option<&str>,
+        within: std::time::Duration,
+    ) -> Result<Answered, BusError> {
+        let request = DaemonRequest::Answer { session: session.map(str::to_owned), within };
+        let answer = match session {
+            Some(session) => self.request_daemon_for_session(machine, session, request).await?,
+            None => self.request_daemon(machine, request).await?,
+        };
+        match answer {
+            DaemonResponse::Answered(answered) => Ok(answered),
+            other => Err(BusError::Transport(format!("unexpected answer: {other:?}"))),
+        }
     }
 
     /// Drop a closing connection: its own entry and its session bindings
@@ -607,6 +743,8 @@ impl Bus {
     ) -> bool {
         self.inner.conns.remove(&conn_id);
         self.inner.priority.remove(&conn_id);
+        self.inner.pings.remove(&conn_id);
+        self.inner.knows_repeats.remove(&conn_id);
         let shared = !self.inner.exclusive.contains_key(&machine);
         let last = self.inner.machine_conns.remove_if_mut(&machine, |_, conns| {
             conns.remove(&conn_id);
@@ -1140,6 +1278,9 @@ impl Bus {
                     .await?
                     .map(|report| DaemonResponse::TranscriptAudit(Box::new(report)))
                     .map_err(BusError::TranscriptAudit)
+            }
+            DaemonRequest::Answer { within, .. } => {
+                self.ping(&tx, within).await.map(DaemonResponse::Answered)
             }
             DaemonRequest::Diagnose { adapter_id, local_id } => {
                 // Rides the generic Command frame: only the adapter's driver
