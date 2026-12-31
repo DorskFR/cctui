@@ -6,9 +6,9 @@
 	import MetricTile from '#lib/components/molecules/MetricTile.svelte';
 	import { buildMetricTiles, type MetricTileData } from '#lib/stats/sessions.ts';
 
-	let { size = 'full' }: { size?: 'full' | 'light' } = $props();
+	let { size = 'full', users = [] }: { size?: 'full' | 'light'; users?: readonly string[] } = $props();
 
-	const stats = useSessionStats();
+	const stats = useSessionStats(() => users);
 	const machines = useMachineResources(() => hasFeature('machine_spawn'));
 	const tiles = $derived(
 		buildMetricTiles(stats.data, hasFeature('machine_spawn') ? (machines.data ?? []) : null)

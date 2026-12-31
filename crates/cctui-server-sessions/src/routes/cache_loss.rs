@@ -8,11 +8,13 @@ use axum::extract::{Query, State};
 use axum::{Extension, Json};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::Deserialize;
+use uuid::Uuid;
 
 use crate::auth::AuthContext;
 use crate::cache_bust::{Reason, Turn, compute, one_hour_cache, ttl_window};
 use crate::context::SessionsContext;
 use crate::error::AppError;
+use crate::routes::stats::{stats_owners, user_list};
 
 pub use cctui_proto::api::cache_loss::DailyCacheLoss;
 
@@ -25,6 +27,8 @@ pub struct CacheLossParams {
     /// `Date.getTimezoneOffset()`: minutes to subtract from UTC for local time.
     #[serde(default)]
     pub tz_offset: i32,
+    #[serde(default, deserialize_with = "user_list")]
+    pub users: Option<Vec<Uuid>>,
 }
 
 const fn default_days() -> i64 {
@@ -85,10 +89,10 @@ pub async fn cache_loss<S: SessionsContext>(
          FROM session_token_usage stu \
          LEFT JOIN sessions s ON s.id = stu.session_id \
          LEFT JOIN machines m ON m.id = s.machine_uuid \
-         WHERE stu.created_at >= $1 AND ($2::uuid IS NULL OR m.user_id = $2)",
+         WHERE stu.created_at >= $1 AND ($2::uuid[] IS NULL OR m.user_id = ANY($2))",
     )
     .bind(since - ttl_window() - Duration::minutes(5))
-    .bind(ctx.owner_filter())
+    .bind(stats_owners(&ctx, params.users))
     .fetch_all(state.pool())
     .await?;
 
