@@ -166,8 +166,13 @@ function previewServesCurrentBuild(): Plugin {
 }
 
 /** Shared with vitest.config.ts. */
+// Svelte deprecated these three at once, in some 220 places here. They work; the
+// filter keeps them from burying every other warning.
+const DEPRECATED = new Set(['class_directive_deprecated', 'const_tag_deprecated', 'action_deprecated']);
+
 export const kit = {
 	preprocess: vitePreprocess(),
+	compilerOptions: { warningFilter: (w: { code: string }) => !DEPRECATED.has(w.code) },
 	// SPA / app mode — no SSR, no SEO. All routes resolved client-side and
 	// served via the index.html fallback.
 	adapter: adapter({ fallback: 'index.html' }),
