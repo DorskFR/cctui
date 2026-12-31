@@ -13,6 +13,7 @@ use crate::auth::AuthContext;
 use crate::context::SessionsContext;
 use crate::error::AppError;
 use crate::routes::spawn::{QueueTarget, SpawnFailure};
+use cctui_server_kernel::dispatch_types::NEVER_CONFIRMED;
 
 pub const EXPIRY_HOURS: i64 = 24;
 pub const EXPIRED: &str = "the machine's daemon did not come back within 24 hours";
@@ -72,8 +73,6 @@ pub async fn acting_as(pool: &PgPool, user: Uuid) -> sqlx::Result<Option<AuthCon
 
 /// Key of the `SpawnResponse` a queued start went out under.
 const SENT: &str = "sent";
-
-const NOT_CONFIRMED: &str = "the machine never confirmed this start; it may have started there";
 
 /// How a start that went out before stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,7 +161,7 @@ pub async fn sent_before<S: SessionsContext>(
     match answers {
         Ok(line) if line.knows_repeats => Ok(Some((sent, Standing::Repeat))),
         // An older daemon would start a second session: it is only given time to answer.
-        Ok(_) if row.silent => Err(why(NOT_CONFIRMED).into()),
+        Ok(_) if row.silent => Err(why(NEVER_CONFIRMED).into()),
         _ => Err(SpawnFailure {
             response: why("waits for the machine to confirm the start"),
             queue: Some(QueueTarget { machine_uuid: row.machine, owner: row.owner }),
