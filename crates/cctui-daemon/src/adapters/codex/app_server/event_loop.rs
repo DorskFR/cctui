@@ -1920,6 +1920,58 @@ done
         );
     }
 
+    /// The `error` frame is as codex 0.180.0 sends it for each try while its
+    /// model server is out of reach.
+    #[tokio::test]
+    async fn an_outage_is_told_once_and_leaves_the_row_when_it_is_over() {
+        let failed_try = concat!(
+            r#"echo '{"method":"error","params":{"error":{"message":"Reconnecting... waiting "#,
+            r#"for network","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":"#,
+            r#"null}},"additionalDetails":"Connection failed: error sending request"},"#,
+            r#""willRetry":true,"threadId":"t-1","turnId":"u"}}'; "#,
+        );
+        let item = |kind: &str| {
+            format!(
+                r#"echo '{{"method":"item/started","params":{{"threadId":"t-1","turnId":"u","item":{{"id":"i","type":"{kind}"}}}}}}'; "#
+            )
+        };
+        let turn = [
+            r#"echo '{"method":"turn/started","params":{"threadId":"t-1","turn":{"id":"u"}}}'; "#,
+            failed_try,
+            &item("userMessage"),
+            failed_try,
+            &item("agentMessage"),
+            failed_try,
+            r#"echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"id":"u","#,
+            r#""items":[],"status":"failed","error":{"message":"over"}}}}'"#,
+        ]
+        .concat();
+        let (_dir, bin) = fake_codex(&turn_server_script(&turn));
+        let (mut rx, shutdown) = send_to_live_session(bin, message("hi", None)).await;
+        let mut notices = Vec::new();
+        let mut row = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while row.last().is_none_or(|last| last != "failure") {
+                match rx.recv().await.expect("the session lives") {
+                    AdapterEvent::Message { payload, .. } if payload["type"] == "codexNotice" => {
+                        notices.push(payload["text"].as_str().unwrap_or_default().to_owned());
+                    }
+                    AdapterEvent::Status { activity: Some(activity), .. } => row.push(activity),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the turn's end within 10s, after {row:?} and {notices:?}"));
+        shutdown.cancel();
+        assert_eq!(row, ["trying again", "", "trying again", "", "failure"]);
+        assert_eq!(notices.len(), 2, "one for each outage: {notices:?}");
+        assert!(
+            notices[0].contains("waiting for network (Connection failed: error sending request)"),
+            "{notices:?}"
+        );
+    }
+
     #[tokio::test]
     async fn stop_ends_a_retry_that_is_due() {
         let script = turn_server_script(concat!(
