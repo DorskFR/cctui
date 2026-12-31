@@ -1678,6 +1678,7 @@ async fn announce_attached<S: SessionsContext>(
          session.",
         names.join(", ")
     );
+    crate::lending::others_speak(state.bus(), session_id);
     let env = state.resume_env_for_session(session_id).await;
     let command_id = Uuid::new_v4();
     let sent = crate::ws::send_tracked(

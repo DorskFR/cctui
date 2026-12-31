@@ -44,6 +44,7 @@ pub async fn dispatch<S: SessionsContext>(
             fresh
         }
     };
+    crate::lending::others_speak(state.bus(), session_id);
     let env = state.resume_env_for_session(session_id).await;
     let dispatch = crate::ws::send_tracked(
         state,

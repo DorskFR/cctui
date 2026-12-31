@@ -192,24 +192,59 @@ pub async fn take_back<S: SessionsContext>(
     Extension(ctx): Extension<AuthContext>,
     Path((session_id, app)): Path<(String, String)>,
 ) -> StatusCode {
-    end(state.bus(), &ctx, &session_id, Some(&app));
+    end(&state, &ctx, &session_id, Some(&app)).await;
     StatusCode::NO_CONTENT
 }
 
 /// Takes `app`, or everything, back from whoever has it of the person's.
-pub fn end_everywhere(bus: &Bus, ctx: &AuthContext, app: Option<&str>) {
-    for session in lent_by(bus, ctx.user_id) {
-        end(bus, ctx, &session, app);
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+pub async fn end_everywhere<S: SessionsContext>(state: &S, ctx: &AuthContext, app: Option<&str>) {
+    for session in lent_by(state.bus(), ctx.user_id) {
+        end(state, ctx, &session, app).await;
+    }
+}
+
+/// Ends a loan for good: at once, a stop never waits for the database. What pods
+/// tell each other may be lost, so it is written down too, and [`is_over`] reads
+/// it: a pod that heard nothing ends it as well.
+#[tracing::instrument(target = "otel", skip_all)]
+async fn over<S: SessionsContext>(state: &S, at: At, loan: Uuid) {
+    tell(state.bus(), News::Over { at, loan });
+    let written = sqlx::query(
+        "WITH old AS (DELETE FROM ended_loans WHERE ended_at < now() - interval '1 day') \
+         INSERT INTO ended_loans (loan) VALUES ($1) ON CONFLICT DO NOTHING",
+    )
+    .bind(loan)
+    .execute(state.pool())
+    .await;
+    if let Err(e) = written {
+        tracing::error!(%loan, %e, "lending: the end of a loan is not written down");
+    }
+}
+
+/// Somebody else than the person speaks to the session now: what the person
+/// allowed before doesn't count for what it is told. Before the message goes out.
+pub fn others_speak(bus: &Bus, session_id: &str) {
+    let n = chrono::Utc::now().timestamp_micros();
+    for (at, loan) in bus.lending().loans_of(session_id) {
+        let (key, text) = (Uuid::new_v4().to_string(), String::new());
+        tell(bus, News::Words { at, loan: loan.id, n, key, text, there: false });
     }
 }
 
 /// Takes `app`, or all it has, back from the session, if it is the caller who gave it.
-pub fn end(bus: &Bus, ctx: &AuthContext, session_id: &str, app: Option<&str>) {
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
+pub async fn end<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    session_id: &str,
+    app: Option<&str>,
+) {
     let given =
         |(at, l): &(At, Loan)| l.user_id == ctx.user_id && app.is_none_or(|app| at.app == app);
-    for (at, loan) in bus.lending().loans_of(session_id).into_iter().filter(given) {
+    for (at, loan) in state.bus().lending().loans_of(session_id).into_iter().filter(given) {
         tracing::info!(machine = %at.machine, app = %at.app, loan = %loan.id, "a lent app is taken back");
-        tell(bus, News::Over { at, loan: loan.id });
+        over(state, at, loan.id).await;
     }
 }
 
@@ -337,9 +372,11 @@ async fn is_over<S: SessionsContext>(state: &S, at: &At, loan: &Loan) -> bool {
         return true;
     }
     let open: Result<bool, _> = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND status <> 'archived')",
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1 AND status <> 'archived') \
+            AND NOT EXISTS (SELECT 1 FROM ended_loans WHERE loan = $2)",
     )
     .bind(&loan.session_id)
+    .bind(loan.id)
     .fetch_one(state.pool())
     .await;
     !open.unwrap_or(false)
@@ -368,13 +405,13 @@ pub async fn orders<S: SessionsContext>(
     let mut changes = bus.lending().changes();
     tell(bus, News::Here { at: at.clone(), user_id: ctx.user_id });
     if let Some(loan) = q.over {
-        tell(bus, News::Over { at: at.clone(), loan });
+        over(&state, at.clone(), loan).await;
     }
     if let (Some(loan), _) = bus.lending().orders(&at, 0)
         && (q.wait && q.loan.is_none() && bus.lending().had(&at, loan.id)
             || is_over(&state, &at, &loan).await)
     {
-        tell(bus, News::Over { at: at.clone(), loan: loan.id });
+        over(&state, at.clone(), loan.id).await;
     }
     let until = Instant::now() + ASKS;
     loop {

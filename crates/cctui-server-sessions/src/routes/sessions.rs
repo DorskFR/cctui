@@ -3983,6 +3983,8 @@ pub async fn send_message<S: SessionsContext>(
     if kind.as_ref().is_some_and(crate::auth::KeyKind::is_human) {
         let key = req.turn_id.unwrap_or(command_id).to_string();
         crate::lending::heard(&state, &ctx, &session_id, &req.content, req.typed, true, &key).await;
+    } else if person {
+        crate::lending::others_speak(state.bus(), &session_id);
     }
     let sent = async {
         if client.is_some() {
@@ -4044,6 +4046,10 @@ async fn send_reply<S: SessionsContext>(
     } else {
         (req.content, crate::cold_hold::Taken::default())
     };
+    // A program with a key of its own has said so above.
+    if !person || taken.brings_others() {
+        crate::lending::others_speak(state.bus(), session_id);
+    }
     // Carry re-minted gateway env so a reply-driven cold-resume revives the
     // worker with a fresh valid token rather than empty env.
     let env = state.resume_env_for_session(session_id).await;
@@ -4357,7 +4363,7 @@ pub async fn interrupt_session<S: SessionsContext>(
 ) -> Result<(StatusCode, Json<cctui_proto::api::SpawnResponse>), AppError> {
     if kind.as_ref().is_some_and(|kind| kind.is_human()) {
         // Before anything that can fail: "stop" must reach a lent app's hands.
-        crate::lending::end(state.bus(), &ctx, &session_id, None);
+        crate::lending::end(&state, &ctx, &session_id, None).await;
     }
     let actor = Actor::of(&ctx, kind.as_deref());
     let command_id = dispatch_interrupt(&state, &session_id, actor).await?;

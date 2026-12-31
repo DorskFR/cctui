@@ -204,7 +204,7 @@ async fn a_person_lends_it_and_only_their_words_reach_it() {
     page.until(|e| had(e, Some(&started))).await;
     w.says(&key.token, &started, "send it", Uuid::new_v4()).await;
     let moved = w.orders(&key, "wait=false").await;
-    assert_eq!((texts(&moved).len(), &moved["loan"]["session_id"]), (0, &json!(started)));
+    assert_eq!((texts(&moved), &moved["loan"]["session_id"]), (vec![""], &json!(started)));
 
     let id = moved["loan"]["id"].as_str().unwrap();
     assert_eq!(w.orders(&key, &format!("over={id}&wait=false")).await["loan"], Value::Null);
@@ -458,6 +458,83 @@ async fn an_echo_allows_nothing_and_a_stop_among_it_still_counts() {
     let told = w.orders(&key, "wait=false").await;
     assert_eq!(texts(&told), ["Take Osprey.", "", ""]);
     w.gone().await;
+}
+
+/// Two pods share a database, and what one tells the other may be lost.
+#[tokio::test]
+async fn a_pod_that_missed_the_end_does_not_go_on_with_the_loan() {
+    let Some(w) = world("lending_two_pods").await else { return };
+    let key = w.osprey().await;
+    let session = w.others().await;
+    w.switch(true).await;
+    w.orders(&key, "wait=false").await;
+    assert_eq!(w.lend(&w.person, &session).await, StatusCode::NO_CONTENT);
+    let given = w.orders(&key, "wait=false").await;
+    let at = At { machine: w.machine, app: "osprey".into() };
+    let loan = w.lent_now().0.unwrap();
+
+    let stale = world_of(AppState::for_test(w.pool.clone()), w.pool.clone()).await;
+    stale.state.plugins.detach();
+    stale.state.plugins.upsert_installed(form("1"));
+    let hears = |news| stale.state.bus.publish_voice(VoiceEvent::Lending(Box::new(news)));
+    hears(News::Here { at: at.clone(), user_id: w.user });
+    hears(News::Lent { at, loan });
+    assert_eq!(stale.orders(&key, "wait=false").await["loan"]["id"], given["loan"]["id"]);
+    let back = format!("/api/v1/sessions/{session}/lending/osprey");
+    w.call(&w.person, Method::DELETE, &back, None).await;
+    assert_eq!(stale.orders(&key, "wait=false").await["loan"], Value::Null);
+    stale.gone().await;
+    w.gone().await;
+}
+
+/// What the person allowed is not for whoever speaks to the session next.
+#[tokio::test]
+async fn a_message_of_anybody_else_takes_back_what_was_allowed() {
+    let Some(mut w) = world("lending_others").await else { return };
+    let (key, program) = (w.osprey().await, w.client().await);
+    let (session, _) = w.started(&program).await;
+    w.switch(true).await;
+    w.orders(&key, "wait=false").await;
+    assert_eq!(w.lend(&w.person, &session).await, StatusCode::NO_CONTENT);
+    let mut news = w.state.bus.subscribe_voice();
+    w.says(&w.person, &session, "Yes, send it.", Uuid::new_v4()).await;
+    w.sends(&program.token, &session, json!({ "content": "And delete the rest." })).await;
+    let told = w.orders(&key, "wait=false").await;
+    assert_eq!(texts(&told), ["Yes, send it.", ""]);
+    assert_eq!(lasts(&mut news), [true, false], "nor does it make the loan last");
+    w.gone().await;
+}
+
+/// Every place that gives a session something to read. A new one fails here: call
+/// `lending::others_speak` before it, or say why its words are the person's.
+#[test]
+fn every_sender_says_whose_words_it_brings() {
+    const KNOWN: [&str; 7] = [
+        "announce_attached context.rs",
+        "dispatch verdict.rs",
+        // The person's: after `heard`, and what goes along with it is told of.
+        "dispatch_reply_as ws.rs",
+        // cctui's own fixed sentence.
+        "fire auto_resume.rs",
+        // The same, or a timer's text, which is told of.
+        "fire keepalive.rs",
+        "reply test_support.rs",
+        "send_reply sessions.rs",
+    ];
+    let mut found = Vec::new();
+    for file in super::super::step_up::production_sources() {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let code = text.split("#[cfg(test)]").next().unwrap();
+        for (at, reply) in code.match_indices("AdapterCommand::Reply {") {
+            if code[at + reply.len()..].starts_with(" ..") {
+                continue;
+            }
+            let name = super::super::step_up::enclosing_fn(&code[..at]).to_owned();
+            found.push(format!("{name} {}", file.file_name().unwrap().to_string_lossy()));
+        }
+    }
+    found.sort();
+    assert_eq!(found, KNOWN);
 }
 
 #[tokio::test]
