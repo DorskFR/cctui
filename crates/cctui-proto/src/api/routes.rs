@@ -888,7 +888,7 @@ pub const ROUTES: &[Route] = routes! {
     "post_otlp_v1_traces": Post "/otlp/v1/traces" in Observability,
         "Forward the webui's OTLP trace export to this server's collector.";
     "get_lending": Get "/lending" gives "LentApp[]" in Plugins,
-        "The caller's running apps that can be lent, and the session that has each.";
+        "The caller's apps that can be lent, whether each runs, and the session that has it.";
     "get_lending_orders": Get "/lending/orders" in Plugins,
         "For such an app itself: who has it, and what its owner said to that session.";
     "put_sessions_by_id_lending_by_app": Put "/sessions/{id}/lending/{app}" in Plugins,

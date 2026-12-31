@@ -118,9 +118,45 @@ pub async fn places<S: SessionsContext>(
     let on = on_for(&state, ctx.user_id).await;
     let mut of = state.bus().lending().of(ctx.user_id);
     of.retain(|c| on.iter().any(|a| a.app == c.at.app));
-    let place =
-        |Change { at, session_id, .. }| LentApp { app: at.app, machine_id: at.machine, session_id };
-    Json(of.into_iter().map(place).collect())
+    let silent = silent(state.pool(), ctx.user_id, &on, &of).await;
+    let place = |Change { at, session_id, .. }| LentApp {
+        app: at.app,
+        machine_id: at.machine,
+        session_id,
+        runs: true,
+    };
+    Json(of.into_iter().map(place).chain(silent).collect())
+}
+
+/// Those of `on` that have a key on a machine of the person's and don't run there.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
+async fn silent(pool: &PgPool, user_id: Uuid, on: &[Lendable], running: &[Change]) -> Vec<LentApp> {
+    if on.is_empty() {
+        return Vec::new();
+    }
+    let apps: Vec<&str> = on.iter().map(|a| a.app.as_str()).collect();
+    let set_up: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT DISTINCT a.app, k.machine_id FROM client_keys k \
+           JOIN auth_keys u ON u.id = k.key_id \
+           JOIN unnest($2::text[]) AS a(app) ON EXISTS ( \
+                SELECT 1 FROM unnest(k.allowed_tools) AS tool \
+                 WHERE starts_with(tool, 'mcp__' || a.app || '__')) \
+          WHERE u.user_id = $1 AND u.revoked_at IS NULL \
+            AND (u.expires_at IS NULL OR u.expires_at > now())",
+    )
+    .bind(user_id)
+    .bind(&apps)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(%e, "lending: the apps that don't answer are not read");
+        Vec::new()
+    });
+    let runs =
+        |app: &str, machine| running.iter().any(|c| c.at.app == app && c.at.machine == machine);
+    let gone = set_up.into_iter().filter(|(app, machine)| !runs(app, *machine));
+    gone.map(|(app, machine_id)| LentApp { app, machine_id, session_id: None, runs: false })
+        .collect()
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, plugin_id = %app))]

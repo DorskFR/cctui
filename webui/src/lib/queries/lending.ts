@@ -4,7 +4,7 @@ import { hasFeature } from "#lib/features.svelte.ts";
 import { endpoints } from "./endpoints";
 import { qk } from "./keys";
 
-/** The user's running apps that can be lent to a session, and who has each. */
+/** The user's apps that can be lent to a session, and who has each. */
 export const useLending = (enabled: () => boolean) =>
   createQuery(() => ({
     queryKey: qk.lending,
@@ -15,7 +15,7 @@ export const useLending = (enabled: () => boolean) =>
     retry: false,
   }));
 
-export type LendHere = "absent" | "free" | "mine" | "elsewhere";
+export type LendHere = "absent" | "silent" | "free" | "mine" | "elsewhere";
 
 /** Who has `app` on the session's machine, seen from the session. */
 export function lendHere(
@@ -25,6 +25,7 @@ export function lendHere(
 ): LendHere {
   const place = apps?.find((p) => p.app === app && p.machine_id === session?.machine_id);
   if (!session || !place) return "absent";
+  if (place.runs === false) return "silent";
   if (!place.session_id) return "free";
   return place.session_id === session.id ? "mine" : "elsewhere";
 }

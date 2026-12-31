@@ -372,7 +372,7 @@ export const ROUTES = [
   { id: "post_version_self_update", method: "POST", path: "/version/self-update", summary: "Deploy the newer release: the machine's own update hook when it has one, a YOLO agent otherwise (admin).", request: null, response: null, feature: "self_update" },
   { id: "get_version_self_update", method: "GET", path: "/version/self-update", summary: "The most recent update-hook run and where it got to.", request: null, response: null, feature: "self_update" },
   { id: "post_otlp_v1_traces", method: "POST", path: "/otlp/v1/traces", summary: "Forward the webui's OTLP trace export to this server's collector.", request: null, response: null, feature: "observability" },
-  { id: "get_lending", method: "GET", path: "/lending", summary: "The caller's running apps that can be lent, and the session that has each.", request: null, response: "LentApp[]", feature: "plugins" },
+  { id: "get_lending", method: "GET", path: "/lending", summary: "The caller's apps that can be lent, whether each runs, and the session that has it.", request: null, response: "LentApp[]", feature: "plugins" },
   { id: "get_lending_orders", method: "GET", path: "/lending/orders", summary: "For such an app itself: who has it, and what its owner said to that session.", request: null, response: null, feature: "plugins" },
   { id: "put_sessions_by_id_lending_by_app", method: "PUT", path: "/sessions/{id}/lending/{app}", summary: "Lend an app to this session.", request: null, response: null, feature: "plugins" },
   { id: "delete_sessions_by_id_lending_by_app", method: "DELETE", path: "/sessions/{id}/lending/{app}", summary: "Take a lent app back from this session.", request: null, response: null, feature: "plugins" },
