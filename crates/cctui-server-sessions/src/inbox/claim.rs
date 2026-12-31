@@ -127,6 +127,15 @@ macro_rules! waits_for_the_machine_sql {
     };
 }
 
+/// SQL: event `e` is a person's answer to an item of the "needs you" list, and session `s`
+/// has no prompt open. The page shows it as sent, so it goes into a running turn.
+macro_rules! answers_an_item_sql {
+    () => {
+        "(COALESCE(e.source = 'human' AND e.payload->>'origin' = 'user_action', false) \
+          AND NOT EXISTS (SELECT 1 FROM open_prompts q WHERE q.session_id = s.id))"
+    };
+}
+
 /// Apply the same gate when taking the lane and when taking its events. A turn
 /// can start after the lane was taken, including in an inactive session whose
 /// daemon has not sent a fresh heartbeat yet. A turn that was cut off holds nothing,
@@ -140,7 +149,9 @@ macro_rules! can_take_event_sql {
                 OR (s.status = 'inactive' AND ",
             turn_cut_off_sql!(),
             ") \
-                OR (s.soft_limit_reason IS NULL AND ",
+                OR (s.soft_limit_reason IS NULL AND (",
+            answers_an_item_sql!(),
+            " OR ",
             at_rest_sql!(),
             " AND (s.status = 'inactive' OR ",
             turn_cut_off_sql!(),
@@ -148,7 +159,7 @@ macro_rules! can_take_event_sql {
             busy_or_asking_sql!(),
             " OR ",
             passes_a_question_sql!(),
-            "))))"
+            ")))))"
         )
     };
 }

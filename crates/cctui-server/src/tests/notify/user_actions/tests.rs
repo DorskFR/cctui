@@ -567,3 +567,23 @@ async fn an_answer_to_a_session_that_is_over_is_kept_and_sent_to_nobody() {
     assert!(given.applied && !given.sent);
     assert!(f.on_its_way().await.is_empty());
 }
+
+/// A typed message goes into a running turn, and the page shows an answer as sent like one.
+#[tokio::test]
+async fn an_answer_reaches_an_agent_in_the_middle_of_its_turn() {
+    let Some(f) = Answering::new("ua_answer_in_a_turn").await else { return };
+    let id = f.ask("Ship it?", true).await;
+    f.exec("UPDATE sessions SET tempo = 'active', agent_state = 'working' WHERE id = $1").await;
+    assert!(f.answer(id, 0).await.applied);
+    assert!(f.handed().await.is_empty(), "it can still be taken back");
+    f.exec(
+        "UPDATE inbox_events SET not_before = now() - interval '1 second', \
+                next_attempt_at = now() - interval '1 second' WHERE lane_id = \
+          (SELECT id FROM inbox_lanes WHERE key = 'session:' || $1)",
+    )
+    .await;
+    let handed = f.handed().await;
+    assert_eq!(handed.len(), 1, "{handed:?}");
+    assert!(handed[0].starts_with("Answer to \u{201c}Ship it?\u{201d}: Yes"), "{handed:?}");
+    assert!(f.handed().await.is_empty(), "once");
+}
