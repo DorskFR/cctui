@@ -237,6 +237,8 @@ async fn an_mcp_dialog_of_a_call_not_known_yet_never_borrows_another_calls_input
     let [Card::Asked(_, tool, input)] = &cards[..] else { panic!("{cards:?}") };
     assert_eq!(tool, "Tool use");
     assert!(input["description"].as_str().unwrap().contains("\"six\""), "{input}");
+    assert!(s.answer("abcd1234#perm1", true).await.is_err());
+    assert!(s.typed().is_empty());
 }
 
 #[tokio::test]
@@ -258,6 +260,14 @@ async fn another_question_than_the_one_on_the_card_gets_no_key() {
     let refused = s.answer("abcd1234#perm1", true).await.unwrap_err();
     assert!(refused.to_string().contains("no key was sent"), "{refused}");
     assert!(s.typed().is_empty(), "{:?}", s.typed());
+}
+
+#[tokio::test]
+async fn indistinguishable_pending_calls_get_no_terminal_input() {
+    let mut s = Stage::new(MCP, &[&call("a", "two"), &call("b", "two")]);
+    assert_eq!(s.poll().await, [asked(1, "two")]);
+    assert!(s.answer("abcd1234#perm1", true).await.is_err());
+    assert!(s.typed().is_empty());
 }
 
 /// The next call may ask for the very same: the screen alone cannot tell them apart.

@@ -170,8 +170,12 @@ impl Watch {
         for (path, calls) in &mut session.files {
             calls.scan(path);
         }
-        let open = ask.call.as_ref().is_none_or(|id| session.waits(id));
-        open.then_some(ask)
+        let id = ask.call.as_ref()?;
+        let mut matching =
+            session.waiting().filter(|call| ask.dialog.is_for(&call.tool, &call.input));
+        let unique =
+            matching.next().is_some_and(|call| &call.id == id) && matching.next().is_none();
+        unique.then_some(ask)
     }
 
     /// Its keys were sent: the next look waits until the terminal took them.
