@@ -13,7 +13,8 @@ use super::{Driver, LiveSnapshot, StateJson, socket};
 /// How long the screen stands still before it is read.
 const QUIET: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_secs(10);
-/// Reads per worker: a slow start may stand still before its question is drawn.
+/// Reads per worker: a slow start may stand still before its question is drawn. One that got no
+/// picture does not count.
 const READS: u8 = 6;
 const TEXT_MAX: usize = 800;
 
@@ -25,10 +26,17 @@ struct Reads(u8, Instant);
 pub(super) struct Watch {
     reads: HashMap<String, Reads>,
     told: Arc<Mutex<HashSet<String>>>,
+    /// Workers whose last read got no picture.
+    unseen: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Watch {
     pub(super) fn due(&mut self, short: &str, now: Instant) -> bool {
+        if self.unseen.lock().is_ok_and(|mut unseen| unseen.remove(short))
+            && let Some(Reads(n, _)) = self.reads.get_mut(short)
+        {
+            *n = n.saturating_sub(1);
+        }
         let before = self.reads.get(short).copied();
         let due = before.is_none_or(|Reads(n, at)| n < READS && now.duration_since(at) >= RETRY);
         if due {
@@ -43,6 +51,20 @@ impl Watch {
         if let Ok(mut told) = self.told.lock() {
             told.remove(short);
         }
+        if let Ok(mut unseen) = self.unseen.lock() {
+            unseen.remove(short);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn got_no_picture(&self, short: &str) -> bool {
+        self.unseen.lock().unwrap().contains(short)
+    }
+
+    /// The time for another read has come.
+    #[cfg(test)]
+    pub(super) fn hurry(&mut self) {
+        self.reads.values_mut().for_each(|Reads(_, at)| *at -= RETRY);
     }
 }
 
@@ -81,10 +103,20 @@ impl Driver {
         }
         let (discovery, events) = (self.cfg.discovery.clone(), self.events.clone());
         let told = Arc::clone(&self.start_questions.told);
+        let unseen = Arc::clone(&self.start_questions.unseen);
         let (short, local_id) = (short.to_owned(), local_id.to_owned());
         tokio::spawn(async move {
-            let Some(sock) = discovery.locate_live().await else { return };
-            let Some(menu) = socket::menu_on_screen(&sock, &short).await else { return };
+            let picture = match discovery.locate_live().await {
+                Some(sock) => socket::menu_in_picture(&sock, &short).await,
+                None => None,
+            };
+            let Some(menu) = picture else {
+                if let Ok(mut unseen) = unseen.lock() {
+                    unseen.insert(short);
+                }
+                return;
+            };
+            let Some(menu) = menu else { return };
             if !told.lock().is_ok_and(|mut told| told.insert(short.clone())) {
                 return;
             }
@@ -92,5 +124,25 @@ impl Driver {
             let payload = marker(&menu);
             let _ = events.send(AdapterEvent::Message { local_id, payload, turn_id: None }).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_that_got_no_picture_uses_no_try_up() {
+        let mut watch = Watch::default();
+        let start = Instant::now();
+        let mut later = (0..).map(|n| start + RETRY * n);
+        for _ in 0..20 {
+            assert!(watch.due("s", later.next().unwrap()), "nothing was seen yet");
+            watch.unseen.lock().unwrap().insert("s".into());
+        }
+        for _ in 0..READS {
+            assert!(watch.due("s", later.next().unwrap()));
+        }
+        assert!(!watch.due("s", later.next().unwrap()), "the question would have been there");
     }
 }

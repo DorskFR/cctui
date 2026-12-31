@@ -672,6 +672,12 @@ pub(super) async fn menu_on_screen(socket: &Path, short: &str) -> Option<String>
     composer::menu_text(&probe_screen(socket, short).await)
 }
 
+/// Like [`menu_on_screen`], but `None` where no picture came in time.
+pub(super) async fn menu_in_picture(socket: &Path, short: &str) -> Option<Option<String>> {
+    let screen = probe_screen(socket, short).await;
+    (!screen.trim().is_empty()).then(|| composer::menu_text(&screen))
+}
+
 /// Like [`menu_on_screen`], but `None` where the screen shows neither a menu nor an input line.
 pub(super) async fn menu_seen(socket: &Path, short: &str) -> Option<Option<String>> {
     let screen = probe_screen(socket, short).await;

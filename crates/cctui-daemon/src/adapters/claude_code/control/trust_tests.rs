@@ -307,6 +307,17 @@ fn start_notice(evt: AdapterEvent) -> Option<String> {
     }
 }
 
+/// The worker's screen stands still: the picture for the held attach is in, and is a minute old.
+async fn stand_still(d: &Driver) {
+    let drawn = async {
+        while d.attach.snapshot(SHORT).is_none_or(|a| a.last_output_at.is_none()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(BOUND, drawn).await.expect("the held attach is drawn");
+    d.attach.set_quiet_since(SHORT, std::time::SystemTime::now() - Duration::from_mins(1));
+}
+
 const UNKNOWN_QUESTION: &str = "\x1b[2J\x1b[H\u{2500}\u{2500}\u{2500}\r\n May the ferret drive?\r\n\r\n \
      \u{276f} No\r\n   Yes, let it\r\n\r\n Enter to confirm \u{b7} Esc to cancel\r\n";
 
@@ -314,15 +325,41 @@ const UNKNOWN_QUESTION: &str = "\x1b[2J\x1b[H\u{2500}\u{2500}\u{2500}\r\n May th
 async fn an_unknown_question_at_the_start_is_told_once_with_its_text() {
     let (mut d, mut rx) = driver();
     let (_, typed) = fake_daemon(&d, UNKNOWN_QUESTION.as_bytes().to_vec());
-    let long_ago = std::time::SystemTime::now() - Duration::from_mins(1);
     d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
-    d.attach.set_quiet_since(SHORT, long_ago);
-    d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
-    let text = next_event(&mut rx, start_notice).await;
+    stand_still(&d).await;
+    let told = async {
+        loop {
+            d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(text) = std::iter::from_fn(|| rx.try_recv().ok()).find_map(start_notice) {
+                return text;
+            }
+            // On a slow machine a read may get no picture; then the next one does.
+            if d.start_questions.got_no_picture(SHORT) {
+                d.start_questions.hurry();
+            }
+        }
+    };
+    let text = tokio::time::timeout(BOUND, told).await.expect("the question is told");
     assert!(text.contains("May the ferret drive?") && text.contains("Yes, let it"), "{text}");
     assert!(!text.contains('\u{2500}'), "{text}");
     assert!(!d.start_questions.due(SHORT, Instant::now() + Duration::from_mins(1)), "told once");
     assert!(typed.lock().unwrap().is_empty(), "no key reaches the worker");
+}
+
+#[tokio::test]
+async fn a_worker_whose_screen_does_not_come_is_read_again() {
+    let (mut d, _rx) = driver();
+    let _daemon = fake_daemon(&d, Vec::new());
+    d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+    d.attach.set_quiet_since(SHORT, std::time::SystemTime::now() - Duration::from_mins(1));
+    d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+    let read = async {
+        while !d.start_questions.got_no_picture(SHORT) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(BOUND, read).await.expect("the read comes to its end");
 }
 
 #[tokio::test]
