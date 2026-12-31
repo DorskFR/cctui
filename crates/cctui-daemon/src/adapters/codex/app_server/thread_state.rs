@@ -246,8 +246,8 @@ pub(super) struct ThreadState {
     pub(super) rollout_path: Option<String>,
     pub(super) active_turn: ActiveTurn,
     pub(super) items: ItemAccumulator,
-    /// `request_id` (surfaced to TUI) → (`rpc_id` echoed to codex, decision kind).
-    pub(super) pending_approvals: HashMap<String, (Value, ApprovalKind)>,
+    /// Client request identity → (provider request identity, RPC id, decision kind).
+    pub(super) pending_approvals: HashMap<String, (String, Value, ApprovalKind)>,
     /// Parked `item/tool/requestUserInput` requests: the next user reply
     /// answers the oldest one (codex blocks the turn on it) rather than
     /// starting a fresh turn.

@@ -102,6 +102,9 @@ pub enum DaemonFrameUp {
         /// Starts a session once, however often the same start arrives.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start_repeats: Option<bool>,
+        /// The daemon binds permission answers to a particular pending request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bound_permission_requests: Option<bool>,
     },
     /// Reply to [`DaemonFrameDown::StageFiles`].
     StageFilesResult {
@@ -831,6 +834,9 @@ pub enum TuiCommand {
         behavior: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         option_id: Option<String>,
+        // Refuse unless the receiving daemon has advertised bound permission requests.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        require_bound: bool,
     },
 }
 
@@ -1552,6 +1558,7 @@ mod tests {
             session_purge: Some(true),
             blob_fetch: Some(true),
             start_repeats: Some(true),
+            bound_permission_requests: Some(true),
         };
         let json = serde_json::to_string(&hb).unwrap();
         assert!(json.contains(r#""forward":900"#), "{json}");

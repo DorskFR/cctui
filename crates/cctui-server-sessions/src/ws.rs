@@ -688,7 +688,22 @@ async fn run_tui_socket<S: SessionsContext>(
                 }
             }
             response @ TuiCommand::PermissionResponse { .. } => {
-                on_permission_response(&state, &ctx, response).instrument(span).await;
+                if let Err(error) =
+                    on_permission_response(&state, &ctx, response.clone()).instrument(span).await
+                {
+                    send_event(&event_tx, &client_scope::refused(Some(&response), error.into()))
+                        .await;
+                    if error == "permission_requires_terminal"
+                        && let TuiCommand::PermissionResponse { session_id, request_id, .. } =
+                            response
+                    {
+                        let pending =
+                            state.permission_store().read().await.find(&session_id, &request_id);
+                        if let Some(pending) = pending {
+                            send_event(&event_tx, &raised(pending)).await;
+                        }
+                    }
+                }
             }
         }
     }
@@ -828,14 +843,20 @@ pub async fn on_permission_response<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
     response: TuiCommand,
-) {
-    let TuiCommand::PermissionResponse { session_id, request_id, behavior, option_id } = response
+) -> Result<(), &'static str> {
+    let TuiCommand::PermissionResponse {
+        session_id,
+        request_id,
+        behavior,
+        option_id,
+        require_bound,
+    } = response
     else {
-        return;
+        return Err("Expected a permission response");
     };
     if !ws_drives_session(state, ctx, &session_id).await {
         tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: permission-response denied (not owner or no write scope)");
-        return;
+        return Err("Permission response forbidden");
     }
     tracing::info!(
         session_id = %session_id,
@@ -848,15 +869,21 @@ pub async fn on_permission_response<S: SessionsContext>(
         let b = behavior.to_ascii_lowercase();
         b.starts_with("allow") || b == "accept" || b == "approved"
     };
-    let parked = state.permission_store().read().await.find(&session_id, &request_id);
-    let Some(resolved_session_id) =
-        permission_target(state.permission_store(), session_id, &request_id).await
-    else {
-        tracing::warn!(%request_id, user_id = %ctx.user_id, "tui_ws: permission-response for another session's request");
-        return;
-    };
-    crate::open_prompts::deliver(state, resolved_session_id, request_id, allow, option_id, parked)
-        .await;
+    let parked = take_permission(state.permission_store(), &session_id, &request_id).await?;
+    crate::open_prompts::deliver(
+        state,
+        session_id,
+        request_id,
+        allow,
+        option_id,
+        parked,
+        require_bound,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::bus::BusError::PermissionUnbound => "permission_unbound",
+        _ => "Permission response could not be delivered",
+    })
 }
 
 /// The consumer span of a session-mutating client frame, continuing the
@@ -967,21 +994,21 @@ pub async fn set_daemon_text_watch<S: SessionsContext>(state: &S, session_id: &s
     }
 }
 
-/// The session a client's permission decision is forwarded to, or `None` when
-/// `request_id` is pending for a session other than the (authorized)
-/// `session_id` the client named.
+/// Claim a pending request and retain it for recovery if dispatch fails.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
-pub async fn permission_target(
+pub(crate) async fn take_permission(
     store: &crate::routes::permissions::SharedPermissionStore,
-    session_id: String,
+    session_id: &str,
     request_id: &str,
-) -> Option<String> {
-    use crate::routes::permissions::SessionDecision;
-    let decision = store.write().await.record_session_decision(&session_id, request_id);
-    match decision {
-        SessionDecision::Foreign => None,
-        SessionDecision::Recorded | SessionDecision::Unknown => Some(session_id),
+) -> Result<crate::routes::permissions::PendingPermission, &'static str> {
+    let mut store = store.write().await;
+    let pending = store.find(session_id, request_id).ok_or("permission_not_pending")?;
+    if pending.tool_name == cctui_proto::adapter::TERMINAL_PERMISSION_TOOL {
+        return Err("permission_requires_terminal");
     }
+    store.claim(session_id, request_id);
+    drop(store);
+    Ok(pending)
 }
 
 /// The switchable feature a browser command belongs to; `None` is core.
@@ -1541,8 +1568,8 @@ mod tests {
 
     use super::{
         Audience, EventFilter, HiddenLookup, HiddenScoped, OWNER_TTL, Owned, OwnerCache,
-        OwnerFilter, OwnerLookup, Replays, Viewing, audience, permission_target,
-        relay_server_frames, replay_pending, spawn_relay_task,
+        OwnerFilter, OwnerLookup, Replays, Viewing, audience, relay_server_frames, replay_pending,
+        spawn_relay_task, take_permission,
     };
     use crate::bus::ServerFrame;
 
@@ -1770,8 +1797,8 @@ mod tests {
         let store = PermissionStore::shared();
         store.write().await.insert_request(pending("sess-b", "req-b"));
 
-        let target = permission_target(&store, "sess-a".into(), "req-b").await;
-        assert_eq!(target, None);
+        let target = take_permission(&store, "sess-a", "req-b").await;
+        assert_eq!(target.unwrap_err(), "permission_not_pending");
         let kept = store.read().await.list_pending();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].session_id, "sess-b");
@@ -1782,12 +1809,35 @@ mod tests {
         let store = PermissionStore::shared();
         store.write().await.insert_request(pending("sess-a", "req-a"));
 
-        let target = permission_target(&store, "sess-a".into(), "req-a").await;
-        assert_eq!(target.as_deref(), Some("sess-a"));
+        let target = take_permission(&store, "sess-a", "req-a").await;
+        assert_eq!(target.unwrap().session_id, "sess-a");
         assert!(store.read().await.list_pending().is_empty());
 
-        let stale = permission_target(&store, "sess-a".into(), "req-a").await;
-        assert_eq!(stale.as_deref(), Some("sess-a"));
+        store.write().await.insert_request(pending("sess-a", "req-b"));
+        let stale = take_permission(&store, "sess-a", "req-a").await;
+        assert_eq!(stale.unwrap_err(), "permission_not_pending");
+        assert!(store.read().await.find("sess-a", "req-b").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failed_dispatch_does_not_restore_a_permission_that_closed() {
+        let store = PermissionStore::shared();
+        store.write().await.insert_request(pending("sess-a", "req-a"));
+        let claimed = take_permission(&store, "sess-a", "req-a").await.unwrap();
+        store.write().await.record_decision("sess-a", "req-a");
+        assert!(!store.write().await.restore(claimed));
+        assert!(store.read().await.find("sess-a", "req-a").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_terminal_only_permission_remains_pending() {
+        let store = PermissionStore::shared();
+        let mut card = pending("sess-a", "req-a");
+        card.tool_name = cctui_proto::adapter::TERMINAL_PERMISSION_TOOL.into();
+        store.write().await.insert_request(card);
+        let refused = take_permission(&store, "sess-a", "req-a").await;
+        assert_eq!(refused.unwrap_err(), "permission_requires_terminal");
+        assert!(store.read().await.find("sess-a", "req-a").is_some());
     }
 
     #[tokio::test]
@@ -1947,8 +1997,8 @@ mod tests {
         for _ in 0..4 {
             tokio::task::yield_now().await;
         }
-        let resolved = permission_target(&store, "sess-a".into(), "req-a").await;
-        assert_eq!(resolved.as_deref(), Some("sess-a"));
+        let resolved = take_permission(&store, "sess-a", "req-a").await;
+        assert_eq!(resolved.unwrap().session_id, "sess-a");
         let event = ServerEvent::PermissionResolved {
             session_id: "sess-a".into(),
             request_id: "req-a".into(),

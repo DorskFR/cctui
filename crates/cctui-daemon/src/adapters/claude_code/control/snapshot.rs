@@ -963,20 +963,26 @@ impl Driver {
         needs: Option<&str>,
         on_screen: Option<String>,
     ) {
-        // `tempo:"blocked"` + an `approve …` need is the interactive
-        // tool-permission prompt. Other `needs`/blocked states (e.g. a
-        // background "needs input") are not permission prompts. It wins over
-        // a card read off the screen: answering that one would press keys on
-        // this prompt.
-        let pending_needs = match (on_screen, needs.map(str::trim)) {
-            (_, Some(n)) if is_tool_permission(tempo, n) => Some(n.to_owned()),
-            (Some(on_screen), _) => Some(on_screen),
-            _ => None,
+        use cctui_proto::adapter::TERMINAL_PERMISSION_TOOL;
+
+        let roster = needs.map(str::trim).filter(|n| is_tool_permission(tempo, n));
+        let pending_needs = match (on_screen, roster) {
+            (Some(screen), _) if screen.starts_with(super::screen_ask::NEEDS_PREFIX) => {
+                Some(screen)
+            }
+            (_, Some(roster)) => Some(roster.to_owned()),
+            (screen, None) => screen,
         };
 
         match pending_needs {
             Some(n) => {
-                let same = self.pending_perms.get(short).filter(|p| p.needs == n);
+                let terminal_only = trust_prompt::parse_needs(&n).is_none()
+                    && !self.screen_asks.can_answer(short, &n);
+                let same = self.pending_perms.get(short).filter(|p| {
+                    p.needs == n
+                        && matches!(&p.asked, AdapterEvent::PermissionRequest { tool, .. }
+                        if (tool == TERMINAL_PERMISSION_TOOL) == terminal_only)
+                });
                 let known = |p: &PendingPerm| {
                     let settles = super::ANSWER_SETTLES * 2_u32.pow(p.misses.min(6));
                     p.answered.is_none_or(|at| at.elapsed() < settles)
@@ -999,6 +1005,14 @@ impl Driver {
                             },
                             |ask| (ask.tool.clone(), ask.input.clone()),
                         );
+                        let (tool, input) = if terminal_only {
+                            (
+                                TERMINAL_PERMISSION_TOOL.to_owned(),
+                                json!({ "tool": tool, "input": input }),
+                            )
+                        } else {
+                            (tool, input)
+                        };
                         AdapterEvent::PermissionRequest {
                             local_id: local_id.to_owned(),
                             request_id: request_id.clone(),
@@ -1571,8 +1585,8 @@ mod tests {
         let mut request: Option<(String, String, String)> = None;
         while let Ok(evt) = rx.try_recv() {
             if let AdapterEvent::PermissionRequest { local_id, request_id, tool, input, .. } = evt {
-                assert_eq!(tool, "Bash");
-                assert_eq!(input.get("description").and_then(|d| d.as_str()), Some("touch /tmp/x"));
+                assert_eq!(tool, cctui_proto::adapter::TERMINAL_PERMISSION_TOOL);
+                assert_eq!(input["input"]["description"].as_str(), Some("touch /tmp/x"));
                 request = Some((local_id, request_id, tool));
             }
         }
@@ -1678,7 +1692,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(tools, ["Bash"]);
+        assert_eq!(tools, [cctui_proto::adapter::TERMINAL_PERMISSION_TOOL]);
 
         let (mut d, mut rx) = driver();
         d.apply_snapshot(vec![snap("abcd1234", "running", None)]).await;
@@ -1705,7 +1719,7 @@ mod tests {
             }
         }
         assert_eq!(resolved, std::slice::from_ref(&trust_id), "the trust card is withdrawn");
-        assert_eq!(requested, ["Bash"], "the tool prompt is what the user answers");
+        assert_eq!(requested, [cctui_proto::adapter::TERMINAL_PERMISSION_TOOL]);
         assert!(d.pending_trust_short(&trust_id).is_none());
         assert!(d.attach.snapshot("abcd1234").unwrap().trust_disarmed);
 

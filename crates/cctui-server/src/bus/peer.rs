@@ -285,6 +285,7 @@ pub fn encode_error(err: &BusError) -> (WireErrorCode, String) {
         BusError::ReadFile(r) => (WireErrorCode::ReadFile { kind: r.kind }, r.message.clone()),
         BusError::TranscriptAudit(msg) => (WireErrorCode::TranscriptAudit, msg.clone()),
         BusError::NotFound
+        | BusError::PermissionUnbound
         | BusError::NoAdapter
         | BusError::NoMachine
         | BusError::Db(_)
