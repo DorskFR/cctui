@@ -84,6 +84,7 @@ impl Driver {
         for job in plan.visible.iter().filter(|j| plan.started.contains(&j.short)) {
             self.boot_grace.note(&job.short, now);
             self.adopt_started(job).await;
+            self.open_asks_due.insert(job.short.clone(), now + super::open_asks::SETTLES);
         }
         for job in &plan.visible {
             self.reconcile_job(job, &observed_efforts).await;
@@ -119,6 +120,7 @@ impl Driver {
         self.liveness.retain(&plan.now_shorts);
         self.roster = plan.now_shorts;
         self.roster.extend(held);
+        self.tell_open_asks().await;
     }
 
     /// Removes from `gone` the shorts with no job state on disk that may still
@@ -246,6 +248,7 @@ impl Driver {
         for (local_id, meta) in pending {
             self.emit(AdapterEvent::SessionStarted { local_id, meta }).await;
         }
+        self.repeat_asks().await;
     }
 
     /// Status update for one listed job: live snapshot + on-disk state.json
@@ -478,6 +481,7 @@ impl Driver {
         if first_pin {
             self.short_by_session.insert(sess.to_owned(), job.short.clone());
             self.map_session(sess, local_id);
+            self.repeat_hook_asks(Some(sess)).await;
             self.transcript_locations.insert(
                 job.short.clone(),
                 TranscriptLocation {
@@ -496,6 +500,7 @@ impl Driver {
             // to the session the server knows.
             self.short_by_session.insert(sess.to_owned(), job.short.clone());
             self.map_session(sess, local_id);
+            self.repeat_hook_asks(Some(sess)).await;
             if let Some(loc) = self.transcript_locations.get_mut(&job.short) {
                 loc.path = path;
                 sess.clone_into(&mut loc.offset_key);
@@ -985,17 +990,6 @@ impl Driver {
                 self.resolve_pending_perm(short).await;
                 self.perm_seq += 1;
                 let request_id = format!("{short}#perm{}", self.perm_seq);
-                self.pending_perms.insert(
-                    short.to_owned(),
-                    PendingPerm {
-                        request_id: request_id.clone(),
-                        local_id: local_id.to_owned(),
-                        needs: n.clone(),
-                        answered: None,
-                        repeated,
-                        misses,
-                    },
-                );
                 let evt = trust_prompt::parse_needs(&n).map_or_else(
                     || {
                         let (tool, input) = self.screen_asks.ask(short, &n).map_or_else(
@@ -1015,6 +1009,18 @@ impl Driver {
                     },
                     |(scope, cwd)| {
                         trust_prompt::permission_request(local_id, request_id.clone(), scope, cwd)
+                    },
+                );
+                self.pending_perms.insert(
+                    short.to_owned(),
+                    PendingPerm {
+                        request_id,
+                        local_id: local_id.to_owned(),
+                        asked: evt.clone(),
+                        needs: n,
+                        answered: None,
+                        repeated,
+                        misses,
                     },
                 );
                 self.emit(evt).await;
