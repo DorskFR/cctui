@@ -1284,6 +1284,21 @@ mod tests {
         ));
     }
 
+    /// News of a lent app that a pod before it doesn't know costs only itself.
+    #[test]
+    fn unknown_news_of_a_loan_is_skipped_alone() {
+        use cctui_server_kernel::lending::{At, News};
+        let at = At { machine: uuid::Uuid::nil(), app: "demo".into() };
+        let over = News::Over { at, loan: uuid::Uuid::nil() };
+        let known = BusEvent::Voice(VoiceEvent::Lending(Box::new(over)));
+        let known = serde_json::to_string(&WireBusEvent::from(&known)).unwrap();
+        let later = known.replace("\"over\"", "\"of_a_later_version\"");
+        assert_ne!(later, known);
+        let batch = batch_body(&[later.into(), known.into()]);
+        let events: Vec<RelayedEvent> = serde_json::from_str(&batch).unwrap();
+        assert!(matches!(events[..], [RelayedEvent::Unknown(_), RelayedEvent::Known(_)]));
+    }
+
     /// During a rollout a pod without `delta_end` and `literals` reads the batch of
     /// one that has them, and the other way round.
     #[test]

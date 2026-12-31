@@ -488,6 +488,152 @@ async fn an_echo_allows_nothing_and_a_stop_among_it_still_counts() {
     w.gone().await;
 }
 
+impl World {
+    /// The app has heard of a new loan of `session`: its id and its ticket.
+    async fn has(&self, key: &Minted, session: &str) -> (String, Value) {
+        assert_eq!(self.lend(&self.person, session).await, StatusCode::NO_CONTENT);
+        let given = self.orders(key, "").await;
+        assert_eq!(given["loan"]["session_id"], json!(session));
+        (given["loan"]["id"].as_str().unwrap().to_owned(), given["loan"]["ticket"].clone())
+    }
+
+    /// A server that starts anew beside the same database.
+    async fn anew(&self) -> Self {
+        let state = AppState::for_test(self.pool.clone());
+        state.plugins.detach();
+        state.plugins.upsert_installed(form("1"));
+        world_of(state, self.pool.clone()).await
+    }
+
+    async fn kept(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM open_loans WHERE user_id = $1")
+            .bind(self.user)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+}
+
+/// The servers restart at every release, and the work goes on without a word of the person.
+#[tokio::test]
+async fn a_loan_goes_on_when_the_server_starts_anew() {
+    let Some(w) = world("lending_restart").await else { return };
+    let key = w.osprey().await;
+    let session = w.others().await;
+    w.switch(true).await;
+    w.orders(&key, "wait=false").await;
+    let (loan, ticket) = w.has(&key, &session).await;
+    w.says(&w.person, &session, "Write to Anna.", Uuid::new_v4()).await;
+    let sealed: String = sqlx::query_scalar("SELECT ticket FROM open_loans WHERE user_id = $1")
+        .bind(w.user)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert!(!sealed.contains(ticket.as_str().unwrap()));
+
+    let next = w.anew().await;
+    let names = format!("loan={loan}&wait=false");
+    let told = next.orders(&key, &names).await;
+    assert_eq!((&told["loan"]["id"], &told["loan"]["ticket"]), (&json!(loan), &ticket));
+    assert!(texts(&told).is_empty(), "words are written nowhere");
+    let at = At { machine: w.machine, app: "osprey".into() };
+    let held = next.state.bus.lending().orders(&at, 0).0.unwrap();
+    assert_eq!(held.session_id, session);
+
+    let third = w.anew().await;
+    let other = format!("loan={}&wait=false", Uuid::new_v4());
+    assert_eq!(third.orders(&key, &other).await["loan"], Value::Null, "only the one it had");
+    assert_eq!(third.orders(&key, "wait=false").await["loan"], Value::Null, "only if it names it");
+    third.gone().await;
+    next.gone().await;
+    w.gone().await;
+}
+
+/// Whatever ended it, and whenever: no server that starts anew goes on with it.
+#[tokio::test]
+async fn a_loan_that_is_over_does_not_come_back() {
+    let Some(w) = world("lending_restart_over").await else { return };
+    let key = w.osprey().await;
+    let (session, other) = (w.others().await, w.others().await);
+    w.switch(true).await;
+    w.orders(&key, "wait=false").await;
+    let back = async |loan: &str| {
+        let next = w.anew().await;
+        let told = next.orders(&key, &format!("loan={loan}&wait=false")).await["loan"].clone();
+        next.gone().await;
+        told
+    };
+
+    let (loan, _) = w.has(&key, &session).await;
+    let path = format!("/api/v1/sessions/{session}/lending/osprey");
+    w.call(&w.person, Method::DELETE, &path, None).await;
+    assert_eq!(w.kept().await, 0);
+    assert_eq!(back(&loan).await, Value::Null, "stopped");
+
+    let (loan, _) = w.has(&key, &session).await;
+    w.switch(false).await;
+    w.switch(true).await;
+    assert_eq!(back(&loan).await, Value::Null, "switched off, and on again");
+
+    let (loan, _) = w.has(&key, &session).await;
+    assert_eq!(w.lend(&w.person, &other).await, StatusCode::NO_CONTENT);
+    assert_eq!(back(&loan).await, Value::Null, "given to another session");
+
+    // The end is written after the server has read the loan and before it answers.
+    let (loan, _) = w.has(&key, &session).await;
+    let next = w.anew().await;
+    let names = format!("loan={loan}&wait=false");
+    assert_ne!(next.orders(&key, &names).await["loan"], Value::Null);
+    let id: Uuid = loan.parse().unwrap();
+    let ended = "INSERT INTO ended_loans (loan) VALUES ($1)";
+    sqlx::query(ended).bind(id).execute(&w.pool).await.unwrap();
+    assert_eq!(next.orders(&key, &names).await["loan"], Value::Null, "ended by another server");
+    next.gone().await;
+    cctui_server_sessions::lending::forget_ended(&w.state).await;
+
+    let (loan, _) = w.has(&key, &session).await;
+    let silent = "UPDATE open_loans SET spoken_at = now() - interval '25 hours' WHERE user_id = $1";
+    sqlx::query(silent).bind(w.user).execute(&w.pool).await.unwrap();
+    assert_eq!(back(&loan).await, Value::Null, "nobody was there for a day");
+    cctui_server_sessions::lending::forget_ended(&w.state).await;
+
+    let (loan, _) = w.has(&key, &session).await;
+    let archive = format!("/api/v1/sessions/{session}/archive");
+    w.call(&w.person, Method::POST, &archive, None).await;
+    assert_eq!(back(&loan).await, Value::Null, "a closed session");
+
+    w.has(&key, &other).await;
+    assert_eq!(w.kept().await, 1);
+    sqlx::query("DELETE FROM auth_keys WHERE id = $1").bind(key.id).execute(&w.pool).await.unwrap();
+    assert_eq!(w.kept().await, 0, "it goes with the app's key");
+    w.gone().await;
+}
+
+/// The app hears of its loan in the moment the person switches it off: the loan is
+/// written down after its end.
+#[tokio::test]
+async fn a_loan_kept_after_it_was_switched_off_stays_over() {
+    let Some(w) = world("lending_kept_late").await else { return };
+    let key = w.osprey().await;
+    let session = w.others().await;
+    w.switch(true).await;
+    w.orders(&key, "wait=false").await;
+    assert_eq!(w.lend(&w.person, &session).await, StatusCode::NO_CONTENT);
+    let loan = w.lent_now().0.unwrap();
+    assert_eq!(w.kept().await, 0, "the app has not heard of it");
+    w.switch(false).await;
+
+    let at = At { machine: w.machine, app: "osprey".into() };
+    cctui_server_sessions::lending::keep(&w.pool, &at, &loan, key.id).await;
+    assert_eq!(w.kept().await, 0);
+    w.switch(true).await;
+    let next = w.anew().await;
+    let names = format!("loan={}&wait=false", loan.id);
+    assert_eq!(next.orders(&key, &names).await["loan"], Value::Null);
+    next.gone().await;
+    w.gone().await;
+}
+
 /// Two pods share a database, and what one tells the other may be lost.
 #[tokio::test]
 async fn a_pod_that_missed_the_end_does_not_go_on_with_the_loan() {
