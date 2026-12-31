@@ -4,14 +4,18 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { answerGuard } from './conversation/answerGuard';
+	import { keepPlanDraft, planDraft } from './conversation/askDraft';
 
 	let {
 		plan,
+		scope,
 		interactive,
 		onsubmit
 	}: {
 		// The plan markdown the agent presented via ExitPlanMode.
 		plan: string;
+		/** The session: what is typed here is kept for it until it is sent. */
+		scope?: string;
 		interactive: boolean;
 		/** Mirrors AskQuestionCard.onsubmit: `picks` is the structured
 		 * single-select choice (a lone `[[index]]`) for the digit-answerable
@@ -53,18 +57,25 @@
 
 	// Free-text refinement ("Tell Claude what to change"): revealed when the user
 	// chooses to refine rather than accept/keep-planning.
-	let refining = $state(false);
-	let refineText = $state('');
+	// svelte-ignore state_referenced_locally
+	let refineText = $state(scope ? planDraft(scope, plan) : '');
+	// svelte-ignore state_referenced_locally
+	let refining = $state(!!refineText);
+	$effect(() => {
+		if (scope && live) keepPlanDraft(scope, plan, refineText);
+	});
 
 	function choose(opt: { label: string; pick: number }) {
 		if (!live) return;
 		submitted = true;
+		if (scope) keepPlanDraft(scope, plan, '');
 		onsubmit(opt.label, [[opt.pick]]);
 	}
 
 	function sendRefine() {
 		if (!live || !refineText.trim()) return;
 		submitted = true;
+		if (scope) keepPlanDraft(scope, plan, '');
 		onsubmit(refineText.trim(), null);
 	}
 </script>
