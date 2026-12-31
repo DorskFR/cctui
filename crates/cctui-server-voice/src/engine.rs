@@ -1579,6 +1579,8 @@ struct Engine<B: VoiceBackend> {
     done: u64,
     /// The same sentences, `None` for those of nobody or another session.
     lines: Vec<Option<String>>,
+    /// How many of them were there when the user's last message left.
+    answered_before: usize,
     /// Those from here on come after the desk's open question, at this time of
     /// asking.
     asked: Option<(u64, u64)>,
@@ -1684,6 +1686,7 @@ impl<B: VoiceBackend> Engine<B> {
             queued: 0,
             done: 0,
             lines: Vec::new(),
+            answered_before: 0,
             asked: None,
             plays: false,
             floor: None,
@@ -1802,6 +1805,7 @@ impl<B: VoiceBackend> Engine<B> {
                 self.turn_active = true;
                 self.blocks.clear();
                 self.heard.clear();
+                self.answered_before = self.lines.len();
                 self.caught_up();
                 self.main.new_turn();
                 let ready = self.main.prompt(&message);
@@ -1954,6 +1958,7 @@ impl<B: VoiceBackend> Engine<B> {
         self.queued = 0;
         self.done = 0;
         self.lines.clear();
+        self.answered_before = 0;
         self.asked = self.asked.map(|(_, asking)| (0, asking));
         self.reset_stream();
         self.speaking = false;
@@ -2005,10 +2010,14 @@ impl<B: VoiceBackend> Engine<B> {
             let ticket = ticket.and_then(|t| t.parse().ok());
             self.floor = self.backend.speaks(conversation, ticket, device);
             let replaces = self.floor.as_ref().is_some_and(|floor| floor.replaces);
-            self.behind_until = replaces.then(|| Instant::now() + HAND_OFF);
+            self.behind_until = (replaces || again).then(|| Instant::now() + HAND_OFF);
         }
         let claim = self.backend.take_over(conversation, utterances, again).await;
         self.look_up_turn().await;
+        // Of a reply under way, this connection saw no beginning: its next whole
+        // block says what is missing.
+        self.behind = again && self.under_way;
+        let rest = claim.rest();
         let utterances = claim.base();
         *self.claim.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(claim);
         let ticket = self.floor.as_ref().map(|floor| floor.ticket.to_string());
@@ -2019,6 +2028,24 @@ impl<B: VoiceBackend> Engine<B> {
             }
         }
         self.send(VoiceServerMsg::Resumed { utterances, ticket }).await;
+        if let Some((session, lines)) = rest {
+            self.handed_off(&session, String::new(), lines).await;
+        }
+    }
+
+    /// The connection is over and the call may not be: the next one reads the rest
+    /// of the answer. `taken_over`: it is there already.
+    fn hand_on(&mut self, taken_over: bool) {
+        let rest: Vec<String> = self.lines.drain(..).skip(self.answered_before).flatten().collect();
+        let Some(session) = self.focus.clone().filter(|_| !self.mute && !rest.is_empty()) else {
+            return;
+        };
+        if taken_over {
+            let lines = Parting::Lines { session, heard: String::new(), lines: rest };
+            self.backend.publish(lines);
+        } else {
+            claim_of(&self.claim).leave(session, rest);
+        }
     }
 
     /// The user ended the call: only what they said last is still delivered.
@@ -2091,13 +2118,20 @@ impl<B: VoiceBackend> Engine<B> {
     }
 
     /// Reads on where the device before has stopped.
-    async fn handed_off(&mut self, session: &str, heard: String, lines: Vec<String>) {
+    async fn handed_off(&mut self, session: &str, heard: String, mut lines: Vec<String>) {
         let expected = self.behind_until.take().is_some_and(|until| Instant::now() < until);
         if self.mute || !expected || self.focus.as_deref() != Some(session) {
             return;
         }
+        // The page has those it had received to the end, and plays them.
+        let has = |line: &String| {
+            let mut theirs = self.heard.split('\n');
+            theirs.any(|l| l == line) || (line.contains('\n') && self.heard.contains(line.as_str()))
+        };
+        let lines = lines.split_off(lines.iter().rposition(has).map_or(0, |at| at + 1));
         self.behind = true;
-        self.heard = joined_lines(heard, &lines);
+        let before = [std::mem::take(&mut self.heard), heard].join("\n");
+        self.heard = joined_lines(before.trim().to_owned(), &lines);
         self.enqueue_as(lines, Some(session)).await;
     }
 
@@ -2884,6 +2918,8 @@ pub async fn run_voice_loop<B: VoiceBackend>(
         engine.announce().await;
         engine.tell_waiting().await;
     }
+    let taken_over = claim_of(&engine.claim).taken_over().is_cancelled();
+    engine.hand_on(taken_over);
 }
 
 #[cfg(test)]
@@ -6208,6 +6244,99 @@ mod tests {
             conversations: conversations.clone(),
             ..Mock::default()
         }
+    }
+
+    fn again(heard: &str) -> Inbound {
+        Inbound::Control(VoiceClientMsg::Resume {
+            conversation: "phone".into(),
+            utterances: 0,
+            again: true,
+            heard: heard.into(),
+            ticket: None,
+            device: None,
+            silent: false,
+            plays: false,
+        })
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_read_to_its_end_over_a_lost_connection() {
+        let reply = "One is done. Two is done. Three is done.";
+        for (closed, heard, rest) in [
+            (true, "One is done.", vec!["Two is done.", "Three is done."]),
+            (true, "One is done.\nTwo is done.\nThree is done.", vec![]),
+            (true, "", vec!["One is done.", "Two is done.", "Three is done."]),
+            (false, "One is done.", vec!["Two is done.", "Three is done."]),
+        ] {
+            let conversations = Arc::new(Conversations::default());
+            let mut before = start(at_work(&conversations), Prefs::default()).await;
+            before.inbound.send(join("phone", None, false)).await.unwrap();
+            before.signals.send(of("w", Signal::Text("Of an older answer.".into()))).await.unwrap();
+            before.quiet().await;
+            say_to(&before, "And now?").await;
+            before.collect_until(is_delivered).await;
+            before.signals.send(of("w", Signal::Text(reply.into()))).await.unwrap();
+            before.quiet().await;
+            let parted = before.mock.clone();
+            if closed {
+                let Harness { inbound, signals, _task: task, .. } = before;
+                if heard.is_empty() {
+                    drop(signals);
+                } else {
+                    drop(inbound);
+                }
+                task.await.unwrap();
+            }
+            let mut next = start(at_work(&conversations), Prefs::default()).await;
+            next.inbound.send(again(heard)).await.unwrap();
+            next.quiet().await;
+            if !closed {
+                let left = Mock::log(&parted.parted);
+                let [Parting::Lines { session, heard, lines }] = &left[..] else {
+                    panic!("{left:?}")
+                };
+                let (session, heard, lines) = (session.clone(), heard.clone(), lines.clone());
+                next.signals.send(Signal::HandedOff { session, heard, lines }).await.unwrap();
+                next.quiet().await;
+            }
+            assert_eq!(Mock::log(&next.mock.synthesized), rest, "{closed} {heard:?}");
+            next.signals.send(of("w", Signal::Text(reply.into()))).await.unwrap();
+            next.quiet().await;
+            assert_eq!(Mock::log(&next.mock.synthesized), rest, "the block comes late");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_talked_over_is_not_read_on_the_next_connection() {
+        let conversations = Arc::new(Conversations::default());
+        let mut before = start(at_work(&conversations), Prefs::default()).await;
+        before.inbound.send(join("phone", None, false)).await.unwrap();
+        before.signals.send(of("w", Signal::Text("One is done.".into()))).await.unwrap();
+        before.quiet().await;
+        before.inbound.send(Inbound::Control(VoiceClientMsg::Interrupt {})).await.unwrap();
+        before.quiet().await;
+        let Harness { inbound, _task: task, .. } = before;
+        drop(inbound);
+        task.await.unwrap();
+        let mut next = start(at_work(&conversations), Prefs::default()).await;
+        next.inbound.send(again("")).await.unwrap();
+        next.quiet().await;
+        assert!(Mock::log(&next.mock.synthesized).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stream_under_way_at_a_reconnect_loses_nothing_of_its_middle() {
+        let mut h = start(at_work(&Arc::default()), Prefs::default()).await;
+        h.mock.at_work.lock().unwrap().push("w".into());
+        h.inbound.send(again("One is done.")).await.unwrap();
+        let resumed = |f: &Outbound| matches!(f, Outbound::Control(VoiceServerMsg::Resumed { .. }));
+        h.collect_until(resumed).await;
+        h.signals.send(of("w", delta("i", "Three is done. "))).await.unwrap();
+        h.quiet().await;
+        let whole = "One is done. Two is done. Three is done.";
+        h.signals.send(of("w", Signal::Text(whole.into()))).await.unwrap();
+        h.quiet().await;
+        assert_eq!(Mock::log(&h.mock.synthesized), ["Two is done.", "Three is done."]);
     }
 
     /// The one before has begun to read a reply that is still being written.

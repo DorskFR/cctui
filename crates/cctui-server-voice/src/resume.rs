@@ -187,11 +187,17 @@ struct Ledger {
     /// Held while a message is on its way to the session.
     dealt: tokio::sync::Mutex<Dealt>,
     left: Mutex<Instant>,
+    /// What the last connection had not read out of a session's answer.
+    rest: Mutex<Option<(String, Vec<String>)>>,
 }
 
 impl Ledger {
     fn new() -> Arc<Self> {
-        Arc::new(Self { dealt: tokio::sync::Mutex::default(), left: Mutex::new(Instant::now()) })
+        Arc::new(Self {
+            dealt: tokio::sync::Mutex::default(),
+            left: Mutex::new(Instant::now()),
+            rest: Mutex::default(),
+        })
     }
 
     fn stale(self: &Arc<Self>) -> bool {
@@ -701,6 +707,15 @@ impl Claim {
 
     pub const fn base(&self) -> u32 {
         self.base
+    }
+
+    /// Leaves to the next connection what this one had not read out of `session`.
+    pub fn leave(&self, session: String, lines: Vec<String>) {
+        *lock(&self.ledger.rest) = Some((session, lines));
+    }
+
+    pub fn rest(&self) -> Option<(String, Vec<String>)> {
+        lock(&self.ledger.rest).take()
     }
 
     pub fn taken_over(&self) -> CancellationToken {
