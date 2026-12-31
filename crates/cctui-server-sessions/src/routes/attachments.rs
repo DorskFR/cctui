@@ -56,6 +56,11 @@ pub async fn record_uploads_in<B: SessionsBlobs>(
 ) -> Result<Vec<SessionAttachment>, sqlx::Error> {
     let mut out = Vec::with_capacity(uploads.len());
     for (i, upload) in uploads.iter().enumerate() {
+        if let Some(stored) = &upload.stored {
+            let name = staged_names.get(i).map_or(upload.name.as_str(), String::as_str);
+            out.push(record_stored(&mut *conn, session_id, name, stored, upload).await?);
+            continue;
+        }
         let media_type = media_type_for(upload);
         let stored = B::store_blob_in(&mut *conn, &upload.bytes, Some(&media_type)).await?;
         let name = staged_names.get(i).map_or(upload.name.as_str(), String::as_str);
@@ -76,6 +81,33 @@ pub async fn record_uploads_in<B: SessionsBlobs>(
         out.push(row);
     }
     Ok(out)
+}
+
+/// The row lock makes the sweep wait, so it sees the new row or the blob is gone
+/// before and nothing is recorded: [`sqlx::Error::RowNotFound`].
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn record_stored(
+    conn: &mut sqlx::PgConnection,
+    session_id: &str,
+    name: &str,
+    stored: &crate::uploads::StoredUpload,
+    upload: &RawUpload,
+) -> Result<SessionAttachment, sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO session_attachments (session_id, name, hash, size, content_type) \
+         SELECT $1, $2, b.hash, b.byte_len, COALESCE($4, b.media_type) \
+           FROM (SELECT hash, byte_len, media_type FROM daemon_blobs \
+                  WHERE hash = $3 FOR KEY SHARE) b \
+         RETURNING id, session_id, message_id, name, hash, size, content_type, \
+                   (extract(epoch FROM created_at) * 1000)::bigint AS created_at_ms, \
+                   (SELECT s.machine_id FROM sessions s WHERE s.id = $1) AS machine_id",
+    )
+    .bind(session_id)
+    .bind(name)
+    .bind(&stored.hash)
+    .bind(&upload.content_type)
+    .fetch_one(conn)
+    .await
 }
 
 /// Undo a [`record_uploads`] batch whose operation then failed. Blobs stay:
@@ -119,6 +151,14 @@ pub async fn set_attachment_names(
     Ok(())
 }
 
+/// The content of `row` when it is too large to be read into memory to be sent on.
+#[must_use]
+pub fn left_stored(row: &SessionAttachment) -> Option<crate::uploads::StoredUpload> {
+    let size = u64::try_from(row.size).unwrap_or(0);
+    (size > cctui_proto::api::uploads::INLINE_FILE_BYTES)
+        .then(|| crate::uploads::StoredUpload { hash: row.hash.clone(), size })
+}
+
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn list_session_attachments(
     pool: &sqlx::PgPool,
@@ -158,6 +198,7 @@ mod tests {
             name: name.to_owned(),
             bytes: Bytes::copy_from_slice(bytes),
             content_type: content_type.map(str::to_owned),
+            stored: None,
         }
     }
 

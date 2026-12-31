@@ -9,6 +9,7 @@ fn upload(name: &str, bytes: &[u8], content_type: Option<&str>) -> RawUpload {
         name: name.to_owned(),
         bytes: Bytes::copy_from_slice(bytes),
         content_type: content_type.map(str::to_owned),
+        stored: None,
     }
 }
 

@@ -1,5 +1,5 @@
 // Construct during component init: it opens effects.
-import { tick } from 'svelte';
+import { tick, untrack } from 'svelte';
 import { errMessage } from '#lib/api.ts';
 import {
 	attachFiles,
@@ -21,6 +21,7 @@ import {
 import { attachmentDraftSync, attachmentStore, restoreDraftTokens } from '#lib/attachmentStore.ts';
 import { drafts } from '#lib/drafts.ts';
 import { uploadCaps } from '#lib/uploadCaps.svelte.ts';
+import { uploads } from '#lib/uploads.svelte.ts';
 import { imageAttachments } from '#lib/imageAttachments.svelte.ts';
 import { toasts } from '#lib/toast.svelte.ts';
 import { m } from '#lib/paraglide/messages.js';
@@ -74,6 +75,11 @@ export class PromptAttachments {
 		this.#o = o;
 		this.#sync = o.sync ?? attachmentDraftSync();
 		$effect(() => () => this.images.reset());
+		$effect(() => {
+			if (this.error || !(o.enabled?.() ?? true)) return;
+			const files = [...this.files];
+			untrack(() => uploads.begin(files));
+		});
 		const draftKey = o.draftKey;
 		if (!draftKey) return;
 		$effect(() => {
@@ -153,6 +159,7 @@ export class PromptAttachments {
 	};
 
 	remove = (name: string): void => {
+		for (const f of this.files) if (f.name === name) uploads.cancel(f);
 		this.files = removeFileByName(this.files, name);
 		const text = this.#o.input();
 		const next = removeFileToken(text, name);

@@ -106,6 +106,10 @@ const ADMITS_UPLOAD_SQL: &str = concat!(
     crate::unreferenced_blob!(),
 );
 
+/// One user's uploads are admitted one after the other, on every replica.
+pub(crate) const USER_LOCK_SQL: &str =
+    "SELECT pg_advisory_xact_lock(hashtext('blob_quota'), hashtext($1::uuid::text))";
+
 pub use cctui_server_kernel::blobs_types::StoredBlob;
 
 /// [`store_blob`] that records `user_id` as an uploader, or `None` past the
@@ -151,10 +155,7 @@ async fn admit_and_store(
     user_id: uuid::Uuid,
 ) -> Result<Option<StoredBlob>, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('blob_quota'), hashtext($1::uuid::text))")
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(USER_LOCK_SQL).bind(user_id).execute(&mut *tx).await?;
     // Held to commit, so the sweep cannot delete a row admitted as stored.
     let existing: Option<i32> =
         sqlx::query_scalar("SELECT 1 FROM daemon_blobs WHERE hash = $1 FOR KEY SHARE")
@@ -240,7 +241,7 @@ pub async fn store_blob_with(
 /// period, so the external bytes are written under the same row lock that
 /// [`blob_store::delete_unreferenced_with`] takes before removing them. Yields
 /// whether the row is new.
-const STORE_SQL: &str = "INSERT INTO daemon_blobs (hash, media_type, byte_len, bytes, file_stored) \
+pub(crate) const STORE_SQL: &str = "INSERT INTO daemon_blobs (hash, media_type, byte_len, bytes, file_stored) \
      VALUES ($1, $2, $3, $4, $5) \
      ON CONFLICT (hash) DO UPDATE SET created_at = now() \
      RETURNING xmax = 0";
@@ -265,7 +266,22 @@ pub async fn fetch_session_blob_with(
     session_id: &str,
     hash: &str,
 ) -> Result<Option<SessionBlob>, sqlx::Error> {
-    let row: Option<(Option<String>, Vec<u8>, bool, i64)> = sqlx::query_as(
+    let Some((media_type, bytes, external, size)) = session_blob(pool, session_id, hash).await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((media_type, resolve(store, hash, bytes, external, size).await?)))
+}
+
+type BlobRow = (Option<String>, Vec<u8>, bool, i64);
+
+#[tracing::instrument(target = "otel", skip_all)]
+async fn session_blob(
+    pool: &sqlx::PgPool,
+    session_id: &str,
+    hash: &str,
+) -> sqlx::Result<Option<BlobRow>> {
+    sqlx::query_as(
         "SELECT b.media_type, b.bytes, b.file_stored, b.byte_len FROM daemon_blobs b \
          WHERE b.hash = $1 AND ( \
            EXISTS (SELECT 1 FROM session_blob_links l \
@@ -276,9 +292,7 @@ pub async fn fetch_session_blob_with(
     .bind(hash)
     .bind(session_id)
     .fetch_optional(pool)
-    .await?;
-    let Some((media_type, bytes, external, size)) = row else { return Ok(None) };
-    Ok(Some((media_type, resolve(store, hash, bytes, external, size).await?)))
+    .await
 }
 
 async fn resolve(
@@ -322,10 +336,19 @@ pub async fn get_blob<S: KernelContext>(
     if !is_sha256_hex(&hash) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let row = fetch_session_blob(state.pool(), &session_id, &hash)
+    let failed = StatusCode::INTERNAL_SERVER_ERROR;
+    let (_, bytes, external, size) = session_blob(state.pool(), &session_id, &hash)
         .await
-        .map_err(logged!("blob get", StatusCode::INTERNAL_SERVER_ERROR))?;
-    let (_, bytes) = row.ok_or(StatusCode::NOT_FOUND)?;
+        .map_err(logged!("blob get", failed))?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let store = blob_store::current().map_err(logged!("blob get", failed))?;
+    if external && size > crate::files::READ_WHOLE {
+        return crate::files::streamed(store, &hash, size)
+            .await
+            .map_err(logged!("blob get", failed));
+    }
+    let bytes =
+        resolve(store, &hash, bytes, external, size).await.map_err(logged!("blob get", failed))?;
     Ok(blob_response(&hash, bytes))
 }
 
@@ -334,11 +357,16 @@ pub async fn get_blob<S: KernelContext>(
 /// The type is re-sniffed from the bytes (never active), non-inline types
 /// download, and the sandbox CSP keeps anything that slips through from running
 /// on this origin.
+#[must_use]
 pub fn blob_response(hash: &str, bytes: Vec<u8>) -> Response {
     let media_type = sniff_media_type("", &bytes);
     let disposition = content_disposition(media_type, hash);
     let mut resp = Response::new(axum::body::Body::from(bytes));
-    let h = resp.headers_mut();
+    blob_headers(resp.headers_mut(), media_type, &disposition);
+    resp
+}
+
+pub(crate) fn blob_headers(h: &mut header::HeaderMap, media_type: &'static str, disposition: &str) {
     h.insert(header::CONTENT_TYPE, header::HeaderValue::from_static(media_type));
     h.insert(header::CONTENT_DISPOSITION, disposition.parse().expect("ascii disposition"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
@@ -350,7 +378,6 @@ pub fn blob_response(hash: &str, bytes: Vec<u8>) -> Response {
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("private, max-age=31536000, immutable"),
     );
-    resp
 }
 
 #[cfg(test)]

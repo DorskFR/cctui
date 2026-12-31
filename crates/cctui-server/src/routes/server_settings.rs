@@ -209,26 +209,18 @@ fn upload_caps_info(stored: Option<UploadCaps>) -> UploadCapsInfo {
     }
 }
 
-/// Reject caps the enforcement path could not honour. A total cap at or above
-/// the router's body limit would surface as a generic body-limit error instead
-/// of the 413 `parse_upload_multipart` raises, so it needs the env var and a
-/// restart first.
-pub fn validate_upload_caps(caps: UploadCaps, body_limit: u64) -> Result<UploadCaps, AppError> {
-    let bad = |msg: String| AppError::bad_request(msg);
+/// The total may exceed the router's body limit: only small files ride in a
+/// multipart body, the others come in parts through `/uploads`.
+pub fn validate_upload_caps(caps: UploadCaps) -> Result<UploadCaps, AppError> {
+    let bad = |msg: &str| AppError::bad_request(msg);
     if caps.max_files == 0 {
-        return Err(bad("max_files must be a positive integer".into()));
+        return Err(bad("max_files must be a positive integer"));
     }
     if caps.max_file_bytes == 0 || caps.max_total_bytes == 0 {
-        return Err(bad("size caps must be positive byte counts".into()));
+        return Err(bad("size caps must be positive byte counts"));
     }
     if caps.max_file_bytes > caps.max_total_bytes {
-        return Err(bad("max_file_bytes cannot exceed max_total_bytes".into()));
-    }
-    if caps.max_total_bytes >= body_limit {
-        return Err(bad(format!(
-            "max_total_bytes must stay below the {body_limit}-byte request ceiling; raise {} and restart the server to go higher",
-            cctui_server_kernel::config::UPLOAD_BODY_LIMIT_ENV
-        )));
+        return Err(bad("max_file_bytes cannot exceed max_total_bytes"));
     }
     Ok(caps)
 }
@@ -274,7 +266,7 @@ pub async fn update_upload_caps(
     admin(&ctx)?;
     let value = req
         .caps
-        .map(|c| validate_upload_caps(c, cctui_server_kernel::config::upload_body_limit()))
+        .map(validate_upload_caps)
         .transpose()?
         .map(|c| serde_json::to_value(c).expect("serializable"));
     store(&state.pool, UPLOAD_CAPS_KEY, value).await?;
@@ -792,30 +784,18 @@ mod tests {
     }
 
     #[test]
-    fn upload_caps_at_or_above_the_body_ceiling_are_refused_by_name() {
-        let limit = 1000;
-        let at = UploadCaps { max_files: 1, max_file_bytes: 10, max_total_bytes: limit };
-        let err = validate_upload_caps(at, limit).unwrap_err();
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-        assert!(
-            err.message().contains(cctui_server_kernel::config::UPLOAD_BODY_LIMIT_ENV),
-            "{}",
-            err.message()
-        );
-        assert!(err.message().contains("1000"), "{}", err.message());
-        assert!(
-            validate_upload_caps(UploadCaps { max_total_bytes: limit + 1, ..at }, limit).is_err()
-        );
-        assert!(
-            validate_upload_caps(UploadCaps { max_total_bytes: limit - 1, ..at }, limit).is_ok()
-        );
+    fn upload_caps_may_exceed_the_ceiling_of_one_request() {
+        let mb = 1024 * 1024;
+        let caps =
+            UploadCaps { max_files: 50, max_file_bytes: 100 * mb, max_total_bytes: 5000 * mb };
+        assert!(caps.max_total_bytes > cctui_server_kernel::config::upload_body_limit());
+        assert_eq!(validate_upload_caps(caps).unwrap(), caps);
     }
 
     #[test]
     fn upload_caps_reject_zeroes_and_an_inverted_pair() {
-        let limit = 1000;
         let ok = UploadCaps { max_files: 2, max_file_bytes: 100, max_total_bytes: 200 };
-        assert!(validate_upload_caps(ok, limit).is_ok());
+        assert!(validate_upload_caps(ok).is_ok());
         for bad in [
             UploadCaps { max_files: 0, ..ok },
             UploadCaps { max_file_bytes: 0, ..ok },
@@ -823,7 +803,7 @@ mod tests {
             UploadCaps { max_file_bytes: 300, ..ok },
         ] {
             assert_eq!(
-                validate_upload_caps(bad, limit).unwrap_err().status(),
+                validate_upload_caps(bad).unwrap_err().status(),
                 StatusCode::BAD_REQUEST,
                 "{bad:?}"
             );

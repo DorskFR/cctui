@@ -5,12 +5,15 @@ import {
 	dropMissingTokens,
 	restoreDraftTokens,
 	isStale,
-	MAX_AGE_MS
+	MAX_AGE_MS,
+	MAX_KEPT_BYTES
 } from './attachmentStore';
-import { MAX_TOTAL_BYTES } from './attachments';
 
 const KEY = 'cctui_spawn_draft';
 const file = (name: string, size = 3) => new File(['x'.repeat(size)], name, { type: 'text/plain' });
+/** Says it is larger than what a draft keeps, without being it. */
+const huge = (name: string) =>
+	Object.defineProperty(file(name), 'size', { value: MAX_KEPT_BYTES + 1 });
 
 beforeEach(async () => {
 	await attachmentStore.clearAll();
@@ -31,7 +34,7 @@ describe('attachmentStore', () => {
 	});
 
 	it('over-cap lists keep names only, reported as missing', async () => {
-		await attachmentStore.set(KEY, [file('big.bin', MAX_TOTAL_BYTES + 1)]);
+		await attachmentStore.set(KEY, [huge('big.bin')]);
 		const r = await attachmentStore.get(KEY);
 		expect(r.files).toEqual([]);
 		expect(r.missing).toEqual(['big.bin']);
@@ -123,7 +126,7 @@ describe('totalBytes', () => {
 	});
 
 	it('counts nothing for an over-cap record, whose files are not kept', async () => {
-		await attachmentStore.set(KEY, [file('big.bin', MAX_TOTAL_BYTES + 1)]);
+		await attachmentStore.set(KEY, [huge('big.bin')]);
 		expect(await attachmentStore.totalBytes()).toBe(0);
 	});
 

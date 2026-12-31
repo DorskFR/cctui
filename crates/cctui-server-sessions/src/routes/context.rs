@@ -1263,6 +1263,7 @@ pub async fn attach_memories<S: SessionsContext>(
     let file = cctui_proto::adapter::BootstrapFile {
         name: format!("context-{}.md", Utc::now().format("%Y%m%d%H%M%S")),
         content_b64: base64::engine::general_purpose::STANDARD.encode(render_memories(&picked)),
+        blob: None,
     };
     let paths =
         crate::bus::stage_files(state, session_id, vec![file]).await.map_err(staging_error)?;

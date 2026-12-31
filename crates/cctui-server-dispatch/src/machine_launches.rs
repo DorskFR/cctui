@@ -89,6 +89,7 @@ pub const NEVER_ANSWERED: &str = "daemon never answered";
 
 /// Fails the launches still unanswered `after_secs` past delivery.
 ///
+/// A launch with files gets the time its machine may take to fetch them.
 /// The flip is atomic, so with several replicas sweeping each launch is
 /// returned to exactly one of them.
 #[tracing::instrument(target = "otel", skip_all, fields(after_secs))]
@@ -97,6 +98,6 @@ pub async fn expire_delivered(
     after_secs: i64,
     detail: &str,
 ) -> Result<Vec<Launch>, sqlx::Error> {
-    cctui_telemetry::db::traced("UPDATE machine_launches ml SET state='delivery_failed',detail=$2,updated_at=now() WHERE ml.state='delivered' AND ml.registered_session_id IS NULL AND ml.updated_at < now() - $1::bigint * interval '1 second' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=ml.session_id) RETURNING command_id,session_id,registered_session_id,machine_id,user_id,acting_user_id,adapter_id,working_dir,name,model,effort,state,detail", |sql| sqlx::query_as(sql)
+    cctui_telemetry::db::traced("UPDATE machine_launches ml SET state='delivery_failed',detail=$2,updated_at=now() WHERE ml.state='delivered' AND ml.registered_session_id IS NULL AND ml.updated_at < now() - ($1::bigint + COALESCE((SELECT sum(a.size) FROM session_attachments a WHERE a.session_id=ml.session_id),0)::float8/524288) * interval '1 second' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=ml.session_id) RETURNING command_id,session_id,registered_session_id,machine_id,user_id,acting_user_id,adapter_id,working_dir,name,model,effort,state,detail", |sql| sqlx::query_as(sql)
         .bind(after_secs).bind(detail).fetch_all(pool)).await
 }

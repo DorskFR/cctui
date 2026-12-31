@@ -175,7 +175,8 @@ pub fn machine_route<'a>(method: &http::Method, path: &'a str) -> MachineRoute<'
         ("POST", ["daemon", "sessions", id, call]) if SESSION_CALLS.contains(call) => {
             MachineRoute::Session(id)
         }
-        ("POST", ["daemon", "sessions", id, "user-actions", "tick"]) => MachineRoute::Session(id),
+        ("POST", ["daemon", "sessions", id, "user-actions", "tick"])
+        | ("GET", ["daemon", "sessions", id, "blobs", _]) => MachineRoute::Session(id),
         _ => MachineRoute::Denied,
     }
 }
@@ -271,6 +272,10 @@ mod tests {
             machine_route(&get, "/api/v1/daemon/sessions/s-1/peers"),
             MachineRoute::Session("s-1")
         );
+        assert_eq!(
+            machine_route(&get, "/api/v1/daemon/sessions/s-1/blobs/abc"),
+            MachineRoute::Session("s-1")
+        );
         assert_eq!(machine_route(&get, "/api/v1/machines/m/status"), MachineRoute::Own("m"));
         for (method, path) in [
             (&get, "/api/v1/ws"),
@@ -285,6 +290,7 @@ mod tests {
             (&get, "/api/v1/daemon/sessions/../ws"),
             (&get, "/api/v1/daemon/sessions/s-1/peers/"),
             (&post, "/api/v1/daemon/sessions/s-1/peers"),
+            (&post, "/api/v1/daemon/sessions/s-1/blobs/abc"),
             (&post, "/api/v1/enroll"),
             (&get, "/"),
             (&get, "/API/v1/daemon/ws"),

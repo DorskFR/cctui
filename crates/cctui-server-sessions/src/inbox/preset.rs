@@ -629,11 +629,13 @@ pub fn brief_upload(
     let encoded = cctui_proto::adapter::BootstrapFile {
         name: crate::brief::BRIEF_FILE_NAME.to_owned(),
         content_b64: base64::engine::general_purpose::STANDARD.encode(file.as_bytes()),
+        blob: None,
     };
     let raw = crate::uploads::RawUpload {
         name: crate::brief::BRIEF_FILE_NAME.to_owned(),
         bytes: file.into(),
         content_type: Some("text/markdown".to_owned()),
+        stored: None,
     };
     (encoded, raw)
 }
@@ -687,11 +689,13 @@ fn uploads(files: Vec<PayloadFile>) -> Files {
             let encoded = cctui_proto::adapter::BootstrapFile {
                 name: file.name.clone(),
                 content_b64: base64::engine::general_purpose::STANDARD.encode(&file.bytes),
+                blob: None,
             };
             let raw = crate::uploads::RawUpload {
                 name: file.name,
                 bytes: file.bytes.into(),
                 content_type: Some("application/json".to_owned()),
+                stored: None,
             };
             (encoded, raw)
         })

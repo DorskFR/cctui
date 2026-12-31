@@ -3,6 +3,7 @@
 // the target machine in the confirmation header.
 import { ApiError, apiFetch } from '#lib/api.ts';
 import { apiBase } from '#lib/config.ts';
+import { withFiles } from '#lib/uploads.svelte.ts';
 import type { SpawnRequest } from '@bindings/SpawnRequest';
 import type { PresetRun } from '@bindings/PresetRun';
 import type { SpawnResponse } from '@bindings/SpawnResponse';
@@ -25,16 +26,20 @@ async function errorOf(res: Response): Promise<ApiError> {
 
 /** The spawn resent with the spawner's confirmation for `body.machine_id`. */
 export async function spawnConfirmed(body: SpawnRequest, files: File[] = []): Promise<SpawnResponse> {
-	const form = new FormData();
-	form.append('request', JSON.stringify(body));
-	for (const f of files) form.append('files', f, f.name);
-	const res = await apiFetch(`${apiBase()}/sessions/spawn`, {
-		method: 'POST',
-		headers: { [SHARING_CONFIRM_HEADER]: body.machine_id },
-		body: form
+	const send = async (form: FormData) => {
+		const res = await apiFetch(`${apiBase()}/sessions/spawn`, {
+			method: 'POST',
+			headers: { [SHARING_CONFIRM_HEADER]: body.machine_id },
+			body: form
+		});
+		if (!res.ok) throw await errorOf(res);
+		return (await res.json()) as SpawnResponse;
+	};
+	return withFiles(files, send, () => {
+		const form = new FormData();
+		form.append('request', JSON.stringify(body));
+		return form;
 	});
-	if (!res.ok) throw await errorOf(res);
-	return (await res.json()) as SpawnResponse;
 }
 
 async function postConfirmed<T>(path: string, machine: string, body: unknown): Promise<T> {

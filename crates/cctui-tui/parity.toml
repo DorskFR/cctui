@@ -1345,6 +1345,36 @@ tui = "handled"
 module = "app/effects.rs"
 
 [[route]]
+id = "post_uploads"
+# POST /uploads — Begin the upload of one file in parts.
+tui = "waived"
+reason = "cctui-client sends large files ahead by itself, for the two routes that take files"
+
+[[route]]
+id = "get_uploads_by_id"
+# GET /uploads/{id} — Which parts of an upload have arrived, to resume it.
+tui = "waived"
+reason = "cctui-client sends large files ahead by itself, for the two routes that take files"
+
+[[route]]
+id = "delete_uploads_by_id"
+# DELETE /uploads/{id} — Cancel an upload and remove what arrived of it.
+tui = "waived"
+reason = "cctui-client sends large files ahead by itself, for the two routes that take files"
+
+[[route]]
+id = "put_uploads_by_id_parts_by_part"
+# PUT /uploads/{id}/parts/{part} — Send one part of an upload as the raw request body.
+tui = "waived"
+reason = "cctui-client sends large files ahead by itself, for the two routes that take files"
+
+[[route]]
+id = "post_uploads_by_id_finish"
+# POST /uploads/{id}/finish — Make a file of the parts, to name it in a later request.
+tui = "waived"
+reason = "cctui-client sends large files ahead by itself, for the two routes that take files"
+
+[[route]]
 id = "post_sessions_by_id_files"
 # POST /sessions/{id}/files — Attach files to a live session mid-conversation.
 tui = "handled"

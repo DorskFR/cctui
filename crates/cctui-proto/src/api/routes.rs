@@ -623,6 +623,16 @@ pub const ROUTES: &[Route] = routes! {
         "Deregister a session (mark it gone).";
     "post_sessions_spawn": Post "/sessions/spawn" in MachineSpawn,
         "Spawn a new session on a machine, with optional file uploads.";
+    "post_uploads": Post "/uploads" takes "UploadRequest" gives "UploadState" in Uploads,
+        "Begin the upload of one file in parts.";
+    "get_uploads_by_id": Get "/uploads/{id}" gives "UploadState" in Uploads,
+        "Which parts of an upload have arrived, to resume it.";
+    "delete_uploads_by_id": Delete "/uploads/{id}" in Uploads,
+        "Cancel an upload and remove what arrived of it.";
+    "put_uploads_by_id_parts_by_part": Put "/uploads/{id}/parts/{part}" in Uploads,
+        "Send one part of an upload as the raw request body.";
+    "post_uploads_by_id_finish": Post "/uploads/{id}/finish" gives "UploadedFile" in Uploads,
+        "Make a file of the parts, to name it in a later request.";
     "post_sessions_by_id_files": Post "/sessions/{id}/files" in Uploads,
         "Attach files to a live session mid-conversation.";
     "get_sessions": Get "/sessions",

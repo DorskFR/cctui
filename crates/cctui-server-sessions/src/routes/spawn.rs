@@ -38,7 +38,7 @@ use crate::context::SessionsContext;
 use crate::error::AppError;
 use crate::registry::MachineCommand;
 use crate::store::sessions::SessionRowStatus;
-use crate::uploads::parse_upload_multipart;
+use crate::uploads::{Namer, parse_upload_multipart};
 
 pub mod client;
 pub mod sharing;
@@ -48,9 +48,10 @@ pub mod sharing;
 /// Parts:
 ///   * `request` — the JSON [`SpawnRequest`] (machine, cwd, prompt, env, …).
 ///   * any part with a `filename` — a file to stage for the worker.
+///   * `uploaded` — one that was sent ahead through `/uploads`.
 ///
-/// Files are base64-encoded into `SessionSpec.bootstrap` (the WS leg is JSON);
-/// the daemon decodes + writes them to `/tmp/cctui-uploads/<session-id>/` and
+/// Small files are base64-encoded into `SessionSpec.bootstrap` (the WS leg is
+/// JSON), large ones named there for the daemon to fetch; it writes them to `/tmp/cctui-uploads/<session-id>/` and
 /// references their paths in the prompt. `env` secrets ride on `SessionSpec.env`
 /// (never logged; a draft or queued row keeps them sealed) and the daemon
 /// injects them into the worker process.
@@ -62,7 +63,9 @@ pub async fn spawn_session<S: SessionsContext>(
     headers: axum::http::HeaderMap,
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
-    let parsed = parse_upload_multipart(multipart, state.cached_upload_caps())
+    let program = kind.as_deref().and_then(crate::auth::KeyKind::client).is_some();
+    let who = Namer { pool: state.pool(), user: (!program).then_some(ctx.user_id) };
+    let parsed = parse_upload_multipart(multipart, state.cached_upload_caps(), who)
         .await
         .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
     let uploads = parsed.files;
@@ -171,13 +174,7 @@ async fn draft_mode(
 }
 
 pub fn copy_uploads(raw: &[crate::uploads::RawUpload]) -> Vec<crate::uploads::RawUpload> {
-    raw.iter()
-        .map(|u| crate::uploads::RawUpload {
-            name: u.name.clone(),
-            bytes: u.bytes.clone(),
-            content_type: u.content_type.clone(),
-        })
-        .collect()
+    raw.to_vec()
 }
 
 /// Where an undelivered spawn may be queued.
@@ -642,21 +639,11 @@ async fn profile_pins<S: SessionsContext>(state: &S, req: &SpawnRequest, uid: Uu
 #[tracing::instrument(target = "otel", skip_all)]
 async fn stage_uploads<S: SessionsContext>(
     state: &S,
+    machine: Uuid,
     token_session_id: &str,
     uploads: Vec<cctui_proto::adapter::BootstrapFile>,
     raw_uploads: Vec<crate::uploads::RawUpload>,
 ) -> Result<(serde_json::Value, Vec<Uuid>), (StatusCode, Json<ApiError>)> {
-    let bootstrap = if uploads.is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::to_value(BootstrapUploads { uploads }).map_err(|e| {
-            tracing::error!("serializing bootstrap uploads: {e}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError { error: "could not encode uploads".into() }),
-            )
-        })?
-    };
     // Must precede dispatch: nothing is staged yet, so a blob-store failure can
     // still fail the request instead of producing a session whose first message
     // references files the conversation can never re-read. Staged names are the
@@ -679,7 +666,29 @@ async fn stage_uploads<S: SessionsContext>(
             )
         })?
     };
-    Ok((bootstrap, recorded.iter().map(|a| a.id).collect()))
+    let recorded_ids: Vec<Uuid> = recorded.iter().map(|a| a.id).collect();
+    if uploads.is_empty() {
+        return Ok((serde_json::Value::Null, recorded_ids));
+    }
+    let encoded = crate::upload_wire::for_machine::<S>(state.pool(), machine, uploads, &recorded)
+        .await
+        .and_then(|uploads| {
+            serde_json::to_value(BootstrapUploads { uploads }).map_err(|e| {
+                tracing::error!("serializing bootstrap uploads: {e}");
+                AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "could not encode uploads")
+            })
+        });
+    match encoded {
+        Ok(bootstrap) => Ok((bootstrap, recorded_ids)),
+        Err(e) => {
+            if let Err(e) =
+                crate::routes::attachments::delete_attachments(state.pool(), &recorded_ids).await
+            {
+                tracing::warn!(session = %token_session_id, "undoing bootstrap attachments: {e}");
+            }
+            Err(e.into_parts())
+        }
+    }
 }
 
 #[tracing::instrument(target = "otel", skip_all)]
@@ -785,7 +794,7 @@ async fn execute_spawn<S: SessionsContext>(
     } = target;
     let BoundAccount { env, model, effort, permission_mode, account_choice } = bound;
     let (bootstrap, recorded_ids) =
-        stage_uploads(state, &token_session_id, uploads, raw_uploads).await?;
+        stage_uploads(state, machine_uuid, &token_session_id, uploads, raw_uploads).await?;
 
     let service_tier = spawn_service_tier(state, &adapter_id, req, &token_session_id).await;
     let spec_model = model.clone();
@@ -1352,6 +1361,16 @@ pub async fn load_draft_uploads<B: SessionsBlobs>(
     let mut uploads = Vec::with_capacity(rows.len());
     let mut raw = Vec::with_capacity(rows.len());
     for row in rows {
+        if let Some(stored) = crate::routes::attachments::left_stored(&row) {
+            uploads.push(crate::uploads::stored_file(&row.name, &stored));
+            raw.push(crate::uploads::RawUpload {
+                name: row.name,
+                bytes: axum::body::Bytes::new(),
+                content_type: row.content_type,
+                stored: Some(stored),
+            });
+            continue;
+        }
         let Some((_, bytes)) = B::fetch_session_blob(pool, draft_id, &row.hash).await? else {
             return Err(AppError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -1364,11 +1383,13 @@ pub async fn load_draft_uploads<B: SessionsBlobs>(
         uploads.push(cctui_proto::adapter::BootstrapFile {
             name: row.name.clone(),
             content_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            blob: None,
         });
         raw.push(crate::uploads::RawUpload {
             name: row.name,
             bytes: bytes.into(),
             content_type: row.content_type,
+            stored: None,
         });
     }
     Ok((uploads, raw))
@@ -1387,7 +1408,8 @@ pub async fn put_draft_attachments<S: SessionsContext>(
     Path(session_id): Path<String>,
     multipart: Multipart,
 ) -> Result<Json<Vec<crate::routes::attachments::SessionAttachment>>, AppError> {
-    let parsed = parse_upload_multipart(multipart, state.cached_upload_caps())
+    let who = Namer { pool: state.pool(), user: Some(ctx.user_id) };
+    let parsed = parse_upload_multipart(multipart, state.cached_upload_caps(), who)
         .await
         .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
     let status: Option<String> = traced("SELECT status FROM sessions WHERE id = $1", |sql| {
@@ -1519,10 +1541,12 @@ pub async fn discard_draft<S: SessionsContext>(
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn stage_session_files<S: SessionsContext>(
     State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
     Path(session_id): Path<String>,
     multipart: Multipart,
 ) -> Result<Json<cctui_proto::api::StageFilesResponse>, AppError> {
-    let parsed = parse_upload_multipart(multipart, state.cached_upload_caps())
+    let who = Namer { pool: state.pool(), user: Some(ctx.user_id) };
+    let parsed = parse_upload_multipart(multipart, state.cached_upload_caps(), who)
         .await
         .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
     if parsed.files.is_empty() {
@@ -1544,7 +1568,26 @@ pub async fn stage_session_files<S: SessionsContext>(
     })?;
     let recorded_ids: Vec<Uuid> = recorded.iter().map(|a| a.id).collect();
 
-    let staged = crate::bus::stage_files(&state, &session_id, parsed.files).await;
+    let files = match crate::bus::resolve_session(state.pool(), &session_id).await {
+        Ok((_, machine)) => {
+            crate::upload_wire::for_machine::<S>(state.pool(), machine, parsed.files, &recorded)
+                .await
+        }
+        // Said below, by the attempt itself.
+        Err(_) => Ok(parsed.files),
+    };
+    let files = match files {
+        Ok(files) => files,
+        Err(refused) => {
+            if let Err(e) =
+                crate::routes::attachments::delete_attachments(state.pool(), &recorded_ids).await
+            {
+                tracing::warn!(%session_id, "undoing mid-chat attachments: {e}");
+            }
+            return Err(refused);
+        }
+    };
+    let staged = crate::bus::stage_files(&state, &session_id, files).await;
     if staged.is_err()
         && let Err(e) =
             crate::routes::attachments::delete_attachments(state.pool(), &recorded_ids).await

@@ -220,6 +220,7 @@ async fn a_get_put_round_trip_keeps_the_template_prompt_seal_env_and_files() {
         name: "brief.md".into(),
         bytes: b"# brief".to_vec().into(),
         content_type: Some("text/markdown".into()),
+        stored: None,
     };
     cctui_server_sessions::presets::store::set_files::<crate::state::AppState>(
         &state.pool,

@@ -370,7 +370,7 @@ async fn every_other_route_refuses_the_key_of_an_isolated_machine() {
             sessions.insert(name);
         }
     }
-    assert!(closed > 300 && sessions.len() == 22, "{closed} {sessions:?}");
+    assert!(closed > 300 && sessions.len() == 23, "{closed} {sessions:?}");
     for path in ["/gateway/anthropic/v1/messages", "/gateway/openai/v1/responses"] {
         let (code, _) = p.w.call(&p.home_key, Method::POST, path, Some(json!({}))).await;
         assert!(code == StatusCode::UNAUTHORIZED || code == StatusCode::NOT_FOUND, "{path} {code}");
