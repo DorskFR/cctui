@@ -93,8 +93,9 @@
 		untrack(() => liveSession.micChanged());
 	});
 	let moved: ReturnType<typeof toasts.info> | null = null;
+	// It would lie over the button that starts the next call.
 	$effect(() => {
-		if (!voice.active || moved === null) return;
+		if ((!voice.active && !liveSession.naming) || moved === null) return;
 		toasts.dismiss(moved);
 		moved = null;
 	});
