@@ -583,7 +583,8 @@ pub(crate) use turn_cut_off_sql;
 pub const TIMERS_DUE_SQL: &str = concat!(
     "SELECT t.session_id AS id, s.status, s.soft_limit_reason, s.ended_at, \
             t.timer_prompt AS prompt, t.timer_at AS due_at, t.timer_ticks, \
-            CASE WHEN t.put_off_to = t.timer_at THEN t.first_due_at END AS first_due_at \
+            CASE WHEN t.put_off_to = t.timer_at THEN t.first_due_at END AS first_due_at, \
+            s.machine_uuid \
        FROM session_timers t JOIN sessions s ON s.id = t.session_id \
       WHERE t.timer_at <= now() AND t.timer_prompt IS NOT NULL \
         AND s.status = ANY($2) \
@@ -616,6 +617,8 @@ pub struct DueTimer {
     /// When it was put off: the time it was set for.
     #[sqlx(default)]
     pub first_due_at: Option<DateTime<Utc>>,
+    #[sqlx(default)]
+    machine_uuid: Option<uuid::Uuid>,
 }
 
 impl DueTimer {
@@ -934,9 +937,26 @@ async fn sweep_timers<S: SessionsContext>(state: &S) {
             return;
         }
     };
-    for timer in &timers {
-        send_timer(state, timer).await;
+    // Together: a dead connection takes the whole wait.
+    let away = futures_util::future::join_all(timers.iter().map(|timer| away(state, timer))).await;
+    for (timer, away) in timers.iter().zip(away) {
+        if away {
+            put_off(state.pool(), timer, TIMER_AWAY_RETRY_SECS).await;
+        } else {
+            send_timer(state, timer).await;
+        }
     }
+}
+
+/// Nobody takes a wake for this session now. A connection that died counts as open for
+/// another minute, and a wake sent into it is only missed two minutes later.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %timer.id))]
+async fn away<S: SessionsContext>(state: &S, timer: &DueTimer) -> bool {
+    use crate::bus::{BusError, PATIENT_ANSWER_TIMEOUT};
+    let Some(machine) = timer.machine_uuid else { return false };
+    let answered =
+        state.bus().daemon_answers(machine, Some(&timer.id), PATIENT_ANSWER_TIMEOUT).await;
+    matches!(answered, Err(BusError::NoDaemon(_) | BusError::Closed | BusError::Timeout))
 }
 
 /// Wakes the session of a due timer; one that cannot be sent now stays set.
