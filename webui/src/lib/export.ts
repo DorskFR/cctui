@@ -26,8 +26,10 @@ import {
   breaksPollRun,
   looksPoll,
   newPollSeen,
+  openPrompts,
   pollDuplicate,
   resultCategory,
+  worthALine,
   type PollSeen,
 } from "#lib/components/organisms/conversation/lines.ts";
 import {
@@ -159,7 +161,12 @@ function deliveredByCctui(
 
 /** What the export shows of one event, filters applied. A tool call has no
  *  text: each format prints its input in its own way. */
-function entriesOf(e: AgentEvent, opts: ExportOpts, seen: PollSeen): Entry[] {
+function entriesOf(
+  e: AgentEvent,
+  opts: ExportOpts,
+  seen: PollSeen,
+  openPrompt: (e: AgentEvent) => string | undefined,
+): Entry[] {
   if (breaksPollRun(e)) seen.last = null;
   const entry = (
     cat: MsgCategory,
@@ -180,11 +187,11 @@ function entriesOf(e: AgentEvent, opts: ExportOpts, seen: PollSeen): Entry[] {
           return [];
         case "system_marker":
           return entry("marker", "marker", e.content);
-        // A queued prompt is the user's own message; the drawer renders it as a
-        // user bubble carrying the queue state, so the export follows suit.
-        case "queue_op":
-          if ((e.operation ?? "queued") !== "queued") return [];
-          return entry("user", "user", e.content);
+        // A delivered prompt has a turn of its own further down.
+        case "queue_op": {
+          const words = openPrompt(e);
+          return words ? entry("user", "user", words) : [];
+        }
       }
       if (!e.content.startsWith(USER_PREFIX)) {
         const cat = e.kind === "attachment" ? "attachment" : "assistant";
@@ -192,7 +199,7 @@ function entriesOf(e: AgentEvent, opts: ExportOpts, seen: PollSeen): Entry[] {
       }
       const raw = e.content.slice(USER_PREFIX.length).trimStart();
       const { blocks, prose: content } = splitInjected(raw);
-      const head = blocks.flatMap((b) =>
+      const head = blocks.filter(worthALine).flatMap((b) =>
         entry("context", "context", b.body, contextLabel(b)),
       );
       if (!content.trim()) return head;
@@ -288,8 +295,13 @@ function entryHtml({ role, text }: Entry, opts: ExportOpts): string {
   }
 }
 
-function toBlocks(e: AgentEvent, opts: ExportOpts, seen: PollSeen): Block[] {
-  const entries = entriesOf(e, opts, seen);
+function toBlocks(
+  e: AgentEvent,
+  opts: ExportOpts,
+  seen: PollSeen,
+  openPrompt: (e: AgentEvent) => string | undefined,
+): Block[] {
+  const entries = entriesOf(e, opts, seen, openPrompt);
   if (e.type === "tool_call") {
     const ts = Number(e.ts);
     // A question is shown whatever the tool filter says.
@@ -433,7 +445,8 @@ export function buildConversationHtml(
   opts: ExportOpts,
 ): string {
   const seen = newPollSeen();
-  const blocks = events.flatMap((e) => toBlocks(e, opts, seen));
+  const openPrompt = openPrompts(events);
+  const blocks = events.flatMap((e) => toBlocks(e, opts, seen, openPrompt));
   const title = session.name || session.working_dir || session.id;
   const first = blocks[0]?.ts;
   const last = blocks[blocks.length - 1]?.ts;
@@ -551,8 +564,9 @@ export function conversationToMarkdown(
   ].filter(Boolean);
   if (metaBits.length) head.push(metaBits.join(" · "), "");
   const mdSeen = newPollSeen();
+  const openPrompt = openPrompts(events);
   const body = events
-    .flatMap((e) => entriesOf(e, opts, mdSeen).map((b) => toMarkdown(b, e, opts)))
+    .flatMap((e) => entriesOf(e, opts, mdSeen, openPrompt).map((b) => toMarkdown(b, e, opts)))
     .join("\n\n");
   return `${head.join("\n")}${body}\n`;
 }

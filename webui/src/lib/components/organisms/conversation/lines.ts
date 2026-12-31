@@ -111,6 +111,10 @@ export function breaksPollRun(e: AgentEvent): boolean {
   }
 }
 
+// The mic's own wrappers are not context worth a line.
+export const worthALine = (b: InjectedBlock): boolean =>
+  b.attrs.voice !== "spoken" && b.attrs.input !== "dictated";
+
 // The blocks cctui injects ahead of the human's words become `context` lines;
 // the prose after them is classified on its own.
 function userTurn(
@@ -123,12 +127,9 @@ function userTurn(
   scheduledAt?: string | null,
 ): Line[] {
   const { blocks: all, prose } = splitInjected(content);
-  // The mic's own wrappers are not context worth a line.
   const spoken = all.some((b) => b.attrs.voice === "spoken");
   const dictated = all.some((b) => b.attrs.input === "dictated");
-  const blocks = all.filter(
-    (b) => b.attrs.voice !== "spoken" && b.attrs.input !== "dictated",
-  );
+  const blocks = all.filter(worthALine);
   const meta = mayBeMeta && looksMeta(prose);
   const body = prose.trim()
     ? userOrSystem(prose, ts, meta, ctx, poll, turnId, scheduledAt)
@@ -763,6 +764,27 @@ function markDelivery(ln: Line, delivery: DeliveryState | undefined): void {
   if (retry !== undefined) ln.retrying = retry;
   const reason = delivery.failed.get(ln.ts);
   if (reason !== undefined) ln.failed = reason;
+}
+
+const eventId = (e: { seq?: unknown; ts: unknown }): string =>
+  `${e.seq ?? ""}|${e.ts}`;
+
+/** The queued prompts no delivered turn stands for, by event, with the words
+ *  the thread shows for them. */
+export function openPrompts(
+  events: AgentEvent[],
+): (e: AgentEvent) => string | undefined {
+  const open = new Map<string, string>();
+  const plain: LineBuildCtx = {
+    visible: () => true,
+    renderMarkdown: () => "",
+    renderCode: () => "",
+    prettyJson: false,
+    prettyDiff: false,
+  };
+  for (const l of buildLines(events, plain))
+    if (l.queued) open.set(eventId(l), l.text ?? "");
+  return (e) => ("ts" in e ? open.get(eventId(e)) : undefined);
 }
 
 export function buildLines(
