@@ -98,7 +98,7 @@ pub async fn find(
 }
 
 /// What a launch says when its daemon took the frame and then went silent.
-pub const NEVER_ANSWERED: &str = "daemon never answered";
+pub use cctui_server_kernel::dispatch_types::NEVER_CONFIRMED as NEVER_ANSWERED;
 
 /// Fails the launches still unanswered `after_secs` past delivery.
 ///

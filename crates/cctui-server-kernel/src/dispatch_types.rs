@@ -70,6 +70,10 @@ pub fn spawn_ids(adapter_id: &str, command_id: Uuid) -> (Option<Uuid>, Uuid) {
     (pre_session_id, pre_session_id.unwrap_or(command_id))
 }
 
+/// Why a start failed whose daemon took it, or may have, and never said so.
+pub const NEVER_CONFIRMED: &str =
+    "the machine never confirmed this start; it may have started there";
+
 /// What a launch tells the user when the daemon's machine is offline.
 pub const DAEMON_OFFLINE: &str = "daemon for that machine is offline — start `cctui-daemon` first";
 

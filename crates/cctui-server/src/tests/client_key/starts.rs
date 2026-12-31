@@ -145,6 +145,7 @@ async fn draft(w: &World) -> String {
         "working_dir": FOLDER,
         "permission_mode": "yolo",
         "adapter_id": "claude-code",
+        "name": "water the plants",
         "prompt": "hello",
         "save_draft": true,
     }))
@@ -246,7 +247,9 @@ async fn a_start_into_a_dead_connection_waits_and_goes_out_once_at_the_next() {
     assert!(!trying.is_finished(), "it waits for the machine to answer");
 
     let mut back = line(&w, &key, true, false, false).await;
-    back.next().await;
+    tokio::time::timeout(Duration::from_secs(3), back.starts.recv())
+        .await
+        .expect("the try that is on its way moves to the new connection");
     until_gone(&w, &id).await;
     back.nothing_for(Duration::from_secs(2)).await;
     dead.nothing_for(Duration::from_millis(1)).await;
@@ -289,12 +292,82 @@ async fn a_start_whose_connection_dies_before_the_receipt_is_repeated_as_the_sam
     let id = draft(&w).await;
     assert_eq!(launch(&w, &id).await, "queued");
     let first = dying.next().await;
+    let (state, row): (String, bool) = sqlx::query_as(
+        "SELECT state, EXISTS (SELECT 1 FROM sessions s WHERE s.id = ml.session_id) \
+         FROM machine_launches ml WHERE command_id = $1",
+    )
+    .bind(first.command)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!((state.as_str(), row), ("prepared", false), "the deadline of a lost start is off");
 
     let mut back = line(&w, &key, true, false, true).await;
     assert_eq!(back.next().await, first, "the daemon knows it by its ids");
     back.confirm(first);
     until_gone(&w, &id).await;
     back.nothing_for(Duration::from_secs(2)).await;
+    w.gone().await;
+}
+
+/// A closed laptop wakes for some seconds every few minutes, and its connection dies each time.
+#[tokio::test]
+async fn a_start_reaches_a_machine_that_only_wakes_for_moments_once() {
+    let Some(w) = world("start_dark_wake").await else { return };
+    let key = machine_key(&w).await;
+    let _dead = line(&w, &key, false, false, true).await;
+    let id = draft(&w).await;
+    assert_eq!(launch(&w, &id).await, "queued");
+    let mut first = None;
+    for _ in 0..2 {
+        let mut moment = line(&w, &key, true, true, true).await;
+        let start = moment.next().await;
+        assert_eq!(*first.get_or_insert(start), start, "always the same start");
+    }
+    let mut back = line(&w, &key, true, false, true).await;
+    let start = back.next().await;
+    assert_eq!(Some(start), first);
+    back.confirm(start);
+    until_gone(&w, &id).await;
+    back.nothing_for(Duration::from_secs(1)).await;
+    w.gone().await;
+}
+
+#[tokio::test]
+async fn a_start_nobody_ever_confirms_ends_with_its_name_and_the_reason() {
+    let Some(w) = world("start_never_confirmed").await else { return };
+    let key = machine_key(&w).await;
+    let mut dying = line(&w, &key, true, true, false).await;
+    let id = draft(&w).await;
+    assert_eq!(launch(&w, &id).await, "queued");
+    dying.next().await;
+    let _back = line(&w, &key, true, false, false).await;
+    let ended = async {
+        loop {
+            for sql in [
+                "UPDATE events SET occurred_at = occurred_at - interval '1 hour' WHERE machine_id = $1",
+                "UPDATE machine_launches SET updated_at = updated_at - interval '1 hour' \
+         WHERE machine_id = $1",
+            ] {
+                sqlx::query(sql).bind(w.machine).execute(&w.pool).await.unwrap();
+            }
+            cctui_server_sessions::inbox::deliver::deliver_due(&w.state, 10, due(&w)).await;
+            let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT id, status, session_name, end_detail FROM sessions WHERE machine_uuid = $1",
+            )
+            .bind(w.machine)
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+            if rows.iter().any(|row| row.1 != "queued") {
+                return rows;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let rows = tokio::time::timeout(Duration::from_secs(10), ended).await.expect("it ends");
+    let why = cctui_server_kernel::dispatch_types::NEVER_CONFIRMED.to_owned();
+    assert_eq!(rows, [(id, "failed".into(), Some("water the plants".into()), Some(why))]);
     w.gone().await;
 }
 
