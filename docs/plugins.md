@@ -585,10 +585,10 @@ same for every app; the plugin only says what the app is called and looks like.
   the act, and don't take a bare yes for one.
 - **Codex**: all Codex sessions of a machine run in one process. While more than one
   is open there, none of them can be lent an app.
-- **It ends** when the person says or clicks so, stops the session or hangs up,
-  10 minutes after the last word they surely sent (a key in a file doesn't count),
-  when the session is archived, when the app or
-  the server starts anew, and with the switch.
+- **It lasts** until the person says or clicks so, stops the session or hangs up,
+  until the session is archived, the app or the server starts anew, or the switch
+  goes off. Silence doesn't end it while they are at work: only 24 hours after the
+  last word they surely sent (a key in a file doesn't count) it ends by itself.
 
 The session gets the app's tool as an MCP server `lent-<id>` when it starts, not
 later: a session that ran before the plugin was switched on has to be started

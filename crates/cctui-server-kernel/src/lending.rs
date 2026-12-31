@@ -21,8 +21,9 @@ const HERE: Duration = Duration::from_mins(1);
 pub const ASKS: Duration = Duration::from_secs(20);
 /// How long the person's words can allow something.
 const WORDS_COUNT: Duration = Duration::from_mins(2);
-/// A loan ends this long after the person's last word to its session, in a call too.
-const SILENT: Duration = Duration::from_mins(10);
+/// A loan lasts until the person takes it back. One they forgot ends this long after
+/// their last word to its session, in a call too.
+const SILENT: Duration = Duration::from_hours(24);
 const MOST_WORDS: usize = 20;
 const LONGEST_WORDS: usize = 4000;
 
@@ -491,19 +492,19 @@ mod tests {
     }
 
     #[test]
-    fn ten_minutes_without_a_word_are_enough() {
+    fn silence_ends_a_loan_only_after_a_day() {
         let mut d = Desk::new();
         let (began, loan) = (d.now, d.lend("a", true));
-        let after = |mins| began + Duration::from_mins(mins);
-        assert!(!d.lending.silent_at(&d.at, after(10)));
+        let after = |hours| began + Duration::from_hours(hours);
+        assert!(!d.lending.silent_at(&d.at, after(24)));
         d.now = after(9);
         d.say(loan, 1, "");
-        assert!(!d.lending.silent_at(&d.at, after(18)), "a pasted message is a sign of life too");
-        assert!(d.lending.silent_at(&d.at, after(20)));
-        d.now = after(18);
+        assert!(!d.lending.silent_at(&d.at, after(32)), "a pasted message is a sign of life too");
+        assert!(d.lending.silent_at(&d.at, after(34)));
+        d.now = after(32);
         d.comes(loan, 2, "from a key in a file", false);
         assert_eq!(d.heard(1), ["from a key in a file"]);
-        assert!(d.lending.silent_at(&d.at, after(20)), "that is no sign of the person");
+        assert!(d.lending.silent_at(&d.at, after(34)), "that is no sign of the person");
     }
 
     #[test]
