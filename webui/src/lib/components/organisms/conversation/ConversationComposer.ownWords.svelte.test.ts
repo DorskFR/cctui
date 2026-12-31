@@ -5,11 +5,13 @@ import type { PluginInfo } from '@bindings/PluginInfo';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import { attachmentStore } from '#lib/attachmentStore.ts';
 import { composerKey, drafts } from '#lib/drafts.ts';
+import { toasts } from '#lib/toast.svelte.ts';
 import type { ScrollController } from './scroll.svelte';
 import ConversationComposer from './ConversationComposer.svelte';
 
 const lending = vi.hoisted(() => ({
 	apps: [] as unknown[],
+	machines: [] as unknown[],
 	lend: vi.fn(async () => {}),
 	takeBack: vi.fn(async () => {})
 }));
@@ -18,7 +20,7 @@ vi.mock('#lib/queries/index.ts', async (importOriginal) => {
 	return {
 		...(await importOriginal<typeof import('#lib/queries/index.ts')>()),
 		useSessionAttachments: empty,
-		useMachineResources: empty,
+		useMachineResources: () => ({ data: lending.machines }),
 		useScheduledMessages: empty,
 		useScheduledActions: () => ({}),
 		useSessions: empty,
@@ -179,5 +181,23 @@ describe('an app that can be lent', () => {
 		buttons()[0].click();
 		await settle();
 		expect(lending.takeBack).toHaveBeenCalledWith(session.id, 'demo');
+	});
+
+	it.each([
+		[false, 'MacBook is asleep or switched off. Wake it up to lend Demo.'],
+		[true, "Demo doesn't answer. Unlock MacBook and see if Demo is running."]
+	])("keeps its button and says why it can't be lent (computer connected: %s)", async (connected, why) => {
+		lending.apps = [{ app: 'demo', machine_id: 'm-1', session_id: null, runs: false }];
+		lending.machines = [{ machine_id: 'm-1', name: 'mbp', display_name: 'MacBook', connected }];
+		const said = vi.spyOn(toasts, 'info');
+		await render([plugin('demo', 'Demo')]);
+		const [button] = buttons();
+		expect(button.dataset.lend).toBe('silent');
+		expect(button.getAttribute('aria-disabled')).toBe('true');
+		expect(button.getAttribute('aria-label')).toBe(why);
+		button.click();
+		await settle();
+		expect(said).toHaveBeenCalledWith(why);
+		expect(lending.lend).not.toHaveBeenCalled();
 	});
 });

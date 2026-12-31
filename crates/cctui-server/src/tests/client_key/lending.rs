@@ -163,11 +163,15 @@ async fn a_person_lends_it_and_only_their_words_reach_it() {
         .await;
     assert_eq!(code, StatusCode::FORBIDDEN, "nor is a person");
     assert_eq!(w.lend(&w.person, &mine).await, StatusCode::CONFLICT, "it doesn't run yet");
+    let (stranger, theirs) = user_with_key(&w.pool, &[Scope::Read, Scope::Spawn]).await;
+    let at = |runs: bool| json!([{ "app": "osprey", "machine_id": w.machine, "session_id": null, "runs": runs }]);
+    let silent = w.call(&w.person, Method::GET, PLACES, None).await.1;
+    assert_eq!(silent, at(false), "its button can say so");
+    assert_eq!(w.call(&theirs, Method::GET, PLACES, None).await.1, json!([]));
 
     assert_eq!(w.orders(&key, "wait=false").await["loan"], Value::Null);
     let (_, places) = w.call(&w.person, Method::GET, PLACES, None).await;
-    assert_eq!(places, json!([{ "app": "osprey", "machine_id": w.machine, "session_id": null }]));
-    let (stranger, theirs) = user_with_key(&w.pool, &[Scope::Read, Scope::Spawn]).await;
+    assert_eq!(places, at(true));
     assert_eq!(w.call(&theirs, Method::GET, PLACES, None).await.1, json!([]));
 
     for token in [&key.token, &plain.token, &theirs] {
