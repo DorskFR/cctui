@@ -142,6 +142,7 @@ impl WsClient {
             turn_id,
             dictated: false,
             followup: cctui_proto::api::auto_followup::SendFollowup::Auto,
+            prompt_id: None,
         })
         .await
     }
@@ -170,6 +171,7 @@ impl WsClient {
                 turn_id,
                 dictated: false,
                 followup: cctui_proto::api::auto_followup::SendFollowup::Auto,
+                prompt_id: None,
             })
             .await;
         if let Err(e) = sent {

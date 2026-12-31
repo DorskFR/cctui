@@ -672,7 +672,8 @@ export class WsClient {
 		askPicks?: number[][],
 		turnId?: string,
 		dictated?: boolean,
-		followup: SendFollowup = 'auto'
+		followup: SendFollowup = 'auto',
+		promptId?: string
 	): boolean {
 		// Another tab may have signed somebody else in, on the cookie all tabs share.
 		if (!owner.holds()) return false;
@@ -683,6 +684,7 @@ export class WsClient {
 			followup,
 			...(clientMsgId ? { client_msg_id: clientMsgId } : {}),
 			...(askPicks ? { ask_picks: askPicks } : {}),
+			...(promptId ? { prompt_id: promptId } : {}),
 			...(turnId ? { turn_id: turnId } : {}),
 			...(dictated ? { dictated } : {}),
 			...traced()
@@ -697,9 +699,10 @@ export class WsClient {
 		askPicks?: number[][],
 		turnId?: string,
 		dictated?: boolean,
-		followup?: SendFollowup
+		followup?: SendFollowup,
+		promptId?: string
 	): boolean {
-		return this.delivery.trackedSend(sid, text, ts, askPicks, turnId, dictated, followup);
+		return this.delivery.trackedSend(sid, text, ts, askPicks, turnId, dictated, followup, promptId);
 	}
 
 	restoreSend(sid: string, ts: number, message: UnsentMessage) {

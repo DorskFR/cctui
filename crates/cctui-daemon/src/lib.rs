@@ -56,6 +56,7 @@ pub mod plugins;
 pub mod preamble;
 pub mod preflight;
 pub mod preview;
+pub mod promptids;
 pub mod readfile;
 pub mod replyledger;
 pub mod resources;

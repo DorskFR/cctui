@@ -188,7 +188,7 @@ async fn handle_message<S: SessionsContext>(
     session_id: String,
     content: String,
     client_msg_id: Option<String>,
-    ask_picks: Option<Vec<Vec<usize>>>,
+    picked: Option<Picked>,
     turn_id: Option<uuid::Uuid>,
 ) -> bool {
     match crate::followup_op::in_progress(state.pool(), &session_id).await {
@@ -228,13 +228,13 @@ async fn handle_message<S: SessionsContext>(
             Err(e) => tracing::warn!(%e, %session_id, "claiming the turn failed"),
         }
     }
-    let (content, taken) = if ask_picks.is_none() {
+    let (content, taken) = if picked.is_none() {
         crate::cold_hold::fold(state, &session_id, content).await
     } else {
         (content, crate::cold_hold::Taken::default())
     };
     let dispatch =
-        dispatch_reply_as(state, &session_id, content, ask_picks, turn_id, command_id).await;
+        dispatch_reply_as(state, &session_id, content, picked, turn_id, command_id).await;
     crate::cold_hold::folded(state, taken, dispatch.is_ok()).await;
     let err_reason = dispatch.as_ref().err().map(|err| {
         use crate::bus::BusError;
@@ -326,6 +326,13 @@ pub fn dispatched(command_id: uuid::Uuid) -> (StatusCode, Json<cctui_proto::api:
     (StatusCode::ACCEPTED, Json(sent))
 }
 
+/// The options a person picked, and the prompt they picked them in.
+pub struct Picked {
+    pub options: Vec<Vec<usize>>,
+    /// `None` from a client that doesn't say, or of a prompt without one.
+    pub prompt_id: Option<String>,
+}
+
 /// Queue `content` toward the session's daemon as a typed reply.
 ///
 /// `command_id` is given: the daemon gives a reply it has had
@@ -335,10 +342,12 @@ pub async fn dispatch_reply_as<S: SessionsContext>(
     state: &S,
     session_id: &str,
     content: String,
-    ask_picks: Option<Vec<Vec<usize>>>,
+    picked: Option<Picked>,
     turn_id: Option<uuid::Uuid>,
     command_id: uuid::Uuid,
 ) -> Result<(), crate::bus::BusError> {
+    let (ask_picks, prompt_id) = picked.map(|p| (p.options, p.prompt_id)).unzip();
+    let prompt_id = prompt_id.flatten();
     let started = std::time::Instant::now();
     let spoken = cctui_proto::injected::is_spoken_prompt(&content);
     // Re-minted gateway env lets a reply-driven cold-resume of a hibernated
@@ -354,6 +363,7 @@ pub async fn dispatch_reply_as<S: SessionsContext>(
             recover_auth: false,
             text: content,
             ask_picks,
+            prompt_id,
             env,
             command_id: Some(command_id),
             turn_id,
@@ -480,10 +490,15 @@ async fn pending_prompts(
             question: a.question,
             questions: a.questions,
             preamble: a.preamble,
+            prompt_id: a.prompt_id,
         });
-    let plans = plans.into_iter().filter(|p| wanted(&p.session_id)).map(|p| {
-        ServerEvent::PlanRequest { session_id: p.session_id, plan: p.plan, preamble: p.preamble }
-    });
+    let plans =
+        plans.into_iter().filter(|p| wanted(&p.session_id)).map(|p| ServerEvent::PlanRequest {
+            session_id: p.session_id,
+            plan: p.plan,
+            preamble: p.preamble,
+            prompt_id: p.prompt_id,
+        });
     perms.chain(asks).chain(plans).collect()
 }
 
@@ -689,6 +704,7 @@ async fn on_message<S: SessionsContext>(
         content,
         client_msg_id,
         ask_picks,
+        prompt_id,
         turn_id,
         dictated,
         followup,
@@ -748,9 +764,9 @@ async fn on_message<S: SessionsContext>(
         }
     }
     let id = session_id.clone();
+    let picked = ask_picks.map(|options| Picked { options, prompt_id });
     let sent =
-        handle_message(state, event_tx, session_id, content, client_msg_id, ask_picks, turn_id)
-            .await;
+        handle_message(state, event_tx, session_id, content, client_msg_id, picked, turn_id).await;
     if let Some(turn) = sent_by_key.filter(|_| !sent) {
         client_purge::unsent(state.pool(), &id, turn).await;
     }
@@ -1797,12 +1813,14 @@ mod tests {
                 questions: None,
                 preamble: None,
                 received_at: chrono::Utc::now(),
+                prompt_id: None,
             });
             held.insert_plan(PendingPlan {
                 session_id: "sess-a".into(),
                 plan: "P".into(),
                 preamble: None,
                 received_at: chrono::Utc::now(),
+                prompt_id: None,
             });
         }
 
@@ -1933,12 +1951,14 @@ mod tests {
             questions: None,
             preamble: None,
             received_at: chrono::Utc::now(),
+            prompt_id: None,
         });
         held.insert_plan(PendingPlan {
             session_id: "sess-bob".into(),
             plan: "P".into(),
             preamble: None,
             received_at: chrono::Utc::now(),
+            prompt_id: None,
         });
     }
 

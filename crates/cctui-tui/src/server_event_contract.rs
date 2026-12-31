@@ -148,12 +148,14 @@ fn session_samples() -> Vec<ServerEvent> {
             question: "which one?".to_owned(),
             questions: Some(serde_json::json!([{"header": "Pick"}])),
             preamble: Some("before".to_owned()),
+            prompt_id: None,
         },
         ServerEvent::AskResolved { session_id: "s-1".to_owned() },
         ServerEvent::PlanRequest {
             session_id: "s-1".to_owned(),
             plan: "do the thing".to_owned(),
             preamble: None,
+            prompt_id: None,
         },
         ServerEvent::PlanResolved { session_id: "s-1".to_owned() },
         ServerEvent::CommandResult {

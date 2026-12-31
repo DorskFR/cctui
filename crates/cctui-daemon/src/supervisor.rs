@@ -1070,6 +1070,19 @@ impl Supervisor {
                     answer_repeat(adapter_id, *id, repeat, event_tx, frame_up_tx);
                     return;
                 }
+                if let AdapterCommand::Reply {
+                    local_id,
+                    command_id: Some(id),
+                    prompt_id: Some(prompt),
+                    ..
+                } = command.as_ref()
+                    && !crate::promptids::may_be_open(local_id, prompt)
+                {
+                    tracing::info!(%adapter_id, %local_id, "answer to a question that is not open; refused");
+                    let why = cctui_proto::adapter::ANSWERED_ALREADY.to_owned();
+                    reject_command(adapter_id, *id, why, event_tx, frame_up_tx);
+                    return;
+                }
                 if let AdapterCommand::Reply { local_id, text, command_id, .. } = command.as_ref()
                     && cctui_proto::injected::is_spoken_prompt(text)
                 {
@@ -1922,7 +1935,8 @@ fn spawn_observer(
     let (tx, rx) = mpsc::channel(UPLOAD_QUEUE);
     tokio::spawn(async move {
         let mut early = crate::early_prompts::EarlyPrompts::default();
-        while let Some((adapter_id, event)) = events.recv().await {
+        while let Some((adapter_id, mut event)) = events.recv().await {
+            crate::promptids::name(&mut event);
             observe_event(&adapter_id, &event);
             let again = early.observe(&event);
             for event in std::iter::once(event).chain(again) {
@@ -2535,6 +2549,7 @@ mod tests {
             question: "which one?".to_owned(),
             questions: None,
             preamble: None,
+            prompt_id: None,
         };
         tx.send(("claude-code".to_owned(), ask)).await.unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -2802,6 +2817,7 @@ mod tests {
                 env: std::collections::BTreeMap::new(),
                 command_id: Some(command_id),
                 turn_id: None,
+                prompt_id: None,
             }),
             trace: None,
         };
@@ -2826,6 +2842,82 @@ mod tests {
             event_rx.try_recv(),
             Ok((_, AdapterEvent::CommandResult { command_id: got, ok: true, .. })) if got == command_id
         ));
+    }
+
+    /// Tapped on a page that had no connection, while the question was answered elsewhere.
+    #[tokio::test]
+    async fn picks_of_a_question_that_is_gone_reach_no_other_one() {
+        let session = "supervisor-late-picks";
+        let supervisor = Supervisor::new(
+            ServerClient::new("http://localhost"),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let shutdown = CancellationToken::new();
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let (frame_up_tx, _frame_up_rx) = mpsc::channel(8);
+        let (commands_tx, mut commands_rx) = mpsc::channel(8);
+        let mut running: std::collections::HashMap<String, AdapterRunning> =
+            std::collections::HashMap::new();
+        running.insert(
+            "claude-code".to_owned(),
+            AdapterRunning {
+                shutdown: CancellationToken::new(),
+                config: serde_json::json!({}),
+                commands_tx,
+                maintenance: None,
+                pty_watch_tx: None,
+                interrupts: None,
+                tasks: Vec::new(),
+            },
+        );
+        let (tx, rx) = mpsc::channel(8);
+        let mut up = super::spawn_observer(rx);
+        let plan = AdapterEvent::PlanRequest {
+            local_id: session.to_owned(),
+            plan: "drop the table".to_owned(),
+            preamble: None,
+            prompt_id: None,
+        };
+        tx.send(("claude-code".to_owned(), plan)).await.unwrap();
+        let Some((_, AdapterEvent::PlanRequest { prompt_id: Some(open), .. })) = up.recv().await
+        else {
+            panic!("the plan goes up with an id")
+        };
+        let mut scrub = cctui_crypto::redact::CompiledPatterns::disabled();
+        let yes = |command_id, prompt_id| cctui_proto::ws::DaemonFrameDown::Command {
+            adapter_id: "claude-code".to_owned(),
+            command: Box::new(AdapterCommand::Reply {
+                local_id: session.to_owned(),
+                recover_auth: false,
+                text: "Yes".to_owned(),
+                ask_picks: Some(vec![vec![0]]),
+                prompt_id,
+                env: std::collections::BTreeMap::new(),
+                command_id: Some(command_id),
+                turn_id: None,
+            }),
+            trace: None,
+        };
+        let late = uuid::Uuid::new_v4();
+        let frame = yes(late, Some("the question before".to_owned()));
+        supervisor
+            .handle_frame(frame, &mut running, &event_tx, &frame_up_tx, &mut scrub, &shutdown)
+            .await;
+        assert!(commands_rx.try_recv().is_err(), "it would accept the plan");
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok((_, AdapterEvent::CommandResult { command_id, ok: false, error: Some(why) }))
+                if command_id == late && why == cctui_proto::adapter::ANSWERED_ALREADY
+        ));
+
+        for prompt_id in [Some(open), None] {
+            let frame = yes(uuid::Uuid::new_v4(), prompt_id);
+            supervisor
+                .handle_frame(frame, &mut running, &event_tx, &frame_up_tx, &mut scrub, &shutdown)
+                .await;
+            assert!(matches!(commands_rx.try_recv(), Ok(AdapterCommand::Reply { .. })));
+        }
     }
 
     /// A live view must never share the command queue's fate: with the command

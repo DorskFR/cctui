@@ -101,7 +101,7 @@ pub(super) async fn on_prompt_event<S: SessionsContext>(
         AdapterEvent::HookAsks { local_id, request_ids } => {
             settle_all_but(state, &local_id, &request_ids).await;
         }
-        AdapterEvent::AskQuestion { local_id, question, questions, preamble } => {
+        AdapterEvent::AskQuestion { local_id, question, questions, preamble, prompt_id } => {
             // Live AskUserQuestion: broadcast the pending question so
             // clients render an inline prompt immediately. Ephemeral — not
             // persisted as a stream_event; the full structured tool call still
@@ -112,21 +112,24 @@ pub(super) async fn on_prompt_event<S: SessionsContext>(
             // broadcast still learns the open prompt — the broadcast alone was
             // lost forever if nobody was listening at that instant.
             let session_id = local_id.clone();
-            raise(state, ServerEvent::AskQuestion { session_id, question, questions, preamble })
-                .await;
+            raise(
+                state,
+                ServerEvent::AskQuestion { session_id, question, questions, preamble, prompt_id },
+            )
+            .await;
             bumps.heartbeat(&local_id);
         }
         AdapterEvent::AskResolved { local_id } => {
             settle(state, ServerEvent::AskResolved { session_id: local_id.clone() }).await;
             bumps.heartbeat(&local_id);
         }
-        AdapterEvent::PlanRequest { local_id, plan, preamble } => {
+        AdapterEvent::PlanRequest { local_id, plan, preamble, prompt_id } => {
             // Live ExitPlanMode plan-approval prompt: park it
             // authoritatively (so a (re)subscribing client still learns it) and
             // broadcast so clients render the live Plan card. Mirrors the
             // AskQuestion path; ephemeral, not persisted as a stream_event.
             let session_id = local_id.clone();
-            raise(state, ServerEvent::PlanRequest { session_id, plan, preamble }).await;
+            raise(state, ServerEvent::PlanRequest { session_id, plan, preamble, prompt_id }).await;
             bumps.heartbeat(&local_id);
         }
         AdapterEvent::PlanResolved { local_id } => {

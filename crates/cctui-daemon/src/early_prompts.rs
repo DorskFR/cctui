@@ -125,6 +125,7 @@ mod tests {
             question: question.into(),
             questions: None,
             preamble: None,
+            prompt_id: None,
         };
         early.observe(&ask("old"));
         early.observe(&ask("new"));
@@ -132,6 +133,7 @@ mod tests {
             local_id: "a".into(),
             plan: "p".into(),
             preamble: None,
+            prompt_id: None,
         });
         let again = early.observe(&started("a"));
         assert_eq!(again.len(), 2);

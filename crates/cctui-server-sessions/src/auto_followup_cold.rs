@@ -340,6 +340,7 @@ mod tests {
             question: "Which database?".into(),
             questions,
             preamble: None,
+            prompt_id: None,
             received_at: Utc::now(),
         }
     }

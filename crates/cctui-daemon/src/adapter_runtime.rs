@@ -554,8 +554,13 @@ async fn dispatch<D: SessionDriver + ?Sized>(
             command_id,
             turn_id,
             recover_auth,
+            prompt_id,
         } => {
-            let recovery = if recover_auth {
+            // It may have waited behind other commands while the question changed.
+            let open = prompt_id.is_none_or(|id| crate::promptids::may_be_open(&local_id, &id));
+            let recovery = if !open {
+                Err(anyhow::anyhow!(cctui_proto::adapter::ANSWERED_ALREADY))
+            } else if recover_auth {
                 driver.recover_auth(&local_id, &env).await
             } else {
                 Ok(Handled::Done)
