@@ -9,7 +9,7 @@ import type { SessionListItem } from '@bindings/SessionListItem';
 import { browserLabel } from '#lib/push.ts';
 import { composerKey } from '#lib/drafts.ts';
 import { dropFromDraft } from '#lib/promptAttachments.svelte.ts';
-import { MAX_VOICE_CALLS, settings } from '#lib/settings.svelte.ts';
+import { MAX_VOICE_CALLS, settings, type VoiceCall } from '#lib/settings.svelte.ts';
 import { LiveVoice, type LiveStatus } from './liveVoice.svelte.ts';
 import { routeToSpeaker } from './devices.ts';
 import { ttsMime } from './mime.ts';
@@ -65,12 +65,16 @@ export class LiveSession {
 	onAway: ((device: string | null, back: () => void) => void) | null = null;
 	/** The call was ended from another device. */
 	onEndedFrom: ((device: string | null) => void) | null = null;
+	/** A session was taken out of voice whose call, if any, runs on another device. */
+	onLeft: ((sessionId: string) => void) | null = null;
 	/** Voice is over and its last words could not be sent. */
 	onNotSent: (() => void) | null = null;
 	/** A message that had left did not reach its session. */
 	onUndelivered: ((sessionId: string, text: string) => void) | null = null;
 	/** The call ended before these could say what they had to. */
 	onUnheard: ((names: string[], first: string) => void) | null = null;
+	/** The bubble of the running call, as the settings last had it. */
+	#shown: VoiceCall | null = null;
 	/** How the microphone was last opened. */
 	#opened = '';
 	readonly talk = new VoiceTalk();
@@ -196,6 +200,17 @@ export class LiveSession {
 		return [...this.#writing.values()].includes(id);
 	}
 
+	/** The sessions in voice, and always the one that listens: another device may
+	 *  have taken it out of the settings. */
+	get bubbles(): readonly VoiceCall[] {
+		const { sessions } = settings.voice;
+		const id = this.active ? this.sessionId : null;
+		const known = sessions.find((s) => s.id === id);
+		if (known) this.#shown = known;
+		if (!id || known) return sessions;
+		return [...sessions, this.#shown?.id === id ? this.#shown : { id, name: this.sessionName, color: 0 }];
+	}
+
 	isFor(id: string): boolean {
 		return this.active && this.sessionId === id;
 	}
@@ -268,7 +283,8 @@ export class LiveSession {
 		const live = this.isFor(id);
 		const { sessionName } = this;
 		if (live) this.end(keep);
-		else if (this.talk.session === id && this.talk.speech?.kind === 'speaks') this.voice.interrupt();
+		else this.onLeft?.(id);
+		if (!live && this.talk.session === id && this.talk.speech?.kind === 'speaks') this.voice.interrupt();
 		const at = settings.voice.sessions.findIndex((s) => s.id === id);
 		const call = settings.voice.sessions[at];
 		if (call) remember({ ...call });

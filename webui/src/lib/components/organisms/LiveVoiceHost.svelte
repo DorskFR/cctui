@@ -2,7 +2,9 @@
 	// Runs the app's live voice: what it needs from settings and the server, what
 	// it tells a native shell, and the bubbles of the sessions one talks with.
 	import { untrack } from 'svelte';
+	import { useQueryClient } from '@tanstack/svelte-query';
 	import { goto } from '$app/navigation';
+	import { ApiError } from '#lib/api.ts';
 	import { auth } from '#lib/auth.svelte.ts';
 	import { addToMessage, composerKey } from '#lib/drafts.ts';
 	import { serverDrafts } from '#lib/serverDrafts.ts';
@@ -10,7 +12,8 @@
 	import { locale } from '#lib/locale.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { isOnScreen } from '#lib/onScreen.svelte.ts';
-	import { useVoiceConfig } from '#lib/queries/index.ts';
+	import { browserLabel } from '#lib/push.ts';
+	import { endpoints, qk, useVoiceConfig } from '#lib/queries/index.ts';
 	import { sessionHref } from '#lib/sessionFailureToast.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
@@ -29,6 +32,7 @@
 	let { signedIn }: { signedIn: boolean } = $props();
 
 	const voice = liveSession.voice;
+	const qc = useQueryClient();
 	const config = useVoiceConfig(() => signedIn);
 
 	$effect(() => {
@@ -110,6 +114,18 @@
 			offTaken();
 		};
 	});
+	/** To end the voice of a session ends its call, whichever device holds it. */
+	async function endElsewhere(id: string) {
+		try {
+			const { calls } = await endpoints.voiceCalls();
+			const call = calls.find((c) => c.own && c.session_id === id && !(voice.active && c.conversation === voice.call));
+			if (!call) return;
+			await endpoints.endVoiceCall({ conversation: call.conversation, device: browserLabel() });
+		} catch (err) {
+			if (!(err instanceof ApiError && err.status === 404)) toasts.error(m.voice_elsewhere_failed());
+		}
+		await qc.invalidateQueries({ queryKey: qk.voiceCalls });
+	}
 	// Its words are in its conversation, as any voice note.
 	$effect(() => {
 		liveSession.onUnheard = (names, first) =>
@@ -123,6 +139,7 @@
 				run: back
 			});
 		};
+		liveSession.onLeft = (id) => void endElsewhere(id);
 		liveSession.onEndedFrom = (device) => {
 			moved = toasts.info(device ? m.voice_ended_from({ device }) : m.voice_ended_from_unknown(), 0);
 		};
@@ -137,6 +154,7 @@
 		};
 		return () => {
 			liveSession.onAway = null;
+			liveSession.onLeft = null;
 			liveSession.onEndedFrom = null;
 			liveSession.onNotSent = null;
 			liveSession.onUndelivered = null;
@@ -212,7 +230,7 @@
 		<VoiceNameSheet session={liveSession} id={liveSession.naming.id} title={liveSession.naming.title} />
 	{/key}
 {/if}
-{#if live && settings.voice.sessions.length}
+{#if liveSession.active || (live && settings.voice.sessions.length)}
 	{#key locale.current}
 		<VoiceBubbles session={liveSession} />
 	{/key}
