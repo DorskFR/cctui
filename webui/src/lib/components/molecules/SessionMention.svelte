@@ -9,6 +9,7 @@
 	// opens below and flips up when the viewport has no room.
 	import type { SessionListItem } from '@bindings/SessionListItem';
 	import type { Snippet } from 'svelte';
+	import { isComposing } from '#lib/ime.ts';
 	import { tick, untrack } from 'svelte';
 	import { Text } from '@dorsk/tsumikit';
 	import { clickOutside } from '#lib/clickOutside.ts';
@@ -114,7 +115,7 @@
 	// Capture-phase so the wrapped field's own Enter/Arrow handlers (send,
 	// history recall) never see the keys the panel consumes.
 	function onKeydownCapture(e: KeyboardEvent) {
-		if (!open) return;
+		if (!open || isComposing(e)) return;
 		switch (e.key) {
 			case 'ArrowDown':
 			case 'ArrowUp':

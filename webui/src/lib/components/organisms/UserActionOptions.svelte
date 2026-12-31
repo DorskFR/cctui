@@ -3,14 +3,19 @@
 	import type { UserActionOption } from '@bindings/UserActionOption';
 	import { Button, Icon, Input, OptionButton, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
+	import { untrack } from 'svelte';
+	import { answerDraft, keepAnswerDraft } from './conversation/answerDraft';
 
 	let {
+		item,
 		title,
 		options,
 		multi = false,
 		disabled = false,
 		onanswer
 	}: {
+		/** Whose answer it is: what is written waits under this id. */
+		item: string;
 		title: string;
 		options: UserActionOption[];
 		multi?: boolean;
@@ -18,9 +23,17 @@
 		onanswer: (answer: AnswerUserActionRequest) => void;
 	} = $props();
 
-	let chosen = $state<number[]>([]);
-	let writing = $state(false);
-	let text = $state('');
+	const held = untrack(() => answerDraft(item));
+	const kept = untrack(() => (held?.chosen ?? []).filter((at) => at < options.length));
+	const fits = untrack(() => multi) || kept.length <= 1;
+	let chosen = $state<number[]>(fits ? kept : []);
+	// A single choice that did not go out at the tap was made beside own words.
+	let writing = $state(!!held?.text || (untrack(() => !multi) && fits && kept.length > 0));
+	let text = $state(held?.text ?? '');
+	/** Words that were waiting here take no focus, nor open a phone's keyboard. */
+	let asked = $state(false);
+	const write = () => (writing = asked = true);
+	$effect(() => keepAnswerDraft(item, { chosen: [...chosen], text }));
 
 	const ready = $derived(chosen.length > 0 || text.trim().length > 0);
 
@@ -66,21 +79,21 @@
 				<Input
 					size="sm"
 					grow
-					autofocus
+					autofocus={asked}
 					aria-label={m.user_actions_own_answer()}
 					placeholder={m.user_actions_own_answer()}
 					bind:value={text}
-					onkeydown={(e: KeyboardEvent) => e.key === 'Enter' && !e.isComposing && send()}
+					onenter={send}
 				/>
 			{:else}
-				<Button variant="link" size="sm" onclick={() => (writing = true)}>{m.user_actions_something_else()}</Button>
+				<Button variant="link" size="sm" onclick={write}>{m.user_actions_something_else()}</Button>
 				<span class="gap"></span>
 			{/if}
 			<Button variant="primary" size="sm" disabled={!ready || disabled} onclick={send}>{m.user_actions_send()}</Button>
 		</div>
 	{:else}
 		<div class="own">
-			<Button variant="link" size="sm" onclick={() => (writing = true)}>{m.user_actions_something_else()}</Button>
+			<Button variant="link" size="sm" onclick={write}>{m.user_actions_something_else()}</Button>
 		</div>
 	{/if}
 </div>

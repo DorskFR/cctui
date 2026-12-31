@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mount, unmount } from 'svelte';
 import { readFileSync } from 'node:fs';
 import type { UserAction } from '@bindings/UserAction';
+import { m } from '#lib/paraglide/messages.js';
+import { noteOf } from './conversation/userActions';
 import UserActionsCard from './UserActionsCard.svelte';
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
@@ -111,6 +113,75 @@ describe('an item with options', () => {
 		if (comp) unmount(comp);
 		await render([asks({ status: 'done', note: 'Yes' }), action({ id: 'o' })]);
 		expect(buttonByName(/^\s*Undo/)).toBeUndefined();
+	});
+
+	const words = () => document.querySelector('[data-ua-options] input') as HTMLInputElement | null;
+	const write = async (value: string) => {
+		await tap(/^\s*Something else/);
+		words()!.value = value;
+		words()!.dispatchEvent(new Event('input', { bubbles: true }));
+		await flush();
+	};
+	const leave = async () => {
+		if (comp) await unmount(comp);
+		comp = null;
+		document.body.innerHTML = '';
+	};
+
+	it('keeps what is written until it is answered for good', async () => {
+		await render([asks()]);
+		await write('only after lunch');
+		await leave();
+		await render([asks({ id: 'other' }), asks()]);
+		const fields = [...document.querySelectorAll<HTMLInputElement>('[data-ua-options] input')];
+		expect(fields.map((f) => f.value), 'under its own question').toEqual(['only after lunch']);
+		expect(document.activeElement, 'without the focus').not.toBe(fields[0]);
+		await leave();
+		await render([asks({ status: 'done', note: 'x', undo_until: '2026-12-31T00:00:06Z' })]);
+		await leave();
+		await render([asks()]);
+		expect(words()?.value, 'Undo brings it back').toBe('only after lunch');
+		await leave();
+		await render([asks({ status: 'done', note: 'x' }), action({ id: 'o' })]);
+		await leave();
+		await render([asks()]);
+		expect(words()).toBeNull();
+	});
+
+	it('comes back with the choice made beside words still to be written', async () => {
+		await render([asks()]);
+		await tap(/^\s*Something else/);
+		await tap(/^\s*No/);
+		await leave();
+		await render([asks()]);
+		expect(words()?.value).toBe('');
+		await send();
+		expect(onanswer).toHaveBeenCalledExactlyOnceWith('q', { picks: [1], text: undefined });
+	});
+
+	it.each([
+		['while it composes', { isComposing: true }],
+		['as Safari tells it, after it', { keyCode: 229 }]
+	])('the Enter that confirms a conversion does not send, %s', async (_, more) => {
+		await render([asks()]);
+		await write('昼食の後');
+		const enter = (init: object) =>
+			words()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init }));
+		enter(more);
+		await flush();
+		expect(onanswer).not.toHaveBeenCalled();
+		enter({});
+		await flush();
+		expect(onanswer).toHaveBeenCalledExactlyOnceWith('q', { picks: [], text: '昼食の後' });
+	});
+
+	it('says that an approval is still to be applied in the language of the page', async () => {
+		const note = "Approved, not applied yet: that happens with the session's next turn.";
+		expect(noteOf({ note })).toBe(m.user_actions_not_yet());
+		expect(m.user_actions_not_yet({}, { locale: 'fr' })).toContain('Approuvé');
+		expect(noteOf({ note: 'Yes' })).toBe('Yes');
+		const server = readFileSync('../crates/cctui-server-sessions/src/schedule_tool/proposals.rs', 'utf8');
+		expect(server, 'the words the page knows it by').toContain(`"${note}"`);
 	});
 
 	it('offers nothing to tap where the list is only read', async () => {

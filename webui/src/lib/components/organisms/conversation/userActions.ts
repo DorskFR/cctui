@@ -1,4 +1,5 @@
 import type { UserAction } from '@bindings/UserAction';
+import { m } from '#lib/paraglide/messages.js';
 
 export interface UserActionGroups {
 	open: UserAction[];
@@ -39,3 +40,10 @@ export function groupUserActions(
 		.sort((a, b) => stamp(a.resolved_at) - stamp(b.resolved_at));
 	return { open, resolved, blocking: open.filter((a) => a.blocking).length };
 }
+
+/** The start of the server's note on an approval that is still to be applied. */
+const NOT_YET = 'Approved, not applied yet';
+
+/** An item's note, the server's own sentence in the language of the page. */
+export const noteOf = ({ note }: Pick<UserAction, 'note'>): string =>
+	note?.startsWith(NOT_YET) ? m.user_actions_not_yet() : (note ?? '');

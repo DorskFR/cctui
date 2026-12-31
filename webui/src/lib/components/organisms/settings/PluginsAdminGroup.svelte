@@ -240,9 +240,7 @@
 						placeholder={m.settings_plugins_admin_url_placeholder()}
 						aria-label={m.settings_plugins_admin_url_placeholder()}
 						data-journey="plugin-admin-url"
-						onkeydown={(e: KeyboardEvent) => {
-							if (e.key === 'Enter' && !busy) installFromUrl();
-						}}
+						onenter={() => !busy && installFromUrl()}
 					/>
 					<Button disabled={!url.trim() || busy} data-journey="plugin-admin-install" onclick={installFromUrl}>
 						{m.settings_plugins_admin_install()}

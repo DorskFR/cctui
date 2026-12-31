@@ -1,3 +1,4 @@
+import { isComposing } from './ime.ts';
 import type { IR, Interaction } from '@dorsk/journey';
 import type { Overlay, Presenter, ShowCtx } from '@dorsk/journey/runtime';
 import { m } from './paraglide/messages';
@@ -66,7 +67,7 @@ export function withFieldEnter(inner: Presenter): Presenter {
 			const next = ctx.next;
 			if (!el || !next || !ctx.human) return;
 			const onKey = (e: KeyboardEvent) => {
-				if (e.key !== 'Enter' || e.isComposing || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+				if (e.key !== 'Enter' || isComposing(e) || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
 				const t = e.target;
 				if (!(t instanceof HTMLInputElement) || !(t === el || el.contains(t))) return;
 				e.preventDefault();

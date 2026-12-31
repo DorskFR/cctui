@@ -76,12 +76,7 @@
 						bind:value={editName}
 						maxlength={40}
 						placeholder={m.sessions_label_name_placeholder()}
-						onkeydown={(e: KeyboardEvent) => {
-							if (e.key === 'Enter') {
-								e.preventDefault();
-								saveEdit();
-							}
-						}}
+						onenter={saveEdit}
 					/>
 				</Field>
 				<Field label={m.sessions_field_color()}>

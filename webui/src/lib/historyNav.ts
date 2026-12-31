@@ -1,3 +1,5 @@
+import { isComposing } from './ime.ts';
+
 export interface HistoryNavHost {
 	/** Entries most-recent-last, as stored by `drafts.ts`. */
 	list: () => string[];
@@ -82,6 +84,8 @@ export class HistoryNav {
 
 	/** Returns true when the key was consumed (and already preventDefault'd). */
 	handleKey(e: KeyboardEvent): boolean {
+		// The arrows choose among an input method's candidates.
+		if (isComposing(e)) return false;
 		if (e.key === 'ArrowUp' && (this.browsing || this.#caretAtStart())) {
 			e.preventDefault();
 			this.back();
