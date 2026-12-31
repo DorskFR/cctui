@@ -3,7 +3,7 @@ use cctui_proto::features::Feature;
 use cctui_proto::ws::ServerEvent;
 
 use crate::context::SessionsContext;
-use crate::open_prompts::{raise, settle};
+use crate::open_prompts::{raise, settle, settle_all_but};
 use crate::routes::daemon::bumps::Bumps;
 
 /// auto-approve is scoped to tool-use permissions. `ExitPlanMode` and
@@ -97,6 +97,9 @@ pub(super) async fn on_prompt_event<S: SessionsContext>(
             )
             .await;
             bumps.heartbeat(&local_id);
+        }
+        AdapterEvent::HookAsks { local_id, request_ids } => {
+            settle_all_but(state, &local_id, &request_ids).await;
         }
         AdapterEvent::AskQuestion { local_id, question, questions, preamble } => {
             // Live AskUserQuestion: broadcast the pending question so

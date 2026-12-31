@@ -508,6 +508,60 @@ async fn a_prompt_comes_back_with_a_daemon_that_was_away() {
 }
 
 #[tokio::test]
+async fn a_machine_that_is_back_without_the_session_takes_its_hooks_cards_along() {
+    let _alone = SWEEPS.lock().await;
+    let Some(pool) = test_pool("a_machine_that_is_back_without_the_session").await else { return };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let s = session(&pool, me).await;
+    set(
+        &pool,
+        &s,
+        "adapter_id = 'claude-code', status = 'ended', end_reason = 'machine_offline', \
+                    ended_at = now() - interval '1 hour'",
+    )
+    .await;
+    raise(&state, permission(&s, "s-4711")).await;
+    let seen = |ago: &'static str| {
+        let sql = "UPDATE machines SET last_seen_at = now() - $2::text::interval \
+                   WHERE id = (SELECT machine_uuid FROM sessions WHERE id = $1)";
+        sqlx::query(sql).bind(&s).bind(ago).execute(&pool)
+    };
+    seen("1 hour").await.unwrap();
+    sweep(&state).await;
+    assert_eq!(held(&state, &s).await, ["s-4711"], "the machine is still away");
+    seen("50 minutes").await.unwrap();
+    sweep(&state).await;
+    assert!(held(&state, &s).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_card_whose_hook_ended_unseen_is_closed_when_the_daemon_names_the_open_ones() {
+    use cctui_proto::adapter::AdapterEvent;
+    use cctui_server_sessions::routes::daemon::bumps::Bumps;
+    use cctui_server_sessions::routes::daemon::events;
+    use cctui_server_sessions::routes::daemon::ingest::Stored;
+    let Some(pool) = test_pool("a_card_whose_hook_ended_unseen_is_closed").await else { return };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let (s, other) = (session(&pool, me).await, session(&pool, me).await);
+    for id in ["s-1", "s-2", "ab#perm1"] {
+        raise(&state, permission(&s, id)).await;
+    }
+    raise(&state, permission(&other, "o-1")).await;
+    let event =
+        AdapterEvent::HookAsks { local_id: s.clone(), request_ids: vec!["s-2".into(), "x".into()] };
+    let bumps = Bumps::default();
+    let machine = Uuid::new_v4();
+    events::handle_event(&state, &bumps, machine, me, "claude-code", event, Stored::Pending)
+        .await
+        .unwrap();
+    assert_eq!(held(&state, &s).await, ["ab#perm1", "s-2"]);
+    assert_eq!(held(&state, &other).await, ["o-1"]);
+    assert_eq!(waiting(&state, me).await.len(), 3);
+}
+
+#[tokio::test]
 async fn a_question_the_agent_went_past_is_closed() {
     let _alone = SWEEPS.lock().await;
     let Some(pool) = test_pool("a_question_the_agent_went_past_is_closed").await else { return };

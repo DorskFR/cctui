@@ -46,6 +46,7 @@ mod hookless_turn;
 mod lane_tests;
 mod lanes;
 mod liveness;
+mod open_asks;
 mod open_calls;
 mod peer_queue;
 mod removal;
@@ -542,6 +543,8 @@ pub struct Driver {
     /// emits `PermissionResolved`. Dedups so a still-pending prompt isn't
     /// re-emitted on every poll.
     pending_perms: HashMap<String, PendingPerm>,
+    /// When to say which questions of a session are open, by short.
+    open_asks_due: HashMap<String, Instant>,
     /// Transcript size per worker when it was first seen while the
     /// folder-trust dialog could still appear. Growth past it means a prompt
     /// ran, so the session is past its startup.
@@ -683,6 +686,8 @@ struct PendingPerm {
     request_id: String,
     /// Stable session `local_id` the request was emitted under.
     local_id: String,
+    /// The request as it went up.
+    asked: AdapterEvent,
     /// The raw `needs` string this request was emitted for. A change means a
     /// new prompt (the previous one resolved), so we re-emit.
     needs: String,
@@ -1042,6 +1047,7 @@ impl Driver {
             version_gate,
             attach,
             pending_perms: HashMap::new(),
+            open_asks_due: HashMap::new(),
             trust_baseline: HashMap::new(),
             start_questions: start_question::Watch::default(),
             screen_asks: screen_ask::Watch::default(),
@@ -1307,25 +1313,7 @@ impl Driver {
         request_id: &str,
         allow: bool,
     ) -> anyhow::Result<()> {
-        // Preferred path: a bidirectional `PreToolUse` hook is
-        // blocked in the listener long-polling for this decision. Hand
-        // it the human's allow/deny straight back — the hook returns the
-        // decision to Claude Code, so the tool runs/skips with no attach
-        // and no keystroke at all. `take`n so a duplicate response can't
-        // double-fire on an already-resolved (and dropped) channel.
-        let key = (local_id.to_owned(), request_id.to_owned());
-        let hook = self.pending_perm_hooks.lock().ok().and_then(|mut map| map.remove(&key));
-        if let Some(tx) = hook {
-            if tx.send(allow).is_ok() {
-                tracing::info!(%local_id, %request_id, allow, "answered permission prompt via PreToolUse hook");
-                return Ok(());
-            }
-            // The hook already gave up (its wait timed out and the
-            // receiver was dropped). Fall through to the keystroke path,
-            // which handles the now-rendered native prompt.
-            tracing::debug!(%local_id, %request_id, "perm hook receiver gone; falling back to keystroke");
-        }
-        // Fallback: no hook registered (timed out, or the
+        // No hook holds it ([`Self::answer_hook`]): it timed out, or the
         // prompt surfaced only via the legacy `tempo:"blocked"`/`needs`
         // signal). The control socket's `permission-response` op is a
         // no-op stub, so answer the way a human does — attach to the PTY
@@ -2081,6 +2069,9 @@ impl SessionDriver for Driver {
         request_id: String,
         allow: bool,
     ) -> CommandOutcome {
+        if self.answer_hook(&local_id, &request_id, allow) {
+            return Ok(Handled::Done);
+        }
         let sock = self.ensure_socket().await?;
         if let Some(short) = self.pending_trust_short(&request_id) {
             return self.answer_trust(sock, &local_id, short, allow).await;

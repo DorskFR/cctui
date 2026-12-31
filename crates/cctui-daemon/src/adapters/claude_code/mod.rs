@@ -307,7 +307,8 @@ async fn handle_hook_connection(
             // The hook writes nothing more, so the next read ends when its process does: Claude ends
             // it with the turn, or with the subagent, that asked.
             let gone = async move { while matches!(lines.next_line().await, Ok(Some(_))) {} };
-            let decision = wait_for_perm_decision(req, gone, &events, &pending_perm_hooks).await;
+            let decision =
+                wait_for_perm_decision(req, gone, &events, &pending_perm_hooks, &session_map).await;
             let _ = write_half.write_all(decision.as_bytes()).await;
             let _ = write_half.write_all(b"\n").await;
             let _ = write_half.flush().await;
@@ -523,6 +524,7 @@ async fn wait_for_perm_decision(
     gone: impl Future<Output = ()> + Send,
     events: &tokio::sync::mpsc::Sender<AdapterEvent>,
     pending_perm_hooks: &PendingPermHooks,
+    session_map: &SessionMap,
 ) -> String {
     let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
     let key: PermHookKey = (req.local_id.clone(), req.request_id.clone());
@@ -548,15 +550,16 @@ async fn wait_for_perm_decision(
     };
     // Always clear our slot: on timeout the sender is dropped here; on a
     // delivered decision the driver already removed it.
+    let mut local_id = req.local_id.clone();
     if let Ok(mut map) = pending_perm_hooks.lock() {
         map.remove(&key);
+        // The driver may have found out whose conversation it is since, and moved the question there.
+        local_id = resolve_local_id(&req.local_id, session_map);
+        map.remove(&(local_id.clone(), req.request_id.clone()));
     }
     // Tell clients the inline prompt is no longer pending regardless of outcome.
     let _ = events
-        .send(AdapterEvent::PermissionResolved {
-            local_id: req.local_id.clone(),
-            request_id: req.request_id.clone(),
-        })
+        .send(AdapterEvent::PermissionResolved { local_id, request_id: req.request_id.clone() })
         .await;
 
     if req.dialog {
@@ -821,8 +824,9 @@ mod tests {
             dialog: false,
         };
         let hooks2 = hooks.clone();
-        let join =
-            tokio::spawn(async move { wait_for_perm_decision(req, never(), &tx, &hooks).await });
+        let join = tokio::spawn(async move {
+            wait_for_perm_decision(req, never(), &tx, &hooks, &Arc::default()).await
+        });
         // The PermissionRequest must be emitted before we answer.
         match rx.recv().await.expect("request event") {
             AdapterEvent::PermissionRequest { local_id, tool, .. } => {
@@ -856,15 +860,13 @@ mod tests {
             dialog: false,
         };
         let (h1, tx1) = (hooks.clone(), tx.clone());
-        let first =
-            tokio::spawn(
-                async move { wait_for_perm_decision(req("r1"), never(), &tx1, &h1).await },
-            );
+        let first = tokio::spawn(async move {
+            wait_for_perm_decision(req("r1"), never(), &tx1, &h1, &Arc::default()).await
+        });
         let (h2, tx2) = (hooks.clone(), tx);
-        let second =
-            tokio::spawn(
-                async move { wait_for_perm_decision(req("r2"), never(), &tx2, &h2).await },
-            );
+        let second = tokio::spawn(async move {
+            wait_for_perm_decision(req("r2"), never(), &tx2, &h2, &Arc::default()).await
+        });
         for _ in 0..2 {
             assert!(matches!(rx.recv().await, Some(AdapterEvent::PermissionRequest { .. })));
         }
@@ -968,6 +970,24 @@ mod tests {
             // Its answer finds nobody.
             let _ = served.await.unwrap();
             assert!(hooks.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_asked_before_its_session_was_known_closes_the_sessions_card() {
+        use tokio::io::AsyncWriteExt as _;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let bus = HookBus::new(tx);
+        let map = bus.session_map.clone();
+        let (mut process, daemon) = tokio::net::UnixStream::pair().unwrap();
+        process.write_all(format!("{PERM}\n").as_bytes()).await.unwrap();
+        let _served = tokio::spawn(handle_hook_connection(daemon, bus));
+        assert!(matches!(rx.recv().await, Some(AdapterEvent::PermissionRequest { .. })));
+        map.lock().unwrap().insert("s1".into(), "L1".into());
+        drop(process);
+        match rx.recv().await {
+            Some(AdapterEvent::PermissionResolved { local_id, .. }) => assert_eq!(local_id, "L1"),
+            other => panic!("expected PermissionResolved, got {other:?}"),
         }
     }
 

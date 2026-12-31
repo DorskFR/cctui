@@ -600,6 +600,13 @@ pub enum AdapterEvent {
         local_id: String,
         request_id: String,
     },
+    /// The permission requests of this machine that hooks still wait on, said once after a connect
+    /// and after the start of a session. A hook's card of the session that is not among them has
+    /// nobody left to answer.
+    HookAsks {
+        local_id: String,
+        request_ids: Vec<String>,
+    },
     /// Pending `AskUserQuestion`, delivered by the `PreToolUse` hook because the
     /// transcript only shows it after the answer. Answer with [`AdapterCommand::Reply`].
     AskQuestion {
