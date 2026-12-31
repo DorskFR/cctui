@@ -83,6 +83,11 @@ pub enum BlobStore {
     S3 { client: S3Client, prefix: String },
 }
 
+/// Where a directory keeps the hash that the parked file `name` is renamed to.
+fn renamed(name: &str) -> String {
+    format!("{name}.hash")
+}
+
 impl BlobStore {
     pub fn from_config(config: Config) -> anyhow::Result<Self> {
         Ok(match config {
@@ -221,28 +226,35 @@ impl BlobStore {
         }
     }
 
-    /// Makes one file of the parts, still under its parked name. May be asked
-    /// again after a server stopped half way.
+    /// Makes one file of the parts and returns its name: the parked one, or its
+    /// hash when an earlier try got as far as [`Self::adopt`]. May be asked again
+    /// after a server stopped half way.
     #[tracing::instrument(target = "otel", skip_all)]
     pub(crate) async fn assemble(
         &self,
         parked: &Parked,
         parts: &[(u32, String)],
         size: u64,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<String> {
         match self {
             Self::Postgres => anyhow::bail!("no external blob store is configured"),
             Self::File(root) => {
-                let len = tokio::fs::metadata(root.join(&parked.name)).await?.len();
+                let mut name = parked.name.clone();
+                if name.is_empty() {
+                    let hash = tokio::fs::read_to_string(root.join(renamed(&name))).await?;
+                    anyhow::ensure!(is_sha256_hex(&hash), "invalid blob key");
+                    name = hash;
+                }
+                let len = tokio::fs::metadata(root.join(&name)).await?.len();
                 anyhow::ensure!(len == size, "{len} of {size} bytes are in the file");
-                Ok(())
+                Ok(name)
             }
             Self::S3 { client, prefix } => {
                 let key = format!("{prefix}{}", parked.name);
-                if client.head_object(&key).await? == Some(size) {
-                    return Ok(());
+                if client.head_object(&key).await? != Some(size) {
+                    client.complete_multipart(&key, &parked.store_id, parts).await?;
                 }
-                client.complete_multipart(&key, &parked.store_id, parts).await
+                Ok(parked.name.clone())
             }
         }
     }
@@ -275,9 +287,19 @@ impl BlobStore {
     #[tracing::instrument(target = "otel", skip_all)]
     pub(crate) async fn adopt(&self, name: &str, hash: &str, size: u64) -> anyhow::Result<()> {
         anyhow::ensure!(is_sha256_hex(hash), "invalid blob key");
+        if name == hash {
+            return Ok(());
+        }
         match self {
             Self::Postgres => anyhow::bail!("no external blob store is configured"),
             Self::File(root) => {
+                // The transaction this is part of may still fail, and then the
+                // parked name is gone.
+                let note = tokio::fs::File::create(root.join(renamed(name))).await?;
+                let mut note = tokio::io::BufWriter::new(note);
+                tokio::io::AsyncWriteExt::write_all(&mut note, hash.as_bytes()).await?;
+                tokio::io::AsyncWriteExt::flush(&mut note).await?;
+                note.get_ref().sync_all().await?;
                 tokio::fs::rename(root.join(name), root.join(hash)).await?;
                 Ok(tokio::fs::File::open(root).await?.sync_all().await?)
             }
@@ -295,10 +317,16 @@ impl BlobStore {
     pub(crate) async fn drop_parked(&self, name: &str) -> anyhow::Result<()> {
         match self {
             Self::Postgres => Ok(()),
-            Self::File(root) => match tokio::fs::remove_file(root.join(name)).await {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-                _ => Ok(()),
-            },
+            Self::File(root) => {
+                for name in [name, &renamed(name)] {
+                    if let Err(e) = tokio::fs::remove_file(root.join(name)).await
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(e.into());
+                    }
+                }
+                Ok(())
+            }
             Self::S3 { client, prefix } => client.delete_object(&format!("{prefix}{name}")).await,
         }
     }

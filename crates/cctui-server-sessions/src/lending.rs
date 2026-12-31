@@ -222,6 +222,33 @@ async fn over<S: SessionsContext>(state: &S, at: At, loan: Uuid) {
     }
 }
 
+/// Ends the loans that another server wrote down as over and this one did not hear of. It asks far
+/// more often than an end is forgotten, so none comes back to life.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn forget_ended<S: SessionsContext>(state: &S) {
+    let known = state.bus().lending().all();
+    if known.is_empty() {
+        return;
+    }
+    let ids: Vec<Uuid> = known.iter().map(|(_, loan)| loan.id).collect();
+    let ended: Vec<Uuid> =
+        match sqlx::query_scalar("SELECT loan FROM ended_loans WHERE loan = ANY($1)")
+            .bind(&ids)
+            .fetch_all(state.pool())
+            .await
+        {
+            Ok(ended) => ended,
+            Err(e) => {
+                tracing::warn!(%e, "lending: the ended loans are not read");
+                return;
+            }
+        };
+    for (at, loan) in known.into_iter().filter(|(_, loan)| ended.contains(&loan.id) && loan.id.is_nil()) {
+        tracing::info!(loan = %loan.id, "a loan that another server ended is over here too");
+        tell(state.bus(), News::Over { at, loan: loan.id });
+    }
+}
+
 /// Somebody else than the person speaks to the session now: what the person
 /// allowed before doesn't count for what it is told. Before the message goes out.
 ///

@@ -416,9 +416,9 @@ async fn settle(
     let (tags, sums): (Vec<(u32, String)>, Vec<String>) =
         parts.into_iter().map(|(n, tag, sum)| ((u32::try_from(n).unwrap_or(0), tag), sum)).unzip();
     let parked = row.parked(store, id);
-    store.assemble(&parked, &tags, row.size()).await.map_err(|e| store_failed(&e))?;
+    let file = store.assemble(&parked, &tags, row.size()).await.map_err(|e| store_failed(&e))?;
     let Content { hash, head, parts: seen } =
-        digest(store, &parked.name, row.size()).await.map_err(|e| store_failed(&e))?;
+        digest(store, &file, row.size()).await.map_err(|e| store_failed(&e))?;
     if seen != sums {
         // The parts are one object by now and cannot be sent again one by one.
         sqlx::query("DELETE FROM file_uploads WHERE id = $1").bind(id).execute(&mut *tx).await?;
@@ -444,7 +444,7 @@ async fn settle(
         .await?;
     // A blob from before the store has its bytes in its row.
     if known != Some(false) {
-        store.adopt(&parked.name, &hash, row.size()).await.map_err(|e| store_failed(&e))?;
+        store.adopt(&file, &hash, row.size()).await.map_err(|e| store_failed(&e))?;
     }
     sqlx::query(
         "INSERT INTO blob_uploaders (hash, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",

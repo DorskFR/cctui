@@ -15,6 +15,8 @@ use super::*;
 struct Start {
     command: Uuid,
     session: Option<Uuid>,
+    /// Its files that the daemon has to fetch.
+    named: usize,
 }
 
 /// A daemon's end of the connection. While it is not awake it reads nothing, so it answers no ping.
@@ -33,6 +35,12 @@ impl Line {
             .await
             .expect("the start goes out")
             .unwrap()
+    }
+
+    fn heartbeat(&self, can: &Value) {
+        let mut heartbeat = json!({ "type": "heartbeat", "sent_at": chrono::Utc::now() });
+        heartbeat.as_object_mut().unwrap().extend(can.as_object().unwrap().clone());
+        self.say.send(serde_json::from_value(heartbeat).unwrap()).unwrap();
     }
 
     async fn nothing_for(&mut self, wait: Duration) {
@@ -105,11 +113,17 @@ async fn line(w: &World, key: &str, awake: bool, dies: bool, knows_repeats: bool
                     ws.send(Message::Text(up.into())).await.unwrap();
                 }
                 DaemonFrameDown::Command { command, .. } => {
-                    if let AdapterCommand::Spawn { command_id, session_id, .. } = *command {
+                    if let AdapterCommand::Spawn { command_id, session_id, spec } = *command {
                         if dies {
                             asleep.send_replace(false);
                         }
-                        let start = Start { command: command_id.unwrap(), session: session_id };
+                        let start = Start {
+                            command: command_id.unwrap(),
+                            session: session_id,
+                            named: spec.bootstrap["uploads"].as_array().map_or(0, |files| {
+                                files.iter().filter(|f| f["blob"].is_object()).count()
+                            }),
+                        };
                         let _ = out.send(start);
                     }
                 }
@@ -140,6 +154,22 @@ async fn machine_key(w: &World) -> String {
 }
 
 async fn draft(w: &World) -> String {
+    draft_with(w, &[]).await
+}
+
+/// Together more than one frame of the connection holds.
+fn large_files() -> Vec<cctui_server_sessions::uploads::RawUpload> {
+    (0..3_u8)
+        .map(|n| cctui_server_sessions::uploads::RawUpload {
+            name: format!("{n}.bin"),
+            bytes: vec![n; 4 * 1024 * 1024].into(),
+            content_type: None,
+            stored: None,
+        })
+        .collect()
+}
+
+async fn draft_with(w: &World, files: &[cctui_server_sessions::uploads::RawUpload]) -> String {
     let req: cctui_proto::api::SpawnRequest = serde_json::from_value(json!({
         "machine_id": w.machine.to_string(),
         "working_dir": FOLDER,
@@ -150,7 +180,7 @@ async fn draft(w: &World) -> String {
         "save_draft": true,
     }))
     .unwrap();
-    store_spawn_row(&w.state, &req, w.machine, &[], SessionRowStatus::Draft)
+    store_spawn_row(&w.state, &req, w.machine, files, SessionRowStatus::Draft)
         .await
         .unwrap()
         .to_string()
@@ -227,6 +257,43 @@ async fn a_try_in_vain_uses_up_nothing_and_sees_that_the_machine_came_back_meanw
         assert_eq!(claim::wait(&w.pool, held, "why", tried).await.unwrap(), back);
         claim::release_lane(&w.pool, lanes[0].id, lanes[0].claim_token).await.unwrap();
     }
+    w.gone().await;
+}
+
+/// What a daemon can do with files is known a moment after it has connected.
+#[tokio::test]
+async fn large_files_wait_until_the_machines_new_daemon_says_that_it_fetches_them() {
+    use cctui_server_sessions::routes::daemon::heartbeat::record_blob_fetch;
+    let Some(w) = world("start_files_updated").await else { return };
+    let key = machine_key(&w).await;
+    record_blob_fetch(&w.pool, w.machine, Some(false)).await;
+    let mut updated = line(&w, &key, true, false, false).await;
+    let id = draft_with(&w, &large_files()).await;
+    assert_eq!(launch(&w, &id).await, "queued");
+    updated.nothing_for(Duration::from_millis(300)).await;
+    updated.heartbeat(&json!({ "blob_fetch": true }));
+    assert_eq!(updated.next().await.named, 3);
+    until_gone(&w, &id).await;
+    w.gone().await;
+}
+
+#[tokio::test]
+async fn a_daemon_put_back_to_an_older_one_gets_no_file_by_name() {
+    use cctui_server_sessions::routes::daemon::heartbeat::record_blob_fetch;
+    let Some(w) = world("start_files_put_back").await else { return };
+    let key = machine_key(&w).await;
+    record_blob_fetch(&w.pool, w.machine, Some(true)).await;
+    let mut older = line(&w, &key, true, false, false).await;
+    let id = draft_with(&w, &large_files()).await;
+    assert_eq!(launch(&w, &id).await, "queued");
+    older.heartbeat(&json!({}));
+    let failed = async {
+        while status(&w, &id).await.as_deref() != Some("failed") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), failed).await.expect("it says why at once");
+    older.nothing_for(Duration::from_millis(300)).await;
     w.gone().await;
 }
 

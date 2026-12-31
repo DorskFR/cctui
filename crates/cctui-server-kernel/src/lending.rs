@@ -310,6 +310,12 @@ impl Lending {
         self.places.iter().filter_map(|p| Some((p.key().clone(), of(&p)?))).collect()
     }
 
+    /// Every loan this server knows of.
+    #[must_use]
+    pub fn all(&self) -> Vec<(At, Loan)> {
+        self.loans(|_| true)
+    }
+
     /// The loans of `user` that end with their call.
     #[must_use]
     pub fn in_call(&self, user: &str) -> Vec<(At, Uuid)> {
