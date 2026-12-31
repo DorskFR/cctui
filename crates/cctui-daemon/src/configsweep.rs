@@ -20,6 +20,8 @@ use std::time::{Duration, SystemTime};
 
 use tokio_util::sync::CancellationToken;
 
+use crate::adapters::claude_code::session_registry;
+
 const PREFIXES: &[&str] = &[
     "hook-conversation-",
     "hook-launch-",
@@ -152,8 +154,9 @@ pub fn sweep_dir<S: std::hash::BuildHasher>(
 }
 
 /// Sessions this machine still knows about: what the server last listed, unioned
-/// with the shorts the claude daemon still holds job state for. The union is
-/// deliberate — either source alone can lag, and keeping a file too long is far
+/// with the shorts the claude daemon still holds job state for and those with a
+/// living process. The union is deliberate: the server lists only on a connect,
+/// most running sessions have no job folder, and keeping a file too long is far
 /// cheaper than deleting a live session's settings. `None` until the server has
 /// listed its sessions: Claude Code clears finished job folders, so they alone
 /// miss sessions that still run.
@@ -167,6 +170,10 @@ fn live_shorts(listed: Option<HashSet<String>>, jobs_root: &Path) -> Option<Hash
                 live.insert(name.to_owned());
             }
         }
+    }
+    if let Some(claude_dir) = jobs_root.parent() {
+        let running = session_registry::live_jobs(&claude_dir.join("sessions"));
+        live.extend(running.into_iter().filter(|job| is_short(job)));
     }
     Some(live)
 }
@@ -368,6 +375,19 @@ mod tests {
             assert!(!dir.join(format!("{p}aaaa0001.json")).exists());
             assert!(dir.join(format!("{p}aaaa0002.json")).exists());
         }
+    }
+
+    #[test]
+    fn a_running_session_neither_list_names_is_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        for (job, pid) in [("cccc0001", std::process::id()), ("cccc0002", u32::MAX / 2)] {
+            let entry = serde_json::json!({ "pid": pid, "jobId": job });
+            std::fs::write(sessions.join(format!("{job}.json")), entry.to_string()).unwrap();
+        }
+        let live = live_shorts(Some(HashSet::new()), &tmp.path().join("jobs"));
+        assert_eq!(live, Some(HashSet::from(["cccc0001".to_owned()])));
     }
 
     #[test]

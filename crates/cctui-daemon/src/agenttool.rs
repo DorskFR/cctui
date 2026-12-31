@@ -55,7 +55,8 @@ const SILENT_CHILD_GRACE: Duration = Duration::from_secs(90);
 
 /// How long a follow waits on a child that gives no sign any more. A follow
 /// outlives the call that started it, so a child that finishes after its caller
-/// stopped waiting still reaches the parent, however long it works.
+/// stopped waiting still reaches the parent, however long it works or waits for
+/// an answer.
 const FOLLOW_CAP: Duration = Duration::from_hours(6);
 
 /// Retries for a completion the parent's machine could not take yet: a few
@@ -1044,6 +1045,7 @@ async fn follow_child_with(
                 }
                 if now.duration_since(started) >= timeout
                     && snap.quiet_for(now.into_std()) >= timeout
+                    && snap.pending_prompt().is_none()
                 {
                     return FollowResult::Error(gone_quiet_frame(
                         timeout,
@@ -3493,6 +3495,37 @@ mod tests {
         assert!(early.is_err(), "given up on 5 hours after its last sign");
         let frame = follow_result_to_frame(
             tokio::time::timeout(hours(2), follow).await.expect("a silent child is given up on"),
+        );
+        assert!(frame["error"].as_str().unwrap().contains("will not be delivered"), "{frame}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_child_is_followed_for_as_long_as_it_waits_for_an_answer() {
+        use cctui_proto::adapter::AdapterEvent;
+        let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
+        let handle = watch.register_bound("child-1");
+        let request_id = "r1".to_owned();
+        watch.observe(&AdapterEvent::PermissionRequest {
+            local_id: "child-1".into(),
+            request_id: request_id.clone(),
+            tool: "Bash".into(),
+            input: json!({}),
+            options: Vec::new(),
+        });
+        let mut out: Vec<u8> = Vec::new();
+        let mut follow = Box::pin(follow_child_with(
+            &handle,
+            "child-1",
+            FOLLOW_CAP,
+            SILENT_CHILD_GRACE,
+            1,
+            &mut out,
+        ));
+        let given_up = tokio::time::timeout(FOLLOW_CAP * 3, &mut follow).await;
+        assert!(given_up.is_err(), "given up on while its prompt is open");
+        watch.observe(&AdapterEvent::PermissionResolved { local_id: "child-1".into(), request_id });
+        let frame = follow_result_to_frame(
+            tokio::time::timeout(Duration::from_mins(1), follow).await.expect("nothing holds it"),
         );
         assert!(frame["error"].as_str().unwrap().contains("will not be delivered"), "{frame}");
     }

@@ -388,10 +388,12 @@ impl Driver {
             pinned_transcript: self.transcript_locations.get(short).map(|loc| loc.path.clone()),
             pending_asks: self.pending_asks.clone(),
             form_open: self.last_status.get(short).is_some_and(|s| s.asking),
-            blocked: self
-                .last_status
-                .get(short)
-                .is_some_and(|s| s.tempo.as_deref() == Some("blocked")),
+            // The roster calls a worker at the folder-trust dialog active.
+            blocked: self.attach.snapshot(short).is_some_and(|a| a.trust_prompt)
+                || self
+                    .last_status
+                    .get(short)
+                    .is_some_and(|s| s.tempo.as_deref() == Some("blocked")),
             voice: std::sync::Arc::clone(&self.voice),
             launcher: self.launcher(),
             patience: None,
@@ -1943,6 +1945,39 @@ mod submit_tests {
                     assert!(typed.is_empty(), "{menu:?}: {typed:?}");
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_waits_at_the_folder_trust_dialog_of_a_worker_that_counts_as_active() {
+        let screen = drawn(&[
+            "\x1b[?2026h\x1b[2J\x1b[HDo you trust this folder?\r\n\u{276f} 1. Yes, proceed\r\n",
+            "  2. No, exit\r\nEnter to confirm\x1b[?2026l",
+        ]);
+        for (at_dialog, wanted) in [(true, ["attach"]), (false, ["reply"])] {
+            let (mut driver, _events) = super::super::test_support::driver();
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("control.sock");
+            let short = format!("s-{}", uuid::Uuid::new_v4());
+            driver.last_status.insert(
+                short.clone(),
+                super::super::StatusSnapshot {
+                    tempo: Some("active".into()),
+                    version: Some("2.1.358".into()),
+                    ..idle_since(LIFE)
+                },
+            );
+            driver.attach.set_trust_prompt(&short, at_dialog);
+            let state = (driver.cfg.jobs_root.clone(), short.clone());
+            let transcript = dir.path().join("session.jsonl");
+            let (server, ops, typed) = fake_daemon(&sock, transcript, state, Taken::Never, screen);
+            let env = std::collections::BTreeMap::default();
+            let job = driver.reply_job_for(&sock, &short, "sess", "one\ntwo", None, env);
+            let sent = Box::pin(job.submit_text(false)).await;
+            server.abort();
+            assert_eq!(sent.is_err(), at_dialog, "{sent:?}");
+            assert_eq!(*ops.lock().unwrap(), wanted, "at the dialog: {at_dialog}");
+            assert!(typed.lock().unwrap().is_empty(), "no key reaches the worker");
         }
     }
 

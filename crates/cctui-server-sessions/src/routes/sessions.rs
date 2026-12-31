@@ -5295,6 +5295,7 @@ async fn archive_single<S: SessionsContext>(
         children: children.into_iter().map(|c| c.id).filter(|c| archived.contains(c)).collect(),
         archived,
         initiator,
+        ends_wakes: !swept,
     };
     let children = teardown.children.clone();
     // A sweep archives a session for its silence, which a machine that is away
@@ -5329,11 +5330,19 @@ struct ArchiveTeardown {
     job_children: Vec<String>,
     children: Vec<String>,
     initiator: RemoveInitiator,
+    /// Somebody else ended the sessions. One that archived itself, was swept for its
+    /// silence or is replaced goes on when its wake is due.
+    ends_wakes: bool,
 }
 
 impl ArchiveTeardown {
     #[tracing::instrument(target = "otel", skip_all)]
     async fn run<S: SessionsContext>(&self, state: &S) {
+        if self.ends_wakes
+            && let Err(err) = crate::inbox::timer::end_wakes(state.pool(), &self.archived).await
+        {
+            tracing::warn!(session_id = %self.session_id, %err, "wakes of an archived session stay");
+        }
         // An archived session is over: its gateway credential dies with it, as
         // on a reported end, or its live token keeps counting as load on its
         // account in `in_flight_by_provider`. The revoked row still names the

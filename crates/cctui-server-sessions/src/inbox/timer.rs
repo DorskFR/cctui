@@ -228,6 +228,24 @@ pub async fn archive<S: SessionsContext>(state: &S, session_id: &str) -> sqlx::R
     Ok(outcome != crate::routes::sessions::ArchiveOutcome::SkippedPinned)
 }
 
+/// Why a wake that was still to come is `cancelled`.
+pub const ARCHIVED_BY_ANOTHER: &str = "the session that set this wake was archived";
+
+/// Cancels the wakes `sessions` set themselves: each would start a follow-up of a
+/// session somebody has ended.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn end_wakes(pool: &sqlx::PgPool, sessions: &[String]) -> sqlx::Result<u64> {
+    sqlx::query(
+        "UPDATE inbox_events SET status = 'cancelled', last_error = $2 \
+          WHERE status = 'pending' AND source = 'timer' AND parent_session_id = ANY($1)",
+    )
+    .bind(sessions)
+    .bind(ARCHIVED_BY_ANOTHER)
+    .execute(pool)
+    .await
+    .map(|done| done.rows_affected())
+}
+
 fn archive_later<S: SessionsContext>(state: &S, session_id: &str) {
     let (state, session_id) = (state.clone(), session_id.to_owned());
     tokio::spawn(async move {

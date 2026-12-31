@@ -550,6 +550,45 @@ async fn a_future_timer_follows_an_automatically_archived_session_once() {
 }
 
 #[tokio::test]
+async fn a_wake_ends_with_its_session_only_when_somebody_else_archives_it() {
+    use cctui_proto::adapter::RemoveInitiator;
+    use cctui_server_kernel::state_events::Actor;
+    use cctui_server_sessions::routes::sessions::archive_one;
+    use cctui_server_sessions::undo_window::PendingTeardowns;
+
+    let Some(pool) = pool("inbox_wake_of_an_archived").await else { return };
+    let state = AppState::for_test(pool.clone());
+    for (who, status) in [
+        ("another-session", "cancelled"),
+        ("itself", "pending"),
+        ("reaper", "pending"),
+        ("person", "pending"),
+    ] {
+        let (owner, sid, lane_id) = archived_session_lane(&pool, &format!("wake-{who}")).await;
+        sqlx::query("UPDATE sessions SET status = 'active' WHERE id = $1")
+            .bind(&sid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let wake = timer_event(&pool, lane_id, owner.user, Some(&sid)).await;
+        let (initiator, actor) = match who {
+            "another-session" => {
+                (RemoveInitiator::Automatic, Actor::Agent(Uuid::new_v4().to_string()))
+            }
+            "itself" => (RemoveInitiator::Automatic, Actor::Agent(sid.clone())),
+            "reaper" => (RemoveInitiator::Automatic, Actor::Reaper),
+            _ => (RemoveInitiator::User, Actor::User(owner.user)),
+        };
+
+        archive_one(&state, &sid, false, initiator, actor).await.unwrap();
+
+        assert_eq!(event_row(&pool, wake).await.0, status, "archived by {who}");
+        let undone = PendingTeardowns::global().cancel(&sid);
+        assert_eq!(undone, who == "person", "an undo finds the wake where it was");
+    }
+}
+
+#[tokio::test]
 async fn a_timer_for_an_archived_session_follows_it_up_under_the_batch_key() {
     let Some(pool) = pool("inbox_session_followup_spawn").await else { return };
     let (owner, sid, lane_id) = archived_session_lane(&pool, "timer-followup").await;
