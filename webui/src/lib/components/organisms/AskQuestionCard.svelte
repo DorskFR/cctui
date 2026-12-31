@@ -5,6 +5,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { submitChord } from '#lib/platform.ts';
 	import { formatAnswerText, type AskOutcome } from './conversation/askAnswer';
+	import { answerGuard } from './conversation/answerGuard';
 	import { askDraft, askSignature, keepAskDraft } from './conversation/askDraft';
 
 	interface Opt {
@@ -194,7 +195,7 @@
 		{/each}
 	</div>
 {:else}
-<div class="ask" class:done={!live} use:submitChord={submit}>
+<div class="ask" class:done={!live} use:submitChord={submit} use:answerGuard>
 	<Heading level={3} size="sm">{questions.length > 1 ? m.ask_questions_heading() : m.ask_question_heading()}</Heading>
 	{#each questions as q, qi (qi)}
 		{@const hasPreview = q.options.some((o) => o.preview)}

@@ -2,9 +2,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mount, unmount } from 'svelte';
 import PermissionCard from './PermissionCard.svelte';
+import { settle } from './conversation/answerGuard';
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
+settle.ms = 0;
 let comp: ReturnType<typeof mount> | null = null;
 afterEach(() => {
 	if (comp) unmount(comp);
@@ -68,6 +70,53 @@ describe('PermissionCard', () => {
 		expect(onrespond).toHaveBeenLastCalledWith('call-1', true, 'a-always');
 		buttons()[1].click();
 		expect(onrespond).toHaveBeenLastCalledWith('call-1', false, 'r-once');
+	});
+});
+
+describe('a press on Allow', () => {
+	const allow = () => buttons().find((b) => b.textContent?.trim() === 'Allow') as HTMLButtonElement;
+	const deny = () => buttons().find((b) => b.textContent?.trim() === 'Deny') as HTMLButtonElement;
+
+	it('answers nothing right after a card came or went', async () => {
+		settle.ms = 60;
+		try {
+			const onrespond = await render(base);
+			allow().click();
+			deny().click();
+			expect(onrespond, 'the press was meant for the card before').not.toHaveBeenCalled();
+			await new Promise((r) => setTimeout(r, 80));
+
+			const above = mount(PermissionCard, {
+				target: document.body,
+				props: { req: { ...base, request_id: 'call-0' }, onrespond: vi.fn() } as never
+			});
+			await flush();
+			await new Promise((r) => setTimeout(r, 80));
+			unmount(above);
+			allow().click();
+			expect(onrespond, 'the card above was answered and this one moved up').not.toHaveBeenCalled();
+			await new Promise((r) => setTimeout(r, 80));
+			allow().click();
+			expect(onrespond).toHaveBeenCalledExactlyOnceWith('call-1', true);
+		} finally {
+			settle.ms = 0;
+		}
+	});
+
+	it('opens the text first while a part of it is hidden; Deny needs no reading', async () => {
+		const onrespond = await render(base);
+		const text = document.querySelector('pre') as HTMLElement;
+		const height = vi.spyOn(text, 'scrollHeight', 'get').mockReturnValue(900);
+		allow().click();
+		await flush();
+		expect(onrespond).not.toHaveBeenCalled();
+		expect(text.classList.contains('whole')).toBe(true);
+		height.mockReturnValue(0);
+		allow().click();
+		expect(onrespond).toHaveBeenCalledWith('call-1', true);
+		height.mockReturnValue(900);
+		deny().click();
+		expect(onrespond).toHaveBeenLastCalledWith('call-1', false);
 	});
 });
 

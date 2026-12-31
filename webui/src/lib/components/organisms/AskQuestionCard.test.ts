@@ -2,9 +2,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mount, unmount } from 'svelte';
 import AskQuestionCard from './AskQuestionCard.svelte';
+import { settle } from './conversation/answerGuard';
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
+settle.ms = 0;
 let comp: ReturnType<typeof mount> | null = null;
 afterEach(() => {
 	if (comp) unmount(comp);
