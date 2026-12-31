@@ -70,6 +70,7 @@ mod tests;
 #[cfg(test)]
 mod trust_tests;
 mod voice;
+mod waiting_replies;
 
 use peer_queue::PeerTurn;
 use settings::{BG_ISOLATION_ENV, agent_relay_config, build_session_context, with_bg_isolation};
@@ -101,8 +102,8 @@ pub struct DriverConfig {
     /// Optional override for the backfill cursor path. `None` uses the
     /// default `$XDG_CONFIG_HOME/cctui/backfill.json`.
     pub backfill_cursor_path: Option<PathBuf>,
-    /// Where turns from other sessions wait for their target. `None` keeps
-    /// them in memory only.
+    /// Where turns from other sessions wait for their target, and beside it the
+    /// messages a stopping daemon leaves. `None` keeps them in memory only.
     pub peer_queue_path: Option<PathBuf>,
     /// Skip the startup backfill pass. Default: false (backfill runs).
     pub skip_backfill: bool,
@@ -608,6 +609,7 @@ pub struct Driver {
     /// once the form is gone so they never decline it, and turns whose worker
     /// did not start.
     deferred_peer: peer_queue::PeerQueue,
+    waiting_replies: Arc<waiting_replies::WaitingReplies>,
     /// Fingerprints of text this daemon delivered per session, so a transcript
     /// user line it wrote is never mistaken for harness-injected text.
     delivered: Arc<delivered::Delivered>,
@@ -1009,6 +1011,9 @@ impl Driver {
             .clone()
             .map_or_else(|| OffsetStore::open(None), |p| OffsetStore::open(Some(p)));
         let deferred_peer = peer_queue::PeerQueue::open(cfg.peer_queue_path.clone());
+        let beside = |path: &PathBuf| path.with_file_name("waiting-replies.json");
+        let waiting_replies =
+            waiting_replies::WaitingReplies::open(cfg.peer_queue_path.as_ref().map(beside));
         let kickstarter = Kickstarter::new(cfg.claude_bin.clone(), cfg.supervise_daemon);
         let version_gate = super::version_gate::VersionGate::new(cfg.claude_bin.clone());
         let attach = super::attach::AttachManager::new(cfg.discovery.clone(), shutdown.clone());
@@ -1064,6 +1069,7 @@ impl Driver {
             spawn_model_effort: std::sync::Mutex::new(HashMap::new()),
             pending_turns: std::sync::Mutex::new(HashMap::new()),
             deferred_peer,
+            waiting_replies: Arc::new(waiting_replies),
             delivered: Arc::default(),
             voice: Arc::default(),
             fork_parent_by_short: ForkParents::default(),
@@ -1200,6 +1206,7 @@ impl Driver {
                 // byte 0 and replays the whole transcript.
                 biased;
                 () = self.shutdown.cancelled() => {
+                    self.leave_waiting().await;
                     self.flush_before_teardown().await;
                     return Ok(());
                 }
@@ -1218,6 +1225,8 @@ impl Driver {
                 _ = tick.tick() => {
                     if let Err(err) = self.poll_once().await {
                         tracing::debug!(%err, "claude daemon poll failed (will retry)");
+                    } else {
+                        self.deliver_left(&events).await;
                     }
                     self.follow_files();
                     // Periodic reconciliation re-tail: catch up any
@@ -1592,13 +1601,24 @@ impl Driver {
         Ok(())
     }
 
-    fn enqueue_reply(&mut self, mut job: reply::ReplyJob, command_id: Option<uuid::Uuid>) {
+    /// `reply` is the command of `job`.
+    fn enqueue_reply(&mut self, mut job: reply::ReplyJob, reply: AdapterCommand) {
+        let command_id = reply.command_id();
         let local_id = job.local_id().to_owned();
         self.spoken_to.insert(local_id.clone(), Instant::now());
         job.patience = Some(self.lanes.patience(&local_id, &self.shutdown, command_id));
         let (voice, hop_id) = (Arc::clone(&self.voice), local_id.clone());
+        let (shutdown, waiting) = (self.shutdown.clone(), Arc::clone(&self.waiting_replies));
+        let events = self.events.clone();
         self.run_in_lane(&local_id, command_id, async move {
             let delivered = Box::pin(job.deliver()).await;
+            let off = delivered.as_ref().err().and_then(|e| e.downcast_ref::<lanes::CalledOff>());
+            if off.is_some_and(|off| off.untyped)
+                && shutdown.is_cancelled()
+                && let Some(result) = waiting.keep(reply, true)
+            {
+                let _ = events.send(result).await;
+            }
             match &delivered {
                 Ok(()) => voice.hop(&hop_id, "delivered"),
                 Err(err) => job.say_undelivered(err).await,
@@ -2004,6 +2024,16 @@ impl SessionDriver for Driver {
         let sock = self.ensure_socket().await?;
         self.voice.hop(&local_id, "control socket located");
         self.recover_auth_for_reply(&sock, &local_id, &env, false).await?;
+        let reply = AdapterCommand::Reply {
+            local_id: local_id.clone(),
+            recover_auth: false,
+            text: text.clone(),
+            ask_picks: ask_picks.clone(),
+            env: std::collections::BTreeMap::new(),
+            command_id,
+            turn_id,
+            prompt_id: None,
+        };
         let job = match self.reply_job(&sock, &local_id, &text, ask_picks, env, turn_id) {
             Ok(job) => job,
             Err(err) => {
@@ -2013,7 +2043,7 @@ impl SessionDriver for Driver {
                 return Err(err);
             }
         };
-        self.enqueue_reply(job, command_id);
+        self.enqueue_reply(job, reply);
         Ok(Handled::Deferred)
     }
 
