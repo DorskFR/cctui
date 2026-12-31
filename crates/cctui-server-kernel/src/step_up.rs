@@ -45,7 +45,8 @@ pub async fn is_stale(pool: &PgPool, key_id: Uuid) -> Result<bool, sqlx::Error> 
     Ok(stale.unwrap_or(false))
 }
 
-/// How many days a passkey must be there before its sign-in counts as the person.
+/// How many days a passkey must be there before its sign-in counts as the person,
+/// unless one that counts has added it.
 ///
 /// Whoever has a key from a file can add a passkey made by a program. The person
 /// sees it in their list, and has until then to take it away.
@@ -79,36 +80,54 @@ impl InBrowser {
 }
 
 /// Whether `key_id` came from a person's sign-in in a browser, with Cloudflare
-/// Access or a passkey that has been there for [`PASSKEY_DAYS`].
+/// Access or a passkey that counts: one that counts has added it, or it has been
+/// there for [`PASSKEY_DAYS`].
 ///
 /// A person's other keys, the one of a device sign-in among them, lie in files,
 /// and every program of that computer can read them: such a key says whose it is,
 /// not that the person is there.
 #[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id))]
 pub async fn in_browser(pool: &PgPool, key_id: Uuid) -> Result<InBrowser, sqlx::Error> {
-    // An older sign-in doesn't say with which passkey: then the newest decides.
-    let row: Option<(String, bool, Option<i64>)> = sqlx::query_as(
-        "SELECT k.kind, k.passkey_id IS NOT NULL, \
-                (SELECT floor(extract(epoch FROM now() - max(c.created_at)) / 86400)::bigint \
-                   FROM webauthn_credentials c \
-                  WHERE c.user_id = k.user_id AND (k.passkey_id IS NULL OR c.id = k.passkey_id)) \
-           FROM auth_keys k WHERE k.id = $1 AND k.revoked_at IS NULL",
+    // An older sign-in doesn't say with which passkey: then all of them have to count.
+    let row: Option<(String, bool, Option<bool>, Option<i64>)> = sqlx::query_as(
+        "SELECT k.kind, k.passkey_id IS NOT NULL, c.counts, c.days FROM auth_keys k \
+           LEFT JOIN LATERAL (SELECT bool_and(counts_from <= now()) AS counts, \
+                floor(extract(epoch FROM now() - max(created_at)) / 86400)::bigint AS days \
+                FROM webauthn_credentials \
+               WHERE user_id = k.user_id AND (k.passkey_id IS NULL OR id = k.passkey_id)) c ON true \
+          WHERE k.id = $1 AND k.revoked_at IS NULL",
     )
     .bind(key_id)
     .fetch_optional(pool)
     .await?;
     Ok(match row {
         Some((kind, ..)) if kind == CF_ACCESS_SESSION_KIND => InBrowser::Yes,
-        Some((kind, _, Some(days))) if kind == PASSKEY_SESSION_KIND => {
-            if days >= PASSKEY_DAYS {
-                InBrowser::Yes
-            } else {
-                InBrowser::Young(days)
-            }
-        }
-        Some((kind, false, None)) if kind == PASSKEY_SESSION_KIND => InBrowser::Yes,
+        Some((kind, named, counts, days)) if kind == PASSKEY_SESSION_KIND => match counts {
+            Some(true) => InBrowser::Yes,
+            Some(false) => InBrowser::Young(days.unwrap_or_default()),
+            None if !named => InBrowser::Yes,
+            None => InBrowser::No,
+        },
         _ => InBrowser::No,
     })
+}
+
+/// Whether what `key_id` adds stands for the person too: it does itself, and they
+/// have shown so in the last minutes.
+#[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id))]
+pub async fn vouches(pool: &PgPool, key_id: Uuid) -> Result<bool, sqlx::Error> {
+    if !is_browser_sign_in(pool, key_id).await? {
+        return Ok(false);
+    }
+    let recent: Option<bool> = sqlx::query_scalar(
+        "SELECT signed_in_at > now() - $2::bigint * interval '1 second' FROM auth_keys WHERE id = $1",
+    )
+    .bind(key_id)
+    .bind(WINDOW_SECS)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    Ok(recent.unwrap_or(false))
 }
 
 /// [`in_browser`], where only yes or no matters.

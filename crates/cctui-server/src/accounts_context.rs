@@ -128,9 +128,38 @@ impl cctui_server_accounts::account_resolve::AccountResolutionContext for AppSta
     }
 }
 
+/// A name somebody else may have chosen, for a notice: phones and mail programs
+/// make links of what looks like an address.
+fn plain_name(label: &str) -> String {
+    let kept = |c: char| if c.is_alphanumeric() || matches!(c, '-' | '\'') { c } else { ' ' };
+    let words: String = label.chars().map(kept).take(40).collect();
+    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    if words.is_empty() { "Passkey".to_owned() } else { words }
+}
+
 impl AccountsHost for AppState {
     fn passkeys(&self) -> Option<&cctui_server_accounts::relying_party::Passkeys> {
         self.passkeys.as_deref()
+    }
+    fn passkey_added_with_a_key(&self, user_id: Uuid, label: &str) {
+        use cctui_server_notify::notify::{NewNotification, emit_detached_on, kind};
+        let lends = if self.plugins.lends() { " and can lend a computer in 7 days" } else { "" };
+        let body = format!(
+            "\u{201c}{}\u{201d} signs in from now on{lends}. Wasn't it you? Remove it in Settings, \
+             and the keys you don't know too.",
+            plain_name(label)
+        );
+        emit_detached_on(self.pool.clone(), &self.config, Some(user_id), move |owner| {
+            NewNotification {
+                severity: "high",
+                body: Some(body),
+                ..NewNotification::new(
+                    owner,
+                    kind::SYSTEM_ALERT,
+                    "A passkey was added to your account".to_owned(),
+                )
+            }
+        });
     }
 }
 
@@ -269,6 +298,21 @@ impl ProxyContext for AppState {
 
 #[cfg(test)]
 mod usage_updated_tests {
+    #[test]
+    fn a_name_in_a_notice_is_short_and_no_link() {
+        for (label, name) in [
+            ("David's iPhone-15", "David's iPhone-15"),
+            ("Clé Yubico", "Clé Yubico"),
+            ("see https://evil.example/x", "see https evil example x"),
+            ("[ok](//evil.example)\n**now**", "ok evil example now"),
+            ("\u{202e}<b>", "b"),
+            ("…", "Passkey"),
+        ] {
+            assert_eq!(super::plain_name(label), name);
+        }
+        assert_eq!(super::plain_name(&"x".repeat(64)).len(), 40);
+    }
+
     use cctui_server_accounts::routes::gateway::UsageContext;
     use chrono::{Duration, Utc};
     use serde_json::json;

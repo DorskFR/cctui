@@ -553,7 +553,8 @@ same for every app; the plugin only says what the app is called and looks like.
   worker key can. Lending needs a sign-in in a browser, with a passkey or
   Cloudflare Access: a key that lies in a file, like the terminal client's, says
   whose it is and not that the person is there. As such a key can add a passkey
-  made by a program, a passkey counts from its seventh day on. Taking back is open
+  made by a program, a passkey added with a key counts from its seventh day on, and
+  the person gets a notice; one added right after a sign-in that counts does at once. Taking back is open
   to all of the person's keys.
 - **Other plugins**: one with `web`, `styles` or a `backend` answers in the person's
   page and could lend there. While a plugin with `lend` is installed, installing,

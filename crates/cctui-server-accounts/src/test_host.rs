@@ -208,4 +208,5 @@ impl AccountsHost for Host {
     fn passkeys(&self) -> Option<&crate::relying_party::Passkeys> {
         None
     }
+    fn passkey_added_with_a_key(&self, _: Uuid, _: &str) {}
 }

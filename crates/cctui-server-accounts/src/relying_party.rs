@@ -13,6 +13,7 @@ use sqlx::PgPool;
 
 use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::key_authority::{Provisioner, lock_caller};
+use cctui_server_kernel::step_up;
 
 pub const SESSION_KIND: &str = "passkey";
 
@@ -279,14 +280,21 @@ impl CredentialStore for PgCredentials<'_> {
             self.refused.store(true, Ordering::Relaxed);
             return Err(Refused.into());
         }
+        let vouched = match &self.holder {
+            Some((caller, _)) => step_up::vouches(self.pool, caller.key_id).await?,
+            None => false,
+        };
         let id = sqlx::query_scalar(
-            "INSERT INTO webauthn_credentials (user_id, credential_id, passkey, label) \
-             VALUES ($1, $2, $3, $4) RETURNING id",
+            "INSERT INTO webauthn_credentials (user_id, credential_id, passkey, label, counts_from) \
+             VALUES ($1, $2, $3, $4, now() + CASE WHEN $5 THEN 0 ELSE $6::int END * interval '1 day') \
+             RETURNING id",
         )
         .bind(user)
         .bind(passkey.cred_id().as_slice())
         .bind(serde_json::to_value(passkey)?)
         .bind(label)
+        .bind(vouched)
+        .bind(i32::try_from(step_up::PASSKEY_DAYS)?)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
