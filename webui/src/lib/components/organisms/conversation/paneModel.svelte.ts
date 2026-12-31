@@ -2,6 +2,7 @@ import { untrack } from 'svelte';
 import { useQueryClient } from '@tanstack/svelte-query';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import type { AgentEvent } from '@bindings/AgentEvent';
+import type { SendFollowup } from '@bindings/SendFollowup';
 import {
 	endpoints,
 	useConversation,
@@ -261,6 +262,13 @@ export class PaneModel extends PaneInputsHolder {
 			restoreDraft: (text) => this.composer?.restoreDraft(text)
 		});
 	}
+
+	/** Sends what the composer of `from` had begun, wherever the view is now. */
+	sendFrom = (from: string, body: string, dictated?: boolean, followup?: SendFollowup) => {
+		const stays = from === this.id || (this.line.members.has(from) && this.line.members.has(this.id));
+		if (stays) this.stream.sendBody(body, dictated, followup);
+		else this.stream.sendElsewhere(from, body, dictated, followup);
+	};
 
 	#effects() {
 		$effect(() => {

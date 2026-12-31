@@ -312,6 +312,7 @@
 					supportsAttachments={p.supportsAttachments}
 					scroll={p.scroll}
 					onsend={(body, dictated, followup) => stream.sendBody(body, dictated, followup)}
+					onsendfrom={p.sendFrom}
 					stageFiles={(files) => actions.stageFiles(id, files)}
 					onNewFromScript={() => onNewFromScript?.(session)}
 					onFork={harnessForks ? fork.openDialog : undefined}

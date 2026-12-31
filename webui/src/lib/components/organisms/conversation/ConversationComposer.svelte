@@ -49,7 +49,7 @@
 	import { scheduleBody } from './scheduleBody';
 	import { coldSendItems, scheduleMenuItems } from './scheduleMenu';
 	import { parseCustom, toLocalInput } from './scheduleTimes';
-	import { drafts, composerKey, DRAFT_ADDED, history as msgHistory } from '#lib/drafts.ts';
+	import { drafts, composerKey, DRAFT_ADDED, history as msgHistory, sentFromMessage } from '#lib/drafts.ts';
 	import { serverDrafts } from '#lib/serverDrafts.ts';
 	import { HistoryNav } from '#lib/historyNav.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
@@ -78,7 +78,8 @@
 		voiceEnabled = false,
 		live,
 		onvoicelive,
-		carriesDraft = () => false
+		carriesDraft = () => false,
+		onsendfrom = (_, ...message) => onsend(...message)
 	}: {
 		session: SessionListItem;
 		archived: boolean;
@@ -88,6 +89,9 @@
 		scroll: ScrollController;
 		// Send a final message body (text + any appended staged-attachment paths).
 		onsend: (body: string, dictated?: boolean, followup?: SendFollowup) => void;
+		/** The same for the session `from`, which an upload or a dictation began in:
+		 *  the view may show another one by the time it is done. */
+		onsendfrom?: (from: string, body: string, dictated?: boolean, followup?: SendFollowup) => void;
 		// Upload staged attachments, returning their absolute paths.
 		stageFiles: (files: File[]) => Promise<{ paths: string[] }>;
 		onNewFromScript: () => void;
@@ -276,13 +280,14 @@
 			toasts.error(att.error);
 			return;
 		}
+		const from = session.id;
 		const out = await scheduleBody(
 			text,
 			(t) => att.stage(t, stageFiles),
-			(body) => scheduledActions.schedule(body, at)
+			(body) => scheduledActions.schedule(body, at, shows(from) ? session.id : from)
 		);
 		if (!out.ok) {
-			if (out.restore !== null) input = out.restore;
+			if (out.restore !== null && shows(from)) input = out.restore;
 			if (out.error) toasts.error(m.composer_schedule_failed({ message: errMessage(out.error) }));
 			return;
 		}
@@ -291,7 +296,7 @@
 				when: formatTimestamp(at, 'datetime')
 			})
 		);
-		clearSent(text);
+		clearSent(text, from, text);
 	}
 
 	function scheduleCustom() {
@@ -322,12 +327,20 @@
 		else void send();
 	}
 
-	function clearSent(text: string, id = session.id) {
-		if (text) msgHistory.push(id, text);
-		input = '';
-		revealed = new Set();
-		resetHistoryNav();
-		drafts.clear(composerKey(id));
+	/** Whether what was begun in `from` still belongs to the session shown. */
+	const shows = (from: string) => from === session.id || carriesDraft(from, session.id);
+
+	/** `words` stood in the field of `from` when they were sent. What was typed
+	 *  since stays, and so does the field of another session. */
+	function clearSent(sent: string, from: string, words: string) {
+		if (sent) msgHistory.push(from, sent);
+		if (shows(from)) {
+			const now = input.trimStart();
+			if (now.startsWith(words)) input = now.slice(words.length).trimStart();
+			revealed = new Set();
+			resetHistoryNav();
+		}
+		sentFromMessage(from, words);
 	}
 
 	/** Start the follow-up with the draft as its instruction. Staged files are
@@ -355,12 +368,12 @@
 			if (body === null) return;
 			const out = await launchFollowup(source, body, reason, endpoints.followup);
 			if (out.status === 'queued') {
-				clearSent(body, source);
+				clearSent(body, source, text);
 				toasts.info(m.composer_followup_queued_toast({ machine }));
 				return;
 			}
 			if (out.status !== 'accepted') {
-				if (body !== text) input = body;
+				if (body !== text && shows(source)) input = body;
 				if (out.status === 'in_progress') toasts.info(m.followup_thread_in_progress());
 				else
 					toasts.error(
@@ -370,7 +383,7 @@
 					);
 				return;
 			}
-			clearSent(body, source);
+			clearSent(body, source, text);
 			onfollowupstarted?.(out.followup, body, reason);
 		} finally {
 			launching = false;
@@ -462,10 +475,12 @@
 			return false;
 		}
 		const files = [...att.files];
+		const from = session.id;
 		const body = await att.stage(text, stageFiles);
 		if (body === null) return false;
 		att.drop(files);
-		sendText(body, true);
+		onsendfrom(from, body, true);
+		msgHistory.push(from, body);
 		return true;
 	}
 
@@ -543,8 +558,13 @@
 			toasts.error(att.error);
 			return;
 		}
+		if (att.files.length === 0) return sendBody(text, followup);
+		const from = session.id;
+		const dictated = dictatedDraft;
 		const body = await att.stage(text, stageFiles);
-		if (body !== null) sendBody(body, followup);
+		if (!body) return;
+		onsendfrom(from, body, dictated, followup);
+		clearSent(body, from, text);
 	}
 
 	// Hand the final body off to the parent's send orchestration, then clear the
@@ -552,7 +572,7 @@
 	function sendBody(text: string, followup: SendFollowup) {
 		if (!text || archived) return;
 		onsend(text, dictatedDraft, followup);
-		clearSent(text);
+		clearSent(text, session.id, text);
 	}
 
 	// On touch/mobile, a bare Enter should insert a newline (the on-screen
