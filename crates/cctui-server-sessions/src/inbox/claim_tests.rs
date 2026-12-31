@@ -296,6 +296,26 @@ async fn a_turn_without_an_end_holds_nothing_for_ever() {
     }
 }
 
+/// A question sends no events while it waits, so its session goes inactive and looks cut off.
+#[tokio::test]
+async fn an_open_prompt_holds_everything_however_long_it_waits() {
+    const QUIET: &str = "WITH old AS (UPDATE stream_events \
+             SET created_at = now() - interval '3 hours' WHERE session_id = $1) \
+         UPDATE sessions SET status = 'inactive', tempo = 'blocked', agent_state = 'blocked', \
+             last_heartbeat = now() - interval '3 hours' WHERE id = $1";
+    let Some(pool) = pool("inbox_quiet_prompt").await else { return };
+    let (lane, sid) = lane_with_events(&pool, "quiet-prompt", &["a webhook"]).await;
+    queue_the_users_message_and_a_wake(&pool, lane, &sid).await;
+    exec(&pool, CALLS_A_TOOL, &sid).await;
+    exec(&pool, OPENS_A_PROMPT, &sid).await;
+    exec(&pool, QUIET, &sid).await;
+    assert!(!claimable(&pool, lane).await, "it would dismiss the question");
+    assert!(claim_batch(&pool, lane).await.unwrap().is_empty());
+
+    exec(&pool, CLOSES_IT, &sid).await;
+    assert!(claimable(&pool, lane).await, "answered: nothing is lost");
+}
+
 #[tokio::test]
 async fn a_scheduled_message_waits_until_the_machine_of_its_session_is_back() {
     const BACK: &str = "UPDATE sessions SET status = 'active', ended_at = NULL, end_reason = NULL \
