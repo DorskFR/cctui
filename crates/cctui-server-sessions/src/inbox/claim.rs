@@ -250,6 +250,7 @@ pub async fn claim_lanes(
 ///
 /// Of a session that asks the user something, only the events that need not
 /// wait for the answer.
+/// A new batch says something else than the one its events were in, so it takes no command over.
 const CLAIM_BATCH_SQL: &str = concat!(
     "WITH due AS ( \
         SELECT e.id, e.seq, e.batch_id FROM inbox_events e \
@@ -275,6 +276,7 @@ const CLAIM_BATCH_SQL: &str = concat!(
         FOR UPDATE SKIP LOCKED) \
     UPDATE inbox_events e \
     SET status = 'claimed', batch_id = COALESCE(e.batch_id, $3), claim_token = $5, \
+        command_id = CASE WHEN e.batch_id IS NOT NULL THEN e.command_id END, \
         next_attempt_at = now() + $4::bigint * interval '1 second' \
     FROM pick WHERE e.id = pick.id \
     RETURNING e.seq, e.user_id, e.source, e.body, e.sealed_body, e.parent_session_id, \

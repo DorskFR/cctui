@@ -208,7 +208,9 @@ pub async fn reply<S: SessionsContext>(
                     crate::turn_dedupe::release(state.pool(), session_id, batch_id, token).await;
             }
             match err {
-                crate::bus::BusError::Timeout => Outcome::RetryKept(err.to_string()),
+                crate::bus::BusError::Timeout | crate::bus::BusError::Unanswered => {
+                    Outcome::RetryKept(err.to_string())
+                }
                 err => Outcome::Retry(err.to_string()),
             }
         }

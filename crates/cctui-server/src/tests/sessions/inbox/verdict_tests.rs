@@ -1,5 +1,6 @@
 use cctui_proto::adapter::{AdapterCommand, AdapterEvent};
 use cctui_proto::ws::DaemonFrameDown;
+use cctui_server_kernel::bus::BusError;
 use cctui_server_kernel::context::KernelContext;
 use cctui_server_sessions::routes::daemon::events::relay::on_relay_event;
 use tokio::sync::mpsc::Receiver;
@@ -205,6 +206,95 @@ async fn a_refused_reply_goes_back_to_retry_and_releases_its_turn() {
     assert_eq!(same_turn, turn, "the retry keeps its turn");
     assert_ne!(again, command);
     assert_eq!(lane.row().await.verdict.as_deref(), Some("awaiting"));
+}
+
+/// Another server that holds the connection: it passes the frame on and answers too late.
+struct Late(tokio::sync::mpsc::UnboundedSender<DaemonFrameDown>);
+
+#[async_trait::async_trait]
+impl cctui_server_kernel::bus::Transport for Late {
+    async fn forward_daemon(&self, _: Uuid, frame: DaemonFrameDown) -> Result<(), BusError> {
+        self.0.send(frame).unwrap();
+        Err(BusError::Unanswered)
+    }
+    async fn forward_dispatcher(
+        &self,
+        d: Uuid,
+        _: cctui_proto::ws::DispatcherFrameDown,
+    ) -> Result<(), BusError> {
+        Err(BusError::NoDispatcher(d))
+    }
+    async fn request_daemon(
+        &self,
+        m: Uuid,
+        _: cctui_server_kernel::bus::DaemonRequest,
+    ) -> Result<cctui_server_kernel::bus::DaemonResponse, BusError> {
+        Err(BusError::NoDaemon(m))
+    }
+    async fn request_dispatcher(
+        &self,
+        d: Uuid,
+        _: Uuid,
+        _: cctui_proto::ws::DispatcherFrameDown,
+    ) -> Result<cctui_proto::ws::DispatcherFrameUp, BusError> {
+        Err(BusError::NoDispatcher(d))
+    }
+    fn relay(&self, _: &cctui_server_kernel::bus::BusEvent) {}
+    async fn session_elsewhere(&self, _: &str) -> bool {
+        false
+    }
+}
+
+fn reply_in(frame: DaemonFrameDown) -> (Uuid, Uuid) {
+    let DaemonFrameDown::Command { command, .. } = frame else { panic!("not a command") };
+    match *command {
+        AdapterCommand::Reply { command_id, turn_id, .. } => command_id.zip(turn_id).unwrap(),
+        other => panic!("not a reply: {other:?}"),
+    }
+}
+
+/// The daemon knows a repeat by its command: under another one the agent reads it twice.
+#[tokio::test]
+async fn a_reply_another_server_took_without_answering_goes_out_again_as_the_same_one() {
+    let Some(mut lane) = Fixture::seed("inbox_verdict_unanswered").await else { return };
+    let (tx, mut elsewhere) = tokio::sync::mpsc::unbounded_channel();
+    let own_bus = lane.state.bus.clone();
+    lane.state.bus = cctui_server_kernel::bus::Bus::new(Box::new(Late(tx)));
+    lane.deliver().await;
+    let (command, turn) = reply_in(elsewhere.try_recv().expect("the other server took it"));
+    let row = lane.row().await;
+    assert_eq!((row.status.as_str(), row.attempts), ("pending", 1));
+
+    lane.state.bus = own_bus;
+    lane.exec(DUE_NOW).await;
+    lane.deliver().await;
+    let again = lane.handed().expect("sent again");
+    assert_eq!(again, (command, turn));
+
+    // Its daemon restarted in the middle of it and never takes that one again.
+    lane.verdict_on(&lane.state, command, false).await;
+    lane.exec(DUE_NOW).await;
+    lane.deliver().await;
+    let (other, same_turn) = lane.handed().expect("and again");
+    assert_ne!(other, command);
+    assert_eq!(same_turn, turn);
+    lane.verdict_on(&lane.state, other, true).await;
+    assert_eq!(lane.row().await.verdict.as_deref(), Some("confirmed"));
+}
+
+#[tokio::test]
+async fn a_new_batch_takes_no_command_of_an_old_one_over() {
+    let Some(mut lane) = Fixture::seed("inbox_verdict_new_batch").await else { return };
+    let old = Uuid::new_v4();
+    sqlx::query("UPDATE inbox_events SET command_id = $2 WHERE lane_id = $1")
+        .bind(lane.lane)
+        .bind(old)
+        .execute(&lane.state.pool)
+        .await
+        .unwrap();
+    lane.deliver().await;
+    let (command, _) = lane.handed().expect("delivered");
+    assert_ne!(command, old, "the daemon would take it for what it had before");
 }
 
 /// A message sent from the page belongs to no inbox batch. Refused by the daemon, its retry under
