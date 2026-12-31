@@ -620,6 +620,7 @@ async fn an_answer_that_reached_nobody_leaves_the_prompt_open() {
             request_id: "ab#perm1".into(),
             behavior: "allow".into(),
             option_id: None,
+            require_bound: false,
         },
     )
     .await;

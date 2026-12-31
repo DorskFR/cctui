@@ -850,6 +850,53 @@ async fn a_socket_refuses_an_answer_to_a_settled_permission() {
 }
 
 #[tokio::test]
+async fn a_permission_can_require_capability_on_the_receiving_daemon() {
+    let Some(mut w) = world("permission_capability").await else { return };
+    let key = w.client().await;
+    let (own, _) = w.started(&key).await;
+    let mut ws = w.socket(&w.person).await.expect("admitted");
+    let bus = &w.state.bus;
+    let first = bus.machine_conn(w.machine).expect("original daemon");
+    bus.note_bound_permission_requests(first);
+
+    let replacement = Uuid::new_v4();
+    let (tx, mut received) = tokio::sync::mpsc::channel(4);
+    bus.register_exclusive_daemon(w.machine, replacement, tx);
+    bus.bind_session_conn(&own, replacement);
+    cctui_server_sessions::open_prompts::raise(
+        &w.state,
+        ServerEvent::PermissionRequest {
+            session_id: own.clone(),
+            request_id: "card".into(),
+            tool_name: "Bash".into(),
+            description: String::new(),
+            input_preview: String::new(),
+            options: Vec::new(),
+        },
+    )
+    .await;
+    let decision = json!({
+        "type": "permission_response", "session_id": own,
+        "request_id": "card", "behavior": "allow", "require_bound": true
+    });
+    let error = ws.refusal(decision.clone()).await;
+    assert_eq!(error, "permission_unbound");
+    assert!(received.try_recv().is_err());
+    assert!(w.commands.try_recv().is_err());
+    assert!(w.state.permission_store.read().await.find(&own, "card").is_some());
+
+    bus.note_bound_permission_requests(replacement);
+    ws.send(decision).await;
+    let frame =
+        tokio::time::timeout(Duration::from_secs(10), received.recv()).await.unwrap().unwrap();
+    assert!(matches!(frame, DaemonFrameDown::Command { command, .. }
+        if matches!(*command, AdapterCommand::PermissionResponse { request_id, allow: true, .. }
+            if request_id == "card")));
+    assert!(w.commands.try_recv().is_err());
+    w.gone().await;
+}
+
+#[tokio::test]
 async fn a_clients_socket_hears_and_drives_only_its_own_sessions() {
     let Some(mut w) = world("client_key_socket").await else { return };
     let key = w.client().await;

@@ -834,6 +834,9 @@ pub enum TuiCommand {
         behavior: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         option_id: Option<String>,
+        // Refuse unless the receiving daemon has advertised bound permission requests.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        require_bound: bool,
     },
 }
 

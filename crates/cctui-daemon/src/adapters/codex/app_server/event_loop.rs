@@ -1874,7 +1874,7 @@ done
                         first = Some(request_id);
                     }
                     AdapterEvent::PermissionResolved { request_id, .. } => {
-                        resolved = Some(request_id)
+                        resolved = Some(request_id);
                     }
                     _ => {}
                 }

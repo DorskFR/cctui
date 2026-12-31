@@ -138,6 +138,8 @@ pub enum BusError {
     NoDispatcher(Uuid),
     #[error("daemon channel closed")]
     Closed,
+    #[error("permission_unbound")]
+    PermissionUnbound,
     #[error("peer disconnected before replying")]
     Disconnected,
     #[error("timed out waiting for the daemon")]
@@ -1140,6 +1142,29 @@ impl Bus {
         }
         .instrument(span)
         .await
+    }
+
+    /// Deliver only on a connection that advertised bound permissions. A peer
+    /// channel cannot be verified here, so an unverified route is refused.
+    pub async fn command_bound_permission(
+        &self,
+        machine: Uuid,
+        session_id: &str,
+        frame: DaemonFrameDown,
+    ) -> Result<(), BusError> {
+        let tx = self
+            .routable_session_channel(machine, session_id)
+            .await
+            .ok_or(BusError::PermissionUnbound)?;
+        let verified = self.inner.conns.iter().any(|entry| {
+            entry.value().1.same_channel(&tx)
+                && self.inner.bound_permission_requests.contains_key(entry.key())
+        });
+        if !verified {
+            return Err(BusError::PermissionUnbound);
+        }
+        let (frame, span) = traced(machine, frame);
+        self.deliver(tx, frame).instrument(span).await
     }
 
     /// [`Self::request_daemon`] for a round-trip that belongs to ONE session.

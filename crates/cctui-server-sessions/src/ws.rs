@@ -844,7 +844,13 @@ pub async fn on_permission_response<S: SessionsContext>(
     ctx: &AuthContext,
     response: TuiCommand,
 ) -> Result<(), &'static str> {
-    let TuiCommand::PermissionResponse { session_id, request_id, behavior, option_id } = response
+    let TuiCommand::PermissionResponse {
+        session_id,
+        request_id,
+        behavior,
+        option_id,
+        require_bound,
+    } = response
     else {
         return Err("Expected a permission response");
     };
@@ -864,11 +870,20 @@ pub async fn on_permission_response<S: SessionsContext>(
         b.starts_with("allow") || b == "accept" || b == "approved"
     };
     let parked = take_permission(state.permission_store(), &session_id, &request_id).await?;
-    if !crate::open_prompts::deliver(state, session_id, request_id, allow, option_id, parked).await
-    {
-        return Err("Permission response could not be delivered");
-    }
-    Ok(())
+    crate::open_prompts::deliver(
+        state,
+        session_id,
+        request_id,
+        allow,
+        option_id,
+        parked,
+        require_bound,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::bus::BusError::PermissionUnbound => "permission_unbound",
+        _ => "Permission response could not be delivered",
+    })
 }
 
 /// The consumer span of a session-mutating client frame, continuing the
