@@ -17,6 +17,7 @@ import {
 	scheduledLaunchPatch,
 	spawnOutcomeFromEnd,
 	streamListPatch,
+	turnIdOf,
 	type AccountUsageEvent,
 	type CommandOutcome,
 	type FollowupFailed,
@@ -404,6 +405,7 @@ export class WsClient {
 	private ingestStream(sid: string, ev: AgentEvent) {
 		this.streams.appendEvent(sid, ev);
 		this.texts.settle(sid, ev);
+		this.delivery.arrived(sid, [turnIdOf(ev)]);
 		const patch = streamListPatch(sid, ev);
 		if (patch) this.listPatchCbs.emit(patch);
 	}
@@ -588,6 +590,7 @@ export class WsClient {
 
 	spokenHistory(id: string, events: readonly AgentEvent[]) {
 		this.spoken.history(id, events);
+		this.delivery.arrived(id, events.map(turnIdOf));
 	}
 
 	/** Start relaying a session's live terminal. Idempotent — the

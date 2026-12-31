@@ -1,9 +1,11 @@
 //! The daemon's `CommandResult` settles a reply, not the dispatch `Ok`.
 //!
 //! The batch is stamped with its command id before the send, since the verdict
-//! can beat the settle and reach any replica. A batch with no verdict is never
-//! resent. One whose send failed is, and the daemon may have it all the same: it
-//! goes out under the same command, which the daemon gives to the agent once.
+//! can beat the settle and reach any replica. A batch with no verdict
+//! goes out again only when its connection turns out to have been dead
+//! ([`crate::unanswered`]). One whose send failed is retried here, and the daemon
+//! may have it all the same: it goes out under the same command, which the daemon
+//! gives to the agent once.
 
 use std::time::Duration;
 
@@ -17,7 +19,7 @@ use crate::outbox::Retry;
 pub const UNCONFIRMED_AFTER: Duration = Duration::from_mins(10);
 
 pub const UNCONFIRMED: &str =
-    "the daemon never confirmed this delivery; it was not resent automatically";
+    "the daemon never confirmed this delivery; it may still arrive when its machine reconnects";
 
 pub const REFUSED: &str = "the daemon refused the reply";
 

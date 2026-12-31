@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const SID = 's1';
 const stored = () => JSON.parse(localStorage.getItem(`cctui_unsent_${SID}`) ?? '[]') as { text: string }[];
 
+type Result = Promise<{ ok: boolean; error?: string; timedOut?: boolean }>;
 /** A page: its own modules, the browser's storage. */
-async function page(open: boolean, result: Promise<{ ok: boolean; error?: string }> = new Promise(() => {})) {
+async function page(open: boolean, result: Result | (() => Result) = new Promise(() => {})) {
 	vi.resetModules();
 	const { DeliveryTracker } = await import('./delivery');
 	const { unsent } = await import('./unsent');
@@ -18,7 +19,7 @@ async function page(open: boolean, result: Promise<{ ok: boolean; error?: string
 		},
 		connect: () => {},
 		forceReconnect: () => {},
-		awaitCommand: () => result as never
+		awaitCommand: () => (typeof result === 'function' ? result() : result) as never
 	});
 	return { tracker, unsent, frames, link };
 }
@@ -69,6 +70,44 @@ describe('an option picked without a connection', () => {
 		await vi.advanceTimersByTimeAsync(60_000);
 		expect(frames).toHaveLength(1);
 		expect(tracker.deliverySnapshot(SID).failed.get(1)).toBe(why);
+	});
+});
+
+describe('a message the machine never answered', () => {
+	const NEVER = { ok: false, timedOut: true };
+	it('is not shown as sent, and is red when it is refused after all', async () => {
+		const answers = [Promise.resolve(NEVER), Promise.resolve({ ok: false, error: 'gone' })];
+		const { tracker, frames } = await page(true, () => answers.shift() ?? new Promise(() => {}));
+		tracker.trackedSend(SID, 'ship it', 5, undefined, 'turn-1');
+		tracker.resolveAck({ client_msg_id: frames[0].cid as string, ok: true, command_id: 'c' } as never);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(tracker.deliverySnapshot(SID).retrying.has(5)).toBe(true);
+	});
+
+	it('is handed over until the transcript shows it', async () => {
+		const answers = [Promise.resolve(NEVER)];
+		const { tracker, frames } = await page(true, () => answers.shift() ?? new Promise(() => {}));
+		tracker.trackedSend(SID, 'ship it', 5, undefined, 'turn-1');
+		tracker.resolveAck({ client_msg_id: frames[0].cid as string, ok: true, command_id: 'c' } as never);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(tracker.deliverySnapshot(SID).handed?.has(5)).toBe(true);
+		tracker.arrived(SID, [null, 'another']);
+		expect(tracker.deliverySnapshot(SID).pending.has(5)).toBe(true);
+		tracker.arrived(SID, ['turn-1']);
+		expect(tracker.deliverySnapshot(SID).pending.size).toBe(0);
+		expect(frames).toHaveLength(1);
+	});
+
+	it('goes out as a new one when the daemon restarted in the middle of it', async () => {
+		const why = 'the daemon restarted while it was delivering this message';
+		const { tracker, frames } = await page(true, Promise.resolve({ ok: false, error: why }));
+		tracker.trackedSend(SID, 'ship it', 5, undefined, 'turn-1');
+		tracker.resolveAck({ client_msg_id: frames[0].cid as string, ok: true, command_id: 'c' } as never);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(frames).toHaveLength(1);
+		expect(tracker.deliverySnapshot(SID).failed.get(5)).toBe(why);
+		tracker.retryNow(SID, 5);
+		expect(frames[1].turnId).not.toBe('turn-1');
 	});
 });
 

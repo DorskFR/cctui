@@ -207,7 +207,14 @@ async fn handle_message<S: SessionsContext>(
     // if the dispatch succeeded and released if it did not, because a message
     // the daemon refused has to be dispatchable by the retry.
     let mut claimed = None;
-    let command_id = uuid::Uuid::new_v4();
+    // Every attempt at a turn is one command: a server that was too slow to answer may have
+    // handed the first to the daemon all the same.
+    let command_id = turn_id.map_or_else(uuid::Uuid::new_v4, |turn_id| {
+        crate::turn_dedupe::repeatable_id(
+            &session_id,
+            &format!("{turn_id}{}", uuid::Uuid::new_v4()),
+        )
+    });
     if let Some(turn_id) = turn_id {
         let pool = state.pool();
         match crate::turn_dedupe::claim_for(pool, &session_id, turn_id, command_id).await {
@@ -228,7 +235,7 @@ async fn handle_message<S: SessionsContext>(
             Err(e) => tracing::warn!(%e, %session_id, "claiming the turn failed"),
         }
     }
-    let (content, taken) = if picked.is_none() {
+    let (content, taken) = if picked.as_ref().is_none_or(|p| p.options.is_none()) {
         crate::cold_hold::fold(state, &session_id, content).await
     } else {
         (content, crate::cold_hold::Taken::default())
@@ -278,6 +285,9 @@ fn reply_content(content: String, dictated: bool) -> String {
 ///
 /// A command that wakes the session first withdraws a stop still owed to it. It
 /// is owed again when the command reached no daemon: the session is as it was.
+///
+/// A reply that went out is kept until its result: see [`crate::unanswered`]. One that
+/// did not is its caller's to send again.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn send_tracked<S: SessionsContext>(
     state: &S,
@@ -290,7 +300,15 @@ pub async fn send_tracked<S: SessionsContext>(
         && crate::owed_stops::withdraw(state.pool(), session_id).await;
     let session = Some(session_id.to_owned());
     crate::commands::track_command(state.pending_commands(), command_id, session, None);
+    let reply = matches!(command, Reply { .. }).then(|| crate::commands::SentReply {
+        session_id: session_id.to_owned(),
+        command: command.clone(),
+        sent: std::time::Instant::now(),
+    });
     let sent = crate::bus::dispatch(state, session_id, command).await;
+    if let Some(reply) = reply.filter(|_| sent.is_err()) {
+        crate::commands::keep_reply(state.pending_commands(), command_id, reply);
+    }
     if owed && matches!(sent, Err(crate::bus::BusError::NoDaemon(_))) {
         crate::owed_stops::note(state.pool(), &[session_id.to_owned()]).await;
     }
@@ -326,9 +344,10 @@ pub fn dispatched(command_id: uuid::Uuid) -> (StatusCode, Json<cctui_proto::api:
     (StatusCode::ACCEPTED, Json(sent))
 }
 
-/// The options a person picked, and the prompt they picked them in.
+/// The answer a person gave in a prompt's card.
 pub struct Picked {
-    pub options: Vec<Vec<usize>>,
+    /// `None`: they typed it.
+    pub options: Option<Vec<Vec<usize>>>,
     /// `None` from a client that doesn't say, or of a prompt without one.
     pub prompt_id: Option<String>,
 }
@@ -346,8 +365,7 @@ pub async fn dispatch_reply_as<S: SessionsContext>(
     turn_id: Option<uuid::Uuid>,
     command_id: uuid::Uuid,
 ) -> Result<(), crate::bus::BusError> {
-    let (ask_picks, prompt_id) = picked.map(|p| (p.options, p.prompt_id)).unzip();
-    let prompt_id = prompt_id.flatten();
+    let (ask_picks, prompt_id) = picked.map(|p| (p.options, p.prompt_id)).unwrap_or_default();
     let started = std::time::Instant::now();
     let spoken = cctui_proto::injected::is_spoken_prompt(&content);
     // Re-minted gateway env lets a reply-driven cold-resume of a hibernated
@@ -764,7 +782,8 @@ async fn on_message<S: SessionsContext>(
         }
     }
     let id = session_id.clone();
-    let picked = ask_picks.map(|options| Picked { options, prompt_id });
+    let answers = ask_picks.is_some() || prompt_id.is_some();
+    let picked = answers.then_some(Picked { options: ask_picks, prompt_id });
     let sent =
         handle_message(state, event_tx, session_id, content, client_msg_id, picked, turn_id).await;
     if let Some(turn) = sent_by_key.filter(|_| !sent) {

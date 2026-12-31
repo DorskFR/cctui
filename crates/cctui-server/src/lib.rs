@@ -1429,6 +1429,9 @@ fn spawn_reaper_sweeps(state: &AppState) {
     if Task::AutoRedeem.enabled(features) {
         spawn_sweep(state, "auto_redeem", |state| async move { auto_redeem::sweep(&state).await });
     }
+    spawn_sweep(state, "unanswered_replies", |state| async move {
+        cctui_server_sessions::unanswered::sweep(&state).await;
+    });
     spawn_sweep(state, "open_prompts", |state| async move {
         cctui_server_sessions::open_prompts::sweep(&state).await;
     });

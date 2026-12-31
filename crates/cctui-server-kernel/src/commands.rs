@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cctui_proto::adapter::AdapterCommand;
 use dashmap::DashMap;
 use uuid::Uuid;
 
@@ -26,9 +27,30 @@ pub struct PendingCommand {
     /// Consumed only when the spawn fails.
     pub spawn: Option<FailedSpawnRow>,
     pub at: Instant,
+    /// To be sent again when its connection turns out to have been dead.
+    pub reply: Option<SentReply>,
+}
+
+/// A reply its daemon took, and when it was last sent.
+#[derive(Debug, Clone)]
+pub struct SentReply {
+    pub session_id: String,
+    pub command: AdapterCommand,
+    pub sent: Instant,
 }
 
 pub const PENDING_COMMAND_TTL: Duration = Duration::from_mins(10);
+
+/// How long a reply without an answer is kept. Shorter than a daemon remembers the ids it has had,
+/// which is two hours: after that a repeat would reach the agent a second time.
+pub const UNANSWERED_REPLY_TTL: Duration = Duration::from_mins(90);
+
+impl PendingCommand {
+    fn expired(&self, now: Instant) -> bool {
+        let ttl = if self.reply.is_some() { UNANSWERED_REPLY_TTL } else { PENDING_COMMAND_TTL };
+        now.duration_since(self.at) >= ttl
+    }
+}
 
 /// A daemon's verdict on a command, handed to a request still waiting for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,8 +126,34 @@ pub fn track_command(
     spawn: Option<FailedSpawnRow>,
 ) {
     let now = Instant::now();
-    map.retain(|_, c| now.duration_since(c.at) < PENDING_COMMAND_TTL);
-    map.insert(command_id, PendingCommand { session_id, spawn, at: now });
+    map.retain(|_, c| !c.expired(now));
+    map.insert(command_id, PendingCommand { session_id, spawn, at: now, reply: None });
+}
+
+/// Keeps a tracked reply that went out. One that was answered meanwhile is tracked no more.
+pub fn keep_reply(map: &DashMap<Uuid, PendingCommand>, command_id: Uuid, reply: SentReply) {
+    if let Some(mut pending) = map.get_mut(&command_id) {
+        pending.reply = Some(reply);
+    }
+}
+
+/// The kept replies without an answer, in the order they were sent.
+#[must_use]
+pub fn unanswered(map: &DashMap<Uuid, PendingCommand>) -> Vec<(Uuid, SentReply)> {
+    let now = Instant::now();
+    let mut kept: Vec<(Uuid, SentReply)> = map
+        .iter()
+        .filter(|c| !c.expired(now))
+        .filter_map(|c| c.reply.clone().map(|reply| (*c.key(), reply)))
+        .collect();
+    kept.sort_by_key(|(_, reply)| reply.sent);
+    kept
+}
+
+pub fn sent_again(map: &DashMap<Uuid, PendingCommand>, command_id: Uuid, at: Instant) {
+    if let Some(reply) = map.get_mut(&command_id).as_mut().and_then(|c| c.reply.as_mut()) {
+        reply.sent = at;
+    }
 }
 
 #[cfg(test)]
