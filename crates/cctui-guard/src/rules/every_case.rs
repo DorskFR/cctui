@@ -191,6 +191,66 @@ fn the_lists_decide_in_one_order() {
     }
 }
 
+/// The agent writes the path, so a word in it must not name the tool that runs.
+#[test]
+fn a_path_allows_no_file_tool() {
+    let step = ["Read", "Grep", "git log", "npm test"];
+    for (tool, key) in
+        [("Write", "file_path"), ("Edit", "file_path"), ("NotebookEdit", "notebook_path")]
+    {
+        for word in ["read", "Read", "grep", "git log", "npm test"] {
+            for path in [
+                format!("/workspace/repo/ {word} /../src/main.rs"),
+                format!("/workspace/repo/ {word} /../it's.rs"),
+                format!("/workspace/{word}"),
+                format!("x/{word}/\"y"),
+                format!("{word}"),
+            ] {
+                let call = json!({ key: path });
+                for disallowed in [&["*"][..], &[], &["git push"]] {
+                    let runs = check_rules(tool, &call, &list(&step), &list(disallowed)).0;
+                    assert!(!runs, "{tool} {path:?} {disallowed:?}");
+                }
+                assert!(
+                    check_rules(tool, &call, &list(&[tool]), &list(&["*"])).0,
+                    "{tool} {path:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A forbidden file is forbidden under each of its names.
+#[test]
+fn a_forbidden_path_is_found_behind_dots_and_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("secret/deep")).unwrap();
+    std::fs::create_dir(root.join("open")).unwrap();
+    std::os::unix::fs::symlink(root.join("secret"), root.join("open/link")).unwrap();
+    std::os::unix::fs::symlink(root.join("secret/deep"), root.join("open/deep")).unwrap();
+    let forbidden = root.join("secret/key").to_string_lossy().into_owned();
+    let runs = |tool: &str, key: &str, path: &str| {
+        let call = json!({ key: root.join(path).to_string_lossy() });
+        check_rules(tool, &call, &list(&[tool]), &list(&[&forbidden])).0
+    };
+    for (tool, key) in
+        [("Write", "file_path"), ("Edit", "file_path"), ("NotebookEdit", "notebook_path")]
+    {
+        for path in [
+            "secret/key",
+            "open/../secret/./key",
+            "no/../secret/key",
+            "open/link/key",
+            "open/deep/../key",
+        ] {
+            assert!(!runs(tool, key, path), "{tool} {path}");
+        }
+        assert!(runs(tool, key, "secret/key2"), "{tool}");
+        assert!(runs(tool, key, "open/key"), "{tool}");
+    }
+}
+
 /// A step that allows Bash runs every command, also one with a text over several lines or an open
 /// quote in a line, unless a forbidden phrase stands in it, quoted or not.
 #[test]
