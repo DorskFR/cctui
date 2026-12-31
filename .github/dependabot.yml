@@ -10,6 +10,9 @@ updates:
     open-pull-requests-limit: 5
     cooldown:
       default-days: 7
+      # A tag younger than that is left out of the comparison, ours included:
+      # the newest of the rest is offered then, a step back.
+      exclude: [kagi]
     groups:
       cargo-minor-patch:
         update-types: [minor, patch]
@@ -27,15 +30,24 @@ updates:
     open-pull-requests-limit: 5
     cooldown:
       default-days: 7
+      exclude: ["@dorsk/kagi"]
     groups:
       webui-minor-patch:
         update-types: [minor, patch]
     ignore:
       - dependency-name: "@opentelemetry/*"
         update-types: ["version-update:semver-major"]
+      # Many releases a day since 2.0 and 20 times the size, for one call.
+      # Look again once it has been quiet for a month.
+      - dependency-name: html-to-image
+        update-types: ["version-update:semver-major"]
+      # svelte-check calls TypeScript 7 experimental and needs one more package for it.
+      # Take it when svelte-check needs none.
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
-    directory: "/"
+    directories: ["/", "/.github/actions/*"]
     schedule:
       interval: weekly
       day: monday
