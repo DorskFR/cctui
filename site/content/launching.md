@@ -68,6 +68,8 @@ A schedule starts a new session again and again with the same prompt.
 
 A run that asks for a permission waits until you answer.
 
+An agent can propose a schedule. It takes effect when you approve it under **Needs you**, see [CctuiSchedule](/mcp-tools/#cctuischedule).
+
 ## Webhooks
 
 A webhook lets another service start a session with an HTTP request, for example an issue tracker. The server must be reachable from that service.

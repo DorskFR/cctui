@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Badge, Icon, Menu, type MenuItem } from '@dorsk/tsumikit';
+	import { Badge, Icon, type IconName, Menu, type MenuItem } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import { hasFeature } from '#lib/features.svelte.ts';
 	import { offeredSections, STARTED_BY, type Section, type StartedBy } from '../../../routes/sessions/sessions.logic';
@@ -18,6 +18,8 @@
 		mine: m.sessions_started_mine,
 		scheduled: m.sessions_started_scheduled
 	};
+
+	const STARTED_ICON: Record<StartedBy, IconName> = { all: 'users', mine: 'user', scheduled: 'clock' };
 
 	const options = $derived(offeredSections(hasFeature));
 	const count = $derived(options.filter((o) => sections.has(o.value)).length);
@@ -43,7 +45,7 @@
 		...(hasFeature('automation')
 			? STARTED_BY.map((by) => ({
 					label: STARTED[by](),
-					icon: by === 'scheduled' ? ('clock' as const) : by === 'mine' ? ('user' as const) : undefined,
+					icon: STARTED_ICON[by],
 					pressed: startedBy === by,
 					keepOpen: true,
 					onselect: () => (startedBy = by),

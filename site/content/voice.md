@@ -75,9 +75,11 @@ Commands work in English and French. If it is not clear who you mean, cctui asks
 
 Other sessions can speak up after a few seconds of silence. Turn this off with **Let others speak up** in the bubble menu. They also stay silent during your [quiet hours](/notifications/#quiet-hours-and-the-hourly-cap).
 
-Only one device has the voice. If you start it on your phone, the computer stops, with a button to take it back.
+Only one device has the voice. If you start it on your phone, the computer stops, with a button to take it back. Your other pages show **In a call on …**, with a button that ends the call there.
 
 ## Stop a reply
+
+**Stop reading** above the message field silences the reply on every page. The agent works on, and its next answer is read as usual.
 
 Say "stop", "wait" or "hold on" while a reply is read, and nothing else: the reading stops at once. In French, say "arrête" or "attends". The list is yours to change under **Stop words**. This works with **Interrupt by talking** off too: then the agent works on, and its next answer is read again. A word that the reply itself is saying does not stop it.
 

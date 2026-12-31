@@ -63,7 +63,7 @@ These are the defaults for browser push, ntfy and email. In-app is always **Now*
 | **System alert**         | The daemon of a machine keeps restarting                 | Now          |
 | **Limit reset expiring** | A usage reset you can claim expires within days          | Now          |
 
-If you have no session open anywhere, **Approval** is sent at once.
+If nobody is at an open session, **Approval**, **Needs input** and **Session stuck** are sent at once. You count as there while the page is visible and you used it in the last five minutes, or while you talk in a voice call on it.
 
 ![The table with a cell for each kind and channel](shot:notification-matrix)
 
@@ -84,6 +84,6 @@ CCTUI_SMTP_URL=smtps://<user>:<password>@mail.example.com:465
 CCTUI_SMTP_FROM=cctui@example.com
 ```
 
-`CCTUI_NTFY_URL` and `CCTUI_NTFY_TOKEN` together add a fixed ntfy topic. It belongs to one user, the oldest active one, which is usually the built-in `admin`. It gets only the notifications of that user and those that belong to nobody. It appears in the endpoints of that user as **Set by the server**. `CCTUI_NTFY_URL` contains the topic, for example `https://ntfy.example.com/cctui`. Other users add their own topics in the settings.
+`CCTUI_NTFY_URL` and `CCTUI_NTFY_TOKEN` together add a fixed ntfy topic. It belongs to one user, the oldest active one, which is usually the built-in `admin`. It gets only the notifications of that user and those that belong to nobody. It appears in the endpoints of that user as **Set by the server**. `CCTUI_NTFY_URL` contains the topic, for example `https://ntfy.example.com/cctui`. Other users add their own topics in the settings. On this topic, a notice that waits for you holds its title, the name of the session and a button that opens it. It has no text of the agent and no button that acts.
 
 Saving an ntfy access token needs `CCTUI_VAULT_KEY`, see [Configuration](/configuration/).

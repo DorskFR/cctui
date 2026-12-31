@@ -4,13 +4,13 @@ title: Conversation
 description: Read what an agent does, write to it, stop it, and continue its work in another session.
 ---
 
-The conversation shows one session: what you wrote, what the agent answered, and the tools it used. It updates while the agent works. You can write at any time, also from another device.
+The conversation shows one session: what you wrote, what the agent answered, and the tools it used. It updates while the agent works. For sessions on an account of cctui, you see an answer while the model writes it. You can write at any time, also from another device.
 
 ![A conversation with text, a tool call, a diff and the message field](shot:conversation)
 
 ## Read the transcript
 
-Text, thinking, tool calls and their results appear in order. File edits are shown as diffs. Older messages load when you scroll up.
+Text, thinking, tool calls and their results appear in order. File edits are shown as diffs. Older messages load when you scroll up. Tap the status above the message field, such as **Idle**, for the list of what happened in the session.
 
 The buttons **Assistant**, **User** and **Tools** above the transcript show or hide these messages. **Filters** has the full list of message types. Calls to MCP tools and system markers are hidden at first, so switch them on there if something seems to be missing.
 

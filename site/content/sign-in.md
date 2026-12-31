@@ -50,7 +50,8 @@ The [Quick start](/) signs you in as `admin` and enrolls the computer for that u
 | Token that an admin creates with **New token** | Until revoked                 | Like a key, with the scopes of the user        |
 | Browser session after a passkey                | 30 days, or until you log out | Created when you sign in                       |
 | Device login                                   | 30 days                       | The terminal client                            |
-| Machine key                                    | Until revoked                 | One daemon. It never holds `admin` or `enroll` |
+| Program key                                    | Until the day you choose, a year at most | A program. It starts sessions with one profile, on one machine, in one folder, and sees only those |
+| Machine key                                    | Until revoked                 | One daemon. It never holds `admin` or `enroll`. It starts sessions only in the mode **Ask**, and cannot write to sessions or change settings, drafts, schedules or webhooks |
 | Dispatcher key                                 | Until revoked                 | One dispatcher                                 |
 
 You create your own keys in **Settings › Accounts**, in the section **Profile**. A key never holds more than your account and your current sign-in. An admin creates keys in **Settings › Users & keys**, for everybody and also for themselves.
@@ -107,7 +108,7 @@ The code works for 10 minutes. You can also enter it in **Settings › Accounts 
 
 ## Take access away
 
-Only an admin can do this, except for the key of your browser and your own passkeys.
+You can revoke your own keys and machines in **Settings › Accounts**, and remove your own passkeys. The rest needs an admin.
 
 | You want to                  | Do this                                                                                             |
 | ---------------------------- | --------------------------------------------------------------------------------------------------- |
