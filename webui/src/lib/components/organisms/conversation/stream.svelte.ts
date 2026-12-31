@@ -553,6 +553,19 @@ export class ConversationStream {
 		this.#opts.invalidateSessions();
 	}
 
+	/** To a session this view has left: its files were on their way up when it
+	 *  did. The bubble waits there, as that of any message on its way. */
+	sendElsewhere(id: string, text: string, dictated = false, followup: SendFollowup = 'auto') {
+		if (!text) return;
+		const turn_id = newTurnId();
+		const ts = Date.now();
+		ws.recordOptimistic(id, { type: 'reply', content: dictated ? dictatedPrompt(text) : text, ts, turn_id });
+		traceSend('ui.message.send', { 'cctui.session_id': id, 'cctui.dictated': dictated }, () =>
+			ws.trackedSend(id, text, ts, undefined, turn_id, dictated || undefined, followup)
+		);
+		this.#opts.invalidateSessions();
+	}
+
 	// Re-send a failed message manually (resets the auto-retry counter). The
 	// optimistic echo keeps its `ts`, so the bubble stays put.
 	retryFailed(ts: number) {

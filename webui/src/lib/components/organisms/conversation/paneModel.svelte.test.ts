@@ -3,6 +3,7 @@ import { flushSync } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import { setCapabilitiesForTest } from '#lib/features.svelte.ts';
+import { ws } from '#lib/ws.svelte.ts';
 import { PaneModel, type PaneInputs } from './paneModel.svelte';
 import pane from '../ConversationPane.svelte?raw';
 
@@ -171,5 +172,24 @@ describe('pane effects track only the props they read', () => {
 		expect(pane).toContain('const p = new PaneModel({\n\t\tget opened() {');
 		expect(pane).toContain('get focusSeq() {');
 		expect(pane).toContain('get highlight() {');
+	});
+});
+
+describe('a message begun in a session the pane has left', () => {
+	it('goes to that session, one of the shown session as ever', () => {
+		const { props, pane } = build();
+		const shown = vi.spyOn(pane.stream, 'sendBody').mockReturnValue(undefined);
+		const tracked = vi.spyOn(ws, 'trackedSend').mockReturnValue(true);
+		pane.sendFrom('s1', 'here');
+		expect(shown).toHaveBeenCalledWith('here', undefined, undefined);
+		expect(tracked).not.toHaveBeenCalled();
+		props.opened = session({ id: 's2' });
+		flushSync();
+		pane.sendFrom('s1', 'with a picture', false, 'never');
+		expect(shown).toHaveBeenCalledTimes(1);
+		expect(tracked.mock.calls.map((c) => [c[0], c[1], c[6]])).toEqual([['s1', 'with a picture', 'never']]);
+		expect(ws.bufferedEvents('s1').at(-1)).toMatchObject({ type: 'reply', content: 'with a picture' });
+		expect(ws.bufferedEvents('s2')).toEqual([]);
+		tracked.mockRestore();
 	});
 });
