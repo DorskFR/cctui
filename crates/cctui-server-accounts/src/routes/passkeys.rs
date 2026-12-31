@@ -97,7 +97,7 @@ fn passkey_error(error: kagi::Error) -> AppError {
         }
         E::NotFound => (StatusCode::NOT_FOUND, "no such passkey".to_owned()),
         E::Config(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
-        other @ (E::Store(_) | E::Internal(_) | E::Webauthn(_)) => {
+        other @ (E::Challenge | E::Store(_) | E::Internal(_) | E::Webauthn(_)) => {
             tracing::error!("passkeys failed: {other}");
             (StatusCode::INTERNAL_SERVER_ERROR, "passkeys failed".to_owned())
         }
