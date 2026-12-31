@@ -553,6 +553,11 @@ export class ConversationStream {
 		);
 	}
 
+	/** The turn ended without saying so: it failed, or the session died in it. */
+	turnLost() {
+		this.working = false;
+	}
+
 	#began() {
 		this.working = true;
 		this.lastAgentAt = Date.now();

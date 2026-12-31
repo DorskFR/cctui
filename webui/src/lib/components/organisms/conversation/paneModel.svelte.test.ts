@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import { setCapabilitiesForTest } from '#lib/features.svelte.ts';
 import { ws } from '#lib/ws.svelte.ts';
-import { PaneModel, type PaneInputs } from './paneModel.svelte';
+import { PaneModel, TURN_LOST_MS, type PaneInputs } from './paneModel.svelte';
 import pane from '../ConversationPane.svelte?raw';
 
 // Real query hooks evaluate their key thunks while the model's fields initialise.
@@ -112,6 +112,54 @@ describe('pane model construction', () => {
 		expect(p.session.id).toBe('s1');
 		expect(p.archived).toBe(false);
 		expect(p.viewKey).toBe('s1');
+	});
+});
+
+describe('a turn that ends without saying so', () => {
+	const row = (bucket: 'working' | 'done') => session({ bucket } as Partial<SessionListItem>);
+	const wait = (ms: number) => {
+		vi.advanceTimersByTime(ms);
+		flushSync();
+	};
+	function midTurn() {
+		vi.useFakeTimers();
+		const { props, pane } = build();
+		props.opened = row('working');
+		pane.stream.working = true;
+		flushSync();
+		return { props, pane };
+	}
+	afterEach(() => vi.useRealTimers());
+
+	it('is over once the list has said so for a while and nothing came', () => {
+		const { props, pane } = midTurn();
+		wait(TURN_LOST_MS * 4);
+		expect(pane.stream.working).toBe(true);
+		props.opened = row('done');
+		flushSync();
+		wait(TURN_LOST_MS - 1);
+		expect(pane.stream.working).toBe(true);
+		wait(1);
+		expect(pane.stream.working).toBe(false);
+	});
+
+	it('goes on while something comes, and while a message is on its way', () => {
+		const { props, pane } = midTurn();
+		props.opened = row('done');
+		flushSync();
+		wait(TURN_LOST_MS - 1);
+		pane.stream.lastAgentAt = 5;
+		flushSync();
+		wait(TURN_LOST_MS - 1);
+		expect(pane.stream.working).toBe(true);
+		pane.stream.pendingReplies = new Set([1]);
+		flushSync();
+		wait(TURN_LOST_MS * 4);
+		expect(pane.stream.working).toBe(true);
+		pane.stream.pendingReplies = new Set();
+		flushSync();
+		wait(TURN_LOST_MS);
+		expect(pane.stream.working).toBe(false);
 	});
 });
 
