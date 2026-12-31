@@ -622,10 +622,17 @@ impl DueTimer {
     /// put off: whether the daemon has it already is not always known.
     #[must_use]
     pub fn wake_id(&self) -> uuid::Uuid {
-        let set_for = self.first_due_at.unwrap_or(self.due_at);
-        let what = format!("timer:{}", set_for.timestamp_micros());
-        crate::turn_dedupe::repeatable_id(&self.id, &what)
+        wake_id(&self.id, self.set_for())
     }
+
+    fn set_for(&self) -> DateTime<Utc> {
+        self.first_due_at.unwrap_or(self.due_at)
+    }
+}
+
+fn wake_id(session_id: &str, set_for: DateTime<Utc>) -> uuid::Uuid {
+    let what = format!("timer:{}", set_for.timestamp_micros());
+    crate::turn_dedupe::repeatable_id(session_id, &what)
 }
 
 #[tracing::instrument(target = "otel", skip_all)]
@@ -713,6 +720,8 @@ async fn settle(
                  + CASE WHEN sent_wake = $3 THEN 0 ELSE 1 END, \
              timer_at = NULLIF(timer_at, $2), \
              timer_prompt = CASE WHEN timer_at = $2 THEN NULL ELSE timer_prompt END, \
+             first_due_at = CASE WHEN timer_at = $2 THEN $5 ELSE first_due_at END, \
+             put_off_to = CASE WHEN timer_at = $2 THEN NULL ELSE put_off_to END, \
              sent_wake = $3, sent_prompt = $4 \
          WHERE session_id = $1",
     )
@@ -720,6 +729,7 @@ async fn settle(
     .bind(timer.due_at)
     .bind(woken.then_some(wake))
     .bind(woken.then_some(timer.prompt.as_str()))
+    .bind(timer.set_for())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -756,6 +766,90 @@ pub async fn wake_refused(
     command_id: uuid::Uuid,
 ) -> sqlx::Result<bool> {
     try_again(pool, Some(machine_id), command_id).await
+}
+
+/// How long a daemon may take to say that a wake arrived.
+const UNHEARD_SECS: i32 = 120;
+
+/// The daemon of `machine_id` has given `command_id` to its agent. A wake among
+/// them is not sent again.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn wake_arrived(
+    pool: &sqlx::PgPool,
+    machine_id: uuid::Uuid,
+    command_id: uuid::Uuid,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE session_timers t SET first_due_at = NULL FROM sessions s \
+         WHERE s.id = t.session_id AND s.machine_uuid = $1 AND t.sent_wake = $2 \
+           AND t.timer_at IS NULL",
+    )
+    .bind(machine_id)
+    .bind(command_id)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// Sets the timer of a wake again that went into a connection already dead.
+///
+/// Nothing says that it arrived, neither its daemon nor the transcript. It keeps
+/// its id, by which a daemon that has it after all gives it to the agent once,
+/// so daemons from before they kept such a ledger are left out: `session_purge`
+/// came after it. The timer waits for the machine like any other.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn rearm_lost(pool: &sqlx::PgPool) -> sqlx::Result<u64> {
+    let unheard: Vec<(String, uuid::Uuid, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT t.session_id, t.sent_wake, t.first_due_at \
+           FROM session_timers t \
+           JOIN dispatched_turns d ON d.session_id = t.session_id AND d.turn_id = t.sent_wake \
+           JOIN sessions s ON s.id = t.session_id \
+           JOIN machines m ON m.id = s.machine_uuid \
+          WHERE t.timer_at IS NULL AND t.first_due_at IS NOT NULL AND t.sent_prompt IS NOT NULL \
+            AND d.claimed_at < now() - make_interval(secs => $1) \
+            AND m.session_purge \
+            AND s.status <> 'archived' \
+            AND (s.ended_at IS NULL OR s.end_reason IN ('daemon_lost', 'machine_offline')) \
+            AND NOT EXISTS (SELECT 1 FROM stream_events e \
+                             WHERE e.session_id = t.session_id AND e.event_type = 'message' \
+                               AND e.created_at > d.claimed_at - interval '10 seconds' \
+                               AND e.payload->'metadata'->>'keepalive' = 'true')",
+    )
+    .bind(f64::from(UNHEARD_SECS))
+    .fetch_all(pool)
+    .await?;
+    let mut set = 0;
+    for (session_id, wake, set_for) in unheard {
+        // The time belongs to another timer.
+        if wake_id(&session_id, set_for) != wake {
+            continue;
+        }
+        let mut tx = pool.begin().await?;
+        let again = sqlx::query(
+            "UPDATE session_timers \
+             SET timer_at = now(), put_off_to = now(), timer_prompt = sent_prompt, \
+                 timer_ticks = GREATEST(timer_ticks - 1, 0), sent_wake = NULL, sent_prompt = NULL \
+             WHERE session_id = $1 AND sent_wake = $2 AND timer_at IS NULL \
+               AND first_due_at IS NOT NULL",
+        )
+        .bind(&session_id)
+        .bind(wake)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if again == 0 {
+            continue;
+        }
+        sqlx::query("DELETE FROM dispatched_turns WHERE session_id = $1 AND turn_id = $2")
+            .bind(&session_id)
+            .bind(wake)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        tracing::warn!(%session_id, %wake, "a wake was never heard of, its timer is set again");
+        set += again;
+    }
+    Ok(set)
 }
 
 /// Sets the timer of a refused wake again, a little later each time, unless the
@@ -829,6 +923,9 @@ async fn usage_of<S: SessionsContext>(state: &S, session_id: &str) -> Vec<Vec<Us
 
 #[tracing::instrument(target = "otel", skip_all)]
 async fn sweep_timers<S: SessionsContext>(state: &S) {
+    if let Err(e) = rearm_lost(state.pool()).await {
+        tracing::warn!("looking for lost wakes failed: {e}");
+    }
     let timers = match due_timers(state.pool()).await {
         Ok(t) => t,
         Err(e) => {

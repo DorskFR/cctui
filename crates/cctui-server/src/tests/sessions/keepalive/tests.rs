@@ -199,6 +199,96 @@ async fn a_wake_that_is_put_off_keeps_its_id_and_a_new_timer_gets_its_own() {
     cleanup(pool, user, &timer.id).await;
 }
 
+/// Sends `timer` into a connection nobody reads, two minutes before now.
+async fn sent_unheard(state: &crate::state::AppState, timer: &super::DueTimer, ledger: bool) {
+    // Gone with its connection by the time the machine is back.
+    let before = crate::state::AppState::for_test(state.pool.clone());
+    let mut rx = connect(&before, &timer.id).await;
+    super::send_timer(&before, timer).await;
+    assert_eq!(replies(&mut rx), [Some(timer.wake_id())]);
+    for sql in [
+        "UPDATE dispatched_turns SET claimed_at = now() - interval '3 minutes' WHERE session_id = $1",
+        "UPDATE sessions SET status = 'ended', ended_at = now(), end_reason = 'daemon_lost' \
+         WHERE id = $1",
+    ] {
+        sqlx::query(sql).bind(&timer.id).execute(&state.pool).await.unwrap();
+    }
+    sqlx::query(
+        "UPDATE machines SET session_purge = $2 \
+         WHERE id = (SELECT machine_uuid FROM sessions WHERE id = $1)",
+    )
+    .bind(&timer.id)
+    .bind(ledger.then_some(true))
+    .execute(&state.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_wake_lost_with_its_connection_goes_out_again_under_its_id() {
+    let Some(state) = state("keepalive_timer_lost").await else { return };
+    let pool = &state.pool;
+    let (user, timer) = due(pool, "keepalive-lost").await;
+    let wake = timer.wake_id();
+    sent_unheard(&state, &timer, true).await;
+    assert_eq!(stored(pool, &timer.id).await, (None, None, 1));
+
+    super::rearm_lost(pool).await.unwrap();
+    let again = read(pool, &timer.id).await;
+    assert_eq!(
+        (again.prompt.as_str(), again.wake_id(), again.timer_ticks),
+        ("look again", wake, 0)
+    );
+
+    // The machine is back.
+    sqlx::query(
+        "UPDATE sessions SET status = 'active', ended_at = NULL, end_reason = NULL WHERE id = $1",
+    )
+    .bind(&timer.id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut rx = connect(&state, &timer.id).await;
+    super::send_timer(&state, &read(pool, &timer.id).await).await;
+    assert_eq!(replies(&mut rx), [Some(wake)]);
+    cleanup(pool, user, &timer.id).await;
+}
+
+#[tokio::test]
+async fn a_wake_that_arrived_or_whose_daemon_keeps_no_ledger_is_not_sent_again() {
+    let Some(state) = state("keepalive_timer_arrived").await else { return };
+    let pool = &state.pool;
+    for case in ["confirmed", "in the transcript", "no ledger"] {
+        let (user, timer) = due(pool, "keepalive-arrived").await;
+        sent_unheard(&state, &timer, case != "no ledger").await;
+        if case == "confirmed" {
+            let machine: uuid::Uuid =
+                sqlx::query_scalar("SELECT machine_uuid FROM sessions WHERE id = $1")
+                    .bind(&timer.id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            super::wake_arrived(pool, machine, timer.wake_id()).await.unwrap();
+        }
+        if case == "in the transcript" {
+            let mut payload = tick_payload();
+            super::observe_message(&state, &timer.id, &mut payload).await;
+            sqlx::query(
+                "INSERT INTO stream_events (session_id, event_type, payload) \
+                 VALUES ($1, 'message', $2)",
+            )
+            .bind(&timer.id)
+            .bind(payload)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        super::rearm_lost(pool).await.unwrap();
+        assert_eq!(stored(pool, &timer.id).await, (None, None, 1), "{case}");
+        cleanup(pool, user, &timer.id).await;
+    }
+}
+
 #[tokio::test]
 async fn a_wake_the_daemon_refuses_is_set_again() {
     let Some(state) = state("keepalive_timer_refused").await else { return };
