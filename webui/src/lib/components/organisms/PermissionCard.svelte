@@ -61,13 +61,15 @@
 			{#each options as o, i (i)}
 				<Button
 					variant={variant(o)}
-					data-approves={allows(o.kind) || undefined}
+					data-answers={allows(o.kind) ? 'approve' : 'refuse'}
 					onclick={() => onrespond(req.request_id, allows(o.kind), o.option_id)}>{o.name || o.kind}</Button
 				>
 			{/each}
 		{:else}
-			<Button variant="ghost" onclick={() => onrespond(req.request_id, false)}>{m.permission_deny()}</Button>
-			<Button variant="primary" data-approves onclick={() => onrespond(req.request_id, true)}
+			<Button variant="ghost" data-answers="refuse" onclick={() => onrespond(req.request_id, false)}
+				>{m.permission_deny()}</Button
+			>
+			<Button variant="primary" data-answers="approve" onclick={() => onrespond(req.request_id, true)}
 				>{m.permission_allow()}</Button
 			>
 		{/if}

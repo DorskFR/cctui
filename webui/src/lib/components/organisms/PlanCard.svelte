@@ -84,7 +84,7 @@
 			{#each OPTIONS as o (o.pick)}
 				<Button
 					variant={o.pick === 2 ? 'default' : 'primary'}
-					data-approves={o.pick === 2 ? undefined : true}
+					data-answers={o.pick === 2 ? 'refuse' : 'approve'}
 					onclick={() => choose(o)}
 				>
 					{o.label}
@@ -102,7 +102,7 @@
 						placeholder={m.plan_refine_prompt()}
 						bind:value={refineText}
 					/>
-					<Button variant="primary" disabled={!refineText.trim()} onclick={sendRefine}>{m.plan_send()}</Button>
+					<Button variant="primary" disabled={!refineText.trim()} data-answers="refuse" onclick={sendRefine}>{m.plan_send()}</Button>
 				</div>
 			{:else}
 				<Button variant="ghost" onclick={() => (refining = true)}>{m.plan_refine_prompt()}</Button>
