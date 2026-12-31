@@ -260,6 +260,15 @@ describe('a program key', () => {
 			expect(state.confirmClientKeyPurge).not.toHaveBeenCalled();
 		});
 
+		it('counts what the server counts where the list ends before it', () => {
+			state.purge = { ...(standing(null) as object), due: 640, deleting: 3, silent: 2 };
+			open(24, false);
+			expect(document.querySelector('[data-part="purge-goes"]')?.textContent).toBe(
+				m.client_purge_goes({ count: 645, pictures: 3 })
+			);
+			expect(document.querySelector('[data-part="purge-unlisted"]')).not.toBeNull();
+		});
+
 		it('can be switched off, and asks no second time once confirmed', async () => {
 			state.purge = standing('2026-12-20T00:00:00Z');
 			open(24, true);
