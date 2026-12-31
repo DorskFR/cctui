@@ -37,6 +37,9 @@
 
 	const goes = $derived((now?.sessions ?? []).filter((s) => s.state !== 'kept'));
 	const stays = $derived((now?.sessions ?? []).filter((s) => s.state === 'kept'));
+	/** The server's own number: it lists the latest sessions only. */
+	const going = $derived(now ? now.due + now.deleting + now.silent : 0);
+	const unlisted = $derived(!!now && going + now.kept > now.sessions.length);
 	const pictures = $derived(goes.reduce((n, s) => n + s.pictures, 0));
 	const name = (s: PurgeSession) => s.name ?? s.session_id.slice(0, 8);
 
@@ -100,8 +103,11 @@
 				</Text>
 				<section>
 					<Text as="p" size="sm" weight="semibold" data-part="purge-goes"
-						>{now.confirmed_at ? m.client_purge_goes_now({ count: goes.length, pictures }) : m.client_purge_goes({ count: goes.length, pictures })}</Text
+						>{now.confirmed_at ? m.client_purge_goes_now({ count: going, pictures }) : m.client_purge_goes({ count: going, pictures })}</Text
 					>
+					{#if unlisted}
+						<Text as="p" size="sm" tone="muted" data-part="purge-unlisted">{m.client_purge_latest({ count: now.sessions.length })}</Text>
+					{/if}
 					{@render rows(goes)}
 				</section>
 				{#if now.kept > 0}

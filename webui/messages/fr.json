@@ -2697,6 +2697,7 @@
 	"client_purge_on": "Confirmé : les sessions échues sont supprimées d’elles-mêmes.",
 	"client_purge_goes": "Seraient supprimées maintenant : {count} sessions, {pictures} images",
 	"client_purge_goes_now": "Échues ou en cours de suppression : {count} sessions, {pictures} images",
+	"client_purge_latest": "La liste et le nombre d'images ne couvrent que les {count} sessions actives en dernier.",
 	"client_purge_stays": "{count} restent",
 	"client_purge_deleting": "suppression en cours",
 	"client_purge_silent": "machine muette",

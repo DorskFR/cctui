@@ -2697,6 +2697,7 @@
 	"client_purge_on": "Confirmed: due sessions are deleted by themselves.",
 	"client_purge_goes": "Would be deleted now: {count} sessions, {pictures} pictures",
 	"client_purge_goes_now": "Due or being deleted: {count} sessions, {pictures} pictures",
+	"client_purge_latest": "The list and the number of pictures cover only the {count} sessions active last.",
 	"client_purge_stays": "{count} stay",
 	"client_purge_deleting": "being deleted",
 	"client_purge_silent": "machine silent",
