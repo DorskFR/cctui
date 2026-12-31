@@ -11,6 +11,9 @@ use cctui_crypto::redact::{UserLiterals, collect_user_literals};
 use cctui_server_kernel::bus::{Bus, SoFar, VoiceEvent};
 
 const MAX_USER_TEXT: usize = 16 * 1024;
+/// How claude-code opens the instructions of a forked helper. They follow its
+/// parent's whole conversation, beside a tool result.
+const FORK: &str = "<fork-boilerplate>";
 
 #[cfg(test)]
 use crate::gateway::proxy::teeable_request;
@@ -53,14 +56,15 @@ fn user_content(content: Option<&Value>) -> UserContent {
         Some(Value::String(s)) => UserContent::Text(s.clone()),
         Some(Value::Array(blocks)) => {
             let is = |b: &Value, kind: &str| b.get("type").and_then(Value::as_str) == Some(kind);
-            if blocks.iter().any(|b| is(b, "tool_result")) {
-                return UserContent::ToolResults;
-            }
             let texts: Vec<&str> = blocks
                 .iter()
                 .filter(|b| is(b, "text"))
                 .filter_map(|b| b.get("text").and_then(Value::as_str))
                 .collect();
+            if blocks.iter().any(|b| is(b, "tool_result")) {
+                let fork = texts.iter().find(|t| t.trim_start().starts_with(FORK));
+                return fork.map_or(UserContent::ToolResults, |t| UserContent::Text((*t).into()));
+            }
             UserContent::Text(texts.join("\n"))
         }
         _ => UserContent::Text(String::new()),
