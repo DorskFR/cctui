@@ -249,6 +249,9 @@ impl Driver {
         );
     }
 
+    /// How long the messages of the daemon before wait for the list of sessions.
+    pub(super) const LEFT_WAITS: std::time::Duration = std::time::Duration::from_mins(1);
+
     /// This daemon stops. What it has not begun to type is left to the next one, in its order.
     pub(super) async fn leave_waiting(&mut self) {
         const ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
@@ -279,6 +282,14 @@ impl Driver {
         };
         if tokio::time::timeout(ENDS_WITHIN, ended).await.is_err() {
             tracing::warn!("a waiting message did not end with the daemon");
+        }
+    }
+
+    /// The list of sessions tells most about where a message goes, but new messages
+    /// line up behind the left ones: a list that keeps failing must not hold them all.
+    pub(super) async fn after_poll(&mut self, events: &mpsc::Sender<AdapterEvent>, listed: bool) {
+        if listed || std::time::Instant::now() >= self.left_until {
+            self.deliver_left(events).await;
         }
     }
 
