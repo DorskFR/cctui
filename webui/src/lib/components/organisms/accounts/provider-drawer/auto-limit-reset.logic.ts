@@ -3,21 +3,18 @@
  *  default, and the default is off. */
 export type AutoLimitReset = {
 	enabled: boolean;
-	/** Codex: redeem once the 5h window is this used. */
-	used_pct: number;
-	/** Codex: redeem a credit expiring within this many hours regardless. */
-	expires_within_hours: number;
-	/** Claude: never redeem while the weekly window is at or past this. */
-	weekly_max_pct: number;
+	/** A reset that refills the week waits until this much of it is used. */
+	week_used_pct: number;
+	/** ...and is kept when the week starts anew sooner than this many days. */
+	week_days_left: number;
 };
 
 export const AUTO_LIMIT_RESET_KEY = 'auto_limit_reset';
 
 export const AUTO_LIMIT_RESET_DEFAULT: AutoLimitReset = {
 	enabled: false,
-	used_pct: 90,
-	expires_within_hours: 24,
-	weekly_max_pct: 80
+	week_used_pct: 95,
+	week_days_left: 1
 };
 
 const num = (v: unknown, fallback: number): number => {
@@ -31,9 +28,8 @@ export function readAutoLimitReset(settings: Record<string, unknown> | null | un
 	const r = raw as Record<string, unknown>;
 	return {
 		enabled: r.enabled === true,
-		used_pct: num(r.used_pct, AUTO_LIMIT_RESET_DEFAULT.used_pct),
-		expires_within_hours: num(r.expires_within_hours, AUTO_LIMIT_RESET_DEFAULT.expires_within_hours),
-		weekly_max_pct: num(r.weekly_max_pct, AUTO_LIMIT_RESET_DEFAULT.weekly_max_pct)
+		week_used_pct: num(r.week_used_pct, AUTO_LIMIT_RESET_DEFAULT.week_used_pct),
+		week_days_left: num(r.week_days_left, AUTO_LIMIT_RESET_DEFAULT.week_days_left)
 	};
 }
 
@@ -46,9 +42,8 @@ export function writeAutoLimitReset(
 	const { [AUTO_LIMIT_RESET_KEY]: _, ...rest } = settings;
 	const clean: AutoLimitReset = {
 		enabled: policy.enabled,
-		used_pct: num(policy.used_pct, AUTO_LIMIT_RESET_DEFAULT.used_pct),
-		expires_within_hours: num(policy.expires_within_hours, AUTO_LIMIT_RESET_DEFAULT.expires_within_hours),
-		weekly_max_pct: num(policy.weekly_max_pct, AUTO_LIMIT_RESET_DEFAULT.weekly_max_pct)
+		week_used_pct: num(policy.week_used_pct, AUTO_LIMIT_RESET_DEFAULT.week_used_pct),
+		week_days_left: num(policy.week_days_left, AUTO_LIMIT_RESET_DEFAULT.week_days_left)
 	};
 	const isDefault = (Object.keys(clean) as (keyof AutoLimitReset)[]).every(
 		(k) => clean[k] === AUTO_LIMIT_RESET_DEFAULT[k]

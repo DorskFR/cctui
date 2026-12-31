@@ -477,7 +477,7 @@ pub fn plan_claim(prior: Option<(String, String)>, fresh_key: String) -> ClaimPl
 const GRANT_REPEAT_SECS: f64 = 60.0;
 
 /// Whether upstream gives the grant `id` more than one use.
-fn holds_several_uses(status: &serde_json::Value, id: &str) -> bool {
+pub(crate) fn holds_several_uses(status: &serde_json::Value, id: &str) -> bool {
     let grants = status.pointer("/cedar_ember/grants").and_then(serde_json::Value::as_array);
     let named =
         |g: &&serde_json::Value| g.get("id").and_then(serde_json::Value::as_str) == Some(id);
