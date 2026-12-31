@@ -72,6 +72,14 @@ impl Ledger {
         None
     }
 
+    /// A reply the daemon before took, never gave to its agent and left to this one.
+    fn take_over(&mut self, id: Uuid, now: i64) {
+        self.entries.retain(|e| e.id != id);
+        self.entries.push(Entry { id, at: now, delivered: false });
+        self.ours.insert(id);
+        self.save();
+    }
+
     /// A reply that failed here may be sent again.
     fn settle(&mut self, id: Uuid, ok: bool) {
         self.held.remove(&id);
@@ -115,6 +123,10 @@ fn ledger() -> MutexGuard<'static, Ledger> {
 #[must_use]
 pub fn repeated(id: Uuid) -> Option<Repeat> {
     ledger().take(id, chrono::Utc::now().timestamp())
+}
+
+pub fn take_over(id: Uuid) {
+    ledger().take_over(id, chrono::Utc::now().timestamp());
 }
 
 /// How command `id`, if it is a reply, went.
@@ -179,6 +191,19 @@ mod tests {
         assert_eq!(ledger.take(id, 0), None);
         ledger.settle(id, false);
         assert_eq!(ledger.take(id, 1), None);
+    }
+
+    #[test]
+    fn a_reply_left_to_the_next_daemon_is_not_cut_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Some(dir.path().join("replies.json"));
+        let id = Uuid::new_v4();
+        assert_eq!(Ledger::open(store.clone()).take(id, 0), None);
+        let mut after = Ledger::open(store);
+        after.take_over(id, 1);
+        assert_eq!(after.take(id, 2), Some(Repeat::Working), "its result follows");
+        after.settle(id, true);
+        assert_eq!(after.take(id, 3), Some(Repeat::Delivered));
     }
 
     #[test]

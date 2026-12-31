@@ -72,11 +72,14 @@ impl Patience {
     }
 }
 
-/// The session was removed while a message stood in its input line. Reported as nothing: a sender
-/// told of a failure sends again, and would wake the session.
+/// The session was removed while a message waited for it, or the daemon stops. Reported as nothing:
+/// a sender told of a failure sends again, and would wake the session.
 #[derive(Debug, thiserror::Error)]
 #[error("the session was ended before it took the message")]
-pub(super) struct CalledOff;
+pub(super) struct CalledOff {
+    /// Nothing of the message is in the worker's input line.
+    pub(super) untyped: bool,
+}
 
 pub(super) struct LaneOutcome {
     pub(super) result: anyhow::Result<()>,
@@ -244,6 +247,44 @@ impl Driver {
             }
             .instrument(tracing::Span::current()),
         );
+    }
+
+    /// This daemon stops. What it has not begun to type is left to the next one, in its order.
+    pub(super) async fn leave_waiting(&mut self) {
+        const ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+        // A session that is being ended gets nothing any more.
+        let lanes =
+            self.lanes.busy.values_mut().filter(|lane| !lane.queue.iter().any(ends_session));
+        let queued = lanes.flat_map(|lane| lane.queue.drain(..));
+        let unread = std::iter::from_fn(|| self.commands.try_recv().ok());
+        for cmd in queued.chain(unread) {
+            if matches!(cmd, AdapterCommand::Reply { .. } | AdapterCommand::SendMessage { .. }) {
+                self.waiting_replies.keep(cmd, false);
+            }
+        }
+        // The ones that wait themselves hear of the end, and put theirs before these.
+        let mut waiting = self.lanes.busy.values().filter(|lane| lane.waiting).count();
+        let ended = async {
+            while waiting > 0 {
+                match self.lanes.done_rx.recv().await {
+                    Some(LaneDone { waiting: None, .. }) => waiting -= 1,
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        };
+        if tokio::time::timeout(ENDS_WITHIN, ended).await.is_err() {
+            tracing::warn!("a waiting message did not end with the daemon");
+        }
+    }
+
+    /// Delivers what the daemon before had not begun to type.
+    pub(super) async fn deliver_left(&mut self, events: &mpsc::Sender<AdapterEvent>) {
+        for cmd in self.waiting_replies.take() {
+            tracing::info!(command_id = ?cmd.command_id(), "a message waited since the daemon before");
+            crate::user_redact::note_command(&cmd);
+            self.route_command(events, cmd).await;
+        }
     }
 
     pub(super) async fn finish_lane(
