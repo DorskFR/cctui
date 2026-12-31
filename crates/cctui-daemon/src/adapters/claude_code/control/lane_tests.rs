@@ -454,6 +454,28 @@ async fn messages_not_typed_yet_are_delivered_by_the_next_daemon() {
     }
 }
 
+/// The Claude daemon answers, but its list fails: the messages wait for it a while, not for good.
+#[tokio::test]
+async fn left_messages_do_not_wait_for_a_list_that_keeps_failing() {
+    let (mut d, mut rx) = driver();
+    let ops = fake_daemon(&d, "nobody", Arc::default());
+    let session = live(&mut d, "fdfdfdfd");
+    let store = d.cfg.jobs_root.with_file_name("waiting-replies.json");
+    let (left, left_id) = reply(&session, "left behind");
+    std::fs::write(&store, serde_json::to_vec(&[left]).unwrap()).unwrap();
+    d.waiting_replies = Arc::new(super::waiting_replies::WaitingReplies::open(Some(store)));
+    let (new, new_id) = reply(&session, "a new one");
+    assert!(d.waiting_replies.behind(new).is_none(), "it lines up");
+
+    let events = d.events.clone();
+    d.after_poll(&events, false).await;
+    assert!(ops_for(&ops, "fdfdfdfd").is_empty(), "the next list may succeed");
+    d.left_until = Instant::now();
+    d.after_poll(&events, false).await;
+    assert_eq!(next_result(&mut d, &mut rx).await, left_id);
+    assert_eq!(next_result(&mut d, &mut rx).await, new_id);
+}
+
 /// An option picked in a card is a bare number: after a restart it could land on another question.
 #[tokio::test]
 async fn a_picked_option_does_not_wait_for_the_next_daemon() {

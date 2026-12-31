@@ -631,6 +631,8 @@ pub struct Driver {
     /// Until when no transcript is read, unless the server's resume marks come
     /// first (see [`MARKS_GRACE`]).
     marks_awaited: Option<Instant>,
+    /// Until when the messages of the daemon before wait for a poll that succeeds.
+    left_until: Instant,
     /// Connect edges from the supervisor (see [`Self::with_connected`]).
     connected: Option<tokio::sync::broadcast::Receiver<()>>,
     /// Authenticated server client + machine key for the launch-time gateway-env
@@ -1075,6 +1077,7 @@ impl Driver {
             fork_parent_by_short: ForkParents::default(),
             announced_meta: std::sync::Mutex::new(HashMap::new()),
             marks_awaited: None,
+            left_until: Instant::now() + Self::LEFT_WAITS,
             connected: None,
             server: None,
             machine_key: None,
@@ -1227,11 +1230,11 @@ impl Driver {
                 }
                 _ = watched_tick.tick(), if watched => self.tail_hurried().await,
                 _ = tick.tick() => {
-                    if let Err(err) = self.poll_once().await {
+                    let polled = self.poll_once().await;
+                    if let Err(err) = &polled {
                         tracing::debug!(%err, "claude daemon poll failed (will retry)");
-                    } else {
-                        self.deliver_left(&events).await;
                     }
+                    self.after_poll(&events, polled.is_ok()).await;
                     self.follow_files();
                     // Periodic reconciliation re-tail: catch up any
                     // transcript gap the forward-only tail left behind. Driven
