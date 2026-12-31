@@ -297,6 +297,37 @@ async fn finishing_goes_on_where_a_stopped_server_left_it() {
     .await;
 }
 
+/// The file has its last name already, and the database never heard of it.
+#[tokio::test]
+async fn an_upload_whose_commit_failed_is_finished_by_the_next_try() {
+    with_isolated_blobs("files_commit_failed", |pool| async move {
+        let who = seed(&pool).await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = leaked(BlobStore::File(dir.path().to_path_buf()));
+        let bench = Bench { pool: pool.clone(), store, user: who.user };
+        let bytes = payload(MB);
+        let id = bench.begin(MB).await;
+        bench.part(id, 1, MB, pieces(&bytes)).await.unwrap();
+        for sql in [
+            "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'the commit fails'; END $$",
+            "CREATE CONSTRAINT TRIGGER refuse AFTER UPDATE ON file_uploads \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.hash IS NOT NULL) \
+             EXECUTE FUNCTION refuse()",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        assert!(bench.finish(id).await.is_err());
+        sqlx::query("DROP TRIGGER refuse ON file_uploads").execute(&pool).await.unwrap();
+        assert_eq!(bench.finish(id).await.unwrap(), sha(&bytes));
+        assert_eq!(read_back(store, &sha(&bytes)).await, bytes);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "only the file stays");
+        sqlx::query("DROP FUNCTION refuse()").execute(&pool).await.unwrap();
+        forget(&pool, &[&who]).await;
+    })
+    .await;
+}
+
 /// Cancelled in the middle, cancelled when finished, forgotten in the middle,
 /// forgotten when finished, and parts whose row is gone: nothing stays.
 #[tokio::test]

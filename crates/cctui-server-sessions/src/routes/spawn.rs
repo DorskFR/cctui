@@ -207,6 +207,16 @@ pub fn or_sent(dispatched: Dispatched) -> Dispatched {
 }
 
 impl SpawnFailure {
+    /// The machine has not said yet how it takes the files.
+    fn not_known_yet(target: QueueTarget) -> Self {
+        let error = crate::upload_wire::NOT_KNOWN_YET.to_owned();
+        Self {
+            response: (StatusCode::SERVICE_UNAVAILABLE, Json(ApiError { error })),
+            queue: Some(target),
+            sent: None,
+        }
+    }
+
     #[must_use]
     pub fn message(&self) -> &str {
         &self.response.1.error
@@ -699,6 +709,10 @@ async fn profile_pins<S: SessionsContext>(state: &S, req: &SpawnRequest, uid: Uu
     pinned.unwrap_or_default().iter().map(Uuid::to_string).collect()
 }
 
+/// The files as the start carries them, and their rows.
+type Staged = (serde_json::Value, Vec<Uuid>);
+
+/// `None` when the machine has yet to say how it takes them.
 #[tracing::instrument(target = "otel", skip_all)]
 async fn stage_uploads<S: SessionsContext>(
     state: &S,
@@ -706,7 +720,7 @@ async fn stage_uploads<S: SessionsContext>(
     token_session_id: &str,
     uploads: Vec<cctui_proto::adapter::BootstrapFile>,
     raw_uploads: Vec<crate::uploads::RawUpload>,
-) -> Result<(serde_json::Value, Vec<Uuid>), (StatusCode, Json<ApiError>)> {
+) -> Result<Option<Staged>, (StatusCode, Json<ApiError>)> {
     // Must precede dispatch: nothing is staged yet, so a blob-store failure can
     // still fail the request instead of producing a session whose first message
     // references files the conversation can never re-read. Staged names are the
@@ -731,27 +745,26 @@ async fn stage_uploads<S: SessionsContext>(
     };
     let recorded_ids: Vec<Uuid> = recorded.iter().map(|a| a.id).collect();
     if uploads.is_empty() {
-        return Ok((serde_json::Value::Null, recorded_ids));
+        return Ok(Some((serde_json::Value::Null, recorded_ids)));
     }
     let encoded = crate::upload_wire::for_machine::<S>(state.pool(), machine, uploads, &recorded)
         .await
         .and_then(|uploads| {
-            serde_json::to_value(BootstrapUploads { uploads }).map_err(|e| {
+            let Some(uploads) = uploads else { return Ok(None) };
+            serde_json::to_value(BootstrapUploads { uploads }).map(Some).map_err(|e| {
                 tracing::error!("serializing bootstrap uploads: {e}");
                 AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "could not encode uploads")
             })
         });
-    match encoded {
-        Ok(bootstrap) => Ok((bootstrap, recorded_ids)),
-        Err(e) => {
-            if let Err(e) =
-                crate::routes::attachments::delete_attachments(state.pool(), &recorded_ids).await
-            {
-                tracing::warn!(session = %token_session_id, "undoing bootstrap attachments: {e}");
-            }
-            Err(e.into_parts())
-        }
+    if let Ok(Some(bootstrap)) = encoded {
+        return Ok(Some((bootstrap, recorded_ids)));
     }
+    if let Err(e) =
+        crate::routes::attachments::delete_attachments(state.pool(), &recorded_ids).await
+    {
+        tracing::warn!(session = %token_session_id, "undoing bootstrap attachments: {e}");
+    }
+    encoded.map(|_| None).map_err(AppError::into_parts)
 }
 
 #[tracing::instrument(target = "otel", skip_all)]
@@ -857,8 +870,11 @@ async fn execute_spawn<S: SessionsContext>(
         ..
     } = target;
     let BoundAccount { env, model, effort, permission_mode, account_choice } = bound;
-    let (bootstrap, recorded_ids) =
+    let staged =
         stage_uploads(state, machine_uuid, &token_session_id, uploads, raw_uploads).await?;
+    let Some((bootstrap, recorded_ids)) = staged else {
+        return Err(SpawnFailure::not_known_yet(QueueTarget { machine_uuid, owner }));
+    };
 
     let service_tier = spawn_service_tier(state, &adapter_id, req, &token_session_id).await;
     let spec_model = model.clone();
@@ -1710,6 +1726,14 @@ pub async fn stage_session_files<S: SessionsContext>(
         Ok((_, machine)) => {
             crate::upload_wire::for_machine::<S>(state.pool(), machine, parsed.files, &recorded)
                 .await
+                .and_then(|files| {
+                    files.ok_or_else(|| {
+                        AppError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            crate::upload_wire::NOT_KNOWN_YET,
+                        )
+                    })
+                })
         }
         // Said below, by the attempt itself.
         Err(_) => Ok(parsed.files),

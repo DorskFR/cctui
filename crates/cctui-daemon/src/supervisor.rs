@@ -637,8 +637,8 @@ impl Supervisor {
 
         let mut ping = tokio::time::interval(self.ping_interval);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Discard the immediate first tick — we just connected.
-        ping.tick().await;
+        // The first tick is due at once: the server learns what this daemon can do, and forgets
+        // what the one before it could.
         let mut report_changes = crate::harness_update::changes();
 
         // Last time we heard *anything* from the server (text frame or the
@@ -3647,6 +3647,43 @@ mod tests {
             .expect_err("a stalled upgrade must fail the connect");
         assert!(err.to_string().contains("did not complete within"), "{err}");
         stall.abort();
+    }
+
+    /// Until then the server knows only what the daemon before could do.
+    #[tokio::test]
+    async fn a_new_connection_begins_with_a_heartbeat() {
+        use futures_util::StreamExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            loop {
+                let msg = ws.next().await.unwrap().unwrap();
+                // Tests beside this one send through the same process.
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = msg
+                    && text.contains(r#""type":"heartbeat""#)
+                {
+                    // Open until it has been looked at: an end would come first now and then.
+                    return (text.to_string(), ws);
+                }
+            }
+        });
+        let supervisor = Supervisor::new(
+            ServerClient::new(format!("http://{addr}")),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let mut running: std::collections::HashMap<String, AdapterRunning> =
+            std::collections::HashMap::new();
+        let run =
+            supervisor.run_once(CancellationToken::new(), &mut running, &event_tx, &mut event_rx);
+        let (first, _open) = tokio::select! {
+            first = tokio::time::timeout(PING_INTERVAL / 4, first) => first.expect("at once").unwrap(),
+            _ = run => panic!("the connection ended"),
+        };
+        assert!(first.contains("blob_fetch"), "{first}");
     }
 
     /// A `ResumeMarks` archiving more jobs than the 64-deep command channel

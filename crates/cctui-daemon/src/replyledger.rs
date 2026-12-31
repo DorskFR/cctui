@@ -4,16 +4,18 @@
 //! under the same id. The agent must get it once, and the server its answer.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
-use cctui_proto::adapter::AdapterEvent;
+use cctui_proto::adapter::{AdapterCommand, AdapterEvent};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Well over how long a server goes on sending one again.
 const KEEP_SECS: i64 = 2 * 3600;
 const REMEMBERED: usize = 512;
+/// Beside the ledger: what a stopping daemon leaves to the next.
+pub const WAITING_REPLIES: &str = "waiting-replies.json";
 /// A start waits for its machine for 24 hours.
 const KEEP_START_SECS: i64 = 26 * 3600;
 
@@ -70,6 +72,17 @@ impl Ledger {
     fn open(store: Option<PathBuf>) -> Self {
         let entries = store.as_deref().map(crate::jsonfile::load).unwrap_or_default();
         Self { entries, store, ..Self::default() }
+    }
+
+    /// With the replies the daemon before left to this one: they are its own from the first
+    /// question on, however early a server asks.
+    fn of_replies(store: Option<PathBuf>, left: Option<&Path>) -> Self {
+        let mut ledger = Self::open(store);
+        let left: Vec<AdapterCommand> = left.map(crate::jsonfile::load).unwrap_or_default();
+        for id in left.iter().filter_map(AdapterCommand::command_id) {
+            ledger.take_over(id, chrono::Utc::now().timestamp());
+        }
+        ledger
     }
 
     /// `None` when `id` is new, and then remembered.
@@ -135,8 +148,12 @@ fn default_store(name: &str) -> Option<PathBuf> {
 }
 
 fn ledger() -> MutexGuard<'static, Ledger> {
-    static LEDGER: LazyLock<Mutex<Ledger>> =
-        LazyLock::new(|| Mutex::new(Ledger::open(default_store("replies.json"))));
+    static LEDGER: LazyLock<Mutex<Ledger>> = LazyLock::new(|| {
+        Mutex::new(Ledger::of_replies(
+            default_store("replies.json"),
+            default_store(WAITING_REPLIES).as_deref(),
+        ))
+    });
     LEDGER.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -217,6 +234,21 @@ mod tests {
         assert_eq!(ledger.take(cut, day), None);
         let mut after = Ledger::of_starts(store);
         assert_eq!(after.take(cut, day), Some(Repeat::Failed(START_CUT_SHORT)));
+    }
+
+    #[test]
+    fn a_reply_left_to_this_daemon_is_never_called_cut_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, left) = (dir.path().join("replies.json"), dir.path().join(WAITING_REPLIES));
+        let (waits, cut) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut before = Ledger::open(Some(store.clone()));
+        assert_eq!((before.take(waits, 0), before.take(cut, 0)), (None, None));
+        let reply = serde_json::json!([{ "kind": "reply", "local_id": "s", "text": "hello",
+            "command_id": waits }]);
+        std::fs::write(&left, reply.to_string()).unwrap();
+        let mut next = Ledger::of_replies(Some(store), Some(&left));
+        assert_eq!(next.take(waits, 1), Some(Repeat::Working), "its result is still to come");
+        assert_eq!(next.take(cut, 1), Some(Repeat::Failed(CUT_SHORT)));
     }
 
     #[test]

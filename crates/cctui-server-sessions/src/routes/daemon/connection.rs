@@ -215,6 +215,10 @@ impl<S: SessionsContext> Conn<S> {
         // stale entry exists, overwrite it (newest connection wins).
         // A replacement or downgraded daemon must advertise support again.
         state.auth_recovery_daemons().remove(&machine_id);
+        // Several daemons share that machine, and each says it at once.
+        if !self.shared {
+            super::heartbeat::record_blob_fetch(state.pool(), machine_id, None).await;
+        }
         if self.shared {
             state.bus().register_daemon(machine_id, self.id, tx.clone());
         } else {

@@ -1011,7 +1011,7 @@ impl Driver {
             .clone()
             .map_or_else(|| OffsetStore::open(None), |p| OffsetStore::open(Some(p)));
         let deferred_peer = peer_queue::PeerQueue::open(cfg.peer_queue_path.clone());
-        let beside = |path: &PathBuf| path.with_file_name("waiting-replies.json");
+        let beside = |path: &PathBuf| path.with_file_name(crate::replyledger::WAITING_REPLIES);
         let waiting_replies =
             waiting_replies::WaitingReplies::open(cfg.peer_queue_path.as_ref().map(beside));
         let kickstarter = Kickstarter::new(cfg.claude_bin.clone(), cfg.supervise_daemon);
@@ -1211,7 +1211,11 @@ impl Driver {
                     return Ok(());
                 }
                 Some(done) = self.lanes.done_rx.recv() => self.finish_lane(&events, done).await,
-                Some(cmd) = self.commands.recv() => self.route_command(&events, cmd).await,
+                Some(cmd) = self.commands.recv() => {
+                    if let Some(cmd) = self.waiting_replies.behind(cmd) {
+                        self.route_command(&events, cmd).await;
+                    }
+                }
                 edge = next_edge(connected.as_mut()), if connected.is_some() => {
                     // Lagged is an edge like any other; Closed only retires
                     // the arm (a closed receiver is ready forever).

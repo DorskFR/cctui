@@ -452,6 +452,7 @@ async fn elig_account(
 #[allow(clippy::too_many_lines)]
 async fn a_request_names_only_uploads_of_its_own_user() {
     use axum::extract::FromRequest;
+    use cctui_server_sessions::routes::daemon::heartbeat::record_blob_fetch;
     use cctui_server_sessions::uploads::{Namer, UploadCaps, parse_upload_multipart};
 
     let Some(url) = cctui_server_kernel::test_support::db_url("names_only_its_own_uploads") else {
@@ -538,10 +539,13 @@ async fn a_request_names_only_uploads_of_its_own_user() {
             &pool, machine, files, &rows,
         )
     };
+    let unknown = wire(parsed.files.clone()).await.unwrap();
+    assert!(unknown.is_none(), "its daemon has not said yet what it can do");
+    assert!(record_blob_fetch(&pool, machine, Some(false)).await);
     let refused = wire(parsed.files.clone()).await.unwrap_err();
     assert!(refused.message().contains("too old"), "{}", refused.message());
-    cctui_server_sessions::routes::daemon::heartbeat::record_blob_fetch(&pool, machine, true).await;
-    let sent = wire(parsed.files).await.unwrap();
+    assert!(record_blob_fetch(&pool, machine, Some(true)).await);
+    let sent = wire(parsed.files).await.unwrap().unwrap();
     let blob = sent[0].blob.as_ref().expect("named, not carried");
     assert_eq!((blob.session.as_str(), blob.hash.as_str()), (sid.as_str(), hash.as_str()));
 
