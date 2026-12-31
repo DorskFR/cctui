@@ -1104,6 +1104,7 @@
 	"limit_resets_empty": "Aucune réinitialisation de limite à utiliser pour cet identifiant.",
 	"limit_resets_expires_label": "Expire le",
 	"limit_resets_intro": "Toutes les réinitialisations de limite actuellement proposées pour cet identifiant, celle qui expire le plus tôt en premier.",
+	"limit_resets_refills_unknown": "On ne sait pas ce que celle-ci recharge : cctui ne l’utilise jamais de lui-même.",
 	"limit_resets_more": "+{n} autre(s)",
 	"limit_resets_next": "{title} : {expiry}",
 	"limit_resets_none": "Aucune pour l'instant",
@@ -3070,12 +3071,25 @@
 	"runaway_repeated": "Même ligne répétée {count} fois",
 	"conversation_crashed": "Le panneau de conversation a planté.",
 	"conversation_export_loading": "Chargement de toute la conversation… {count} messages pour l’instant",
-	"auto_limit_reset_enabled": "Utiliser automatiquement les réinitialisations de limite",
-	"auto_limit_reset_used_label": "5h utilisée ≥ %",
-	"auto_limit_reset_expires_label": "ou expire dans (h)",
-	"auto_limit_reset_weekly_label": "seulement si hebdo < %",
-	"auto_limit_reset_help_codex": "Dépense d'elle-même une réinitialisation disponible dès que la fenêtre 5h atteint ce taux, ou quand le crédit va expirer, pour qu'il ne soit jamais perdu. Désactivé par défaut ; rien n'est consommé tant que c'est désactivé.",
-	"auto_limit_reset_help_claude": "Dépense d'elle-même la réinitialisation « au mur » quand la fenêtre 5h atteint 100 % et que la fenêtre hebdomadaire reste sous ce plafond, pour qu'une réinitialisation ne consomme jamais la fin de la semaine. Désactivé par défaut ; rien n'est consommé tant que c'est désactivé.",
+	"auto_limit_reset_enabled": "Utiliser les réinitialisations automatiquement",
+	"auto_limit_reset_used": "Quand {percent} % de la semaine sont utilisés",
+	"auto_limit_reset_left": [
+		{
+			"declarations": [
+				"input days",
+				"input field",
+				"local daysPlural = days: plural"
+			],
+			"selectors": [
+				"daysPlural"
+			],
+			"match": {
+				"daysPlural=one": "et qu’il en reste au moins {field} jour",
+				"daysPlural=other": "et qu’il en reste au moins {field} jours"
+			}
+		}
+	],
+	"auto_limit_reset_help": "cctui utilise alors une réinitialisation disponible, pour que vos sessions continuent. Si elle ne recharge que les 5 heures, elle sert quand celles-ci sont épuisées et qu’il reste de la marge sur la semaine. Si elle va expirer, elle peut servir plus tôt, à condition d’être encore utile.",
 	"auto_limit_reset_redeemed": "Réinitialisation de limite utilisée sur {account} ({outcome})",
 	"settings_voice_title": "Voix",
 	"settings_voice_autoplay_label": "Lecture automatique des notes vocales",

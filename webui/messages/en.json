@@ -1104,6 +1104,7 @@
 	"limit_resets_empty": "This credential has no limit reset to claim.",
 	"limit_resets_expires_label": "Expires",
 	"limit_resets_intro": "Every usage-limit reset this credential currently offers, soonest to expire first.",
+	"limit_resets_refills_unknown": "Nobody says what this one refills, so cctui never uses it by itself.",
 	"limit_resets_more": "+{n} more",
 	"limit_resets_next": "{title}: {expiry}",
 	"limit_resets_none": "None right now",
@@ -3070,12 +3071,25 @@
 	"runaway_repeated": "Same line repeated {count} times",
 	"conversation_crashed": "The conversation panel crashed.",
 	"conversation_export_loading": "Loading the whole conversation… {count} messages so far",
-	"auto_limit_reset_enabled": "Auto-use limit resets",
-	"auto_limit_reset_used_label": "5h used ≥ %",
-	"auto_limit_reset_expires_label": "or expires within (h)",
-	"auto_limit_reset_weekly_label": "only while weekly < %",
-	"auto_limit_reset_help_codex": "Spend an available reset credit on its own once the 5h window is this used, or when the credit is about to expire, so it is never wasted. Off by default; nothing is consumed while off.",
-	"auto_limit_reset_help_claude": "Spend the at-wall reset on its own when the 5h window hits 100% and the weekly window is still under this ceiling, so a reset never burns the last of the week. Off by default; nothing is consumed while off.",
+	"auto_limit_reset_enabled": "Use limit resets automatically",
+	"auto_limit_reset_used": "When {percent} % of the week is used",
+	"auto_limit_reset_left": [
+		{
+			"declarations": [
+				"input days",
+				"input field",
+				"local daysPlural = days: plural"
+			],
+			"selectors": [
+				"daysPlural"
+			],
+			"match": {
+				"daysPlural=one": "and at least {field} day of it is left",
+				"daysPlural=other": "and at least {field} days of it are left"
+			}
+		}
+	],
+	"auto_limit_reset_help": "cctui then uses a reset you have, so your sessions can go on. One that refills only the 5 hours is used when they run out and the week still has room. One about to expire may be used earlier, if it still gives something back.",
 	"auto_limit_reset_redeemed": "Limit reset redeemed on {account} ({outcome})",
 	"settings_voice_title": "Voice",
 	"settings_voice_autoplay_label": "Auto-play voice notes",

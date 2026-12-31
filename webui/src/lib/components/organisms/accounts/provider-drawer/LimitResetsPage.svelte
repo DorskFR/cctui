@@ -94,6 +94,9 @@
 				</Button>
 			{/if}
 		</div>
+		{#if entry.usable && !restores && entry.id !== 'juniper_tide'}
+			<Text as="p" size="xs" tone="faint">{m.limit_resets_refills_unknown()}</Text>
+		{/if}
 		{#if reason && !isEmptyProgram(entry)}
 			<Text as="p" size="xs" tone="faint">{reason}</Text>
 		{/if}
