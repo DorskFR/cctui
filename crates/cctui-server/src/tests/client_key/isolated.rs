@@ -180,6 +180,10 @@ impl Pair {
             json!({ "action": "once", "machine": machine, "prompt": "do it", "at": "in 2 hours",
                     "timezone": "Asia/Tokyo" })
         };
+        let append = |name: &str| {
+            json!({ "action": "save", "kind": "memory", "name": name, "mode": "append",
+                    "body": "more" })
+        };
         let create = |name: &str, machine: Uuid| {
             json!({ "action": "create", "name": name, "machine": machine, "prompt": "do it",
                     "times": "every day at 07:17", "timezone": "Asia/Tokyo" })
@@ -217,6 +221,8 @@ impl Pair {
                 "room",
                 json!({ "action": "peek", "room_id": self.mixed }),
             ),
+            self.tool("write into a memory there", &self.m, "context", append("from-there")),
+            self.tool("write into a memory here", &self.d, "context", append("from-home")),
             self.tool(
                 "detach a child there",
                 &self.m,
@@ -244,6 +250,11 @@ async fn preset_on(w: &World, machine: Uuid) -> Uuid {
     cctui_server_sessions::presets::store::create(&w.pool, w.user, &valid).await.unwrap().id
 }
 
+fn memory(name: &str, machines: &[Uuid]) -> Value {
+    json!({ "action": "save", "kind": "memory", "name": name, "body": format!("text of {name}"),
+            "match": { "machines": machines } })
+}
+
 fn drain(rx: &mut UnboundedReceiver<AdapterCommand>) -> usize {
     std::iter::from_fn(|| rx.try_recv().ok()).count()
 }
@@ -251,6 +262,10 @@ fn drain(rx: &mut UnboundedReceiver<AdapterCommand>) -> usize {
 #[tokio::test]
 async fn nothing_crosses_the_border_of_an_isolated_machine_and_everything_does_without() {
     let Some(mut p) = Pair::new("isolated_crossings").await else { return };
+    for (session, name) in [(&p.m, "from-home"), (&p.d, "from-there")] {
+        let (code, res) = p.run(&p.tool("", session, "context", memory(name, &[]))).await;
+        assert!(code.is_success(), "{res}");
+    }
     p.switch(true).await;
     for step in p.crossings() {
         let (code, res) = p.run(&step).await;
@@ -653,40 +668,149 @@ async fn an_isolated_machine_works_with_itself_and_its_owner() {
     p.w.gone().await;
 }
 
+async fn belongs_to_the_person(p: &Pair, names: &[&str], approved: bool) {
+    sqlx::query(
+        "WITH saved AS (UPDATE context_items \
+             SET updated_by_session = CASE WHEN $3 THEN updated_by_session END \
+             WHERE user_id = $1 AND name = ANY($2) RETURNING id) \
+         UPDATE context_item_revisions r \
+            SET by_user = $1, by_session = CASE WHEN $3 THEN by_session END \
+           FROM saved WHERE r.item_id = saved.id",
+    )
+    .bind(p.w.user)
+    .bind(names)
+    .bind(approved)
+    .execute(&p.w.pool)
+    .await
+    .unwrap();
+}
+
+/// Nobody can say any more which side it was on.
+async fn its_session_is_gone(p: &Pair, name: &str) {
+    sqlx::query(
+        "WITH gone AS (UPDATE context_items SET updated_by_session = 'no-such-session' \
+             WHERE user_id = $1 AND name = $2 RETURNING id) \
+         UPDATE context_item_revisions r SET by_session = 'no-such-session' \
+           FROM gone WHERE r.item_id = gone.id",
+    )
+    .bind(p.w.user)
+    .bind(name)
+    .execute(&p.w.pool)
+    .await
+    .unwrap();
+}
+
+/// What an agent wrote stays on its side of the border. What the person wrote, or approved, reaches
+/// whatever machine they meant it for.
 #[tokio::test]
-async fn an_isolated_machine_sees_and_saves_only_its_own_memories() {
+async fn memories_of_agents_stay_on_their_side_and_those_of_the_person_do_not() {
     let Some(p) = Pair::new("isolated_memories").await else { return };
-    let save = |name: &str, machines: &[Uuid]| {
-        json!({ "action": "save", "kind": "memory", "name": name, "body": "text",
-                "match": { "machines": machines } })
-    };
     let at = |session: &str, body: Value| p.tool("", session, "context", body);
-    for (name, machines) in
-        [("everywhere", vec![]), ("theirs", vec![p.other]), ("home", vec![p.w.machine])]
-    {
-        let (code, res) = p.run(&at(&p.d, save(name, &machines))).await;
+    let named = async |session: &str| {
+        let (code, list) = p.run(&at(session, json!({ "action": "list" }))).await;
+        assert!(code.is_success(), "{list}");
+        let items = list["items"].as_array().unwrap().iter();
+        let mut names: Vec<String> =
+            items.map(|i| i["name"].as_str().unwrap().to_owned()).collect();
+        names.sort();
+        names
+    };
+    let (home, other) = (p.w.machine, p.other);
+    for (session, name, machines) in [
+        (&p.d, "everywhere", vec![]),
+        (&p.d, "theirs", vec![other]),
+        (&p.d, "home", vec![home]),
+        (&p.d, "agent-there", vec![]),
+        (&p.d, "agent-gone", vec![]),
+        (&p.d, "agent-for-home", vec![home]),
+        (&p.m, "agent-home", vec![]),
+        (&p.m, "approved", vec![]),
+    ] {
+        let (code, res) = p.run(&at(session, memory(name, &machines))).await;
         assert!(code.is_success(), "{res}");
     }
+    // The person saved these, or approved what the agent had saved.
+    belongs_to_the_person(&p, &["everywhere", "theirs", "home"], false).await;
+    belongs_to_the_person(&p, &["approved"], true).await;
+    let all = [
+        "agent-for-home",
+        "agent-gone",
+        "agent-home",
+        "agent-there",
+        "approved",
+        "everywhere",
+        "home",
+        "theirs",
+    ];
+    assert_eq!(named(&p.m).await, all, "no border with the switch off");
+    assert_eq!(named(&p.d).await, all);
+
+    its_session_is_gone(&p, "agent-gone").await;
     p.switch(true).await;
-    let (_, list) = p.run(&at(&p.m, json!({ "action": "list" }))).await;
-    let names: Vec<&str> =
-        list["items"].as_array().unwrap().iter().map(|i| i["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["everywhere", "home"]);
+    assert_eq!(named(&p.m).await, ["agent-home", "approved", "everywhere", "home"]);
+    assert_eq!(
+        named(&p.d).await,
+        ["agent-gone", "agent-there", "approved", "everywhere", "theirs"]
+    );
     let show = |name: &str| json!({ "action": "show", "kind": "memory", "name": name });
-    assert_eq!(p.run(&at(&p.m, show("theirs"))).await.0, StatusCode::NOT_FOUND);
-    assert!(p.run(&at(&p.m, show("home"))).await.0.is_success());
-    let attach = json!({ "action": "attach", "names": ["Theirs"] });
-    assert_eq!(p.run(&at(&p.m, attach)).await.0, StatusCode::FORBIDDEN);
-    let mut edit = save("everywhere", &[]);
+    let attach = |name: &str| json!({ "action": "attach", "names": [name] });
+    let mut edit = memory("", &[]);
     edit["mode"] = "append".into();
+    for (session, hidden) in [
+        (&p.m, ["agent-there", "agent-for-home", "Theirs"]),
+        (&p.d, ["agent-home", "agent-for-home", "Home"]),
+    ] {
+        for name in hidden {
+            assert_eq!(p.run(&at(session, show(name))).await.0, StatusCode::NOT_FOUND, "{name}");
+            let (code, res) = p.run(&at(session, attach(name))).await;
+            assert_eq!(
+                (code, res["error"].as_str()),
+                (StatusCode::FORBIDDEN, Some(APART)),
+                "{name}"
+            );
+            for mode in ["append", "replace", "create"] {
+                (edit["name"], edit["mode"]) = (name.into(), mode.into());
+                let (code, res) = p.run(&at(session, edit.clone())).await;
+                assert_eq!(code, StatusCode::FORBIDDEN, "{mode} {name}: {res}");
+            }
+        }
+    }
+    let (code, res) = p.run(&at(&p.m, show("everywhere"))).await;
+    assert!(code.is_success(), "{res}");
+    assert_eq!(res["body"], "text of everywhere");
+
+    edit["mode"] = "append".into();
+    edit["name"] = "everywhere".into();
     assert_eq!(p.run(&at(&p.m, edit.clone())).await.0, StatusCode::FORBIDDEN);
     edit["name"] = "home".into();
-    let (code, res) = p.run(&at(&p.m, edit)).await;
+    let (code, res) = p.run(&at(&p.m, edit.clone())).await;
     assert!(code.is_success(), "{res}");
-    assert_eq!(res["item"]["match"]["machines"], json!([p.w.machine]), "{res}");
-    let (code, res) = p.run(&at(&p.m, save("new", &[p.other]))).await;
+    assert_eq!(res["item"]["match"]["machines"], json!([home]), "{res}");
+    let (code, res) = p.run(&at(&p.m, memory("new", &[other]))).await;
     assert!(code.is_success(), "{res}");
-    assert_eq!(res["item"]["match"]["machines"], json!([p.w.machine]), "never for others: {res}");
+    assert_eq!(res["item"]["match"]["machines"], json!([home]), "never for others: {res}");
+
+    // An agent's words in the person's own item: from then on it is the agent's.
+    edit["name"] = "everywhere".into();
+    let (code, res) = p.run(&at(&p.d, edit)).await;
+    assert!(code.is_success(), "{res}");
+    assert_eq!(named(&p.m).await, ["agent-home", "approved", "home", "new"]);
+    p.w.gone().await;
+}
+
+/// A rule waits for the person's yes, and until then it is an agent's text.
+#[tokio::test]
+async fn a_proposal_is_not_read_across_the_border() {
+    let Some(p) = Pair::new("isolated_proposals").await else { return };
+    let rule = json!({ "action": "save", "kind": "rule", "name": "house", "body": "from home" });
+    let (code, res) = p.run(&p.tool("", &p.m, "context", rule)).await;
+    assert!(code.is_success(), "{res}");
+    let show = json!({ "action": "show", "kind": "rule", "name": "house" });
+    let there = p.tool("", &p.d, "context", show.clone());
+    assert!(p.run(&there).await.0.is_success(), "with the switch off");
+    p.switch(true).await;
+    assert_eq!(p.run(&there).await.0, StatusCode::NOT_FOUND);
+    assert!(p.run(&p.tool("", &p.m, "context", show)).await.0.is_success());
     p.w.gone().await;
 }
 
