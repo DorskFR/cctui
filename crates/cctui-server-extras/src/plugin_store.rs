@@ -92,6 +92,9 @@ pub async fn sync(
     registry: &PluginRegistry,
     blobs: &impl BlobsHooks,
 ) -> sqlx::Result<()> {
+    if registry.loaded_from().as_deref() == Some(crate::plugins::DETACHED) {
+        return Ok(());
+    }
     let current = fingerprint(pool).await?;
     if registry.loaded_from().as_deref() == Some(current.as_str()) {
         return Ok(());

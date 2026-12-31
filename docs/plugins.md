@@ -552,8 +552,14 @@ same for every app; the plugin only says what the app is called and looks like.
   in a call: "take Osprey", "let go", "stop". No machine, program, plugin or
   worker key can. Lending needs a sign-in in a browser, with a passkey or
   Cloudflare Access: a key that lies in a file, like the terminal client's, says
-  whose it is and not that the person is there. Taking back is open to all of the
-  person's keys.
+  whose it is and not that the person is there. As such a key can add a passkey
+  made by a program, a passkey counts from its seventh day on. Taking back is open
+  to all of the person's keys.
+- **Other plugins**: one with `web`, `styles` or a `backend` answers in the person's
+  page and could lend there. While a plugin with `lend` is installed, installing,
+  updating or switching on such a plugin, and removing the one with
+  `lend` or replacing it by one without, needs
+  the same sign-in. Switching off never does.
 - **The switch** is the plugin's: installed and on for everybody (admin), and on
   for the person. Off ends what is lent at once. Switching on needs a sign-in in a browser too.
 - **The app** asks `GET /api/v1/lending/orders?app=<id>` with its own key, a client

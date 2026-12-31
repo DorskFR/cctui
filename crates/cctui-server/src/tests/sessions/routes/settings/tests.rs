@@ -111,6 +111,7 @@ async fn a_save_while_a_plugin_is_off_keeps_the_users_choice() {
     let state = AppState::for_test(pool.clone());
     let archive = cctui_server_extras::plugin_archive::test_support::demo_tgz(None, "1.0.0");
     let plugin = cctui_server_extras::plugin_archive::load_archive(&archive, true).unwrap();
+    state.plugins.detach();
     state.plugins.upsert_installed(plugin);
     let put = async |data: serde_json::Value| {
         let read =

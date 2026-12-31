@@ -25,6 +25,7 @@ use crate::state::AppState;
 
 mod isolated;
 mod lending;
+mod lending_sign_in;
 mod live_text;
 mod purge;
 mod voice_calls;

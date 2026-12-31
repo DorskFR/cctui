@@ -541,6 +541,8 @@ pub(super) async fn save<S: SessionsContext>(
         (None, None) => {}
     }
     let prev = stored.map(|(data, _)| data);
+    // Another server may have installed one since.
+    state.sync_or_warn().await;
     clamp_plugins(&mut data, prev.as_ref(), |id| state.plugin_setting_keys(id));
     let apps = state.lendable();
     let switched = crate::lending::switched_between(&apps, prev.as_ref(), Some(&data));
@@ -553,10 +555,18 @@ pub(super) async fn save<S: SessionsContext>(
     }
     // An app that can be lent hands over a whole computer. Switching it off is free.
     let on = crate::lending::switched_between(&apps, None, Some(&data));
-    if switched.iter().any(|app| on.contains(app))
-        && !cctui_server_kernel::step_up::is_browser_sign_in(state.pool(), ctx.key_id).await?
-    {
-        return Err(AppError::forbidden(crate::lending::NOT_THERE));
+    let hands_over = switched.iter().any(|app| on.contains(app));
+    // Page code runs as the person: where an app can be lent, it could lend it.
+    let was_on = |id: &String| crate::lending::on_in(prev.as_ref(), id);
+    let runs_code =
+        state.page_code().iter().any(|id| crate::lending::on_in(Some(&data), id) && !was_on(id));
+    if hands_over || runs_code {
+        let otherwise =
+            if hands_over { crate::lending::NOT_THERE } else { crate::lending::PAGE_CODE };
+        let by = cctui_server_kernel::step_up::in_browser(state.pool(), ctx.key_id).await?;
+        if let Some(why) = by.refusal(otherwise) {
+            return Err(AppError::forbidden(why));
+        }
     }
     let prev_mode = prev.as_ref().map_or(DEFAULT_HARNESS_MODE, |d| harness_mode_of(d));
     let prev_scrub = prev

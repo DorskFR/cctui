@@ -45,23 +45,75 @@ pub async fn is_stale(pool: &PgPool, key_id: Uuid) -> Result<bool, sqlx::Error> 
     Ok(stale.unwrap_or(false))
 }
 
-/// Whether `key_id` came from a person's sign-in in a browser, with a passkey or
-/// Cloudflare Access.
+/// How many days a passkey must be there before its sign-in counts as the person.
+///
+/// Whoever has a key from a file can add a passkey made by a program. The person
+/// sees it in their list, and has until then to take it away.
+pub const PASSKEY_DAYS: i64 = 7;
+
+/// Whether a key is a person at their browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InBrowser {
+    Yes,
+    No,
+    /// By a passkey added this many days ago.
+    Young(i64),
+}
+
+impl InBrowser {
+    /// Why it doesn't count, `otherwise` where the passkey isn't the reason.
+    #[must_use]
+    pub fn refusal(self, otherwise: &str) -> Option<String> {
+        let ago = match self {
+            Self::Yes => return None,
+            Self::No => return Some(otherwise.to_owned()),
+            Self::Young(0) => "today".to_owned(),
+            Self::Young(1) => "yesterday".to_owned(),
+            Self::Young(days) => format!("{days} days ago"),
+        };
+        Some(format!(
+            "this passkey was added {ago}: it can hand over a computer once it is \
+             {PASSKEY_DAYS} days old. Sign in with an older one, if you have one"
+        ))
+    }
+}
+
+/// Whether `key_id` came from a person's sign-in in a browser, with Cloudflare
+/// Access or a passkey that has been there for [`PASSKEY_DAYS`].
 ///
 /// A person's other keys, the one of a device sign-in among them, lie in files,
 /// and every program of that computer can read them: such a key says whose it is,
 /// not that the person is there.
 #[tracing::instrument(target = "otel", skip_all, fields(key_id = %key_id))]
-pub async fn is_browser_sign_in(pool: &PgPool, key_id: Uuid) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM auth_keys WHERE id = $1 AND kind IN ($2, $3) \
-            AND revoked_at IS NULL)",
+pub async fn in_browser(pool: &PgPool, key_id: Uuid) -> Result<InBrowser, sqlx::Error> {
+    // An older sign-in doesn't say with which passkey: then the newest decides.
+    let row: Option<(String, bool, Option<i64>)> = sqlx::query_as(
+        "SELECT k.kind, k.passkey_id IS NOT NULL, \
+                (SELECT floor(extract(epoch FROM now() - max(c.created_at)) / 86400)::bigint \
+                   FROM webauthn_credentials c \
+                  WHERE c.user_id = k.user_id AND (k.passkey_id IS NULL OR c.id = k.passkey_id)) \
+           FROM auth_keys k WHERE k.id = $1 AND k.revoked_at IS NULL",
     )
     .bind(key_id)
-    .bind(PASSKEY_SESSION_KIND)
-    .bind(CF_ACCESS_SESSION_KIND)
-    .fetch_one(pool)
-    .await
+    .fetch_optional(pool)
+    .await?;
+    Ok(match row {
+        Some((kind, ..)) if kind == CF_ACCESS_SESSION_KIND => InBrowser::Yes,
+        Some((kind, _, Some(days))) if kind == PASSKEY_SESSION_KIND => {
+            if days >= PASSKEY_DAYS {
+                InBrowser::Yes
+            } else {
+                InBrowser::Young(days)
+            }
+        }
+        Some((kind, false, None)) if kind == PASSKEY_SESSION_KIND => InBrowser::Yes,
+        _ => InBrowser::No,
+    })
+}
+
+/// [`in_browser`], where only yes or no matters.
+pub async fn is_browser_sign_in(pool: &PgPool, key_id: Uuid) -> Result<bool, sqlx::Error> {
+    Ok(in_browser(pool, key_id).await? == InBrowser::Yes)
 }
 
 /// The person behind session `key_id` just answered with their passkey. Leaves
