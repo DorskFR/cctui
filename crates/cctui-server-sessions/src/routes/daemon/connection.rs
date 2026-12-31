@@ -32,6 +32,9 @@ const BUMP_FLUSH: Duration = Duration::from_secs(1);
 /// Interrupts are coalesced upstream and drained first, so a handful is plenty.
 const PRIORITY_CAPACITY: usize = 16;
 
+/// Starts that ask at the same moment whether the daemon is there.
+const PINGS_CAPACITY: usize = 16;
+
 // ---- /api/v1/daemon/ws ----
 
 #[tracing::instrument(target = "otel", skip_all)]
@@ -108,7 +111,9 @@ async fn handle<S: SessionsContext>(
     let (sink, mut stream) = socket.split();
     let (tx, rx) = mpsc::channel::<DaemonFrameDown>(64);
     let (priority_tx, priority_rx) = mpsc::channel::<DaemonFrameDown>(PRIORITY_CAPACITY);
+    let (pings_tx, pings_rx) = mpsc::channel(PINGS_CAPACITY);
     let mut conn = Conn::new(state, identity, shared);
+    conn.state.bus().register_daemon_pings(conn.id, pings_tx);
     conn.register(&tx, priority_tx).await;
     if !send_initial_frames(&conn.state, machine_id, &tx).await {
         tracing::warn!(%machine_id, "daemon WS closed: its settings could not be loaded");
@@ -119,7 +124,7 @@ async fn handle<S: SessionsContext>(
         crate::inbox::deliver::wake_machine(&conn.state, machine_id);
         crate::owed_stops::machine_back(conn.state.pool(), machine_id).await;
     }
-    let mut outbound = tokio::spawn(outbound_pump(sink, rx, priority_rx, keepalive));
+    let mut outbound = tokio::spawn(outbound_pump(sink, rx, priority_rx, pings_rx, keepalive));
     let flusher = spawn_bump_flusher(&conn.bumps, conn.state.pool(), conn.state.bus());
     let read = conn.read_loop(&mut stream, &tx);
     match until_ended(read, &mut outbound, guard.evicted(), lapse.wait()).await {
@@ -249,6 +254,12 @@ impl<S: SessionsContext> Conn<S> {
             reasm.evict_older_than(STALE_TRANSFER);
             let inbound = match reader.next().await {
                 data @ (Inbound::Data(_) | Inbound::Binary(_)) => data,
+                Inbound::Pong(ping) => {
+                    if !self.state.bus().resolve_pong(ping) && ping.is_nil() {
+                        self.wake_queued();
+                    }
+                    continue;
+                }
                 Inbound::Skip => continue,
                 Inbound::Done => break,
                 Inbound::Idle => {
@@ -266,6 +277,13 @@ impl<S: SessionsContext> Conn<S> {
                 Leaves::Dropped => {}
                 Leaves::Closed => break,
             }
+        }
+    }
+
+    /// The daemon can take the starts that wait for it.
+    fn wake_queued(&self) {
+        if !self.shared {
+            crate::inbox::deliver::wake_machine(&self.state, self.machine_id);
         }
     }
 
@@ -317,6 +335,11 @@ impl<S: SessionsContext> Conn<S> {
     /// [`Self::ingest_leaves`].
     async fn handle_frame(&mut self, frame: DaemonFrameUp) -> bool {
         let (state, conn_id) = (&self.state, self.id);
+        if matches!(&frame, DaemonFrameUp::Heartbeat { start_repeats: Some(true), .. })
+            && state.bus().note_knows_repeats(conn_id)
+        {
+            self.wake_queued();
+        }
         let announce = announced_session(&frame).map(str::to_owned);
         if let Some(local_id) = &announce {
             state.bus().bind_session_conn(local_id, conn_id);
@@ -659,12 +682,14 @@ mod tests {
             Box::pin(futures_util::sink::unfold((), |(), _: Message| pending::<Result<(), ()>>()));
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let (_priority_tx, priority_rx) = tokio::sync::mpsc::channel(4);
+        let (_pings_tx, pings_rx) = tokio::sync::mpsc::channel(4);
         tx.try_send(DaemonFrameDown::Features { off: Vec::new() }).unwrap();
         let (keepalive, _lapse) = cctui_server_kernel::auth::Keepalive::new(
             DAEMON_KEEPALIVE,
             cctui_server_kernel::auth::AlwaysHolds,
         );
-        let mut outbound = tokio::spawn(outbound_pump(socket, rx, priority_rx, keepalive));
+        let mut outbound =
+            tokio::spawn(outbound_pump(socket, rx, priority_rx, pings_rx, keepalive));
 
         let ended = tokio::time::timeout(
             DAEMON_WRITE_TIMEOUT * 2,

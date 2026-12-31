@@ -281,8 +281,10 @@ pub(super) async fn spawn<S: SessionsContext>(
         ctx,
         req.permission_mode,
     );
-    super::dispatch_as(state, ctx, req, uploads, raw_uploads, Uuid::new_v4(), Some(grant.key_id))
-        .await
+    let ids = Uuid::new_v4().into();
+    let dispatched =
+        super::dispatch_as(state, ctx, req, uploads, raw_uploads, ids, Some(grant.key_id)).await;
+    super::or_sent(dispatched)
         .map_err(|SpawnFailure { response: (code, Json(e)), .. }| AppError::new(code, e.error))
 }
 
