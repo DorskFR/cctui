@@ -128,7 +128,11 @@ export class LiveSession {
 				left: (device, ended) => {
 					const [id, name] = [this.sessionId, this.sessionName];
 					this.talk.clear();
-					if (ended) return this.onEndedFrom?.(device);
+					if (ended) {
+						// Its bubble went on the other device, and its name with it.
+						if (this.#shown?.id === id) remember({ ...this.#shown });
+						return this.onEndedFrom?.(device);
+					}
 					this.away = true;
 					if (id) this.onAway?.(device, () => this.start(id, name));
 				},

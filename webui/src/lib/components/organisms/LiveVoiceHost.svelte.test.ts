@@ -2,6 +2,7 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { settings } from '#lib/settings.svelte.ts';
+import { toasts } from '#lib/toast.svelte.ts';
 import { liveSession } from '#lib/voice/liveSession.svelte.ts';
 import LiveVoiceHost from './LiveVoiceHost.svelte';
 
@@ -189,4 +190,23 @@ it('ends the call of a session taken out of voice on whichever device it runs, a
 	liveSession.leave('a');
 	await vi.waitFor(() => expect(endVoiceCall).toHaveBeenCalledTimes(1));
 	expect(endVoiceCall.mock.calls[0][0]).toMatchObject({ conversation: 'phone' });
+});
+
+it('takes the notice of a call ended from elsewhere away before the next one is named or begins', () => {
+	answer({ stt: true, tts: true });
+	const notices = () => toasts.items.filter((t) => t.message.startsWith('Call ended from')).length;
+	for (const begins of [
+		() => (liveSession.naming = { id: 'c', title: 'Gamma' }),
+		() => (liveSession.voice.status = 'listening')
+	]) {
+		liveSession.end();
+		flushSync();
+		liveSession.onEndedFrom?.('Firefox · macOS');
+		flushSync();
+		expect(notices()).toBe(1);
+		begins();
+		flushSync();
+		expect(notices()).toBe(0);
+		liveSession.naming = null;
+	}
 });
