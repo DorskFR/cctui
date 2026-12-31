@@ -362,7 +362,15 @@ async fn the_end_of_the_session_closes_its_stream() {
 
     // A message wakes it, so a reader may be there first.
     let mut early = s.opens(&s.own).await;
-    assert!(early.heard(&s, &s.own).await.is_empty());
+    record_now(&s.w.pool, &s.w.state.bus, event(&s.own)).await.unwrap();
+    assert!(early.heard(&s, &s.own).await.is_empty(), "the record of the end before it");
+    let mut again = s.opens(&s.own).await;
+    assert!(again.heard(&s, &s.own).await.is_empty());
+    s.sql("UPDATE sessions SET ended_at = now() WHERE machine_uuid = $1", s.w.machine).await;
+    record_now(&s.w.pool, &s.w.state.bus, event(&s.own)).await.unwrap();
+    assert_eq!(again.ends(Duration::from_secs(3)).await, [ended(&s.own, "machine_offline")]);
+    early.ends(Duration::from_secs(3)).await;
+    let early = s.opens(&s.own).await;
     let path = format!("/api/v1/sessions/{}/archive", s.own);
     let (code, _) = s.w.call(&s.key.token, Method::POST, &path, None).await;
     assert_eq!(code, StatusCode::NO_CONTENT);
