@@ -83,9 +83,7 @@
 			placeholder="Bash(npm publish *)"
 			aria-label={m.deny_rules_add()}
 			aria-invalid={wrong || undefined}
-			onkeydown={(e: KeyboardEvent) => {
-				if (e.key === 'Enter' && !e.isComposing) add();
-			}}
+			onenter={add}
 		/>
 		<Button
 			size="sm"

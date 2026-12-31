@@ -231,9 +231,7 @@
 						placeholder={m.settings_speech_key_placeholder()}
 						aria-label={m.settings_speech_key()}
 						onblur={saveKey}
-						onkeydown={(e: KeyboardEvent) => {
-							if (e.key === 'Enter') saveKey();
-						}}
+						onenter={saveKey}
 					/>
 					{#if info.has_key}
 						<Button variant="ghost" disabled={busy} onclick={() => save(true)}>

@@ -12,7 +12,8 @@
 	import UserActionOptions from './UserActionOptions.svelte';
 	import { leftOpen, rememberOpen } from './conversation/needsYouFold';
 	import { UNDO_MS, UndoClock } from './conversation/undoClock.svelte';
-	import { groupUserActions } from './conversation/userActions';
+	import { dropAnswerDrafts } from './conversation/answerDraft';
+	import { groupUserActions, noteOf } from './conversation/userActions';
 
 	let {
 		actions = [],
@@ -45,6 +46,8 @@
 	// svelte-ignore state_referenced_locally
 	const undoing = new UndoClock(() => actions, undoMs);
 	const settling = $derived(undoing.ids);
+	// Undo brings the words back, so they stay until it is over.
+	$effect(() => dropAnswerDrafts(actions.filter((a) => a.status !== 'open' && !settling.has(a.id)).map((a) => a.id)));
 
 	let busy = $state<Record<string, boolean>>({});
 	async function run(id: string, act: () => Promise<UserActionAnswered>, refused: string) {
@@ -131,11 +134,12 @@
 			{#if settling.has(a.id)}
 				<div class="ua-given" role="status">
 					<Icon name="check-circle" tone="ok" />
-					<Text size="sm">{m.user_actions_answered({ answer: a.note ?? '' })}</Text>
+					<Text size="sm">{m.user_actions_answered({ answer: noteOf(a) })}</Text>
 					<Button variant="link" size="sm" disabled={busy[a.id]} onclick={() => undo(a.id)}>{m.user_actions_undo()}</Button>
 				</div>
 			{:else if interactive && a.options?.length}
 				<UserActionOptions
+					item={a.id}
 					title={a.title}
 					options={a.options}
 					multi={a.multi}
@@ -201,7 +205,7 @@
 											</span>
 											<span class="ua-resolved-text">
 												<span class="ua-resolved-title"><Text size="xs" tone="faint">{a.title}</Text></span>
-												{#if a.note}<Text size="xs" tone="faint" italic>{a.note}</Text>{/if}
+												{#if a.note}<Text size="xs" tone="faint" italic>{noteOf(a)}</Text>{/if}
 											</span>
 										</li>
 									{/each}

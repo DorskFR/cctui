@@ -134,9 +134,7 @@
 					onblur={() => {
 						void saveInstanceName().finally(() => (instanceEditing = false));
 					}}
-					onkeydown={(e: KeyboardEvent) => {
-						if (e.key === 'Enter') void saveInstanceName();
-					}}
+					onenter={() => void saveInstanceName()}
 				/>
 			</SettingRow>
 		</SettingGroup>

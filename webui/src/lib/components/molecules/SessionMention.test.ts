@@ -42,6 +42,15 @@ describe('SessionMention', () => {
 		await type(ta, 'sync # ');
 		expect(panel()).toBeNull();
 	});
+	it('leaves the keys of a conversion to the input method', async () => {
+		const { ta } = render();
+		await type(ta, 'sync #');
+		const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true });
+		ta.dispatchEvent(enter);
+		await tick();
+		expect(enter.defaultPrevented).toBe(false);
+		expect(ta.value).toBe('sync #');
+	});
 	it('never opens when there is no session to offer', async () => {
 		const { ta } = render([]);
 		await type(ta, '#');

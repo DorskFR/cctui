@@ -87,9 +87,7 @@
 						grow
 						placeholder={m.settings_upstreams_add_placeholder()}
 						aria-label={m.settings_upstreams_add_placeholder()}
-						onkeydown={(e: KeyboardEvent) => {
-							if (e.key === 'Enter' && !saving) add();
-						}}
+						onenter={() => !saving && add()}
 					/>
 					<Button disabled={!info || !draft.trim() || saving} onclick={add}>
 						{m.settings_upstreams_add()}

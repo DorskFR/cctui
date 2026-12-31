@@ -2617,6 +2617,7 @@
 	"user_actions_already_answered": "La réponse avait déjà été donnée.",
 	"user_actions_already_sent": "La réponse est déjà partie vers la session. Écrivez-lui pour corriger.",
 	"user_actions_kept": "Gardé dans la liste. La session est terminée et ne reçoit pas de message.",
+	"user_actions_not_yet": "Approuvé, pas encore appliqué : ce sera fait au prochain tour de la session.",
 	"user_actions_heading": "🙋 Vous attend",
 	"users_badge_active": "actif",
 	"users_badge_colour": "Couleur du badge",

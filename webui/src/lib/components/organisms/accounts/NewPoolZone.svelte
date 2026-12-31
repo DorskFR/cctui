@@ -42,8 +42,8 @@
 			placeholder={m.pools_name_placeholder()}
 			aria-label={m.pools_name()}
 			disabled={busy}
+			onenter={() => ready && oncreate?.(name.trim(), null)}
 			onkeydown={(e: KeyboardEvent) => {
-				if (e.key === 'Enter' && ready) oncreate?.(name.trim(), null);
 				if (e.key === 'Escape') ondiscard?.();
 			}}
 		/>
