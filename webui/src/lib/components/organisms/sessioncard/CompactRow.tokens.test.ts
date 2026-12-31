@@ -68,7 +68,7 @@ describe('list row token total', () => {
 	it('keeps the cold-cache marker beside the total', () => {
 		const cold = row({ cache_cold: true }).querySelector('.tokens .cold');
 		expect(cold?.textContent).toBe('❄️');
-		expect(cold?.getAttribute('aria-label')).toMatch(/cold/i);
+		expect(cold?.getAttribute('aria-label')).toMatch(/idle for a while/);
 	});
 
 	it('shows no cold marker on a warm cache', () => {

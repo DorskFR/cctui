@@ -48,7 +48,7 @@ describe('AdvancedPage raw JSON', () => {
 		merge(el, '{ "idleCompaction": false }');
 		expect(props.settings).toEqual({ idleCompaction: false });
 		expect(el.querySelector('.loose')?.textContent).toContain('idleCompaction: false');
-		expect(badges(el)).toEqual(['out of schema']);
+		expect(badges(el)).toEqual(['unknown']);
 	});
 
 	it('does not tag a catalogued key', () => {
@@ -61,6 +61,6 @@ describe('AdvancedPage raw JSON', () => {
 		const { el, props } = render();
 		merge(el, '{ "forceLoginMethod": "console", "idleCompaction": false }');
 		expect(props.settings).toEqual({});
-		expect(el.textContent).toContain('Not settable per-account (MANAGED/SYSTEM): forceLoginMethod');
+		expect(el.textContent).toContain('These can\'t be set for one account: forceLoginMethod');
 	});
 });

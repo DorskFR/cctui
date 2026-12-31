@@ -48,7 +48,7 @@ describe('SendButton', () => {
 	it('keeps Send while cold when Send sends in place', () => {
 		const { main, title } = render({ route: 'send' });
 		expect(main.textContent).toMatch(/^\s*Send ❄️ ~93/);
-		expect(title).toMatch(/cold/i);
+		expect(title).toMatch(/idle for a while/);
 	});
 
 	it('keeps a warm Send unchanged whatever the route', () => {

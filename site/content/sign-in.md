@@ -20,7 +20,7 @@ This needs an admin.
 2. Enter a **User name** and select **Create user**.
 3. Copy the key and give it to the person. cctui shows it only once.
 
-The new user can do everything except administer the server. To change this, open the menu of the user and select **Edit scope ceiling…**. The ceiling is the most that any key of this user may do.
+The new user can do everything except administer the server. To change this, open the menu of the user and select **Change what this user may do…**. The ceiling is the most that any key of this user may do.
 
 | Scope      | Allows                                                                               |
 | ---------- | ------------------------------------------------------------------------------------ |

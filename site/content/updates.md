@@ -75,7 +75,7 @@ The [terminal client](/terminal-client/) also follows the version of the server 
 
 ## Coding agents
 
-cctui can keep Claude Code and Codex up to date. This is off by default. An admin turns it on in **Settings › Instance › Machines & harnesses › Harness auto-update**, for all machines or for single ones. It runs the update command of each agent, every 24 hours by default. The background service of an agent restarts only when nothing is running.
+cctui can keep Claude Code and Codex up to date. This is off by default. An admin turns it on in **Settings › Instance › Machines & harnesses › Automatic agent updates**, for all machines or for single ones. It runs the update command of each agent, every 24 hours by default. The background service of an agent restarts only when nothing is running.
 
 `CCTUI_HARNESS_AUTOUPDATE=0` on a machine forbids it there. Workers in containers are never updated, they use the agents in their image.
 

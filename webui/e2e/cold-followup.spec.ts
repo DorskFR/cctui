@@ -239,7 +239,7 @@ test.describe('desktop', () => {
 		await message(page).fill(INSTRUCTION);
 		await page.locator('[data-journey="composer"] [data-tsu="SplitButton"] .split-caret button').click();
 		const items = page.getByRole('menuitem');
-		await expect(items.nth(0)).toContainText('Send here (rebuild cache, ~93');
+		await expect(items.nth(0)).toContainText('Send here (reads ~93');
 		await expect(items.nth(1)).toContainText('Follow-up with options');
 		await items.nth(1).click();
 		await expect(page.locator('dialog[open]').getByLabel('Archive the source session after launch')).toBeChecked();

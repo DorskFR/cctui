@@ -77,7 +77,7 @@ A webhook lets another service start a session with an HTTP request, for example
 1. Open **Webhooks** and select **New webhook**.
 2. Pick a preset or create one. A preset is a saved launch: machine, folder, profile settings and prompt. Every schedule is one too. For a webhook, its permission mode must be **Ask** or **Auto**, and it must accept external sources.
 3. Write the **Prompt template**. The form explains how to insert fields from the request.
-4. Set **Calls per minute**, and a **Spend cap (USD)** if you want one.
+4. Set **Calls per minute**, and a **Spend at most (USD)** if you want one.
 5. Save, and copy the secret. It is shown once.
 
 The other service sends its request to the **Delivery URL**. It must sign the raw body with the secret (HMAC-SHA256); the dialog with the secret names the header. **Recent deliveries** shows if a call was accepted, and why not.

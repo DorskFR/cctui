@@ -53,7 +53,7 @@ describe('auto follow-up settings', () => {
 		select.dispatchEvent(new Event('change', { bubbles: true }));
 		flushSync();
 		expect(settings.autoFollowup.threshold).toEqual({ unit: 'percent', value: 80 });
-		expect(hint()?.textContent).toContain('context window is known');
+		expect(hint()?.textContent).toContain('whose size cctui knows');
 		const input = amount()!;
 		input.value = '150';
 		input.dispatchEvent(new Event('change', { bubbles: true }));

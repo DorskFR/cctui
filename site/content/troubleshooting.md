@@ -171,7 +171,7 @@ The message contains "was not found on the daemon's PATH".
 
 **Cause:** the machine cannot reach the address in `CCTUI_EXTERNAL_URL`, or your proxy does not forward everything to cctui.
 
-**Fix:** check both with [Use a domain with TLS](/install/#use-a-domain-with-tls). Start a new session afterwards. If the message says that the gateway refused the base URL, an admin must add the host to **Allowed upstream hosts**: see [Accounts](/accounts/#add-an-api-key-or-your-own-endpoint).
+**Fix:** check both with [Use a domain with TLS](/install/#use-a-domain-with-tls). Start a new session afterwards. If the message says that the gateway refused the base URL, an admin must add the host to **Allowed private servers**: see [Accounts](/accounts/#add-an-api-key-or-your-own-endpoint).
 
 ### "codex's sandbox (bubblewrap) cannot start on this host"
 
