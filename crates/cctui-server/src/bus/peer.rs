@@ -567,12 +567,13 @@ impl PeerHttpTransport {
                     kind = target.kind.as_str(),
                     "peer bus route failed"
                 );
-                if err.is_timeout() && is_reply(request) {
-                    // A pod that died without a word has passed nothing on.
-                    return if self.listens(&owner.ip).await {
-                        Err(BusError::Unanswered)
-                    } else {
+                if is_reply(request) {
+                    // A pod that died without a word has passed nothing on. One that broke the
+                    // connection off may have.
+                    return if err.is_timeout() && !self.listens(&owner.ip).await {
                         Ok(None)
+                    } else {
+                        Err(BusError::Unanswered)
                     };
                 }
                 return Err(Self::miss(target.kind, target.id));
@@ -607,6 +608,9 @@ impl PeerHttpTransport {
             Ok(ok) => Ok(Some(ok)),
             Err(err) => {
                 tracing::warn!(%err, owner = %owner.ip, "peer bus route response unreadable");
+                if is_reply(request) {
+                    return Err(BusError::Unanswered);
+                }
                 Err(BusError::Transport(format!("peer response unreadable: {err}")))
             }
         }
@@ -1794,6 +1798,38 @@ mod tests {
         }
         assert!(matches!(got[0], Err(BusError::Unanswered)), "{:?}", got[0]);
         assert!(matches!(got[1], Err(BusError::NoDaemon(_))), "{:?}", got[1]);
+    }
+
+    /// The connection breaks off after the pod has read the request, or in its answer.
+    #[tokio::test]
+    async fn a_reply_whose_answer_broke_off_is_no_miss() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let Some(pool) = presence_pool().await else { return };
+        for answer in ["", "HTTP/1.1 200 OK\r\ncontent-length: 99\r\n\r\n{"] {
+            let peer = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = peer.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = peer.accept().await {
+                    let mut request = [0_u8; 8192];
+                    let _ = stream.read(&mut request).await;
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                }
+            });
+            let transport = PeerHttpTransport::new(
+                pool.clone(),
+                crate::build_http_client(),
+                "broken-self".into(),
+                port,
+                "s".into(),
+            );
+            let machine = Uuid::new_v4();
+            let owner = Owner { kind: Kind::Daemon, id: machine, ip: "127.0.0.1".into() };
+            let request = RouteRequest::DaemonCommand { machine, frame: reply_frame() };
+            let wait = std::time::Duration::from_secs(5);
+            let got =
+                transport.post(&owner, Target::machine(machine, None), &request, wait, false).await;
+            assert!(matches!(got, Err(BusError::Unanswered)), "{answer:?}: {got:?}");
+        }
     }
 
     /// The pod took the request and died: what it held goes to the pod the
