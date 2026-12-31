@@ -91,6 +91,11 @@ pub trait VoiceBackend: Send + Sync + 'static {
     fn open_prompt(&self, _session: &str) -> impl Future<Output = Option<bool>> + Send {
         async { None }
     }
+    /// Whether a turn runs in this session: nothing tells of one that began before
+    /// it was listened to.
+    fn in_turn(&self, _session: &str) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
     /// Streams the text of this session from now on.
     fn follow(&self, _session: String) -> impl Future<Output = ()> + Send {
         async {}
@@ -1619,6 +1624,8 @@ struct Engine<B: VoiceBackend> {
     /// When a quiet stream speaks its buffered tail.
     pause_at: Option<Instant>,
     turn_active: bool,
+    /// So is one that nobody here saw begin.
+    under_way: bool,
     speaking: bool,
     /// A warm-up is in flight.
     warming: bool,
@@ -1702,6 +1709,7 @@ impl<B: VoiceBackend> Engine<B> {
             heard: String::new(),
             pause_at: None,
             turn_active: false,
+            under_way: false,
             speaking: false,
             warming: true,
             turns: Turns::default(),
@@ -1954,17 +1962,28 @@ impl<B: VoiceBackend> Engine<B> {
     async fn barge_in(&mut self) {
         self.silence();
         *self.probe() = None;
-        if self.turn_active {
+        let running = self.turn_active || self.under_way;
+        if running {
             self.turns.cut();
         }
         let cut = self.prefs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).barge_in;
-        if self.turn_active
+        if running
             && cut
             && let Err(message) = self.backend.interrupt(self.focus.clone()).await
         {
             self.send(VoiceServerMsg::Error { message }).await;
         }
         self.emit_state().await;
+    }
+
+    /// Learns whether the session read from now on is in the middle of a turn.
+    #[tracing::instrument(target = "otel", skip_all)]
+    async fn look_up_turn(&mut self) {
+        let Some(focus) = self.focus.clone() else { return };
+        self.under_way = self.backend.in_turn(&focus).await;
+        if self.under_way {
+            let _ = self.turns.text();
+        }
     }
 
     #[tracing::instrument(target = "otel", skip_all)]
@@ -1989,6 +2008,7 @@ impl<B: VoiceBackend> Engine<B> {
             self.behind_until = replaces.then(|| Instant::now() + HAND_OFF);
         }
         let claim = self.backend.take_over(conversation, utterances, again).await;
+        self.look_up_turn().await;
         let utterances = claim.base();
         *self.claim.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(claim);
         let ticket = self.floor.as_ref().map(|floor| floor.ticket.to_string());
@@ -2191,6 +2211,7 @@ impl<B: VoiceBackend> Engine<B> {
         self.blocks.clear();
         self.turn_active = false;
         self.focus = Some(to.id.clone());
+        self.look_up_turn().await;
         let waiting = self.desk.as_ref().and_then(|desk| at_desk(desk, |d| d.take(&to.id)));
         let hello = format!("{}.", spoken_name(&to.name));
         self.say(&hello, Some(&to.id)).await;
@@ -2296,6 +2317,7 @@ impl<B: VoiceBackend> Engine<B> {
         let Some(Heir { to, archived }) = self.heir.take() else { return };
         self.backend.follow(to.id.clone()).await;
         self.reset_stream();
+        self.under_way = false;
         self.turns = Turns::default();
         self.main = MainThread::default();
         self.blocks.clear();
@@ -2577,6 +2599,7 @@ impl<B: VoiceBackend> Engine<B> {
 
     async fn turn_end(&mut self) {
         self.main.new_turn();
+        self.under_way = false;
         if !self.blocks.is_empty() {
             self.heard.clear();
         }
@@ -2894,6 +2917,8 @@ mod tests {
         open: Mutex<Option<bool>>,
         synthesized: Mutex<Vec<String>>,
         interrupts: Mutex<u32>,
+        /// Sessions at work.
+        at_work: Mutex<Vec<String>>,
         /// Each synthesis streams forever, so a cancel is observable.
         stall: bool,
         /// Each transcription waits for a permit.
@@ -3118,6 +3143,9 @@ mod tests {
         }
         async fn open_prompt(&self, _session: &str) -> Option<bool> {
             *self.open.lock().unwrap()
+        }
+        async fn in_turn(&self, session: &str) -> bool {
+            self.at_work.lock().unwrap().iter().any(|id| id == session)
         }
         async fn interrupt(&self, _to: Option<String>) -> Result<(), String> {
             *self.interrupts.lock().unwrap() += 1;
@@ -5600,6 +5628,57 @@ mod tests {
         supersede(&h, heir("a2", true)).await;
         h.quiet().await;
         assert_eq!(ids(&h), ["a", "a2"]);
+    }
+
+    /// The user talks over what `session`, whose turn nobody here saw begin, says.
+    async fn talk_over_the_turn_of(h: &mut Harness, session: &str) {
+        let text = |t: &str| of(session, Signal::Text(t.into()));
+        h.signals.send(text("The first part.")).await.unwrap();
+        h.collect_until(|f| *f == Outbound::Audio(Bytes::from_static(b"The first part."))).await;
+        h.inbound.send(Inbound::Control(VoiceClientMsg::Interrupt {})).await.unwrap();
+        h.quiet().await;
+        h.signals.send(text("The second part.")).await.unwrap();
+        h.signals.send(of(session, Signal::TurnEnd)).await.unwrap();
+        let frames = h.quiet().await;
+        assert!(!frames.iter().any(|f| matches!(f, Outbound::Audio(_))), "{frames:?}");
+        h.signals.send(of(session, Signal::TurnStart("Go on.".into()))).await.unwrap();
+        h.signals.send(text("The next answer.")).await.unwrap();
+        h.collect_until(|f| *f == Outbound::Audio(Bytes::from_static(b"The next answer."))).await;
+    }
+
+    #[tokio::test]
+    async fn talking_over_a_turn_that_began_before_the_connection_stops_it() {
+        for at_work in [true, false] {
+            let named = Named { id: "w".into(), name: String::new(), helper: false };
+            let mock = Arc::new(Mock {
+                desk: Some(Arc::new(Mutex::new(Desk::alone(named)))),
+                at_work: Mutex::new(if at_work { vec!["w".into()] } else { Vec::new() }),
+                ..Mock::default()
+            });
+            let (mut h, _) = resume(&mock, "c", 0).await;
+            let mode = r#"{"type":"mode","barge_in":true}"#;
+            h.inbound.send(Inbound::Control(serde_json::from_str(mode).unwrap())).await.unwrap();
+            if at_work {
+                talk_over_the_turn_of(&mut h, "w").await;
+            } else {
+                h.inbound.send(Inbound::Control(VoiceClientMsg::Interrupt {})).await.unwrap();
+                h.quiet().await;
+            }
+            assert_eq!(Mock::log(&h.mock.interrupts), u32::from(at_work));
+        }
+    }
+
+    #[tokio::test]
+    async fn talking_over_a_session_that_was_at_work_when_it_was_picked_stops_it() {
+        let mut h = bubbles().await;
+        h.mock.at_work.lock().unwrap().push("h".into());
+        let mode = r#"{"type":"mode","barge_in":true}"#;
+        h.inbound.send(Inbound::Control(serde_json::from_str(mode).unwrap())).await.unwrap();
+        let focus = VoiceClientMsg::Focus { session_id: "h".into() };
+        h.inbound.send(Inbound::Control(focus)).await.unwrap();
+        h.collect_until(|f| *f == Outbound::Audio(Bytes::from_static(b"Home."))).await;
+        talk_over_the_turn_of(&mut h, "h").await;
+        assert_eq!(Mock::log(&h.mock.interrupts), 1);
     }
 
     async fn bubbles() -> Harness {
