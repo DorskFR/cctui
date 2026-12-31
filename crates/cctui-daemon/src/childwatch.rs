@@ -1948,6 +1948,35 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_status_behind_an_open_prompt_leaves_the_prompt_standing() {
+        let watch = Arc::new(ChildWatch::default());
+        let h = watch.register("child-1");
+        watch.observe(&started("child-1", None));
+        watch.observe(&AdapterEvent::PermissionRequest {
+            local_id: "child-1".into(),
+            request_id: "req-1".into(),
+            tool: "Folder to trust".into(),
+            input: json!(null),
+            options: Vec::new(),
+        });
+        watch.observe(&status("child-1", Some("blocked"), Some("blocked"), None));
+        assert_eq!(
+            h.snapshot().unwrap().pending_prompt(),
+            Some("permission: Folder to trust"),
+            "the parent still sees which prompt is open"
+        );
+        watch.observe(&AdapterEvent::PermissionResolved {
+            local_id: "child-1".into(),
+            request_id: "req-1".into(),
+        });
+        assert!(h.snapshot().unwrap().blocked.is_none());
+
+        watch.observe(&status("child-1", Some("blocked"), Some("blocked"), None));
+        let snap = h.snapshot().unwrap();
+        assert!(snap.blocked.is_some() && snap.pending_prompt().is_none());
+    }
+
+    #[test]
     fn a_resolution_only_clears_a_block_of_its_own_kind() {
         let watch = Arc::new(ChildWatch::default());
         let h = watch.register("child-1");
