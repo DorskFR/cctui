@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { handleError, isBenignNotice, isKitScrollCaptureError } from './hooks.client';
 import { toasts } from '#lib/toast.svelte.ts';
 import { STALE_CHUNK_KEY } from '#lib/staleChunk.ts';
+import { callRuns } from '#lib/voice/inCall.ts';
 
 describe('isBenignNotice', () => {
 	it('swallows the ResizeObserver loop notice the browser raises as an error', () => {
@@ -61,6 +62,18 @@ describe('handleError', () => {
 		call(new Error('Failed to fetch dynamically imported module: /_app/immutable/nodes/2.abc.js'));
 		expect(reload).toHaveBeenCalledTimes(1);
 		expect(toasts.items).toHaveLength(0);
+		reload.mockRestore();
+	});
+
+	it('says so instead of reloading while a call runs, and reloads once it is over', () => {
+		const reload = vi.spyOn(location, 'reload').mockImplementation(() => {});
+		callRuns(true);
+		call(new Error('Importing a module script failed.'));
+		expect(reload).not.toHaveBeenCalled();
+		expect(toasts.items).toHaveLength(1);
+		callRuns(false);
+		call(new Error('Importing a module script failed.'));
+		expect(reload).toHaveBeenCalledTimes(1);
 		reload.mockRestore();
 	});
 

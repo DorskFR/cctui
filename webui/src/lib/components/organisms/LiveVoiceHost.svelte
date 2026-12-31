@@ -19,6 +19,7 @@
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { voiceCaps } from '#lib/voice/capabilities.ts';
 	import { echo } from '#lib/voice/echo.svelte.ts';
+	import { callRuns } from '#lib/voice/inCall.ts';
 	import { LIVE_COMMAND_EVENT, liveSession } from '#lib/voice/liveSession.svelte.ts';
 	import { soundsAloud, stopAloud } from '#lib/voice/playback.ts';
 	import { sessionVoices } from '#lib/voice/sessionVoices.svelte.ts';
@@ -47,6 +48,10 @@
 	});
 	$effect(() => {
 		if (voice.error) toasts.error(voice.error);
+	});
+	$effect(() => {
+		callRuns(voice.active);
+		return () => callRuns(false);
 	});
 	$effect(() => {
 		voice.setLanguage(settings.voice.language);

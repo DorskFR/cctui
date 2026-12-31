@@ -40,6 +40,7 @@
 	import type { VersionInfo } from '@bindings/VersionInfo';
 	import { installCodeCopy } from '#lib/codecopy.ts';
 	import { installImageLightbox } from '#lib/imagelightbox.ts';
+	import { installOwnLinks } from '#lib/ownLinks.ts';
 	import { Container, Toaster, setLabels } from '@dorsk/tsumikit';
 	import { dockLayout } from '#lib/spawnDock.svelte.ts';
 	import { shell } from '#lib/shell.svelte.ts';
@@ -102,6 +103,8 @@
 	$effect(() => {
 		installCodeCopy();
 	});
+
+	$effect(() => installOwnLinks((href) => void goto(href)));
 
 	// One delegated listener for every inline agent-posted image.
 	$effect(() => {
