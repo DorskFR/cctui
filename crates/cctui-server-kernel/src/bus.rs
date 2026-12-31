@@ -1045,17 +1045,8 @@ impl Bus {
 
     /// Every pod hears the same news and tells its own sockets.
     fn note_lending(&self, event: &VoiceEvent) {
-        use crate::lending::News;
-        let ended = match event {
-            VoiceEvent::Lending(news) => {
-                self.tell_lending(news);
-                return;
-            }
-            VoiceEvent::Ended { scope, .. } => self.inner.lending.in_call(scope),
-            _ => return,
-        };
-        for (at, loan) in ended {
-            self.tell_lending(&News::Over { at, loan });
+        if let VoiceEvent::Lending(news) = event {
+            self.tell_lending(news);
         }
     }
 
