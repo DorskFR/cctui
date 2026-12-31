@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ScrollController } from './scroll.svelte';
 
 // Mutations must go through `c.scroller`: the field is `$state`, and its proxy
@@ -175,5 +175,37 @@ describe('ScrollController.expansions', () => {
 		c.expansions.set(7, true);
 		c.resetForSession();
 		expect(c.expansions.isOpen(7)).toBe(false);
+	});
+});
+
+describe('ScrollController while a text grows with every paint', () => {
+	it('lets a slow finger get away from the bottom, and follows again once it rests there', () => {
+		const clock = vi.spyOn(performance, 'now').mockReturnValue(10_000);
+		const c = new ScrollController();
+		const el = attach(c, { scrollHeight: 2000, clientHeight: 600, scrollTop: 1400 });
+		c.onScroll();
+		const paint = () => {
+			el.scrollHeight += 1;
+			c.followGrowth();
+		};
+		for (let n = 0; n < 8; n++) {
+			clock.mockReturnValue(10_000 + n * 50);
+			c.markScrollGesture();
+			el.scrollTop -= 10;
+			c.onScroll();
+			paint();
+		}
+		expect(c.stuck).toBe(false);
+		expect(el.scrollTop).toBe(1320);
+
+		c.jumpToBottom();
+		c.markScrollGesture();
+		el.scrollTop -= 10;
+		c.onScroll();
+		clock.mockReturnValue(20_000);
+		paint();
+		expect(c.stuck).toBe(true);
+		expect(el.scrollTop).toBe(el.scrollHeight);
+		clock.mockRestore();
 	});
 });
