@@ -268,6 +268,9 @@ lint (separate ticket) validates the IR, covering both frontends for free.
   name. These built-in names are *stripped* from the allow/disallow lists when
   evaluating Bash, so the bare keyword `Write` can't substring-collide with shell
   text like "URL rewrite" (and `Edit` can't match "edited").
+- **File tools** (`Read`, `Edit`, `Write`, `NotebookEdit`) are allowed by their name
+  alone, never by a word in the path. A path in `[disallowed]` forbids the file
+  under each of its names: with `..` in it, or through a link.
 - **MCP tools** (`mcp__*`) match against `mcp <tool-name> <json-input>`. A
   `[disallowed]` keyword may stand anywhere in it. An `[allowed]` keyword must
   begin in the tool's name (`mcp__yt`, `get_issue`); it may go on into the input

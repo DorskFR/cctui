@@ -647,10 +647,17 @@ pub(crate) fn begins_in_tool_name(match_str: &str, keyword: &str) -> bool {
         .is_some_and(|at| at < name_end)
 }
 
+/// An allow keyword for `<tool> <path>` is the tool's name. The agent chooses the path, and can
+/// write any word into it.
+fn names_tool(match_str: &str, keyword: &str) -> bool {
+    match_str.split(' ').next().is_some_and(|tool| tool.eq_ignore_ascii_case(keyword))
+}
+
 /// Check a single match string against allowed/disallowed keyword lists.
 /// Returns `(is_allowed, reason)`. When `token_match` is set, keywords are
-/// matched as argv token phrases; otherwise plain substring (MCP payloads),
-/// where an allow keyword must begin in the tool's name.
+/// matched as argv token phrases, but an allow keyword of a tool that runs no
+/// command only as its name; otherwise plain substring (MCP payloads), where an
+/// allow keyword must begin in the tool's name.
 /// With `anchor_allowed`, allow phrases must sit at the command's start.
 fn check_single(
     match_str: &str,
@@ -670,7 +677,7 @@ fn check_single(
         if anchor_allowed {
             phrase_matches_anchored(match_str, kw)
         } else if token_match {
-            contains(kw)
+            names_tool(match_str, kw)
         } else {
             begins_in_tool_name(match_str, kw)
         }
@@ -730,9 +737,39 @@ fn build_match_string(tool: &str, tool_input: &Value) -> String {
         let input = serde_json::to_string(tool_input).unwrap_or_else(|_| "{}".to_string());
         format!("mcp {tool} {input}")
     } else {
-        let file_path = tool_input.get("file_path").and_then(Value::as_str).unwrap_or("");
-        format!("{tool} {file_path}")
+        format!("{tool} {}", target_path(tool_input).unwrap_or(""))
     }
+}
+
+/// The file a tool is about.
+pub(crate) fn target_path(tool_input: &Value) -> Option<&str> {
+    ["file_path", "notebook_path"].iter().find_map(|key| tool_input.get(key)?.as_str())
+}
+
+/// The other names of the file at `path`: without its `.` and `..`, and behind its links. The part
+/// that doesn't exist yet is kept as it is written.
+fn other_names(path: &str) -> Vec<String> {
+    use std::path::{Component, Path, PathBuf};
+    fn real(path: &Path) -> Option<PathBuf> {
+        path.canonicalize().ok().or_else(|| Some(real(path.parent()?)?.join(path.file_name()?)))
+    }
+    let written = Path::new(path);
+    // The guard doesn't know which folder a relative one starts from.
+    if !written.is_absolute() {
+        return Vec::new();
+    }
+    let mut plain = PathBuf::new();
+    for part in written.components() {
+        match part {
+            Component::ParentDir => {
+                plain.pop();
+            }
+            Component::CurDir => {}
+            part => plain.push(part),
+        }
+    }
+    let names = [real(&plain), real(written), Some(plain)];
+    names.into_iter().flatten().map(|name| name.to_string_lossy().into_owned()).collect()
 }
 
 /// The verdict on each segment of a shell command. In an `unread` one, whose substitutions can't be
@@ -858,6 +895,17 @@ pub fn check_rules(
         named = disallowed.iter().filter(concerns).cloned().collect();
         &named
     };
+    if token_match
+        && disallowed.iter().any(|kw| kw.contains('/'))
+        && let Some(path) = target_path(tool_input)
+    {
+        for name in other_names(path) {
+            let name = format!("{tool} {name}");
+            if let Some(kw) = disallowed.iter().find(|kw| *kw != "*" && phrase_matches(&name, kw)) {
+                return (false, format!("'{kw}' is disallowed in this step"));
+            }
+        }
+    }
     let verdict = check_single(&match_str, allowed, disallowed, token_match, false);
     if verdict.0 && tool == "Monitor" && tool_input.get("command").is_some() {
         // It runs a shell command: a step that allows the tool still forbids

@@ -53,6 +53,13 @@ pub fn changes(step: &WorkflowStep, sets: &HashMap<String, Vec<String>>) -> Vec<
             );
         }
     }
+    if allowed.iter().any(|word| tool_with_a_path(word)) {
+        found.push(
+            "[allowed] holds a file tool with a path behind it: that allows nothing any more, so \
+             name the tool alone"
+                .to_owned(),
+        );
+    }
     let gates: Vec<&String> = step.gate.iter().chain(step.transition.gates.values()).collect();
     if !gates.is_empty() || !step.judge.is_empty() {
         let root = gates.iter().any(|gate| words(gate).any(|word| NEEDS_ROOT.contains(&word)));
@@ -95,6 +102,14 @@ fn mcp_tools(body: &str) -> BTreeSet<String> {
         .filter(|word| word.strip_prefix("mcp__").is_some_and(|rest| rest.contains("__")))
         .map(str::to_owned)
         .collect()
+}
+
+/// `Edit /src/a.rs`, which used to allow that one file.
+fn tool_with_a_path(word: &str) -> bool {
+    word.split_once(' ').is_some_and(|(tool, path)| {
+        ["read", "edit", "write", "notebookedit"].contains(&tool.to_ascii_lowercase().as_str())
+            && path.contains('/')
+    })
 }
 
 /// A ticket number such as `DOC-12` or `DOC-`, or a piece of JSON.
@@ -185,6 +200,16 @@ mod tests {
             "[allowed]: Read, Bash\n[disallowed]: Bash",
         ] {
             assert_eq!(shell(same), None, "{same}");
+        }
+    }
+
+    #[test]
+    fn a_file_tool_with_a_path_is_told() {
+        for step in ["[allowed]: Bash, Edit /src/a.rs", "[allowed]: Bash, write docs/x.md"] {
+            assert_eq!(told(step).len(), 1, "{step}");
+        }
+        for step in ["[allowed]: Bash, Edit", "[allowed]: Bash, cat /src/a.rs"] {
+            assert!(told(step).is_empty(), "{step}");
         }
     }
 
