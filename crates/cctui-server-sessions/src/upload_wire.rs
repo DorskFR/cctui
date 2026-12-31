@@ -23,25 +23,30 @@ fn size(row: &SessionAttachment) -> u64 {
     u64::try_from(row.size).unwrap_or(0)
 }
 
-/// `files` as `machine` can take them. `recorded` are their rows, in the same
-/// order.
+/// What a caller that cannot wait says when [`for_machine`] does not know yet.
+pub const NOT_KNOWN_YET: &str = "this machine has just connected; try again in a moment";
+
+/// `files` as `machine` can take them.
+///
+/// `recorded` are their rows, in the same order. `None` when they are too many for a frame and its daemon has not said
+/// yet whether it can fetch them, which it does as soon as it is connected.
 #[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine))]
 pub async fn for_machine<B: SessionsBlobs>(
     pool: &sqlx::PgPool,
     machine: Uuid,
     files: Vec<BootstrapFile>,
     recorded: &[SessionAttachment],
-) -> Result<Vec<BootstrapFile>, AppError> {
-    let fetches: bool =
-        sqlx::query_scalar("SELECT COALESCE(blob_fetch, false) FROM machines WHERE id = $1")
-            .bind(machine)
-            .fetch_optional(pool)
-            .await?
-            .unwrap_or(false);
-    if fetches {
-        return Ok(named(files, recorded));
+) -> Result<Option<Vec<BootstrapFile>>, AppError> {
+    let fetches: Option<bool> = sqlx::query_scalar("SELECT blob_fetch FROM machines WHERE id = $1")
+        .bind(machine)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+    match fetches {
+        Some(true) => Ok(Some(named(files, recorded))),
+        None if recorded.iter().map(size).sum::<u64>() > FRAME_FILES => Ok(None),
+        _ => whole::<B>(pool, files, recorded).await.map(Some),
     }
-    whole::<B>(pool, files, recorded).await
 }
 
 /// Small files as they are, the others by name.

@@ -313,6 +313,12 @@ impl Lending {
         self.places.iter().filter_map(|p| Some((p.key().clone(), of(&p)?))).collect()
     }
 
+    /// Every loan this server knows of.
+    #[must_use]
+    pub fn all(&self) -> Vec<(At, Loan)> {
+        self.loans(|_| true)
+    }
+
     /// Every loan of the app, on whatever machine and by whomever.
     #[must_use]
     pub fn of_app(&self, app: &str) -> Vec<(At, Loan)> {

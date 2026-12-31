@@ -50,7 +50,10 @@ pub(super) fn on_heartbeat<S: SessionsContext>(state: &S, machine_id: Uuid, fram
         }
         record_transcript_audit(state.pool(), machine_id, transcript_audit == Some(true)).await;
         record_session_purge(state.pool(), machine_id, session_purge == Some(true)).await;
-        record_blob_fetch(state.pool(), machine_id, blob_fetch == Some(true)).await;
+        if record_blob_fetch(state.pool(), machine_id, Some(blob_fetch == Some(true))).await {
+            // A start with large files waited for this.
+            crate::inbox::deliver::wake_machine(&state, machine_id);
+        }
         if let Some(bandwidth) = bandwidth {
             persist_bandwidth(&state, machine_id, &bandwidth).await;
         }
@@ -97,19 +100,28 @@ async fn record_transcript_audit(pool: &sqlx::PgPool, machine_id: Uuid, supporte
     }
 }
 
-/// Whether the daemon fetches files that a frame only names; silence is a no.
+/// Whether the daemon fetches files that a frame only names; its silence in a heartbeat is a no,
+/// and `None` is a daemon that has not sent one yet. Returns whether that is news.
 #[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine_id))]
-pub async fn record_blob_fetch(pool: &sqlx::PgPool, machine_id: Uuid, supported: bool) {
-    if let Err(err) = sqlx::query(
+pub async fn record_blob_fetch(
+    pool: &sqlx::PgPool,
+    machine_id: Uuid,
+    supported: Option<bool>,
+) -> bool {
+    let done = sqlx::query(
         "UPDATE machines SET blob_fetch = $2 \
          WHERE id = $1 AND blob_fetch IS DISTINCT FROM $2",
     )
     .bind(machine_id)
     .bind(supported)
     .execute(pool)
-    .await
-    {
-        tracing::debug!(%err, %machine_id, "blob fetch flag not recorded");
+    .await;
+    match done {
+        Ok(done) => done.rows_affected() > 0,
+        Err(err) => {
+            tracing::debug!(%err, %machine_id, "blob fetch flag not recorded");
+            false
+        }
     }
 }
 

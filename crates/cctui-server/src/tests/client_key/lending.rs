@@ -511,6 +511,34 @@ async fn a_pod_that_missed_the_end_does_not_go_on_with_the_loan() {
     w.gone().await;
 }
 
+/// The end is written down for a day only, and the app may come to this server later than that.
+#[tokio::test]
+async fn a_pod_that_missed_the_end_learns_of_it_before_that_is_forgotten() {
+    let Some(w) = world("lending_missed_end").await else { return };
+    let key = w.osprey().await;
+    let session = w.others().await;
+    w.switch(true).await;
+    w.orders(&key, "wait=false").await;
+    assert_eq!(w.lend(&w.person, &session).await, StatusCode::NO_CONTENT);
+    let loan = w.lent_now().0.unwrap().id;
+    cctui_server_sessions::lending::forget_ended(&w.state).await;
+    assert_eq!(w.holder(), Some(session), "one that goes on is left alone");
+
+    sqlx::query("INSERT INTO ended_loans (loan) VALUES ($1)")
+        .bind(loan)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    cctui_server_sessions::lending::forget_ended(&w.state).await;
+    sqlx::query("DELETE FROM ended_loans WHERE loan = $1")
+        .bind(loan)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(w.orders(&key, "wait=false").await["loan"], Value::Null);
+    w.gone().await;
+}
+
 /// What the person allowed is not for whoever speaks to the session next.
 #[tokio::test]
 async fn a_message_of_anybody_else_takes_back_what_was_allowed() {
