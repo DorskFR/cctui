@@ -64,6 +64,8 @@ pub enum Outcome {
     /// Not attempted: the events go back to pending with no attempt counted.
     Skip,
     Retry(String),
+    /// The machine is not there: tried again soon, with no attempt counted.
+    Wait(String),
     /// The attempt may have landed: retried under the same `batch_id`.
     RetryKept(String),
     Dead(String),
@@ -227,6 +229,7 @@ fn retried(retry: &Retry, batch_id: Uuid, err: String) -> Option<String> {
     }
 }
 
+/// The machine that connected anew while its start was tried in vain, if one did.
 #[tracing::instrument(target = "otel", skip_all)]
 async fn settle<S: SessionsContext>(
     state: &S,
@@ -234,7 +237,8 @@ async fn settle<S: SessionsContext>(
     route: &Route,
     held: Held,
     outcome: Outcome,
-) -> sqlx::Result<()> {
+    began: std::time::Instant,
+) -> sqlx::Result<Option<Uuid>> {
     let batch_id = held.batch_id;
     let pool = state.pool();
     let dead = match outcome {
@@ -249,6 +253,9 @@ async fn settle<S: SessionsContext>(
         Outcome::Skip => {
             claim::defer(pool, held).await?;
             None
+        }
+        Outcome::Wait(why) => {
+            return claim::wait(pool, held, &why, began.elapsed()).await;
         }
         Outcome::Dead(reason) => {
             (claim::mark_dead(pool, held, &reason).await? > 0).then_some(reason)
@@ -271,7 +278,7 @@ async fn settle<S: SessionsContext>(
         }
         super::guards::alert(state, super::guards::dead_lettered(lane, batch_id, &reason));
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn orphaned<S: SessionsContext>(
@@ -284,14 +291,18 @@ async fn orphaned<S: SessionsContext>(
     Ok(followed.unwrap_or_else(|| Outcome::Dead(reason.to_owned())))
 }
 
-async fn deliver_claimed<S: SessionsContext>(state: &S, lane: &ClaimedLane) -> sqlx::Result<()> {
+async fn deliver_claimed<S: SessionsContext>(
+    state: &S,
+    lane: &ClaimedLane,
+) -> sqlx::Result<Option<Uuid>> {
+    let began = std::time::Instant::now();
     if let Some(notice) = super::guards::trip_ceiling(state.pool(), lane.id).await? {
         super::guards::alert(state, notice);
-        return Ok(());
+        return Ok(None);
     }
     let route = route(lane);
     let events = claim::claim_batch(state.pool(), lane.id).await?;
-    let Some(held) = events.first().map(BatchEvent::held) else { return Ok(()) };
+    let Some(held) = events.first().map(BatchEvent::held) else { return Ok(None) };
     let outcome = match &route {
         Route::Reply(session_id) => {
             match crate::scheduled_messages::claimed(state.pool(), &events).await? {
@@ -320,19 +331,23 @@ async fn deliver_claimed<S: SessionsContext>(state: &S, lane: &ClaimedLane) -> s
             }
         }
     };
-    settle(state, lane, &route, held, outcome).await?;
+    let back = settle(state, lane, &route, held, outcome, began).await?;
     if let Route::Draft(draft_id) = &route {
         crate::scheduled_spawns::announce_settled(state, lane.id, draft_id).await?;
     }
-    Ok(())
+    Ok(back)
 }
 
 pub async fn deliver_lane<S: SessionsContext>(state: &S, lane: &ClaimedLane) {
-    if let Err(e) = deliver_claimed(state, lane).await {
+    let back = deliver_claimed(state, lane).await.unwrap_or_else(|e| {
         tracing::warn!(lane = %lane.key, "inbox delivery failed: {e}");
-    }
+        None
+    });
     if let Err(e) = claim::release_lane(state.pool(), lane.id, lane.claim_token).await {
         tracing::warn!(lane = %lane.key, "inbox lane release failed: {e}");
+    }
+    if let Some(machine) = back {
+        wake_machine(state, machine);
     }
 }
 

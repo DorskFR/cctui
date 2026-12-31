@@ -197,6 +197,22 @@ pub async fn cancel(pool: &sqlx::PgPool, bus: &Bus, draft_id: &str) -> sqlx::Res
     Ok(true)
 }
 
+/// The draft waits for its machine now, so a launch still planned for it is void.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn superseded(pool: &sqlx::PgPool, draft_id: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE inbox_events e SET status = 'cancelled', last_error = 'launched by hand' \
+         FROM inbox_lanes l \
+         WHERE l.id = e.lane_id AND l.key = $1 AND e.source = 'timer' AND e.source_id = $2 \
+           AND e.status = 'pending'",
+    )
+    .bind(lane_key(draft_id))
+    .bind(draft_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
 /// `(launch_at, last_error)` per scheduled draft, for the drafts list.
 #[allow(clippy::type_complexity)]
 #[tracing::instrument(target = "otel", skip_all)]

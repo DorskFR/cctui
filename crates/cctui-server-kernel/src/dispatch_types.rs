@@ -28,6 +28,7 @@ pub fn derive_liveness(last_seen_at: DateTime<Utc>) -> MachineLiveness {
 }
 
 /// The authorized target and prepared worker input, without workspace storage.
+#[derive(Clone)]
 pub struct MachineSpawn {
     pub machine_id: Uuid,
     pub command_id: Uuid,
@@ -37,6 +38,8 @@ pub struct MachineSpawn {
     /// Deliver on the connection that announced this session, not the
     /// machine's newest one: dispatched workers share one machine identity.
     pub route_session: Option<String>,
+    /// How long the machine has to answer before the start and after it.
+    pub answer_within: std::time::Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +48,12 @@ pub enum LaunchError {
     Storage(#[from] sqlx::Error),
     #[error(transparent)]
     Delivery(#[from] BusError),
+    /// Asked before the start was sent, so nothing was.
+    #[error("the machine does not answer")]
+    NoAnswer,
+    /// The start went out and the connection died before the daemon was known to have it.
+    #[error("the machine did not confirm the start")]
+    Unconfirmed,
     #[error("the daemon refused the spawn: {0}")]
     Refused(String),
     #[error("hook policy: {0}")]
