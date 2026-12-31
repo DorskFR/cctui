@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, expect, it } from 'vitest';
-import { flushSync, mount, unmount } from 'svelte';
+import { flushSync, mount, tick, unmount } from 'svelte';
 import type { UserRow } from '@bindings/UserRow';
 import UserFilter from './UserFilter.svelte';
 
@@ -16,7 +16,7 @@ const users = [
 	{ id: 'a', name: 'bob' }
 ] as UserRow[];
 
-it('selects several users, names the choice, and goes back to all', () => {
+it('selects several users, names the choice, and goes back to all', async () => {
 	let selected: string[] = [];
 	comp = mount(UserFilter, {
 		target: document.body,
@@ -33,7 +33,12 @@ it('selects several users, names the choice, and goes back to all', () => {
 	flushSync();
 	const trigger = document.querySelector<HTMLElement>('button')!;
 	expect(trigger.textContent).toContain('All users');
-	trigger.click();
+	// happy-dom has no popovers: the panel's rows mount on its toggle event.
+	const panel = document.querySelector<HTMLElement>('[popover]')!;
+	const fire = (newState: string) => panel.dispatchEvent(Object.assign(new Event('toggle'), { newState }));
+	Object.assign(panel, { showPopover: () => fire('open'), hidePopover: () => fire('closed') });
+	panel.showPopover();
+	await tick();
 	flushSync();
 	const pick = (name: string) => {
 		const row = [...document.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]')].find(
