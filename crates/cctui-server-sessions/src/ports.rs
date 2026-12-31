@@ -372,6 +372,8 @@ pub trait SessionsExtras: Send + Sync + 'static {
     fn sync_or_warn(&self) -> impl Future<Output = ()> + Send;
     /// The apps that can be lent: their plugins are installed and on for everybody.
     fn lendable(&self) -> Vec<crate::lending::Lendable>;
+    /// The plugins that run code as the person; none while no app can be lent here.
+    fn page_code(&self) -> Vec<String>;
 }
 
 /// Host-owned instance settings.

@@ -14,7 +14,7 @@ use cctui_proto::api::LentApp;
 use cctui_proto::injected::{InjectedKind, split_injected};
 use cctui_server_kernel::bus::{Bus, VoiceEvent};
 use cctui_server_kernel::lending::{ASKS, At, Change, Loan, News, Ticket, Words, words};
-use cctui_server_kernel::step_up::is_browser_sign_in;
+use cctui_server_kernel::step_up::{in_browser, is_browser_sign_in};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
@@ -28,6 +28,9 @@ use crate::error::AppError;
 /// To a person's key that lies in a file.
 pub const NOT_THERE: &str = "this hands over a computer: sign in to cctui in the browser with your passkey \
      and do it there. A key alone is not enough";
+/// To the same key, about a plugin whose code runs in the person's page.
+pub const PAGE_CODE: &str = "this plugin runs code in your page, and an app on a computer can be lent here: \
+     sign in to cctui in the browser with your passkey and do it there. A key alone is not enough";
 const SHARED: &str = "another Codex session is open on this computer, and all of them run in one \
      process: an app can't tell them apart. Archive the others first, or use a Claude Code session";
 const NOT_YOURS: &str = "an app can be lent only to a session of your own";
@@ -44,7 +47,7 @@ pub struct Lendable {
 }
 
 /// Off unless the person's own switch of the plugin is `true`.
-fn on_in(settings: Option<&Value>, app: &str) -> bool {
+pub(crate) fn on_in(settings: Option<&Value>, app: &str) -> bool {
     settings.and_then(|s| s.get("plugins")?.get("enabled")?.get(app)?.as_bool()) == Some(true)
 }
 
@@ -143,8 +146,8 @@ pub async fn give<S: SessionsContext>(
     if !is_on(state, ctx.user_id, app).await {
         return Err(AppError::forbidden("this app is switched off in your plugin settings"));
     }
-    if !is_browser_sign_in(state.pool(), ctx.key_id).await? {
-        return Err(AppError::forbidden(NOT_THERE));
+    if let Some(why) = in_browser(state.pool(), ctx.key_id).await?.refusal(NOT_THERE) {
+        return Err(AppError::forbidden(why));
     }
     let row: Option<(Option<Uuid>, Option<Uuid>, Option<String>)> = sqlx::query_as(
         "SELECT user_id, machine_uuid, NULLIF(session_name, '') FROM sessions \

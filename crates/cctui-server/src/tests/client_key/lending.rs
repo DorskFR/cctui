@@ -23,9 +23,8 @@ fn form(version: &str) -> cctui_server_extras::plugins::Plugin {
 }
 
 impl World {
-    async fn osprey(&self) -> Minted {
-        // The first look at the empty table comes before the plugin, or it would take it out again.
-        cctui_server_sessions::ports::SessionsExtras::sync_or_warn(&self.state).await;
+    pub(super) async fn osprey(&self) -> Minted {
+        self.state.plugins.detach();
         self.state.plugins.upsert_installed(form("1"));
         self.signed_in(&self.person).await;
         let profile = self.profile(json!({})).await;
@@ -46,14 +45,14 @@ impl World {
             .unwrap();
     }
 
-    async fn orders(&self, key: &Minted, query: &str) -> Value {
+    pub(super) async fn orders(&self, key: &Minted, query: &str) -> Value {
         let path = format!("{PLACES}/orders?app=osprey&{query}");
         let (code, orders) = self.call(&key.token, Method::GET, &path, None).await;
         assert_eq!(code, StatusCode::OK, "{orders}");
         orders
     }
 
-    async fn lend(&self, token: &str, session: &str) -> StatusCode {
+    pub(super) async fn lend(&self, token: &str, session: &str) -> StatusCode {
         let path = format!("/api/v1/sessions/{session}/lending/osprey");
         self.call(token, Method::PUT, &path, None).await.0
     }
@@ -70,7 +69,7 @@ impl World {
     }
 
     /// The person's switch, saved as their page saves it.
-    async fn switch(&self, on: bool) {
+    pub(super) async fn switch(&self, on: bool) {
         let path = "/api/v1/settings";
         let (_, now) = self.call(&self.person, Method::GET, path, None).await;
         let body = json!({ "version": 1, "data": { "plugins": { "enabled": { "osprey": on } } }, "revision": now["revision"] });
@@ -78,7 +77,7 @@ impl World {
         assert_eq!(code, StatusCode::OK, "{saved}");
     }
 
-    fn holder(&self) -> Option<String> {
+    pub(super) fn holder(&self) -> Option<String> {
         self.lent_now().0.map(|l| l.session_id)
     }
 

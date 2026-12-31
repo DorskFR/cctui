@@ -67,6 +67,14 @@ pub struct PluginManifest {
     pub tool: Option<PluginTool>,
 }
 
+impl PluginManifest {
+    /// It answers in the person's page: with a script, styles or its own server.
+    #[must_use]
+    pub const fn runs_code(&self) -> bool {
+        self.web.is_some() || !self.styles.is_empty() || self.backend.is_some()
+    }
+}
+
 impl From<&Plugin> for cctui_proto::api::plugins::AdminPluginInfo {
     fn from(p: &Plugin) -> Self {
         Self {
@@ -567,6 +575,9 @@ pub fn scan_dir(root: &Path) -> BTreeMap<String, Plugin> {
     out
 }
 
+/// As a fingerprint of the table: it is never read again.
+pub(crate) const DETACHED: &str = "detached";
+
 /// Directory plugins plus admin-installed ones. An installed plugin shadows a
 /// directory plugin with the same id. `dir == None` means no directory source.
 #[derive(Debug)]
@@ -638,6 +649,12 @@ impl PluginRegistry {
             Some(fingerprint);
     }
 
+    /// What the table holds, which all tests share, doesn't replace these plugins.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn detach(&self) {
+        self.set_installed_from(BTreeMap::new(), DETACHED.to_owned());
+    }
+
     pub fn upsert_installed(&self, plugin: Plugin) {
         self.installed
             .write()
@@ -684,6 +701,22 @@ impl PluginRegistry {
     #[must_use]
     pub fn all(&self) -> Vec<Plugin> {
         self.merged().into_values().filter(|p| p.instance_enabled).collect()
+    }
+
+    /// Whether an app can be lent here once its plugin is switched on.
+    #[must_use]
+    pub fn lends(&self) -> bool {
+        self.merged().values().any(|p| p.manifest.lend.is_some())
+    }
+
+    /// The plugins that run code as the person, while an app can be lent here.
+    #[must_use]
+    pub fn page_code(&self) -> Vec<String> {
+        let all = self.merged();
+        if !all.values().any(|p| p.manifest.lend.is_some()) {
+            return Vec::new();
+        }
+        all.into_values().filter(|p| p.manifest.runs_code()).map(|p| p.manifest.id).collect()
     }
 
     /// Every plugin regardless of the instance toggle (admin listing).

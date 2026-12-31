@@ -541,6 +541,9 @@ impl SessionsExtras for AppState {
         };
         self.plugins.all().into_iter().filter_map(of).collect()
     }
+    fn page_code(&self) -> Vec<String> {
+        self.plugins.page_code()
+    }
     async fn sync_or_warn(&self) {
         cctui_server_extras::plugin_store::sync_or_warn(&self.pool, &self.plugins, self).await;
     }
