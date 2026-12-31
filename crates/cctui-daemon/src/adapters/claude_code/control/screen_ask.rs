@@ -163,6 +163,12 @@ impl Watch {
         self.sessions.get(short)?.up.as_ref().filter(|ask| ask.needs == needs)
     }
 
+    pub(super) fn can_answer(&self, short: &str, needs: &str) -> bool {
+        self.sessions.get(short).is_some_and(|session| {
+            self.ask(short, needs).is_some_and(|ask| uniquely_waiting(session, ask))
+        })
+    }
+
     /// The question `needs` as long as its call still waits, by the transcript of this moment.
     pub(super) fn still_open(&mut self, short: &str, needs: &str) -> Option<Ask> {
         let ask = self.ask(short, needs)?.clone();
@@ -170,12 +176,7 @@ impl Watch {
         for (path, calls) in &mut session.files {
             calls.scan(path);
         }
-        let id = ask.call.as_ref()?;
-        let mut matching =
-            session.waiting().filter(|call| ask.dialog.is_for(&call.tool, &call.input));
-        let unique =
-            matching.next().is_some_and(|call| &call.id == id) && matching.next().is_none();
-        unique.then_some(ask)
+        uniquely_waiting(session, &ask).then_some(ask)
     }
 
     /// Its keys were sent: the next look waits until the terminal took them.
@@ -302,6 +303,12 @@ pub(super) async fn answer(
     allow: bool,
 ) -> anyhow::Result<bool> {
     socket::answer_ask_dialog(sock, short, &ask.dialog, allow).await
+}
+
+fn uniquely_waiting(session: &Session, ask: &Ask) -> bool {
+    let Some(id) = &ask.call else { return false };
+    let mut matching = session.waiting().filter(|call| ask.dialog.is_for(&call.tool, &call.input));
+    matching.next().is_some_and(|call| &call.id == id) && matching.next().is_none()
 }
 
 impl Asked {

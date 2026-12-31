@@ -257,6 +257,7 @@ pub fn session_scope(frame: &DaemonFrameUp) -> Option<&str> {
                 | AdapterEvent::SessionModel { local_id, .. }
                 | AdapterEvent::PermissionRequest { local_id, .. }
                 | AdapterEvent::PermissionResolved { local_id, .. }
+                | AdapterEvent::PermissionNotPending { local_id, .. }
                 | AdapterEvent::HookAsks { local_id, .. }
                 | AdapterEvent::AskQuestion { local_id, .. }
                 | AdapterEvent::AskResolved { local_id }

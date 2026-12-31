@@ -156,10 +156,13 @@ pub async fn deliver<S: SessionsContext>(
         use crate::bus::BusError;
         tracing::warn!(%session_id, %err, "permission answer not delivered");
         if !matches!(err, BusError::NotFound | BusError::NoAdapter) {
-            state.permission_store().write().await.restore(parked.clone());
-            state.bus().publish_server(raised(parked));
-            return false;
+            if state.permission_store().write().await.restore(parked.clone()) {
+                state.bus().publish_server(raised(parked));
+            }
+        } else {
+            settle(state, ServerEvent::PermissionResolved { session_id, request_id }).await;
         }
+        return false;
     }
     settle(state, ServerEvent::PermissionResolved { session_id, request_id }).await;
     true
@@ -197,7 +200,7 @@ pub async fn answer<S: SessionsContext>(
     }
     let (session, request) = (session_id.to_owned(), request_id.to_owned());
     let store = state.permission_store();
-    let Some(parked) = crate::ws::take_permission(store, session_id, request_id).await else {
+    let Ok(parked) = crate::ws::take_permission(store, session_id, request_id).await else {
         return Ok(PromptAnswered::Gone);
     };
     let sent = deliver(state, session, request, allow, option, parked).await;
@@ -214,7 +217,7 @@ pub async fn answer_trust<S: SessionsContext>(
     allow: bool,
 ) -> sqlx::Result<PromptAnswered> {
     let store = state.permission_store();
-    let Some(parked) = crate::ws::take_permission(store, session_id, request_id).await else {
+    let Ok(parked) = crate::ws::take_permission(store, session_id, request_id).await else {
         return Ok(PromptAnswered::Gone);
     };
     let (session, request) = (session_id.to_owned(), request_id.to_owned());

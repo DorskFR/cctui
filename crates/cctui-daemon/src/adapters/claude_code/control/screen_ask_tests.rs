@@ -223,7 +223,11 @@ async fn the_dialog_of_a_tool_nobody_thought_of_is_shown_in_the_screens_words() 
     let read = call_of("Read", "r", &json!({ "file_path": "/etc/hostname" }));
     let mut s = Stage::new(READ, &[&read]);
     let words = json!({ "description": "Read(/etc/hostname)" });
-    let card = Card::Asked("abcd1234#perm1".into(), "Read file".into(), words);
+    let card = Card::Asked(
+        "abcd1234#perm1".into(),
+        cctui_proto::adapter::TERMINAL_PERMISSION_TOOL.into(),
+        json!({ "tool": "Read file", "input": words }),
+    );
     assert_eq!(s.poll().await, [card]);
     s.show(ANSWERED);
     s.write(&started("r"));
@@ -235,8 +239,8 @@ async fn an_mcp_dialog_of_a_call_not_known_yet_never_borrows_another_calls_input
     let mut s = Stage::new(&asks("six"), &[&call("a", "two")]);
     let cards = s.poll().await;
     let [Card::Asked(_, tool, input)] = &cards[..] else { panic!("{cards:?}") };
-    assert_eq!(tool, "Tool use");
-    assert!(input["description"].as_str().unwrap().contains("\"six\""), "{input}");
+    assert_eq!(tool, cctui_proto::adapter::TERMINAL_PERMISSION_TOOL);
+    assert!(input["input"]["description"].as_str().unwrap().contains("\"six\""), "{input}");
     assert!(s.answer("abcd1234#perm1", true).await.is_err());
     assert!(s.typed().is_empty());
 }
@@ -265,7 +269,14 @@ async fn another_question_than_the_one_on_the_card_gets_no_key() {
 #[tokio::test]
 async fn indistinguishable_pending_calls_get_no_terminal_input() {
     let mut s = Stage::new(MCP, &[&call("a", "two"), &call("b", "two")]);
-    assert_eq!(s.poll().await, [asked(1, "two")]);
+    assert_eq!(
+        s.poll().await,
+        [Card::Asked(
+            format!("{SHORT}#perm1"),
+            cctui_proto::adapter::TERMINAL_PERMISSION_TOOL.into(),
+            json!({ "tool": OTHER, "input": { "say": "two" } }),
+        )]
+    );
     assert!(s.answer("abcd1234#perm1", true).await.is_err());
     assert!(s.typed().is_empty());
 }
@@ -274,7 +285,14 @@ async fn indistinguishable_pending_calls_get_no_terminal_input() {
 #[tokio::test]
 async fn an_answer_for_a_call_that_went_on_gets_no_key_though_the_screen_reads_the_same() {
     let mut s = Stage::new(MCP, &[&call("a", "two"), &call("b", "two")]);
-    assert_eq!(s.poll().await, [asked(1, "two")]);
+    assert_eq!(
+        s.poll().await,
+        [Card::Asked(
+            format!("{SHORT}#perm1"),
+            cctui_proto::adapter::TERMINAL_PERMISSION_TOOL.into(),
+            json!({ "tool": OTHER, "input": { "say": "two" } }),
+        )]
+    );
     s.write(&started("a"));
     assert!(s.answer("abcd1234#perm1", true).await.is_err());
     assert!(s.typed().is_empty(), "{:?}", s.typed());

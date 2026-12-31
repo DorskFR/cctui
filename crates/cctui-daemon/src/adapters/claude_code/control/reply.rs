@@ -2324,7 +2324,7 @@ mod hookless_form_tests {
     }
 
     #[tokio::test]
-    async fn a_prompt_whose_answer_did_not_get_through_is_raised_again() {
+    async fn a_terminal_only_card_stays_pending_after_a_remote_answer() {
         let (mut driver, mut events) = super::super::test_support::driver();
         let needs = Some("approve Bash: rm -rf build");
         driver.short_by_session.insert("sess".into(), "s".to_owned());
@@ -2343,8 +2343,7 @@ mod hookless_form_tests {
                 _ => None,
             })
             .collect();
-        let id = |n: u8| format!("s#perm{n}");
-        assert_eq!(seen, [("asked", id(1)), ("closed", id(1)), ("asked", id(2))]);
+        assert_eq!(seen, [("asked", "s#perm1".to_owned())]);
     }
 
     #[tokio::test]

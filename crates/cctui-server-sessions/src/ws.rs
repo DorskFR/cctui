@@ -853,9 +853,7 @@ pub async fn on_permission_response<S: SessionsContext>(
         let b = behavior.to_ascii_lowercase();
         b.starts_with("allow") || b == "accept" || b == "approved"
     };
-    let parked = take_permission(state.permission_store(), &session_id, &request_id)
-        .await
-        .ok_or("permission_not_pending")?;
+    let parked = take_permission(state.permission_store(), &session_id, &request_id).await?;
     if !crate::open_prompts::deliver(state, session_id, request_id, allow, option_id, parked).await
     {
         return Err("Permission response could not be delivered");
@@ -976,11 +974,14 @@ pub(crate) async fn take_permission(
     store: &crate::routes::permissions::SharedPermissionStore,
     session_id: &str,
     request_id: &str,
-) -> Option<crate::routes::permissions::PendingPermission> {
+) -> Result<crate::routes::permissions::PendingPermission, &'static str> {
     let mut store = store.write().await;
-    let pending = store.find(session_id, request_id)?;
-    store.record_decision(session_id, request_id);
-    Some(pending)
+    let pending = store.find(session_id, request_id).ok_or("permission_not_pending")?;
+    if pending.tool_name == cctui_proto::adapter::TERMINAL_PERMISSION_TOOL {
+        return Err("permission_requires_terminal");
+    }
+    store.claim(session_id, request_id);
+    Ok(pending)
 }
 
 /// The switchable feature a browser command belongs to; `None` is core.
@@ -1770,7 +1771,7 @@ mod tests {
         store.write().await.insert_request(pending("sess-b", "req-b"));
 
         let target = take_permission(&store, "sess-a", "req-b").await;
-        assert!(target.is_none());
+        assert_eq!(target.unwrap_err(), "permission_not_pending");
         let kept = store.read().await.list_pending();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].session_id, "sess-b");
@@ -1782,13 +1783,34 @@ mod tests {
         store.write().await.insert_request(pending("sess-a", "req-a"));
 
         let target = take_permission(&store, "sess-a", "req-a").await;
-        assert_eq!(target.as_ref().map(|request| request.session_id.as_str()), Some("sess-a"));
+        assert_eq!(target.unwrap().session_id, "sess-a");
         assert!(store.read().await.list_pending().is_empty());
 
         store.write().await.insert_request(pending("sess-a", "req-b"));
         let stale = take_permission(&store, "sess-a", "req-a").await;
-        assert!(stale.is_none());
+        assert_eq!(stale.unwrap_err(), "permission_not_pending");
         assert!(store.read().await.find("sess-a", "req-b").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failed_dispatch_does_not_restore_a_permission_that_closed() {
+        let store = PermissionStore::shared();
+        store.write().await.insert_request(pending("sess-a", "req-a"));
+        let claimed = take_permission(&store, "sess-a", "req-a").await.unwrap();
+        store.write().await.record_decision("sess-a", "req-a");
+        assert!(!store.write().await.restore(claimed));
+        assert!(store.read().await.find("sess-a", "req-a").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_terminal_only_permission_remains_pending() {
+        let store = PermissionStore::shared();
+        let mut card = pending("sess-a", "req-a");
+        card.tool_name = cctui_proto::adapter::TERMINAL_PERMISSION_TOOL.into();
+        store.write().await.insert_request(card);
+        let refused = take_permission(&store, "sess-a", "req-a").await;
+        assert_eq!(refused.unwrap_err(), "permission_requires_terminal");
+        assert!(store.read().await.find("sess-a", "req-a").is_some());
     }
 
     #[tokio::test]
@@ -1949,7 +1971,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         let resolved = take_permission(&store, "sess-a", "req-a").await;
-        assert_eq!(resolved.as_ref().map(|request| request.session_id.as_str()), Some("sess-a"));
+        assert_eq!(resolved.unwrap().session_id, "sess-a");
         let event = ServerEvent::PermissionResolved {
             session_id: "sess-a".into(),
             request_id: "req-a".into(),

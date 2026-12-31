@@ -1337,13 +1337,19 @@ impl Driver {
         if asked.answered.is_some() {
             anyhow::bail!("permission {request_id} is answered already; no key was sent");
         }
+        if matches!(&asked.asked, AdapterEvent::PermissionRequest { tool, .. }
+            if tool == cctui_proto::adapter::TERMINAL_PERMISSION_TOOL)
+        {
+            anyhow::bail!(
+                "permission {request_id} must be answered in the terminal; no key was sent"
+            );
+        }
         let needs = asked.needs.clone();
         if needs.starts_with(screen_ask::NEEDS_PREFIX) {
             return self.answer_screen(sock, &short, (local_id, request_id), &needs, allow).await;
         }
         // The legacy roster reports prompt text, which can be identical for
         // successive permissions. It cannot identify the live dialog.
-        self.forget_permission(&short, local_id, request_id).await;
         anyhow::bail!("permission {request_id} must be answered in the terminal; no key was sent");
     }
 

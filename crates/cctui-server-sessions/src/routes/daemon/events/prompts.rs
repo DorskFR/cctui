@@ -11,6 +11,9 @@ use crate::routes::daemon::bumps::Bumps;
 /// the user, so they are excluded from the auto-approve short-circuit even when
 /// the session flag is set.
 fn is_auto_approve_excluded(tool: &str) -> bool {
+    if tool == cctui_proto::adapter::TERMINAL_PERMISSION_TOOL {
+        return true;
+    }
     tool == "ExitPlanMode" || tool == "AskUserQuestion" || tool == WORKSPACE_TRUST_TOOL
 }
 
@@ -260,6 +263,7 @@ mod tests {
         assert!(should_auto_approve("Edit", true));
         assert!(should_auto_approve("Write", true));
         assert!(!should_auto_approve("ExitPlanMode", true));
+        assert!(!should_auto_approve(cctui_proto::adapter::TERMINAL_PERMISSION_TOOL, true));
         assert!(!should_auto_approve("AskUserQuestion", true));
     }
 
