@@ -13,8 +13,8 @@ use crate::error::AppError;
 
 /// What a tool answers at the border, from either side of it.
 pub const APART: &str = "one of the two machines is kept to itself: its sessions and those of \
-     other machines can't start, message or read each other. Only the person can change that, in \
-     the machine's settings. Don't look for another way; tell them if you need it.";
+     other machines can't start, message or read each other. Only an admin can change that, in \
+     the machine's settings. Don't look for another way; tell your user if you need it.";
 
 /// What the key of an isolated machine is told outside its routes.
 const CLOSED: &str = "this machine is kept to itself: its key reaches only its own sessions, on \
@@ -22,8 +22,9 @@ const CLOSED: &str = "this machine is kept to itself: its key reaches only its o
 
 /// What the key of another machine is told there while one is isolated.
 const BESIDE: &str = "another machine of this person is kept to itself, so a machine's key reaches \
-     only the sessions of its own, on the routes its daemon needs. Only the person can change \
-     that, in the other machine's settings. Don't look for another way; tell them if you need it.";
+     only the sessions of its own, on the routes its daemon needs. Only an admin can change \
+     that, in the other machine's settings. Don't look for another way; tell your user if you \
+     need it.";
 
 /// What a machine's key is told about a session of another machine.
 const ELSEWHERE: &str = "that session doesn't run on this machine: a machine's key acts only as \

@@ -210,9 +210,10 @@ describe('SessionsListController — multi-select', () => {
 		expect([...ctl.selected].sort()).toEqual(['a', 'z']);
 	});
 
-	it('selectAll picks every loaded item; exitSelect clears everything', () => {
-		const { ctl, setItems } = make();
-		setItems([session({ id: 'a' }), session({ id: 'b' })]);
+	it('selectAll picks what is on screen, not what a filter hides; exitSelect clears everything', () => {
+		const { ctl, setItems, setOrder } = make();
+		setItems([session({ id: 'a' }), session({ id: 'b' }), session({ id: 'hidden' })]);
+		setOrder(['b', 'a', 'of another list']);
 		ctl.selecting = true;
 		ctl.selectAll();
 		expect([...ctl.selected].sort()).toEqual(['a', 'b']);
