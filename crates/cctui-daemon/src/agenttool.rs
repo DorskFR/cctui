@@ -1046,7 +1046,6 @@ async fn follow_child_with(
                 if now.duration_since(started) >= timeout
                     && snap.quiet_for(now.into_std()) >= timeout
                     && snap.pending_prompt().is_none()
-                    && !snap.process_alive(now.into_std())
                 {
                     return FollowResult::Error(gone_quiet_frame(
                         timeout,
@@ -3501,48 +3500,34 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_silent_child_is_followed_while_it_waits_for_an_answer_or_lives() {
+    async fn a_silent_child_is_followed_for_as_long_as_it_waits_for_an_answer() {
         use cctui_proto::adapter::AdapterEvent;
-        let secs = Duration::from_secs;
-        for asks in [true, false] {
-            let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
-            let handle = watch.register_bound("child-1");
-            let request_id = "r1".to_owned();
-            let early = if asks {
-                watch.observe(&AdapterEvent::PermissionRequest {
-                    local_id: "child-1".into(),
-                    request_id: request_id.clone(),
-                    tool: "Bash".into(),
-                    input: json!({}),
-                    options: Vec::new(),
-                });
-                Duration::from_hours(10)
-            } else {
-                watch.note_alive(&["child-1"]);
-                secs(20)
-            };
-            let mut out: Vec<u8> = Vec::new();
-            let mut follow = Box::pin(follow_child_with(
-                &handle,
-                "child-1",
-                Duration::from_millis(10),
-                SILENT_CHILD_GRACE,
-                1,
-                &mut out,
-            ));
-            let given_up = tokio::time::timeout(early, &mut follow).await;
-            assert!(given_up.is_err(), "given up on, asks: {asks}");
-            if asks {
-                watch.observe(&AdapterEvent::PermissionResolved {
-                    local_id: "child-1".into(),
-                    request_id,
-                });
-            }
-            let frame = follow_result_to_frame(
-                tokio::time::timeout(secs(40), follow).await.expect("nothing holds it any more"),
-            );
-            assert_eq!(frame["ok"], json!(false), "asks: {asks}: {frame}");
-        }
+        let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
+        let handle = watch.register_bound("child-1");
+        let request_id = "r1".to_owned();
+        watch.observe(&AdapterEvent::PermissionRequest {
+            local_id: "child-1".into(),
+            request_id: request_id.clone(),
+            tool: "Bash".into(),
+            input: json!({}),
+            options: Vec::new(),
+        });
+        let mut out: Vec<u8> = Vec::new();
+        let mut follow = Box::pin(follow_child_with(
+            &handle,
+            "child-1",
+            FOLLOW_CAP,
+            SILENT_CHILD_GRACE,
+            1,
+            &mut out,
+        ));
+        let given_up = tokio::time::timeout(FOLLOW_CAP * 3, &mut follow).await;
+        assert!(given_up.is_err(), "given up on while its prompt is open");
+        watch.observe(&AdapterEvent::PermissionResolved { local_id: "child-1".into(), request_id });
+        let frame = follow_result_to_frame(
+            tokio::time::timeout(Duration::from_mins(1), follow).await.expect("nothing holds it"),
+        );
+        assert!(frame["error"].as_str().unwrap().contains("will not be delivered"), "{frame}");
     }
 
     #[test]
