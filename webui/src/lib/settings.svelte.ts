@@ -1122,8 +1122,12 @@ class Settings {
     try {
       const payload = await api.get<SettingsPayload>("/settings");
       if (edits !== this.edits || this.saveStatus === "pending") return;
-      if (this.read && payload.revision && payload.revision === this.revision) return;
+      const same = this.read && payload.revision && payload.revision === this.revision;
+      // What the server refused is still here, and would be refused again with every save.
+      if (same && this.saveError === null) return;
       this.adopt(payload);
+      if (this.saveError !== null) this.saveStatus = "idle";
+      this.saveError = null;
     } catch {
       // 401 / offline / decode error — keep the cached or default state.
       if (auth.isAuthed) this.catchUpLater();

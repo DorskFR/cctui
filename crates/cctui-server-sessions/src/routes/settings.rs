@@ -412,9 +412,11 @@ async fn clamp_notifications<S: SessionsContext>(
     state.clamp_settings(&mut conn, data).await.map_err(AppError::bad_request)
 }
 
+/// What the web page of 0.36 does not know. Today's page always sends it.
+const NEWER_THAN_0_36: [&str; 1] = [crate::schedule_tool::SETTING_KEY];
+
 /// What the web page of 0.35 does not know, at the top and inside `voice`.
-const NEWER_THAN_0_35: [&str; 4] =
-    ["coldHold", "coldHoldMinTokens", "agentAnswers", crate::schedule_tool::SETTING_KEY];
+const NEWER_THAN_0_35: [&str; 3] = ["coldHold", "coldHoldMinTokens", "agentAnswers"];
 const VOICE_NEWER_THAN_0_35: [&str; 8] = [
     "mode",
     "sessions",
@@ -428,7 +430,8 @@ const VOICE_NEWER_THAN_0_35: [&str; 8] = [
 
 /// Today's page always sends these, an empty list too: a save without them comes
 /// from an older page that is still open, which does not mean to clear them.
-const VOICE_ALWAYS_SENT: [&str; 4] = ["bargeInMs", "bargeInLevel", "stopWords", "muteCue"];
+const VOICE_ALWAYS_SENT: [&str; 5] =
+    ["bargeInMs", "bargeInLevel", "stopWords", "muteCue", "folders"];
 
 fn sent_by_an_older_page(data: &Value) -> bool {
     data.get("voice").is_some_and(|v| VOICE_ALWAYS_SENT.iter().any(|key| v.get(key).is_none()))
@@ -462,6 +465,7 @@ async fn keep_what_older_pages_drop(
             .fetch_optional(pool)
             .await?;
     let Some(stored) = stored else { return Ok(()) };
+    carry(data, &stored, &NEWER_THAN_0_36);
     let from_0_35 = sent_by_0_35(data);
     if from_0_35 {
         carry(data, &stored, &NEWER_THAN_0_35);
