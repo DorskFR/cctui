@@ -9,6 +9,8 @@
 import { getContext, setContext } from 'svelte';
 import { SvelteSet } from 'svelte/reactivity';
 
+/** A scroll this soon after a gesture is the user's. */
+const GESTURE_MS = 200;
 const STICK_SLOP = 48; // px from bottom still counts as "at bottom"
 
 export const FOCUS_FLASH_MS = 1200;
@@ -83,6 +85,15 @@ export class ScrollController {
 		this.markUserScroll();
 	};
 
+	#gesturing = (): boolean => performance.now() - this.#lastUserScroll < GESTURE_MS;
+
+	/** Follows a text that grows with every paint, but never against a finger: a
+	 *  slow drag would be taken back before it is far enough to unstick. */
+	followGrowth = () => {
+		const el = this.scroller;
+		if (el && this.stuck && !this.#gesturing()) el.scrollTop = el.scrollHeight;
+	};
+
 	#atBottom(): boolean {
 		const el = this.scroller;
 		if (!el) return true;
@@ -95,7 +106,7 @@ export class ScrollController {
 		const ch = el.clientHeight;
 		const contentChanged = el.scrollHeight !== this.#lastScrollHeight;
 		this.#lastScrollHeight = el.scrollHeight;
-		const userDriven = performance.now() - this.#lastUserScroll < 200;
+		const userDriven = this.#gesturing();
 		// Viewport shrank since the last settled scroll (composer grew / keyboard
 		// opened): layout-induced — re-stick and bail, never recompute `stuck`.
 		if (ch < this.#lastClientHeight) {
