@@ -800,6 +800,8 @@ async fn an_expired_or_revoked_key_ends_its_open_socket() {
 
 #[tokio::test]
 async fn a_socket_refuses_an_answer_to_a_settled_permission() {
+    use cctui_server_sessions::open_prompts::{raise, settle};
+
     let Some(mut w) = world("settled_permission").await else { return };
     let key = w.client().await;
     let (own, _) = w.started(&key).await;
@@ -812,7 +814,6 @@ async fn a_socket_refuses_an_answer_to_a_settled_permission() {
         input_preview: String::new(),
         options: Vec::new(),
     };
-    use cctui_server_sessions::open_prompts::{raise, settle};
     raise(&w.state, prompt("first")).await;
     settle(
         &w.state,
