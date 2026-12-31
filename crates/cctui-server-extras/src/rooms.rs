@@ -22,8 +22,12 @@
 //! caller is told, and nothing is retried behind its back.
 
 use axum::http::StatusCode;
+use cctui_proto::ws::{AgentEvent, ServerEvent};
+use tokio::sync::broadcast::Receiver;
+use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
+use cctui_server_kernel::bus::ServerFrame;
 use cctui_server_kernel::error::AppError;
 // A broadcast is the same message to several targets, so it is capped and counted
 // exactly like one direct send.
@@ -886,6 +890,26 @@ pub async fn set_room(
     session_id: &str,
     add: bool,
 ) -> Result<Member, AppError> {
+    let (joined, note) = join(state, room, owner, session_id, add).await?;
+    if let Some(note) = note {
+        greet(state, room.id, session_id, joined.state, note).await;
+    }
+    Ok(joined)
+}
+
+/// [`set_room`] without the greeting, which comes back when one is due.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(room_id = %room.id, user_id = %owner, session_id = %session_id)
+)]
+pub(crate) async fn join(
+    state: &impl ExtrasContext,
+    room: &Room,
+    owner: Uuid,
+    session_id: &str,
+    add: bool,
+) -> Result<(Member, Option<String>), AppError> {
     let (new, left) = enter(state.pool(), room.id, session_id, add).await?;
     let joined = members_and(state.pool(), room.id, Some(session_id))
         .await?
@@ -897,11 +921,11 @@ pub async fn set_room(
     }
     // A session already in this room is not greeted again.
     if !new {
-        return Ok(joined);
+        return Ok((joined, None));
     }
     let apart = kept_apart(state.pool(), room.id).await?;
     if apart.contains_key(session_id) {
-        return Ok(joined);
+        return Ok((joined, None));
     }
     let others: Vec<Member> = room
         .members
@@ -909,17 +933,56 @@ pub async fn set_room(
         .filter(|m| m.session_id != session_id && !apart.contains_key(&m.session_id))
         .cloned()
         .collect();
-    let text = join_preamble(&room.name, room.id, &others);
+    Ok((joined, Some(join_preamble(&room.name, room.id, &others))))
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(room_id = %room, session_id = %session_id))]
+pub(crate) async fn greet(
+    state: &impl ExtrasContext,
+    room: Uuid,
+    session_id: &str,
+    session_state: &str,
+    note: String,
+) {
     let greeting = crate::routes::peer::Origin { sender: None, source: "room", ask: false };
     let outcome =
-        crate::routes::peer::deliver(state, session_id, joined.state, text, greeting).await;
+        crate::routes::peer::deliver(state, session_id, session_state, note, greeting).await;
     if outcome != crate::routes::peer::Delivery::Delivered {
         tracing::info!(
-            room = %room.id, session = %session_id, outcome = outcome.as_str(),
+            %room, session = %session_id, outcome = outcome.as_str(),
             "room join preamble not delivered; the session is told on its next join",
         );
     }
-    Ok(joined)
+}
+
+/// How long a new session may take to show its prompt before it is greeted anyway.
+const FIRST_PROMPT: std::time::Duration = std::time::Duration::from_mins(5);
+
+/// Waits until `session_id` has its first prompt. A note that comes before it
+/// is what the session answers, and its parent takes that for the result.
+pub(crate) async fn has_its_prompt(mut news: Receiver<ServerFrame>, session_id: &str) {
+    let shown = async {
+        loop {
+            match news.recv().await {
+                Ok(frame) => match frame.event.as_ref() {
+                    ServerEvent::Stream { session_id: of, data }
+                        if of == session_id && shows_a_turn(data) =>
+                    {
+                        return;
+                    }
+                    _ => {}
+                },
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+            }
+        }
+    };
+    let _ = tokio::time::timeout(FIRST_PROMPT, shown).await;
+}
+
+/// The prompt itself, or work that can only follow it.
+const fn shows_a_turn(event: &AgentEvent) -> bool {
+    matches!(event, AgentEvent::Text { kind: None, meta: false, .. } | AgentEvent::ToolCall { .. })
 }
 
 /// Take `session_id` out of `room`, or out of every room without one.

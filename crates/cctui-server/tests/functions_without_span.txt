@@ -146,6 +146,7 @@ cctui-server-extras/src/preview/csrf.rs: middleware
 cctui-server-extras/src/preview/handler.rs: host_gate
 cctui-server-extras/src/preview/mod.rs: abort_stream get on_frame relay_body
 cctui-server-extras/src/rooms.rs: enter leave member_limit members_and
+cctui-server-extras/src/rooms.rs: has_its_prompt
 cctui-server-extras/src/routes/cctuiverse.rs: list own_room require_human set
 cctui-server-extras/src/routes/plugins_admin.rs: plugin_by_id
 cctui-server-extras/src/routes/rooms.rs: own_session
