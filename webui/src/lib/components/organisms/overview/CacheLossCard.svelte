@@ -11,10 +11,10 @@
 		type CacheLossReason
 	} from './cache-loss';
 
-	let { days = CACHE_LOSS_DAYS }: { days?: number } = $props();
+	let { days = CACHE_LOSS_DAYS, users = [] }: { days?: number; users?: readonly string[] } = $props();
 
 	const windowDays = $derived(Math.min(days, CACHE_LOSS_DAYS));
-	const q = useCacheLoss(() => windowDays);
+	const q = useCacheLoss(() => windowDays, () => users);
 	const rows = $derived(cacheLossRows(q.data ?? []));
 	const totals = $derived(cacheLossTotals(q.data ?? []));
 	const reasonLabel = (r: CacheLossReason) =>

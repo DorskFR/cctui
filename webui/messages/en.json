@@ -1024,6 +1024,9 @@
 	"home_usage_no_data": "No usage data yet.",
 	"home_usage_output": "Output",
 	"home_usage_page_title": "Usage",
+	"home_users_filter_label": "Users",
+	"home_users_filter_all": "All users",
+	"home_users_filter_count": "{count} users",
 	"home_needs_input_line": [
 		{
 			"declarations": [

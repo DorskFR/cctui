@@ -181,6 +181,10 @@ function withSearchTimeout(signal?: AbortSignal): AbortSignal | undefined {
 
 /** Raw typed fetchers — also usable outside of components. */
 
+/** `users` of the stats routes; none selected is everyone the caller may see. */
+export const usersParam = (users: readonly string[]): string | undefined =>
+  users.length ? users.join(",") : undefined;
+
 export const endpoints = {
   version: () => api.get<VersionInfo>(path("get_version")),
   /** Probe upstream for a newer release now rather than waiting out the
@@ -305,8 +309,8 @@ export const endpoints = {
     ),
   /** Aggregate session counts for the Overview — correct past the list's
    * 25-row display cap (the list-derived counts are not). */
-  sessionStats: (timezone = "UTC") =>
-    api.get<SessionStats>(`/sessions/stats?timezone=${encodeURIComponent(timezone)}`),
+  sessionStats: (timezone = "UTC", users: readonly string[] = []) =>
+    api.get<SessionStats>("/sessions/stats", { timezone, users: usersParam(users) }),
   /** Every label known to the server — feeds the picker + filter. */
   labels: () => api.get<LabelListResponse>("/labels"),
   /** Saved messages, newest first. `q` filters over title/body/note. */
@@ -451,17 +455,19 @@ export const endpoints = {
     api.put<SessionProfile[]>(path("put_profiles_order"), body),
   /** Token totals across rolling windows for the Overview. `tzOffset` is
    * `Date.getTimezoneOffset()` — only used to anchor "today" to local midnight. */
-  tokenStats: (tzOffset: number) =>
+  tokenStats: (tzOffset: number, users: readonly string[] = []) =>
     api.get<TokenUsageWindows>("/sessions/stats/tokens", {
       tz_offset: tzOffset,
+      users: usersParam(users),
     }),
   /** Overview usage analytics: tokens-over-time buckets, per-model
    * breakdown, and an hour-of-week activity heatmap. `days` sets the range +
    * bucket granularity; `tzOffset` anchors buckets/heatmap to local time. */
-  usageAnalytics: (days: number, tzOffset: number) =>
+  usageAnalytics: (days: number, tzOffset: number, users: readonly string[] = []) =>
     api.get<UsageAnalytics>("/sessions/stats/usage", {
       days,
       tz_offset: tzOffset,
+      users: usersParam(users),
     }),
   // Full-transcript substring search. `includeArchived` sets scope
   // (live-only vs all); an empty `q` with `includeArchived` browses the
