@@ -125,6 +125,33 @@ async fn answered_late(
     store::close_in(conn, id, edge).await
 }
 
+/// Closes the notice of an item the person answered. The answer is a message of
+/// its own that can still be taken back, so nothing else tells the agent of it.
+#[tracing::instrument(target = "otel", skip_all, fields(action_id = %action_id))]
+pub async fn user_action_answered(
+    conn: &mut PgConnection,
+    action_id: Uuid,
+    note: &str,
+) -> sqlx::Result<Option<NotificationRecord>> {
+    let Some(id) = open_notice(&mut *conn, action_id).await? else { return Ok(None) };
+    let action = UserActionStatus::Done.as_str();
+    let edge = Edge::Act { action, note: Some(note), channel: "web", by: None };
+    store::transition_in(conn, id, edge).await
+}
+
+#[tracing::instrument(target = "otel", skip_all)]
+async fn open_notice(conn: &mut PgConnection, action_id: Uuid) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT id FROM notifications \
+         WHERE subject_kind = 'user_action' AND subject_id = $1 \
+           AND state IN ('pending', 'delivered', 'read') \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(action_id.to_string())
+    .fetch_optional(conn)
+    .await
+}
+
 #[tracing::instrument(target = "otel", skip_all, fields(action_id = %action_id))]
 pub async fn user_action_ticked(
     conn: &mut PgConnection,
@@ -136,15 +163,7 @@ pub async fn user_action_ticked(
     if status.is_open() {
         return Ok(None);
     }
-    let open: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM notifications \
-         WHERE subject_kind = 'user_action' AND subject_id = $1 \
-           AND state IN ('pending', 'delivered', 'read') \
-         ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(action_id.to_string())
-    .fetch_optional(&mut *conn)
-    .await?;
+    let open = open_notice(&mut *conn, action_id).await?;
     let edge = match by {
         UserActionResolver::User => {
             Edge::Act { action: status.as_str(), note, channel: "web", by: None }

@@ -8,7 +8,7 @@ use axum::extract::{Path, State};
 use axum::{Extension, Json};
 use cctui_proto::api::{
     AnswerUserActionRequest, USER_ACTION_ANSWER_MAX, USER_ACTION_UNDO_SECS, UserActionAnswered,
-    UserActionOption, UserActionResolver, UserActionStatus,
+    UserActionOption,
 };
 use cctui_server_kernel::auth::{AuthContext, KeyKind};
 use cctui_server_kernel::context::KernelContext;
@@ -78,7 +78,7 @@ fn approves(
     Ok(true)
 }
 
-type Asked = (String, Option<Jsonb<Vec<UserActionOption>>>, bool, String);
+type Asked = (String, Option<Jsonb<Vec<UserActionOption>>>, bool, String, bool);
 
 /// `POST /api/v1/sessions/{id}/user-actions/{aid}/answer`.
 ///
@@ -106,7 +106,9 @@ pub async fn answer(
 
     let mut tx = pool.begin().await?;
     let asked: Option<Asked> = sqlx::query_as(
-        "SELECT a.title, a.options, a.multi, s.status \
+        "SELECT a.title, a.options, a.multi, s.status, \
+                COALESCE(s.status = 'ended' \
+                         AND s.end_reason IN ('daemon_lost', 'machine_offline'), false) \
            FROM session_user_actions a JOIN sessions s ON s.id = a.session_id \
           WHERE a.id = $1 AND a.session_id = $2 AND a.status = 'open' FOR UPDATE OF a",
     )
@@ -114,7 +116,7 @@ pub async fn answer(
     .bind(&session_id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((title, options, multi, status)) = asked else {
+    let Some((title, options, multi, status, machine_away)) = asked else {
         drop(tx);
         let list = list_of(&state, &session_id).await?;
         if !list.items.iter().any(|i| i.id == action_id) {
@@ -136,7 +138,9 @@ pub async fn answer(
     let approved = approves(&ctx, owned_by, &req, &text)?;
     let note = if approved { proposals::NOT_YET.to_owned() } else { note };
     // An approval counts for an ended session too, once it cannot be taken back.
-    let sent = approved || undeliverable_reason(Some(&status)).is_none();
+    // A session whose machine is away only counts as ended: the inbox keeps the
+    // answer until it is back.
+    let sent = approved || machine_away || undeliverable_reason(Some(&status)).is_none();
     let event = if sent {
         let (body, sealed_body) = seal(
             &message(&title, &chosen, &text, action_id),
@@ -167,20 +171,10 @@ pub async fn answer(
     if owned_by.is_some() {
         proposals::answered(&mut *tx, action_id, event, approved).await?;
     }
-    let closed = producers::user_action_ticked(
-        &mut tx,
-        action_id,
-        UserActionStatus::Done,
-        Some(&note),
-        UserActionResolver::User,
-    )
-    .await?;
+    let closed = producers::user_action_answered(&mut tx, action_id, &note).await?;
     tx.commit().await?;
-    if let Some((notice, lane)) = closed {
+    if let Some(notice) = closed {
         notify::in_app::changed(pool, &notice).await;
-        if let Some(lane) = lane {
-            wake_lane(&state, lane);
-        }
     }
     if sent {
         // The inbox sweep delivers it as well, should this server go away first.
