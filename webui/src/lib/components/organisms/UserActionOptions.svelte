@@ -24,8 +24,11 @@
 	} = $props();
 
 	const held = untrack(() => answerDraft(item));
-	let chosen = $state<number[]>(held?.chosen ?? []);
-	let writing = $state(!!held?.text);
+	const kept = untrack(() => (held?.chosen ?? []).filter((at) => at < options.length));
+	const fits = untrack(() => multi) || kept.length <= 1;
+	let chosen = $state<number[]>(fits ? kept : []);
+	// A single choice that did not go out at the tap was made beside own words.
+	let writing = $state(!!held?.text || (untrack(() => !multi) && fits && kept.length > 0));
 	let text = $state(held?.text ?? '');
 	/** Words that were waiting here take no focus, nor open a phone's keyboard. */
 	let asked = $state(false);

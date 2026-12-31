@@ -148,6 +148,17 @@ describe('an item with options', () => {
 		expect(words()).toBeNull();
 	});
 
+	it('comes back with the choice made beside words still to be written', async () => {
+		await render([asks()]);
+		await tap(/^\s*Something else/);
+		await tap(/^\s*No/);
+		await leave();
+		await render([asks()]);
+		expect(words()?.value).toBe('');
+		await send();
+		expect(onanswer).toHaveBeenCalledExactlyOnceWith('q', { picks: [1], text: undefined });
+	});
+
 	it.each([
 		['while it composes', { isComposing: true }],
 		['as Safari tells it, after it', { keyCode: 229 }]
