@@ -282,6 +282,61 @@ async fn a_reply_another_server_took_without_answering_goes_out_again_as_the_sam
     assert_eq!(lane.row().await.verdict.as_deref(), Some("confirmed"));
 }
 
+/// The daemon may have had the first words: under their command it would not give out the new ones.
+#[tokio::test]
+async fn a_scheduled_message_edited_after_a_failed_send_goes_out_as_a_new_one() {
+    use crate::host_tests::key_management_tx::{call, key};
+    use cctui_server_kernel::auth::Scope;
+    let Some(mut lane) = Fixture::seed("inbox_verdict_edited").await else { return };
+    // It goes out under what its author may do.
+    let rights = [Scope::Read, Scope::Spawn];
+    let mut conn = lane.state.pool.acquire().await.unwrap();
+    cctui_server_kernel::store::acls::set_user_ceiling(&mut conn, lane.owner, &rights)
+        .await
+        .unwrap();
+    lane.exec(
+        "UPDATE inbox_events SET source = 'human', payload = '{\"kind\": \"scheduled_message\"}' \
+         WHERE lane_id = $1",
+    )
+    .await;
+    let (tx, mut elsewhere) = tokio::sync::mpsc::unbounded_channel();
+    let own_bus = lane.state.bus.clone();
+    lane.state.bus = cctui_server_kernel::bus::Bus::new(Box::new(Late(tx)));
+    lane.deliver().await;
+    let row = lane.row().await;
+    let (command, _) = reply_in(elsewhere.try_recv().unwrap_or_else(|_| panic!("{row:?}")));
+    assert_eq!(row.status, "pending");
+    lane.state.bus = own_bus;
+
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM inbox_events WHERE lane_id = $1")
+        .bind(lane.lane)
+        .fetch_one(&lane.state.pool)
+        .await
+        .unwrap();
+    let token = key(&lane.state.pool, lane.owner, &rights).await.token;
+    let uri = format!("/sessions/{}/messages/scheduled/{id}", lane.session);
+    let edit = async |body: &str| {
+        let words = Some(serde_json::json!({ "body": body }));
+        let (state, token, uri) = (lane.state.clone(), token.clone(), uri.clone());
+        call(state, token, axum::http::Method::PATCH, uri, words).await.0
+    };
+    let stamped = async || -> Option<Uuid> {
+        sqlx::query_scalar("SELECT command_id FROM inbox_events WHERE lane_id = $1")
+            .bind(lane.lane)
+            .fetch_one(&lane.state.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(edit("ticket moved").await, axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(stamped().await, Some(command), "the same words are the same message");
+    assert_eq!(edit("ticket moved back").await, axum::http::StatusCode::NO_CONTENT);
+
+    lane.exec(DUE_NOW).await;
+    lane.deliver().await;
+    let (other, _) = lane.handed().expect("the new words go out");
+    assert_ne!(other, command);
+}
+
 #[tokio::test]
 async fn a_new_batch_takes_no_command_of_an_old_one_over() {
     let Some(mut lane) = Fixture::seed("inbox_verdict_new_batch").await else { return };
