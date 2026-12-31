@@ -758,6 +758,20 @@ pub async fn wake_refused(
     try_again(pool, Some(machine_id), command_id).await
 }
 
+/// Not there yet.
+#[tracing::instrument(target = "otel", skip_all)]
+#[allow(clippy::unused_async)]
+pub async fn wake_arrived(_: &sqlx::PgPool, _: uuid::Uuid, _: uuid::Uuid) -> sqlx::Result<()> {
+    Ok(())
+}
+
+/// Not there yet.
+#[tracing::instrument(target = "otel", skip_all)]
+#[allow(clippy::unused_async)]
+pub async fn rearm_lost(_: &sqlx::PgPool) -> sqlx::Result<u64> {
+    Ok(0)
+}
+
 /// Sets the timer of a refused wake again, a little later each time, unless the
 /// session has set another since; after [`MAX_REFUSALS`] the session says that
 /// the wake never came. A refused try is none of the session's own wakes, and an
