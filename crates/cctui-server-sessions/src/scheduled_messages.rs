@@ -457,7 +457,7 @@ pub async fn settle(
             claim::mark_dead(pool, held, &reason).await?;
             Err(reason)
         }
-        Outcome::Retry(err) | Outcome::RetryKept(err) => {
+        Outcome::Retry(err) | Outcome::RetryKept(err) | Outcome::Wait(err) => {
             if let Some(Retry::Dead { attempts }) =
                 claim::record_ambiguous_failure(pool, held, &err).await?
             {

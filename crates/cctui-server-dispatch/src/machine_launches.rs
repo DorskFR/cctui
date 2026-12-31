@@ -5,17 +5,30 @@ use uuid::Uuid;
 
 pub use cctui_server_kernel::dispatch_types::Launch;
 
+/// `false` when the daemon already said that it has this start.
 #[tracing::instrument(target = "otel", skip_all, fields(command_id = %command, user_id = %actor))]
 pub async fn prepare(
     pool: &PgPool,
     command: Uuid,
     actor: Uuid,
     row: &FailedSpawnRow,
-) -> Result<(), sqlx::Error> {
-    cctui_telemetry::db::traced("INSERT INTO machine_launches (command_id,session_id,machine_id,user_id,acting_user_id,adapter_id,working_dir,name,model,effort) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)", |sql| sqlx::query(sql)
+) -> Result<bool, sqlx::Error> {
+    let prepared = cctui_telemetry::db::traced("INSERT INTO machine_launches (command_id,session_id,machine_id,user_id,acting_user_id,adapter_id,working_dir,name,model,effort) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (command_id) DO UPDATE SET state='prepared',updated_at=now() WHERE machine_launches.state IN ('prepared','delivered') AND machine_launches.session_id=EXCLUDED.session_id AND machine_launches.machine_id=EXCLUDED.machine_id", |sql| sqlx::query(sql)
         .bind(command).bind(&row.session_id).bind(row.machine_id).bind(row.user_id).bind(actor)
         .bind(&row.adapter_id).bind(&row.working_dir).bind(&row.name).bind(&row.model).bind(&row.effort).execute(pool)).await?;
-    Ok(())
+    if prepared.rows_affected() > 0 {
+        return Ok(true);
+    }
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM machine_launches WHERE command_id=$1")
+            .bind(command)
+            .fetch_one(pool)
+            .await?;
+    if matches!(state.as_str(), "accepted" | "registered") {
+        Ok(false)
+    } else {
+        Err(sqlx::Error::Protocol(format!("start {command} was already tried: {state}")))
+    }
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(command_id = %command))]
