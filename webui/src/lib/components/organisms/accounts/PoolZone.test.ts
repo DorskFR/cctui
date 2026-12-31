@@ -45,11 +45,11 @@ describe('PoolZone legend counts its members', () => {
 	});
 
 	it('pluralises the failover variant for a single member', () => {
-		expect(legend(1, true)).toContain('pool · 1 account · moves running sessions');
+		expect(legend(1, true)).toContain('pool · 1 account · can move');
 	});
 
 	it('pluralises the failover variant for two members', () => {
-		expect(legend(2, true)).toContain('pool · 2 accounts · moves running sessions');
+		expect(legend(2, true)).toContain('pool · 2 accounts · can move');
 	});
 });
 
