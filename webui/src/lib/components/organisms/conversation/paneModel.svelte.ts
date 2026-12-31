@@ -68,6 +68,8 @@ class PaneInputsHolder {
 	}
 }
 
+export const TURN_LOST_MS = 15_000;
+
 /** Construct during component init: it reads query context and owns effects. */
 export class PaneModel extends PaneInputsHolder {
 	readonly #qc = useQueryClient();
@@ -327,6 +329,16 @@ export class PaneModel extends PaneInputsHolder {
 		});
 		$effect(() => {
 			if (!this.stream.working) untrack(() => this.search.turnEnded());
+		});
+		// A failed turn and a dead session send no end of turn. The list knows, but
+		// it runs behind the events: believe it once nothing has come for a while.
+		$effect(() => {
+			if (!this.stream.working || this.session.bucket === 'working') return;
+			if (this.stream.pendingReplies.size > 0) return;
+			void this.stream.live.length;
+			void this.stream.lastAgentAt;
+			const lost = setTimeout(() => this.stream.turnLost(), TURN_LOST_MS);
+			return () => clearTimeout(lost);
 		});
 		// Older pages and search hits belong to one session; the terminal and
 		// plugin panes survive a head swap.
