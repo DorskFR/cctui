@@ -14,6 +14,9 @@ use base64::Engine as _;
 use uuid::Uuid;
 
 pub const CLAUDE_BUNDLE_ID: &str = "com.anthropic.claude-code";
+/// What macOS files the `codex` program under. It has no app to open, so there
+/// is nothing to register: only its rule counts.
+pub const CODEX_BUNDLE_ID: &str = "com.openai.codex.cli";
 /// Its neighbour `…uuidcache.plist`, which maps UUIDs to bundle ids on macOS
 /// 27, is an undocumented binary format and not a property list.
 const RULE_PLIST: &str = "/Library/Preferences/com.apple.networkextension.plist";
@@ -649,6 +652,57 @@ pub async fn recheck(server_url: Option<&str>) {
     }
 }
 
+/// The state of codex's rule, and what to do about it. An undecided rule blocks
+/// too: codex runs without a window, so macOS never asks.
+#[must_use]
+pub const fn codex_state(
+    rule: RuleState,
+    server_on_lan: bool,
+) -> (&'static str, Option<&'static str>) {
+    let state = match rule {
+        RuleState::Allow => "allowed",
+        RuleState::Deny => "denied",
+        RuleState::Undecided => "not decided, which macOS treats as denied",
+        RuleState::Absent => "no rule for com.openai.codex.cli",
+    };
+    let fix = match rule {
+        RuleState::Deny | RuleState::Undecided if server_on_lan => {
+            Some("System Settings → Privacy & Security → Local Network: turn Codex on")
+        }
+        _ => None,
+    };
+    (state, fix)
+}
+
+async fn codex(server_url: Option<&str>) -> Option<(&'static str, Option<&'static str>)> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let trees = read_rules().await;
+    if trees.is_empty() {
+        return None;
+    }
+    let on_lan = match server_url {
+        Some(url) => server_on_local_network(url).await,
+        None => false,
+    };
+    Some(codex_state(assess(&trees, CODEX_BUNDLE_ID).rule, on_lan))
+}
+
+pub async fn print_codex(server_url: Option<&str>) {
+    let Some((state, fix)) = codex(server_url).await else { return };
+    println!("local network (codex): {state}");
+    if let Some(fix) = fix {
+        println!("  fix: {fix}");
+    }
+}
+
+pub async fn recheck_codex(server_url: Option<&str>) {
+    if let Some((state, Some(fix))) = codex(server_url).await {
+        tracing::warn!(state, fix, "codex changed: macOS Local Network blocks it from the server");
+    }
+}
+
 pub fn print(check: &Check) {
     let binary =
         check.binary.as_ref().map_or_else(|| "not found".to_owned(), |p| p.display().to_string());
@@ -783,6 +837,27 @@ mod tests {
         assert!(!claude.mapping_readable);
         assert_eq!(verdict(&claude, &[claude_uuid()]), Verdict::Denied);
         assert_eq!(verdict(&assess(&[], CLAUDE_BUNDLE_ID), &[claude_uuid()]), Verdict::NoRule);
+    }
+
+    /// As read on a Mac whose codex never reached a server on its own network.
+    #[test]
+    fn codex_is_blocked_by_a_rule_nobody_decided() {
+        let xml = r#"<?xml version="1.0"?><plist version="1.0"><dict>
+            <key>rule</key><dict>
+              <key>MatchSigningIdentifier</key><string>com.openai.codex.cli</string>
+              <key>DenyMulticast</key><true/>
+              <key>MulticastPreferenceSet</key><false/>
+            </dict></dict></plist>"#;
+        let trees = [tree(xml)];
+        let rule = assess(&trees, CODEX_BUNDLE_ID).rule;
+        assert_eq!(rule, RuleState::Undecided);
+        assert_eq!(assess(&trees, CLAUDE_BUNDLE_ID).rule, RuleState::Absent);
+        let (state, fix) = codex_state(rule, true);
+        assert!(state.contains("denied"), "{state}");
+        assert!(fix.is_some_and(|f| f.contains("turn Codex on")));
+        assert_eq!(codex_state(rule, false).1, None, "the server is on the internet");
+        assert_eq!(codex_state(RuleState::Allow, true), ("allowed", None));
+        assert_eq!(codex_state(RuleState::Absent, true).1, None, "nothing to turn on yet");
     }
 
     #[test]
