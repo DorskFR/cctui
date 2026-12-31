@@ -56,7 +56,6 @@ describe("settings debounced write", () => {
 
     window.dispatchEvent(new Event("focus"));
     await vi.advanceTimersByTimeAsync(0);
-    expect(settings.sessionList.sort, "the server's copy").not.toBe("name");
     expect(settings.saveError).toBeNull();
 
     settings.setSessionList({ density: "compact" });

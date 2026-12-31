@@ -570,7 +570,7 @@ async fn a_page_of_0_35_keeps_the_settings_it_does_not_know() {
     let today = json!({ "schedulesWithoutAsking": false, "voice": none });
     let emptied = put(today, saved.revision).await;
     assert_eq!(emptied.data["voice"], none, "today's page empties the list on purpose");
-    assert_eq!(emptied.data["schedulesWithoutAsking"], false);
+    assert!(emptied.data.get("schedulesWithoutAsking").is_none(), "off is not stored");
     sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
 }
 
