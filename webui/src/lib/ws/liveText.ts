@@ -10,6 +10,10 @@ export type Draft = {
 	done?: boolean;
 	/** The turn is over; the finished message of a long answer comes after that. */
 	ended?: boolean;
+	/** Nothing came for long: out of sight until more does. */
+	stale?: boolean;
+	/** The connection broke: what comes next may be all of it again. */
+	cut?: boolean;
 };
 
 /** Names a finished message to the view that drew its draft. */
@@ -22,6 +26,8 @@ const STALE_MS = 30_000;
 /** A view that comes back within this keeps the answer under way; the server
  * forgets it with the watch. */
 const LINGER_MS = 3_000;
+/** Enough of a text's start to know it again. */
+const SAME_START = 40;
 /** For the finished message to come and be drawn. */
 const DONE_MS = 2_000;
 
@@ -51,8 +57,11 @@ export class Drafts {
 		if (!delta || this.gone.has(id)) return false;
 		const at = this.items.findIndex((d) => d.id === id);
 		if (at >= 0) {
-			if (this.items[at].done) return false;
-			this.items = this.items.with(at, { ...this.items[at], text: this.items[at].text + delta });
+			const { text, ts, done, ended, cut } = this.items[at];
+			if (done) return false;
+			// A new connection is told the whole text so far, where the server has it.
+			const again = cut && delta.startsWith(text.slice(0, SAME_START));
+			this.items = this.items.with(at, { id, text: again ? delta : text + delta, ts, ...(ended && { ended }) });
 			return true;
 		}
 		// A new request writes the answer of a broken one again.
@@ -88,6 +97,20 @@ export class Drafts {
 		const done = this.items.filter((d) => d.done || d.ended);
 		this.drop(done);
 		return done.length > 0;
+	}
+
+	/** The connection broke. */
+	cut() {
+		this.items = this.items.map((d) => (d.done ? d : { ...d, cut: true }));
+	}
+
+	/** Nothing came for long: an answer that was broken off, or one that goes on later. */
+	hide() {
+		this.items = this.items.map((d) => (d.done ? d : { ...d, stale: true }));
+	}
+
+	get shown(): Draft[] {
+		return this.items.some((d) => d.stale) ? this.items.filter((d) => !d.stale) : this.items;
 	}
 
 	clear(): boolean {
@@ -136,7 +159,7 @@ export class LiveTexts {
 		if (mine.linger) clearTimeout(mine.linger);
 		mine.linger = null;
 		const off = this.cbs.add(session, cb);
-		cb(mine.drafts.items);
+		cb(mine.drafts.shown);
 		return () => {
 			off();
 			if (--mine.views > 0) return;
@@ -150,7 +173,10 @@ export class LiveTexts {
 
 	/** The server forgot the watches with the last connection. */
 	rewatch() {
-		for (const session of this.watched.keys()) this.watch(session, true);
+		for (const [session, w] of this.watched) {
+			w.drafts.cut();
+			this.watch(session, true);
+		}
 	}
 
 	delta(session: string, item: string, delta: string) {
@@ -158,7 +184,8 @@ export class LiveTexts {
 		if (!w?.drafts.add(item, delta, Date.now())) return;
 		if (w.stale) clearTimeout(w.stale);
 		w.stale = setTimeout(() => {
-			if (w.drafts.clear()) this.show(session, w);
+			w.drafts.hide();
+			this.show(session, w);
 		}, STALE_MS);
 		w.paint ??= setTimeout(() => this.show(session, w), PAINT_MS);
 	}
@@ -187,7 +214,7 @@ export class LiveTexts {
 	private show(session: string, w: Watched) {
 		if (w.paint) clearTimeout(w.paint);
 		w.paint = null;
-		this.cbs.emit(session, w.drafts.items);
+		this.cbs.emit(session, w.drafts.shown);
 	}
 
 	private stop(w: Watched) {
