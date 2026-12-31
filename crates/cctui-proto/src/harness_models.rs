@@ -56,6 +56,15 @@ pub struct HarnessModels {
     pub efforts: Vec<String>,
 }
 
+/// Body of `GET /api/v1/client/models`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct ClientModels {
+    pub models: Vec<ModelOption>,
+    /// The key's profile names a model: that one alone, and no choice.
+    pub fixed: bool,
+}
+
 fn default_option() -> ModelOption {
     ModelOption::plain("", "Default")
 }

@@ -70,6 +70,7 @@ export type * from './ClientKeyInfo';
 export type * from './ClientKeyPurge';
 export type * from './ClientKeyPurgeRequest';
 export type * from './ClientKeySpec';
+export type * from './ClientModels';
 export type * from './CodexDiagnose';
 export type * from './CodexModel';
 export type * from './CodexModelCatalog';

@@ -1814,6 +1814,7 @@ mod tests {
             "POST /cctuiverse/links/{id}/messages/{msg}/approve Bearer HumanWrite",
             "POST /cctuiverse/links/{id}/messages/{msg}/drop Bearer HumanWrite",
             "POST /cctuiverse/links/{id}/messages/{msg}/release Bearer HumanWrite",
+            "GET /client/models Bearer HumanOrClient",
             "GET /context Bearer Human",
             "PATCH /context Bearer HumanWrite",
             "POST /context Bearer HumanWrite",

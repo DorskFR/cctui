@@ -93,7 +93,15 @@
 		<Text size="xs" tone="danger">{m.spawn_profile_name_taken()}</Text>
 	{/if}
 
-	<KitFields bind:draft {accounts} {pools} {usage} {machineId} {idSuffix} />
+	<KitFields
+		bind:draft
+		{accounts}
+		{pools}
+		{usage}
+		{machineId}
+		{idSuffix}
+		modelHint={m.profile_model_help()}
+	/>
 
 	{#if contextOn}
 		<Field label={m.spawn_profile_context_label()} for="sp-profile-context-{idSuffix}">

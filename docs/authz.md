@@ -130,9 +130,11 @@ because its profile or machine was deleted, authenticates nothing.
   to it until it is named there. A session route opens only for a session that
   `client_sessions` records for this very key: one it started, or a follow-up the
   server made of it. What a person starts from such a session is the person's.
-- **Starting.** The body holds `prompt` and `name`; any other field is a `400`
-  that names it. Account, model, effort and permission mode are the profile's, the
-  session gets no `CctuiAgent`, and a machine that is away is an error, not a queue.
+- **Starting.** The body holds `prompt`, `name` and `model`; any other field is a
+  `400` that names it. Account, effort and permission mode are the profile's. So is
+  the model when the profile names one; when it leaves the model open, the program
+  may name one of `GET /client/models`, and any other is a `422`. The session
+  gets no `CctuiAgent`, and a machine that is away is an error, not a queue.
 - **Socket.** `client_scope` checks each command and each event of `/api/v1/ws`:
   subscribing, watching text and messaging its own sessions, and nothing of any
   other session or of the user. The key is checked again on every command and

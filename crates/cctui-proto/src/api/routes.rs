@@ -407,6 +407,8 @@ pub const ROUTES: &[Route] = routes! {
         "The harness table: ids, families, capabilities and permission modes.";
     "get_models_by_harness": Get "/models/{harness}" gives "HarnessModels",
         "Model and effort options for a harness picker (optional machine_id).";
+    "get_client_models": Get "/client/models" gives "ClientModels",
+        "For a program's own key: the models it may name when it starts a session.";
     "get_meta_usage_probes": Get "/meta/usage-probes" gives "UsageProbeInfo[]",
         "The quota-probe registry, for the account usage-probe picker.";
     "get_me": Get "/me" gives "MeResponse",

@@ -698,6 +698,12 @@ tui = "handled"
 module = "app/effects.rs"
 
 [[route]]
+id = "get_client_models"
+# GET /client/models — For a program's own key: the models it may name when it starts a session.
+tui = "waived"
+reason = "asked by a program with its own key"
+
+[[route]]
 id = "get_meta_usage_probes"
 # GET /meta/usage-probes — The quota-probe registry, for the account usage-probe picker.
 tui = "waived"

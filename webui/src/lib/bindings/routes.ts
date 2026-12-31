@@ -132,6 +132,7 @@ export const ROUTES = [
   { id: "get_activity", method: "GET", path: "/activity", summary: "Inbox deliveries, dispatches, events and notifications merged newest first, filtered and keyset-paginated.", request: null, response: "ActivityPage", feature: null },
   { id: "get_harnesses", method: "GET", path: "/harnesses", summary: "The harness table: ids, families, capabilities and permission modes.", request: null, response: "HarnessDescriptor[]", feature: null },
   { id: "get_models_by_harness", method: "GET", path: "/models/{harness}", summary: "Model and effort options for a harness picker (optional machine_id).", request: null, response: "HarnessModels", feature: null },
+  { id: "get_client_models", method: "GET", path: "/client/models", summary: "For a program's own key: the models it may name when it starts a session.", request: null, response: "ClientModels", feature: null },
   { id: "get_meta_usage_probes", method: "GET", path: "/meta/usage-probes", summary: "The quota-probe registry, for the account usage-probe picker.", request: null, response: "UsageProbeInfo[]", feature: null },
   { id: "get_me", method: "GET", path: "/me", summary: "Get the current principal (user, scopes, machine).", request: null, response: "MeResponse", feature: null },
   { id: "delete_me_key", method: "DELETE", path: "/me/key", summary: "Revoke the credential this request authenticated with.", request: null, response: null, feature: null },
