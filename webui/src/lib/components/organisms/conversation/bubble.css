@@ -30,9 +30,6 @@
 	padding-left: var(--sp-2);
 	color: var(--text-faint);
 }
-.bubble .md-li {
-	display: inline-block;
-}
 /* Leaked harness pseudo-tags rendered as a muted inline chip. */
 .bubble .md-meta-tag {
 	font-family: var(--font-mono);
@@ -152,6 +149,9 @@
 	padding: var(--sp-1) var(--sp-2);
 	text-align: left;
 	vertical-align: top;
+	/* Whole words: a table too wide for its bubble scrolls. */
+	overflow-wrap: normal;
+	word-break: normal;
 }
 .bubble .md-table th {
 	background: var(--bg-elevated);

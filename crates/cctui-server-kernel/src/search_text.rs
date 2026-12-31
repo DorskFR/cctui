@@ -23,12 +23,6 @@ const CUT_SLACK: usize = 256;
 
 const BLOCK_L: char = '\u{E000}';
 const BLOCK_R: char = '\u{E001}';
-/// Stand-ins for the webui's `<code>` and `<strong>`/`<em>`/`<a>` tags, so the
-/// later passes see a non-marker character where the HTML has a tag. `<code>`
-/// carries a space (`class="md-code"`), which the link URL class excludes.
-const CODE_TAG: char = '\u{E002}';
-const EMPH_TAG: char = '\u{E003}';
-
 const USER_PREFIX: &str = "▷ User:";
 
 fn re(pattern: &str) -> Regex {
@@ -44,21 +38,25 @@ static C0: LazyLock<Regex> = LazyLock::new(|| re(r"[\x00-\x08\x0B-\x1F\x7F]"));
 static IMG_MARKER: LazyLock<Regex> =
     LazyLock::new(|| re(r"!\[[^\]]*\]\(cctui-img://(?:[A-Za-z0-9_-]+/)?[A-Za-z0-9-]+\)"));
 static FENCE: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)```([^\n`]*)(\n?)(.*?)```"));
-static TABLE: LazyLock<Regex> = LazyLock::new(|| {
-    re(
-        r"(?:^|\n)([ \t]*\|.+\|[ \t]*)\n[ \t]*\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*\n((?:[ \t]*\|.*\|[ \t]*(?:\n|$))+)",
-    )
-});
-static INLINE_CODE: LazyLock<Regex> = LazyLock::new(|| re(r"`([^`]+)`"));
-static BOLD: LazyLock<Regex> = LazyLock::new(|| re(r"\*\*([^*]+)\*\*"));
-static ITALIC: LazyLock<Regex> = LazyLock::new(|| re(r"(^|[^*])\*([^*\n]+)\*"));
-static LINK: LazyLock<Regex> = LazyLock::new(|| re(r"\[([^\]]+)\]\(https?://[^\s)\x{E002}]+\)"));
-static HEADING: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^#{1,6}\s+(.+)$"));
+static TABLE_DELIM: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$"));
+static TABLE_PIPED: LazyLock<Regex> = LazyLock::new(|| re(r"^[ \t]*\|.*\|[ \t]*$"));
+static INLINE_CODE: LazyLock<Regex> = LazyLock::new(|| re(r"`((?:[^`\n]|\n[ \t]*[^`\s])+\n?)`"));
+static LINK: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"\[([^\]]+)\]\(https?://[^\s)<>"'\x{E000}\x{E001}]+\)"#));
+static BARE_URL: LazyLock<Regex> =
+    LazyLock::new(|| re(r#"(^|[^A-Za-z0-9])(https?://[^\s<>"'\x{E000}\x{E001}]+)"#));
+static ITALIC_OPEN: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[^\p{L}\p{N}_])_+(?:\S[^\n]*)?$"));
+static MARKS: LazyLock<Regex> = LazyLock::new(|| re(r"\*+|_+|~+"));
+static RULE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^[ \t]{0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$"));
+static ITEM: LazyLock<Regex> = LazyLock::new(|| re(r"^([ \t]*)([-*]|\d{1,3}[.)])[ \t]+(\S.*)$"));
+static TASK: LazyLock<Regex> = LazyLock::new(|| re(r"^\[[ xX]\][ \t]+(\S.*)$"));
+static HEADING: LazyLock<Regex> = LazyLock::new(|| re(r"^#{1,6}[ \t]+(.+)$"));
 static QUOTE_MARK: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^>[ \t]?"));
 /// Text that is shown as written, whatever its lines start with.
 static LITERAL: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?is)```.*?```|`[^`\n]+`|<unredacted>.*?</unredacted>"));
-static LIST: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^\s*[-*]\s+(.+)$"));
 static BLOCK_REF: LazyLock<Regex> = LazyLock::new(|| re(r"\x{E000}(\d+)\x{E001}"));
 
 /// `stripAnsi` from `webui/src/lib/highlight.ts`.
@@ -103,21 +101,236 @@ fn split_row(row: &str) -> Vec<String> {
     cells
 }
 
-fn table_text(header: &str, body: &str) -> String {
-    let row =
-        |r: &str| split_row(r).iter().map(|c| inline_text(c.trim())).collect::<Vec<_>>().join(" ");
+fn table_text(header: &str, rows: &[&str], blocks: &mut Vec<String>) -> String {
+    let mut row = |r: &str| {
+        let cells: Vec<String> =
+            split_row(r).iter().map(|c| emphasis(&hold_atoms(c.trim(), blocks))).collect();
+        cells.join(" ")
+    };
     let mut lines = vec![row(header)];
-    lines.extend(body.split('\n').filter(|r| !r.trim().is_empty()).map(row));
+    lines.extend(rows.iter().map(|r| row(r)));
     format!("\n{}\n", lines.join("\n"))
 }
 
-/// `inlineMd` minus its markup: code, bold, italic and link text survive,
-/// their markers and URLs do not.
-fn inline_text(s: &str) -> String {
-    let s = INLINE_CODE.replace_all(s, format!("{CODE_TAG}${{1}}{CODE_TAG}"));
-    let s = BOLD.replace_all(&s, format!("{EMPH_TAG}${{1}}{EMPH_TAG}"));
-    let s = ITALIC.replace_all(&s, format!("${{1}}{EMPH_TAG}${{2}}{EMPH_TAG}"));
-    LINK.replace_all(&s, format!("{EMPH_TAG}${{1}}{EMPH_TAG}")).into_owned()
+/// `replaceTables`.
+fn replace_tables(text: &str, blocks: &mut Vec<String>) -> String {
+    if !text.contains('|') {
+        return text.to_owned();
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let head = lines[i];
+        let delim = lines.get(i + 1).copied().unwrap_or_default();
+        let mut to = i + 2;
+        if head.contains('|') && delim.contains('|') && TABLE_DELIM.is_match(delim) {
+            let piped = TABLE_PIPED.is_match(head) && TABLE_PIPED.is_match(delim);
+            let cells = split_row(delim).len();
+            let is_row = |l: &&str| {
+                if piped {
+                    l.trim_start_matches([' ', '\t']).starts_with('|')
+                } else {
+                    l.contains('|')
+                }
+            };
+            if piped || (cells > 1 && split_row(head).len() == cells) {
+                while lines.get(to).is_some_and(is_row) {
+                    to += 1;
+                }
+            }
+        }
+        if to > i + 2 {
+            let table = restore(&table_text(head, &lines[i + 2..to], blocks), blocks);
+            out.push(stash(blocks, table));
+            i = to;
+        } else {
+            out.push(head.to_owned());
+            i += 1;
+        }
+    }
+    out.join("\n")
+}
+
+/// `urlEnd`: how much of `raw` is the URL.
+fn url_end(raw: &str, before: &str) -> usize {
+    let italic = ITALIC_OPEN.is_match(before);
+    let closing = |c: char| ".,;:!?*~".contains(c) || (italic && c == '_');
+    let mut url = raw;
+    loop {
+        let mut next = url.trim_end_matches(closing);
+        if (next.ends_with(')') && !next.contains('('))
+            || (next.ends_with(']') && !next.contains('['))
+        {
+            next = &next[..next.len() - 1];
+        }
+        if next.len() == url.len() {
+            return url.len();
+        }
+        url = next;
+    }
+}
+
+/// `holdAtoms`: code, links and URLs as placeholders, so no marker in them counts.
+fn hold_atoms(s: &str, blocks: &mut Vec<String>) -> String {
+    let s = INLINE_CODE.replace_all(s, |c: &regex::Captures<'_>| {
+        let code = restore(&c[1], blocks);
+        stash(blocks, code)
+    });
+    let s = LINK.replace_all(&s, |c: &regex::Captures<'_>| {
+        let text = restore(&emphasis(&c[1]), blocks);
+        stash(blocks, text)
+    });
+    BARE_URL
+        .replace_all(&s, |c: &regex::Captures<'_>| {
+            let raw = &c[2];
+            let at = c.get(2).map_or(0, |m| m.start());
+            let line = &s[s[..at].rfind('\n').map_or(0, |i| i + 1)..at];
+            let from = line.char_indices().rev().nth(199).map_or(0, |(i, _)| i);
+            let end = url_end(raw, &line[from..]);
+            format!("{}{}{}", &c[1], stash(blocks, raw[..end].to_owned()), &raw[end..])
+        })
+        .into_owned()
+}
+
+/// A letter or digit of a script that puts spaces between words.
+fn is_letter(c: char) -> bool {
+    let unspaced = matches!(c,
+        '\u{0E00}'..='\u{0E7F}' | '\u{2E80}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}'
+        | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}');
+    c.is_alphanumeric() && !unspaced
+}
+
+fn can_open(c: char, n: usize, prev: Option<char>, next: Option<char>) -> bool {
+    let Some(next) = next.filter(|n| !n.is_whitespace() && !")]},;".contains(*n)) else {
+        return false;
+    };
+    if n == 1 && c != '_' && "/.".contains(next) {
+        return false;
+    }
+    prev.is_none_or(|p| !(n == 1 && p == '.' || is_letter(p) || "/\\$@#%^".contains(p)))
+}
+
+fn can_close(n: usize, prev: Option<char>, next: Option<char>, after: Option<char>) -> bool {
+    if prev.is_none_or(|p| p.is_whitespace() || "([{".contains(p)) {
+        return false;
+    }
+    match next {
+        None => true,
+        Some('.') => !after.is_some_and(is_letter),
+        Some(c) if is_letter(c) => n == 2 && !c.is_numeric(),
+        Some(c) => !"/\\$@#%^".contains(c),
+    }
+}
+
+struct Opener {
+    mark: char,
+    left: usize,
+    line: usize,
+    path: bool,
+    part: usize,
+}
+
+/// `OPEN_MAX` of the webui.
+const OPEN_MAX: usize = 32;
+
+/// `emphasis` without its tags: the markers that mean something are gone.
+fn emphasis(s: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut open: Vec<Opener> = Vec::new();
+    let (mut at, mut line) = (0, 0);
+    for m in MARKS.find_iter(s) {
+        let mark = s[m.start()..].chars().next().unwrap_or_default();
+        let n = m.len();
+        let gap = &s[at..m.start()];
+        line += gap.matches('\n').count();
+        parts.push(gap.to_owned());
+        at = m.end();
+        parts.push(m.as_str().to_owned());
+        if n > if mark == '~' { 2 } else { 3 } {
+            continue;
+        }
+        let part = parts.len() - 1;
+        let prev = s[..m.start()].chars().next_back();
+        let mut rest = s[at..].chars();
+        let next = rest.next();
+        let mut left = n;
+        if can_close(n, prev, next, rest.next()) {
+            while left > 0 {
+                let found = open.iter().rposition(|o| {
+                    o.mark == mark
+                        && (o.left == left || o.left == 3 || left == 3)
+                        && (o.line == line || o.left.min(left) > 1)
+                        && !(o.path && prev == Some('/'))
+                });
+                let Some(i) = found else { break };
+                let taken = open[i].left.min(left);
+                open[i].left -= taken;
+                left -= taken;
+                parts[open[i].part].truncate(open[i].left);
+                parts[part].truncate(left);
+                open.truncate(if open[i].left > 0 { i + 1 } else { i });
+            }
+        }
+        if left == n && can_open(mark, n, prev, next) {
+            if open.len() == OPEN_MAX {
+                open.remove(0);
+            }
+            let path = matches!(next, Some('/' | '*' | '.'));
+            open.push(Opener { mark, left, line, path, part });
+        }
+    }
+    parts.push(s[at..].to_owned());
+    parts.concat()
+}
+
+fn indent_of(line: &str) -> usize {
+    line.chars()
+        .take_while(|c| matches!(c, ' ' | '\t'))
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum()
+}
+
+/// `emphasisByBlock` and `layout`: no bullets, boxes, rules or heading marks; numbers stay.
+fn lines_text(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut buf: Vec<String> = Vec::new();
+    let mut item: Option<usize> = None;
+    let flush = |buf: &mut Vec<String>, out: &mut Vec<String>| {
+        if !buf.is_empty() {
+            out.push(emphasis(&buf.join("\n")));
+            buf.clear();
+        }
+    };
+    for line in text.split('\n') {
+        if line.trim().is_empty() {
+            flush(&mut buf, &mut out);
+            out.push(String::new());
+        } else if RULE.is_match(line) {
+            flush(&mut buf, &mut out);
+            item = None;
+        } else if let Some(c) = ITEM.captures(line) {
+            flush(&mut buf, &mut out);
+            item = Some(indent_of(line));
+            buf.push(if matches!(&c[2], "-" | "*") {
+                TASK.replace(&c[3], "${1}").into_owned()
+            } else {
+                format!("{} {}", &c[2], &c[3])
+            });
+        } else if let Some(c) = HEADING.captures(line) {
+            flush(&mut buf, &mut out);
+            out.push(emphasis(&c[1]));
+            item = None;
+        } else {
+            if item.is_some_and(|i| indent_of(line) < i + 2) {
+                flush(&mut buf, &mut out);
+                item = None;
+            }
+            buf.push(line.to_owned());
+        }
+    }
+    flush(&mut buf, &mut out);
+    out.join("\n")
 }
 
 /// `replaceQuotes`: each run of `>` lines outside literal text as what `render`
@@ -183,17 +396,9 @@ fn level_text(src: &str, depth: usize) -> String {
         .into_owned();
     // After the fences: in code a picture's marker is text.
     let s = IMG_MARKER.replace_all(&s, "");
-    let s = TABLE
-        .replace_all(&s, |c: &regex::Captures<'_>| {
-            let table = restore(&table_text(&c[1], &c[2]), &blocks);
-            stash(&mut blocks, table)
-        })
-        .into_owned();
-    let s = inline_text(&s);
-    let s = HEADING.replace_all(&s, "${1}");
-    let s = LIST.replace_all(&s, "• ${1}");
-    let s = restore(&s, &blocks);
-    s.chars().filter(|c| *c != CODE_TAG && *c != EMPH_TAG).collect()
+    let s = replace_tables(&s, &mut blocks);
+    let s = lines_text(&hold_atoms(&s, &mut blocks));
+    restore(&s, &blocks)
 }
 
 /// NFKC, typographic quotes to straight ones, list bullets and every

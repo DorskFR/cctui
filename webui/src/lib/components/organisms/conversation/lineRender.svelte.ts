@@ -45,6 +45,7 @@ export class LineRenderer {
 		this.#ctx = {
 			visible: (c: MsgCategory) => o.view().msgFilter[c],
 			renderMarkdown: (s, sessionId) => this.#markdown(s, sessionId),
+			renderOwn: (s) => this.#markdown(s, undefined, true),
 			renderCode: (text, lang) => this.hl(highlightBlock(text, lang)),
 			get prettyJson() {
 				return o.view().prettyJson;
@@ -70,13 +71,14 @@ export class LineRenderer {
 	// Local file paths link to the machine read-file route only when
 	// `machine_id` is the machine UUID (daemon sessions); legacy
 	// hostname-valued rows keep paths as text.
-	#markdown = (s: string, sessionId = this.#o.id()): string => {
+	#markdown = (s: string, sessionId = this.#o.id(), own = false): string => {
 		const machineId = this.#o.machineId();
 		return this.hl(
 			renderMarkdown(s, {
 				tables: this.#o.view().prettyTables,
 				sessionId,
-				machineId: isMachineUuid(machineId) ? machineId : undefined
+				machineId: isMachineUuid(machineId) ? machineId : undefined,
+				own
 			})
 		);
 	};
@@ -108,7 +110,8 @@ export class LineRenderer {
 			const ctx: LineBuildCtx = pending
 				? this.#ctx
 				: Object.create(this.#ctx, {
-						renderMarkdown: { value: (s: string, sessionId = seg.sessionId) => this.#markdown(s, sessionId) }
+						renderMarkdown: { value: (s: string, sessionId = seg.sessionId) => this.#markdown(s, sessionId) },
+						renderOwn: { value: (s: string) => this.#markdown(s, seg.sessionId, true) }
 					});
 			own = { build: createLineBuilder(), ctx };
 			this.#segmentBuilds.set(seg.sessionId, own);

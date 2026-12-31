@@ -11,6 +11,7 @@
 	import { THREAD_START_KEY } from './threadView';
 	import LivePrompts from './LivePrompts.svelte';
 	import MessageBubble from './MessageBubble.svelte';
+	import MessageSelection from './MessageSelection.svelte';
 	import TurnSummaryFooter from './TurnSummaryFooter.svelte';
 	import { latestTodoLineKey } from './format';
 	import { askLineKey, pairAskAnswers } from './askAnswer';
@@ -64,6 +65,7 @@
 		sounding = null,
 		onpluginaction,
 		onquote,
+		onreply,
 		anchor = null,
 		onopengeneration,
 		writing = false,
@@ -118,6 +120,8 @@
 		onpluginaction?: (a: PluginActionButton) => void;
 		/** Quote a line into the composer; omit to hide the action. */
 		onquote?: (ln: Line, selection: string | null) => void;
+		/** Reply to the selected text, given as Markdown; omit without a composer. */
+		onreply?: (markdown: string) => void;
 		/** Read an assistant line aloud; omit to hide the action. */
 		onspeak?: (ln: Line) => void;
 		/** `lineKey` of the line being read aloud, if any. */
@@ -409,6 +413,8 @@
 			/>
 		{/if}
 	</div>
+
+	<MessageSelection scroller={scroll.scroller} {sessionId} {onreply} />
 
 	{#if !scroll.stuck}
 		<div class="jump-anchor">

@@ -35,6 +35,8 @@ export interface LineBuildCtx {
   visible: (c: MsgCategory) => boolean;
   /** `sessionId`: whose pictures and files the text names, when not this session's. */
   renderMarkdown: (s: string, sessionId?: string) => string;
+  /** The same for what the person wrote; without it `renderMarkdown` serves. */
+  renderOwn?: (s: string) => string;
   renderCode: (text: string, lang: string) => string;
   prettyJson: boolean;
   prettyDiff: boolean;
@@ -264,6 +266,8 @@ function userOrSystem(
     role = "poll";
   }
   if (!ctx.visible(role)) return null;
+  const render =
+    role === "user" ? (ctx.renderOwn ?? ctx.renderMarkdown) : ctx.renderMarkdown;
   // Claude's synthetic `[Image: source: …]` turn carries no human content; it
   // exists only to echo what it ingested, and rendering it duplicates the turn.
   if (isSyntheticImageNotice(content)) return null;
@@ -272,7 +276,7 @@ function userOrSystem(
   return {
     role,
     ts,
-    html: prose ? ctx.renderMarkdown(prose) : "",
+    html: prose ? render(prose) : "",
     text: prose,
     uploads:
       uploads.names.length || uploads.unnamedImages ? uploads : undefined,
@@ -827,7 +831,7 @@ export function buildLines(
         role: "user",
         ts: Number(e.ts),
         text: body,
-        html: ctx.renderMarkdown(body),
+        html: (ctx.renderOwn ?? ctx.renderMarkdown)(body),
         queued: true,
       };
       if (typeof e.seq === "number") ln.seq = e.seq;
@@ -988,6 +992,12 @@ export function createLineBuilder(): typeof buildLines {
         value: (s: string, sessionId?: string) =>
           memo(md, nextMd, sessionId ? `${sessionId}\u0000${s}` : s, () =>
             ctx.renderMarkdown(s, sessionId),
+          ),
+      },
+      renderOwn: {
+        value: (s: string) =>
+          memo(md, nextMd, `own\u0000${s}`, () =>
+            (ctx.renderOwn ?? ctx.renderMarkdown)(s),
           ),
       },
       renderCode: {

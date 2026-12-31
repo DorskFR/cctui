@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { IconButton } from '@dorsk/tsumikit';
 	import { bubbleSelection } from './lineActions';
+	import ReplyGlyph from './ReplyGlyph.svelte';
 	import type { Line } from './types';
 	import { m } from '#lib/paraglide/messages.js';
 	import { READ_HOLD_MS, readAloud, type ReadGesture } from '#lib/voice/readAloud.svelte.ts';
@@ -133,7 +134,6 @@
 		<IconButton
 			inline
 			glyphSize={16}
-			icon="back"
 			class="quote-btn"
 			label={m.conversation_quote_label()}
 			title={m.conversation_quote_title()}
@@ -143,7 +143,9 @@
 				onquote?.(ln, picked);
 				picked = null;
 			}}
-		/>
+		>
+			<ReplyGlyph />
+		</IconButton>
 	{/if}
 	{#if onspeak}
 		<span class="speak" aria-busy={pending ? 'true' : undefined}>

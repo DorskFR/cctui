@@ -33,6 +33,8 @@
 	import SpeechCapsHint from './SpeechCapsHint.svelte';
 	import { wrapRedacted } from '#lib/redactTag.ts';
 	import { toggleQuote } from '#lib/quoteToggle.ts';
+	import { applyFormat, formatChord, writeAsTyped, type Format } from '#lib/formatText.ts';
+	import ComposerFormat from './ComposerFormat.svelte';
 	import SendButton from './SendButton.svelte';
 	import VoiceControls from './VoiceControls.svelte';
 	import ComposerVoiceOverlay from './ComposerVoiceOverlay.svelte';
@@ -590,11 +592,14 @@
 		const el = scroll.textarea;
 		if (!el) return;
 		const next = edit(input, el.selectionStart, el.selectionEnd);
+		if (writeAsTyped(el, next)) return;
 		input = next.text;
 		resetHistoryNav();
 		await tick();
 		el.setSelectionRange(next.selStart, next.selEnd);
 	}
+
+	const format = (kind: Format) => void editSelection((text, a, b) => applyFormat(kind, text, a, b));
 
 	// Plain Enter is the Textarea's `submitOn`; only history nav, the
 	// always-available mod+Enter chord, the redact wrap and the quote toggle are
@@ -609,6 +614,13 @@
 		if (e.key === '/' && (e.ctrlKey || e.metaKey) && !e.altKey) {
 			e.preventDefault();
 			void editSelection(toggleQuote);
+			return;
+		}
+		const chord = formatChord(e);
+		const el = scroll.textarea;
+		if (chord && el && el.selectionStart !== el.selectionEnd) {
+			e.preventDefault();
+			format(chord);
 			return;
 		}
 		if (nav.handleKey(e)) return;
@@ -812,6 +824,7 @@
 					</span>
 				{/snippet}
 			</InputGroup>
+			<ComposerFormat el={scroll.textarea} value={input} onformat={format} />
 			{#if dictation.active}
 				<ComposerVoiceOverlay {dictation} lead={leadW} trail={trailW} />
 			{/if}
