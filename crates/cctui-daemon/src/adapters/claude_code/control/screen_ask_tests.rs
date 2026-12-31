@@ -392,7 +392,14 @@ async fn questions_with_a_form_keep_their_own_way() {
     let mut s = Stage::new(MCP, &[&call("a", "two")]);
     s.needs = Some("approve Bash: ls");
     let cards = s.poll().await;
-    assert!(matches!(&cards[..], [Card::Asked(_, tool, _)] if tool == "Bash"), "{cards:?}");
+    assert!(
+        matches!(
+            &cards[..],
+            [Card::Asked(_, tool, _), Card::Closed(_), Card::Asked(_, matched, _)]
+                if tool == cctui_proto::adapter::TERMINAL_PERMISSION_TOOL && matched == OTHER
+        ),
+        "{cards:?}"
+    );
 }
 
 #[tokio::test]

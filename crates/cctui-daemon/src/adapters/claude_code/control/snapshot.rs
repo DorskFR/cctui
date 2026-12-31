@@ -1719,7 +1719,7 @@ mod tests {
             }
         }
         assert_eq!(resolved, std::slice::from_ref(&trust_id), "the trust card is withdrawn");
-        assert_eq!(requested, ["Bash"], "the tool prompt is what the user answers");
+        assert_eq!(requested, [cctui_proto::adapter::TERMINAL_PERMISSION_TOOL]);
         assert!(d.pending_trust_short(&trust_id).is_none());
         assert!(d.attach.snapshot("abcd1234").unwrap().trust_disarmed);
 
