@@ -1249,6 +1249,7 @@ const DECIDED: &[(&str, Way)] = &[
     ("inbox_lanes", Way::Keeps("session_id")),
     ("machine_launches", Way::Deleted),
     ("notifications", Way::Cascade),
+    ("open_loans", Way::Cascade),
     ("open_prompts", Way::KeepsWhile),
     ("owed_stops", Way::Cascade),
     ("previews", Way::Deleted),

@@ -185,6 +185,7 @@ pub const MIGRATIONS: &[Migration] = &[
     migration!(version: 82, include_str!("../schema/0082_file_uploads.sql")),
     migration!(version: 83, include_str!("../schema/0083_ended_loans.sql")),
     migration!(version: 84, include_str!("../schema/0084_passkey_counts_from.sql")),
+    migration!(version: 85, include_str!("../schema/0085_open_loans.sql")),
 ];
 
 /// Expand a core installation, or adopt the already migrated full schema.
@@ -356,7 +357,7 @@ mod tests {
             let mut conn = cctui_server_kernel::schema::migration_connection(&pool).await.unwrap();
             super::provision(&mut conn, true).await.unwrap();
             drop(conn);
-            let every: Vec<_> = (1..=84)
+            let every: Vec<_> = (1..=85)
                 .map(|v| (v, if v == 2 { "adopted" } else { "bootstrap" }.to_owned()))
                 .collect();
             assert_eq!(installations(&pool, "workspace").await, every);
@@ -471,7 +472,7 @@ mod tests {
             drop(conn);
             let versions: Vec<i64> =
                 installations(&pool, "workspace").await.into_iter().map(|(v, _)| v).collect();
-            assert_eq!(versions.last(), Some(&84));
+            assert_eq!(versions.last(), Some(&85));
             assert!(installations(&pool, super::SEARCH_PACKAGE).await.is_empty());
             assert_eq!(search_text_objects(&pool).await, (false, false, 0, false));
             assert_eq!(insert_and_read_plain_event(&pool).await, "t");
@@ -1013,7 +1014,7 @@ mod tests {
                     23, 24, 25, 26, 27, 28
                 ]
             );
-            let every: Vec<_> = (1..=84).map(|v| (v, "bootstrap".to_owned())).collect();
+            let every: Vec<_> = (1..=85).map(|v| (v, "bootstrap".to_owned())).collect();
             assert_eq!(installations(&pool, "workspace").await, every);
             let rows: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM dispatch_identities WHERE dispatch_id=$1")
