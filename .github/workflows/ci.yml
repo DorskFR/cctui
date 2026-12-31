@@ -496,9 +496,13 @@ jobs:
         env:
           IMAGE: pgautoupgrade/pgautoupgrade:18-debian@sha256:5994de3d344b9c9676b571d10ff8259e155013f4e5477c58ceee74a42f6d2d20
         run: |
-          docker run -d --name postgres -p 5432:5432 \
-            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=cctui_test \
-            -e POSTGRES_HOST_AUTH_METHOD=trust "$IMAGE" >"$RUNNER_TEMP/postgres.log" 2>&1 </dev/null &
+          # Docker Hub breaks off a pull now and then.
+          {
+            for wait in 2 10 0; do docker pull -q "$IMAGE" && break; sleep "$wait"; done
+            docker run -d --name postgres -p 5432:5432 \
+              -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=cctui_test \
+              -e POSTGRES_HOST_AUTH_METHOD=trust "$IMAGE"
+          } >"$RUNNER_TEMP/postgres.log" 2>&1 </dev/null &
 
       - name: cargo test --no-run
         if: steps.cached.outputs.cache-hit != 'true' && (env.WARM_ONLY == 'true' || steps.group.outputs.run == 'true')
