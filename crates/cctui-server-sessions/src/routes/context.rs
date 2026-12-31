@@ -1691,6 +1691,7 @@ async fn announce_attached<S: SessionsContext>(
             env,
             command_id: Some(command_id),
             turn_id: None,
+            prompt_id: None,
         },
     )
     .await;

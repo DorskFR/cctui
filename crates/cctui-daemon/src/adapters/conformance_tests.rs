@@ -68,6 +68,7 @@ fn every_command(adapter: &str) -> Vec<AdapterCommand> {
             env: BTreeMap::new(),
             command_id: Some(REPLY),
             turn_id: None,
+            prompt_id: None,
         },
         AdapterCommand::Interrupt { local_id: GHOST.into(), command_id: Some(INTERRUPT) },
         AdapterCommand::Resume {

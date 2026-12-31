@@ -35,6 +35,7 @@ pub struct PendingAsk {
     pub question: String,
     pub questions: Option<serde_json::Value>,
     pub preamble: Option<String>,
+    pub prompt_id: Option<String>,
     pub received_at: DateTime<Utc>,
 }
 
@@ -46,6 +47,7 @@ pub struct PendingPlan {
     pub session_id: String,
     pub plan: String,
     pub preamble: Option<String>,
+    pub prompt_id: Option<String>,
     pub received_at: DateTime<Utc>,
 }
 
@@ -232,18 +234,25 @@ impl PermissionStore {
             ServerEvent::PermissionResolved { session_id, request_id } => {
                 self.record_decision(&session_id, &request_id);
             }
-            ServerEvent::AskQuestion { session_id, question, questions, preamble } => {
+            ServerEvent::AskQuestion { session_id, question, questions, preamble, prompt_id } => {
                 self.insert_ask(PendingAsk {
                     session_id,
                     question,
                     questions,
                     preamble,
                     received_at: at,
+                    prompt_id,
                 });
             }
             ServerEvent::AskResolved { session_id } => self.remove_ask(&session_id),
-            ServerEvent::PlanRequest { session_id, plan, preamble } => {
-                self.insert_plan(PendingPlan { session_id, plan, preamble, received_at: at });
+            ServerEvent::PlanRequest { session_id, plan, preamble, prompt_id } => {
+                self.insert_plan(PendingPlan {
+                    session_id,
+                    plan,
+                    preamble,
+                    received_at: at,
+                    prompt_id,
+                });
             }
             ServerEvent::PlanResolved { session_id } => self.remove_plan(&session_id),
             _ => {}
@@ -394,6 +403,7 @@ mod tests {
             questions: Some(serde_json::json!([{ "question": "pick one", "options": [] }])),
             preamble: Some("context".into()),
             received_at: Utc::now(),
+            prompt_id: None,
         });
         let got = store.pending_ask("s1").expect("ask present");
         assert_eq!(got.question, "pick one");
@@ -405,6 +415,7 @@ mod tests {
             questions: None,
             preamble: None,
             received_at: Utc::now(),
+            prompt_id: None,
         });
         assert_eq!(store.pending_ask("s1").unwrap().question, "now this");
         store.remove_ask("s1");
@@ -430,6 +441,7 @@ mod tests {
             question: "q".into(),
             questions: None,
             preamble: None,
+            prompt_id: None,
         }
     }
 

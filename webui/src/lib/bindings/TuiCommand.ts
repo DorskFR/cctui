@@ -7,6 +7,10 @@ export type TuiCommand = { "type": "subscribe", session_id: string, } | { "type"
  */
 ask_picks?: Array<Array<number>> | null, 
 /**
+ * The prompt the picks are for, as it was sent with it.
+ */
+prompt_id?: string | null, 
+/**
  * Client-minted `UUIDv7`.
  */
 turn_id?: string | null, 

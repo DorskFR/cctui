@@ -618,6 +618,10 @@ pub enum AdapterEvent {
         /// Assistant text preceding the tool call in the same turn.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preamble: Option<String>,
+        /// Names this one question: an answer that picks an option carries it back.
+        /// Given by the daemon, see [`AdapterCommand::Reply`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
     },
     AskResolved {
         local_id: String,
@@ -632,6 +636,9 @@ pub enum AdapterEvent {
         /// the model called the tool with no preceding text.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preamble: Option<String>,
+        /// As that of a question.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
     },
     PlanResolved {
         local_id: String,
@@ -740,6 +747,10 @@ fn codex_adapter_id() -> String {
 /// dialog; denying stops the session.
 pub const WORKSPACE_TRUST_TOOL: &str = "WorkspaceTrust";
 
+/// Why a daemon refuses the picks of a prompt that is no longer open. The webui compares
+/// this text: `ANSWERED_ALREADY` in `webui/src/lib/ws/delivery.ts`.
+pub const ANSWERED_ALREADY: &str = "this question was answered already";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RateLimitWindow {
     pub used_percent: f64,
@@ -818,6 +829,10 @@ pub enum AdapterCommand {
         /// 0-based option picks per question for a pending `AskUserQuestion`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ask_picks: Option<Vec<Vec<usize>>>,
+        /// The prompt `ask_picks` are for. The daemon refuses them with
+        /// [`ANSWERED_ALREADY`] when another one is open by now, or none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
         /// Fresh gateway env, used only if the reply cold-resumes the worker.
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         env: std::collections::BTreeMap<String, String>,
@@ -1718,6 +1733,7 @@ mod tests {
             env: std::collections::BTreeMap::default(),
             command_id: None,
             turn_id: Some(id),
+            prompt_id: None,
         };
         let json = serde_json::to_string(&cmd).unwrap();
         let back: AdapterCommand = serde_json::from_str(&json).unwrap();
@@ -1851,6 +1867,7 @@ mod tests {
                 env: std::collections::BTreeMap::default(),
                 command_id: None,
                 turn_id: None,
+                prompt_id: None,
             },
             AdapterCommand::Kill { local_id: "s1".into(), signal: Some(15) },
             AdapterCommand::Kill { local_id: "s1".into(), signal: None },

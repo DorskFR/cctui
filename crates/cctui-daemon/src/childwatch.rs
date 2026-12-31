@@ -1572,6 +1572,7 @@ mod tests {
             question: "which database?".into(),
             questions: None,
             preamble: None,
+            prompt_id: None,
         });
         assert!(
             matches!(asked.snapshot().unwrap().assess(later()), Assessment::Running(_)),
@@ -1895,6 +1896,7 @@ mod tests {
             question: "Which database should the migration target?".into(),
             questions: None,
             preamble: None,
+            prompt_id: None,
         });
         watch.observe(&status("child-1", None, Some("done"), Some("success")));
         let snap = h.snapshot().unwrap();
@@ -1918,6 +1920,7 @@ mod tests {
             question: "x".repeat(500),
             questions: None,
             preamble: None,
+            prompt_id: None,
         });
         let line = running_line(&h);
         assert!(line.contains('…'), "{line}");
@@ -1933,6 +1936,7 @@ mod tests {
             local_id: "child-1".into(),
             plan: "1. do the thing".into(),
             preamble: None,
+            prompt_id: None,
         });
         assert!(running_line(&h).contains("plan pending approval"));
         watch.observe(&AdapterEvent::PlanResolved { local_id: "child-1".into() });
@@ -1992,6 +1996,7 @@ mod tests {
             question: "pick one".into(),
             questions: None,
             preamble: None,
+            prompt_id: None,
         });
         watch.observe(&AdapterEvent::PermissionResolved {
             local_id: "child-1".into(),
@@ -2014,6 +2019,7 @@ mod tests {
             question: "pick one".into(),
             questions: None,
             preamble: None,
+            prompt_id: None,
         });
         watch.observe(&status("child-1", None, Some("done"), Some("success")));
         watch.observe(&AdapterEvent::AskResolved { local_id: "child-1".into() });

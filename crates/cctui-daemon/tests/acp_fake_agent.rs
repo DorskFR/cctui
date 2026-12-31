@@ -936,6 +936,7 @@ impl Harness {
             env: BTreeMap::new(),
             command_id: Some(REPLY),
             turn_id: None,
+            prompt_id: None,
         })
         .await;
     }
@@ -1852,6 +1853,7 @@ mod scenarios {
             env: std::collections::BTreeMap::new(),
             command_id: None,
             turn_id: None,
+            prompt_id: None,
         })
         .await;
         let rest = h.until(is_idle, Duration::from_secs(30)).await?;
@@ -2589,6 +2591,7 @@ mod real_agent {
             env: BTreeMap::new(),
             command_id: Some(REPLY),
             turn_id: None,
+            prompt_id: None,
         })
         .await;
         let second = h.until(is_idle, Duration::from_mins(3)).await?;
@@ -2605,6 +2608,7 @@ mod real_agent {
             env: BTreeMap::new(),
             command_id: None,
             turn_id: None,
+            prompt_id: None,
         })
         .await;
         let third = h.until(is_idle, Duration::from_mins(3)).await?;

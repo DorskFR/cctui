@@ -108,6 +108,7 @@ fn question(session: &str) -> ServerEvent {
         question: "Which colour?".into(),
         questions: None,
         preamble: None,
+        prompt_id: None,
     }
 }
 
@@ -144,6 +145,7 @@ async fn every_kind_is_listed_for_its_owner_only() {
             question: "Which colour?".into(),
             questions: None,
             preamble: None,
+            prompt_id: None,
         },
     )
     .await;
@@ -153,6 +155,7 @@ async fn every_kind_is_listed_for_its_owner_only() {
             session_id: mine.clone(),
             plan: "# Move the store".into(),
             preamble: None,
+            prompt_id: None,
         },
     )
     .await;
