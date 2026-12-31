@@ -47,6 +47,24 @@ describe("settings debounced write", () => {
     expect(put).toHaveBeenCalledTimes(1);
   });
 
+  it("lets go of what the server refused once the page is looked at again", async () => {
+    const get = vi.spyOn(api, "get").mockResolvedValue({ version: 1, revision: "r0", data: {} });
+    put.mockRejectedValueOnce(new ApiError(400, "invalid scrub pattern"));
+    settings.setSessionList({ sort: "name" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(settings.saveError).not.toBeNull();
+
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settings.saveError).toBeNull();
+
+    settings.setSessionList({ density: "compact" });
+    await vi.advanceTimersByTimeAsync(500);
+    const [, body] = put.mock.calls.at(-1) as [string, { data: { sessionList: { sort: string } } }];
+    expect(body.data.sessionList.sort, "is not sent again").not.toBe("name");
+    get.mockRestore();
+  });
+
   it("flushes on visibilitychange to hidden", () => {
     settings.setSessionList({ sort: "created" });
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
