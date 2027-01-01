@@ -42,6 +42,7 @@ pub mod ports;
 pub mod preset_runs;
 pub mod presets;
 pub mod results;
+pub mod revival;
 pub mod room_intents;
 pub mod routes;
 pub mod schedule_tool;

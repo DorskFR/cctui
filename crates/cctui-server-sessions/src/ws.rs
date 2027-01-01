@@ -178,6 +178,19 @@ pub fn spawn_relay_task(
     })
 }
 
+/// Who sent a message over a socket.
+struct Sender {
+    user_id: uuid::Uuid,
+    /// Whether they may archive the session, and so take it out of the archive.
+    may_revive: bool,
+}
+
+struct Typed {
+    content: String,
+    picked: Option<Picked>,
+    turn_id: Option<uuid::Uuid>,
+}
+
 /// Dispatch a client-typed reply to the session's daemon and, when the client
 /// opted in with a `client_msg_id`, ack the outcome back to this socket so the
 /// UI can show a precise delivery state (sending → delivered / failed) instead
@@ -185,11 +198,10 @@ pub fn spawn_relay_task(
 async fn handle_message<S: SessionsContext>(
     state: &S,
     event_tx: &FrameTx,
+    from: Sender,
     session_id: String,
-    content: String,
     client_msg_id: Option<String>,
-    picked: Option<Picked>,
-    turn_id: Option<uuid::Uuid>,
+    Typed { content, picked, turn_id }: Typed,
 ) -> bool {
     match crate::followup_op::in_progress(state.pool(), &session_id).await {
         Ok(true) => {
@@ -232,6 +244,17 @@ async fn handle_message<S: SessionsContext>(
             Err(e) => tracing::warn!(%e, %session_id, "claiming the turn failed"),
         }
     }
+    let revived = match crate::revival::take_back(state, &session_id, from.may_revive).await {
+        Ok(revived) => revived,
+        Err(e) => {
+            if let Some((turn_id, token)) = claimed {
+                let pool = state.pool();
+                let _ = crate::turn_dedupe::release(pool, &session_id, turn_id, token).await;
+            }
+            ack_message(event_tx, session_id, client_msg_id, Some(e.to_string()), None).await;
+            return false;
+        }
+    };
     let (content, taken) = if picked.as_ref().is_none_or(|p| p.options.is_none()) {
         crate::cold_hold::fold(state, &session_id, content).await
     } else {
@@ -244,6 +267,7 @@ async fn handle_message<S: SessionsContext>(
     let dispatch =
         dispatch_reply_as(state, &session_id, content, picked, turn_id, command_id).await;
     crate::cold_hold::folded(state, taken, dispatch.is_ok()).await;
+    crate::revival::settle(state, &session_id, revived, from.user_id, dispatch.is_ok()).await;
     let err_reason = dispatch.as_ref().err().map(|err| {
         use crate::bus::BusError;
         match err {
@@ -795,8 +819,9 @@ async fn on_message<S: SessionsContext>(
     let id = session_id.clone();
     let answers = ask_picks.is_some() || prompt_id.is_some();
     let picked = answers.then_some(Picked { options: ask_picks, prompt_id });
-    let sent =
-        handle_message(state, event_tx, session_id, content, client_msg_id, picked, turn_id).await;
+    let from = Sender { user_id: ctx.user_id, may_revive: !by_key };
+    let typed = Typed { content, picked, turn_id };
+    let sent = handle_message(state, event_tx, from, session_id, client_msg_id, typed).await;
     if let Some(turn) = sent_by_key.filter(|_| !sent) {
         client_purge::unsent(state.pool(), &id, turn).await;
     }

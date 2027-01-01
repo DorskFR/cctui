@@ -13,11 +13,14 @@
 //! a prompt, a permission answer) finds the channel free and runs after at most
 //! the one removal already handed over.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use cctui_proto::adapter::AdapterCommand;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 /// Removals the lane holds before refusing more. A backlog of weeks of
@@ -35,10 +38,63 @@ pub const fn is_maintenance(command: &AdapterCommand) -> bool {
     matches!(command, AdapterCommand::Remove { .. } | AdapterCommand::Purge { .. })
 }
 
+/// The session `command` sets to work again.
+#[must_use]
+pub fn woken(command: &AdapterCommand) -> Option<&str> {
+    match command {
+        AdapterCommand::Reply { local_id, .. } | AdapterCommand::Resume { local_id, .. } => {
+            Some(local_id)
+        }
+        _ => None,
+    }
+}
+
+/// How long a removal can at most have been waiting for the lane.
+const KEPT_FOR: Duration = Duration::from_hours(24);
+
+/// Sessions set to work again, and when: a removal asked for before that is void.
+#[derive(Clone, Debug, Default)]
+struct Kept(Arc<Mutex<HashMap<String, Instant>>>);
+
+impl Kept {
+    fn note(&self, local_id: &str) {
+        let now = Instant::now();
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.retain(|_, woken| now.duration_since(*woken) < KEPT_FOR);
+        kept.insert(local_id.to_owned(), now);
+    }
+
+    /// Hands `queued` over unless it is void. Under the lock: what wakes the
+    /// session is noted before it is sent, so it is seen here or comes second.
+    fn hand_over(
+        &self,
+        commands_tx: &mpsc::Sender<AdapterCommand>,
+        Queued { command, asked }: Queued,
+    ) -> Result<(), Box<mpsc::error::TrySendError<AdapterCommand>>> {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let AdapterCommand::Remove { local_id, .. } = &command
+            && kept.get(local_id).is_some_and(|woken| *woken >= asked)
+        {
+            tracing::info!(%local_id, "the session works again; its removal is dropped");
+            return Ok(());
+        }
+        let handed = commands_tx.try_send(command).map_err(Box::new);
+        drop(kept);
+        handed
+    }
+}
+
+#[derive(Debug)]
+struct Queued {
+    command: AdapterCommand,
+    asked: Instant,
+}
+
 /// Sender side of an adapter's maintenance lane. Cheap to clone.
 #[derive(Clone, Debug)]
 pub struct MaintenanceLane {
-    tx: mpsc::Sender<AdapterCommand>,
+    tx: mpsc::Sender<Queued>,
+    kept: Kept,
 }
 
 impl MaintenanceLane {
@@ -59,8 +115,14 @@ impl MaintenanceLane {
         capacity: usize,
     ) -> (Self, JoinHandle<()>) {
         let (tx, rx) = mpsc::channel(capacity);
-        let feeder = tokio::spawn(feed(rx, commands_tx, shutdown));
-        (Self { tx }, feeder)
+        let kept = Kept::default();
+        let feeder = tokio::spawn(feed(rx, commands_tx, shutdown, kept.clone()));
+        (Self { tx, kept }, feeder)
+    }
+
+    /// `local_id` is about to work again: a removal that still waits is void.
+    pub fn keep(&self, local_id: &str) {
+        self.kept.note(local_id);
     }
 
     /// Queue without waiting; for the transport loop, which must never block.
@@ -71,50 +133,67 @@ impl MaintenanceLane {
         &self,
         command: AdapterCommand,
     ) -> Result<(), Box<mpsc::error::TrySendError<AdapterCommand>>> {
-        self.tx.try_send(command).map_err(Box::new)
+        self.tx.try_send(Queued { command, asked: Instant::now() }).map_err(|err| {
+            Box::new(match err {
+                mpsc::error::TrySendError::Full(queued) => {
+                    mpsc::error::TrySendError::Full(queued.command)
+                }
+                mpsc::error::TrySendError::Closed(queued) => {
+                    mpsc::error::TrySendError::Closed(queued.command)
+                }
+            })
+        })
     }
 
-    /// Queue, waiting for room; for the background purge.
+    /// Queue what was asked for at `asked`, waiting for room; for the background
+    /// purge.
     ///
     /// # Errors
     /// The command comes back when the feeder has stopped.
     pub async fn push(
         &self,
         command: AdapterCommand,
+        asked: Instant,
     ) -> Result<(), mpsc::error::SendError<AdapterCommand>> {
-        self.tx.send(command).await
+        let queued = Queued { command, asked };
+        self.tx.send(queued).await.map_err(|err| mpsc::error::SendError(err.0.command))
     }
 }
 
 async fn feed(
-    mut rx: mpsc::Receiver<AdapterCommand>,
+    mut rx: mpsc::Receiver<Queued>,
     commands_tx: mpsc::Sender<AdapterCommand>,
     shutdown: CancellationToken,
+    kept: Kept,
 ) {
     loop {
-        let command = tokio::select! {
+        let mut queued = tokio::select! {
             () = shutdown.cancelled() => return,
             next = rx.recv() => match next {
-                Some(command) => command,
+                Some(queued) => queued,
                 None => return,
             },
         };
         // Hand over only into an empty channel, so a removal never sits in
         // front of more than the one the adapter may be running already.
-        while commands_tx.capacity() < commands_tx.max_capacity() {
-            if commands_tx.is_closed() {
-                return;
+        loop {
+            while commands_tx.capacity() < commands_tx.max_capacity() {
+                if commands_tx.is_closed() {
+                    return;
+                }
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(IDLE_POLL) => {}
+                }
             }
-            tokio::select! {
-                () = shutdown.cancelled() => return,
-                () = tokio::time::sleep(IDLE_POLL) => {}
+            let asked = queued.asked;
+            match kept.hand_over(&commands_tx, queued) {
+                Ok(()) => break,
+                Err(err) => match *err {
+                    mpsc::error::TrySendError::Full(command) => queued = Queued { command, asked },
+                    mpsc::error::TrySendError::Closed(_) => return,
+                },
             }
-        }
-        // The channel was empty a moment ago: at worst a few priority commands
-        // slipped in since, so this send does not wait in practice.
-        tokio::select! {
-            () = shutdown.cancelled() => return,
-            sent = commands_tx.send(command) => if sent.is_err() { return },
         }
     }
 }
@@ -203,6 +282,36 @@ mod tests {
         // Two in the lane, at most one in the feeder's hands.
         assert!(refused >= 7, "refused {refused}");
         shutdown.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_removal_that_waits_is_dropped_once_its_session_works_again() {
+        let (commands_tx, mut commands_rx) = mpsc::channel(4);
+        let shutdown = CancellationToken::new();
+        let (lane, feeder) = MaintenanceLane::spawn(commands_tx.clone(), shutdown.clone());
+        commands_tx.try_send(priority(0)).unwrap();
+        let listed = Instant::now();
+        lane.try_push(remove(1)).unwrap();
+        lane.try_push(remove(2)).unwrap();
+        tokio::time::sleep(IDLE_POLL).await;
+        lane.keep("sess-1");
+        lane.keep("sess-3");
+        lane.push(remove(3), listed).await.unwrap();
+        tokio::time::sleep(IDLE_POLL).await;
+        lane.try_push(remove(3)).unwrap();
+
+        assert!(matches!(commands_rx.recv().await, Some(AdapterCommand::AckMarks { .. })));
+        for left in ["sess-2", "sess-3"] {
+            let next = commands_rx.recv().await;
+            assert!(
+                matches!(&next, Some(AdapterCommand::Remove { local_id, .. }) if local_id == left),
+                "nobody woke sess-2, and sess-3 was archived again: {next:?}"
+            );
+        }
+        tokio::time::sleep(IDLE_POLL * 3).await;
+        assert!(commands_rx.try_recv().is_err());
+        shutdown.cancel();
+        feeder.await.unwrap();
     }
 
     #[tokio::test]

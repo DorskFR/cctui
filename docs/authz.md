@@ -169,6 +169,9 @@ because its profile or machine was deleted, authenticates nothing.
 - **Answers.** It answers no question, plan or permission request. A message to a
   session that waits for one is a `409`, since the text would count as the answer,
   and one that opens on `/` or `!` is a `400`, since the harness would run it.
+- **Archived sessions.** A message of a person takes the session out of the archive.
+  One of such a key is a `409`, since the key may not archive either. Within 40
+  seconds of the archive it is a `409` for everybody: the job is being removed.
 - **Folder trust.** Claude Code's trust dialog for exactly that folder, in a
   session such a key started, is accepted by the server. One about a repository is
   accepted only when the daemon says that the folder is its root, one that covers

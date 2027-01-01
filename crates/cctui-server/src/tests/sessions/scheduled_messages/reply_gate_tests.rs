@@ -591,3 +591,86 @@ async fn a_former_admins_message_stays_out_of_another_users_live_session() {
     assert_eq!(queue_state(&pool, id).await.0, "sent");
     assert!(replied(&mut rx));
 }
+
+async fn archive_ago(pool: &sqlx::PgPool, sid: &str, secs: i32) {
+    sqlx::query(
+        "UPDATE sessions SET status = 'archived', archived_by = 'user', \
+                archived_at = now() - make_interval(secs => $2) WHERE id = $1",
+    )
+    .bind(sid)
+    .bind(f64::from(secs))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Status, who archived it, and whether the next heartbeat names it for removal.
+async fn shelf(pool: &sqlx::PgPool, machine: Uuid, sid: &str) -> (String, Option<String>, bool) {
+    let (status, by) = sqlx::query_as("SELECT status, archived_by FROM sessions WHERE id = $1")
+        .bind(sid)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let job = [sid[..8].to_owned()];
+    let named =
+        cctui_server_sessions::targets::daemon::reconcile::archived_jobs(pool, machine, &job)
+            .await
+            .unwrap();
+    (status, by, named.iter().any(|id| id == sid))
+}
+
+fn archived(named: bool) -> (String, Option<String>, bool) {
+    ("archived".into(), Some("user".into()), named)
+}
+
+#[tokio::test]
+async fn a_message_takes_its_session_out_of_the_archive_before_it_goes_out() {
+    let name = "a_message_takes_its_session_out_of_the_archive_before_it_goes_out";
+    let Some(state) = state(name).await else { return };
+    let pool = state.pool.clone();
+    let (owner, machine) = seed_owner(&pool, SPAWN).await;
+    let sid = seed_session(&pool, owner, machine, "idle").await;
+    archive_ago(&pool, &sid, 3600).await;
+    assert_eq!(shelf(&pool, machine, &sid).await, archived(true));
+
+    let away = reply(&state, caller(owner, SPAWN), &sid).await;
+    assert_eq!(away, Err(StatusCode::SERVICE_UNAVAILABLE), "no daemon took it");
+    assert_eq!(shelf(&pool, machine, &sid).await, archived(true), "archived as before");
+
+    let mut rx = daemon(&state, machine);
+    assert_eq!(reply(&state, caller(owner, SPAWN), &sid).await, Ok(()));
+    assert!(replied(&mut rx));
+    assert_eq!(shelf(&pool, machine, &sid).await, ("inactive".into(), None, false));
+}
+
+#[tokio::test]
+async fn a_message_to_a_session_archived_a_moment_ago_is_refused() {
+    let name = "a_message_to_a_session_archived_a_moment_ago_is_refused";
+    let Some(state) = state(name).await else { return };
+    let pool = state.pool.clone();
+    let (owner, machine) = seed_owner(&pool, SPAWN).await;
+    let mut rx = daemon(&state, machine);
+    for secs in [1, 12, 35] {
+        let sid = seed_session(&pool, owner, machine, "idle").await;
+        archive_ago(&pool, &sid, secs).await;
+        let refused = reply(&state, caller(owner, SPAWN), &sid).await;
+        assert_eq!(refused, Err(StatusCode::CONFLICT), "{secs} s");
+        assert_eq!(shelf(&pool, machine, &sid).await.0, "archived", "{secs} s");
+        assert!(rx.try_recv().is_err(), "{secs} s: nothing reaches the daemon");
+    }
+}
+
+#[tokio::test]
+async fn a_key_that_may_not_archive_takes_nothing_out_of_the_archive() {
+    use cctui_server_sessions::revival::{MAY_NOT_REVIVE, take_back};
+    let name = "a_key_that_may_not_archive_takes_nothing_out_of_the_archive";
+    let Some(state) = state(name).await else { return };
+    let pool = state.pool.clone();
+    let (owner, machine) = seed_owner(&pool, SPAWN).await;
+    let sid = seed_session(&pool, owner, machine, "idle").await;
+    assert!(take_back(&state, &sid, false).await.unwrap().is_none(), "it is not archived");
+    archive_ago(&pool, &sid, 3600).await;
+    let refused = take_back(&state, &sid, false).await.unwrap_err();
+    assert_eq!((refused.status(), refused.message()), (StatusCode::CONFLICT, MAY_NOT_REVIVE));
+    assert_eq!(shelf(&pool, machine, &sid).await, archived(true));
+}
