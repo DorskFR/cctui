@@ -558,6 +558,11 @@ export class ConversationStream {
 		this.working = false;
 	}
 
+	/** The page was opened in the middle of a turn, so it saw none of it begin. */
+	turnFound() {
+		this.working = true;
+	}
+
 	#began() {
 		this.working = true;
 		this.lastAgentAt = Date.now();
