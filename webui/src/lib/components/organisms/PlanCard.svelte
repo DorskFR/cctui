@@ -89,7 +89,7 @@
 	style="margin:var(--sp-2) 0{live ? '' : ';opacity:0.7'}"
 >
 	<Heading level={3} size="sm">{m.plan_heading()}</Heading>
-	<div class="plan-body" class:whole bind:this={text}>{@html renderMarkdown(plan)}</div>
+	<div class="plan-body md-read" class:whole bind:this={text}>{@html renderMarkdown(plan)}</div>
 	{#if live}
 		<div class="opts">
 			{#each OPTIONS as o (o.pick)}

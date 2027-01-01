@@ -54,7 +54,7 @@
 	</div>
 	{#if req.description}<Text as="p" tone="muted" size="sm">{req.description}</Text>{/if}
 	{#if planMarkdown != null}
-		<div class="plan-body" class:whole bind:this={text}>{@html renderMarkdown(planMarkdown)}</div>
+		<div class="plan-body md-read" class:whole bind:this={text}>{@html renderMarkdown(planMarkdown)}</div>
 	{:else if req.input_preview}<pre class="prev mono" class:whole bind:this={text}>{req.input_preview}</pre>{/if}
 	<div class="row acts">
 		{#if options.length}
