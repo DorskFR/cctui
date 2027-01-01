@@ -1920,6 +1920,7 @@ pub async fn oauth_finish<S: AccountsContext>(
     // Fresh credentials → drop the in-memory reauth gate too, so
     // the gateway's success path doesn't think it still needs clearing.
     state.account_reauth().remove(&pid);
+    state.account_signed_in(pid);
     let info = fetch_account_info(&state, account_id, None).await?.ok_or_else(|| {
         AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "account vanished after login")
     })?;

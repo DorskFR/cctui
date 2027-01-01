@@ -551,3 +551,42 @@ async fn a_start_held_up_by_a_second_refusal_is_spread_anew() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn the_owner_hears_of_a_signed_out_account_until_it_is_signed_in() {
+    use cctui_server_kernel::accounts_types::CredentialContext;
+    let Some(url) = cctui_server_kernel::test_support::db_url("signed_out_wiring") else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let sid = seed_session(&pool, "signed-out").await;
+    let (uid, _) = owner(&pool, &sid).await;
+    bind_gateway(&pool, &sid, uid).await;
+    let provider: uuid::Uuid =
+        sqlx::query_scalar("SELECT account_id FROM session_tokens WHERE session_id = $1")
+            .bind(&sid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let state = crate::state::AppState::for_test(pool.clone());
+    let reaches = async |settled: bool| {
+        for _ in 0..200 {
+            let found: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM notifications WHERE user_id = $1 \
+                   AND subject_kind = 'signed_out' AND (state = 'resolved') = $2)",
+            )
+            .bind(uid)
+            .bind(settled)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if found {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    };
+    state.account_signed_out(provider);
+    assert!(reaches(false).await, "told");
+    state.account_signed_in(provider);
+    assert!(reaches(true).await, "settled");
+}

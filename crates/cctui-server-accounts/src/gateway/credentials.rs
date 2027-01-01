@@ -401,6 +401,7 @@ async fn rejected(
             status.as_u16()
         ),
     );
+    state.account_signed_out(acct.id);
     Err(StatusCode::BAD_GATEWAY)
 }
 
@@ -944,6 +945,7 @@ mod host_boundary_tests {
         client: reqwest::Client,
         locks: DashMap<Uuid, Arc<tokio::sync::Mutex<()>>>,
         reauth: DashMap<Uuid, ()>,
+        told: std::sync::Mutex<Vec<&'static str>>,
         key_reads: AtomicUsize,
         token_url: String,
         service_tokens: bool,
@@ -961,6 +963,12 @@ mod host_boundary_tests {
         }
         fn account_reauth(&self) -> &DashMap<Uuid, ()> {
             &self.reauth
+        }
+        fn account_signed_out(&self, _: Uuid) {
+            self.told.lock().unwrap().push("out");
+        }
+        fn account_signed_in(&self, _: Uuid) {
+            self.told.lock().unwrap().push("in");
         }
         fn vault_key(&self) -> Vec<u8> {
             self.key_reads.fetch_add(1, Ordering::SeqCst);
@@ -983,6 +991,7 @@ mod host_boundary_tests {
                 client: reqwest::Client::builder().no_proxy().build().unwrap(),
                 locks: DashMap::new(),
                 reauth: DashMap::new(),
+                told: std::sync::Mutex::default(),
                 key_reads: AtomicUsize::new(0),
                 service_tokens: true,
             }
@@ -1183,6 +1192,7 @@ mod host_boundary_tests {
         assert!(host.reauth.contains_key(&acct.id));
         let error = wait_for_reauth(&host, acct.id, true).await.unwrap();
         assert!(error.contains("invalid_grant"));
+        assert_eq!(*host.told.lock().unwrap(), ["out"]);
         super::super::health::flag_account_reauth(&host, acct.id, "redundant");
         let stored: Option<String> =
             sqlx::query_scalar("SELECT last_auth_error FROM account_providers WHERE id = $1")
@@ -1194,6 +1204,7 @@ mod host_boundary_tests {
         super::super::health::clear_account_reauth(&host, acct.id);
         assert!(!host.reauth.contains_key(&acct.id));
         assert!(wait_for_reauth(&host, acct.id, false).await.is_none());
+        assert_eq!(*host.told.lock().unwrap(), ["out", "in"]);
         server.abort();
         host.pool.close().await;
     }
@@ -1248,6 +1259,7 @@ mod host_boundary_tests {
             .unwrap();
         assert!(refresh_after_rejection(&host, &acct, "revoked-access").await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 3, "a new login is tried at once");
+        assert!(host.told.lock().unwrap().is_empty(), "a busy provider signed nobody out");
         server.abort();
         host.pool.close().await;
     }

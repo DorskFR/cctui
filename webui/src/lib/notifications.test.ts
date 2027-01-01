@@ -349,6 +349,11 @@ describe('notice targets', () => {
 		expect(noticeHref(reset('acc-1'))).toBeUndefined();
 	});
 
+	it('opens a signed-out notice on its account', () => {
+		const out = notice('n1', { kind: 'system_alert', session_id: null, subject_kind: 'signed_out', subject_id: 'acc-1:prov-1', actions: [] });
+		expect(noticeHref(out)).toBe('/accounts/acc-1');
+	});
+
 	it('offers no target, so no open affordance, when the notice has none', () => {
 		const bare = notice('n1', { session_id: null, kind: 'system_alert' });
 		expect(noticeHref(bare)).toBeUndefined();
