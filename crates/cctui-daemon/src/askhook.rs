@@ -299,7 +299,8 @@ fn run_perm(sock: &Path, session_id: &str, payload: &Value) {
     if perm_hook_defers(payload, tool) {
         return;
     }
-    let hook_id = format!("{session_id}-{}", std::process::id());
+    // Made once, so that a daemon that restarts meanwhile knows the question again.
+    let hook_id = uuid::Uuid::new_v4().to_string();
     let request = json!({
         "kind": "perm-request",
         "session_id": session_id,
@@ -334,7 +335,7 @@ fn run_perm_ask(sock: &Path, session_id: &str, payload: &Value) {
         "kind": "perm-request",
         "dialog": true,
         "session_id": session_id,
-        "hook_id": format!("{session_id}-{}", std::process::id()),
+        "hook_id": uuid::Uuid::new_v4().to_string(),
         "tool": payload.get("tool_name").and_then(Value::as_str).unwrap_or_default(),
         "input": payload.get("tool_input").cloned().unwrap_or(Value::Null),
     });
