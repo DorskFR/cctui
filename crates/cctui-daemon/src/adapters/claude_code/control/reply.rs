@@ -343,8 +343,6 @@ impl Driver {
         env: std::collections::BTreeMap<String, String>,
         turn_id: Option<uuid::Uuid>,
     ) -> anyhow::Result<ReplyJob> {
-        self.note_turn(local_id, text, turn_id);
-        self.note_delivered(local_id, text);
         // A hibernated session has left `short_by_session`, so derive the short
         // from the session id. That resolves on any machine, so without a trace
         // of the session on disk a misrouted reply would cold-resume a duplicate
@@ -355,13 +353,21 @@ impl Driver {
         } else {
             let short = self.resolve_short_for_removal(local_id)?;
             let here = self.cfg.jobs_root.join(&short).is_dir()
-                || transcript::launch_cwd(&self.cfg.projects_root, local_id).is_some();
+                || transcript::launch_cwd(&self.cfg.projects_root, local_id).is_some()
+                || super::first_context::waits(&short);
             if !here {
                 return Err(NotHere(local_id.to_owned()).into());
             }
             short
         };
-        Ok(self.reply_job_for(sock, &short, local_id, text, ask_picks, env))
+        let first = ask_picks.is_none().then(|| super::first_context::take(&short, text)).flatten();
+        let typed = first.as_ref().map(|first| first.before(text));
+        let typed = typed.as_deref().unwrap_or(text);
+        self.note_turn(local_id, typed, turn_id);
+        self.note_delivered(local_id, typed);
+        let words_at = typed.len() - text.len();
+        let job = self.reply_job_for(sock, &short, local_id, typed, ask_picks, env);
+        Ok(ReplyJob { words_at, first, ..job })
     }
 
     pub(super) fn reply_job_for(
@@ -396,6 +402,8 @@ impl Driver {
                     .is_some_and(|s| s.tempo.as_deref() == Some("blocked")),
             voice: std::sync::Arc::clone(&self.voice),
             launcher: self.launcher(),
+            first: None,
+            words_at: 0,
             patience: None,
         }
     }
@@ -513,6 +521,9 @@ pub(super) struct ReplyJob {
     short: String,
     local_id: String,
     text: String,
+    /// Where the message itself begins in `text`, behind the context it carries.
+    words_at: usize,
+    first: Option<super::first_context::FirstContext>,
     ask_picks: Option<Vec<Vec<usize>>>,
     env: std::collections::BTreeMap<String, String>,
     busy: bool,
@@ -535,6 +546,17 @@ pub(super) struct ReplyJob {
 impl ReplyJob {
     pub(super) fn local_id(&self) -> &str {
         &self.local_id
+    }
+
+    /// Without a look at the screen.
+    #[cfg(test)]
+    pub(super) const fn type_at_once(&mut self) {
+        self.busy = true;
+    }
+
+    /// What a message is, it says at its beginning.
+    pub(super) fn words(&self) -> &str {
+        &self.text[self.words_at..]
     }
 
     pub(super) async fn report_lost(&self, turn: &super::PeerTurn, err: &anyhow::Error) {
@@ -582,7 +604,7 @@ impl ReplyJob {
             .map_err(WorkerDown)?;
         // A bare `reply` into an open AskUserQuestion form presses Enter on the
         // highlighted option and swallows the text.
-        let peer = crate::adapters::is_peer_envelope(&self.text);
+        let peer = crate::adapters::is_peer_envelope(self.words());
         let pending_ask = match self.pending_asks.lock() {
             Ok(m) if peer && m.contains_key(local_id) => return Err(AskOpened.into()),
             Ok(mut m) => m.remove(local_id),
@@ -672,7 +694,11 @@ impl ReplyJob {
             // The user has answered either way: drop the live card.
             self.resolved().await;
         }
-        Box::pin(self.submit_text(had_pending_ask)).await
+        Box::pin(self.submit_text(had_pending_ask)).await?;
+        if let Some(first) = &self.first {
+            first.sent();
+        }
+        Ok(())
     }
 
     /// Type the text into the worker's composer and see it submitted. Fails
@@ -681,7 +707,7 @@ impl ReplyJob {
     async fn submit_text(&self, had_pending_ask: bool) -> anyhow::Result<()> {
         let (sock, short, local_id, text) =
             (self.sock.as_path(), self.short.as_str(), self.local_id.as_str(), self.text.as_str());
-        let spoken = cctui_proto::injected::is_spoken_prompt(text);
+        let spoken = cctui_proto::injected::is_spoken_prompt(self.words());
         let hop = |name: &str| {
             if spoken {
                 self.voice.hop(local_id, name);

@@ -39,7 +39,9 @@ impl VoiceClocks {
     }
 
     pub(super) fn tailed(&self, local_id: &str, text: &str) -> bool {
-        if !cctui_proto::injected::is_spoken_prompt(text) {
+        // The first message of a session has the session's own context before the spoken one.
+        let (blocks, _) = cctui_proto::injected::split_injected(text);
+        if !blocks.iter().any(|b| b.attr("voice").as_deref() == Some("spoken")) {
             return false;
         }
         let clock = self.lock().remove(local_id);

@@ -285,7 +285,8 @@ impl Driver {
 
         if job.is_dead() {
             self.liveness.forget(&job.short);
-            self.mark_dead(&job.short, &local_id, on_disk.is_some()).await;
+            let woken = on_disk.is_some() || super::first_context::waits(&job.short);
+            self.mark_dead(&job.short, &local_id, woken).await;
             return;
         }
         if self.foreign_shorts.contains(&job.short) {
@@ -561,7 +562,7 @@ impl Driver {
             // The roster says `active` here, and the server drops the prompt of a worker that is
             // not blocked.
             (Some("blocked".to_owned()), job.state.clone())
-        } else if turn_ended || self.rests(job, &local_id) {
+        } else if turn_ended || self.rests(job, &local_id) || self.has_not_begun(job, &local_id) {
             (Some("idle".to_owned()), Some("done".to_owned()))
         } else {
             (job.tempo.clone(), job.state.clone())
@@ -803,6 +804,11 @@ impl Driver {
         self.auto_mode_watch.lock().ok()?.observe(short, evt)
     }
 
+    /// A session whose worker ended and that a message starts again.
+    pub(super) fn can_be_woken(&self, short: &str) -> bool {
+        StateJson::read(&self.cfg.jobs_root, short).is_some() || super::first_context::waits(short)
+    }
+
     async fn reap_gone(&mut self, short: &str) {
         self.boot_grace.forget(short);
         self.mode_seen_at.remove(short);
@@ -823,7 +829,7 @@ impl Driver {
             // `stopped` takes a worker that died mid-turn out of Working; a
             // revived worker's next live snapshot overwrites both. Skipped
             // when `mark_dead` already sent it while the short was listed.
-            let hibernated = StateJson::read(&self.cfg.jobs_root, short).is_some();
+            let hibernated = self.can_be_woken(short);
             self.drop_stale_ask(&loc.local_id).await;
             if !hibernated {
                 self.deferred_peer.take(&loc.local_id);
@@ -851,6 +857,13 @@ impl Driver {
             return;
         }
         let local_id = announced.unwrap_or_else(|| short.to_owned());
+        if super::first_context::waits(short) {
+            self.short_by_session.remove(&local_id);
+            if !was_dead {
+                self.emit(hibernated_status(&local_id)).await;
+            }
+            return;
+        }
         tracing::info!(%short, %local_id, "ending a session that left the roster before its transcript was found");
         self.emit(AdapterEvent::SessionEnded { local_id, reason: EndReason::Completed }).await;
     }

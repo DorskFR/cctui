@@ -118,6 +118,15 @@ impl Driver {
         reads_busy(job)
     }
 
+    /// Whether `job` still waits for the first message of its session. The roster calls such a
+    /// worker active.
+    pub(super) fn has_not_begun(&self, job: &LiveSnapshot, local_id: &str) -> bool {
+        // Its conversation is known by name before the file is there.
+        !self.transcript_locations.get(&job.short).is_some_and(|loc| loc.path.exists())
+            && !self.lanes.is_busy(local_id)
+            && super::first_context::waits(&job.short)
+    }
+
     /// Whether `job` has nothing left to do although the roster says `working`:
     /// after a short turn that word can stay for good. The worker's own entry
     /// tells it from one that waits for somebody or for a background task, the
