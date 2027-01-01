@@ -22,7 +22,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::adapters::claude_code::session_registry;
 
+/// Waits for the first message of a session, see `control::first_context`.
+const FIRST_CONTEXT: &str = "first-context-";
+
 const PREFIXES: &[&str] = &[
+    FIRST_CONTEXT,
     "hook-conversation-",
     "hook-launch-",
     "hook-policy-",
@@ -134,6 +138,8 @@ pub fn sweep_dir<S: std::hash::BuildHasher>(
     max_age: Duration,
 ) -> std::io::Result<usize> {
     let mut removed = 0usize;
+    // Nobody else knows a session without a message yet.
+    let waits = |short: &str| dir.join(format!("{FIRST_CONTEXT}{short}.json")).exists();
     for entry in std::fs::read_dir(dir)? {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
@@ -141,7 +147,7 @@ pub fn sweep_dir<S: std::hash::BuildHasher>(
         let Some(short) = session_short(name) else { continue };
         let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else { continue };
         let stale = expired(modified, now, max_age);
-        let orphan = live.is_some_and(|live| !live.contains(short))
+        let orphan = live.is_some_and(|live| !live.contains(short) && !waits(short))
             && WRITTEN_ANEW.iter().any(|p| name.starts_with(p));
         if !stale && (!orphan || too_young(modified, now)) {
             continue;
@@ -229,6 +235,11 @@ mod tests {
         path
     }
 
+    /// The files of a session that has had its first message.
+    fn begun() -> impl Iterator<Item = &'static &'static str> {
+        PREFIXES.iter().filter(|p| **p != FIRST_CONTEXT)
+    }
+
     #[test]
     fn matcher_accepts_only_the_three_per_session_shapes() {
         assert_eq!(session_short("hook-settings-aabb0011.json"), Some("aabb0011"));
@@ -273,7 +284,7 @@ mod tests {
         let old = Duration::from_hours(24 * 3);
         for i in 0..50u32 {
             let short = format!("{i:08x}");
-            for p in PREFIXES {
+            for p in begun() {
                 seed(dir, &format!("{p}{short}.json"), old);
             }
         }
@@ -330,7 +341,7 @@ mod tests {
     fn a_session_no_list_names_keeps_what_its_relaunch_reads_back() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        for p in PREFIXES {
+        for p in begun() {
             seed(dir, &format!("{p}aaaa0001.json"), Duration::from_hours(2));
         }
         let nobody = HashSet::<String>::new();
@@ -343,8 +354,31 @@ mod tests {
         let much_later = SystemTime::now() + MAX_AGE;
         assert_eq!(
             sweep_dir(dir, Some(&nobody), much_later, MAX_AGE).unwrap(),
-            PREFIXES.len() - WRITTEN_ANEW.len()
+            begun().count() - WRITTEN_ANEW.len()
         );
+    }
+
+    /// The server lists no session without a transcript, and Claude Code keeps no state of one.
+    #[test]
+    fn a_session_that_waits_for_its_first_message_keeps_all_its_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for p in PREFIXES {
+            seed(dir, &format!("{p}aaaa0001.json"), Duration::from_hours(2));
+            if *p != FIRST_CONTEXT {
+                seed(dir, &format!("{p}aaaa0002.json"), Duration::from_hours(2));
+            }
+        }
+        let nobody = HashSet::<String>::new();
+        let removed = sweep_dir(dir, Some(&nobody), SystemTime::now(), MAX_AGE).unwrap();
+        let gone: Vec<_> =
+            PREFIXES.iter().filter(|p| !dir.join(format!("{p}aaaa0001.json")).exists()).collect();
+        assert!(gone.is_empty(), "{gone:?}");
+        assert_eq!(removed, WRITTEN_ANEW.len(), "the other one's go as before");
+
+        let much_later = SystemTime::now() + MAX_AGE;
+        sweep_dir(dir, Some(&nobody), much_later, MAX_AGE).unwrap();
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0, "not for ever");
     }
 
     #[test]

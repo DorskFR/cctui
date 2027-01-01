@@ -1,3 +1,4 @@
+use super::first_context::NotBegun;
 use super::settings::{
     LaunchPolicy, ensure_hook_settings, keep_spec_flags, resume_mode, with_daemon_path,
 };
@@ -165,12 +166,16 @@ impl Launcher {
             agent_relay_config(short, local_id, launch.spawn_capability.as_ref(), &launch.lent);
         let relay_session = mcp_config.is_some().then_some(local_id);
         // The conversation brings its model back, but neither a variant of it nor the effort.
-        let model = st.as_ref().and_then(|s| s.model.clone()).or_else(|| {
+        let not_begun = self.not_begun(short, local_id).filter(|_| st.is_none());
+        let begins = not_begun.as_ref();
+        let model = st.as_ref().and_then(|s| s.model.clone());
+        let model = model.or_else(|| begins.and_then(|b| b.model.clone())).or_else(|| {
             super::settings::launched_variant(short, seal_key, launch.model.as_deref())
         });
         let effort = st
             .as_ref()
             .and_then(|s| s.effort.clone())
+            .or_else(|| begins.and_then(|b| b.effort.clone()))
             .or_else(|| launch.effort.clone())
             .or_else(|| super::settings::launched_effort(short, seal_key));
         // Carry the gateway env + the session's model/effort (from `state.json`)
@@ -208,6 +213,7 @@ impl Launcher {
         let cwd = st
             .as_ref()
             .and_then(|s| s.cwd.clone())
+            .or_else(|| begins.map(|b| b.cwd.clone()))
             .or_else(|| fallback_cwd.map(str::to_owned))
             .or_else(|| super::super::transcript::launch_cwd(&self.projects_root, local_id))
             .ok_or_else(|| anyhow::anyhow!("no cwd on disk or from caller to resume {short}"))?;
@@ -224,13 +230,15 @@ impl Launcher {
             plugin_dirs: launch.plugin_dirs,
             mcp_config,
             permission_flag: mode.clone(),
-            ..resume_launch(&session_id)
+            ..begins.map_or_else(|| resume_launch(&session_id), |b| begin_launch(&session_id, b))
         };
         let ids = JobIds::existing(short, session_id);
         // `state.json` already exists for this short; the daemon keeps its
         // identity fields, so the seed is just protocol filler.
-        let seed =
-            json!({ "intent": st.as_ref().and_then(|s| s.intent.clone()).unwrap_or_default() });
+        let seed = begins.map_or_else(
+            || json!({ "intent": st.as_ref().and_then(|s| s.intent.clone()).unwrap_or_default() }),
+            |begins| seed_of(begins.name.as_deref(), None),
+        );
         let req = launch::dispatch_request(&ids, &cwd, &launch, None, &env, &seed);
         let session_id = ids.session_id;
         super::super::canary::arm(local_id, short, &session_id, relay_session);
@@ -250,22 +258,30 @@ impl Launcher {
             super::super::canary::mark_spare(&session_id);
         }
 
-        // Wait (bounded) for the revived worker to report alive, then give the
-        // PTY a moment to finish booting so the reply isn't swallowed by a
-        // half-started claude. The next poll tick re-adds the short to the
-        // roster and the AttachManager's persistent attach keeps it awake.
-        for _ in 0..40 {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            if let Ok(resp) =
-                socket::one_shot(sock, &json!({"proto":1,"op":"has","short":short})).await
-                && alive(&resp)
-            {
-                tokio::time::sleep(Duration::from_millis(1500)).await;
-                return Ok(());
-            }
-        }
-        anyhow::bail!("resumed session {short} did not come alive within 10s");
+        comes_alive(sock, short).await
     }
+
+    fn not_begun(&self, short: &str, local_id: &str) -> Option<NotBegun> {
+        let begun = transcript::newest_transcript_for_session(&self.projects_root, local_id);
+        super::first_context::kept(short).filter(|_| begun.is_none())
+    }
+}
+
+/// Wait (bounded) for the revived worker to report alive, then give the
+/// PTY a moment to finish booting so the reply isn't swallowed by a
+/// half-started claude. The next poll tick re-adds the short to the
+/// roster and the `AttachManager`'s persistent attach keeps it awake.
+async fn comes_alive(sock: &Path, short: &str) -> anyhow::Result<()> {
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Ok(resp) = socket::one_shot(sock, &json!({"proto":1,"op":"has","short":short})).await
+            && resp.get("alive").and_then(serde_json::Value::as_bool).unwrap_or(false)
+        {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            return Ok(());
+        }
+    }
+    anyhow::bail!("resumed session {short} did not come alive within 10s");
 }
 
 /// Whether the claude daemon served a dispatch from a pre-warmed spare.
@@ -704,15 +720,34 @@ impl Launcher {
             .as_deref(),
         );
         let prompt = match spec.prompt.as_deref().map(str::trim) {
-            Some(b) if !b.is_empty() => format!("{session_context}\n\n{b}"),
-            _ => session_context,
+            Some(b) if !b.is_empty() => Some(format!("{session_context}\n\n{b}")),
+            // Files without a word are something to look at.
+            _ if !staged.is_empty() => Some(session_context),
+            _ => {
+                let session = NotBegun {
+                    context: session_context,
+                    cwd: cwd.to_owned(),
+                    name: spec.name.clone(),
+                    model: spec.model.clone(),
+                    effort: spec.effort.clone(),
+                };
+                match super::first_context::keep(short, &session) {
+                    Ok(()) => None,
+                    Err(err) => {
+                        tracing::warn!(%short, %err, "session context not kept for the first message");
+                        Some(session.context)
+                    }
+                }
+            }
         };
-        self.delivered.note(session_id, &prompt);
+        if let Some(prompt) = &prompt {
+            self.delivered.note(session_id, prompt);
+        }
         let req = launch::dispatch_request(
             &ids,
             cwd,
             &launch,
-            Some(&prompt),
+            prompt.as_deref(),
             &launch_env.env,
             &dispatch_seed(spec),
         );
@@ -979,10 +1014,13 @@ pub(super) fn require_dir<'a>(cwd: Option<&'a str>, what: &str) -> anyhow::Resul
 /// The daemon seeds `name`/`intent` into `state.json` from this; the staged
 /// upload paths live in the launch prompt, not the display intent.
 pub(super) fn dispatch_seed(spec: &cctui_proto::adapter::SessionSpec) -> serde_json::Value {
-    let intent = spec.prompt.clone().or_else(|| spec.name.clone()).unwrap_or_default();
+    seed_of(spec.name.as_deref(), spec.prompt.as_deref())
+}
+
+fn seed_of(name: Option<&str>, prompt: Option<&str>) -> serde_json::Value {
     let mut seed = serde_json::Map::new();
-    seed.insert("intent".to_owned(), json!(intent));
-    if let Some(name) = &spec.name {
+    seed.insert("intent".to_owned(), json!(prompt.or(name).unwrap_or_default()));
+    if let Some(name) = name {
         seed.insert("name".to_owned(), json!(name));
         seed.insert("nameSource".to_owned(), json!("user"));
     }
@@ -1021,6 +1059,15 @@ pub(super) fn fork_launch(
         resume_from: Some(if sliced { session_id } else { resume_id }.to_owned()),
         fork: !sliced,
         ..LaunchArgs::for_dispatch(spec)
+    }
+}
+
+/// A session without a message yet has nothing to resume: its worker starts as the first one did.
+fn begin_launch(session_id: &str, session: &NotBegun) -> LaunchArgs {
+    LaunchArgs {
+        session_id: Some(session_id.to_owned()),
+        name: session.name.clone(),
+        ..LaunchArgs::default()
     }
 }
 

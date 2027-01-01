@@ -41,6 +41,7 @@ mod delivered;
 mod deny_memory;
 mod diagnose;
 mod file_watch;
+mod first_context;
 mod hookless_turn;
 #[cfg(test)]
 mod lane_tests;
