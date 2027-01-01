@@ -693,16 +693,6 @@ async fn run_tui_socket<S: SessionsContext>(
                 {
                     send_event(&event_tx, &client_scope::refused(Some(&response), error.into()))
                         .await;
-                    if error == "permission_requires_terminal"
-                        && let TuiCommand::PermissionResponse { session_id, request_id, .. } =
-                            response
-                    {
-                        let pending =
-                            state.permission_store().read().await.find(&session_id, &request_id);
-                        if let Some(pending) = pending {
-                            send_event(&event_tx, &raised(pending)).await;
-                        }
-                    }
                 }
             }
         }
@@ -869,7 +859,7 @@ pub async fn on_permission_response<S: SessionsContext>(
         let b = behavior.to_ascii_lowercase();
         b.starts_with("allow") || b == "accept" || b == "approved"
     };
-    let parked = take_permission(state.permission_store(), &session_id, &request_id).await?;
+    let parked = crate::open_prompts::take(state, &session_id, &request_id).await?;
     crate::open_prompts::deliver(
         state,
         session_id,
@@ -880,10 +870,6 @@ pub async fn on_permission_response<S: SessionsContext>(
         require_bound,
     )
     .await
-    .map_err(|error| match error {
-        crate::bus::BusError::PermissionUnbound => "permission_unbound",
-        _ => "Permission response could not be delivered",
-    })
 }
 
 /// The consumer span of a session-mutating client frame, continuing the
@@ -1002,10 +988,7 @@ pub(crate) async fn take_permission(
     request_id: &str,
 ) -> Result<crate::routes::permissions::PendingPermission, &'static str> {
     let mut store = store.write().await;
-    let pending = store.find(session_id, request_id).ok_or("permission_not_pending")?;
-    if pending.tool_name == cctui_proto::adapter::TERMINAL_PERMISSION_TOOL {
-        return Err("permission_requires_terminal");
-    }
+    let pending = store.find(session_id, request_id).ok_or(crate::open_prompts::NOT_PENDING)?;
     store.claim(session_id, request_id);
     drop(store);
     Ok(pending)
@@ -1827,17 +1810,6 @@ mod tests {
         store.write().await.record_decision("sess-a", "req-a");
         assert!(!store.write().await.restore(claimed));
         assert!(store.read().await.find("sess-a", "req-a").is_none());
-    }
-
-    #[tokio::test]
-    async fn a_terminal_only_permission_remains_pending() {
-        let store = PermissionStore::shared();
-        let mut card = pending("sess-a", "req-a");
-        card.tool_name = cctui_proto::adapter::TERMINAL_PERMISSION_TOOL.into();
-        store.write().await.insert_request(card);
-        let refused = take_permission(&store, "sess-a", "req-a").await;
-        assert_eq!(refused.unwrap_err(), "permission_requires_terminal");
-        assert!(store.read().await.find("sess-a", "req-a").is_some());
     }
 
     #[tokio::test]

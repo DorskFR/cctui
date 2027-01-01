@@ -165,6 +165,18 @@ pub async fn attach_interrupt(socket: &Path, short: &str) -> Result<()> {
     attach_send_keys(socket, short, b"\x1b").await
 }
 
+/// Answer a pending tool-permission prompt over the PTY. The control
+/// socket's `permission-response` op is a no-op stub in current claude (it acks
+/// `ok:true` but never resolves the prompt), so — exactly as the interrupt path
+/// does for ESC — we attach and inject the keystroke a human would press:
+/// `1`+Enter to approve (the highlighted "Yes" option), ESC to deny. Verified
+/// against claude 2.1.161: approve runs the gated tool, deny skips it and the
+/// worker returns to `tempo:"idle"`.
+pub async fn attach_permission_response(socket: &Path, short: &str, allow: bool) -> Result<()> {
+    note_foreign_keys(short);
+    attach_send_keys(socket, short, permission_keys(allow)).await
+}
+
 const fn permission_keys(allow: bool) -> &'static [u8] {
     if allow { b"1\r" } else { b"\x1b" }
 }
@@ -1428,7 +1440,7 @@ mod tests {
         note_composer_emptied(&short, keys_epoch(&short), LIFE);
         assert!(take_known_empty(&short, LIFE));
 
-        let _ = attach_send_keys(&sock, &short, permission_keys(false)).await;
+        let _ = attach_permission_response(&sock, &short, false).await;
         assert!(!take_known_empty(&short, LIFE));
         note_composer_emptied(&short, keys_epoch(&short), LIFE);
         let _ = attach_answer_keys(&sock, &short, &[b"1".to_vec()]).await;

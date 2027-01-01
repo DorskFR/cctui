@@ -752,9 +752,6 @@ fn codex_adapter_id() -> String {
 /// dialog; denying stops the session.
 pub const WORKSPACE_TRUST_TOOL: &str = "WorkspaceTrust";
 
-/// A permission card whose dialog can only be answered in the harness.
-pub const TERMINAL_PERMISSION_TOOL: &str = "Answer in the terminal";
-
 /// Why a daemon refuses the picks of a prompt that is no longer open. The webui compares
 /// this text: `ANSWERED_ALREADY` in `webui/src/lib/ws/delivery.ts`.
 pub const ANSWERED_ALREADY: &str = "this question was answered already";
