@@ -487,9 +487,11 @@ fn parse_session_start(line: &str, session_map: &SessionMap) -> Option<String> {
 struct PermRequest {
     /// Stable session id the request belongs to (resolved through `SessionMap`).
     local_id: String,
-    /// Correlation id minted for this hook connection; echoed in the
+    /// Correlation id of this hook process, or minted for its connection; echoed in the
     /// `PermissionRequest` so a decision from any surface routes back here.
     request_id: String,
+    /// The id is not the hook's own, so an older card of its question may be open under another.
+    renamed: bool,
     /// The tool Claude Code is about to run (`tool_name`), e.g. `Bash`.
     tool: String,
     /// The tool's input payload, surfaced to clients so they can show what
@@ -509,11 +511,15 @@ fn parse_perm_request(line: &str, session_map: &SessionMap) -> Option<PermReques
     }
     let session_id = v.get("session_id").and_then(|s| s.as_str())?;
     let local_id = resolve_local_id(session_id, session_map);
-    let request_id = uuid::Uuid::new_v4().to_string();
+    // A hook of an older version names its process number, which another one gets later.
+    let own =
+        v.get("hook_id").and_then(|s| s.as_str()).filter(|id| uuid::Uuid::parse_str(id).is_ok());
+    let renamed = own.is_none();
+    let request_id = own.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
     let tool = v.get("tool").and_then(|s| s.as_str()).unwrap_or_default().to_owned();
     let input = v.get("input").cloned().unwrap_or(serde_json::Value::Null);
     let dialog = v.get("dialog").and_then(serde_json::Value::as_bool) == Some(true);
-    Some(PermRequest { local_id, request_id, tool, input, dialog })
+    Some(PermRequest { local_id, request_id, renamed, tool, input, dialog })
 }
 
 /// Surface a `PermissionRequest`, register the pending hook decision, then park
@@ -523,18 +529,32 @@ fn parse_perm_request(line: &str, session_map: &SessionMap) -> Option<PermReques
 /// timeout so the normal prompt renders and the keystroke fallback applies.
 /// `gone` ends the wait early.
 async fn wait_for_perm_decision(
-    req: PermRequest,
+    mut req: PermRequest,
     gone: impl Future<Output = ()> + Send,
     events: &tokio::sync::mpsc::Sender<AdapterEvent>,
     pending_perm_hooks: &PendingPermHooks,
     session_map: &SessionMap,
 ) -> String {
     let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
-    let key: PermHookKey = (req.local_id.clone(), req.request_id.clone());
+    let permit = events.reserve().await;
     // Register before emitting so a fast decision can't race past an empty map.
     if let Ok(mut map) = pending_perm_hooks.lock() {
+        if map.keys().any(|(_, id)| *id == req.request_id) {
+            req.request_id = uuid::Uuid::new_v4().to_string();
+            req.renamed = true;
+        }
         let asked = Asked::new(&req.tool, &req.input);
-        map.insert(key.clone(), ParkedHook { decision: tx, asked, dialog: req.dialog });
+        let key = (req.local_id.clone(), req.request_id.clone());
+        map.insert(key, ParkedHook { decision: tx, asked, dialog: req.dialog });
+        // The old card closes first. Not for a hook with its own id: another one of its session may
+        // still be on its way back, and would lose its card.
+        // Sent under the lock: no question may overtake a list it is missing from.
+        if req.renamed
+            && let Ok(permit) = permit
+        {
+            let request_ids = map.keys().map(|(_, id)| id.clone()).collect();
+            permit.send(AdapterEvent::HookAsks { local_id: req.local_id.clone(), request_ids });
+        }
     }
     let _ = events
         .send(AdapterEvent::PermissionRequest {
@@ -555,7 +575,7 @@ async fn wait_for_perm_decision(
     // delivered decision the driver already removed it.
     let mut local_id = req.local_id.clone();
     if let Ok(mut map) = pending_perm_hooks.lock() {
-        map.remove(&key);
+        map.remove(&(req.local_id.clone(), req.request_id.clone()));
         // The driver may have found out whose conversation it is since, and moved the question there.
         local_id = resolve_local_id(&req.local_id, session_map);
         map.remove(&(local_id.clone(), req.request_id.clone()));
@@ -757,7 +777,7 @@ mod tests {
         // mapped to the stable local_id, and tool and input flow through.
         let map: SessionMap = Arc::default();
         map.lock().unwrap().insert("sess-live".into(), "local-42".into());
-        let line = r#"{"kind":"perm-request","session_id":"sess-live","hook_id":"h1","tool":"Bash","input":{"command":"ls"}}"#;
+        let line = r#"{"kind":"perm-request","session_id":"sess-live","hook_id":"sess-live-77","tool":"Bash","input":{"command":"ls"}}"#;
         let req = parse_perm_request(line, &map).expect("perm-request parsed");
         assert_eq!(req.local_id, "local-42");
         assert!(uuid::Uuid::parse_str(&req.request_id).is_ok());
@@ -814,6 +834,115 @@ mod tests {
         assert_eq!(req.tool, "Write");
     }
 
+    /// The one card of a question outlives a restart of the daemon, and so does its notice.
+    #[test]
+    fn a_hook_that_connects_again_keeps_its_own_id() {
+        let own = uuid::Uuid::new_v4().to_string();
+        let line =
+            json!({ "kind": "perm-request", "session_id": "s", "hook_id": own, "tool": "Bash" });
+        for _ in 0..2 {
+            let req = parse_perm_request(&line.to_string(), &Arc::default()).unwrap();
+            assert_eq!(req.request_id, own);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_id_that_still_waits_is_given_to_no_second_question() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let hooks: PendingPermHooks = Arc::default();
+        let mut ids = Vec::new();
+        for local_id in ["L1", "L2"] {
+            let req = PermRequest {
+                local_id: local_id.into(),
+                request_id: "same".into(),
+                renamed: false,
+                tool: "Bash".into(),
+                input: json!({}),
+                dialog: false,
+            };
+            let (waiting, tx) = (hooks.clone(), tx.clone());
+            tokio::spawn(async move {
+                wait_for_perm_decision(req, never(), &tx, &waiting, &Arc::default()).await
+            });
+            let Some(AdapterEvent::PermissionRequest { request_id, .. }) =
+                past_the_list(&mut rx).await
+            else {
+                panic!("no question of {local_id}");
+            };
+            assert!(hooks.lock().unwrap().contains_key(&(local_id.to_owned(), request_id.clone())));
+            ids.push(request_id);
+        }
+        assert_eq!(ids[0], "same");
+        assert_ne!(ids[1], "same");
+    }
+
+    /// Two calls that wait at once: the one that connects first must not close the card of the other,
+    /// which comes back under its own id a moment later.
+    #[tokio::test]
+    async fn a_hook_with_its_own_id_sends_no_list_ahead() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let hooks: PendingPermHooks = Arc::default();
+        for _ in 0..2 {
+            let own = uuid::Uuid::new_v4().to_string();
+            let line = json!({ "kind": "perm-request", "session_id": "s", "hook_id": own, "tool": "Read" });
+            let req = parse_perm_request(&line.to_string(), &Arc::default()).unwrap();
+            let (hooks, tx) = (hooks.clone(), tx.clone());
+            tokio::spawn(async move {
+                wait_for_perm_decision(req, never(), &tx, &hooks, &Arc::default()).await
+            });
+            match rx.recv().await {
+                Some(AdapterEvent::PermissionRequest { request_id, .. }) => {
+                    assert_eq!(request_id, own);
+                }
+                other => panic!("the question is not the first word: {other:?}"),
+            }
+        }
+    }
+
+    /// The next event but the list of waiting hooks that goes ahead of a question.
+    async fn past_the_list(
+        rx: &mut tokio::sync::mpsc::Receiver<AdapterEvent>,
+    ) -> Option<AdapterEvent> {
+        loop {
+            match rx.recv().await {
+                Some(AdapterEvent::HookAsks { .. }) => {}
+                other => return other,
+            }
+        }
+    }
+
+    /// A hook that connects again after a restart asks under a new id: its old card has to go
+    /// first, and the card of a call that still waits stays.
+    #[tokio::test]
+    async fn a_question_comes_after_the_list_of_those_that_still_wait() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let hooks: PendingPermHooks = Arc::default();
+        for id in ["r1", "r2"] {
+            let req = PermRequest {
+                local_id: "L1".into(),
+                request_id: id.into(),
+                renamed: true,
+                tool: "Bash".into(),
+                input: json!({}),
+                dialog: false,
+            };
+            let (hooks, tx) = (hooks.clone(), tx.clone());
+            tokio::spawn(async move {
+                wait_for_perm_decision(req, never(), &tx, &hooks, &Arc::default()).await
+            });
+            let Some(AdapterEvent::HookAsks { local_id, mut request_ids }) = rx.recv().await else {
+                panic!("the question {id} came without the list");
+            };
+            request_ids.sort();
+            assert_eq!(local_id, "L1");
+            assert_eq!(request_ids, if id == "r1" { vec!["r1"] } else { vec!["r1", "r2"] });
+            let Some(AdapterEvent::PermissionRequest { request_id, .. }) = rx.recv().await else {
+                panic!("no question {id}");
+            };
+            assert_eq!(request_id, id);
+        }
+    }
+
     #[tokio::test]
     async fn wait_for_perm_decision_emits_request_then_returns_allow() {
         // A registered decision resolves the parked hook to an `allow` JSON line.
@@ -822,6 +951,7 @@ mod tests {
         let req = PermRequest {
             local_id: "L1".into(),
             request_id: "r1".into(),
+            renamed: false,
             tool: "Bash".into(),
             input: json!({"command": "ls"}),
             dialog: false,
@@ -831,7 +961,7 @@ mod tests {
             wait_for_perm_decision(req, never(), &tx, &hooks, &Arc::default()).await
         });
         // The PermissionRequest must be emitted before we answer.
-        match rx.recv().await.expect("request event") {
+        match past_the_list(&mut rx).await.expect("request event") {
             AdapterEvent::PermissionRequest { local_id, tool, .. } => {
                 assert_eq!(local_id, "L1");
                 assert_eq!(tool, "Bash");
@@ -858,6 +988,7 @@ mod tests {
         let req = |id: &str| PermRequest {
             local_id: "L1".into(),
             request_id: id.into(),
+            renamed: false,
             tool: "Bash".into(),
             input: json!({}),
             dialog: false,
@@ -871,7 +1002,10 @@ mod tests {
             wait_for_perm_decision(req("r2"), never(), &tx2, &h2, &Arc::default()).await
         });
         for _ in 0..2 {
-            assert!(matches!(rx.recv().await, Some(AdapterEvent::PermissionRequest { .. })));
+            assert!(matches!(
+                past_the_list(&mut rx).await,
+                Some(AdapterEvent::PermissionRequest { .. })
+            ));
         }
         assert_eq!(hooks.lock().unwrap().len(), 2, "the second prompt must not evict the first");
 
@@ -923,7 +1057,10 @@ mod tests {
         let (mut process, daemon) = tokio::net::UnixStream::pair().unwrap();
         process.write_all(format!("{line}\n").as_bytes()).await.unwrap();
         let served = tokio::spawn(handle_hook_connection(daemon, bus));
-        assert!(matches!(rx.recv().await, Some(AdapterEvent::PermissionRequest { .. })));
+        assert!(matches!(
+            past_the_list(&mut rx).await,
+            Some(AdapterEvent::PermissionRequest { .. })
+        ));
         (process, hooks, rx, served)
     }
 
@@ -987,7 +1124,10 @@ mod tests {
         let (mut process, daemon) = tokio::net::UnixStream::pair().unwrap();
         process.write_all(format!("{PERM}\n").as_bytes()).await.unwrap();
         let _served = tokio::spawn(handle_hook_connection(daemon, bus));
-        assert!(matches!(rx.recv().await, Some(AdapterEvent::PermissionRequest { .. })));
+        assert!(matches!(
+            past_the_list(&mut rx).await,
+            Some(AdapterEvent::PermissionRequest { .. })
+        ));
         map.lock().unwrap().insert("s1".into(), "L1".into());
         drop(process);
         match rx.recv().await {
