@@ -1012,7 +1012,6 @@ impl Supervisor {
             session_purge: Some(true),
             blob_fetch: Some(true),
             start_repeats: Some(true),
-            bound_permission_requests: Some(true),
         };
         let payload = serde_json::to_string(&hb)?;
         self.counters.add(Subsystem::Heartbeat, payload.len() as u64);
@@ -2072,7 +2071,6 @@ fn event_local_id(event: &AdapterEvent) -> &str {
         | AdapterEvent::SessionEnded { local_id, .. }
         | AdapterEvent::Status { local_id, .. }
         | AdapterEvent::PermissionRequest { local_id, .. }
-        | AdapterEvent::PermissionNotPending { local_id, .. }
         | AdapterEvent::AskQuestion { local_id, .. }
         | AdapterEvent::AskResolved { local_id }
         | AdapterEvent::PlanRequest { local_id, .. }
@@ -4281,7 +4279,6 @@ mod tests {
             session_purge: None,
             blob_fetch: None,
             start_repeats: None,
-            bound_permission_requests: None,
         };
         let super::Prepared::Frame(text) = super::prepare_send(&hb).unwrap() else {
             panic!("heartbeat must not chunk")

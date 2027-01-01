@@ -132,24 +132,19 @@ impl Hooked {
 
     /// The only carrier is the `PreToolUse` hook long-polling in the listener;
     /// there is no PTY keystroke fallback.
-    pub(super) async fn answer_permission(
-        &self,
-        local_id: String,
-        request_id: String,
-        allow: bool,
-    ) {
+    pub(super) fn answer_permission(&self, local_id: String, request_id: String, allow: bool) {
         let mode = self.mode;
         let key = (local_id, request_id);
         let hook = self.bus.pending_perm_hooks.lock().ok().and_then(|mut m| m.remove(&key));
         let (local_id, request_id) = key;
-        if hook.is_some_and(|tx| tx.send(allow).is_ok()) {
+        let Some(tx) = hook else {
+            tracing::warn!(%local_id, %request_id, "{mode}: no pending permission hook to answer");
+            return;
+        };
+        if tx.send(allow).is_ok() {
             tracing::info!(%local_id, %request_id, allow, "{mode} answered permission via hook");
         } else {
-            let _ = self
-                .bus
-                .events
-                .send(AdapterEvent::PermissionNotPending { local_id, request_id })
-                .await;
+            tracing::debug!(%local_id, %request_id, "{mode} perm hook receiver gone");
         }
     }
 

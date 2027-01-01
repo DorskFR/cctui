@@ -257,7 +257,6 @@ pub fn session_scope(frame: &DaemonFrameUp) -> Option<&str> {
                 | AdapterEvent::SessionModel { local_id, .. }
                 | AdapterEvent::PermissionRequest { local_id, .. }
                 | AdapterEvent::PermissionResolved { local_id, .. }
-                | AdapterEvent::PermissionNotPending { local_id, .. }
                 | AdapterEvent::HookAsks { local_id, .. }
                 | AdapterEvent::AskQuestion { local_id, .. }
                 | AdapterEvent::AskResolved { local_id }
@@ -309,7 +308,6 @@ pub fn event_local_id(event: &AdapterEvent) -> &str {
         | AdapterEvent::Status { local_id, .. }
         | AdapterEvent::PermissionRequest { local_id, .. }
         | AdapterEvent::PermissionResolved { local_id, .. }
-        | AdapterEvent::PermissionNotPending { local_id, .. }
         | AdapterEvent::TokenUsage { local_id, .. }
         | AdapterEvent::TranscriptMark { local_id, .. }
         | AdapterEvent::GuardStepState { local_id, .. }
@@ -332,7 +330,6 @@ pub const fn event_kind(event: &AdapterEvent) -> &'static str {
         AdapterEvent::TokenUsage { .. } => "token_usage",
         AdapterEvent::PermissionRequest { .. } => "permission_request",
         AdapterEvent::PermissionResolved { .. } => "permission_resolved",
-        AdapterEvent::PermissionNotPending { .. } => "permission_not_pending",
         AdapterEvent::TranscriptMark { .. } => "transcript_mark",
         AdapterEvent::TextDelta { .. } => "text_delta",
         AdapterEvent::GuardStepState { .. } => "guard_step_state",

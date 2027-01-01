@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -55,7 +55,8 @@ pub struct PendingPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionDecision {
     Recorded,
-    /// No permission with this ID is pending in the named session.
+    /// No pending entry: already resolved, or lost to a server restart while the
+    /// adapter still waits. Safe to forward to the caller's own session.
     Unknown,
     /// The request belongs to a different session; nothing was recorded.
     Foreign,
@@ -71,7 +72,6 @@ pub struct PermissionStore {
     /// `PermissionRequest`; consumed by `record_decision` when a client
     /// responds via the TUI WS.
     pending: HashMap<RequestKey, PendingPermission>,
-    dispatching: HashSet<RequestKey>,
     /// Live `AskUserQuestion` prompts, keyed by `session_id` (a session has at
     /// most one open ask form). Populated on `AskQuestion`, dropped on
     /// `AskResolved`; replayed to (re)subscribing clients so a prompt is never
@@ -92,7 +92,6 @@ impl PermissionStore {
     pub fn new() -> Self {
         Self {
             pending: HashMap::new(),
-            dispatching: HashSet::new(),
             asks: HashMap::new(),
             plans: HashMap::new(),
             decisions: HashMap::new(),
@@ -107,23 +106,13 @@ impl PermissionStore {
     /// Insert a fresh pending request. Called by the daemon-WS path when an
     /// adapter forwards an `AdapterEvent::PermissionRequest`.
     pub fn insert_request(&mut self, req: PendingPermission) {
-        let key = (req.session_id.clone(), req.request_id.clone());
-        if !self.dispatching.contains(&key) {
-            self.pending.insert(key, req);
-        }
-    }
-
-    /// Claim a request while the decision is being delivered.
-    pub fn claim(&mut self, session_id: &str, request_id: &str) {
-        self.record_decision(session_id, request_id);
-        self.dispatching.insert((session_id.to_owned(), request_id.to_owned()));
+        self.pending.insert((req.session_id.clone(), req.request_id.clone()), req);
     }
 
     /// Settle a request; one that is not pending is only remembered.
     pub fn record_decision(&mut self, session_id: &str, request_id: &str) {
         let key = (session_id.to_owned(), request_id.to_owned());
         self.pending.remove(&key);
-        self.dispatching.remove(&key);
         self.decisions.insert(key, Utc::now());
     }
 
@@ -139,14 +128,9 @@ impl PermissionStore {
     }
 
     /// Put back a request whose answer did not reach the agent.
-    pub fn restore(&mut self, request: PendingPermission) -> bool {
-        let key = (request.session_id.clone(), request.request_id.clone());
-        if !self.dispatching.remove(&key) {
-            return false;
-        }
-        self.decisions.remove(&key);
+    pub fn restore(&mut self, request: PendingPermission) {
+        self.decisions.remove(&(request.session_id.clone(), request.request_id.clone()));
         self.insert_request(request);
-        true
     }
 
     /// The request is pending for another session and not for this one.

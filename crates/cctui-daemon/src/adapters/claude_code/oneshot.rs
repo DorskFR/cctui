@@ -572,7 +572,7 @@ impl SessionDriver for OneshotDriver {
         request_id: String,
         allow: bool,
     ) -> CommandOutcome {
-        self.answer_permission(local_id, request_id, allow).await;
+        self.answer_permission(local_id, request_id, allow);
         Ok(Handled::Done)
     }
 

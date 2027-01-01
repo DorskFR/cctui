@@ -171,7 +171,6 @@ struct Turn {
 }
 
 struct Pending {
-    tool_call_id: Option<String>,
     options: Vec<protocol::PermissionOption>,
     reply: tokio::sync::oneshot::Sender<Value>,
 }
@@ -849,20 +848,10 @@ impl AcpSession {
     ) {
         let options = protocol::parse_permission_options(params);
         let tool_call = params.get("toolCall").cloned().unwrap_or(Value::Null);
-        let tool_call_id = tool_call.get("toolCallId").and_then(Value::as_str);
-        if let Some(tool_call_id) = tool_call_id {
-            let replaced = self.pending.iter().find_map(|(id, pending)| {
-                (pending.tool_call_id.as_deref() == Some(tool_call_id)).then(|| id.clone())
-            });
-            if let Some(request_id) = replaced {
-                self.pending.remove(&request_id);
-                self.send(AdapterEvent::PermissionResolved {
-                    local_id: local_id.to_owned(),
-                    request_id,
-                })
-                .await;
-            }
-        }
+        let request_id = tool_call
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
         if let Some(guard) = &self.guard
             && let super::guard::Verdict::Reject(reason) = guard.check(&tool_call).await
         {
@@ -875,12 +864,8 @@ impl AcpSession {
             let _ = reply.send(answer);
             return;
         }
-        let request_id = Uuid::new_v4().to_string();
         let event = normalize::permission_request(local_id, &request_id, &tool_call, &options);
-        self.pending.insert(
-            request_id,
-            Pending { tool_call_id: tool_call_id.map(str::to_owned), options, reply },
-        );
+        self.pending.insert(request_id, Pending { options, reply });
         self.send(event).await;
     }
 
@@ -913,11 +898,7 @@ impl AcpSession {
     async fn answer_permission(&mut self, request_id: &str, allow: bool, option_id: Option<&str>) {
         let local_id = self.local_id();
         let Some(pending) = self.pending.remove(request_id) else {
-            self.send(AdapterEvent::PermissionNotPending {
-                local_id,
-                request_id: request_id.to_owned(),
-            })
-            .await;
+            tracing::warn!(%request_id, "acp: no pending permission request");
             return;
         };
         let answer = option_id
@@ -1469,51 +1450,6 @@ mod tests {
         session.local_id = Some("acp-1".to_owned());
         session.turn = Some(Turn { turn_id: None, degraded: false });
         (session, rx)
-    }
-
-    #[tokio::test]
-    async fn a_replaced_permission_has_its_own_answer() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut session, mut events) = test_session(dir.path(), false);
-        let ask = |title: &str| {
-            serde_json::json!({
-                "toolCall": { "toolCallId": "call", "title": title },
-                "options": [
-                    { "optionId": "yes", "name": "Allow", "kind": "allow_once" },
-                    { "optionId": "no", "name": "Deny", "kind": "reject_once" }
-                ]
-            })
-        };
-        let (reply, first_reply) = tokio::sync::oneshot::channel();
-        session.on_permission("acp-1", &ask("First"), reply).await;
-        let AdapterEvent::PermissionRequest { request_id: first, .. } = events.try_recv().unwrap()
-        else {
-            panic!("expected first request")
-        };
-        let (reply, mut second_reply) = tokio::sync::oneshot::channel();
-        session.on_permission("acp-1", &ask("Second"), reply).await;
-        assert!(first_reply.await.is_err());
-        let AdapterEvent::PermissionResolved { request_id: closed, .. } =
-            events.try_recv().unwrap()
-        else {
-            panic!("expected resolution")
-        };
-        assert_eq!(closed, first);
-        let AdapterEvent::PermissionRequest { request_id: second, .. } = events.try_recv().unwrap()
-        else {
-            panic!("expected replacement")
-        };
-        assert_ne!(first, second);
-        for allow in [true, false] {
-            session.answer_permission(&first, allow, None).await;
-            assert!(matches!(
-                second_reply.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-            ));
-            assert!(session.pending.contains_key(&second));
-        }
-        session.answer_permission(&second, true, Some("yes")).await;
-        assert_eq!(second_reply.await.unwrap()["outcome"]["optionId"], "yes");
     }
 
     async fn emit_looping_message(session: &mut AcpSession) {

@@ -1,9 +1,8 @@
 //! Prompts an agent is blocked on. The table is the shared truth; each pod's
 //! [`PermissionStore`] follows it, so a restart or a missed relay loses none.
 
-use crate::bus::BusError;
 use cctui_proto::adapter::{AdapterCommand, WORKSPACE_TRUST_TOOL};
-use cctui_proto::ws::{DaemonFrameDown, ServerEvent};
+use cctui_proto::ws::ServerEvent;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use sqlx::types::Json;
@@ -145,41 +144,27 @@ pub async fn deliver<S: SessionsContext>(
     request_id: String,
     allow: bool,
     option_id: Option<String>,
-    parked: PendingPermission,
-    require_bound: bool,
-) -> Result<(), BusError> {
+    parked: Option<PendingPermission>,
+) -> bool {
     let command = AdapterCommand::PermissionResponse {
         local_id: session_id.clone(),
         request_id: request_id.clone(),
         allow,
         option_id,
     };
-    let delivery = if require_bound {
-        match crate::bus::resolve_session(state.pool(), &session_id).await {
-            Ok((adapter_id, machine)) => {
-                let frame = DaemonFrameDown::Command {
-                    adapter_id,
-                    command: Box::new(command),
-                    trace: None,
-                };
-                state.bus().command_bound_permission(machine, &session_id, frame).await
-            }
-            Err(err) => Err(err),
-        }
-    } else {
-        crate::bus::dispatch(state, &session_id, command).await
-    };
-    if let Err(err) = delivery {
+    if let Err(err) = crate::bus::dispatch(state, &session_id, command).await {
+        use crate::bus::BusError;
         tracing::warn!(%session_id, %err, "permission answer not delivered");
-        if matches!(err, BusError::NotFound | BusError::NoAdapter) {
-            settle(state, ServerEvent::PermissionResolved { session_id, request_id }).await;
-        } else if state.permission_store().write().await.restore(parked.clone()) {
-            state.bus().publish_server(raised(parked));
+        if !matches!(err, BusError::NotFound | BusError::NoAdapter) {
+            if let Some(request) = parked {
+                state.permission_store().write().await.restore(request.clone());
+                state.bus().publish_server(raised(request));
+            }
+            return false;
         }
-        return Err(err);
     }
     settle(state, ServerEvent::PermissionResolved { session_id, request_id }).await;
-    Ok(())
+    true
 }
 
 /// Answer the permission prompt a notice of `seen_at` stands for with a plain
@@ -214,10 +199,11 @@ pub async fn answer<S: SessionsContext>(
     }
     let (session, request) = (session_id.to_owned(), request_id.to_owned());
     let store = state.permission_store();
-    let Ok(parked) = crate::ws::take_permission(store, session_id, request_id).await else {
+    let parked = store.read().await.find(session_id, request_id);
+    if crate::ws::permission_target(store, session.clone(), request_id).await.is_none() {
         return Ok(PromptAnswered::Gone);
-    };
-    let sent = deliver(state, session, request, allow, option, parked, false).await.is_ok();
+    }
+    let sent = deliver(state, session, request, allow, option, parked).await;
     Ok(if sent { PromptAnswered::Sent } else { PromptAnswered::Undelivered })
 }
 
@@ -231,11 +217,12 @@ pub async fn answer_trust<S: SessionsContext>(
     allow: bool,
 ) -> sqlx::Result<PromptAnswered> {
     let store = state.permission_store();
-    let Ok(parked) = crate::ws::take_permission(store, session_id, request_id).await else {
+    let parked = store.read().await.find(session_id, request_id);
+    if parked.is_none() {
         return Ok(PromptAnswered::Gone);
-    };
+    }
     let (session, request) = (session_id.to_owned(), request_id.to_owned());
-    let sent = deliver(state, session, request, allow, None, parked, false).await.is_ok();
+    let sent = deliver(state, session, request, allow, None, parked).await;
     Ok(if sent { PromptAnswered::Sent } else { PromptAnswered::Undelivered })
 }
 
