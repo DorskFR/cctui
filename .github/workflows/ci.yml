@@ -259,16 +259,13 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: bash scripts/check-migration-history.sh "origin/$BASE_REF"
 
-      - name: Test the pr-base guard itself
+      - name: Only a release branch may be merged into main
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        run: bash scripts/check-pr-base.test.sh
+        run: bash scripts/main-source.test.sh
 
-      - name: Only a version branch or Dependabot targets main
+      - name: Closing a release branch and making it final
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        env:
-          BASE_REF: ${{ github.base_ref }}
-          HEAD_REF: ${{ github.head_ref }}
-        run: bash scripts/check-pr-base.sh "$BASE_REF" "$HEAD_REF"
+        run: bash scripts/release-line.test.sh
 
       - name: Test the forbidden-terms guard itself
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}

@@ -1,8 +1,11 @@
 version: 2
 
+# GitHub reads this file from main only. scripts/release-line.sh moves
+# target-branch to the next release branch.
 updates:
   - package-ecosystem: cargo
     directory: "/"
+    target-branch: "0.38.0"
     schedule:
       interval: weekly
       day: monday
@@ -23,6 +26,7 @@ updates:
 
   - package-ecosystem: npm
     directory: "/webui"
+    target-branch: "0.38.0"
     schedule:
       interval: weekly
       day: monday
@@ -48,6 +52,7 @@ updates:
 
   - package-ecosystem: github-actions
     directories: ["/", "/.github/actions/*"]
+    target-branch: "0.38.0"
     schedule:
       interval: weekly
       day: monday

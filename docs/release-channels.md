@@ -12,6 +12,9 @@ Both channels go through the same green-CI gate, and every asset is minisign-sig
 and verified the same way. A release rebuilds only what changed since the
 previous release; see [Component-scoped releases](#component-scoped-releases).
 
+[release-branches.md](./release-branches.md) says which branch a release comes from
+and what happens to that branch afterwards.
+
 ## Which machines take a beta
 
 A daemon updates to whatever version its server runs. It asks for the manifest
