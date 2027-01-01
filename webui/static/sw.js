@@ -84,6 +84,8 @@ async function readPrompt(prompt) {
 	}
 }
 
+const ANSWERS = { allow: 'Allow', deny: 'Deny' };
+
 async function showPrompt(msg) {
 	const item = await readPrompt(msg.prompt);
 	if (!item) return show(msg);
@@ -93,13 +95,13 @@ async function showPrompt(msg) {
 		renotify: Boolean(msg.renotify && msg.tag),
 		data: { url: msg.data && msg.data.url, actions: {}, notice: msg.prompt.notification },
 		actions: [
-			{ action: 'allow', title: 'Allow' },
-			{ action: 'deny', title: 'Deny' }
+			{ action: 'allow', title: ANSWERS.allow },
+			{ action: 'deny', title: ANSWERS.deny }
 		]
 	});
 }
 
-/** False when the answer was not taken; the session then has to be opened. */
+/** What came of the answer: `taken`, `late` or `lost`. */
 async function answerPrompt(notice, action) {
 	try {
 		const res = await fetch(`${API}/notifications/${encodeURIComponent(notice)}/act`, {
@@ -108,15 +110,24 @@ async function answerPrompt(notice, action) {
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ action, note: null, channel: 'web' })
 		});
-		// 409: answered somewhere else in the meantime.
-		return res.ok || res.status === 409;
+		if (res.ok) return 'taken';
+		return res.status === 409 ? 'late' : 'lost';
 	} catch {
-		return false;
+		return 'lost';
 	}
 }
 
 async function onAnswer(data, action) {
-	if (!(await answerPrompt(data.notice, action))) await focusOrOpen(data.url);
+	const outcome = await answerPrompt(data.notice, action);
+	if (outcome === 'lost') await focusOrOpen(data.url);
+	if (outcome === 'late') {
+		await self.registration.showNotification(`"${ANSWERS[action]}" did not count`, {
+			body: 'This question was already answered or closed.',
+			tag: `late-${data.notice}`,
+			silent: true,
+			data: { url: data.url, actions: {} }
+		});
+	}
 }
 
 function show(msg) {
