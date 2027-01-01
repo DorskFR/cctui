@@ -8,7 +8,7 @@ cctui-server-blobs/src/blob_store.rs: chunk
 cctui-server-search/src/lib.rs: insert_chunks record_live_from
 cctui-server-sessions/src/auto_archive.rs: arm_superseded claim_intent live_children
 cctui-server-sessions/src/auto_followup.rs: claim_intent
-cctui-server-sessions/src/auto_resume.rs: claim_attempt exhaust fire
+cctui-server-sessions/src/auto_resume.rs: arm claim_attempt exhaust fire renewed
 cctui-server-sessions/src/brief.rs: last_reply load readable
 cctui-server-sessions/src/client_scope.rs: allows started
 cctui-server-sessions/src/client_text.rs: on_voice
